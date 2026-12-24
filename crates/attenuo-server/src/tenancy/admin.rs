@@ -262,7 +262,7 @@ pub(crate) async fn reload_tenants(
     // between this check and the swap.
     let guard = state.tenants().guard();
     let scan = tenancy.scan_within(&state, now, guard).await;
-    let scan = scan.map_err(|why| {
+    let crate::tenancy::WithinLimits { scan, late } = scan.map_err(|why| {
         tracing::error!(why = %why, "tenants reload: the tenants directory cannot be read");
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -293,6 +293,13 @@ pub(crate) async fn reload_tenants(
     // not served; the directories counted before are not changed.
     crate::tenancy::refuse_unfit_dirs(&mut scan, &old, &tenancy);
     let (mut next, mut changes) = crate::tenancy::merge(&old, scan, now);
+    // Whatever refused a tenant, its policies are built again when that is mended. Only a read
+    // that was late refuses nothing in the files: none was looked at, so what is known stands,
+    // for the bytes it was made from alone.
+    let of_a_late_read = |r: &&crate::tenancy::Refused| late.get(&r.name) == Some(&r.reason);
+    for r in changes.refused.iter().filter(|r| !of_a_late_read(r)) {
+        tenancy.policy_checks.forget(&r.name);
+    }
     // A tenant refused for its retired name keeps nothing it had.
     let dropped = crate::tenancy::names::drop_refused(&mut next, &mut changes, &verdict);
     // Every retired name, with a directory or not: none of them holds a tenant to its last

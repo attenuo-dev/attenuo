@@ -24,6 +24,11 @@
 //! store (its statements and the wait for its writer have time limits of their own) and, on
 //! Postgres, the rollback reference in the checkpoint sink, whose requests have theirs.
 //!
+//! A tenants reload and a guard reload do not build the policies of a tenant that are known to
+//! build ([`super::policy_checks`]). A late read says nothing about them, so what is known of
+//! them stands. A reading of all the tenants goes on to its end when its reload is gone
+//! ([`to_its_end`]), with the same limits.
+//!
 //! A takeover runs these reloads too, one after another. Their limits do not add up to its
 //! 60 s: one read that hangs costs it that read's limit, or fails it with the reload whose file
 //! it is; when many are late it fails at its 60 s, and is tried again
@@ -192,11 +197,36 @@ impl OneAfterAnother {
     }
 }
 
-/// How many tenants' files are checked at once: as many as there are processors to do it.
-fn checks_at_once() -> usize {
-    std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(READS_AT_ONCE)
+/// Why [`each`] has no answer for a tenant.
+#[derive(Debug)]
+pub(crate) enum NoAnswer {
+    /// Its files were not read in time, or not at all since earlier reads of them have not
+    /// ended: why. That says nothing about what is in them.
+    Late(String),
+    /// Its read or its check panicked: the log has the rest.
+    Stopped,
+}
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Late(why) => f.write_str(why),
+            Self::Stopped => f.write_str("the server stopped it; its log says why"),
+        }
+    }
+}
+
+/// Run `pass`, a reading of all the tenants' files with its checks, to its end: also when the
+/// caller goes away (a takeover that ran out of time), so that the next one finds the policies
+/// checked ([`super::policy_checks`]). Its reads have their limits all the same. It must not use
+/// the stores: it is in no scope of the cluster's lead.
+pub(crate) async fn to_its_end<T: Send + 'static>(
+    pass: impl std::future::Future<Output = T> + Send + 'static,
+) -> T {
+    match tokio::spawn(tracing::Instrument::in_current_span(pass)).await {
+        Ok(done) => done,
+        Err(e) => std::panic::resume_unwind(e.into_panic()),
+    }
 }
 
 /// `names`, in order, from the one the last reading had no time for on, the ones before it at
@@ -284,19 +314,20 @@ pub(crate) async fn each<R: Send + 'static, T: Send + 'static>(
     names: Vec<String>,
     read: impl Fn(&str) -> R + Send + Sync + 'static,
     check: impl Fn(&str, R) -> T + Send + Sync + 'static,
-) -> BTreeMap<String, Result<T, String>> {
+) -> BTreeMap<String, Result<T, NoAnswer>> {
     let (read, check) = (Arc::new(read), Arc::new(check));
     let mut left = total.until.saturating_duration_since(Instant::now());
     let mut waiting = in_turn(names, read_first(state).as_ref());
     // The reads under way, each since when, in the order they began.
     let mut begun: Vec<(String, Instant)> = Vec::new();
-    // What a tenant keeps whose read or check panicked: the log has the rest.
-    let stopped = || Err("the server stopped it; its log says why".to_owned());
-    let mut out: BTreeMap<String, Result<T, String>> =
-        waiting.iter().map(|n| (n.clone(), stopped())).collect();
+    // What a tenant keeps whose read or check panicked.
+    let mut out: BTreeMap<String, Result<T, NoAnswer>> = waiting
+        .iter()
+        .map(|n| (n.clone(), Err(NoAnswer::Stopped)))
+        .collect();
     let mut reads = JoinSet::new();
     let mut checks = JoinSet::new();
-    let room = Arc::new(tokio::sync::Semaphore::new(checks_at_once()));
+    let room = Arc::new(tokio::sync::Semaphore::new(super::policy_checks::at_once()));
     loop {
         if left.is_zero() && checks.is_empty() && !(begun.is_empty() && waiting.is_empty()) {
             let first = first_without_its_time(state, &begun, &waiting);
@@ -308,7 +339,7 @@ pub(crate) async fn each<R: Send + 'static, T: Send + 'static>(
                     "not done within {} s, the limit for the files of all the tenants",
                     total.limit.as_secs_f64()
                 );
-                out.insert(name, Err(why));
+                out.insert(name, Err(NoAnswer::Late(why)));
             }
             // Dropping the set ends the waits; the reads themselves go on until they end.
             break;
@@ -345,7 +376,7 @@ pub(crate) async fn each<R: Send + 'static, T: Send + 'static>(
                             });
                         }
                         Err(late) => {
-                            out.insert(name, Err(late));
+                            out.insert(name, Err(NoAnswer::Late(late)));
                         }
                     }
                 }
