@@ -441,6 +441,29 @@ async fn bad_actor_tokens_are_refused_with_stable_codes() {
             svid_with(json!({"exp": null})),
             "actor_token_missing_claim",
         ),
+        // `nbf` and `iat` are optional. One that is present must be a number.
+        (
+            "coder",
+            svid_with(json!({"nbf": (now() - 10).to_string()})),
+            "actor_token_missing_claim",
+        ),
+        (
+            "coder",
+            svid_with(json!({"iat": {"seconds": now() - 10}})),
+            "actor_token_missing_claim",
+        ),
+        (
+            "coder",
+            svid_with(json!({"nbf": {}})),
+            "actor_token_missing_claim",
+        ),
+        // The JWT library does not decode claims whose `nbf` is an object or an array with a
+        // member: the token is refused where its signature is checked.
+        (
+            "coder",
+            svid_with(json!({"nbf": {"seconds": now() - 10}})),
+            "actor_token_bad_signature",
+        ),
         (
             "coder",
             h.keys.svid("spiffe://example.org/ns/agents/sa/unknown"),

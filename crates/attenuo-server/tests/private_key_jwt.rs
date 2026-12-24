@@ -1103,6 +1103,15 @@ async fn refusals_after_the_signature_keep_their_codes_sr110() {
             planner.sign(&claims(json!({"jti": null}))),
             "client_assertion_missing_claim",
         ),
+        // Optional time claims: one that is present must be a number.
+        (
+            planner.sign(&claims(json!({"nbf": (t - 60).to_string()}))),
+            "client_assertion_missing_claim",
+        ),
+        (
+            planner.sign(&claims(json!({"iat": {"seconds": t - 60}}))),
+            "client_assertion_missing_claim",
+        ),
         (
             planner.sign(&claims(json!({"iss": "coder"}))),
             "client_assertion_subject_mismatch",
