@@ -357,12 +357,12 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
   8. **An insert through the trait refuses a row that is withdrawn already.** The schema takes one, since the import of a store has to write it.
   9. **The time of a withdrawal is not held to be after `created_at`.** A clock that was set back must not stop a withdrawal.
   10. **What the table does not say: when the authority last signed tokens directly.** 3a item 10 needs that for the overlap at a change to delegated signing. The earliest certificate of an authority does not give it: a deployment may change back and forth, and a row may be written before the change and the change then fail. It belongs to the key history of PR 4, which has to say for each key from when to when it signed tokens. No backend takes `token_signing = "delegated"` before PR 4, so the overlap is built there.
-  11. **Rows are kept**, since the audit record of a key names only a digest of its certificate. A tenant whose key is replaced every hour adds about one row an hour, of less than 1 KB, so many tenants that sign this way make many rows. Nothing prunes them, and no role of Postgres may delete them.
+  11. **Rows are kept**, since the audit record of a key names only a digest of its certificate. A tenant whose key is replaced every hour adds about one row an hour, of less than 1 KB, so many tenants that sign this way make many rows. Nothing prunes them, and no role of Postgres may delete them. 3c calculated how many and decided which may go ([ADR-0041](../decisions/0041-cloud-kms-and-hsm-signers.md#amendment-the-delegated-key-in-the-server), item 20); the prune is not built.
   12. **SQLite's insert asks first** whether the `kid` is there. The trigger that refuses a second insert of a row, which `INSERT OR REPLACE` needs, runs before `ON CONFLICT` would.
   13. **`attenuo store import`** copies the rows, all of them, and refuses a file with a row that does not check (`bad_value`) before it writes anything. It also refuses a target that holds rows.
   14. **`READER_VERSION` is not changed.** It is the format of the audit records, and the table changes none. `compatible_from` is 23 on Postgres, because the start-up check of an older build refuses a login with grants on a table it does not know.
-  15. **To decide before a server writes rows: `attenuo tenant import`.** It copies the tables it lists and does not look at this one, so the rows of a single-tenant store stay behind without a word. To copy them would be wrong too, because the certificates name the tenant `default` and the issuer of the old store. After such a move the certificates that the imported audit records name are only in the old file. 3c, or a step before it, has to refuse such a source or to say what is left behind. This step does not change that command. A tenant of a Postgres store that holds rows of this table is refused as a target already.
-  16. **To decide: the removal of a tenant.** Section 6 of [ADR-0043](../decisions/0043-removing-a-tenants-data.md) lists the tables a removal empties and the ones it keeps, and does not name this one. The certificates belong with the audit log that names them. The list test that ADR asks for will fail until the table is in one of the two lists.
+  15. **To decide before a server writes rows: `attenuo tenant import`.** It copies the tables it lists and does not look at this one, so the rows of a single-tenant store stay behind without a word. To copy them would be wrong too, because the certificates name the tenant `default` and the issuer of the old store. After such a move the certificates that the imported audit records name are only in the old file. 3c, or a step before it, has to refuse such a source or to say what is left behind. This step does not change that command. A tenant of a Postgres store that holds rows of this table is refused as a target already. Decided in 3c, second part, item 13.
+  16. **To decide: the removal of a tenant.** Section 6 of [ADR-0043](../decisions/0043-removing-a-tenants-data.md) lists the tables a removal empties and the ones it keeps, and does not name this one. The certificates belong with the audit log that names them. The list test that ADR asks for will fail until the table is in one of the two lists. Decided in 3c, second part, item 14: it is kept.
   17. Each mutation was applied, the tests run, and the change reverted. Tests with no file named are cases of the conformance suite (`tests/conformance/cases/delegated_keys.rs`), which run on each store; a mutation of a store's code was made in each store that has it.
 
       | Mutation | Tests that fail |
@@ -406,8 +406,8 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
 
       One thing can be changed with no test failing, the `typeof` of the two times on SQLite: the check of the date refuses a blob too, and the check is kept as schema 21 writes it. The fence and the durability are not code of this step: every write transaction of the store starts with them, and the mutations were made there.
 
-- **As built (3c, first part).** 3c is too large to read as one change, so it is two. The first part makes, publishes and replaces the keys of the `default` tenant on a SQLite store, with the caches, the configuration, the status and the documents. The code is in `crates/attenuo-server/src/delegated_keys/` (`manager.rs`, `schedule.rs`), the lists in `issuer_keys.rs` and `routes/wellknown.rs`, the setting in `config/token_signing.rs`. No setting turns it on: every section refuses `token_signing = "delegated"`. The tests reach it through one constructor, `AppState::from_config_with_delegated_keys_for_tests`, which refuses Postgres and tenancy. The decisions are in the [amendment of ADR-0041](../decisions/0041-cloud-kms-and-hsm-signers.md#amendment-the-delegated-key-in-the-server). The second part has: the takeover and Postgres; the keys reload, which answers `409` `reload_unavailable` while delegated keys sign; the withdrawal of all keys; the change back to direct signing; `attenuo tenant import` (3b item 15); the list of ADR-0043 (3b item 16); the tests of both SDKs. Choices of the first part, and what the second has to know:
-  1. **One manager for one tenant.** `Manager` takes the tenant's handles on the stores, its keys, the lock of its keys reload and a clock. It knows no other tenant and no configuration, so another tenant is one more manager. `Keeper` runs it on a thread of its own, looks at the clock every second, and ends with the server's state.
+- **As built (3c, first part).** 3c is too large to read as one change, so it is two. The first part makes, publishes and replaces the keys of the `default` tenant on a SQLite store, with the caches, the configuration, the status and the documents. The code is in `crates/attenuo-server/src/delegated_keys/` (`manager.rs`, `schedule.rs`), the lists in `issuer_keys.rs` and `routes/wellknown.rs`, the setting in `config/token_signing.rs`. No setting turns it on: every section refuses `token_signing = "delegated"`. The tests reach it through a constructor of its own, `AppState::from_config_with_delegated_keys_for_tests`, which refuses tenancy. The decisions are in the [amendment of ADR-0041](../decisions/0041-cloud-kms-and-hsm-signers.md#amendment-the-delegated-key-in-the-server). The second part is described after this one. Where it changed a choice of the first, the item here says so. Choices:
+  1. **One manager for one tenant.** `Manager` takes the tenant's handles on the stores, its keys and a clock. It knows no other tenant and no configuration, so another tenant is one more manager. `Keeper` runs it on a thread of its own, looks at the clock every second, and ends with the server's state.
   2. **What a restart finds between two steps.** Each line is a test that breaks there and starts again on the same stores.
 
       | The server ends after | What the next start finds |
@@ -419,7 +419,7 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
       | it is listed | the same |
       | it signed | the same, and its tokens verify to their end |
 
-  3. **The authority is asked with no lock held.** The steps after that hold the lock of the keys reload and are left out when the authority changed meanwhile, or when the server ends. Then the certificate is thrown away.
+  3. **The authority is asked with no lock held.** The steps after that hold the lock of the manager's state, which a keys reload and a withdrawal hold too (second part, item 1), and are left out when one of these came between, or when the server ends. Then the certificate is thrown away.
   4. **Every change of keys builds a new issuer** from the authority, the retired keys and the certificates in force, and puts it in force through `Leadership::change_memory`, as a reload does. The generation of the keys goes up, so kept tokens are verified again.
   5. **Times.** 30 s between `not_before` and the first use, 30 s between the last use and `not_after`; the next key is asked for twice `jwks_publish_ahead_seconds` before its first use. Two keys are made at least 10 s apart, so that a clock that jumps to and fro does not ask the key service every second. The pauses after a failure go by the time since the start and not by the clock.
   6. **`verify_until`** is `not_after` plus the longest of `[issuer] max_ttl_seconds` (or the default lifetime) and `[approvals] ttl_seconds`. A longer one in the configuration holds from the next start on; the issuer cuts what an older key signs.
@@ -427,9 +427,9 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
   8. **The ways that take an expired token** are one, `POST /admin/policies/simulate`. It refuses a token of a key past its time.
   9. **`node` is `single`** in the certificates of the only node of a store. They are public, so it is not the name of the host.
   10. **The audit public key is published nowhere** while delegated keys sign: the JWKS is for tokens and does not have the authority. PR 4 publishes it at `/.well-known/attenuo-audit-keys.json`, before a section accepts the setting.
-  11. **Every start adds a key** to the JWKS, for about the lifetime of a key and of a token. A server that restarts all the time makes a long list. Nothing bounds it but the time each start takes.
+  11. **Every start adds a key** to the JWKS, for about the lifetime of a key and of a token. The second part bounds the list (item 9 there).
   12. **`/readyz`** has `checks.delegated_key`, which does not change `ready`, as the other checks of the signer. The metrics are `delegated_keys_listed`, `delegated_key_not_after_timestamp_seconds` (a time and not the seconds left, as the one of the TLS certificate, so that a stopped server does not show an old number of seconds) and `delegated_key_failures_total{step}`. `attenuo health` prints the checks of `/readyz` as they are.
-  13. **The takeover** needs three things here: the name of the node and its epoch in place of `single` and none, the rows read again on the new leader, and the scope of the term for the thread's writes. The source tests list the thread as one that runs on the only node of a store.
+  13. **The takeover** needed three things here: the name of the node and its epoch in place of `single` and none, the rows read again on the new leader, and the scope of the term for the thread's writes. The second part has them.
   14. **The key history of PR 4** replaces `Manager::changed_at`, which reads from all rows since when the authority is in use.
   15. Each mutation was applied, the tests run, and the change reverted. The tests are those of `delegated_keys/manager_tests.rs` and `schedule.rs` unless a file is named; "(HTTP)" are those of `tests/delegated_keys.rs`:
 
@@ -444,7 +444,6 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
       | A row that fails is ignored | `a_key_without_a_row_is_not_published` |
       | A certificate for another tenant is asked for | 22 tests |
       | A changed authority is not noticed | `a_certificate_of_an_issuer_key_that_was_replaced_meanwhile_is_not_used` |
-      | Keys go in force without the lock of the reload | `a_new_key_goes_in_force_under_the_lock_of_the_keys_reload` |
       | A key is recorded after the server ended | `nothing_is_written_once_the_server_ends` |
       | A key is used to its `not_after`, or from its `not_before` | `the_times_fit_for_every_setting` and one or two more |
       | The next key is asked for half a lead time before the change | `over_many_changes_a_verifier_with_an_old_list_never_refuses_a_token` and sixteen more |
@@ -465,8 +464,6 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
       | `/readyz` does not show the check | `a_vault_that_stays_away_ends_the_signing_and_nothing_else` (HTTP) and two more |
       | `verify_until` counts the tokens and not the approvals; the JWKS has no `Cache-Control` | `a_token_verifies_with_the_published_keys_and_their_certificates` (HTTP) |
       | The issuer is not made for delegated keys | five of six (HTTP) |
-      | A keys reload is let through | `a_keys_reload_is_refused_while_delegated_keys_sign` (HTTP) |
-      | The Postgres store is let through | `a_start_that_cannot_be_served_is_refused` (HTTP) |
       | Tenancy is let through | `delegated_keys_are_refused_with_tenancy` (`state.rs`) |
       | A section accepts the setting | `no_section_takes_delegated_yet` (`config/token_signing.rs`) |
       | A kept token is served past the end of its key | `a_kept_token_ends_with_the_key_that_signed_it` and one more (`authz/tests.rs`) |
@@ -474,6 +471,88 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
       | The end of a shorter approval token is not told | `a_token_that_ends_before_its_approval_says_when` (`routes/approvals.rs`) |
       | An expired token of a key past its time is taken | `an_expired_token_of_a_key_past_its_time_is_refused` (`routes/policies.rs`) |
       | The list of certificates keeps a key past its time; the JWKS may be kept for the whole lead time, or past the end of a key in it | `delegated_keys_are_listed_and_certified_until_their_time` (`issuer_keys.rs`) |
+
+- **As built (3c, second part).** The takeover and Postgres, the keys reload, the withdrawal of all keys, the change back to direct signing, `attenuo tenant import`, a retired tenant, the bound on what restarts add, the CLI and both SDKs. The decisions are items 11 to 20 of the [amendment of ADR-0041](../decisions/0041-cloud-kms-and-hsm-signers.md#amendment-the-delegated-key-in-the-server). No migration and no change of the schema. Still no setting turns it on, and tenancy with delegated keys is refused as before. Tests on Postgres start a server through `AppState::from_config_on_postgres_with_delegated_keys_for_tests`. Choices, and what later steps have to know:
+  1. **One lock.** Everything that changes the keys holds the lock of the manager's state: a new key from its audit record to its place in the list, a keys reload while it puts its keys in force (`Adopting`), a withdrawal, the end of a term. A second lock lets only one step of the thread or of a request ask for a key at a time. The key service is asked with that second lock only, so a slow one never holds up a reload or a withdrawal. A reload, a withdrawal and the end of a term each count up `changes`; a key that was asked for before is not used after.
+  2. **A new leader** reads the rows and makes its key after its promotion is recorded, in `take_token_keys` (`takeover.rs`). It waits for that at most 10 s and at most half of the time the takeover has left, and then serves; the thread goes on with what is missing. The keys reload of the takeover puts the keys of the files in force without a delegated key, because the old leader may still store one until the new epoch is promoted.
+  3. **The name of a node** in its certificates is `leader-<epoch>`. The row has the epoch too. The configured name of a node would be public with the certificate, and the epoch is what an operator finds in the audit log.
+  4. **What a takeover finds** when the old leader ends between two steps. A line names the test that ends a leader there. The store refuses the old leader's writes from the new epoch on.
+
+      | The old leader ends after | What the new leader finds |
+      |---|---|
+      | it asked for a certificate | nothing in the store; a line in the log of the key service |
+      | the record of the key | a record of a key that has no row, was never listed and signed nothing (`a_leader_that_ends_before_the_row_of_a_key_leaves_a_record_only`) |
+      | the row, also when its commit ends after the lease of the old leader | a row in force: the key is listed until its `verify_until`, and nobody can sign with it (`a_leader_that_ends_after_the_row_of_a_key_never_uses_it`) |
+      | the key was listed, or signed | the same, and its tokens verify on the new leader (`a_new_leader_lists_the_keys_of_the_old_one_and_signs_with_its_own`) |
+      | the memory was cleared by a withdrawal, and the store did not take it | the rows, all in force. The old leader answered `503`, and its log says to ask again; it does not take the withdrawal into a later term |
+      | the store took a withdrawal, before its record | no key in force. The rows say when they were withdrawn; there is no audit record that says who asked |
+
+  5. **An old leader** clears its keys at the next look of its thread, which is every second; its lease ended before by its own clock, so it signs nothing in between. A node that loses the lead and has it back before that look begins anew too, since the state is of one pair of term and epoch.
+  6. **A keys reload** reads the rows again, verifies each with the new keys and keeps what they vouch for. When the rows cannot be read it takes the certificates this node knows, and a server that never could read them stays without a key. The next key is made at once when the issuer key is another one, and one that the old issuer key certified and that did not sign yet is not used. `delegated_key_lifetime_seconds` and the other two settings are read at a start only; a file with others gets a warning.
+  7. **The withdrawal** clears the memory, reads which keys were in force up to an hour before, marks the rows and writes its record, in that order. For a caller with the rights of a tenant the record comes first and must succeed. What the store refuses is owed: no key is trusted, read or made until the store took it, and a keys reload does not bring them back. The record of a withdrawal that was made later names the caller who asked.
+  8. **The answer is `200` when the reload after a withdrawal is refused**, with `refused` in it. The CLI prints both and ends with exit status 1. The CLI and the SDKs send `withdraw_delegated_keys` only when it is asked for, since a server of an older release refuses a member it does not know.
+  9. **The bound on what restarts add** is `Schedule::wait_for_room`: 128 keys above the ordinary number without a wait, and then one key in every 1/128 of the time a key is listed. The key in turn never waits. It counts the rows and not the starts, so nothing new is stored and a new leader counts the keys of the ones before it. `checks.delegated_key` is `waiting` meanwhile. An ordinary number above 512 refuses the start.
+  10. **`insert_delegated_key` that answers `false`, or an error,** is followed by a read of the row. Only the very certificate, not withdrawn, is taken for the row that was to be written. Anything else is refused and recorded with `token_key_conflict`.
+  11. **A change back to direct signing** starts the manager with no times: it reads the rows, lists the keys until their time, can withdraw them, and makes none. Its thread runs only while something is left to do: rows that could not be read, or a withdrawal the store refused. `/readyz` shows the check only when that fails. The JWKS has a `Cache-Control` as long as one of these keys is in it.
+  12. **A retired tenant.** `tenant_name_retire` withdraws the keys of the name in its own transaction, on both stores. A key that is stored for the name after that keeps the name from being served again until an hour past its time (`tenant_name_keys_in_force`); the store checks this in the transaction of the reuse, and the server before it writes a record.
+  13. **`attenuo tenant import`** writes the rows to the new file named with `--delegated-keys-out`, one JSON object a line, before the copy, and refuses a source that has rows when no file is named. The target gets no row of them.
+  14. **The lists of ADR-0043.** `delegated_keys` is kept at the removal of a tenant, with the audit log's own remains; the amendment there says why and what may go later.
+  15. **How many rows.** By calculation, 8,909 a year for a tenant with the defaults, and 12 to 18 GB a year for 2,000 of them. A row may go a day after its `verify_until` when it was never withdrawn and the audit record of its key was pruned, with its certificate in that archive. The guard of the table has to allow that delete, so a migration and the prune come together, in the work on the prune.
+  16. **A condition of accepting the setting.** While delegated keys sign, the public key that verifies the audit checkpoints is published nowhere. No section may accept `token_signing = "delegated"` before PR 4 publishes `/.well-known/attenuo-audit-keys.json`.
+  17. **What PR 4 finds.** `Manager::changed_at` is the one place that asks since when an issuer key is in use, and `Manager::start` the one place where a change to delegated signing begins; the key history and the overlap for tokens that the issuer key signed directly go there.
+  18. Each mutation was applied, the tests run, and the change reverted. The tests are those of `delegated_keys/manager_tests.rs` and `schedule.rs` unless a file is named; "(HTTP)" are those of `tests/delegated_keys.rs`, "(cluster)" those of `tests/cluster_postgres.rs`:
+
+      | Mutation | Tests that fail |
+      |---|---|
+      | A new key signs at once, before it was published for its time | `the_next_key_is_listed_before_it_signs_and_the_old_one_after` and thirteen more, `the_next_key_is_listed_first_and_signs_later` and one more (HTTP) |
+      | A key signs from its `not_before` | the first of these and five more |
+      | A key leaves the certificates, or the token set of the issuer, at `not_after` | the same test, `delegated_keys_are_listed_and_certified_until_their_time` (`issuer_keys.rs`) and more |
+      | The signature of a certificate is not checked; the server does not check it at a read | `a_certificate_for_something_else_is_refused` (`attenuo-token`), `a_row_the_issuer_key_did_not_sign_is_not_trusted` |
+      | `Debug` of a key shows one field more; a published certificate has one member more | `the_private_key_is_in_no_output` (`attenuo-token`), `a_token_verifies_with_the_published_keys_and_their_certificates` (HTTP) |
+      | A takeover does not take the keys, or does not read the rows | all of the tests of these keys (cluster) |
+      | A takeover waits for the keys with no limit | `a_takeover_waits_for_the_token_keys_for_a_short_time_only` (cluster) |
+      | A node that lost the lead keeps its state, or its keys in memory | `a_new_leader_lists_the_old_keys_and_the_old_leader_signs_nothing_more`, and its twin (cluster) |
+      | A node that leads again goes on with the key of the ended term | `a_node_that_leads_again_at_once_begins_anew` |
+      | A certificate names the node `single`; a row has no epoch | the two tests of a new leader |
+      | A withdrawal goes on without the lead; one that is owed goes into a later term | `a_withdrawal_owed_by_an_ended_term_is_not_made_later` |
+      | A key that was asked for before a reload or a withdrawal is used; a reload does not count as a change | `a_key_that_was_planned_before_a_change_is_not_used` |
+      | A certificate of an issuer key that was replaced meanwhile is used | `a_certificate_of_an_issuer_key_that_was_replaced_meanwhile_is_not_used` |
+      | Two steps may ask for a key at one time | `two_steps_at_once_make_one_key` |
+      | After a new issuer key the next key waits for its turn, or takes over at the end of the old one only | `after_a_reload_the_old_key_signs_until_one_of_the_new_authority_was_listed` and one or two more, `a_keys_reload_keeps_the_key_in_use_and_has_the_next_one_certified` (HTTP) |
+      | A reload stops the key in use | the same and four more |
+      | A reload keeps a key whose issuer key is gone | `a_reload_that_drops_the_authority_takes_its_keys`, `a_keys_reload_that_drops_the_issuer_key_ends_the_keys_it_certified` (HTTP) |
+      | After such a reload the next key waits for the pause | the same two |
+      | A next key of the old issuer key is used | `a_next_key_of_the_old_authority_is_not_used_after_a_reload` |
+      | A retired issuer key certifies with no end | `a_retired_authority_certifies_nothing_long_after_the_change` |
+      | A delegated key is taken as a retired issuer key, at a start or at a reload | `a_delegated_key_among_the_retired_keys_refuses_the_start`, `a_reload_refuses_a_delegated_key_among_the_retired_ones`, `a_delegated_key_listed_as_a_retired_issuer_key_is_refused` (HTTP) |
+      | A reload that cannot read the rows drops all keys, or forgets that they were read | `a_reload_without_the_rows_keeps_the_keys_it_knows` |
+      | Such a reload counts rows that were never read as read | `a_reload_does_not_count_rows_that_were_never_read_as_read` |
+      | A reload reads the keys again whose withdrawal is owed | `a_withdrawal_that_the_store_refuses_is_owed` |
+      | A withdrawal asks the store first, or leaves the memory as it is | `a_withdrawal_that_the_store_refuses_is_owed` and four or more, and as many (HTTP) |
+      | Rows that cannot be read stop a withdrawal, or the answer does not say it | `a_withdrawal_takes_the_rows_that_cannot_be_read`, `a_withdrawal_takes_a_row_that_cannot_be_read` (HTTP) |
+      | The keys of the last hour are not named | `a_withdrawal_takes_every_key_and_the_next_one_signs_at_once` |
+      | A failed record is an error of the withdrawal; there is no record; the record never comes first | `a_withdrawal_stands_without_its_record_unless_that_has_to_come_first`, `a_withdrawal_stands_while_the_audit_log_fails` (HTTP) |
+      | The record may not use the checkpoint slack | `a_withdrawal_is_recorded_past_the_bound_of_unsigned_records` (HTTP) |
+      | A withdrawal that the store refused is not tried again, or gets no record | `a_withdrawal_that_the_store_refuses_is_owed`, `a_withdrawal_that_the_store_refuses_is_a_503_and_is_made_later` (HTTP, the first of the two) |
+      | A reload that is refused after a withdrawal is an error; the withdrawal is left out | `a_withdrawal_needs_no_key_service` and one more; seven (HTTP) |
+      | No key is made before the answer to a reload | three (HTTP) |
+      | There is no bound on the keys of restarts, or a start waits for ever | `starts_over_and_over_do_not_grow_the_list_without_a_bound` |
+      | The next key in turn waits too; a key that is used later counts as the newest | `the_next_key_in_turn_never_waits_for_room`; `a_key_out_of_turn_waits_when_many_are_in_force` |
+      | A schedule that lists more than 512 keys is taken | `times_that_would_list_too_many_keys_refuse_the_start` |
+      | An insert that answers `false` counts as written; an error is not followed by a read; the same row is refused; another one, or a withdrawn one, is taken; the refusal is not recorded (6) | `a_row_that_is_there_already_is_read_back_and_compared` |
+      | After a change back the rows are not read | `after_a_change_back_the_keys_in_force_are_listed_until_their_time` and two more, `after_a_change_back_the_keys_of_before_are_trusted_until_withdrawn` (HTTP) |
+      | After a change back a row that cannot be read stops the start | `after_a_change_back_a_damaged_row_takes_the_old_keys_only` and two more |
+      | The thread does not start after a change back, or never ends | `the_thread_ends_when_nothing_is_left_to_do` |
+      | The JWKS has no `Cache-Control` after a change back, or keeps it when the keys are gone | `after_a_change_back_the_keys_in_force_are_listed_until_their_time` |
+      | Retiring a name leaves its keys | `a_retired_name_keeps_none_in_force` (conformance, SQLite), `a_retire_on_postgres_commits_its_record_and_its_row_together` (`tenancy/cluster_tests.rs`) |
+      | An error of that withdrawal does not stop the retire | `a_retire_that_cannot_withdraw_the_keys_does_nothing` (`attenuo-audit`, SQLite) |
+      | A name with a key in force is served again | the conformance case above (the store), `a_retired_name_with_a_token_key_in_force_is_not_served_again` (the server, `tenancy/names_tests.rs`) |
+      | The import says nothing of the rows, writes the file at a dry run, leaves it after a failure, or writes over a file that is there (4) | `the_delegated_keys_of_a_source_go_to_a_file` (`tests/postgres/tenant_import.rs`) |
+      | A key in use is kept under any issuer key | `a_key_in_use_is_kept_only_under_a_named_authority` and two more (`attenuo-token`) |
+      | The CLI always sends the new member, or ends with 0 after a refused reload | `key_reload_prints_the_kids`; `key_reload_withdraws_the_delegated_keys_first` (`attenuo-cli`) |
+      | An SDK does not send the member, or does not show `withdrawal` or `refused` | `test_keys_reload_tells_a_withdrawal_from_the_reload_after_it` (Python), "tells a withdrawal from the keys reload after it" (TypeScript) |
+
+      One thing can be changed with no test of its own failing: the check that a row's issuer key is among the keys of `[issuer]`, which is made before the certificate is verified. The verification refuses the same row. The first check is there for a log line that says why.
 
 ### PR 4. The audit key and the rollback guard. Security review.
 
