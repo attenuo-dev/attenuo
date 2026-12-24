@@ -1602,6 +1602,59 @@ async fn a_tenants_reload_starts_changes_and_stops_its_notifier() {
     until("settled", || open_notices(&state, "alpha") == 0).await;
 }
 
+/// `content` in a tenant's `[[audit.export]]`: written with its default it leaves the running
+/// sink alone, and another value starts the sink again at the cursor it had, which sends no
+/// record a second time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_changed_content_starts_a_tenants_sink_again_at_its_cursor() {
+    use attenuo_audit::AuditExportCursors as _;
+    let hook = Hook::new().await;
+    let f = fixture();
+    tenant_export(&f, "alpha", &hook.url);
+    let (_app, state) = f.server();
+    let id = TenantId::parse("alpha").unwrap();
+    let sink = || {
+        let running = crate::tenancy::workers::of(&state, &id).unwrap();
+        running.audit_export().expect("a sink runs")
+    };
+    let audit = tenant(&state, "alpha").await.stores.audit.clone();
+    let caught_up = || {
+        let cursor = audit.export_cursor("siem").unwrap().unwrap();
+        cursor.delivered_seq == audit.export_head().unwrap() && cursor.inflight_through.is_none()
+    };
+    let alpha = tenant(&state, "alpha").await;
+    mint_root(&state, &alpha);
+    until("the first records", caught_up).await;
+    let first = sink();
+
+    let content = |from: &str, to: &str| {
+        f.edit_tenant("alpha", |t| {
+            t.replacen(
+                &format!("name = \"siem\"\n{from}"),
+                &format!("name = \"siem\"\n{to}"),
+                1,
+            )
+        });
+    };
+    content("", "content = \"opened\"\n");
+    reload(&state).await;
+    assert!(Arc::ptr_eq(&first, &sink()), "the same sink runs on");
+
+    content("content = \"opened\"\n", "content = \"sealed\"\n");
+    reload(&state).await;
+    assert!(!Arc::ptr_eq(&first, &sink()), "started again");
+    let alpha = tenant(&state, "alpha").await;
+    mint_root(&state, &alpha);
+    until("the later records", caught_up).await;
+    let ids: Vec<String> = attenuo_audit::AuditSink::range(audit.as_ref(), 1, 10_000)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.record.id.to_string())
+        .collect();
+    assert_eq!(hook.record_ids(), ids);
+    assert_eq!(audit.export_cursors().unwrap().len(), 1);
+}
+
 /// A tenant no longer served has its lane of the checkpoint sink stopped at the reconcile;
 /// a served tenant's lane goes on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

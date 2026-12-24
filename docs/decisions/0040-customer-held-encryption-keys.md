@@ -483,6 +483,14 @@ The first part of plan PR 7 fixed these details of section 4.
 4. **One refused key is not a withdrawal.** The key service can refuse the wrapped key of one row, which may be damaged, and give back the tenant's others. What needs that key answers a 500, and the rest goes on.
 5. **A revocation by user that lost its keys after it revoked leases** has an audit record of what it revoked. On Postgres it is the record of each transaction that committed. Leases with no such record get one more, with the reason `admin_action_unfinished`, and it may use the slack of the log as any revocation may. When it cannot be sealed either, it has its header only, and that form is fixed: the reason is `admin_action`, the leases are the first 256, and nothing in it says that the revocation did not finish. The server's log says so. The notice and the metric count every lease that was revoked. The answer is the error, and the call has to be sent again.
 
+### Amendment (2026-12-24): what a SIEM sink sends of a record it cannot open
+
+The SIEM sinks (plan PR 8) fixed these details of section 7.
+
+1. **A key that cannot be had for now holds the sink; a refused one does not.** A record whose key was withdrawn or is refused alone (item 4 of the amendment on outages), or that does not open, goes out as its envelope, marked (`stream.unopened`), so that one destroyed key does not hold a sink, and every prune behind it, for ever.
+2. **A sink with `content = "opened"` and `omit_arguments` sends only the clear header of such a record**, without the sealed text and its nonce, and says so (`stream.content = "header"`, `stream.omitted`). The sealed text holds the omitted members, and a withdrawal can be undone, so a receiver that kept it could read them later. `sealed` and `both` send the envelope with `omit_arguments` too, as the guide says.
+3. **A refused key is not asked for again for a minute** for the other records under it. Each question costs calls to the key service, and each refusal drops all of the tenant's cached keys, also those that requests seal with. So records under a key that came back can go out unopened for up to a minute more.
+
 ### 10. Out of scope
 
 - Encrypting configuration, policy or key files (the issuer key has ADR-0035).

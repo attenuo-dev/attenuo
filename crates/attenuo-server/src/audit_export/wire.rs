@@ -16,6 +16,14 @@
 //! carries in its own members (a single-writer acknowledgement's head hashes, the hashes of
 //! the records that turn tenancy on, a result's digest, the digest of the token chain) are
 //! blinded the same way and listed in `stream.blinded` ([`omit_arguments`]).
+//!
+//! An entry sealed under a customer-held key (ADR-0040) is shown as [`SealedAs`] says: its
+//! record opened, its envelope as it is stored, or both. `stream.content` says which, and is
+//! on such a line only. The hashes of the line cover the envelope, so a receiver can check
+//! them against the envelope and not against an opened record. A record that a sink with
+//! `omit_arguments` wanted opened and could not have is shown as the envelope's header in the
+//! clear alone, without the sealed text, which holds the omitted members
+//! ([`SealedAs::Header`]).
 
 use attenuo_audit::AuditEntry;
 use attenuo_core::{
@@ -52,10 +60,63 @@ impl std::fmt::Debug for Blind {
     }
 }
 
+/// What a [`SealedAs::Header`] line leaves out of the envelope: the sealed text and its nonce.
+const SEALED_TEXT: [&str; 2] = ["ct", "nonce"];
+
 /// HEC `source` when `splunk_source` is unset.
 pub const DEFAULT_SPLUNK_SOURCE: &str = "attenuo";
 /// HEC `sourcetype` when `splunk_sourcetype` is unset.
 pub const DEFAULT_SPLUNK_SOURCETYPE: &str = "attenuo:audit";
+
+/// Why the line of a sealed entry does not hold the opened record that the sink sends
+/// (`stream.unopened`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unopened {
+    /// The key service refuses the tenant's keys: they were withdrawn, disabled or destroyed.
+    KeyWithdrawn,
+    /// The entry does not open under the keys of its chain, or the key service refuses its key
+    /// alone and gives the tenant's others back: the stored wrapped key may be damaged.
+    NotOpened,
+}
+
+impl Unopened {
+    /// The value as the line, the metric and the log write it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::KeyWithdrawn => "key_withdrawn",
+            Self::NotOpened => "not_opened",
+        }
+    }
+}
+
+/// What a line shows of a sealed entry. An entry in the clear is not looked at with it.
+#[derive(Clone, Copy)]
+pub enum SealedAs<'a> {
+    /// The record the entry holds, as `record`.
+    Opened(&'a DecisionRecord),
+    /// The envelope as it is stored, as `record`.
+    Envelope,
+    /// The envelope as `record`, and the record it holds beside it as `opened`.
+    Both(&'a DecisionRecord),
+    /// The envelope as `record`, where the opened record was wanted and could not be had.
+    Unopened(Unopened),
+    /// The same for a sink that must send the omitted members in no form: the clear header of
+    /// the envelope as `record`, without the sealed text.
+    Header(Unopened),
+}
+
+impl std::fmt::Debug for SealedAs<'_> {
+    /// Never the opened record.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Opened(_) => f.write_str("Opened(..)"),
+            Self::Envelope => f.write_str("Envelope"),
+            Self::Both(_) => f.write_str("Both(..)"),
+            Self::Unopened(why) => f.debug_tuple("Unopened").field(why).finish(),
+            Self::Header(why) => f.debug_tuple("Header").field(why).finish(),
+        }
+    }
+}
 
 /// What one line says about the stream.
 #[derive(Debug, Clone, Copy)]
@@ -71,6 +132,8 @@ pub struct StreamInfo<'a> {
     pub omit_arguments: bool,
     /// The sink's blind key; used only with `omit_arguments`.
     pub blind: Option<&'a Blind>,
+    /// What the line shows of the entry when it is sealed.
+    pub sealed: SealedAs<'a>,
 }
 
 /// What [`omit_arguments`] did to one record: the paths it removed (`stream.omitted`) and the
@@ -324,21 +387,59 @@ pub fn omit_arguments(record: &DecisionRecord, blind: Option<&Blind>) -> (Value,
 }
 
 /// The line object for `entry` (not yet serialized).
+///
+/// With `omit_arguments` a `both` line leaves the members out of `opened`, and `stream.omitted`
+/// and `stream.blinded` name its members. The envelope beside it still holds them, sealed: a
+/// receiver without the key reads none, but the length of the ciphertext tells how long the
+/// omitted members are together. A [`SealedAs::Header`] line holds neither, and `stream.omitted`
+/// names the members of the envelope it leaves out.
 pub fn line_value(entry: &AuditEntry, info: &StreamInfo<'_>) -> Value {
-    let (record, omitted) = if entry.is_sealed() {
-        // The envelope as it is stored, which the hash covers. Its clear header is not the
-        // record, and what `omit_arguments` leaves out is sealed in it.
-        (
-            serde_json::from_str(&entry.stored_json()).unwrap_or(Value::Null),
-            Omitted::default(),
-        )
-    } else if info.omit_arguments {
-        omit_arguments(&entry.record, info.blind)
+    let shown = |record: &DecisionRecord| {
+        if info.omit_arguments {
+            omit_arguments(record, info.blind)
+        } else {
+            (
+                serde_json::to_value(record).unwrap_or(Value::Null),
+                Omitted::default(),
+            )
+        }
+    };
+    // The envelope as it is stored, which the hash covers. Its clear header is not the record.
+    let envelope = || serde_json::from_str(&entry.stored_json()).unwrap_or(Value::Null);
+    let mut opened = None;
+    let mut unopened = None;
+    let (record, omitted, content) = if entry.is_sealed() {
+        match info.sealed {
+            SealedAs::Opened(record) => {
+                let (record, omitted) = shown(record);
+                (record, omitted, Some("opened"))
+            }
+            SealedAs::Both(record) => {
+                let (record, omitted) = shown(record);
+                opened = Some(record);
+                (envelope(), omitted, Some("both"))
+            }
+            SealedAs::Envelope => (envelope(), Omitted::default(), Some("sealed")),
+            SealedAs::Unopened(why) => {
+                unopened = Some(why.as_str());
+                (envelope(), Omitted::default(), Some("sealed"))
+            }
+            SealedAs::Header(why) => {
+                unopened = Some(why.as_str());
+                let mut header = envelope();
+                for member in SEALED_TEXT {
+                    remove_path(&mut header, member);
+                }
+                let omitted = Omitted {
+                    removed: SEALED_TEXT.to_vec(),
+                    blinded: Vec::new(),
+                };
+                (header, omitted, Some("header"))
+            }
+        }
     } else {
-        (
-            serde_json::to_value(&entry.record).unwrap_or(Value::Null),
-            Omitted::default(),
-        )
+        let (record, omitted) = shown(&entry.record);
+        (record, omitted, None)
     };
     let mut stream = Map::new();
     stream.insert("format".into(), json!(STREAM_FORMAT));
@@ -352,6 +453,12 @@ pub fn line_value(entry: &AuditEntry, info: &StreamInfo<'_>) -> Value {
     }
     if !omitted.blinded.is_empty() {
         stream.insert("blinded".into(), json!(omitted.blinded));
+    }
+    if let Some(content) = content {
+        stream.insert("content".into(), json!(content));
+    }
+    if let Some(why) = unopened {
+        stream.insert("unopened".into(), json!(why));
     }
     let mut line = Map::new();
     line.insert("type".into(), json!("entry"));
@@ -371,6 +478,9 @@ pub fn line_value(entry: &AuditEntry, info: &StreamInfo<'_>) -> Value {
         line.insert("entry_hash".into(), json!(entry.entry_hash));
     }
     line.insert("record".into(), record);
+    if let Some(opened) = opened {
+        line.insert("opened".into(), opened);
+    }
     line.insert("stream".into(), Value::Object(stream));
     Value::Object(line)
 }
@@ -462,6 +572,7 @@ mod tests {
             dropped: 0,
             omit_arguments: false,
             blind: None,
+            sealed: SealedAs::Envelope,
         };
         let line = webhook_line(&e, &info);
         let v: Value = serde_json::from_str(&line).unwrap();
@@ -491,6 +602,7 @@ mod tests {
                 dropped: 0,
                 omit_arguments,
                 blind: None,
+                sealed: SealedAs::Envelope,
             };
             let v: Value = serde_json::from_str(&webhook_line(e, &info)).unwrap();
             assert_eq!(canonical(&v["record"]), e.stored_json());
@@ -526,6 +638,7 @@ mod tests {
             dropped: 3,
             omit_arguments: true,
             blind: Some(&blind),
+            sealed: SealedAs::Envelope,
         };
         let line = webhook_line(&e, &info);
         let v: Value = serde_json::from_str(&line).unwrap();
@@ -668,6 +781,7 @@ mod tests {
             dropped: 0,
             omit_arguments: true,
             blind: Some(&blind),
+            sealed: SealedAs::Envelope,
         };
         let line: Value = serde_json::from_str(&webhook_line(&e, &info)).unwrap();
         let text = line.to_string();
@@ -814,6 +928,7 @@ mod tests {
             dropped: 0,
             omit_arguments: true,
             blind: Some(&blind),
+            sealed: SealedAs::Envelope,
         };
         let head_line: Value = serde_json::from_str(&webhook_line(&second, &info)).unwrap();
         for kind in attenuo_core::RecordKind::ALL {
@@ -886,6 +1001,7 @@ mod tests {
             dropped: 0,
             omit_arguments: false,
             blind: None,
+            sealed: SealedAs::Envelope,
         };
         let f = HecFields {
             index: Some("security".into()),

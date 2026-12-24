@@ -69,7 +69,8 @@ import {
   isSealed,
   mayFollowSealed,
 } from "./sealed.js";
-import { b64urlStrict } from "./token.js";
+import { b64urlStrict } from "./b64.js";
+import { isWeakEd25519Key } from "./jws.js";
 
 export { ENTRY_HASH_SEALED_VERSION };
 
@@ -1841,18 +1842,6 @@ const SPKI_ED25519 = Uint8Array.from([
 ]);
 
 /**
- * The y coordinates (sign bit cleared) of the Ed25519 points of small order that are
- * canonically encoded, in hex.
- */
-const SMALL_ORDER_Y = new Set([
-  "00".repeat(32),
-  "01" + "00".repeat(31),
-  "ec" + "ff".repeat(30) + "7f",
-  "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
-  "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
-]);
-
-/**
  * The server's `kid` of a raw 32-byte Ed25519 public key: the base64url (no padding) of the
  * first 16 bytes of the SHA-256 of its SubjectPublicKeyInfo DER.
  * @internal
@@ -1865,20 +1854,6 @@ export async function keyId(raw: Uint8Array): Promise<string> {
   let binary = "";
   for (const b of digest) binary += String.fromCharCode(b);
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-/**
- * Whether `raw` is an Ed25519 public key no honest signer has: a point of small order (either
- * sign bit), or a y coordinate that is not reduced (y at least 2^255 - 19). Under such a key
- * some signatures verify for every message, so a verifier refuses it.
- * @internal
- */
-export function isWeakEd25519Key(raw: Uint8Array): boolean {
-  const y = Uint8Array.from(raw);
-  y[31] = y[31]! & 0x7f;
-  const notReduced = y[31] === 0x7f && y.subarray(1, 31).every((b) => b === 0xff) && y[0]! >= 0xed;
-  const hex = Array.from(y, (b) => b.toString(16).padStart(2, "0")).join("");
-  return notReduced || SMALL_ORDER_Y.has(hex);
 }
 
 /** The keys a file is checked with. */

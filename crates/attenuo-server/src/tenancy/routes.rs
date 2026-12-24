@@ -440,4 +440,4 @@ mod tests {
 
 #[cfg(test)]
 #[path = "routes_tests.rs"]
-pub(super) mod routes_tests;
+pub(crate) mod routes_tests;

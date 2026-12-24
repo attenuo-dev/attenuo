@@ -25,11 +25,11 @@ import {
   EXPORT_FORMAT,
   GENESIS_HASH,
   isBlank,
-  isWeakEd25519Key,
   keyId,
   lastShippedSeq,
   type ShippedLine,
 } from "../src/audit.js";
+import { isWeakEd25519Key } from "../src/jws.js";
 import { canonicalize } from "../src/jcs.js";
 import { b64 } from "./helpers.js";
 

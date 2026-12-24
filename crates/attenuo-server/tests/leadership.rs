@@ -346,6 +346,8 @@ async fn the_only_node_shows_itself_in_the_cluster_view() {
     for empty in ["lease", "clock", "in_force"] {
         assert_eq!(v[empty], Value::Null, "{empty}: {v}");
     }
+    // Only with tenancy on.
+    assert!(!v.to_string().contains("import_pins"), "{v}");
     for list in ["drift", "nodes", "key_ceilings"] {
         assert_eq!(v[list], json!([]), "{list}: {v}");
     }

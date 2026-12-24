@@ -5,7 +5,7 @@
  */
 
 import { canonicalize, type JsonValue } from "./jcs.js";
-import { b64urlStrict } from "./token.js";
+import { b64urlStrict } from "./b64.js";
 
 type Obj = { [key: string]: JsonValue };
 

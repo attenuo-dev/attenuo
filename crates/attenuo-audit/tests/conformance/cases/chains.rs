@@ -811,6 +811,7 @@ pub fn a_tenants_reads_never_yield_another_chains_row(f: &dyn Factory) {
         // An entry in the clear gives its record as it is, and needs no key.
         assert_eq!(log.chain_open_entry(&a, e).unwrap(), e.record, "{name}");
     }
+    assert!(!log.chain_seals_records(&a).unwrap(), "{name}: no keys");
 
     // A chain never written answers nothing, not another chain's rows.
     assert!(
@@ -842,6 +843,7 @@ pub fn a_tenants_reads_never_yield_another_chains_row(f: &dyn Factory) {
         log.chain_issuance_records(&d, "l1", &[&l1]).err(),
         log.chain_holds_sealed(&d, 1, 100).err(),
         log.chain_open_entry(&d, &own[0]).err(),
+        log.chain_seals_records(&d).err(),
     ];
     for err in refused {
         assert!(

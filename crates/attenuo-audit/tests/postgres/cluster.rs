@@ -922,6 +922,7 @@ const CLASSES: &[(&str, &str, Fenced)] =
             Plain("opens an entry the caller has read; it reads no row of the log"),
         ),
         ("AuditLog", "holds_sealed", Read),
+        ("AuditLog", "seals_records", Plain(NO_DATABASE)),
         ("AuditLog", "range_filtered", Read),
         ("AuditLog", "entries_matching", Read),
         ("AuditLog", "entry_at", Read),
@@ -1534,6 +1535,7 @@ fn call(
         ("AuditLog", "verify_chain_signed") => unit(log.verify_chain_signed(keys)),
         ("AuditLog", "open_entry") => unit(log.open_entry(&AuditEntry::next(None, record(1)))),
         ("AuditLog", "holds_sealed") => unit(log.holds_sealed(1, 10)),
+        ("AuditLog", "seals_records") => unit(Ok(log.seals_records())),
         ("AuditLog", "range_filtered") => unit(log.range_filtered(1, 10, &rf, 10)),
         ("AuditLog", "entries_matching") => {
             unit(log.entries_matching(1, 10, &EntryFilter::default(), Order::Ascending, 10))
