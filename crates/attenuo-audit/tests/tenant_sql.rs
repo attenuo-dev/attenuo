@@ -629,10 +629,12 @@ const PLATFORM_SCOPE: &[(&str, &str, usize, &str)] = &[
     (
         "attenuo-audit/src/postgres/tenant_chain.rs",
         "platform_fenced_snapshot",
-        1,
+        2,
         "the list of every tenant's chain and its head (`chain_meta`, `tenant_audit_heads`), \
          read by the one signer that serves every chain and by the timer that checkpoints \
-         every chain whose head moved; checkpoint rows are read there through `trust.rs` only",
+         every chain whose head moved; checkpoint rows are read there through `trust.rs` only. \
+         And which of up to 256 tenants have an administrative record of a tool: their names \
+         only, each tenant's records are then read in a snapshot of that tenant",
     ),
     (
         "attenuo-audit/src/postgres/tenant_chain.rs",
