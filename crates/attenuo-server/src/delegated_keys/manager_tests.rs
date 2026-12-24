@@ -1759,6 +1759,26 @@ fn a_withdrawal_on_a_clock_far_ahead_takes_the_keys_of_before() {
     }
 }
 
+/// A keys reload on a clock that is ahead, by less than the keys have left, reads the rows once
+/// more. A withdrawal long after it, with the clock still ahead, takes them all the same.
+#[test]
+fn a_reload_on_a_clock_ahead_does_not_shorten_what_a_withdrawal_knows() {
+    let bed = Bed::new();
+    let mut node = bed.start();
+    let kids = bed.row_kids();
+    let ahead = END + LONGEST - 60;
+    bed.set(ahead);
+    node.reload(&bed.authority, &[]).unwrap();
+    let passed = 3_700;
+    let manager = Arc::get_mut(&mut node.manager).unwrap();
+    manager.let_pass(Duration::from_secs(passed));
+    let passed = i64::try_from(passed).unwrap();
+    bed.set(ahead + passed);
+    assert_eq!(node.withdraw().unwrap().withdrawn, kids);
+    bed.set(T + passed);
+    assert!(bed.rows().is_empty(), "the keys had time left");
+}
+
 /// Each way in which a node learns of a row is enough: it made the key, it read the rows at its
 /// start, or a keys reload read them.
 #[test]

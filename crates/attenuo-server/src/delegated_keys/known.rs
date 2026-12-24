@@ -21,13 +21,15 @@ pub(super) struct Known(Vec<Row>);
 struct Row {
     kid: String,
     verify_until: i64,
-    /// When it is forgotten (a time since the start of the server).
+    /// When it is forgotten (a time since the start of the server): the latest of the times that
+    /// each learning of it gave.
     until: Duration,
 }
 
 impl Known {
     /// Keep in mind the row of `kid`, learned of at `now` by the clock and at `since` after the
-    /// start of the server.
+    /// start of the server. One that is known already is never forgotten earlier for that: the
+    /// clock may be ahead this time.
     pub(super) fn add(
         &mut self,
         kid: &str,
@@ -35,13 +37,16 @@ impl Known {
         now: OffsetDateTime,
         since: Duration,
     ) {
-        self.0.retain(|r| r.until > since && r.kid != kid);
         let left = verify_until.saturating_sub(now.unix_timestamp());
         let left = left.saturating_add(WITHDRAWN_BEFORE);
+        let until = since.saturating_add(Duration::from_secs(u64::try_from(left).unwrap_or(0)));
+        let before = self.0.iter().filter(|r| r.kid == kid).map(|r| r.until);
+        let until = before.fold(until, Duration::max);
+        self.0.retain(|r| r.until > since && r.kid != kid);
         self.0.push(Row {
             kid: kid.to_owned(),
             verify_until,
-            until: since.saturating_add(Duration::from_secs(u64::try_from(left).unwrap_or(0))),
+            until,
         });
     }
 
@@ -115,10 +120,35 @@ mod tests {
         let kids = |since| known.and(vec!["three".into(), "two".into()], secs(since));
         assert_eq!(kids(20), ["three", "two", "one"]);
         assert_eq!(kids(3_710), ["three", "two"]);
-        // Once more, and the old time does not count.
+        // One that ended an hour ago or more by a clock that is wrong is what the store would
+        // leave out.
+        let ended = at(T + 100 + 3_600);
+        assert_eq!(known.withdraw_at(ended, secs(20)), at(T + 100));
+        let before = at(T + 100 + 3_599);
+        assert_eq!(known.withdraw_at(before, secs(20)), before);
+        // Once more by the same clock: it is there once, until the same time.
         known.add("one", T + 100, at(T + 3_000), secs(3_010));
+        assert_eq!(known.and(Vec::new(), secs(3_709)).len(), 2);
         assert_eq!(known.and(Vec::new(), secs(3_800)).len(), 1);
         known.clear();
         assert_eq!(known.withdraw_at(ahead, secs(20)), ahead);
+    }
+
+    /// A row that is learned of again on a clock that is ahead is kept in mind for as long as
+    /// before, and one learned of again on a clock that is behind for longer.
+    #[test]
+    fn a_row_learned_of_again_is_never_forgotten_earlier() {
+        let secs = Duration::from_secs;
+        let end = T + 7_200;
+        let mut known = Known::default();
+        known.add("one", end, at(T), secs(0));
+        known.add("one", end, at(T + 7_100), secs(10));
+        // That clock is still ahead when the row is withdrawn.
+        assert_eq!(known.withdraw_at(at(T + 10_900), secs(3_800)), at(end));
+        assert_eq!(known.and(Vec::new(), secs(10_799)), ["one"]);
+        assert!(known.and(Vec::new(), secs(10_800)).is_empty());
+        known.add("one", end, at(T - 600), secs(20));
+        assert_eq!(known.and(Vec::new(), secs(11_419)), ["one"]);
+        assert!(known.and(Vec::new(), secs(11_420)).is_empty());
     }
 }

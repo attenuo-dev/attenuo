@@ -280,6 +280,12 @@ impl Manager {
         self.started.elapsed()
     }
 
+    /// Have `time` gone by since the start.
+    #[cfg(test)]
+    pub(super) fn let_pass(&mut self, time: Duration) {
+        self.started = self.started.checked_sub(time).unwrap();
+    }
+
     /// Whether delegated keys sign the tokens.
     pub(super) fn delegates(&self) -> bool {
         self.parts.times.is_some()
