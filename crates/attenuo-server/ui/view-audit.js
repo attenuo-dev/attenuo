@@ -10,7 +10,7 @@
 
 import {
   h, append, replace, link, mono, short, time, recordPill, table, empty, loading,
-  explainReason, pill, isPlatformAccess, accessDetails, holdsRecord, sealedValue, sealedTool,
+  explainReason, pill, isPlatformAccess, accessDetails, holdsRecord, sealedValue, sealedTool, notHeldNote,
 } from './dom.js';
 import { api, download, qs, newestPrune } from './api.js';
 
@@ -142,10 +142,10 @@ function prunedLine(first, prune) {
 
 function row(entry, onChain, fresh) {
   const r = entry.record;
-  // Of a sealed entry that was not opened, names are tags here and most members are missing.
+  // When the record is not held, names are tags or empty here and most members are missing.
   const held = holdsRecord(entry);
   const reason = explainReason(r.reason);
-  const agents = !r.agents || !r.agents.length ? '—' : held ? r.agents.join(' > ') : sealedValue();
+  const agents = !r.agents || !r.agents.length ? '—' : held ? r.agents.join(' > ') : sealedValue(entry);
   const leases = (r.leases || []).map((l, i) => [i ? ' ' : null, link(['lease', l], short(l, 8))]);
   const access = held && isPlatformAccess(r);
   const classes = [fresh ? 'fresh' : null, access ? 'platform-access' : null].filter(Boolean).join(' ');
@@ -154,10 +154,10 @@ function row(entry, onChain, fresh) {
     h('td', null, time(r.at)),
     h('td', null, h('span', { class: 'tag' }, r.kind)),
     h('td', null, recordPill(r)),
-    h('td', { class: 'wrap' }, held ? mono(`${r.server} / ${r.tool}`) : sealedTool(r),
+    h('td', { class: 'wrap' }, held ? mono(`${r.server} / ${r.tool}`) : sealedTool(entry),
       access ? [' ', pill('platform access', 'warn'), accessDetails(r.access)] : null),
     h('td', { class: 'wrap' }, agents),
-    h('td', { class: 'wrap' }, held ? r.originating_subject : sealedValue()),
+    h('td', { class: 'wrap' }, held ? r.originating_subject : sealedValue(entry)),
     h('td', null, mono(r.reason, { title: reason || 'no description for this code' }),
       held && r.kind === 'decision' && r.decision_id
         ? [' ', link(['record', r.decision_id], 'stops allow', { title: `Stops the allow ${r.decision_id}` })]
@@ -278,7 +278,7 @@ export async function auditView(root, params) {
         : 'The audit log is empty. Decisions appear here once agents start calling tools.'));
       return;
     }
-    replace(tableBox, table(HEADERS, state.entries.map((e) => row(e, onChain, state.fresh.has(e.seq)))));
+    replace(tableBox, notHeldNote(state.entries), table(HEADERS, state.entries.map((e) => row(e, onChain, state.fresh.has(e.seq)))));
   }
 
   async function load(which) {

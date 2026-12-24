@@ -31,6 +31,7 @@
 //! person can drop the triggers. A verify against the signed checkpoints is what catches that.
 
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use attenuo_core::{DecisionRecord, LeaseId, TenantId};
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -50,6 +51,7 @@ use crate::log::{verify_entries_in, AuditEntry, VerifyReport, GENESIS_HASH};
 use crate::pending::ChainOptions;
 use crate::prune::StoredAnchor;
 use crate::query::{like_contains, EntryFilter, Order, Search};
+use crate::record_seal::PageEntry;
 use crate::seal::TagField;
 
 /// Migration 14: the tables of the tenants' chains and their guards. Every table is `WITHOUT
@@ -1747,6 +1749,16 @@ impl AuditChainsIn for SqliteAudit {
                 .ok_or_else(|| AuditError::ChainNotServed("not a tenant chain".into()))?;
             chain_engine::look_for_sealed(&mut tx, from, through)
         })
+    }
+
+    fn chain_open_page(
+        &self,
+        tenant: &TenantId,
+        entries: &[AuditEntry],
+        until: Option<Instant>,
+    ) -> Result<Vec<PageEntry>, AuditError> {
+        let chain = tenant_chain(tenant)?;
+        self.inner.sealing.open_page(&chain, entries, until)
     }
 
     fn chain_seals_records(&self, tenant: &TenantId) -> Result<bool, AuditError> {
