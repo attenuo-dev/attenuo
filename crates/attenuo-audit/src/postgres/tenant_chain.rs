@@ -1873,6 +1873,7 @@ impl AuditChainsIn for PostgresAudit {
                     &since,
                     &until,
                     &batch,
+                    &filter.arguments_digest,
                 ],
             )?;
             let read_all = rows.len() < n;
@@ -2009,11 +2010,12 @@ macro_rules! matching {
              AND ($10::text[] IS NULL OR server = ANY($10)) \
              AND ($11::text[] IS NULL OR tool = ANY($11)) \
              AND ($12::text IS NULL OR chain_id = $12) \
+             AND ($16::text IS NULL OR arguments_digest = $16) \
              AND ($13::text IS NULL OR at::timestamptz >= \
                   $13::timestamptz - interval '1 second') \
              AND ($14::text IS NULL OR at::timestamptz <= \
                   $14::timestamptz + interval '1 second') AND ",
-            tenant_retained!("$16"),
+            tenant_retained!("$17"),
             " ORDER BY seq ",
             $direction,
             " LIMIT $15"

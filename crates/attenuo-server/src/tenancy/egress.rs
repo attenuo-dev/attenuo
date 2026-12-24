@@ -144,6 +144,9 @@ impl OwnListeners {
         }
         if config.admin_ui.enabled {
             addrs.push(config.admin_ui.listen);
+            if let Some(scim) = &config.admin_ui.scim {
+                addrs.push(scim.listen);
+            }
         }
         let own = config
             .tenancy
@@ -2128,7 +2131,7 @@ mod tests {
     }
 
     /// `OwnListeners::of` holds each listener a config binds (the main one, the forwarding,
-    /// admin, metrics and console listeners when they are on) and the config's
+    /// admin, metrics and console listeners and that of the identity provider when they are on) and the config's
     /// `own_addresses`; a listener that is off is not held.
     #[test]
     fn own_listeners_of_a_config_hold_every_listener_and_own_address() {
@@ -2143,6 +2146,15 @@ mod tests {
         c.metrics.listen = "127.0.0.1:18100".parse().unwrap();
         c.admin_ui.enabled = true;
         c.admin_ui.listen = "127.0.0.1:18101".parse().unwrap();
+        c.admin_ui.scim = Some(
+            serde_json::from_value(serde_json::json!({
+                "listen": "127.0.0.1:18104",
+                "name": "corp-idp",
+                "join_claim": "sub",
+                "unknown_accounts": "refuse",
+            }))
+            .unwrap(),
+        );
         c.tenancy = Some(crate::config::TenancySection {
             own_addresses: vec!["198.51.100.7".into()],
             ..Default::default()
@@ -2154,6 +2166,7 @@ mod tests {
             ("admin", "127.0.0.1:18090"),
             ("metrics", "127.0.0.1:18100"),
             ("console", "127.0.0.1:18101"),
+            ("identity provider", "127.0.0.1:18104"),
             ("own address", "198.51.100.7:1"),
         ] {
             assert!(own.reached_by(at.parse().unwrap()), "{kind}: {at}");
@@ -2165,6 +2178,7 @@ mod tests {
         let own = OwnListeners::of(&c).unwrap();
         assert!(!own.reached_by("127.0.0.1:18100".parse().unwrap()));
         assert!(!own.reached_by("127.0.0.1:18101".parse().unwrap()));
+        assert!(!own.reached_by("127.0.0.1:18104".parse().unwrap()));
         // An entry that is not an address or a range is refused.
         c.tenancy = Some(crate::config::TenancySection {
             own_addresses: vec!["lb.example.com".into()],

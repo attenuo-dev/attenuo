@@ -1744,8 +1744,7 @@ impl PolicyEngine {
     }
 
     /// Whether `guard` validates against this engine's schema and may be put with its policy
-    /// set ([`with_guard`](Self::with_guard)), without building an engine. A server checks a
-    /// new guard against every tenant's engine with it before it puts the guard in force.
+    /// set ([`with_guard`](Self::with_guard)), without building an engine.
     ///
     /// # Errors
     ///

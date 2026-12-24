@@ -3,7 +3,7 @@
 //! sealed after a clear start, a tenant's sealed chain, an archive and the log pruned after it,
 //! and edits of them. `verdicts.json` holds what this crate answers for each file and edit, and
 //! `clear-after-sealed.json` the clear records that may follow a sealed entry and those that may
-//! not; the other suites must answer the same.
+//! not, and which of them no other clear record may follow; the other suites must answer the same.
 //!
 //! Every byte is fixed (keys and nonces from fixed seeds, fixed ids and times), so a test here
 //! makes the files again and compares them with the committed ones.
@@ -19,13 +19,14 @@ use attenuo_audit::seal::{
 };
 use attenuo_audit::sealed_log::{
     clear_after_sealed, header_only_denial, header_only_revocation, header_record, key_record,
-    DEK_CREATED_TOOL, INDEX_KEY_CREATED_TOOL,
+    DEK_CREATED_TOOL, INDEX_KEY_CREATED_TOOL, KEY_RESTORED_TOOL, KEY_UNREACHABLE_TOOL,
+    KEY_WITHDRAWN_TOOL,
 };
 use attenuo_audit::{
-    chain_of_export, checkpoint_line, entry_line, header_line, link_exports, parse_export,
-    verify_entries, verify_export_file_in, verify_export_in, verify_export_with, Anchor,
-    AuditEntry, ChainRef, Checkpoint, CheckpointKeys, Export, ExportHeader, LinkProblem,
-    VerifyOptions, ENTRY_HASH_VERSION, GENESIS_HASH, PRUNE_TOOL,
+    chain_of_export, checkpoint_line, enable_encryption_record, entry_line, header_line,
+    link_exports, parse_export, verify_entries, verify_export_file_in, verify_export_in,
+    verify_export_with, Anchor, AuditEntry, ChainRef, Checkpoint, CheckpointKeys, Export,
+    ExportHeader, LinkProblem, VerifyOptions, ENTRY_HASH_VERSION, GENESIS_HASH, PRUNE_TOOL,
 };
 use attenuo_core::{jcs, Decision, DecisionRecord, EncryptionInfo, LeaseId, RecordKind, TenantId};
 use attenuo_token::{Issuer, IssuerConfig};
@@ -254,6 +255,34 @@ fn revocation(n: u64) -> DecisionRecord {
     header_only_revocation("urn:attenuo:admin:alice", leases, id(n), at(n))
 }
 
+/// The record that encryption was turned on, as entry `n`.
+fn enabled(n: u64) -> DecisionRecord {
+    enable_encryption_record("ops", "file", "keys/kek", id(n), at(n)).unwrap()
+}
+
+/// The record `tool` about an outage, as entry `n`: it names the key of `dek_record(dek, made)`.
+fn outage(tool: &str, dek: &SealingDek, made: u64, n: u64) -> DecisionRecord {
+    let info = dek_record(dek, made).encryption.unwrap();
+    key_record(tool, info, "urn:attenuo:admin:key-ring", id(n), at(n))
+}
+
+/// The record of the prune of `log` through `through`, as entry `n`; its archive has the
+/// checkpoints `cps`.
+fn prune_record(log: &Log, n: u64, through: u64, cps: &[u64]) -> DecisionRecord {
+    let digest = sha(&log.export(1, through, None, cps));
+    let mut prune = revocation(n);
+    prune.kind = RecordKind::Admin;
+    prune.tool = PRUNE_TOOL.into();
+    prune.leases.clear();
+    prune.arguments_digest = attenuo_core::digest::sha256_json(&Anchor::prune_arguments(
+        through,
+        log.hash(through),
+        None,
+        Some(&digest),
+    ));
+    prune
+}
+
 /// The default chain of the files: two clear records, the keys, then sealed records under two
 /// data keys, with the clear records that may stand between them. Its seq 11 is a sealed prune
 /// record through 5.
@@ -271,18 +300,7 @@ fn default_log() -> Log {
         .clear(revocation(8))
         .clear(dek_record(&d2, 9))
         .seal(&d2, &keys.index, plain(10));
-    let through = log.hash(5).to_owned();
-    let digest = sha(&log.export(1, 5, None, &[2, 5]));
-    let mut prune = revocation(11);
-    prune.kind = RecordKind::Admin;
-    prune.tool = PRUNE_TOOL.into();
-    prune.leases.clear();
-    prune.arguments_digest = attenuo_core::digest::sha256_json(&Anchor::prune_arguments(
-        5,
-        &through,
-        None,
-        Some(&digest),
-    ));
+    let prune = prune_record(&log, 11, 5, &[2, 5]);
     log.seal(&d2, &keys.index, prune);
     log
 }
@@ -299,19 +317,139 @@ fn tenant_log() -> Log {
     log
 }
 
-/// The anchor of the default chain's prune through 5, its record at `prune_seq`.
-fn anchor(log: &Log, prune_seq: u64) -> Anchor {
+/// The anchor of the prune of `log` through `through`, its record at `prune_seq`; the archive has
+/// the checkpoints `cps`.
+fn anchor_through(log: &Log, through: u64, prune_seq: u64, cps: &[u64]) -> Anchor {
     Anchor::sign(
         &issuer().detached_signer(),
-        5,
-        log.hash(5),
+        through,
+        log.hash(through),
         prune_seq,
         log.hash(prune_seq),
         None,
-        Some(sha(&log.export(1, 5, None, &[2, 5]))),
+        Some(sha(&log.export(1, through, None, cps))),
         at(200),
     )
     .unwrap()
+}
+
+/// The anchor of the default chain's prune through 5, its record at `prune_seq`.
+fn anchor(log: &Log, prune_seq: u64) -> Anchor {
+    anchor_through(log, 5, prune_seq, &[2, 5])
+}
+
+/// A log whose encryption was turned on at seq 2, with each record about an outage and the
+/// header-only ones between them.
+fn enabled_log() -> Log {
+    let keys = Keys::new("default");
+    let d1 = keys.dek(1);
+    let state = |tool, n| outage(tool, &d1, 4, n);
+    let mut log = Log::new(ChainRef::default_chain());
+    log.clear(plain(1))
+        .clear(enabled(2))
+        .clear(index_record(&keys.index, 3))
+        .clear(dek_record(&d1, 4))
+        .seal(&d1, &keys.index, plain(5))
+        .clear(state(KEY_UNREACHABLE_TOOL, 6))
+        .clear(denial(7))
+        .clear(state(KEY_WITHDRAWN_TOOL, 8))
+        .clear(revocation(9))
+        .clear(state(KEY_RESTORED_TOOL, 10))
+        .seal(&d1, &keys.index, plain(11));
+    log
+}
+
+/// A log of clear records with fixed places, its first `plain(1)`.
+fn clear_log(records: impl IntoIterator<Item = DecisionRecord>) -> Log {
+    let mut log = Log::new(ChainRef::default_chain());
+    log.clear(plain(1));
+    for r in records {
+        log.clear(r);
+    }
+    log
+}
+
+/// The files in which encryption was turned on, or a key taken into use, before any entry is
+/// sealed.
+fn enabled_files(out: &mut BTreeMap<&'static str, String>) {
+    let keys = Keys::new("default");
+    let d1 = keys.dek(1);
+    let log = enabled_log();
+    out.insert("enabled.jsonl", log.export(1, 11, None, &[2, 4, 11]));
+    let mut put = |name, log: &Log, cps: &[u64]| {
+        out.insert(name, log.export(1, log.entries.len() as u64, None, cps));
+    };
+    put(
+        "clear-after-enable.jsonl",
+        &clear_log([enabled(2), plain(3)]),
+        &[2, 3],
+    );
+    put(
+        "clear-after-data-key-record.jsonl",
+        &clear_log([dek_record(&d1, 2), denial(3), plain(4)]),
+        &[2, 4],
+    );
+    put(
+        "clear-after-index-key-record.jsonl",
+        &clear_log([index_record(&keys.index, 2), plain(3)]),
+        &[2, 3],
+    );
+    // The records about an outage alone say nothing of the clear records after them.
+    let outages = [KEY_UNREACHABLE_TOOL, KEY_WITHDRAWN_TOOL, KEY_RESTORED_TOOL];
+    let outages = outages.into_iter().zip(2..);
+    let outages = outages.map(|(tool, n)| outage(tool, &d1, 1, n));
+    put(
+        "clear-after-outage-records.jsonl",
+        &clear_log(outages.chain([plain(5)])),
+        &[4, 5],
+    );
+    put(
+        "enabled-twice.jsonl",
+        &clear_log([enabled(2), enabled(3)]),
+        &[2, 3],
+    );
+    let mut changed = enabled(2);
+    changed.session_id = Some("s".into());
+    put(
+        "enable-record-changed.jsonl",
+        &clear_log([changed, plain(3)]),
+        &[2, 3],
+    );
+    let mut tenant = Log::new(ChainRef::of(&acme()));
+    tenant
+        .clear(index_record(&Keys::new("acme").index, 1))
+        .clear(plain(2));
+    put("tenant-clear-after-key-record.jsonl", &tenant, &[2]);
+    // A prune through the record that encryption was turned on: the archive, and what is left,
+    // whole and with a clear record in it, before a key's record and after one.
+    let index = |n| index_record(&keys.index, n);
+    let cps = &[1, 2];
+    let mut pruned = |name, records: [DecisionRecord; 3]| {
+        let [a, b, c] = records;
+        let mut log = clear_log([enabled(2), a, b, c]);
+        let prune = prune_record(&log, 6, 2, cps);
+        log.seal(&d1, &keys.index, prune);
+        let anchor = anchor_through(&log, 2, 6, cps);
+        out.insert(name, log.export(3, 6, Some(anchor), &[6]));
+        log.export(1, 2, None, cps)
+    };
+    let archive = pruned(
+        "enabled-pruned.jsonl",
+        [index(3), dek_record(&d1, 4), denial(5)],
+    );
+    for (name, records) in [
+        (
+            "enabled-pruned-then-clear.jsonl",
+            [plain(3), index(4), dek_record(&d1, 5)],
+        ),
+        (
+            "enabled-pruned-then-clear-after-a-key.jsonl",
+            [index(3), plain(4), dek_record(&d1, 5)],
+        ),
+    ] {
+        assert_eq!(pruned(name, records), archive);
+    }
+    out.insert("enabled-archive.jsonl", archive);
 }
 
 /// [`default_log`] with one entry more, its seq 12: a copy of the sealed record at seq 5, as
@@ -431,6 +569,7 @@ fn files() -> BTreeMap<&'static str, String> {
     let next = AuditEntry::next_sealed_in(&foreign.chain, None, envelope).unwrap();
     foreign.entries.push(next);
     out.insert("sealed-of-a-tenant.jsonl", foreign.export(1, 1, None, &[1]));
+    enabled_files(&mut out);
     out.insert("jwks.json", pretty(&jwks()));
     out
 }
@@ -510,6 +649,19 @@ const CASES: &[Case] = &[
     Case { name: "an id on two clear records", file: "clear-id-twice.jsonl", ..SEALED },
     // The chain.
     Case { name: "a clear record after a sealed one", file: "clear-after-sealed.jsonl", ..SEALED },
+    // Encryption turned on, or a key taken into use, before any entry is sealed.
+    Case { name: "a log with its encryption turned on, and an outage", file: "enabled.jsonl", ..SEALED },
+    Case { name: "a clear record after encryption was turned on", file: "clear-after-enable.jsonl", ..SEALED },
+    Case { name: "a clear record after a data key's record", file: "clear-after-data-key-record.jsonl", ..SEALED },
+    Case { name: "a clear record after an index key's record", file: "clear-after-index-key-record.jsonl", ..SEALED },
+    Case { name: "a tenant's clear record after a key's record", file: "tenant-clear-after-key-record.jsonl", ..TENANT },
+    Case { name: "a clear record after records about an outage alone", file: "clear-after-outage-records.jsonl", ..SEALED },
+    Case { name: "encryption turned on twice", file: "enabled-twice.jsonl", ..SEALED },
+    Case { name: "a clear record after an enabling record with a session", file: "enable-record-changed.jsonl", ..SEALED },
+    Case { name: "an archive that ends as encryption was turned on", file: "enabled-archive.jsonl", ..SEALED },
+    Case { name: "a log pruned through that record", file: "enabled-pruned.jsonl", ..SEALED },
+    Case { name: "a log pruned through that record, with a clear record first", file: "enabled-pruned-then-clear.jsonl", ..SEALED },
+    Case { name: "a log pruned through that record, with a clear record after a key's", file: "enabled-pruned-then-clear-after-a-key.jsonl", ..SEALED },
     Case { name: "a sealed entry missing", drop: &[7], ..SEALED },
     Case { name: "a sealed entry not signed", drop: &[15], ..SEALED },
     Case { name: "a sealed decision as the prune record", file: "sealed-pruned-by-a-decision.jsonl", ..SEALED },
@@ -610,6 +762,10 @@ const ARCHIVE: Case = Case {
     file: "sealed-archive.jsonl",
     ..SEALED
 };
+const ENABLED: Case = Case {
+    file: "enabled-archive.jsonl",
+    ..SEALED
+};
 
 #[rustfmt::skip]
 const SETS: &[Set] = &[
@@ -619,6 +775,14 @@ const SETS: &[Set] = &[
     Set { name: "the id of a sealed record on a clear one two files later", files: &[Case { file: "sealed-id-on-a-clear-entry.jsonl", ..FIRST }, Case { file: "sealed-id-on-a-clear-entry.jsonl", ..MIDDLE }, Case { file: "sealed-id-on-a-clear-entry.jsonl", ..LAST }] },
     Set { name: "the id of a clear record on a sealed one two files later", files: &[Case { file: "clear-id-on-a-sealed-entry.jsonl", ..FIRST }, Case { file: "clear-id-on-a-sealed-entry.jsonl", ..MIDDLE }, Case { file: "clear-id-on-a-sealed-entry.jsonl", ..LAST }] },
     Set { name: "an id on two clear records of two files", files: &[Case { file: "clear-id-twice.jsonl", ..FIRST }, Case { file: "clear-id-twice.jsonl", ..MIDDLE }, Case { file: "clear-id-twice.jsonl", ..LAST }] },
+    Set { name: "encryption turned on in an earlier file, a clear record in a later one", files: &[Case { file: "clear-after-enable.jsonl", replace: &[(r#""to":3"#, r#""to":2"#)], drop: &[4, 6], ..SEALED }, Case { file: "clear-after-enable.jsonl", replace: &[(r#""from":1"#, r#""from":3"#)], drop: &[2, 3, 5], ..SEALED }] },
+    Set { name: "a data key's record in an earlier file, a clear record in a later one", files: &[Case { file: "clear-after-data-key-record.jsonl", replace: &[(r#""to":4"#, r#""to":2"#)], drop: &[4, 5, 7], ..SEALED }, Case { file: "clear-after-data-key-record.jsonl", replace: &[(r#""from":1"#, r#""from":3"#)], drop: &[2, 3, 6], ..SEALED }] },
+    Set { name: "an index key's record in an earlier file, a clear record in a later one", files: &[Case { file: "clear-after-index-key-record.jsonl", replace: &[(r#""to":3"#, r#""to":2"#)], drop: &[4, 6], ..SEALED }, Case { file: "clear-after-index-key-record.jsonl", replace: &[(r#""from":1"#, r#""from":3"#)], drop: &[2, 3, 5], ..SEALED }] },
+    Set { name: "records about an outage in an earlier file, a clear record in a later one", files: &[Case { file: "clear-after-outage-records.jsonl", replace: &[(r#""to":5"#, r#""to":4"#)], drop: &[6, 8], ..SEALED }, Case { file: "clear-after-outage-records.jsonl", replace: &[(r#""from":1"#, r#""from":5"#)], drop: &[2, 3, 4, 5, 7], ..SEALED }] },
+    Set { name: "an enabling record with a session in an earlier file, a clear record in a later one", files: &[Case { file: "enable-record-changed.jsonl", replace: &[(r#""to":3"#, r#""to":2"#)], drop: &[4, 6], ..SEALED }, Case { file: "enable-record-changed.jsonl", replace: &[(r#""from":1"#, r#""from":3"#)], drop: &[2, 3, 5], ..SEALED }] },
+    Set { name: "encryption turned on in an earlier file, sealed entries in a later one", files: &[Case { file: "enabled.jsonl", replace: &[(r#""to":11"#, r#""to":2"#)], drop: &[4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15], ..SEALED }, Case { file: "enabled.jsonl", replace: &[(r#""from":1"#, r#""from":3"#)], drop: &[2, 3, 13], ..SEALED }] },
+    Set { name: "an archive that ends as encryption was turned on, and the log after its prune", files: &[ENABLED, Case { file: "enabled-pruned.jsonl", ..SEALED }] },
+    Set { name: "that archive, and a log after its prune that starts with a clear record", files: &[ENABLED, Case { file: "enabled-pruned-then-clear.jsonl", ..SEALED }] },
     Set { name: "one file with a sealed record twice", files: &[Case { file: TWICE, ..SEALED }] },
 ];
 const EXPORTED_AT: &str = r#""exported_at":"2026-12-11"#;
@@ -745,6 +909,135 @@ fn spec_hash(version: &str, seq: u64, prev: &str, record: &Value) -> String {
     sha(&jcs::to_string(&json!([version, seq, prev, record])).unwrap())
 }
 
+/// `record` with each member of `edits` set, or, for `null`, taken out.
+fn edit(record: &Value, edits: &[(&str, Value)]) -> Value {
+    let mut r = record.clone();
+    for (path, v) in edits {
+        let (parent, name) = path.rsplit_once('/').unwrap();
+        let members = r.pointer_mut(parent).unwrap().as_object_mut().unwrap();
+        if v.is_null() {
+            assert!(members.remove(name).is_some(), "{path}");
+        } else {
+            members.insert(name.into(), v.clone());
+        }
+    }
+    r
+}
+
+/// The record that encryption was turned on, and edits of it: each with whether it still is that
+/// record, after which no clear record may come but the ones of [`clear_records`]. None of them may
+/// follow a sealed entry itself.
+fn enable_records() -> Vec<(String, Value, bool)> {
+    let enabled = serde_json::to_value(enabled(5)).unwrap();
+    let keys = Keys::new("default");
+    let info = serde_json::to_value(info("k", keys.dek(1).commitment().to_string(), at(1)));
+    let by = |name: &str| json!(format!("urn:attenuo:admin:{name}"));
+    let mut out = vec![(
+        "the record that encryption was turned on".to_owned(),
+        enabled.clone(),
+        true,
+    )];
+    for (name, path, value, is) in [
+        (
+            "by another operator",
+            "/originating_subject",
+            by("a.b_c-9"),
+            true,
+        ),
+        (
+            "by a long name",
+            "/originating_subject",
+            by(&"o".repeat(64)),
+            true,
+        ),
+        (
+            "with another digest",
+            "/arguments_digest",
+            json!("a text"),
+            true,
+        ),
+        (
+            "of another time",
+            "/at",
+            json!("2026-12-10T09:00:00.5+05:30"),
+            true,
+        ),
+        (
+            "by the admin token",
+            "/originating_subject",
+            json!("urn:attenuo:admin"),
+            false,
+        ),
+        ("by no name", "/originating_subject", by(""), false),
+        (
+            "by a name in capitals",
+            "/originating_subject",
+            by("Ops"),
+            false,
+        ),
+        (
+            "by a name with a colon",
+            "/originating_subject",
+            by("a:b"),
+            false,
+        ),
+        (
+            "by too long a name",
+            "/originating_subject",
+            by(&"o".repeat(65)),
+            false,
+        ),
+        ("by a user", "/originating_subject", json!("ops"), false),
+        (
+            "of another tool",
+            "/tool",
+            json!("encryption.enabled"),
+            false,
+        ),
+        ("of another server", "/server", json!("github"), false),
+        ("of another kind", "/kind", json!("decision"), false),
+        ("denied", "/decision", json!("deny"), false),
+        ("of another reason", "/reason", json!("policy_allow"), false),
+        (
+            "with a chain digest of nothing",
+            "/chain_digest",
+            json!(""),
+            false,
+        ),
+        ("with an agent", "/agents", json!(["planner"]), false),
+        ("with a depth", "/chain_depth", json!(1), false),
+        ("with a chain id", "/chain_id", json!("lease-1"), false),
+        ("with a lease", "/leases", json!(["lease-1"]), false),
+        ("with a session", "/session_id", json!("s"), false),
+        ("with a policy", "/policy_ids", json!(["p"]), false),
+        ("with a key", "/encryption", info.unwrap(), false),
+        (
+            "with a member no record has",
+            "/note",
+            json!("a text"),
+            false,
+        ),
+    ] {
+        let name = format!("the record that encryption was turned on, {name}");
+        out.push((name, edit(&enabled, &[(path, value)]), is));
+    }
+    out
+}
+
+/// Every record of `clear-after-sealed.json`: its name, whether it may follow a sealed entry, and
+/// whether a clear record of any other form may not follow it.
+fn all_clear_records() -> Vec<(String, Value, bool, bool)> {
+    let keys = [DEK_CREATED_TOOL, INDEX_KEY_CREATED_TOOL].map(Some);
+    let clear = clear_records().into_iter().map(|(name, r, may)| {
+        let key = may && keys.contains(&r["tool"].as_str());
+        (name, r, may, key)
+    });
+    let enable = enable_records()
+        .into_iter()
+        .map(|(name, r, is)| (name, r, false, is));
+    clear.chain(enable).collect()
+}
+
 /// The clear records that may follow a sealed entry, and edits of them that may not: each with
 /// the members set (or, for `null`, taken out) that make it another record.
 fn clear_records() -> Vec<(String, Value, bool)> {
@@ -754,19 +1047,6 @@ fn clear_records() -> Vec<(String, Value, bool)> {
     let denied = serde_json::to_value(denial(3)).unwrap();
     let revoked = serde_json::to_value(revocation(4)).unwrap();
     let mut out: Vec<(String, Value, bool)> = Vec::new();
-    fn edit(record: &Value, edits: &[(&str, Value)]) -> Value {
-        let mut r = record.clone();
-        for (path, v) in edits {
-            let (parent, name) = path.rsplit_once('/').unwrap();
-            let members = r.pointer_mut(parent).unwrap().as_object_mut().unwrap();
-            if v.is_null() {
-                assert!(members.remove(name).is_some(), "{path}");
-            } else {
-                members.insert(name.into(), v.clone());
-            }
-        }
-        r
-    }
     // An edit of a key record's member `encryption`, its digest made again.
     let key = |edits: &[(&str, Value)]| {
         let r = edit(&dek, edits);
@@ -778,6 +1058,33 @@ fn clear_records() -> Vec<(String, Value, bool)> {
     push("an index key's record", index.clone(), true);
     push("a denial with no key", denied.clone(), true);
     push("a revocation with no key", revoked.clone(), true);
+    for (name, tool) in [
+        ("the keys could not be reached", KEY_UNREACHABLE_TOOL),
+        ("the keys were withdrawn", KEY_WITHDRAWN_TOOL),
+        ("the keys can be used again", KEY_RESTORED_TOOL),
+    ] {
+        let state = edit(&dek, &[("/tool", json!(tool))]);
+        push(&format!("a record that {name}"), state.clone(), true);
+        for (what, path, value) in [
+            ("with no key named", "/encryption", Value::Null),
+            (
+                "with a digest of a text",
+                "/arguments_digest",
+                json!("00".repeat(32)),
+            ),
+            ("with a session", "/session_id", json!("s")),
+            ("with a text", "/note", json!("a text")),
+            ("of another reason", "/reason", json!("a text")),
+            ("of a user", "/originating_subject", json!("alice")),
+            ("denied", "/decision", json!("deny")),
+        ] {
+            push(
+                &format!("a record that {name}, {what}"),
+                edit(&state, &[(path, value)]),
+                false,
+            );
+        }
+    }
     for (name, path, value) in [
         (
             "by the admin token",
@@ -1046,9 +1353,11 @@ fn clear_after_sealed_file() -> String {
         .iter()
         .map(|e| serde_json::to_value(e).unwrap())
         .collect();
-    let cases: Vec<Value> = clear_records()
+    let cases: Vec<Value> = all_clear_records()
         .into_iter()
-        .map(|(name, record, may)| json!({"name": name, "record": record, "may_follow": may}))
+        .map(|(name, record, may, starts)| {
+            json!({"name": name, "record": record, "may_follow": may, "starts_the_rule": starts})
+        })
         .collect();
     pretty(&json!({"entries": entries, "cases": cases}))
 }
@@ -1131,6 +1440,15 @@ fn only_the_honest_files_verify() {
             ("a file of version 4 with no sealed entry", 0),
             ("the log after a prune with a copy of an archived record", 4),
             ("an id on two clear records", 4),
+            ("a log with its encryption turned on, and an outage", 2),
+            ("a clear record after records about an outage alone", 0),
+            ("a clear record after an enabling record with a session", 0),
+            ("an archive that ends as encryption was turned on", 0),
+            ("a log pruned through that record", 1),
+            (
+                "a log pruned through that record, with a clear record first",
+                1
+            ),
             ("a value nested as deep as may be", 4),
             ("brackets in a text are no levels", 4),
         ]
@@ -1144,6 +1462,15 @@ fn an_edited_envelope_breaks_the_chain_or_is_refused() {
     let files = files();
     for (name, seq) in [
         ("a clear record after a sealed one", 12),
+        ("a clear record after encryption was turned on", 3),
+        ("a clear record after a data key's record", 4),
+        ("a clear record after an index key's record", 3),
+        ("a tenant's clear record after a key's record", 2),
+        ("encryption turned on twice", 3),
+        (
+            "a log pruned through that record, with a clear record after a key's",
+            4,
+        ),
         ("a tenant's envelope in the default chain", 1),
         ("an envelope of another tenant", 3),
         ("the reason altered", 5),
@@ -1208,8 +1535,9 @@ fn a_clear_record_after_a_sealed_one_is_of_a_fixed_form() {
         .map(|e| serde_json::to_value(e).unwrap())
         .collect();
     let mut seen = (0, 0);
+    let mut started = 0;
     let mut undecoded = Vec::new();
-    for (name, record, may) in clear_records() {
+    for (name, record, may, starts) in all_clear_records() {
         let mut entries = sealed.clone();
         entries.push(entry(4, log.hash(3), &record));
         // A key record without a member, or with one that is no such value, does not decode
@@ -1224,8 +1552,19 @@ fn a_clear_record_after_a_sealed_one_is_of_a_fixed_form() {
         let decoded: DecisionRecord = serde_json::from_value(record.clone()).unwrap();
         let whole = serde_json::to_value(&decoded).unwrap() == record;
         assert_eq!(clear_after_sealed(&decoded) && whole, may, "{name}");
-        let first = run(&[entry(1, GENESIS_HASH, &record)]).unwrap();
-        assert_eq!(first.report.ok, whole, "{name}");
+        // With a clear record after it: the first is a break when no store writes it, the second
+        // when the first is one that nothing else in the clear may follow.
+        let first = entry(1, GENESIS_HASH, &record);
+        let hash = first["entry_hash"].as_str().unwrap().to_owned();
+        let next = entry(2, &hash, &serde_json::to_value(plain(2)).unwrap());
+        let bad = match (whole, starts) {
+            (false, _) => Some(1),
+            (true, true) => Some(2),
+            (true, false) => None,
+        };
+        let r = run(&[first, next]).unwrap().report;
+        assert_eq!(r.first_bad_seq, bad, "{name}");
+        started += usize::from(starts);
         if may {
             seen.0 += 1;
         } else {
@@ -1233,6 +1572,7 @@ fn a_clear_record_after_a_sealed_one_is_of_a_fixed_form() {
         }
     }
     assert!(seen.0 >= 9 && seen.1 >= 50, "{seen:?}");
+    assert_eq!(started, 12);
     assert_eq!(
         undecoded,
         [

@@ -44,7 +44,7 @@ use time::OffsetDateTime;
 use tokio_postgres::Row;
 
 use super::pool::Deadline;
-use super::{big, get, limit, PostgresConfig, PostgresLeaseStore, ServerError, Tx};
+use super::{big, get, limit, PostgresConfig, PostgresLeaseStore, Tx};
 use crate::audit_store::{AuditLog, StorageFlush};
 use crate::chain::ChainRef;
 use crate::chain_engine::{
@@ -1747,9 +1747,7 @@ impl Inner {
     /// not know) leaves the outcome open. The connection is dropped either way.
     fn commit_failed(&self, tx: &mut Tx<'_>, e: AuditError) -> (bool, AuditError) {
         let server_rolled_back = match &e {
-            AuditError::Database(db) => db
-                .downcast_ref::<ServerError>()
-                .is_some_and(|s| s.severity() == "ERROR" && rolled_back(s.code())),
+            AuditError::Database(db) => super::rolled_back(db),
             _ => false,
         };
         if tx.open {
@@ -2286,7 +2284,7 @@ impl AuditLog for PostgresAudit {
         let mut lo = bound(lo);
         let mut hi = bound(hi);
         while lo <= hi {
-            let params: [&(dyn tokio_postgres::types::ToSql + Sync); 14] = [
+            let params: [&(dyn tokio_postgres::types::ToSql + Sync); 15] = [
                 &lo,
                 &hi,
                 &kinds,
@@ -2301,6 +2299,7 @@ impl AuditLog for PostgresAudit {
                 &since,
                 &until,
                 &batch,
+                &filter.arguments_digest,
             ];
             // A first cut by the columns, never by a pattern of the caller's (the `LIKE`
             // patterns are escaped); every row is decoded and matched in Rust below.
@@ -2319,11 +2318,12 @@ impl AuditLog for PostgresAudit {
                          AND ($9::text[] IS NULL OR server = ANY($9)) \
                          AND ($10::text[] IS NULL OR tool = ANY($10)) \
                          AND ($11::text IS NULL OR chain_id = $11) \
+                         AND ($15::text IS NULL OR arguments_digest = $15) \
                          AND ($12::text IS NULL OR at::timestamptz >= \
                               $12::timestamptz - interval '1 second') \
                          AND ($13::text IS NULL OR at::timestamptz <= \
                               $13::timestamptz + interval '1 second') AND ",
-                        retained!("$15"),
+                        retained!("$16"),
                         " ORDER BY seq ASC LIMIT $14"
                     ),
                     &params,
@@ -2342,11 +2342,12 @@ impl AuditLog for PostgresAudit {
                          AND ($9::text[] IS NULL OR server = ANY($9)) \
                          AND ($10::text[] IS NULL OR tool = ANY($10)) \
                          AND ($11::text IS NULL OR chain_id = $11) \
+                         AND ($15::text IS NULL OR arguments_digest = $15) \
                          AND ($12::text IS NULL OR at::timestamptz >= \
                               $12::timestamptz - interval '1 second') \
                          AND ($13::text IS NULL OR at::timestamptz <= \
                               $13::timestamptz + interval '1 second') AND ",
-                        retained!("$15"),
+                        retained!("$16"),
                         " ORDER BY seq DESC LIMIT $14"
                     ),
                     &params,

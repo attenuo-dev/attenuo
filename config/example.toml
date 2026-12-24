@@ -718,3 +718,29 @@ enabled = false
 # [admin_ui.tls]
 # cert_pem_path = "/etc/attenuo/console.crt"
 # key_pem_path = "/etc/attenuo/console.key"
+# Sign in to the console through an OpenID Connect provider (experimental).
+# [admin_ui.oidc]
+# issuer = "https://login.example.com"
+# client_id = "attenuo-console"
+# client_secret_file = "/etc/attenuo/console-client-secret"
+# redirect_uri = "https://console.example.com/admin/ui/callback"
+# scopes = ["openid", "profile", "groups"]
+# [[admin_ui.oidc.roles]]
+# claim = "groups"
+# value = "attenuo-admins"
+# role = "admin"
+# Let that provider end a person's access over SCIM 2.0 (experimental). It calls a listener of its
+# own, and it can never give a role. Off loopback the listener needs [admin_ui.scim.tls], or a
+# proxy in front of it that ends TLS (tls_proxy = true).
+# [admin_ui.scim]
+# listen = "127.0.0.1:9104"
+# name = "corp-idp"
+# join_claim = "sub"             # the ID token claim that holds the provider's externalId
+# unknown_accounts = "refuse"    # or "allow", for the time of the first sync
+# max_accounts = 5000
+# max_groups = 500
+# max_members = 20000
+# requests_per_minute = 600
+# [[admin_ui.scim.tokens]]       # one, or two while a token is changed
+# token_sha256 = "<64 hex characters>"   # printf %s "$TOKEN" | sha256sum
+# expires_at = "2027-06-30T00:00:00Z"    # may be left out

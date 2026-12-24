@@ -912,6 +912,7 @@ fn the_role_script_limits_the_runtime_role() {
             user_name: Some("ann".into()),
             active: true,
             refused: false,
+            seen_last_change: None,
         };
         let create = || {
             store
