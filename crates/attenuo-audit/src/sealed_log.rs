@@ -30,7 +30,7 @@
 //! The entries tie it down: every one below it names no tenant and every one from it on names the
 //! chain's, which a walk of the whole chain checks, and the one at it is the import record. The
 //! signer walks the new entries only, so it asks for the entry before that record too
-//! ([`crate::opening`]).
+//! (`opening.rs`).
 
 use attenuo_core::digest::sha256_json;
 use attenuo_core::{AgentId, Decision, DecisionRecord, EncryptionInfo, LeaseId, RecordKind};

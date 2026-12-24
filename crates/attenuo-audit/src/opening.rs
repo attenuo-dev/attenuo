@@ -832,6 +832,8 @@ pub(crate) mod tests {
         held.entries.get_mut(&seq).unwrap().0 = AuditEntry::next_in(&form, Some(&before), r);
     }
 
+    type Change<'a> = &'a dyn Fn(&mut MemoryChain);
+
     fn of_acme(r: DecisionRecord) -> DecisionRecord {
         DecisionRecord {
             tenant: Some("acme".into()),
@@ -844,7 +846,7 @@ pub(crate) mod tests {
     /// the imported form.
     #[test]
     fn a_source_is_told_apart_by_the_two_entries_where_it_ends() {
-        let sealed_with = |change: &dyn Fn(&mut MemoryChain)| {
+        let sealed_with = |change: Change<'_>| {
             let mut held = imported(7);
             change(&mut held);
             sealed_at_an_anchor(&mut held)
@@ -857,7 +859,7 @@ pub(crate) mod tests {
             replaced(held, 5, other());
             replaced(held, 6, import.clone());
         }));
-        let broken: [(&str, &dyn Fn(&mut MemoryChain)); 8] = [
+        let broken: [(&str, Change<'_>); 8] = [
             ("no import record", &|held| drop(held.entries.remove(&6))),
             ("no last entry", &|held| drop(held.entries.remove(&5))),
             ("the import record changed", &|held| changed(held, 6)),
