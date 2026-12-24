@@ -1335,7 +1335,8 @@ pub struct AuditSection {
     /// `"normal"` (default) or `"full"`: SQLite `synchronous` for a file-backed store, which
     /// always runs in WAL mode. `normal` does not sync on commit, so a power failure (not a
     /// process crash) can lose the newest decisions, never tear one or break the chain; `full`
-    /// syncs every commit. Lease revocations always sync. Ignored for `":memory:"`.
+    /// syncs every commit. Lease revocations and the record of a key bundle always sync.
+    /// Ignored for `":memory:"`.
     #[serde(default)]
     pub durability: attenuo_audit::Durability,
     /// How often (in seconds) a background thread checkpoints SQLite's write-ahead log into

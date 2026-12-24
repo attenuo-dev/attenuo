@@ -20,9 +20,9 @@
 //! the record was written after all.
 //!
 //! The record is on disk before the answer, whatever `[audit] durability` says
-//! ([`super::audit_admin_synced`]): a bundle that has left works on, so a power loss must not take
-//! the only trace of it. A failover of Postgres with `replication = "async_accepted"` still can: it
-//! may lose the newest commits, and this record with them.
+//! (`audit_admin_synced`): a bundle that has left works on, so a power loss must not take the
+//! record of it. A failover of Postgres with `replication = "async_accepted"` still can: it may
+//! lose the newest commits, and this record with them.
 //!
 //! In a chain that is sealed the record is too, so there the route needs the tenant's keys as
 //! every other append does.

@@ -305,8 +305,8 @@ fn a_sealed_entry_that_does_not_open_is_not_ok() {
     check(all, 0, 2, 4, rest);
 }
 
-/// The export `text` with `more` appended to its log as whoever holds the file can append it: entries that
-/// link, and a header whose `to` covers them. No checkpoint does.
+/// The export `text` with `more` appended to its log as whoever holds the file can append it:
+/// entries that link, and a header whose `to` covers them. No checkpoint does.
 fn with_tail(text: &str, more: Vec<Value>) -> String {
     let mut lines: Vec<Value> = text
         .lines()

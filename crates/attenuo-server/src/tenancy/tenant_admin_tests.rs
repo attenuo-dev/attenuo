@@ -1,7 +1,7 @@
 //! Every admin route of a tenant (`/t/{tenant}/admin/...`), each with real objects behind it: a
-//! lease, a decision that charged a run limit, a pending approval, records and a checkpoint, the
-//! same in `alpha` and in `beta`. Only `beta` has an export sink, and `alpha` has one record
-//! more. For each route of [`TENANT_ROUTES`]:
+//! lease, a decision that charged a run limit, a pending approval, records, a checkpoint and a
+//! wrapped encryption key, the same in `alpha` and in `beta`. Only `beta` has an export sink, and
+//! `alpha` has one record more. For each route of [`TENANT_ROUTES`]:
 //!
 //! - `alpha`'s admin on `beta`'s path gets the answer of a tenant that does not exist, and no
 //!   row of the store changes;
@@ -12,7 +12,7 @@
 use attenuo_audit::{AuditExportCursors as _, AuditLog as _, AuditSink as _, LeaseRegistry as _};
 
 use super::*;
-use crate::tenancy::admin_scope_tests::TENANT_ROUTES;
+use crate::tenancy::admin_scope_tests::{key_row, TENANT_ROUTES};
 
 /// What one tenant has for its admin routes to answer with.
 struct Objects {
@@ -27,6 +27,8 @@ struct Objects {
     approval: String,
     /// The id of the first record of the tenant's chain.
     first: String,
+    /// The id of the tenant's encryption key.
+    key: String,
 }
 
 /// Make [`Objects`] in `name`, each through the tenant's own routes.
@@ -59,6 +61,10 @@ async fn objects(app: &axum::Router, state: &Arc<AppState>, name: &str) -> Objec
         .unwrap_or_else(|| panic!("{name}: no decision id: {called}"))
         .to_owned();
     let approval = ask(app, name, &token).await;
+    let key = format!("key-of-{name}");
+    let id = attenuo_core::TenantId::parse(name).unwrap();
+    let kept = state.unscoped_leases().insert_key_row(&id, &key_row(&key));
+    assert!(kept.unwrap(), "{name}: the key row");
     Objects {
         token,
         lease,
@@ -74,6 +80,7 @@ async fn objects(app: &axum::Router, state: &Arc<AppState>, name: &str) -> Objec
             .record
             .id
             .to_string(),
+        key,
     }
 }
 
@@ -175,6 +182,12 @@ fn is_betas_answer(method: &str, route: &str, body: &str, beta: &Objects, entrie
             .is_some_and(|c| !c.is_empty() && c.iter().all(|c| c["tenant"] == "beta")),
         ("GET", "/admin/audit/checkpoint") => v["seq"] == entries && v["tenant"] == "beta",
         ("GET", "/admin/audit/export/sinks") => v["sinks"][0]["name"] == "siem",
+        ("GET", "/admin/encryption/keys") => {
+            v["tenant"] == "beta"
+                && v["keys"]
+                    .as_array()
+                    .is_some_and(|k| k.len() == 1 && k[0]["key_id"] == beta.key.as_str())
+        }
         ("GET", "/admin/policies") => body.contains("attenuo_tenant == \\\"beta\\\""),
         ("GET", "/admin/approvals" | "/admin/approvals/{id}") => body.contains(&beta.approval),
         ("POST", "/admin/policies/evaluate") => {
@@ -283,6 +296,7 @@ async fn each_admin_route_answers_its_own_tenant_and_nothing_of_it_to_another() 
         "beta".to_owned(),
         "siem".to_owned(),
         beta.first.clone(),
+        beta.key.clone(),
     ];
     for (method, route) in &routes {
         let own = entries("alpha");
@@ -317,6 +331,7 @@ async fn each_admin_route_answers_its_own_tenant_and_nothing_of_it_to_another() 
         alpha.other_lease.0.to_string(),
         alpha.decision.clone(),
         alpha.approval.clone(),
+        alpha.key.clone(),
     ];
     until("alpha's checkpoint", || signed(&alpha_state)).await;
     let before = rows(&file, Some("alpha"));

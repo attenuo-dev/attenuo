@@ -3685,7 +3685,7 @@ async fn a_tenants_export_names_its_chain_and_the_defaults_does_not() {
 }
 
 /// A key row of id `id`, in the form a store takes.
-fn key_row(id: &str) -> attenuo_audit::KeyRow {
+pub(super) fn key_row(id: &str) -> attenuo_audit::KeyRow {
     attenuo_audit::KeyRow {
         id: id.into(),
         purpose: attenuo_audit::KeyRowPurpose::Dek,
