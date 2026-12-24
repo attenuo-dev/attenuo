@@ -624,6 +624,30 @@ impl KeySource {
         }))
     }
 
+    /// The kids of `tenant`'s retired key files alone, for a tenant with no signing key file
+    /// yet: a start makes that one and then trusts these too. `None` for keys in Vault.
+    /// Blocking; it makes nothing.
+    pub(crate) fn read_retired_kids(
+        &self,
+        tenant: &TenantId,
+    ) -> Option<Result<Vec<String>, KeyLoadError>> {
+        let dir = self.dir_of(tenant)?;
+        Some(self.retired_kids_in(&dir))
+    }
+
+    fn retired_kids_in(&self, dir: &Path) -> Result<Vec<String>, KeyLoadError> {
+        let Some(opened) = self.open_dir(dir)? else {
+            return Ok(Vec::new());
+        };
+        let previous = read_previous(&opened, dir).map_err(|e| self.file_error(e))?;
+        self.same_dir(dir, &opened)?;
+        previous
+            .iter()
+            .map(|(path, pem)| crate::issuer_keys::previous_key_id(path, pem))
+            .collect::<Result<_, _>>()
+            .map_err(|e| self.file_error(e))
+    }
+
     /// The pin of `tenant`'s Vault key (`[tenancy.vault.tenants.<tenant>]`, or
     /// `[tenancy.vault.platform]` for the platform chain), as read at start: `None` for a key
     /// file source or a tenant with no pin.

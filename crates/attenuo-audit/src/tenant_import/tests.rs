@@ -290,9 +290,8 @@ fn the_marker_of_a_tenant_is_found_by_its_key() {
 /// No text of a refusal or an error acts on a terminal, hides or reorders what it says, or goes
 /// on without end, whatever the source, the target or the database put in it; the error kept
 /// inside is as it was.
-#[cfg(feature = "postgres")]
 #[test]
-fn a_refusal_detail_is_escaped_and_bounded() {
+fn no_text_of_a_refusal_or_an_error_is_shown_as_it_is() {
     use command::TenantImportError as E;
     // At the cut: 2-byte characters, so a cut at a byte would be inside one.
     let hostile = format!(
@@ -351,6 +350,46 @@ fn a_refusal_detail_is_escaped_and_bounded() {
         if let C::Failed(inner) = &e {
             assert!(inner.to_string().contains(&hostile), "the error is kept");
         }
+    }
+}
+
+/// A refusal's detail carries the source's text escaped and cut: no control character (a
+/// line break, an escape sequence) reaches a terminal or a log, and no detail is longer than
+/// its bound, whatever the source holds.
+#[test]
+fn a_refusal_detail_is_escaped_and_bounded() {
+    let hostile = format!("kid\n\u{1b}[31mred\r{}", "x".repeat(20_000));
+    let e = command::TenantImportError::refused(command::codes::KEYS_MISSING, hostile.clone());
+    let shown = e.to_string();
+    assert!(!shown.chars().any(char::is_control), "{shown:?}");
+    assert!(shown.contains("kid\\n\\u{1b}[31mred\\r"), "{shown:?}");
+    assert!(
+        shown.chars().count() < command::DETAIL_MAX + 64,
+        "{}",
+        shown.len()
+    );
+    assert!(shown.ends_with("[cut]"));
+    // A refusal of the source's reader is bounded the same way.
+    let e = command::TenantImportError::from(crate::store_copy::ImportError::Refused {
+        code: "bad_value",
+        detail: hostile,
+    });
+    assert!(!e.to_string().chars().any(char::is_control));
+    // So are the errors that are no refusal: a database's error may quote a value of the
+    // source.
+    let hostile = || format!("value\n\u{1b}[2K{}", "y".repeat(20_000));
+    let stored = || crate::error::AuditError::Storage(hostile());
+    for (e, exit) in [
+        (command::TenantImportError::Failed(stored()), 3),
+        (command::TenantImportError::NotConfirmed(hostile()), 4),
+        (command::TenantImportError::Error(stored()), 1),
+    ] {
+        let shown = e.to_string();
+        assert!(!shown.chars().any(char::is_control), "{shown:?}");
+        assert!(shown.contains("value\\n\\u{1b}[2K"), "{shown:?}");
+        assert!(shown.chars().count() < command::DETAIL_MAX + 128);
+        assert_eq!(e.exit_code(), exit);
+        assert_eq!(e.code(), None);
     }
 }
 

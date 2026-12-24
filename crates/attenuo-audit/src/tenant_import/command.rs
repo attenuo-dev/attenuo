@@ -15,7 +15,7 @@
 //! - its records name no tenant, are of the first record format, decode to their bytes and
 //!   carry no two ids (`bad_record`); no record, checkpoint or anchor is timed more than five
 //!   minutes after now (`future_record`);
-//! - no lease is live at the later of its newest record's time and now (`live_leases`), and
+//! - no lease is live now (`live_leases`), and
 //!   no approval is pending (`pending_approvals`);
 //! - every key that signed a retained checkpoint or anchor is in `--jwks`, which holds public
 //!   keys only (`keys_missing`); the retained chain verifies under it, from its genesis or its
@@ -47,8 +47,9 @@ use super::{TenantImportMarker, IMPORT_MARKER_DONE, IMPORT_MARKER_MAX};
 use crate::chain::ChainRef;
 use crate::chains::ChainImport;
 use crate::checkpoint::{CheckpointKeys, SignedVerifyReport};
-use crate::enable::shown_text;
+use crate::enable::{shown_text, EnableCommandError};
 use crate::error::AuditError;
+#[cfg(feature = "postgres")]
 use crate::postgres::PostgresConfig;
 use crate::sqlite::import_source::Source;
 use crate::store_copy::digest::{Digester, TableDigest, Value};
@@ -73,6 +74,8 @@ pub mod codes {
     pub const IN_USE: &str = "in_use";
     /// The source served tenants.
     pub const SOURCE_HAS_TENANTS: &str = "source_has_tenants";
+    /// The source holds certificates of delegated token keys, which no import takes yet.
+    pub const DELEGATED_KEYS: &str = "delegated_keys";
     /// The source's single-writer latch closed.
     pub const LATCHED: &str = "latched";
     /// The source holds a live lease.
@@ -105,6 +108,15 @@ pub mod codes {
     pub const SCHEMA_NOT_CURRENT: &str = "schema_not_current";
     /// The keys given are not a JWK Set of Ed25519 public keys.
     pub const JWKS_INVALID: &str = "jwks_invalid";
+    /// The source or the target file is on a network filesystem.
+    pub const NETWORK_FILESYSTEM: &str = crate::enable::REFUSED_NETWORK_FILESYSTEM;
+    /// The platform key of the servers' config is not the one the target's platform chain was
+    /// started with: the config is another deployment's.
+    pub const CONFIG_MISMATCH: &str = "config_mismatch";
+    /// The Postgres login does not have the rights of the role that owns the target's tables.
+    pub const NOT_OWNER: &str = crate::enable::REFUSED_NOT_OWNER;
+    /// The command's statements ran on more than one Postgres session (a pooler).
+    pub const SESSION_MOVED: &str = crate::enable::REFUSED_SESSION_MOVED;
     /// The operator name is not allowed.
     pub const OPERATOR_INVALID: &str = "operator_invalid";
 }
@@ -130,6 +142,11 @@ pub struct TenantImport {
     /// key, the platform key, a tenant's keys): a key of the source among them is refused
     /// (`key_shared`). The store's own rows are read for the keys that signed them too.
     pub held_kids: BTreeMap<String, String>,
+    /// The key ids of the platform chain in the configuration `held_kids` was read from. The
+    /// key the target's platform chain was started with must be among them, as a server's
+    /// start demands (`config_mismatch`); `None` compares nothing, for a caller with no
+    /// configuration.
+    pub platform_kids: Option<BTreeSet<String>>,
     /// The record format this build reads ([`crate::READER_VERSION`] outside the tests).
     pub reader: u32,
 }
@@ -152,6 +169,7 @@ impl TenantImport {
             max_rows: DEFAULT_MAX_ROWS,
             at,
             held_kids: BTreeMap::new(),
+            platform_kids: None,
             reader: crate::log::READER_VERSION,
         }
     }
@@ -163,19 +181,38 @@ pub enum TenantImportTarget<'a> {
     /// A stopped server's SQLite file, enabled for tenancy.
     Sqlite(&'a Path),
     /// A Postgres schema enabled for tenancy, logged in as its owner, every node stopped.
+    /// In a build with the `postgres` feature.
+    #[cfg(feature = "postgres")]
     Postgres(&'a PostgresConfig),
 }
 
-/// What the import did.
+/// What an import copies from its source: the retained chain, and the rows of each table with
+/// the digest the target's copy was held to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedRows {
+    /// The records of the chain.
+    pub entries: u64,
+    /// Its checkpoints.
+    pub checkpoints: u64,
+    /// Its prune anchors.
+    pub anchors: u64,
+    /// The last seq its newest prune anchor covers: the records up to it are gone from the
+    /// source and are not copied.
+    pub pruned_through: Option<u64>,
+    /// The other tables, by their names in the target.
+    pub tables: Vec<TableDigest>,
+}
+
+/// What the import did, with the marker and what the source gives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TenantImportReport {
     /// Copied and committed, with the marker as stored.
-    Imported(Box<TenantImportMarker>),
+    Imported(Box<TenantImportMarker>, ImportedRows),
     /// Every check and the copy passed, and were rolled back: nothing was written.
-    DryRun(Box<TenantImportMarker>),
+    DryRun(Box<TenantImportMarker>, ImportedRows),
     /// The same source was imported as this tenant already (its marker and digest): nothing
     /// was written.
-    Already(Box<TenantImportMarker>),
+    Already(Box<TenantImportMarker>, ImportedRows),
 }
 
 /// The line a dry run prints in place of the config lines.
@@ -193,10 +230,12 @@ impl TenantImportReport {
     /// config lines that pin the marker, or [`DRY_RUN_PIN_NOTE`] after a dry run.
     pub fn pin_lines(&self, tenant: &TenantId) -> Vec<String> {
         match self {
-            Self::Imported(marker) | Self::Already(marker) => std::iter::once(PIN_NOTE.to_owned())
-                .chain(marker.config_lines(tenant))
-                .collect(),
-            Self::DryRun(_) => vec![DRY_RUN_PIN_NOTE.to_owned()],
+            Self::Imported(marker, _) | Self::Already(marker, _) => {
+                std::iter::once(PIN_NOTE.to_owned())
+                    .chain(marker.config_lines(tenant))
+                    .collect()
+            }
+            Self::DryRun(..) => vec![DRY_RUN_PIN_NOTE.to_owned()],
         }
     }
 }
@@ -214,8 +253,8 @@ pub enum TenantImportError {
     /// It failed after it began writing; the transaction was rolled back and nothing is kept.
     /// Exit code 3.
     Failed(AuditError),
-    /// Postgres: the commit's outcome is not known. Run it again: the marker answers. Exit
-    /// code 4.
+    /// The commit failed or its answer was lost: its outcome is not known. Run it again: the
+    /// marker answers. Exit code 4.
     NotConfirmed(String),
     /// Any other error, before anything was written. Exit code 1.
     Error(AuditError),
@@ -253,17 +292,22 @@ impl TenantImportError {
     }
 }
 
+/// The longest refusal detail, and the longest text of any other error, in characters.
+#[cfg(test)]
+pub(crate) use crate::enable::DETAIL_MAX;
+
 /// A value of the source as a detail shows it: quoted and escaped, at most 64 characters.
 fn shown(value: &str) -> String {
     format!("{:?}", value.chars().take(64).collect::<String>())
 }
 
-/// The text of a store's error can hold what the source or the database chose, so it is shown as
-/// a refusal's detail is (`shown_text`); the error itself is kept as it is.
+/// The text of a store's error can hold what the source or the database chose (a database's
+/// error may quote a value of the source), so it is shown as a refusal's detail is
+/// (`shown_text`), whatever the kind; the error itself is kept as it is.
 impl std::fmt::Display for TenantImportError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Refused { code, detail } => write!(f, "{code}: {detail}"),
+            Self::Refused { code, detail } => write!(f, "{code}: {}", shown_text(detail)),
             Self::Failed(e) => write!(
                 f,
                 "the import failed and nothing was kept: {}",
@@ -283,13 +327,30 @@ impl From<AuditError> for TenantImportError {
     }
 }
 
+impl From<EnableCommandError> for TenantImportError {
+    /// An error of the checks both offline commands make of a target.
+    fn from(e: EnableCommandError) -> Self {
+        match e {
+            EnableCommandError::Refused { code, detail } => Self::refused(code, detail),
+            EnableCommandError::NotConfirmed(detail) => Self::NotConfirmed(detail),
+            EnableCommandError::Failed(e) => Self::Error(e),
+        }
+    }
+}
+
 impl From<ImportError> for TenantImportError {
     fn from(e: ImportError) -> Self {
         match e {
             // A file that served tenants is not a single-tenant store.
             ImportError::Refused { code, detail }
-                if code == crate::enable::TENANT_ROWS_WITHOUT_TENANCY
-                    || code == crate::enable::TENANCY_MARKER_MISMATCH =>
+                if [
+                    crate::enable::TENANT_ROWS_WITHOUT_TENANCY,
+                    crate::enable::TENANCY_MARKER_MISMATCH,
+                    crate::enable::TENANCY_RECORDS_MISMATCH,
+                    crate::tenant_import::TENANT_IMPORT_MISMATCH,
+                    crate::tenant_import::TENANT_IMPORT_UNRECORDED,
+                ]
+                .contains(&code) =>
             {
                 Self::refused(codes::SOURCE_HAS_TENANTS, detail)
             }
@@ -424,6 +485,7 @@ pub(crate) struct Prepared {
     pub(crate) marker: TenantImportMarker,
     pub(crate) dry_run: bool,
     pub(crate) held_kids: BTreeMap<String, String>,
+    pub(crate) platform_kids: Option<BTreeSet<String>>,
     pub(crate) reader: u32,
 }
 
@@ -441,7 +503,7 @@ impl std::fmt::Debug for Prepared {
 ///
 /// [`TenantImportError::Refused`] for each check, with nothing written;
 /// [`TenantImportError::Failed`] after the copy began (rolled back);
-/// [`TenantImportError::NotConfirmed`] for a Postgres commit whose outcome is not known;
+/// [`TenantImportError::NotConfirmed`] for a commit whose outcome is not known;
 /// [`TenantImportError::Error`] otherwise.
 pub fn tenant_import(
     target: TenantImportTarget<'_>,
@@ -450,6 +512,7 @@ pub fn tenant_import(
     let prepared = prepare(ask)?;
     match target {
         TenantImportTarget::Sqlite(path) => crate::sqlite::tenant_import_into(path, prepared),
+        #[cfg(feature = "postgres")]
         TenantImportTarget::Postgres(config) => {
             crate::postgres::tenant_import_into(config, prepared)
         }
@@ -473,6 +536,7 @@ pub(crate) fn prepare(ask: &TenantImport) -> Result<Prepared, TenantImportError>
     let given = given_keys(&ask.jwks)?;
     let source = Source::open(&ask.source, ask.reader)?;
     refuse_tenants(&source)?;
+    refuse_delegated(&source)?;
     refuse_too_large(&source, ask.max_rows)?;
     let import = read_chain(&source, ask.at)?;
     refuse_live(&source, ask.at)?;
@@ -555,6 +619,7 @@ pub(crate) fn prepare(ask: &TenantImport) -> Result<Prepared, TenantImportError>
         marker,
         dry_run: ask.dry_run,
         held_kids: ask.held_kids.clone(),
+        platform_kids: ask.platform_kids.clone(),
         reader: ask.reader,
     })
 }
@@ -640,6 +705,23 @@ fn refuse_tenants(source: &Source) -> Result<(), TenantImportError> {
                 "table {name} holds a row of a tenant other than the default"
             ));
         }
+    }
+    Ok(())
+}
+
+/// Refuse a source that holds a certificate of a delegated token key, of a key withdrawn or
+/// ended too (`delegated_keys`). The import copies no row of that table, and to leave them
+/// behind without a word would lose what verifies the tokens those keys signed.
+fn refuse_delegated(source: &Source) -> Result<(), TenantImportError> {
+    let n = source.count(spec("delegated_keys"))?;
+    if n > 0 {
+        return Err(TenantImportError::refused(
+            codes::DELEGATED_KEYS,
+            format!(
+                "the source holds {n} certificate(s) of delegated token keys (table \
+                 delegated_keys): this release does not import a store that has any"
+            ),
+        ));
     }
     Ok(())
 }
@@ -980,6 +1062,46 @@ fn marker_kids(text: &str) -> Vec<String> {
 }
 
 impl Prepared {
+    /// What the source gives, for the report.
+    pub(crate) fn rows(&self) -> ImportedRows {
+        let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+        ImportedRows {
+            entries: count(self.import.entries.len()),
+            checkpoints: count(self.import.checkpoints.len()),
+            anchors: count(self.import.anchors.len()),
+            pruned_through: self
+                .import
+                .anchors
+                .iter()
+                .map(|a| a.anchor.through_seq)
+                .max(),
+            tables: self.digests.clone(),
+        }
+    }
+
+    /// Refuse a config that is another deployment's: `named` is the key the platform chain's
+    /// first record names, and the keys the config gives for that chain must hold it. A record
+    /// that is not kept names none, and no server starts on such a store.
+    pub(crate) fn refuse_other_servers(
+        &self,
+        named: Option<&str>,
+    ) -> Result<(), TenantImportError> {
+        let Some(given) = &self.platform_kids else {
+            return Ok(());
+        };
+        if named.is_some_and(|k| given.contains(k)) {
+            return Ok(());
+        }
+        Err(TenantImportError::refused(
+            codes::CONFIG_MISMATCH,
+            format!(
+                "the target's platform chain was started with the key {}, which is not a \
+                 platform key of the config given: give the config of the target's own servers",
+                named.map_or_else(|| "(its first record is not kept)".into(), shown)
+            ),
+        ))
+    }
+
     /// Refuse a key of the source that the target holds: one `held_kids` names, one that
     /// signed a row of any chain of the target (`signed`), or one of another import's marker
     /// (`markers`, key and value).
@@ -1067,7 +1189,7 @@ impl Prepared {
                     && m.source_kids == self.marker.source_kids
                     && m.source_jwks == self.marker.source_jwks =>
             {
-                Ok(TenantImportReport::Already(Box::new(m)))
+                Ok(TenantImportReport::Already(Box::new(m), self.rows()))
             }
             _ => Err(TenantImportError::refused(
                 codes::TENANT_EXISTS,

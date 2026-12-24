@@ -42,7 +42,35 @@ pub(crate) fn tenant_import_into(
     prepared: Prepared,
 ) -> Result<TenantImportReport, TenantImportError> {
     let path = super::fence::resolve(path);
-    match std::fs::metadata(&path) {
+    let on = super::filesystem::probe(&path);
+    tenant_import_probed(&path, on.ok(), prepared)
+}
+
+/// [`tenant_import`](crate::tenant_import::tenant_import) into the SQLite file `path`, taken to
+/// be on `on`.
+///
+/// # Errors
+///
+/// As [`tenant_import`](crate::tenant_import::tenant_import).
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn tenant_import_on_for_tests(
+    path: &Path,
+    on: super::Filesystem,
+    ask: &crate::tenant_import::TenantImport,
+) -> Result<TenantImportReport, TenantImportError> {
+    let prepared = crate::tenant_import::command::prepare(ask)?;
+    tenant_import_probed(&super::fence::resolve(path), Some(on), prepared)
+}
+
+/// [`tenant_import_into`] the resolved `path`, whose filesystem is `on` (`None` when it cannot
+/// be told, which is no reason to refuse).
+fn tenant_import_probed(
+    path: &Path,
+    on: Option<super::filesystem::Filesystem>,
+    prepared: Prepared,
+) -> Result<TenantImportReport, TenantImportError> {
+    match std::fs::metadata(path) {
         Ok(m) if m.is_file() => {}
         Ok(_) => {
             return Err(TenantImportError::Error(AuditError::Storage(format!(
@@ -58,7 +86,18 @@ pub(crate) fn tenant_import_into(
             ))))
         }
     }
-    let _fence = match super::WriterFence::acquire(&path) {
+    if let Some(super::filesystem::Filesystem::Network(kind)) = on {
+        return Err(TenantImportError::refused(
+            codes::NETWORK_FILESYSTEM,
+            format!(
+                "the target {} is on a network filesystem ({kind}), where file locks cannot \
+                 show that no server has it open: copy it to a local disk with every server \
+                 stopped, import into the copy, and serve the copy",
+                path.display()
+            ),
+        ));
+    }
+    let _fence = match super::WriterFence::acquire(path) {
         Ok(f) => f,
         Err(AuditError::Fenced { .. }) => {
             return Err(TenantImportError::refused(
@@ -70,7 +109,7 @@ pub(crate) fn tenant_import_into(
         Err(e) => return Err(TenantImportError::Error(e)),
     };
     let mut conn = Connection::open_with_flags(
-        &path,
+        path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(err)?;
@@ -78,7 +117,7 @@ pub(crate) fn tenant_import_into(
         .map_err(err)?;
     conn.pragma_update(None, "synchronous", "FULL")
         .map_err(err)?;
-    let gate = super::connection::WriteGate::for_file(Some(&path));
+    let gate = super::connection::WriteGate::for_file(Some(path));
     let _turn = gate.hold();
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -91,11 +130,18 @@ pub(crate) fn tenant_import_into(
     if prepared.dry_run {
         tx.rollback()
             .map_err(|e| TenantImportError::Failed(e.into()))?;
-        return Ok(TenantImportReport::DryRun(Box::new(prepared.marker)));
+        return Ok(TenantImportReport::DryRun(
+            Box::new(prepared.marker.clone()),
+            prepared.rows(),
+        ));
     }
+    // A commit that fails on a disk error may still be found in the file at the next open.
     tx.commit()
-        .map_err(|e| TenantImportError::Failed(e.into()))?;
-    Ok(TenantImportReport::Imported(Box::new(prepared.marker)))
+        .map_err(|e| TenantImportError::NotConfirmed(AuditError::from(e).to_string()))?;
+    Ok(TenantImportReport::Imported(
+        Box::new(prepared.marker.clone()),
+        prepared.rows(),
+    ))
 }
 
 /// The checks of the target, in the write transaction: `Some` for the same source imported
@@ -133,7 +179,9 @@ fn check_target(
     }
     let facts = super::enable::facts_of(tx).map_err(TenantImportError::Error)?;
     match crate::enable::judge(&facts) {
-        Ok(crate::enable::TenancyState::Enabled(_)) => {}
+        Ok(crate::enable::TenancyState::Enabled(done)) => {
+            p.refuse_other_servers(done.platform_kid())?;
+        }
         Ok(state) => {
             return Err(TenantImportError::refused(
                 codes::TARGET_NOT_ENABLED,

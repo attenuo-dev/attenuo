@@ -35,18 +35,18 @@ pub(crate) fn run(args: &EnableTenancyArgs, json: bool) -> Result<Outcome> {
     answer(args, OffsetDateTime::now_utc())?.print(json)
 }
 
-/// What the command says and its exit status.
+/// What an offline command says and its exit status.
 #[derive(Debug)]
-struct Answer {
+pub(crate) struct Answer {
     /// The answer with `--json`.
-    json: Value,
+    pub(crate) json: Value,
     /// The answer for a person: standard output for a report, standard error for a refusal.
-    lines: Vec<String>,
-    outcome: Outcome,
+    pub(crate) lines: Vec<String>,
+    pub(crate) outcome: Outcome,
 }
 
 impl Answer {
-    fn print(self, json: bool) -> Result<Outcome> {
+    pub(crate) fn print(self, json: bool) -> Result<Outcome> {
         if json {
             print_json(&self.json)?;
         } else if self.outcome == Outcome::Ok {
@@ -162,10 +162,18 @@ fn refused(store: &AnyStore, code: &str, detail: &str) -> Answer {
 }
 
 /// What the store is called in a sentence: its file, or its schema.
-fn name(store: &AnyStore) -> String {
+pub(crate) fn name(store: &AnyStore) -> String {
     match store {
         AnyStore::Sqlite(db) => render::escape_controls(&db.display().to_string()),
         AnyStore::Postgres(pg) => format!("the schema {}", render::escape_controls(&pg.schema)),
+    }
+}
+
+/// The store in a report's JSON.
+pub(crate) fn store_json(store: &AnyStore) -> Value {
+    match store {
+        AnyStore::Sqlite(db) => json!({"kind": "sqlite", "path": db.display().to_string()}),
+        AnyStore::Postgres(pg) => json!({"kind": "postgres", "schema": pg.schema}),
     }
 }
 
@@ -243,10 +251,7 @@ fn reported(store: &AnyStore, report: &EnableReport, dry_run: bool) -> Answer {
     let next = next_steps(store, report);
     let json = json!({
         "ok": true,
-        "store": match store {
-            AnyStore::Sqlite(db) => json!({"kind": "sqlite", "path": db.display().to_string()}),
-            AnyStore::Postgres(pg) => json!({"kind": "postgres", "schema": pg.schema}),
-        },
+        "store": store_json(store),
         "dry_run": dry_run,
         "written": written,
         "state": state,
@@ -437,14 +442,11 @@ fn next_steps(store: &AnyStore, report: &EnableReport) -> Vec<String> {
     }
 }
 
-/// `text` of the store, or of an error that may quote it, as it is printed: escaped and cut.
-fn shown(text: &str) -> String {
+/// `text` of the store, or of an error that may quote it, as it is printed: one line, escaped
+/// and cut as the library's own errors are ([`attenuo_core::display_text::bounded`]).
+pub(crate) fn shown(text: &str) -> String {
     const MAX: usize = 1024;
-    let escaped = render::escape_quoted(text);
-    match escaped.char_indices().nth(MAX) {
-        Some((at, _)) => format!("{}...", &escaped[..at]),
-        None => escaped,
-    }
+    attenuo_core::display_text::bounded(text, MAX)
 }
 
 #[cfg(test)]
