@@ -299,6 +299,26 @@ fn the_step_reads_back_an_append_whose_outcome_is_not_known() {
     }
 }
 
+/// The file's own text in a store error (a trigger's message) reaches the command's answer
+/// escaped, and nothing is marked.
+#[test]
+fn a_store_errors_text_is_shown_escaped() {
+    let (_dir, path) = store(3);
+    raw(
+        &path,
+        "CREATE TRIGGER planted BEFORE INSERT ON audit_meta WHEN NEW.key = 'tenancy' BEGIN \
+         SELECT RAISE(ABORT, 'gone\u{1b}[2J \u{202e}wrong\u{2028}way'); END;",
+    );
+    let e = enable_tenancy(&path, &ask(false)).unwrap_err();
+    assert!(matches!(e, EnableCommandError::Failed(_)), "{e:?}");
+    assert!(
+        e.to_string()
+            .contains("gone\\u{1b}[2J \\u{202e}wrong\\u{2028}way"),
+        "{e}"
+    );
+    assert_eq!(meta_of(&path, "tenancy"), None);
+}
+
 /// A file on a network filesystem is refused before its lock is taken, on a dry run too; one
 /// whose filesystem cannot be told, or is local, is not.
 #[test]

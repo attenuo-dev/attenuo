@@ -347,7 +347,7 @@ pub(crate) enum Problem {
     PatchNotAnObject,
     /// `schemas` does not name the group schema.
     Schemas,
-    /// `schemas` of a `PATCH` does not name the message `PatchOp`.
+    /// `schemas` of a `PATCH` is there and does not name the message `PatchOp`.
     PatchSchemas,
     /// `Operations` is not a list with at least one operation.
     Operations,
@@ -628,7 +628,8 @@ fn read_patch(body: Rest<'_>, most: usize, call: &mut GroupCall) -> bool {
         call.too_many(second.keeps || !group.is_empty());
         return true;
     }
-    if !(group.schemas.is_read() && group.schemas.patch) {
+    // The method says what the body is. authentik leaves `schemas` out when it renames a group.
+    if !(group.schemas.is_missing() || group.schemas.is_read() && group.schemas.patch) {
         call.problem(Problem::PatchSchemas);
     }
     // Two lists: nobody can say which one is meant. Both are read for what they take away.

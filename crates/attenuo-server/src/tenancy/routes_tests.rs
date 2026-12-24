@@ -2456,11 +2456,9 @@ pub(crate) fn listener_with_client_certificates(config: &mut Config, dir: &std::
     });
 }
 
-/// A state file that is not used any more is set aside within the limit of a tenant's read: when
-/// its disk does not answer the tenant is built without it, and the file is set aside at a
-/// build later.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_stale_state_file_that_hangs_holds_no_build() {
+/// `alpha` with a SPIFFE bundle source that is checked by a bundle of its own, and a state file
+/// that is not used: it was written with another bootstrap file. With the tenant's directory.
+fn with_a_stale_state_file() -> (Fixture, std::path::PathBuf) {
     use base64::Engine as _;
     let mut f = Fixture::new();
     if let Some(t) = f.config.tenancy.as_mut() {
@@ -2489,8 +2487,7 @@ async fn a_stale_state_file_that_hangs_holds_no_build() {
         &[rustls::pki_types::CertificateDer::from(root.der.clone())],
         Some(5),
     );
-    let (at, aside) = (dir.join("state.json"), dir.join("state.json.stale"));
-    crate::client_spiffe_endpoint::write_state(&at, &stale).unwrap();
+    crate::client_spiffe_endpoint::write_state(&dir.join("state.json"), &stale).unwrap();
     f.edit_tenant("alpha", |t| {
         format!(
             "{t}[[agents]]\nid = \"spiffe\"\n\
@@ -2502,6 +2499,45 @@ async fn a_stale_state_file_that_hangs_holds_no_build() {
              tls_client_spiffe_bundle_state_path = \"state.json\"\n"
         )
     });
+    (f, dir)
+}
+
+/// What the check of a SPIFFE bundle source logs (what is held, and a state file that is not
+/// used) is logged at a start and at a tenants reload, and not at the tenant's own policy reload.
+#[tokio::test]
+async fn a_tenants_policy_reload_logs_nothing_of_its_bundle_sources() {
+    let (f, dir) = with_a_stale_state_file();
+    let logged = proxy_tests::Logged::default();
+    let _guard = tracing::subscriber::set_default(logged.subscriber());
+    let lines = || {
+        [
+            logged.lines("SPIFFE state file not used").len(),
+            logged.lines("SPIFFE bundle held").len(),
+        ]
+    };
+    let (_, state) = f.server();
+    assert_eq!(lines(), [1, 1], "a start");
+    for changed in [false, true] {
+        if changed {
+            let text = format!("{}// changed\n", policy("alpha"));
+            std::fs::write(dir.join("policies.cedar"), text).unwrap();
+        }
+        let who = crate::operators::AdminIdentity::legacy();
+        let reload = crate::tenancy::policy_reload::reload_tenant_policies(&state, "alpha", who);
+        assert_eq!(reload.await.unwrap()["changed"], changed);
+        assert_eq!(lines(), [1, 1], "the tenant's own reload");
+    }
+    reload(&state).await;
+    assert_eq!(lines(), [2, 2], "a tenants reload");
+}
+
+/// A state file that is not used any more is set aside within the limit of a tenant's read: when
+/// its disk does not answer the tenant is built without it, and the file is set aside at a
+/// build later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_state_file_that_hangs_holds_no_build() {
+    let (f, dir) = with_a_stale_state_file();
+    let (at, aside) = (dir.join("state.json"), dir.join("state.json.stale"));
     let (_, state) = f.server();
     let (release, held) = std::sync::mpsc::channel::<()>();
     let held = std::sync::Mutex::new(held);

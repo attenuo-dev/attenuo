@@ -356,6 +356,9 @@ pub(crate) struct ReadTenant {
     bytes: std::sync::Arc<crate::tenancy::files::CheckedFiles>,
     /// Where they are: how `files` names them.
     dir: TenantDir,
+    /// Whether the read was a quiet one (for one of the tenant's own routes): then
+    /// [`check`](Self::check) logs nothing of what it builds either.
+    quiet_warnings: bool,
 }
 
 /// A tenant that loaded, with the bytes it was checked from: what is built from them needs no
@@ -385,10 +388,11 @@ impl ReadTenant {
             console_roles_refused,
             bytes,
             dir,
+            quiet_warnings,
         } = self;
         let check = || -> Result<_, String> {
             crate::tenancy::files::with_checked(std::sync::Arc::clone(&bytes), || {
-                check_sections(cx, &id, &caps, &file)
+                check_sections(cx, &id, &caps, &file, quiet_warnings)
             })?;
             let operators = crate::operators::AdminCredentials::of_tenant(&id, &file.operators)
                 .map_err(|e| format!("{e:#}"))?;
@@ -449,11 +453,18 @@ struct LoadMode {
     files_changed: std::cell::Cell<bool>,
     /// A URL the egress rule refuses reads as the fixed text, its reason logged.
     redact_egress: bool,
+    /// The warnings of the console roles, and all that the checks of the sections log of what
+    /// they build, are not logged. The tenant's own admin can ask for such a load at any time,
+    /// so its route would write them to the platform's log again and again.
+    quiet_warnings: bool,
 }
 
 /// Read the tenant `id` for one of its own routes (a policy reload): as [`read`], from the
 /// `tenant.toml` whose SHA-256 is `tenant_file_sha256` (the one the route compared with the
-/// files in force), and with no reason of the egress rule in the answer. The tenant writes
+/// files in force), and with no reason of the egress rule in the answer. Nothing is
+/// logged of what the load builds, and no warning of the console roles: a start and a tenants
+/// reload log them, `GET /admin/tenants` shows `console_roles_refused`, and a policy reload
+/// logs what it puts in force ([`crate::tenancy::policy_reload`]). The tenant writes
 /// its files and may change them at any time; this way what it reads back cannot tell it
 /// which of its URLs reach the server's own addresses or the list's ranges.
 ///
@@ -470,6 +481,7 @@ pub(crate) fn read_for_tenant_route(
     let mode = LoadMode {
         tenant_file_sha256: Some(tenant_file_sha256.to_owned()),
         redact_egress: true,
+        quiet_warnings: true,
         ..LoadMode::default()
     };
     read_inner(parent, id, cx, &mode).map_err(|e| {
@@ -640,7 +652,9 @@ fn read_inner(
     check_console_roles(&file.console_roles)?;
     let console_roles_refused = console_roles_refusal(&file.console_roles, cx.platform);
     if let Some(why) = &console_roles_refused {
-        tracing::warn!(tenant = %id, "{why}");
+        if !mode.quiet_warnings {
+            tracing::warn!(tenant = %id, "{why}");
+        }
         file.console_roles.clear();
     }
     // The platform's caps for this tenant: its override when the platform config has one.
@@ -695,6 +709,7 @@ fn read_inner(
         console_roles_refused,
         bytes: std::sync::Arc::new(checked),
         dir,
+        quiet_warnings: mode.quiet_warnings,
     })
 }
 
@@ -1226,12 +1241,13 @@ pub(crate) fn as_config(platform: &Config, file: &TenantFile) -> Config {
 /// they build (the policy engine, the client lists, the registries) and drops it. The policy
 /// engine is built as the tenant's state builds it (plan PR 9): its policy file within the
 /// tenant's `max_policy_bytes`, no `platform:` id in its set, and the guard in force validated
-/// against its schema.
+/// against its schema. With `quiet_warnings` nothing of it is logged.
 fn check_sections(
     cx: &LoadContext<'_>,
     id: &TenantId,
     caps: &TenantCaps,
     file: &TenantFile,
+    quiet_warnings: bool,
 ) -> Result<(), String> {
     let c = as_config(cx.platform, file);
     // What the checks build is built as the tenant's state builds it: every key source under
@@ -1242,10 +1258,10 @@ fn check_sections(
         crate::state::lease_interval(&c)?;
         c.check_server_names()?;
         c.check_ext_authz()?;
-        c.check_upstream_credentials()?;
+        c.check_upstream_credentials_of(quiet_warnings)?;
         check_credential_headers(&c)?;
         // `c` has the platform's own `[issuer]`, so the tenant's names are given beside it.
-        c.check_token_brokers_of(Some(id))?;
+        c.check_token_brokers_of(Some(id), quiet_warnings)?;
         // The secret files only: no variable of the platform is read.
         crate::upstream_credentials::resolve(&c, |_| None)?;
         c.approvals.check()?;
@@ -1269,9 +1285,13 @@ fn check_sections(
                 reserve_platform_ids: true,
             },
         )?;
-        cx.policies.check(policies)?;
-        let idps = crate::idp::IdpRegistry::from_config(&c.idps, &c.issuer.issuer)?;
-        let actor_trust = crate::actor::ActorTrustRegistry::from_config(&c.actor_trust)?;
+        if quiet_warnings {
+            cx.policies.check_quietly(policies)?;
+        } else {
+            cx.policies.check(policies)?;
+        }
+        let idps = crate::idp::IdpRegistry::load(&c.idps, &c.issuer.issuer, quiet_warnings)?;
+        let actor_trust = crate::actor::ActorTrustRegistry::load(&c.actor_trust, quiet_warnings)?;
         #[cfg(test)]
         CHECKED_SOURCES.with(|s| {
             *s.borrow_mut() = idps
@@ -1288,8 +1308,14 @@ fn check_sections(
                  [[actor_trust]] entry"
             );
         }
-        let (_clients, _) =
-            crate::clientauth::ClientRules::from_config(&c).check(&c.agents, &c.peps, cx.now)?;
+        let (_clients, warnings) = crate::clientauth::ClientRules::from_config(&c)
+            .quietly(quiet_warnings)
+            .check(&c.agents, &c.peps, cx.now)?;
+        if !quiet_warnings {
+            for warning in warnings {
+                tracing::warn!(tenant = %id, "{warning}");
+            }
+        }
         #[cfg(test)]
         CHECKED_SOURCES.with(|s| {
             s.borrow_mut().extend(

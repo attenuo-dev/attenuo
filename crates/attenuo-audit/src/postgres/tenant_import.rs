@@ -6,12 +6,12 @@
 //! one `REPEATABLE READ` transaction in the platform scope (it reads every tenant's rows for
 //! its checks, and writes the new tenant's under that tenant's setting), as `attenuo store
 //! enable-tenancy` does ([`super::enable::on_one_session`]): the leader lease's row locked
-//! (`in_use` while a node's lease runs, or another session keeps the row), the checks of the
-//! target, the copy at the leader epoch the database holds, then, read back in the same
-//! transaction, the digests, the chain's signed verify and the triggers; the marker; and the
-//! commit. A dry run rolls back there. A `COMMIT` that fails, or comes with the warning of a
-//! commit that was not replicated, is not confirmed (exit code 4): run the import again, the
-//! marker answers.
+//! (`in_use` while a node's lease runs, while another session holds the row past the timeout of
+//! the wait, or when a node changed the row meanwhile), the checks of the target, the copy at
+//! the leader epoch the database holds, then, read back in the same transaction, the digests,
+//! the chain's signed verify and the triggers; the marker; and the commit. A dry run rolls
+//! back there. A `COMMIT` that fails, or comes with the warning of a commit that was not
+//! replicated, is not confirmed (exit code 4): run the import again, the marker answers.
 
 use std::collections::BTreeSet;
 use std::sync::{Mutex, OnceLock};
@@ -58,7 +58,7 @@ pub(crate) fn tenant_import_into(
     config: &PostgresConfig,
     prepared: Prepared,
 ) -> Result<TenantImportReport, TenantImportError> {
-    into_with(config, prepared, None)
+    into_with(config, prepared, None, default_budget(config))
 }
 
 /// [`tenant_import`](crate::tenant_import::tenant_import) into a Postgres schema, with
@@ -79,15 +79,43 @@ pub fn tenant_import_between_for_tests(
         config,
         crate::tenant_import::command::prepare(ask)?,
         Some(between),
+        default_budget(config),
     )
+}
+
+/// [`tenant_import`](crate::tenant_import::tenant_import) into a Postgres schema, with `budget`
+/// in place of the time each step may take.
+///
+/// # Errors
+///
+/// As [`tenant_import`](crate::tenant_import::tenant_import).
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn tenant_import_within_for_tests(
+    config: &PostgresConfig,
+    ask: &crate::tenant_import::TenantImport,
+    budget: std::time::Duration,
+) -> Result<TenantImportReport, TenantImportError> {
+    into_with(
+        config,
+        crate::tenant_import::command::prepare(ask)?,
+        None,
+        budget,
+    )
+}
+
+/// How long each step of the import (a batch of rows, a checkpoint, a table read back, the
+/// commit) may take.
+fn default_budget(config: &PostgresConfig) -> std::time::Duration {
+    config.io_timeout.max(std::time::Duration::from_secs(300))
 }
 
 fn into_with(
     config: &PostgresConfig,
     prepared: Prepared,
     between: Option<&str>,
+    budget: std::time::Duration,
 ) -> Result<TenantImportReport, TenantImportError> {
-    let budget = config.io_timeout.max(std::time::Duration::from_secs(300));
     let how = OneSession {
         budget,
         read_only: false,

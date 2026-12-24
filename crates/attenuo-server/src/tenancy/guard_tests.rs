@@ -1059,9 +1059,10 @@ fn every_engine_is_built_with_the_guard() {
         (("state.rs".to_owned(), "build_engine_for("), 3),
         // A tenant's build: `PolicyBounds::tenancy` with the registry's guard.
         (("tenancy/runtime.rs".to_owned(), "build_engine_for("), 1),
-        // A tenant's policy reload: the guard in force (counted above).
+        // A tenant's policy reload: the guard in force (its bounds are counted below). Not
+        // `build_engine_for`, which logs every build.
         (
-            ("tenancy/policy_reload.rs".to_owned(), "build_engine_for("),
+            ("tenancy/policy_reload.rs".to_owned(), "PolicyInputs::read("),
             1,
         ),
         // The two checks that build an engine and drop it: a tenant's load, with the guard in
@@ -1534,6 +1535,217 @@ async fn look_alike_guard_ids_are_refused_and_the_check_says_so() {
         .unwrap()
         .0;
     assert_eq!(check["ok"], true, "{check}");
+}
+
+/// The warnings of a tenant's client lists and of its console roles go to the log at a start and
+/// at a tenants reload. The tenant's own policy reload, which its admin can send at any time,
+/// logs none of them.
+#[tokio::test]
+async fn a_tenants_policy_reload_logs_no_client_warnings() {
+    let f = Fixture::new(None);
+    // No `[[agents]]`: every exchange is refused, which the check warns of. And a console role
+    // on a claim the platform does not list, which gives no role.
+    let file = f.tenant_file("alpha");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let agents = text.find("[[agents]]").unwrap();
+    let after = text.find("[[upstreams]]").unwrap();
+    let roles = "[[console_roles]]\nclaim = \"groups\"\nvalue = \"ops\"\nrole = \"admin\"\n\n";
+    std::fs::write(
+        &file,
+        format!("{}{roles}{}", &text[..agents], &text[after..]),
+    )
+    .unwrap();
+    let logged = crate::tenancy::routes::routes_tests::proxy_tests::Logged::default();
+    let warned = || logged.lines("every token exchange will be rejected").len();
+    let no_role = || logged.lines("console roles give no role").len();
+    // The blocking pool logs where the caller does.
+    let _guard = tracing::subscriber::set_default(logged.subscriber());
+    let (_, state) = f.server();
+    assert_eq!(warned(), 1, "a start");
+    assert_eq!(no_role(), 1, "a start");
+    for n in 1..=2 {
+        let changed = format!("{}// change {n}\n", policy("alpha"));
+        std::fs::write(f.policy_file("alpha"), changed).unwrap();
+        let answer = reload_tenant(&state, "alpha").await.unwrap();
+        assert_eq!(answer["changed"], true, "{answer}");
+    }
+    assert_eq!(warned(), 1, "the tenant's own reloads");
+    assert_eq!(no_role(), 1, "the tenant's own reloads");
+    reload_tenants(&state).await;
+    assert_eq!(warned(), 2, "a tenants reload");
+    assert_eq!(no_role(), 2, "a tenants reload");
+}
+
+/// What the log says of each part of `alpha` in [`alpha_with_warnings`]: of its policies, then of
+/// its other sections.
+const POLICY_WARNINGS: [&str; 3] = [
+    "legacy_bare_actions = true is deprecated",
+    "[policy] unknown_tools = \"allow\"",
+    "policy validation warning",
+];
+const SECTION_WARNINGS: [&str; 5] = [
+    "[[idps]] audience is no longer used",
+    "[idps.id_jag_ceiling] does not apply to ID tokens",
+    "copies `email` but not `email_verified`",
+    "[upstreams.credential] allow_insecure_http = true",
+    "[[token_brokers]]: no upstream uses this entry",
+];
+
+/// A policy file of `alpha` with one validation warning: it reads an attribute that the schema
+/// does not have.
+fn policy_with_a_warning(note: &str) -> String {
+    format!(
+        "{}@id(\"owned\")\npermit (principal, action, resource) when {{ resource has owner && \
+         resource.owner == \"alice\" }};\n// {note}\n",
+        policy("alpha")
+    )
+}
+
+/// The fixture whose tenant `alpha` raises each of [`POLICY_WARNINGS`] and
+/// [`SECTION_WARNINGS`] once.
+fn alpha_with_warnings() -> Fixture {
+    let f = Fixture::new(Some(GUARD));
+    let file = f.tenant_file("alpha");
+    let secret = file.with_file_name("a.secret");
+    std::fs::write(&secret, "s".repeat(32)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let text = std::fs::read_to_string(&file)
+        .unwrap()
+        .replacen("[policy]\n", "[policy]\nlegacy_bare_actions = true\n", 1)
+        .replacen("https://mcp.example.com", "http://mcp.example.com", 1);
+    let idp = "https://mcp.example.com/idp";
+    let more = format!(
+        "[upstreams.credential]\nkind = \"bearer\"\nsecret_path = \"a.secret\"\n\
+         allow_insecure_http = true\n\
+         [[idps]]\nissuer = \"{idp}\"\naudience = \"old\"\nattribute_claims = [\"email\"]\n\
+         [idps.id_jag_ceiling]\nscopes = {{ \"s\" = [\"github:*\"] }}\n\
+         [[actor_trust]]\nissuer = \"{idp}\"\njwks_url = \"{idp}/keys\"\naudience = \"attenuo\"\n\
+         [[token_brokers]]\nname = \"corp\"\ntoken_url = \"https://mcp.example.com/token\"\n\
+         grant = \"jwt_bearer\"\nassertion_audience = \"https://sso.example/corp\"\n\
+         idp = \"{idp}\"\nclient_id = \"attenuo-proxy\"\n\
+         client_auth = \"client_secret_basic\"\nclient_secret_path = \"a.secret\"\n"
+    );
+    std::fs::write(&file, text + &more).unwrap();
+    std::fs::write(f.policy_file("alpha"), policy_with_a_warning("at first")).unwrap();
+    f
+}
+
+/// Of the lines of `logged` after the first `from`, how many say each of `what`: of the default
+/// tenant and of `beta`, which name themselves, none counts.
+fn said(
+    logged: &crate::tenancy::routes::routes_tests::proxy_tests::Logged,
+    from: usize,
+    what: &[&str],
+) -> Vec<usize> {
+    let lines = logged.lines("");
+    let of_another = |l: &str| l.contains("tenant=\"beta\"") || l.contains("tenant=\"default\"");
+    let of_alpha = || lines[from..].iter().filter(|l| !of_another(l));
+    what.iter()
+        .map(|w| of_alpha().filter(|l| l.contains(w)).count())
+        .collect()
+}
+
+/// A tenant's own policy reload logs the warnings of what it builds once when it puts another
+/// policy file in force, each with the tenant's name, and none when it changes nothing or is
+/// refused. The answer has the policy warnings each time.
+#[tokio::test]
+async fn a_tenants_policy_reload_logs_its_warnings_only_for_a_change() {
+    let f = alpha_with_warnings();
+    let logged = crate::tenancy::routes::routes_tests::proxy_tests::Logged::default();
+    // The blocking pool logs where the caller does.
+    let _guard = tracing::subscriber::set_default(logged.subscriber());
+    let (_, state) = f.server();
+    assert_eq!(logged.lines("tenant refused"), Vec::<String>::new());
+    let end = || logged.lines("").len();
+
+    // Nothing changed: the one line of the reload itself, however often it is sent.
+    let mut unchanged = Value::Null;
+    for _ in 0..3 {
+        let from = end();
+        unchanged = reload_tenant(&state, "alpha").await.unwrap();
+        assert_eq!(unchanged["changed"], false, "{unchanged}");
+        let lines = logged.lines("").split_off(from);
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert!(lines[0].contains("tenant policies reloaded"), "{lines:#?}");
+    }
+
+    // Refused: none of them either, also of the sections that are checked before the policies.
+    std::fs::write(f.policy_file("alpha"), "permit (").unwrap();
+    let from = end();
+    let refused = reload_tenant(&state, "alpha").await.unwrap_err();
+    assert_eq!(refused.stable_code(), "policy_invalid");
+    let lines = logged.lines("").split_off(from);
+    assert_eq!(lines, Vec::<String>::new());
+    // The file in force again, whose policies are not known to build after the refusal.
+    std::fs::write(f.policy_file("alpha"), policy_with_a_warning("at first")).unwrap();
+    let from = end();
+    let back = reload_tenant(&state, "alpha").await.unwrap();
+    assert_eq!(back["changed"], false, "{back}");
+    assert_eq!(end() - from, 1, "{:#?}", logged.lines("").split_off(from));
+
+    // Another file: each once, with the tenant's name.
+    std::fs::write(f.policy_file("alpha"), policy_with_a_warning("changed")).unwrap();
+    let from = end();
+    let changed = reload_tenant(&state, "alpha").await.unwrap();
+    assert_eq!(changed["changed"], true, "{changed}");
+    assert_eq!(said(&logged, from, &POLICY_WARNINGS), [1; 3]);
+    assert_eq!(said(&logged, from, &SECTION_WARNINGS), [1; 5]);
+    let lines = logged.lines("").split_off(from);
+    let warnings: Vec<_> = lines.iter().filter(|l| l.contains("WARN")).collect();
+    assert_eq!(warnings.len(), 8, "{warnings:#?}");
+    for line in warnings {
+        assert!(line.contains("tenant=\"alpha\""), "{line}");
+    }
+
+    // The answer says the same of the policies, logged or not.
+    let of_policies = unchanged["warnings"].as_array().unwrap();
+    assert_eq!(of_policies.len(), 1, "{unchanged}");
+    assert!(of_policies[0].as_str().unwrap().contains("owned"));
+    assert_eq!(changed["warnings"], unchanged["warnings"]);
+}
+
+/// A start, a tenants reload, a guard reload, a takeover and the build of a tenant's state log
+/// the warnings of what they build, whatever the tenant's own policy reload left out.
+#[tokio::test]
+async fn every_other_load_of_a_tenant_logs_its_warnings() {
+    let f = alpha_with_warnings();
+    let logged = crate::tenancy::routes::routes_tests::proxy_tests::Logged::default();
+    let _guard = tracing::subscriber::set_default(logged.subscriber());
+    let end = || logged.lines("").len();
+    let (_, state) = f.server();
+    assert_eq!(said(&logged, 0, &POLICY_WARNINGS), [1; 3], "a start");
+    assert_eq!(said(&logged, 0, &SECTION_WARNINGS), [1; 5], "a start");
+    // A quiet reload in between: what it knows of the policies hides no later change.
+    reload_tenant(&state, "alpha").await.unwrap();
+
+    std::fs::write(f.policy_file("alpha"), policy_with_a_warning("two")).unwrap();
+    let from = end();
+    reload_tenants(&state).await;
+    assert_eq!(said(&logged, from, &POLICY_WARNINGS), [1; 3], "tenants");
+    assert_eq!(said(&logged, from, &SECTION_WARNINGS), [1; 5], "tenants");
+
+    // It checks the policies with the new guard, and nothing else of a tenant.
+    std::fs::write(f.guard_file(), format!("{GUARD}// another\n")).unwrap();
+    let from = end();
+    reload_guard(&state).await.unwrap();
+    assert_eq!(said(&logged, from, &POLICY_WARNINGS), [1; 3], "guard");
+
+    std::fs::write(f.policy_file("alpha"), policy_with_a_warning("three")).unwrap();
+    let from = end();
+    crate::takeover::reload_files(&state).await.unwrap();
+    assert_eq!(said(&logged, from, &POLICY_WARNINGS), [1; 3], "a takeover");
+    assert_eq!(said(&logged, from, &SECTION_WARNINGS), [1; 5], "a takeover");
+
+    // The state for its routes, once: a second request builds nothing.
+    let from = end();
+    for _ in 0..2 {
+        tenant(&state, "alpha").await;
+    }
+    assert_eq!(said(&logged, from, &POLICY_WARNINGS), [1; 3], "a build");
 }
 
 /// A tenant's policy file that grows past `max_policy_bytes` while the tenant loads (after the

@@ -87,6 +87,14 @@ impl ScimTokens {
         }
     }
 
+    /// Whether `sha256` is the digest of an entry's token, expired or not. Compared with every
+    /// entry in constant time, with no early stop.
+    pub(crate) fn holds(&self, sha256: &[u8; 32]) -> bool {
+        self.0
+            .iter()
+            .fold(false, |hit, t| hit | ct_eq32(sha256, &t.sha256))
+    }
+
     /// No entry is the token of a credential in `admin` (`[admin] token` or an
     /// `[[admin.operators]]` entry, expired or not): a token that works for the provider must
     /// give no role, and an operator's token must not switch accounts off.
@@ -217,9 +225,9 @@ impl ConsoleScim {
             listen = %self.section.listen,
             unknown_accounts = ?self.section.unknown_accounts,
             "[admin_ui.scim] is experimental: the identity provider can end console access with \
-             SCIM calls (ADR-0045). It may change in a later release, and it was not tried with \
-             any commercial identity provider, only with calls made as RFC 7644 and the pages of \
-             two providers show them. Keep a check of your own for people who leave"
+             SCIM calls (ADR-0045). It may change in a later release. It was tried with one \
+             identity provider, authentik 2026.11.1, and with no commercial one. Keep a check of \
+             your own for people who leave"
         );
     }
 
@@ -243,7 +251,7 @@ pub(crate) fn refuse_provider_tokens(scan: &mut crate::tenancy::Scan, scim: Opti
         let taken = spec
             .operators
             .named_digests()
-            .filter(|(_, d)| tokens.0.iter().any(|t| t.sha256 == *d))
+            .filter(|(_, d)| tokens.holds(d))
             .map(|(op, _)| op)
             .min();
         if let Some(op) = taken {

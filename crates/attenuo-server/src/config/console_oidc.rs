@@ -3,7 +3,8 @@
 //!
 //! **Experimental.** The section is accepted at start, with a warning in the log. Sign-ins and
 //! sessions are kept in the server's store (schema 12), so they survive a restart and a
-//! failover. It has been tried only against the test providers of this repository.
+//! failover. It has been tried against the test providers of this repository, Keycloak 26.8.2 and
+//! authentik 2026.11.1, not against a commercial one.
 //!
 //! **Reload.** `POST /admin/operators/reload` re-reads `[[admin_ui.oidc.roles]]` (checked by
 //! [`check_roles`]) and puts the mappings in force for every live session at once. Every other

@@ -1097,6 +1097,7 @@ fn a_replaced_guard_function_is_refused_at_open() {
         "encryption_state_guard",
         "encryption_forget_guard",
         "delegated_keys_guard",
+        "cluster_in_force_entries_guard",
     ] {
         let made = schema
             .admin

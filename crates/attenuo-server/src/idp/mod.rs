@@ -384,8 +384,15 @@ impl IdpRegistry {
         self.idps.iter().map(|i| i.jwks.bound_to()).collect()
     }
 
-    /// Validate the `[[idps]]` entries and build their key caches.
+    /// Validate the `[[idps]]` entries and build their key caches. Logs each entry and its
+    /// warnings.
     pub fn from_config(idps: &[IdpConfig], our_issuer: &str) -> anyhow::Result<Self> {
+        Self::load(idps, our_issuer, false)
+    }
+
+    /// [`from_config`](Self::from_config), which logs nothing when `quiet`: the caller then
+    /// logs the warnings itself where it needs them ([`log_warnings`]).
+    pub(crate) fn load(idps: &[IdpConfig], our_issuer: &str, quiet: bool) -> anyhow::Result<Self> {
         // One client for every entry without `ca_pem_path`; an entry with one gets its own,
         // so its extra roots are trusted for its fetches and no other.
         let shared = jwks::fetch_client(FETCH_TIMEOUT, &[])?;
@@ -394,12 +401,8 @@ impl IdpRegistry {
             if cfg.issuer.is_empty() {
                 anyhow::bail!("[[idps]]: issuer must not be empty");
             }
-            if !cfg.audience.is_empty() {
-                tracing::warn!(
-                    issuer = %cfg.issuer,
-                    "[[idps]] audience is no longer used for ID tokens (SR-37); \
-                     use client_ids = {{ <agent> = \"<client id at the IdP>\" }}"
-                );
+            if !quiet {
+                log_warnings_of(None, cfg);
             }
             if out
                 .iter()
@@ -439,12 +442,6 @@ impl IdpRegistry {
                     cfg.issuer
                 );
             }
-            if let Some(warning) = ceiling_bypass_warning(cfg) {
-                tracing::warn!("{warning}");
-            }
-            if let Some(warning) = unverified_email_warning(cfg) {
-                tracing::warn!("{warning}");
-            }
             if cfg.jwks_ttl_seconds == 0 {
                 anyhow::bail!(
                     "[[idps]] `{}`: jwks_ttl_seconds must be positive",
@@ -470,7 +467,9 @@ impl IdpRegistry {
                 cfg.jwks_url.clone(),
                 Duration::from_secs(cfg.jwks_ttl_seconds),
             );
-            tracing::info!(issuer = %cfg.issuer, algs = ?cfg.allowed_algs, "trusted IdP");
+            if !quiet {
+                tracing::info!(issuer = %cfg.issuer, algs = ?cfg.allowed_algs, "trusted IdP");
+            }
             out.push(TrustedIdp {
                 config: cfg.clone(),
                 algs,
@@ -692,6 +691,32 @@ enum Purpose {
     Intake,
     /// An approval's ID token (ADR-0009): `credentials` does not apply.
     Approval,
+}
+
+/// Log the warnings of `idps`, the entries of the tenant `tenant`, which
+/// [`IdpRegistry::load`] did not log.
+pub(crate) fn log_warnings(tenant: &str, idps: &[IdpConfig]) {
+    for cfg in idps {
+        log_warnings_of(Some(tenant), cfg);
+    }
+}
+
+/// The warnings of one entry, with the tenant's name when it is given.
+fn log_warnings_of(tenant: Option<&str>, cfg: &IdpConfig) {
+    if !cfg.audience.is_empty() {
+        tracing::warn!(
+            tenant,
+            issuer = %cfg.issuer,
+            "[[idps]] audience is no longer used for ID tokens (SR-37); \
+             use client_ids = {{ <agent> = \"<client id at the IdP>\" }}"
+        );
+    }
+    if let Some(warning) = ceiling_bypass_warning(cfg) {
+        tracing::warn!(tenant, "{warning}");
+    }
+    if let Some(warning) = unverified_email_warning(cfg) {
+        tracing::warn!(tenant, "{warning}");
+    }
 }
 
 /// The start-up warning for an entry whose `[idps.id_jag_ceiling]` an agent can step around:

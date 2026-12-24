@@ -1264,3 +1264,117 @@ async fn a_tenants_reload_refuses_a_tenant_operator_with_the_providers_token() {
     assert_eq!(alpha(&h), (true, None));
     assert_eq!(whoami("scim-one").await, StatusCode::OK);
 }
+
+/// A tenant that a reload refuses keeps the operators it had. One of them whose token is the
+/// provider's by now is nobody on every listener that has the tenant's admin routes: it gets the
+/// answer of an unknown token, whether the provider's entry has expired or not,
+/// and the try is counted and logged by name. The provider's own listener goes on taking the token.
+#[tokio::test]
+async fn the_providers_token_is_no_tenant_operators_token() {
+    const TOKEN: &str = "alpha-ops-token";
+    let section = super::scim_tests::section(crate::config::UnknownAccountsRule::Refuse);
+    let h = start_with(TOKEN, Some(section)).await;
+    // No reload brings this about on one server; a takeover does on Postgres.
+    let provider_has = |entries: &[(&str, Option<i64>)]| {
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|(token, ends)| crate::config::ConsoleScimToken {
+                token_sha256: crate::operators::token_sha256_hex(token),
+                expires_at: ends.map(|s| h.state.now() + time::Duration::seconds(s)),
+            })
+            .collect();
+        let tokens = crate::console_scim::ScimTokens::from_entries(&entries).unwrap();
+        let scim = h.state.console_scim().unwrap();
+        scim.swap(Arc::new(tokens), &crate::in_force::Changing::for_tests());
+    };
+    let provider = spawn_router(crate::scim::router(h.state.clone()))
+        .await
+        .unwrap();
+    let whoami = |token: &'static str| {
+        let urls = [&h.admin, &h.main, &h.console].map(|s| s.url("/t/alpha/admin/whoami"));
+        async move {
+            let mut out = Vec::new();
+            for url in urls {
+                let r = client().get(url).bearer_auth(token).send().await.unwrap();
+                let mut headers = r.headers().clone();
+                headers.remove("date");
+                out.push((r.status(), headers, r.text().await.unwrap()));
+            }
+            out
+        }
+    };
+    let failed = || {
+        let text = h.state.metrics.render();
+        let line = "attenuo_admin_auth_failures_total{reason=\"invalid\"} ";
+        let at = text.find(line).unwrap() + line.len();
+        text[at..].lines().next().unwrap().parse::<u64>().unwrap()
+    };
+    let is_ann = |answers: Vec<(StatusCode, reqwest::header::HeaderMap, String)>| {
+        for (status, _, body) in answers {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(body.contains("\"ann\""), "{body}");
+        }
+    };
+
+    is_ann(whoami(TOKEN).await);
+    let unknown = whoami("nobodys-token").await;
+    assert!(unknown.iter().all(|(s, _, _)| *s == StatusCode::NOT_FOUND));
+    for ends in [None, Some(3_600), Some(0), Some(-3_600)] {
+        provider_has(&[("scim-one", None), (TOKEN, ends)]);
+        let before = failed();
+        let (answers, log) = super::email_tests::logged(whoami(TOKEN)).await;
+        assert_eq!(answers, unknown, "{ends:?}");
+        assert_eq!(failed(), before + 3, "{ends:?}");
+        let told: Vec<_> = log
+            .lines()
+            .filter(|l| l.contains("the token of a tenant's operator was refused"))
+            .collect();
+        assert_eq!(told.len(), 3, "{log}");
+        for line in told {
+            assert!(
+                line.contains("tenant=alpha") && line.contains("operator=ann"),
+                "{line}"
+            );
+        }
+        assert!(!log.contains(TOKEN), "{log}");
+        let digest = crate::operators::token_sha256_hex(TOKEN);
+        assert!(!log.contains(&digest), "{log}");
+    }
+
+    // The provider ends a person's access with it.
+    provider_has(&[(TOKEN, None)]);
+    let body = json!({
+        "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+        "externalId": "ext-alice", "userName": "alice", "active": true,
+    });
+    let r = client()
+        .post(provider.url("/scim/v2/Users"))
+        .bearer_auth(TOKEN)
+        .header("content-type", "application/scim+json")
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let id = r.json::<Value>().await.unwrap()["id"].clone();
+    let r = client()
+        .delete(provider.url(&format!("/scim/v2/Users/{}", id.as_str().unwrap())))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+
+    // Once the provider has another token, the operator is the tenant's again.
+    assert_eq!(whoami(TOKEN).await, unknown);
+    provider_has(&[("scim-one", None)]);
+    is_ann(whoami(TOKEN).await);
+
+    // Each such try counts against the caller's address, as with any wrong token.
+    provider_has(&[(TOKEN, None)]);
+    let mut tries = 0;
+    while whoami(TOKEN).await[0].0 != StatusCode::TOO_MANY_REQUESTS {
+        tries += 1;
+        assert!(tries < 100, "the address is never held back");
+    }
+}
