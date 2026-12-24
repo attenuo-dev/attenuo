@@ -1284,9 +1284,10 @@ pub fn each_prune_anchor_is_owed_until_it_is_shipped(f: &dyn Factory) {
     for i in 0..6 {
         log.chain_append(&a, record(i), PLAIN).unwrap();
         log.append(record(20 + i)).unwrap();
+        // Settled each time: a signer that runs behind the appends signs the newest boundary only.
+        log.chain_settle_checkpoints(&a).unwrap();
+        log.settle_checkpoints().unwrap();
     }
-    log.chain_settle_checkpoints(&a).unwrap();
-    log.settle_checkpoints().unwrap();
     let both = [TenantId::default_tenant(), a.clone()];
     let owed = || -> Vec<Vec<u64>> {
         let read = log.chains_owed(&both, &keys(&issuer)).unwrap();

@@ -1825,7 +1825,34 @@ Limits:
 - Between two runs a tenant that is served again waits up to 60 seconds, and longer when many pages do not settle: 10 seconds for each page of 256 tenants with a chain that the receiver refuses.
 - An earlier checkpoint that was not delivered is not sent: the newest covers its entries. The sink then lacks that checkpoint, as when a full queue drops one.
 
-Tests: `crates/attenuo-audit/tests/postgres/owed_to_sink.rs`, one in `crates/attenuo-audit/tests/shipped.rs`, two conformance cases, `crates/attenuo-server/src/tenancy/cluster_tests/sink_owed_tests.rs`, and tests in `sink.rs`, `sink/owed.rs` and `tests/checkpoint_sink.rs` of the server.
+Tests: `crates/attenuo-audit/tests/postgres/owed_to_sink.rs`, one in `crates/attenuo-audit/tests/shipped.rs`, two conformance cases, `crates/attenuo-server/src/tenancy/cluster_tests/sink_owed_tests.rs`, and tests in `sink.rs`, `sink/owed.rs` and `tests/checkpoint_sink.rs` of the server. Each of these mutations fails a test:
+
+| Mutation | Fails |
+|---|---|
+| The default chain is not read | `a_start_sends_the_newest_checkpoint_of_the_log` |
+| The platform chain, or the chains of tenants, are not read | `a_new_leader_ships_what_each_idle_chain_is_owed` |
+| The job runs once in a term | `a_failed_read_of_what_is_owed_is_tried_again` |
+| The first run waits for the next term, or the job is never started | `a_start_sends_the_newest_checkpoint_of_the_log` |
+| All tenants in one page; a page waits without end for the last one, or not at all; a stop waits for the receiver | `a_page_waits_for_the_last_one_but_not_without_end` |
+| A stop waits for a takeover | `a_stop_does_not_wait_for_a_takeover` |
+| A panic of a page ends the job; recording again has no time limit; an item that was delivered is not recorded again | `a_panic_ends_one_page_and_not_the_job` |
+| An item that waits is queued a second time; a waiting checkpoint does not cover an older one | `an_owed_checkpoint_already_queued_is_not_queued_again` |
+| An item delivered in the term is sent again; one of an ended term counts as delivered; a checkpoint covers an anchor; an anchor is not marked as pending, or not as delivered | `an_owed_item_delivered_in_the_term_is_recorded_again_and_not_sent` |
+| An item of an ended term is queued; one queued in an ended term counts in this one | `an_owed_item_of_an_ended_term_is_not_sent` |
+| What a new term owes goes behind what a lane holds twice | `a_new_terms_owed_items_go_before_what_a_lane_holds` |
+| The store answers a node that no longer leads | `a_deposed_node_reads_nothing_owed` |
+| A checkpoint or an anchor that does not verify is answered, of a tenant or of the default chain | `a_checkpoint_that_does_not_verify_is_never_owed` |
+| A checkpoint of an imported section is answered, by the read of a page or by the one of a chain | `an_imported_sections_checkpoint_is_never_owed` |
+| An anchor of an imported section is answered, on either store; a chain that is asked for twice is answered from the page | `imported_chains_an_imported_section_is_not_owed_to_the_sink` |
+| An anchor of an imported section costs its chain a read of its own | `an_imported_anchor_costs_no_read_of_its_own` |
+| A delivery of a later checkpoint does not count, or one with another hash does; deliveries are not looked at | `a_delivery_counts_for_its_checkpoint_and_those_before_it` |
+| An anchor not marked as shipped is passed over on Postgres | `a_chain_owes_what_no_delivery_of_it_is_recorded_for` |
+| Deliveries that cannot be told are an error | `a_delivery_that_cannot_be_told_leaves_the_checkpoint_owed` |
+| The fault of one chain ends the read, in the page or on its own | `a_chain_that_cannot_be_read_stops_no_other` |
+| SQLite answers a checkpoint or an anchor that does not verify, or looks at the newest checkpoint only | `a_sqlite_log_answers_the_newest_checkpoint_of_each_chain` |
+| SQLite answers no anchors | `chains_each_prune_anchor_is_owed_until_it_is_shipped` |
+
+Two looks at the tenants in force, before and after the push, stand behind the choice of the tenants of a page. Each of the three can go alone and no test fails, since the other two do its work. With both looks gone, `a_tenant_turned_off_meanwhile_keeps_no_lane` fails. The term an item is marked with is the one the queue serves, which the push checks first, so to mark it with the queue's own term changes nothing either.
 
 ## 5. Schema numbers and order
 
