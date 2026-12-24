@@ -103,11 +103,8 @@ impl std::error::Error for KeyNotRead {}
 /// wrong `address`, a certificate that the configured CA does not cover and a redirect look
 /// from here as an outage or a standby does.
 ///
-/// The other way round, Vault's `412` (a node that is not up to date yet), `472` and `473` (a
-/// standby that does not serve) read as an answer that is not what was asked for
-/// ([`SignerErrorKind::BadResponse`]), so they are false here though they may pass. The kind is
-/// the signer's own, which also decides whether a start and a signature ask Vault again and what
-/// they say, so it is not changed for this.
+/// Vault's `412` (a node that is not up to date yet), `472` and `473` (a standby that does not
+/// serve) count as such a service too ([`SignerErrorKind::Unavailable`]).
 pub(crate) fn may_pass(e: &anyhow::Error) -> bool {
     let kind = if let Some(read) = e.downcast_ref::<KeyNotRead>() {
         read.kind

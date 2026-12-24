@@ -488,6 +488,38 @@ fn the_names_and_values_of_a_broker_are_checked() {
     }
 }
 
+/// Each entry has places for requests of its own, so their number is limited.
+#[test]
+fn a_file_has_at_most_32_brokers() {
+    let s = Setup::new();
+    let entries = |n: usize| -> String {
+        let one = |i| OTHER_BROKER.replace("name = \"other\"", &format!("name = \"b{i}\""));
+        (0..n).map(one).collect()
+    };
+    s.passes(&[("", &entries(31))]);
+    s.refused_with(
+        &[("", &entries(32))],
+        "there are 33 entries, and the most is 32",
+    );
+}
+
+/// Each upstream of this kind has metric series of its own, so their number is limited. Those of
+/// other kinds do not count.
+#[test]
+fn a_file_has_at_most_128_upstreams_with_a_users_token() {
+    let s = Setup::new();
+    let entries = |n: usize| -> String {
+        let one = |i| WIKI.replace("wiki", &format!("wiki-{i}"));
+        (0..n).map(one).collect()
+    };
+    let other = "\n[[upstreams]]\nname = \"plain\"\nurl = \"https://plain.test/mcp\"\n";
+    s.passes(&[("", &(entries(127) + other))]);
+    s.refused_with(
+        &[("", &entries(128))],
+        "129 entries have a credential of kind = \"user_exchange\", and the most is 128",
+    );
+}
+
 /// The statement's `aud` and attenuo's client id are never what a token of attenuo has as its
 /// `aud`, in any spelling.
 #[test]

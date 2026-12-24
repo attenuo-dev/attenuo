@@ -1941,9 +1941,7 @@ impl TenancyAtStart {
     ///
     /// # Errors
     ///
-    /// As above; an upstream called with the user's own token
-    /// (`Config::refuse_user_credentials_with_tenancy`); a tenants directory that cannot be
-    /// read; a guard that does not validate against the default tenant's schema, or a default
+    /// As above; a tenants directory that cannot be read; a guard that does not validate against the default tenant's schema, or a default
     /// set that breaks a bound. No store is open yet, so a config refused here leaves the
     /// store as it was.
     pub(crate) fn prepare(
@@ -1953,7 +1951,6 @@ impl TenancyAtStart {
         default_keys: &IssuerKeys,
         now: OffsetDateTime,
     ) -> anyhow::Result<Self> {
-        config.refuse_user_credentials_with_tenancy()?;
         // Every `[[admin.operators]]` entry must have a scope with tenancy on (ADR-0039
         // section 4): an entry with neither `scope` nor `tenant` refuses the start, so nobody
         // keeps platform rights by accident. `[admin] token` becomes the platform's admin and

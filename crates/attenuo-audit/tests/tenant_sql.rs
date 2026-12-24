@@ -140,6 +140,28 @@ const NO_TENANT: &[(&str, &str, &str)] = &[
         "`attenuo audit compact`: the same copy, for a table read with its rowid",
     ),
     (
+        "attenuo-audit/src/sqlite/backup.rs",
+        "SELECT {column} FROM {table} WHERE {} AND seq = ?2",
+        "`attenuo audit backup`: one value at a seq of one chain; the filter put in is \
+         `tenant = ?1` for a tenant's chain (`ChainRows::own`), and the default chain's tables \
+         have no such column",
+    ),
+    (
+        "attenuo-audit/src/sqlite/backup.rs",
+        "SELECT COALESCE(MAX(seq), 0) FROM {} WHERE {}",
+        "`attenuo audit backup`: the head of one chain, with the same filter",
+    ),
+    (
+        "attenuo-audit/src/sqlite/backup.rs",
+        "SELECT through_seq, through_hash, prune_seq, prune_entry_hash, previous_through_seq",
+        "`attenuo audit backup`: the prune anchors of one chain, with the same filter",
+    ),
+    (
+        "attenuo-audit/src/sqlite/backup.rs",
+        "SELECT seq, head_hash FROM {} WHERE {} AND seq >= ?2",
+        "`attenuo audit backup`: the checkpoints of one chain, with the same filter",
+    ),
+    (
         "attenuo-audit/src/sqlite/import_source.rs",
         "SELECT EXISTS (SELECT 1 FROM {})",
         "`attenuo store import`: the check that a file with no tenancy marker holds no row \

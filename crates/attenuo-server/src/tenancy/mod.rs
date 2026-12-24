@@ -48,6 +48,7 @@ pub(crate) mod readiness;
 pub(crate) mod routes;
 pub(crate) mod runtime;
 pub mod spec;
+pub(crate) mod user_tokens;
 pub(crate) mod workers;
 
 use std::collections::BTreeMap;
@@ -800,7 +801,9 @@ pub(crate) fn before_keys_in_force(hook: StateHook) {
 /// tenants in force no longer serve (removed or disabled), after that set changed; a replay
 /// part goes once none of its proofs is live ([`crate::dpop::Dpop::drop_replay_parts_except`]).
 /// A tenant still served keeps them, rebuilt or not, so a reload resets no count. And bring
-/// each tenant's notifiers and export sinks in line with the set ([`workers::reconcile`]).
+/// each tenant's notifiers and export sinks in line with the set ([`workers::reconcile`]), and
+/// its users' tokens for its upstreams ([`user_tokens`]): one got with settings that are no
+/// longer in force is not sent from here on.
 ///
 /// A request still in flight for such a tenant cannot make them again after this: the tables
 /// and the cache ask [`crate::tenant::TenantRegistry::served_check`] under their own lock
@@ -824,11 +827,16 @@ pub(crate) fn forget_unserved(state: &crate::state::AppState) {
         hook();
     }
     let served = |name: &str| serves(&others, name);
+    let closed_tokens = state.tenants().follow_user_tokens(&state.metrics);
     state.limits.retain_tenants(&served);
     state.dpop.drop_replay_parts_except(&served, state.now());
     state.serve_tenant_shares(&others, &mut last_oversubscribed);
     // Each tenant's notifiers and export sinks follow the same set (plan PR 12).
     workers::reconcile(state, &others);
+    // The tokens of a tenant with many users take a while to drop, and no other change of the
+    // tenants waits for it.
+    drop(last_oversubscribed);
+    drop(closed_tokens);
 }
 
 /// [`forget_unserved`]'s reconcile of the workers of the tenants `only` names, alone, under

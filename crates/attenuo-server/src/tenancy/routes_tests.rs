@@ -209,6 +209,23 @@ fn mint_root_with(
     user_issuer: &str,
     caps: CapabilitySet,
 ) -> (String, LeaseId) {
+    let user = OriginatingUser {
+        subject: "alice".into(),
+        issuer: user_issuer.into(),
+        authenticated_at: state.now(),
+        attributes: Default::default(),
+    };
+    mint_root_for(state, t, cnf, user, caps)
+}
+
+/// [`mint_root_with`], for `user`.
+fn mint_root_for(
+    state: &AppState,
+    t: &TenantState,
+    cnf: Option<attenuo_token::dpop::Confirmation>,
+    user: OriginatingUser,
+    caps: CapabilitySet,
+) -> (String, LeaseId) {
     let now = state.now();
     let keys = t.keys();
     let binding = crate::cert_binding::Binding::of(cnf.as_ref());
@@ -218,19 +235,7 @@ fn mint_root_with(
     };
     let issued = keys
         .issuer
-        .issue_root_with(
-            OriginatingUser {
-                subject: "alice".into(),
-                issuer: user_issuer.into(),
-                authenticated_at: now,
-                attributes: Default::default(),
-            },
-            AgentId::new("planner"),
-            caps,
-            None,
-            now,
-            &options,
-        )
+        .issue_root_with(user, AgentId::new("planner"), caps, None, now, &options)
         .unwrap();
     let unit = attenuo_audit::RecordedChanges::begin_change(&*t.stores.recorded);
     crate::routes::register_issued(

@@ -312,6 +312,33 @@ fn the_first_start_finishes_turning_tenancy_on() {
     assert_eq!(f.written().3, 1);
 }
 
+/// A store the first start finished is a whole one to the commands that read it offline: a
+/// backup of it is consistent and it compacts, with the platform chain walked in both.
+#[test]
+fn an_enabled_store_is_backed_up_and_compacted() {
+    let (f, _) = Fixture::new().pending();
+    drop(f.start().unwrap());
+    let copy = attenuo_audit::backup(&f.db(), &f.root.join("copy.sqlite")).unwrap();
+    assert!(copy.consistent(), "{copy:?}");
+    let chains = |s: &attenuo_audit::CompactState| -> Vec<(String, bool)> {
+        s.tenant_chains
+            .iter()
+            .map(|c| (c.tenant.clone(), c.chain.ok))
+            .collect()
+    };
+    let platform = [("platform".to_owned(), true)];
+    assert_eq!(chains(&copy.state), platform);
+    let options = attenuo_audit::CompactOptions::default();
+    let report = attenuo_audit::compact(&f.db(), options).unwrap();
+    assert_eq!(chains(&report.before), platform);
+    assert_eq!(
+        Some(&report.before.tenant_chains),
+        report.after.as_ref().map(|a| &a.tenant_chains)
+    );
+    // And a start goes on from it.
+    drop(f.start().unwrap());
+}
+
 /// A stop between the steps (made by a test hook, as a crash would stop it): the start
 /// refuses, and the next start finishes with the key the first made and each record once.
 #[test]
@@ -3168,8 +3195,8 @@ async fn a_record_before_which_the_keys_may_be_read_later_may_be_tried_again() {
 }
 
 /// A retire that needs the tenant's own keys to judge its import, with the keys in Vault:
-/// `503` while Vault does not serve them, and `500` for what Vault refuses until someone
-/// changes it. Nothing is written in the chain either way.
+/// `503` while Vault does not serve them, or a node of it cannot serve yet, and `500` for what
+/// Vault refuses until someone changes it. Nothing is written in the chain either way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_retire_says_to_try_again_only_when_vault_may_answer_later() {
     use crate::tenancy::names_tests::{Reply, Transit};
@@ -3187,7 +3214,9 @@ async fn a_retire_says_to_try_again_only_when_vault_may_answer_later() {
     state.set_tenancy_for_tests(vault.unwrap());
     let state = std::sync::Arc::new(state);
     let rows = chain_rows(&f, "gamma");
-    for (answer, status) in [(503, 503), (429, 503), (403, 500), (404, 500)] {
+    let later = [503, 429, 412, 472, 473].map(|answer| (answer, 503));
+    let refused = [403, 404].map(|answer| (answer, 500));
+    for (answer, status) in later.into_iter().chain(refused) {
         let said = Reply::Text(answer, "{}".to_owned());
         transit.say(said.clone(), said);
         let refused = crate::tenancy::names::retire(
@@ -3731,12 +3760,12 @@ fn a_config_fault_leaves_a_pending_store_as_it_was() {
     type Fault = fn(&mut Config, &std::path::Path);
     let faults: [(&str, &str, Fault); 6] = [
         (
-            "an upstream credential of the user's own",
-            "[[idps]] user_key_claim is not available yet with tenants",
+            "a user key claim that no token carries",
+            "[[idps]] `https://idp.test`: user_key_claim = \"oid\" needs \"oid\"",
             |c, _| {
                 c.idps.push(
                     serde_json::from_value(serde_json::json!({
-                        "issuer": "https://idp.test", "user_key_claim": "sub"
+                        "issuer": "https://idp.test", "user_key_claim": "oid"
                     }))
                     .unwrap(),
                 );

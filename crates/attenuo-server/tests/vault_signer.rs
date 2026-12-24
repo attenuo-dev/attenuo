@@ -445,6 +445,92 @@ async fn vault_down_mints_nothing_fails_fast_and_the_server_recovers() {
     assert_eq!(ready["checks"]["signer"], "ok", "{ready}");
 }
 
+/// The statuses of a node that cannot serve a request yet, each with words of the hint that
+/// says what it means.
+const NOT_YET: [(u16, &str); 3] = [
+    (412, "does not yet have the data"),
+    (472, "disaster recovery secondary"),
+    (473, "performance standby"),
+];
+
+/// One answer of 412, 472 or 473 is asked again, and the signature succeeds.
+#[tokio::test]
+async fn a_node_that_cannot_serve_yet_is_asked_again() {
+    // No checkpoint in the background, so that the counts are of the tokens alone.
+    let vault = FakeVault::start(MOUNT, KEY);
+    let opts = Opts {
+        checkpoint_every: 0,
+        ..Opts::of(&vault)
+    };
+    let h = Harness::start_opts(vault, &opts).await;
+    for (status, _) in NOT_YET {
+        let signs = h.signs();
+        h.vault.set_mode(Mode::FailSigns(1, status));
+        let token = h.token().await;
+        verify_jws(&token, h.vault.public_key(1));
+        // The refused one, then both signatures of a root token.
+        assert_eq!(h.signs(), signs + 3, "{status}");
+    }
+    assert_eq!(h.fail_fast(), 0);
+    assert_eq!(h.metric("unavailable"), 0);
+}
+
+/// A node that goes on answering so: `503 signer_unavailable` after every attempt, and the
+/// fail-fast window opens and closes as for a Vault that is down.
+#[tokio::test]
+async fn a_node_that_never_serves_refuses_and_opens_the_window() {
+    let vault = FakeVault::start(MOUNT, KEY);
+    let opts = Opts {
+        checkpoint_every: 0,
+        ..Opts::of(&vault)
+    };
+    let h = Harness::start_opts(vault, &opts).await;
+    for (i, (status, _)) in (0..).zip(NOT_YET) {
+        h.vault.set_mode(Mode::Status(status));
+        let (signs, fast) = (h.signs(), h.fail_fast());
+        let (code, v) = h.mint().await;
+        assert_signer_unavailable(code, &v);
+        assert_eq!(h.signs(), signs + 2, "{status}: two attempts");
+        assert_eq!(h.metric("unavailable"), i + 1, "{status}");
+        assert_eq!(h.metric("bad_response"), 0, "{status}");
+        let (code, v) = h.mint().await;
+        assert_signer_unavailable(code, &v);
+        assert_eq!(h.signs(), signs + 2, "{status}: not asked in the window");
+        assert_eq!(h.fail_fast(), fast + 1, "{status}");
+
+        h.vault.set_mode(Mode::Normal);
+        std::thread::sleep(PAST_FAIL_FAST);
+        h.token().await;
+        h.token().await;
+        let (_, ready) = h.get("/readyz").await;
+        assert_eq!(ready["checks"]["signer_token"], "ok", "{status}: {ready}");
+    }
+}
+
+/// A start against such a node reads the key `max_attempts` times and then fails, with the
+/// status and what it means.
+#[tokio::test]
+async fn a_start_against_a_node_that_cannot_serve_names_the_status() {
+    for (status, means) in NOT_YET {
+        let vault = FakeVault::start(MOUNT, KEY);
+        let dir = tempfile::tempdir().unwrap();
+        write_secret(
+            &dir.path().join("vault-token"),
+            &format!("{}\n", vault.token()),
+        );
+        let admin = fake_vault::random_token();
+        let path = write_config(dir.path(), &admin, &Opts::of(&vault));
+        let cfg = Config::load(&path).unwrap();
+        vault.set_mode(Mode::Status(status));
+        let e = attenuo_server::build(&cfg).map(drop).unwrap_err();
+        let text = format!("{e:#}");
+        assert!(text.contains(&format!("HTTP {status}")), "{text}");
+        assert!(text.contains(means), "{text}");
+        assert!(!text.contains(&vault.token()), "{text}");
+        assert_eq!(vault.reads.load(Ordering::SeqCst), 2, "{status}");
+    }
+}
+
 /// The three `/readyz` checks of the signer: `signer`, `signer_audit`, `signer_token`.
 async fn signer_checks(h: &Harness) -> [String; 3] {
     let (status, v) = h.get("/readyz").await;
