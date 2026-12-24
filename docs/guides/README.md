@@ -22,10 +22,13 @@ Task-oriented guides for people who want to run attenuo or build on it. They des
 | [Postgres durability](postgres-durability.md) | The experimental Postgres store: the replication mode, the Postgres settings, what each replication warning means, the rollback reference and checks, and what to do when a rollback is detected |
 | [Moving from SQLite to Postgres](migrate-sqlite-to-postgres.md) | The experimental Postgres store: make the schema, rehearse and measure the copy, import a stopped server's SQLite file (`attenuo store import`), what to check, how to go back to SQLite, and what is not carried over |
 | [Upgrading](upgrading.md) | Know what versions promise before 1.0, how the database is migrated, why there is no downgrade and no rolling upgrade, and what to check before and after |
+| [Turning tenancy on](turning-tenancy-on.md) | Not in this release. Plan how a server or a Postgres cluster that is in use will serve several tenants: the order of the steps, what each refusal means, how long a start takes, and the known limits |
+| [Importing a tenant](importing-a-tenant.md) | Not in this release. Plan how the history of another single-tenant server will be brought in as a tenant: `attenuo tenant import`, its refusal codes, and the config lines every node needs |
 | [Kubernetes hardening](kubernetes-hardening.md) | See what the Helm chart locks down by default, what to add (NetworkPolicy, digest pinning, Pod Security), why it runs one replica on SQLite, and what changes on Postgres |
 | [Capacity](capacity.md) | Size the server: decisions per second, latency, database growth per million audit entries, memory, measured on one machine |
 | [Admin console](admin-console.md) | Look at the audit log, a decision, a lease tree, the loaded policies and the chain's signatures in a browser; revoke or reload from it if you allow writes |
 | [Console sign-in when your company only has SAML](console-saml-bridge.md) | Let operators sign in to the console through a SAML-only identity provider, with Keycloak as a bridge |
+| [End console access from your identity provider](console-scim.md) | Let your identity provider end the console sessions of a person who leaves, over SCIM. Setup pages for [Okta](console-scim/okta.md), [Microsoft Entra ID](console-scim/entra-id.md) and [another provider](console-scim/other-provider.md) |
 
 Suggested order: Getting started, then Identity providers and Integrating MCP clients, then Deploying.
 

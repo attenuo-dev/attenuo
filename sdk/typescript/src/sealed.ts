@@ -1,11 +1,11 @@
 /**
  * Sealed entries of an audit export, as they are read without the key (ADR-0040 section 2). It
  * follows the Rust `seal::RecordEnvelope::parse` and `sealed_log`: which `record` is an envelope,
- * and which clear records may follow a sealed one.
+ * which clear records may stand in a sealed log, and from which record on a log is sealed.
  */
 
 import { canonicalize, type JsonValue } from "./jcs.js";
-import { b64urlStrict } from "./token.js";
+import { b64urlStrict } from "./b64.js";
 
 type Obj = { [key: string]: JsonValue };
 
@@ -13,7 +13,15 @@ type Obj = { [key: string]: JsonValue };
 export const ENTRY_HASH_SEALED_VERSION = "attenuo-audit-entry-v3";
 
 const SEALED_RECORD = "attenuo-sealed-record-v1";
+const ENABLE_TOOL = "encryption.enable";
+/** The tools of the record of a key taken into use. */
 const KEY_RECORD_TOOLS = ["encryption.dek_created", "encryption.index_key_created"];
+/** The tools of the records about an outage of the keys, which have the form of a key record. */
+const KEY_STATE_TOOLS = [
+  "encryption.key_unreachable",
+  "encryption.key_withdrawn",
+  "encryption.key_restored",
+];
 const KEY_UNAVAILABLE_REASON = "encryption_key_unavailable";
 const REVOKE_TOOL = "admin.lease.revoke";
 const KINDS = [
@@ -52,6 +60,7 @@ const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const BACKEND = /^[a-z0-9-]{1,32}$/;
 const NODE = /^[!-~]{1,64}\/[0-9a-f]{32}$/;
 const ADMIN = /^urn:attenuo:admin(?::[A-Za-z0-9._:-]{1,256})?$/;
+const OPERATOR = /^urn:attenuo:admin:[a-z0-9._-]{1,64}$/;
 const TIME =
   /^(\d{4})-(\d{2})-(\d{2})T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{0,8}[1-9])?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
 
@@ -106,6 +115,7 @@ export function envelopeProblem(
 
 /** Whether member `name` of `o` is an unsigned integer that was written as one. */
 type UintAt = (o: Obj, name: string) => boolean;
+type Sha256Hex = (text: string) => Promise<string>;
 
 /** A key record's `encryption` member has every member a key's record has, each of its form. */
 function isKeyInfo(v: JsonValue | undefined, uintAt: UintAt): v is Obj {
@@ -132,22 +142,14 @@ function isKeyInfo(v: JsonValue | undefined, uintAt: UintAt): v is Obj {
 }
 
 /**
- * Whether the clear `record` may follow a sealed entry: the record of a data key or an index key
- * taken into use, or a denial or an operator's lease revocation recorded while the key was
- * unavailable, each member for member. Its `tenant` is not looked at here. `sha256Hex` hashes a
- * text; `uintAt` says whether a member was written as an unsigned integer (not `1.0`).
+ * The members every clear record has that this module makes again, with the id and the time of
+ * `record` and the rest empty; undefined when no such record can be `record`.
  */
-export async function mayFollowSealed(
-  record: Obj,
-  sha256Hex: (text: string) => Promise<string>,
-  uintAt: UintAt,
-): Promise<boolean> {
-  const { id, at, kind, tool, chain_id: chainId, leases, encryption } = record;
-  const subject = record.originating_subject;
-  if (!isStr(id) || !UUID.test(id) || !isStr(at) || !isTime(at)) return false;
-  if (!uintAt(record, "chain_depth")) return false;
-  const byAdmin = isStr(subject) && ADMIN.test(subject);
-  let want: Obj = {
+function plainStart(record: Obj, uintAt: UintAt): Obj | undefined {
+  const { id, at } = record;
+  if (!isStr(id) || !UUID.test(id) || !isStr(at) || !isTime(at)) return undefined;
+  if (!uintAt(record, "chain_depth")) return undefined;
+  return {
     id,
     at,
     agents: [],
@@ -159,22 +161,48 @@ export async function mayFollowSealed(
     arguments_digest: "",
     originating_subject: "",
   };
+}
+
+/** The members of an allowed admin record of the server with `tool`. */
+const adminAction = async (
+  tool: string,
+  subject: string,
+  argumentsDigest: string,
+  sha256Hex: Sha256Hex,
+): Promise<Obj> => ({
+  kind: "admin",
+  decision: "allow",
+  reason: "admin_action",
+  originating_subject: subject,
+  server: "attenuo",
+  tool,
+  chain_digest: await sha256Hex("null"),
+  arguments_digest: argumentsDigest,
+});
+
+/**
+ * Whether the clear `record` may stand in a sealed log: the record of a data key or an index key
+ * taken into use, one of the three about an outage of the keys, or a denial or an operator's lease
+ * revocation recorded while the key was unavailable, each member for member. Its `tenant` is not
+ * looked at here. `sha256Hex` hashes a text; `uintAt` says whether a member was written as an
+ * unsigned integer (not `1.0`).
+ */
+export async function mayFollowSealed(
+  record: Obj,
+  sha256Hex: Sha256Hex,
+  uintAt: UintAt,
+): Promise<boolean> {
+  const { kind, tool, chain_id: chainId, leases, encryption } = record;
+  const subject = record.originating_subject;
+  let want = plainStart(record, uintAt);
+  if (want === undefined) return false;
+  const byAdmin = isStr(subject) && ADMIN.test(subject);
   if (encryption !== undefined) {
-    if (!isKeyInfo(encryption, uintAt) || !byAdmin || !KEY_RECORD_TOOLS.includes(tool as string)) {
-      return false;
-    }
-    want = {
-      ...want,
-      kind: "admin",
-      decision: "allow",
-      reason: "admin_action",
-      originating_subject: subject,
-      server: "attenuo",
-      tool: tool as string,
-      chain_digest: await sha256Hex("null"),
-      arguments_digest: await sha256Hex(canonicalize(encryption)),
-      encryption,
-    };
+    const known = [...KEY_RECORD_TOOLS, ...KEY_STATE_TOOLS].includes(tool as string);
+    if (!isKeyInfo(encryption, uintAt) || !byAdmin || !known) return false;
+    const digest = await sha256Hex(canonicalize(encryption));
+    const action = await adminAction(tool as string, subject, digest, sha256Hex);
+    want = { ...want, ...action, encryption };
   } else {
     if (!isStrings(leases)) return false;
     want.leases = leases;
@@ -200,4 +228,34 @@ export async function mayFollowSealed(
   }
   if (Object.hasOwn(record, "tenant")) want.tenant = record.tenant as JsonValue;
   return canonicalize(record) === canonicalize(want);
+}
+
+/**
+ * Whether `record` says that the encryption of its log was turned on, member for member but for the
+ * digest of its arguments. Only the default chain has such a record.
+ */
+async function isEnableRecord(record: Obj, sha256Hex: Sha256Hex, uintAt: UintAt): Promise<boolean> {
+  const { originating_subject: subject, arguments_digest: digest } = record;
+  const start = plainStart(record, uintAt);
+  if (start === undefined || !isStr(subject) || !OPERATOR.test(subject) || !isStr(digest)) {
+    return false;
+  }
+  const want = { ...start, ...(await adminAction(ENABLE_TOOL, subject, digest, sha256Hex)) };
+  return canonicalize(record) === canonicalize(want);
+}
+
+/**
+ * Whether a log is sealed from `record` on, so that no clear record may come after it but the ones
+ * `mayFollowSealed` takes: it is sealed, or a clear record that a log has only since its encryption
+ * was turned on: the record of that, or of a key taken into use.
+ */
+export async function endsClearRecords(
+  record: Obj,
+  sha256Hex: Sha256Hex,
+  uintAt: UintAt,
+): Promise<boolean> {
+  if (isSealed(record)) return true;
+  if (record.tool === ENABLE_TOOL) return isEnableRecord(record, sha256Hex, uintAt);
+  const ofKey = KEY_RECORD_TOOLS.includes(record.tool as string);
+  return ofKey && (await mayFollowSealed(record, sha256Hex, uintAt));
 }

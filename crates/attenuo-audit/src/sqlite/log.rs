@@ -275,8 +275,10 @@ impl Checkpointing {
 pub const MAX_BATCH: usize = 256;
 
 pub use crate::chain_engine::{
-    checkpoint_slack, ordinary_tail_limit, slack_eligible, slack_tail_limit, CHECKPOINT_SLACK_MAX,
-    PROMOTE_NO_DRIFT, PROMOTE_TOOL, SIGNING_BUDGET, SLACK_TOOLS,
+    checkpoint_slack, ordinary_tail_limit, slack_eligible, slack_tail_limit,
+    ACCOUNT_DEACTIVATE_TOOL, ACCOUNT_DELETE_TOOL, ACCOUNT_REFUSED_CALL, CHECKPOINT_SLACK_MAX,
+    GROUP_CHANGE_TOOL, GROUP_DELETE_TOOL, PROMOTE_NO_DRIFT, PROMOTE_TOOL, SIGNING_BUDGET,
+    SLACK_TOOLS,
 };
 
 /// Default of [`SqliteAudit::with_append_limits`]'s queue: appends that may wait for the
@@ -2567,6 +2569,10 @@ impl AuditLog for SqliteAudit {
         })
     }
 
+    fn seals_records(&self) -> bool {
+        self.inner.sealing.seals(&ChainRef::default_chain())
+    }
+
     fn range_filtered(
         &self,
         from_seq: u64,
@@ -2611,6 +2617,7 @@ impl AuditLog for SqliteAudit {
              AND (?9 IS NULL OR server IN (SELECT value FROM json_each(?9))) \
              AND (?10 IS NULL OR tool IN (SELECT value FROM json_each(?10))) \
              AND (?11 IS NULL OR chain_id = ?11) \
+             AND (?15 IS NULL OR arguments_digest = ?15) \
              AND (?12 IS NULL OR julianday(at) >= julianday(?12) - 1.0 / 86400) \
              AND (?13 IS NULL OR julianday(at) <= julianday(?13) + 1.0 / 86400) \
              AND {RETAINED} \
@@ -2658,6 +2665,7 @@ impl AuditLog for SqliteAudit {
                         &since,
                         &until,
                         &batch,
+                        &filter.arguments_digest,
                     ],
                 )?
             };

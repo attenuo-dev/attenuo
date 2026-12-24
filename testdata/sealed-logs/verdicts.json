@@ -604,6 +604,357 @@
     {
       "allow_unsigned_tail": false,
       "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "enabled.jsonl",
+      "name": "a log with its encryption turned on, and an outage",
+      "or_break": false,
+      "replace": [],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 3,
+        "entries": 11,
+        "first_bad_seq": null,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 11,
+        "last_signed_seq": 11,
+        "ok": true,
+        "outside_range": 0,
+        "pruned_through": null,
+        "sealed_entries": 2,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "clear-after-enable.jsonl",
+      "name": "a clear record after encryption was turned on",
+      "or_break": false,
+      "replace": [],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 2,
+        "entries": 3,
+        "first_bad_seq": 3,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 3,
+        "last_signed_seq": 2,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "clear-after-data-key-record.jsonl",
+      "name": "a clear record after a data key's record",
+      "or_break": false,
+      "replace": [],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 2,
+        "entries": 4,
+        "first_bad_seq": 4,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 4,
+        "last_signed_seq": 2,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 1,
+        "unsigned_tail_rejected": true
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "clear-after-index-key-record.jsonl",
+      "name": "a clear record after an index key's record",
+      "or_break": false,
+      "replace": [],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 2,
+        "entries": 3,
+        "first_bad_seq": 3,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 3,
+        "last_signed_seq": 2,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": null,
+      "file": "tenant-clear-after-key-record.jsonl",
+      "name": "a tenant's clear record after a key's record",
+      "or_break": false,
+      "replace": [],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 1,
+        "entries": 2,
+        "first_bad_seq": 2,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 2,
+        "last_signed_seq": null,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 1,
+        "unsigned_tail_rejected": true
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "clear-after-outage-records.jsonl",
+      "name": "a clear record after records about an outage alone",
+      "or_break": false,
+      "replace": [],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 2,
+        "entries": 5,
+        "first_bad_seq": null,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 5,
+        "last_signed_seq": 5,
+        "ok": true,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "enabled-twice.jsonl",
+      "name": "encryption turned on twice",
+      "or_break": false,
+      "replace": [],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 2,
+        "entries": 3,
+        "first_bad_seq": 3,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 3,
+        "last_signed_seq": 2,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "enable-record-changed.jsonl",
+      "name": "a clear record after an enabling record with a session",
+      "or_break": false,
+      "replace": [],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 2,
+        "entries": 3,
+        "first_bad_seq": null,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 3,
+        "last_signed_seq": 3,
+        "ok": true,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "enabled-archive.jsonl",
+      "name": "an archive that ends as encryption was turned on",
+      "or_break": false,
+      "replace": [],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 2,
+        "entries": 2,
+        "first_bad_seq": null,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 2,
+        "last_signed_seq": 2,
+        "ok": true,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "enabled-pruned.jsonl",
+      "name": "a log pruned through that record",
+      "or_break": false,
+      "replace": [],
+      "report": {
+        "anchors": 1,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 1,
+        "entries": 4,
+        "first_bad_seq": null,
+        "first_seq": 3,
+        "from_anchor": true,
+        "from_genesis": false,
+        "last_seq": 6,
+        "last_signed_seq": 6,
+        "ok": true,
+        "outside_range": 0,
+        "pruned_through": 2,
+        "sealed_entries": 1,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "enabled-pruned-then-clear.jsonl",
+      "name": "a log pruned through that record, with a clear record first",
+      "or_break": false,
+      "replace": [],
+      "report": {
+        "anchors": 1,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 1,
+        "entries": 4,
+        "first_bad_seq": null,
+        "first_seq": 3,
+        "from_anchor": true,
+        "from_genesis": false,
+        "last_seq": 6,
+        "last_signed_seq": 6,
+        "ok": true,
+        "outside_range": 0,
+        "pruned_through": 2,
+        "sealed_entries": 1,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "enabled-pruned-then-clear-after-a-key.jsonl",
+      "name": "a log pruned through that record, with a clear record after a key's",
+      "or_break": false,
+      "replace": [],
+      "report": {
+        "anchors": 1,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 1,
+        "entries": 2,
+        "first_bad_seq": 4,
+        "first_seq": 3,
+        "from_anchor": true,
+        "from_genesis": false,
+        "last_seq": 6,
+        "last_signed_seq": null,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": 2,
+        "truncated": false,
+        "unsigned_tail": 1,
+        "unsigned_tail_rejected": true
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
       "drop_lines": [
         7
       ],
@@ -2282,6 +2633,352 @@
           "first_bad_seq": null,
           "ok": true
         },
+        {
+          "first_bad_seq": null,
+          "ok": true
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true
+        }
+      ]
+    },
+    {
+      "files": [
+        {
+          "drop_lines": [
+            4,
+            6
+          ],
+          "file": "clear-after-enable.jsonl",
+          "replace": [
+            [
+              "\"to\":3",
+              "\"to\":2"
+            ]
+          ]
+        },
+        {
+          "drop_lines": [
+            2,
+            3,
+            5
+          ],
+          "file": "clear-after-enable.jsonl",
+          "replace": [
+            [
+              "\"from\":1",
+              "\"from\":3"
+            ]
+          ]
+        }
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 3 is in the clear"
+        }
+      ],
+      "name": "encryption turned on in an earlier file, a clear record in a later one",
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true
+        }
+      ]
+    },
+    {
+      "files": [
+        {
+          "drop_lines": [
+            4,
+            5,
+            7
+          ],
+          "file": "clear-after-data-key-record.jsonl",
+          "replace": [
+            [
+              "\"to\":4",
+              "\"to\":2"
+            ]
+          ]
+        },
+        {
+          "drop_lines": [
+            2,
+            3,
+            6
+          ],
+          "file": "clear-after-data-key-record.jsonl",
+          "replace": [
+            [
+              "\"from\":1",
+              "\"from\":3"
+            ]
+          ]
+        }
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 4 is in the clear"
+        }
+      ],
+      "name": "a data key's record in an earlier file, a clear record in a later one",
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true
+        }
+      ]
+    },
+    {
+      "files": [
+        {
+          "drop_lines": [
+            4,
+            6
+          ],
+          "file": "clear-after-index-key-record.jsonl",
+          "replace": [
+            [
+              "\"to\":3",
+              "\"to\":2"
+            ]
+          ]
+        },
+        {
+          "drop_lines": [
+            2,
+            3,
+            5
+          ],
+          "file": "clear-after-index-key-record.jsonl",
+          "replace": [
+            [
+              "\"from\":1",
+              "\"from\":3"
+            ]
+          ]
+        }
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 3 is in the clear"
+        }
+      ],
+      "name": "an index key's record in an earlier file, a clear record in a later one",
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true
+        }
+      ]
+    },
+    {
+      "files": [
+        {
+          "drop_lines": [
+            6,
+            8
+          ],
+          "file": "clear-after-outage-records.jsonl",
+          "replace": [
+            [
+              "\"to\":5",
+              "\"to\":4"
+            ]
+          ]
+        },
+        {
+          "drop_lines": [
+            2,
+            3,
+            4,
+            5,
+            7
+          ],
+          "file": "clear-after-outage-records.jsonl",
+          "replace": [
+            [
+              "\"from\":1",
+              "\"from\":5"
+            ]
+          ]
+        }
+      ],
+      "links": [],
+      "name": "records about an outage in an earlier file, a clear record in a later one",
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true
+        }
+      ]
+    },
+    {
+      "files": [
+        {
+          "drop_lines": [
+            4,
+            6
+          ],
+          "file": "enable-record-changed.jsonl",
+          "replace": [
+            [
+              "\"to\":3",
+              "\"to\":2"
+            ]
+          ]
+        },
+        {
+          "drop_lines": [
+            2,
+            3,
+            5
+          ],
+          "file": "enable-record-changed.jsonl",
+          "replace": [
+            [
+              "\"from\":1",
+              "\"from\":3"
+            ]
+          ]
+        }
+      ],
+      "links": [],
+      "name": "an enabling record with a session in an earlier file, a clear record in a later one",
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true
+        }
+      ]
+    },
+    {
+      "files": [
+        {
+          "drop_lines": [
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            14,
+            15
+          ],
+          "file": "enabled.jsonl",
+          "replace": [
+            [
+              "\"to\":11",
+              "\"to\":2"
+            ]
+          ]
+        },
+        {
+          "drop_lines": [
+            2,
+            3,
+            13
+          ],
+          "file": "enabled.jsonl",
+          "replace": [
+            [
+              "\"from\":1",
+              "\"from\":3"
+            ]
+          ]
+        }
+      ],
+      "links": [],
+      "name": "encryption turned on in an earlier file, sealed entries in a later one",
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true
+        }
+      ]
+    },
+    {
+      "files": [
+        {
+          "drop_lines": [],
+          "file": "enabled-archive.jsonl",
+          "replace": []
+        },
+        {
+          "drop_lines": [],
+          "file": "enabled-pruned.jsonl",
+          "replace": []
+        }
+      ],
+      "links": [],
+      "name": "an archive that ends as encryption was turned on, and the log after its prune",
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true
+        }
+      ]
+    },
+    {
+      "files": [
+        {
+          "drop_lines": [],
+          "file": "enabled-archive.jsonl",
+          "replace": []
+        },
+        {
+          "drop_lines": [],
+          "file": "enabled-pruned-then-clear.jsonl",
+          "replace": []
+        }
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 3 is in the clear"
+        }
+      ],
+      "name": "that archive, and a log after its prune that starts with a clear record",
+      "reports": [
         {
           "first_bad_seq": null,
           "ok": true

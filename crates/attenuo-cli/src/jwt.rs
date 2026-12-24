@@ -1,17 +1,13 @@
 //! Decoding delegation tokens locally, and verifying them (and approval tokens) against a
 //! JWKS.
 
-use anyhow::{anyhow, bail, Context, Result};
-use attenuo_token::{ApprovalClaims, Claims, VerifiedToken, Verifier};
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use anyhow::{bail, Context, Result};
+use attenuo_core::chain::DEFAULT_MAX_DEPTH;
+use attenuo_token::{ApprovalClaims, Claims, VerifiedToken, Verifier, VerifyingKey};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use serde_json::Value;
 use time::OffsetDateTime;
-
-/// DER prefix of an Ed25519 SubjectPublicKeyInfo; the 32-byte key follows.
-const SPKI_ED25519_PREFIX: [u8; 12] = [
-    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
-];
 
 /// Header and claims of a token, decoded without checking the signature.
 #[derive(Debug)]
@@ -48,41 +44,43 @@ pub(crate) fn decode_unverified(token: &str) -> Result<Decoded> {
     })
 }
 
-/// SubjectPublicKeyInfo PEM for the JWKS key to verify with: the one whose `kid` matches the
-/// token header if there is a `kid`, else the first Ed25519 key.
-pub(crate) fn pem_from_jwks(jwks: &Value, kid: Option<&str>) -> Result<String> {
-    let keys = jwks["keys"]
-        .as_array()
-        .ok_or_else(|| anyhow!("JWKS has no `keys` array"))?;
-    let jwk = keys
-        .iter()
-        .filter(|k| k["kty"] == "OKP" && k["crv"] == "Ed25519")
-        .find(|k| kid.is_none_or(|want| k["kid"].as_str() == Some(want)))
-        .ok_or_else(|| {
-            anyhow!(
-                "JWKS has no Ed25519 key{}",
-                kid.map_or(String::new(), |k| format!(" with kid `{k}`"))
-            )
-        })?;
-    let x = URL_SAFE_NO_PAD
-        .decode(jwk["x"].as_str().ok_or_else(|| anyhow!("JWK has no `x`"))?)
-        .context("JWK `x` is not base64url")?;
-    if x.len() != 32 {
-        bail!("JWK `x` is {} bytes, expected 32", x.len());
+/// A verifier for `issuer` and `audience` that trusts every usable key of `jwks`: during a
+/// change of the key, the originating-user signature may be by a retired one that the JWKS
+/// still lists. Fails when the key a token's `header` names is not among them, or, without a
+/// `kid`, when none is, and says why.
+fn jwks_verifier(
+    jwks: &Value,
+    header: &Value,
+    issuer: &str,
+    audience: &str,
+    max_depth: usize,
+) -> Result<Verifier> {
+    let verifier = Verifier::from_jwks(issuer, audience, max_depth, jwks)?;
+    let kid = header["kid"].as_str();
+    let mut usable = false;
+    let mut problem = None;
+    for jwk in jwks["keys"].as_array().into_iter().flatten() {
+        if kid.is_some() && jwk["kid"].as_str() != kid {
+            continue;
+        }
+        match VerifyingKey::from_jwk(jwk) {
+            Ok(Some(_)) => usable = true,
+            Ok(None) => {}
+            Err(e) => problem = problem.or(Some(e)),
+        }
     }
-    let mut der = SPKI_ED25519_PREFIX.to_vec();
-    der.extend_from_slice(&x);
-    let b64 = STANDARD.encode(der);
-    let mut pem = String::from("-----BEGIN PUBLIC KEY-----\n");
-    for line in b64.as_bytes().chunks(64) {
-        pem.push_str(std::str::from_utf8(line)?);
-        pem.push('\n');
+    if usable {
+        return Ok(verifier);
     }
-    pem.push_str("-----END PUBLIC KEY-----\n");
-    Ok(pem)
+    let named = kid.map_or(String::new(), |k| format!(" with kid `{k}`"));
+    let missing = format!("JWKS has no Ed25519 or P-256 key{named} to use");
+    match problem {
+        Some(e) => Err(anyhow::Error::new(e).context(missing)),
+        None => bail!(missing),
+    }
 }
 
-/// Verify `token` with the JWKS key. `issuer` and `audience` default to the token's own claims,
+/// Verify `token` with the keys of `jwks`. `issuer` and `audience` default to the token's own claims,
 /// so by default this proves "signed by this server's key, unexpired, chain valid", not "issued
 /// for a particular audience"; pass them to pin those.
 pub(crate) fn verify_with_jwks(
@@ -93,48 +91,15 @@ pub(crate) fn verify_with_jwks(
     audience: Option<&str>,
     now: OffsetDateTime,
 ) -> Result<VerifiedToken> {
-    let pem = pem_from_jwks(jwks, decoded.header["kid"].as_str())?;
-    let max_depth = decoded.claims.chain.hops.len().max(1);
-    let mut verifier = Verifier::from_public_pem(
+    let hops = decoded.claims.chain.hops.len();
+    let verifier = jwks_verifier(
+        jwks,
+        &decoded.header,
         issuer.unwrap_or(&decoded.claims.iss),
         audience.unwrap_or(&decoded.claims.aud),
-        max_depth.max(attenuo_core::chain::DEFAULT_MAX_DEPTH),
-        &pem,
+        hops.max(DEFAULT_MAX_DEPTH),
     )?;
-    // During a key rotation the originating-user signature may come from a retired key that
-    // the JWKS still lists, so trust every key it publishes.
-    for other in jwks["keys"].as_array().into_iter().flatten() {
-        if let Some(k) = other["kid"].as_str() {
-            if let Ok(extra) = pem_from_jwks(jwks, Some(k)) {
-                verifier = verifier.with_public_pem(&extra)?;
-            }
-        }
-    }
     Ok(verifier.verify_ignoring_resources(token, now)?)
-}
-
-/// A verifier for `iss`/`aud` trusting every Ed25519 key of `jwks`, the one named `kid` first.
-fn jwks_verifier(
-    jwks: &Value,
-    kid: Option<&str>,
-    issuer: &str,
-    audience: &str,
-) -> Result<Verifier> {
-    let pem = pem_from_jwks(jwks, kid)?;
-    let mut verifier = Verifier::from_public_pem(
-        issuer,
-        audience,
-        attenuo_core::chain::DEFAULT_MAX_DEPTH,
-        &pem,
-    )?;
-    for other in jwks["keys"].as_array().into_iter().flatten() {
-        if let Some(k) = other["kid"].as_str() {
-            if let Ok(extra) = pem_from_jwks(jwks, Some(k)) {
-                verifier = verifier.with_public_pem(&extra)?;
-            }
-        }
-    }
-    Ok(verifier)
 }
 
 /// The binding an approval token is checked against; `None` members are not checked.
@@ -182,9 +147,10 @@ pub(crate) fn verify_approval_with_jwks(
     let own = |k: &str| claims[k].as_str().unwrap_or_default().to_string();
     let verifier = jwks_verifier(
         jwks,
-        header["kid"].as_str(),
+        &header,
         issuer.map_or_else(|| own("iss"), str::to_owned).as_str(),
         audience.map_or_else(|| own("aud"), str::to_owned).as_str(),
+        DEFAULT_MAX_DEPTH,
     )?;
     let c = verifier.verify_approval(token.trim(), now)?;
     let differs = |want: Option<&str>, got: &str, claim: &str| -> Result<()> {
@@ -226,6 +192,7 @@ mod tests {
     use super::*;
     use attenuo_core::{AgentId, Capability, CapabilitySet, OriginatingUser};
     use attenuo_token::{Issuer, IssuerConfig};
+    use base64::engine::general_purpose::STANDARD;
     use serde_json::json;
     use time::Duration;
 
@@ -478,13 +445,75 @@ mod tests {
         assert!(decode_unverified(&not_ob).is_err());
     }
 
+    /// The commands take a JWKS as the verifier does; what is theirs is the error.
     #[test]
-    fn jwks_selection() {
+    fn an_error_names_the_key_that_is_missing_and_why() {
         let i = issuer();
-        let j = jwks_for(&i);
-        assert!(pem_from_jwks(&j, Some(&i.key_id())).is_ok());
-        assert!(pem_from_jwks(&j, Some("zzz")).is_err());
-        assert!(pem_from_jwks(&json!({"keys": []}), None).is_err());
-        assert!(pem_from_jwks(&json!({}), None).is_err());
+        let jwks = jwks_for(&i);
+        let check = |jwks: &Value, header: Value| {
+            jwks_verifier(jwks, &header, "http://ob", "attenuo", 4)
+                .map(drop)
+                .map_err(|e| format!("{e:#}"))
+        };
+        check(&jwks, json!({"kid": i.key_id()})).unwrap();
+        check(&jwks, json!({})).unwrap();
+        let mut wrong_use = jwks.clone();
+        wrong_use["keys"][0]["use"] = json!("enc");
+        for (jwks, header, says) in [
+            (
+                &jwks,
+                json!({"kid": "zzz"}),
+                "no Ed25519 or P-256 key with kid `zzz` to use",
+            ),
+            (
+                &json!({"keys": []}),
+                json!({}),
+                "no Ed25519 or P-256 key to use",
+            ),
+            (&json!({}), json!({}), "the JWKS has no `keys` array"),
+            (
+                &wrong_use,
+                json!({"kid": i.key_id()}),
+                "the JWK's `use` is not `sig`",
+            ),
+        ] {
+            let error = check(jwks, header).unwrap_err();
+            assert!(error.contains(says), "{error}");
+        }
+    }
+
+    /// Both commands' checks over the tokens of `testdata/es256-tokens`, which the verifier and
+    /// the SDKs are held to as well.
+    #[test]
+    fn the_shared_tokens_get_their_verdicts() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/es256-tokens/tokens.json");
+        let file: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let now = OffsetDateTime::from_unix_timestamp(file["now"].as_i64().unwrap()).unwrap();
+        let mut accepted = 0;
+        for case in file["cases"].as_array().unwrap() {
+            let jwks = &file["jwks"][case["jwks"].as_str().unwrap()];
+            let parts = case["token"].as_array().unwrap().iter();
+            let token = parts
+                .map(|p| p.as_str().unwrap())
+                .collect::<Vec<_>>()
+                .join(".");
+            let result = if case["kind"] == "approval" {
+                let binding = ApprovalBinding::default();
+                verify_approval_with_jwks(&token, jwks, None, None, &binding, now).map(drop)
+            } else {
+                decode_unverified(&token)
+                    .and_then(|d| verify_with_jwks(&token, &d, jwks, None, None, now))
+                    .map(drop)
+            };
+            assert_eq!(
+                result.is_ok(),
+                case["refused"].is_null(),
+                "{}: {result:?}",
+                case["name"]
+            );
+            accepted += usize::from(result.is_ok());
+        }
+        assert!(accepted > 50, "{accepted}");
     }
 }

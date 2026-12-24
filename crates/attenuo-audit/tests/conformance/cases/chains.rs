@@ -668,7 +668,11 @@ pub fn a_tenants_reads_never_yield_another_chains_row(f: &dyn Factory) {
     let log = &*db.raw_log;
     let (a, b, c) = (tenant("chain-a"), tenant("chain-b"), tenant("chain-c"));
     let name = f.name();
-    let records = run_records(RUN);
+    let mut records = run_records(RUN);
+    // One call, whose arguments a search by their digest finds.
+    let digest = "ab".repeat(32);
+    records[1].arguments_digest.clone_from(&digest);
+    let records = records;
     for r in &records {
         log.chain_append(&b, r.clone(), PLAIN).unwrap();
         log.append(r.clone()).unwrap();
@@ -720,6 +724,26 @@ pub fn a_tenants_reads_never_yield_another_chains_row(f: &dyn Factory) {
         own[1..2],
         "{name}"
     );
+    let by_digest = |digest: &str| EntryFilter {
+        arguments_digest: Some(digest.into()),
+        ..EntryFilter::default()
+    };
+    // An exact match, never a part of a digest.
+    let part = by_digest(&digest[..60]);
+    for order in [Order::Ascending, Order::Descending] {
+        assert_eq!(
+            read(&a, 1, 100, &by_digest(&digest), order, 100),
+            own[1..2],
+            "{name}: {order:?}"
+        );
+        assert!(read(&a, 1, 100, &part, order, 100).is_empty(), "{name}");
+        // The default chain, where the store has these reads.
+        if let Some(audit) = &db.raw_audit {
+            let read = |f: &EntryFilter| audit.entries_matching(1, 100, f, order, 100).unwrap();
+            assert_eq!(seqs(&read(&by_digest(&digest))), [2], "{name}: {order:?}");
+            assert!(read(&part).is_empty(), "{name}: {order:?}");
+        }
+    }
     assert_eq!(
         read(&a, 2, 3, &all, Order::Descending, 1),
         own[2..3],
@@ -811,6 +835,7 @@ pub fn a_tenants_reads_never_yield_another_chains_row(f: &dyn Factory) {
         // An entry in the clear gives its record as it is, and needs no key.
         assert_eq!(log.chain_open_entry(&a, e).unwrap(), e.record, "{name}");
     }
+    assert!(!log.chain_seals_records(&a).unwrap(), "{name}: no keys");
 
     // A chain never written answers nothing, not another chain's rows.
     assert!(
@@ -842,6 +867,7 @@ pub fn a_tenants_reads_never_yield_another_chains_row(f: &dyn Factory) {
         log.chain_issuance_records(&d, "l1", &[&l1]).err(),
         log.chain_holds_sealed(&d, 1, 100).err(),
         log.chain_open_entry(&d, &own[0]).err(),
+        log.chain_seals_records(&d).err(),
     ];
     for err in refused {
         assert!(

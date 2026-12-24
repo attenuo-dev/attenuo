@@ -273,7 +273,7 @@ pub(super) struct Kek {
 }
 
 impl Kek {
-    fn refuse_key(&self, id: &str, kind: WrapErrorKind) {
+    pub(super) fn refuse_key(&self, id: &str, kind: WrapErrorKind) {
         self.refuse_keys.lock().unwrap().insert(id.to_owned(), kind);
     }
 

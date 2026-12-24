@@ -799,7 +799,9 @@ const CLASSES: &[(&str, &str, Fenced)] =
         ("ConsoleAccountStore", "console_account", Read),
         ("ConsoleAccountStore", "console_account_by_user_name", Read),
         ("ConsoleAccountStore", "console_account_by_external_id", Read),
+        ("ConsoleAccountStore", "console_account_row", Read),
         ("ConsoleAccountStore", "console_list_accounts", Read),
+        ("ConsoleAccountStore", "console_count_accounts", Read),
         ("ConsoleAccountStore", "console_create_group", Write),
         ("ConsoleAccountStore", "console_change_group", Write),
         ("ConsoleAccountStore", "console_delete_group", Write),
@@ -807,7 +809,10 @@ const CLASSES: &[(&str, &str, Fenced)] =
         ("ConsoleAccountStore", "console_groups_by_display_name", Read),
         ("ConsoleAccountStore", "console_group_by_external_id", Read),
         ("ConsoleAccountStore", "console_list_groups", Read),
-        ("ConsoleAccountStore", "console_groups_of_account", Read),
+        ("ConsoleAccountStore", "console_group_row", Read),
+        ("ConsoleAccountStore", "console_groups_of_accounts", Read),
+        ("ConsoleAccountStore", "console_group_sizes", Read),
+        ("ConsoleAccountStore", "console_count_groups", Read),
         ("DelegatedKeysIn", "insert_delegated_key", Write),
         ("DelegatedKeysIn", "delegated_key", Plain(TOKEN_KEYS)),
         ("DelegatedKeysIn", "delegated_keys_in_force", Plain(TOKEN_KEYS)),
@@ -922,6 +927,7 @@ const CLASSES: &[(&str, &str, Fenced)] =
             Plain("opens an entry the caller has read; it reads no row of the log"),
         ),
         ("AuditLog", "holds_sealed", Read),
+        ("AuditLog", "seals_records", Plain(NO_DATABASE)),
         ("AuditLog", "range_filtered", Read),
         ("AuditLog", "entries_matching", Read),
         ("AuditLog", "entry_at", Read),
@@ -1376,6 +1382,7 @@ fn call(
                 user_name: Some("alice".into()),
                 active: true,
                 refused: false,
+                seen_last_change: None,
             },
             &ACCOUNT_BOUNDS,
             1,
@@ -1393,9 +1400,11 @@ fn call(
         ("ConsoleAccountStore", "console_account_by_external_id") => {
             unit(s.console_account_by_external_id(IDP, "e"))
         }
+        ("ConsoleAccountStore", "console_account_row") => unit(s.console_account_row(IDP, "e")),
         ("ConsoleAccountStore", "console_list_accounts") => {
             unit(s.console_list_accounts(IDP, true, 0, 10))
         }
+        ("ConsoleAccountStore", "console_count_accounts") => unit(s.console_count_accounts(IDP)),
         ("ConsoleAccountStore", "console_create_group") => unit(s.console_create_group(
             IDP,
             &attenuo_audit::NewGroup {
@@ -1422,9 +1431,14 @@ fn call(
             unit(s.console_group_by_external_id(IDP, "e"))
         }
         ("ConsoleAccountStore", "console_list_groups") => unit(s.console_list_groups(IDP, 0, 10)),
-        ("ConsoleAccountStore", "console_groups_of_account") => {
-            unit(s.console_groups_of_account(IDP, "a"))
+        ("ConsoleAccountStore", "console_group_row") => unit(s.console_group_row(IDP, "g")),
+        ("ConsoleAccountStore", "console_groups_of_accounts") => {
+            unit(s.console_groups_of_accounts(IDP, &["a".into()]))
         }
+        ("ConsoleAccountStore", "console_group_sizes") => {
+            unit(s.console_group_sizes(IDP, &["g".into()]))
+        }
+        ("ConsoleAccountStore", "console_count_groups") => unit(s.console_count_groups(IDP)),
         ("DelegatedKeysIn", "insert_delegated_key") => unit(s.insert_delegated_key(
             &tenant,
             &crate::common::delegated::row(&issuer(), &tenant, t),
@@ -1534,6 +1548,7 @@ fn call(
         ("AuditLog", "verify_chain_signed") => unit(log.verify_chain_signed(keys)),
         ("AuditLog", "open_entry") => unit(log.open_entry(&AuditEntry::next(None, record(1)))),
         ("AuditLog", "holds_sealed") => unit(log.holds_sealed(1, 10)),
+        ("AuditLog", "seals_records") => unit(Ok(log.seals_records())),
         ("AuditLog", "range_filtered") => unit(log.range_filtered(1, 10, &rf, 10)),
         ("AuditLog", "entries_matching") => {
             unit(log.entries_matching(1, 10, &EntryFilter::default(), Order::Ascending, 10))

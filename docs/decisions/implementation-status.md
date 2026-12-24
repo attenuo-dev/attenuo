@@ -7,11 +7,11 @@ State of `main` on 2026-12-22, just after 0.6.0. The answers come from reading t
 | Group | ADRs | Count |
 | --- | --- | --- |
 | [Built, with a condition the ADR sets for itself](#built-with-a-condition-the-adr-sets-for-itself) | 0034, 0035, 0036 | 3 |
-| [Built as an experimental feature](#built-as-an-experimental-feature) | 0042 | 1 |
+| [Built as an experimental feature](#built-as-an-experimental-feature) | 0042, 0045 | 2 |
 | [Partly built](#partly-built) | 0037, 0039, 0040, 0046 | 4 |
-| [Not built](#not-built) | 0041, 0043 to 0045, 0047 | 5 |
+| [Not built](#not-built) | 0041, 0043, 0044, 0048 | 4 |
 
-The 20 ADRs that were built in full (0013, 0014, 0016 to 0033) were accepted on 2026-12-22 and are no longer listed.
+The 20 ADRs that were built in full (0013, 0014, 0016 to 0033) were accepted on 2026-12-22 and are no longer listed. [ADR-0047](0047-tokens-signed-with-es256.md) was accepted on 2026-12-24 with only its first step built: the Rust verifier, the CLI and both SDKs accept ES256 tokens by a P-256 key they trust, and no server signs with one. The [KMS plan](../design/kms-signer-plan.md) says what follows (PR 13).
 
 ## Built, with a condition the ADR sets for itself
 
@@ -28,6 +28,7 @@ The code is complete, but each of these ADRs says that facts written from memory
 | ADR | Subject | Since | What is left |
 | --- | --- | --- | --- |
 | [0042](0042-workload-authorization-grant-intake.md) | Workload Authorization Grant intake | 0.5.0 | The first version is complete for a server with one tenant. It is pinned to one draft revision and warns at start that it may change. `[[wag_issuers]]` per tenant waits for ADR-0039. It has not run against a real workload identity platform. |
+| [0045](0045-saml-and-scim-for-console-operators.md) | SAML and SCIM for console operators | not in a release yet | A server with [`[admin_ui.scim]`](../reference/config.md#adminuiscim) lets the console's identity provider create, block and delete accounts, and sign people out when they leave a group. The [bridge guide](../guides/console-saml-bridge.md) for SAML is written, with a test script. So is the [guide for the endpoint](../guides/console-scim.md), with setup pages that nobody has tried with a real account. The section warns at start that it may change. It has not run against a real identity provider, and it does not run beside `[encryption]`. A test with a real provider is left ([plan](../design/saml-scim-plan.md)). |
 
 ## Partly built
 
@@ -45,8 +46,7 @@ The code is complete, but each of these ADRs says that facts written from memory
 | [0041](0041-cloud-kms-and-hsm-signers.md) | Cloud KMS and HSM signers | `[issuer.gcp_kms]` signs with a key in Google Cloud KMS on main, in no release yet: direct signing only, not with tenancy, and never run against Google. There is no `[issuer.aws_kms]` section and no HSM. The [plan](../design/kms-signer-plan.md) says which steps are merged. The ADR asks for a probe and a measurement before it is accepted. |
 | [0043](0043-removing-a-tenants-data.md) | Removing a tenant's data | Design only. The owner's answers were recorded on 2026-12-22. It waits for tenancy to be on. The [plan](../design/tenant-removal-plan.md) has the steps. |
 | [0044](0044-usage-counts-per-tenant.md) | Usage counts per tenant | Design only. The owner's answers were recorded on 2026-12-22. It waits until tenancy is on and a hosted version or a user needs the counts. The [plan](../design/usage-counts-plan.md) has the steps. |
-| [0045](0045-saml-and-scim-for-console-operators.md) | SAML and SCIM for console operators | The [bridge guide](../guides/console-saml-bridge.md) is written, with a test script. The owner's answers were recorded on 2026-12-22. The store part of the SCIM endpoint is built (plan PR 2): the accounts and groups, and the check of the account at a sign-in and a step-up. So are the config and the login rule (plan PR 3): `[admin_ui.scim]` is read and checked and then refused at start, and only tests turn it on. There is no endpoint. Usable now: `{"all": true}` on `POST /admin/console/sessions/revoke`, which signs everyone out. The [plan](../design/saml-scim-plan.md) has the steps. |
-| [0047](0047-tokens-signed-with-es256.md) | Tokens signed with ES256 | Design only. attenuo signs and verifies its tokens with Ed25519. It comes after the other steps of the [KMS plan](../design/kms-signer-plan.md). |
+| [0048](0048-post-quantum-cryptography.md) | Post-quantum cryptography | Design only. TLS has no post-quantum key exchange, and every signature attenuo makes is Ed25519. Its verifiers also accept ES256 ([ADR-0047](0047-tokens-signed-with-es256.md)). Neither is post-quantum. |
 
 ## Keeping this page
 

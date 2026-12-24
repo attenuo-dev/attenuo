@@ -433,6 +433,14 @@ pub trait AuditChainsIn: Send + Sync {
         through: u64,
     ) -> Result<bool, AuditError>;
 
+    /// Whether this log seals the records it writes to the chain of `tenant`, as
+    /// [`AuditLog::seals_records`](crate::AuditLog::seals_records).
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::ChainNotServed`] for the default tenant.
+    fn chain_seals_records(&self, tenant: &TenantId) -> Result<bool, AuditError>;
+
     /// The entry of the chain of `tenant` whose record has id `id`, above the chain's newest
     /// anchor, as [`AuditLog::entry_by_record_id`](crate::AuditLog::entry_by_record_id). The
     /// same id in another chain is not found here.

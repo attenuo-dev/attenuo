@@ -18,9 +18,9 @@ SR-1326 and SR-1327 are the two points that the note of pass 86 left to this cha
 | High | 0 | 0 | 0 | 0 | 0 |
 | Medium | 0 | 0 | 0 | 0 | 0 |
 | Low | 0 | 0 | 0 | 0 | 0 |
-| Info | 11 | 4 | 0 | 7 | 0 |
+| Info | 11 | 4 | 0 | 5 | 2 |
 | Not recorded | 8 | 8 | 0 | 0 | 0 |
-| **Total** | **19** | **12** | **0** | **7** | **0** |
+| **Total** | **19** | **12** | **0** | **5** | **2** |
 
 | ID | Severity | Component | Finding | Status |
 |---|---|---|---|---|
@@ -36,8 +36,8 @@ SR-1326 and SR-1327 are the two points that the note of pass 86 left to this cha
 | SR-1335 | Info | rollback check | The rows of a chain could be read under more keys than the chain was judged by | Fixed: they are read under those keys alone |
 | SR-1336 | Info | messages | The refusals did not say that the key was read again, nor what to do | Fixed: they name the leader's key, the pin in Vault and the sink, at a start too |
 | SR-1337 | Info | docs, comments | Small points in texts and comments | Fixed |
-| SR-1338 | Info | sink | A platform checkpoint that was signed and not delivered when a term ended goes out only when the chain moves again | Accepted: the same holds for tenants. On Postgres the record of a new term moves the chain |
-| SR-1339 | Info | deliveries, Postgres | When the newest 256 delivery rows of a tenant's chain or the platform chain are all by an `[issuer]` key that was dropped, they cannot be read until a newer one is recorded | Accepted: the check then refuses, and the next delivery ends it |
+| SR-1338 | Info | sink | A platform checkpoint that was signed and not delivered when a term ended goes out only when the chain moves again | Open before tenancy is turned on: the design says that this chain gets at a new term what it is owed, and only the default chain does. On Postgres the record of a new term moves the chain |
+| SR-1339 | Info | deliveries, Postgres | When the newest 256 delivery rows of a tenant's chain or the platform chain are all by an `[issuer]` key that was dropped, they cannot be read until a newer one is recorded | Open before tenancy is turned on, with what is left of SR-1383: the check then refuses, and the next delivery ends it |
 | SR-1340 | Info | tests | The scan that says where a stored chain name may be read allows whole files | Accepted: the names in those files come from what the store kept or signed |
 | SR-1341 | Info | rollback check | At a reconnect the key files are read on the lease's thread with no time limit | Accepted: such a node does not lead meanwhile |
 | SR-1342 | Info | rollback check | That the second answer must be at the first one's seq or above holds inside one run | Accepted: a later run is judged by what the sink answers then, and a takeover judges the chain once more |
@@ -52,7 +52,7 @@ Compared with the merged code:
 |---|---|---|
 | SR-308 | Info | Fixed for key files: a standby reads the platform key again when the sink's newest checkpoint of that chain does not verify. With a key in Vault it does so at a takeover, under the pin of its own config |
 
-The eight findings that are open before tenancy is turned on stay so.
+The eight findings that were open before tenancy is turned on stay so, and SR-1338 and SR-1339 join them.
 
 ## Checks
 

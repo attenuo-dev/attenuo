@@ -1,7 +1,7 @@
 ---
-status: proposed
-date: 2026-12-22
-decision-makers: []
+status: accepted
+date: 2026-12-24
+decision-makers: [7Mudit]
 consulted: []
 informed: []
 ---
@@ -22,7 +22,7 @@ All three sign ECDSA over P-256 with SHA-256. The key service gets a 32-byte dig
 
 How does attenuo issue and verify ES256 tokens beside Ed25519 ones, without a way for a token to choose how it is checked, and what do verifiers have to do?
 
-Nothing in this ADR is built. Names marked *(proposed)* do not exist today.
+What is built is noted by step under More Information. Names marked *(proposed)* did not exist when this was written.
 
 ## Decision Drivers
 
@@ -240,9 +240,34 @@ All four are answered, each as recommended: see [More Information](#answers-of-2
 
 ### Answers of 2026-12-23
 
-The owner answered the four open questions, each with its recommendation. The rules above were written with these answers in mind and do not change. The status stays `proposed`.
+The owner answered the four open questions, each with its recommendation. The rules above were written with these answers in mind and do not change. The status stayed `proposed` that day.
 
 1. **The SDKs accept both algorithms by default** (section 7).
 2. **A signature with a high `S` is refused.** That is stricter than the RFC. It costs nothing, since only attenuo issues these tokens and it always writes the low one.
 3. **No ES384 for now.** It is added when a customer's rules ask for it.
 4. **No P-256 keys in a file in these steps.** They can come later as a small addition.
+
+### Accepted on 2026-12-24
+
+The owner accepted this ADR with the four answers above. Step 13a was built by then, and nothing after it.
+
+ES256 is one more choice, not a move away from Ed25519: a deployment that changes nothing keeps signing with Ed25519. The owner also wants post-quantum signatures offered beside the two. They get an ADR of their own (option D).
+
+What was known about P-256 that day:
+
+- **Neither ES256 nor Ed25519 is safe against a large quantum computer.** ES256 is no step towards that.
+- On 5 December 2026 Anthropic and OpenAI [said](https://www.anthropic.com/news/joint-statement-cryptography) that they had found weaknesses in some of the cryptography in wide use. They did not name it, said that the NIST post-quantum standards are not affected, saw no immediate threat to the public, and supported a faster move to post-quantum cryptography.
+- Chrome [intends to stop trusting](https://blog.google/security/keeping-https-connections-safe-in-chrome/) public certificate authorities with a P-256 key on 15 March 2027, and advises website operators to move their own keys away from P-256. That is about TLS certificates, not about tokens.
+
+So, once a server can sign with ES256, choose it only where a rule asks for a token key that never leaves the key service.
+
+### Step 13a as built, 2026-12-23
+
+The verifiers are built; no server signs with a P-256 key, and a server or proxy cannot be given one to trust before 13b. `algorithms` in section 7 exists under that name. The rules above left these points open:
+
+1. **A key of a JWKS is trusted under the `kid` listed with it.** The reader does not compute the `kid` from the key and compare. Whoever writes the JWKS chooses the keys, so a comparison would add no safety, and other issuers and tests list names of their own.
+2. **When two usable keys have one `kid`, the first is the one it names.** No other is tried. A key that cannot be used does not take the name from a usable one after it.
+3. **`use` is read as `alg` is.** Both may be left out. A `use` other than `sig` makes the key unusable.
+4. **Every part of a token has one spelling**, not only the signature: the SDKs refuse padding, other characters and unused bits in the header and the payload as well, as the Rust verifier already did.
+5. **A null `kid` in the header is no `kid`**, in all three languages. A `kid` that is not a string is refused.
+6. **A weak Ed25519 key in a JWKS is unusable in the SDKs too**, as it was in Rust and in the SDKs' checks of the audit log.

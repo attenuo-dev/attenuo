@@ -282,11 +282,17 @@ pub(crate) async fn reload_tenants(
     // A tenant's operator that has the token of a platform credential refuses the tenant,
     // which keeps what it had (ADR-0039 section 4). An operators reload holds this reload's
     // lock from its check to its swap, so the platform's set does not change meanwhile.
-    crate::tenancy::refuse_platform_tokens(&mut scan, &state.admin_credentials.snapshot());
+    // So does one that has a token of the identity provider (ADR-0045).
+    let platform = state.admin_credentials.snapshot();
+    let mut scan = crate::tenancy::compare_tokens(scan, &platform, state.console_scim());
     // A new tenant directory that would leave a default share no place is refused, and is
     // not served; the directories counted before are not changed.
-    crate::tenancy::refuse_unfit_dirs(&mut scan, &old, &tenancy);
+    crate::tenancy::refuse_unfit_dirs(scan.scan_mut(), &old, &tenancy);
     let (mut next, mut changes) = crate::tenancy::merge(&old, scan, now);
+    // Whatever refused a tenant, its policies are built again when that is mended.
+    for r in &changes.refused {
+        tenancy.policy_checks.forget(&r.name);
+    }
     // A tenant refused for its retired name keeps nothing it had.
     let dropped = crate::tenancy::names::drop_refused(&mut next, &mut changes, &verdict);
     // Every retired name, with a directory or not: none of them holds a tenant to its last

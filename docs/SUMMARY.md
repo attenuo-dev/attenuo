@@ -12,6 +12,10 @@
   - [Binding tokens to keys](guides/binding-tokens-to-keys.md)
   - [Admin console](guides/admin-console.md)
   - [Console sign-in with a SAML-only provider](guides/console-saml-bridge.md)
+  - [End console access from your identity provider (SCIM)](guides/console-scim.md)
+    - [Okta](guides/console-scim/okta.md)
+    - [Microsoft Entra ID](guides/console-scim/entra-id.md)
+    - [Another provider](guides/console-scim/other-provider.md)
   - [Observability](guides/observability.md)
   - [Audit records to a SIEM](guides/audit-to-siem.md)
   - [agentgateway](guides/agentgateway.md)
@@ -55,7 +59,7 @@
 - [Cloud KMS and HSM signers plan (proposed)](design/kms-signer-plan.md)
 - [Removing a tenant's data plan (proposed, not built)](design/tenant-removal-plan.md)
 - [Usage counts per tenant plan (proposed, not built)](design/usage-counts-plan.md)
-- [SAML and SCIM for console operators plan (proposed, not built)](design/saml-scim-plan.md)
+- [SAML and SCIM for console operators plan (built, experimental, no provider tried)](design/saml-scim-plan.md)
 - [Per-user upstream credentials plan (step 1 built, experimental)](design/per-user-credentials-plan.md)
 - [OpenTelemetry export (built, off by default)](design/otel-export.md)
 - [Run limits phase 3 (proposed, step 1 built)](design/run-limits-phase3.md)
@@ -79,6 +83,8 @@
     - [Postgres durability](guides/postgres-durability.md)
     - [Moving from SQLite to Postgres](guides/migrate-sqlite-to-postgres.md)
   - [Upgrading](guides/upgrading.md)
+  - [Turning tenancy on (not in this release)](guides/turning-tenancy-on.md)
+    - [Importing a tenant (not in this release)](guides/importing-a-tenant.md)
   - [Kubernetes hardening](guides/kubernetes-hardening.md)
   - [Capacity](guides/capacity.md)
 
@@ -140,9 +146,10 @@
   - [ADR-0042: Workload Authorization Grant intake (proposed; first part built, experimental)](decisions/0042-workload-authorization-grant-intake.md)
   - [ADR-0043: Removing a tenant's data (proposed, not built)](decisions/0043-removing-a-tenants-data.md)
   - [ADR-0044: Usage counts per tenant (proposed, not built)](decisions/0044-usage-counts-per-tenant.md)
-  - [ADR-0045: SAML and SCIM for console operators (proposed, store part built)](decisions/0045-saml-and-scim-for-console-operators.md)
+  - [ADR-0045: SAML and SCIM for console operators (proposed; built, experimental)](decisions/0045-saml-and-scim-for-console-operators.md)
   - [ADR-0046: Per-user upstream credentials (proposed, step 1 built)](decisions/0046-per-user-upstream-credentials.md)
-  - [ADR-0047: Tokens signed with ES256 (proposed, not built)](decisions/0047-tokens-signed-with-es256.md)
+  - [ADR-0047: Tokens signed with ES256](decisions/0047-tokens-signed-with-es256.md)
+  - [ADR-0048: Post-quantum cryptography (proposed, not built)](decisions/0048-post-quantum-cryptography.md)
 
 # Research
 

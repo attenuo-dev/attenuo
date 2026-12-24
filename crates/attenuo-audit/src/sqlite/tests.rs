@@ -557,6 +557,7 @@ fn shaped(
     r.leases = vec![LeaseId::new(lease)];
     r.chain_id = Some(lease.to_string());
     r.tool = tool.into();
+    r.arguments_digest = format!("digest of {agent}");
     r
 }
 
@@ -641,6 +642,10 @@ fn each_filter_returns_exactly_the_matching_entries() {
         },
         EntryFilter {
             chain_id: Some("ab1".into()),
+            ..Default::default()
+        },
+        EntryFilter {
+            arguments_digest: Some("digest of l10".into()),
             ..Default::default()
         },
         EntryFilter {
@@ -1929,6 +1934,49 @@ fn a_prune_gives_each_signature_its_own_budget() {
     settle(&log);
     assert_eq!(log.last_checkpoint().unwrap().unwrap().seq, 6);
     assert_eq!(log.pruned_through().unwrap(), Some(4));
+}
+
+/// ADR-0045 section 8: the records that a console account lost its access may use the slack,
+/// also the one for a call that was refused, and so may those of a group that signed someone
+/// out. The records that give access never may, nor the one of a new group.
+#[test]
+fn of_the_console_account_records_only_the_ones_that_take_access_away_may_use_the_slack() {
+    use crate::sqlite::{
+        ACCOUNT_DEACTIVATE_TOOL, ACCOUNT_DELETE_TOOL, ACCOUNT_REFUSED_CALL, GROUP_CHANGE_TOOL,
+        GROUP_DELETE_TOOL,
+    };
+    let record = |tool: &str, reason: &str| {
+        let mut r = own_record(3, RecordKind::Admin, tool, Decision::Allow);
+        r.reason = reason.into();
+        r
+    };
+    for (tool, reason, takes) in [
+        (ACCOUNT_DEACTIVATE_TOOL, "admin_action", true),
+        (ACCOUNT_DEACTIVATE_TOOL, ACCOUNT_REFUSED_CALL, true),
+        (ACCOUNT_DEACTIVATE_TOOL, "policy_allow", false),
+        (ACCOUNT_DELETE_TOOL, "admin_action", true),
+        (ACCOUNT_DELETE_TOOL, ACCOUNT_REFUSED_CALL, false),
+        (GROUP_CHANGE_TOOL, "admin_action", true),
+        (GROUP_CHANGE_TOOL, ACCOUNT_REFUSED_CALL, true),
+        (GROUP_CHANGE_TOOL, "policy_allow", false),
+        (GROUP_DELETE_TOOL, "admin_action", true),
+        (GROUP_DELETE_TOOL, ACCOUNT_REFUSED_CALL, false),
+        ("admin.console.groups.create", "admin_action", false),
+        ("admin.console.groups.create", ACCOUNT_REFUSED_CALL, false),
+        ("admin.console.accounts.create", "admin_action", false),
+        ("admin.console.accounts.activate", "admin_action", false),
+        (
+            "admin.console.accounts.activate",
+            ACCOUNT_REFUSED_CALL,
+            false,
+        ),
+    ] {
+        let r = record(tool, reason);
+        assert_eq!(crate::sqlite::slack_eligible(&r), takes, "{tool} {reason}");
+        let mut denied = r;
+        denied.decision = Decision::Deny;
+        assert!(!crate::sqlite::slack_eligible(&denied), "{tool} {reason}");
+    }
 }
 
 /// M-2: the checkpoint slack, as amended by ADR-0037. While the signer cannot sign, ordinary

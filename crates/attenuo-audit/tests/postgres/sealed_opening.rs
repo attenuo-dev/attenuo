@@ -13,16 +13,16 @@ use crate::common::archives::{
     an_archive_has_the_format_of_its_rows,
 };
 use crate::common::opening::{
-    a_checkpoint_waits_for_the_keys, a_foreign_entry_latches_the_signer,
-    a_sealed_chain_grows_past_its_bound, a_signer_waits_for_its_sealing,
-    sealed_entries_are_opened_and_signed, Foreign,
+    a_checkpoint_waits_for_the_keys, a_clear_entry_after_encryption_began_is_found,
+    a_foreign_entry_latches_the_signer, a_sealed_chain_grows_past_its_bound,
+    a_signer_waits_for_its_sealing, beginnings, sealed_entries_are_opened_and_signed, Foreign,
 };
 use crate::common::pruning::{
-    a_prune_below_the_keys_copies_nothing, a_prune_not_made_writes_nothing,
-    a_prune_opens_what_came_since, a_prune_over_a_foreign_entry_latches,
-    a_prune_the_guards_answer_asks_for_no_key, a_sealed_chain_is_pruned,
-    a_sealed_chain_is_pruned_under_load, a_signer_goes_on_after_the_prune_of_another_handle,
-    prunes_on_a_chain_with_no_signer,
+    a_prune_after_encryption_began_latches, a_prune_below_the_keys_copies_nothing,
+    a_prune_not_made_writes_nothing, a_prune_opens_what_came_since,
+    a_prune_over_a_foreign_entry_latches, a_prune_the_guards_answer_asks_for_no_key,
+    a_sealed_chain_is_pruned, a_sealed_chain_is_pruned_under_load,
+    a_signer_goes_on_after_the_prune_of_another_handle, prunes_on_a_chain_with_no_signer,
 };
 use crate::common::sealed::{encrypted, sealing_of, Sealed};
 
@@ -72,6 +72,35 @@ fn an_entry_of_another_writer_latches_the_signer() {
             check(test, 0, |schema, issuer, s| {
                 let next = || signed(schema, issuer, 0);
                 a_foreign_entry_latches_the_signer(s, &t, foreign, || log(schema), next);
+            });
+        }
+    }
+}
+
+#[test]
+fn a_clear_entry_after_encryption_began_is_a_break() {
+    let test = "a_clear_entry_after_encryption_began_is_a_break";
+    for (t, begins, from_checkpoint) in beginnings() {
+        check(test, 0, |schema, issuer, s| {
+            a_clear_entry_after_encryption_began_is_found(
+                s,
+                &t,
+                begins,
+                from_checkpoint,
+                || log(schema),
+                || signed(schema, issuer, 0),
+            );
+        });
+    }
+}
+
+#[test]
+fn a_prune_after_encryption_began_is_not_made() {
+    let test = "a_prune_after_encryption_began_is_not_made";
+    for (t, begins, from_checkpoint) in beginnings() {
+        if from_checkpoint {
+            check(test, 0, |schema, _, s| {
+                a_prune_after_encryption_began_latches(s, &t, begins, || log(schema));
             });
         }
     }

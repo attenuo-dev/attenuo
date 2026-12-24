@@ -23,6 +23,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 
+use crate::audit_export::wire::Unopened;
 use crate::user_exchange::{CountOutcomes, Outcome};
 
 /// Upper bounds (seconds) of the `authorize_duration_seconds` buckets.
@@ -481,6 +482,9 @@ pub struct Metrics {
     cluster: std::sync::OnceLock<Arc<crate::cluster::ClusterCounters>>,
     /// The tenants' egress counters, once [`Metrics::watch_egress`] set them (tenancy on).
     egress: std::sync::OnceLock<Arc<crate::tenancy::egress::EgressCounters>>,
+    /// The series of the identity provider's listener, once [`Metrics::watch_scim`] set them
+    /// (`[admin_ui.scim]` on).
+    scim: std::sync::OnceLock<Arc<crate::scim::metrics::ScimMetrics>>,
     /// The store's tenancy state as this node last read it, once
     /// [`Metrics::watch_tenancy_store_state`] set it (tenancy on).
     tenancy_store_state: std::sync::OnceLock<Arc<crate::tenancy::platform::StoreStateSeen>>,
@@ -538,15 +542,21 @@ pub const UNDO_KINDS: [&str; 4] = [
     "lease_renew",
 ];
 
-/// The tools of `admin_actions_unaudited_total`: the operator actions that stand without
-/// their audit record when it cannot be written ([`attenuo_audit::SLACK_TOOLS`] and a budget
-/// refund), and [`UNAUDITED_FOR_A_KEY`].
-pub const UNAUDITED_TOOLS: [&str; 7] = [
+/// The tools of `admin_actions_unaudited_total`: the actions that stand without
+/// their audit record when it cannot be written ([`attenuo_audit::SLACK_TOOLS`] without the
+/// promotion, a budget refund, and a new group of console accounts), and
+/// [`UNAUDITED_FOR_A_KEY`].
+pub const UNAUDITED_TOOLS: [&str; 12] = [
     attenuo_audit::SLACK_TOOLS[0],
     attenuo_audit::SLACK_TOOLS[1],
     attenuo_audit::SLACK_TOOLS[2],
     attenuo_audit::SLACK_TOOLS[3],
     "admin.budget.refund",
+    attenuo_audit::ACCOUNT_DEACTIVATE_TOOL,
+    attenuo_audit::ACCOUNT_DELETE_TOOL,
+    crate::scim::group_calls::CREATE_TOOL,
+    attenuo_audit::GROUP_CHANGE_TOOL,
+    attenuo_audit::GROUP_DELETE_TOOL,
     UNAUDITED_FOR_A_KEY[0],
     UNAUDITED_FOR_A_KEY[1],
 ];
@@ -648,6 +658,7 @@ impl Default for Metrics {
             cluster: std::sync::OnceLock::new(),
             tenancy_digest_sets: std::sync::atomic::AtomicBool::new(false),
             egress: std::sync::OnceLock::new(),
+            scim: std::sync::OnceLock::new(),
             tenancy_store_state: std::sync::OnceLock::new(),
             client_certificate_crl_unchecked: Default::default(),
             spiffe_bundle_fetches: Default::default(),
@@ -1179,7 +1190,7 @@ impl Metrics {
         }
     }
 
-    /// Count one operator action (a lease revocation or keys reload,
+    /// Count one action (a lease revocation, a keys reload, a console account that was blocked,
     /// [`attenuo_audit::SLACK_TOOLS`]) that took effect without its audit record. Another tool
     /// is not counted.
     pub fn admin_action_unaudited(&self, tool: &str) {
@@ -1284,6 +1295,12 @@ impl Metrics {
     /// when tenancy is on; without it the series is not written.
     pub fn watch_egress(&self, counters: Arc<crate::tenancy::egress::EgressCounters>) {
         let _ = self.egress.set(counters);
+    }
+
+    /// Write the series of the identity provider's listener from now on. Set once, when the
+    /// server's state is made; without it they are not written.
+    pub(crate) fn watch_scim(&self, counters: Arc<crate::scim::metrics::ScimMetrics>) {
+        let _ = self.scim.set(counters);
     }
 
     /// Show the store's tenancy state (`tenancy_store_state`): set once, when tenancy is on;
@@ -1757,6 +1774,39 @@ impl Metrics {
                 );
             }
         }
+        // Only from the first such record on: a server that seals nothing writes the series it
+        // always wrote.
+        let mut samples = String::new();
+        let platform = sinks.iter().map(|(sink, c)| (sink, None, c));
+        let tenants = tenants.iter().map(|((t, sink), c)| (sink, Some(t), c));
+        for (sink, tenant, c) in platform.chain(tenants) {
+            for why in [Unopened::KeyWithdrawn, Unopened::NotOpened] {
+                let n = c.unopened(why).load(Ordering::Relaxed);
+                if n > 0 {
+                    let tenant =
+                        tenant.map_or_else(String::new, |t| format!(",{}", tenant_label(t)));
+                    let _ = writeln!(
+                        samples,
+                        "{PREFIX}_audit_export_unopened_records_total{{sink=\"{}\",reason=\"{}\"{tenant}}} {n}",
+                        escape(sink),
+                        why.as_str(),
+                    );
+                }
+            }
+        }
+        if !samples.is_empty() {
+            header_lines(
+                out,
+                "audit_export_unopened_records_total",
+                "Sealed audit records an [[audit.export]] sink delivered unopened, by why they \
+                 could not be opened, since the server started. key_withdrawn: the key was \
+                 withdrawn or destroyed. not_opened: the record does not open under its keys, or \
+                 the key service refuses its key alone, such as one that is damaged in the \
+                 store: look into it. Written from the first such record on.",
+                "counter",
+            );
+            out.push_str(&samples);
+        }
     }
 
     /// Prometheus text exposition format (version 0.0.4).
@@ -2219,6 +2269,9 @@ impl Metrics {
             );
         }
         self.render_tenants(&mut out);
+        if let Some(scim) = self.scim.get() {
+            scim.render_into(&mut out);
+        }
         self.render_tls(&mut out);
         self.render_cluster(&mut out);
         self.authorize.render(
@@ -2443,6 +2496,20 @@ impl Metrics {
             let n = counters.map_or(0, |c| c.digest_drift[i].load(Ordering::Relaxed));
             let _ = writeln!(out, "{PREFIX}_cluster_digest_drift{{set=\"{set}\"}} {n}");
         }
+        // One more than the count, 0 while it is not known: no series then, since a 0 would say
+        // that the pins are the leader's.
+        let pins = counters.map_or(0, |c| c.import_pins_differing.load(Ordering::Relaxed));
+        if let (true, Some(n)) = (tenancy, pins.checked_sub(1)) {
+            header_lines(
+                out,
+                "cluster_import_pins_differing",
+                "Tenants whose import pin on this node is not the leader's, at this node's last \
+                 report (Postgres); a tenant that only one of them pins counts too. Not written \
+                 on the leader, nor while the leader's pins are not known.",
+                "gauge",
+            );
+            let _ = writeln!(out, "{PREFIX}_cluster_import_pins_differing {n}");
+        }
         header_lines(
             out,
             "cluster_in_force_unrecorded",
@@ -2559,9 +2626,10 @@ impl Metrics {
         header_lines(
             out,
             "tls_handshake_failures_total",
-            "Failed TLS handshakes of the main listener ([server.tls]) and of the console \
-             listener ([admin_ui.tls]), by reason (bad_client_certificate, protocol, \
-             peer_alert, timeout, other). Always 0 without either section.",
+            "Failed TLS handshakes of the main listener ([server.tls]), of the console \
+             listener ([admin_ui.tls]) and of the identity provider's ([admin_ui.scim.tls]), by \
+             reason (bad_client_certificate, protocol, peer_alert, timeout, other). Always 0 \
+             without these sections.",
             "counter",
         );
         for reason in HandshakeFailure::ALL {
@@ -2582,10 +2650,12 @@ impl Metrics {
         header_lines(
             out,
             "admin_actions_unaudited_total",
-            "Operator actions that took effect without an audit record, by tool \
-             (admin.lease.revoke, admin.keys.reload, admin.operators.reload, \
-             admin.agents.reload, admin.budget.refund): the audit log failed, or it was at its \
-             bound of unsigned entries while the external signer could not sign and the \
+            "Actions of an operator or of the console's identity provider that took effect \
+             without an audit record, by tool (admin.lease.revoke, admin.keys.reload, \
+             admin.operators.reload, admin.agents.reload, admin.console.accounts.deactivate, \
+             admin.console.accounts.delete, admin.console.groups.create, \
+             admin.console.groups.change, admin.console.groups.delete, admin.budget.refund): the \
+             audit log failed, or it was at its bound of unsigned entries while the external signer could not sign and the \
              checkpoint slack was used up. The record each would have had is in the error log.",
             "counter",
         );
@@ -2956,7 +3026,7 @@ pub(crate) struct TenantShares {
     pub(crate) sessions: Option<Arc<attenuo_proxy::SessionPool>>,
 }
 
-fn header_lines(out: &mut String, name: &str, help: &str, kind: &str) {
+pub(crate) fn header_lines(out: &mut String, name: &str, help: &str, kind: &str) {
     let _ = writeln!(out, "# HELP {PREFIX}_{name} {help}");
     let _ = writeln!(out, "# TYPE {PREFIX}_{name} {kind}");
 }
@@ -3036,6 +3106,21 @@ pub struct ExportCounters {
     pub delivered_seq: AtomicU64,
     /// Prunes refused or skipped because the sink had not delivered the records.
     pub prune_holds: AtomicU64,
+    /// Sealed records delivered unopened because their key was withdrawn or destroyed.
+    pub unopened_key_withdrawn: AtomicU64,
+    /// Sealed records delivered unopened because they did not open, or because the key service
+    /// refuses their key alone.
+    pub unopened_not_opened: AtomicU64,
+}
+
+impl ExportCounters {
+    /// The count of the sealed records delivered unopened because of `why`.
+    pub fn unopened(&self, why: Unopened) -> &AtomicU64 {
+        match why {
+            Unopened::KeyWithdrawn => &self.unopened_key_withdrawn,
+            Unopened::NotOpened => &self.unopened_not_opened,
+        }
+    }
 }
 
 /// The `kind` label values of `run_state_pruned_total`, in [`Metrics::run_state_pruned`]'s
@@ -4043,6 +4128,25 @@ mod tests {
         for set in ["tenants", "platform_keys"] {
             assert!(drift.contains(&format!("{PREFIX}_cluster_digest_drift{{set=\"{set}\"}} 0")));
         }
+    }
+
+    /// The series of the import pins is written only with tenancy on, and only while the
+    /// leader's pins are known: a 0 says that they are this node's.
+    #[test]
+    fn the_import_pins_series_is_written_only_while_the_leaders_pins_are_known() {
+        let m = Metrics::new();
+        let counters = Arc::new(crate::cluster::ClusterCounters::default());
+        m.watch_cluster(Arc::clone(&counters));
+        let name = format!("{PREFIX}_cluster_import_pins_differing");
+        let set = |n: u64| counters.import_pins_differing.store(n, Ordering::SeqCst);
+        set(3);
+        assert!(!m.render().contains(&name), "tenancy is off");
+        m.show_tenancy_digest_sets();
+        assert!(m.render().contains(&format!("\n{name} 2\n")));
+        set(1);
+        assert!(m.render().contains(&format!("\n{name} 0\n")));
+        set(0);
+        assert!(!m.render().contains(&name), "not known");
     }
 
     /// The `console_roles` set of the drift and mismatch series is written only with console

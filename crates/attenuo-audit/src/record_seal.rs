@@ -206,9 +206,9 @@ pub(crate) fn key_records_of(
         .collect()
 }
 
-/// Whether `record` is a key record, member for member.
+/// Whether `record` is the record of a key taken into use, member for member.
 pub(crate) fn is_key_record(record: &DecisionRecord) -> bool {
-    record.encryption.is_some() && clear_after_sealed(record)
+    KEY_RECORD_TOOLS.contains(&record.tool.as_str()) && clear_after_sealed(record)
 }
 
 /// Refuse a tool that no key record has.
@@ -272,6 +272,11 @@ impl SealingSlot {
     /// The sealer of `chain`, `None` for a chain written clear.
     pub(crate) fn sealer(&self, chain: &ChainRef) -> Option<Arc<dyn RecordSealer>> {
         self.sealing.get()?.tenant(&tenant_of(chain))
+    }
+
+    /// Whether the records of `chain` are sealed as they are written.
+    pub(crate) fn seals(&self, chain: &ChainRef) -> bool {
+        self.sealer(chain).is_some()
     }
 
     /// The record of `entry`, an entry of `chain` ([`open_entry`]). It may block, as

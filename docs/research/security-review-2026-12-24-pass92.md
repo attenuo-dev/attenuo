@@ -51,7 +51,7 @@ SR-1362 comes from the second reading of the change of pass 90. Four independent
 
 ## Earlier findings
 
-None is closed by this change. The eight findings that are open before tenancy is turned on stay so, and what is left of SR-1383 joins them.
+None is closed by this change. With what is left of SR-1383, eleven findings are open before tenancy is turned on.
 
 ## Checks
 
