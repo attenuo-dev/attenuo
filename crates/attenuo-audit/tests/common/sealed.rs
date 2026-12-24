@@ -5,7 +5,10 @@ use std::sync::{Arc, Barrier};
 
 use attenuo_audit::record_seal::testing::{unavailable, TestRecordSealing};
 use attenuo_audit::record_seal::ChainKeyRecords;
-use attenuo_audit::sealed_log::{header_only_denial, DEK_CREATED_TOOL, INDEX_KEY_CREATED_TOOL};
+use attenuo_audit::sealed_log::{
+    header_only_denial, header_only_revocation, DEK_CREATED_TOOL, INDEX_KEY_CREATED_TOOL,
+    KEY_UNAVAILABLE_REASON,
+};
 use attenuo_audit::{
     AuditChainsIn, AuditEntry, AuditError, AuditLog, ChainOptions, KeyRowsIn, SealingFault,
     TenantScoped,
@@ -151,7 +154,10 @@ where
             [INDEX_KEY_CREATED_TOOL, DEK_CREATED_TOOL],
             "{t}"
         );
-        assert!(all[..2].iter().all(|e| !e.is_sealed()));
+        // The record of a key is clear, and is whole.
+        assert!(all[..2]
+            .iter()
+            .all(|e| !e.is_sealed() && !e.is_header_only()));
         assert_eq!(s.opened(&t, 2), records.map(|r| stamped(&t, r)), "{t}");
         for e in &all[2..] {
             let text = e.stored_json();
@@ -186,9 +192,10 @@ impl WithId for DecisionRecord {
     }
 }
 
-/// A record that cannot be sealed is not written, and its caller is told that it was not: the
-/// keys cannot be had, the outcome of the keys' own record is open, or the keys are dropped
-/// each time they are got ready. Keys dropped once are got ready again. Other tenants go on.
+/// A record that needs its content and cannot be sealed is not written, and its caller is told
+/// that it was not: the keys cannot be had, the outcome of the keys' own record is open, or the
+/// keys are dropped each time they are got ready. Keys dropped once are got ready again. Other
+/// tenants go on.
 pub fn a_record_that_cannot_be_sealed_is_not_written<L>(s: &Sealed<L>)
 where
     L: AuditLog + AuditChainsIn + ChainKeyRecords + 'static,
@@ -211,14 +218,14 @@ where
         let before = s.entries(&t);
         for opts in [PLAIN, SLACK] {
             sealer.fail_prepare(unavailable());
-            is_unavailable(s.append(&t, revocation(1), opts));
+            is_unavailable(s.append(&t, record(6), opts));
             sealer.fail_prepare(AuditError::OutcomeUnknown { found: false });
             let e = s.append(&t, revocation(1), opts).unwrap_err();
             assert!(matches!(e, AuditError::Storage(_)), "{e:?}");
             assert!(!e.may_be_in_log());
             sealer.fail_seal(unavailable());
             sealer.fail_seal(unavailable());
-            is_unavailable(s.append(&t, revocation(1), opts));
+            is_unavailable(s.append(&t, record(6), opts));
         }
         assert_eq!(s.entries(&t), before, "{t}");
         s.append(&other, record(2), PLAIN).unwrap();
@@ -227,6 +234,91 @@ where
         s.append(&t, record(3), PLAIN).unwrap();
         assert_eq!(sealer.prepared(), prepared + 2, "{t}: got ready once more");
         assert_eq!(s.entries(&t).len(), before.len() + 1);
+        s.verifies(&t);
+    }
+}
+
+/// The error of keys the key service refuses, for the reason `kind`.
+pub fn refused(kind: SealingFault) -> AuditError {
+    AuditError::Sealing {
+        kind,
+        detail: "a test".into(),
+    }
+}
+
+/// While the keys cannot be used a denial and an operator's lease revocation are written with
+/// their header only, whether the keys cannot be got ready or are dropped each time. The entry
+/// given back is what is stored, the chain verifies, and the records after it are sealed again.
+/// A key that may not be used for what it is, and the denial of an approval, which its header
+/// would not show, leave nothing.
+pub fn denials_and_revocations_are_recorded_without_keys<L>(s: &Sealed<L>)
+where
+    L: AuditLog + AuditChainsIn + ChainKeyRecords + 'static,
+{
+    let faults = [SealingFault::Unavailable, SealingFault::Withdrawn];
+    for t in encrypted() {
+        let sealer = s.sealing.sealer(&t);
+        s.append(&t, record(0), PLAIN).unwrap();
+        let mut n = 1;
+        for kind in faults {
+            for dropped in [false, true] {
+                let fail = || match dropped {
+                    false => sealer.fail_prepare(refused(kind)),
+                    true => {
+                        sealer.fail_seal(unavailable());
+                        sealer.fail_seal(refused(kind));
+                    }
+                };
+                let what = format!("{t}, {kind:?}, dropped: {dropped}");
+                n += 2;
+                let mut denied = record(n);
+                assert_eq!(denied.decision, Decision::Deny);
+                denied.chain_id = Some("run-1".into());
+                denied.session_id = Some("sess-1".into());
+                fail();
+                let e = s.append(&t, denied.clone(), PLAIN).unwrap();
+                let (leases, run) = (denied.leases, denied.chain_id);
+                let want =
+                    header_only_denial(RecordKind::Decision, run, leases, denied.id, denied.at);
+                assert_eq!(e.record, stamped(&t, want), "{what}");
+                assert_eq!(e.record.reason, KEY_UNAVAILABLE_REASON, "{what}");
+                assert!(e.is_header_only() && !e.is_sealed(), "{what}");
+                assert_eq!(s.entries(&t).last(), Some(&e), "{what}");
+
+                let revoked = revocation(n + 1);
+                fail();
+                let e = s.append(&t, revoked.clone(), SLACK).unwrap();
+                let by = &revoked.originating_subject;
+                assert!(!revoked.leases.is_empty());
+                let want = header_only_revocation(by, revoked.leases.clone(), revoked.id, t0());
+                let want = DecisionRecord {
+                    at: revoked.at,
+                    ..want
+                };
+                assert_eq!(e.record, stamped(&t, want), "{what}");
+                assert!(e.is_header_only(), "{what}");
+
+                let before = s.entries(&t).len();
+                for kind in [RecordKind::ApprovalRequest, RecordKind::ApprovalGrant] {
+                    let mut r = record(n + 2);
+                    r.kind = kind;
+                    r.decision = Decision::Deny;
+                    fail();
+                    s.append(&t, r, PLAIN).unwrap_err();
+                }
+                assert_eq!(s.entries(&t).len(), before, "{what}");
+                let e = s.append(&t, record(n + 1000), PLAIN).unwrap();
+                assert!(e.is_sealed() && !e.is_header_only(), "{what}");
+            }
+        }
+        let before = s.entries(&t);
+        for r in [record(91), revocation(92)] {
+            sealer.fail_prepare(refused(SealingFault::Refused));
+            s.append(&t, r.clone(), PLAIN).unwrap_err();
+            sealer.fail_seal(refused(SealingFault::Refused));
+            s.append(&t, r, PLAIN).unwrap_err();
+        }
+        assert_eq!(s.entries(&t), before, "{t}");
         s.verifies(&t);
     }
 }

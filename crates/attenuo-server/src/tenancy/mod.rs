@@ -94,7 +94,8 @@ pub struct Tenancy {
     pub(crate) open_retires: std::sync::Mutex<BTreeMap<attenuo_core::TenantId, String>>,
     /// Tests: run by a tenant's keys reload with the tenant's name once it has read and
     /// checked the key, right before it takes the keyring lock, so a test can make another
-    /// reload run in between.
+    /// reload run in between. A tenants reload runs it at the same place, with the name of its
+    /// record's tool.
     #[cfg(test)]
     pub(crate) before_keyring_lock: std::sync::Mutex<Option<TestHook>>,
     /// Tests: run by a tenant's keys reload each time it asks whether the tenant's import takes
@@ -717,7 +718,8 @@ pub(crate) fn hold_one(s: &crate::state::AppState, name: &str, why: keys::KeyLoa
 ///    its chain keeps its signer;
 /// 2. the chains get their keys ([`crate::state::install_chain_keys`]);
 /// 3. a tenant that keeps its entry and whose chain refused its keys is held, then its chain
-///    closed;
+///    closed; so is a tenant that gets keys judged before the last run of the full rollback
+///    check began ([`judged_too_early`]);
 /// 4. the tenants whose chains took their keys get them in force, and the others stay held,
 ///    now with the cause.
 ///
@@ -728,7 +730,8 @@ pub(crate) fn hold_one(s: &crate::state::AppState, name: &str, why: keys::KeyLoa
 ///
 /// As [`crate::cluster::Leadership::change_memory`]: refused at step 1, nothing changes;
 /// refused at step 4 (the term ended meanwhile), the tenants that were to get keys stay held
-/// and their chains are closed.
+/// and their chains are closed. In a takeover, keys judged too early refuse the whole step the
+/// same way, and the next attempt runs the check again.
 pub(crate) fn put_keyring_in_force(
     s: &crate::state::AppState,
     before: &keys::Keyring,
@@ -753,22 +756,76 @@ pub(crate) fn put_keyring_in_force(
         with(c);
         s.tenants().replace_keyring(c, Arc::new(shown));
     })?;
-    #[cfg(test)]
-    run_before_keys_in_force(s);
-    let refused = crate::state::install_chain_keys(s, &next, before);
+    // The comparison below comes after this step. A run of the check that begins before a chain
+    // has its keys is seen by it, and a later run judges the chain under them.
+    let refused = {
+        #[cfg(test)]
+        run_before_keys_in_force(s);
+        crate::state::install_chain_keys(s, &next, before)
+    };
     hold_refused(s, refused.clone());
     if fresh.is_empty() {
         return Ok(());
     }
+    let close = |names: &[String]| {
+        for name in names {
+            crate::state::close_chain(s, name);
+        }
+    };
     imports::hold_in(&mut next, refused);
-    s.leadership
-        .change_memory(|c| s.tenants().replace_keyring(c, Arc::new(next)))
-        .inspect_err(|_| {
-            for name in &fresh {
-                crate::state::close_chain(s, name);
-            }
-        })
-        .map(drop)
+    let early = judged_too_early(s, &next, &fresh);
+    let put = if !early.is_empty() && crate::cluster_status::holding(s) {
+        Err(crate::error::ApiError::new(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+            "a tenant's audit chain must be judged once more: since it was judged, the database \
+             connection was opened again or the tenant was held for an answer of the sink",
+        ))
+    } else {
+        close(&imports::hold_in(&mut next, early));
+        s.leadership
+            .change_memory(|c| s.tenants().replace_keyring(c, Arc::new(next)))
+    };
+    put.inspect_err(|_| close(&fresh)).map(drop)
+}
+
+/// The tenants of `names` whose keys in `next` are on their chains and were judged before the
+/// last run of the full rollback check began
+/// (`crate::rollback::FullCheck::judged_since_the_last_run`): such a run may have passed the
+/// chain with no key. Each with its hold. None without a full check.
+pub(crate) fn judged_too_early(
+    s: &crate::state::AppState,
+    next: &keys::Keyring,
+    names: &[String],
+) -> BTreeMap<String, imports::Refused> {
+    #[cfg(feature = "postgres")]
+    if let Some(check) = s.leadership.full_check() {
+        return names
+            .iter()
+            .filter_map(|name| {
+                let keys = next.get(name)?.keys().ok()?;
+                let tenant = TenantId::parse(name).ok()?;
+                (!check.judged_since_the_last_run(&tenant, &keys.checkpoint_keys)).then(|| {
+                    tracing::error!(
+                        tenant = %tenant,
+                        "the full rollback check ran again, or the tenant was held for an answer \
+                         of the sink, after its chain was judged and before its keys went in \
+                         force: the tenant is held with no keys"
+                    );
+                    let why = keys::KeyLoadError::Unjudged(keys::Unjudged::of(
+                        "after its audit chain was judged and before its keys went in force, the \
+                         node's database connection was opened again or the tenant was held for \
+                         an answer of the sink; it has no keys until a reload judges its chain"
+                            .into(),
+                        Some(&keys),
+                    ));
+                    (name.clone(), imports::Refused { keys, why })
+                })
+            })
+            .collect();
+    }
+    let _ = (s, next, names);
+    BTreeMap::new()
 }
 
 #[cfg(test)]

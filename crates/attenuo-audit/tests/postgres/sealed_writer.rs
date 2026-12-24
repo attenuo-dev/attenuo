@@ -22,8 +22,9 @@ use crate::cluster::Bare;
 use crate::common::sealed::{
     a_failed_commit_of_a_sealed_record_is_told_apart,
     a_record_that_cannot_be_sealed_is_not_written, acme, an_entry_gives_its_record,
-    chains_link_under_load, encrypted, records_are_sealed_after_their_keys, revocation, sealing_of,
-    stamped, the_key_records_of_a_chain_are_read_back, Sealed, PLAIN, SLACK,
+    chains_link_under_load, denials_and_revocations_are_recorded_without_keys, encrypted,
+    records_are_sealed_after_their_keys, revocation, sealing_of, stamped,
+    the_key_records_of_a_chain_are_read_back, Sealed, PLAIN, SLACK,
 };
 use crate::common::searching::{
     a_sealed_chain_is_searched_as_a_clear_one, a_search_without_its_keys_fails,
@@ -65,6 +66,14 @@ fn records_of_an_encrypted_tenant_are_sealed_after_its_key_records() {
     check(
         "records_of_an_encrypted_tenant_are_sealed_after_its_key_records",
         |_, s| records_are_sealed_after_their_keys(s),
+    );
+}
+
+#[test]
+fn denials_and_revocations_are_written_while_the_keys_cannot_be_used() {
+    check(
+        "denials_and_revocations_are_written_while_the_keys_cannot_be_used",
+        |_, s| denials_and_revocations_are_recorded_without_keys(s),
     );
 }
 
@@ -187,8 +196,9 @@ fn is_active(schema: &Schema, t: &TenantId, id: &LeaseId) -> bool {
 }
 
 /// A change unit's records are sealed as any others, the records of the tenant's keys before
-/// them. When the keys cannot be had, or are dropped while the unit runs, neither the change
-/// nor its records are written.
+/// them. A unit begins without the keys: a lease revocation is then recorded with its header
+/// only, in the unit's own transaction, while a change whose record needs its content is not
+/// written, and neither is that record. So it is when the keys are dropped while a unit runs.
 #[test]
 fn a_change_units_records_are_sealed() {
     check("a_change_units_records_are_sealed", |schema, s| {
@@ -198,9 +208,12 @@ fn a_change_units_records_are_sealed() {
 
             sealer.fail_prepare(unavailable());
             let unit = s.log.begin_change(&t);
-            let e = unit.revoke(&kept, "test", t0()).unwrap_err();
+            unit.revoke(&kept, "test", t0()).unwrap();
+            let e = unit.chain(vec![record(0)], PLAIN).unwrap_err();
             assert!(is_unavailable(&e), "{e}");
-            unit.abandon(e);
+            assert!(!unit.commit().unwrap_err().applied);
+            assert!(is_active(schema, &t, &kept));
+            assert!(s.entries(&t).is_empty(), "{t}");
             let unit = s.log.begin_change(&t);
             unit.revoke(&kept, "test", t0()).unwrap();
             sealer.fail_seal(unavailable());
@@ -218,7 +231,67 @@ fn a_change_units_records_are_sealed() {
             assert_eq!(s.entries(&t)[2..], entries[..], "{t}");
             let want = records.map(|r| stamped(&t, r));
             assert_eq!(s.opened(&t, 2), want, "{t}");
+
+            let unkeyed = lease(schema, &t, "unkeyed");
+            sealer.fail_prepare(unavailable());
+            let unit = s.log.begin_change(&t);
+            unit.revoke(&unkeyed, "test", t0()).unwrap();
+            let e = unit.chain(vec![revocation(3)], SLACK).unwrap().remove(0);
+            unit.commit().unwrap();
+            assert!(!is_active(schema, &t, &unkeyed), "{t}");
+            assert!(e.is_header_only(), "{t}");
+            assert_eq!(e.record.leases, revocation(3).leases, "{t}");
+            assert_eq!(s.entries(&t).last(), Some(&e), "{t}");
             s.verifies(&t);
+        }
+    });
+}
+
+/// Whatever the keys fail with, a change unit begins and writes. When that is no outage and no
+/// refusal by the key service, not even a lease revocation has a record: the unit and the write
+/// with a pending record give the error back and undo the revocation, and the caller then makes
+/// it with no record.
+#[test]
+fn a_unit_writes_whatever_its_keys_fail_with() {
+    let test = "a_unit_writes_whatever_its_keys_fail_with";
+    check(test, |schema, s| {
+        let faults: [fn() -> AuditError; 3] = [
+            || AuditError::Sealing {
+                kind: SealingFault::Refused,
+                detail: "another key came back".into(),
+            },
+            || AuditError::Storage("no connection".into()),
+            || AuditError::Overloaded("the chain is busy"),
+        ];
+        for t in encrypted() {
+            let sealer = s.sealing.sealer(&t);
+            for (n, fault) in faults.iter().enumerate() {
+                let id = lease(schema, &t, &format!("l{n}"));
+                let is_the_fault = |e: AuditError| assert_eq!(e.to_string(), fault().to_string());
+
+                sealer.fail_prepare(fault());
+                let unit = s.log.begin_change(&t);
+                assert_eq!(unit.revoke(&id, "test", t0()).unwrap(), 1, "{t}");
+                is_the_fault(unit.chain(vec![revocation(1)], SLACK).unwrap_err());
+                assert!(!unit.commit().unwrap_err().applied, "{t}");
+
+                sealer.fail_prepare(fault());
+                let again = s
+                    .log
+                    .revoke_recorded(&t, &id, "test", t0(), &|_| revocation(1));
+                is_the_fault(again.unwrap_err());
+                assert!(is_active(schema, &t, &id), "{t}: nothing of it stands");
+                assert_eq!(schema.admin.revoke(&t, &id, "test", t0()).unwrap(), 1);
+
+                // An append with no unit fails with it too, that of a denial and of a revocation.
+                assert_eq!(record(3).decision, attenuo_core::Decision::Deny);
+                for r in [revocation(1), record(3)] {
+                    sealer.fail_prepare(fault());
+                    is_the_fault(s.append(&t, r, SLACK).unwrap_err());
+                }
+            }
+            assert_eq!(pending(schema, &t), 0, "{t}");
+            assert!(s.entries(&t).is_empty(), "{t}");
         }
     });
 }
@@ -232,8 +305,8 @@ fn pending(schema: &Schema, t: &TenantId) -> i64 {
 /// With the tenant's values sealed as well, a change unit and a write with a pending record
 /// seal both what they store and their records. The unit asks for the keys of each before its
 /// transaction begins, so one connection and one place of the tenant's share are enough. A
-/// revocation whose record cannot be sealed applies nothing, and is not refused when it is made
-/// alone: only the text of its reason is then missing.
+/// revocation is made without either: the text of its reason is then missing, and its record
+/// holds its header only.
 #[test]
 fn values_and_records_are_sealed_together() {
     let test = "values_and_records_are_sealed_together";
@@ -281,17 +354,29 @@ fn values_and_records_are_sealed_together() {
         };
         // A key of the record is not taken for one of the reason: that one is not asked for
         // again, and the reason is not left out.
-        sealer.fail_prepare(unavailable());
         let before = values.calls();
-        assert!(is_unavailable(&revoke(&pending_made).unwrap_err()));
-        assert_eq!(values.calls(), before + 1, "{t}");
         let done = revoke(&pending_made).unwrap();
+        assert_eq!(values.calls(), before + 1, "{t}");
         let wait = StdDuration::from_secs(10);
-        let entry = s.log.wait_recorded(&t, &done.record_id, wait).unwrap();
-        assert!(entry.expect("drained").is_sealed());
+        let recorded = |id: &str| {
+            let entry = s.log.wait_recorded(&t, id, wait).unwrap();
+            entry.expect("drained")
+        };
+        assert!(recorded(&done.record_id).is_sealed());
         assert!(stored(&pending_made), "{t}");
         let want = records.clone().map(|r| stamped(&t, r));
         assert_eq!(s.opened(&t, 2), want, "{t}");
+        let records_only = lease(&schema, &t, "records-only");
+        sealer.fail_prepare(unavailable());
+        let before = values.calls();
+        let third = |_: u64| revocation(4);
+        let done = s
+            .log
+            .revoke_recorded(&t, &records_only, "left", t0(), &third)
+            .unwrap();
+        assert_eq!(values.calls(), before + 1, "{t}");
+        assert!(recorded(&done.record_id).is_header_only(), "{t}");
+        assert!(stored(&records_only), "{t}: the reason has its key");
 
         // Nor is it for a key of a decided approval.
         let hop = lease(&schema, &t, "hop");
@@ -306,36 +391,45 @@ fn values_and_records_are_sealed_together() {
         assert!(is_unavailable(&grant().unwrap_err()));
         let done = grant().unwrap();
         assert_eq!(done.value.state, ApprovalState::Granted, "{t}");
-        let entry = s.log.wait_recorded(&t, &done.record_id, wait).unwrap();
-        assert!(entry.expect("drained").is_sealed());
+        assert!(recorded(&done.record_id).is_sealed());
 
         // The key service is out of reach for the records and for the values.
         values.on_call(|_, _| Err(value_unavailable("no answer")));
         sealer.fail_prepare(unavailable());
         const LEFT_OUT: &str = "they are revoked without it";
+        let [by_unit, by_pending] = ["by-unit", "by-pending"].map(|n| lease(&schema, &t, n));
         let ((), log) = logged(|| {
             let unit = s.log.begin_change(&t);
-            let e = unit.revoke(&alone, "left", t0()).unwrap_err();
-            assert!(is_unavailable(&e), "{e}");
-            unit.abandon(e);
-            sealer.fail_prepare(unavailable());
-            assert!(is_unavailable(&revoke(&alone).unwrap_err()));
+            unit.revoke(&by_unit, "left", t0()).unwrap();
+            let e = unit.chain(vec![revocation(5)], SLACK).unwrap().remove(0);
+            assert!(e.is_header_only(), "{t}");
+            unit.commit().unwrap();
         });
-        assert!(is_active(&schema, &t, &alone), "{t}: nothing was applied");
-        assert!(!log.contains(LEFT_OUT), "{t}: {log}");
+        assert!(log.contains(LEFT_OUT), "{t}: {log}");
+        sealer.fail_prepare(unavailable());
+        let sixth = |_: u64| revocation(6);
+        let done = s
+            .log
+            .revoke_recorded(&t, &by_pending, "left", t0(), &sixth)
+            .unwrap();
+        assert!(recorded(&done.record_id).is_header_only(), "{t}");
         let (revoked, log) = logged(|| store.revoke(&t, &alone, "left", t0()));
         assert_eq!(revoked.unwrap(), 1);
         assert!(log.contains(LEFT_OUT), "{t}: {log}");
-        assert!(!stored(&alone), "{t}: the reason is left out");
-        assert_eq!(s.entries(&t).len(), 5, "{t}");
+        for id in [&by_unit, &by_pending, &alone] {
+            assert!(!is_active(&schema, &t, id), "{t}");
+            assert!(!stored(id), "{t}: the reason is left out");
+        }
+        assert_eq!(s.entries(&t).len(), 8, "{t}");
         values.no_hook();
         s.verifies(&t);
     }
 }
 
 /// A pending record is sealed when it is written, and its row leaves for the entry that holds
-/// the same text. When it cannot be sealed, its effect is not applied either; keys dropped
-/// once are got ready again.
+/// the same text. The record of a revocation holds its header only when the keys cannot be had,
+/// or are dropped each time they are got ready; keys dropped once are got ready again. Of an
+/// approval, whose record needs its content, neither the grant nor the record is stored then.
 #[test]
 fn a_pending_record_is_sealed_when_it_is_written() {
     check(
@@ -346,12 +440,26 @@ fn a_pending_record_is_sealed_when_it_is_written() {
                 let sealer = s.sealing.sealer(&t);
                 let r = revocation(1);
                 let revoke = || s.log.revoke_recorded(&t, &id, "test", t0(), &|_| r.clone());
+                let hop = lease(schema, &t, "hop");
+                let mut asked = approval(if t.is_default() { 1 } else { 2 });
+                (asked.chain_id, asked.lease) = (hop.clone(), hop);
+                let asked = schema.admin.create_approval(&t, &asked).unwrap().0;
+                let grant = || {
+                    let of = |_: &_| record(10);
+                    s.log
+                        .grant_approval_recorded(&t, &asked.id, &approver(), t0(), &of)
+                };
                 sealer.fail_prepare(unavailable());
-                assert!(is_unavailable(&revoke().unwrap_err()));
+                assert!(is_unavailable(&grant().unwrap_err()));
                 sealer.fail_seal(unavailable());
                 sealer.fail_seal(unavailable());
-                assert!(is_unavailable(&revoke().unwrap_err()));
-                assert!(is_active(schema, &t, &id), "{t}: nothing was applied");
+                assert!(is_unavailable(&grant().unwrap_err()));
+                let now = schema.admin.approval(&t, &asked.id).unwrap().unwrap();
+                assert_eq!(
+                    now.state,
+                    ApprovalState::Pending,
+                    "{t}: nothing was applied"
+                );
                 assert_eq!(pending(schema, &t), 0);
 
                 sealer.fail_seal(unavailable());
@@ -367,6 +475,27 @@ fn a_pending_record_is_sealed_when_it_is_written() {
                 assert!(e.is_sealed());
                 assert_eq!(pending(schema, &t), 0);
                 assert_eq!(s.opened(&t, 2), [stamped(&t, r.clone())]);
+
+                for (n, dropped) in [(4, false), (5, true)] {
+                    let id = lease(schema, &t, &format!("l{n}"));
+                    if dropped {
+                        sealer.fail_seal(unavailable());
+                        sealer.fail_seal(unavailable());
+                    } else {
+                        sealer.fail_prepare(unavailable());
+                    }
+                    let done = s
+                        .log
+                        .revoke_recorded(&t, &id, "test", t0(), &|_| revocation(n))
+                        .unwrap();
+                    assert!(!is_active(schema, &t, &id), "{t}");
+                    let e = s
+                        .log
+                        .wait_recorded(&t, &done.record_id, StdDuration::from_secs(10))
+                        .unwrap()
+                        .expect("drained");
+                    assert!(e.is_header_only(), "{t}, dropped: {dropped}");
+                }
                 s.verifies(&t);
             }
         },

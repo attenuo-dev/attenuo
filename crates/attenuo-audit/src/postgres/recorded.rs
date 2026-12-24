@@ -345,12 +345,15 @@ impl<'a> PgUnit<'a> {
         // call the key service and append the keys' own records. A unit of no tenant chains to
         // the default chain. A unit that sealed values asked for the same keys before
         // ([`Writer::ready`]): the key ring then has them in memory, and after a failed call it
-        // leaves the key service alone for a while.
+        // leaves the key service alone for a while. Whatever they fail with, it does not stop
+        // the unit: a lease revocation is never refused for the keys of its record. Its record,
+        // unless it is stored with its header only, and those of any other change fail at
+        // [`Self::chain_records`] with that error, which undoes the unit.
         let chain = match &self.tenant {
             Some(t) => ChainRef::of(t),
             None => ChainRef::default_chain(),
         };
-        let seal = self.audit.inner.sealing.ready(&chain)?;
+        let seal = self.audit.inner.sealing.ready_or_without(&chain);
         // The chain's turn first, as an append takes it (`commit_tenant`), then the place,
         // then the connection; the prune gate comes later, at the head's lock.
         let turn = match &self.tenant {
@@ -522,7 +525,8 @@ impl<'a> PgUnit<'a> {
         let seal = st.seal.clone();
         let sealed = seal.seals();
         // From memory: the transaction is open. A key dropped since the unit began ends the
-        // unit, whose change must not commit without its records; it may be run again.
+        // unit, whose change must not commit without its records; it may be run again. A unit
+        // that began without keys chains a denial or a lease revocation with its header only.
         let made = records
             .into_iter()
             .map(|r| match &other {

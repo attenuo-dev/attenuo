@@ -189,6 +189,34 @@ pub fn header_only_revocation(
     }
 }
 
+/// What is recorded of `record` while the tenant's key is unavailable: the header-only form of a
+/// denial ([`header_only_denial`]) or of an operator's lease revocation
+/// ([`header_only_revocation`]), with the record's own id, time, tenant and leases. `None` for
+/// every other record, which is then not written: what it stands for may not happen, or stands
+/// without a record.
+///
+/// The denial of an approval request or of an approval decision has an effect, a stored approval
+/// or a decided one, which its header does not show. So it has no such form here, though a
+/// verifier takes one of any kind.
+pub(crate) fn header_only_form(record: &DecisionRecord) -> Option<DecisionRecord> {
+    let leases = record.leases.clone();
+    let form = match (record.kind, &record.decision) {
+        (RecordKind::ApprovalRequest | RecordKind::ApprovalGrant, _) => return None,
+        (kind, Decision::Deny) => {
+            header_only_denial(kind, record.chain_id.clone(), leases, record.id, record.at)
+        }
+        (RecordKind::LeaseRevoke, Decision::Allow) => {
+            header_only_revocation(&record.originating_subject, leases, record.id, record.at)
+        }
+        _ => return None,
+    };
+    let form = DecisionRecord {
+        tenant: record.tenant.clone(),
+        ..form
+    };
+    clear_after_sealed(&form).then_some(form)
+}
+
 /// Whether `subject` is an operator's or the server's own under the admin name:
 /// `urn:attenuo:admin`, or that, `:` and 1 to 256 of `A-Z a-z 0-9 . _ : -`.
 fn is_admin_subject(subject: &str) -> bool {

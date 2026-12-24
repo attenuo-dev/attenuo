@@ -120,7 +120,7 @@ impl From<ApiError> for IssueError {
 
 impl From<attenuo_audit::AuditError> for IssueError {
     fn from(e: attenuo_audit::AuditError) -> Self {
-        IssueError::Other(e.into())
+        IssueError::Other(ApiError::of_token_request(e))
     }
 }
 
@@ -527,7 +527,8 @@ pub(crate) enum Slack {
 /// undone because its record cannot be written: a lease revocation (undoing it would be the
 /// unsafe direction), a keys reload (how the signer is fixed), an operators or agents reload
 /// that only removes or narrows entries (how a leaked credential is taken away), and a
-/// budget refund (two stores, see ADR-0035). The record is allowed (`admin_action`). With
+/// budget refund (two stores, see ADR-0035). The record is allowed, with `reason`:
+/// [`REASON_ADMIN_ACTION`], or [`REASON_ADMIN_ACTION_UNFINISHED`]. With
 /// [`Slack::Use`] it uses the audit log's checkpoint slack
 /// ([`attenuo_audit::AuditLog::append_with_slack`]): while the log is at its bound of
 /// unsigned entries and the external signer cannot sign, up to `min(64, checkpoint_every)`
@@ -545,6 +546,7 @@ pub(crate) fn audit_taken_action(
     tenant: &attenuo_audit::TenantScoped<dyn attenuo_audit::AuditStore>,
     actor: &AdminIdentity,
     tool: &'static str,
+    reason: &'static str,
     leases: Vec<LeaseId>,
     arguments: Value,
     now: OffsetDateTime,
@@ -554,7 +556,7 @@ pub(crate) fn audit_taken_action(
         actor,
         tool,
         Decision::Allow,
-        REASON_ADMIN_ACTION,
+        reason,
         leases,
         arguments.clone(),
         now,
@@ -646,6 +648,50 @@ pub(crate) fn log_unaudited(
 /// and how many leases it revoked.
 pub(crate) type RevocationShown<'a, T> = &'a dyn Fn(&T) -> (Vec<LeaseId>, Value, u64);
 
+/// What a revocation answers: how many leases it revoked, for one lease and its descendants, or
+/// which, for a selector.
+pub(crate) trait Revoked: Sized {
+    /// The answer of a revocation of `leases`.
+    fn of(leases: Vec<LeaseId>) -> Self;
+
+    /// This answer and that of `later`, the same revocation made again, as one.
+    fn joined(self, later: Self) -> Self;
+
+    /// The leases it names as revoked: none for a count.
+    fn leases(&self) -> Vec<LeaseId>;
+}
+
+impl Revoked for u64 {
+    fn of(leases: Vec<LeaseId>) -> Self {
+        leases.len() as u64
+    }
+
+    fn joined(self, _: Self) -> Self {
+        self
+    }
+
+    fn leases(&self) -> Vec<LeaseId> {
+        Vec::new()
+    }
+}
+
+impl Revoked for attenuo_audit::SelectorRevocation {
+    fn of(leases: Vec<LeaseId>) -> Self {
+        Self {
+            matched: leases.clone(),
+            revoked: leases,
+        }
+    }
+
+    fn joined(self, later: Self) -> Self {
+        attenuo_audit::SelectorRevocation::joined(self, later)
+    }
+
+    fn leases(&self) -> Vec<LeaseId> {
+        self.revoked.clone()
+    }
+}
+
 /// The revocation made again with its record pending, given the record it writes.
 pub(crate) type RevokeAgain<'a, T> =
     &'a dyn Fn(
@@ -664,11 +710,13 @@ pub(crate) type RevokeAgain<'a, T> =
 ///   [`attenuo_audit::PendingRecords`]): never refused at the log's bound, it is chained
 ///   once the log takes it, and the answer names it. So it is after a unit that committed a
 ///   revocation by user and then found a lease of that user under a newer index key
-///   (ADR-0040 section 6): `joined` puts the two answers together. Should that fail too, the
-///   revocation is made alone (`plain`) and its record logged as unaudited, as before units;
-///   what the unit revoked, or may have, is joined into that answer too. A failure of that is
-///   the route's error, [`attenuo_audit::AuditError::RevokedInPart`] when an earlier try revoked
-///   leases or may have.
+///   (ADR-0040 section 6): the two answers are put together ([`Revoked::joined`]). Should that
+///   fail too, the revocation is made alone (`plain`) and its record logged as unaudited, as
+///   before units; what the unit revoked, or may have, and what the second try committed before
+///   it failed are joined into that answer too. A failure of that is the route's error,
+///   [`attenuo_audit::AuditError::RevokedInPart`] when an earlier try revoked leases or may have.
+///   It names the leases the unit and the second try are known to have revoked, which have
+///   their record, and those of `plain`, which have none.
 ///
 /// `pending` is the store's pending records, `None` on SQLite.
 ///
@@ -681,7 +729,7 @@ pub(crate) type RevokeAgain<'a, T> =
 /// answered `"audit_pending": true`, with the `audit_id` it will have in the chain
 /// (ADR-0037 section 5).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn record_revocation<T>(
+pub(crate) fn record_revocation<T: Revoked>(
     state: &AppState,
     pending: Option<&dyn attenuo_audit::PendingRecords>,
     actor: &AdminIdentity,
@@ -689,7 +737,6 @@ pub(crate) fn record_revocation<T>(
     value: T,
     shown: RevocationShown<'_, T>,
     again: RevokeAgain<'_, T>,
-    joined: fn(T, T) -> T,
     plain: &dyn Fn() -> Result<T, attenuo_audit::AuditError>,
     now: OffsetDateTime,
 ) -> Result<(T, Option<uuid::Uuid>, bool), attenuo_audit::AuditError> {
@@ -741,7 +788,7 @@ pub(crate) fn record_revocation<T>(
     // the answer then.
     let with_first = |value: T, later: T| {
         if failed.applied {
-            joined(value, later)
+            value.joined(later)
         } else {
             later
         }
@@ -771,13 +818,40 @@ pub(crate) fn record_revocation<T>(
             // commit which the store made and could not confirm.
             let may_have_revoked =
                 failed.applied || !matches!(e, attenuo_audit::AuditError::Sealing { .. });
-            let later = plain().map_err(|e| {
-                if may_have_revoked {
-                    e.after_a_revocation()
-                } else {
-                    e
+            // What the second try committed before it failed; a third does not name it.
+            let (recorded, unrecorded) = match e {
+                attenuo_audit::AuditError::RevokedInPart {
+                    ref recorded,
+                    ref unrecorded,
+                    ..
+                } => (recorded.clone(), unrecorded.clone()),
+                _ => (Vec::new(), Vec::new()),
+            };
+            let later = match plain() {
+                Ok(later) if recorded.is_empty() && unrecorded.is_empty() => later,
+                Ok(later) => T::of([recorded, unrecorded].concat()).joined(later),
+                Err(last) if may_have_revoked => {
+                    // The unit's leases have its record, when it is sure to have committed.
+                    let committed = failed.applied
+                        && !matches!(
+                            failed.error,
+                            attenuo_audit::AuditError::OutcomeUnknown { found: false }
+                        );
+                    let mut all = Vec::new();
+                    if committed {
+                        all = value.leases();
+                    } else if failed.applied {
+                        tracing::error!(
+                            record = %logged,
+                            "a revocation failed after a first try whose commit could not be \
+                             confirmed: that try and its record may stand"
+                        );
+                    }
+                    all.extend(recorded);
+                    return Err(last.after_a_revocation(all, unrecorded));
                 }
-            })?;
+                Err(last) => return Err(last),
+            };
             let value = with_first(value, later);
             let (_, arguments, _) = shown(&value);
             let logged = serde_json::to_string(&record_of(&value)).unwrap_or_default();
@@ -791,7 +865,7 @@ pub(crate) fn record_revocation<T>(
 /// written (`audit`, the error of [`audit_admin`]): the change is not applied. `code`
 /// `admin_action_not_audited`, with `503 temporarily_unavailable` when the append's own
 /// answer was a 503 (the log is at its bound of unsigned entries and the external signer
-/// cannot sign) and `500
+/// cannot sign) or the keys its records are sealed with cannot be used, and `500
 /// server_error` otherwise; the cause is logged, not answered.
 pub(crate) fn not_audited(tool: &str, audit: &ApiError) -> ApiError {
     use axum::http::StatusCode;
@@ -801,7 +875,10 @@ pub(crate) fn not_audited(tool: &str, audit: &ApiError) -> ApiError {
         error = ?audit.detail,
         "admin change not applied: its audit record could not be written"
     );
-    let (status, error) = if audit.status == StatusCode::SERVICE_UNAVAILABLE {
+    // Keys that were withdrawn (410) are for the change what keys out of reach are: the record
+    // cannot be sealed until they can be used again.
+    let withdrawn = audit.stable_code() == "encryption_key_withdrawn";
+    let (status, error) = if audit.status == StatusCode::SERVICE_UNAVAILABLE || withdrawn {
         (StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable")
     } else {
         (StatusCode::INTERNAL_SERVER_ERROR, "server_error")
@@ -922,7 +999,7 @@ pub(crate) fn commit_issuance(
         if failed.applied {
             undo_issuance(state, tenant, lease, token_exp, now);
         }
-        return Err(failed.error.into());
+        return Err(ApiError::of_token_request(failed.error));
     }
     state.metrics.token_issued(if root {
         TokenKind::Root
@@ -1030,7 +1107,7 @@ mod revocation_tests {
     use serde_json::json;
     use time::OffsetDateTime;
 
-    use super::record_revocation;
+    use super::{record_revocation, Revoked};
     use crate::{AppState, Config};
 
     /// The pending records of a store on which the wait for the drain finds nothing yet.
@@ -1086,12 +1163,38 @@ mod revocation_tests {
 
     type Leases = Vec<&'static str>;
 
+    impl Revoked for Leases {
+        fn of(leases: Vec<LeaseId>) -> Self {
+            leases.into_iter().map(|l| &*l.0.leak()).collect()
+        }
+        fn joined(self, later: Self) -> Self {
+            [self, later].concat()
+        }
+        fn leases(&self) -> Vec<LeaseId> {
+            ids(self)
+        }
+    }
+
+    fn ids(names: &[&str]) -> Vec<LeaseId> {
+        names.iter().map(|l| LeaseId((*l).into())).collect()
+    }
+
     /// The leases the answer names, or the error, and what was logged.
     type Answer = (Result<Leases, AuditError>, String);
 
     /// Record the revocation of `first` by a unit that fails, having written something when
     /// `applied`; then `again` with a pending record and, when that fails, `plain`.
     fn revoke(
+        applied: bool,
+        again: Result<Leases, AuditError>,
+        plain: Result<Leases, AuditError>,
+    ) -> Answer {
+        revoke_with(CommitFault::AutoRolledBack, applied, again, plain)
+    }
+
+    /// As [`revoke`], the commit of the unit's record failing as `fault`.
+    fn revoke_with(
+        fault: CommitFault,
         applied: bool,
         again: Result<Leases, AuditError>,
         plain: Result<Leases, AuditError>,
@@ -1112,9 +1215,7 @@ mod revocation_tests {
         if applied {
             unit.revoke(&lease, "left", now).unwrap();
         }
-        state
-            .unscoped_audit()
-            .fail_next_commit(CommitFault::AutoRolledBack, true);
+        state.unscoped_audit().fail_next_commit(fault, true);
         let (again, plain) = (Cell::new(Some(again)), Cell::new(Some(plain)));
         logged(|| {
             record_revocation(
@@ -1123,16 +1224,12 @@ mod revocation_tests {
                 &crate::takeover::who(),
                 unit,
                 vec!["first"],
-                &|v: &Leases| {
-                    let leases = v.iter().map(|l| LeaseId((*l).into())).collect();
-                    (leases, json!({"revoked": v}), v.len() as u64)
-                },
+                &|v: &Leases| (ids(v), json!({"revoked": v}), v.len() as u64),
                 &|_, record| {
                     let value = again.take().expect("asked once")?;
                     let record_id = record(&value).id.to_string();
                     Ok(Recorded { value, record_id })
                 },
-                |a, b| [a, b].concat(),
                 &|| plain.take().expect("asked once"),
                 now,
             )
@@ -1207,6 +1304,81 @@ mod revocation_tests {
 
         let (answer, _) = revoke(false, Err(locked()), Ok(vec!["first", "third"]));
         assert_eq!(answer.unwrap(), ["first", "third"]);
+
+        // The second try committed a pass before it failed.
+        let second = || no_key().after_a_revocation(ids(&["second"]), Vec::new());
+        let (answer, _) = revoke(true, Err(second()), Ok(vec!["third"]));
+        assert_eq!(answer.unwrap(), ["first", "second", "third"]);
+        let (answer, _) = revoke(false, Err(second()), Ok(vec![]));
+        assert_eq!(answer.unwrap(), ["second"]);
+    }
+
+    /// When every try fails, the error names the leases each try is known to have revoked, and
+    /// which of them have a record: those of the unit and of the second try, not of the last.
+    #[test]
+    fn the_error_of_a_revocation_names_what_its_tries_revoked() {
+        const COMMITTED: CommitFault = CommitFault::ErrorAfterCommit;
+        const ROLLED_BACK: CommitFault = CommitFault::AutoRolledBack;
+        let named = |fault, applied, again, plain| {
+            let (answer, log) = revoke_with(fault, applied, Err(again), Err(plain));
+            assert_eq!(log.contains("may stand"), fault == ROLLED_BACK && applied);
+            match answer.unwrap_err() {
+                AuditError::RevokedInPart {
+                    recorded,
+                    unrecorded,
+                    ..
+                } => (recorded, unrecorded),
+                e => panic!("{e}"),
+            }
+        };
+        assert_eq!(
+            named(COMMITTED, true, no_key(), no_key()),
+            (ids(&["first"]), Vec::new())
+        );
+        let second = no_key().after_a_revocation(ids(&["second"]), Vec::new());
+        let last = no_key().after_a_revocation(Vec::new(), ids(&["third"]));
+        assert_eq!(
+            named(COMMITTED, true, second, last),
+            (ids(&["first", "second"]), ids(&["third"]))
+        );
+        // One whose commit was not found is not named: the log has its record. Nor is a unit that
+        // wrote nothing.
+        assert_eq!(
+            named(ROLLED_BACK, true, no_key(), no_key()),
+            (Vec::new(), Vec::new())
+        );
+        let last = no_key().after_a_revocation(Vec::new(), ids(&["first"]));
+        assert_eq!(
+            named(
+                ROLLED_BACK,
+                false,
+                AuditError::Storage("locked".into()),
+                last
+            ),
+            (Vec::new(), ids(&["first"]))
+        );
+    }
+
+    /// A change whose record has no key is not made, and is answered as one to send again: also
+    /// when the key was withdrawn, since that is no fault of the change.
+    #[test]
+    fn a_change_whose_record_has_no_key_is_a_503() {
+        use axum::http::StatusCode;
+        for (kind, status) in [
+            (SealingFault::Unavailable, StatusCode::SERVICE_UNAVAILABLE),
+            (SealingFault::Withdrawn, StatusCode::SERVICE_UNAVAILABLE),
+            (SealingFault::Refused, StatusCode::INTERNAL_SERVER_ERROR),
+        ] {
+            let e = AuditError::Sealing {
+                kind,
+                detail: "why".into(),
+            };
+            let e = super::not_audited("admin.policies.reload", &crate::error::ApiError::from(e));
+            assert_eq!(
+                (e.status, e.stable_code()),
+                (status, "admin_action_not_audited")
+            );
+        }
     }
 
     /// When every try fails, the error says whether one of them revoked leases, or may have.
@@ -1215,8 +1387,8 @@ mod revocation_tests {
         let in_part = |applied, again| {
             let (answer, _) = revoke(applied, Err(again), Err(no_key()));
             match answer.unwrap_err() {
-                AuditError::RevokedInPart(e) => {
-                    assert!(matches!(*e, AuditError::Sealing { .. }), "{e}");
+                AuditError::RevokedInPart { error, .. } => {
+                    assert!(matches!(*error, AuditError::Sealing { .. }), "{error}");
                     true
                 }
                 AuditError::Sealing { .. } => false,
@@ -1225,7 +1397,8 @@ mod revocation_tests {
         };
         assert!(!in_part(false, no_key()), "no try revoked anything");
         assert!(in_part(true, no_key()), "the unit did");
-        assert!(in_part(false, no_key().after_a_revocation()), "the second");
+        let second = no_key().after_a_revocation(Vec::new(), Vec::new());
+        assert!(in_part(false, second), "the second");
         let unknown = AuditError::OutcomeUnknown { found: false };
         assert!(in_part(false, unknown), "the second may have");
         let lost = AuditError::Storage("the connection was lost at COMMIT".into());

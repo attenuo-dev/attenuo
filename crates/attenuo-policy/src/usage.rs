@@ -24,6 +24,8 @@ use cedar_policy::PolicySet;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
+use crate::nesting;
+
 /// `[policy] track_usage`: whether the server keeps run usage (`context.usage`) for calls to
 /// destructive tools.
 ///
@@ -81,10 +83,10 @@ pub fn policies_read_usage(policies: &PolicySet) -> bool {
 /// same conservative walk as [`policies_read_usage`]. `true` when the set cannot be rendered
 /// as JSON.
 pub(crate) fn policies_read_context_attr(policies: &PolicySet, attr: &str) -> bool {
-    match policies.clone().to_json() {
+    nesting::on_a_large_stack(|| match policies.clone().to_json() {
         Ok(v) => reads_attr(&v, attr),
         Err(_) => true,
-    }
+    })
 }
 
 /// The per-user window kinds (run limits phase 3) some policy or template in `policies` may
@@ -95,10 +97,10 @@ pub(crate) fn policies_read_context_attr(policies: &PolicySet, attr: &str) -> bo
 /// the server charges and reads nothing for it, and Cedar sees it as zero.
 pub fn policies_read_user_window(policies: &PolicySet) -> Vec<WindowKind> {
     let mut kinds = [false; 2];
-    match policies.clone().to_json() {
+    nesting::on_a_large_stack(|| match policies.clone().to_json() {
         Ok(v) => window_reads(&v, &mut kinds),
         Err(_) => kinds = [true; 2],
-    }
+    });
     WindowKind::ALL
         .into_iter()
         .zip(kinds)

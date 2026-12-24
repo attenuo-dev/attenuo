@@ -269,6 +269,8 @@ pub use guard::{
     is_platform_id, tenant_policy_id_problem, Guard, PLATFORM_POLICY_PREFIX, POLICY_SOURCE_PLATFORM,
 };
 mod lint;
+mod nesting;
+pub use nesting::{MAX_NESTING, MAX_SCHEMA_NESTING};
 mod request;
 pub use request::ATTENUO_TENANT;
 mod schema;
@@ -278,7 +280,6 @@ mod usage;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 use std::sync::{Arc, RwLock};
 
 use attenuo_core::{Decision, DelegationChain, ToolCall};
@@ -564,7 +565,8 @@ impl ApprovalContext {
 /// Errors from loading policies or schema.
 #[derive(Debug, thiserror::Error)]
 pub enum PolicyError {
-    /// The policy text does not parse.
+    /// The policy text does not parse, or a policy in it is nested deeper than
+    /// [`MAX_NESTING`].
     #[error("policy parse error: {0}")]
     Parse(String),
     /// The policies parse but do not type-check against the schema.
@@ -817,8 +819,7 @@ impl PolicyEngineBuilder {
                 )));
             }
         }
-        let (schema, _warnings) =
-            Schema::from_cedarschema_str(&self.schema_text()).map_err(|e| what(e.to_string()))?;
+        let schema = nesting::parse_schema(&self.schema_text()).map_err(what)?;
         if custom {
             schema::check_required_shape(&schema).map_err(what)?;
         }
@@ -1022,7 +1023,15 @@ fn load_policies(
     schema: &Schema,
     reserved: bool,
 ) -> Result<LoadedPolicies, PolicyError> {
-    let parsed = PolicySet::from_str(text).map_err(|e| PolicyError::Parse(e.to_string()))?;
+    nesting::on_a_large_stack(|| load_on_this_stack(text, schema, reserved))
+}
+
+fn load_on_this_stack(
+    text: &str,
+    schema: &Schema,
+    reserved: bool,
+) -> Result<LoadedPolicies, PolicyError> {
+    let parsed = nesting::parse_for_load(text)?;
     let policies = apply_id_annotations(&parsed)?;
     if reserved {
         refuse_platform_ids(&policies)?;
