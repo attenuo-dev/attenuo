@@ -382,7 +382,8 @@ struct DeliveryKeys<'a> {
 
 /// When the dropped keys were dropped, as one read of a rollback check found it, with the keys
 /// it was read for: those trusted for every row, and those bound by the time of their drop.
-/// Kept only when it has a time for each of the second, so a ceiling stored since is not missed.
+/// Kept only when it has a time for each of the second, so a ceiling stored since is not missed,
+/// or when the ceilings filled the read, which another read would find again.
 #[derive(Default)]
 struct KeptDrops(Mutex<Option<(KeptFor, Arc<super::nodes::Drops>)>>);
 
@@ -427,8 +428,8 @@ impl<'a> DeliveryKeys<'a> {
         }
         let listed = |kid: &str| self.listed.contains(kid);
         let drops = Arc::new(super::nodes::drops(tx, &self.listed, listed)?);
-        let all = read_for.1.iter().all(|kid| drops.at.contains_key(kid));
-        if let Some(kept) = kept.as_deref_mut().filter(|_| all) {
+        let told = drops.full || read_for.1.iter().all(|kid| drops.at.contains_key(kid));
+        if let Some(kept) = kept.as_deref_mut().filter(|_| told) {
             *kept = Some((read_for, Arc::clone(&drops)));
         }
         self.drops = Some(drops);
@@ -554,6 +555,17 @@ pub(super) fn newest_verified_in(
     newest_that_counts(tx, &mut keys, chain, sink, kind, None)?.known(trust, chain, kind)
 }
 
+/// The error of a read that found [`Search::Full`].
+fn unverified(kind: DeliveryKind) -> AuditError {
+    AuditError::Storage(format!(
+        "the newest {DELIVERY_SCAN_MAX} {} delivery rows of the sink that name a trusted key do \
+         not verify under it: a delivery that does verify may be behind them, so what the sink \
+         received cannot be read. Such rows were inserted outside attenuo (see the Postgres \
+         durability guide)",
+        kind.as_str()
+    ))
+}
+
 /// Keys of rows that do not count one log line names, at most.
 const LOGGED_KIDS_MAX: usize = 8;
 
@@ -576,13 +588,7 @@ impl Search {
     ) -> Result<Option<Delivery>, AuditError> {
         match self {
             Self::Found(d) => Ok(Some(d)),
-            Self::Full => Err(AuditError::Storage(format!(
-                "the newest {DELIVERY_SCAN_MAX} {} delivery rows of the sink that name a trusted \
-                 key do not verify under it: a delivery that does verify may be behind them, so \
-                 what the sink received cannot be read. Such rows were inserted outside attenuo \
-                 (see the Postgres durability guide)",
-                kind.as_str()
-            ))),
+            Self::Full => Err(unverified(kind)),
             Self::None(kids) => {
                 if !kids.is_empty() {
                     trust.delivery_unknown();
@@ -762,16 +768,16 @@ impl PostgresAudit {
     }
 
     /// The keys that signed the newest delivery that counts, of a checkpoint and of an anchor, of
-    /// each chain but the default one. A chain with too many rows that do not verify is passed
-    /// over and logged: the runtime login can insert them, and they must not keep a key from
-    /// being dropped.
+    /// each chain but the default one. `None` when that cannot be told of a chain, which is
+    /// logged: too many of its rows do not count, or its read failed. The search ends there.
     ///
     /// # Errors
     ///
-    /// A store fault.
-    pub(super) fn newest_delivery_signers(&self) -> Result<BTreeSet<String>, AuditError> {
+    /// A fault of a shared read.
+    pub(super) fn newest_delivery_signers(&self) -> Result<Option<BTreeSet<String>>, AuditError> {
+        let mut kids = BTreeSet::new();
         if self.inner.delivery_sink.is_none() {
-            return Ok(BTreeSet::new());
+            return Ok(Some(kids));
         }
         let chains: Vec<TenantId> = self
             .inner
@@ -781,24 +787,31 @@ impl PostgresAudit {
             .map(|(t, _)| t)
             .collect();
         let reads = self.rollback_reads();
-        let mut kids = BTreeSet::new();
         for kind in [DeliveryKind::Checkpoint, DeliveryKind::Anchor] {
-            for (t, found) in chains.iter().zip(reads.newest_of(&chains, kind)?) {
-                match found? {
-                    Search::Found(d) => {
+            let mut untold = None;
+            reads.newest_of(&chains, kind, |t, found| {
+                match found {
+                    Ok(Search::Found(d)) => {
                         kids.insert(d.kid);
                     }
-                    Search::None(_) => {}
-                    Search::Full => tracing::warn!(
-                        chain = %t,
-                        kind = kind.as_str(),
-                        "the newest delivery rows of the chain that name a trusted key do not \
-                         verify under it: a key this reload drops keeps no ceiling for that chain"
-                    ),
+                    Ok(Search::None(_)) => {}
+                    Ok(Search::Full) => untold = Some((t.clone(), unverified(kind))),
+                    Err(e) => untold = Some((t.clone(), e)),
                 }
+                untold.is_none()
+            })?;
+            if let Some((chain, e)) = untold {
+                tracing::warn!(
+                    chain = %chain,
+                    kind = kind.as_str(),
+                    error = %e,
+                    "which key signed the newest delivery of the chain cannot be told: this \
+                     reload keeps a ceiling for every key it drops"
+                );
+                return Ok(None);
             }
         }
-        Ok(kids)
+        Ok(Some(kids))
     }
 
     /// The delivery rows of this handle's sink and `kind`, newest first, at most
@@ -1083,12 +1096,8 @@ impl RollbackReads {
         let Some(tenant) = chain.tenant() else {
             return self.delivered_through();
         };
-        let mut newest = self.newest_of(std::slice::from_ref(tenant), DeliveryKind::Checkpoint)?;
-        let Some(newest) = newest.pop() else {
-            return Ok(None);
-        };
-        let newest = newest?.known(&self.node, chain, DeliveryKind::Checkpoint)?;
-        Ok(newest.map(|d| d.seq))
+        let mut each = self.delivered_through_each(std::slice::from_ref(tenant))?;
+        each.pop().unwrap_or(Ok(None))
     }
 
     /// What decides which rows of the default chain count, or of any other, for these reads.
@@ -1125,31 +1134,36 @@ impl RollbackReads {
         tenants: &[TenantId],
     ) -> Result<Vec<OfChain<Option<u64>>>, AuditError> {
         let kind = DeliveryKind::Checkpoint;
-        let newest = self.newest_of(tenants, kind)?;
-        Ok(tenants
-            .iter()
-            .zip(newest)
-            .map(|(t, d)| Ok(d?.known(&self.node, &ChainRef::of(t), kind)?.map(|d| d.seq)))
-            .collect())
+        let mut out = Vec::with_capacity(tenants.len());
+        if self.inner.delivery_sink.is_none() {
+            out.resize_with(tenants.len(), || Ok(None));
+            return Ok(out);
+        }
+        self.newest_of(tenants, kind, |t, found| {
+            let newest = found.and_then(|d| d.known(&self.node, &ChainRef::of(t), kind));
+            out.push(newest.map(|d| d.map(|d| d.seq)));
+            true
+        })?;
+        Ok(out)
     }
 
-    /// The newest delivery of `kind` that counts of the chain of each of `tenants`, in their
-    /// order, read as [`delivered_through_each`](Self::delivered_through_each) says.
+    /// Give `each` the newest delivery of `kind` that counts of the chain of each of `tenants`,
+    /// in their order, read as [`delivered_through_each`](Self::delivered_through_each) says,
+    /// for as long as it answers true. Without a sink it gives none.
     fn newest_of(
         &self,
         tenants: &[TenantId],
         kind: DeliveryKind,
-    ) -> Result<Vec<OfChain<Search>>, AuditError> {
-        let mut out = Vec::with_capacity(tenants.len());
-        let Some(sink) = self.inner.delivery_sink.clone() else {
-            out.resize_with(tenants.len(), || Ok(Search::None(BTreeSet::new())));
-            return Ok(out);
+        mut each: impl FnMut(&TenantId, OfChain<Search>) -> bool,
+    ) -> Result<(), AuditError> {
+        let Some(sink) = self.inner.delivery_sink.as_deref() else {
+            return Ok(());
         };
         for page in tenants.chunks(CHAINS_PER_READ) {
             let names: Vec<&str> = page.iter().map(TenantId::as_str).collect();
             let (keys, newest) = crate::chain_share::key_step(|| {
                 self.inner.store.platform_snapshot(|tx| {
-                    let newest = newest_of_each(tx, &names, &sink, kind)?;
+                    let newest = newest_of_each(tx, &names, sink, kind)?;
                     let mut keys = self.keys(false);
                     keys.read_drops_for(tx, newest.values())?;
                     Ok((keys, newest))
@@ -1161,18 +1175,21 @@ impl RollbackReads {
                 let settled = (!t.is_default())
                     .then(|| settled(&keys, &chain, newest.get(t.as_str())))
                     .flatten();
-                out.push(match settled {
+                let found = match settled {
                     Some(Some(d)) => Ok(Search::Found(d.clone())),
                     Some(None) => Ok(Search::None(BTreeSet::new())),
                     None => crate::chain_share::key_step(|| {
                         self.inner
                             .store
-                            .snapshot(|tx| self.newest_in(tx, &chain, &sink, kind))
+                            .snapshot(|tx| self.newest_in(tx, &chain, sink, kind))
                     }),
-                });
+                };
+                if !each(t, found) {
+                    return Ok(());
+                }
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// [`rollback_view_in`](Self::rollback_view_in) of the chain of each of `asked` (a tenant

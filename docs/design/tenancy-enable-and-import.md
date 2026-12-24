@@ -1640,13 +1640,13 @@ The deliveries of every chain are signed with the store's key. A keys reload tha
 - **Too many ceilings.** A read that takes 4,096 rows may lack the earliest row of a key, so it gives no time of any key, and no delivery of a dropped key counts on these chains.
 - **The epoch.** `audit_key_ceilings` has no epoch column, so the epoch of a delivery is not compared.
 - **A key the node does not hold.** A reader first looks at the newest 256 rows of the chain. When none counts and there were 256, it reads up to 256 more, and only rows that a key it holds may vouch for (by name, and by the seq or the time of the key's bound). 256 rows of those that do not verify are an error, as before. Otherwise no delivery is known: that is logged with the chain and at most 8 of the keys the rows name, and counted (`cluster_deliveries_unknown_total`).
-- **Keys that signed deliveries only.** The plan of a reload keeps a ceiling for a dropped key also when the newest delivery that counts, of a checkpoint or of an anchor, of a chain other than the default one names it. When it signed nothing the default chain holds, the ceiling is 0. A stored ceiling only goes down, so a key that is listed again, signs the default chain and is dropped again under the same signer keeps the 0: list it for as long as those checkpoints must verify. A chain with 256 rows that do not verify is logged and passed over, so that such rows do not keep a key from being dropped. A store fault ends the reload with nothing changed.
+- **Keys that signed deliveries only.** The plan of a reload keeps a ceiling for a dropped key also when the newest delivery that counts, of a checkpoint or of an anchor, of a chain other than the default one names it. When it signed nothing the default chain holds, the ceiling is 0. At most the checkpoint of an empty log has that seq. A stored ceiling only goes down, so a key that is listed again, signs the default chain and is dropped again under the same signer keeps the 0: list it for as long as those checkpoints must verify. When the newest delivery of a chain cannot be told, for 256 rows that do not verify or a read that fails, that is logged, the search ends and the plan keeps every key it drops. So such rows neither stop a reload nor make it forget the key of an honest delivery.
 - **At a start** the node holds the keys of the file only. The check adds the keys that the stored ceilings name, each under its ceiling (`RollbackReads::with_stored_ceilings`), as a takeover does.
 - **A reload that fails after it stored the ceiling.** The key signs on, and the next try keeps the first time. What the key signed in between does not count on these chains once it is dropped.
-- **Cost.** A run of the check, and each judgement of tenants before they get keys, reads the stored ceilings once, and once more with their times when a delivery by a dropped key is met. The plan of a reload that drops a key reads the newest deliveries of all chains, 256 chains in a statement, once for checkpoints and once for anchors. The second read uses the index of the chain backwards: on Postgres 16, 38 to 70 ms past 100,000 rows of keys not held, and 0.4 ms past 300.
+- **Cost.** A run of the check, and each judgement of tenants before they get keys, reads the stored ceilings once, and once more with their times when a delivery by a dropped key is met, also while the ceilings fill a read. The plan of a reload that drops a key reads the newest deliveries of all chains, 256 chains in a statement, once for checkpoints and once for anchors, and each chain whose newest row does not count once more by itself. The signer of the log waits for that: no checkpoint is signed in the meantime. The second read uses the index of the chain backwards: on Postgres 16, 38 to 70 ms past 100,000 rows of keys not held, and 0.4 ms past 300.
 - **What the time rests on.** The clock of the database, which the threat model describes. A key that is listed again and dropped again gets the time of its first drop, while the node knows the signer of that ceiling (listed, or itself kept as dropped).
 
-Tests: `crates/attenuo-audit/tests/postgres/dropped_keys.rs`, two tests in `crates/attenuo-server/src/rollback/tests.rs`, one in `crates/attenuo-server/tests/cluster_postgres.rs`. Each of these mutations fails a test:
+Tests: `crates/attenuo-audit/tests/postgres/dropped_keys.rs`, three in `crates/attenuo-server/src/rollback/tests.rs`, one in `crates/attenuo-server/tests/cluster_postgres.rs`. Each of these mutations fails a test:
 
 | Mutation | Fails |
 |---|---|
@@ -1671,11 +1671,15 @@ Tests: `crates/attenuo-audit/tests/postgres/dropped_keys.rs`, two tests in `crat
 | A key under a ceiling counts for every delivery of the default chain | the same |
 | The plan looks at checkpoints only | `a_dropped_key_that_signed_a_newest_anchor_delivery_keeps_a_ceiling` |
 | 256 rows that do not verify end the reload | `a_chain_with_planted_deliveries_stops_no_reload` |
-| A store fault on one chain does not end the reload | `a_fault_in_the_deliveries_of_a_chain_ends_the_plan_of_a_reload` |
+| A fault of the read of one chain ends the reload | `a_chain_that_cannot_be_told_keeps_every_dropped_key` |
+| The plan keeps no more keys when a chain cannot be told | the same |
 | The times are read again for each chain | `the_drops_are_read_once_for_a_check` |
+| The same, only while the ceilings fill a read | the same |
+| A check keeps the times when the keys have changed | `reads_that_outlive_a_reload_find_the_new_drop` |
 | A source store's key counts for a delivery of a tenant's chain | `a_source_key_vouches_for_nothing_of_a_tenants_own_section` |
 | The check at a start goes without the stored ceilings | `a_start_passes_an_idle_tenant_whose_deliveries_a_dropped_key_signed` |
-| So does the judgement of tenants before they get keys | `a_delivery_above_the_head_by_a_dropped_key_is_still_a_rollback` |
+| The default chain is read first without them | `a_start_knows_the_default_deliveries_of_a_dropped_key` |
+| The judgement of tenants before they get keys goes without them | `a_delivery_above_the_head_by_a_dropped_key_is_still_a_rollback` |
 | "No delivery known" is not counted | `deliveries_of_keys_not_held_are_passed_over` |
 | The count does not reach the metrics | `a_chain_with_no_delivery_that_counts_is_counted` |
 

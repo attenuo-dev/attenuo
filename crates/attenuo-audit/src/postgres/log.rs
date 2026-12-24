@@ -2015,12 +2015,15 @@ impl AuditLog for PostgresAudit {
             .map(|kid| (*kid).to_owned())
             .collect();
         if kept.len() < left_out.len() {
-            let signers = self.newest_delivery_signers()?;
-            kept.extend(
-                signers
-                    .into_iter()
-                    .filter(|k| left_out.contains(k.as_str())),
-            );
+            // When a chain's newest delivery cannot be told, any key may have signed it.
+            match self.newest_delivery_signers()? {
+                Some(signers) => kept.extend(
+                    signers
+                        .into_iter()
+                        .filter(|k| left_out.contains(k.as_str())),
+                ),
+                None => kept.extend(left_out.iter().map(|kid| (*kid).to_owned())),
+            }
         }
         // So does a key that signed a ceiling of one that is kept: that row says when the other
         // key was dropped, and it counts only while its signer is known (`nodes::drops`). When

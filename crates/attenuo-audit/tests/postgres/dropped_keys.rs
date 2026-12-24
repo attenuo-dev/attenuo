@@ -640,24 +640,46 @@ fn a_reload_keeps_every_dropped_key_while_the_ceilings_fill_a_read() {
     }
 }
 
-/// A fault while the deliveries of a chain are read ends the reload before anything changes:
-/// the key it drops may have signed the newest of them.
+/// When the newest delivery of a chain cannot be told, for a fault of its read or for rows that
+/// do not verify, the reload goes on and keeps every key it drops: the delivery one of them
+/// signed counts again once the rows are gone.
 #[test]
-fn a_fault_in_the_deliveries_of_a_chain_ends_the_plan_of_a_reload() {
-    let (old, new) = (issuer(), issuer());
-    let test = "a_fault_in_the_deliveries_of_a_chain_ends_the_plan_of_a_reload";
-    let Some(mut bed) = Bed::new(test, &old) else {
-        return;
-    };
-    bed.deliver("acme", 3);
-    // The newest row does not count, and one behind it cannot be read.
-    bed.db
-        .sql("ALTER TABLE checkpoint_deliveries DROP CONSTRAINT checkpoint_deliveries_seq_check")
-        .unwrap();
-    bed.junk("acme", "gone", 1_000, 1, 0);
-    bed.insert("acme", "VALUES (-1, 'gone', 'unreadable', 0)");
-    assert!(delivered_one(&bed.log, "acme").is_err());
-    assert!(bed.log.plan_checkpoint_trust(&keys_of(&[&new])).is_err());
+fn a_chain_that_cannot_be_told_keeps_every_dropped_key() {
+    let (first, old, new) = (issuer(), issuer(), issuer());
+    let test = "a_chain_that_cannot_be_told_keeps_every_dropped_key";
+    for fault in [true, false] {
+        let Some(mut bed) = Bed::new(test, &old) else {
+            return;
+        };
+        let seq = bed.deliver("acme", 3);
+        bed.reload(&first, &[&first, &old]);
+        if fault {
+            // The newest row does not count, and one behind it cannot be read.
+            bed.db
+                .sql(
+                    "ALTER TABLE checkpoint_deliveries \
+                     DROP CONSTRAINT checkpoint_deliveries_seq_check",
+                )
+                .unwrap();
+            bed.junk("acme", "gone", 1_000, 1, 0);
+            bed.insert("acme", "VALUES (-1, 'gone', 'junk-unreadable', 0)");
+        } else {
+            bed.junk("acme", &first.key_id(), 1_000, DELIVERY_SCAN_MAX, 0);
+        }
+        assert!(delivered_one(&bed.log, "acme").is_err());
+        let plan = bed.reload(&new, &[&new]);
+        for key in [&old, &first] {
+            assert_eq!(plan.ceiling(&key.key_id()), Some(0), "{fault}");
+        }
+        bed.db
+            .sql(
+                "ALTER TABLE checkpoint_deliveries DISABLE TRIGGER USER; \
+                 DELETE FROM checkpoint_deliveries WHERE signature LIKE 'junk-%'; \
+                 ALTER TABLE checkpoint_deliveries ENABLE TRIGGER USER",
+            )
+            .unwrap();
+        assert_eq!(delivered(&bed.log, "acme"), Ok(Some(seq)));
+    }
 }
 
 /// On the default chain the second read takes, of a dropped key, only rows up to its ceiling.
@@ -784,7 +806,7 @@ fn a_page_after_a_drop_takes_the_statements_of_one_chain() {
 
 /// The times of the dropped keys are read once for all chains of a check, also for those whose
 /// newest row does not count: such a chain costs the statements it costs when no key was
-/// dropped.
+/// dropped. So while the ceilings fill a read and give no time.
 #[test]
 fn the_drops_are_read_once_for_a_check() {
     let (old, new) = (issuer(), issuer());
@@ -798,14 +820,34 @@ fn the_drops_are_read_once_for_a_check() {
         bed.plant(tenant.as_str(), &old, [(1, 0)]);
         bed.junk(tenant.as_str(), &old.key_id(), 1_000, 1, 0);
     }
-    let cost = |log: &PostgresAudit, n: usize| {
+    let cost = |log: &PostgresAudit, n: usize, known: Option<u64>| {
         let start = statements_of_this_thread();
         let through = log.delivered_through_each(&tenants[..n]).unwrap();
-        assert!(through.iter().all(|d| matches!(d, Ok(Some(1)))));
+        assert!(through.iter().all(|d| matches!(d, Ok(d) if *d == known)));
         statements_of_this_thread() - start
     };
-    let for_each = |log: &PostgresAudit| cost(log, 12) - cost(log, 2);
-    let before = for_each(&bed.log);
+    let for_each = |log: &PostgresAudit, known| cost(log, 12, known) - cost(log, 2, known);
+    let before = for_each(&bed.log, Some(1));
     bed.reload(&new, &[&new]);
-    assert_eq!(for_each(&bed.log), before);
+    assert_eq!(for_each(&bed.log, Some(1)), before);
+    bed.fill_ceilings();
+    assert_eq!(for_each(&bed.log, None), before);
+}
+
+/// Reads that go on while a reload drops another key take the time of that key too.
+#[test]
+fn reads_that_outlive_a_reload_find_the_new_drop() {
+    let (first, second, third) = (issuer(), issuer(), issuer());
+    let test = "reads_that_outlive_a_reload_find_the_new_drop";
+    let Some(mut bed) = Bed::new(test, &first) else {
+        return;
+    };
+    let acme = bed.deliver("acme", 3);
+    bed.reload(&second, &[&second]);
+    let beta = bed.deliver("beta", 5);
+    let reads = bed.log.rollback_reads();
+    let read = |name: &str| reads.delivered_through_in(&ChainRef::of(&t(name))).unwrap();
+    assert_eq!((read("acme"), read("beta")), (Some(acme), Some(beta)));
+    bed.reload(&third, &[&third]);
+    assert_eq!((read("acme"), read("beta")), (Some(acme), Some(beta)));
 }

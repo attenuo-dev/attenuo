@@ -3076,6 +3076,9 @@ impl Dropped {
     /// signature of `by`, recorded now, past the guards.
     fn deliveries(&self, name: &str, seq: u64, n: u64, by: &Issuer) {
         let chain = ChainRef::of(&t(name));
+        let tenant = chain
+            .tenant()
+            .map_or("NULL".to_owned(), |t| format!("'{t}'"));
         let signer = by.detached_signer();
         let rows: Vec<String> = (0..n)
             .map(|i| {
@@ -3087,7 +3090,7 @@ impl Dropped {
                 .unwrap();
                 format!(
                     "('checkpoint', {seq}, '{digest}', 'sink-a', 1, 'a', '{}', '{}', \
-                     clock_timestamp(), '{name}')",
+                     clock_timestamp(), {tenant})",
                     row.kid, row.signature
                 )
             })
@@ -3252,4 +3255,38 @@ fn a_delivery_above_the_head_by_a_dropped_key_is_still_a_rollback() {
             }
         }
     }
+}
+
+/// A node that starts after the drop, when the new key has delivered nothing yet: the default
+/// chain's deliveries by the dropped key count at once, and none is taken for unknown.
+#[test]
+fn a_start_knows_the_default_deliveries_of_a_dropped_key() {
+    let test = "a_start_knows_the_default_deliveries_of_a_dropped_key";
+    let Some(mut db) = Dropped::new(test) else {
+        return;
+    };
+    db.reload(true);
+    db.bed
+        .admin
+        .execute_batch(
+            "ALTER TABLE checkpoint_deliveries DISABLE TRIGGER USER; \
+             DELETE FROM checkpoint_deliveries; \
+             ALTER TABLE checkpoint_deliveries ENABLE TRIGGER USER",
+        )
+        .unwrap();
+    db.deliveries("default", 2, 1, &db.bed.platform);
+    let node = db.node(&db.new, &Fence::new());
+    let unknown = node.deliveries_unknown();
+    let sink = Sink {
+        holds: db.heads.clone(),
+        ..Sink::default()
+    };
+    let asked = Arc::clone(&sink.asked);
+    let facts = SharedFacts::default();
+    let check = FullCheck::new(node, Some(Box::new(sink)), true, facts, vec![t("acme")])
+        .judging_platform(true)
+        .holding(true);
+    assert_eq!(check.run(When::Start), Ok(Some(4)));
+    assert_eq!(asked.lock().unwrap()["default"], [2]);
+    assert_eq!(unknown.load(Ordering::Relaxed), 0);
 }

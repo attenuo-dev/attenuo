@@ -842,9 +842,6 @@ impl FullCheck {
     fn judge(&self, when: When, run: u64) -> Result<Option<u64>, RollbackVerdict> {
         let mut held = std::collections::BTreeMap::new();
         let (seq, rows) = self.judge_default(when)?;
-        // A node that started after a keys reload dropped a key, and has not led since, holds
-        // none of the key: the deliveries it signed before are read under its stored ceiling.
-        let rows = rows.with_stored_ceilings().map_err(|e| unread(&e))?;
         let listed = self.audit.tenant_chains().map_err(|e| {
             RollbackVerdict::Unavailable(format!("the tenant chains could not be listed: {e}"))
         })?;
@@ -1711,10 +1708,14 @@ impl FullCheck {
     }
 
     /// The default chain's check: its newest checkpoint in the sink, under the keys the node
-    /// trusts now, against its rows, checkpoints, anchor, deliveries and the export cursors.
-    /// Answers the reference's seq, and what the run reads the other chains with.
+    /// trusts now and the dropped ones with a stored ceiling, against its rows, checkpoints,
+    /// anchor, deliveries and the export cursors. Answers the reference's seq, and what the run
+    /// reads the other chains with.
     fn judge_default(&self, when: When) -> Result<(Option<u64>, RollbackReads), RollbackVerdict> {
-        let mut seen = self.read_default(self.audit.rollback_reads());
+        // A node that started after a keys reload dropped a key, and has not led since, holds
+        // none of the key: what it signed before is read under its stored ceiling.
+        let rows = self.audit.rollback_reads().with_stored_ceilings();
+        let mut seen = self.read_default(rows.map_err(|e| unread(&e))?);
         let settled = !matches!(seen.newest, Newest::Unverified(..))
             && seen.delivered.is_ok()
             && seen.rows.newest_delivery_counts().map_err(|e| unread(&e))?;
