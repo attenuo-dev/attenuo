@@ -494,6 +494,9 @@ pub(crate) struct PgConn {
     pub(crate) server_version: u32,
     /// `WARNING` notices the server sent, counted by the connection task.
     warnings: Arc<AtomicU64>,
+    /// The statements sent to its schema ([`statements_of_schema`]).
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) sent: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for PgConn {
@@ -526,7 +529,32 @@ pub fn statements_of_this_thread() -> u64 {
     STATEMENTS.with(std::cell::Cell::get)
 }
 
+/// Tests: how many statements the connections of this process sent to `schema` so far, on any
+/// thread, counted as [`statements_of_this_thread`] counts them.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn statements_of_schema(schema: &str) -> u64 {
+    sent_to(schema).load(Ordering::Relaxed)
+}
+
+/// The count of the statements sent to `schema`, which each connection to it adds to.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn sent_to(schema: &str) -> Arc<AtomicU64> {
+    static SENT: Mutex<Option<HashMap<String, Arc<AtomicU64>>>> = Mutex::new(None);
+    let mut sent = SENT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let of_schemas = sent.get_or_insert_default();
+    Arc::clone(of_schemas.entry(schema.to_owned()).or_default())
+}
+
 impl PgConn {
+    #[cfg(any(test, feature = "testing"))]
+    fn count_statement(&self) {
+        STATEMENTS.with(|n| n.set(n.get() + 1));
+        self.sent.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn client(&self) -> &tokio_postgres::Client {
         self.client.as_ref().expect("a client until dropped")
     }
@@ -611,7 +639,7 @@ impl PgConn {
     /// Run `sql` (one or more statements, no parameters) with the simple protocol.
     pub(crate) fn batch(&mut self, sql: &str, deadline: Deadline) -> Result<(), AuditError> {
         #[cfg(any(test, feature = "testing"))]
-        STATEMENTS.with(|n| n.set(n.get() + 1));
+        self.count_statement();
         let (rt, client, broken) = self.parts();
         Self::wait(rt, broken, deadline, client.batch_execute(sql))
     }
@@ -624,7 +652,7 @@ impl PgConn {
         deadline: Deadline,
     ) -> Result<Vec<Row>, AuditError> {
         #[cfg(any(test, feature = "testing"))]
-        STATEMENTS.with(|n| n.set(n.get() + 1));
+        self.count_statement();
         let stmt = self.statement(sql, deadline)?;
         let (rt, client, broken) = self.parts();
         Self::wait(rt, broken, deadline, client.query(&stmt, params))
@@ -638,7 +666,7 @@ impl PgConn {
         deadline: Deadline,
     ) -> Result<u64, AuditError> {
         #[cfg(any(test, feature = "testing"))]
-        STATEMENTS.with(|n| n.set(n.get() + 1));
+        self.count_statement();
         let stmt = self.statement(sql, deadline)?;
         let (rt, client, broken) = self.parts();
         Self::wait(rt, broken, deadline, client.execute(&stmt, params))
@@ -699,6 +727,8 @@ impl PgConn {
             broken: false,
             server_version: 0,
             warnings,
+            #[cfg(any(test, feature = "testing"))]
+            sent: Arc::default(),
         })
     }
 

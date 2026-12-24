@@ -3643,6 +3643,7 @@ mod tests {
             ".replace_guard(",
             "chain_set_signer(",
             "chain_apply_trust(",
+            "chains_give_keys(",
             "hold_memory(",
         ];
         // (file, mutator, how many, why it may run)
@@ -3726,6 +3727,13 @@ mod tests {
                 "chain_apply_trust(",
                 2,
                 "give_chain_key and close_chain_on, as chain_set_signer above",
+            ),
+            (
+                "state.rs",
+                "chains_give_keys(",
+                2,
+                "install_chain_keys_on: the chains closed, then the chains given keys, as \
+                 chain_set_signer above",
             ),
             ("state.rs", ".replace_others(", 1, INSTALL),
             ("state.rs", "Changing::unshared(", 1, INSTALL),

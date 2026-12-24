@@ -239,6 +239,17 @@ impl Db {
         std::fs::write(&path, toml::to_string(&file).unwrap()).unwrap();
     }
 
+    /// Set `[section] key = value` in the shared config file.
+    fn set_in_config(&self, section: &str, key: &str, value: i64) {
+        let path = self.dir.path().join("attenuo.toml");
+        let mut file: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        let empty = || toml::Value::Table(toml::Table::new());
+        let section = file.entry(section).or_insert_with(empty);
+        let section = section.as_table_mut().unwrap();
+        section.insert(key.into(), toml::Value::Integer(value));
+        std::fs::write(&path, toml::to_string(&file).unwrap()).unwrap();
+    }
+
     /// A node with every key in `vault`, those of `tenants` pinned.
     async fn node_with_vault(
         &self,
@@ -1703,8 +1714,9 @@ async fn a_real_start_judges_each_tenants_chain_under_its_own_keys() {
 /// checkpoint's signing gave.
 async fn three_records_in(
     node: &Node,
-    tenants: &'static [&'static str],
+    tenants: &[&str],
 ) -> Vec<Result<attenuo_audit::Checkpoint, attenuo_audit::AuditError>> {
+    let tenants: Vec<String> = tenants.iter().map(|t| (*t).to_owned()).collect();
     let state = Arc::clone(node.state());
     let (term, epoch) = state.leadership.serving().expect("the node serves");
     crate::cluster::scoped(
@@ -10379,13 +10391,14 @@ async fn a_reload_asks_a_busy_store_three_times_once() {
         assert_eq!(names, ["acme", "beta", "gamma"], "{body}");
     };
     // gamma's import is read first, in another step of the reload than the chains' keys: that
-    // is asked three times, then acme's and beta's keys once each.
+    // is asked three times, then once for the keys of all chains together, and acme's and
+    // beta's once each.
     audit.postgres().overload_next_key_steps(ARMED);
     held(&reload_tenants_on(&a).await.expect("the tenants reload"));
-    assert_eq!(asked(), 3 + 1 + 1);
+    assert_eq!(asked(), 3 + 1 + 1 + 1);
     audit.postgres().overload_next_key_steps(ARMED);
     held(&reload_tenants_on(&a).await.expect("the tenants reload"));
-    assert_eq!(asked(), 3 + 1 + 1, "a new reload starts fresh");
+    assert_eq!(asked(), 3 + 1 + 1 + 1, "a new reload starts fresh");
     audit.postgres().overload_next_key_steps(0);
     let body = reload_tenants_on(&a).await.expect("the tenants reload");
     assert_eq!(
@@ -10393,6 +10406,76 @@ async fn a_reload_asks_a_busy_store_three_times_once() {
         (&json!([]), &json!(true))
     );
     served_on(&a, &marker).await;
+}
+
+/// A tenant refused for its import is closed, unless it keeps its entry, and the tenants before
+/// and after it get their keys. When the store's tenancy facts cannot be read, each tenant is
+/// refused with an error of its own and its chain has no key; once they can be, the others have
+/// their keys again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenant_refused_for_its_import_keeps_no_other_from_its_keys() {
+    let Some(db) = Db::new("a_tenant_refused_for_its_import_keeps_no_other_from_its_keys").await
+    else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    let (a, marker, _) = leader_with_gamma(&db, &url, &["acme", "omega"]).await;
+    let state = a.state();
+    // With `kept` every tenant keeps the entry it has in the keyring.
+    let install = |kept: bool| async move {
+        let state = Arc::clone(state);
+        let refused = tokio::task::spawn_blocking(move || {
+            let next = state.tenants().keyring();
+            let none = crate::tenancy::keys::Keyring::new();
+            let before = if kept { &*next } else { &none };
+            let refused = crate::state::install_chain_keys(&state, &next, before);
+            let codes = refused.iter().map(|(n, r)| (n.clone(), r.why.code()));
+            codes.collect::<Vec<_>>()
+        });
+        refused.await.unwrap()
+    };
+    let with_keys = || {
+        let audit = a.state().unscoped_audit();
+        let has = |name: &&str| {
+            let tenant = attenuo_core::TenantId::parse(name).unwrap();
+            let trusts = audit.chain_trust(&tenant).kids().count() > 0;
+            let signs = audit.chain_signer_kid(&tenant).is_some();
+            assert_eq!(signs, trusts, "{name}");
+            signs
+        };
+        ["acme", "gamma", "omega"]
+            .into_iter()
+            .filter(has)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(install(false).await, []);
+    assert_eq!(with_keys(), ["acme", "gamma", "omega"]);
+
+    db.spoil_import_marker(&marker);
+    // The chain of a tenant that keeps its entry is left to the caller.
+    for (kept, with) in [
+        (true, &["acme", "gamma", "omega"][..]),
+        (false, &["acme", "omega"][..]),
+    ] {
+        let refused = install(kept).await;
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert_eq!(refused[0].0, "gamma");
+        assert_eq!(with_keys(), with, "{kept}");
+    }
+
+    let rename = |from: &str, to: &str| {
+        db.admin
+            .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+            .unwrap();
+    };
+    rename("audit_meta", "audit_meta_away");
+    let refused = install(false).await;
+    let names: Vec<_> = refused.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["acme", "gamma", "omega"], "{refused:?}");
+    assert_eq!(with_keys(), [""; 0]);
+    rename("audit_meta_away", "audit_meta");
+    assert_eq!(install(false).await.len(), 1);
+    assert_eq!(with_keys(), ["acme", "omega"]);
 }
 
 /// So is one a takeover asks: the re-read of every tenant's keys is one pass, and so is its
@@ -10435,12 +10518,12 @@ async fn a_takeovers_passes_ask_a_busy_store_three_times_once_each() {
     let (term, epoch) = a.state().leadership.serving().expect("a serves");
     let scope = Some(crate::cluster::Scope::Term { term, epoch });
 
-    // The two imports are read under the keys read again: three times, then once. Then acme's
-    // chain is given its keys: once.
+    // The two imports are read under the keys read again: three times, then once. Then what
+    // the chains' keys need is read for all of them together, once, and for acme's, once.
     audit.postgres().overload_next_key_steps(ARMED);
     let reread = crate::tenancy::key_reload::reread_for_takeover(a.state());
     crate::cluster::scoped(scope, reread).await.unwrap();
-    assert_eq!(asked(), 3 + 1 + 1);
+    assert_eq!(asked(), 3 + 1 + 1 + 1);
     assert_eq!(without_keys(), ["acme", "delta", "gamma"]);
     serves_all().await;
 
@@ -12636,4 +12719,79 @@ async fn a_start_takes_the_section_for_a_scim_provider() {
         scim.tokens().check("provider", now),
         crate::console_scim::TokenCheck::Live
     );
+}
+
+/// The start of a node beside a leader, and a takeover, send the database the same statements
+/// for 20 tenants as for 300, each with a chain of its own, and those of one page of chains
+/// more (a page has 256). One statement for each tenant would be 280 more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_and_a_takeover_send_no_statement_for_each_tenant() {
+    let mut sent = Vec::new();
+    for tenants in [20, 300] {
+        let test = "a_start_and_a_takeover_send_no_statement_for_each_tenant";
+        let Some(db) = Db::new(test).await else {
+            return;
+        };
+        let names: Vec<String> = (0..tenants).map(|n| format!("tenant-{n:04}")).collect();
+        for name in &names {
+            db.write_tenant(name, "");
+        }
+        let a = db.node_with_key_files("a").await;
+        assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+        assert_eq!(a.ready().await, Some(1));
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        for signed in three_records_in(&a, &names).await {
+            signed.unwrap();
+        }
+        let count = || attenuo_audit::postgres::statements_of_schema(&db.config.schema);
+        a.state().leadership.pause_ticks(true);
+        let before = count();
+        let b = db.node_with_key_files("b").await;
+        let start = count() - before;
+        drop(a);
+        db.run_out();
+        let before = count();
+        assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+        assert_eq!(b.ready().await, Some(2));
+        sent.push((start, count() - before));
+    }
+    let [few, many] = sent[..] else {
+        panic!("{sent:?}");
+    };
+    assert!(few.0 > 0 && few.1 > 0, "nothing was counted: {sent:?}");
+    println!("statements of a start and of a takeover: {sent:?}");
+    // The page more is 9 to 14 at the start and 34 to 50 at the takeover, whose time also counts
+    // renewals of the lease.
+    assert!(many.0 < few.0 + 30 && many.1 < few.1 + 70, "{sent:?}");
+}
+
+/// The number of tenants the operator guide names: a leader starts with 2,000 tenants, each
+/// gets a chain, a second node starts beside it, and takes over inside the time a takeover has
+/// ([`crate::cluster::RELOAD_TIMEOUT`]), at its first try.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_thousand_tenants_start_and_change_the_leader() {
+    let test = "two_thousand_tenants_start_and_change_the_leader";
+    let Some(db) = Db::new(test).await else {
+        return;
+    };
+    // Each tenant needs a place of its own in each share.
+    db.set_in_config("limits", "max_in_flight", 4096);
+    db.set_in_config("audit", "append_queue_max", 4096);
+    let names: Vec<String> = (0..2_000).map(|n| format!("tenant-{n:04}")).collect();
+    for name in &names {
+        db.write_tenant(name, "");
+    }
+    let a = db.node_with_key_files("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    for signed in three_records_in(&a, &names).await {
+        signed.unwrap();
+    }
+    let b = db.node_with_key_files("b").await;
+    assert_eq!(b.tick().await, Role::Standby);
+    drop(a);
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(b.ready().await, Some(2));
 }

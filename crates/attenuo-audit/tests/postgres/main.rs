@@ -48,6 +48,7 @@ mod enable;
 mod fault_matrix;
 mod import;
 mod import_chains;
+mod keys_together;
 mod lock_facts;
 mod locks;
 mod many_chains;
