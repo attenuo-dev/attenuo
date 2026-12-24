@@ -51,6 +51,12 @@
 //! be trusted with no end to it ([`Manager::check_retired_keys`]), and the config is what has
 //! to change.
 //!
+//! With `[encryption]` (ADR-0040) the record of step 3 is sealed under the customer's key. While
+//! that key cannot be used no delegated key is made, a server starts without one, and the
+//! private key of each try is dropped. The rows are certificates of public keys, stored in the
+//! clear, so the keys of before are read and trusted all the same, and a withdrawal is made: it
+//! stands without its record.
+//!
 //! A start makes a key and the keys before stay listed, so a server that starts over and over
 //! lists more and more of them. Once there are many the key of a start waits
 //! ([`schedule::Schedule::wait_for_room`]), and `/readyz` says `waiting`.

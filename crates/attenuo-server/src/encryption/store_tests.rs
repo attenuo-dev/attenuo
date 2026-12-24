@@ -33,6 +33,7 @@ use super::sealer::{KeyRecorder, RingSealer};
 use crate::config::{LeaseNotifySection, NotifySection};
 use crate::{AppState, Config};
 
+mod delegated_tests;
 mod outage_tests;
 pub(crate) mod reader_tests;
 mod running_tests;
@@ -177,6 +178,8 @@ pub(crate) struct Deployment {
     pub(crate) section: Option<crate::config::EncryptionSection>,
     /// The key service of that server, for the one the section names.
     pub(crate) service: Option<Arc<dyn attenuo_kms::KeyWrapper>>,
+    /// The times of that server's delegated token keys; `None` when the issuer key signs.
+    delegated: Option<crate::config::DelegatedKeyTimes>,
     /// The Postgres schema of that server and its node, for a database file.
     #[cfg(feature = "postgres")]
     pub(crate) schema: Option<(attenuo_audit::PostgresConfig, attenuo_audit::LeaderConfig)>,
@@ -264,6 +267,7 @@ impl Deployment {
             clock,
             self.storage(),
             keys,
+            self.delegated,
         )?);
         crate::takeover::install(&state);
         let router = crate::router(state.clone(), cfg.upstreams.clone(), &cfg);

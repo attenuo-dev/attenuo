@@ -192,6 +192,9 @@ struct Due {
 enum StepError {
     #[error("{1:#}")]
     Failed(DelegatedKeyStep, anyhow::Error),
+    /// The record of a key cannot be sealed: the key of `[encryption]` cannot be used now.
+    #[error("{0:#}")]
+    NotSealed(anyhow::Error),
     /// The server ends.
     #[error("the server is shutting down")]
     Closed,
@@ -206,6 +209,25 @@ enum StepError {
 impl StepError {
     fn at(step: DelegatedKeyStep) -> impl FnOnce(anyhow::Error) -> Self {
         move |e| Self::Failed(step, e)
+    }
+
+    /// Which step failed, of an error that is one of a step.
+    fn step(&self) -> Option<DelegatedKeyStep> {
+        match self {
+            Self::Failed(step, _) => Some(*step),
+            Self::NotSealed(_) => Some(DelegatedKeyStep::Record),
+            Self::Closed | Self::Overtaken | Self::Ended => None,
+        }
+    }
+
+    /// Whether a server starts without a first key for this: its rows cannot be read, or the
+    /// record of the key cannot be sealed. A server starts without the key of `[encryption]` too
+    /// (ADR-0040 section 4).
+    fn lets_start(&self) -> bool {
+        matches!(
+            self,
+            Self::Failed(DelegatedKeyStep::Read, _) | Self::NotSealed(_)
+        )
     }
 }
 
@@ -327,13 +349,14 @@ impl Manager {
     ///
     /// Rows that cannot be read do not refuse the start (see the [module](super)): then there is
     /// no key. Neither does a first key that has to wait for room
-    /// ([`Schedule::wait_for_room`]).
+    /// ([`Schedule::wait_for_room`]), nor one whose record cannot be sealed because the key of
+    /// `[encryption]` cannot be used ([`StepError::lets_start`]).
     ///
     /// # Errors
     ///
     /// As [`check_retired_keys`](Self::check_retired_keys); times with which the JWK Set would
     /// be too long; the first key cannot be made: the authority does not certify it, or its
-    /// record or its row cannot be written.
+    /// record or its row cannot be written for another cause than those above.
     pub(super) fn start(&self) -> anyhow::Result<()> {
         self.check_retired_keys()?;
         let most = self.schedule.in_force();
@@ -352,7 +375,7 @@ impl Manager {
         let started = self.step_in(pair, Duration::ZERO);
         let mut state = self.lock();
         if let Err(e) = started {
-            if !matches!(e, StepError::Failed(DelegatedKeyStep::Read, _)) {
+            if !e.lets_start() {
                 anyhow::bail!("the first delegated token key: {e}");
             }
             self.failed(&mut state, Duration::ZERO, &e);
@@ -642,28 +665,28 @@ impl Manager {
     /// Note a failed step: the next try is after a pause that doubles. The log says so once,
     /// until a step goes well.
     fn failed(&self, state: &mut State, since: Duration, error: &StepError) {
-        let StepError::Failed(step, _) = error else {
+        let Some(step) = error.step() else {
             return;
         };
-        self.parts.metrics.delegated_key_failed(*step);
+        self.parts.metrics.delegated_key_failed(step);
         let pause_seconds = state.wait_longer(since).as_secs();
         if self.failing.fetch_or(true, Ordering::Relaxed) {
             tracing::debug!(step = step.label(), %error, pause_seconds, "it failed again");
-        } else if *step == DelegatedKeyStep::Withdraw {
+        } else if step == DelegatedKeyStep::Withdraw {
             tracing::error!(
                 %error,
                 pause_seconds,
                 "the delegated token keys are not withdrawn yet: none of them is trusted here, \
                  no key is made and no token is signed until they are (trying again)"
             );
-        } else if *step == DelegatedKeyStep::Read && !self.delegates() {
+        } else if step == DelegatedKeyStep::Read && !self.delegates() {
             tracing::error!(
                 %error,
                 pause_seconds,
                 "the certificates of the delegated token keys of before cannot be read: none of \
                  them is trusted until they can (trying again)"
             );
-        } else if *step == DelegatedKeyStep::Read {
+        } else if step == DelegatedKeyStep::Read {
             tracing::error!(
                 %error,
                 pause_seconds,
@@ -675,8 +698,8 @@ impl Manager {
                 step = step.label(),
                 %error,
                 pause_seconds,
-                "the next delegated token key could not be made; the one in use signs until its \
-                 end (trying again)"
+                "a delegated token key could not be made: the one in use, when there is one, signs \
+                 until its end (trying again)"
             );
         }
     }
@@ -843,8 +866,7 @@ impl Manager {
                 "the issuer key changed to {authority} while the key was certified"
             )));
         }
-        self.record(&certificate)
-            .map_err(at(DelegatedKeyStep::Record))?;
+        self.record(&certificate)?;
         self.insert(&certificate, due.epoch)
             .map_err(at(DelegatedKeyStep::Store))?;
         let held = Held {
@@ -915,8 +937,17 @@ impl Manager {
     /// The audit record of a key, written before anybody else hears of it. Its arguments are the
     /// certificate, signature included, so the digest in the record names the very certificate
     /// that the table holds and the published list shows.
-    fn record(&self, certificate: &KeyCertificate) -> anyhow::Result<()> {
-        self.append(Decision::Allow, REASON, serde_json::to_value(certificate)?)
+    fn record(&self, certificate: &KeyCertificate) -> Result<(), StepError> {
+        let arguments = serde_json::to_value(certificate)
+            .map_err(|e| StepError::at(DelegatedKeyStep::Record)(e.into()))?;
+        let done = self.append(Decision::Allow, REASON, arguments);
+        done.map_err(|e| {
+            if e.is_key_unusable() {
+                StepError::NotSealed(e.into())
+            } else {
+                StepError::at(DelegatedKeyStep::Record)(e.into())
+            }
+        })
     }
 
     fn append(
@@ -924,7 +955,7 @@ impl Manager {
         decision: Decision,
         reason: &str,
         arguments: serde_json::Value,
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), AuditError> {
         let mut record = crate::routes::admin_record(
             &AdminIdentity::legacy(),
             TOOL,

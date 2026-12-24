@@ -486,7 +486,9 @@ impl AppState {
 
     /// Tests: a server with `[encryption]` in its config, which is accepted here as a release
     /// that turns sealing on will accept it: the one difference from a real start is that the
-    /// refusal of the section is skipped, and what `keys` brings of the test's own.
+    /// refusal of the section is skipped, and what `keys` brings of the test's own. With
+    /// `delegated` the default tenant's tokens are signed by delegated keys of these times, as
+    /// with [`AppState::from_config_with_delegated_keys_for_tests`].
     ///
     /// # Errors
     ///
@@ -497,10 +499,12 @@ impl AppState {
         clock: Arc<dyn attenuo_core::Clock>,
         storage: Storage,
         keys: crate::encryption::of_server::TestKeys,
+        delegated: Option<crate::config::DelegatedKeyTimes>,
     ) -> anyhow::Result<Self> {
         let seams = Seams {
+            tenancy: TenancyStart::Shipped,
             encryption: EncryptionStart::Accepted(keys),
-            ..TenancyStart::Shipped.into()
+            delegated,
         };
         Self::start(config, clock, storage, seams)
     }
