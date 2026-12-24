@@ -439,6 +439,32 @@ pub trait AuditChainsIn: Send + Sync {
         limit: usize,
     ) -> Result<Vec<AuditEntry>, AuditError>;
 
+    /// For each of `tenants`, in their order, up to `limit` entries of its chain that are allowed
+    /// administrative records of `tool`, newest first: those
+    /// [`chain_entries_matching`](Self::chain_entries_matching) reads with that filter. Most
+    /// chains have none, which a store finds out for many of them at once. By default, read
+    /// one chain after another.
+    ///
+    /// # Errors
+    ///
+    /// As [`chain_entries_matching`](Self::chain_entries_matching), for any of the chains.
+    fn chains_newest_admin(
+        &self,
+        tenants: &[TenantId],
+        tool: &str,
+        limit: usize,
+    ) -> Result<Vec<Vec<AuditEntry>>, AuditError> {
+        let filter = EntryFilter {
+            kinds: vec![attenuo_core::RecordKind::Admin],
+            decision: Some(attenuo_core::Decision::Allow),
+            tool: Some(tool.to_owned()),
+            ..EntryFilter::default()
+        };
+        let newest =
+            |t| self.chain_entries_matching(t, 1, SEQ_MAX, &filter, Order::Descending, limit);
+        tenants.iter().map(newest).collect()
+    }
+
     /// The record of `entry`, an entry of the chain of `tenant`, opened when it is sealed, as
     /// [`AuditLog::open_entry`](crate::AuditLog::open_entry).
     ///
@@ -956,6 +982,29 @@ pub(crate) fn issuance_of(entries: Vec<AuditEntry>, wanted: &[&LeaseId]) -> Vec<
         }
     }
     found.into_values().collect()
+}
+
+/// The last seq a store can hold.
+const SEQ_MAX: u64 = i64::MAX.unsigned_abs();
+
+/// The newest `limit` allowed administrative records of a chain whose stored tool is one of
+/// `forms`, newest first. `read` answers those of one form, newest first and at most `limit`: a
+/// tool may be stored in more than one form
+/// ([`SealingSlot::stored_as`](crate::record_seal::SealingSlot::stored_as)), and an index finds
+/// the rows of one. A read checks the kind, the decision and the tool of a row against its
+/// record, so the entries need no second look at what the statement asked for.
+pub(crate) fn newest_admin(
+    forms: &[String],
+    limit: usize,
+    read: impl Fn(&str) -> Result<Vec<AuditEntry>, AuditError>,
+) -> Result<Vec<AuditEntry>, AuditError> {
+    let mut out = Vec::new();
+    for form in forms {
+        out.extend(read(form)?);
+    }
+    out.sort_by_key(|e| std::cmp::Reverse(e.seq));
+    out.truncate(limit);
+    Ok(out)
 }
 
 /// The chain of `tenant`, a tenant other than the default.

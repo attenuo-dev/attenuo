@@ -1393,8 +1393,8 @@ fn v23_delegated_keys(conn: &Connection) -> Result<(), AuditError> {
 /// tool, for the read of the last one that retired a tenant's name or served it again
 /// ([`crate::names`]): most chains have none, and without the index a read finds that out only
 /// at the end of the chain. The tool is that of the column, which in a sealed chain is a keyed
-/// tag. An append of any other record does not touch the index. No statement
-/// is sure to use it yet; one that shall must name both conditions as they stand here.
+/// tag. An append of any other record does not touch the index. A statement
+/// that shall use it names both conditions as they stand here, and the index.
 fn v24_admin_index(conn: &Connection) -> Result<(), AuditError> {
     conn.execute_batch(
         "CREATE INDEX tenant_audit_admin_idx ON tenant_audit(tenant, tool, seq)
