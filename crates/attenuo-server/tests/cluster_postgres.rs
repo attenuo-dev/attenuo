@@ -7765,6 +7765,15 @@ async fn a_sealed_logs_export_and_archive_name_its_format() {
         "{bundle:?}"
     );
     assert_eq!(bundle.keys(), stored);
+    // Its record is in the chain, sealed as every record of it.
+    let entry = serving.run(|| log.head().unwrap().unwrap());
+    assert!(entry.is_sealed(), "{entry:?}");
+    let record = serving.run(|| log.open_entry(&entry).unwrap());
+    assert_eq!(
+        (record.tool.as_str(), record.originating_subject.as_str()),
+        ("admin.encryption.keys.export", "urn:attenuo:admin")
+    );
+    assert_eq!(record.at, bundle.exported_at());
 
     let last = serving.run(|| log.head().unwrap().unwrap().seq) / 10 * 10;
     assert!(eventually(|| delivered_in_db(&db) >= last).await);

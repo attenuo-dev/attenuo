@@ -1413,7 +1413,10 @@ pub const LEADER_ONLY_ROUTES: &[(&str, &str)] = &[
     ("/admin/audit/prune/plan", "reads the audit log"),
     ("/admin/audit/prune", "prunes the audit log"),
     ("/admin/audit/anchors", "reads the audit log"),
-    ("/admin/encryption/keys", "reads the key rows"),
+    (
+        "/admin/encryption/keys",
+        "gives out the key rows, with its record",
+    ),
     (
         "/admin/policies",
         "the policy set the leader enforces; a standby has not loaded its files into force",

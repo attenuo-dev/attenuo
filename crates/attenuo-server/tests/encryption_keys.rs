@@ -1,6 +1,7 @@
 //! `GET /admin/encryption/keys`: the key bundle of a store whose keys are wrapped by a real
 //! key file and by a (fake) Vault. The bundle is the rows and nothing else, no key is in it in
-//! any encoding, and the key service is not asked.
+//! any encoding, and the key service is not asked. Each bundle given out has its record in the
+//! audit log, and without the record there is no bundle.
 
 #![cfg(unix)]
 
@@ -11,8 +12,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use attenuo_audit::seal::{IndexKey, SealingDek};
-use attenuo_audit::{KeyBundle, KeyRow, KeyRowPurpose, KeyRowState};
-use attenuo_core::TenantId;
+use attenuo_audit::{AuditEntry, CommitFault, KeyBundle, KeyRow, KeyRowPurpose, KeyRowState};
+use attenuo_core::{Decision, DecisionRecord, RecordKind, TenantId};
 use attenuo_kms::vault::{VaultConnection, VaultSettings, VaultWrapper};
 use attenuo_kms::{FileWrapper, KeyPurpose, KeyWrapper, WrapContext};
 use attenuo_proxy::testing::{spawn_router, Spawned};
@@ -22,11 +23,12 @@ use base64::Engine as _;
 use fake_vault::wrap::Op;
 use fake_vault::FakeVault;
 use reqwest::StatusCode;
-use serde_json::Value;
+use serde_json::{json, Value};
 use time::OffsetDateTime;
 
 const ADMIN: &str = "encryption-keys-test-token";
 const PATH: &str = "/admin/encryption/keys";
+const TOOL: &str = "admin.encryption.keys.export";
 
 struct Harness {
     server: Spawned,
@@ -58,9 +60,33 @@ impl Harness {
         assert!(store.insert_key_row(tenant, row).unwrap());
     }
 
-    fn head(&self) -> Option<u64> {
-        self.state.unscoped_audit().head().unwrap().map(|h| h.seq)
+    fn head(&self) -> Option<AuditEntry> {
+        self.state.unscoped_audit().head().unwrap()
     }
+
+    /// The records of bundles given out in the default chain, oldest first.
+    fn exports(&self) -> Vec<DecisionRecord> {
+        let log = self.state.unscoped_audit();
+        let entries = log.range(1, 1000).unwrap().into_iter();
+        let records = entries.map(|e| e.record);
+        records.filter(|r| r.tool == TOOL).collect()
+    }
+
+    /// One wrapped key of the default tenant, so that there is a bundle to give.
+    fn one_key(&self) {
+        let kek = key_file(self.dir.path());
+        let tenant = TenantId::default_tenant();
+        let (row, _) = new_key(&kek, &tenant, "dek-1", KeyRowPurpose::Dek, 0);
+        self.insert(&tenant, &row);
+    }
+}
+
+/// No key and no bundle is in `body`, an answer in place of one.
+#[track_caller]
+fn no_bundle(body: &str) {
+    let v: Value = serde_json::from_str(body).unwrap();
+    assert!(v.get("keys").is_none(), "{v}");
+    assert!(!body.contains("wrapped") && !body.contains("dek-1"), "{v}");
 }
 
 /// A new key `id` of `tenant` wrapped by `kek`, and its bytes.
@@ -174,7 +200,8 @@ async fn the_bundle_is_the_rows_and_no_key_with_either_backend() {
     let other = TenantId::parse("other").unwrap();
     let (row, _) = new_key(&file_kek, &other, "other-dek", KeyRowPurpose::Dek, 0);
     h.insert(&other, &row);
-    let (calls, head) = (vault.calls(Op::Decrypt), h.head());
+    let calls = vault.calls(Op::Decrypt);
+    assert!(h.head().is_none());
 
     let answer = h.get().await;
     assert_eq!(answer.status(), StatusCode::OK);
@@ -208,7 +235,89 @@ async fn the_bundle_is_the_rows_and_no_key_with_either_backend() {
         calls,
         "no call of the key service"
     );
-    assert_eq!(h.head(), head, "the route writes no audit record");
+
+    // The record of it is in the log: who took it, when and how many keys, which one not.
+    let record = h.head().unwrap().record;
+    assert_eq!(
+        (record.kind, record.tool.as_str(), record.server.as_str()),
+        (RecordKind::Admin, TOOL, "attenuo")
+    );
+    assert_eq!(record.originating_subject, "urn:attenuo:admin");
+    assert_eq!(
+        (&record.decision, record.reason.as_str()),
+        (&Decision::Allow, "admin_action")
+    );
+    let arguments = json!({ "keys": 4 });
+    assert_eq!(
+        record.arguments_digest,
+        attenuo_core::digest::sha256_json(&arguments)
+    );
+    assert_eq!(record.at, bundle.exported_at());
+    let text = serde_json::to_string(&record).unwrap();
+    for row in &rows {
+        assert!(!text.contains(&row.id), "{text}");
+    }
+    // Every call has its own.
+    assert_eq!(h.get().await.status(), StatusCode::OK);
+    assert_eq!(h.exports().len(), 2);
+}
+
+/// Whenever the record cannot be written, or may be, there is no bundle in the answer; the
+/// next call that can write its record gets one.
+#[tokio::test]
+async fn without_its_record_no_bundle_is_given() {
+    let h = Harness::start().await;
+    h.one_key();
+    let refused = |answer: reqwest::Response, say: &'static str| async move {
+        assert_eq!(answer.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = answer.text().await.unwrap();
+        no_bundle(&body);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["code"], "admin_action_not_audited", "{v}");
+        assert!(v["detail"].as_str().unwrap().contains(say), "{v}");
+    };
+
+    let log = h.state.unscoped_audit();
+    let sql = |text: &str| {
+        log.with_connection(|c| c.execute_batch(text).map_err(Into::into))
+            .unwrap();
+    };
+    sql(&format!(
+        "CREATE TRIGGER refuse BEFORE INSERT ON audit WHEN NEW.tool = '{TOOL}' \
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;"
+    ));
+    for _ in 0..2 {
+        refused(h.get().await, "could not be written").await;
+    }
+    assert!(h.exports().is_empty());
+    sql("DROP TRIGGER refuse;");
+
+    // The commit's outcome is open: with the record in the log, and without it.
+    for (fault, records) in [
+        (CommitFault::ErrorAfterCommit, 1),
+        (CommitFault::AutoRolledBack, 1),
+    ] {
+        log.fail_next_commit(fault, true);
+        refused(h.get().await, "could not say whether").await;
+        assert_eq!(h.exports().len(), records, "{fault:?}");
+    }
+
+    let answer = h.get().await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    let bundle = KeyBundle::parse(&answer.text().await.unwrap()).unwrap();
+    let records = h.exports();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1].at, bundle.exported_at());
+}
+
+/// Many calls at once: as many records as bundles given out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn calls_at_once_each_have_their_record() {
+    let h = Harness::start().await;
+    h.one_key();
+    let answers = futures_util::future::join_all((0..8).map(|_| h.get())).await;
+    let given = answers.iter().filter(|a| a.status() == StatusCode::OK);
+    assert_eq!((given.count(), h.exports().len()), (8, 8));
 }
 
 /// A tenant with no key rows, which is every tenant of a released server.
@@ -226,4 +335,7 @@ async fn a_tenant_without_keys_has_no_bundle() {
     let url = h.server.url(PATH);
     let anonymous = reqwest::get(url).await.unwrap();
     assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+    // Nothing was given out, so nothing is recorded, and a server with no keys has the log it
+    // always had.
+    assert!(h.head().is_none());
 }

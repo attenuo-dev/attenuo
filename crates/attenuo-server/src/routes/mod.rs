@@ -794,27 +794,42 @@ pub(crate) fn record_revocation<T>(
 /// cannot sign) and `500
 /// server_error` otherwise; the cause is logged, not answered.
 pub(crate) fn not_audited(tool: &str, audit: &ApiError) -> ApiError {
-    use axum::http::StatusCode;
     tracing::error!(
         tool,
         code = audit.stable_code(),
         error = ?audit.detail,
         "admin change not applied: its audit record could not be written"
     );
+    // The record may be in the log (ADR-0037 section 10): it then names a change that was not
+    // applied, which the operator reconciles from the server log.
+    unrecorded(
+        audit,
+        "the change passed its checks but its audit record could not be written, so it was \
+         not applied; what was in force stays in force",
+        "the change passed its checks but the audit store could not say whether its record \
+         was written, so it was not applied; what was in force stays in force, and the log \
+         may hold a record of the change (see the server log)",
+    )
+}
+
+/// The answer `admin_action_not_audited` to an operator's call that is carried out only once its
+/// record is written, when that failed (`audit`). `not_known` is its text when the store could
+/// not say whether the record was written, `not_written` for any other cause.
+pub(crate) fn unrecorded(
+    audit: &ApiError,
+    not_written: &'static str,
+    not_known: &'static str,
+) -> ApiError {
+    use axum::http::StatusCode;
     let (status, error) = if audit.status == StatusCode::SERVICE_UNAVAILABLE {
         (StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable")
     } else {
         (StatusCode::INTERNAL_SERVER_ERROR, "server_error")
     };
-    // The record may be in the log (ADR-0037 section 10): it then names a change that was not
-    // applied, which the operator reconciles from the server log.
     let detail = if audit.stable_code() == "audit_outcome_unknown" {
-        "the change passed its checks but the audit store could not say whether its record \
-         was written, so it was not applied; what was in force stays in force, and the log \
-         may hold a record of the change (see the server log)"
+        not_known
     } else {
-        "the change passed its checks but its audit record could not be written, so it was \
-         not applied; what was in force stays in force"
+        not_written
     };
     ApiError::new(status, error, detail).with_code("admin_action_not_audited")
 }

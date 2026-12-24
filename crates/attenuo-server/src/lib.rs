@@ -34,7 +34,7 @@
 //! | `GET /admin/audit/export/sinks` | admin | each `[[audit.export]]` sink's cursor, lag and state, and the cursor rows of sinks no longer configured ([`audit_export`]) |
 //! | `GET /admin/audit/prune/plan?through` or `?before`, `POST /admin/audit/prune` | admin | plan and commit a prune of the oldest entries behind a signed anchor, with `[audit.retention] prune = "manual"` or `"auto"` ([`routes::retention`]; the automatic prune is [`auto_prune`]) |
 //! | `GET /admin/audit/anchors` | admin | the signed anchors of past prunes, newest first (read-only) |
-//! | `GET /admin/encryption/keys` | admin | the tenant's encryption keys, each wrapped under its KEK, as one bundle for an offline verify ([`routes::encryption_keys`]) |
+//! | `GET /admin/encryption/keys` | admin | the tenant's encryption keys, each wrapped under its KEK, as one bundle for an offline verify, audited before it is given ([`routes::encryption_keys`]) |
 //! | `POST /admin/policies/reload` | admin | hot-reload the Cedar policy file |
 //! | `POST /admin/operators/reload` | admin | re-read `[[admin.operators]]` from the config file and swap them in ([`routes::admin::reload_operators`]) |
 //! | `POST /admin/agents/reload` | admin | re-read `[[agents]]` and `[[peps]]` from the config file, check them as startup does and swap both in at once; tokens already issued are not revoked ([`routes::admin::reload_agents`]) |
