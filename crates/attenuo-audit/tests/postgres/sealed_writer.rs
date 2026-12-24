@@ -28,6 +28,7 @@ use crate::common::sealed::{
 };
 use crate::common::searching::{
     a_sealed_chain_is_searched_as_a_clear_one, a_search_without_its_keys_fails,
+    the_newest_admin_records_of_sealed_chains_are_found,
 };
 use crate::common::{record, t0};
 use crate::logs::logged;
@@ -108,6 +109,19 @@ fn a_sealed_log_is_searched_as_a_clear_one() {
 fn a_search_fails_without_its_keys() {
     check("a_search_fails_without_its_keys", |_, s| {
         a_search_without_its_keys_fails(s)
+    });
+}
+
+#[test]
+fn newest_admin_records_of_sealed_chains() {
+    let Some(schema) = ready("newest_admin_records_of_sealed_chains") else {
+        return;
+    };
+    raise_gate(&schema);
+    let rows = &schema.admin as &dyn KeyRowsIn;
+    let log = Arc::new(log(&schema));
+    the_newest_admin_records_of_sealed_chains_are_found(log, rows, |log, sealing| {
+        log.set_record_sealing(sealing).unwrap();
     });
 }
 
