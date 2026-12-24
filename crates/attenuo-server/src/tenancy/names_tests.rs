@@ -387,6 +387,9 @@ async fn a_retired_tenants_name_is_refused_after_a_restart() {
     assert!(!s.serves("acme"));
     assert!(s.serves("beta"));
     assert_eq!(s.chain_kid("acme"), None, "no key on the old chain");
+    // Its files load, and still nothing is known of its policies, here and after a reload.
+    let known = |s: &Server| s.state.tenancy().unwrap().policy_checks.names();
+    assert_eq!(known(&s), ["beta"]);
     let why = s.last_error("acme").expect("refused");
     assert!(why.contains("tenant_name_retired"), "{why}");
     assert!(why.contains("never to give it to another party"), "{why}");
@@ -410,6 +413,7 @@ async fn a_retired_tenants_name_is_refused_after_a_restart() {
     assert_eq!(acme["kept_previous"], false);
     assert!(!s.serves("acme"));
     assert!(s.serves("beta"));
+    assert_eq!(known(&s), ["beta"]);
     assert_eq!(s.row("acme"), Some(NameState::Retired));
 }
 
@@ -775,6 +779,7 @@ async fn a_confirmed_reuse_waits_while_a_takeover_holds() {
     let scan = tenancy
         .scan(s.state.now(), s.state.tenants().guard())
         .unwrap();
+    assert_eq!(tenancy.policy_checks.names(), ["acme"], "its files load");
     let takeover = crate::cluster::Scope::Takeover {
         term: 1,
         epoch: 1,
@@ -791,6 +796,8 @@ async fn a_confirmed_reuse_waits_while_a_takeover_holds() {
     assert!(verdict.reused.is_empty());
     let why = &verdict.refused["acme"];
     assert!(why.contains(crate::tenancy::names::NAME_RETIRED), "{why}");
+    // The refusal forgets it, whether or not a reload still waits for it.
+    assert!(tenancy.policy_checks.names().is_empty());
     let acme = tenant_id("acme");
     assert!(s.records_in(&acme, TOOL_TENANT_NAME_REUSED).is_empty());
     assert_eq!(s.row("acme"), Some(NameState::Retired));

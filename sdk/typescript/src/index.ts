@@ -208,7 +208,8 @@ export type { SseEvent, StreamEvent } from "./sse.js";
 export type { RefresherOptions } from "./refresh.js";
 export { mcpFetch, mcpHeaders, mcpUrl } from "./mcp.js";
 export { decodeToken, Token, TOKEN_TYPE, verifyToken } from "./token.js";
-export type { Chain, Hop, Jwks, User, VerifyOptions } from "./token.js";
+export type { Jwks, TokenAlgorithm } from "./jws.js";
+export type { Chain, Hop, User, VerifyOptions } from "./token.js";
 export type {
   Approval,
   AuthzenAction,

@@ -1295,6 +1295,16 @@ impl PolicySection {
     ///
     /// When `catalog_path` is set and the file cannot be read or does not parse as a catalog.
     pub fn load_catalog(&self) -> anyhow::Result<ToolCatalog> {
+        self.read_catalog().map(|(catalog, _)| catalog)
+    }
+
+    /// [`load_catalog`](Self::load_catalog), with the text of `catalog_path` it was made from
+    /// (`None` without the key).
+    ///
+    /// # Errors
+    ///
+    /// As [`load_catalog`](Self::load_catalog).
+    pub(crate) fn read_catalog(&self) -> anyhow::Result<(ToolCatalog, Option<String>)> {
         let mut catalog = ToolCatalog::new();
         let mut add = |tables: &BTreeMap<String, BTreeMap<String, ToolAttrs>>| {
             for (server, tools) in tables {
@@ -1304,14 +1314,16 @@ impl PolicySection {
             }
         };
         add(&self.catalog);
+        let mut read = None;
         if let Some(path) = &self.catalog_path {
             let text = crate::tenancy::files::read_to_string(path)
                 .map_err(|e| anyhow::anyhow!("reading catalog {}: {e}", path.display()))?;
             let tables: BTreeMap<String, BTreeMap<String, ToolAttrs>> = serde_json::from_str(&text)
                 .map_err(|e| anyhow::anyhow!("parsing catalog {}: {e}", path.display()))?;
             add(&tables);
+            read = Some(text);
         }
-        Ok(catalog)
+        Ok((catalog, read))
     }
 }
 
@@ -5901,6 +5913,21 @@ mod tests {
         assert!(empty
             .differing(&spelled.section_digests().unwrap())
             .is_empty());
+        // What a sink sends of a sealed record is part of `[audit]`; written with its default
+        // it changes nothing.
+        let sink = |content: &str| {
+            let text = format!(
+                "[[audit.export]]\nname = \"s\"\nformat = \"webhook\"\n\
+                 url = \"https://siem.example/\"\n{content}"
+            );
+            let cfg = Config::from_toml(&text).unwrap();
+            cfg.section_digests().unwrap()
+        };
+        let without = sink("");
+        let differs = |content| without.differing(&sink(content));
+        assert!(differs("content = \"opened\"").is_empty());
+        assert_eq!(differs("content = \"sealed\""), ["[audit]"]);
+        assert_eq!(differs("content = \"both\""), ["[audit]"]);
     }
 
     /// A reload's parse names the line of a TOML error and never quotes it.

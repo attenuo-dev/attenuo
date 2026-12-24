@@ -1004,6 +1004,10 @@ pub(crate) fn at_reload(
     // with the reload. A directory of such a name is judged by now.
     forget_settled(tenancy, &settled);
     s.metrics.name_reuse_refused(verdict.refused.len());
+    // Here too, and not only once the reload has the answer: nobody may wait for it any more.
+    for name in verdict.refused.keys() {
+        tenancy.policy_checks.forget(name);
+    }
     Ok(verdict)
 }
 

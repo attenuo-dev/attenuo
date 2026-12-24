@@ -545,6 +545,10 @@ impl AuditChainsIn for MemoryAudit {
         tenant_chain(tenant).map(|_| false)
     }
 
+    fn chain_seals_records(&self, tenant: &TenantId) -> Result<bool, AuditError> {
+        tenant_chain(tenant).map(|_| false)
+    }
+
     fn chain_entry_by_record_id(
         &self,
         tenant: &TenantId,

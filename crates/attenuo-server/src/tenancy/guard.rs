@@ -65,7 +65,8 @@ use crate::error::ApiError;
 use crate::operators::AdminIdentity;
 use crate::routes::extract::Body;
 use crate::state::{AppState, PolicyBounds};
-use crate::tenancy::spec::TenantSpec;
+use crate::tenancy::policy_checks::{at_once, in_order, PolicyPass};
+use crate::tenancy::spec::{NotAsChecked, TenantSpec};
 use crate::tenancy::Tenancy;
 use crate::tenant::GuardInForce;
 
@@ -253,9 +254,16 @@ pub(crate) fn load_at_start(
 }
 
 /// Whether `guard` may be put with the engine of the tenant of `spec`: its files read as the
-/// tenants reload checked them (`crate::tenancy::spec::read_checked`), its engine built from
-/// those bytes within its `max_policy_bytes` and with the guard's ids reserved, and the guard
-/// validated against its schema. Blocking.
+/// tenants reload checked them (`crate::tenancy::spec::read_checked`), and its engine built from
+/// those bytes within its `max_policy_bytes`, with the guard and its ids reserved, unless
+/// `checked` knows that it builds. Blocking.
+///
+/// What `checked` knew of the tenant is dropped with every refusal but one: when the files are
+/// not the ones the tenants reload checked ([`NotAsChecked::OtherFiles`]). Their policies were
+/// not looked at, so nothing is said about them, and what is known stands for the bytes it was
+/// made from alone. In a takeover that is tried again those can be the changed files: the
+/// tenants reload of the first try built them, and that of this one, which comes after the
+/// guard, need not.
 ///
 /// # Errors
 ///
@@ -263,23 +271,41 @@ pub(crate) fn load_at_start(
 pub(crate) fn check_tenant(
     tenancy: &Tenancy,
     spec: &TenantSpec,
-    guard: &attenuo_policy::Guard,
+    guard: &Arc<attenuo_policy::Guard>,
+    checked: &PolicyPass<'_>,
 ) -> Result<(), String> {
     let name = spec.id.as_str();
-    let files = crate::tenancy::spec::read_checked(tenancy.directory(), spec)
-        .map_err(|e| format!("tenant `{name}`: {e}"))?;
+    let why = match check_files(tenancy, spec, guard, checked) {
+        Ok(()) => return Ok(()),
+        Err(NotAsChecked::OtherFiles(why)) => why,
+        Err(NotAsChecked::Refused(why)) => {
+            checked.forget(name);
+            why
+        }
+    };
+    Err(format!("tenant `{name}`: {why}"))
+}
+
+/// [`check_tenant`], its refusal without the tenant's name. Policies that do not build are
+/// among the causes with no name of their own.
+fn check_files(
+    tenancy: &Tenancy,
+    spec: &TenantSpec,
+    guard: &Arc<attenuo_policy::Guard>,
+    checked: &PolicyPass<'_>,
+) -> Result<(), NotAsChecked> {
+    let name = spec.id.as_str();
+    let files = crate::tenancy::spec::read_checked(tenancy.directory(), spec)?;
     crate::tenancy::files::with_checked(Arc::new(files), || {
         let c = crate::tenancy::runtime::tenant_config(tenancy.platform(), spec)?;
         let bounds = PolicyBounds {
             max_bytes: Some(spec.caps.max_policy_bytes),
-            guard: None,
+            guard: Some(Arc::clone(guard)),
             reserve_platform_ids: true,
         };
-        let (engine, _) = crate::state::build_engine_for(&c, name, &bounds)?;
-        engine.check_guard(guard)?;
-        Ok::<_, anyhow::Error>(())
+        checked.check(crate::state::PolicyInputs::read(&c, name, &bounds)?)
     })
-    .map_err(|e| format!("tenant `{name}`: {e:#}"))
+    .map_err(|e| NotAsChecked::Refused(format!("{e:#}")))
 }
 
 fn tenancy_of(state: &AppState) -> Result<&Arc<Tenancy>, ApiError> {
@@ -439,15 +465,20 @@ pub(crate) async fn reload_guard(
     let stopped: Vec<(String, String)> = state
         .blocking(move |s| {
             let others = s.tenants().others();
-            others
+            let enabled: Vec<(&String, &Arc<TenantSpec>)> = others
                 .entries
                 .iter()
                 .filter_map(|(name, e)| e.spec.as_ref().filter(|s| s.enabled).map(|s| (name, s)))
-                .filter_map(|(name, spec)| {
-                    check_tenant(&checking, spec, &checked_guard)
-                        .err()
-                        .map(|why| (name.clone(), why))
-                })
+                .collect();
+            let pass = checking.policy_checks.pass();
+            let checked = in_order(&enabled, at_once(), |(_, spec)| {
+                check_tenant(&checking, spec, &checked_guard, &pass)
+            });
+            pass.log("guard");
+            enabled
+                .iter()
+                .zip(checked)
+                .filter_map(|((name, _), r)| r.err().map(|why| ((*name).clone(), why)))
                 .collect()
         })
         .await;

@@ -355,6 +355,10 @@ pub trait AuditLog: AuditSink {
     /// A store fault.
     fn holds_sealed(&self, from: u64, through: u64) -> Result<bool, AuditError>;
 
+    /// Whether this log seals the records it writes to its chain, under a key a customer holds:
+    /// whether it was given the keys of the chain's tenant. Answered from memory.
+    fn seals_records(&self) -> bool;
+
     /// Up to `limit` entries with `from_seq <= seq <= to_seq` that match `filter`, in order.
     /// An empty filter is the same as [`AuditSink::range`] bounded by `to_seq`.
     ///
