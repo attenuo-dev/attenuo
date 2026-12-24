@@ -23,6 +23,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 
+use crate::audit_export::wire::Unopened;
 use crate::user_exchange::{CountOutcomes, Outcome};
 
 /// Upper bounds (seconds) of the `authorize_duration_seconds` buckets.
@@ -1757,6 +1758,39 @@ impl Metrics {
                 );
             }
         }
+        // Only from the first such record on: a server that seals nothing writes the series it
+        // always wrote.
+        let mut samples = String::new();
+        let platform = sinks.iter().map(|(sink, c)| (sink, None, c));
+        let tenants = tenants.iter().map(|((t, sink), c)| (sink, Some(t), c));
+        for (sink, tenant, c) in platform.chain(tenants) {
+            for why in [Unopened::KeyWithdrawn, Unopened::NotOpened] {
+                let n = c.unopened(why).load(Ordering::Relaxed);
+                if n > 0 {
+                    let tenant =
+                        tenant.map_or_else(String::new, |t| format!(",{}", tenant_label(t)));
+                    let _ = writeln!(
+                        samples,
+                        "{PREFIX}_audit_export_unopened_records_total{{sink=\"{}\",reason=\"{}\"{tenant}}} {n}",
+                        escape(sink),
+                        why.as_str(),
+                    );
+                }
+            }
+        }
+        if !samples.is_empty() {
+            header_lines(
+                out,
+                "audit_export_unopened_records_total",
+                "Sealed audit records an [[audit.export]] sink delivered unopened, by why they \
+                 could not be opened, since the server started. key_withdrawn: the key was \
+                 withdrawn or destroyed. not_opened: the record does not open under its keys, or \
+                 the key service refuses its key alone, such as one that is damaged in the \
+                 store: look into it. Written from the first such record on.",
+                "counter",
+            );
+            out.push_str(&samples);
+        }
     }
 
     /// Prometheus text exposition format (version 0.0.4).
@@ -3050,6 +3084,21 @@ pub struct ExportCounters {
     pub delivered_seq: AtomicU64,
     /// Prunes refused or skipped because the sink had not delivered the records.
     pub prune_holds: AtomicU64,
+    /// Sealed records delivered unopened because their key was withdrawn or destroyed.
+    pub unopened_key_withdrawn: AtomicU64,
+    /// Sealed records delivered unopened because they did not open, or because the key service
+    /// refuses their key alone.
+    pub unopened_not_opened: AtomicU64,
+}
+
+impl ExportCounters {
+    /// The count of the sealed records delivered unopened because of `why`.
+    pub fn unopened(&self, why: Unopened) -> &AtomicU64 {
+        match why {
+            Unopened::KeyWithdrawn => &self.unopened_key_withdrawn,
+            Unopened::NotOpened => &self.unopened_not_opened,
+        }
+    }
 }
 
 /// The `kind` label values of `run_state_pruned_total`, in [`Metrics::run_state_pruned`]'s
