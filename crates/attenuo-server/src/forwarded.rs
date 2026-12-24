@@ -273,7 +273,7 @@ pub(crate) struct Settings {
 
 /// Whether two listen addresses would be the same socket: the same port (not 0) and the same
 /// address, or either one unspecified (`0.0.0.0` or `[::]` takes the port on every address).
-fn same_socket(a: SocketAddr, b: SocketAddr) -> bool {
+pub(crate) fn same_socket(a: SocketAddr, b: SocketAddr) -> bool {
     a.port() != 0
         && a.port() == b.port()
         && (a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified())
