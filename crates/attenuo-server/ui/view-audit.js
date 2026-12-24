@@ -10,7 +10,7 @@
 
 import {
   h, append, replace, link, mono, short, time, recordPill, table, empty, loading,
-  explainReason, pill, isPlatformAccess, accessDetails,
+  explainReason, pill, isPlatformAccess, accessDetails, notShown,
 } from './dom.js';
 import { api, download, qs, newestPrune } from './api.js';
 
@@ -142,8 +142,9 @@ function prunedLine(first, prune) {
 
 function row(entry, onChain, fresh) {
   const r = entry.record;
+  const hidden = notShown(entry);
   const reason = explainReason(r.reason);
-  const agents = r.agents && r.agents.length ? r.agents.join(' > ') : '—';
+  const agents = !hidden && r.agents && r.agents.length ? r.agents.join(' > ') : '—';
   const leases = (r.leases || []).map((l, i) => [i ? ' ' : null, link(['lease', l], short(l, 8))]);
   const access = isPlatformAccess(r);
   const classes = [fresh ? 'fresh' : null, access ? 'platform-access' : null].filter(Boolean).join(' ');
@@ -152,10 +153,10 @@ function row(entry, onChain, fresh) {
     h('td', null, time(r.at)),
     h('td', null, h('span', { class: 'tag' }, r.kind)),
     h('td', null, recordPill(r)),
-    h('td', { class: 'wrap' }, mono(`${r.server} / ${r.tool}`),
+    h('td', { class: 'wrap' }, hidden ? h('span', { class: 'muted' }, hidden) : mono(`${r.server} / ${r.tool}`),
       access ? [' ', pill('platform access', 'warn'), accessDetails(r.access)] : null),
     h('td', { class: 'wrap' }, agents),
-    h('td', { class: 'wrap' }, r.originating_subject),
+    h('td', { class: 'wrap' }, hidden ? '—' : r.originating_subject),
     h('td', null, mono(r.reason, { title: reason || 'no description for this code' }),
       r.kind === 'decision' && r.decision_id
         ? [' ', link(['record', r.decision_id], 'stops allow', { title: `Stops the allow ${r.decision_id}` })]

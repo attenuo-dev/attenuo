@@ -143,6 +143,79 @@ fn the_time_starts_when_the_good_call_starts() {
     assert_eq!(f.kms.unwraps(), 3);
 }
 
+/// What the key service has now is asked of it, not of the cache: a key that is cached makes a
+/// call, and its answer is the one given, while the cached key goes on serving the others.
+#[test]
+fn a_key_asked_for_anew_is_the_key_services_answer() {
+    let f = Fixture::new();
+    let k = f.key("acme", "dek-1");
+    let anew = || f.cache.unwrap_anew(&f.kms, &k.wrapped, &k.ctx, soon());
+    let given = anew().unwrap();
+    assert_eq!(given.expose(), &k.bytes);
+    assert!(!f.cache.is_current(&given) && f.cache.is_empty());
+    f.ok(&k);
+    f.clock.advance(CACHE - SEC);
+    anew().unwrap();
+    assert_eq!(f.kms.unwraps(), 3);
+    // It refreshed the key that is cached.
+    f.clock.advance(CACHE - SEC);
+    f.ok(&k);
+    assert_eq!(f.kms.unwraps(), 3);
+
+    f.kms.fail_all(Some(WrapErrorKind::Unavailable));
+    assert_eq!(anew().unwrap_err().kind(), WrapErrorKind::Unavailable);
+    assert_eq!(f.kms.unwraps(), 4);
+    f.ok(&k);
+    f.kms.fail_all(None);
+    assert!(anew().is_err(), "the pause holds for it too");
+    assert_eq!(f.kms.unwraps(), 4);
+    f.clock.advance(RETRY_PAUSE);
+    assert!(anew().is_ok());
+
+    // Refused, that key goes, and what it means for the others is the caller's to find out.
+    let other = f.key("acme", "dek-2");
+    let held = [f.ok(&k), f.ok(&other)];
+    f.kms.fail_all(Some(WrapErrorKind::UnwrapRefused));
+    assert_eq!(anew().unwrap_err().kind(), WrapErrorKind::UnwrapRefused);
+    assert_eq!(held.map(|h| f.cache.is_current(&h)), [false, true]);
+    assert_eq!(f.cache.failing("acme"), None);
+}
+
+/// A key that is marked is asked for at its next use, whatever its age. The mark takes no key
+/// away: through an outage it serves as long as it would without, and a good answer ends the mark.
+#[test]
+fn a_marked_key_is_asked_for_at_its_next_use() {
+    let f = Fixture::new();
+    let (k, other) = (f.key("acme", "dek-1"), f.key("acme", "dek-2"));
+    let held = [f.ok(&k), f.ok(&other)];
+    f.cache.mark_due(&held[0]);
+    let without_a_call = |k: &Key| f.cache.answers_without_a_call(&f.kms, &k.wrapped, &k.ctx);
+    assert_eq!([&k, &other].map(without_a_call), [false, true]);
+    f.ok(&other);
+    assert_eq!(f.kms.unwraps(), 2);
+    f.kms.fail_all(Some(WrapErrorKind::Unavailable));
+    f.ok(&k);
+    assert_eq!(f.kms.unwraps(), 3);
+    f.kms.fail_all(None);
+    f.clock.advance(RETRY_PAUSE);
+    f.ok(&k);
+    f.ok(&k);
+    assert_eq!(
+        f.kms.unwraps(),
+        4,
+        "asked again until it is answered, and then no more"
+    );
+    assert!(held.iter().all(|h| f.cache.is_current(h)));
+
+    // The bound is that of the last good answer.
+    f.clock.advance(BOUND - SEC);
+    f.kms.fail_all(Some(WrapErrorKind::Unavailable));
+    f.cache.mark_due(&held[0]);
+    f.ok(&k);
+    f.clock.advance(SEC);
+    assert!(f.get(&k).is_err());
+}
+
 #[test]
 fn a_hit_must_match_the_purpose() {
     let f = Fixture::new();
@@ -448,6 +521,75 @@ fn the_size_bound_is_per_tenant() {
     f.clock.advance(CACHE);
     f.kms.fail_all(Some(WrapErrorKind::Unavailable));
     f.ok(&theirs);
+}
+
+/// A key that is its holder's own stays while others come and go, also after it was dropped and
+/// asked for again, until its holder lets it go. The cache never holds more than it may, and the
+/// key just asked for is always one of those it holds.
+#[test]
+fn a_key_of_its_holders_own_is_pushed_out_last() {
+    let f = Fixture::with(CacheConfig::new(300, 900, 3).unwrap());
+    let key = |name: &str, i: usize| f.key("acme", &format!("{name}-{i}"));
+    let ours: Vec<Key> = (0..4).map(|i| key("own", i)).collect();
+    let read = |name: &str| {
+        for i in 0..5 {
+            let k = key(name, i);
+            f.ok(&k);
+            assert!(f.cache.is_current(&f.ok(&k)), "{name}-{i}");
+            assert!(f.cache.cached_keys("acme") <= 3);
+        }
+        assert_eq!(f.cache.cached_keys("acme"), 3);
+    };
+    let held = f.ok(&ours[0]);
+    let own = f.cache.own(&held);
+    read("a");
+    assert!(f.cache.is_current(&held));
+    assert_eq!(f.cache.forget_tenant("acme"), 3);
+    let held = f.ok(&ours[0]);
+    read("b");
+    assert!(f.cache.is_current(&held), "its own again");
+
+    // Two holders of one key: it is somebody's own until both let it go.
+    let second = f.cache.own(&held);
+    drop(own);
+    read("c");
+    assert!(f.cache.is_current(&held));
+    drop(second);
+    read("d");
+    assert!(!f.cache.is_current(&held));
+
+    // More of them than there is room for: the least recently used goes.
+    let handles: Vec<KeyHandle> = ours[..3].iter().map(|k| f.ok(k)).collect();
+    let marks: Vec<_> = handles.iter().map(|h| f.cache.own(h)).collect();
+    let still = || -> Vec<bool> { handles.iter().map(|h| f.cache.is_current(h)).collect() };
+    read("e");
+    assert_eq!(still(), vec![false, true, true]);
+    let last = f.cache.own(&f.ok(&ours[3]));
+    f.ok(&key("f", 0));
+    assert_eq!(still(), vec![false, false, true]);
+    assert_eq!(f.cache.cached_keys("acme"), 3);
+
+    // Nothing is kept of a tenant once its holders let go.
+    f.cache.forget_tenant("acme");
+    assert_eq!(f.cache.tenants(), 1);
+    drop((marks, last));
+    f.cache.sweep();
+    assert_eq!(f.cache.tenants(), 0);
+}
+
+/// A key of the holder's own has the bounds on time of every other key.
+#[test]
+fn a_key_of_its_holders_own_lives_no_longer() {
+    let f = Fixture::new();
+    let k = f.key("acme", "dek-1");
+    let held = f.ok(&k);
+    let _own = f.cache.own(&held);
+    f.kms.fail_all(Some(WrapErrorKind::Unavailable));
+    f.clock.advance(BOUND - SEC);
+    assert!(f.cache.is_current(&held));
+    f.clock.advance(SEC);
+    assert!(!f.cache.is_current(&held));
+    assert_eq!(f.cache.sweep() + f.cache.cached_keys("acme"), 0);
 }
 
 #[test]
@@ -1082,4 +1224,108 @@ fn the_time_of_the_last_good_answer_is_given_for_a_current_handle() {
     let fresh = f.ok(&k);
     assert_eq!(f.cache.answered_at(&fresh), Some(later));
     assert_eq!(f.cache.answered_at(&h), None);
+}
+
+fn row(f: &Fixture, k: &Key) -> Result<KeyHandle, WrapError> {
+    f.cache.unwrap_row(&f.kms, &k.wrapped, &k.ctx, soon())
+}
+
+fn confirm(f: &Fixture, k: &Key) -> Result<KeyHandle, WrapError> {
+    f.cache.confirm(&f.kms, &k.wrapped, &k.ctx, soon())
+}
+
+/// A key read from its row that the key service refuses: that key goes, the tenant's others are
+/// used on with no call, and the caller says what the refusal means.
+#[test]
+fn a_refused_row_drops_its_own_key_only() {
+    let f = Fixture::new();
+    let own = f.key("acme", "dek-1");
+    let read = f.key("acme", "dek-2");
+    let held = [f.ok(&own), row(&f, &read).unwrap()];
+    // The row of the second is changed: a refusal of it says nothing of the key that is held.
+    let damaged = Wrapped::new(1, vec![0; 16]);
+    let e = f.cache.unwrap_row(&f.kms, &damaged, &read.ctx, soon());
+    assert_eq!(e.unwrap_err().kind(), WrapErrorKind::UnwrapRefused);
+    assert!(held.iter().all(|h| f.cache.is_current(h)));
+    // The row that is held is refused once it is due.
+    f.clock.advance(CACHE - SEC);
+    f.ok(&own);
+    f.clock.advance(SEC);
+    f.ok(&own);
+    f.kms.fail_all(Some(WrapErrorKind::KeyDisabled));
+    let calls = f.kms.unwraps();
+    let e = row(&f, &read).unwrap_err();
+    assert_eq!(e.kind(), WrapErrorKind::KeyDisabled);
+    assert_eq!(f.kms.unwraps(), calls + 1);
+    assert_eq!(f.cache.failing("acme"), None);
+    assert_eq!(held.map(|h| f.cache.is_current(&h)), [true, false]);
+    assert_eq!(f.cache.cached_keys("acme"), 1);
+
+    f.cache.withdraw("acme", e.kind());
+    assert_eq!(f.cache.cached_keys("acme"), 0);
+    assert_eq!(f.cache.failing("acme"), Some(WrapErrorKind::KeyDisabled));
+}
+
+/// The key service is asked for a key that is not due, and what it says is not hidden by the key
+/// the cache holds.
+#[test]
+fn a_key_is_confirmed_by_the_key_service_itself() {
+    let f = Fixture::new();
+    let k = f.key("acme", "dek-1");
+    let other = f.key("acme", "dek-2");
+    let held = [f.ok(&k), f.ok(&other)];
+    confirm(&f, &k).unwrap();
+    assert_eq!(f.kms.unwraps(), 3);
+    f.kms.fail_all(Some(WrapErrorKind::Unavailable));
+    let kind = |r: Result<KeyHandle, WrapError>| r.unwrap_err().kind();
+    assert_eq!(kind(confirm(&f, &k)), WrapErrorKind::Unavailable);
+    // Also from the pause, with no call.
+    assert_eq!(kind(confirm(&f, &k)), WrapErrorKind::Unavailable);
+    assert_eq!(f.kms.unwraps(), 4);
+    assert!(held.iter().all(|h| f.cache.is_current(h)));
+    f.ok(&k);
+
+    f.clock.advance(RETRY_PAUSE);
+    f.kms.fail_all(Some(WrapErrorKind::KeyDisabled));
+    assert_eq!(kind(confirm(&f, &k)), WrapErrorKind::KeyDisabled);
+    assert_eq!(f.cache.cached_keys("acme"), 0);
+}
+
+#[test]
+fn the_cache_says_whether_a_use_would_make_a_call() {
+    let f = Fixture::new();
+    let k = f.key("acme", "dek-1");
+    let without = || {
+        let calls = f.kms.unwraps();
+        let said = f.cache.answers_without_a_call(&f.kms, &k.wrapped, &k.ctx);
+        assert_eq!(f.kms.unwraps(), calls, "it makes none itself");
+        let _ = f.get(&k);
+        assert_eq!(f.kms.unwraps() == calls, said);
+        said
+    };
+    assert!(!without(), "never asked for");
+    assert!(without(), "held");
+    f.clock.advance(CACHE);
+    assert!(!without(), "due");
+    f.clock.advance(CACHE);
+    f.kms.fail_all(Some(WrapErrorKind::Unavailable));
+    assert!(!without(), "due, and the call fails");
+    assert!(without(), "during the pause");
+    f.clock.advance(RETRY_PAUSE);
+    assert!(!without(), "after the pause");
+}
+
+/// An answer that is not valid for a key read from its row does not say that the tenant's keys
+/// fail; one for a key in use does.
+#[test]
+fn a_bad_answer_for_a_row_is_not_a_failure_of_the_tenants_keys() {
+    let f = Fixture::new();
+    let k = f.key("acme", "dek-1");
+    let bad = WrapErrorKind::BadResponse;
+    f.kms.fail_all(Some(bad));
+    assert_eq!(row(&f, &k).unwrap_err().kind(), bad);
+    assert_eq!(f.cache.failing("acme"), None);
+    f.clock.advance(RETRY_PAUSE);
+    assert_eq!(f.get(&k).unwrap_err().kind(), bad);
+    assert_eq!(f.cache.failing("acme"), Some(bad));
 }

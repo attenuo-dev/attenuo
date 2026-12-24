@@ -334,7 +334,12 @@ pub(crate) fn json_text(v: &Value) -> String {
 pub(crate) fn fmt_audit_entry(e: &Value) -> String {
     // The fields are escaped as the line is built; this catches anything that was not, and
     // leaves the backslashes of those escapes alone.
-    escape_quoted(&audit_entry_line(e))
+    let mut line = audit_entry_line(e);
+    // A sealed entry the server could not open: its names are keyed tags.
+    if let Some(content) = e["content"].as_str().filter(|c| *c != "opened") {
+        line.push_str(&format!("  content={}", escape_controls(content)));
+    }
+    escape_quoted(&line)
 }
 
 fn audit_entry_line(e: &Value) -> String {
@@ -1297,6 +1302,32 @@ mod tests {
             record[k] = v.clone();
         }
         json!({"seq": seq, "record": record})
+    }
+
+    /// An entry that is not sealed, or was opened, has the line it always had; one the server
+    /// could not open says why at its end.
+    #[test]
+    fn a_line_says_why_a_sealed_entry_was_not_opened() {
+        for kind in ["decision", "approval_grant"] {
+            let clear = entry(7, kind, json!({}));
+            let line = fmt_audit_entry(&clear);
+            assert!(!line.contains("content"), "{line}");
+            let mut sealed = clear.clone();
+            sealed["content"] = json!("opened");
+            assert_eq!(fmt_audit_entry(&sealed), line);
+            for content in [
+                "key_unavailable",
+                "key_withdrawn",
+                "not_opened",
+                "not_asked",
+            ] {
+                sealed["content"] = json!(content);
+                assert_eq!(
+                    fmt_audit_entry(&sealed),
+                    format!("{line}  content={content}")
+                );
+            }
+        }
     }
 
     /// Without `admin_ui` the reload renders as it always did; with it, the console's lines

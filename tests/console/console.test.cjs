@@ -122,6 +122,105 @@ test('audit explorer lists every entry', async () => {
   await bothThemes('audit');
 });
 
+// No server writes sealed entries yet: the answers are the real ones with entries marked as
+// GET /admin/audit marks a sealed one, whose names are keyed tags when it was not opened.
+test('audit explorer and chain timeline: a sealed entry that was not opened says why', async () => {
+  const REASONS = {
+    key_unavailable: 'Content not shown: the encryption key cannot be had now. Try again later.',
+    key_withdrawn: 'Content not shown: the key service refuses the encryption key (withdrawn, disabled or destroyed).',
+    not_opened: 'Content not shown: this entry does not open with its encryption key.',
+    not_asked: 'Content not shown: the server did not ask for the encryption key of this entry. Load the page again.',
+  };
+  const tag = `t1:${'ab'.repeat(16)}`;
+  const { entry } = await admin(`/admin/audit/records/${data.budgetExhaustedDecision}`);
+  const header = { ...entry.record, originating_subject: tag, agents: entry.record.agents.map(() => tag), server: tag, tool: tag };
+  // A denial written while the keys were out: not sealed, and its names are empty.
+  const NOT_RECORDED = 'Content not recorded: the encryption key could not be used when this call was denied.';
+  const headerOnly = { ...entry.record, reason: 'encryption_key_unavailable', originating_subject: '', agents: [], server: '', tool: '' };
+  const entries = [
+    entry,
+    { ...entry, content: 'opened' },
+    ...Object.keys(REASONS).map((content) => ({ ...entry, record: header, content })),
+    { ...entry, record: headerOnly },
+  ].map((e, i) => ({ ...e, seq: entry.seq + i }));
+  const pred = (u) => u.pathname === '/admin/audit';
+  await c.page.route(pred, (route) => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({ entries, next_cursor: null, head: entry.seq + entries.length - 1, first: 1 }),
+  }));
+  try {
+    const call = `${entry.record.server} / ${entry.record.tool}`;
+    const want = [call, call, ...Object.values(REASONS), NOT_RECORDED];
+    for (const [hash, column] of [['#/audit?decision=deny', 5], [`#/entry/${entry.seq}`, 6]]) {
+      await c.go(hash);
+      await c.page.locator('#main td.wrap', { hasText: REASONS.not_opened }).waitFor();
+      const cells = c.page.locator(`#main table tbody tr td:nth-child(${column})`);
+      assert.deepEqual((await cells.allInnerTexts()).filter((t) => want.includes(t)), want, hash);
+      assert.ok(!(await c.page.locator('#main table').allInnerTexts()).join().includes(tag), 'no tag is shown as a name');
+      await bothThemes(column === 5 ? 'audit-not-opened' : 'entry-timeline-not-opened');
+    }
+  } finally {
+    await c.page.unroute(pred);
+  }
+});
+
+// The routes of one entry give the entry as it is stored: a sealed one is its envelope. This one is
+// a denial from a file the server's own code wrote.
+test('decision view of a sealed entry: it says so, and shows the clear fields only', async () => {
+  const lines = fs.readFileSync(nodePath.join(__dirname, '../../testdata/sealed-logs/sealed.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const sealed = lines.find((l) => l.type === 'entry' && l.record.sealed && l.record.decision === 'deny');
+  const r = sealed.record;
+  const tags = [r.subject, r.server, r.tool, ...r.agents];
+  assert.ok(tags.length >= 4 && tags.every((t) => /^t1:[0-9a-f]{32}$/.test(t)), `keyed tags: ${tags}`);
+  const real = await admin(`/admin/audit/records/${data.budgetExhaustedDecision}`);
+  const { type, ...entry } = sealed;
+  const headerOnly = { ...real.entry.record, reason: 'encryption_key_unavailable', originating_subject: '', agents: [], server: '', tool: '' };
+  // The clear record, so that what the page leaves out is told from what it never had.
+  const views = { sealed: { ...real, entry, policy_reloaded_after: 1 }, headerOnly: { ...real, entry: { ...real.entry, record: headerOnly } }, clear: real };
+  let view;
+  const pred = (u) => u.pathname === `/admin/audit/entries/${entry.seq}`;
+  await c.page.route(pred, (route) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(view) }));
+  const terms = async () => (await c.page.locator('#main dl.kv dt').allInnerTexts()).map((t) => t.toLowerCase());
+  const show = async (name) => {
+    view = views[name];
+    await c.go('#/audit');
+    await c.go(`#/entry/${entry.seq}`);
+    await c.page.locator('.verdict').waitFor();
+    return c.page.locator('#main').innerText();
+  };
+  const UNKNOWN = ['server / tool', 'dpop-bound', 'chain_digest', 'arguments_digest', 'chain_depth'];
+  try {
+    const text = await show('sealed');
+    assert.match(await c.page.locator('#entry-sealed').innerText(), /^This entry is sealed\. This page shows its clear fields only/);
+    for (const hidden of [...tags, r.ct, 'undefined', 'No policy ids are recorded', 'Policies were reloaded']) {
+      assert.ok(!text.includes(hidden), `not on the page: ${hidden.slice(0, 40)}`);
+    }
+    const got = await terms();
+    assert.deepEqual(UNKNOWN.filter((t) => got.includes(t)), [], 'nothing the envelope does not say');
+    for (const shown of [r.id, r.dek, r.ix, r.reason, sealed.entry_hash]) {
+      assert.ok(text.includes(shown), `on the page: ${shown}`);
+    }
+    assert.equal(await c.page.locator('.verdict .pill').textContent(), 'deny');
+    const chain = c.page.locator('ol.chain > li');
+    assert.equal(await chain.count(), 1 + r.leases.length, 'the user and one hop for each lease');
+    assert.ok((await chain.allInnerTexts()).every((t) => /not shown/.test(t)), 'no hop has a name');
+    await bothThemes('entry-sealed');
+
+    // A denial written while the keys were out holds no names either.
+    await show('headerOnly');
+    assert.match(await c.page.locator('#entry-sealed').innerText(), /^Content not recorded: /);
+    assert.deepEqual((await terms()).filter((t) => UNKNOWN.includes(t)), []);
+
+    await show('clear');
+    assert.equal(await c.page.locator('#entry-sealed').count(), 0);
+    const clear = await terms();
+    assert.deepEqual(UNKNOWN.filter((t) => !clear.includes(t)), [], 'a clear entry shows them all');
+  } finally {
+    await c.page.unroute(pred);
+  }
+});
+
 test('audit explorer filters by decision through the hash', async () => {
   await c.go('#/audit?decision=deny');
   await c.page.locator('details.panel summary', { hasText: 'Filters (1 active)' }).waitFor();

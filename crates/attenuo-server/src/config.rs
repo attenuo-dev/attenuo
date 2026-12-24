@@ -38,7 +38,8 @@ pub use console_scim::{
 };
 pub use encryption::{
     EncryptionBackend, EncryptionSection, EncryptionVaultSection, DEFAULT_DEK_MAX_AGE_SECONDS,
-    DEFAULT_INDEX_KEY_MAX_AGE_SECONDS, DEK_MAX_AGE_RANGE, INDEX_KEY_MAX_AGE_RANGE, MIN_CACHED_KEYS,
+    DEFAULT_INDEX_KEY_MAX_AGE_SECONDS, DEFAULT_MAX_UNWRAPS_PER_REQUEST, DEK_MAX_AGE_RANGE,
+    INDEX_KEY_MAX_AGE_RANGE, MAX_UNWRAPS_PER_REQUEST_RANGE, MIN_CACHED_KEYS,
 };
 pub use gcp_kms::{GcpCredentials, GcpKmsSignerSection, GcpProtectionLevel, TokenSigning};
 pub use overrides::{EnvOverride, OVERRIDE_PREFIX};

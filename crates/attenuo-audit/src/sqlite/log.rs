@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock, TryLockError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use attenuo_core::{DecisionRecord, LeaseId};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
@@ -38,6 +38,7 @@ use crate::log::{
     verify_entries, AuditEntry, AuditSink, VerifyReport, GENESIS_HASH, SEALED_MEMBER,
 };
 use crate::query::{like_contains, EntryFilter, Order, Search};
+use crate::record_seal::PageEntry;
 use crate::seal::TagField;
 
 /// Columns read back for an entry, in the order `entry_from_row` expects.
@@ -2581,6 +2582,15 @@ impl AuditLog for SqliteAudit {
             };
             chain_engine::look_for_sealed(&mut tx, from, through)
         })
+    }
+
+    fn open_page(
+        &self,
+        entries: &[AuditEntry],
+        until: Option<Instant>,
+    ) -> Result<Vec<PageEntry>, AuditError> {
+        let chain = ChainRef::default_chain();
+        self.inner.sealing.open_page(&chain, entries, until)
     }
 
     fn seals_records(&self) -> bool {

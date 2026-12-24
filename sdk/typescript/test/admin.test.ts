@@ -83,6 +83,27 @@ describe("AdminClient", () => {
     expect(calls[0]!.url.searchParams.get("limit")).toBe("2");
   });
 
+  it("reads a page with sealed entries, whose content says what record is", async () => {
+    const contents = [
+      undefined,
+      "opened",
+      "key_unavailable",
+      "key_withdrawn",
+      "not_opened",
+      "not_asked",
+    ];
+    const { fetch } = mockFetch(() =>
+      jsonResponse({
+        entries: contents.map((content, i) => ({ ...entry(i + 1), content })),
+        next_cursor: null,
+        head: 6,
+      }),
+    );
+    const page = await new AdminClient(URL_, "adm", { fetch }).auditQuery();
+    expect(page.entries.map((e) => e.content)).toEqual(contents);
+    expect(page.entries.map((e) => e.record.id)).toEqual([1, 2, 3, 4, 5, 6].map((n) => `dec-${n}`));
+  });
+
   it("tails the log from the head of GET /admin/audit, following next_cursor", async () => {
     const { fetch, calls } = mockFetch((s) => {
       expect(s.url.pathname).not.toBe("/admin/audit/checkpoint");

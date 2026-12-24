@@ -1705,6 +1705,11 @@ fn entry_filter(q: &AuditQuery) -> Result<EntryFilter, ApiError> {
 /// seq: 1, or one above the boundary of a prune (`[audit.retention]`). A range or a cursor
 /// below it is not refused: oldest first it starts at `first`, newest first it ends there.
 ///
+/// A sealed entry (ADR-0040) is shown opened, or with its clear header when its key cannot be
+/// used, and says which in its member `content` (the module `routes::shown_entry`). A page asks
+/// for a bounded number of keys: when some of its entries are `not_asked`, `not_asked_cursor` is
+/// the cursor of a page that starts at the first of them.
+///
 /// # Errors
 ///
 /// 400 `invalid_cursor` for a cursor that is malformed, of another route or of the other
@@ -1810,12 +1815,37 @@ pub(crate) async fn audit_range_in(
             Ok::<_, attenuo_audit::AuditError>((entries, next, head, first))
         })
         .await?;
-    Ok(Json(json!({
-        "entries": entries,
+    // A page that has read a sealed entry takes a place before it asks for keys.
+    let place = if entries.iter().any(AuditEntry::is_sealed) {
+        // The platform's own chain has no tenant.
+        let whose = tenant.tenant().map(|t| t.id().clone());
+        state.key_readers.place(whose.as_ref()).await
+    } else {
+        None
+    };
+    // Every read of the page is over: a key may have to come from a key service. The place is
+    // the closure's, which runs on when the request is given up.
+    let shown = tenant
+        .blocking(state, move |_, tenant| {
+            super::shown_entry::shown(&*tenant.audit, &entries, place.as_ref())
+        })
+        .await?;
+    let mut body = json!({
+        "entries": shown.entries,
         "next_cursor": next.map(|p| page::encode(page::List::Audit, dir, p)),
         "head": head,
         "first": first,
-    })))
+    });
+    if let Some(seq) = shown.not_asked {
+        // A cursor names the first seq of an ascending page, and the seq that every entry of a
+        // descending one is below.
+        let at = match order {
+            Order::Ascending => seq,
+            Order::Descending => seq + 1,
+        };
+        body["not_asked_cursor"] = json!(page::encode(page::List::Audit, dir, at));
+    }
+    Ok(Json(body))
 }
 
 /// `from` and `to` of `GET /admin/audit`, as an inclusive range (`to` defaults to the

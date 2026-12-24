@@ -121,7 +121,15 @@ export interface LeaseStatus {
 export interface AuditEntry {
   seq: number;
   record: Json;
+  /** The entry as the server answered it. */
   raw: Json;
+  /**
+   * Undefined but for an entry sealed under a customer-held key (ADR-0040), in a page of the
+   * log. There it is `opened`, or, when `record` is the clear header only, `key_unavailable`,
+   * `key_withdrawn`, `not_opened` or `not_asked`. In such a header the subject, the agents, the
+   * server and the tool are keyed tags.
+   */
+  content: string | undefined;
   /**
    * The request proved possession of the key its token is bound to (DPoP); for an issuance, the
    * new token is bound.
@@ -835,6 +843,7 @@ function entriesOf(page: Json): AuditEntry[] {
     seq: Number(e.seq),
     record: { ...((e.record as Json | undefined) ?? {}) },
     raw: e,
+    content: strOrUndef(e.content),
     dpopBound: (e.record as Json | undefined)?.dpop_bound === true,
     kind: strOrUndef((e.record as Json | undefined)?.kind),
     chainId: strOrUndef((e.record as Json | undefined)?.chain_id),

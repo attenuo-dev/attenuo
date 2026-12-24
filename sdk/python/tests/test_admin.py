@@ -159,6 +159,23 @@ async def test_audit_page_and_tail(make: Any) -> None:
     assert seen[-1].url.path == "/admin/audit/checkpoint"
 
 
+async def test_audit_page_with_sealed_entries(make: Any) -> None:
+    contents = [None, "opened", "key_unavailable", "key_withdrawn", "not_opened", "not_asked"]
+
+    def handler(r: httpx.Request) -> httpx.Response:
+        entries = [_entry(s) for s in range(1, 7)]
+        for e, content in zip(entries, contents, strict=True):
+            if content is not None:
+                e["content"] = content
+        return httpx.Response(200, json={"entries": entries, "next_cursor": None, "head": 6})
+
+    client, _ = make(handler)
+    page = await call(client, "audit_query")
+    assert [e.content for e in page.entries] == contents
+    assert "content" not in page.entries[0].raw
+    assert [e.record for e in page.entries] == [_entry(s)["record"] for s in range(1, 7)]
+
+
 async def test_audit_tail_follows_next_cursor(make: Any) -> None:
     def handler(r: httpx.Request) -> httpx.Response:
         assert not r.url.path.endswith("checkpoint")

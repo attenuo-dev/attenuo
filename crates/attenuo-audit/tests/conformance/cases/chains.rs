@@ -4,6 +4,7 @@
 //! default chain as it was. With a signer, a tenant's checkpoints are version 2 checkpoints of
 //! that tenant, which do not verify for another chain.
 
+use attenuo_audit::record_seal::PageEntry;
 use attenuo_audit::{
     genesis_v2, AuditEntry, AuditError, ChainOptions, ChainRef, CheckpointKeys, EntryFilter, Order,
     GENESIS_HASH,
@@ -835,6 +836,9 @@ pub fn a_tenants_reads_never_yield_another_chains_row(f: &dyn Factory) {
         // An entry in the clear gives its record as it is, and needs no key.
         assert_eq!(log.chain_open_entry(&a, e).unwrap(), e.record, "{name}");
     }
+    let page = log.chain_open_page(&a, &own, None).unwrap();
+    assert_eq!(page.len(), own.len(), "{name}");
+    assert!(page.iter().all(|p| matches!(p, PageEntry::Clear)), "{name}");
     assert!(!log.chain_seals_records(&a).unwrap(), "{name}: no keys");
 
     // A chain never written answers nothing, not another chain's rows.
@@ -867,6 +871,7 @@ pub fn a_tenants_reads_never_yield_another_chains_row(f: &dyn Factory) {
         log.chain_issuance_records(&d, "l1", &[&l1]).err(),
         log.chain_holds_sealed(&d, 1, 100).err(),
         log.chain_open_entry(&d, &own[0]).err(),
+        log.chain_open_page(&d, &own, None).err(),
         log.chain_seals_records(&d).err(),
     ];
     for err in refused {

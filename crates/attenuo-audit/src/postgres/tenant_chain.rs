@@ -35,6 +35,7 @@
 //! of a tenant's chain are in `tenant_export_cursor.rs` (plan PR 12).
 
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use attenuo_core::{DecisionRecord, TenantId};
 use time::OffsetDateTime;
@@ -58,6 +59,7 @@ use crate::error::AuditError;
 use crate::log::{verify_entries_in, AuditEntry, VerifyReport, SEALED_MEMBER};
 use crate::pending::ChainOptions;
 use crate::prune::StoredAnchor;
+use crate::record_seal::PageEntry;
 use crate::seal::TagField;
 
 /// The columns of a tenant's entry, in the order [`entry_of`] reads them.
@@ -1920,6 +1922,16 @@ impl AuditChainsIn for PostgresAudit {
                 chain_engine::look_for_sealed(&mut tx, from, through)
             })
         })
+    }
+
+    fn chain_open_page(
+        &self,
+        tenant: &TenantId,
+        entries: &[AuditEntry],
+        until: Option<Instant>,
+    ) -> Result<Vec<PageEntry>, AuditError> {
+        let chain = tenant_chain(tenant)?;
+        self.inner.sealing.open_page(&chain, entries, until)
     }
 
     fn chain_seals_records(&self, tenant: &TenantId) -> Result<bool, AuditError> {

@@ -176,6 +176,34 @@ export function accessDetails(access) {
     h('div', null, h('span', { class: 'muted' }, 'Until '), time(text(access.expires_at))));
 }
 
+// Why the content of a sealed audit entry is not shown (its `content` in GET /admin/audit).
+const NOT_SHOWN = {
+  key_unavailable: 'Content not shown: the encryption key cannot be had now. Try again later.',
+  key_withdrawn: 'Content not shown: the key service refuses the encryption key (withdrawn, disabled or destroyed).',
+  not_opened: 'Content not shown: this entry does not open with its encryption key.',
+  not_asked: 'Content not shown: the server did not ask for the encryption key of this entry. Load the page again.',
+};
+
+/** Whether `r` is a denial that was written with its clear header only, while the keys were out. */
+function isHeaderOnlyDenial(r) {
+  return r.decision === 'deny' && r.reason === 'encryption_key_unavailable' && r.server === '' && r.tool === '';
+}
+
+/**
+ * Why `entry` shows only its clear header, or null when it shows its whole record: an entry that
+ * is not sealed has no `content`, and an opened one says `opened`. The names in such a header are
+ * keyed tags, and its other members say nothing of the call. A denial written while the keys were
+ * out is not sealed and has empty names: the log holds nothing else of it.
+ */
+export function notShown(entry) {
+  const { content } = entry;
+  if (content === undefined && isHeaderOnlyDenial(entry.record)) {
+    return 'Content not recorded: the encryption key could not be used when this call was denied.';
+  }
+  if (content === undefined || content === 'opened') return null;
+  return Object.prototype.hasOwnProperty.call(NOT_SHOWN, content) ? NOT_SHOWN[content] : 'Content not shown.';
+}
+
 /** Lease state from a registry row or tree node: active, revoked or expired. */
 export function leaseState(row) {
   if (!row || row.known === false) return { label: 'unknown', kind: '' };

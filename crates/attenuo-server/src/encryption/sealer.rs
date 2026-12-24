@@ -1,7 +1,7 @@
 //! The sealer a store uses for one tenant's column values, over the tenant's key ring
 //! (ADR-0040 section 6, plan PR 6): [`TenantSealer`] for [`KeyRing`].
 //!
-//! **Not reachable yet**, as the ring: nothing in the server builds one until plan PR 7.
+//! **Not reachable yet**, as the ring: no config that has `[encryption]` starts.
 //!
 //! # Key records before values
 //!
@@ -18,7 +18,8 @@
 //! become [`AuditError::Sealing`]. Its kind is `Unavailable` for a key service out of reach,
 //! and also for keys that were dropped, or left the cache, while they were in use and for a
 //! data key that makes no more encryptions: for all of them the operation is to be run again.
-//! It is `Withdrawn` when the tenant's key was, and `KeyRefused` when the key service refuses
+//! It is `Withdrawn` when the tenant's key was, or the key service has another key than the one
+//! that wrapped the tenant's, and `KeyRefused` when the key service refuses
 //! the key of one row and nothing says that it refuses the tenant's others.
 //! A use of ready keys never answers `Withdrawn`: the next [`RingSealer::prepare`] asks the
 //! key service, and says so if that is what happened. The text names the
@@ -144,7 +145,9 @@ pub(super) fn fault(tenant: &TenantId, what: impl fmt::Display, e: RingError) ->
         | RingError::Seal(SealError::UseLimitReached)) => {
             (SealingFault::Unavailable, e.to_string())
         }
-        e @ RingError::Withdrawn(_) => (SealingFault::Withdrawn, e.to_string()),
+        e @ (RingError::Withdrawn(_) | RingError::WrongKey(_)) => {
+            (SealingFault::Withdrawn, e.to_string())
+        }
         e @ RingError::RowRefused { .. } => (SealingFault::KeyRefused, e.to_string()),
         e => (SealingFault::Refused, e.to_string()),
     };
@@ -266,6 +269,8 @@ mod tests {
                 RingError::Withdrawn(WrapErrorKind::KeyDisabled),
                 SealingFault::Withdrawn,
             ),
+            (RingError::WrongKey(id()), SealingFault::Withdrawn),
+            (RingError::NoKeys("data key"), refused),
             (
                 RingError::RowRefused {
                     id: id(),

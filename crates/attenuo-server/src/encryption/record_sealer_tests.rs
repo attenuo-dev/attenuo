@@ -26,7 +26,7 @@ use super::ring_tests::{node, record, tenant, Fx, ACME, GLOBEX};
 use super::sealer::{KeyRecorder, RingSealer};
 
 /// The tenants with a ring.
-struct Rings(BTreeMap<TenantId, (Arc<KeyRing>, Arc<RingSealer>)>);
+pub(super) struct Rings(pub(super) BTreeMap<TenantId, (Arc<KeyRing>, Arc<RingSealer>)>);
 
 impl RecordSealing for Rings {
     fn tenant(&self, tenant: &TenantId) -> Option<Arc<dyn RecordSealer>> {
@@ -36,15 +36,20 @@ impl RecordSealing for Rings {
 }
 
 /// One process over the store file.
-struct Process {
-    log: Arc<SqliteAudit>,
+pub(super) struct Process {
+    pub(super) log: Arc<SqliteAudit>,
     keys: Arc<ChainKeys>,
-    rings: Arc<Rings>,
+    pub(super) rings: Arc<Rings>,
 }
 
 impl Process {
-    fn start(fx: &Fx, path: &Path) -> Self {
+    pub(super) fn start(fx: &Fx, path: &Path) -> Self {
         Self::over(fx, path, |log| log)
+    }
+
+    /// As [`Self::start`], with rings of `config`.
+    pub(super) fn with_rings(fx: &Fx, path: &Path, config: RingConfig) -> Self {
+        Self::made(fx, path, config, |log| log)
     }
 
     /// As [`Self::start`], with checkpoints that `issuer` signs when asked.
@@ -55,6 +60,15 @@ impl Process {
     }
 
     fn over(fx: &Fx, path: &Path, with: impl FnOnce(SqliteAudit) -> SqliteAudit) -> Self {
+        Self::made(fx, path, RingConfig::default(), with)
+    }
+
+    fn made(
+        fx: &Fx,
+        path: &Path,
+        config: RingConfig,
+        with: impl FnOnce(SqliteAudit) -> SqliteAudit,
+    ) -> Self {
         attenuo_audit::read_as_sealed_build_for_tests(&path.to_string_lossy());
         let log = Arc::new(with(SqliteAudit::open(path).unwrap()));
         let rows = Arc::new(SqliteLeaseStore::open(path).unwrap());
@@ -68,7 +82,9 @@ impl Process {
                 clock: fx.clock.clone(),
                 chain: keys.clone(),
                 node: node(),
-                config: RingConfig::default(),
+                may_write: Arc::new(|| Ok(())),
+                first_keys: true,
+                config,
             };
             let ring = Arc::new(KeyRing::new(t.clone(), parts).unwrap());
             let sealer = Arc::new(RingSealer::new(ring.clone(), keys.clone()));
@@ -79,7 +95,7 @@ impl Process {
         Self { log, keys, rings }
     }
 
-    fn append(&self, t: &TenantId, r: DecisionRecord) -> Result<AuditEntry, AuditError> {
+    pub(super) fn append(&self, t: &TenantId, r: DecisionRecord) -> Result<AuditEntry, AuditError> {
         if t.is_default() {
             self.log.append(r)
         } else {
@@ -91,7 +107,7 @@ impl Process {
         }
     }
 
-    fn entries(&self, t: &TenantId) -> Vec<AuditEntry> {
+    pub(super) fn entries(&self, t: &TenantId) -> Vec<AuditEntry> {
         if t.is_default() {
             self.log.range(1, 1000).unwrap()
         } else {
@@ -166,7 +182,7 @@ impl Process {
 }
 
 /// A new store file whose `min_reader_version` is that of a store with sealed records.
-fn store(dir: &tempfile::TempDir) -> std::path::PathBuf {
+pub(super) fn store(dir: &tempfile::TempDir) -> std::path::PathBuf {
     let path = dir.path().join("audit.sqlite");
     drop(SqliteAudit::open(&path).unwrap());
     rusqlite::Connection::open(&path)
@@ -243,7 +259,7 @@ impl TwoKeys {
 }
 
 /// The record of `t`: the default chain's records name no tenant.
-fn of(t: &TenantId) -> DecisionRecord {
+pub(super) fn of(t: &TenantId) -> DecisionRecord {
     let mut r = record(ACME);
     r.tenant = (!t.is_default()).then(|| t.to_string());
     r
@@ -606,6 +622,15 @@ fn nothing_is_signed_under_a_changed_key_row() {
             first.append(&t, of(&t)).unwrap();
         }
         drop(first);
+        // A later process has keys of its own, so the row changed is not that of the newest one,
+        // which a server asks for to know the key service.
+        fx.clock.advance(std::time::Duration::from_secs(1));
+        fx.restart();
+        let later = Process::signing(&fx, &path, &issuer);
+        for t in encrypted() {
+            later.append(&t, of(&t)).unwrap();
+        }
+        drop(later);
         let conn = rusqlite::Connection::open(&path).unwrap();
         let triggers: Vec<String> = conn
             .prepare(
@@ -621,7 +646,10 @@ fn nothing_is_signed_under_a_changed_key_row() {
             let drop = format!("DROP TRIGGER \"{name}\"");
             conn.execute_batch(&drop).unwrap();
         }
-        let sql = format!("UPDATE encryption_keys AS k SET {change} WHERE purpose = 'dek'");
+        let sql = format!(
+            "UPDATE encryption_keys AS k SET {change} WHERE purpose = 'dek' \
+             AND created_at = (SELECT min(created_at) FROM encryption_keys)"
+        );
         assert_eq!(conn.execute(&sql, []).unwrap(), 2);
         fx.restart();
         let second = Process::signing(&fx, &path, &issuer);
@@ -638,4 +666,52 @@ fn nothing_is_signed_under_a_changed_key_row() {
         }
         assert!(second.log.checkpoints_between(0, 100).unwrap().is_empty());
     }
+}
+
+/// A page of a chain sealed under the keys of three processes, as a fourth shows it. Each key is
+/// asked for once while they can be had. A key service that is down gets one call for the page,
+/// and one that refuses the tenant's key gets no more than one for each data key, and one more
+/// for each of the two newest keys, by which the page knows that the refusal is not of one row.
+#[test]
+fn a_page_asks_the_key_service_no_more_than_once_for_a_key() {
+    use crate::routes::shown_entry::{
+        shown_until, KEY_UNAVAILABLE, KEY_WITHDRAWN, OPENED, PAGE_TIME,
+    };
+    const EACH: usize = 3;
+    let dir = tempfile::tempdir().unwrap();
+    let path = store(&dir);
+    let mut fx = Fx::new();
+    let t = TenantId::default_tenant();
+    for _ in 0..3 {
+        let p = Process::start(&fx, &path);
+        for _ in 0..EACH {
+            p.append(&t, of(&t)).unwrap();
+        }
+        drop(p);
+        fx.restart();
+    }
+    let page = |fx: &Fx| {
+        let p = Process::start(fx, &path);
+        let entries = p.entries(&t);
+        let before = fx.wrapper.calls();
+        let until = Some(std::time::Instant::now() + PAGE_TIME);
+        let shown = shown_until(&*p.log, &entries, until).unwrap().entries;
+        let contents: Vec<_> = shown
+            .iter()
+            .filter_map(|v| v.get("content")?.as_str().map(str::to_owned))
+            .collect();
+        (contents, fx.wrapper.calls() - before)
+    };
+    let all = |content: &str| vec![content.to_owned(); 3 * EACH];
+    assert_eq!(page(&fx), (all(OPENED), 4));
+
+    fx.restart();
+    fx.wrapper.fail_all(Some(WrapErrorKind::Unavailable));
+    assert_eq!(page(&fx), (all(KEY_UNAVAILABLE), 1));
+
+    fx.restart();
+    fx.wrapper.fail_all(Some(WrapErrorKind::KeyDisabled));
+    let (contents, calls) = page(&fx);
+    assert_eq!(contents, all(KEY_WITHDRAWN));
+    assert!(calls <= 5, "{calls}");
 }

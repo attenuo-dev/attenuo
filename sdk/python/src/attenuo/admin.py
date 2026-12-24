@@ -98,11 +98,17 @@ class AuditEntry:
     An allow record means the call was decided, not that it was forwarded: a call whose
     leases were revoked after its allow was recorded is stopped, and a later ``decision``
     record (``deny``, the lease reason) names the allow in ``record["decision_id"]``
-    (ADR-0037 section 11). Only such a record has ``decision_id`` among decision records."""
+    (ADR-0037 section 11). Only such a record has ``decision_id`` among decision records.
+
+    ``content`` is None but for an entry sealed under a customer-held key (ADR-0040), in a
+    page of the log. There it is ``opened``, or, when ``record`` is the clear header only,
+    ``key_unavailable``, ``key_withdrawn``, ``not_opened`` or ``not_asked``. In such a header
+    the subject, the agents, the server and the tool are keyed tags."""
 
     seq: int
     record: dict[str, Any]
     raw: dict[str, Any] = field(repr=False)
+    content: str | None = None
 
     @property
     def id(self) -> str | None:
@@ -729,10 +735,17 @@ class PolicyEvaluation:
 
 
 def _entries(page: Any) -> list[AuditEntry]:
-    return [
-        AuditEntry(seq=int(e["seq"]), record=dict(e.get("record") or {}), raw=e)
-        for e in page.get("entries", [])
-    ]
+    return [_entry(e) for e in page.get("entries", [])]
+
+
+def _entry(e: Any) -> AuditEntry:
+    content = e.get("content")
+    return AuditEntry(
+        seq=int(e["seq"]),
+        record=dict(e.get("record") or {}),
+        raw=e,
+        content=content if isinstance(content, str) else None,
+    )
 
 
 def _head(page: Any) -> int:
@@ -916,7 +929,7 @@ _advance = w.advance_cursor
 def _entry_detail(b: Any) -> AuditEntryDetail:
     e = b["entry"]
     return AuditEntryDetail(
-        entry=AuditEntry(seq=int(e["seq"]), record=dict(e.get("record") or {}), raw=e),
+        entry=_entry(e),
         lease_states=[
             LeaseState(
                 str(s["lease_id"]),
