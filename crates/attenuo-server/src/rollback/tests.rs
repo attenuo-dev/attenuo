@@ -118,7 +118,6 @@ impl Bed {
         FullCheck::new(
             Arc::clone(&self.audit),
             Some(Box::new(sink)),
-            uncapped(&self.platform),
             required,
             SharedFacts::default(),
             registered.iter().map(|n| t(n)).collect(),
@@ -137,6 +136,15 @@ impl Drop for Bed {
 /// The checkpoint keys of `key` alone.
 fn uncapped(key: &Issuer) -> CheckpointKeys {
     let own = Issuer::from_pem(key.config().clone(), &key.private_key_pem()).unwrap();
+    crate::issuer_keys::IssuerKeys::new(own)
+        .unwrap()
+        .checkpoint_keys
+}
+
+/// The checkpoint keys of a node that signs with `key` and lists `previous` as well.
+fn uncapped_both(key: &Issuer, previous: &Issuer) -> CheckpointKeys {
+    let mut own = Issuer::from_pem(key.config().clone(), &key.private_key_pem()).unwrap();
+    own.trust_previous_key(&previous.public_key_pem()).unwrap();
     crate::issuer_keys::IssuerKeys::new(own)
         .unwrap()
         .checkpoint_keys
@@ -868,7 +876,7 @@ fn the_chains_of_a_run_share_the_time_to_wait_for_the_sink() {
         ..Sink::default()
     };
     let check = bed.check(sink("none"), true, &[]);
-    let mut time = SinkTime::new(Duration::from_secs(3));
+    let mut time = Reads::new(bed.audit.rollback_reads(), Duration::from_secs(3));
     assert_eq!(time.logged, Duration::from_millis(500));
     let mut held = BTreeMap::new();
     let page = |name: &str| {
@@ -879,9 +887,8 @@ fn the_chains_of_a_run_share_the_time_to_wait_for_the_sink() {
             true,
         )]
     };
-    let mut judge = |time: &mut SinkTime, page: &[Due]| {
-        check.judge_page(When::Takeover, 1, page, time, &mut held)
-    };
+    let mut judge =
+        |time: &mut Reads, page: &[Due]| check.judge_page(When::Takeover, 1, page, time, &mut held);
     assert_eq!(judge(&mut time, &page("acme")), Ok(()));
     let left = time.judged;
     assert!(left <= Duration::from_millis(2700), "{left:?}");
@@ -1821,6 +1828,587 @@ fn a_platform_chain_not_in_the_database_ends_by_the_same_rule() {
     }
 }
 
+/// The sink's newest checkpoint of the platform chain does not verify under the keys the node
+/// holds, and the platform key is read again. Only a checkpoint that verifies under the keys
+/// read then, and that the database holds, passes, also where no reference is required: no
+/// answer, or a sink that holds nothing or only an older checkpoint now, is no pass. A rollback
+/// the second read finds is one. Nothing is put in force, and the sink is not asked again
+/// without other keys.
+#[test]
+fn the_platform_chain_is_judged_again_under_the_keys_read_again() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Then {
+        Late,
+        Refused,
+        Nothing,
+        Older,
+        Held,
+        Above,
+        DeliveredAbove,
+        SameKeys,
+        Unreadable,
+        KeysOfAnother,
+    }
+    let test = "the_platform_chain_is_judged_again_under_the_keys_read_again";
+    for required in [true, false] {
+        // A database for each: a delivery recorded above the head stays.
+        for then in [
+            Then::Late,
+            Then::Refused,
+            Then::Nothing,
+            Then::Older,
+            Then::Held,
+            Then::Above,
+            Then::DeliveredAbove,
+            Then::SameKeys,
+            Then::Unreadable,
+            Then::KeysOfAnother,
+        ] {
+            let what = format!("{then:?}, required {required}");
+            let Some(mut bed) = Bed::new(test) else {
+                return;
+            };
+            // The chain is signed by `platform`, then this handle is given an older key: the
+            // node that waited while another rotated it. `new` is the key of the files.
+            bed.key("platform");
+            let older = bed.write("platform", 2);
+            let held_by_db = bed.write("platform", 2);
+            bed.key("other");
+            let above = bed.lost("platform", 9, "platform");
+            let new = uncapped(&bed.keys["platform"]);
+            let another = uncapped(&bed.keys["other"]);
+            let old = issuer();
+            let platform = TenantId::platform();
+            bed.audit
+                .chain_set_signer(&platform, Some(old.detached_signer()))
+                .unwrap();
+            bed.audit
+                .chain_apply_trust(
+                    &platform,
+                    attenuo_audit::CheckpointTrust::of_keys(&uncapped(&old)),
+                )
+                .unwrap();
+
+            let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let healed = Arc::clone(&first);
+            let (audit, config) = (Arc::clone(&bed.audit), bed.config.clone());
+            let (now, high) = (held_by_db.clone(), above.clone());
+            let on_read = move |asked: &str| {
+                if asked != "platform" {
+                    return None;
+                }
+                if first.swap(false, Ordering::Relaxed) {
+                    return Some(now.clone());
+                }
+                match then {
+                    Then::Nothing => None,
+                    Then::Older => Some(older.clone()),
+                    Then::Above => Some(high.clone()),
+                    Then::DeliveredAbove => {
+                        deliver_unchecked(&audit, &config, "platform", &high);
+                        Some(now.clone())
+                    }
+                    _ => Some(now.clone()),
+                }
+            };
+            let name = Some("platform".to_owned());
+            let sink = Sink {
+                on_read: Some(Box::new(on_read)),
+                healed,
+                hangs: name.clone().filter(|_| then == Then::Late),
+                refuses: name.filter(|_| then == Then::Refused),
+                ..Sink::default()
+            };
+            let calls = Arc::clone(&sink.calls);
+            let check = bed.check(sink, required, &[]).judging_platform(true);
+            let read = uncapped(&old);
+            check.read_platform_key_again_with(Box::new(move |when| {
+                assert_eq!(when, When::Takeover);
+                match then {
+                    Then::SameKeys => Ok(read.clone()),
+                    Then::Unreadable => Err("the file is gone".to_owned()),
+                    Then::KeysOfAnother => Ok(another.clone()),
+                    _ => Ok(new.clone()),
+                }
+            }));
+            let out = check.run(When::Takeover);
+            match then {
+                Then::Held => assert_eq!(out, Ok(None), "{what}"),
+                Then::Above | Then::DeliveredAbove => {
+                    assert!(rollback(&out).contains("`platform`"), "{what}: {out:?}");
+                }
+                Then::SameKeys => assert!(unavailable(&out).contains("is the same"), "{out:?}"),
+                Then::Unreadable => {
+                    assert!(unavailable(&out).contains("the file is gone"), "{out:?}");
+                }
+                Then::Older | Then::KeysOfAnother => {
+                    let why = unavailable(&out);
+                    assert!(why.contains("was read again"), "{what}: {why}");
+                }
+                Then::Late | Then::Refused | Then::Nothing => {
+                    unavailable(&out);
+                }
+            }
+            let times = match then {
+                Then::SameKeys | Then::Unreadable => 1,
+                _ => 2,
+            };
+            assert_eq!(calls.lock().unwrap().len(), times, "{what}");
+            let trust = bed.audit.chain_trust(&platform);
+            assert_eq!(trust.kids().collect::<Vec<_>>(), [old.key_id()], "{what}");
+        }
+    }
+}
+
+/// A checkpoint of the chain of `name` at `seq` that no database holds, signed by `by`.
+fn signed_at(name: &str, seq: u64, by: &Issuer) -> ShippedCheckpoint {
+    let hash = "ab".repeat(32);
+    let now = time::OffsetDateTime::now_utc();
+    let (signer, chain) = (by.detached_signer(), ChainRef::of(&t(name)));
+    let cp = Checkpoint::sign_in(&signer, &chain, seq, &hash, now).unwrap();
+    ShippedCheckpoint::new(&cp, None)
+}
+
+/// A key that a keys reload dropped, trusted up to its ceiling: a checkpoint in the sink that it
+/// signed at or below that ceiling is still the reference, so a leader whose lease's connection
+/// is opened again before the new key signed goes on. One above the ceiling is not. One the
+/// database does not hold is no proof of a loss, since whoever holds the dropped key can make
+/// it: the check could not be made. What the database shows by itself stays a rollback.
+#[test]
+fn a_dropped_issuer_key_vouches_up_to_its_ceiling() {
+    let Some(bed) = Bed::new("a_dropped_issuer_key_vouches_up_to_its_ceiling") else {
+        return;
+    };
+    let head = bed.write("default", 4);
+    bed.delivered("default", &head);
+    let new = issuer();
+    AuditLog::set_checkpoint_signer(&*bed.audit, new.detached_signer()).unwrap();
+    let plan = AuditLog::plan_checkpoint_trust(&*bed.audit, &uncapped(&new)).unwrap();
+    AuditLog::apply_checkpoint_trust(&*bed.audit, plan);
+    let trust = AuditLog::checkpoint_trust(&*bed.audit);
+    assert_eq!(trust.kids().count(), 2);
+    assert_eq!(trust.uncapped_keys().kids().count(), 1);
+
+    let run = |cp: &ShippedCheckpoint, required| {
+        let sink = Sink {
+            holds: BTreeMap::from([("default".to_owned(), cp.clone())]),
+            ..Sink::default()
+        };
+        bed.check(sink, required, &[]).run(When::Reconnect)
+    };
+    for required in [true, false] {
+        assert_eq!(run(&head, required), Ok(Some(4)));
+        let above = signed_at("default", 5, &bed.platform);
+        assert!(unavailable(&run(&above, required)).contains("does not verify"));
+        let another_row = signed_at("default", 4, &bed.platform);
+        let out = run(&another_row, required);
+        assert!(unavailable(&out).contains("dropped"), "{out:?}");
+        // The new key's word is proof.
+        rollback(&run(&signed_at("default", 9, &new), required));
+    }
+    deliver_unchecked(
+        &bed.audit,
+        &bed.config,
+        "default",
+        &signed_at("default", 9, &new),
+    );
+    rollback(&run(&head, false));
+}
+
+/// A node that still holds the `[issuer]` key of its start, on a database whose default chain
+/// and delivery rows are signed with a newer one: they are judged under the keys read again,
+/// the delivery rows of the other chains too, and none is put in force. Without keys that
+/// verify what the sink showed, the outcome is that of the keys the node holds, and where no
+/// reference is required no better than what the keys read again vouch for.
+#[test]
+fn the_default_chain_is_judged_again_under_the_issuer_keys_read_again() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Then {
+        Held,
+        ManyDeliveries,
+        Above,
+        TenantDeliveredAbove,
+        NewestDeliveryOnly,
+        Older,
+        OlderNoneDelivered,
+        OlderAndLost,
+        NothingNoneDelivered,
+        SilentNoneDelivered,
+        SameKeys,
+        Unreadable,
+        KeysOfAnother,
+        NotSet,
+    }
+    let test = "the_default_chain_is_judged_again_under_the_issuer_keys_read_again";
+    for required in [true, false] {
+        for then in [
+            Then::Held,
+            Then::ManyDeliveries,
+            Then::Above,
+            Then::TenantDeliveredAbove,
+            Then::NewestDeliveryOnly,
+            Then::Older,
+            Then::OlderNoneDelivered,
+            Then::OlderAndLost,
+            Then::NothingNoneDelivered,
+            Then::SilentNoneDelivered,
+            Then::SameKeys,
+            Then::Unreadable,
+            Then::KeysOfAnother,
+            Then::NotSet,
+        ] {
+            let what = format!("{then:?}, required {required}");
+            let Some(mut bed) = Bed::new(test) else {
+                return;
+            };
+            bed.key("acme");
+            let old = issuer();
+            // In one case the key the other node holds signed the older checkpoint.
+            if then == Then::NewestDeliveryOnly {
+                AuditLog::set_checkpoint_signer(&*bed.audit, old.detached_signer()).unwrap();
+            }
+            let older = bed.write("default", 2);
+            AuditLog::set_checkpoint_signer(&*bed.audit, bed.platform.detached_signer()).unwrap();
+            let head = bed.write("default", 2);
+            let tenants = bed.write("acme", 2);
+            let lost = signed_at("default", 90, &bed.platform);
+            let further = signed_at("default", 95, &bed.platform);
+            let none_delivered = matches!(
+                then,
+                Then::OlderNoneDelivered
+                    | Then::OlderAndLost
+                    | Then::NothingNoneDelivered
+                    | Then::SilentNoneDelivered
+            );
+            if !none_delivered {
+                bed.delivered("default", &head);
+            }
+            match then {
+                // More rows of the newer key than a read looks at.
+                Then::ManyDeliveries => bed
+                    .admin
+                    .execute_batch(
+                        "ALTER TABLE checkpoint_deliveries DISABLE TRIGGER USER; \
+                         INSERT INTO checkpoint_deliveries (kind, seq, digest, sink, epoch, \
+                             node_id, kid, signature, delivered_at) \
+                         SELECT 'checkpoint', 0, repeat('a', 64), 'sink-a', 1, 'a', 'k', \
+                             'b-' || s, now() FROM generate_series(1, 256) s; \
+                         ALTER TABLE checkpoint_deliveries ENABLE TRIGGER USER;",
+                    )
+                    .unwrap(),
+                Then::TenantDeliveredAbove => {
+                    let lost = signed_at("acme", 90, &bed.keys["acme"]);
+                    deliver_unchecked(&bed.audit, &bed.config, "acme", &lost);
+                }
+                _ => {}
+            }
+
+            // The other node: its start read the older key.
+            let node = PostgresAudit::open(&bed.config, &Fence::new())
+                .unwrap()
+                .with_checkpointing(old.detached_signer(), 4)
+                .with_delivery_sink("sink-a");
+            node.chains_require_own_keys();
+            let acme = attenuo_audit::CheckpointTrust::of_keys(&uncapped(&bed.keys["acme"]));
+            node.chain_apply_trust(&t("acme"), acme).unwrap();
+            let node = Arc::new(node);
+            let first = std::sync::atomic::AtomicBool::new(true);
+            let answers = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let healed = Arc::clone(&answers);
+            let on_read = move |asked: &str| match asked {
+                "default" if first.swap(false, Ordering::Relaxed) => Some(match then {
+                    Then::Above => lost.clone(),
+                    Then::OlderAndLost => further.clone(),
+                    Then::NewestDeliveryOnly => older.clone(),
+                    _ => head.clone(),
+                }),
+                "default" if then == Then::NothingNoneDelivered => None,
+                "default" if then == Then::SilentNoneDelivered => {
+                    healed.store(false, Ordering::Relaxed);
+                    None
+                }
+                "default" => Some(match then {
+                    Then::OlderAndLost => lost.clone(),
+                    Then::Above => lost.clone(),
+                    Then::NewestDeliveryOnly | Then::Older | Then::OlderNoneDelivered => {
+                        older.clone()
+                    }
+                    _ => head.clone(),
+                }),
+                _ => Some(tenants.clone()),
+            };
+            let sink = Sink {
+                on_read: Some(Box::new(on_read)),
+                healed: answers,
+                refuses: Some("default".into()),
+                ..Sink::default()
+            };
+            let asked = Arc::clone(&sink.asked);
+            let check = FullCheck::new(
+                Arc::clone(&node),
+                Some(Box::new(sink)),
+                required,
+                SharedFacts::default(),
+                vec![],
+            );
+            let (new, held) = (uncapped(&bed.platform), uncapped(&old));
+            let another = uncapped(&issuer());
+            if then != Then::NotSet {
+                check.read_issuer_keys_again_with(Box::new(move |when| {
+                    assert_eq!(when, When::Reconnect);
+                    match then {
+                        Then::SameKeys => Ok(held.clone()),
+                        Then::Unreadable => Err("the file is gone".to_owned()),
+                        Then::KeysOfAnother => Ok(another.clone()),
+                        _ => Ok(new.clone()),
+                    }
+                }));
+            }
+            let out = check.run(When::Reconnect);
+            match then {
+                Then::Held | Then::ManyDeliveries => {
+                    assert_eq!(out, Ok(Some(4)), "{what}");
+                }
+                Then::Above | Then::OlderAndLost => {
+                    rollback(&out);
+                }
+                Then::TenantDeliveredAbove => {
+                    assert!(rollback(&out).contains("`acme`"), "{what}: {out:?}");
+                }
+                // The keys read again vouch for a delivery the sink's answer is behind. In the
+                // first, the checkpoint in the sink verifies under the key the node holds.
+                Then::NewestDeliveryOnly | Then::Older => {
+                    let why = unavailable(&out);
+                    assert!(why.contains("as they are kept now"), "{what}: {why}");
+                }
+                _ if !required => assert_eq!(out, Ok(None), "{what}"),
+                Then::SameKeys => assert!(
+                    unavailable(&out).contains("are the ones it holds"),
+                    "{out:?}"
+                ),
+                Then::Unreadable => {
+                    assert!(unavailable(&out).contains("the file is gone"), "{out:?}");
+                }
+                Then::KeysOfAnother
+                | Then::OlderNoneDelivered
+                | Then::NothingNoneDelivered
+                | Then::SilentNoneDelivered => {
+                    let why = unavailable(&out);
+                    assert!(why.contains("as they are kept now"), "{what}: {why}");
+                }
+                Then::NotSet => {
+                    unavailable(&out);
+                }
+            }
+            let times = match then {
+                Then::SameKeys | Then::Unreadable | Then::NotSet => 1,
+                _ => 2,
+            };
+            assert_eq!(asked.lock().unwrap()["default"].len(), times, "{what}");
+            let trust = attenuo_audit::AuditLog::checkpoint_trust(&*node);
+            assert_eq!(trust.kids().collect::<Vec<_>>(), [old.key_id()], "{what}");
+        }
+    }
+}
+
+/// What the keys the node holds show of the default chain, and of the tenants' chains, is not
+/// lost to the keys read again. The node holds an older key and the key in force. The config
+/// lists only the older key, which signed an older delivery, or a key that signed nothing. For
+/// the tenants' chains it lists the key in force only, or the key in force and a third one that
+/// the node does not hold. A row that no key signed has the keys read.
+#[test]
+fn the_issuer_keys_read_again_take_away_nothing_that_the_keys_held_show() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Then {
+        Whole,
+        NothingInTheSink,
+        DeliveredAbove,
+        DeliveredAboveAndUnverified,
+        Lost,
+        TenantDeliveredByAKeyLeftOut,
+        TenantDeliveredByAThirdKey,
+    }
+    let test = "the_issuer_keys_read_again_take_away_nothing_that_the_keys_held_show";
+    for required in [true, false] {
+        for then in [
+            Then::Whole,
+            Then::NothingInTheSink,
+            Then::DeliveredAbove,
+            Then::DeliveredAboveAndUnverified,
+            Then::Lost,
+            Then::TenantDeliveredByAKeyLeftOut,
+            Then::TenantDeliveredByAThirdKey,
+        ] {
+            let what = format!("{then:?}, required {required}");
+            let Some(mut bed) = Bed::new(test) else {
+                return;
+            };
+            bed.key("acme");
+            let (older, third) = (issuer(), issuer());
+            let sign_with = |key: &Issuer| {
+                AuditLog::set_checkpoint_signer(&*bed.audit, key.detached_signer()).unwrap();
+            };
+            sign_with(&older);
+            let first = bed.write("default", 2);
+            assert_eq!(first.checkpoint.kid, older.key_id());
+            bed.delivered("default", &first);
+            sign_with(&bed.platform);
+            let head = bed.write("default", 2);
+            assert_eq!(head.checkpoint.kid, bed.platform.key_id());
+            bed.delivered("default", &head);
+            let acme = bed.write("acme", 2);
+            if matches!(
+                then,
+                Then::DeliveredAbove | Then::DeliveredAboveAndUnverified
+            ) {
+                let lost = signed_at("default", 9, &bed.platform);
+                deliver_unchecked(&bed.audit, &bed.config, "default", &lost);
+            }
+            let by = match then {
+                Then::TenantDeliveredByAKeyLeftOut => Some(&older),
+                Then::TenantDeliveredByAThirdKey => Some(&third),
+                _ => None,
+            };
+            if let Some(by) = by {
+                sign_with(by);
+                let lost = signed_at("acme", 90, &bed.keys["acme"]);
+                deliver_unchecked(&bed.audit, &bed.config, "acme", &lost);
+                sign_with(&bed.platform);
+            }
+            let held = match then {
+                Then::TenantDeliveredByAThirdKey => uncapped(&bed.platform),
+                _ => uncapped_both(&bed.platform, &older),
+            };
+            let held = attenuo_audit::CheckpointTrust::of_keys(&held);
+            AuditLog::apply_checkpoint_trust(&*bed.audit, held);
+            bed.admin
+                .execute_batch(
+                    "ALTER TABLE checkpoint_deliveries DISABLE TRIGGER USER; \
+                     INSERT INTO checkpoint_deliveries (kind, seq, digest, sink, epoch, \
+                         node_id, kid, signature, delivered_at) \
+                     VALUES ('checkpoint', 10, repeat('a', 64), 'sink-a', 1, 'a', 'k', 'b', now()); \
+                     ALTER TABLE checkpoint_deliveries ENABLE TRIGGER USER;",
+                )
+                .unwrap();
+            let mut holds = BTreeMap::from([("acme".to_owned(), acme)]);
+            match then {
+                Then::NothingInTheSink | Then::DeliveredAbove => {}
+                // By a key that neither the node nor the config has.
+                Then::DeliveredAboveAndUnverified => {
+                    let unknown = signed_at("default", 4, &third);
+                    holds.insert("default".to_owned(), unknown);
+                }
+                Then::Lost => {
+                    let lost = signed_at("default", 9, &bed.platform);
+                    holds.insert("default".to_owned(), lost);
+                }
+                _ => {
+                    holds.insert("default".to_owned(), head);
+                }
+            }
+            let sink = Sink {
+                holds,
+                // With no answer, only the database is left.
+                refuses: (then == Then::DeliveredAbove).then(|| "default".to_owned()),
+                ..Sink::default()
+            };
+            let asked = Arc::clone(&sink.asked);
+            let check = bed.check(sink, required, &[]);
+            let listed = match then {
+                Then::TenantDeliveredByAKeyLeftOut => uncapped(&bed.platform),
+                Then::TenantDeliveredByAThirdKey => uncapped_both(&bed.platform, &third),
+                Then::NothingInTheSink => uncapped(&third),
+                _ => uncapped(&older),
+            };
+            check.read_issuer_keys_again_with(Box::new(move |_| Ok(listed.clone())));
+            let out = check.run(When::Reconnect);
+            match then {
+                Then::Whole => assert_eq!(out, Ok(Some(4)), "{what}"),
+                Then::NothingInTheSink => {
+                    unavailable(&out);
+                }
+                Then::DeliveredAbove | Then::DeliveredAboveAndUnverified | Then::Lost => {
+                    assert!(!rollback(&out).contains("`acme`"), "{what}: {out:?}");
+                }
+                Then::TenantDeliveredByAKeyLeftOut | Then::TenantDeliveredByAThirdKey => {
+                    assert!(rollback(&out).contains("`acme`"), "{what}: {out:?}");
+                }
+            }
+            let times = match then {
+                Then::DeliveredAbove | Then::DeliveredAboveAndUnverified | Then::Lost => 1,
+                _ => 2,
+            };
+            assert_eq!(asked.lock().unwrap()["default"].len(), times, "{what}");
+        }
+    }
+}
+
+/// A key that a reload dropped and a later one took back: a node that still has it under its
+/// ceiling reads the keys again, and judges what the key signed above the ceiling under them.
+/// At a start, which reads no keys again, the ceilings the database has are used: a checkpoint
+/// of a dropped key at or below its own is the reference.
+#[test]
+fn the_ceiling_of_an_issuer_key_is_read_again_too() {
+    let Some(bed) = Bed::new("the_ceiling_of_an_issuer_key_is_read_again_too") else {
+        return;
+    };
+    let head = bed.write("default", 4);
+    bed.delivered("default", &head);
+    let new = issuer();
+    let node = |key: &Issuer| {
+        Arc::new(
+            PostgresAudit::open(&bed.config, &Fence::new())
+                .unwrap()
+                .with_checkpointing(key.detached_signer(), 4)
+                .with_delivery_sink("sink-a"),
+        )
+    };
+    let check = |audit: &Arc<PostgresAudit>, cp: &ShippedCheckpoint| {
+        let sink = Sink {
+            holds: BTreeMap::from([("default".to_owned(), cp.clone())]),
+            ..Sink::default()
+        };
+        let facts = SharedFacts::default();
+        FullCheck::new(Arc::clone(audit), Some(Box::new(sink)), true, facts, vec![])
+    };
+
+    // The leader drops the key. Its ceiling is stored, signed by the new one.
+    AuditLog::set_checkpoint_signer(&*bed.audit, new.detached_signer()).unwrap();
+    let plan = AuditLog::plan_checkpoint_trust(&*bed.audit, &uncapped(&new)).unwrap();
+    let started = node(&new);
+    let out = check(&started, &head).run(When::Start);
+    assert!(unavailable(&out).contains("does not verify"), "{out:?}");
+    // The node that writes from here on.
+    bed.admin
+        .execute_batch("UPDATE cluster_lease SET lease_until = '-infinity'")
+        .unwrap();
+    let fence = lead_for_tests(&bed.config).unwrap();
+    let cluster = attenuo_audit::ClusterStore::open(&bed.config, &fence, "a").unwrap();
+    for (kid, key, ceiling) in plan.ceilings() {
+        cluster
+            .record_key_ceiling(kid, key, ceiling, &new.detached_signer())
+            .unwrap();
+    }
+    AuditLog::apply_checkpoint_trust(&*bed.audit, plan);
+    assert_eq!(check(&started, &head).run(When::Start), Ok(Some(4)));
+
+    // The key is taken back on another node, and signs above the ceiling this one has of it.
+    let taken_back = bed.platform.detached_signer();
+    let other = PostgresAudit::open(&bed.config, &fence)
+        .unwrap()
+        .with_checkpointing(taken_back, 4)
+        .with_delivery_sink("sink-a");
+    let above = write(&other, "default", 4);
+    assert_eq!(above.checkpoint.kid, bed.platform.key_id());
+    let held = AuditLog::checkpoint_trust(&*bed.audit);
+    assert_eq!(held.ceilings().count(), 1);
+    let check = check(&bed.audit, &above);
+    let keys = uncapped_both(&bed.platform, &new);
+    check.read_issuer_keys_again_with(Box::new(move |_| Ok(keys.clone())));
+    let seq = above.checkpoint.seq;
+    assert_eq!(check.run(When::Reconnect), Ok(Some(seq)));
+}
+
 /// The platform chain is judged in its place by name among the tenants' chains, a page of the
 /// tenants before it first, and what the database holds of it is checked even where the sink's
 /// answer does not verify, as for a tenant judged before its keys go in force.
@@ -2385,10 +2973,10 @@ fn a_rollback_stands_when_the_rows_cannot_be_read_again() {
     };
     let check = bed.check(sink, false, &[]).holding(true);
     let due = check.due(t("acme"), true);
-    let mut time = SinkTime::new(SINK_TIME);
+    let mut time = Reads::new(bed.audit.rollback_reads(), SINK_TIME);
     let mut seen = check.read(std::slice::from_ref(&due), &mut time).unwrap();
     let seen = &mut seen[0];
-    assert!(!check.passes_under_new_keys(&due, seen));
+    assert!(!check.passes_under_new_keys(&due, seen, &time.rows));
     bed.key("acme");
     bed.write("acme", 2);
     prune(&bed.audit, "acme", through);
@@ -2399,7 +2987,7 @@ fn a_rollback_stands_when_the_rows_cannot_be_read_again() {
         )
     };
     bed.admin.execute_batch(&away("", "_away")).unwrap();
-    let passes = check.passes_under_new_keys(&due, seen);
+    let passes = check.passes_under_new_keys(&due, seen, &time.rows);
     bed.admin.execute_batch(&away("_away", "")).unwrap();
     assert!(!passes);
     // No key changes these.
@@ -2412,14 +3000,14 @@ fn a_rollback_stands_when_the_rows_cannot_be_read_again() {
             _ => view.entry_at_reference = Some("ab".repeat(32)),
         }
         seen.view = Some(Ok(view));
-        assert!(!check.passes_under_new_keys(&due, seen), "{of}");
+        assert!(!check.passes_under_new_keys(&due, seen, &time.rows), "{of}");
     }
     seen.view = first.clone();
-    assert!(check.passes_under_new_keys(&due, seen));
+    assert!(check.passes_under_new_keys(&due, seen, &time.rows));
     // With no key any more, no anchor counts for the rows that are gone.
     close(&bed.audit, "acme");
     seen.view = first;
-    assert!(!check.passes_under_new_keys(&due, seen));
+    assert!(!check.passes_under_new_keys(&due, seen, &time.rows));
 }
 
 /// The chain of `name` with no key, as after its tenant is turned off.

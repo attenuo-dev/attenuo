@@ -133,6 +133,34 @@ pub(crate) fn install(state: &Arc<AppState>) {
         }));
     install_reconnect_hold(state);
     install_platform_key_load(state);
+    install_issuer_keys_read(state);
+}
+
+/// Have the full rollback check read the `[issuer]` keys again when those this node trusts do
+/// not verify what the default chain's check read (`FullCheck::read_issuer_keys_again_with`):
+/// the leader was given a new key since. Nothing is installed: [`reload_files`] does that, once
+/// the check passed.
+fn install_issuer_keys_read(state: &Arc<AppState>) {
+    #[cfg(feature = "postgres")]
+    {
+        let (Some(check), Ok(runtime)) = (
+            state.leadership.full_check(),
+            tokio::runtime::Handle::try_current(),
+        ) else {
+            return;
+        };
+        let weak = Arc::downgrade(state);
+        check.read_issuer_keys_again_with(Box::new(move |when| {
+            let Some(state) = weak.upgrade() else {
+                return Err("the server is stopping".to_owned());
+            };
+            // The check runs on a thread that may wait: the lease's own, or the blocking pool. A
+            // stop joins the lease's thread from the blocking pool, while the runtime runs.
+            runtime.block_on(crate::issuer_keys::read_again(&state, when))
+        }));
+    }
+    #[cfg(not(feature = "postgres"))]
+    let _ = state;
 }
 
 /// With tenancy on, have the full rollback check hold a tenant whose chain it cannot judge
@@ -171,7 +199,9 @@ fn install_reconnect_hold(state: &Arc<AppState>) {
 /// takeover and at a reconnect alike: a node that started while the store was pending holds
 /// no platform key, and another node may have made it since. The key is held to the rules of
 /// a start (`crate::tenancy::platform::load_missing_key`); the check still judges the chain
-/// under it, and fails when it cannot be installed.
+/// under it, and fails when it cannot be installed. And have it read the keys again, and
+/// install nothing, when those the node holds do not verify the sink's newest checkpoint of
+/// that chain (`FullCheck::read_platform_key_again_with`): the leader rotated the key since.
 fn install_platform_key_load(state: &Arc<AppState>) {
     #[cfg(feature = "postgres")]
     {
@@ -190,6 +220,13 @@ fn install_platform_key_load(state: &Arc<AppState>) {
                 return Err("the server is stopping".to_owned());
             };
             crate::tenancy::platform::load_missing_key(&state)
+        }));
+        let weak = Arc::downgrade(state);
+        check.read_platform_key_again_with(Box::new(move |when| {
+            let Some(state) = weak.upgrade() else {
+                return Err("the server is stopping".to_owned());
+            };
+            crate::tenancy::platform::read_keys_again(&state, when)
         }));
     }
     #[cfg(not(feature = "postgres"))]

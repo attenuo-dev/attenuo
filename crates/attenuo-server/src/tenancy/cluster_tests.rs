@@ -2106,6 +2106,55 @@ async fn a_takeover_judges_a_chain_under_keys_rotated_on_the_old_leader() {
     }
 }
 
+/// A tenant's key is rotated on the leader, and the leader signs the tenant's chain under the
+/// new key and ships that checkpoint before it stops. The standby holds the old key from its
+/// start: it judges the chain, and the checkpoint row the database holds, under the key it
+/// reads at its takeover. The chain is whole, so it is no rollback, and the tenant is served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_finds_no_rollback_after_a_tenants_new_key_signed_its_chain() {
+    let test = "a_takeover_finds_no_rollback_after_a_tenants_new_key_signed_its_chain";
+    let Some(db) = Db::new(test).await else {
+        return;
+    };
+    let (reference, _sink, url) = Reference::start().await;
+    db.write_tenant("acme", "display_name = \"Same\"\n");
+    let old = new_key();
+    db.write_key("acme", &old);
+    let a = db.start("a", &url).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    let b = db.start("b", &url).await.expect("b starts");
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+    let new = new_key();
+    let dir = db.keys().join("acme");
+    std::fs::create_dir_all(dir.join(super::keys::PREVIOUS_DIR)).unwrap();
+    std::fs::rename(
+        dir.join(super::keys::SIGNING_FILE),
+        dir.join(super::keys::PREVIOUS_DIR).join("1.pem"),
+    )
+    .unwrap();
+    std::fs::write(dir.join(super::keys::SIGNING_FILE), new.private_key_pem()).unwrap();
+    reload_in_term(&a, "acme", Default::default())
+        .await
+        .unwrap();
+    timer_run(&a).await;
+    let head = chain_head_on(&a, "acme").await;
+    delivered_on(&a, "acme", head.seq).await;
+    let sent = reference.got.lock().unwrap().iter().any(|b| {
+        let text = String::from_utf8_lossy(b);
+        text.contains("\"acme\"") && text.contains(&new.key_id())
+    });
+    assert!(sent, "the sink holds no checkpoint of acme by the new key");
+    drop(a);
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    let served = b.eventually_serving().await;
+    let found = b.state().leadership.rollback_detected();
+    assert!(found.is_none(), "{found:?}");
+    assert!(served.is_some(), "b did not take over");
+    assert_eq!(chain_signer(&b, "acme"), Some(new.key_id()));
+}
+
 /// A takeover holds a tenant whose chain it cannot judge under the keys it reads again, before
 /// they go in force, though its own full check passed under the keys the node started with:
 /// the old leader rotated acme to a key that drops the one the sink's checkpoint is signed
@@ -3115,6 +3164,139 @@ async fn a_takeover_finishes_turning_tenancy_on_before_its_promotion() {
     assert!(err.contains(crate::rollback::ROLLBACK_DETECTED), "{err}");
 }
 
+/// One run of the checkpoint timer on `node`, in the term it serves; then the platform chain's
+/// head and its checkpoints, newest first.
+async fn timer_run(node: &Node) -> (attenuo_audit::AuditEntry, Vec<attenuo_audit::Checkpoint>) {
+    let state = Arc::clone(node.state());
+    let (term, epoch) = state.leadership.serving().expect("the node serves");
+    crate::cluster::scoped(
+        Some(crate::cluster::Scope::Term { term, epoch }),
+        state.blocking(|s| {
+            let (default, chains) = crate::checkpoint_tick(s);
+            default.unwrap();
+            chains.unwrap();
+            let platform = attenuo_core::TenantId::platform();
+            let log = s.unscoped_audit();
+            let head = log.chain_head(&platform).unwrap().unwrap();
+            let signed = log.chain_checkpoints_before(&platform, u64::MAX, 10);
+            (head, signed.unwrap())
+        }),
+    )
+    .await
+}
+
+/// Wait until the database records the delivery of the checkpoint at `seq` of `tenant`'s chain
+/// (or the platform's, or the default one).
+async fn delivered_on(node: &Node, tenant: &str, seq: u64) {
+    let chain = match tenant {
+        "default" => attenuo_audit::ChainRef::default_chain(),
+        _ => attenuo_audit::ChainRef::of(&attenuo_audit::stored_chain_tenant(tenant).unwrap()),
+    };
+    let audit = Arc::clone(
+        node.state()
+            .leadership
+            .cluster_store()
+            .unwrap()
+            .audit()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (audit, chain) = (Arc::clone(&audit), chain.clone());
+        let through = tokio::task::spawn_blocking(move || audit.delivered_through_in(&chain))
+            .await
+            .unwrap()
+            .unwrap();
+        if through == Some(seq) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the delivery at {seq} is not on the chain of {tenant}: {through:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The checkpoint timer signs the platform chain's head when it moved, the sink gets that
+/// checkpoint, and its delivery is recorded on the platform chain, where the next leader reads
+/// it. When nothing moved nothing more is signed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_timer_signs_and_ships_the_platform_chain_on_postgres() {
+    let Some(db) = Db::new("the_timer_signs_and_ships_the_platform_chain_on_postgres").await else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    let a = db.start("a", &url).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert!(a.eventually_serving().await.is_some());
+    let (head, signed) = timer_run(&a).await;
+    assert!(head.seq >= 2, "the promotion follows the step's record");
+    assert_eq!(
+        (signed[0].seq, &signed[0].head_hash),
+        (head.seq, &head.entry_hash)
+    );
+    let (again, still) = timer_run(&a).await;
+    assert_eq!((again.seq, still.len()), (head.seq, signed.len()));
+    delivered_on(&a, attenuo_core::tenant::PLATFORM, head.seq).await;
+}
+
+/// The platform key is rotated on the leader while a standby waits, with the files in place on
+/// both. The leader's timer signs and ships the platform chain under the new key, which the
+/// standby did not read at its start. The standby's check at a reconnect and at its takeover
+/// reads the key again and judges the chain under it, and the takeover puts it in force: no
+/// restart is needed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_standby_takes_over_after_a_platform_key_rotation_on_the_leader() {
+    let Some(db) =
+        Db::new("a_standby_takes_over_after_a_platform_key_rotation_on_the_leader").await
+    else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    let a = db.start("a", &url).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert!(a.eventually_serving().await.is_some());
+    let b = db.start("b", &url).await.expect("b starts");
+    assert_eq!(b.tick().await, Role::Standby);
+    b.state().leadership.pause_ticks(true);
+    let platform = attenuo_core::TenantId::platform();
+    let first = b.state().unscoped_audit().chain_signer_kid(&platform);
+
+    let second = rotate_platform_key(&db, &a, 1);
+    let body = reload_platform_keys_on(&a).await.expect("reloaded");
+    assert_eq!(body["signing_kid"], second.as_str(), "{body}");
+    let (head, signed) = timer_run(&a).await;
+    assert_eq!(
+        (signed[0].seq, signed[0].kid.as_str()),
+        (head.seq, second.as_str())
+    );
+    delivered_on(&a, attenuo_core::tenant::PLATFORM, head.seq).await;
+
+    b.reopen_lease().await;
+    // The check at the reconnect judges the platform chain: the node goes on as a standby.
+    assert_eq!(b.try_tick().await, Ok(Role::Standby));
+    assert_eq!(
+        b.state().unscoped_audit().chain_signer_kid(&platform),
+        first,
+        "the check installs nothing"
+    );
+
+    drop(a);
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    b.state().leadership.pause_ticks(false);
+    assert!(
+        b.eventually_serving().await.is_some(),
+        "b did not take over"
+    );
+    assert_eq!(
+        b.state().unscoped_audit().chain_signer_kid(&platform),
+        Some(second)
+    );
+    assert!(b.state().leadership.rollback_detected().is_none());
+}
+
 /// The rules run again at a takeover (a standby may have waited while the store changed): a
 /// standby with tenancy off, started on a store not enabled, refuses to lead once the command
 /// enabled the store, and writes nothing. Both nodes are real starts
@@ -3328,49 +3510,57 @@ async fn a_standby_started_before_the_enable_finished_takes_over() {
     }
 }
 
-/// A standby holds the platform key it read at its start. When the key was rotated after that
-/// (the old key moved to `previous/`) and the sink's newest checkpoint of the platform chain is
-/// signed with the new key, the standby's takeover cannot verify that checkpoint: it refuses to
-/// serve, even with the reference not required, and finds no rollback it could not judge.
+/// A standby holds the platform key it read at its start, and the key was rotated after that
+/// (the old key moved to `previous/`). The sink's newest checkpoint of the platform chain does
+/// not verify under the key it holds, so its takeover reads the key again. A checkpoint the
+/// new key signed at a seq the database does not hold is a rollback. One that no key of the
+/// files signed cannot be judged: the node refuses to serve, even with the reference not
+/// required, and finds no rollback.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_standby_with_the_old_platform_key_does_not_take_over_unjudged() {
-    let Some(db) = Db::new("a_standby_with_the_old_platform_key_does_not_take_over_unjudged").await
-    else {
-        return;
-    };
-    let (reference, _sink, url) = Reference::start().await;
-    let a = db.start_with("a", &url, false).await.expect("a starts");
-    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
-    assert_eq!(a.ready().await, Some(1));
-    let b = db.start_with("b", &url, false).await.expect("b starts");
-    assert_eq!(b.tick().await, Role::Standby);
-    b.state().leadership.pause_ticks(true);
-    let first = std::fs::read_to_string(db.platform_key()).unwrap();
-    let previous = db
-        .platform_key()
-        .parent()
-        .unwrap()
-        .join(super::keys::PREVIOUS_DIR);
-    std::fs::create_dir(&previous).unwrap();
-    std::fs::write(previous.join("1.pem"), first).unwrap();
-    let rotated = new_key();
-    std::fs::write(db.platform_key(), rotated.private_key_pem()).unwrap();
-    reference.plant(attenuo_core::tenant::PLATFORM, &rotated, 13);
-    drop(a);
-    db.run_out();
-    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
-    assert_eq!(
-        b.ready().await,
-        None,
-        "a node served a chain it could not judge"
-    );
-    assert!(b.state().leadership.rollback_detected().is_none());
-    let platform = attenuo_core::TenantId::platform();
-    assert_ne!(
-        b.state().unscoped_audit().chain_signer_kid(&platform),
-        Some(rotated.key_id()),
-        "the rotated key is not put in force by a refused takeover"
-    );
+    for in_the_files in [true, false] {
+        let test = "a_standby_with_the_old_platform_key_does_not_take_over_unjudged";
+        let Some(db) = Db::new(test).await else {
+            return;
+        };
+        let (reference, _sink, url) = Reference::start().await;
+        let a = db.start_with("a", &url, false).await.expect("a starts");
+        assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+        assert_eq!(a.ready().await, Some(1));
+        let b = db.start_with("b", &url, false).await.expect("b starts");
+        assert_eq!(b.tick().await, Role::Standby);
+        b.state().leadership.pause_ticks(true);
+        let first = std::fs::read_to_string(db.platform_key()).unwrap();
+        let previous = db
+            .platform_key()
+            .parent()
+            .unwrap()
+            .join(super::keys::PREVIOUS_DIR);
+        std::fs::create_dir(&previous).unwrap();
+        std::fs::write(previous.join("1.pem"), first).unwrap();
+        let rotated = new_key();
+        std::fs::write(db.platform_key(), rotated.private_key_pem()).unwrap();
+        let signed_by = if in_the_files { &rotated } else { &new_key() };
+        reference.plant(attenuo_core::tenant::PLATFORM, signed_by, 13);
+        drop(a);
+        db.run_out();
+        assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+        assert_eq!(
+            b.ready().await,
+            None,
+            "a node served a chain it could not judge"
+        );
+        assert_eq!(
+            b.state().leadership.rollback_detected().is_some(),
+            in_the_files
+        );
+        let platform = attenuo_core::TenantId::platform();
+        assert_ne!(
+            b.state().unscoped_audit().chain_signer_kid(&platform),
+            Some(rotated.key_id()),
+            "the rotated key is not put in force by a refused takeover"
+        );
+    }
 }
 
 /// The full check judges the platform chain under the keys the node installed at its start;
@@ -4507,6 +4697,148 @@ async fn record_in_force_on(node: &Node) {
         },
     )
     .await;
+}
+
+/// The `[issuer]` key is rotated on the leader of a cluster without tenancy, and the leader
+/// ships a checkpoint of the log signed with the new key. When its lease's connection is opened
+/// again, its check judges that checkpoint under the keys in force and it goes on. A standby
+/// that started before the rotation reads the key files again, at a reconnect and at its
+/// takeover, and judges the log under them: no restart is needed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cluster_goes_on_after_an_issuer_key_rotation_with_a_reference() {
+    for required in [true, false] {
+        let test = "a_cluster_goes_on_after_an_issuer_key_rotation_with_a_reference";
+        let Some(db) = Db::new(test).await else {
+            return;
+        };
+        let (_reference, _sink, url) = Reference::start().await;
+        let a = db.start_as("a", &url, required, false).await.unwrap();
+        assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+        assert!(a.eventually_serving().await.is_some());
+        let b = db.start_as("b", &url, required, false).await.unwrap();
+        assert_eq!(b.tick().await, Role::Standby);
+        b.state().leadership.pause_ticks(true);
+
+        let (key, _) = rotate_issuer_key(&db, &["attenuo-a.toml", "attenuo-b.toml"]);
+        platform_reload_in_term(&a).await.unwrap();
+        let state = Arc::clone(a.state());
+        let (term, epoch) = state.leadership.serving().expect("a serves");
+        let newest = crate::cluster::scoped(
+            Some(crate::cluster::Scope::Term { term, epoch }),
+            state.blocking(|s| {
+                crate::checkpoint_tick(s).0.unwrap();
+                s.unscoped_audit()
+                    .checkpoints_before(u64::MAX, 1)
+                    .unwrap()
+                    .remove(0)
+            }),
+        )
+        .await;
+        assert_eq!(newest.kid, key.key_id());
+        delivered_on(&a, "default", newest.seq).await;
+
+        a.reopen_lease().await;
+        assert_eq!(a.try_tick().await, Ok(Role::Leader { epoch: 1 }));
+        b.reopen_lease().await;
+        assert_eq!(b.try_tick().await, Ok(Role::Standby));
+        let kid = |node: &Node| node.state().unscoped_audit().checkpoint_trust();
+        assert!(
+            !kid(&b).kids().any(|k| k == key.key_id()),
+            "the check puts nothing in force"
+        );
+
+        drop(a);
+        db.run_out();
+        assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+        b.state().leadership.pause_ticks(false);
+        assert!(b.eventually_serving().await.is_some(), "b does not serve");
+        assert!(kid(&b).kids().any(|k| k == key.key_id()));
+        assert!(b.state().leadership.rollback_detected().is_none());
+    }
+}
+
+/// What the rollback check reads again of the `[issuer]` keys follows the rules of a keys
+/// reload: another server's file, a key in two files, a file that is not read in time, and a
+/// config with no key are refused with why, and an external signer is asked nothing at a
+/// reconnect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_issuer_keys_are_read_again_by_the_rules_of_a_reload() {
+    use crate::rollback::When;
+    let test = "the_issuer_keys_are_read_again_by_the_rules_of_a_reload";
+    let Some(db) = Db::new(test).await else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    let node = db.start_as("a", &url, true, false).await.unwrap();
+    let state = node.state();
+    let config = state.config_path.clone().unwrap();
+    let started_with = std::fs::read_to_string(&config).unwrap();
+    let again = async |when| crate::issuer_keys::read_again(state, when).await;
+    let kids = |keys: attenuo_audit::CheckpointKeys| {
+        let mut kids: Vec<String> = keys.kids().map(str::to_owned).collect();
+        kids.sort();
+        kids
+    };
+    let held = kids(state.unscoped_audit().checkpoint_trust().uncapped_keys());
+    assert_eq!(kids(again(When::Reconnect).await.unwrap()), held);
+
+    let (key, _) = rotate_issuer_key(&db, &["attenuo-a.toml"]);
+    let rotated = std::fs::read_to_string(&config).unwrap();
+    let mut both = held.clone();
+    both.push(key.key_id());
+    both.sort();
+    for when in [When::Reconnect, When::Takeover] {
+        assert_eq!(kids(again(when).await.unwrap()), both);
+    }
+    let trusted = kids(state.unscoped_audit().checkpoint_trust().uncapped_keys());
+    assert_eq!(trusted, held, "nothing is put in force");
+
+    let refused = async |text: &str, why: &str| {
+        std::fs::write(&config, text).unwrap();
+        let e = again(When::Reconnect).await.err().unwrap();
+        assert!(e.contains(why), "{why}: {e}");
+        std::fs::write(&config, &rotated).unwrap();
+    };
+    let line = |text: &str, start: &str| {
+        let line = text.lines().find(|l| l.starts_with(start));
+        line.unwrap_or_else(|| panic!("no {start}")).to_owned()
+    };
+    let issuer = line(&rotated, "issuer = ");
+    refused(
+        &rotated.replace(&issuer, "issuer = \"https://another.example\""),
+        "another server's file",
+    )
+    .await;
+    let signing = line(&rotated, "private_key_pem_path");
+    let first = line(&started_with, "private_key_pem_path");
+    refused(&rotated.replace(&signing, &first), "same key").await;
+    refused(&rotated.replace(&signing, ""), "sets no [issuer]").await;
+    refused("[issuer", "TOML").await;
+    let vault = "\n[issuer.vault]\naddress = \"https://127.0.0.1:1\"\nkey = \"k\"\n\
+                 token_path = \"/nowhere\"\nkey_version = 1\nexpected_kids = []\n";
+    refused(&started_with.replace(&first, vault), "restart this node").await;
+
+    #[cfg(unix)]
+    {
+        let second = db.dir.path().join("k2.pem");
+        let held = std::fs::read(&second).unwrap();
+        std::fs::remove_file(&second).unwrap();
+        crate::test_mkfifo(&second);
+        state
+            .reload_reads
+            .set_limit("k2.pem", Duration::from_millis(100));
+        refused(&rotated, "k2.pem").await;
+        // The read waits for a writer: one that says nothing ends it.
+        drop(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&second)
+                .unwrap(),
+        );
+        std::fs::remove_file(&second).unwrap();
+        std::fs::write(&second, held).unwrap();
+        assert_eq!(kids(again(When::Reconnect).await.unwrap()), both);
+    }
 }
 
 /// On a cluster without tenancy, where the `[issuer]` key signs the record of the digests in
