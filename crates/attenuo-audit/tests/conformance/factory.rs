@@ -536,6 +536,17 @@ pub trait Factory: Sync {
         panic!("{} has no second handle", self.name())
     }
 
+    /// A handle on the database of `db` after the step that turns encryption on: its run-limit
+    /// keys are sealed under `keys`, and it is opened with them.
+    fn open_sealed(&self, _db: &Db, _keys: &Arc<TestSealing>) -> Db {
+        panic!("{} has no second handle", self.name())
+    }
+
+    /// How many fingerprints the span index holds whose stored hash is `hash`, in hex.
+    fn span_rows(&self, _db: &Db, _hash: &str) -> u64 {
+        panic!("{} cannot read rows behind the store", self.name())
+    }
+
     /// Run `sql` on the lease store's tables, behind the store.
     fn exec(&self, _db: &Db, _sql: &str) {
         panic!("{} cannot change rows behind the store", self.name())
@@ -814,7 +825,7 @@ fn sqlite_db(
     if let Some((signer, every)) = &opts.checkpoints {
         log = log.with_checkpointing(signer.clone(), *every);
     }
-    if let Some(sealing) = &opts.sealing {
+    if let (Some(sealing), None) = (&opts.sealing, &file) {
         leases = leases.with_value_sealing(sealing.clone());
     }
     let log = Arc::new(log);
@@ -940,10 +951,39 @@ fn sqlite_edit(db: &Db, edit: Edit) {
     }
 }
 
+/// Store the run-limit keys of the file of `log` sealed, as turning encryption on does, unless
+/// they are.
+fn seal_hmac_keys(log: &SqliteAudit, sealing: &TestSealing) {
+    log.with_connection(|c| {
+        let rows: Vec<(String, String)> = c
+            .prepare("SELECT key, value FROM budget_meta WHERE value NOT LIKE '{%'")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        for (name, text) in rows {
+            let sealed = sealing.sealer("default").hmac_key(&name, &text);
+            c.execute(
+                "UPDATE budget_meta SET value = ?1 WHERE key = ?2",
+                [&sealed, &name],
+            )?;
+        }
+        Ok(())
+    })
+    .expect("seal the run-limit keys");
+}
+
 impl Sqlite {
     fn open_file(dir: Arc<tempfile::TempDir>, path: PathBuf, opts: Options) -> Db {
         let log = SqliteAudit::open(&path).expect("open the SQLite audit log");
-        let leases = SqliteLeaseStore::open(&path).expect("open the SQLite lease store");
+        let leases = match &opts.sealing {
+            Some(sealing) => {
+                seal_hmac_keys(&log, sealing);
+                let (level, sealing) = (Default::default(), sealing.clone());
+                SqliteLeaseStore::open_sealed(&path, level, sealing)
+            }
+            // Of a file whose keys were sealed ([`Factory::open_unsealed`]), or a clear one.
+            None => SqliteLeaseStore::open_for_key_rows(&path, Default::default()),
+        }
+        .expect("open the SQLite lease store");
         let file = Some((dir, path, opts.clone()));
         sqlite_db(leases, log, &opts, file)
     }
@@ -988,6 +1028,20 @@ impl Factory for Sqlite {
             ..opts
         };
         Self::open_file(dir, path, opts).for_tenant(db.tenant.clone())
+    }
+
+    fn open_sealed(&self, db: &Db, keys: &Arc<TestSealing>) -> Db {
+        let (dir, path, opts) = db.file.clone().expect("a SQLite handle has its file");
+        let opts = Options {
+            sealing: Some(keys.clone()),
+            ..opts
+        };
+        Self::open_file(dir, path, opts).for_tenant(db.tenant.clone())
+    }
+
+    fn span_rows(&self, db: &Db, hash: &str) -> u64 {
+        let sql = format!("SELECT CAST(count(*) AS TEXT) FROM run_spans WHERE hash = x'{hash}'");
+        self.value(db, &sql).unwrap().parse().unwrap()
     }
 
     fn exec(&self, db: &Db, sql: &str) {
@@ -1263,6 +1317,9 @@ mod pg {
             PostgresLeaseStore::migrate(&config)?;
             let fence = attenuo_audit::postgres::lead_for_tests(&config)?;
             let admin = PostgresLeaseStore::open(&config, &fence)?;
+            if let Some(sealing) = &opts.sealing {
+                seal_hmac_keys(&admin, sealing)?;
+            }
             let mut runtime = config.clone();
             if self.roles {
                 runtime.session_role = Some(RLS_ROLE.into());
@@ -1282,12 +1339,12 @@ mod pg {
         }
 
         fn handle_with(schema: Arc<Schema>, sealing: Option<Arc<TestSealing>>) -> Db {
-            let mut leases = PostgresLeaseStore::open(&schema.runtime, &schema.fence)
-                .expect("open the Postgres store");
-            if let Some(sealing) = &sealing {
-                leases = leases.with_value_sealing(sealing.clone());
-            }
-            let leases = Arc::new(leases);
+            let (runtime, fence) = (&schema.runtime, &schema.fence);
+            let leases = match &sealing {
+                Some(s) => PostgresLeaseStore::open_sealed(runtime, fence, s.clone()),
+                None => PostgresLeaseStore::open_for_key_rows(runtime, fence),
+            };
+            let leases = Arc::new(leases.expect("open the Postgres store"));
             // The log's units write with the lease store's quotas, as the server opens them.
             let mut log = PostgresAudit::open(&schema.runtime, &schema.fence)
                 .expect("open the Postgres audit log")
@@ -1315,6 +1372,24 @@ mod pg {
             }
             .bind()
         }
+    }
+
+    /// Store the run-limit keys of the schema of `admin` sealed, as turning encryption on does.
+    fn seal_hmac_keys(
+        admin: &PostgresLeaseStore,
+        sealing: &TestSealing,
+    ) -> Result<(), attenuo_audit::AuditError> {
+        for name in ["value_key", "span_key", "user_key"] {
+            let clear = format!("SELECT value FROM budget_meta WHERE key = '{name}'");
+            admin.with_write_tx(|_, tx| {
+                let text = tx.value_text(&clear)?;
+                let sealed = sealing.sealer("default").hmac_key(name, &text);
+                tx.batch(&format!(
+                    "UPDATE budget_meta SET value = '{sealed}' WHERE key = '{name}'"
+                ))
+            })?;
+        }
+        Ok(())
     }
 
     /// `text` as a SQL string literal.
@@ -1413,6 +1488,17 @@ mod pg {
         fn open_unsealed(&self, db: &Db) -> Db {
             let schema = db.pg.as_ref().expect("a Postgres handle has its schema");
             Self::handle_with(schema.clone(), None).for_tenant(db.tenant.clone())
+        }
+
+        fn open_sealed(&self, db: &Db, keys: &Arc<TestSealing>) -> Db {
+            let schema = db.pg.clone().expect("a Postgres handle has its schema");
+            seal_hmac_keys(&schema.admin, keys).expect("seal the run-limit keys");
+            Self::handle_with(schema, Some(keys.clone())).for_tenant(db.tenant.clone())
+        }
+
+        fn span_rows(&self, db: &Db, hash: &str) -> u64 {
+            let sql = format!("SELECT count(*) FROM run_spans WHERE hash = '\\x{hash}'::bytea");
+            self.value(db, &sql).unwrap().parse().unwrap()
         }
 
         fn exec(&self, db: &Db, sql: &str) {

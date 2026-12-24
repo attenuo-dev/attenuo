@@ -23,6 +23,7 @@ use crate::common::pruning::{
     a_prune_over_a_foreign_entry_latches, a_prune_the_guards_answer_asks_for_no_key,
     a_sealed_chain_is_pruned, a_sealed_chain_is_pruned_under_load,
     a_signer_goes_on_after_the_prune_of_another_handle, prunes_on_a_chain_with_no_signer,
+    the_records_of_an_outage_vouch_for_no_key,
 };
 use crate::common::sealed::{encrypted, sealing_of, Sealed};
 
@@ -189,6 +190,14 @@ fn no_archive_is_written_with_a_lowered_reader_version() {
                  UPDATE audit_meta SET value = '2' WHERE key = 'min_reader_version'";
             sql(schema, lowered).unwrap();
         });
+    });
+}
+
+#[test]
+fn records_of_an_outage_vouch_for_no_key() {
+    let test = "records_of_an_outage_vouch_for_no_key";
+    check(test, 0, |_, _, s| {
+        the_records_of_an_outage_vouch_for_no_key(s)
     });
 }
 
