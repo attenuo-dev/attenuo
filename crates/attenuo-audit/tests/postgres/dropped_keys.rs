@@ -786,10 +786,10 @@ fn a_key_dropped_twice_has_a_ceiling_and_stops_no_reload() {
         } else {
             0
         };
-        let plan = bed.reload(&first, &[&first]);
+        let plan = bed.reload(&first, &[&first, &third]);
         assert_eq!(plan.ceiling(&kid), Some(before));
         // The node that led at the first drop waits as a standby while another one leads.
-        let next = bed.started(&first, &[&first]);
+        let next = bed.started(&first, &[&first, &third]);
         next.chains_require_own_keys();
         let standby = std::mem::replace(&mut bed.log, next);
         assert_eq!(standby.checkpoint_trust().ceiling(&kid), Some(before));
@@ -803,6 +803,8 @@ fn a_key_dropped_twice_has_a_ceiling_and_stops_no_reload() {
         let plan = bed.reload(&third, &[&third, &first]);
         assert_eq!(plan.ceiling(&kid), Some(ceiling), "{signed_before}");
         let started = bed.started(&third, &[&third, &first]);
+        let check = standby.rollback_reads().with_stored_ceilings().unwrap();
+        assert_eq!(check.node_trust().ceiling(&kid), Some(ceiling));
         let trust = standby.listed_checkpoint_trust(&keys_of(&[&third, &first]));
         standby.apply_checkpoint_trust(trust.unwrap());
         for log in [&bed.log, &started, &standby] {
@@ -878,6 +880,38 @@ fn a_dropped_key_keeps_its_ceiling_once_its_rows_are_pruned() {
     for log in [&bed.log, &bed.started(&third, &[&third])] {
         assert_eq!(log.checkpoint_trust().ceiling(&old.key_id()), Some(ceiling));
         assert_eq!(delivered(log, "acme"), Ok(Some(acme)));
+    }
+}
+
+/// A key dropped under a signer that is not listed at its second drop has the ceiling 0 then,
+/// when the log holds none of its rows. Once a reload lists that signer again, the first ceiling
+/// counts, on the running node as on one that starts.
+#[test]
+fn a_ceiling_of_zero_gives_way_when_the_first_signer_is_listed_again() {
+    let (old, first, second) = (issuer(), issuer(), issuer());
+    let test = "a_ceiling_of_zero_gives_way_when_the_first_signer_is_listed_again";
+    let Some(mut bed) = Bed::new(test, &old) else {
+        return;
+    };
+    let kid = old.key_id();
+    let ceiling = bed.write("default", 2).0;
+    bed.deliver("acme", 3);
+    bed.reload(&first, &[&first]);
+    bed.reload(&second, &[&second, &old]);
+    let through = bed.write("default", 4).0;
+    bed.lease.tick().unwrap();
+    bed.log
+        .prune_through_expecting(through, None, &Default::default(), &limits(), &prune_record)
+        .unwrap();
+    let plan = bed.reload(&second, &[&second]);
+    assert_eq!(plan.ceiling(&kid), Some(0));
+    assert_eq!(bed.log.checkpoint_trust().ceiling(&kid), Some(0));
+
+    let both = [&second, &first];
+    let plan = bed.reload(&second, &both);
+    assert_eq!(plan.ceiling(&kid), Some(ceiling));
+    for log in [&bed.log, &bed.started(&second, &both)] {
+        assert_eq!(log.checkpoint_trust().ceiling(&kid), Some(ceiling));
     }
 }
 

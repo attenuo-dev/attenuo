@@ -1991,13 +1991,10 @@ impl AuditLog for PostgresAudit {
         // the file no longer lists keeps that seq as its ceiling. When they cannot be read,
         // nothing is planned (the reload fails).
         // The stored ceilings too (signed rows, see `nodes`).
-        let (retained, stored, drops) = self.inner.store.snapshot(|tx| {
+        let (retained, stored) = self.inner.store.snapshot(|tx| {
             let floor = self.inner.floor(tx)?;
             let retained = super::trust::named_kids(tx, trust, floor)?.0;
-            let drops = super::nodes::drops(tx, &now.own_uncapped_keys(), |kid| {
-                plan.keys.contains_key(kid)
-            })?;
-            Ok((retained, super::nodes::verified_ceilings(tx, keys)?, drops))
+            Ok((retained, super::nodes::verified_ceilings(tx, keys)?))
         })?;
         let left_out: BTreeSet<&str> = now
             .keys
@@ -2014,13 +2011,18 @@ impl AuditLog for PostgresAudit {
             .filter(|kid| retained.contains_key(**kid))
             .map(|kid| (*kid).to_owned())
             .collect();
-        // With no such chain, no time of a drop is ever asked for.
+        // With no such chain yet, no delivery there can need the time of a drop.
         let others = if kept.len() < left_out.len() {
             self.other_chains()?
         } else {
             Vec::new()
         };
         if !others.is_empty() {
+            let drops = self.inner.store.snapshot(|tx| {
+                super::nodes::drops(tx, &now.own_uncapped_keys(), |kid| {
+                    plan.keys.contains_key(kid)
+                })
+            })?;
             // When a chain's newest delivery cannot be told, any key may have signed it.
             match self.newest_delivery_signers(&others)? {
                 Some(signers) => kept.extend(

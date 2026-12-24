@@ -3630,8 +3630,7 @@ fn note_ceiling(
                     wanted = ceiling,
                     stored = row.ceiling,
                     verifies,
-                    "a key ceiling row of this key and signer was there already, from an \
-                     earlier drop of the key, and is not the one this leader would store: \
+                    "a key ceiling row of this key and signer was there already, and is not the one this leader would store: \
                      after a restart or a takeover a node trusts the key up to the stored one \
                      at most, so list the key for as long as what it signed must verify"
                 );

@@ -1074,7 +1074,8 @@ impl RollbackReads {
     /// do not hold, each under its ceiling, as a node that takes over trusts them
     /// ([`AuditLog::listed_checkpoint_trust`](crate::AuditLog::listed_checkpoint_trust)). A node
     /// that started after a keys reload dropped a key holds none of it: with this, what the key
-    /// signed before counts for it too. What they hold already stays as it is.
+    /// signed before counts for it too. What they hold already stays as it is, but for a ceiling of
+    /// 0, which bounds no stored one (`nodes::verified_ceilings`).
     ///
     /// # Errors
     ///
@@ -1086,16 +1087,20 @@ impl RollbackReads {
             .inner
             .store
             .snapshot(|tx| super::nodes::verified_ceilings(tx, &signers))?;
-        let before = trust.keys.len();
+        let mut changed = false;
         for (kid, (key, ceiling)) in stored {
-            if trust.kids().any(|k| k == kid) {
+            let had_zero = ceiling > 0
+                && trust.ceilings.get(&kid) == Some(&0)
+                && trust.keys.get(&kid) == Some(&key);
+            if !had_zero && trust.kids().any(|k| k == kid) {
                 continue;
             }
+            changed = true;
             trust.ceilings.insert(kid.clone(), ceiling);
             trust.stored.insert(kid.clone());
             trust.keys.insert(kid, key);
         }
-        if trust.keys.len() == before {
+        if !changed {
             return Ok(self);
         }
         let node = Trust::of(trust).counting_with(&self.node);
