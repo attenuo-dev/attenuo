@@ -147,7 +147,7 @@ It exits 2 and has written nothing. The [CLI reference](../reference/cli.md#refu
 | `in_use` | Stop the server that runs on the source or on the target. On Postgres it can also be another store command, or a pooler that kept the lock of an earlier run. |
 | `latched` | Another process wrote to the source or to a SQLite target. Follow [When another process writes to the audit log](deploying.md#when-another-process-writes-to-the-audit-log) to its end: after the acknowledgement, start that store's server once and stop it. |
 | `source_has_tenants` | The source has tenants of its own. Only a server without tenants can be imported. |
-| `delegated_keys` | The source holds a certificate of a delegated token key. It cannot be imported. No server of this release writes one. |
+| `delegated_keys` | The source holds a certificate of a delegated token key. Name a new file for it with `--delegated-keys-out` and keep that file with the audit log of the source: the certificates are not copied. No server of this release writes one. |
 | `live_leases` | Start the source, revoke the leases or let them expire, wait one checkpoint interval, stop it. |
 | `pending_approvals` | Start the source, decide the approvals or let them expire, wait one checkpoint interval, stop it. |
 | `too_large` | A table has more rows than `--max-rows` (50,000,000 by default). Raise it. If the message is about the number of keys, the source cannot be imported. |
