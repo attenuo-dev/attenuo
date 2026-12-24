@@ -1204,11 +1204,16 @@ cases:
             let config = write(d.path(), "c.toml", &tool);
             lint(&policy, Some(&config), false, true)
         };
-        let most = lint(1_000);
+        // With its quotes a name has at most 1,000 bytes.
+        let most = lint(998);
         assert_eq!(most.status, Status::Ok, "{}{}", most.stdout, most.stderr);
-        let more = lint(1_001);
+        let more = lint(999);
         assert_eq!(more.status, Status::Error, "{}", more.stdout);
-        assert!(more.stderr.contains("1000 bytes"), "{}", more.stderr);
+        assert!(
+            more.stderr.contains("more than 1000 bytes"),
+            "{}",
+            more.stderr
+        );
         assert_eq!(more.stdout, "");
     }
 
