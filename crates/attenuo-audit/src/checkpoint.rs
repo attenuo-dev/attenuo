@@ -553,6 +553,17 @@ impl CheckpointTrust {
         self
     }
 
+    /// The source store's keys alone, marked as a source's: what
+    /// [`with_source_keys`](Self::with_source_keys) takes.
+    #[must_use]
+    pub fn source_keys(&self) -> CheckpointKeys {
+        CheckpointKeys {
+            keys: self.source.clone(),
+            source: self.source.keys().cloned().collect(),
+            imported_through: None,
+        }
+    }
+
     /// The `kid`s trusted as a source store's keys only.
     pub fn source_kids(&self) -> impl Iterator<Item = &str> {
         self.source.keys().map(String::as_str)

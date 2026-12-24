@@ -546,7 +546,8 @@ fn not_latched(conn: &Connection) -> Result<(), EnableCommandError> {
             return Err(EnableCommandError::refused(
                 REFUSED_LATCHED,
                 "the single-writer latch closed on this file: acknowledge it with `attenuo \
-                 audit single-writer --ack` and start one server to record it, then stop it",
+                 audit single-writer --db <file> --acknowledge-head-seq <seq>`, start one server \
+                 without tenancy to record it, and stop it",
             ));
         }
     }
