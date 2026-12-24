@@ -485,10 +485,11 @@ def verify_exports(
     the earlier file's last entry hash, the earlier file has a checkpoint at its last seq naming
     that hash, and an anchor in the later file's header, if present, names the earlier file's
     end, and no entry is in the clear after ``encryption.enable``, the record of a key taken
-    into use or a sealed entry of an earlier file, but the few records that may be. Over all the files, the record id of a sealed entry is on no other
-    entry; the first entry of each file that repeats one is reported. ``from_genesis`` and
-    ``from_anchor`` say where the set starts: neither is set when the first file starts at a
-    later seq without an anchor, so entries before it are not covered.
+    into use or a sealed entry of an earlier file, but the few records that may be. Over all the
+    files, the record id of a sealed entry is on no other entry; the first entry of each file that
+    repeats one is reported. ``from_genesis`` and ``from_anchor`` say where the set starts:
+    neither is set when the first file starts at a later seq without an anchor, so entries before
+    it are not covered.
 
     ``tenant``, ``platform``, ``source_public_keys`` and ``imported_through`` are those of
     :func:`verify_export` and apply to every file. The files must name one chain in one form.
