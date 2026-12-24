@@ -2025,6 +2025,14 @@ impl AuditLog for PostgresAudit {
                 None => kept.extend(left_out.iter().map(|kid| (*kid).to_owned())),
             }
         }
+        // So does one whose time cannot be told: the signer of its first ceiling may be listed now.
+        kept.extend(
+            drops
+                .untimed
+                .iter()
+                .filter(|k| left_out.contains(k.as_str()))
+                .cloned(),
+        );
         // So does a key that signed a ceiling of one that is kept: that row says when the other
         // key was dropped, and it counts only while its signer is known (`nodes::drops`). When
         // the ceilings could not all be read, any key may be such a signer.
@@ -2045,10 +2053,21 @@ impl AuditLog for PostgresAudit {
             }
             let seq = retained.get(&kid).copied().unwrap_or(0);
             let mut ceiling = now.ceilings.get(&kid).map_or(seq, |&c| c.min(seq));
+            // A stored 0 is there for its time (`nodes::verified_ceilings`).
             if let Some((stored_key, c)) = stored.get(&kid) {
-                if *stored_key == key {
+                if *stored_key == key && *c > 0 {
                     ceiling = ceiling.min(*c);
                 }
+            }
+            if ceiling < seq {
+                tracing::warn!(
+                    key = %kid,
+                    ceiling,
+                    signed_through = seq,
+                    "a dropped audit key keeps a ceiling below the newest entry it signed for: it \
+                     was dropped before, at that ceiling, and the checkpoints and anchors it \
+                     signed above it do not verify any more"
+                );
             }
             plan.ceilings.insert(kid.clone(), ceiling);
             plan.keys.insert(kid, key);

@@ -2285,7 +2285,8 @@ fn too_many_named(kid: &str, table: &str, max: usize) -> AuditError {
 /// The scan is bounded: for each trusted key it reads its rows newest first, and fails at the
 /// first row past [`SCAN_MAX`] checkpoints (or [`ANCHOR_SCAN_MAX`] anchors) that do not verify
 /// (fail closed, as no cap the runtime role can fill may hide a key's real rows): 256 rows that
-/// do not verify above a real one still find it. There is no index on `kid`: on a key with few
+/// do not verify above a real one still find it. Of a key under a ceiling it reads no row above
+/// it: none of those counts, whoever signed it. There is no index on `kid`: on a key with few
 /// rows, the checkpoint query walks the rows at or past `floor` (the retained ones), which the
 /// log's bound and its prunes bound, not this cap.
 ///
@@ -2300,8 +2301,10 @@ pub(super) fn named_kids(
     floor: i64,
 ) -> Result<(BTreeMap<String, u64>, BTreeSet<String>), AuditError> {
     let mut verified: BTreeMap<String, u64> = BTreeMap::new();
+    let ceilings: BTreeMap<String, u64> = trust.state().ceilings;
     for kid in trust.kids() {
-        let mut below = i64::MAX;
+        let through = ceilings.get(&kid).map_or(i64::MAX, |&c| bound(c));
+        let mut below = through.saturating_add(1);
         let mut read = 0i64;
         'checkpoints: loop {
             let rows = tx.query(
@@ -2341,10 +2344,10 @@ pub(super) fn named_kids(
                 concat!(
                     "SELECT ",
                     anchor_columns!(),
-                    " FROM audit_anchors WHERE kid = $1 AND through_seq < $2 \
+                    " FROM audit_anchors WHERE kid = $1 AND through_seq < $2 AND prune_seq <= $4 \
                      ORDER BY through_seq DESC LIMIT $3"
                 ),
-                &[&kid, &below, &PAGE],
+                &[&kid, &below, &PAGE, &through],
             )?;
             let full = i64::try_from(rows.len()).unwrap_or(i64::MAX) >= PAGE;
             for row in &rows {

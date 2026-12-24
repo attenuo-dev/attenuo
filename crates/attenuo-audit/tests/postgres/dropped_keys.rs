@@ -410,6 +410,10 @@ fn a_dropped_key_has_no_time_once_the_signer_of_its_first_ceiling_is_gone() {
         assert_eq!(unknown(&log) > 0, !by_reload);
         let again = bed.started(&third, &[&third, &second]);
         assert_eq!(delivered(&again, "acme"), Ok(newer.or(Some(seq))));
+        // So does a reload of the node that could not tell it.
+        bed.log = log;
+        bed.reload(&third, &[&third, &second]);
+        assert_eq!(delivered(&bed.log, "acme"), Ok(newer.or(Some(seq))));
     }
 }
 
@@ -757,6 +761,64 @@ fn a_chain_that_cannot_be_told_keeps_every_dropped_key() {
             )
             .unwrap();
         assert_eq!(delivered(&bed.log, "acme"), Ok(Some(seq)));
+    }
+}
+
+/// A key that was dropped, is listed again, signs the default chain and is dropped again while
+/// the signer of its first ceiling is still listed. When it had signed nothing of the default
+/// chain at its first drop, that ceiling is 0 and says nothing but the time: what it signed since
+/// counts. Else the first ceiling holds, and the rows above it, however many, stop no later
+/// reload.
+#[test]
+fn a_key_dropped_twice_has_a_ceiling_and_stops_no_reload() {
+    let (first, twice, third) = (issuer(), issuer(), issuer());
+    let test = "a_key_dropped_twice_has_a_ceiling_and_stops_no_reload";
+    let kid = twice.key_id();
+    for signed_before in [false, true] {
+        let Some(mut bed) = Bed::new(test, &first) else {
+            return;
+        };
+        bed.write("default", 2);
+        bed.reload(&twice, &[&twice, &first]);
+        let acme = bed.deliver("acme", 3);
+        let before = if signed_before {
+            bed.write("default", 2).0
+        } else {
+            0
+        };
+        let plan = bed.reload(&first, &[&first]);
+        assert_eq!(plan.ceiling(&kid), Some(before));
+
+        bed.reload(&twice, &[&twice, &first]);
+        let mut last = 0;
+        for _ in 0..300 {
+            last = bed.write("default", 1).0;
+        }
+        let ceiling = if signed_before { before } else { last };
+        let plan = bed.reload(&third, &[&third, &first]);
+        assert_eq!(plan.ceiling(&kid), Some(ceiling), "{signed_before}");
+        let started = bed.started(&third, &[&third, &first]);
+        for log in [&bed.log, &started] {
+            assert_eq!(log.checkpoint_trust().ceiling(&kid), Some(ceiling));
+            assert!(log.signing_kids().unwrap().contains(&kid));
+            assert_eq!(delivered(log, "acme"), Ok(Some(acme)));
+        }
+        let plan = bed.reload(&third, &[&third, &first]);
+        assert_eq!(plan.ceiling(&kid), Some(ceiling), "{signed_before}");
+        // Nor do prune anchors above the ceiling, behind the newest one that verifies.
+        let through = bed.write("default", 1).0;
+        bed.prune("default", through);
+        bed.db
+            .sql(&format!(
+                "ALTER TABLE audit_anchors DISABLE TRIGGER USER; \
+                 INSERT INTO audit_anchors (through_seq, through_hash, prune_seq, prune_entry_hash, at, \
+                     kid, signature, state) \
+                 SELECT g, 'h' || g, 1000 + g, 'p' || g, '2026-01-01T00:00:00Z', '{kid}', \
+                     's' || g, 'done' FROM generate_series(1, 257) g; \
+                 ALTER TABLE audit_anchors ENABLE TRIGGER USER"
+            ))
+            .unwrap();
+        bed.reload(&third, &[&third, &first]);
     }
 }
 

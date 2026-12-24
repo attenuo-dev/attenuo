@@ -3621,7 +3621,8 @@ fn note_ceiling(
                     verifies,
                     "a key ceiling row of this key and signer was there already, and is \
                      not the one this leader would store: readers take the lowest \
-                     ceiling that verifies, and none from a row that does not"
+                     ceiling that verifies (0 only when there is no other), and none from a row \
+                     that does not"
                 );
             }
         }
