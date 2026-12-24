@@ -2565,6 +2565,61 @@ fn a_backup_finds_checkpoints_that_do_not_fit_the_entries() {
     );
 }
 
+/// A checkpoint whose seq or hash has another type than its column's is named, each on a line
+/// of its own beside the others, and the copy is kept: a damaged file is what a copy is kept
+/// as evidence of. The newest checkpoint is left out of the report when it is the one.
+#[test]
+fn a_backup_names_each_checkpoint_that_does_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = backup_source(dir.path(), 7);
+    Connection::open(&db)
+        .unwrap()
+        .execute_batch(&format!(
+            "DELETE FROM checkpoints; \
+             INSERT INTO checkpoints (seq, head_hash, at, kid, signature) VALUES \
+                 (2, '{hash}', 't', 'k', 's'), (4, x'00ff', 't', 'k', 's'), \
+                 (6, '{hash}', 't', 'k', 's'), (7, x'00ff', 't', 'k', 's')",
+            hash = "cd".repeat(32)
+        ))
+        .unwrap();
+    let out = dir.path().join("copy");
+    let r = crate::sqlite::backup(&db, &out).unwrap();
+    assert_eq!(
+        r.checkpoint_problems,
+        [
+            "the stored checkpoint at seq 2 names another hash than the entry at that seq",
+            "the hash of the stored checkpoint at seq 4 is no text",
+            "the stored checkpoint at seq 6 names another hash than the entry at that seq",
+            "the hash of the stored checkpoint at seq 7 is no text",
+        ]
+    );
+    assert_eq!(r.newest_checkpoint, None);
+    assert!(!r.consistent());
+    assert!(out.is_file());
+}
+
+/// What `integrity_check` finds is the answer also when the walk of the chains would fail on
+/// the same damaged file.
+#[test]
+fn a_backup_reports_the_integrity_check_before_the_walk() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = backup_source(dir.path(), 2);
+    // A `chain_meta` row of a form no build writes: the table's own check refuses it, and
+    // the walk cannot read it.
+    Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "PRAGMA ignore_check_constraints = ON; \
+             INSERT INTO chain_meta (tenant, genesis_version, v2_from_seq, genesis_hash, base_seq) \
+             VALUES ('acme', 3, 1, printf('%064d', 0), 0)",
+        )
+        .unwrap();
+    let out = dir.path().join("copy.sqlite");
+    let m = mismatches(crate::sqlite::backup(&db, &out));
+    assert!(m.iter().any(|m| m.contains("integrity_check")), "{m:?}");
+    assert!(!out.exists());
+}
+
 /// After a prune the checkpoints and the anchor fit: the anchor's checkpoint, its prune
 /// record, and the checkpoints after it. A broken anchor link is found.
 #[test]

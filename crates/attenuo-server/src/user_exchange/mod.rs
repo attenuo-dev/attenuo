@@ -14,15 +14,20 @@
 //! So a statement cannot be about another user or other agents than the token is kept for.
 //!
 //! `UserExchange` (`source.rs`) is the source the proxy asks. It joins the request to the
-//! broker (`broker.rs`) and the memory of the tokens (`memory.rs`).
+//! broker (`broker.rs`) and the memory of the tokens (`memory.rs`). Each tenant has one of its
+//! own. That of a tenant other than the default is made with each build of the tenant's state,
+//! and the tokens are kept from one to the next for as long as the settings that decide them are
+//! the same (`settings.rs`).
 
 mod broker;
 mod fetch;
 mod memory;
+mod settings;
 mod source;
 
-pub(crate) use memory::{CountOutcomes, Outcome};
-pub(crate) use source::UserExchange;
+pub(crate) use memory::{CountOutcomes, Outcome, Tokens};
+pub(crate) use settings::Settings;
+pub(crate) use source::{give_to_upstreams, UserExchange};
 
 use attenuo_core::DelegationChain;
 use attenuo_proxy::CredentialKey;

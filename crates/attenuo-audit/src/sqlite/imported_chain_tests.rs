@@ -50,10 +50,20 @@ fn zeros() -> String {
 /// `prune` (so it keeps seqs 5 to 7, the prune record at 7); its head signed. What it
 /// retains, as an import.
 fn source(prune: bool) -> (attenuo_token::Issuer, ChainImport) {
+    source_of(prune, false)
+}
+
+/// [`source`]; with `sign_empty`, its log was signed before its first entry too (a checkpoint
+/// at seq 0, which names the genesis).
+fn source_of(prune: bool, sign_empty: bool) -> (attenuo_token::Issuer, ChainImport) {
     let issuer = issuer();
     let log = SqliteAudit::open_in_memory()
         .unwrap()
         .with_checkpointing(issuer.detached_signer(), 2);
+    if sign_empty {
+        log.checkpoint_signed(time::OffsetDateTime::now_utc())
+            .unwrap();
+    }
     for i in 0..6 {
         log.append(record(i)).unwrap();
     }
@@ -163,6 +173,97 @@ fn an_imported_chain_is_held_to_its_form_by_the_file() {
         "an imported one",
     );
     assert!(log.chain_verify_signed(&a, &keys).unwrap().ok);
+}
+
+/// A backup of a store that holds an imported chain checks the imported anchors and
+/// checkpoints against the imported entries: each fits, of a source that was pruned and of
+/// one that was not (whose first checkpoint names the version 1 genesis), and one that was
+/// changed is named.
+#[test]
+fn a_backup_holds_an_imported_chain_to_its_own_rows() {
+    let hash = "ab".repeat(32);
+    for (pruned, change, problem) in [
+        (
+            true,
+            format!("UPDATE tenant_audit_anchors SET prune_entry_hash = '{hash}'"),
+            "tenant `chain-a`: the newest anchor's prune record at seq 7 is not the entry the \
+             anchor names",
+        ),
+        (
+            true,
+            format!("UPDATE tenant_checkpoints SET head_hash = '{hash}' WHERE seq = 6"),
+            "tenant `chain-a`: the stored checkpoint at seq 6 names another hash than the entry \
+             at that seq",
+        ),
+        (
+            false,
+            format!("UPDATE tenant_checkpoints SET head_hash = '{hash}' WHERE seq = 0"),
+            "tenant `chain-a`: the stored checkpoint at seq 0 names another hash than the entry \
+             at that seq",
+        ),
+        (
+            false,
+            "UPDATE tenant_checkpoints SET head_hash = CAST(head_hash AS BLOB) WHERE seq = 2"
+                .into(),
+            "tenant `chain-a`: the hash of the stored checkpoint at seq 2 is no text",
+        ),
+        (
+            true,
+            "UPDATE tenant_checkpoints SET head_hash = CAST(head_hash AS BLOB) WHERE seq = 4"
+                .into(),
+            "tenant `chain-a`: the hash of the stored checkpoint at seq 4 is no text",
+        ),
+        (
+            false,
+            "UPDATE tenant_checkpoints SET seq = 'two' WHERE seq = 2".into(),
+            "tenant `chain-a`: the seq of a stored checkpoint is no number",
+        ),
+        (
+            false,
+            "UPDATE tenant_checkpoints SET tenant = CAST(tenant AS BLOB) WHERE seq = 2".into(),
+            "a stored checkpoint or anchor of a tenant names no chain",
+        ),
+    ] {
+        let (source_issuer, import) = source_of(pruned, !pruned);
+        let target = issuer();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.sqlite");
+        let a = t("chain-a");
+        let log = SqliteAudit::open(&path)
+            .unwrap()
+            .with_checkpointing(target.detached_signer(), 2);
+        let keys = checkpoint_keys(&[&source_issuer, &target]);
+        log.chain_import(&a, &import, &keys).unwrap();
+        log.chain_append(&a, the_import_record(&log, &a, &source_issuer), PLAIN)
+            .unwrap();
+        log.chain_checkpoint_signed(&a, time::OffsetDateTime::now_utc())
+            .unwrap();
+        drop(log);
+        let report = super::backup(&path, &dir.path().join("copy.sqlite")).unwrap();
+        assert!(report.consistent(), "{pruned}: {report:?}");
+        assert_eq!(report.state.tenant_chains.len(), 1);
+
+        // Changed by someone who dropped the file's guards first.
+        let c = rusqlite::Connection::open(&path).unwrap();
+        let guards: Vec<String> = c
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'trigger' \
+                 AND tbl_name IN ('tenant_checkpoints', 'tenant_audit_anchors')",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for g in guards {
+            c.execute_batch(&format!("DROP TRIGGER {g}")).unwrap();
+        }
+        assert_eq!(c.execute(&change, []).unwrap(), 1, "{change}");
+        drop(c);
+        let report = super::backup(&path, &dir.path().join("changed.sqlite")).unwrap();
+        assert_eq!(report.checkpoint_problems, [problem]);
+        assert!(!report.consistent());
+    }
 }
 
 /// Rows of a version 1 chain, written by hand: below `v2_from_seq` they name no tenant, at

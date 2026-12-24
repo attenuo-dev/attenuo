@@ -2,16 +2,14 @@
 //! and 5). The memory of the tokens ([`super::memory`]) asks through [`Fetch`]; the request
 //! itself is in [`super::broker`].
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use attenuo_proxy::CredentialKey;
 use zeroize::Zeroizing;
 
-/// Which `[[token_brokers]]` entry: its place in the file. The limits on requests hold per
-/// broker.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct BrokerIndex(pub(crate) usize);
+use super::settings::RouteSettings;
 
 /// A token from the broker's answer. `Debug` does not show it.
 pub(crate) struct Fetched {
@@ -55,13 +53,20 @@ pub(crate) enum FetchError {
 }
 
 /// Gets the token of one user, for one list of agents and one upstream, from the broker of that
-/// upstream.
+/// upstream. In two steps, so that what may have changed while the statement was made is looked at
+/// before anything is sent.
 #[async_trait]
 pub(crate) trait Fetch: Send + Sync + 'static {
-    /// The broker of the upstream of `key`, found by the upstream's name and URL and by nothing
-    /// else. `None` when there is none, and then `key` gets no token.
-    fn broker(&self, key: &CredentialKey) -> Option<BrokerIndex>;
+    /// The settings of the upstream of `key`, found by the upstream's name and URL and by nothing
+    /// else, with those of its broker. `None` when there are none, and then `key` gets no token.
+    /// Every key of one upstream gets the same ones, always.
+    fn settings(&self, key: &CredentialKey) -> Option<&Arc<RouteSettings>>;
 
-    /// Ask that broker once. It ends within 10 seconds after the request was sent.
-    async fn fetch(&self, key: &CredentialKey) -> Result<Fetched, FetchError>;
+    /// A new statement about the user and the agents of `key`, for that broker. Nothing is sent
+    /// to the broker. It may wait for a signer.
+    async fn statement(&self, key: &CredentialKey) -> Result<Zeroizing<String>, FetchError>;
+
+    /// Ask that broker once, with a [`statement`](Self::statement) made for `key`. It ends within
+    /// 10 seconds, the connection included.
+    async fn fetch(&self, key: &CredentialKey, statement: &str) -> Result<Fetched, FetchError>;
 }
