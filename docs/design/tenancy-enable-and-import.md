@@ -1598,12 +1598,12 @@ Measured in an optimized build with four cores, 200 tenants, each reload reading
 
 | Tools in the catalog | Policies | One after another, all built | First reload, all built | Reload with no change |
 |---|---|---|---|---|
-| none | 1 | 0.27 s | 0.08 s | 0.01 s |
-| 20 | 11 | 1.5 s | 0.40 s | 0.02 s |
-| 100 | 51 | 7.5 s | 2.0 s | 0.04 s |
-| 100 | 201 | 26 s | 6.5 s | 0.04 s |
+| none | 1 | 0.36 s | 0.16 s | 0.01 s |
+| 20 | 11 | 1.7 s | 0.53 s | 0.02 s |
+| 100 | 51 | 8.5 s | 2.5 s | 0.04 s |
+| 100 | 201 | 29 s | 8.3 s | 0.06 s |
 
-So where nothing changed, a tenant costs 0.05 to 0.2 ms. The worst case stays as point 6 says it: when every tenant is new to the process, 2,000 tenants with 100 tools and 51 policies take about 20 seconds with four cores, and with 201 policies about 65, which is over the limit of one attempt. The next attempt goes on from there.
+So where nothing changed, a tenant costs 0.05 to 0.3 ms. The worst case stays as point 6 says it: when every tenant is new to the process, 2,000 tenants with 100 tools and 51 policies take about 25 seconds with four cores, and with 201 policies about 85, which is over the limit of one attempt. The next attempt goes on from there.
 
 #### The pull requests
 
