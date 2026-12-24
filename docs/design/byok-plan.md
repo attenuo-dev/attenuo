@@ -802,6 +802,7 @@ PR 1 to PR 7 give encryption at rest with a local key file for a single-tenant d
   | The whole check has no deadline (two changes: none between the calls, and none for a call) | `a_slow_key_service_ends_the_check`, `a_call_has_its_own_time_within_that_of_the_whole_check` |
   | The key rows have no bound, or the rows of `encryption_state` or `encryption_forget` do not count toward it (three changes) | `more_key_rows_than_the_import_holds_are_refused` |
   | A key without a row is refused only after the values were read | `a_key_without_a_row_is_refused_where_it_is_met` |
+  | The same for the keys of sealed records alone, or of key records alone (two changes) | `a_source_whose_keys_the_target_cannot_use_is_refused_before_a_write` |
   | A table with sealed values is not one the import looks at | `no_table_with_sealed_values_is_passed_over` |
   | A record with its header only is refused | `the_keys_of_every_tenant_go_over_with_the_chains` |
   | A call that fails as the time ends is told as slow, without its cause | `a_slow_key_service_ends_the_check` |
