@@ -1400,13 +1400,12 @@ fn a_source_this_build_cannot_read_is_refused() {
         Some("PRAGMA user_version = 99"),
         "schema_version",
     );
-    // A file of the version before this one is refused until it is migrated.
+    // A file of an older version is refused until it is migrated.
     try_copy(
         "version-before.db",
         Some(&format!(
-            "{}; PRAGMA user_version = {}",
-            attenuo_audit::sqlite::undo_delegated_keys_sql(),
-            POSTGRES_SCHEMA_VERSION - 1
+            "{}; PRAGMA user_version = 22",
+            attenuo_audit::sqlite::undo_delegated_keys_sql()
         )),
         "schema_version",
     );
@@ -1697,7 +1696,8 @@ fn a_source_of_the_version_before_is_refused_until_it_is_migrated() {
         };
         let why = refused(import(), "schema_version");
         assert!(
-            why.contains(&version.to_string()) && why.contains("23"),
+            why.contains(&version.to_string())
+                && why.contains(&format!("version {} only", attenuo_audit::SCHEMA_VERSION)),
             "{why}"
         );
         assert_eq!(file_digest(&path), before, "the source is not migrated");

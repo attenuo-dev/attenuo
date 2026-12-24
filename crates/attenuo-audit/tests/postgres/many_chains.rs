@@ -1,0 +1,589 @@
+//! What the full rollback check reads of the tenants' chains, read for many of them at once
+//! (`PostgresAudit::delivered_through_each`, `PostgresAudit::rollback_view_each`; tenancy
+//! design section 4.15): the answers are those of the reads of one chain, for every form of a
+//! chain, planted rows and rows of another tenant included; the statements do not grow with
+//! the number of chains of a page; and the reads use the indexes of schema 24.
+
+use attenuo_audit::postgres::{
+    statements_of_this_thread, DeliveryKind, PostgresLeaseStore, RollbackView, CHAINS_PER_READ,
+    POSTGRES_SCHEMA_VERSION,
+};
+use attenuo_audit::{AuditChainsIn, AuditLog, AuditSink, ChainOptions, ChainRef, PostgresAudit};
+use attenuo_core::TenantId;
+
+use crate::audit::{issuer, limits, prune_record};
+use crate::cluster::Bare;
+use crate::common::record;
+use crate::replication::led_log;
+use crate::{base, fresh};
+
+const PLAIN: ChainOptions = ChainOptions {
+    slack: false,
+    synced: false,
+};
+
+fn t(name: &str) -> TenantId {
+    TenantId::parse(name).unwrap()
+}
+
+/// The newest checkpoint of `tenant`: its seq and hash.
+fn newest(log: &PostgresAudit, tenant: &TenantId) -> (u64, String) {
+    log.chain_settle_checkpoints(tenant).unwrap();
+    let cp = log
+        .chain_checkpoints_between(tenant, 1, u64::MAX)
+        .unwrap()
+        .pop()
+        .expect("a checkpoint");
+    (cp.seq, cp.head_hash)
+}
+
+fn append(log: &PostgresAudit, tenant: &TenantId, rows: std::ops::Range<u32>) {
+    for i in rows {
+        log.chain_append(tenant, record(i as usize), PLAIN).unwrap();
+    }
+}
+
+/// Record the delivery of `tenant`'s newest checkpoint; its seq.
+fn deliver(log: &PostgresAudit, tenant: &TenantId) -> u64 {
+    let (seq, hash) = newest(log, tenant);
+    assert!(log
+        .record_delivery_in(&ChainRef::of(tenant), DeliveryKind::Checkpoint, seq, &hash)
+        .unwrap());
+    seq
+}
+
+/// Every form of a chain, read at once and one by one: the same answers, and those expected.
+/// The rows two tenants swapped in the database count for neither, a planted row that is the
+/// newest of its chain hides no row behind it, and what the node's own key signed counts for no
+/// chain with a key of its own. Read as the superuser, whom row-level security does not hold,
+/// and as the runtime role.
+#[test]
+fn many_chains_are_read_as_each_alone() {
+    let Some(db) = Bare::new("many_chains_are_read_as_each_alone") else {
+        return;
+    };
+    let node = issuer();
+    let (mut lease, log) = led_log(&db, "sink-a", &node);
+    // Signed by the node's key, as every chain is until each needs a key of its own.
+    append(&log, &t("node-signed"), 0..9);
+    lease.tick().unwrap();
+    let node_signed = deliver(&log, &t("node-signed"));
+    let prune = |name: &str, through: u64| {
+        log.chain_retention(&t(name))
+            .unwrap()
+            .prune_through_expecting(through, None, &Default::default(), &limits(), &prune_record)
+            .unwrap();
+    };
+    prune("node-signed", 4);
+    log.chains_require_own_keys();
+    let names = [
+        "absent",
+        "anchor-done",
+        "anchor-planted",
+        "anchor-sent",
+        "damaged",
+        "delivery-planted",
+        "fresh",
+        "forged",
+        "other-sink",
+        "plain",
+        "pruned",
+        "swap-one",
+        "swap-two",
+        "twice",
+    ];
+    let own: Vec<_> = names.iter().map(|_| issuer()).collect();
+    for (name, key) in names.iter().zip(&own) {
+        log.chain_set_signer(&t(name), Some(key.detached_signer()))
+            .unwrap();
+    }
+    append(&log, &t("fresh"), 0..1);
+    let mut delivered = std::collections::BTreeMap::new();
+    for name in &names[1..] {
+        if *name != "fresh" {
+            append(&log, &t(name), 0..9);
+            lease.tick().unwrap();
+            delivered.insert(*name, deliver(&log, &t(name)));
+        }
+    }
+    for name in [
+        "pruned",
+        "anchor-done",
+        "anchor-planted",
+        "swap-one",
+        "swap-two",
+    ] {
+        prune(name, 4);
+        lease.tick().unwrap();
+    }
+    // Newer rows of another kind or to another sink, which verify: an anchor above the newest
+    // checkpoint delivered, and a checkpoint delivered to the sink the node had before.
+    for name in ["anchor-sent", "other-sink"] {
+        append(&log, &t(name), 9..14);
+        lease.tick().unwrap();
+    }
+    prune("anchor-sent", 12);
+    let anchor = log
+        .chain_retention(&t("anchor-sent"))
+        .unwrap()
+        .newest_anchor()
+        .unwrap()
+        .expect("an anchor")
+        .anchor;
+    assert!(anchor.through_seq > delivered["anchor-sent"]);
+    assert!(log
+        .record_delivery_in(
+            &ChainRef::of(&t("anchor-sent")),
+            DeliveryKind::Anchor,
+            anchor.through_seq,
+            &anchor.through_hash,
+        )
+        .unwrap());
+    let open = |sink: Option<&str>| {
+        let log = PostgresAudit::open(&db.config, &lease.fence())
+            .unwrap()
+            .with_checkpointing(node.detached_signer(), 4);
+        match sink {
+            Some(sink) => log.with_delivery_sink(sink),
+            None => log,
+        }
+    };
+    let before = open(Some("sink-b"));
+    let (seq, hash) = newest(&log, &t("other-sink"));
+    assert!(seq > delivered["other-sink"]);
+    let chain = ChainRef::of(&t("other-sink"));
+    assert!(before
+        .record_delivery_in(&chain, DeliveryKind::Checkpoint, seq, &hash)
+        .unwrap());
+    assert_eq!(before.delivered_through_in(&chain).unwrap(), Some(seq));
+    // A node with no sink to deliver to knows of no delivery.
+    let none = open(None);
+    let asked = [(t("plain"), Some(8)), (t("other-sink"), None)];
+    for d in none
+        .delivered_through_each(&asked.clone().map(|(t, _)| t))
+        .unwrap()
+    {
+        assert_eq!(d.unwrap(), None);
+    }
+    for ((tenant, seq), view) in asked.iter().zip(none.rollback_view_each(&asked).unwrap()) {
+        let (view, chain) = (view.unwrap(), ChainRef::of(tenant));
+        assert_eq!(view, none.rollback_view_in(&chain, *seq).unwrap());
+        assert_eq!(view.delivered_seq, None);
+    }
+    append(&log, &t("twice"), 9..14);
+    let first = delivered["twice"];
+    delivered.insert("twice", deliver(&log, &t("twice")));
+    assert!(delivered["twice"] > first);
+    append(&log, &t("delivery-planted"), 9..14);
+    let (planted, planted_hash) = newest(&log, &t("delivery-planted"));
+    assert!(planted > delivered["delivery-planted"]);
+    append(&log, &t("swap-two"), 9..14);
+    let me = lease.node_id().to_string();
+    db.sql(&format!(
+        "ALTER TABLE checkpoint_deliveries DISABLE TRIGGER USER; \
+         ALTER TABLE tenant_checkpoints DISABLE TRIGGER USER; \
+         ALTER TABLE tenant_audit_anchors DISABLE TRIGGER USER; \
+         INSERT INTO checkpoint_deliveries (kind, seq, digest, sink, epoch, node_id, kid, \
+             signature, delivered_at, chain) VALUES ('checkpoint', {planted}, \
+             '{planted_hash}', 'sink-a', 1, '{me}', '{}', 'not-a-signature', now(), \
+             'delivery-planted'); \
+         INSERT INTO tenant_audit_anchors (tenant, through_seq, through_hash, prune_seq, \
+             prune_entry_hash, previous_through_seq, archive_sha256, at, kid, signature, state, \
+             shipped_at) SELECT tenant, 7, through_hash, 1000, prune_entry_hash, \
+             through_seq, NULL, at, kid, 'not-a-signature', 'deleting', NULL \
+             FROM tenant_audit_anchors WHERE tenant = 'anchor-planted'; \
+         INSERT INTO tenant_audit_anchors (tenant, through_seq, through_hash, prune_seq, \
+             prune_entry_hash, previous_through_seq, archive_sha256, at, kid, signature, state, \
+             shipped_at) SELECT tenant, 7, through_hash, 1000, prune_entry_hash, \
+             through_seq, NULL, at, kid, 'not-a-signature', 'done', NULL \
+             FROM tenant_audit_anchors WHERE tenant = 'anchor-done'; \
+         ALTER TABLE tenant_audit DISABLE TRIGGER USER; \
+         UPDATE tenant_audit SET decision = CASE decision WHEN 'allow' THEN 'deny' \
+             ELSE 'allow' END WHERE tenant = 'damaged' AND seq = 8; \
+         ALTER TABLE tenant_audit ENABLE TRIGGER USER; \
+         UPDATE tenant_checkpoints SET signature = 'not-a-signature' WHERE tenant = 'forged'; \
+         UPDATE checkpoint_deliveries SET chain = CASE chain WHEN 'swap-one' THEN 'swap-two' \
+             ELSE 'swap-one' END WHERE chain LIKE 'swap-%'; \
+         UPDATE tenant_audit_anchors SET tenant = 'swap-0' WHERE tenant = 'swap-one'; \
+         UPDATE tenant_audit_anchors SET tenant = 'swap-one' WHERE tenant = 'swap-two'; \
+         UPDATE tenant_audit_anchors SET tenant = 'swap-two' WHERE tenant = 'swap-0'; \
+         UPDATE tenant_checkpoints SET tenant = 'swap-0' WHERE tenant = 'swap-one'; \
+         UPDATE tenant_checkpoints SET tenant = 'swap-one' WHERE tenant = 'swap-two'; \
+         UPDATE tenant_checkpoints SET tenant = 'swap-two' WHERE tenant = 'swap-0'; \
+         ALTER TABLE checkpoint_deliveries ENABLE TRIGGER USER; \
+         ALTER TABLE tenant_checkpoints ENABLE TRIGGER USER; \
+         ALTER TABLE tenant_audit_anchors ENABLE TRIGGER USER;",
+        node.key_id()
+    ))
+    .unwrap();
+
+    // Beside them a chain brought in from another store and the platform chain.
+    let source = issuer();
+    log.chain_import(
+        &t("imported"),
+        &crate::tenant_chain::sqlite_source(&source),
+        &crate::audit::keys_of(&[&source]),
+    )
+    .unwrap();
+    let platform = issuer();
+    log.chain_set_signer(&TenantId::platform(), Some(platform.detached_signer()))
+        .unwrap();
+    append(&log, &TenantId::platform(), 0..9);
+    lease.tick().unwrap();
+    let of_platform = deliver(&log, &TenantId::platform());
+
+    let mut tenants: Vec<TenantId> = names.iter().map(|n| t(n)).collect();
+    tenants.extend([t("imported"), t("node-signed"), TenantId::platform()]);
+    let want = |tenant: &TenantId| match tenant.as_str() {
+        "absent" | "fresh" | "imported" | "swap-one" | "swap-two" => None,
+        // The node signs the deliveries, whatever key signs the chain.
+        "node-signed" => Some(node_signed),
+        "platform" => Some(of_platform),
+        name => Some(delivered[name]),
+    };
+    let mut handles = vec![("superuser", log)];
+    if crate::audit::roles_ready("many_chains_are_read_as_each_alone", &db.config) {
+        let mut config = db.config.clone();
+        config.session_role = Some("attenuo_runtime".into());
+        let runtime = PostgresAudit::open(&config, &lease.fence())
+            .unwrap()
+            .with_checkpointing(node.detached_signer(), 4)
+            .with_delivery_sink("sink-a");
+        runtime.chains_require_own_keys();
+        for (name, key) in names.iter().zip(&own) {
+            runtime
+                .chain_set_signer(&t(name), Some(key.detached_signer()))
+                .unwrap();
+        }
+        runtime
+            .chain_set_signer(&TenantId::platform(), Some(platform.detached_signer()))
+            .unwrap();
+        handles.push(("runtime", runtime));
+    }
+    for (who, log) in &handles {
+        let through = log.delivered_through_each(&tenants).unwrap();
+        for (tenant, seq) in tenants.iter().zip(&through) {
+            let seq = *seq.as_ref().unwrap();
+            let alone = log.delivered_through_in(&ChainRef::of(tenant)).unwrap();
+            assert_eq!(seq, alone, "{who}: {tenant}");
+            assert_eq!(seq, want(tenant), "{who}: {tenant}");
+        }
+        for seq in [None, Some(0), Some(2), Some(4), Some(8), Some(u64::MAX)] {
+            let asked: Vec<_> = tenants.iter().map(|t| (t.clone(), seq)).collect();
+            let views = log.rollback_view_each(&asked).unwrap();
+            assert_eq!(views.len(), tenants.len());
+            for (tenant, view) in tenants.iter().zip(&views) {
+                let alone = log.rollback_view_in(&ChainRef::of(tenant), seq);
+                let text = |e: &attenuo_audit::AuditError| e.to_string();
+                assert_eq!(
+                    view.as_ref().map_err(text),
+                    alone.as_ref().map_err(text),
+                    "{who}: {tenant} at {seq:?}"
+                );
+            }
+            if seq == Some(8) {
+                expected_at_8(&tenants, &views);
+            }
+        }
+    }
+
+    // Asked in another order, one of them twice, and the default chain, whose rows name no
+    // tenant: each answer stands at its question.
+    let (_, log) = &handles[0];
+    append_default(log);
+    let asked = [
+        (t("pruned"), Some(8)),
+        (t("absent"), Some(8)),
+        (TenantId::default_tenant(), Some(2)),
+        (t("plain"), Some(2)),
+        (t("pruned"), Some(6)),
+    ];
+    let through = log
+        .delivered_through_each(&asked.clone().map(|(t, _)| t))
+        .unwrap();
+    let views = log.rollback_view_each(&asked).unwrap();
+    for (((tenant, seq), through), view) in asked.iter().zip(through).zip(views) {
+        let chain = ChainRef::of(tenant);
+        let view = view.unwrap();
+        assert_eq!(
+            through.unwrap(),
+            log.delivered_through_in(&chain).unwrap(),
+            "{tenant}"
+        );
+        assert_eq!(
+            view,
+            log.rollback_view_in(&chain, *seq).unwrap(),
+            "{tenant}"
+        );
+        assert_eq!(
+            view.entry_at_reference.is_none(),
+            tenant.as_str() == "absent"
+        );
+    }
+}
+
+/// Records and a delivery of the default chain.
+fn append_default(log: &PostgresAudit) {
+    for i in 0..5 {
+        log.append(record(i)).unwrap();
+    }
+    log.settle_checkpoints().unwrap();
+    let cp = log.last_checkpoint().unwrap().expect("a checkpoint");
+    assert!(log
+        .record_delivery(DeliveryKind::Checkpoint, cp.seq, &cp.head_hash)
+        .unwrap());
+}
+
+/// What [`many_chains_are_read_as_each_alone`] expects of `tenants` at the reference seq 8.
+fn expected_at_8(tenants: &[TenantId], views: &[Result<RollbackView, attenuo_audit::AuditError>]) {
+    let at = |name: &str| &views[tenants.iter().position(|t| t.as_str() == name).unwrap()];
+    let of = |name: &str| at(name).as_ref().unwrap();
+    let forged = Some((String::new(), String::new()));
+    for name in ["plain", "platform", "twice"] {
+        assert!(of(name).entry_at_reference.is_some());
+        let cp = of(name).checkpoint_at_reference.clone().unwrap();
+        assert_eq!(Some(&cp.0), of(name).entry_at_reference.as_ref(), "{name}");
+    }
+    for name in ["forged", "swap-one", "swap-two", "node-signed"] {
+        assert_eq!(of(name).checkpoint_at_reference, forged, "{name}");
+    }
+    for name in ["pruned", "anchor-planted"] {
+        assert_eq!(of(name).anchor.as_ref().map(|a| a.0), Some(4), "{name}");
+    }
+    for name in ["anchor-done", "swap-one", "swap-two", "node-signed"] {
+        assert_eq!(of(name).anchor, None, "{name}");
+    }
+    assert!(at("damaged").is_err());
+    assert_eq!((of("imported").head_seq, of("absent").head_seq), (4, 0));
+    assert_eq!(
+        of("absent").head_hash,
+        ChainRef::of(&t("absent")).genesis_hash()
+    );
+}
+
+/// A chain with more planted deliveries than one read looks at cannot be told: that is its own
+/// error, and the chains beside it are read.
+#[test]
+fn a_chain_that_cannot_be_read_is_an_error_of_its_own() {
+    let Some(db) = Bare::new("a_chain_that_cannot_be_read_is_an_error_of_its_own") else {
+        return;
+    };
+    let node = issuer();
+    let (lease, log) = led_log(&db, "sink-a", &node);
+    for name in ["acme", "beta"] {
+        append(&log, &t(name), 0..5);
+    }
+    let seq = deliver(&log, &t("beta"));
+    let (at, hash) = newest(&log, &t("acme"));
+    let me = lease.node_id().to_string();
+    db.sql(&format!(
+        "INSERT INTO checkpoint_deliveries (kind, seq, digest, sink, epoch, node_id, kid, \
+         signature, delivered_at, chain) SELECT 'checkpoint', {at}, '{hash}', 'sink-a', 1, \
+         '{me}', 'k', 's' || g, now(), 'acme' FROM generate_series(1, 256) g"
+    ))
+    .unwrap();
+    let asked = [t("acme"), t("beta")];
+    let through = log.delivered_through_each(&asked).unwrap();
+    let why = through[0].as_ref().unwrap_err().to_string();
+    assert!(why.contains("do not verify"), "{why}");
+    assert_eq!(through[1].as_ref().unwrap(), &Some(seq));
+    let views = log
+        .rollback_view_each(&asked.map(|t| (t, Some(seq))))
+        .unwrap();
+    assert!(views[0].is_err(), "{views:?}");
+    assert_eq!(views[1].as_ref().unwrap().delivered_seq, Some(seq));
+}
+
+/// The statements of both reads are those of a page, whatever the number of its chains.
+#[test]
+fn a_page_of_chains_takes_the_statements_of_one_chain() {
+    let Some(db) = Bare::new("a_page_of_chains_takes_the_statements_of_one_chain") else {
+        return;
+    };
+    let (_lease, log) = led_log(&db, "sink-a", &issuer());
+    let tenants: Vec<TenantId> = (0..CHAINS_PER_READ + 44)
+        .map(|i| t(&format!("t{i:04}")))
+        .collect();
+    let chains: Vec<TenantId> = tenants.iter().step_by(10).cloned().collect();
+    for c in &chains {
+        append(&log, c, 0..1);
+    }
+    let cost = |n: usize| {
+        let asked = &tenants[..n];
+        let views: Vec<_> = asked.iter().map(|t| (t.clone(), Some(1))).collect();
+        let before = statements_of_this_thread();
+        let through = log.delivered_through_each(asked).unwrap();
+        let between = statements_of_this_thread();
+        let views = log.rollback_view_each(&views).unwrap();
+        let after = statements_of_this_thread();
+        assert_eq!((through.len(), views.len()), (n, n));
+        let heads = views
+            .iter()
+            .filter(|v| v.as_ref().unwrap().head_seq == 1)
+            .count();
+        assert_eq!(heads, n.div_ceil(10));
+        (between - before, after - between)
+    };
+    let one = cost(1);
+    assert!(one.0 > 0 && one.1 > one.0, "{one:?}");
+    assert_eq!(cost(20), one);
+    assert_eq!(cost(CHAINS_PER_READ), one);
+    assert_eq!(cost(CHAINS_PER_READ + 1), (2 * one.0, 2 * one.1));
+    assert_eq!(cost(tenants.len()), (2 * one.0, 2 * one.1));
+    assert_eq!(cost(0), (0, 0));
+}
+
+/// The newest delivery of a chain is read through its index, one row for each chain, however
+/// many deliveries the store keeps; the default chain's deliveries are read without going
+/// through the tenants'.
+#[test]
+fn the_newest_deliveries_are_read_by_index() {
+    let Some(db) = Bare::new("the_newest_deliveries_are_read_by_index") else {
+        return;
+    };
+    let (_lease, log) = led_log(&db, "sink-a", &issuer());
+    // 50 tenants with 400 deliveries each and the default chain with 400, below the tenants'
+    // and below 4,000 more of the default chain to another sink.
+    db.sql(
+        "ALTER TABLE checkpoint_deliveries DISABLE TRIGGER USER; \
+         INSERT INTO checkpoint_deliveries (kind, seq, digest, sink, epoch, node_id, kid, \
+             signature, delivered_at, chain) \
+         SELECT 'checkpoint', s + CASE WHEN n = 0 THEN 0 ELSE 1000 END, repeat('a', 64), \
+             'sink-a', 1, 'a', 'k', n || '-' || s, now(), \
+             CASE WHEN n > 0 THEN 't' || n END \
+         FROM generate_series(1, 400) s, generate_series(0, 50) n; \
+         INSERT INTO checkpoint_deliveries (kind, seq, digest, sink, epoch, node_id, kid, \
+             signature, delivered_at, chain) \
+         SELECT 'checkpoint', s, repeat('a', 64), 'sink-b', 1, 'a', 'k', 'b-' || s, now(), NULL \
+         FROM generate_series(1001, 5000) s; \
+         ALTER TABLE checkpoint_deliveries ENABLE TRIGGER USER; \
+         ANALYZE checkpoint_deliveries;",
+    )
+    .unwrap();
+    // Neither read trusts a row here, so the rows behind the newest are read too: 256 of each
+    // chain, or its 400 where the planner sorts them, and all of them through the index.
+    let read = |index: &str| {
+        db.value(&format!(
+            "SELECT COALESCE(sum(idx_tup_read), 0) FROM pg_stat_user_indexes \
+             WHERE schemaname = current_schema() AND indexrelname = '{index}'"
+        ))
+    };
+    let seq_scans = || {
+        db.value(
+            "SELECT seq_tup_read FROM pg_stat_user_tables \
+             WHERE schemaname = current_schema() AND relname = 'checkpoint_deliveries'",
+        )
+    };
+    let scanned = seq_scans();
+    assert!(log.delivered_through().is_err(), "256 rows, none verifies");
+    let asked: Vec<TenantId> = (1..=50).map(|n| t(&format!("t{n}"))).collect();
+    let through = log.delivered_through_each(&asked).unwrap();
+    assert!(through.iter().all(Result::is_err));
+    // A session reports what it read once it is idle for a while.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let (default, tenants) = loop {
+        let now = (
+            read("checkpoint_deliveries_default_idx"),
+            read("checkpoint_deliveries_chain_idx"),
+        );
+        if now.0 >= 256 && now.1 >= 50 * 257 {
+            break now;
+        }
+        assert!(std::time::Instant::now() < deadline, "{now:?}");
+        log.delivered_through_each(&[t("absent")]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
+    assert!(default <= 400 && tenants <= 50 * 401, "{default} {tenants}");
+    assert_eq!(seq_scans(), scanned, "the table was read as a whole");
+}
+
+/// Migration 24 from version 23: the rows stay where they are, the index that named no chain is
+/// gone, and the three new ones are there and valid. The index of the admin records takes the
+/// allowed ones only, whatever their tool: in a sealed chain the tool is a tag.
+#[test]
+fn migration_24_changes_indexes_only() {
+    let Some(base) = base("migration_24_changes_indexes_only") else {
+        return;
+    };
+    let mut config = base.clone();
+    config.schema = fresh("pgv23");
+    let at = PostgresLeaseStore::migrate_to_for_tests(&config, 23).unwrap();
+    assert_eq!(at.version, 23);
+    let s = config.schema.clone();
+    let mut admin_config = base;
+    admin_config.schema = fresh("pgadmin");
+    PostgresLeaseStore::migrate(&admin_config).unwrap();
+    let admin =
+        PostgresLeaseStore::open(&admin_config, &attenuo_audit::postgres::Fence::new()).unwrap();
+    let int = |sql: &str| admin.with_raw_tx(|tx| tx.value_i64(sql)).unwrap();
+    admin
+        .execute_batch(&format!(
+            "ALTER TABLE {s}.checkpoint_deliveries DISABLE TRIGGER USER; \
+             INSERT INTO {s}.checkpoint_deliveries (kind, seq, digest, sink, epoch, node_id, \
+                 kid, signature, delivered_at, chain) VALUES \
+                 ('checkpoint', 1, 'd', 's', 1, 'a', 'k', 'x', now(), NULL), \
+                 ('checkpoint', 1, 'd', 's', 1, 'a', 'k', 'y', now(), 'acme'); \
+             ALTER TABLE {s}.checkpoint_deliveries ENABLE TRIGGER USER; \
+             ALTER TABLE {s}.tenant_audit DISABLE TRIGGER USER; \
+             INSERT INTO {s}.tenant_audit (tenant, seq, prev_hash, entry_hash, record_id, at, \
+                 decision, reason, originating_subject, agents, chain_depth, chain_digest, \
+                 leases, server, tool, arguments_digest, session_id, policy_ids, record_json, \
+                 kind, chain_id, epoch) SELECT 'acme', g, 'p', 'h' || g, 'r' || g, 'at', \
+                 CASE WHEN g = 1 THEN 'deny' ELSE 'allow' END, 'r', 's', '[]', 0, '', '[]', \
+                 'attenuo', CASE WHEN g < 4 THEN 'tenant.retired' ELSE 't1:' || g END, '', NULL, \
+                 '[]', '{{}}', CASE WHEN g = 2 THEN 'tool_call' ELSE 'admin' END, NULL, 1 \
+                 FROM generate_series(1, 6) g; \
+             ALTER TABLE {s}.tenant_audit ENABLE TRIGGER USER;"
+        ))
+        .unwrap();
+    let files = || {
+        ["checkpoint_deliveries", "tenant_audit"]
+            .map(|t| int(&format!("SELECT pg_relation_filenode('{s}.{t}')::bigint")))
+    };
+    let index = |name: &str| {
+        int(&format!(
+            "SELECT count(*) FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid \
+             WHERE c.relnamespace = to_regnamespace('{s}') AND c.relname = '{name}' \
+             AND i.indisvalid"
+        ))
+    };
+    let before = files();
+    assert_eq!(index("checkpoint_deliveries_newest_idx"), 1);
+    let done = PostgresLeaseStore::migrate(&config).unwrap();
+    assert_eq!(
+        (done.version, done.migrated_from),
+        (POSTGRES_SCHEMA_VERSION, Some(23))
+    );
+    assert_eq!(files(), before, "a table was rewritten");
+    assert_eq!(index("checkpoint_deliveries_newest_idx"), 0);
+    for (name, rows) in [
+        ("checkpoint_deliveries_default_idx", 1),
+        ("checkpoint_deliveries_chain_idx", 1),
+        ("tenant_audit_admin_idx", 4),
+    ] {
+        assert_eq!(index(name), 1, "{name}");
+        // The default chain's delivery, the tenant's, and four of the six records.
+        admin
+            .execute_batch(&format!("ANALYZE {s}.tenant_audit"))
+            .unwrap();
+        admin
+            .execute_batch(&format!("ANALYZE {s}.checkpoint_deliveries"))
+            .unwrap();
+        assert_eq!(
+            int(&format!(
+                "SELECT reltuples::bigint FROM pg_class WHERE oid = '{s}.{name}'::regclass"
+            )),
+            rows,
+            "{name}"
+        );
+    }
+    assert_eq!(
+        int(&format!(
+            "SELECT count(*) FROM pg_indexes WHERE schemaname = '{s}' AND indexname = \
+             'tenant_audit_admin_idx' AND indexdef LIKE '%USING btree (tenant, tool, seq) WHERE%'"
+        )),
+        1
+    );
+    crate::drop_schema(&admin, &config);
+    crate::drop_schema(&admin, &admin_config);
+}

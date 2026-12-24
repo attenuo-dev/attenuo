@@ -34,6 +34,8 @@
 //! at its head, and checks every row it answers is a record of the tenant. The export cursors
 //! of a tenant's chain are in `tenant_export_cursor.rs` (plan PR 12).
 
+use std::collections::BTreeMap;
+
 use attenuo_core::{DecisionRecord, TenantId};
 use time::OffsetDateTime;
 
@@ -1172,6 +1174,33 @@ pub(super) fn tenant_entry_at(
     )?
     .map(|r| entry_of(&r))
     .transpose()
+}
+
+/// The entry hash of each row [`tenant_entry_at`] reads, for many chains in one statement: the
+/// row of each tenant of `asked` at the seq beside it, by the tenant it names. A chain with no
+/// such row is not in the answer; a row that does not decode is that chain's own error.
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn tenant_entries_at(
+    tx: &mut Tx<'_>,
+    asked: &[(&TenantId, i64)],
+) -> Result<BTreeMap<String, Result<String, AuditError>>, AuditError> {
+    let (tenants, seqs): (Vec<&str>, Vec<i64>) =
+        asked.iter().map(|(t, seq)| (t.as_str(), *seq)).unzip();
+    tx.query(
+        concat!(
+            "SELECT e.* FROM unnest($1::text[], $2::bigint[]) AS r(t, s) CROSS JOIN LATERAL \
+             (SELECT ",
+            tenant_entry_columns!(),
+            ", tenant FROM tenant_audit WHERE tenant = r.t AND seq = r.s LIMIT 1) e"
+        ),
+        &[&tenants, &seqs],
+    )?
+    .iter()
+    .map(|r| Ok((get(r, 18)?, entry_of(r).map(|e| e.entry_hash))))
+    .collect()
 }
 
 /// Every tenant's chain with its head seq, in tenant order, read under the platform scope (the

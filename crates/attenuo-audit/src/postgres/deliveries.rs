@@ -24,6 +24,8 @@
 //! destination ([`PostgresAudit::with_delivery_sink`]), so a delivery to an old sink does not
 //! count for a new one.
 
+use std::collections::BTreeMap;
+
 use attenuo_core::TenantId;
 use attenuo_token::DetachedSigner;
 
@@ -38,6 +40,13 @@ pub const DELIVERY_CONTEXT: &str = "attenuo-checkpoint-delivery-v1";
 /// Delivery rows of one sink and kind a reader looks at, newest first, at most: rows that do
 /// not verify (a runtime login can insert them) are passed over up to this many.
 pub const DELIVERY_SCAN_MAX: i64 = 256;
+
+/// Chains whose rows one shared read takes, at most
+/// ([`PostgresAudit::delivered_through_each`], [`PostgresAudit::rollback_view_each`]).
+pub const CHAINS_PER_READ: usize = 256;
+
+/// What a shared read found of one chain; the error is of that chain's own read.
+type OfChain<T> = Result<T, AuditError>;
 
 /// What a delivery row says was delivered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -279,6 +288,47 @@ pub(super) fn newest_verified_in(
     }
 }
 
+/// The newest delivery row of `sink` and `kind` of each chain of `tenants`, by the tenant the
+/// row names, whether or not it verifies: one statement, one row for each chain.
+fn newest_of_each(
+    tx: &mut Tx<'_>,
+    tenants: &[&str],
+    sink: &str,
+    kind: DeliveryKind,
+) -> Result<BTreeMap<String, Delivery>, AuditError> {
+    tx.query(
+        concat!(
+            "SELECT d.* FROM unnest($3::text[]) AS c(name) CROSS JOIN LATERAL (",
+            "SELECT kind, seq, digest, sink, kid, signature, epoch, node_id, ",
+            "to_char(delivered_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'), ",
+            "chain FROM checkpoint_deliveries WHERE sink = $1 AND kind = $2 AND chain = c.name ",
+            "ORDER BY seq DESC, id DESC LIMIT 1) d"
+        ),
+        &[&sink, &kind.as_str(), &tenants],
+    )?
+    .iter()
+    .map(|r| {
+        let d = delivery_of(r)?;
+        Ok((d.chain.clone().unwrap_or_default(), d))
+    })
+    .collect()
+}
+
+/// The seq of `newest`, the newest delivery row of the chain `chain`, when that settles what
+/// was delivered: there is none, or it verifies. `None` when it does not verify: a row behind
+/// it may, so the chain's rows are read on their own ([`newest_verified_in`]).
+fn settled(
+    trust: &super::trust::Trust,
+    chain: &ChainRef,
+    newest: Option<&Delivery>,
+) -> Option<Option<u64>> {
+    match newest {
+        None => Some(None),
+        Some(d) if trust.delivery(chain, d) => Some(Some(d.seq)),
+        Some(_) => None,
+    }
+}
+
 /// `limits` with the sink's progress read from the verified delivery rows of `sink` on `tx`,
 /// whichever node wrote them, in place of what the caller's process delivered (plan PR 8).
 /// Unchanged without a sink id or without a sink in `limits`.
@@ -506,6 +556,153 @@ impl PostgresAudit {
                 )
             })
         })
+    }
+
+    /// [`delivered_through_in`](Self::delivered_through_in) of the chain of each of `tenants`,
+    /// in their order: one statement for [`CHAINS_PER_READ`] chains, read under the platform
+    /// scope. The rows of the default chain, and of a chain whose newest row does not verify,
+    /// are read on their own, as [`delivered_through_in`](Self::delivered_through_in) reads
+    /// them, and an error of that read is that chain's alone.
+    ///
+    /// # Errors
+    ///
+    /// A fault of a shared read: it says nothing of any chain.
+    pub fn delivered_through_each(
+        &self,
+        tenants: &[TenantId],
+    ) -> Result<Vec<OfChain<Option<u64>>>, AuditError> {
+        let mut out = Vec::with_capacity(tenants.len());
+        let Some(sink) = self.inner.delivery_sink.clone() else {
+            out.resize_with(tenants.len(), || Ok(None));
+            return Ok(out);
+        };
+        for page in tenants.chunks(CHAINS_PER_READ) {
+            let names: Vec<&str> = page.iter().map(TenantId::as_str).collect();
+            let newest = crate::chain_share::key_step(|| {
+                self.inner.store.platform_snapshot(|tx| {
+                    newest_of_each(tx, &names, &sink, DeliveryKind::Checkpoint)
+                })
+            })?;
+            for t in page {
+                let chain = ChainRef::of(t);
+                // The rows of the default chain name no tenant: the shared read has none of it.
+                let seq = (!t.is_default())
+                    .then(|| settled(&self.inner.trust, &chain, newest.get(t.as_str())))
+                    .flatten();
+                out.push(match seq {
+                    Some(seq) => Ok(seq),
+                    None => self.delivered_through_in(&chain),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// [`rollback_view_in`](Self::rollback_view_in) of the chain of each of `asked` (a tenant
+    /// and the reference seq), in their order: five statements in one snapshot for
+    /// [`CHAINS_PER_READ`] chains, read under the platform scope. Each row is put with its chain
+    /// by the tenant it names, and is judged under that chain's own keys. Some chains are read
+    /// on their own, as [`rollback_view_in`](Self::rollback_view_in) reads them, and an error
+    /// of that read is that chain's alone: one whose newest anchor or newest delivery does not
+    /// verify, one whose row at the reference does not decode, one named twice, and the
+    /// default chain.
+    ///
+    /// # Errors
+    ///
+    /// A fault of a shared read: it says nothing of any chain.
+    pub fn rollback_view_each(
+        &self,
+        asked: &[(TenantId, Option<u64>)],
+    ) -> Result<Vec<OfChain<super::RollbackView>>, AuditError> {
+        let mut out = Vec::with_capacity(asked.len());
+        for page in asked.chunks(CHAINS_PER_READ) {
+            let views = crate::chain_share::key_step(|| {
+                self.inner
+                    .store
+                    .platform_snapshot(|tx| self.views_of_page(tx, page))
+            })?;
+            for ((t, seq), view) in page.iter().zip(views) {
+                out.push(match view {
+                    Some(v) => Ok(v),
+                    None => self.rollback_view_in(&ChainRef::of(t), *seq),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// The views of [`rollback_view_each`](Self::rollback_view_each) for one page, read in
+    /// `tx`, a platform snapshot; `None` for a chain the page's rows do not settle.
+    fn views_of_page(
+        &self,
+        tx: &mut Tx<'_>,
+        page: &[(TenantId, Option<u64>)],
+    ) -> Result<Vec<Option<super::RollbackView>>, AuditError> {
+        let tenants: Vec<&TenantId> = page.iter().map(|(t, _)| t).collect();
+        let names: Vec<&str> = tenants.iter().map(|t| t.as_str()).collect();
+        let heads: BTreeMap<String, (u64, String)> = tx
+            .query(
+                "SELECT tenant, seq, entry_hash FROM tenant_audit_heads WHERE tenant = ANY($1)",
+                &[&names],
+            )?
+            .iter()
+            .map(|r| Ok((get(r, 0)?, (seq_of(get(r, 1)?)?, get(r, 2)?))))
+            .collect::<Result<_, AuditError>>()?;
+        // A seq past `bigint` is on no row.
+        let at: Vec<(&TenantId, i64)> = page
+            .iter()
+            .filter_map(|(t, seq)| Some((t, i64::try_from((*seq)?).ok()?)))
+            .collect();
+        let entries = super::tenant_chain::tenant_entries_at(tx, &at)?;
+        // The keys of each chain once: a reload in between judges no chain by two sets of them.
+        let trusts: Vec<_> = tenants.iter().map(|t| self.inner.trust_of(t)).collect();
+        let trust_of: BTreeMap<&str, _> = names.iter().copied().zip(&trusts).collect();
+        let mut checkpoints = super::trust::tenant_checkpoint_rows_at(tx, &at, &trust_of)?;
+        let mut anchors = super::trust::tenant_newest_anchors(tx, &tenants)?;
+        let deliveries = match &self.inner.delivery_sink {
+            Some(sink) => newest_of_each(tx, &names, sink, DeliveryKind::Checkpoint)?,
+            None => BTreeMap::new(),
+        };
+        let mut named = BTreeMap::new();
+        for name in &names {
+            *named.entry(*name).or_insert(0_usize) += 1;
+        }
+        Ok(page
+            .iter()
+            .zip(&trusts)
+            .map(|((t, _), trust)| {
+                let (name, chain) = (t.as_str(), ChainRef::of(t));
+                if t.is_default() || named.get(name) != Some(&1) {
+                    return None;
+                }
+                let entry_at_reference = match entries.get(name) {
+                    None => None,
+                    Some(Ok(hash)) => Some(hash.clone()),
+                    Some(Err(_)) => return None,
+                };
+                let delivered_seq = settled(&self.inner.trust, &chain, deliveries.get(name))?;
+                let anchor = match anchors.remove(name) {
+                    None => None,
+                    Some(a) if trust.tenant_anchor(&chain, &a.anchor) => {
+                        Some((a.anchor.through_seq, a.anchor.through_hash))
+                    }
+                    Some(_) => return None,
+                };
+                let (head_seq, head_hash) = heads
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| (0, chain.genesis_hash()));
+                Some(super::RollbackView {
+                    head_seq,
+                    head_hash,
+                    entry_at_reference,
+                    checkpoint_at_reference: checkpoints.remove(name),
+                    anchor,
+                    delivered_seq,
+                    export_cursor_seq: None,
+                })
+            })
+            .collect())
     }
 
     /// [`rollback_view`](Self::rollback_view) of the chain `chain`: for a tenant's chain, its

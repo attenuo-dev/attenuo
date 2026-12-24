@@ -2463,6 +2463,16 @@ impl Metrics {
         );
         let n = counters.map_or(0, |c| c.rollback_unjudged.load(Ordering::Relaxed));
         let _ = writeln!(out, "{PREFIX}_cluster_rollback_unjudged_total {n}");
+        header_lines(
+            out,
+            "cluster_rollback_late_total",
+            "Chains of tenants and of the platform that the sink did not answer for in the time \
+             a full rollback check has for it (Postgres), counted once per chain and read: they \
+             were not compared with what the sink holds. Always 0 on SQLite.",
+            "counter",
+        );
+        let n = counters.map_or(0, |c| c.rollback_late.load(Ordering::Relaxed));
+        let _ = writeln!(out, "{PREFIX}_cluster_rollback_late_total {n}");
         for (name, help, read) in [
             (
                 "cluster_replication_refused",
