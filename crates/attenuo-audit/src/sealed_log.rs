@@ -17,14 +17,20 @@
 //!    the server and the tool in the clear. Nothing else.
 //!
 //! [`clear_after_sealed`] decides it by making the record again from its free members and
-//! comparing the two whole, so a member outside the form is found whichever it is. The rule
-//! looks at the entries only: no position is stored, so nothing in the database can move it.
+//! comparing the two whole, so a member outside the form is found whichever it is. In a chain that
+//! was not imported the rule looks at the entries only: no position is stored that could move it.
 //!
 //! A chain of the imported form ([`crate::chain::ChainMeta`]) is two logs in one: the source's,
 //! below its `v2_from_seq`, and the tenant's own. The source's encryption says nothing of the
 //! tenant's, so there the rule starts again, and only at the entry the tenant's own section starts
 //! with: its `tenant.import` record. Such a record at any other seq, and any other record at that
 //! seq, is judged as every entry is.
+//!
+//! That position is stored, in `chain_meta` and in the header of an export, and nothing signs it.
+//! The entries tie it down: every one below it names no tenant and every one from it on names the
+//! chain's, which a walk of the whole chain checks, and the one at it is the import record. The
+//! signer walks the new entries only, so it asks for the entry before that record too
+//! ([`crate::opening`]).
 
 use attenuo_core::digest::sha256_json;
 use attenuo_core::{AgentId, Decision, DecisionRecord, EncryptionInfo, LeaseId, RecordKind};

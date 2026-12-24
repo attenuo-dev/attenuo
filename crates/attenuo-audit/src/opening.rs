@@ -380,9 +380,9 @@ fn source_section(tx: &mut dyn OpenTx, chain: &ChainRef, through: u64) -> Result
     })
 }
 
-/// Whether the chain of `tx` is sealed at `seq`, where its entry has the hash `hash`: that entry or one
-/// before it is one that [`ends_clear_records`]. It looks back to the newest entry that tells: such
-/// a one, or a clear one that none can come before ([`clear_after_sealed`]). So it reads no more
+/// Whether the chain of `tx` is sealed at `seq`, where its entry has the hash `hash`: that entry or
+/// one before it is one that [`ends_clear_records`]. It looks back to the newest entry that tells:
+/// such a one, or a clear one that none can come before ([`clear_after_sealed`]). So it reads no more
 /// than the clear entries since, however long the chain is, and does not ask the store's reader
 /// version, which a changed file can lower. Where an entry is missing, or does not decode, hash or
 /// link, the entries tell nothing: then every row that is left is searched ([`sealed_row`]).
