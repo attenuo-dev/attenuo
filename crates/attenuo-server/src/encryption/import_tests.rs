@@ -276,6 +276,8 @@ where
 struct Encrypted {
     path: PathBuf,
     key: PathBuf,
+    /// Where the key file was moved to between the two processes: some rows name this path.
+    moved: PathBuf,
     issuer: Issuer,
     entries: Vec<AuditEntry>,
     opened: Vec<(u64, bool, DecisionRecord)>,
@@ -300,10 +302,13 @@ impl Encrypted {
 /// Two processes one after the other, each with a data key of its own: records and values
 /// sealed under both, one index key, the first data key retired, and a spare nobody used. The
 /// log is pruned past the first key records, so the retained ones are those the prune wrote
-/// again.
+/// again. The key file has another path from the second process on, as after a move of it, so
+/// the rows name two references of one KEK.
 fn encrypted_store(dir: &Path) -> Encrypted {
     let (path, key) = (dir.join("source.sqlite"), dir.join("kek"));
+    let moved = dir.join("moved-kek");
     write_key(&key, 7);
+    write_key(&moved, 7);
     let issuer = issuer();
     drop(SqliteAudit::open(&path).unwrap());
     raw(
@@ -321,11 +326,11 @@ fn encrypted_store(dir: &Path) -> Encrypted {
     let old = first.rings.ring.active_dek().unwrap();
     drop(first);
 
-    let second = Process::start("node-a", &path, &key, &issuer);
+    let second = Process::start("node-a", &path, &moved, &issuer);
     second.append();
     write_values(&second.store, 2);
     // A process that stopped before it sealed anything: its spare has no record.
-    let idle = Process::start("node-b", &path, &key, &issuer);
+    let idle = Process::start("node-b", &path, &moved, &issuer);
     assert!(idle.rings.ring.maintain().unwrap().spare_made);
     drop(idle);
     let now = OffsetDateTime::now_utc();
@@ -350,8 +355,13 @@ fn encrypted_store(dir: &Path) -> Encrypted {
         rows: second.rows.key_rows(&default_tenant()).unwrap(),
         path,
         key,
+        moved,
         issuer,
     };
+    for path in [&source.key, &source.moved] {
+        let reference = path.display().to_string();
+        assert!(source.rows.iter().any(|r| r.kek_ref == reference));
+    }
     assert_eq!(source.entries[0].seq, through + 1, "the log is pruned");
     let tools = |tool: &str| {
         let is = |e: &&AuditEntry| !e.is_sealed() && e.record.tool == tool;
@@ -471,7 +481,8 @@ fn with_key(key: &Path) -> Option<Arc<dyn KeyCheck>> {
 }
 
 /// The copy is the source's entries, values and key rows, and a server with the same KEK opens
-/// all of them on Postgres, and goes on sealing there.
+/// all of them on Postgres, and goes on sealing there. The target has the KEK at a third path:
+/// the reference of a row is a name, and the KEK that unwraps the key is the right one.
 #[test]
 fn an_encrypted_store_goes_over_and_opens_with_the_same_kek() {
     let Some(target) = Target::new("an_encrypted_store_goes_over_and_opens_with_the_same_kek")
@@ -480,12 +491,21 @@ fn an_encrypted_store_goes_over_and_opens_with_the_same_kek() {
     };
     let dir = tempfile::tempdir().unwrap();
     let source = encrypted_store(dir.path());
+    let here = dir.path().join("target-kek");
+    write_key(&here, 7);
 
+    // The key at either path the rows name passes too.
+    for key in [&source.key, &source.moved] {
+        let dry = sealed_build().dry_run(true);
+        target
+            .import(&source.path, &source.issuer, with_key(key), dry)
+            .unwrap_or_else(|e| panic!("{}: {e}", key.display()));
+    }
     let dry = target
         .import(
             &source.path,
             &source.issuer,
-            with_key(&source.key),
+            with_key(&here),
             sealed_build().dry_run(true),
         )
         .expect("a dry run");
@@ -494,7 +514,7 @@ fn an_encrypted_store_goes_over_and_opens_with_the_same_kek() {
         .import(
             &source.path,
             &source.issuer,
-            with_key(&source.key),
+            with_key(&here),
             sealed_build().batch_rows(2),
         )
         .expect("the import");
@@ -517,7 +537,7 @@ fn an_encrypted_store_goes_over_and_opens_with_the_same_kek() {
     let log = Arc::new(log.with_checkpointing(source.issuer.detached_signer(), 0));
     let rows = Arc::new(PostgresLeaseStore::open(&target.config, &fence).unwrap());
     let of: Arc<dyn ChainKeyRecords> = log.clone();
-    let rings = Rings::new("node-a", Arc::downgrade(&of), rows.clone(), &source.key);
+    let rings = Rings::new("node-a", Arc::downgrade(&of), rows.clone(), &here);
     log.set_record_sealing(rings.clone()).unwrap();
     let store = PostgresLeaseStore::open(&target.config, &fence).unwrap();
     let store = store.with_value_sealing(rings.clone());
@@ -584,23 +604,31 @@ fn a_source_whose_keys_the_target_cannot_use_is_refused_before_a_write() {
         "encryption_not_configured",
         &["[encryption]"],
     );
-    // A key file at another path is another KEK, whatever it holds.
+    let one_reference = |name: &str, backend: &str, reference: &str| {
+        let sql = format!(
+            "UPDATE encryption_keys SET kek_backend = '{backend}', kek_ref = '{reference}'"
+        );
+        changed(&source, name, &sql)
+    };
+    let of_key = one_reference("one.sqlite", "file", &source.key.display().to_string());
+    // Another key at another path: the answer names both.
     let elsewhere = dir.path().join("elsewhere");
-    write_key(&elsewhere, 7);
+    write_key(&elsewhere, 8);
     let other_ref = || with_key(&elsewhere);
-    check(
-        &source.path,
-        &other_ref,
-        "kek_mismatch",
-        &["tenant default", "elsewhere"],
-    );
+    let both = [
+        "tenant default",
+        &format!("`{}`", source.key.display()),
+        &format!("`{}`", elsewhere.display()),
+        "(`unwrap_refused`)",
+    ];
+    check(&of_key, &other_ref, "kek_mismatch", &both);
     // Another key in the file at the same path.
     write_key(&source.key, 8);
     check(
-        &source.path,
+        &of_key,
         &good,
         "key_not_unwrapped",
-        &["tenant default"],
+        &["tenant default", "(`unwrap_refused`)"],
     );
     write_key(&source.key, 7);
     // A key service that does not answer.
@@ -609,16 +637,16 @@ fn a_source_whose_keys_the_target_cannot_use_is_refused_before_a_write() {
         kek.fail_all(Some(WrapErrorKind::Timeout));
         Some(Arc::new(KekCheck::new(Arc::new(kek))))
     };
-    let of_fake = changed(&source, "fake.sqlite", {
-        let kek = Kek::default();
+    let of_fake = {
         use attenuo_kms::KeyWrapper as _;
-        &format!(
-            "UPDATE encryption_keys SET kek_backend = '{}', kek_ref = '{}'",
-            kek.backend(),
-            kek.key_ref()
-        )
-    });
-    check(&of_fake, &down, "kek_unavailable", &["tenant default"]);
+        let kek = Kek::default();
+        one_reference("fake.sqlite", kek.backend(), kek.key_ref())
+    };
+    let words = ["tenant default", "(`timeout`)", "0 of "];
+    check(&of_fake, &down, "kek_unavailable", &words);
+    // Rows of another backend.
+    let words = ["backend `fake`", "backend `file`", "(`other_backend`)"];
+    check(&of_fake, &good, "kek_mismatch", &words);
 
     let used = source.rows_of(KeyRowPurpose::Dek, true);
     let index = source.rows_of(KeyRowPurpose::Index, true)[0];
@@ -648,7 +676,11 @@ fn a_source_whose_keys_the_target_cannot_use_is_refused_before_a_write() {
     let forged = another_key(&source.key, &one.id);
     good()
         .unwrap()
-        .check(&default_tenant(), &forged)
+        .check(
+            &default_tenant(),
+            &forged,
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
+        )
         .expect("the row alone is right");
     let sql = set(
         one,
@@ -666,7 +698,11 @@ fn a_source_whose_keys_the_target_cannot_use_is_refused_before_a_write() {
         &[&one.id, "record in the audit chain"],
     );
     // A spare whose wrapped key was changed: nothing in the chain names it, the KEK does.
-    let sql = set(spare, "wrapped = zeroblob(60)".into());
+    let cut = format!(
+        "wrapped = zeroblob(60), kek_ref = '{}'",
+        source.key.display()
+    );
+    let sql = set(spare, cut);
     let path = changed(&source, "wrapped.sqlite", &sql);
     check(&path, &good, "key_not_unwrapped", &[&spare.id]);
 
@@ -708,6 +744,21 @@ fn a_source_whose_keys_the_target_cannot_use_is_refused_before_a_write() {
         "bad_value",
         &["hop_limits", "broken envelope"],
     );
+    // The source has all its values sealed. A clear one among them, and a tag column that does
+    // not fit its carrier: the server refuses each at its next read of the row.
+    let clear = "UPDATE hop_limits SET limits = '[]'";
+    let hash = "UPDATE approvals SET call_hash = 'hash-1'";
+    let subject = "UPDATE lease_subjects SET subject = 'alice-1'";
+    let null = "UPDATE lease_subjects SET issuer = NULL";
+    for (sql, words) in [
+        (clear, ["hop_limits.limits", "a clear value"]),
+        (hash, ["approvals.call_hash", "no tag"]),
+        (subject, ["lease_subjects.subject", "no tag"]),
+        (null, ["lease_subjects.issuer", "a clear value"]),
+    ] {
+        let path = changed(&source, "form.sqlite", sql);
+        check(&path, &good, "bad_value", &words);
+    }
     // Rows no store writes, which Postgres would refuse halfway through the copy.
     for (what, words) in [
         ("created_at = '2026-12-23T10:00:00+16:00'", "time"),
@@ -822,4 +873,19 @@ fn a_clear_store_stays_clear_beside_an_encryption_section() {
     assert_eq!(with.tables, without.tables);
     let encryption = |t: &attenuo_audit::postgres::TableDigest| t.table.starts_with("encryption");
     assert!(!without.tables.iter().any(encryption));
+
+    // A forget marker is no key: beside it everything is as clear as before.
+    raw(
+        &path,
+        "INSERT INTO encryption_forget (tenant, generation) VALUES ('gone', 1)",
+    );
+    let Some(target) = Target::new(test) else {
+        return;
+    };
+    let options = sealed_build().dry_run(true);
+    let marked = target
+        .import(&path, &issuer, with_key(&key), options)
+        .unwrap();
+    assert!(marked.tables.iter().any(encryption));
+    assert_eq!(marked.not_copied, with.not_copied);
 }

@@ -5,19 +5,21 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use attenuo_audit::postgres::{
     import_sqlite, lead_for_tests, ChainKeys, ImportError, ImportOptions, ImportReport, ImportStep,
 };
 use attenuo_audit::record_seal::testing::TestRecordSealing;
 use attenuo_audit::record_seal::ChainKeyRecords;
-use attenuo_audit::sealed_log::key_record;
+use attenuo_audit::seal::{Cell, KeyPart};
+use attenuo_audit::sealed_log::{key_record, DEK_CREATED_TOOL};
 use attenuo_audit::{
     AuditChainsIn, AuditEntry, AuditLog, AuditSink, ChainOptions, KeyCheck, KeyRefusal, KeyRow,
     KeyRowsIn, PostgresAudit, PostgresConfig, PostgresLeaseStore, SetValuesSealed, SqliteAudit,
     SqliteLeaseStore, SEALED_READER_VERSION,
 };
-use attenuo_core::{EncryptionInfo, TenantId};
+use attenuo_core::{Decision, EncryptionInfo, RecordKind, TenantId};
 
 use crate::audit::{keys, now};
 use crate::common::record;
@@ -29,16 +31,20 @@ use crate::tenant_import::checkpoint_wal;
 #[derive(Default)]
 struct Asked {
     of: Mutex<Vec<String>>,
+    deadlines: Mutex<Vec<Instant>>,
     refuse: Option<&'static str>,
 }
 
 impl KeyCheck for Asked {
-    fn check(&self, tenant: &TenantId, row: &KeyRow) -> Result<(), KeyRefusal> {
+    fn check(&self, tenant: &TenantId, row: &KeyRow, deadline: Instant) -> Result<(), KeyRefusal> {
+        self.deadlines.lock().unwrap().push(deadline);
         let key = format!("{tenant}/{}", row.id);
         let refuse = self.refuse == Some(key.as_str());
         self.of.lock().unwrap().push(key);
         if refuse {
-            Err(KeyRefusal::NotUnwrapped)
+            Err(KeyRefusal::NotUnwrapped {
+                cause: "key_disabled",
+            })
         } else {
             Ok(())
         }
@@ -59,6 +65,11 @@ struct Sealed {
 }
 
 fn sealed_store(dir: tempfile::TempDir) -> Sealed {
+    sealed_store_after(dir, |_| ())
+}
+
+/// [`sealed_store`], with what `before` does to the log while it is clear.
+fn sealed_store_after(dir: tempfile::TempDir, before: impl Fn(&SqliteAudit)) -> Sealed {
     let k = Keys::new();
     let clear = enabled_store(dir.path(), &k);
     // Without the triggers a file keeps to: a forget marker past 1 is what a second shred
@@ -73,6 +84,7 @@ fn sealed_store(dir: tempfile::TempDir) -> Sealed {
     let log = SqliteAudit::open(&path)
         .unwrap()
         .with_checkpointing(k.default.detached_signer(), 0);
+    before(&log);
     let log = Arc::new(log);
     log.chain_set_signer(&acme(), Some(k.acme.detached_signer()))
         .unwrap();
@@ -157,14 +169,26 @@ fn copy_every_tenant(test: &str, role: Option<&str>) {
     let mut login = target.config.clone();
     login.session_role = role.map(str::to_owned);
     let kek = Arc::new(Asked::default());
+    let (told, asked) = (Arc::new(Mutex::new(Vec::new())), kek.clone());
+    let lines = told.clone();
+    let options = ImportOptions::default()
+        .batch_rows(4)
+        .on_notice(move |line| {
+            assert!(asked.of.lock().unwrap().is_empty(), "told after a call");
+            lines.lock().unwrap().push(line.to_owned());
+        });
+    let start = Instant::now();
     let report = source
-        .import(
-            &source.path,
-            &login,
-            kek.clone(),
-            ImportOptions::default().batch_rows(4),
-        )
+        .import(&source.path, &login, kek.clone(), options)
         .expect("the import");
+    let told = told.lock().unwrap();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("keys: 4, at most 11 minutes"), "{told:?}");
+    // One deadline for all calls: ten minutes, and little more for so few keys.
+    let deadlines = kek.deadlines.lock().unwrap();
+    assert!(deadlines.iter().all(|d| *d == deadlines[0]));
+    let within = deadlines[0] - start;
+    assert!((600..660).contains(&within.as_secs()), "{within:?}");
     assert_eq!(
         *kek.of.lock().unwrap(),
         ["acme/dek-1", "acme/ix-1", "default/dek-1", "default/ix-1"]
@@ -236,9 +260,12 @@ fn a_tenants_keys_are_checked_against_its_own_chain() {
     let good = || Arc::new(Asked::default());
     let try_copy = |sql: &str, code: &str| -> String {
         let path = changed(&source.path, "changed.db", sql);
-        let r = source.import(&path, &target.config, good(), ImportOptions::default());
+        let kek = good();
+        let r = source.import(&path, &target.config, kek.clone(), ImportOptions::default());
         let why = refused(r, code);
         assert_eq!((target.marker().as_str(), target.rows()), ("none", 0));
+        // A file refused for what it holds costs the key service nothing.
+        assert!(kek.of.lock().unwrap().is_empty(), "{why}");
         why
     };
     // The rows of `acme` are gone, and the default tenant's, under the same ids, are there.
@@ -318,7 +345,114 @@ fn a_tenants_keys_are_checked_against_its_own_chain() {
     );
     let why = refused(r, "key_not_unwrapped");
     assert!(why.contains("index key `ix-1` of tenant acme"), "{why}");
+    assert!(why.contains("(`key_disabled`)"), "{why}");
     assert_eq!(target.marker(), "none");
+}
+
+/// The sealed values of a tenant other than the default are looked at, under its own keys and
+/// its own `values_sealed_at`; and arguments that a caller made look like an envelope, beside a
+/// call hash in the clear, are content that names no key.
+#[test]
+fn the_values_of_every_tenant_are_looked_at() {
+    let Some((config, _, dir)) = setup("the_values_of_every_tenant_are_looked_at") else {
+        return;
+    };
+    let source = sealed_store(dir);
+    let target = Target::new(&config);
+    let row_key = [KeyPart::Text("lease-a")];
+    let cell = Cell {
+        tenant: "acme",
+        table: "hop_limits",
+        column: "limits",
+        row_key: &row_key,
+    };
+    let keys = source.sealing.sealer(&acme()).keys();
+    let envelope = keys.dek.seal_value(&cell, b"[]").unwrap().to_json();
+    let of_no_row = envelope.replace("dek-1", "dek-9");
+    assert_ne!(envelope, of_no_row);
+    let try_copy = |sql: &str| {
+        let path = changed(&source.path, "values.db", sql);
+        let kek = Arc::new(Asked::default());
+        let dry = ImportOptions::default().dry_run(true);
+        let r = source.import(&path, &target.config, kek, dry);
+        assert_eq!((target.marker().as_str(), target.rows()), ("none", 0));
+        r
+    };
+    let limits = |text: &str| {
+        format!(
+            "INSERT INTO hop_limits (lease, limits, tenant) VALUES ('lease-a', '{text}', 'acme');"
+        )
+    };
+    try_copy(&limits(&envelope)).expect("a value under a key of its tenant");
+    let why = refused(try_copy(&limits(&of_no_row)), "key_row_missing");
+    assert!(why.contains("hop_limits.limits"), "{why}");
+    assert!(why.contains("`dek-9` of tenant acme"), "{why}");
+    try_copy(&limits("[]")).expect("clear rows are still read");
+    let all_sealed = "UPDATE encryption_state SET values_sealed_at = '2026-01-01T00:00:00Z' \
+                      WHERE tenant = 'acme';";
+    let why = refused(
+        try_copy(&format!("{all_sealed} {}", limits("[]"))),
+        "bad_value",
+    );
+    assert!(
+        why.contains("hop_limits") && why.contains("\"acme\""),
+        "{why}"
+    );
+    assert!(
+        why.contains("a clear value where every value is sealed"),
+        "{why}"
+    );
+    try_copy(&format!("{all_sealed} {}", limits(&envelope))).expect("every value is sealed");
+
+    let arguments = format!("UPDATE approvals SET arguments = '{of_no_row}'");
+    let report = try_copy(&arguments).expect("a caller's arguments");
+    let approvals = report.tables.iter().find(|t| t.table == "approvals");
+    assert!(approvals.unwrap().rows > 0, "there is an approval");
+    let tag = format!("t1:{}", "0".repeat(32));
+    let why = refused(
+        try_copy(&format!("{arguments}, call_hash = '{tag}'")),
+        "key_row_missing",
+    );
+    assert!(why.contains("approvals.arguments"), "{why}");
+}
+
+/// A server finds no key at all in a chain with a clear admin entry that has a key record's tool
+/// and is no key record, so a store with such a chain is refused.
+#[test]
+fn an_entry_that_only_looks_like_a_key_record_is_refused() {
+    let test = "an_entry_that_only_looks_like_a_key_record_is_refused";
+    let Some((config, _, dir)) = setup(test) else {
+        return;
+    };
+    let source = sealed_store_after(dir, |log| {
+        let mut r = record(700);
+        r.kind = RecordKind::Admin;
+        r.decision = Decision::Allow;
+        r.tool = DEK_CREATED_TOOL.into();
+        r.chain_id = None;
+        let plain = ChainOptions {
+            slack: false,
+            synced: false,
+        };
+        log.chain_append(&acme(), r, plain).unwrap();
+    });
+    let rows = SqliteAudit::open(&source.path).unwrap();
+    let server = ChainKeyRecords::key_records(&rows, &acme(), DEK_CREATED_TOOL);
+    assert!(server.is_err(), "a server finds its keys");
+    drop(rows);
+    let target = Target::new(&config);
+    let kek = Arc::new(Asked::default());
+    let r = source.import(
+        &source.path,
+        &target.config,
+        kek.clone(),
+        ImportOptions::default(),
+    );
+    let why = refused(r, "bad_value");
+    assert!(why.contains("the audit chain of tenant acme"), "{why}");
+    assert!(why.contains("is no key record"), "{why}");
+    assert_eq!((target.marker().as_str(), target.rows()), ("none", 0));
+    assert!(kek.of.lock().unwrap().is_empty());
 }
 
 /// Each table of the keys is digested on both sides: a row another connection commits into it
@@ -402,6 +536,7 @@ fn a_store_without_keys_is_copied_as_before() {
     let path = populated(dir.path(), &issuer, 40, 20);
     let copy = |options: ImportOptions| {
         let target = Target::new(&config);
+        let options = options.on_notice(|line| panic!("told: {line}"));
         let report = import_sqlite(&path, &target.config, &keys(&issuer), options).unwrap();
         let mut report = serde_json::to_value(&report).unwrap();
         report["schema"] = "".into();
@@ -430,6 +565,7 @@ fn a_store_without_keys_is_copied_as_before() {
             "dpop_max_iat",
             "dry_run",
             "head",
+            "import_markers",
             "leases",
             "markers",
             "not_copied",

@@ -19,6 +19,20 @@
 //!    `key_not_unwrapped`, `key_commitment_mismatch`, `kek_unavailable`). With no `[encryption]`
 //!    in the target's config the source is refused (`encryption_not_configured`).
 //!
+//! Check 2 reads every stored value, and refuses (`bad_value`) one that a server would refuse
+//! whatever its keys are, by the reader's own code (`value_seal::data_keys_of_row`): a broken
+//! envelope, a clear value where every value is sealed, a tag that does not fit its carrier. A
+//! clear entry of the chain that names a key record's tool and is no key record is refused too:
+//! a server finds no key of that purpose in such a chain.
+//!
+//! **What is held while the key service is asked** (check 4, the last one). Nothing of the
+//! target: it is not connected to yet. Of the source, its read snapshot and the single-writer
+//! fence ([`Source`]), so that what was checked is what is copied: until the import ends no
+//! server starts on the file. No statement is open: the key rows are in memory before the first
+//! call, at most [`MAX_KEY_BYTES`] of them. The calls are made one after another and have one
+//! deadline together ([`budget`]), since a service that takes seconds for each of a thousand
+//! keys answers every one in time and would keep the old server down for hours.
+//!
 //! Point 3 and point 4 are both needed. A key row is hashed into no chain, so who can write the
 //! file and use the KEK can put another key there, with its own right commitment: only the
 //! chain's record tells.
@@ -50,9 +64,9 @@
 //! shred if it went back.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use attenuo_core::{EncryptionInfo, TenantId};
+use attenuo_core::{DecisionRecord, EncryptionInfo, RecordKind, TenantId};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
@@ -62,7 +76,7 @@ use super::{copy_table, insert_sql, with_trigger_off, Batch, GuardOff};
 use crate::error::AuditError;
 use crate::key_check::{KeyCheck, KeyRefusal};
 use crate::key_rows::{KeyRow, KeyRowPurpose, KeyRowState};
-use crate::sealed_log::DEK_CREATED_TOOL;
+use crate::sealed_log::{DEK_CREATED_TOOL, KEY_RECORD_TOOLS};
 use crate::sqlite::import_source::{key_tenant, Source};
 use crate::store_copy::digest::{Digester, TableDigest, Value};
 use crate::store_copy::{refuse, ImportError, TableSpec, ENCRYPTION_SPECS, TABLES};
@@ -70,6 +84,24 @@ use crate::store_copy::{refuse, ImportError, TableSpec, ENCRYPTION_SPECS, TABLES
 const KEYS: &TableSpec = &ENCRYPTION_SPECS[0];
 const STATE: &TableSpec = &ENCRYPTION_SPECS[1];
 const FORGET: &TableSpec = &ENCRYPTION_SPECS[2];
+
+/// The key rows the import takes, in bytes of memory: a row has a bounded size
+/// ([`KeyRow::check`]) and their number has none. Some 250,000 rows of the usual size, about
+/// 30 years of one tenant whose data key is replaced every hour.
+const MAX_KEY_BYTES: usize = 256 * 1024 * 1024;
+
+/// What a key row takes in memory beside its values, about.
+const ROW_BYTES: usize = 512;
+
+/// The time that checking `keys` keys with the key service may take: 10 minutes, long enough
+/// for a service that is away for a moment or slow for a few keys, and 100 ms more for each key.
+/// A service in order answers in a few milliseconds, and in less than those 100 ms from another
+/// region, so a store is not refused for having many keys. A service on average slower than that
+/// ends the check.
+fn budget(keys: usize) -> Duration {
+    let each = Duration::from_millis(100);
+    Duration::from_secs(600) + each.saturating_mul(u32::try_from(keys).unwrap_or(u32::MAX))
+}
 
 /// The keys of one tenant, by id.
 #[derive(Default)]
@@ -177,10 +209,23 @@ fn key_row(values: &[Value]) -> Result<(TenantId, KeyRow), ImportError> {
     Ok((tenant, row))
 }
 
+/// How many keys the source has.
+pub(super) fn count(source: &Source) -> Result<u64, ImportError> {
+    if source.encryption_rows {
+        source.count(KEYS)
+    } else {
+        Ok(0)
+    }
+}
+
 /// The keys of the source, against its own chains and values and against the target's KEK
-/// (module docs). Called before the target is connected to. The source's snapshot stays open
-/// meanwhile; the file is a stopped server's, so nobody waits for it.
-pub(super) fn check(source: &Source, kek: Option<&dyn KeyCheck>) -> Result<(), ImportError> {
+/// (module docs). Called before the target is connected to. `notice` gets the line for the
+/// operator before the first key is asked for.
+pub(super) fn check(
+    source: &Source,
+    kek: Option<&dyn KeyCheck>,
+    notice: &dyn Fn(&str),
+) -> Result<(), ImportError> {
     if !source.is_encrypted() {
         return Ok(());
     }
@@ -192,7 +237,7 @@ pub(super) fn check(source: &Source, kek: Option<&dyn KeyCheck>) -> Result<(), I
              with the KEK that the file's keys are wrapped under",
         ));
     }
-    let mut keys = rows_of(source)?;
+    let (mut keys, rows) = rows_of(source, MAX_KEY_BYTES)?;
     records_of(source, None, source.floor, &mut keys)?;
     for c in &source.chains {
         records_of(source, Some(c.tenant.as_str()), c.floor, &mut keys)?;
@@ -202,37 +247,96 @@ pub(super) fn check(source: &Source, kek: Option<&dyn KeyCheck>) -> Result<(), I
         agree(tenant, k)?;
     }
     // Last, the KEK: a file that is refused for what it holds costs the key service nothing.
-    let Some(kek) = kek else {
-        return Ok(());
-    };
-    source.rows(KEYS, |values| {
-        let (tenant, row) = key_row(&values)?;
-        kek.check(&tenant, &row).map_err(|e| {
-            let code = match e {
-                KeyRefusal::OtherKek { .. } => "kek_mismatch",
-                KeyRefusal::NotUnwrapped => "key_not_unwrapped",
-                KeyRefusal::OtherKey => "key_commitment_mismatch",
-                KeyRefusal::Unavailable => "kek_unavailable",
-            };
-            refuse(
-                code,
-                format!(
-                    "the {} `{}` of tenant {tenant} {e}",
-                    name_of(row.purpose),
-                    row.id
-                ),
-            )
-        })
-    })
+    match kek {
+        Some(kek) if !rows.is_empty() => ask(kek, &rows, budget(rows.len()), notice),
+        _ => Ok(()),
+    }
 }
 
-/// The rows of the three tables, each checked.
-fn rows_of(source: &Source) -> Result<ByTenant, ImportError> {
+/// Check 4 of the module docs, for all of `rows` within `budget`. It has no part of the source:
+/// no statement of it can be open meanwhile.
+fn ask(
+    kek: &dyn KeyCheck,
+    rows: &[(TenantId, KeyRow)],
+    budget: Duration,
+    notice: &dyn Fn(&str),
+) -> Result<(), ImportError> {
+    let of = rows.len();
+    notice(&format!(
+        "checking the source's encryption keys with the target's key service (keys: {of}, at \
+         most {} minutes); nothing is written before that, and no server can start on the source \
+         until the import ends",
+        budget.as_millis().div_ceil(60_000)
+    ));
+    let deadline = Instant::now() + budget;
+    let slow = |done: usize| {
+        refuse(
+            "kek_unavailable",
+            format!(
+                "the target's key service is slow: {done} of {of} keys were checked in the {} \
+                 seconds the check has; import again when it answers faster",
+                budget.as_secs()
+            ),
+        )
+    };
+    for (done, (tenant, row)) in rows.iter().enumerate() {
+        if Instant::now() >= deadline {
+            return Err(slow(done));
+        }
+        let Err(e) = kek.check(tenant, row, deadline) else {
+            continue;
+        };
+        let (code, more) = match e {
+            KeyRefusal::OtherKek { .. } => ("kek_mismatch", String::new()),
+            KeyRefusal::NotUnwrapped { .. } => ("key_not_unwrapped", String::new()),
+            KeyRefusal::OtherKey => ("key_commitment_mismatch", String::new()),
+            // The call was cut short by the end of the whole check, not by its own.
+            KeyRefusal::Unavailable { .. } if Instant::now() >= deadline => {
+                return Err(slow(done));
+            }
+            KeyRefusal::Unavailable { .. } => (
+                "kek_unavailable",
+                format!("; {done} of {of} keys were checked"),
+            ),
+        };
+        return Err(refuse(
+            code,
+            format!(
+                "the {} `{}` of tenant {tenant} {e}{more}",
+                name_of(row.purpose),
+                row.id
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The rows of the three tables, each checked, and the key rows, `most` bytes of them at most.
+#[allow(clippy::type_complexity)]
+fn rows_of(
+    source: &Source,
+    most: usize,
+) -> Result<(ByTenant, Vec<(TenantId, KeyRow)>), ImportError> {
     let mut keys = ByTenant::new();
+    let (mut rows, mut bytes) = (Vec::new(), 0);
     source.rows(KEYS, |values| {
+        bytes += ROW_BYTES + values.iter().map(Value::size).sum::<usize>();
+        if bytes > most {
+            return Err(refuse(
+                "too_many_keys",
+                format!(
+                    "table {} holds more than the {most} bytes of keys this import checks: more \
+                     than {} rows",
+                    KEYS.name,
+                    rows.len()
+                ),
+            ));
+        }
         let (tenant, row) = key_row(&values)?;
         let of = keys.entry(tenant.as_str().to_owned()).or_default();
-        of.rows.insert(row.id, (row.purpose, row.commitment));
+        of.rows
+            .insert(row.id.clone(), (row.purpose, row.commitment.clone()));
+        rows.push((tenant, row));
         Ok(())
     })?;
     source.rows(STATE, |values| {
@@ -254,7 +358,15 @@ fn rows_of(source: &Source) -> Result<ByTenant, ImportError> {
             _ => Err(bad(FORGET.name, name, "a generation below 1")),
         }
     })?;
-    Ok(keys)
+    Ok((keys, rows))
+}
+
+/// Whether a server that looks for the key records of a chain reads the clear record `r`: the
+/// condition of `key_entries` in `sqlite/opening.rs` and `postgres/opening.rs`.
+fn names_a_key_tool(r: &DecisionRecord) -> bool {
+    r.kind == RecordKind::Admin
+        && r.chain_id.is_none()
+        && KEY_RECORD_TOOLS.contains(&r.tool.as_str())
 }
 
 /// The key records of a chain past `floor`, and the keys its sealed records name.
@@ -278,11 +390,26 @@ fn records_of(
                     .entry((id.clone(), purpose))
                     .or_insert_with(|| format!("the sealed record at seq {}", entry.seq));
             }
-        } else if crate::record_seal::is_key_record(&entry.record) {
-            let Some(info) = entry.record.encryption else {
+        } else if names_a_key_tool(&entry.record) {
+            let seq = entry.seq;
+            // By the code a server reads them with, which finds no key at all in a chain that
+            // holds one that is no key record.
+            let of = key_tenant(tenant).map_err(|e| bad("chain_meta", tenant, e))?;
+            let record = crate::record_seal::key_records_of(&of, vec![entry])
+                .map_err(|e| {
+                    refuse(
+                        "bad_value",
+                        format!(
+                            "the audit chain of tenant {tenant}: {e}; a server finds no key in \
+                             such a chain, so this store cannot be imported as it is"
+                        ),
+                    )
+                })?
+                .pop();
+            let Some((info, tool)) = record.and_then(|r| Some((r.encryption?, r.tool))) else {
                 continue;
             };
-            let purpose = if entry.record.tool == DEK_CREATED_TOOL {
+            let purpose = if tool == DEK_CREATED_TOOL {
                 KeyRowPurpose::Dek
             } else {
                 KeyRowPurpose::Index
@@ -298,8 +425,7 @@ fn records_of(
                     "key_record_mismatch",
                     format!(
                         "the key `{id}` of tenant {tenant} has two records in the audit chain \
-                         that disagree (the second at seq {})",
-                        entry.seq
+                         that disagree (the second at seq {seq})"
                     ),
                 ));
             }
@@ -452,7 +578,110 @@ fn insert_forget(
 
 #[cfg(test)]
 mod tests {
-    use super::stored_time;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::key_rows::KeyRowsIn as _;
+
+    fn row(id: &str) -> KeyRow {
+        KeyRow {
+            id: id.into(),
+            purpose: KeyRowPurpose::Dek,
+            kek_backend: "file".into(),
+            kek_ref: "keys/kek".into(),
+            kek_version: 1,
+            wrapped: vec![7; 60],
+            commitment: "0".repeat(64),
+            state: KeyRowState::Active,
+            claimed_by: None,
+            claimed_epoch: None,
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            retired_at: None,
+        }
+    }
+
+    /// A key service that takes `each` for a call, and answers after its deadline as one that
+    /// does not answer.
+    struct Slow {
+        each: Duration,
+        asked: AtomicUsize,
+    }
+
+    impl KeyCheck for Slow {
+        fn check(&self, _: &TenantId, _: &KeyRow, by: Instant) -> Result<(), KeyRefusal> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(self.each.min(by.saturating_duration_since(Instant::now())));
+            if Instant::now() < by {
+                Ok(())
+            } else {
+                Err(KeyRefusal::Unavailable { cause: "timeout" })
+            }
+        }
+    }
+
+    /// Every call answers within its own time, and the check ends all the same, with how far it
+    /// came.
+    #[test]
+    fn a_slow_key_service_ends_the_check() {
+        let rows: Vec<_> = (0..1000)
+            .map(|i| (TenantId::default_tenant(), row(&format!("dek-{i}"))))
+            .collect();
+        let slow = Slow {
+            each: Duration::from_millis(50),
+            asked: AtomicUsize::new(0),
+        };
+        let start = Instant::now();
+        let e = ask(&slow, &rows, Duration::from_millis(400), &|_| ()).unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(10), "not ended");
+        assert_eq!(e.code(), Some("kek_unavailable"), "{e}");
+        let asked = slow.asked.load(Ordering::SeqCst);
+        assert!((1..=9).contains(&asked), "{asked} calls");
+        let text = e.to_string();
+        // The last call was cut short, or it ended with the time and none came after it.
+        let far = [asked - 1, asked].map(|n| format!(" is slow: {n} of 1000 keys were checked"));
+        assert!(far.iter().any(|f| text.contains(f)), "{asked}: {text}");
+
+        // A service that does not answer one key ends it there, and that is not called slow.
+        struct Down;
+        impl KeyCheck for Down {
+            fn check(&self, _: &TenantId, row: &KeyRow, _: Instant) -> Result<(), KeyRefusal> {
+                match row.id.as_str() {
+                    "dek-3" => Err(KeyRefusal::Unavailable { cause: "timeout" }),
+                    _ => Ok(()),
+                }
+            }
+        }
+        let e = ask(&Down, &rows, budget(rows.len()), &|_| ()).unwrap_err();
+        assert_eq!(e.code(), Some("kek_unavailable"), "{e}");
+        let text = e.to_string();
+        assert!(
+            text.contains("the data key `dek-3` of tenant default"),
+            "{text}"
+        );
+        assert!(text.contains("(`timeout`); 3 of 1000 keys"), "{text}");
+        assert!(!text.contains("slow"), "{text}");
+    }
+
+    /// The key rows are held in memory, up to a bound.
+    #[test]
+    fn more_key_rows_than_the_import_holds_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys.sqlite");
+        drop(crate::SqliteAudit::open(&path).unwrap());
+        let store = crate::SqliteLeaseStore::open(&path).unwrap();
+        for id in ["dek-1", "dek-2", "dek-3"] {
+            store
+                .insert_key_row(&TenantId::default_tenant(), &row(id))
+                .unwrap();
+        }
+        drop(store);
+        let source = Source::open_with_keys(&path, crate::SEALED_READER_VERSION).unwrap();
+        let (_, rows) = rows_of(&source, MAX_KEY_BYTES).unwrap();
+        assert_eq!(rows.len(), 3);
+        let e = rows_of(&source, 3 * ROW_BYTES).map(|_| ()).unwrap_err();
+        assert_eq!(e.code(), Some("too_many_keys"), "{e}");
+        assert!(e.to_string().contains("more than 2 rows"), "{e}");
+    }
 
     /// The times both stores keep, and near ones that a parser takes and the Postgres tables
     /// refuse.

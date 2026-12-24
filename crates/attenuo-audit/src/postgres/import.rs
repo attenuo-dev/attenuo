@@ -16,7 +16,8 @@
 //!    too): the hash chain from genesis or from the newest anchor, every checkpoint and every
 //!    anchor. A source that does not verify is refused, and nothing is written. The keys of a
 //!    source with customer-held encryption keys are checked here too, against its chains and
-//!    the KEK of the target's config (`import/keys.rs`). A build that does not read sealed
+//!    the KEK of the target's config, with the source's fence and snapshot held and nothing of
+//!    the target (`import/keys.rs`). A build that does not read sealed
 //!    records, as every shipped one today, refuses such a source instead.
 //! 2. The target: the schema is at this build's version exactly, its triggers are all there
 //!    and enabled, its record format is this build's, and it is empty: no row in any table but
@@ -143,12 +144,16 @@ pub enum ImportStep {
 #[cfg(any(test, feature = "testing"))]
 type StepHook = Box<dyn FnMut(ImportStep, i32) -> Result<(), String> + Send>;
 
+/// What is told of a step that may take long, before it starts.
+type Notice = Box<dyn Fn(&str) + Send>;
+
 /// How to import.
 pub struct ImportOptions {
     dry_run: bool,
     batch_rows: usize,
     chain_keys: ChainKeys,
     key_check: Option<Arc<dyn KeyCheck>>,
+    notice: Option<Notice>,
     #[cfg(any(test, feature = "testing"))]
     hook: Option<StepHook>,
     /// Tests: the fault the copy's `COMMIT` meets.
@@ -173,6 +178,7 @@ impl Default for ImportOptions {
             batch_rows: DEFAULT_BATCH_ROWS,
             chain_keys: ChainKeys::new(),
             key_check: None,
+            notice: None,
             #[cfg(any(test, feature = "testing"))]
             hook: None,
             #[cfg(any(test, feature = "testing"))]
@@ -242,6 +248,14 @@ impl ImportOptions {
     /// not read sealed records refuses such a source in any case (`encryption`).
     pub fn key_check(mut self, check: Arc<dyn KeyCheck>) -> Self {
         self.key_check = Some(check);
+        self
+    }
+
+    /// Call `notice` with a line for the operator before a step that may take long: the check of
+    /// a source's encryption keys, which says how many keys it asks for and how long at most.
+    /// Any other import gives no line.
+    pub fn on_notice(mut self, notice: impl Fn(&str) + Send + 'static) -> Self {
+        self.notice = Some(Box::new(notice));
         self
     }
 
@@ -387,16 +401,18 @@ const NOT_COPIED: &[&str] = &[
      operators sign in to the console again after the import",
 ];
 
-/// What a store without keys of its own leaves open when the target's config has
+/// What a store without key rows leaves open when the target's config has
 /// `[encryption]`: the copy is as clear as the source, which the section does not change.
 const NOT_SEALED: &str = "encryption: the source holds no encryption keys, so everything was \
      copied in the clear and stays clear until `attenuo store enable-encryption` is run on the \
      target";
 
-fn not_copied(source: &Source, options: &ImportOptions) -> Vec<&'static str> {
-    let clear = options.key_check.is_some() && !source.encryption_rows;
+fn not_copied(source: &Source, options: &ImportOptions) -> Result<Vec<&'static str>, ImportError> {
+    // Key rows are asked for, and not a row of any of the three tables: a sealing time or a
+    // forget marker seals nothing.
+    let clear = options.key_check.is_some() && keys::count(source)? == 0;
     let more = clear.then_some(NOT_SEALED);
-    NOT_COPIED.iter().copied().chain(more).collect()
+    Ok(NOT_COPIED.iter().copied().chain(more).collect())
 }
 
 /// The SQL of the inserts and the digest reads of [`TABLES`], made once.
@@ -804,7 +820,11 @@ pub fn import_sqlite(
     )?;
     chains::prescan(&source, &plans, now)?;
     // Before the target is connected to, so before the marker, and in a dry run too.
-    keys::check(&source, options.key_check.as_deref())?;
+    keys::check(&source, options.key_check.as_deref(), &|line| {
+        if let Some(notice) = &options.notice {
+            notice(line);
+        }
+    })?;
     let connector = Connector::new(target)?;
     let mut conn = connector.connect()?;
     let budget = target.io_timeout.max(Duration::from_secs(60));
@@ -1426,7 +1446,7 @@ fn copy(
             dpop_max_iat: source.dpop_max_iat.clone(),
             copy_millis: 0,
             leases,
-            not_copied: not_copied(source, options),
+            not_copied: not_copied(source, options)?,
             chains: chain_reports,
             tenancy: source.tenancy.as_ref().map(|t| t.as_str().to_owned()),
             markers,
@@ -1555,11 +1575,12 @@ enum GuardOff {
 }
 
 impl GuardOff {
-    /// The statements that turn it off and on, and the query that says it is on: each
+    /// Its name, the statements that turn it off and on, and the query that says it is on: each
     /// written out whole, so no table or trigger name is built at run time.
-    fn statements(self) -> [&'static str; 3] {
+    fn statements(self) -> [&'static str; 4] {
         match self {
             Self::Anchors => [
+                "audit_anchors_insert",
                 "ALTER TABLE audit_anchors DISABLE TRIGGER audit_anchors_insert",
                 "ALTER TABLE audit_anchors ENABLE TRIGGER audit_anchors_insert",
                 "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t \
@@ -1567,6 +1588,7 @@ impl GuardOff {
                  AND t.tgname = 'audit_anchors_insert' AND t.tgenabled IN ('O', 'A'))",
             ],
             Self::TenantAnchors => [
+                "tenant_audit_anchors_insert",
                 "ALTER TABLE tenant_audit_anchors DISABLE TRIGGER tenant_audit_anchors_insert",
                 "ALTER TABLE tenant_audit_anchors ENABLE TRIGGER tenant_audit_anchors_insert",
                 "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t \
@@ -1574,6 +1596,7 @@ impl GuardOff {
                  AND t.tgname = 'tenant_audit_anchors_insert' AND t.tgenabled IN ('O', 'A'))",
             ],
             Self::Forget => [
+                "encryption_forget_changes",
                 "ALTER TABLE encryption_forget DISABLE TRIGGER encryption_forget_changes",
                 "ALTER TABLE encryption_forget ENABLE TRIGGER encryption_forget_changes",
                 "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t \
@@ -1593,7 +1616,7 @@ fn with_trigger_off(
     trigger: GuardOff,
     f: impl FnOnce(&mut Tx<'_>) -> Result<(), ImportError>,
 ) -> Result<(), ImportError> {
-    let [off, on_again, is_on] = trigger.statements();
+    let [name, off, on_again, is_on] = trigger.statements();
     tx.deadline = Deadline::after(budget);
     tx.batch(off)?;
     f(tx)?;
@@ -1601,9 +1624,9 @@ fn with_trigger_off(
     tx.batch(on_again)?;
     let on: bool = get(&tx.query_one(is_on, &[])?, 0)?;
     if !on {
-        return Err(AuditError::Storage(
-            "a trigger the import turned off is not on again after its insert".into(),
-        )
+        return Err(AuditError::Storage(format!(
+            "the trigger {name} is not on again after the insert the import turned it off for"
+        ))
         .into());
     }
     Ok(())
