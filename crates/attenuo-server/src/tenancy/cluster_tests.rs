@@ -10455,6 +10455,24 @@ async fn a_platform_key_that_hangs_holds_neither_a_takeover_nor_the_rollback_che
     assert!(signer(&b).is_some());
     assert_eq!(signer(&b), signer(&a));
 
+    // The check that reads it again, for a checkpoint the key of this node does not verify.
+    let release = hold_platform_key(&b, 0);
+    let again = |when| {
+        let state = Arc::clone(b.state());
+        let read = move || crate::tenancy::platform::read_keys_again(&state, when);
+        tokio::time::timeout(in_time, tokio::task::spawn_blocking(read))
+    };
+    use crate::rollback::When;
+    for when in [When::Takeover, When::Reconnect] {
+        let read = again(when).await.expect("the check waits for a key");
+        let e = read.unwrap().expect_err("the read hangs");
+        assert!(e.contains(late), "{e}");
+    }
+    drop(release);
+    b.state().reload_reads.all_ended().await;
+    let read = again(When::Reconnect).await.unwrap().unwrap().unwrap();
+    assert!(read.kids().any(|kid| Some(kid) == signer(&a).as_deref()));
+
     // The takeover that reads it.
     let release = hold_platform_key(&b, 0);
     a.state().leadership.pause_ticks(true);
