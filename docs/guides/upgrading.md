@@ -128,6 +128,7 @@ The CHANGELOG's Unreleased section is the full record. The list below has one li
 - Rust API: remove your calls of `attenuo_server::tenancy::merge` and `attenuo_server::tenancy::refuse_platform_tokens`. They are not public any more, and nothing takes their place: the server does both by itself.
 - Rust API: remove the third argument, `keys`, where you call `attenuo_server::rollback::FullCheck::new`. Trust those keys on the audit store you pass instead (`with_checkpointing`, `trust_checkpoint_keys`). Config files and the HTTP API need no change for this.
 - Policy: a policy nested more than 256 levels deep is refused at start, at a reload, and by `attenuo policy lint` and `attenuo policy test`. This holds for the platform guard too, and a type of a schema file (`schema_path`) may have at most 64 levels, and one with a name at most 1,000 attributes. Each term of a chain of `&&`, `||` or `+` is a level, so a list of more than about 250 comparisons is refused: write `["a", "b"].contains(x)`. Before you upgrade, run `attenuo policy lint <policies.cedar> --config <server.toml>` of the new version on your policy file, and once more on the guard file.
+- Policy: a schema larger than [the size limit](writing-policies.md#how-large-a-schema-may-be) is refused at start. A catalog of 1,000 tools with 50 inputs each is within it when the inputs are strings, integers or booleans and have at most about 9,900 different names in all. The same `attenuo policy lint` command finds one that is not.
 
 ### Before you turn on SCIM for the console
 

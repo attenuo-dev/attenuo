@@ -24,14 +24,16 @@
 //! - A key ceiling ([`KeyCeiling`]) is inserted once per chain, key and signer, never changed,
 //!   and capped at the head of its chain by a trigger. It counts only when it is signed by
 //!   another key the reader's keys file lists, and names a key the file does not list whose
-//!   `kid` is the digest of the public key in the row. A row of the default chain (`chain`
-//!   NULL) is signed under [`KEY_CEILING_CONTEXT`] over its version 1 bytes; a row of a
-//!   tenant's chain or of the platform chain (schema 20) under [`KEY_CEILING_V2_CONTEXT`] over
-//!   bytes that name the chain ([`KeyCeiling::signing_payload_in`]), and counts only for the
-//!   chain it names, read with the keys of that chain. So a row cannot be moved from one chain
-//!   to another, or between the default chain and another, and still verify.
+//!   `kid` is the digest of the public key in the row. When it was recorded says when the key
+//!   was dropped, and for that alone a row signed by a dropped key counts too ([`drops`]). A
+//!   row of the default chain (`chain` NULL) is signed under [`KEY_CEILING_CONTEXT`] over its
+//!   version 1 bytes; a row of a tenant's chain or of the platform chain (schema 20) under
+//!   [`KEY_CEILING_V2_CONTEXT`] over bytes that name the chain
+//!   ([`KeyCeiling::signing_payload_in`]), and counts only for the chain it names, read with
+//!   the keys of that chain. So a row cannot be moved from one chain to another, or between the
+//!   default chain and another, and still verify.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use attenuo_token::DetachedSigner;
 
@@ -346,11 +348,19 @@ impl KeyCeiling {
         if keys.contains(&self.kid) {
             return Err("the keys file lists the key: it is trusted for every seq".into());
         }
-        if self.signer_kid == self.kid {
-            return Err("signed by the key it bounds".into());
-        }
         if keys.is_source(&self.signer_kid) {
             return Err("signed by a source store's key".into());
+        }
+        self.names_its_key()?;
+        let (context, payload) = self.signed_bytes();
+        keys.verify_by(&self.signer_kid, context, &payload, &self.signature)
+    }
+
+    /// `Ok` when the row's public key is the one its `kid` is the digest of (and not a weak
+    /// one), and another key signed it.
+    fn names_its_key(&self) -> Result<(), String> {
+        if self.signer_kid == self.kid {
+            return Err("signed by the key it bounds".into());
         }
         let Ok(raw) = <[u8; 32]>::try_from(self.public_key.as_slice()) else {
             return Err("the public key is not 32 bytes".into());
@@ -361,8 +371,14 @@ impl KeyCeiling {
         if attenuo_token::Issuer::public_key_id(raw) != self.kid {
             return Err("the kid is not the digest of the public key".into());
         }
+        Ok(())
+    }
+
+    /// Whether `public_key`, the signer's, verifies the row, and the row names its own key.
+    fn signed_by(&self, public_key: &[u8]) -> bool {
         let (context, payload) = self.signed_bytes();
-        keys.verify_by(&self.signer_kid, context, &payload, &self.signature)
+        self.names_its_key().is_ok()
+            && attenuo_token::verify_detached(public_key, context, &payload, &self.signature)
     }
 }
 
@@ -424,8 +440,11 @@ fn ceiling_of(row: &tokio_postgres::Row) -> Result<KeyCeiling, AuditError> {
 
 /// Every stored key ceiling of the default chain that counts for a reader whose keys file
 /// lists `keys` ([`KeyCeiling::verify`]), as `kid` to (public key, ceiling): the lowest ceiling
-/// of the rows of one key that verify. Rows that do not verify are passed over (a key with
-/// none is not trusted at all); rows of other chains are not read.
+/// of the rows of one key that verify. A ceiling of 0 is of a key that had signed no row the
+/// chain held when it was dropped, and is there for the time of the drop: it counts only when
+/// the key has no other, so a key that was listed again, signed the chain and was dropped again
+/// has the ceiling of that. Rows that do not verify are passed over (a key with none is not
+/// trusted at all); rows of other chains are not read.
 ///
 /// # Errors
 ///
@@ -444,6 +463,109 @@ pub(super) fn verified_ceilings(
     )?;
     full_read(&rows, None);
     lowest_verified(&rows, None, keys)
+}
+
+/// The keys the default chain's keys dropped, by the stored ceilings of that chain ([`drops`]).
+#[derive(Debug, Default)]
+pub(super) struct Drops {
+    /// When the database recorded the drop of each key, in microseconds since 1970: the
+    /// earliest of its rows that count.
+    pub(super) at: BTreeMap<String, i64>,
+    /// The keys with rows that count and no time all the same: an earlier row of the key names a
+    /// signer that is not known, so it may have been dropped before the time the others give.
+    pub(super) untimed: BTreeSet<String>,
+    /// The keys that signed those rows, for each key.
+    pub(super) signed_by: BTreeMap<String, BTreeSet<String>>,
+    /// The read was full: there may be rows it lacks, so it says nothing of any key.
+    pub(super) full: bool,
+}
+
+/// When each key that the keys of the default chain dropped was dropped, by the stored
+/// ceilings of that chain. `keys` are the ones trusted for every row; a key that `listed` names
+/// has no time.
+///
+/// A row counts when one of `keys` signed it, or a dropped key with a row that counts. The
+/// second kind is needed for the time: a keys reload that drops the signer of a row stores the
+/// ceiling again under the new signer, with the time of that reload, and by that row alone the
+/// key would look dropped later than it was. A dropped key can only add a row, and a row can
+/// only make a time earlier, so fewer deliveries count, never more.
+///
+/// A row whose signer is not known cannot be checked: the signer may have been dropped with no
+/// ceiling of its own, as by a restart. When such a row is earlier than the time the others
+/// give, the key has no time ([`Drops::untimed`]), which is logged.
+///
+/// A read of [`CEILING_ROWS_MAX`] rows may lack the earliest one of a key, so it gives no time
+/// of any key ([`Drops::full`]).
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn drops(
+    tx: &mut Tx<'_>,
+    keys: &CheckpointKeys,
+    listed: impl Fn(&str) -> bool,
+) -> Result<Drops, AuditError> {
+    let rows = tx.query(
+        concat!(
+            "SELECT ",
+            ceiling_columns!(),
+            ", (extract(epoch FROM recorded_at) * 1000000)::bigint \
+             FROM audit_key_ceilings WHERE chain IS NULL ORDER BY kid, signer_kid LIMIT $1"
+        ),
+        &[&CEILING_ROWS_MAX],
+    )?;
+    let mut out = Drops::default();
+    if i64::try_from(rows.len()).is_ok_and(|n| n >= CEILING_ROWS_MAX) {
+        full_read(&rows, None);
+        out.full = true;
+        return Ok(out);
+    }
+    let mut left = rows
+        .iter()
+        .map(|r| Ok((ceiling_of(r)?, get::<i64>(r, 7)?)))
+        .collect::<Result<Vec<_>, AuditError>>()?;
+    left.retain(|(c, _)| !listed(&c.kid));
+    let mut signers: BTreeMap<String, Vec<u8>> = keys
+        .entries()
+        .map(|(kid, key)| (kid.to_owned(), key.to_vec()))
+        .collect();
+    while !signers.is_empty() {
+        let mut found = BTreeMap::new();
+        left.retain(|(c, at)| {
+            let Some(key) = signers.get(&c.signer_kid) else {
+                return true;
+            };
+            if c.signed_by(key) {
+                if !out.at.contains_key(&c.kid) {
+                    found.insert(c.kid.clone(), c.public_key.clone());
+                }
+                let first = out.at.entry(c.kid.clone()).or_insert(*at);
+                *first = (*first).min(*at);
+                out.signed_by
+                    .entry(c.kid.clone())
+                    .or_default()
+                    .insert(c.signer_kid.clone());
+            }
+            false
+        });
+        signers = found;
+    }
+    // What is left names a signer that is not known.
+    left.retain(|(c, at)| c.names_its_key().is_ok() && out.at.get(&c.kid).is_some_and(|t| at < t));
+    for (c, _) in left {
+        out.at.remove(&c.kid);
+        if out.untimed.insert(c.kid.clone()) {
+            tracing::warn!(
+                key = %c.kid,
+                signer = %c.signer_kid,
+                "a stored ceiling of a dropped audit key names a signer this node does not know, \
+                 and it is earlier than the ones that verify: when the key was dropped cannot be \
+                 told, so no delivery it signed counts on the chains of tenants and on the \
+                 platform chain. The Postgres durability guide says what to do"
+            );
+        }
+    }
+    Ok(out)
 }
 
 /// [`verified_ceilings`] for the chain of `chain` (a tenant's chain or the platform chain):
@@ -488,7 +610,7 @@ fn full_read(rows: &[tokio_postgres::Row], chain: Option<&str>) {
 }
 
 /// The rows of `rows` that verify as rows of `chain` under `keys`, as `kid` to (public key,
-/// lowest ceiling).
+/// lowest ceiling); on the default chain 0 only when there is no other.
 fn lowest_verified(
     rows: &[tokio_postgres::Row],
     chain: Option<&str>,
@@ -502,7 +624,12 @@ fn lowest_verified(
         }
         match out.get_mut(&c.kid) {
             // Rows of one kid all carry the key the kid is the digest of.
-            Some((_, ceiling)) => *ceiling = (*ceiling).min(c.ceiling),
+            Some((_, ceiling)) => {
+                *ceiling = match (chain, *ceiling, c.ceiling) {
+                    (None, 0, other) | (None, other, 0) => other,
+                    (_, one, other) => one.min(other),
+                }
+            }
             None => {
                 out.insert(c.kid, (c.public_key, c.ceiling));
             }
