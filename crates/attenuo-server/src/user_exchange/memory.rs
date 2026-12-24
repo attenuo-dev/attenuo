@@ -887,13 +887,20 @@ impl State {
             };
             routes.insert(name.clone(), route);
         }
-        let old = std::mem::replace(&mut self.routes, routes);
+        self.drop_what_is_gone(&routes, now);
+        // After it, so that a panic there leaves no old token to send with the new settings.
+        self.routes = routes;
         self.brokers = brokers;
+    }
+
+    /// Stop sending the tokens of each upstream whose numbers are others in `routes`, and end its
+    /// rests and its running fetches.
+    fn drop_what_is_gone(&mut self, routes: &HashMap<String, Route>, now: Duration) {
         let gone = |upstream: &str| {
             let number = |routes: &HashMap<String, Route>| routes.get(upstream).map(|r| r.numbers);
-            number(&old) != number(&self.routes)
+            number(&self.routes) != number(routes)
         };
-        if !old.keys().any(|name| gone(name)) {
+        if !self.routes.keys().any(|name| gone(name)) {
             return;
         }
         let of_gone = |keys: Vec<&CredentialKey>| -> Vec<CredentialKey> {

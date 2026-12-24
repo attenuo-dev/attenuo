@@ -1862,3 +1862,30 @@ async fn a_look_that_was_overtaken_applies_no_older_tenants() {
     assert!(bed.state.tenants().user_tokens_of("alpha").is_none());
     assert!(!would_send(&bed, &old, "github", &run));
 }
+
+/// A look that a panic ended leaves nothing noted as applied: the next one is made in full, also
+/// when it finds the very tenants that were applied last.
+#[tokio::test]
+async fn a_look_after_one_that_a_panic_ended_is_made_in_full() {
+    use crate::in_force::InForce;
+    let bed = Bed::new().await;
+    let metrics = crate::metrics::Metrics::new();
+    let tokens = crate::tenancy::user_tokens::UserTokens::default();
+    let with = InForce::new(bed.state.tenants().others());
+    let mut others = (*with.snapshot()).clone();
+    others.entries.remove("alpha");
+    let without = InForce::new(Arc::new(others));
+
+    drop(tokens.follow(&with, &metrics));
+    let old = tokens.of("alpha").expect("alpha is followed");
+    crate::tenancy::user_tokens::half_applied(Box::new(|| panic!("on purpose")));
+    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drop(tokens.follow(&without, &metrics));
+    }));
+    assert!(ended.is_err());
+    assert!(old.tokens.is_closed() && tokens.of("alpha").is_none());
+
+    drop(tokens.follow(&with, &metrics));
+    let new = tokens.of("alpha").expect("alpha is followed again");
+    assert!(!new.tokens.is_closed());
+}
