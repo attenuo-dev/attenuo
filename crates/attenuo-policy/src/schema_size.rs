@@ -362,6 +362,20 @@ pub(crate) fn full(space: &str, name: &str) -> String {
     }
 }
 
+/// The type in `types` that `name` is in the namespace `space`. As Cedar does: a name with `::`
+/// is taken as it is written, any other is looked up in its own namespace, then in the one
+/// without a name.
+pub(crate) fn named_type<'a, V>(
+    types: &'a BTreeMap<String, V>,
+    space: &str,
+    name: &str,
+) -> Option<&'a String> {
+    let own = (!name.contains("::")).then(|| full(space, name));
+    let own = own.and_then(|name| types.get_key_value(&name));
+    let found = own.or_else(|| types.get_key_value(name));
+    found.map(|(name, _)| name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

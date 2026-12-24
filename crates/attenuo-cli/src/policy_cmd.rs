@@ -609,6 +609,9 @@ pub(crate) fn lint_with_schema(
             undeclared_catalog: config.is_none(),
             platform_ids_reserved: tenancy,
             many_user_issuers,
+            // The platform's `[tenancy] max_policy_checks` and the tenant's own are not known
+            // here.
+            max_policy_checks: None,
         },
     );
 
