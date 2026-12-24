@@ -2680,7 +2680,7 @@ pub(crate) struct PolicyInputs {
     /// The tenant's name (`context.attenuo_tenant`).
     tenant: String,
     /// The `[policy]` section: the inline catalog, the user attributes and every switch.
-    section: crate::config::PolicySection,
+    pub(crate) section: crate::config::PolicySection,
     /// The effective catalog, made from the section and `catalog_text`.
     catalog: attenuo_policy::ToolCatalog,
     /// The text of `catalog_path`.

@@ -323,16 +323,14 @@ fn a_text_in_another_place_is_another_input() {
 fn inputs_with_no_key_are_built_each_time() {
     use std::os::unix::ffi::OsStringExt;
     let f = Files::new();
-    let mut config = f.config("");
-    let path = f
-        .dir
-        .path()
-        .join(std::ffi::OsString::from_vec(b"p\xff.cedar".to_vec()));
-    std::fs::write(&path, POLICY).unwrap();
-    config.policy.policies_path = Some(path);
+    let config = f.config("");
+    // Set after the files are read: macOS makes no file with a name that is not UTF-8.
+    let path = std::ffi::OsString::from_vec(b"p\xff.cedar".to_vec());
     let checks = PolicyChecks::default();
     for _ in 0..2 {
-        let inputs = PolicyInputs::read(&config, "acme", &bounds(GUARD)).unwrap();
+        let mut inputs = PolicyInputs::read(&config, "acme", &bounds(GUARD)).unwrap();
+        assert!(inputs.key().is_some());
+        inputs.section.policies_path = Some(path.clone().into());
         assert!(inputs.key().is_none());
         let pass = checks.pass();
         pass.check(inputs).unwrap();
