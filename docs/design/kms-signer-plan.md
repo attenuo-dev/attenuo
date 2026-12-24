@@ -545,6 +545,7 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
       | `Debug` of a key shows one field more; a published certificate has one member more | `the_private_key_is_in_no_output` (`attenuo-token`), `a_token_verifies_with_the_published_keys_and_their_certificates` (HTTP) |
       | A takeover does not take the keys, or does not read the rows | all of the tests of these keys (cluster) |
       | A takeover waits for the keys with no limit | `a_takeover_waits_for_the_token_keys_for_a_short_time_only` (cluster) |
+      | It waits 10 s also when less than 20 s are left | `the_wait_for_the_token_keys_leaves_half_of_the_time_that_is_left` (`takeover.rs`) |
       | A node that lost the lead keeps its state, or its keys in memory | `a_new_leader_lists_the_old_keys_and_the_old_leader_signs_nothing_more`, and its twin (cluster) |
       | A node that leads again goes on with the key of the ended term | `a_node_that_leads_again_at_once_begins_anew` |
       | A certificate names the node `single`; a row has no epoch | the two tests of a new leader |
@@ -582,6 +583,9 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
       | An error of that withdrawal does not stop the retire | `a_retire_that_cannot_withdraw_the_keys_does_nothing` (`attenuo-audit`, SQLite) |
       | A name with a key in force is served again | the conformance case above (the store), `a_retired_name_with_a_token_key_in_force_is_not_served_again` (the server, `tenancy/names_tests.rs`) |
       | The import says nothing of the rows, writes the file at a dry run, leaves it after a failure, or writes over a file that is there (4) | `the_delegated_keys_of_a_source_go_to_a_file` (`tests/postgres/tenant_import.rs`) |
+      | A file that is there is taken whatever it holds, or when it holds more rows than the source, or is always refused; a dry run does not look at it (4) | the same |
+      | `[issuer.gcp_kms]` takes `token_signing = "delegated"`: at the check of the section, or in the check all sections share | `the_check_of_the_section_refuses_delegated_signing` (`external_signer/gcp_kms_tests.rs`); `no_section_takes_delegated_yet` (`config/token_signing.rs`) and `a_section_that_cannot_work_is_refused_before_anything_is_sent` (`tests/gcp_kms_signer.rs`) |
+      | With the key at Google: a keys reload drops the key in use, or takes a delegated key as a retired one | `a_keys_reload_at_google_keeps_the_rules_of_delegated_keys` (`tests/gcp_kms_signer.rs`) |
       | A key in use is kept under any issuer key | `a_key_in_use_is_kept_only_under_a_named_authority` and two more (`attenuo-token`) |
       | The CLI always sends the new member, or ends with 0 after a refused reload | `key_reload_prints_the_kids`; `key_reload_withdraws_the_delegated_keys_first` (`attenuo-cli`) |
       | An SDK does not send the member, or does not show `withdrawal` or `refused` | `test_keys_reload_tells_a_withdrawal_from_the_reload_after_it` (Python), "tells a withdrawal from the keys reload after it" (TypeScript) |

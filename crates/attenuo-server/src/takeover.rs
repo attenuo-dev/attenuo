@@ -248,6 +248,11 @@ async fn take_dpop_fence(state: &Arc<AppState>) -> Result<(), String> {
 /// add up with them: the wait is also never more than half of the time that is left.
 const TOKEN_KEYS_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How long a takeover that has `left` of its time waits for them.
+fn token_keys_wait(left: std::time::Duration) -> std::time::Duration {
+    (left / 2).min(TOKEN_KEYS_WAIT)
+}
+
 /// The delegated token keys of the new term (ADR-0041 section 2, `crate::delegated_keys`): the
 /// rows in force, the old leader's among them, so that the tokens it issued verify here from the
 /// first request on, and then, where such keys sign the tokens, a key of this node. The keys
@@ -259,7 +264,7 @@ const TOKEN_KEYS_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// it waits for a short time only, and less when little of the takeover's own time is left; the
 /// thread of the keys goes on with what was not done, and says so.
 async fn take_token_keys(state: &Arc<AppState>) {
-    let wait = (state.leadership.takeover_time_left() / 2).min(TOKEN_KEYS_WAIT);
+    let wait = token_keys_wait(state.leadership.takeover_time_left());
     let keys = state.blocking(|s| s.delegated_keys().take_over());
     if tokio::time::timeout(wait, keys).await.is_err() {
         tracing::warn!(
@@ -553,6 +558,15 @@ pub(crate) fn undo_for_tests(state: &AppState) -> impl FnOnce(&AppState) {
 
 #[cfg(test)]
 mod tests {
+    /// The delegated token keys never take the rest of a takeover's time, however little the
+    /// reads before them left.
+    #[test]
+    fn the_wait_for_the_token_keys_leaves_half_of_the_time_that_is_left() {
+        let wait = |ms| super::token_keys_wait(std::time::Duration::from_millis(ms)).as_millis();
+        assert_eq!([wait(60_000), wait(20_000)], [10_000, 10_000]);
+        assert_eq!([wait(5_000), wait(1), wait(0)], [2_500, 0, 0]);
+    }
+
     /// No reload of the takeover waives `config_file_mismatch`: a file that is another
     /// server's fails the takeover, whichever step reads it first (the keys step does today,
     /// and the agents step checks the same sections). The cluster test

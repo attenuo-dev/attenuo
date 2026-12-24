@@ -118,6 +118,22 @@ fn the_endpoint_is_googles_or_on_this_host() {
     }
 }
 
+/// Whoever connects with the section checks who signs the tokens too, with the words of every
+/// section.
+#[test]
+fn the_check_of_the_section_refuses_delegated_signing() {
+    super::check(&section()).unwrap();
+    let mut c = section();
+    c.token_signing = TokenSigning::Delegated;
+    let e = super::check(&c).unwrap_err().to_string();
+    let said = "[issuer.gcp_kms] token_signing = \"delegated\" is not accepted yet";
+    assert!(e.starts_with(said), "{e}");
+    let mut c = section();
+    c.jwks_publish_ahead_seconds = Some(300);
+    let e = super::check(&c).unwrap_err().to_string();
+    assert!(e.contains("jwks_publish_ahead_seconds"), "{e}");
+}
+
 /// `[issuer.gcp_kms]` is refused with tenancy on, and nothing else is.
 #[test]
 fn not_with_tenancy() {
