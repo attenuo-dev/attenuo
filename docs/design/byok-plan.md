@@ -719,6 +719,22 @@ PR 1 to PR 7 give encryption at rest with a local key file for a single-tenant d
   | a denial without its tool is the newest entry | `a_denial_without_its_tool_makes_nothing_more_old_enough` |
   | the CLI prints a tag, or says that there was no reload, no window or no agent (five mutations) | the tests of `render.rs` |
   | the console shows a tag, or calls a missing value not recorded (two mutations) | the two console tests |
+  | no bound on the copies of a chain, of the tenants, of the server; a place that is never given back; another code (five mutations) | `opened_copies_are_bounded_by_chain_by_tenants_and_in_all` |
+  | no `Retry-After` of one second; every chain counted as one | `an_opened_export_over_the_bound_is_refused_and_others_go_on` |
+  | the place given back when the answer starts, or with the body while a key call is under way (two mutations) | `an_opened_export_gives_its_place_back` |
+  | a step, or the task between two steps, that does not look at its client (two mutations) | the same, `an_opened_export_ends_with_its_connection` |
+  | no limit for a client that reads nothing | `an_opened_export_that_nobody_reads_on_ends` |
+  | a step with no limit of time | `an_opened_export_sends_what_it_has_while_keys_are_slow` |
+  | a withdrawn key asked for again: for each entry, or at each step of a copy (two mutations) | `a_withdrawn_key_costs_one_question_to_the_key_service`, `an_opened_export_asks_once_for_a_withdrawn_key` |
+  | a withdrawn key stops the entries under other keys | `a_page_asks_for_no_key_that_would_not_come` and two more |
+  | no limit of time for an answer | `an_answer_stops_opening_when_its_time_is_over` |
+  | the tree fails for one issuance record, does not name its lease, or gives another reason (three mutations) | `a_lease_tree_names_the_agents_of_sealed_issuance_records` |
+  | the CLI: a file under `/dev` written by its name, the mode of the old file kept, the temporary file not private, a symbolic link replaced (four mutations) | `an_opened_copy_is_private_wherever_its_file_is` |
+  | the CLI: written through to the target, or a part left after a failure (two mutations) | `a_copy_that_is_not_whole_is_no_file`, `a_copy_that_is_stopped_is_no_file` |
+  | the CLI: a signal leaves the part | `a_copy_that_is_stopped_is_no_file` |
+  | the CLI's lease tree: no line for the leases, or every agent called sealed when one is (two mutations) | `a_lease_tree_without_its_keys_says_what_is_not_known` |
+  | the console's audit list or platform records take a header for the record, or say nothing of an admin record; no line on the lease page (six mutations) | the tests on stubbed answers |
+  | an SDK: a tag given as a name, `false` for a binding that is not known, no reload in place of not known, a word it does not know taken for an opened record, a member of the tree dropped (seventeen mutations) | the tests of `test_admin.py` and `admin.test.ts` |
 
   One mutation changed no answer: a refund that keeps its first change unit while it reads the log. On Postgres a refund that is refused rolls back and gives its connection back at once. The unit is ended all the same, so this does not rest on that.
 

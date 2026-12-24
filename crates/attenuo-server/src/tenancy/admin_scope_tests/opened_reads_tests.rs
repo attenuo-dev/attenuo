@@ -485,6 +485,24 @@ impl Gate {
     }
 }
 
+/// The test's hold on the gate. A test that fails opens it, so that nothing waits in it when the
+/// runtime ends.
+struct GateKeeper(Arc<Gate>);
+
+impl std::ops::Deref for GateKeeper {
+    type Target = Gate;
+
+    fn deref(&self) -> &Gate {
+        &self.0
+    }
+}
+
+impl Drop for GateKeeper {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
 struct GatedSealer(Arc<dyn attenuo_audit::record_seal::RecordSealer>, Arc<Gate>);
 
 impl attenuo_audit::record_seal::RecordSealing for Gated {
@@ -530,7 +548,7 @@ async fn until(what: &str, f: impl Fn() -> bool) {
 
 impl Sealed {
     /// With a gate before every open.
-    async fn gated() -> (Self, Arc<Gate>) {
+    async fn gated() -> (Self, GateKeeper) {
         let f = Fixture::new();
         let (app, state) = enabled_server(&f, &f.config, None);
         tenant(&state, "alpha").await;
@@ -545,7 +563,7 @@ impl Sealed {
             sealing,
             _f: f,
         };
-        (s, gate)
+        (s, GateKeeper(gate))
     }
 
     /// The opened copies that hold a place.
@@ -731,7 +749,7 @@ async fn an_opened_export_sends_what_it_has_while_keys_are_slow() {
     let path = format!("/audit/export?open=true&from={first}");
     let mut body = s.start(c, &path).await.into_body().into_data_stream();
     body.next().await.unwrap().unwrap();
-    let opening = Arc::clone(&gate);
+    let opening = Arc::clone(&gate.0);
     // The first record takes longer than a step.
     let slow = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(1200));

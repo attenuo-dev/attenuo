@@ -2033,7 +2033,9 @@ would revoke 1 lease(s) if revoked now
         assert!(text.contains("L1  (agent unknown)  "), "{text}");
         assert!(text.contains("user windows not recorded"), "{text}");
         assert!(!text.contains("sealed"), "{text}");
-        // One hop's record does not open: that is said of its lease only.
+        // One hop's record does not open: that is said of its lease only, and not of another
+        // whose record names no agent.
+        keyed["nodes"][2]["issued_seq"] = json!(3);
         keyed["agents_unopened"] = json!([{"lease_id": "L1", "unopened": "not_opened"}]);
         let text = render_lease_tree(&keyed);
         assert!(text.contains("L1  (agent sealed)  "), "{text}");

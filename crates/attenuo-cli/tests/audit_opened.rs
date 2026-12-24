@@ -194,27 +194,27 @@ async fn an_opened_copy_is_written_for_its_owner_only() {
     s.no_partial_files();
 }
 
-/// A name in `/dev/shm`, removed at the end.
-struct InShm(PathBuf);
+/// A file outside of the test's directory, removed at the end.
+struct InDir(PathBuf);
 
-impl InShm {
+impl InDir {
     /// `None` on a host with no such directory.
-    fn new(name: &str) -> Option<Self> {
+    fn shm(name: &str) -> Option<Self> {
         let dir = Path::new("/dev/shm");
         let name = format!("attenuo-test-{}-{name}", std::process::id());
         dir.is_dir().then(|| Self(dir.join(name)))
     }
 }
 
-impl Drop for InShm {
+impl Drop for InDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
 }
 
 /// What `--out` is decides how it is written, not where it is or how it is named: a file under
-/// `/dev` is as private as any other, and so is the file that `/dev/stdout` leads to. A device
-/// and a pipe are written as they are.
+/// `/dev` is as private as any other, and so is the file that a link such as `/dev/stdout` leads
+/// to. A device and a pipe are written as they are.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_opened_copy_is_private_wherever_its_file_is() {
     let s = Server::start(true).await;
@@ -227,7 +227,7 @@ async fn an_opened_copy_is_private_wherever_its_file_is() {
         let args = ["audit", "export", "--open", "--out", out];
         args.map(str::to_owned)
     };
-    if let Some(shm) = InShm::new("copy.jsonl") {
+    if let Some(shm) = InDir::shm("copy.jsonl") {
         let out = open_to(shm.0.to_str().unwrap());
         let out = out.each_ref().map(String::as_str);
         for before in [None, Some("old")] {
@@ -245,18 +245,21 @@ async fn an_opened_copy_is_private_wherever_its_file_is() {
         whole(&std::fs::read_to_string(&shm.0).unwrap());
     }
 
-    let (stdout, _) = exits(
-        &s.run(&open_to("/dev/stdout").each_ref().map(|a| &**a))
-            .await,
-        0,
-    );
+    // As `/dev/stdout`, but a command that wrongly replaces the link does not harm the host.
+    let stdout_link = s.path("stdout");
+    std::os::unix::fs::symlink("/proc/self/fd/1", &stdout_link).unwrap();
+    let to_stdout = open_to(stdout_link.to_str().unwrap());
+    let (stdout, _) = exits(&s.run(&to_stdout.each_ref().map(|a| &**a)).await, 0);
     whole(&stdout);
-    exits(
-        &s.run(&open_to("/dev/null").each_ref().map(|a| &**a)).await,
-        0,
-    );
-    let null = std::fs::metadata("/dev/null").unwrap().file_type();
-    assert!(std::os::unix::fs::FileTypeExt::is_char_device(&null));
+    assert!(stdout_link.is_symlink());
+    // For the same reason only where the command could not replace it: not as root.
+    let probe = InDir(Path::new("/dev").join(format!("attenuo-test-{}", std::process::id())));
+    if std::fs::File::create_new(&probe.0).is_err() {
+        exits(
+            &s.run(&open_to("/dev/null").each_ref().map(|a| &**a)).await,
+            0,
+        );
+    }
 
     let fifo = s.path("fifo");
     let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
@@ -272,7 +275,7 @@ async fn an_opened_copy_is_private_wherever_its_file_is() {
     let mut c: Command = attenuo();
     c.env("ATTENUO_ADMIN_TOKEN", ADMIN)
         .args(["--server", &s.server.url("")])
-        .args(open_to("/dev/stdout"))
+        .args(to_stdout)
         .stdout(file)
         .stderr(std::process::Stdio::piped());
     let run = tokio::task::spawn_blocking(move || c.spawn().unwrap().wait_with_output());
