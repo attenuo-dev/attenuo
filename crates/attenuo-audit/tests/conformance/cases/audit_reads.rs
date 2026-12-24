@@ -98,6 +98,14 @@ pub fn filtered_and_indexed_reads(f: &dyn Factory) {
         "{name}"
     );
 
+    // Nothing is sealed here: no range asks for the export format of a sealed log, and an
+    // entry opens as the record it is.
+    for (from, through) in [(1, 6), (2, 5), (1, u64::MAX), (7, 9), (5, 2)] {
+        assert!(!log.holds_sealed(from, through).unwrap(), "{name}");
+    }
+    let e = log.entry_at(3).unwrap().unwrap();
+    assert_eq!(log.open_entry(&e).unwrap(), e.record, "{name}");
+
     // The first record of a kind, tool and decision after a seq.
     let tool = log.entry_at(2).unwrap().unwrap().record.tool;
     let first = |after, kind, decision: Decision| {

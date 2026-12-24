@@ -42,6 +42,9 @@
 //! tenants of the tenant tables (read back by the checks of their names) and in the rows the
 //! tenancy judge reads (`audit`, `tenant_audit`), by SQLite's `length` of each value.
 
+// The chains of a source that served tenants are `store import`'s, in a build with Postgres.
+#![cfg_attr(not(feature = "postgres"), allow(dead_code))]
+
 use std::path::{Path, PathBuf};
 
 use rusqlite::types::ValueRef;

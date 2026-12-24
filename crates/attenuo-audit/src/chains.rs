@@ -419,6 +419,19 @@ pub trait AuditChainsIn: Send + Sync {
         entry: &AuditEntry,
     ) -> Result<DecisionRecord, AuditError>;
 
+    /// Whether an entry of the chain of `tenant` with `from <= seq <= through` is sealed, as
+    /// [`AuditLog::holds_sealed`](crate::AuditLog::holds_sealed).
+    ///
+    /// # Errors
+    ///
+    /// A store fault; [`AuditError::ChainNotServed`] for the default tenant.
+    fn chain_holds_sealed(
+        &self,
+        tenant: &TenantId,
+        from: u64,
+        through: u64,
+    ) -> Result<bool, AuditError>;
+
     /// The entry of the chain of `tenant` whose record has id `id`, above the chain's newest
     /// anchor, as [`AuditLog::entry_by_record_id`](crate::AuditLog::entry_by_record_id). The
     /// same id in another chain is not found here.

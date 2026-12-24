@@ -108,6 +108,7 @@ pub mod cluster;
 pub mod cluster_status;
 pub mod config;
 pub mod console_oidc;
+pub mod console_scim;
 // Used by the fuzz targets.
 pub mod dpop;
 // Used by the integration tests (the paths).
@@ -125,6 +126,7 @@ pub(crate) mod idp;
 /// The cells that hold what a node enforces from memory, written only after the term check.
 pub mod in_force;
 pub mod issuer_keys;
+mod join_settings;
 pub(crate) mod limits;
 pub(crate) mod listen;
 // Used by `main` and the integration tests.

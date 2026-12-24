@@ -44,14 +44,14 @@ use crate::error::AuditError;
 use crate::log::AuditEntry;
 use crate::pending::ChainOptions;
 
-#[cfg(feature = "postgres")]
 pub(crate) mod command;
 
-#[cfg(feature = "postgres")]
 pub use command::{
-    codes, tenant_import, TenantImport, TenantImportError, TenantImportReport, TenantImportTarget,
-    DEFAULT_MAX_ROWS, DRY_RUN_PIN_NOTE, FUTURE_SLACK, PIN_NOTE, TOKENS_NOTE,
+    codes, tenant_import, ImportedRows, TenantImport, TenantImportError, TenantImportReport,
+    TenantImportTarget, DEFAULT_MAX_ROWS, DRY_RUN_PIN_NOTE, FUTURE_SLACK, PIN_NOTE, TOKENS_NOTE,
 };
+
+pub use crate::store_copy::digest::TableDigest;
 
 /// The prefix of the `audit_meta` key of a tenant's import marker.
 pub const IMPORT_MARKER_PREFIX: &str = "tenant_import:";
