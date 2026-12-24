@@ -48,10 +48,10 @@ const MARGIN: Duration = Duration::from_secs(1);
 const SHORT_TTL: Duration = Duration::from_secs(2);
 const SHORT_MARGIN: Duration = Duration::from_millis(500);
 
-/// The lease of a node whose takeover reload is held for longer than the TTL while it renews:
-/// it outlives a stall of five seconds, and a reload held for the TTL and the margin still
-/// ends before the ten seconds after which the server gives up on reading a file.
-const RENEWED_TTL: Duration = Duration::from_secs(6);
+/// The lease of a node whose takeover reload is held for longer than the TTL while it renews.
+/// Between two limits: the lease outlives a stall of up to four seconds, and a reload held for
+/// the TTL and the margin ends four seconds before the server gives up on reading a file.
+const RENEWED_TTL: Duration = Duration::from_secs(5);
 
 /// The time limit of a takeover reload that a test holds until the limit cuts it off: its
 /// first steps, which use the database, are to be done before.
@@ -358,13 +358,19 @@ impl Node {
     }
 
     /// From its next renewal or takeover on, the node holds its lease for `ttl`, with the
-    /// self-fence `margin` before its end.
+    /// self-fence `margin` before its end. A renewal still has the time of a long lease to be
+    /// confirmed.
     async fn set_ttl(&self, ttl: Duration, margin: Duration) {
+        self.set_lease(ttl, margin, TTL - MARGIN).await;
+    }
+
+    /// [`set_ttl`](Self::set_ttl) with `budget` as the time a renewal has to be confirmed.
+    async fn set_lease(&self, ttl: Duration, margin: Duration, budget: Duration) {
         let state = self.state.clone().unwrap();
         tokio::task::spawn_blocking(move || {
             state
                 .leadership
-                .with_lease_for_tests(move |l| l.set_ttl_for_tests(ttl, margin))
+                .with_lease_for_tests(move |l| l.set_ttl_for_tests(ttl, margin, budget))
         })
         .await
         .unwrap()
@@ -1229,8 +1235,10 @@ async fn a_stalled_lease_thread_stops_serving_at_the_self_fence() {
         return;
     };
     let a = db.node("a").await;
-    // The standby's TTL is short: it says how old the database's last answer may be.
+    // The standby starts with a short TTL, which says how old the database's last answer may
+    // be; the lease it takes later is a long one.
     let b = db.node_with("b", SHORT_TTL, SHORT_MARGIN).await;
+    b.set_ttl(TTL, MARGIN).await;
     assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
     assert_eq!(b.tick().await, Role::Standby);
     assert_eq!(a.ready().await, Some(1));
@@ -1249,9 +1257,9 @@ async fn a_stalled_lease_thread_stops_serving_at_the_self_fence() {
     // The leader's thread stalls after a last renewal, for the short TTL: the node stops
     // serving at the end that one gave, and not before.
     let stalled = a.stall_after(|lease| {
-        lease.set_ttl_for_tests(SHORT_TTL, SHORT_MARGIN);
+        lease.set_ttl_for_tests(SHORT_TTL, SHORT_MARGIN, TTL - MARGIN);
         lease.tick().expect("the last renewal");
-        lease.set_ttl_for_tests(TTL, MARGIN);
+        lease.set_ttl_for_tests(TTL, MARGIN, TTL - MARGIN);
     });
     let until = a.fence().until_for_tests().expect("a leads");
     assert!(eventually(|| a.serving().is_none()).await);
@@ -2841,9 +2849,16 @@ async fn a_takeover_reload_that_never_ends_lets_another_node_lead() {
     b.state().leadership.pause_ticks(false);
     drop(stalled);
     let started = Instant::now();
-    assert_eq!(b.ready().await, None);
-    // It ticks no more, so it does not take the lease back after its wait, before `a` ticks.
+    let l = Arc::clone(&b.state.as_ref().unwrap().leadership);
+    let caller = tokio::spawn(async move {
+        l.ensure_ready().await;
+        l.serving_epoch()
+    });
+    // It renews for longer than the TTL, then ticks no more: it does not take the lease back
+    // after the wait that follows a failed reload, before `a` ticks.
+    tokio::time::sleep(RENEWED_TTL + RENEW_EVERY).await;
     b.state().leadership.pause_ticks(true);
+    assert_eq!(caller.await.unwrap(), None);
     assert!(started.elapsed() >= RENEWED_TTL, "{:?}", started.elapsed());
     assert_eq!(
         b.counters()
@@ -3045,9 +3060,16 @@ async fn a_refused_takeover_trusts_no_key_its_file_added() {
 /// next takeover is a new term that runs to its end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_takeover_starts_before_the_last_one_stepped_down() {
-    let Some(db) = Db::new("no_takeover_starts_before_the_last_one_stepped_down").await else {
+    let Some(mut db) = Db::new("no_takeover_starts_before_the_last_one_stepped_down").await else {
         return;
     };
+    // The database ends neither the wait for the head nor the transaction that holds it.
+    let long = Duration::from_secs(120);
+    db.config.lock_timeout = long;
+    db.config.statement_timeout = long;
+    db.config.idle_in_transaction_timeout = long;
+    db.config.transaction_timeout = long;
+    db.config.io_timeout = long;
     let a = db.node("a").await;
     assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
     assert_eq!(a.ready().await, Some(1));
@@ -3078,12 +3100,16 @@ async fn no_takeover_starts_before_the_last_one_stepped_down() {
     let config = db.config.clone();
     let locker = std::thread::spawn(move || {
         let admin = PostgresLeaseStore::open(&config, &Fence::new()).unwrap();
-        let _ = admin.with_raw_tx(|tx| {
-            tx.value_i64("SELECT 1 FROM (SELECT seq FROM audit_head WHERE id = 1 FOR UPDATE) h")?;
-            let _ = locked.send(());
-            let _ = wait.recv_timeout(Duration::from_secs(60));
-            Ok(())
-        });
+        admin
+            .with_raw_tx(|tx| {
+                tx.value_i64(
+                    "SELECT 1 FROM (SELECT seq FROM audit_head WHERE id = 1 FOR UPDATE) h",
+                )?;
+                let _ = locked.send(());
+                let _ = wait.recv_timeout(Duration::from_secs(60));
+                Ok(())
+            })
+            .expect("the head is held until the test lets it go");
     });
     has.recv_timeout(Duration::from_secs(30)).unwrap();
     // The policies step reads its file, then waits for the head on the blocking pool.
@@ -6850,10 +6876,10 @@ async fn the_approval_expiry_watch_carries_over_a_failover() {
     let (hook, _receiver, url) = Hook::start().await;
     let env = "ATTENUO_TEST_CLUSTER_APPROVAL_NOTIFY_SECRET";
     std::env::set_var(env, "cluster-approval-".repeat(3));
-    // Five seconds: long enough for the failover to end first, so the expiry is `b`'s to
+    // Fifteen seconds: long enough for the failover to end first, so the expiry is `b`'s to
     // find (checked below, not assumed).
     let extra = format!(
-        "[approvals]\nttl_seconds = 5\n\n\
+        "[approvals]\nttl_seconds = 15\n\n\
          [approvals.notify]\nurl = {url:?}\nsecret_env = {env:?}\ninitial_backoff_ms = 20\n\
          max_backoff_seconds = 1\nmax_attempts = 1000\n"
     );

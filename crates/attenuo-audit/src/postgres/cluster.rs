@@ -650,6 +650,9 @@ pub struct LeaderLease {
     /// Tests: these `(synchronous_commit, synchronous_standby_names)` in place of the server's.
     #[cfg(any(test, feature = "testing"))]
     settings_override: Option<(String, String)>,
+    /// Tests: the deadline of the lease's transactions, in place of the TTL less the margin.
+    #[cfg(any(test, feature = "testing"))]
+    budget_override: Option<Duration>,
 }
 
 /// The full rollback check (the reference outside the database), which the server gives the
@@ -800,7 +803,18 @@ impl LeaderLease {
             reconnect_check: None,
             #[cfg(any(test, feature = "testing"))]
             settings_override: None,
+            #[cfg(any(test, feature = "testing"))]
+            budget_override: None,
         })
+    }
+
+    /// The deadline of one transaction of the lease: [`LeaderConfig::budget`].
+    fn budget(&self) -> Duration {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(budget) = self.budget_override {
+            return budget;
+        }
+        self.config.budget()
     }
 
     /// This process's id in `cluster_lease.node_id`.
@@ -942,7 +956,7 @@ impl LeaderLease {
             // it still names the old one. That is the fallback where the first read is not
             // allowed (a managed service may restrict either). An error here (no right)
             // leaves the connection usable.
-            let deadline = Deadline::after(self.config.budget());
+            let deadline = Deadline::after(self.budget());
             let read = |conn: &mut PgConn, sql: &'static str| -> Option<i64> {
                 conn.query(sql, &[], deadline)
                     .ok()
@@ -987,7 +1001,7 @@ impl LeaderLease {
         probe: bool,
         f: impl FnOnce(&mut Tx<'_>, &str, i64, ClockSkew) -> Result<(bool, R), AuditError>,
     ) -> Result<R, AuditError> {
-        let budget = self.config.budget();
+        let budget = self.budget();
         let mode = self.replication;
         let last = self.head_seen.clone();
         #[cfg(any(test, feature = "testing"))]
@@ -1450,7 +1464,7 @@ impl LeaderLease {
     #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
     pub fn backend_pid(&mut self) -> Result<i32, AuditError> {
-        let deadline = Deadline::after(self.config.budget());
+        let deadline = Deadline::after(self.budget());
         let conn = self.conn()?;
         let rows = conn.query("SELECT pg_backend_pid()", &[], deadline)?;
         rows.first()
@@ -1477,13 +1491,16 @@ impl LeaderLease {
     }
 
     /// Tests: from the next renewal or takeover on, hold the lease for `ttl`, with the
-    /// self-fence `margin` before its end.
+    /// self-fence `margin` before its end, and give each transaction of the lease `budget` to
+    /// end (in the product it is `ttl` less `margin`), so that a test can ask for a lease that
+    /// ends soon without asking for a fast database.
     #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
-    pub fn set_ttl_for_tests(&mut self, ttl: Duration, margin: Duration) {
+    pub fn set_ttl_for_tests(&mut self, ttl: Duration, margin: Duration, budget: Duration) {
         self.config.ttl = ttl;
         self.config.margin = margin;
         self.config.check().expect("a lease the config allows");
+        self.budget_override = Some(budget);
     }
 
     /// Tests: run `f` once in the next takeover attempt, right after its first read of the

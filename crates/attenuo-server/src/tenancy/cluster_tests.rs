@@ -1509,9 +1509,10 @@ impl Db {
                 StoreRollbackReference::NoneAttested
             },
             node_name: Some(name.to_owned()),
-            leader_ttl_seconds: 2,
+            // As in `node_of`.
+            leader_ttl_seconds: 30,
             leader_renew_ms: 200,
-            leader_margin_ms: 500,
+            leader_margin_ms: 1_000,
             ..StoreSection::default()
         }
     }
