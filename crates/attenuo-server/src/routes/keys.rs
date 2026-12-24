@@ -17,6 +17,7 @@ use super::extract::Body;
 use super::Slack;
 use crate::delegated_keys::{AdoptError, NOT_WITHDRAWN, WITHDRAW_TOOL};
 use crate::error::ApiError;
+use crate::external_signer::ExternalKey;
 use crate::issuer_keys::{IssuerKeys, KeyFileError, KeyPaths};
 use crate::operators::AdminIdentity;
 use crate::reload_reads::{of_file, CHECK_LIMIT, READ_LIMIT};
@@ -28,7 +29,7 @@ const TOOL: &str = "admin.keys.reload";
 
 /// What the new signing key is read from, the external signer already connected.
 enum Signing {
-    /// The issuer of `[issuer.vault]`.
+    /// The issuer whose key `[issuer.vault]` or `[issuer.gcp_kms]` holds.
     External(Box<attenuo_token::Issuer>),
     /// `[issuer] private_key_pem_path`, with the settings in force.
     File(attenuo_token::IssuerConfig, std::path::PathBuf),
@@ -78,11 +79,11 @@ fn name_limits(named: &mut Value, new: Option<Option<u32>>, before: Option<u32>)
     }
 }
 
-/// `POST /admin/keys/reload`: re-read `[issuer] private_key_pem_path` (or `[issuer.vault]`)
-/// and `previous_key_paths` from the config file the server was started with (the paths as the
-/// file on disk gives them now), read those key files (or connect to Vault again, read the
-/// key's versions and run the self-test), and put the new signing key and the new verifying
-/// keys in force in one step. Tokens signed by a key that is still among the
+/// `POST /admin/keys/reload`: re-read `[issuer] private_key_pem_path` (or `[issuer.vault]` or
+/// `[issuer.gcp_kms]`) and `previous_key_paths` from the config file the server was started with
+/// (the paths as the file on disk gives them now), read those key files (or connect to the
+/// external signer again, read the key's versions and run the self-test), and put the new
+/// signing key and the new verifying keys in force in one step. Tokens signed by a key that is still among the
 /// verifying keys keep verifying; new tokens, approval tokens, audit checkpoints and prune
 /// anchors are signed with the new key; the JWKS lists the new set. The other settings of
 /// `[issuer]` (`issuer`, `audience`, the lifetimes) stay as they are; a section of the file that
@@ -93,8 +94,9 @@ fn name_limits(named: &mut Value, new: Option<Option<u32>>, before: Option<u32>)
 /// `verifying_kids` (the signing key first), the kids `added` to and `removed` from the
 /// verifying set, `audit_signing_kid`, `kept_until_restart` (what stays keyed by the startup
 /// key: DPoP nonces, subject digests), `restart_needed`, `warnings`, and the id of the audit
-/// record. When it changed `[issuer.vault] max_signatures_per_second`, also the limit now in
-/// force under that name and `previous_max_signatures_per_second`, each `null` for none.
+/// record. When it changed the limit of signatures (`max_signatures_per_second` of the section
+/// that holds the key), also the limit now in force under that name and
+/// `previous_max_signatures_per_second`, each `null` for none.
 ///
 /// The delegated token keys (ADR-0041 section 2, `crate::delegated_keys`; no setting turns them on
 /// yet) that a key among the new ones certified stay in force until their time, the one that
@@ -115,8 +117,9 @@ fn name_limits(named: &mut Value, new: Option<Option<u32>>, before: Option<u32>)
 /// from a config file; 500 `config_unreadable` when the file cannot be read (the cause is in
 /// the log); 400 `invalid_request` for a body that is not the expected JSON; 422
 /// `keys_config_invalid` when the file does not parse as the server's config, sets no
-/// `[issuer] private_key_pem_path` and no `[issuer.vault]` (a reload never generates a key),
-/// or sets both; 422 `keys_signer_failed` when `[issuer.vault]` cannot be used; 422
+/// `[issuer] private_key_pem_path`, no `[issuer.vault]` and no `[issuer.gcp_kms]` (a reload
+/// never generates a key), or sets more than one; 422 `keys_signer_failed` when the external
+/// signer cannot be used; 422
 /// `config_file_mismatch` without `allow_mismatch`; 422 `key_file_unreadable`,
 /// `key_file_invalid` or `key_duplicate` for a key file that cannot be read (the reads have a
 /// time limit of 10 s), holds no Ed25519
@@ -270,6 +273,10 @@ async fn reload_from_file(
             }
         };
     let token_signing = crate::state::check_key_source(&file.issuer)
+        .and_then(|()| {
+            let tenancy = state.tenancy().is_some();
+            crate::external_signer::gcp_kms::check_tenancy(&file.issuer, tenancy)
+        })
         .and_then(|()| file.issuer.delegated_key_times());
     if let Err(e) = &token_signing {
         let refusal = ApiError::new(
@@ -279,8 +286,15 @@ async fn reload_from_file(
         );
         return Err(audited_refusal(state, tenant, who, TOOL, &path, refusal, now).await);
     }
-    let source = match (&file.issuer.vault, &file.issuer.private_key_pem_path) {
-        (Some(vault), _) => Source::Vault(Box::new(vault.clone())),
+    let external = ExternalKey::of(&file.issuer);
+    // The limit the file gives the server's signers. A file with neither section says nothing
+    // about it: tenants may still sign through the connection of the start, and keep the limit
+    // in force. Only a keys reload changes it, and this one holds their lock.
+    let limit = external
+        .as_ref()
+        .map(ExternalKey::max_signatures_per_second);
+    let source = match (external, &file.issuer.private_key_pem_path) {
+        (Some(key), _) => Source::External(key),
         (None, Some(path)) => Source::File(path.clone()),
         (None, None) => {
             let refusal = ApiError::new(
@@ -288,8 +302,8 @@ async fn reload_from_file(
                 "keys_config_invalid",
                 format!(
                     "the file sets no [issuer] private_key_pem_path: a reload reads the signing key \
-                     from a file and never generates one (or from Vault, with [issuer.vault]); \
-                     {unchanged}"
+                     from a file and never generates one (or from Vault, with [issuer.vault], or \
+                     from Google Cloud KMS, with [issuer.gcp_kms]); {unchanged}"
                 ),
             );
             return Err(audited_refusal(state, tenant, who, TOOL, &path, refusal, now).await);
@@ -334,27 +348,23 @@ async fn reload_from_file(
     // The `iss`, `aud` and lifetimes in force: only the keys change.
     let config = current.issuer.config().clone();
     let signing = match source {
-        Source::Vault(vault) => {
-            // Connecting and the self-test wait on Vault: off the async workers.
+        Source::External(key) => {
+            let section = key.section();
+            // Connecting and the self-test wait on the key service: off the async workers.
             let connecting = std::sync::Arc::clone(state);
             let connected = state
                 .reload_reads
-                .within(&of_file("[issuer.vault]", &text), CHECK_LIMIT, async move {
+                .within(&of_file(section, &text), CHECK_LIMIT, async move {
                     connecting
                         .blocking(move |s| {
-                            crate::state::external_issuer(
-                                config,
-                                &vault,
-                                crate::tenant::DEFAULT_TENANT,
-                                &s.signature_limiter,
-                                &s.metrics,
-                            )
+                            let tenant = crate::tenant::DEFAULT_TENANT;
+                            key.issuer(config, tenant, &s.signature_limiter, &s.metrics)
                         })
                         .await
                         .map_err(|e| format!("{e:#}"))
                 })
                 .await
-                .map_err(|e| format!("connecting to [issuer.vault]: {e}"))
+                .map_err(|e| format!("connecting to {section}: {e}"))
                 .and_then(|connected| connected);
             match connected {
                 Ok(issuer) => Signing::External(Box::new(issuer)),
@@ -552,14 +562,6 @@ async fn reload_from_file(
     for w in &warnings {
         tracing::warn!(warning = ?w, "keys reload");
     }
-    // The limit the file gives the connection to Vault. A file with no [issuer.vault] says
-    // nothing about it: tenants may still sign through the connection of the start, and keep
-    // the limit in force. Only a keys reload changes it, and this one holds their lock.
-    let limit = file
-        .issuer
-        .vault
-        .as_ref()
-        .map(|v| v.max_signatures_per_second);
     let limit_before = state.signature_limiter.rate();
     // Both limits, when the reload changes it: in the answer, the log line and the record.
     let new_limit = limit.filter(|l| *l != limit_before);
@@ -777,7 +779,7 @@ async fn reload_from_file(
                 tracing::info!(
                     max_signatures_per_second = %shown(limit),
                     previous_max_signatures_per_second = %shown(limit_before),
-                    "the limit of signatures of [issuer.vault] changed"
+                    "the limit of signatures a second (max_signatures_per_second) changed"
                 );
             }
             // Who signs through the limit, and whether it is enough for them, once more.
@@ -842,8 +844,8 @@ pub(crate) fn platform_tenant_only(tenant: &attenuo_core::TenantId) -> Result<()
 
 /// Where a reload takes the signing key from.
 enum Source {
-    /// `[issuer.vault]`.
-    Vault(Box<crate::config::VaultSignerSection>),
+    /// `[issuer.vault]` or `[issuer.gcp_kms]`.
+    External(ExternalKey),
     /// `[issuer] private_key_pem_path`.
     File(std::path::PathBuf),
 }
@@ -867,9 +869,71 @@ fn backquoted(kids: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
+    use crate::config::{Config, TenancySection};
     use crate::state::AppState;
     use tower::ServiceExt as _;
+
+    /// With tenancy on, a reload to `[issuer.gcp_kms]` is refused by its section, as a start
+    /// refuses it; one of `[issuer.vault]` with a limit gets as far as the token file.
+    #[tokio::test]
+    async fn a_reload_to_google_is_refused_with_tenancy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tenants = tmp.path().join("tenants");
+        std::fs::create_dir(&tenants).unwrap();
+        let admin = uuid::Uuid::new_v4().simple().to_string();
+        let base = format!(
+            "[server]\nlisten = \"127.0.0.1:0\"\npublic_url = \"https://attenuo.example\"\n\
+             [admin]\ntoken = \"{admin}\"\n"
+        );
+        let path = tmp.path().join("attenuo.toml");
+        std::fs::write(&path, &base).unwrap();
+        let mut config = Config::load(&path).unwrap();
+        // The platform's own keys and the platform chain's are in Vault, as the tenants' are.
+        let in_vault = crate::vault_for_tests::TestVault::start();
+        config.issuer.vault = Some(in_vault.issuer());
+        config.tenancy = Some(TenancySection {
+            enabled: true,
+            directory: Some(tenants),
+            egress_allow: vec!["10.0.0.0/8".into()],
+            vault: Some(in_vault.tenancy(&[])),
+            ..TenancySection::default()
+        });
+        let state = Arc::new(AppState::from_config_with_tenancy_for_tests(&config).unwrap());
+        let app = crate::router(state, config.upstreams.clone(), &config);
+        // Nothing listens there, and the token file is missing: neither is read.
+        let vault = "[issuer.vault]\naddress = \"https://127.0.0.1:1\"\nkey = \"k\"\n\
+                     key_version = 1\nexpected_kids = []\ntoken_path = \"missing\"\n";
+        let limited = format!("{vault}max_signatures_per_second = 50\n");
+        // Google Cloud KMS holds the key of a server with one tenant only (ADR-0041).
+        let kms = "[issuer.gcp_kms]\n\
+                   key = \"projects/p/locations/global/keyRings/r/cryptoKeys/k\"\n\
+                   key_version = 1\nexpected_kids = []\ntoken_signing = \"direct\"\n\
+                   max_signatures_per_second = 50\ncredentials = \"metadata\"\n";
+        for (section, want, in_config) in [
+            (&*limited, "token_path", false),
+            (vault, "token_path", false),
+            (
+                kms,
+                "[issuer.gcp_kms] is not supported with [tenancy] enabled",
+                true,
+            ),
+        ] {
+            std::fs::write(&path, format!("{base}{section}")).unwrap();
+            let request = axum::http::Request::post("/admin/keys/reload")
+                .header("authorization", format!("Bearer {admin}"))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from("{\"allow_mismatch\": true}"))
+                .unwrap();
+            let resp = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let body = String::from_utf8(body.to_vec()).unwrap();
+            assert!(body.contains(want), "{body}");
+            assert_eq!(body.contains("keys_config_invalid"), in_config);
+        }
+    }
 
     /// A FIFO nobody writes to: an open for reading waits until [`Fifo`] is dropped.
     #[cfg(unix)]

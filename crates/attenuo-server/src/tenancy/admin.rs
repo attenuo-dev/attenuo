@@ -251,6 +251,8 @@ pub(crate) async fn reload_tenants(
 ) -> Result<Json<Value>, ApiError> {
     let tenancy = Arc::clone(tenancy(&state)?);
     let reloading = Arc::clone(&tenancy.reload).lock_owned().await;
+    // Before anything is read: a takeover may wait behind this reload.
+    crate::tenancy::key_reload::may_still_change(&state)?;
     let now = state.now();
     // Each tenant's policies are checked with the guard in force: a tenant the guard does not
     // validate against is refused and keeps what it had (ADR-0039 section 5, rule 5). The
@@ -426,8 +428,10 @@ pub(crate) async fn reload_tenants(
                     off = crate::cluster_status::turned_off(s, &next, &retired);
                     d.set_tenants(&next);
                     d.set_tenant_keys(keys_of.key_source(), &next, &keyring);
-                    // A tenant's keys reload recorded ahead of its swap stays named.
-                    crate::cluster_status::settle_keys(s, &next, d);
+                    // A tenant's keys reload recorded ahead of its swap stays named, unless
+                    // this reload ends it: its tenant is off in `next`, or has another entry
+                    // in `keyring`.
+                    crate::cluster_status::settle_keys(s, &next, &keyring, d);
                     d.keep(&off);
                     for name in &retired {
                         d.drop_tenant(name);
@@ -446,7 +450,6 @@ pub(crate) async fn reload_tenants(
             )?;
             // Before the swap: from here on every record of the digests in force names them.
             crate::cluster_status::keep_last_keys(s, off);
-            crate::cluster_status::drop_ahead_of_tenants_off(s, &next);
             for name in &retired {
                 crate::cluster_status::forget_kept(s, name);
             }

@@ -3,9 +3,9 @@
 //! ([`aws`]), the Google Cloud access token ([`gcp`]), and the egress check at start
 //! ([`check_egress`]).
 //!
-//! **Only [`aws::sigv4`] is in use today**, by the S3 checkpoint sink. No config section names a
-//! cloud signer yet, so nothing in a running server builds a client or a credential provider
-//! from here, and nothing calls [`check_egress`].
+//! `[issuer.gcp_kms]` uses the Google Cloud part, and the S3 checkpoint sink [`aws::sigv4`]. No
+//! config section names an AWS signer yet. Nothing calls [`check_egress`]: it is for a server
+//! with tenants, and `[issuer.gcp_kms]` is refused there.
 
 pub mod aws;
 pub mod gcp;
@@ -109,6 +109,7 @@ mod tests {
             include_str!("aws/sigv4.rs"),
             include_str!("aws/xml.rs"),
             include_str!("gcp/token.rs"),
+            include_str!("gcp/testing.rs"),
         ] {
             assert!(!text.contains("env::") && !text.contains("env!("));
         }

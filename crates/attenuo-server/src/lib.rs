@@ -83,6 +83,10 @@
     clippy::cast_possible_wrap
 )]
 
+// The integration tests' fakes name the crate so, and the crate's own tests use them too.
+#[cfg(test)]
+extern crate self as attenuo_server;
+
 pub(crate) mod actor;
 // Used by the integration tests.
 pub mod admin_ui;
@@ -109,6 +113,7 @@ pub mod cluster;
 pub mod cluster_status;
 pub mod config;
 pub mod console_oidc;
+pub mod console_scim;
 mod delegated_keys;
 // Used by the fuzz targets.
 pub mod dpop;
@@ -127,6 +132,7 @@ pub(crate) mod idp;
 /// The cells that hold what a node enforces from memory, written only after the term check.
 pub mod in_force;
 pub mod issuer_keys;
+mod join_settings;
 pub(crate) mod limits;
 pub(crate) mod listen;
 // Used by `main` and the integration tests.
@@ -143,6 +149,8 @@ pub(crate) mod read_limits_tests;
 pub(crate) mod reload_reads;
 pub(crate) mod replay;
 pub(crate) mod resources;
+#[cfg(test)]
+pub(crate) mod vault_for_tests;
 // The rollback checks on Postgres (plan PR 8); used by the integration tests.
 #[cfg(feature = "postgres")]
 pub mod rollback;
@@ -553,9 +561,11 @@ pub fn build_with_clock(
 
 /// Tests only: [`build`] with `config`'s `[tenancy]` turned on, as a later release will at
 /// start. It bypasses the start refusal: a real start refuses `[tenancy] enabled = true`,
-/// and this does not. Behind the `testing` feature, which must never be enabled in a release
-/// build or any build you run; it exists for the console's browser test of the tenant views
-/// (`examples/console_tenants.rs`).
+/// and this does not. It is a real start otherwise, on a store marked as `attenuo store
+/// enable-tenancy` marks it: this function marks the store of `[audit] sqlite_path`, or a new
+/// file beside the tenants directory for a store in memory. Behind the `testing` feature,
+/// which must never be enabled in a release build or any build you run; it exists for the
+/// console's browser test of the tenant views (`examples/console_tenants.rs`).
 ///
 /// # Errors
 ///

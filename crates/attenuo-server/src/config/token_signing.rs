@@ -5,8 +5,9 @@
 //!
 //! The keys are read by each section's own struct, since a section refuses keys it does not
 //! know, and checked here for all of them ([`TokenSigningKeys::check`]). **No section takes
-//! `"delegated"` yet** ([`ACCEPTED_BY`]): the first that does come with PR 6 (AWS KMS) and
-//! PR 8 (Google Cloud KMS) of the KMS plan (`docs/design/kms-signer-plan.md`).
+//! `"delegated"` yet** ([`ACCEPTED_BY`]). While such keys sign, the public key that verifies the
+//! audit log is published nowhere, and PR 4 of the KMS plan (`docs/design/kms-signer-plan.md`)
+//! publishes it. The first section to take it is then `[issuer.gcp_kms]`.
 
 use serde::{Deserialize, Serialize};
 use time::Duration;
@@ -131,7 +132,7 @@ impl TokenSigningKeys {
                 if value.is_some() {
                     anyhow::bail!(
                         "{at} {key} is for token_signing = \"delegated\" and does nothing with \
-                         \"direct\", which is the default: leave it out"
+                         \"direct\": leave it out"
                     );
                 }
             }
@@ -140,9 +141,10 @@ impl TokenSigningKeys {
         // Before the bounds: whoever cannot use the setting need not get it right first.
         if !accepted_by.contains(&at) {
             anyhow::bail!(
-                "{at} token_signing = \"delegated\" is not accepted yet: it comes with the key \
-                 services of PR 6 (AWS KMS) and PR 8 (Google Cloud KMS) of the plan in \
-                 docs/design/kms-signer-plan.md. Leave it out, or write \"direct\""
+                "{at} token_signing = \"delegated\" is not accepted yet: it comes once the public \
+                 key of the audit log is published beside such keys (PR 4 of the plan in \
+                 docs/design/kms-signer-plan.md). Write token_signing = \"direct\", with which \
+                 the key service signs every token"
             );
         }
         DelegatedKeyTimes::new(lifetime, ahead)
@@ -190,7 +192,7 @@ mod tests {
                     .unwrap_err()
                     .to_string();
                 assert!(e.starts_with(at), "{e}");
-                assert!(e.contains("PR 6") && e.contains("PR 8"), "{e}");
+                assert!(e.contains("not accepted yet") && e.contains("PR 4"), "{e}");
             }
         }
     }

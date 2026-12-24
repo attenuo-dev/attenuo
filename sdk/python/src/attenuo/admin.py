@@ -260,8 +260,8 @@ class KeysReload:
     and prune anchors from now on. ``kept_until_restart`` names what stays keyed by the startup
     key.
 
-    When the reload changed ``[issuer.vault] max_signatures_per_second``,
-    ``max_signatures_per_second`` is the limit now in force and
+    When the reload changed the ``max_signatures_per_second`` of ``[issuer.vault]`` or
+    ``[issuer.gcp_kms]``, ``max_signatures_per_second`` is the limit now in force and
     ``previous_max_signatures_per_second`` the one before; the one that is ``None`` was or is no
     limit. Both are ``None`` when it did not change, and from a server that does not send them.
 

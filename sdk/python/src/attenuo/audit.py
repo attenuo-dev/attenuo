@@ -42,7 +42,9 @@ one log, as ``attenuo audit verify --file a --file b`` does::
 
 An export of the default chain has a header of format ``attenuo-audit-export-v2``. An export of
 a tenant's chain or of the platform chain has one of format ``attenuo-audit-export-v3``, whose
-``chain`` member names the chain and its form. Say which chain you expect with ``tenant`` or
+``chain`` member names the chain and its form. An export of any chain whose range holds a sealed
+entry has one of format ``attenuo-audit-export-v4``, with a ``chain`` member when the chain is not
+the default one; no released server writes it yet. Say which chain you expect with ``tenant`` or
 ``platform``: a file of another chain raises :class:`ExportError`::
 
     report = verify_export("acme.jsonl", checkpoint_public_keys=jwks, tenant="acme")
@@ -64,7 +66,9 @@ An entry may be sealed: its ``record`` is an envelope that holds what the record
 ciphertext. Its hash, its link, its clear header and the checkpoints over it are checked without
 the key, and ``sealed_entries`` counts such entries. What is sealed in them is not checked. After
 a sealed entry only the few clear records that say nothing of a call may follow; any other clear
-entry there fails the chain walk.
+entry there fails the chain walk. So does the second entry with the record id of a sealed one: a
+sealed record is in a log once. ``verify_exports`` looks for that in all its files together, since
+a server cannot see that an entry is the copy of one it has pruned.
 
 A file that fails verification gives a report with ``ok == False``; a file that cannot be read
 as an export at all (no header, the wrong format, a filtered export, a line that is not JSON)
@@ -104,6 +108,7 @@ __all__ = [
     "ENTRY_HASH_VERSION",
     "EXPORT_FORMAT",
     "EXPORT_FORMAT_V3",
+    "EXPORT_FORMAT_V4",
     "GENESIS_HASH",
     "PRUNE_TOOL",
     "SHIPPED_ANCHOR_FORMAT",
@@ -140,6 +145,10 @@ EXPORT_FORMAT = "attenuo-audit-export-v2"
 #: Value of the header's ``format`` member in an export of a tenant's chain or of the platform
 #: chain. Its ``chain`` member names the chain and its form.
 EXPORT_FORMAT_V3 = "attenuo-audit-export-v3"
+#: Value of the header's ``format`` member in an export of any chain whose range holds a sealed
+#: entry. It has a ``chain`` member when the chain is not the default one. No released server
+#: writes it yet.
+EXPORT_FORMAT_V4 = "attenuo-audit-export-v4"
 #: Value of a shipped checkpoint's ``format`` member.
 SHIPPED_FORMAT = "attenuo-shipped-checkpoint-v1"
 #: The tool of a prune's own audit record.
@@ -272,11 +281,12 @@ class ExportReport:
 
 @dataclass(frozen=True)
 class LinkProblem:
-    """Why two files given in a row to :func:`verify_exports` do not form one log."""
+    """Why the files given to :func:`verify_exports` do not form one log."""
 
     #: Index of the earlier file, from 0, in the order given.
     earlier: int
-    #: Index of the later file (``earlier + 1``).
+    #: Index of the later file: the next one, but for a record id that is on two entries, which
+    #: may be in any two files, or both in one (``later`` is ``earlier`` then).
     later: int
     reason: str
 
@@ -285,11 +295,11 @@ class LinkProblem:
 class ExportsReport:
     """The verdict of :func:`verify_exports`."""
 
-    #: Every file verifies and every pair of neighbours links.
+    #: Every file verifies and all of them link.
     ok: bool
     #: Each file's own report, in the order given.
     files: tuple[ExportReport, ...]
-    #: Each pair of neighbouring files that does not link.
+    #: Each pair of files that does not link.
     links: tuple[LinkProblem, ...]
     #: The first file starts at seq 1 with the genesis ``prev_hash``.
     from_genesis: bool = False
@@ -472,9 +482,10 @@ def verify_exports(
     the earlier file's last entry hash, the earlier file has a checkpoint at its last seq naming
     that hash, and an anchor in the later file's header, if present, names the earlier file's
     end, and no entry is in the clear after a sealed entry of an earlier file, but the few
-    records that may be. ``from_genesis`` and ``from_anchor`` say where the set starts: neither
-    is set when the first file starts at a later seq without an anchor, so entries before it are
-    not covered.
+    records that may be. Over all the files, the record id of a sealed entry is on no other
+    entry; the first entry of each file that repeats one is reported. ``from_genesis`` and
+    ``from_anchor`` say where the set starts: neither is set when the first file starts at a
+    later seq without an anchor, so entries before it are not covered.
 
     ``tenant``, ``platform``, ``source_public_keys`` and ``imported_through`` are those of
     :func:`verify_export` and apply to every file. The files must name one chain in one form.
@@ -589,6 +600,77 @@ def _link(
                 f"the later file's header anchor is through seq {an['through_seq']}, not the "
                 f"earlier file's end at seq {last['seq']} and its hash"
             )
+    out.extend(_repeated_ids([entries for _, entries, _ in parsed]))
+    return out
+
+
+def _canonical_id(record_id: Any) -> str | None:
+    """The record id ``record_id`` in the spelling the server writes (lower case, with dashes),
+    from any spelling of a UUID; ``None`` for what is none."""
+    if not isinstance(record_id, str):
+        return None
+    digits = record_id.lower().removeprefix("urn:uuid:").strip("{}").replace("-", "")
+    if re.fullmatch(r"[0-9a-f]{32}", digits) is None:
+        return None
+    return "-".join((digits[:8], digits[8:12], digits[12:16], digits[16:20], digits[20:]))
+
+
+class _SealedIds:
+    """The record ids that are on a sealed entry, each with whether an entry with it was passed.
+    An id that is only on entries in the clear is not looked at."""
+
+    def __init__(self, entries: Iterable[dict[str, Any]]) -> None:
+        self._passed: dict[str, bool] = {
+            e["record"]["id"]: False for e in entries if is_sealed(e["record"])
+        }
+
+    def other_spelling(self, e: dict[str, Any]) -> bool:
+        """Whether a sealed entry is among the entries and the record id of ``e`` is not
+        written as the server writes one: such an id could hide that it is the sealed one's."""
+        record_id = e["record"].get("id")
+        return bool(self._passed) and (record_id is None or _canonical_id(record_id) != record_id)
+
+    def repeats(self, e: dict[str, Any]) -> bool:
+        """Whether ``e`` has the record id of an entry passed before, one of all that have the
+        id being sealed. Asked of every entry once, in order."""
+        record_id = _canonical_id(e["record"].get("id"))
+        if record_id is None or record_id not in self._passed:
+            return False
+        passed = self._passed[record_id]
+        self._passed[record_id] = True
+        return passed
+
+
+def _repeated_ids(files: list[list[dict[str, Any]]]) -> list[LinkProblem]:
+    """The first entry of each file whose record id an entry before it has too, one of all that
+    have the id being sealed."""
+    ids = _SealedIds(e for entries in files for e in entries)
+    out: list[LinkProblem] = []
+    for later, entries in enumerate(files):
+        # Every entry is asked: the later files need to know which ids were passed.
+        repeats = [e for e in entries if ids.repeats(e)]
+        if not repeats:
+            continue
+        again = repeats[0]
+        record_id = _canonical_id(again["record"]["id"])
+        earlier, seq = next(
+            (i, e["seq"])
+            for i, entries in enumerate(files)
+            for e in entries
+            if _canonical_id(e["record"].get("id")) == record_id
+        )
+        places = (
+            f"seq {seq} and seq {again['seq']} of the file"
+            if earlier == later
+            else f"seq {seq} of the earlier file and seq {again['seq']} of the later one"
+        )
+        out.append(
+            LinkProblem(
+                earlier,
+                later,
+                f"the record id {record_id} of a sealed entry is on two entries: {places}",
+            )
+        )
     return out
 
 
@@ -646,6 +728,7 @@ def _verify_parsed(
     last_ok: int | None = None
     first_bad: int | None = None
     sealed = 0
+    sealed_ids = _SealedIds(entries)
     expected_seq, expected_prev = 1, genesis_hash
     if start_anchor is not None:
         expected_seq = start_anchor["through_seq"] + 1
@@ -661,6 +744,8 @@ def _verify_parsed(
             and _names_its_chain(chain, e)
             and _hash_matches(e)
             and (sealed == 0 or _may_follow(e))
+            and not sealed_ids.other_spelling(e)
+            and not sealed_ids.repeats(e)
         )
         if not good:
             first_bad = e["seq"]
@@ -1290,7 +1375,7 @@ def _expected_chain(tenant: Any, platform: Any) -> str | None:
 
 
 def _header_chain(c: Any) -> _Chain:
-    """The ``chain`` member of a v3 header, checked: a name and a form a store can hold."""
+    """The ``chain`` member of a header, checked: a name and a form a store can hold."""
     if not isinstance(c, dict):
         raise ExportError("header: `chain` must be an object")
     for member in c:
@@ -1336,6 +1421,11 @@ def _chain_of(header: Mapping[str, Any], name: str | None, keys: _Keys) -> _Chai
     refused, and so is one that ends the imported section where the caller does not."""
     if header.get("chain") is None:
         chain = _Chain(name)
+        if name is not None and header["format"] == EXPORT_FORMAT_V4:
+            raise ExportError(
+                f"a header of format `{EXPORT_FORMAT_V4}` without a `chain` member is of the "
+                f"default chain, not of {chain.describe()} it is to be verified as"
+            )
     else:
         chain = _header_chain(header["chain"])
         if chain.tenant != name:
@@ -1637,10 +1727,10 @@ def _parse(text: str) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[s
         raise ExportError(
             "the export has no header line; the header declares the range of entries the file holds"
         )
-    return _check_header(header), entries, cps
+    return _check_header(header, entries), entries, cps
 
 
-def _check_header(h: Any) -> dict[str, Any]:
+def _check_header(h: Any, entries: list[dict[str, Any]]) -> dict[str, Any]:
     if not isinstance(h, dict):
         raise ExportError("the header must be an object")
     _need(h, "header", format="str", exported_at="str", **{"from": "uint", "to": "uint"})
@@ -1649,7 +1739,8 @@ def _check_header(h: Any) -> dict[str, Any]:
         raise ExportError(
             "export format `attenuo-audit-export-v1` was written by an earlier attenuo whose "
             "entry hashes were not RFC 8785 canonical; this version verifies only "
-            f"`{EXPORT_FORMAT}` and `{EXPORT_FORMAT_V3}` (export the log again with this version)"
+            f"`{EXPORT_FORMAT}`, `{EXPORT_FORMAT_V3}` and `{EXPORT_FORMAT_V4}` (export the log "
+            "again with this version)"
         )
     if h["format"] == EXPORT_FORMAT:
         if chain is not None:
@@ -1664,10 +1755,21 @@ def _check_header(h: Any) -> dict[str, Any]:
                 "and this one has none"
             )
         _header_chain(chain)
+    elif h["format"] == EXPORT_FORMAT_V4:
+        # Without one it is the default chain's.
+        if chain is not None:
+            _header_chain(chain)
     else:
         raise ExportError(
-            f"unsupported export format `{h['format']}` (expected `{EXPORT_FORMAT}` or "
-            f"`{EXPORT_FORMAT_V3}`)"
+            f"unsupported export format `{h['format']}` (expected `{EXPORT_FORMAT}`, "
+            f"`{EXPORT_FORMAT_V3}` or `{EXPORT_FORMAT_V4}`)"
+        )
+    sealed = next((e for e in entries if is_sealed(e["record"])), None)
+    if sealed is not None and h["format"] != EXPORT_FORMAT_V4:
+        raise ExportError(
+            f"the entry at seq {sealed['seq']} is sealed, and a file of format `{h['format']}` "
+            "holds no sealed entry: an export of a range with one is of format "
+            f"`{EXPORT_FORMAT_V4}`"
         )
     if h.get("filter") is not None:
         raise ExportError(

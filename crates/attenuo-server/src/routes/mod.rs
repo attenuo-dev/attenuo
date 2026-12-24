@@ -261,6 +261,9 @@ pub const RESERVED_SUBJECT_PREFIX: &str = "urn:attenuo:";
 pub const ADMIN_SUBJECT: &str = "urn:attenuo:admin";
 /// Audit `reason` of a successful admin action.
 pub const REASON_ADMIN_ACTION: &str = "admin_action";
+/// Audit `reason` of an admin action that did a part of its work, which stands, and then failed:
+/// the operator was told to send the call again.
+pub const REASON_ADMIN_ACTION_UNFINISHED: &str = "admin_action_unfinished";
 
 /// A user subject the store cannot record (ADR-0037, the PR 6 note on U+0000): on Postgres
 /// the triggers turn a record into text, which cannot hold the character U+0000, so a
@@ -326,7 +329,7 @@ pub fn is_reserved_subject(subject: &str) -> bool {
 /// off they stay in the default chain, as before. `platform.access` is not among them: its
 /// tenant's record goes to the tenant's chain and its second record to the platform chain
 /// (`crate::tenancy::access`).
-pub(crate) const PLATFORM_TOOLS: [&str; 10] = [
+pub(crate) const PLATFORM_TOOLS: [&str; 11] = [
     "admin.operators.reload",
     "admin.tls.reload",
     "admin.tenants.reload",
@@ -337,6 +340,7 @@ pub(crate) const PLATFORM_TOOLS: [&str; 10] = [
     "admin.console.step_up",
     "admin.console.sessions.revoke",
     "admin.platform.keys.reload",
+    crate::join_settings::SESSIONS_RESET_TOOL,
 ];
 
 /// Whether `tool` is one of [`PLATFORM_TOOLS`].

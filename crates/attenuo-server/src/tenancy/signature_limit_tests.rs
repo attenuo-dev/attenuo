@@ -520,15 +520,13 @@ async fn a_tenant_without_its_keys_counts_in_the_warning() {
 async fn a_failed_takeover_puts_back_who_shares_the_limit() {
     let f = Fixture::new(&["alpha", "beta"], Some(100));
     // A node that does not serve, as one whose takeover failed.
-    let mut base = f.config.clone();
-    base.tenancy = None;
     let s = f.serve(with_manual_time(|| {
-        AppState::without_store_rules_for_tests(
-            &base,
+        AppState::on_enabled_store_for_tests(
+            &f.config,
             attenuo_core::clock::system_clock(),
             crate::state::Storage::Sqlite(Some(Box::new(crate::cluster::Leadership::manual(None)))),
+            None,
         )
-        .and_then(|state| state.with_tenancy_for_tests(&f.config))
         .unwrap()
     }));
     assert_eq!(s.counted(), ["alpha", "beta", "default"]);

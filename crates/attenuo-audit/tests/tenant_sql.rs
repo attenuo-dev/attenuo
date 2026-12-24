@@ -140,6 +140,28 @@ const NO_TENANT: &[(&str, &str, &str)] = &[
         "`attenuo audit compact`: the same copy, for a table read with its rowid",
     ),
     (
+        "attenuo-audit/src/sqlite/backup.rs",
+        "SELECT {column} FROM {table} WHERE {} AND seq = ?2",
+        "`attenuo audit backup`: one value at a seq of one chain; the filter put in is \
+         `tenant = ?1` for a tenant's chain (`ChainRows::own`), and the default chain's tables \
+         have no such column",
+    ),
+    (
+        "attenuo-audit/src/sqlite/backup.rs",
+        "SELECT COALESCE(MAX(seq), 0) FROM {} WHERE {}",
+        "`attenuo audit backup`: the head of one chain, with the same filter",
+    ),
+    (
+        "attenuo-audit/src/sqlite/backup.rs",
+        "SELECT through_seq, through_hash, prune_seq, prune_entry_hash, previous_through_seq",
+        "`attenuo audit backup`: the prune anchors of one chain, with the same filter",
+    ),
+    (
+        "attenuo-audit/src/sqlite/backup.rs",
+        "SELECT seq, head_hash FROM {} WHERE {} AND seq >= ?2",
+        "`attenuo audit backup`: the checkpoints of one chain, with the same filter",
+    ),
+    (
         "attenuo-audit/src/sqlite/import_source.rs",
         "SELECT EXISTS (SELECT 1 FROM {})",
         "`attenuo store import`: the check that a file with no tenancy marker holds no row \
@@ -472,11 +494,24 @@ fn no_postgres_upsert_on_a_tenant_table_updates_on_conflict() {
 /// [`platform_scope_is_named_only_where_listed`].
 const PLATFORM_SCOPE: &[(&str, &str, usize, &str)] = &[
     (
+        "attenuo-audit/src/postgres/deliveries.rs",
+        "platform_snapshot",
+        2,
+        "what the full rollback check reads of up to 256 tenant chains at once, with no fence \
+         because a standby and a node taking over run it: the newest delivery of each, and in \
+         one snapshot each chain's head, row and checkpoint at its reference, newest anchor \
+         and newest delivery. Each row is put with its chain by the tenant it names, a \
+         signature is checked for that chain, and no row is written",
+    ),
+    (
         "attenuo-audit/src/postgres/enable.rs",
         "Scope::Platform",
         1,
-        "the enable command's transaction, which checks that no tenant chain of any tenant \
-         exists and writes the marker in `audit_meta`; it writes no tenant table",
+        "the one transaction of an offline command. `store enable-tenancy`: it checks that no \
+         tenant chain of any tenant exists and writes the marker in `audit_meta`; it writes no \
+         tenant table. `tenant import`: it checks that no tenant's row holds the new tenant's \
+         name, a key id or an id of the copy, every tenant's rows; it writes the new tenant's \
+         rows under that tenant's setting, which platform scope does not replace",
     ),
     (
         "attenuo-audit/src/postgres/enable.rs",
@@ -595,16 +630,7 @@ const PLATFORM_SCOPE: &[(&str, &str, usize, &str)] = &[
          same list of chains, read with no fence because a standby checks the signing keys \
          at start-up too; the kids are read through `trust.rs` only. And the names of the \
          tenant chains (`chain_meta`, `tenant_audit_heads`), read with no fence by the full \
-         rollback check, which a standby and a node taking over run; each chain is then read \
-         in a transaction of its own tenant",
-    ),
-    (
-        "attenuo-audit/src/postgres/tenant_import.rs",
-        "Scope::Platform",
-        1,
-        "`attenuo tenant import`: its transaction checks that no tenant's row holds the new \
-         tenant's name, a key id or an id of the copy, every tenant's rows; it writes the new \
-         tenant's rows under that tenant's setting, which platform scope does not replace",
+         rollback check, which a standby and a node taking over run",
     ),
 ];
 

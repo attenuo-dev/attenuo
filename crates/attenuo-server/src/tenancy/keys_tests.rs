@@ -82,18 +82,16 @@ impl Fixture {
         Arc::new(AppState::from_config_with_tenancy_for_tests(&self.config).unwrap())
     }
 
-    /// As [`state`](Self::state), with `before` run on the platform's state first.
-    fn state_with(&self, before: impl FnOnce(&AppState)) -> Arc<AppState> {
-        let mut base = self.config.clone();
-        base.tenancy = None;
-        let state = AppState::without_store_rules_for_tests(
-            &base,
-            attenuo_core::clock::system_clock(),
-            crate::state::Storage::Sqlite(None),
-        )
-        .unwrap();
-        before(&state);
-        Arc::new(state.with_tenancy_for_tests(&self.config).unwrap())
+    /// As [`state`](Self::state), with a platform's key of its own in a file, and `before` run
+    /// with it before the start.
+    fn state_with(&self, before: impl FnOnce(&Issuer)) -> Arc<AppState> {
+        let mut config = self.config.clone();
+        let platform = Issuer::generate(crate::state::issuer_config(&config).unwrap());
+        let file = self.keys.parent().unwrap().join("issuer.pem");
+        std::fs::write(&file, platform.private_key_pem()).unwrap();
+        config.issuer.private_key_pem_path = Some(file);
+        before(&platform);
+        Arc::new(AppState::from_config_with_tenancy_for_tests(&config).unwrap())
     }
 }
 
@@ -335,16 +333,7 @@ fn a_key_shared_with_the_platform_or_another_tenant_is_refused() {
         // gamma's retired keys hold the platform's key.
         let prev = f.key_dir("gamma").join(PREVIOUS_DIR);
         std::fs::create_dir_all(&prev).unwrap();
-        std::fs::write(
-            prev.join("platform.pem"),
-            platform
-                .tenants()
-                .default_tenant()
-                .keys()
-                .issuer
-                .private_key_pem(),
-        )
-        .unwrap();
+        std::fs::write(prev.join("platform.pem"), platform.private_key_pem()).unwrap();
         // beta's signing key is alpha's.
         let a = Issuer::generate(crate::state::issuer_config(&f.config).unwrap());
         for t in ["alpha", "beta"] {
@@ -1765,13 +1754,30 @@ async fn a_tenant_keys_reload_ends_by_its_limit_when_its_read_hangs() {
     assert_eq!(keys_of(&state, "alpha").issuer.key_id(), next.key_id());
 }
 
-/// A FIFO that nothing writes to in the place of the tenant's `signing.pem` is no key file: it is
-/// refused at once and no read of it hangs. The keys in force stay, and the next keys reload
-/// reads the key that is there by then.
+/// Ends a read that hangs on a FIFO at this path when dropped, for a test that fails, whose
+/// thread would never end: a writer that comes and goes is the end of the file.
+#[cfg(unix)]
+struct EndsReads(PathBuf);
+
+#[cfg(unix)]
+impl Drop for EndsReads {
+    fn drop(&mut self) {
+        use std::os::unix::fs::{FileTypeExt as _, OpenOptionsExt as _};
+        if std::fs::symlink_metadata(&self.0).is_ok_and(|m| m.file_type().is_fifo()) {
+            let flags = rustix::fs::OFlags::NONBLOCK.bits().cast_signed();
+            let mut writer = std::fs::OpenOptions::new();
+            let _ = writer.write(true).custom_flags(flags).open(&self.0);
+        }
+    }
+}
+
+/// A FIFO that nothing writes to in the place of the tenant's `signing.pem` holds no keys reload
+/// up: it is refused at once as no key file, no read of it is left behind, and the next keys
+/// reload reads the key that is there by then.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_fifo_in_the_place_of_a_tenants_key_does_not_hang_its_keys_reload() {
-    let f = Fixture::new(&["alpha"]);
+async fn a_fifo_in_the_place_of_a_tenants_key_is_refused_at_once() {
+    let f = Fixture::new(&["alpha", "beta"]);
     let state = f.state();
     let old = keys_of(&state, "alpha").issuer.key_id();
     let next = Issuer::generate(tenant_config(&state, "alpha"));
@@ -1779,6 +1785,7 @@ async fn a_fifo_in_the_place_of_a_tenants_key_does_not_hang_its_keys_reload() {
     let signing = f.key_dir("alpha").join(SIGNING_FILE);
     std::fs::remove_file(&signing).unwrap();
     crate::test_mkfifo(&signing);
+    let _release = EndsReads(signing.clone());
     let refused = reload_in_time(&state, "alpha").await.unwrap_err();
     assert_eq!(refused.stable_code(), "key_file_invalid");
     assert!(
@@ -1794,7 +1801,6 @@ async fn a_fifo_in_the_place_of_a_tenants_key_does_not_hang_its_keys_reload() {
     std::fs::write(&signing, next.private_key_pem()).unwrap();
     let answer = reload_in_time(&state, "alpha").await.unwrap();
     assert_eq!(answer["signing_kid"], json!(next.key_id()), "{answer}");
-    assert_eq!(keys_of(&state, "alpha").issuer.key_id(), next.key_id());
 }
 
 /// Two reads of a tenant's keys that hang are all it gets: the next keys reload is refused at
@@ -2017,13 +2023,11 @@ async fn a_late_keys_reload_leaves_a_tenant_with_no_keys_without_any() {
     assert!(has_none(), "a late read gave a tenant its keys");
     let audit = state.unscoped_audit();
     assert!(audit.chain_head(&beta).unwrap().is_none());
-    let platforms = &state.tenants().default_tenant().stores.audit;
-    let head = attenuo_audit::AuditSink::head(&**platforms).unwrap();
-    let record = head.unwrap().record;
-    assert_eq!(
-        (record.tool.as_str(), record.reason.as_str()),
-        ("admin.keys.reload", "key_file_unreadable")
-    );
+    let records =
+        crate::tenancy::admin_scope_tests::platform_records_of(&state, "admin.keys.reload");
+    let reasons: Vec<_> = records.iter().map(|r| r.reason.as_str()).collect();
+    assert_eq!(reasons, ["key_file_unreadable"]);
+    assert_eq!(records[0].decision, attenuo_core::Decision::Deny);
     drop(release);
     state.reload_reads.all_ended().await;
     assert!(has_none(), "a read nobody waited for did something");

@@ -37,7 +37,8 @@
 //! - a create, a callback: `console_sessions`, the taken sign-in, sessions; its second look at
 //!   the account's cap (encrypted platform): `console_sessions`, sessions;
 //! - a step-up: `console_sessions` only with an account rule, the taken sign-in, one session;
-//! - a revocation of one account: `console_logins`, sign-ins, sessions;
+//! - a revocation of one account: `console_logins`, sign-ins, sessions; for each session it then
+//!   has to open to know whose it is (encrypted platform): one session;
 //! - a revocation of everyone: `console_logins`, sign-ins, groups, sessions;
 //! - a write of an account or a group: `console_sessions`, groups, accounts, the state row,
 //!   sessions;
@@ -71,7 +72,7 @@ use crate::console::{
 };
 use crate::console_accounts::{check_rule, AccountRule, JoinSettings, UnknownAccounts};
 use crate::error::AuditError;
-use crate::sealed_console::{self as sealed, Found, SessionRows, StoredSession};
+use crate::sealed_console::{self as sealed, EndIf, Ending, Found, SessionRows, StoredSession};
 use crate::sealed_rows::{Ready, TenantValues};
 use crate::value_seal::ConsoleCells;
 
@@ -375,6 +376,46 @@ impl SessionRows for PostgresLeaseStore {
             )?
             .map(|r| session_row(&r))
             .transpose()
+        })
+    }
+
+    fn others(
+        &self,
+        issuer: &str,
+        known: &[String],
+        after: &[u8],
+        max: usize,
+    ) -> Result<Vec<StoredSession>, AuditError> {
+        let max = limit(max);
+        self.fenced_snapshot(|tx| {
+            tx.query(
+                "SELECT id_sha256, issuer, subject, display, claims, role, csrf_sha256, \
+                 auth_time, acr, created_at, last_seen, expires_at, external_id, client_id \
+                 FROM console_sessions WHERE issuer = $1 AND subject <> ALL($2) \
+                 AND id_sha256 > $3 ORDER BY id_sha256 LIMIT $4",
+                &[&issuer, &known, &after, &max],
+            )?
+            .iter()
+            .map(session_row)
+            .collect()
+        })
+    }
+
+    fn end_if(
+        &self,
+        id_sha256: &[u8; 32],
+        still: &dyn Fn(&StoredSession) -> bool,
+    ) -> Result<EndIf, AuditError> {
+        let id = id_sha256.to_vec();
+        self.write_with(|tx| {
+            let Some(row) = session_locked(tx, &id)? else {
+                return Ok(End::Rollback(EndIf::Gone));
+            };
+            if !still(&row) {
+                return Ok(End::Rollback(EndIf::Other(Box::new(row))));
+            }
+            tx.execute("DELETE FROM console_sessions WHERE id_sha256 = $1", &[&id])?;
+            Ok(End::Commit(EndIf::Ended))
         })
     }
 }
@@ -709,8 +750,15 @@ impl ConsoleSessionStore for PostgresLeaseStore {
         now: i64,
     ) -> Result<ConsoleRevoke, AuditError> {
         let (idle, step) = limits.cutoffs(now);
-        sealed::end_account(self, subject, |subjects| {
-            self.write(|tx| {
+        let of = Ending {
+            issuer,
+            subject,
+            limits,
+            now,
+        };
+        sealed::end_account(self, of, |subjects, may_stand| {
+            let done = self.write(|tx| {
+                may_stand.set(false);
                 // Every sign-in in progress first, under the put's lock (module docs).
                 tx.lock_keys([("console_logins", Vec::new())])?;
                 let sign_ins = tx.execute("DELETE FROM console_logins", &[])?;
@@ -733,11 +781,18 @@ impl ConsoleSessionStore for PostgresLeaseStore {
                         &[&issuer, &subjects, &now, &idle, &step],
                     ),
                 }?;
+                // The commit follows, and its failure does not say that nothing was committed.
+                may_stand.set(true);
                 Ok(ConsoleRevoke {
                     sessions: usize::try_from(live).unwrap_or(0),
                     sign_ins: usize::try_from(sign_ins).unwrap_or(usize::MAX),
                 })
-            })
+            });
+            // Fenced before the commit: rolled back.
+            if matches!(done, Err(AuditError::LeaderFenced { .. })) {
+                may_stand.set(false);
+            }
+            done
         })
     }
 

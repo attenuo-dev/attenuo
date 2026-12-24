@@ -484,15 +484,12 @@ async fn a_tenant_upstream_outside_egress_allow_is_never_contacted() {
         f.edit_tenant("alpha", |t| {
             t.replace("https://mcp.example.com/github", &url)
         });
-        let mut base = f.config.clone();
-        base.tenancy = None;
-        let state = AppState::without_store_rules_for_tests(
-            &base,
+        let state = AppState::on_enabled_store_for_tests(
+            &f.config,
             attenuo_core::clock::system_clock(),
             crate::state::Storage::Sqlite(None),
+            Some(resolver.clone()),
         )
-        .unwrap()
-        .with_tenancy_resolving_for_tests(&f.config, resolver.clone())
         .unwrap();
         let state = Arc::new(state);
         (f.router(&state), state, f)
@@ -1126,11 +1123,13 @@ async fn a_tenants_reload_drops_the_tables_and_replay_parts_of_tenants_no_longer
         names(&["alpha", "beta", default])
     );
     clock.advance(std::time::Duration::from_secs(120));
+    state.beat_dpop_liveness().unwrap();
     initialize_at("alpha").await;
     assert_eq!(state.limits.tenants_with_tables(), names(&["alpha"]));
     assert_eq!(state.dpop.replay_parts(), names(&["alpha", default]));
     // `alpha` removed, its proof expired: both go at the reload.
     clock.advance(std::time::Duration::from_secs(120));
+    state.beat_dpop_liveness().unwrap();
     std::fs::remove_dir_all(f.tenant_dir("alpha")).unwrap();
     reload(&state).await;
     assert!(state.limits.tenants_with_tables().is_empty());
@@ -1164,6 +1163,7 @@ async fn a_request_in_flight_for_a_removed_tenant_leaves_no_tables_or_replay_par
     assert!(state.limits.tables_of(&alpha).is_none());
     assert!(state.limits.tenants_with_tables().is_empty());
     clock.advance(std::time::Duration::from_secs(120));
+    state.beat_dpop_liveness().unwrap();
     let url = format!("{PUBLIC}/token");
     let proof = key.proof("POST", &url, None, state.now());
     state
@@ -1566,15 +1566,12 @@ async fn a_tenants_mcp_route_has_no_handler_deadline() {
 /// A server whose node leadership the test sets ([`crate::cluster::Leadership::manual`]),
 /// leading at first.
 fn led_server(f: &Fixture) -> (axum::Router, Arc<AppState>) {
-    let mut base = f.config.clone();
-    base.tenancy = None;
-    let state = AppState::without_store_rules_for_tests(
-        &base,
+    let state = AppState::on_enabled_store_for_tests(
+        &f.config,
         attenuo_core::clock::system_clock(),
         crate::state::Storage::Sqlite(Some(Box::new(crate::cluster::Leadership::manual(Some(1))))),
+        None,
     )
-    .unwrap()
-    .with_tenancy_for_tests(&f.config)
     .unwrap();
     let state = Arc::new(state);
     (f.router(&state), state)
@@ -2056,15 +2053,12 @@ async fn a_tenant_upstream_that_resolves_to_an_own_listener_is_never_sent_a_requ
         t.replace("https://mcp.example.com/github", &url)
     });
     f.config.upstreams[0].url = format!("http://127.0.0.1:{port}/mcp");
-    let mut base = f.config.clone();
-    base.tenancy = None;
-    let state = AppState::without_store_rules_for_tests(
-        &base,
+    let state = AppState::on_enabled_store_for_tests(
+        &f.config,
         attenuo_core::clock::system_clock(),
         crate::state::Storage::Sqlite(None),
+        Some(resolver),
     )
-    .unwrap()
-    .with_tenancy_resolving_for_tests(&f.config, resolver)
     .unwrap();
     let state = Arc::new(state);
     let app = f.router(&state);

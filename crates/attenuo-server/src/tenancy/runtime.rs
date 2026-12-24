@@ -135,10 +135,24 @@ fn set_aside_stale_states(state: &AppState, name: &str, clients: &crate::clienta
     }
     let runtime = tokio::runtime::Handle::try_current().ok();
     let what = crate::reload_reads::for_routes(name, state.tenants().others().scanned_at);
+    #[cfg(test)]
+    let (hook, reading) = (
+        state.tenancy().and_then(|t| {
+            t.before_files_read
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }),
+        format!("the state files of `{name}`"),
+    );
     let done = state.reload_reads.within_blocking(
         &what,
         crate::tenancy::reads::TENANT_READ_LIMIT,
         move || {
+            #[cfg(test)]
+            if let Some(h) = hook {
+                h(&reading);
+            }
             let _runtime = runtime.as_ref().map(tokio::runtime::Handle::enter);
             for source in stale {
                 source.set_aside_stale_state();

@@ -243,7 +243,9 @@ async fn take_dpop_fence(state: &Arc<AppState>) -> Result<(), String> {
         .await
 }
 
-/// The longest a takeover waits for the delegated token keys ([`take_token_keys`]).
+/// The longest a takeover waits for the delegated token keys ([`take_token_keys`]). The reads
+/// before it may take 55 s of the takeover's 60 (`crate::tenancy::key_reload`), so this does not
+/// add up with them: the wait is also never more than half of the time that is left.
 const TOKEN_KEYS_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The delegated token keys of the new term (ADR-0041 section 2, `crate::delegated_keys`): the
@@ -315,7 +317,8 @@ struct InForce {
     operators: Arc<crate::operators::AdminCredentials>,
     clients: Arc<crate::clientauth::ClientSets>,
     keys: Arc<crate::issuer_keys::IssuerKeys>,
-    /// The limit of `[issuer.vault] max_signatures_per_second` (the keys reload changes it).
+    /// The limit of `max_signatures_per_second` of the external signer (the keys reload changes
+    /// it).
     signature_rate: Option<u32>,
     /// What the audit log trusted for checkpoints and anchors, ceilings included.
     trust: attenuo_audit::CheckpointTrust,
@@ -333,6 +336,9 @@ struct InForce {
     /// The console's role mappings (`[[admin_ui.oidc.roles]]`, which the operators reload
     /// swaps), with console sign-in on.
     console_roles: Option<Arc<Vec<crate::config::ConsoleRoleMapping>>>,
+    /// The provider's tokens (`[[admin_ui.scim.tokens]]`, which the operators reload swaps),
+    /// with `[admin_ui.scim]` on.
+    scim_tokens: Option<Arc<crate::console_scim::ScimTokens>>,
 }
 
 impl InForce {
@@ -354,6 +360,7 @@ impl InForce {
             keyring: state.tenants().keyring(),
             guard: state.tenants().guard_in_force(),
             console_roles: state.console_oidc().map(|o| o.roles()),
+            scim_tokens: state.console_scim().map(|s| s.tokens()),
         }
     }
 
@@ -419,6 +426,9 @@ impl InForce {
             state.tenants().replace_guard(c, self.guard);
             if let (Some(oidc), Some(roles)) = (state.console_oidc(), self.console_roles) {
                 oidc.set_roles(roles.as_ref().clone());
+            }
+            if let (Some(scim), Some(tokens)) = (state.console_scim(), self.scim_tokens) {
+                scim.swap(tokens, c);
             }
             replaced = Some(
                 state
@@ -575,7 +585,7 @@ mod tests {
         );
     }
 
-    /// A failed takeover puts back the limit of `[issuer.vault]` its keys reload changed, with
+    /// A failed takeover puts back the limit on signatures its keys reload changed, with
     /// the keys.
     #[test]
     fn a_failed_takeover_puts_the_signature_limit_back() {

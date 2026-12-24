@@ -14,7 +14,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use attenuo_audit::postgres::{import_sqlite, lead_for_tests};
+use attenuo_audit::postgres::{import_sqlite, lead_for_tests, tenant_import_between_for_tests};
+use attenuo_audit::sqlite::tenant_import_on_for_tests;
 use attenuo_audit::tenant_import::{
     self as import, codes, import_in_facts, import_record, imports_named, tenant_import,
     ImportPins, ImportPoint, ImportProgress, ImportRecord, TenantImport, TenantImportError,
@@ -26,9 +27,10 @@ use attenuo_audit::{
     canonical_record_json, entry_hash_from_json, Approval, ApprovalMethod, ApprovalState,
     ApprovalStore, Approver, AuditError, AuditExportCursors, AuditLog, AuditRetention, AuditSink,
     AuditStore, ChainImport, ChainOptions, Checkpoint, CheckpointTrust, ExportSinkSpec,
-    ExportStart, Fence, HopLimit, LeaseRegistry, NewNotice, NoticeOutbox, PasswordSource,
-    PostgresAudit, PostgresConfig, PostgresLeaseStore, PruneLimits, ReplayStore, RunLabel,
-    RunLimits, RunState, SqliteAudit, SqliteLeaseStore, WriterFence, TENANCY_READER_VERSION,
+    ExportStart, Fence, Filesystem, HopLimit, LeaseRegistry, NewNotice, NoticeOutbox,
+    PasswordSource, PostgresAudit, PostgresConfig, PostgresLeaseStore, PruneLimits, ReplayStore,
+    RunLabel, RunLimits, RunState, SqliteAudit, SqliteLeaseStore, WriterFence,
+    TENANCY_READER_VERSION,
 };
 use attenuo_core::fingerprint::{Fingerprint, FingerprintKind};
 use attenuo_core::windows::window_charges;
@@ -578,7 +580,7 @@ fn refused_clean(
 
 fn imported(r: Result<TenantImportReport, TenantImportError>) -> TenantImportMarker {
     match r {
-        Ok(TenantImportReport::Imported(m)) => *m,
+        Ok(TenantImportReport::Imported(m, _)) => *m,
         other => panic!("expected an import, got {other:?}"),
     }
 }
@@ -626,7 +628,7 @@ fn a_pruned_single_tenant_store_becomes_a_tenant_and_verifies_under_its_key() {
         // The same source again: done already, nothing written.
         let before = side.state();
         match tenant_import(side.target(), &ask) {
-            Ok(TenantImportReport::Already(m)) => assert_eq!(*m, marker),
+            Ok(TenantImportReport::Already(m, _)) => assert_eq!(*m, marker),
             other => panic!("expected done already, got {other:?}"),
         }
         assert_eq!(side.state(), before);
@@ -732,7 +734,7 @@ fn a_dry_run_writes_nothing() {
         let mut a = ask("gamma", &source, &[&src_key]);
         a.dry_run = true;
         let dry = match tenant_import(side.target(), &a) {
-            Ok(TenantImportReport::DryRun(m)) => *m,
+            Ok(TenantImportReport::DryRun(m, _)) => *m,
             other => panic!("expected a dry run, got {other:?}"),
         };
         assert_eq!(side.state(), before, "{}: nothing is written", side.name());
@@ -1229,7 +1231,36 @@ fn a_source_that_served_tenants_is_refused() {
             marker.replace('\'', "''")
         ),
     );
-    for file in [&row, &window, &enabled_copy, &marker_only] {
+    // An import marker with no chain, as a file whose chains were taken out has.
+    let import_only = crate::import_chains::changed(
+        &source,
+        "import.db",
+        &format!(
+            "INSERT INTO audit_meta (key, value) VALUES ('tenancy', '{}'); \
+             INSERT INTO audit_meta (key, value) VALUES ('tenant_import:acme', '{{}}'); \
+             UPDATE audit_meta SET value = '2' WHERE key = 'min_reader_version'",
+            marker.replace('\'', "''")
+        ),
+    );
+    // A served store whose marker names another platform record.
+    let named: serde_json::Value = serde_json::from_str(&marker).unwrap();
+    let other_record = crate::import_chains::changed(
+        &enabled,
+        "record.db",
+        &format!(
+            "UPDATE audit_meta SET value = replace(value, '{}', \
+             '00000000-0000-4000-8000-000000000009') WHERE key = 'tenancy'",
+            named["platform_record_id"].as_str().unwrap()
+        ),
+    );
+    for file in [
+        &row,
+        &window,
+        &enabled_copy,
+        &marker_only,
+        &import_only,
+        &other_record,
+    ] {
         for side in &sides {
             let before = side.state();
             refused_clean(
@@ -1300,6 +1331,8 @@ fn the_delegated_keys_of_a_source_go_to_a_file() {
     let rows = row("k1", "default", "NULL") + &row("k2", "default", "'2026-01-02T00:00:00Z'");
     let holds = crate::import_chains::changed(&source, "holds.db", &rows);
     let foreign = crate::import_chains::changed(&source, "foreign.db", &row("k1", "acme", "NULL"));
+    let ended = row("k1", "default", "'2026-01-02T00:00:00Z'");
+    let ended = crate::import_chains::changed(&source, "ended.db", &ended);
     let out = dir.path().join("keys.jsonl");
     let with_file = |ask: TenantImport| TenantImport {
         delegated_keys_out: Some(out.clone()),
@@ -1321,7 +1354,7 @@ fn the_delegated_keys_of_a_source_go_to_a_file() {
             codes::DELEGATED_KEYS,
         );
         assert!(
-            why.contains("2 rows") && why.contains("--delegated-keys-out"),
+            why.contains("2 certificate(s)") && why.contains("--delegated-keys-out"),
             "{why}"
         );
         let other = with_file(ask("gamma", &foreign, &[&src_key]));
@@ -1332,20 +1365,35 @@ fn the_delegated_keys_of_a_source_go_to_a_file() {
             import(&other),
             codes::SOURCE_HAS_TENANTS,
         );
+        // One row is enough, and one of a key that was withdrawn long ago.
+        let one = ask("gamma", &ended, &[&src_key]);
+        for dry_run in [true, false] {
+            let one = TenantImport {
+                dry_run,
+                ..one.clone()
+            };
+            refused_clean(&side, &before, &ended, import(&one), codes::DELEGATED_KEYS);
+        }
         // A dry run and a refusal of the target leave no file.
         let dry = with_file(TenantImport {
             dry_run: true,
             ..plain.clone()
         });
-        import(&dry).unwrap();
+        match import(&dry).unwrap() {
+            TenantImportReport::DryRun(_, given) => assert_eq!(given.delegated_keys, 2),
+            other => panic!("{other:?}"),
+        }
         let taken = with_file(ask("acme", &holds, &[&src_key]));
         assert!(import(&taken).is_err());
         assert!(!out.exists());
-        // Somebody's file is left alone.
+        // Somebody's file is left alone, and a dry run says so too.
         std::fs::write(&out, "mine").unwrap();
         let ask = with_file(plain);
-        refused_clean(&side, &before, &holds, import(&ask), codes::DELEGATED_KEYS);
-        assert_eq!(std::fs::read_to_string(&out).unwrap(), "mine");
+        for ask in [&dry, &ask] {
+            let why = refused_clean(&side, &before, &holds, import(ask), codes::DELEGATED_KEYS);
+            assert!(why.contains("is there already"), "{why}");
+            assert_eq!(std::fs::read_to_string(&out).unwrap(), "mine");
+        }
         std::fs::remove_file(&out).unwrap();
 
         import(&ask).unwrap();
@@ -1367,6 +1415,16 @@ fn the_delegated_keys_of_a_source_go_to_a_file() {
             side.int("SELECT count(*) FROM delegated_keys WHERE tenant = 'gamma'"),
             0
         );
+        // Run again, as after a commit that was not confirmed: the file is the one it wants. One
+        // that lacks a row, or has more, is not.
+        assert!(matches!(import(&ask), Ok(TenantImportReport::Already(..))));
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), text);
+        let first = text.split_inclusive('\n').next().unwrap();
+        for other in [first.to_owned(), format!("{text}{first}")] {
+            std::fs::write(&out, &other).unwrap();
+            refused(import(&ask), codes::DELEGATED_KEYS);
+            assert_eq!(std::fs::read_to_string(&out).unwrap(), other);
+        }
         std::fs::remove_file(&out).unwrap();
     }
 }
@@ -1598,6 +1656,355 @@ fn the_name_the_operator_and_the_target_are_checked() {
                 drop(fence);
             }
         }
+    }
+}
+
+/// A report says what the source gives: the records above its newest prune anchor, its
+/// checkpoints and anchors, and each copied table's rows as they are in the target, the same
+/// for a dry run, a real run and an import again.
+#[test]
+fn a_report_says_what_was_copied() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    let rows_of = |r| match r {
+        Ok(
+            TenantImportReport::Imported(_, rows)
+            | TenantImportReport::DryRun(_, rows)
+            | TenantImportReport::Already(_, rows),
+        ) => rows,
+        other => panic!("{other:?}"),
+    };
+    for side in sides("a_report_says_what_was_copied", dir.path(), &k) {
+        let mut a = ask("gamma", &source, &[&src_key]);
+        a.dry_run = true;
+        let dry = rows_of(tenant_import(side.target(), &a));
+        a.dry_run = false;
+        let real = rows_of(tenant_import(side.target(), &a));
+        assert_eq!(dry, real);
+        assert_eq!(rows_of(tenant_import(side.target(), &a)), real);
+        assert_eq!((real.entries, real.pruned_through), (9, Some(4)));
+        let stored = side.rows_of("gamma");
+        for (n, table) in [
+            (real.entries, "tenant_audit"),
+            (real.checkpoints, "tenant_checkpoints"),
+            (real.anchors, "tenant_audit_anchors"),
+        ] {
+            assert_eq!(i64::try_from(n).unwrap(), stored[table], "{table}");
+        }
+        assert_eq!(real.anchors, 1);
+        assert!(real.checkpoints > 1);
+        let total: u64 = real.tables.iter().map(|t| t.rows).sum();
+        assert!(total > 0);
+        for t in &real.tables {
+            assert_eq!(t.sha256.len(), 64, "{t:?}");
+            if let Some(n) = stored.get(&t.table) {
+                assert_eq!(i64::try_from(t.rows).unwrap(), *n, "{t:?}");
+            }
+        }
+        for table in ["leases", "approvals", "budget_charges"] {
+            assert!(real.tables.iter().any(|t| t.table == table), "{table}");
+        }
+    }
+}
+
+/// A SQLite target on a network filesystem is refused before its lock is taken, as `store
+/// enable-tenancy` refuses it: the file lock there does not show that a server has it open.
+#[test]
+fn a_target_on_a_network_filesystem_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    let sq = dir.path().join("target");
+    std::fs::create_dir_all(&sq).unwrap();
+    let side = Side::Sqlite(enabled_store(&sq, &k));
+    let Side::Sqlite(path) = &side else {
+        unreachable!()
+    };
+    let before = side.state();
+    // Held, so an answer of `in_use` would show that the lock was asked first.
+    let held = WriterFence::acquire(path).unwrap();
+    for dry_run in [true, false] {
+        let mut a = ask("gamma", &source, &[&src_key]);
+        a.dry_run = dry_run;
+        let why = refused_clean(
+            &side,
+            &before,
+            &source,
+            tenant_import_on_for_tests(path, Filesystem::Network("nfs"), &a),
+            codes::NETWORK_FILESYSTEM,
+        );
+        assert!(why.contains("(nfs)") && why.contains("local disk"), "{why}");
+    }
+    drop(held);
+    imported(tenant_import_on_for_tests(
+        path,
+        Filesystem::Other,
+        &ask("gamma", &source, &[&src_key]),
+    ));
+}
+
+/// A commit that fails is not confirmed (exit code 4), on both stores: the import run again
+/// reads the marker, finds none here, and imports.
+#[test]
+fn an_import_whose_commit_fails_is_not_confirmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    for side in sides(
+        "an_import_whose_commit_fails_is_not_confirmed",
+        dir.path(),
+        &k,
+    ) {
+        // A deferred foreign key is checked at the commit, after every statement passed.
+        let (fails, undo) = match &side {
+            Side::Sqlite(_) => (
+                "CREATE TABLE parent (id INTEGER PRIMARY KEY);
+                 CREATE TABLE child (id INTEGER REFERENCES parent (id)
+                     DEFERRABLE INITIALLY DEFERRED);
+                 CREATE TRIGGER fail_commit AFTER INSERT ON audit_meta
+                 BEGIN INSERT INTO child (id) VALUES (1); END",
+                "DROP TRIGGER fail_commit; DROP TABLE child; DROP TABLE parent",
+            ),
+            Side::Postgres(..) => (
+                "CREATE TABLE parent (id TEXT PRIMARY KEY);
+                 ALTER TABLE audit_meta ADD CONSTRAINT fail_commit FOREIGN KEY (key)
+                     REFERENCES parent (id) DEFERRABLE INITIALLY DEFERRED NOT VALID",
+                "ALTER TABLE audit_meta DROP CONSTRAINT fail_commit; DROP TABLE parent",
+            ),
+        };
+        side.exec(fails);
+        let before = side.state();
+        let a = ask("gamma", &source, &[&src_key]);
+        let e = tenant_import(side.target(), &a).unwrap_err();
+        assert!(
+            matches!(e, TenantImportError::NotConfirmed(_)),
+            "{}: {e}",
+            side.name()
+        );
+        assert_eq!(e.exit_code(), 4);
+        assert_eq!(side.state(), before, "{}", side.name());
+        side.exec(undo);
+        imported(tenant_import(side.target(), &a));
+    }
+}
+
+/// A commit that comes with a warning, as one not replicated to a synchronous standby does, is
+/// not confirmed (exit code 4). Here it was made, so the import run again finds its marker.
+#[test]
+fn an_import_whose_commit_warns_is_not_confirmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    let test = "an_import_whose_commit_warns_is_not_confirmed";
+    for side in sides(test, dir.path(), &k) {
+        if matches!(side, Side::Sqlite(_)) {
+            continue;
+        }
+        // A trigger on a table of the store is refused before, so the marker's insert reaches a
+        // table of the test's own through a check.
+        let own = format!("{}_warns", side.text("SELECT current_schema()"));
+        side.exec(&format!(
+            "CREATE SCHEMA {own}; CREATE TABLE {own}.notes (key text); \
+             CREATE FUNCTION {own}.warn() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN \
+             RAISE WARNING 'test: at commit'; RETURN NULL; END $f$; \
+             CREATE CONSTRAINT TRIGGER warn AFTER INSERT ON {own}.notes \
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION {own}.warn(); \
+             CREATE FUNCTION {own}.note(k text) RETURNS boolean LANGUAGE plpgsql AS $f$ BEGIN \
+             INSERT INTO {own}.notes VALUES (k); RETURN true; END $f$; \
+             ALTER TABLE audit_meta ADD CONSTRAINT test_note CHECK ({own}.note(key)) NOT VALID"
+        ));
+        let a = ask("gamma", &source, &[&src_key]);
+        let e = tenant_import(side.target(), &a).unwrap_err();
+        assert!(matches!(e, TenantImportError::NotConfirmed(_)), "{e}");
+        assert_eq!(e.exit_code(), 4);
+        let again = tenant_import(side.target(), &a);
+        assert!(
+            matches!(again, Ok(TenantImportReport::Already(..))),
+            "{again:?}"
+        );
+        side.exec(&format!("DROP SCHEMA {own} CASCADE"));
+    }
+}
+
+/// On Postgres the import holds the migration's lock before its transaction takes its snapshot,
+/// so an import that committed just before is seen: the same source is done already, and rows
+/// of the tenant from another writer are refused. Taken the other way round, the snapshot could
+/// be older than the lock, and the second import would find nothing.
+#[test]
+fn an_import_that_committed_just_before_is_seen() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    let test = "an_import_that_committed_just_before_is_seen";
+    for side in sides(test, dir.path(), &k) {
+        let Side::Postgres(t, _) = &side else {
+            continue;
+        };
+        // The marker a first import of this source commits, from a dry run of it.
+        let mut a = ask("gamma", &source, &[&src_key]);
+        a.dry_run = true;
+        let Ok(TenantImportReport::DryRun(first, _)) = tenant_import(side.target(), &a) else {
+            panic!("the dry run");
+        };
+        a.dry_run = false;
+        let holds_lock = "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_locks \
+                          WHERE locktype = 'advisory' AND pid = pg_backend_pid()) \
+                          THEN RAISE EXCEPTION 'no lock yet'; END IF; \
+                          IF transaction_timestamp() <> statement_timestamp() \
+                          THEN RAISE EXCEPTION 'a transaction began before'; END IF; END $$;";
+        let other = format!(
+            "{holds_lock} INSERT INTO audit_meta (key, value) \
+             VALUES ('tenant_import:gamma', '{}')",
+            first.to_text()
+        );
+        match tenant_import_between_for_tests(&t.config, &a, &other) {
+            Ok(TenantImportReport::Already(m, _)) => assert_eq!(m, first),
+            other => panic!("expected done already, got {other:?}"),
+        }
+        assert_eq!(
+            side.rows_of("gamma")["tenant_audit"],
+            0,
+            "nothing was copied"
+        );
+    }
+}
+
+/// A connection whose session changes before the transaction (a pooler in transaction mode)
+/// holds no lock in it: refused, and nothing is written.
+#[test]
+fn an_import_on_a_session_that_moved_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    let test = "an_import_on_a_session_that_moved_is_refused";
+    for side in sides(test, dir.path(), &k) {
+        let Side::Postgres(t, _) = &side else {
+            continue;
+        };
+        let before = side.state();
+        for dry_run in [true, false] {
+            let mut a = ask("gamma", &source, &[&src_key]);
+            a.dry_run = dry_run;
+            refused_clean(
+                &side,
+                &before,
+                &source,
+                tenant_import_between_for_tests(&t.config, &a, "SELECT pg_advisory_unlock_all()"),
+                codes::SESSION_MOVED,
+            );
+        }
+    }
+}
+
+/// Through a pooler in transaction mode, as `store enable-tenancy`: a run whose statements
+/// reach more than one server session is refused `session_moved` (or `in_use`, when an earlier
+/// run left its lock with the pooler) and writes nothing, and is never an error of the
+/// database. A run whose statements all reached one session is an ordinary run.
+#[test]
+fn an_import_through_a_pooler_in_transaction_mode_is_refused() {
+    let test = "an_import_through_a_pooler_in_transaction_mode_is_refused";
+    let Some(base) = crate::base(test) else {
+        return;
+    };
+    let Some(pooled) = crate::enable::pooled_in_transaction_mode(test) else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    let _pooler = crate::privileges::the_pooler();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        // Ends the other clients also when an assertion below fails.
+        let _busy = crate::enable::Busy(&done);
+        for _ in 0..3 {
+            let (c, done) = (pooled(&base), &done);
+            s.spawn(move || {
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    // Whatever it answers, it holds a session of the pooler for a while.
+                    let _ = attenuo_audit::postgres::privileges::check_backend_pid(&c);
+                }
+            });
+        }
+        let mut moved = 0;
+        // A target of its own for each few runs: a refused run can leave its lock behind.
+        for _ in 0..30 {
+            let side = Side::Postgres(
+                Box::new(postgres_target(&base, dir.path(), &k)),
+                std::cell::OnceCell::new(),
+            );
+            let Side::Postgres(t, _) = &side else {
+                unreachable!()
+            };
+            let before = side.state();
+            for dry_run in [true, false] {
+                let mut a = ask("gamma", &source, &[&src_key]);
+                a.dry_run = dry_run;
+                match tenant_import(TenantImportTarget::Postgres(&pooled(&t.config)), &a) {
+                    Ok(TenantImportReport::DryRun(..)) if dry_run => {}
+                    Ok(TenantImportReport::Imported(..)) if !dry_run => continue,
+                    Ok(other) => panic!("{other:?}"),
+                    Err(e) => {
+                        let code = e.code().unwrap_or_else(|| panic!("not a refusal: {e}"));
+                        assert!([codes::SESSION_MOVED, codes::IN_USE].contains(&code), "{e}");
+                        moved += u32::from(code == codes::SESSION_MOVED);
+                    }
+                }
+                assert_eq!(side.state(), before);
+            }
+            if moved >= 4 {
+                return;
+            }
+        }
+        panic!("only {moved} runs reached a second server session");
+    });
+}
+
+/// On Postgres another session that holds the migration's lock (a migration, another command),
+/// or that keeps the leader lease's row locked past `lock_timeout` (a node taking over), is
+/// `in_use`, not a database error, and nothing is written. Once it is gone the import runs.
+#[test]
+fn an_import_beside_another_session_is_in_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    let test = "an_import_beside_another_session_is_in_use";
+    for side in sides(test, dir.path(), &k) {
+        let Side::Postgres(t, _) = &side else {
+            continue;
+        };
+        let before = side.state();
+        let mut quick = t.config.clone();
+        quick.lock_timeout = std::time::Duration::from_millis(300);
+        let lock = attenuo_audit::postgres::migrate_lock_id_for_tests(&t.config.schema);
+        for held in [
+            format!("SELECT pg_advisory_xact_lock({lock})::text"),
+            "SELECT id::text FROM cluster_lease WHERE id = 1 FOR UPDATE".to_owned(),
+        ] {
+            let errors = t.while_held(&held, || {
+                [true, false].map(|dry_run| {
+                    let mut a = ask("gamma", &source, &[&src_key]);
+                    a.dry_run = dry_run;
+                    tenant_import(TenantImportTarget::Postgres(&quick), &a)
+                })
+            });
+            for r in errors {
+                refused_clean(&side, &before, &source, r, codes::IN_USE);
+            }
+        }
+        imported(tenant_import(
+            TenantImportTarget::Postgres(&quick),
+            &ask("gamma", &source, &[&src_key]),
+        ));
     }
 }
 
@@ -2811,5 +3218,113 @@ fn an_import_record_left_out_under_an_anchor_nobody_signed_does_not_agree() {
     match complete_import(&*store, &g, Some(&own_keys), now(), &mut |_| Ok(())) {
         Err(AuditError::Tenancy { code, .. }) => assert_eq!(code, TENANT_IMPORT_MISMATCH),
         other => panic!("a chain with no import record was finished: {other:?}"),
+    }
+}
+
+/// A config whose platform key is not the one the target's platform chain was started with is
+/// another deployment's: `config_mismatch`, for a new import and for one made already.
+#[test]
+fn a_config_of_other_servers_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    for side in sides("a_config_of_other_servers_is_refused", dir.path(), &k) {
+        let before = side.state();
+        let mut a = ask("gamma", &source, &[&src_key]);
+        let refuses = |a: &TenantImport| {
+            for dry_run in [true, false] {
+                let mut a = a.clone();
+                a.dry_run = dry_run;
+                let detail = refused(tenant_import(side.target(), &a), codes::CONFIG_MISMATCH);
+                assert!(detail.contains(&k.platform.key_id()), "{detail}");
+            }
+        };
+        a.platform_kids = Some([issuer().key_id()].into());
+        refuses(&a);
+        a.platform_kids = Some([].into());
+        refuses(&a);
+        assert_eq!(side.state(), before, "nothing is written");
+        // A platform key rotated since: the first one is among the retired ones.
+        a.platform_kids = Some([issuer().key_id(), k.platform.key_id()].into());
+        imported(tenant_import(side.target(), &a));
+        a.platform_kids = Some([issuer().key_id()].into());
+        refuses(&a);
+    }
+}
+
+/// An import into Postgres with a login that does not own the schema is refused by name, on a
+/// dry run too, before anything is written.
+#[test]
+fn an_import_with_a_login_that_does_not_own_the_schema_is_refused() {
+    let test = "an_import_with_a_login_that_does_not_own_the_schema_is_refused";
+    let Some(base) = crate::base(test) else {
+        return;
+    };
+    if !crate::audit::roles_ready(test, &base) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    for side in sides(test, dir.path(), &k) {
+        let Side::Postgres(t, _) = &side else {
+            continue;
+        };
+        let before = side.state();
+        let mut runtime = t.config.clone();
+        runtime.session_role = Some("attenuo_runtime".into());
+        for dry_run in [true, false] {
+            let mut a = ask("gamma", &source, &[&src_key]);
+            a.dry_run = dry_run;
+            let r = tenant_import(TenantImportTarget::Postgres(&runtime), &a);
+            let detail = refused(r, codes::NOT_OWNER);
+            assert!(detail.contains("attenuo_runtime"), "{detail}");
+        }
+        assert_eq!(side.state(), before);
+    }
+}
+
+/// A log of more rows than one insert takes goes in whole and in order, on both stores: the
+/// import verifies it as read back, so a row missed between two batches fails it. On Postgres
+/// a batch ends at 1,000 rows or at 8 MiB of records, whichever comes first.
+#[test]
+fn a_long_log_is_imported_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = dir.path().join("long.db");
+    let log = SqliteAudit::open(&source)
+        .unwrap()
+        .with_checkpointing(src_key.detached_signer(), 10_000);
+    for i in 0..2_500 {
+        let mut r = record(i);
+        // The last twenty records hold a mebibyte each.
+        if i >= 2_480 {
+            r.policy_ids = vec!["p".repeat(1024 * 1024)];
+        }
+        log.append(r).unwrap();
+    }
+    log.checkpoint_signed(now()).unwrap();
+    log.settle_checkpoints().unwrap();
+    drop(log);
+    drop(SqliteLeaseStore::open(&source).unwrap());
+    checkpoint_wal(&source);
+    for side in sides("a_long_log_is_imported_whole", dir.path(), &k) {
+        let r = tenant_import(side.target(), &ask("gamma", &source, &[&src_key]));
+        let Ok(TenantImportReport::Imported(m, rows)) = r else {
+            panic!("{r:?}");
+        };
+        assert_eq!((m.source_head_seq, rows.entries), (2_500, 2_500));
+        assert_eq!(side.rows_of("gamma")["tenant_audit"], 2_500);
+        if matches!(side, Side::Postgres(..)) {
+            // The rows of one statement have one `cmin`. The third batch is 480 small records
+            // and eight large ones.
+            let batches = "SELECT string_agg(n::text, ' ' ORDER BY first) FROM \
+                           (SELECT count(*) AS n, min(seq) AS first FROM tenant_audit \
+                            WHERE tenant = 'gamma' GROUP BY cmin::text) b";
+            assert_eq!(side.text(batches), "1000 1000 488 8 4");
+        }
     }
 }

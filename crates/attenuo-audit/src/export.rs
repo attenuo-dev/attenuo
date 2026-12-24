@@ -45,6 +45,26 @@
 //! default chain's export keeps format version 2 and its bytes: no header of it has `chain`.
 //! A verifier is told which chain it expects ([`chain_of_export`]): the header names the
 //! form, never the chain, so a file of one tenant is never taken as another's.
+//!
+//! **Format `attenuo-audit-export-v4`** ([`EXPORT_FORMAT_V4`]) is the export of a range that
+//! holds a sealed entry (ADR-0040), of any chain. Its header has `chain` exactly when the chain
+//! is not the default. Lines are as before, and the `record` of a sealed entry is its envelope
+//! as it is stored: nothing is opened or sealed again, so an archive made twice is the same
+//! bytes. A writer goes by the rows of the declared range (the store's `holds_sealed`), not by
+//! the configuration, the clock or the filter: a filtered export of such a range is version 4
+//! when no line of it is sealed. A reader refuses a sealed entry in a file of version 2 or 3,
+//! and takes a version 4 file with none. A verifier older than version 4 refuses the file at
+//! its header, not somewhere in the middle. No released server writes version 4: customer-held
+//! keys cannot be turned on yet.
+//!
+//! **A record id once.** The record id of a sealed entry is on no other entry of its log. The
+//! store keeps the ids of its retained rows apart, but it cannot do that for the ids in an
+//! archive: a copy of an archived sealed record could be appended to the live chain. So
+//! [`verify_export_with`] reports the second entry of a file with the record id of a sealed one
+//! as the first bad entry, and [`link_exports`] looks for such an id over all the files it is
+//! given. Two entries in the clear that share an id are not looked at.
+
+use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -68,8 +88,13 @@ pub const EXPORT_FORMAT: &str = "attenuo-audit-export-v2";
 /// tenant's or the platform's), whose header names the chain's form ([`ExportChain`]).
 pub const EXPORT_FORMAT_V3: &str = "attenuo-audit-export-v3";
 
-/// The header member `chain` of an export in format [`EXPORT_FORMAT_V3`]: which chain other
-/// than the default the file holds, and its form as the store's `chain_meta` row gives it
+/// Value of the header's `format` field for an export whose range holds a sealed entry, of any
+/// chain. The header names the chain's form ([`ExportChain`]) exactly when the chain is not the
+/// default. No released server writes it yet.
+pub const EXPORT_FORMAT_V4: &str = "attenuo-audit-export-v4";
+
+/// The header member `chain` of an export in format [`EXPORT_FORMAT_V3`], or of a tenant's or the
+/// platform's in format [`EXPORT_FORMAT_V4`]: which chain other than the default the file holds, and its form as the store's `chain_meta` row gives it
 /// ([`ChainMeta`]). Every member is required, and no other member is read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -160,7 +185,8 @@ impl RecordFilter {
 /// First line of an export.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportHeader {
-    /// The export format version, [`EXPORT_FORMAT`] for a file this crate writes.
+    /// The export format version: [`EXPORT_FORMAT`], [`EXPORT_FORMAT_V3`] or
+    /// [`EXPORT_FORMAT_V4`].
     pub format: String,
     /// First seq of the declared range `from..=to`.
     pub from: u64,
@@ -179,8 +205,8 @@ pub struct ExportHeader {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<Anchor>,
     /// The chain and its form, in an export of a chain other than the default (format
-    /// [`EXPORT_FORMAT_V3`]). Absent from an export of the default chain (format
-    /// [`EXPORT_FORMAT`]), whose bytes it so leaves as they were.
+    /// [`EXPORT_FORMAT_V3`] or [`EXPORT_FORMAT_V4`]). Absent from an export of the default chain,
+    /// so its bytes in format [`EXPORT_FORMAT`] are as they were.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain: Option<ExportChain>,
 }
@@ -212,6 +238,39 @@ impl ExportHeader {
         h
     }
 
+    /// The same header for an export whose range holds a sealed entry (`sealed`, as the store's
+    /// `holds_sealed` answers for `from..=to`): in format [`EXPORT_FORMAT_V4`]. With `false`
+    /// the header stays as it is.
+    pub fn with_sealed(mut self, sealed: bool) -> Self {
+        if sealed {
+            self.format = EXPORT_FORMAT_V4.to_string();
+        }
+        self
+    }
+
+    /// `Ok` when a file with this header may hold `entries`: only a file of format
+    /// [`EXPORT_FORMAT_V4`] holds a sealed one. The readers of a file ask it, and its writers
+    /// before each page they write.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Export`] that names the first sealed entry and the format it needs.
+    pub fn admits(&self, entries: &[AuditEntry]) -> Result<(), AuditError> {
+        self.admits_sealed(entries.iter().find(|e| e.is_sealed()).map(|e| e.seq))
+    }
+
+    /// [`Self::admits`] for a file whose first sealed entry is at `sealed`.
+    fn admits_sealed(&self, sealed: Option<u64>) -> Result<(), AuditError> {
+        match sealed {
+            Some(seq) if self.format != EXPORT_FORMAT_V4 => Err(bad(format!(
+                "the entry at seq {seq} is sealed, and a file of format `{}` holds no sealed \
+                 entry: an export of a range with one is of format `{EXPORT_FORMAT_V4}`",
+                self.format
+            ))),
+            _ => Ok(()),
+        }
+    }
+
     /// The same header for an export that starts right after the prune `anchor` names.
     pub fn with_anchor(mut self, anchor: Option<Anchor>) -> Self {
         self.anchor = anchor;
@@ -222,6 +281,29 @@ impl ExportHeader {
     pub fn with_filter(mut self, filter: RecordFilter) -> Self {
         self.filter = (!filter.is_empty()).then_some(filter);
         self
+    }
+}
+
+/// The record ids that are on a sealed entry, each with whether an entry with it was passed.
+/// Only the ids of sealed entries are held, about 20 to 40 bytes for each, so a log in the clear
+/// costs nothing.
+#[derive(Default)]
+struct SealedIds(HashMap<[u8; 16], bool>);
+
+impl SealedIds {
+    /// Note `e`, in a pass over every entry before the first [`Self::repeats`].
+    fn note(&mut self, e: &AuditEntry) {
+        if e.is_sealed() {
+            self.0.insert(*e.record.id.as_bytes(), false);
+        }
+    }
+
+    /// Whether `e` has the record id of an entry passed before, one of all that have the id
+    /// being sealed. Asked of every entry once, in order.
+    fn repeats(&mut self, e: &AuditEntry) -> bool {
+        self.0
+            .get_mut(e.record.id.as_bytes())
+            .is_some_and(|passed| std::mem::replace(passed, true))
     }
 }
 
@@ -272,8 +354,9 @@ fn bad(detail: impl Into<String>) -> AuditError {
 /// with a member twice or a reserved member name, or is not a header, entry or checkpoint, when
 /// a JSONL file has a second header or a line of unknown `type`,
 /// when the JSON form's `entries` or `checkpoints` is not an array, when there is no header, or
-/// when the header's `format` is not [`EXPORT_FORMAT`] (including the earlier
-/// `attenuo-audit-export-v1`).
+/// when the header's `format` is none of [`EXPORT_FORMAT`], [`EXPORT_FORMAT_V3`] and
+/// [`EXPORT_FORMAT_V4`] (the earlier `attenuo-audit-export-v1` is refused too), or when a file
+/// of the first two holds a sealed entry.
 pub fn parse_export(text: &str) -> Result<Export, AuditError> {
     let trimmed = text.trim_start();
     if trimmed.starts_with('{') {
@@ -309,7 +392,7 @@ pub fn parse_export(text: &str) -> Result<Export, AuditError> {
             other => return Err(bad(format!("line {}: unknown line type {other:?}", n + 1))),
         }
     }
-    check_header(&export)?;
+    check_header(&export)?.admits(&export.entries)?;
     Ok(export)
 }
 
@@ -337,42 +420,47 @@ fn parse_json_form(v: Value) -> Result<Export, AuditError> {
             .collect::<Result<_, _>>()
             .map_err(conv)?,
     };
-    check_header(&export)?;
+    check_header(&export)?.admits(&export.entries)?;
     Ok(export)
 }
 
-fn check_header(export: &Export) -> Result<(), AuditError> {
-    match &export.header {
-        Some(h) if h.format == "attenuo-audit-export-v1" => Err(bad(format!(
+fn check_header(export: &Export) -> Result<&ExportHeader, AuditError> {
+    let h = export.header.as_ref().ok_or_else(missing_header)?;
+    match h.format.as_str() {
+        "attenuo-audit-export-v1" => Err(bad(format!(
             "export format `attenuo-audit-export-v1` was written by an earlier attenuo whose \
              entry hashes were not RFC 8785 canonical; this version verifies only \
-             `{EXPORT_FORMAT}` and `{EXPORT_FORMAT_V3}` (export the log again with this version)"
+             `{EXPORT_FORMAT}`, `{EXPORT_FORMAT_V3}` and `{EXPORT_FORMAT_V4}` (export the log \
+             again with this version)"
         ))),
-        Some(h) if h.format == EXPORT_FORMAT => match &h.chain {
-            None => Ok(()),
+        EXPORT_FORMAT => match &h.chain {
+            None => Ok(h),
             Some(_) => Err(bad(format!(
                 "a header of format `{EXPORT_FORMAT}` (the default chain's) has no `chain` \
                  member; an export of another chain is of format `{EXPORT_FORMAT_V3}`"
             ))),
         },
-        Some(h) if h.format == EXPORT_FORMAT_V3 => match &h.chain {
-            None => Err(bad(format!(
-                "a header of format `{EXPORT_FORMAT_V3}` names its chain in a `chain` member, \
-                 and this one has none"
-            ))),
-            Some(c) => c.chain_ref().map(drop).map_err(bad),
-        },
-        Some(h) => Err(bad(format!(
-            "unsupported export format `{}` (expected `{EXPORT_FORMAT}` or `{EXPORT_FORMAT_V3}`)",
-            h.format
+        EXPORT_FORMAT_V3 if h.chain.is_none() => Err(bad(format!(
+            "a header of format `{EXPORT_FORMAT_V3}` names its chain in a `chain` member, \
+             and this one has none"
         ))),
-        None => Err(missing_header()),
+        EXPORT_FORMAT_V3 | EXPORT_FORMAT_V4 => {
+            if let Some(c) = &h.chain {
+                c.chain_ref().map_err(bad)?;
+            }
+            Ok(h)
+        }
+        other => Err(bad(format!(
+            "unsupported export format `{other}` (expected `{EXPORT_FORMAT}`, \
+             `{EXPORT_FORMAT_V3}` or `{EXPORT_FORMAT_V4}`)"
+        ))),
     }
 }
 
 /// The chain to verify `export` as, when the caller expects the chain `expected` (`None`: the
-/// default chain): the chain in the form the header names (format [`EXPORT_FORMAT_V3`]), or,
-/// for a header with no `chain` member, `expected` as the store starts it. The header names a
+/// default chain): the chain in the form the header names, or, for a header of format
+/// [`EXPORT_FORMAT`], which has no `chain` member, `expected` as the store starts it. A header
+/// of format [`EXPORT_FORMAT_V4`] with no `chain` member is the default chain's. The header names a
 /// form, never which chain the caller gets: a file whose header names another chain than the
 /// one expected is refused, so an export of one tenant is never verified as another's, nor a
 /// tenant's as the default chain's.
@@ -395,7 +483,9 @@ fn chain_of_header(
 ) -> Result<ChainRef, AuditError> {
     let expected = expected.filter(|t| !t.is_default());
     let Some(named) = &header.chain else {
-        return Ok(expected.map_or_else(ChainRef::default_chain, ChainRef::of));
+        let chain = expected.map_or_else(ChainRef::default_chain, ChainRef::of);
+        header_names(header, &chain)?;
+        return Ok(chain);
     };
     let chain = named.chain_ref().map_err(bad)?;
     // How a reader names the chain the header names (the CLI's flags).
@@ -419,9 +509,15 @@ fn chain_of_header(
     }
 }
 
-/// `Ok` when a header that names its chain names `chain`, in `chain`'s form.
+/// `Ok` when a header that names its chain names `chain`, in `chain`'s form. A header of format
+/// [`EXPORT_FORMAT_V4`] that names none is the default chain's.
 fn header_names(header: &ExportHeader, chain: &ChainRef) -> Result<(), AuditError> {
     match &header.chain {
+        None if header.format == EXPORT_FORMAT_V4 && chain.tenant().is_some() => Err(bad(format!(
+            "a header of format `{EXPORT_FORMAT_V4}` without a `chain` member is of the \
+                 default chain, not of {} it is to be verified as",
+            chain.describe()
+        ))),
         None => Ok(()),
         Some(named) => match named.chain_ref() {
             Ok(c) if c == *chain => Ok(()),
@@ -514,14 +610,17 @@ pub fn verify_export(export: &Export, keys: &CheckpointKeys) -> Result<ExportRep
 /// - its entries do not start at the header's `from` or stop short of its `to` (`truncated`);
 /// - it holds an entry outside `from..=to` (`outside_range`);
 /// - entries follow its last valid checkpoint (`unsigned_tail`) and
-///   `options.allow_unsigned_tail` is not set (`unsigned_tail_rejected`).
+///   `options.allow_unsigned_tail` is not set (`unsigned_tail_rejected`);
+/// - the record id of a sealed entry is on another entry too, sealed or in the clear: the
+///   second of them is the first bad entry (`first_bad_seq`), unless the chain breaks before.
 ///
 /// A checkpoint outside the file's entry range is ignored by the chain check but still has
 /// its signature verified.
 ///
 /// # Errors
 ///
-/// [`AuditError::Export`] when the export has no header, or when its header carries a `filter` (a
+/// [`AuditError::Export`] when the export has no header, when it holds a sealed entry and its
+/// header's format is not [`EXPORT_FORMAT_V4`], or when its header carries a `filter` (a
 /// filtered export has gaps, so its chain cannot be verified). Everything else that is wrong with
 /// the export is reported in the [`ExportReport`], not as an error.
 pub fn verify_export_with(
@@ -543,7 +642,7 @@ pub fn verify_export_with(
 /// [`CheckpointKeys::verify_anchor_in`]). An export of a tenant's chain verifies only here,
 /// with that tenant named; as the default chain's it fails at its first entry.
 ///
-/// A header that names its chain (format [`EXPORT_FORMAT_V3`]) must name `chain`, in
+/// A header that names its chain must name `chain`, in
 /// `chain`'s form ([`chain_of_export`] gives the chain a header names). In the imported
 /// section of an imported chain (below its `v2_from_seq`), a checkpoint or the header's anchor
 /// counts only when a key `keys` holds as a source store's key signed it
@@ -569,6 +668,7 @@ pub fn verify_export_in(
     options: VerifyOptions,
 ) -> Result<ExportReport, AuditError> {
     let header = export.header.as_ref().ok_or_else(missing_header)?;
+    header.admits(&export.entries)?;
     refuse_filtered(header)?;
     header_names(header, chain)?;
     let mut facts = EntryFacts::of(chain);
@@ -621,6 +721,10 @@ struct EntryFacts {
     base: Option<u64>,
     /// The seq of the first entry at or below `base`, if any.
     below_base: Option<u64>,
+    /// The seq of the first sealed entry, if any.
+    first_sealed: Option<u64>,
+    /// The record ids of the sealed entries.
+    sealed_ids: SealedIds,
 }
 
 impl EntryFacts {
@@ -652,6 +756,10 @@ impl EntryFacts {
         {
             self.prune_entry = Some(e.clone());
         }
+        if self.first_sealed.is_none() && e.is_sealed() {
+            self.first_sealed = Some(e.seq);
+        }
+        self.sealed_ids.note(e);
         self.count += 1;
     }
 }
@@ -661,7 +769,7 @@ impl EntryFacts {
 fn verify_parts<I>(
     chain: &crate::chain::ChainRef,
     header: &ExportHeader,
-    facts: EntryFacts,
+    mut facts: EntryFacts,
     entries: I,
     checkpoints: &[Checkpoint],
     keys: &CheckpointKeys,
@@ -720,6 +828,18 @@ where
         .filter(|c| c.seq >= lo && c.seq <= hi)
         .cloned()
         .collect();
+    // The second entry with the record id of a sealed one is a break like any other: the walk
+    // stops there.
+    let entries = entries.into_iter().map(|e| {
+        let e = e?;
+        if facts.sealed_ids.repeats(&e) {
+            return Err(AuditError::Corrupt {
+                seq: e.seq,
+                detail: "the record id is on an earlier entry too".into(),
+            });
+        }
+        Ok(e)
+    });
     let mut report = verify_with_checkpoints_in(chain, entries, &inside, keys, start)?;
     // Outside the window: still check the signature so a forged one is not silently dropped.
     for cp in checkpoints.iter().filter(|c| c.seq < lo || c.seq > hi) {
@@ -938,7 +1058,7 @@ pub struct ExportFileReport {
 /// [`verify_export_with`] on a JSON Lines export file, without loading its entries into
 /// memory: one pass reads the header and the checkpoints, takes the SHA-256 of the bytes and
 /// notes what the checks need of the entries, and a second pass walks the entries and takes
-/// the SHA-256 again. Only the checkpoints are held. The header must be the first line (as every export this crate and
+/// the SHA-256 again. Only the checkpoints and the record ids of the sealed entries are held. The header must be the first line (as every export this crate and
 /// the server write has it); the single-object JSON form is not read here.
 ///
 /// # Errors
@@ -1019,7 +1139,7 @@ pub fn verify_export_file_in(
         entries: Vec::new(),
         checkpoints: Vec::new(),
     };
-    check_header(&export)?;
+    check_header(&export)?.admits_sealed(facts.first_sealed)?;
     let header = export.header.ok_or_else(missing_header)?;
     refuse_filtered(&header)?;
     header_names(&header, chain)?;
@@ -1076,12 +1196,13 @@ pub fn verify_export_file_in(
     })
 }
 
-/// Why two files given in a row do not form one log ([`link_exports`]).
+/// Why the files given do not form one log ([`link_exports`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkProblem {
     /// Index of the earlier file, from 0, in the order given.
     pub earlier: usize,
-    /// Index of the later file (`earlier + 1`).
+    /// Index of the later file: the next one, but for a record id that is on two entries, which
+    /// may be in any two files, or both in one (`later` is `earlier` then).
     pub later: usize,
     /// What does not link.
     pub reason: String,
@@ -1100,6 +1221,13 @@ pub struct LinkProblem {
 /// - both headers name the same chain in the same form (or neither names one);
 /// - no entry of the later file is in the clear after a sealed entry of an earlier one, but
 ///   the records that may be ([`clear_after_sealed`](crate::sealed_log::clear_after_sealed)).
+///
+/// And over all the files, whatever is between them: the record id of a sealed entry is on no
+/// other entry, sealed or in the clear. The first entry of each file that repeats one is
+/// reported, with the first entry that has the id. After a prune the store no longer has the
+/// ids of what it pruned, so this is what finds a copy of an archived sealed record in the live
+/// chain. Two entries in the clear with one id are not looked at. Of the files, only the record
+/// ids of the sealed entries are held twice.
 ///
 /// It checks only how the files join. Verify each one with [`verify_export_with`] as well: a
 /// file whose own chain or checkpoints fail is reported there, at its seq.
@@ -1180,6 +1308,48 @@ pub fn link_exports(exports: &[&Export]) -> Vec<LinkProblem> {
                 ));
             }
         }
+    }
+    out.extend(repeated_ids(exports));
+    out
+}
+
+/// The first entry of each file whose record id an entry before it has too, one of all that have
+/// the id being sealed.
+fn repeated_ids(exports: &[&Export]) -> Vec<LinkProblem> {
+    let mut ids = SealedIds::default();
+    for e in exports.iter().flat_map(|x| &x.entries) {
+        ids.note(e);
+    }
+    let mut out = Vec::new();
+    for (later, export) in exports.iter().enumerate() {
+        // Every entry is asked, also after the first that repeats an id: the later files need
+        // to know which ids were passed.
+        let mut again = None;
+        for e in &export.entries {
+            if ids.repeats(e) && again.is_none() {
+                again = Some(e);
+            }
+        }
+        let Some(again) = again else { continue };
+        let id = again.record.id;
+        let first = exports.iter().enumerate().find_map(|(i, x)| {
+            let e = x.entries.iter().find(|e| e.record.id == id)?;
+            Some((i, e.seq))
+        });
+        let Some((earlier, seq)) = first else {
+            continue;
+        };
+        let (a, b) = (seq, again.seq);
+        let places = if earlier == later {
+            format!("seq {a} and seq {b} of the file")
+        } else {
+            format!("seq {a} of the earlier file and seq {b} of the later one")
+        };
+        out.push(LinkProblem {
+            earlier,
+            later,
+            reason: format!("the record id {id} of a sealed entry is on two entries: {places}"),
+        });
     }
     out
 }

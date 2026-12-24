@@ -21,12 +21,15 @@
 //! Whatever is read must verify under a key the node trusts, or it is not a reference: the
 //! check is made by the caller with the node's keys.
 //!
-//! Each read builds its own HTTP client on a runtime of its own, so it runs from any blocking
-//! context (the lease's thread, a takeover's blocking step, start-up).
+//! Each call has a runtime and an HTTP client of its own, so it runs from any blocking context
+//! (the lease's thread, a takeover's blocking step, start-up). A call for many chains
+//! ([`ReadReference::newest_of`]) uses one client for all of them, whose connections are used
+//! again, and reads [`READS_AT_ONCE`] chains at a time.
 
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use attenuo_audit::ShippedCheckpoint;
+use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 
 use super::{
@@ -38,8 +41,41 @@ use crate::config::{SinkKind, SinkSection, SINK_TOKEN_ENV};
 /// The most `ListObjectsV2` pages one S3 read goes through (1000 keys each).
 pub const MAX_LIST_PAGES: usize = 64;
 
-/// The most bytes of one answer read (a listing page, a checkpoint, a webhook answer).
-const MAX_BODY: usize = 4 * 1024 * 1024;
+/// The most bytes read of one listing page.
+const MAX_LISTING: usize = 4 * 1024 * 1024;
+
+/// The most bytes read of one shipped checkpoint. One is about 1 KiB; a call for many chains
+/// holds an answer for each of them, so what one answer may take is kept small.
+const MAX_CHECKPOINT: usize = 64 * 1024;
+
+/// How many chains [`ReadReference::newest_of`] reads from the sink at once.
+pub const READS_AT_ONCE: usize = 16;
+
+/// One chain to read ([`ReadReference::newest_of`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ask<'a> {
+    /// Its tenant; `None`: the default chain.
+    pub tenant: Option<&'a str>,
+    /// A seq the database says was delivered, as `hint` of [`ReadReference::newest_in`].
+    pub hint: u64,
+}
+
+/// What the sink answered for one chain ([`ReadReference::newest_of`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+    /// The chain's newest checkpoint, `None` when the sink holds none.
+    Read(Option<Box<ShippedCheckpoint>>),
+    /// It could not be read, and why.
+    NotRead(String),
+    /// The time was over before the sink answered.
+    Late,
+}
+
+impl From<Result<Option<ShippedCheckpoint>, String>> for Answer {
+    fn from(read: Result<Option<ShippedCheckpoint>, String>) -> Self {
+        read.map_or_else(Self::NotRead, |cp| Self::Read(cp.map(Box::new)))
+    }
+}
 
 /// What can read the sink's newest checkpoint back.
 pub trait ReadReference: Send + Sync {
@@ -67,6 +103,23 @@ pub trait ReadReference: Send + Sync {
         tenant: Option<&str>,
         hint: u64,
     ) -> Result<Option<ShippedCheckpoint>, String>;
+
+    /// [`newest_in`](Self::newest_in) of each of `asks`: one answer for each, in their order
+    /// whatever came first. The call ends at `until`, and a chain not read by then is
+    /// [`Answer::Late`]. Blocks. This one reads them one after another; a sink over the
+    /// network reads [`READS_AT_ONCE`] at a time, and gives one chain a third of the time at
+    /// most, so that one that never answers does not use up the time of the others.
+    fn newest_of(&self, asks: &[Ask<'_>], until: Instant) -> Vec<Answer> {
+        asks.iter()
+            .map(|a| {
+                if Instant::now() >= until {
+                    Answer::Late
+                } else {
+                    self.newest_in(a.tenant, a.hint).into()
+                }
+            })
+            .collect()
+    }
 
     /// What is read, for logs: `s3` or `webhook`.
     fn kind(&self) -> &'static str;
@@ -143,11 +196,15 @@ fn block<T: Send>(
     fut: impl std::future::Future<Output = Result<T, String>> + Send,
 ) -> Result<T, String> {
     let go = || {
-        tokio::runtime::Builder::new_current_thread()
+        let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .map_err(|e| format!("could not start a runtime: {e}"))?
-            .block_on(fut)
+            .map_err(|e| format!("could not start a runtime: {e}"))?;
+        let out = runtime.block_on(fut);
+        // Dropped as it is, a runtime waits for a name lookup that hangs, past every bound of
+        // the read.
+        runtime.shutdown_background();
+        out
     };
     if tokio::runtime::Handle::try_current().is_err() {
         return go();
@@ -158,13 +215,46 @@ fn block<T: Send>(
     })
 }
 
-/// Read at most [`MAX_BODY`] bytes of `resp`.
-async fn body(mut resp: reqwest::Response) -> Result<Vec<u8>, String> {
+/// The answers of `reads`, in their order, [`READS_AT_ONCE`] at a time, until `until` in all
+/// and for a third of the time that is left now each.
+async fn all_by<F>(reads: Vec<F>, until: Instant) -> Vec<Answer>
+where
+    F: std::future::Future<Output = Result<Option<ShippedCheckpoint>, String>>,
+{
+    let mut out = vec![Answer::Late; reads.len()];
+    let each = until.saturating_duration_since(Instant::now()) / 3;
+    let reads = reads
+        .into_iter()
+        .enumerate()
+        .map(|(i, read)| async move { (i, tokio::time::timeout(each, read).await) });
+    let mut reads =
+        std::pin::pin!(futures_util::stream::iter(reads).buffer_unordered(READS_AT_ONCE));
+    while Instant::now() < until {
+        match tokio::time::timeout_at(until.into(), reads.next()).await {
+            Ok(Some((i, Ok(read)))) => out[i] = read.into(),
+            Ok(Some((_, Err(_late)))) => {}
+            Ok(None) | Err(_) => break,
+        }
+    }
+    out
+}
+
+/// [`all_by`] on a runtime of its own ([`block`]), for `n` chains. A client or a runtime that
+/// could not be made is each chain's error.
+fn block_all(
+    n: usize,
+    fut: impl std::future::Future<Output = Result<Vec<Answer>, String>> + Send,
+) -> Vec<Answer> {
+    block(fut).unwrap_or_else(|why| vec![Answer::NotRead(why); n])
+}
+
+/// Read at most `max` bytes of `resp`.
+async fn body(mut resp: reqwest::Response, max: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     while let Some(c) = resp.chunk().await.map_err(request_failed)? {
         out.extend_from_slice(&c);
-        if out.len() > MAX_BODY {
-            return Err(format!("the answer is larger than {MAX_BODY} bytes"));
+        if out.len() > max {
+            return Err(format!("the answer is larger than {max} bytes"));
         }
     }
     Ok(out)
@@ -198,6 +288,28 @@ impl WebhookReference {
             Some(t) => format!("{}?tenant={t}", self.url),
         }
     }
+
+    /// The newest checkpoint of the chain of `tenant`, asked with `client`.
+    async fn read(
+        &self,
+        client: &reqwest::Client,
+        tenant: Option<&str>,
+    ) -> Result<Option<ShippedCheckpoint>, String> {
+        let mut req = client.get(self.url_for(tenant));
+        if let Some(t) = &self.bearer {
+            req = req.bearer_auth(t);
+        }
+        // The URL is left out of the error: its query may hold a credential (SR-94).
+        let resp = req.send().await.map_err(request_failed)?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::NO_CONTENT {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(format!("reference_url answered {status}"));
+        }
+        parse(&body(resp, MAX_CHECKPOINT).await?).map(Some)
+    }
 }
 
 impl ReadReference for WebhookReference {
@@ -206,24 +318,17 @@ impl ReadReference for WebhookReference {
         tenant: Option<&str>,
         _hint: u64,
     ) -> Result<Option<ShippedCheckpoint>, String> {
-        let url = self.url_for(tenant);
         block(async {
             let client = sink_client(self.timeout, &self.roots).map_err(request_failed)?;
-            let mut req = client.get(&url);
-            if let Some(t) = &self.bearer {
-                req = req.bearer_auth(t);
-            }
-            // The URL is left out of the error: its query may hold a credential (SR-94).
-            let resp = req.send().await.map_err(request_failed)?;
-            let status = resp.status();
-            if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::NO_CONTENT
-            {
-                return Ok(None);
-            }
-            if !status.is_success() {
-                return Err(format!("reference_url answered {status}"));
-            }
-            parse(&body(resp).await?).map(Some)
+            self.read(&client, tenant).await
+        })
+    }
+
+    fn newest_of(&self, asks: &[Ask<'_>], until: Instant) -> Vec<Answer> {
+        block_all(asks.len(), async {
+            let client = sink_client(self.timeout, &self.roots).map_err(request_failed)?;
+            let reads: Vec<_> = asks.iter().map(|a| self.read(&client, a.tenant)).collect();
+            Ok(all_by(reads, until).await)
         })
     }
 
@@ -319,7 +424,7 @@ impl S3Reference {
             if !status.is_success() {
                 return Err(format!("S3 listing answered {status}"));
             }
-            let text = String::from_utf8(body(resp).await?)
+            let text = String::from_utf8(body(resp, MAX_LISTING).await?)
                 .map_err(|_| "the S3 listing is not UTF-8".to_string())?;
             let page = parse_listing(&text);
             let mut past_checkpoints = false;
@@ -346,6 +451,45 @@ impl S3Reference {
              newest delivery the database records"
         ))
     }
+
+    /// The newest checkpoint of the chain of `tenant`, listed from `hint` and fetched with
+    /// `client`.
+    async fn read(
+        &self,
+        client: &reqwest::Client,
+        tenant: Option<&str>,
+        hint: u64,
+    ) -> Result<Option<ShippedCheckpoint>, String> {
+        // A tenant's objects are under a prefix of their own; the default chain's listing
+        // passes over them (they sort after every checkpoint key, as the anchors do).
+        let prefix = super::chain_prefix(&self.prefix, tenant);
+        let prefix = prefix.as_str();
+        let Some(key) = self.newest_key(client, prefix, hint).await? else {
+            return Ok(None);
+        };
+        let path = format!(
+            "/{}/{}",
+            uri_encode(&self.bucket, true),
+            uri_encode(&key, false)
+        );
+        let resp = self.get(client, &path, "").await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!("S3 answered {status} for the newest checkpoint"));
+        }
+        let shipped = parse(&body(resp, MAX_CHECKPOINT).await?)?;
+        // The key names the seq and the start of the digest: they must agree.
+        let rest = key.strip_prefix(prefix).unwrap_or_default();
+        let expected = format!(
+            "{:020}-{}.json",
+            shipped.checkpoint.seq,
+            &shipped.checkpoint_sha256[..16.min(shipped.checkpoint_sha256.len())]
+        );
+        if rest != expected {
+            return Err("the newest checkpoint object does not match its key".into());
+        }
+        Ok(Some(shipped))
+    }
 }
 
 impl ReadReference for S3Reference {
@@ -354,37 +498,20 @@ impl ReadReference for S3Reference {
         tenant: Option<&str>,
         hint: u64,
     ) -> Result<Option<ShippedCheckpoint>, String> {
-        // A tenant's objects are under a prefix of their own; the default chain's listing
-        // passes over them (they sort after every checkpoint key, as the anchors do).
-        let prefix = super::chain_prefix(&self.prefix, tenant);
-        let prefix = prefix.as_str();
         block(async {
             let client = sink_client(self.timeout, &self.roots).map_err(request_failed)?;
-            let Some(key) = self.newest_key(&client, prefix, hint).await? else {
-                return Ok(None);
-            };
-            let path = format!(
-                "/{}/{}",
-                uri_encode(&self.bucket, true),
-                uri_encode(&key, false)
-            );
-            let resp = self.get(&client, &path, "").await?;
-            let status = resp.status();
-            if !status.is_success() {
-                return Err(format!("S3 answered {status} for the newest checkpoint"));
-            }
-            let shipped = parse(&body(resp).await?)?;
-            // The key names the seq and the start of the digest: they must agree.
-            let rest = key.strip_prefix(prefix).unwrap_or_default();
-            let expected = format!(
-                "{:020}-{}.json",
-                shipped.checkpoint.seq,
-                &shipped.checkpoint_sha256[..16.min(shipped.checkpoint_sha256.len())]
-            );
-            if rest != expected {
-                return Err("the newest checkpoint object does not match its key".into());
-            }
-            Ok(Some(shipped))
+            self.read(&client, tenant, hint).await
+        })
+    }
+
+    fn newest_of(&self, asks: &[Ask<'_>], until: Instant) -> Vec<Answer> {
+        block_all(asks.len(), async {
+            let client = sink_client(self.timeout, &self.roots).map_err(request_failed)?;
+            let reads: Vec<_> = asks
+                .iter()
+                .map(|a| self.read(&client, a.tenant, a.hint))
+                .collect();
+            Ok(all_by(reads, until).await)
         })
     }
 
@@ -722,6 +849,32 @@ mod tests {
             .filter_map(|q| q.get("prefix").cloned())
             .collect();
         assert!(listed.contains(&format!("{prefix}acme/")), "{listed:?}");
+        // The three in one call, each from its own hint: the same answers, each under its own
+        // prefix.
+        bucket.listings.lock().unwrap().clear();
+        let r = reader.clone();
+        let many = tokio::task::spawn_blocking(move || {
+            let asks = [("zeta", 50), ("other", 0), ("acme", 7)].map(|(t, hint)| Ask {
+                tenant: Some(t),
+                hint,
+            });
+            r.newest_of(&asks, Instant::now() + Duration::from_secs(60))
+        })
+        .await
+        .unwrap();
+        let seqs: Vec<Option<u64>> = many.iter().map(seq_of).collect();
+        assert_eq!(seqs, vec![Some(50), None, Some(7)]);
+        let listed = bucket.listings.lock().unwrap().clone();
+        assert_eq!(listed.len(), 3);
+        for q in listed {
+            let after = match q["prefix"].strip_prefix(prefix) {
+                Some("zeta/") => 49,
+                Some("other/") => 0,
+                Some("acme/") => 6,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(q["start-after"], format!("{}{after:020}", q["prefix"]));
+        }
     }
 
     /// Plan PR 5, part 5c: the S3 key, the file and the webhook header of a tenant's items name
@@ -858,6 +1011,180 @@ mod tests {
         assert_eq!(read().await.unwrap().map(|s| s.checkpoint.seq), Some(9));
         *answer.lock().unwrap() = (200, b"not json".to_vec());
         assert!(read().await.is_err());
+    }
+
+    /// A receiver that answers for each tenant with a checkpoint at the seq its name gives
+    /// (`t<seq>`), later the lower the seq; `t0` never; `t1` with an error; `t2` with more
+    /// bytes than a checkpoint may have.
+    #[derive(Default)]
+    struct Receiver {
+        now: std::sync::atomic::AtomicUsize,
+        most: std::sync::atomic::AtomicUsize,
+        asked: std::sync::Mutex<Vec<String>>,
+        from: std::sync::Mutex<std::collections::BTreeSet<std::net::SocketAddr>>,
+    }
+
+    async fn receiver(state: std::sync::Arc<Receiver>) -> Box<dyn ReadReference> {
+        use axum::extract::{ConnectInfo, Query, State};
+        use axum::response::IntoResponse;
+        use std::sync::atomic::Ordering::SeqCst;
+        async fn newest(
+            State(r): State<std::sync::Arc<Receiver>>,
+            ConnectInfo(from): ConnectInfo<std::net::SocketAddr>,
+            Query(q): Query<std::collections::HashMap<String, String>>,
+        ) -> axum::response::Response {
+            let tenant = q.get("tenant").cloned().unwrap_or_default();
+            r.from.lock().unwrap().insert(from);
+            r.asked.lock().unwrap().push(tenant.clone());
+            r.most.fetch_max(r.now.fetch_add(1, SeqCst) + 1, SeqCst);
+            let seq: u64 = tenant.trim_start_matches('t').parse().unwrap();
+            let wait = match seq {
+                0 => 60_000,
+                n => 60 - n.min(50),
+            };
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            r.now.fetch_sub(1, SeqCst);
+            match seq {
+                1 => axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                2 => vec![b' '; MAX_CHECKPOINT + 1].into_response(),
+                n => shipped(&test_signer(), n)
+                    .to_canonical_json()
+                    .into_response(),
+            }
+        }
+        let app = axum::Router::new()
+            .route("/newest", axum::routing::get(newest))
+            .with_state(state)
+            .into_make_service_with_connect_info::<std::net::SocketAddr>();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let mut cfg = SinkSection::new(SinkKind::Webhook);
+        cfg.url = Some(format!("http://{addr}/post"));
+        cfg.reference_url = Some(format!("http://{addr}/newest"));
+        cfg.timeout_seconds = 120;
+        from_config(&cfg).unwrap().unwrap()
+    }
+
+    fn test_signer() -> attenuo_token::DetachedSigner {
+        attenuo_token::Issuer::generate(attenuo_token::IssuerConfig {
+            issuer: "https://attenuo.example".into(),
+            audience: "attenuo-test".into(),
+            max_depth: 4,
+            default_ttl: time::Duration::minutes(5),
+        })
+        .detached_signer()
+    }
+
+    /// Many chains are read side by side, at most [`READS_AT_ONCE`], each once and over
+    /// connections that are used again; the answers stand in the order asked, whichever came
+    /// first, and a chain that could not be read is an error of its own.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn many_chains_are_read_side_by_side_and_answered_in_order() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let state = std::sync::Arc::new(Receiver::default());
+        let reader = receiver(state.clone()).await;
+        let names: Vec<String> = (1..=100).map(|n| format!("t{n}")).collect();
+        let answers = tokio::task::spawn_blocking(move || {
+            let asks: Vec<Ask<'_>> = names
+                .iter()
+                .map(|n| Ask {
+                    tenant: Some(n),
+                    hint: 0,
+                })
+                .collect();
+            reader.newest_of(&asks, Instant::now() + Duration::from_secs(60))
+        })
+        .await
+        .unwrap();
+        assert_eq!(answers.len(), 100);
+        assert!(matches!(&answers[0], Answer::NotRead(why) if why.contains("500")));
+        assert!(matches!(&answers[1], Answer::NotRead(why) if why.contains("larger than")));
+        for (n, answer) in (3..=100).zip(&answers[2..]) {
+            assert_eq!(seq_of(answer), Some(n));
+        }
+        let most = state.most.load(SeqCst);
+        assert!(most > 1 && most <= READS_AT_ONCE, "{most} at once");
+        let mut asked = state.asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 100);
+        asked.sort_unstable();
+        asked.dedup();
+        assert_eq!(asked.len(), 100, "each chain once");
+        // One more than those at once: the answer that was too large ends its connection.
+        let connections = state.from.lock().unwrap().len();
+        assert!(
+            connections <= READS_AT_ONCE + 1,
+            "{connections} connections"
+        );
+    }
+
+    /// The seq of the checkpoint read; `None` when the sink holds none.
+    fn seq_of(a: &Answer) -> Option<u64> {
+        match a {
+            Answer::Read(s) => s.as_ref().map(|s| s.checkpoint.seq),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Chains the sink never answers for are late, each after a third of the time, long before
+    /// the request's own limit; the chains beside and behind them are read. When the time is
+    /// over the call ends, and what was not read is late too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_chain_that_never_answers_is_late_and_the_others_are_read() {
+        async fn ask(names: Vec<&'static str>, time: Duration) -> (Vec<Answer>, Duration) {
+            let reader = receiver(std::sync::Arc::default()).await;
+            tokio::task::spawn_blocking(move || {
+                let asks: Vec<Ask<'_>> = names
+                    .iter()
+                    .map(|t| Ask {
+                        tenant: Some(t),
+                        hint: 0,
+                    })
+                    .collect();
+                let start = Instant::now();
+                (reader.newest_of(&asks, start + time), start.elapsed())
+            })
+            .await
+            .unwrap()
+        }
+        // As many as are read at once never answer, and stand before two that do.
+        let mut names = vec!["t0"; READS_AT_ONCE];
+        names.extend(["t9", "t8"]);
+        let (out, took) = ask(names, Duration::from_secs(9)).await;
+        assert_eq!(out[..READS_AT_ONCE], vec![Answer::Late; READS_AT_ONCE]);
+        assert_eq!(
+            out[READS_AT_ONCE..].iter().map(seq_of).collect::<Vec<_>>(),
+            [Some(9), Some(8)]
+        );
+        assert!(took >= Duration::from_secs(3), "{took:?}");
+        // Four rounds of them do not fit: what was answered before stays.
+        let mut names = vec!["t9"];
+        names.extend(vec!["t0"; 4 * READS_AT_ONCE]);
+        names.push("t8");
+        let (out, took) = ask(names, Duration::from_millis(1500)).await;
+        assert_eq!(seq_of(&out[0]), Some(9));
+        assert_eq!(out[1..], vec![Answer::Late; 4 * READS_AT_ONCE + 1]);
+        assert!(took < Duration::from_secs(20), "{took:?}");
+        // No time at all: nothing is read.
+        let (out, _) = ask(vec!["t9"], Duration::ZERO).await;
+        assert_eq!(out, [Answer::Late]);
+    }
+
+    /// What a read left on the runtime's blocking threads, such as a name lookup that hangs,
+    /// does not hold the caller up.
+    #[test]
+    fn a_read_does_not_wait_for_what_it_left_behind() {
+        let start = Instant::now();
+        let (done, hangs) = std::sync::mpsc::channel::<()>();
+        block(async move {
+            tokio::task::spawn_blocking(move || {
+                let _ = hangs.recv_timeout(Duration::from_secs(30));
+            });
+            Ok(())
+        })
+        .unwrap();
+        assert!(start.elapsed() < Duration::from_secs(20));
+        drop(done);
     }
 
     #[test]

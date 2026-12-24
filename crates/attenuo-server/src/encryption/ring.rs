@@ -771,6 +771,10 @@ pub(crate) struct Hooks {
     pub(crate) before_build: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
+/// An index key's id, with the tag under it or why the key cannot be used
+/// ([`KeyRing::lookup_each`]).
+pub type TagUnder = (String, Result<String, RingError>);
+
 /// The key ring of one tenant. See the module docs.
 pub struct KeyRing {
     tenant: TenantId,
@@ -2227,21 +2231,43 @@ impl KeyRing {
         fresh: bool,
     ) -> Result<Vec<String>, RingError> {
         let generation = self.generation();
+        self.vouched(fresh)?
+            .iter()
+            .map(|ix| self.tag_at(ix, field, value, generation))
+            .collect()
+    }
+
+    /// [`KeyRing::lookup_tags`] with `fresh`, key by key: each index key the tenant's chain
+    /// vouches for, with the tag of `value` under it or why that key cannot be used. A key that
+    /// cannot be used does not stand in the way of the others: each is a use of its own, also
+    /// when the refusal of one let go of all the ring's keys.
+    ///
+    /// # Errors
+    ///
+    /// The chain cannot be read: it is then not known which keys there are.
+    pub fn lookup_each(&self, field: TagField, value: &str) -> Result<Vec<TagUnder>, RingError> {
+        let ids = self.vouched(true)?;
+        Ok(ids
+            .into_iter()
+            .map(|ix| {
+                let tag = self.tag_at(&ix, field, value, self.generation());
+                (ix, tag)
+            })
+            .collect())
+    }
+
+    /// The index keys the tenant's chain vouches for, as [`KeyRing::lookup_tags`] says.
+    fn vouched(&self, fresh: bool) -> Result<BTreeSet<String>, RingError> {
         let read = fresh || !self.state().vouched_read;
         let listed = if read {
             self.chain.index_keys(&self.tenant)?
         } else {
             Vec::new()
         };
-        let ids = {
-            let mut st = self.state();
-            st.vouched_index.extend(listed);
-            st.vouched_read |= read;
-            st.vouched_index.clone()
-        };
-        ids.iter()
-            .map(|ix| self.tag_at(ix, field, value, generation))
-            .collect()
+        let mut st = self.state();
+        st.vouched_index.extend(listed);
+        st.vouched_read |= read;
+        Ok(st.vouched_index.clone())
     }
 
     /// The caller wrote `records` (durably): they are not handed out again.

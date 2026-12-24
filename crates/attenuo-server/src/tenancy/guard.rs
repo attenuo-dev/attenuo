@@ -356,6 +356,8 @@ pub(crate) async fn reload_guard(
     let reloading = Arc::clone(&tenancy.reload).lock_owned().await;
     let default = Arc::clone(state.tenants().default_tenant());
     let default_reloading = Arc::clone(&default.policy_reload).lock_owned().await;
+    // Before anything is read: a takeover may wait behind this reload.
+    crate::tenancy::key_reload::may_still_change(&state)?;
     let now = state.now();
     let max = tenancy.caps().max_policy_bytes;
     let (reading, within) = (path.clone(), Arc::clone(&tenancy));

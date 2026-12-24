@@ -10,10 +10,11 @@
 //! (its key could not be read) gets them from a reload that reads them. A key that shares a
 //! `kid` with the platform's keys or another tenant's is refused (`tenant_key_shared`).
 //!
-//! **The order.** A reload first asks whether the node may still change anything (a node that
-//! no longer leads answers `not_leader` and writes nothing), then reads the key without the
-//! keyring lock, checks it, and writes its `allow` record, all outside the keyring lock. Only then
-//! does it take the lock, check again what other owners could have changed, and swap. A
+//! **The order.** A reload waits for the lock that keeps two reloads of the tenant apart, and
+//! asks first, once it holds it, whether the node may still change anything (one whose term is
+//! over answers `not_leader`, reads nothing and writes nothing). Then it reads the key without
+//! the keyring lock, checks it, and writes its `allow` record, all outside the keyring lock. Only
+//! then does it take that lock, check again what other owners could have changed, and swap. A
 //! check that fails under the lock writes a `deny` that names the `allow` record, after the
 //! lock is released. A reload whose keys are unchanged still puts a changed `[issuer]`
 //! setting of the tenant in force (`config_changed`).
@@ -38,9 +39,10 @@
 //! **The time the read has.** A reload reads the key while it holds the lock that keeps two
 //! reloads of the tenant apart, and a takeover takes that lock of every tenant before it reads
 //! their keys again (`reread_for_takeover`). So the read has a limit,
-//! `RELOADED_KEYS_LIMIT`. A read that is late is refused as a key that cannot be read, the
-//! keys in force stay (a tenant with none still has none), the lock is free again, and what the
-//! read gives later is dropped.
+//! `RELOADED_KEYS_LIMIT`, and the takeover waits for the one reload that reads when it begins:
+//! those in line behind it are of an ended term and leave at once. A read that is late is
+//! refused as a key that cannot be read, the keys in force stay (a tenant with none still has
+//! none), the lock is free again, and what the read gives later is dropped.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
@@ -472,8 +474,8 @@ fn hold_refusal(tenant: &str, why: &KeyLoadError, after: &str) -> ApiError {
 /// under those in force; or its chain does not take the keys (503
 /// `temporarily_unavailable`, `tenant_chain_unkeyed`, for a store fault). 409 `reload_unavailable` with tenancy off; 404
 /// `tenant_unknown` for a tenant the registry holds no keys for (unknown, never loaded,
-/// disabled, or the default, whose keys reload is `POST /admin/keys/reload`), also when a
-/// tenants reload removed, disabled or loaded it again while this one ran; 422 `key_file_unreadable`,
+/// disabled, or the default, whose keys reload is `POST /admin/keys/reload`), also when it
+/// was removed, disabled, held or given other keys while this one ran; 422 `key_file_unreadable`,
 /// `key_file_invalid`, `key_duplicate` or `keys_signer_failed` when the key cannot be read
 /// (or a missing signing key, which a reload never makes), or not within
 /// `RELOADED_KEYS_LIMIT` (`key_file_unreadable`, or `keys_signer_failed` for a key in
@@ -482,8 +484,9 @@ fn hold_refusal(tenant: &str, why: &KeyLoadError, after: &str) -> ApiError {
 /// digest than the one in force, for a tenant whose keys this node could not read at its
 /// takeover; 422 `keys_reload_drops_current` and
 /// `keys_reload_drops_audit_key` without their overrides; 422 `tenant_key_imported`,
-/// `tenant_import_mismatch` or `tenant_import_unrecorded` and 503 `temporarily_unavailable`
-/// (`tenant_import_pending`) for a tenant held for its import (`crate::tenancy::imports`).
+/// `tenant_import_mismatch`, `tenant_import_unpinned` or `tenant_import_unrecorded` and 503
+/// `temporarily_unavailable` (`tenant_import_pending`) for a tenant held for its import
+/// (`crate::tenancy::imports`); 503 `not_leader`, not audited, once the request's term is over.
 /// The 422s are audited as a `deny` in the tenant's chain, or in the platform chain while the
 /// tenant is held for its import or because its chain has no key.
 /// `admin_action_not_audited`, and nothing changes, when the record cannot be written for a
@@ -516,8 +519,8 @@ pub async fn reload_tenant_keys(
             StatusCode::NOT_FOUND,
             "tenant_unknown",
             format!(
-                "tenant `{tenant}` was removed, disabled or loaded again by a tenants reload \
-                 while its keys reload ran; {UNCHANGED}"
+                "tenant `{tenant}` was removed, disabled, held or given other keys while its keys \
+                 reload ran: the keys this reload read are not in force"
             ),
         )
     };
@@ -529,6 +532,9 @@ pub async fn reload_tenant_keys(
     // One reload of this tenant at a time, from reading the key to the swap and its record.
     // Owned, and moved into the blocking task below, as the default tenant's.
     let reloading = Arc::clone(&entry.reload).lock_owned().await;
+    // A takeover takes this lock too, and may stand in line behind any number of reloads that
+    // came in the term before it: each of them leaves here, before it reads anything.
+    may_still_change(state)?;
     // A tenants reload may take the entry away meanwhile (a tenant removed or disabled), or
     // put a new one in force (a tenant removed and loaded again, whose new entry has a lock of
     // its own): the swap below checks, under the keyring lock, that `entry` is still the one in
@@ -949,15 +955,10 @@ pub async fn reload_tenant_keys(
             // reload that removed or disabled the tenant meanwhile took its entry away, and a
             // reload never gives keys to a tenant that is not in force. Checked here for every
             // reload, and again under the keyring lock for one that changes the keys.
+            let began = Arc::downgrade(&entry);
             let registered = |s: &AppState| {
-                s.tenants()
-                    .tenant_keys(&name)
-                    .is_some_and(|e| Arc::ptr_eq(&e, &entry))
-                    && s.tenants()
-                        .others()
-                        .entries
-                        .get(&name)
-                        .is_some_and(crate::tenancy::TenantEntry::enabled)
+                let (tenants, keyring) = (s.tenants().others(), s.tenants().keyring());
+                crate::cluster_status::keys_change_stands(&tenants, &keyring, &name, &began)
             };
             if !registered(s) {
                 let refusal = gone();
@@ -970,17 +971,26 @@ pub async fn reload_tenant_keys(
             // node has the new keys in force, and no record names them, before the digests in
             // force do; a reload whose digests in force cannot be written is refused
             // (`cluster_in_force_unrecorded`) with nothing changed. Until `ahead` is dropped
-            // every record of the digests in force names the new keys; dropped, the digests of
-            // what is in force are recorded again: the old keys when the reload is given up,
-            // the new ones and the tenants that lost a key to them once it is made. A crash in
-            // between leaves the new keys in force: a standby with the old key files is
-            // refused at its takeover, one with the new ones judges the chain under them.
+            // every record of the digests in force names the new keys, while this reload can
+            // still put them in force; dropped, the digests of what is in force are recorded
+            // again: the old keys when the reload is given up, the new ones and the tenants
+            // that lost a key to them once it is made. A crash in between leaves the new keys
+            // in force: a standby with the old key files is refused at its takeover, one with
+            // the new ones judges the chain under them.
+            #[cfg(test)]
+            named_hook(s, &name);
             let ahead = if swapped {
-                crate::cluster_status::record_ahead(
-                    s,
-                    &format!("{}{name}", crate::cluster_status::TENANT_KEYS_PREFIX),
-                    crate::cluster_status::keys_digest(&new),
-                )?
+                let digest = crate::cluster_status::keys_digest(&new);
+                match crate::cluster_status::record_ahead(s, &name, &entry, digest) {
+                    Ok(ahead) => ahead,
+                    Err(crate::cluster_status::NotAhead::Refused(e)) => return Err(e),
+                    // Another change ended this one since the check above.
+                    Err(crate::cluster_status::NotAhead::Ended) => {
+                        let refusal = gone();
+                        write_refusal(s, &id, who, refusal_args, &refusal, now);
+                        return Ok(Err(refusal));
+                    }
+                }
             } else {
                 None
             };
@@ -1079,6 +1089,12 @@ pub async fn reload_tenant_keys(
                                 refusal = Some(hold_refusal(&name, &why, UNCHANGED));
                             } else {
                                 refusal = Some(hold_refusal(&name, &why, HELD));
+                                // Held with the digest of the keys it had, those in force: the
+                                // new ones never were.
+                                let why = match had.as_deref() {
+                                    Some(had) => why.holding(had),
+                                    None => why,
+                                };
                                 crate::tenancy::hold_one(s, &name, why);
                                 holders_changed = true;
                             }
@@ -1090,8 +1106,11 @@ pub async fn reload_tenant_keys(
                 if let (Some(_), Some(text)) = (&settled, hold_text) {
                     // Held: the tenant's entry has no keys and its chain neither signs nor
                     // trusts, so nothing the dropped keys signed counts, and the new keys go
-                    // in force only through a reload that judges the chain.
+                    // in force only through a reload that judges the chain. Their digest is
+                    // noted first: this change ends with the entry it began with, and every
+                    // record of the digests in force made after it names them all the same.
                     s.leadership.change_memory(|c| {
+                        crate::cluster_status::note_enforced(s, &name, digest);
                         let mut next = (*s.tenants().keyring()).clone();
                         next.insert(
                             name.clone(),
@@ -1105,7 +1124,6 @@ pub async fn reload_tenant_keys(
                         );
                         s.tenants().replace_keyring(c, Arc::new(next));
                     })?;
-                    crate::cluster_status::note_enforced(s, &name, digest);
                     crate::state::close_chain(s, &name);
                     holders_changed = true;
                 } else if let Some(losers) = settled {
@@ -1201,6 +1219,12 @@ pub async fn reload_tenant_keys(
                 // A tenant got keys or lost them: its workers follow ([`crate::tenancy::workers::runs`]).
                 crate::tenancy::forget_unserved(s);
             }
+            // The digests in force once more: with every tenant whose keys the swap changed
+            // (a tenant that lost a key to this one has none), or without the new keys when
+            // the reload is refused, before its `deny`, which may wait. A failure is logged:
+            // the digests in force already name this tenant's new keys, and a standby whose
+            // files still give the loser its key is refused at its takeover (fail closed).
+            drop(ahead);
             if let Some(refusal) = refusal {
                 // After the keyring lock is released: the `deny` waits on the chain as any
                 // append, and names the `allow` it follows.
@@ -1209,11 +1233,6 @@ pub async fn reload_tenant_keys(
                 write_refusal(s, &id, who, deny_args, &refusal, now);
                 return Ok(Err(refusal));
             }
-            // The digests in force once more, with every tenant whose keys the swap changed
-            // (a tenant that lost a key to this one has none). A failure is logged: the
-            // digests in force already name this tenant's new keys, and a standby whose files
-            // still give the loser its key is refused at its takeover (fail closed).
-            drop(ahead);
             tracing::info!(
                 tenant = %name,
                 signing_kid = %new_signing,
@@ -1360,20 +1379,23 @@ pub const KEY_READS_TOTAL: Duration = Duration::from_secs(20);
 ///
 /// It is longer than the [`KEY_READ_DEADLINE`] a takeover gives one tenant, since a reload is
 /// how a key is replaced that must go at once, and it leaves a takeover room in its 60 s. The
-/// takeover waits for the lock of a tenant whose reload is under way. That reload holds it for
-/// this limit when its read hangs, or, when its read ends just in time, up to
-/// [`KEY_READS_TOTAL`] more for the keys of the tenants that have none ([`keyless_claims`]).
-/// Then the takeover's own reads take up to [`KEY_READS_TOTAL`]. That is 50 s. Reloads that
-/// wait for the lock too do not add up either: once
-/// [`MAX_UNENDED_OF_TENANT`](crate::reload_reads::MAX_UNENDED_OF_TENANT) reads of a tenant's
-/// keys hang, the next reload is refused at once, which makes 40 s.
+/// takeover reads the platform chain's key first, for [`KEY_READ_DEADLINE`] at most, and waits
+/// for the lock of a tenant whose reload is under way. That reload holds it for this limit when
+/// its read hangs, or, when its read ends just in time, up to [`KEY_READS_TOTAL`] more for the
+/// keys of the tenants that have none ([`keyless_claims`]). Then the takeover's own reads take
+/// up to [`KEY_READS_TOTAL`]. That is 55 s. The delegated token keys come last and wait for
+/// half of what is left at most (`take_token_keys` in `crate::takeover`). (The one takeover in the life of a store that
+/// finishes turning tenancy on also makes the platform chain's key, with as long again; it is
+/// tried again when it does not fit, as every takeover.) The reloads of several tenants run beside each
+/// other, and those that wait for a lock add nothing, however many there are and however slow
+/// the files: their term is over, which each asks before it reads ([`reload_tenant_keys`]).
 pub(crate) const RELOADED_KEYS_LIMIT: Duration = crate::reload_reads::READ_LIMIT;
 
 const _: () = {
     let (limit, reads) = (RELOADED_KEYS_LIMIT.as_secs(), KEY_READS_TOTAL.as_secs());
-    let hung = crate::reload_reads::MAX_UNENDED_OF_TENANT as u64 * limit;
+    let platform = KEY_READ_DEADLINE.as_secs();
     let takeover = crate::cluster::RELOAD_TIMEOUT.as_secs();
-    assert!(limit + 2 * reads < takeover && hung + reads < takeover);
+    assert!(platform + limit + 2 * reads < takeover);
 };
 
 /// Run `read`, the read of the keys of `whose` (a tenant, or the platform chain) that its keys
@@ -1672,6 +1694,19 @@ pub(crate) fn rollback_found(state: &AppState) -> Option<ApiError> {
     None
 }
 
+/// Asked by a reload as soon as it has the lock it waited for, and before it reads a file: `Ok`
+/// while its term is served. A takeover waits for the same locks, so a reload of the term before
+/// must leave at once, and not first read for as long as its limit allows.
+///
+/// # Errors
+///
+/// `503 not_leader`, or why the node gave the lead up when it found the database rolled back
+/// ([`rollback_found`]).
+pub(crate) fn may_still_change(state: &AppState) -> Result<(), ApiError> {
+    let may = state.leadership.may_change();
+    may.map_err(|e| rollback_found(state).unwrap_or(e))
+}
+
 /// Which tenants' chains [`judge_before_keys`] judges.
 #[derive(Debug, Clone, Default)]
 pub(crate) enum Judge {
@@ -1728,26 +1763,37 @@ pub(crate) async fn judge_before_keys(
                         }
                     }
                 };
+                let asked: Vec<_> = read
+                    .iter()
+                    .filter_map(|(name, (_, keys))| {
+                        let (t, k) = (TenantId::parse(name).ok()?, keys.as_ref().ok()?);
+                        due(name, &t, k).then(|| (t, k.checkpoint_keys.clone()))
+                    })
+                    .collect();
+                // Unjudged until its outcome says otherwise: a tenant asked for never goes on
+                // without one.
+                let nothing = || {
+                    Err(attenuo_audit::RollbackVerdict::Unavailable(
+                        "nothing was judged".into(),
+                    ))
+                };
+                let names: Vec<String> = asked.iter().map(|(t, _)| t.as_str().into()).collect();
+                let mut verdicts: BTreeMap<String, _> =
+                    names.iter().map(|n| (n.clone(), nothing())).collect();
+                verdicts.extend(names.into_iter().zip(check.judge_tenants(asked)));
                 read.into_iter()
                     .map(|(name, (url, keys))| {
-                        let keys = keys.and_then(|k| match TenantId::parse(&name) {
-                            Ok(t) if due(&name, &t, &k) => {
-                                match check.judge_tenant(&t, &k.checkpoint_keys) {
-                                    Ok(()) => Ok(k),
-                                    Err(v) => {
-                                        if let attenuo_audit::RollbackVerdict::Rollback(why) = &v {
-                                            s.leadership.found_rollback(why);
-                                        }
-                                        Err(KeyLoadError::Unjudged(
-                                            crate::tenancy::keys::Unjudged::of(
-                                                unjudged(&v),
-                                                Some(&k),
-                                            ),
-                                        ))
-                                    }
+                        let keys = keys.and_then(|k| match verdicts.remove(&name) {
+                            Some(Err(v)) => {
+                                if let attenuo_audit::RollbackVerdict::Rollback(why) = &v {
+                                    s.leadership.found_rollback(why);
                                 }
+                                Err(KeyLoadError::Unjudged(crate::tenancy::keys::Unjudged::of(
+                                    unjudged(&v),
+                                    Some(&k),
+                                )))
                             }
-                            _ => Ok(k),
+                            Some(Ok(())) | None => Ok(k),
                         });
                         (name, (url, keys))
                     })
@@ -1815,6 +1861,20 @@ pub(crate) fn hold_reloaded_keys(
 fn record_hook(state: &AppState, tenant: &str) {
     let hook = state.tenancy().and_then(|t| {
         t.before_tenant_record
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    });
+    if let Some(h) = hook {
+        h(tenant);
+    }
+}
+
+/// Tests: run [`crate::tenancy::Tenancy::before_keys_named`].
+#[cfg(test)]
+fn named_hook(state: &AppState, tenant: &str) {
+    let hook = state.tenancy().and_then(|t| {
+        t.before_keys_named
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()

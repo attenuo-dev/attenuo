@@ -1212,7 +1212,7 @@ pub(crate) fn render_keys_reload(v: &Value) -> String {
     if let Some(limit) = v.get("max_signatures_per_second") {
         let shown = |l: &Value| l.as_u64().map_or("no limit".to_owned(), |l| l.to_string());
         out.push_str(&format!(
-            "signatures a second asked of Vault, at most: {} -> {}\n",
+            "signatures a second asked of the key service, at most: {} -> {}\n",
             shown(&v["previous_max_signatures_per_second"]),
             shown(limit)
         ));

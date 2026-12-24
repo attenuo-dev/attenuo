@@ -17,6 +17,8 @@
 //! reads the key's versions (the latest, unless `key_version` pins one), checks that it signs,
 //! and puts it in force the same way. Every version Vault lists stays a verifying key, so a
 //! rotation in Vault followed by a reload keeps the tokens of the earlier versions verifying.
+//! With `[issuer.gcp_kms]` (ADR-0041) Google Cloud KMS holds it, and the versions are those the
+//! config names.
 //!
 //! # Two sets of keys
 //!
@@ -91,6 +93,8 @@ pub struct KeyPaths {
     pub previous: Vec<PathBuf>,
     /// `[issuer.vault]`, when Vault holds the signing key (ADR-0035).
     pub vault: Option<crate::config::VaultSignerSection>,
+    /// `[issuer.gcp_kms]`, when Google Cloud KMS holds the signing key (ADR-0041).
+    pub gcp_kms: Option<crate::config::GcpKmsSignerSection>,
 }
 
 impl KeyPaths {
@@ -100,6 +104,7 @@ impl KeyPaths {
             signing: config.private_key_pem_path.clone(),
             previous: config.previous_key_paths.clone(),
             vault: config.vault.clone(),
+            gcp_kms: config.gcp_kms.clone(),
         }
     }
 }

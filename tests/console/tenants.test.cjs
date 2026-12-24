@@ -128,6 +128,17 @@ async function signIn(p) {
   await p.page.locator('#nav:not([hidden])').waitFor();
 }
 
+/**
+ * Sign out, and wait until the server has ended the session: a page closed before that leaves
+ * its session live. A user has at most 8 of them. One more ends the one used longest ago, to
+ * the second, which can be that of the page `c` that every test here uses.
+ */
+async function signOut(p) {
+  const ended = p.page.waitForResponse((r) => new URL(r.url()).pathname === '/admin/ui/logout');
+  await p.page.locator('#lock').click();
+  assert.ok((await ended).ok(), 'the server did not end the session');
+}
+
 /** Every request the page sends to the console's admin API (the page's own files aside). */
 function recordAdminRequests(page) {
   const out = [];
@@ -172,7 +183,7 @@ async function problemsBut(p, allowed) {
   return (await p.allProblems()).filter((x) => !aborted.test(x) && !allowed.some((re) => re.test(x)));
 }
 
-/** The answers of this server's platform chain routes: its store is not enabled for tenancy. */
+/** The answers of the platform chain routes of a node that does not hold that chain. */
 const NOT_READY = /^HTTP 503: GET \S+\/admin\/platform\/audit(\/checkpoints)?\?/;
 /** The browser's own line for each of those answers. */
 const NOT_READY_LOG = /^console\.error: Failed to load resource: the server responded with a status of 503 \(Service Unavailable\) \(\S+\/admin\/platform\/audit(\/checkpoints)?\?\S+\)$/;
@@ -374,6 +385,7 @@ test('a tenant name in whoami that breaks the name rule is left out of the picke
       assert.match(r.path, /^\/(admin|t\/(alpha|beta)\/admin)\//, `a request outside the known tenants: ${r.path}`);
     }
     assert.equal(await p.page.locator('#tenant-picker b').count(), 0);
+    await signOut(p);
   } finally {
     await p.close();
   }
@@ -460,10 +472,10 @@ test('the platform\'s admin lists the tenants as text and opens an access to gam
     for (const row of await rows.all()) cells.push((await row.locator('td').allInnerTexts()).slice(0, 2));
     assert.deepEqual(cells, TENANTS.map((t) => [t, `Team ${t} <b>bold</b>`]));
     assert.equal(await p.page.locator('#platform-tenants b').count(), 0, 'a display name was parsed as HTML');
-    // This server's store is not enabled for tenancy (the example cannot enable it), so the
-    // platform chain is not ready: the records panel says so, as text.
-    await p.page.locator('#platform-records-list .callout.bad', { hasText: 'platform_chain_not_ready' }).waitFor();
-    await p.page.locator('#platform-checkpoint .callout.bad', { hasText: 'platform_chain_not_ready' }).waitFor();
+    // The server's own platform chain: this sign-in is in it.
+    const records = p.page.locator('#platform-records-list tbody tr');
+    await records.filter({ hasText: 'admin.console.login' }).first().waitFor();
+    assert.equal(await p.page.locator('#platform-records .callout.bad').count(), 0, 'a platform read failed');
     await bothThemes(p, 'tenants-platform');
 
     const before = (await asOperator('gamma', '/admin/audit?order=desc&limit=1')).entries[0].seq;
@@ -475,6 +487,13 @@ test('the platform\'s admin lists the tenants as text and opens an access to gam
     assert.deepEqual(options.map(([v]) => v), ['alpha', 'beta', 'default', 'gamma']);
     assert.match(options[3][1], /^gamma \(access until \d{4}-\d\d-\d\dT/);
     assert.equal(await p.page.locator('#platform-held dt', { hasText: 'gamma' }).count(), 1, 'the access is not listed');
+    // The access is in the platform's records, whose chain verifies.
+    await p.page.locator('#platform-records-group').selectOption('access');
+    await p.page.locator('#platform-records-list tr.platform-access').first().waitFor();
+    for (const row of await records.all()) assert.match(await row.innerText(), /platform\.access/);
+    await p.page.locator('#platform-verify-run').click();
+    await p.page.locator('#platform-verify .pill.big').waitFor();
+    assert.equal(await p.page.locator('#platform-verify .pill.big').textContent(), 'verified');
     // The access is in gamma's own log.
     const after = await asOperator('gamma', `/admin/audit?order=desc&limit=5`);
     assert.ok(after.entries[0].seq > before, 'gamma\'s log has no record of the access');
@@ -490,7 +509,7 @@ test('the platform\'s admin lists the tenants as text and opens an access to gam
     assert.ok(await marked.count() >= 1, 'the access is not marked in the tenant\'s log');
     assert.match(await marked.first().innerText(), /attenuo \/ platform\.access\s+platform access/i);
     await noStorage(p);
-    assert.deepEqual(await problemsBut(p, [/401.*\/admin\/whoami/, NOT_READY, NOT_READY_LOG]), []);
+    assert.deepEqual(await problemsBut(p, [/401.*\/admin\/whoami/]), []);
   } finally {
     await p.close();
     await setGroups(BASE_GROUPS);
@@ -734,7 +753,7 @@ test('a sign-out drops the requests in flight, a platform read\'s too', async ()
         abortOf(p.page, (x) => x === '/t/beta/admin/audit'),
         abortOf(p.page, (x) => x === '/admin/tenants'),
       ]);
-      await p.page.locator('#lock').click();
+      await signOut(p);
       await aborted;
       await p.page.locator('#sign-in').waitFor();
     } finally {
@@ -834,7 +853,7 @@ test('an access that ends moves the page off the tenant, its cached policies for
     const text = await p.page.locator('#main').innerText();
     assert.ok(!text.includes('gamma-permit'), 'gamma\'s cached policies were shown for the default tenant');
     assert.equal(await p.page.locator('#whoami').innerText(), `${NAME} · operator`);
-    assert.deepEqual(await problemsBut(p, [/401.*\/admin\/whoami/, /404.*\/t\/gamma\/admin\/approvals/, NOT_READY, NOT_READY_LOG]), []);
+    assert.deepEqual(await problemsBut(p, [/401.*\/admin\/whoami/, /404.*\/t\/gamma\/admin\/approvals/]), []);
   } finally {
     await p.close();
     await setGroups(BASE_GROUPS);
@@ -930,7 +949,7 @@ function platformEntry(seq, record) {
 /** Markup in a value from the server: shown as text, it creates no element and runs nothing. */
 const HOSTILE = '<img src=x onerror="window.__pwned=1"><b>bold</b>';
 
-/** The platform chain this test serves in place of the server's (whose store is not enabled). */
+/** The platform chain this test serves in place of the server's: values no server writes. */
 const PLATFORM_ENTRIES = [
   platformEntry(7, {
     tool: 'platform.access',
@@ -1033,6 +1052,7 @@ test('the platform records show the platform chain as text, by tool group, and a
       '/admin/platform/audit?order=desc&limit=50&tool=admin.console.logout',
       '/admin/platform/audit?order=desc&limit=50&tool=admin.console.sessions.revoke',
       '/admin/platform/audit?order=desc&limit=50&tool=admin.console.step_up',
+      '/admin/platform/audit?order=desc&limit=50&tool=console.sessions.reset',
     ]);
     await p.page.locator('#platform-records-group').selectOption('access');
     await p.page.locator('#platform-records-list tbody tr td:first-child', { hasText: '7' }).waitFor();
@@ -1065,6 +1085,31 @@ test('the platform records show the platform chain as text, by tool group, and a
     assert.deepEqual(await problemsBut(p, [/401.*\/admin\/whoami/, /500.*\/admin\/platform\/audit\/verify/]), []);
   } finally {
     await served.unroute();
+    await p.close();
+    await setGroups(BASE_GROUPS);
+  }
+});
+
+test('the platform page of a node without the platform chain says so as text', async () => {
+  await setGroups([...BASE_GROUPS, 'console-admins']);
+  const p = await Console.open(UI);
+  const pred = (u) => u.pathname.startsWith('/admin/platform/');
+  const handler = (route) => route.fulfill({
+    status: 503, contentType: 'application/json',
+    body: JSON.stringify({ error: 'temporarily_unavailable', error_description: 'platform_chain_not_ready' }),
+  });
+  await p.page.route(pred, handler);
+  try {
+    await signIn(p);
+    await p.go('#/platform');
+    await p.page.locator('#platform-records-list .callout.bad', { hasText: 'platform_chain_not_ready' }).waitFor();
+    await p.page.locator('#platform-checkpoint .callout.bad', { hasText: 'platform_chain_not_ready' }).waitFor();
+    // The rest of the page works.
+    await p.page.locator('#platform-tenants tbody tr').first().waitFor();
+    assert.deepEqual(await problemsBut(p, [/401.*\/admin\/whoami/, NOT_READY, NOT_READY_LOG]), []);
+    await signOut(p);
+  } finally {
+    await p.page.unroute(pred, handler);
     await p.close();
     await setGroups(BASE_GROUPS);
   }

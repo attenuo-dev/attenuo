@@ -36,7 +36,7 @@ fuzzing = []
 # (`examples/console_tenants.rs`, `scripts/console-smoke.sh`): a server with `[tenancy]` on,
 # which a real start still refuses. `examples/delegated_keys.rs`, a server whose tokens
 # delegated keys sign, needs it too. Release builds and the image never turn it on.
-testing = []
+testing = ["attenuo-audit/testing"]
 # The experimental Postgres store with its leader lease (ADR-0037): `[store] backend =
 # "postgres"`. Off in a default build (which refuses that config); the release binaries and
 # the image are built with it.
