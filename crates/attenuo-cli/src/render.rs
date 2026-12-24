@@ -648,7 +648,12 @@ pub(crate) fn render_checkpoints(v: &Value, flags: &str) -> String {
 }
 
 /// One lease of a tree: id, agent, state and the audit seq that issued it.
-fn fmt_tree_node(n: &Value) -> String {
+fn fmt_tree_node(n: &Value, keys_unavailable: bool) -> String {
+    // The record that issued the lease is there, and is sealed.
+    let unknown = match keys_unavailable && !n["issued_seq"].is_null() {
+        true => "(agent sealed)",
+        false => "(agent unknown)",
+    };
     let issued = n["issued_seq"]
         .as_u64()
         .map(|seq| format!("  issued #{seq}"))
@@ -656,7 +661,7 @@ fn fmt_tree_node(n: &Value) -> String {
     format!(
         "{}  {}  {}{issued}",
         s(n, "lease_id"),
-        escape_controls(n["agent"].as_str().unwrap_or("(agent unknown)")),
+        escape_controls(n["agent"].as_str().unwrap_or(unknown)),
         fmt_lease_state(n)
     )
 }
@@ -780,11 +785,17 @@ fn tree_budget(
 /// `lease tree`: the ancestors nearest first, then the lease and its descendants drawn as a
 /// tree, then what a revoke would change. Each lease with a `budget` has its limit and usage
 /// lines under it, indented to stay inside its branch, and the run's root lease (the last
-/// ancestor, or the first node when there is none) has the user's window lines after them.
+/// ancestor, or the first node when there is none) has the user's window lines after them. When
+/// the server could not read what it keeps sealed (`keys_unavailable`), a line says so.
 pub(crate) fn render_lease_tree(v: &Value) -> String {
     let root = raw(v, "root");
+    // Some of what the server keeps sealed is missing here: nothing may be said of why.
+    let keys_unavailable = v["keys_unavailable"] == true;
     // A server older than `user_windows` sends no member: no lines, not "not recorded".
-    let windows = |n: &Value| v.get("user_windows").filter(|_| raw(n, "lease_id") == root);
+    let windows = |n: &Value| {
+        v.get("user_windows")
+            .filter(|w| raw(n, "lease_id") == root && !(keys_unavailable && w.is_null()))
+    };
     let nodes = v["nodes"].as_array().cloned().unwrap_or_default();
     let mut out = String::new();
     let ancestors = v["ancestors"].as_array().cloned().unwrap_or_default();
@@ -796,7 +807,7 @@ pub(crate) fn render_lease_tree(v: &Value) -> String {
             s(v, "root")
         ));
         for a in &ancestors {
-            out.push_str(&format!("  {}\n", fmt_tree_node(a)));
+            out.push_str(&format!("  {}\n", fmt_tree_node(a, keys_unavailable)));
             let mut lines = fmt_budget(&a["budget"]);
             lines.extend(windows(a).map(fmt_user_windows).unwrap_or_default());
             for line in lines {
@@ -810,7 +821,13 @@ pub(crate) fn render_lease_tree(v: &Value) -> String {
     for n in nodes.iter().skip(1) {
         children.entry(raw(n, "parent")).or_default().push(n);
     }
-    fn draw(out: &mut String, n: &Value, prefix: &str, children: &Children) {
+    fn draw(
+        out: &mut String,
+        n: &Value,
+        prefix: &str,
+        children: &Children,
+        keys_unavailable: bool,
+    ) {
         let kids = children
             .get(raw(n, "lease_id"))
             .cloned()
@@ -820,17 +837,22 @@ pub(crate) fn render_lease_tree(v: &Value) -> String {
             out.push_str(&format!(
                 "{prefix}{}{}\n",
                 if last { "└─ " } else { "├─ " },
-                fmt_tree_node(k)
+                fmt_tree_node(k, keys_unavailable)
             ));
             let deeper = format!("{prefix}{}", if last { "   " } else { "│  " });
             tree_budget(out, k, &deeper, children, None);
-            draw(out, k, &deeper, children);
+            draw(out, k, &deeper, children, keys_unavailable);
         }
     }
     if let Some(first) = nodes.first() {
-        out.push_str(&format!("{}\n", fmt_tree_node(first)));
+        out.push_str(&format!("{}\n", fmt_tree_node(first, keys_unavailable)));
         tree_budget(&mut out, first, "", &children, windows(first));
-        draw(&mut out, first, "", &children);
+        draw(&mut out, first, "", &children, keys_unavailable);
+    }
+    if keys_unavailable {
+        out.push_str(
+            "sealed: a key cannot be used now, so an agent, a limit or a window that is not shown is not known\n",
+        );
     }
     out.push_str(&format!(
         "would revoke {} lease(s) if revoked now\n",
@@ -1967,6 +1989,36 @@ would revoke 1 lease(s) if revoked now
             text.contains("chains    none recorded for this session\n"),
             "{text}"
         );
+    }
+
+    /// A tree without its sealed values says that they are not known, not that there are none.
+    #[test]
+    fn a_lease_tree_without_its_keys_says_what_is_not_known() {
+        let node = |lease: &str, parent: Value, agent: Value, seq: Value| {
+            json!({"lease_id": lease, "parent": parent, "agent": agent, "issued_seq": seq,
+                   "active": true, "expires_at": "2026-10-24T11:00:00Z", "budget": null})
+        };
+        let v = json!({"root": "L0", "ancestors": [], "would_revoke": 3, "truncated": false,
+            "nodes": [node("L0", Value::Null, json!("planner"), json!(1)),
+                      node("L1", json!("L0"), Value::Null, json!(2)),
+                      node("L2", json!("L0"), Value::Null, Value::Null)],
+            "user_windows": null, "keys_unavailable": true});
+        let text = render_lease_tree(&v);
+        assert!(text.contains("L0  planner  "), "{text}");
+        assert!(text.contains("L1  (agent sealed)  "), "{text}");
+        assert!(text.contains("L2  (agent unknown)  "), "{text}");
+        assert!(
+            text.contains("\nsealed: a key cannot be used now, "),
+            "{text}"
+        );
+        assert!(!text.contains("not recorded"), "{text}");
+        assert!(text.contains("\nwould revoke 3 lease(s)"), "{text}");
+        let mut keyed = v.clone();
+        keyed.as_object_mut().unwrap().remove("keys_unavailable");
+        let text = render_lease_tree(&keyed);
+        assert!(text.contains("L1  (agent unknown)  "), "{text}");
+        assert!(text.contains("user windows not recorded"), "{text}");
+        assert!(!text.contains("sealed"), "{text}");
     }
 
     #[test]

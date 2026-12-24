@@ -1006,6 +1006,43 @@ test('a sealed entry, from stubbed answers: opened, and each reason why it is no
   }
 });
 
+test('a lease tree whose sealed values cannot be read, from a stubbed answer: nothing missing is said to be absent', async () => {
+  const probe = await Console.open(E.ui);
+  try {
+    const real = await admin(`/admin/leases/${data.coderLease}/tree`);
+    const bare = (n) => ({ ...n, agent: null, subject: null, budget: null });
+    const tree = { ...real, ancestors: real.ancestors.map(bare), nodes: real.nodes.map(bare), user_windows: null, keys_unavailable: true };
+    let answer = real;
+    await probe.page.route('**/admin/leases/*/tree', (route) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(answer) }));
+    await probe.login(E.adminToken);
+    const main = probe.page.locator('#main');
+    const show = async (next) => {
+      answer = next;
+      await probe.go('#/audit');
+      await probe.go(`#/lease/${data.coderLease}`);
+      await main.locator('#lease-title').waitFor();
+      return main.innerText();
+    };
+    let text = await show(real);
+    assert.equal(await main.locator('#keys-unavailable').count(), 0);
+    assert.equal(text.includes('sealed'), false, text);
+
+    text = await show(tree);
+    assert.match(await main.locator('#keys-unavailable').innerText(), /not shown is not known/);
+    assert.equal(await main.locator('.lease-node strong').count(), 0, 'no agent is named');
+    assert.match(await main.locator('.lease-node.focus').innerText(), /sealed/);
+    assert.match(await kvValue(main, 'Originating user'), /^not known/);
+    for (const wrong of ['not recorded', 'Not recorded', 'carries run limits', 'undefined']) {
+      assert.equal(text.includes(wrong), false, `${wrong} in ${text}`);
+    }
+    assert.ok(text.includes(`${real.would_revoke} lease`), text);
+    await bothThemes('lease-keys-unavailable', probe);
+    assert.deepEqual(await probe.allProblems(), []);
+  } finally {
+    await probe.close();
+  }
+});
+
 test('a pruned log, from stubbed answers: the explorer line, a pruned seq, the prune record and the verify panel', async () => {
   const probe = await Console.open(E.ui);
   try {

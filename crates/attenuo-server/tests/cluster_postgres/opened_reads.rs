@@ -5,7 +5,7 @@
 
 use std::sync::Mutex;
 
-use attenuo_audit::AuditEntry;
+use attenuo_audit::{AuditEntry, LeaseRegistry as _, RunLimits as _};
 use attenuo_core::DecisionRecord;
 
 use super::*;
@@ -117,5 +117,80 @@ async fn an_entry_view_holds_no_connection_while_it_opens() {
         assert_eq!(view["entry"]["record"]["originating_subject"], "alice");
         assert_eq!(view["policy_reloaded_after"], Value::Null);
     }
+    drop(b.db);
+}
+
+/// A refund reads the record of a decision that charged nothing, and the tree of a lease the
+/// record that issued it: the transaction of the refund, and every read, ended before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refund_and_a_lease_tree_hold_no_connection_while_they_open() {
+    let test = "a_refund_and_a_lease_tree_hold_no_connection_while_they_open";
+    let Some(b) = Bed::new(test).await else {
+        return;
+    };
+    // An allow that charged, and the denial that stopped its call.
+    let allow = b.append(a_tenant_record()).record.id;
+    let mut stop = a_tenant_record();
+    stop.decision = attenuo_core::Decision::Deny;
+    stop.decision_id = Some(allow);
+    let stop = b.append(stop).record.id;
+    let nothing = b.append(a_tenant_record()).record.id;
+    let charge = attenuo_core::limits::Charge {
+        amount: 1,
+        ..attenuo_core::limits::Charge::probe(
+            attenuo_core::LeaseId::new("l1"),
+            0,
+            attenuo_core::limits::LimitKind::Calls,
+            None,
+            10,
+        )
+    };
+    let (leases, now) = (
+        &b.state.tenants().default_tenant().stores.leases,
+        b.state.now(),
+    );
+    SERVING.run(|| leases.charge(&allow.to_string(), &[charge], now).unwrap());
+    let refund = async |id: uuid::Uuid| {
+        let while_open = b.when_opened();
+        let body = json!({"decision_id": id, "reason": "timed out"});
+        let request = b.node.client.post(b.node.main.url("/admin/budgets/refund"));
+        let r = request.bearer_auth(ADMIN).json(&body).send().await.unwrap();
+        let (status, v) = (r.status(), r.json::<Value>().await.unwrap());
+        assert_eq!(while_open.lock().unwrap().take(), Some(Ok(())), "{v}");
+        (status, v)
+    };
+    let (status, v) = refund(nothing).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{v}");
+    assert!(v["detail"].as_str().unwrap().contains("charged nothing"));
+    b.sealer()
+        .fail_open(attenuo_audit::record_seal::testing::unavailable());
+    let (status, v) = refund(stop).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert_eq!(v["code"], "encryption_key_unavailable", "{v}");
+    // The refund of the allow and its record commit in a unit of their own.
+    let (status, v) = refund(stop).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(
+        (&v["decision_id"], &v["refunded"]),
+        (&json!(allow), &json!(1))
+    );
+    let id = v["audit_id"].as_str().unwrap();
+    let log = b.state.unscoped_audit();
+    let entry = SERVING.run(|| log.entry_by_record_id(id).unwrap().unwrap());
+    let record = SERVING.run(|| log.open_entry(&entry).unwrap());
+    assert_eq!(record.tool, "admin.budget.refund");
+
+    let root = attenuo_core::LeaseId::new("l1");
+    let end = now + time::Duration::hours(1);
+    SERVING.run(|| leases.register(&root, None, end).unwrap());
+    let mut issued = a_tenant_record();
+    issued.kind = attenuo_core::RecordKind::RootToken;
+    b.append(issued);
+    let while_open = b.when_opened();
+    let request = b.node.client.get(b.node.main.url("/admin/leases/l1/tree"));
+    let r = request.bearer_auth(ADMIN).send().await.unwrap();
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(while_open.lock().unwrap().take(), Some(Ok(())), "{v}");
+    assert_eq!(v["nodes"][0]["agent"], "planner", "{v}");
     drop(b.db);
 }

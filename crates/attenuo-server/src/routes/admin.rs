@@ -12,7 +12,7 @@ use attenuo_audit::{
     EntryFilter, LeaseNode, LeaseRegistry, LeaseSelector, LeaseTree, Order, RecordedChanges,
     RunLimits, RunState, SelectorRevocation, SignedVerifyReport,
 };
-use attenuo_core::{AgentId, LeaseId, RecordKind};
+use attenuo_core::{AgentId, DecisionRecord, LeaseId, RecordKind};
 use axum::body::Bytes;
 use axum::extract::{MatchedPath, Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
@@ -31,6 +31,7 @@ use super::{audit_admin, bearer_of, record_revocation, Slack, REASON_ADMIN_ACTIO
 use crate::error::{revocation_failed, ApiError};
 use crate::metrics::{AdminAuthFailure, RefundSource};
 use crate::notify::LeaseRevocation;
+use crate::opened::Opener;
 use crate::operators::{
     reaches, required_role, route_scope, AdminIdentity, AdminRole, AuthFailure,
 };
@@ -875,8 +876,9 @@ pub struct RefundBody {
 ///
 /// 400 `invalid_request` when the body is not the expected JSON; 404 `not_found` or 410
 /// `charge_pruned` when the charge log has nothing for the decision, as above; 409
-/// `already_refunded` when it was refunded before; 500 `server_error` when the lease store or the
-/// audit lookup fails.
+/// `already_refunded` when it was refunded before; 503 `encryption_key_unavailable` when nothing
+/// can be said of the decision because its record is sealed and the key cannot be had now; 500
+/// `server_error` when the lease store or the audit lookup fails, or that key was withdrawn.
 pub async fn refund_budget(
     State(state): State<Arc<AppState>>,
     tenant: TenantCtx,
@@ -891,26 +893,34 @@ pub async fn refund_budget(
     let now = state.now();
     tenant
         .blocking(&state, move |state, tenant| {
-            // Why there is no charge is in the audit log; the rest is the central mapping
-            // (409 `already_refunded` included).
-            let refused = |id: &str, e: AuditError| match e {
-                AuditError::UnknownCharge(_) => no_charge_refusal(tenant, id),
-                other => ApiError::from(other),
-            };
             // The refund and its record commit together (one transaction on Postgres).
             let unit = tenant.stores.recorded.begin_change();
-            let (decision_id, refunded) = match unit.refund(&decision_id, now) {
-                Ok(n) => (decision_id, n),
-                // The follow-up `deny` of a call stopped after its allow (ADR-0037 section
-                // 11) charged nothing: refund the allow it names. Only a decision with no
-                // charge can be one, so no other refusal reads the audit log here.
-                Err(AuditError::UnknownCharge(_)) => match stopped_allow(tenant, &decision_id) {
-                    Some(allow) => match unit.refund(&allow, now) {
-                        Ok(n) => (allow, n),
-                        Err(e) => return Err(refused(&allow, e)),
-                    },
-                    None => return Err(no_charge_refusal(tenant, &decision_id)),
-                },
+            let (unit, decision_id, refunded) = match unit.refund(&decision_id, now) {
+                Ok(n) => (unit, decision_id, n),
+                // Why there is no charge is in the audit log; the rest is the central mapping
+                // (409 `already_refunded` included).
+                Err(AuditError::UnknownCharge(_)) => {
+                    // The record can be sealed, and its key is then asked for: the unit ends
+                    // first, whatever the store still holds for it. It changed nothing.
+                    drop(unit);
+                    let record = refunded_record(tenant, &decision_id)?;
+                    // The follow-up `deny` of a call stopped after its allow (ADR-0037 section
+                    // 11) charged nothing: refund the allow it names. Only a decision with no
+                    // charge can be one, so no other refusal reads the audit log here.
+                    let Some(allow) = record.as_ref().and_then(stopped_allow) else {
+                        return Err(no_charge_refusal(tenant, &decision_id, record));
+                    };
+                    let unit = tenant.stores.recorded.begin_change();
+                    match unit.refund(&allow, now) {
+                        Ok(n) => (unit, allow, n),
+                        Err(AuditError::UnknownCharge(_)) => {
+                            drop(unit);
+                            let record = refunded_record(tenant, &allow)?;
+                            return Err(no_charge_refusal(tenant, &allow, record));
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
                 Err(e) => return Err(e.into()),
             };
             let audit_id = record_refund(
@@ -988,20 +998,39 @@ fn record_refund(
     }
 }
 
-/// The allow that the record `id` stopped, when `id` is the follow-up `deny` the lease
-/// re-check after the append writes for a call stopped after its allow (ADR-0037 section
-/// 11): a `decision` record whose `decision_id` names the allow. `None` for any other id,
-/// and when the audit log cannot be read.
-fn stopped_allow(tenant: &TenantState, id: &str) -> Option<String> {
-    let id = uuid::Uuid::parse_str(id).ok()?;
-    // A failed read is not this refund's answer: the refusal that follows reads the log again
-    // and says so.
-    let entry = tenant
-        .stores
-        .audit
+/// The audit record of the decision `id`, which has no entry in the charge log: `None` when no
+/// record has the id, or it is no UUID. The record of a decision is opened when it is sealed
+/// (ADR-0040): what it charged, and the allow it stopped, are not in its clear header. Of any
+/// other kind the header is enough, since only a decision charges.
+///
+/// A key service may be asked, so the caller holds no unit of the store.
+///
+/// # Errors
+///
+/// A sealed decision whose key cannot be used says nothing of a charge, so the refund has no
+/// answer: 503 `encryption_key_unavailable`, or 500 when the key was withdrawn or the record does
+/// not open. 500 when the log cannot be read.
+fn refunded_record(tenant: &TenantState, id: &str) -> Result<Option<DecisionRecord>, ApiError> {
+    // Records store the hyphenated lower-case form.
+    let Ok(id) = uuid::Uuid::parse_str(id) else {
+        return Ok(None);
+    };
+    let audit = &*tenant.stores.audit;
+    let entry = audit
         .entry_by_record_id(&id.to_string())
-        .ok()??;
-    let record = entry.record;
+        .map_err(ApiError::internal)?;
+    match entry {
+        Some(e) if e.record.kind == RecordKind::Decision => {
+            Ok(Some(Opener::new(audit).record(&e)?))
+        }
+        other => Ok(other.map(|e| e.record)),
+    }
+}
+
+/// The allow that `record` stopped, when it is the follow-up `deny` the lease re-check after the
+/// append writes for a call stopped after its allow (ADR-0037 section 11): a `decision` record
+/// whose `decision_id` names the allow. `None` for any other record.
+fn stopped_allow(record: &DecisionRecord) -> Option<String> {
     (record.kind == RecordKind::Decision && record.decision == Decision::Deny)
         .then_some(record.decision_id)
         .flatten()
@@ -1009,7 +1038,7 @@ fn stopped_allow(tenant: &TenantState, id: &str) -> Option<String> {
 }
 
 /// The refusal of a refund whose decision has no entry in the charge log, told apart by the
-/// decision's audit record, which outlives the charge log:
+/// decision's audit `record` ([`refunded_record`]), which outlives the charge log:
 ///
 /// - the record carries `budget.charged` (the allowed call charged run-limit counters): the
 ///   entry can only have gone by run-state pruning, so 410 `charge_pruned`;
@@ -1023,15 +1052,11 @@ fn stopped_allow(tenant: &TenantState, id: &str) -> Option<String> {
 ///   prune boundary when the audit log was pruned (`[audit.retention]`).
 ///
 /// Reads only; nothing is audited for the refusal. A failed audit read is a 500.
-fn no_charge_refusal(tenant: &TenantState, decision_id: &str) -> ApiError {
-    let record = match uuid::Uuid::parse_str(decision_id) {
-        // Records store the hyphenated lower-case form.
-        Ok(id) => match tenant.stores.audit.entry_by_record_id(&id.to_string()) {
-            Ok(entry) => entry.map(|e| e.record),
-            Err(e) => return ApiError::internal(e),
-        },
-        Err(_) => None,
-    };
+fn no_charge_refusal(
+    tenant: &TenantState,
+    decision_id: &str,
+    record: Option<DecisionRecord>,
+) -> ApiError {
     let Some(record) = record else {
         return match tenant.stores.audit.newest_anchor() {
             Ok(Some(a)) => ApiError::not_found(format!(
@@ -1197,7 +1222,7 @@ impl SealedParts {
 /// all the same, since it is how an operator sees what is revoked: `keys_unavailable` is then
 /// `true` (the member is absent otherwise), a sealed reason is
 /// [`REASON_KEY_UNAVAILABLE`](attenuo_audit::value_seal::REASON_KEY_UNAVAILABLE), and a
-/// `subject`, a `budget` and `user_windows` may be null although there is one.
+/// `subject`, an `agent`, a `budget` and `user_windows` may be null although there is one.
 ///
 /// # Errors
 ///
@@ -1258,6 +1283,29 @@ pub async fn lease_tree(
                     Ok((&n.id, budget.unwrap_or_default()))
                 })
                 .collect::<Result<_, AuditError>>()?;
+            let engine = tenant.pipeline.policy_snapshot();
+            let user_windows = sealed
+                .read(|| {
+                    run_user_windows(
+                        tenant.stores.leases.as_ref(),
+                        engine.user_window_kinds(),
+                        &root,
+                        now,
+                        MAX_TREE_WINDOWS,
+                    )
+                })?
+                .unwrap_or_default();
+            // The clear header of a sealed record has the lease and the time. Its agents are
+            // tags there, so the record is opened for them.
+            let mut opener = Opener::new(&*tenant.stores.audit);
+            let agents: BTreeMap<&LeaseId, AgentId> = issued
+                .iter()
+                .filter_map(|(lease, e)| {
+                    let opened = sealed.read(|| opener.record(e)).transpose()?;
+                    let agent = opened.map(|mut r| r.agents.pop()).transpose()?;
+                    Some(agent.map(|a| (lease, a)))
+                })
+                .collect::<Result<_, AuditError>>()?;
             let node = |n: &LeaseNode| {
                 let issuance = issued.get(&n.id);
                 let held = tenant.pipeline.quarantine().lease_held(&n.id, now);
@@ -1272,23 +1320,11 @@ pub async fn lease_tree(
                     "revoke_reason": n.row.revoke_reason,
                     "active": n.row.is_active(now) && !held,
                     "held": held,
-                    "agent": issuance.and_then(|e| e.record.agents.last()),
+                    "agent": agents.get(&n.id),
                     "issued_at": issuance.map(|e| fmt(e.record.at)),
                     "issued_seq": issuance.map(|e| e.seq),
                 })
             };
-            let engine = tenant.pipeline.policy_snapshot();
-            let user_windows = sealed
-                .read(|| {
-                    run_user_windows(
-                        tenant.stores.leases.as_ref(),
-                        engine.user_window_kinds(),
-                        &root,
-                        now,
-                        MAX_TREE_WINDOWS,
-                    )
-                })?
-                .unwrap_or_default();
             let mut answer = json!({
                 "root": root,
                 "ancestors": tree.ancestors.iter().map(node).collect::<Vec<_>>(),

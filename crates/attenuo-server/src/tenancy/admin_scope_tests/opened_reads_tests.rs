@@ -4,7 +4,10 @@
 //! `tests/cluster_postgres.rs`.
 
 use attenuo_audit::record_seal::testing::{unavailable, TestRecordSealer, TestRecordSealing};
-use attenuo_audit::{AuditEntry, AuditError, OpenedEnd, SealingFault, OPENED_FORMAT};
+use attenuo_audit::{
+    AuditEntry, AuditError, LeaseRegistry as _, OpenedEnd, RunLimits as _, SealingFault,
+    OPENED_FORMAT,
+};
 use attenuo_core::{DecisionRecord, TenantId};
 
 use super::*;
@@ -583,5 +586,223 @@ async fn a_page_asks_for_no_key_after_one_that_cannot_be_had() {
             )
         );
         assert_eq!(contents(Vec::new()), (of(["opened"; 4]), false, 4));
+    }
+}
+
+// ----- `POST /admin/budgets/refund` and `GET /admin/leases/{lease_id}/tree` -----
+
+/// The chains of tenants, with a token that may refund there. The platform has neither route.
+fn tenants() -> [Chain; 2] {
+    let [default, alpha, _] = chains();
+    let token = tenant_op("alpha", "admin");
+    [default, Chain { token, ..alpha }]
+}
+
+impl Sealed {
+    async fn refund(&self, c: &Chain, id: uuid::Uuid) -> (StatusCode, Value) {
+        let path = format!("{}/budgets/refund", c.path);
+        let body = json!({"decision_id": id, "reason": "timed out"});
+        post(&self.app, &path, &c.token, body).await
+    }
+
+    /// Append `record`, of a decision whose charge is `charged` in the store.
+    fn charged(&self, t: &TenantId, record: DecisionRecord) -> uuid::Uuid {
+        let charge = attenuo_core::limits::Charge {
+            amount: 1,
+            ..attenuo_core::limits::Charge::probe(
+                attenuo_core::LeaseId::new(format!("{t}-charged")),
+                0,
+                attenuo_core::limits::LimitKind::Calls,
+                None,
+                10,
+            )
+        };
+        let id = self.append(t, record).record.id;
+        let stores = self.state.stores_of(t.clone());
+        let now = self.state.now();
+        let done = stores.leases.charge(&id.to_string(), &[charge], now);
+        assert!(done.is_ok(), "{done:?}");
+        id
+    }
+}
+
+/// What an allowed call charged, as its record says it.
+fn charges(member: &str, value: Value) -> DecisionRecord {
+    let mut r = serde_json::to_value(decision("mallory")).unwrap();
+    r[member] = value;
+    serde_json::from_value(r).unwrap()
+}
+
+/// The follow-up of `allow`: the call was stopped after its allow was recorded.
+fn stopped(allow: uuid::Uuid) -> DecisionRecord {
+    let mut r = decision("mallory");
+    r.decision = attenuo_core::Decision::Deny;
+    r.reason = "lease_revoked".into();
+    r.decision_id = Some(allow);
+    r
+}
+
+/// A refund with nothing in the charge log says what the opened record of the decision says. When
+/// that does not open, the answer is that, and never that the decision charged nothing.
+#[tokio::test]
+async fn a_refund_reads_the_opened_record_of_the_decision() {
+    let s = Sealed::new().await;
+    let usage = json!({"calls": 1, "amount": 0, "destination_seen": false});
+    let mut windowed = usage.clone();
+    windowed["user_window"] = json!({"day": {"start": 0, "calls": 1, "amount": 0}});
+    let charge = json!({"hop": 0, "cap": 0, "kind": "calls", "used_after": 1, "max": 9});
+    for c in tenants() {
+        let t = &c.tenant;
+        let pruned = charges("budget", json!({"charged": [charge]}));
+        let follow_up = stopped(pruned.id);
+        for (record, status, code, says) in [
+            (pruned, StatusCode::GONE, "charge_pruned", "was pruned"),
+            (
+                charges("usage", windowed.clone()),
+                StatusCode::GONE,
+                "charge_pruned",
+                "per-user window",
+            ),
+            (
+                charges("usage", usage.clone()),
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "only run usage",
+            ),
+            (
+                decision("mallory"),
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "charged nothing",
+            ),
+            // Refunds the allow it names, whose charge was pruned.
+            (follow_up, StatusCode::GONE, "charge_pruned", "was pruned"),
+        ] {
+            let id = s.append(t, record).record.id;
+            let records = s.state.stores_of(t.clone()).audit.head().unwrap();
+            let (got, v) = s.refund(&c, id).await;
+            assert_eq!((got, v["error"].as_str()), (status, Some(code)), "{v}");
+            assert!(v["detail"].as_str().unwrap().contains(says), "{v}");
+
+            for (fault, status, code) in [
+                (
+                    unavailable(),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "encryption_key_unavailable",
+                ),
+                (
+                    withdrawn(),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                ),
+                (refused(), StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
+            ] {
+                s.sealer(t).fail_open(fault);
+                let (got, v) = s.refund(&c, id).await;
+                assert_eq!((got, v["code"].as_str()), (status, Some(code)), "{v}");
+                assert!(!v.to_string().contains("nothing"), "{v}");
+            }
+            let after = s.state.stores_of(t.clone()).audit.head().unwrap();
+            assert_eq!(after, records, "a refused refund has no record");
+        }
+
+        // The kind is in the clear header, and only a decision charges: no key is asked for.
+        let mut result = decision("mallory");
+        result.kind = attenuo_core::RecordKind::ToolResult;
+        let id = s.append(t, result).record.id;
+        let asked = s.sealer(t).opened();
+        let (got, v) = s.refund(&c, id).await;
+        assert_eq!((got, s.sealer(t).opened()), (StatusCode::NOT_FOUND, asked));
+        assert!(v["detail"].as_str().unwrap().contains("charged nothing"));
+    }
+}
+
+/// The id of the denial that stopped an allowed call refunds the allow, which only the opened
+/// record of the denial names. Without the key nothing is refunded, and the refund works once
+/// the key can be had.
+#[tokio::test]
+async fn a_refund_by_the_id_of_a_sealed_follow_up_refunds_the_allow() {
+    let s = Sealed::new().await;
+    for c in tenants() {
+        let t = &c.tenant;
+        let allow = s.charged(t, decision("mallory"));
+        let stop = s.append(t, stopped(allow)).record.id;
+        s.sealer(t).fail_open(unavailable());
+        let (status, v) = s.refund(&c, stop).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+        let (status, v) = s.refund(&c, stop).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["decision_id"], json!(allow), "{v}");
+        assert_eq!(v["refunded"], 1, "{v}");
+        let (status, v) = s.refund(&c, stop).await;
+        assert_eq!(
+            (status, v["error"].as_str()),
+            (StatusCode::CONFLICT, Some("already_refunded")),
+            "{v}"
+        );
+    }
+}
+
+/// The agent of each lease in a tree is that of the opened record that issued it. Without the
+/// key it is null, never a tag, `keys_unavailable` says why, and no other key is asked for. When
+/// and where the lease was issued is in the clear. A record that is not what its key sealed is
+/// an error.
+#[tokio::test]
+async fn a_lease_tree_names_the_agents_of_sealed_issuance_records() {
+    let s = Sealed::new().await;
+    for c in tenants() {
+        let t = &c.tenant;
+        let stores = s.state.stores_of(t.clone());
+        let (now, hour) = (s.state.now(), time::Duration::hours(1));
+        let [root, child] =
+            ["root", "child"].map(|l| attenuo_core::LeaseId::new(format!("{t}-{l}")));
+        stores.leases.register(&root, None, now + hour).unwrap();
+        stores
+            .leases
+            .register(&child, Some(&root), now + hour)
+            .unwrap();
+        let issued = |leases: &[&attenuo_core::LeaseId], agents: &[&str]| {
+            let mut r = decision("mallory");
+            r.kind = attenuo_core::RecordKind::Exchange;
+            r.chain_id = Some(root.0.clone());
+            r.leases = leases.iter().map(|l| (*l).clone()).collect();
+            r.agents = agents
+                .iter()
+                .copied()
+                .map(attenuo_core::AgentId::new)
+                .collect();
+            s.append(t, r).seq
+        };
+        let seqs = [
+            issued(&[&root], &["planner"]),
+            issued(&[&root, &child], &["planner", "coder"]),
+        ];
+        let tree = async || {
+            let path = format!("{}/leases/{}/tree", c.path, child.0);
+            get(&s.app, &path, &c.token).await
+        };
+        let (status, v) = tree().await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["ancestors"][0]["agent"], "planner", "{v}");
+        assert_eq!(v["nodes"][0]["agent"], "coder", "{v}");
+        assert!(v.get("keys_unavailable").is_none(), "{v}");
+
+        for fault in [unavailable(), withdrawn()] {
+            let asked = s.sealer(t).opened();
+            s.sealer(t).fail_open(fault);
+            let (status, v) = tree().await;
+            assert_eq!(status, StatusCode::OK, "{v}");
+            assert_eq!(v["keys_unavailable"], true, "{v}");
+            for (node, seq) in [&v["ancestors"][0], &v["nodes"][0]].into_iter().zip(seqs) {
+                assert_eq!(node["agent"], Value::Null, "{v}");
+                assert_eq!(node["issued_seq"], seq, "{v}");
+                assert_eq!(node["issued_at"], "2026-12-20T10:00:00Z", "{v}");
+            }
+            assert_eq!(v["would_revoke"], 1, "{v}");
+            assert_eq!(s.sealer(t).opened() - asked, 1, "{t}");
+        }
+        s.sealer(t).fail_open(refused());
+        let (status, v) = tree().await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
     }
 }

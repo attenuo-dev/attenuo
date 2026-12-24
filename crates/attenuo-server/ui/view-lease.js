@@ -7,6 +7,7 @@
 
 import {
   h, append, replace, link, mono, time, leaseState, leaseStatePill, empty, loading, kv, table, modal,
+  sealedValue,
 } from './dom.js';
 import { api, qs, showNotice, needsRole } from './api.js';
 
@@ -65,13 +66,18 @@ function render(root, leaseId, tree) {
       h('header', null,
         h('h1', { id: 'lease-title' }, 'Lease ', mono(leaseId)),
         h('div', { class: 'row lease-actions' }, revokeBtn, chainBtn, userBtn, sessionBtn)),
-      h('div', { class: 'row' }, leaseStatePill(self), self.agent ? h('span', null, 'issued to ', h('strong', null, self.agent)) : null),
+      tree.keys_unavailable ? h('p', { class: 'callout warn', id: 'keys-unavailable' },
+        'A key of the sealed values on this page cannot be used right now. The leases, their state and what a revoke would change are complete. An agent, a user, a limit or a window that is not shown is not known.') : null,
+      h('div', { class: 'row' }, leaseStatePill(self),
+        self.agent || agentSealed(self, tree) ? h('span', null, 'issued to ', agentOf(self, tree)) : null),
       ancestorsPath(tree),
       kv([
         ['Chain (root lease)', link(['lease', tree.root], mono(tree.root))],
         ['Originating user', subject !== null
           ? h('strong', { class: 'subject' }, subject)
-          : h('span', { class: 'muted' }, 'not recorded (issued before the server kept subjects)')],
+          : h('span', { class: 'muted' }, tree.keys_unavailable
+            ? 'not known: its key cannot be used right now'
+            : 'not recorded (issued before the server kept subjects)')],
         ['Expires', time(self.expires_at)],
         ['Issued', self.issued_seq !== null ? h('span', null, time(self.issued_at), ' at ', link(['entry', self.issued_seq], `seq ${self.issued_seq}`)) : h('span', { class: 'muted' }, 'no issuance record found')],
         ['A revoke now would change', h('strong', null, `${tree.would_revoke} lease${tree.would_revoke === 1 ? '' : 's'}`)],
@@ -84,6 +90,15 @@ function render(root, leaseId, tree) {
         h('span', { class: 'small muted' }, `${tree.nodes.length} lease${tree.nodes.length === 1 ? '' : 's'} listed`)),
       tree.truncated ? h('p', { class: 'callout warn' }, 'The list is cut short at the server’s node cap. The revoke count above covers the whole subtree.') : null,
       subtree(tree)));
+}
+
+/** Whether the agent of `n` is missing because the record that issued the lease is sealed. */
+function agentSealed(n, tree) {
+  return Boolean(tree.keys_unavailable) && !n.agent && n.issued_seq !== null;
+}
+
+function agentOf(n, tree) {
+  return agentSealed(n, tree) ? sealedValue() : h('strong', null, n.agent ?? '—');
 }
 
 // ---- run limits (ADR-0010) ----------------------------------------------------------------
@@ -124,7 +139,9 @@ function limitsPanel(tree) {
       ? h('div', null,
         h('p', { class: 'small muted' }, 'The limits each hop of this chain was issued with, root first, and what their counters hold now. A call is charged to every hop it passes through, so the smallest figure left along the chain is what this lease can still spend.'),
         table(['Hop', 'Capability', 'Kind', 'Argument', 'Used', 'Max', 'Left'], rows, { short: true }))
-      : h('p', { class: 'muted small' }, 'No hop of this chain carries run limits.'),
+      : h('p', { class: 'muted small' }, tree.keys_unavailable
+        ? 'The run limits of this chain are not known: their key cannot be used right now.'
+        : 'No hop of this chain carries run limits.'),
     usageRows.length
       ? h('div', null,
         h('h3', null, 'Run usage'),
@@ -149,7 +166,7 @@ function userWindowsPanel(tree) {
   const head = h('header', null, h('h2', null, 'User windows'));
   if (w === null) {
     return h('section', { class: 'panel' }, head,
-      h('p', { class: 'muted small' }, 'Not recorded: this run was issued before the server kept the originating user’s issuer, which a window is keyed by.'));
+      h('p', { class: 'muted small' }, tree.keys_unavailable ? 'Not known: their key cannot be used right now.' : 'Not recorded: this run was issued before the server kept the originating user’s issuer, which a window is keyed by.'));
   }
   if (!w.windows.length) return null;
   const rows = w.windows.map((e) => h('tr', null,
@@ -194,7 +211,7 @@ function ancestorsPath(tree) {
     append(path, [
       i ? h('span', { class: 'sep' }, '>') : null,
       link(['lease', a.lease_id], mono(a.lease_id.slice(0, 10) + '…'), { title: a.lease_id }),
-      a.agent ? h('span', null, `(${a.agent})`) : null,
+      a.agent ? h('span', null, `(${a.agent})`) : agentSealed(a, tree) ? h('span', null, '(', sealedValue(), ')') : null,
     ]);
   });
   return path;
@@ -208,7 +225,7 @@ function subtree(tree) {
     kids.get(n.parent).push(n);
   }
   const build = (node, focus) => {
-    const li = h('li', null, nodeRow(node, tree.root, focus));
+    const li = h('li', null, nodeRow(node, tree, focus));
     const children = kids.get(node.lease_id) || [];
     if (children.length) append(li, [h('ul', null, children.map((c) => build(c, false)))]);
     return li;
@@ -216,7 +233,7 @@ function subtree(tree) {
   return h('ul', { class: 'leases' }, build(tree.nodes[0], true));
 }
 
-function nodeRow(n, root, focus) {
+function nodeRow(n, tree, focus) {
   const s = leaseState(n);
   const renewals = h('div', { class: 'renewals' });
   renewals.hidden = true;
@@ -229,7 +246,7 @@ function nodeRow(n, root, focus) {
         renewals.hidden = open;
         if (!open && !renewals.dataset.loaded) {
           renewals.dataset.loaded = '1';
-          await loadRenewals(renewals, n.lease_id, root);
+          await loadRenewals(renewals, n.lease_id, tree.root);
         }
       },
     },
@@ -237,7 +254,7 @@ function nodeRow(n, root, focus) {
   return h('div', null,
     h('div', { class: `lease-node${focus ? ' focus' : ''}` },
       focus ? mono(n.lease_id) : link(['lease', n.lease_id], mono(n.lease_id)),
-      h('strong', null, n.agent ?? '—'),
+      agentOf(n, tree),
       leaseStatePill(n),
       s.label === 'revoked'
         ? h('span', { class: 'muted' }, time(n.revoked_at), n.revoke_reason ? ` · ${n.revoke_reason}` : '')
@@ -275,7 +292,7 @@ function clip(text) {
 
 function openRevoke(leaseId, tree, done) {
   const tail = leaseId.slice(-CONFIRM_CHARS);
-  const activeAgents = [...new Set(tree.nodes.filter((n) => n.active).map((n) => n.agent || 'unknown agent'))];
+  const activeAgents = [...new Set(tree.nodes.filter((n) => n.active).map((n) => n.agent || (agentSealed(n, tree) ? 'an agent whose name is sealed' : 'unknown agent')))];
   const confirmInput = h('input', { id: 'revoke-confirm', autocomplete: 'off', spellcheck: 'false', maxlength: 64, required: true });
   const reasonInput = h('input', { id: 'revoke-reason', autocomplete: 'off', required: true, placeholder: 'agent session compromised' });
   const go = h('button', { type: 'submit', class: 'danger', disabled: true }, 'Revoke');
