@@ -12763,6 +12763,9 @@ async fn a_start_takes_the_section_for_a_scim_provider() {
 /// lease's thread sends, is counted on its own, with the renewals paused. The signer of a new
 /// leader looks at each chain once, in the background and after the node serves: on a slow
 /// machine a part of that falls into the time of the takeover, so it has a bound for each chain.
+///
+/// What this does not show: a statement for each tenant that the lease's thread sends once in a
+/// start, and not in each round. The bound of its rounds has room for 300 of them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_start_and_a_takeover_send_no_statement_for_each_tenant() {
     const LEASE: &str = "attenuo-leader-lease";
