@@ -1006,6 +1006,9 @@ pub struct CredentialsNow {
     /// The `[[operators]]` of the tenant the request's path names, when it is enabled (none
     /// on an unprefixed route, on the default tenant's path and with tenancy off).
     pub tenant: Option<Arc<AdminCredentials>>,
+    /// The identity provider's tokens (`[[admin_ui.scim.tokens]]`), when `tenant` is set and
+    /// `[admin_ui.scim]` is on. None of them, expired or not, is an operator of the tenant here.
+    pub provider: Option<Arc<crate::console_scim::ScimTokens>>,
 }
 
 impl CredentialsNow {
@@ -1018,7 +1021,8 @@ impl CredentialsNow {
     /// section 4). The token is compared with every credential of both sets in constant time.
     /// Exactly one match authenticates; a token that matches both a platform credential and
     /// the tenant's operator (which the loads and reloads refuse in both directions)
-    /// authenticates nobody.
+    /// authenticates nobody, and so does one that is both the tenant's operator and the
+    /// identity provider's, whether either has expired or not.
     ///
     /// # Errors
     ///
@@ -1028,10 +1032,28 @@ impl CredentialsNow {
         token: &str,
         now: OffsetDateTime,
     ) -> Result<AdminIdentity, AuthFailure> {
+        if self.providers_operator(token).is_some() {
+            return Err(AuthFailure::Unknown);
+        }
         match &self.tenant {
             Some(tenant) => authenticate_among(&[&self.platform, tenant], token, now),
             None => authenticate_among(&[&self.platform], token, now),
         }
+    }
+
+    /// The name of the routed tenant's operator that `token` belongs to, when `token` is one of
+    /// the identity provider's too, whether either of them has expired or not (ADR-0045). The
+    /// loads and reloads refuse such a tenant, but a refused tenant keeps the operators it had,
+    /// also after a takeover that brought the provider's tokens with it. The provider's own
+    /// listener does not ask this: it goes on taking the token.
+    pub(crate) fn providers_operator(&self, token: &str) -> Option<&str> {
+        let (tenant, provider) = (self.tenant.as_ref()?, self.provider.as_ref()?);
+        let presented = token_sha256(token);
+        let (_, operator) = matches_in(&[tenant], &presented);
+        let providers = provider.holds(&presented);
+        operator
+            .filter(|_| providers)
+            .map(|c| c.identity.name.as_str())
     }
 
     /// Whether `token` is an operator of the routed tenant whose credential has expired.
@@ -2623,6 +2645,19 @@ mod tests {
         );
     }
 
+    fn provider_tokens(
+        entries: &[(&str, Option<OffsetDateTime>)],
+    ) -> crate::console_scim::ScimTokens {
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|(token, expires_at)| crate::config::ConsoleScimToken {
+                token_sha256: token_sha256_hex(token),
+                expires_at: *expires_at,
+            })
+            .collect();
+        crate::console_scim::ScimTokens::from_entries(&entries).unwrap()
+    }
+
     /// A tenant's operators: their scope is the tenant's, their subject names it; a token that
     /// the platform's set and the routed tenant's both hold authenticates as nobody, and a
     /// tenant's operators are tried only for that tenant.
@@ -2655,6 +2690,7 @@ mod tests {
         let routed = CredentialsNow {
             platform: Arc::clone(&platform),
             tenant: Some(Arc::clone(&ops)),
+            provider: None,
         };
         assert_eq!(
             routed.authenticate("dup-token", now),
@@ -2664,6 +2700,7 @@ mod tests {
         let unprefixed = CredentialsNow {
             platform: Arc::clone(&platform),
             tenant: None,
+            provider: None,
         };
         assert_eq!(
             unprefixed.authenticate("dup-token", now).unwrap().name,
@@ -2671,6 +2708,46 @@ mod tests {
         );
         assert_eq!(
             unprefixed.authenticate("ann-token", now),
+            Err(AuthFailure::Unknown)
+        );
+        // The identity provider's token is no operator of the tenant's, whichever of the two has
+        // expired. Every other credential stays what it was, the platform's too.
+        let ended = AdminOperator {
+            expires_at: Some(now - time::Duration::HOUR),
+            ..op("old", "old-token", AdminRole::Admin)
+        };
+        let staff = [op("ann", "ann-token", AdminRole::Admin), ended];
+        let staff = Arc::new(AdminCredentials::of_tenant(&alpha, &staff).unwrap());
+        let with = |provider: &[(&str, Option<OffsetDateTime>)]| CredentialsNow {
+            platform: Arc::clone(&platform),
+            tenant: Some(Arc::clone(&staff)),
+            provider: Some(Arc::new(provider_tokens(provider))),
+        };
+        for ends in [
+            None,
+            Some(now),
+            Some(now - time::Duration::HOUR),
+            Some(now + time::Duration::HOUR),
+        ] {
+            for (token, name) in [("ann-token", "ann"), ("old-token", "old")] {
+                let creds = with(&[("scim-token", None), (token, ends)]);
+                let got = creds.authenticate(token, now);
+                assert_eq!(got, Err(AuthFailure::Unknown), "{token} {ends:?}");
+                assert_eq!(creds.providers_operator(token), Some(name));
+            }
+        }
+        let creds = with(&[("scim-token", None), ("dup-token", None)]);
+        assert_eq!(creds.authenticate("ann-token", now).unwrap().name, "ann");
+        assert_eq!(creds.authenticate("dup-token", now).unwrap().name, "pat");
+        assert_eq!(
+            creds.authenticate("old-token", now),
+            Err(AuthFailure::Expired { name: "old".into() })
+        );
+        for token in ["ann-token", "old-token", "dup-token", "scim-token", "x"] {
+            assert_eq!(creds.providers_operator(token), None, "{token}");
+        }
+        assert_eq!(
+            creds.authenticate("scim-token", now),
             Err(AuthFailure::Unknown)
         );
         // The same digest in two tenants: each is its own tenant's operator.
@@ -2684,6 +2761,7 @@ mod tests {
         let on_beta = CredentialsNow {
             platform: Arc::new(AdminCredentials::default()),
             tenant: Some(beta),
+            provider: None,
         };
         let bob = on_beta.authenticate("ann-token", now).unwrap();
         assert_eq!(
