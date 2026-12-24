@@ -1033,6 +1033,7 @@ test('the platform records show the platform chain as text, by tool group, and a
       '/admin/platform/audit?order=desc&limit=50&tool=admin.console.logout',
       '/admin/platform/audit?order=desc&limit=50&tool=admin.console.sessions.revoke',
       '/admin/platform/audit?order=desc&limit=50&tool=admin.console.step_up',
+      '/admin/platform/audit?order=desc&limit=50&tool=console.sessions.reset',
     ]);
     await p.page.locator('#platform-records-group').selectOption('access');
     await p.page.locator('#platform-records-list tbody tr td:first-child', { hasText: '7' }).waitFor();
