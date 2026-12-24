@@ -7129,6 +7129,142 @@ async fn a_retire_whose_row_was_not_written_keeps_the_last_keys() {
     assert!(!in_force.contains("acme"), "{in_force}");
 }
 
+/// How the retire of [`a_keys_reload_that_ends_after_its_name_was_retired_names_no_new_keys`] ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetireEnds {
+    /// Its records and its row are written.
+    Made,
+    /// Its change unit is not committed, and the answer says so.
+    NotMade,
+    /// It cannot be told, and the store has the name retired or not.
+    Unknown { retired: bool },
+    /// On a store not enabled for tenancy: its records are written and its row is not.
+    RowNotWritten,
+}
+
+/// A tenant is turned off and its name retired while a keys reload of it has named its new keys
+/// in the digests in force. The keys reload is refused, and as it ends it records the digests in
+/// force from the leader's memory: never with the new keys. A retire that was made leaves nothing
+/// of the name in them, and one that was not leaves them as they were. After one whose outcome is
+/// not known, or whose row was not written, that record names the last keys of the name and not
+/// the tenant, whatever the row says. A tenants reload makes the digests agree with the row again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keys_reload_that_ends_after_its_name_was_retired_names_no_new_keys() {
+    use attenuo_audit::postgres::CommitFault::{LostBeforeCommit, NotReplicated};
+    let test = "a_keys_reload_that_ends_after_its_name_was_retired_names_no_new_keys";
+    for ends in [
+        RetireEnds::Made,
+        RetireEnds::NotMade,
+        RetireEnds::Unknown { retired: true },
+        RetireEnds::Unknown { retired: false },
+        RetireEnds::RowNotWritten,
+    ] {
+        let Some(db) = Db::new(test).await else {
+            return;
+        };
+        let (_reference, _sink, url) = Reference::start().await;
+        db.write_tenant("acme", "");
+        db.write_tenant("beta", "");
+        let (own, other) = (new_key(), new_key());
+        db.write_key("acme", &own);
+        db.write_key("beta", &new_key());
+        let a = if ends == RetireEnds::RowNotWritten {
+            db.node_with_key_files("a").await
+        } else {
+            db.start_with("a", &url, false).await.expect("a starts")
+        };
+        assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+        assert!(a.eventually_serving().await.is_some());
+        // What the digests in force name of the tenant: its files, its keys and its last keys.
+        let named = || async {
+            let d = in_force_on(&db).await;
+            ["tenant:acme", "tenant-keys:acme", "tenant-keys-kept:acme"]
+                .map(|set| d[set].as_str().map(str::to_owned))
+        };
+        db.write_key("acme", &other);
+        let (refused, (off, retired)) = stopped_at(&a, "acme", StopAt::Record, async {
+            assert_eq!(named().await[1], Some(digest_of(&other)), "{ends:?}");
+            db.write_tenant("acme", "enabled = false\n");
+            reload_tenants_on(&a).await.unwrap();
+            let off = named().await;
+            let mut held = None;
+            match ends {
+                RetireEnds::Made => {}
+                RetireEnds::NotMade => unit_log(&a).fail_next_commit(LostBeforeCommit, true),
+                RetireEnds::Unknown { retired: true } => {
+                    unit_log(&a).fail_next_commit(NotReplicated, true);
+                }
+                RetireEnds::Unknown { retired: false } => {
+                    held = Some(hold_the_name_after_the_commit(&db, &a, "acme"));
+                    unit_log(&a).fail_next_commit(LostBeforeCommit, false);
+                }
+                RetireEnds::RowNotWritten => db
+                    .admin
+                    .execute_batch(
+                        "CREATE FUNCTION no_row() RETURNS trigger LANGUAGE plpgsql AS $$ \
+                         BEGIN RAISE EXCEPTION 'test: no row'; END $$; \
+                         CREATE TRIGGER no_row BEFORE UPDATE ON tenant_names FOR EACH ROW \
+                         EXECUTE FUNCTION no_row();",
+                    )
+                    .unwrap(),
+            }
+            let answer = retire_on(&a, "acme").await;
+            drop(held);
+            assert_eq!(answer.is_ok(), ends == RetireEnds::Made, "{ends:?}");
+            let open = matches!(ends, RetireEnds::Unknown { .. });
+            assert_eq!(!open_names_on(&a).is_empty(), open, "{ends:?}");
+            (off, named().await)
+        })
+        .await;
+        assert_eq!(
+            refused.unwrap_err().stable_code(),
+            "tenant_unknown",
+            "{ends:?}"
+        );
+        let last = Some(digest_of(&own));
+        assert!(off[0].is_some(), "{ends:?}");
+        assert_eq!(off[1..], [Some("nokey".into()), last.clone()], "{ends:?}");
+        let nothing = [None, None, None];
+        let last_alone = [None, None, last];
+        let (by_the_retire, by_the_keys_reload, settled) = match ends {
+            RetireEnds::Made => (&nothing, &nothing, &nothing),
+            RetireEnds::NotMade => (&off, &off, &off),
+            RetireEnds::Unknown { retired: true } => (&nothing, &last_alone, &nothing),
+            RetireEnds::Unknown { retired: false } => (&off, &last_alone, &off),
+            RetireEnds::RowNotWritten => (&last_alone, &last_alone, &nothing),
+        };
+        assert_eq!(&retired, by_the_retire, "{ends:?}: after the retire");
+        assert_eq!(
+            &named().await,
+            by_the_keys_reload,
+            "{ends:?}: after the keys reload"
+        );
+        if ends == RetireEnds::RowNotWritten {
+            // The first reload puts the row right, the next one reads it as retired.
+            unrefuse_as(&db, "no_row", "tenant_names");
+            reload_tenants_on(&a).await.unwrap();
+        }
+        reload_tenants_on(&a).await.unwrap();
+        assert_eq!(
+            &named().await,
+            settled,
+            "{ends:?}: after the tenants reload"
+        );
+        let row = if settled == &nothing {
+            "retired"
+        } else {
+            "served"
+        };
+        assert_eq!(
+            db.count(&format!(
+                "SELECT count(*) FROM tenant_names WHERE tenant = 'acme' AND state = '{row}'"
+            )),
+            1,
+            "{ends:?}"
+        );
+    }
+}
+
 /// Two names with an open retire, and the row of the first one cannot be read: the reload fails,
 /// nothing in force changes, and both names stay open, also the one that could be read. The next
 /// reload settles both.
