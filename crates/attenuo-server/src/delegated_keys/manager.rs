@@ -10,6 +10,7 @@ use attenuo_core::{Clock, Decision};
 use attenuo_token::{DelegatedKey, Issuer, KeyCertificate};
 use time::OffsetDateTime;
 
+use super::known::{marked_from, Known};
 use super::schedule::{Schedule, Times, MOST_IN_FORCE};
 use super::{Gate, KeyStatus, ONLY_NODE};
 use crate::cluster::{Leadership, Role, Scope};
@@ -45,9 +46,6 @@ const BETWEEN: Duration = Duration::from_secs(10);
 /// For how long past its `verify_until` a certificate is kept in memory: a clock that is set
 /// back by less finds it again. It verifies nothing meanwhile.
 const KEPT_AFTER: i64 = 3_600;
-/// How long before a withdrawal a key may have ended and still be marked by the store, in
-/// seconds (`attenuo_audit::DelegatedKeysIn::withdraw_delegated_keys`).
-const WITHDRAWN_BEFORE: i64 = 3_600;
 
 /// What a [`Manager`] works with.
 pub(crate) struct Parts {
@@ -71,7 +69,16 @@ pub(crate) struct Parts {
 /// Everything it knows is under one lock ([`Manager::lock`]), and whoever puts other token keys
 /// in force holds it: a step that makes or changes keys, a withdrawal, a keys reload while it
 /// swaps ([`Adopting`]). The one exception is the put back after a failed takeover, which no step
-/// can run beside: the node does not serve then. The authority is never asked under this lock.
+/// can run beside: the node does not serve then.
+///
+/// No key is certified under this lock, so none of them waits for that. A keys reload does ask
+/// the key service while it holds it: on a leader on Postgres the digests in force, and the
+/// ceiling of each issuer key it drops, are signed with the new key before the swap, and the
+/// change of the audit signer waits for a checkpoint that is being stored. So a withdrawal that
+/// comes in the last part of a keys reload waits for that part: for each of these signatures at
+/// most the time one may take ([`attenuo_audit::SIGNING_BUDGET`]). An audit record at the bound of
+/// unsigned ones waits as long once. A withdrawal that comes first waits for no signature but
+/// that one.
 pub(crate) struct Manager {
     parts: Parts,
     schedule: Schedule,
@@ -105,6 +112,8 @@ struct Owed {
     who: AdminIdentity,
     /// The keys that were in force when it was asked for.
     in_force: Vec<String>,
+    /// Whether it took a key out of memory.
+    dropped: bool,
 }
 
 #[derive(Default)]
@@ -120,6 +129,8 @@ struct State {
     read: bool,
     /// The certificates in force, this node's own included.
     certificates: Vec<KeyCertificate>,
+    /// Every row that was read or written in this term, until the store took a withdrawal.
+    known: Known,
     signing: Option<Held>,
     /// The key that is published and does not sign yet.
     next: Option<Held>,
@@ -145,7 +156,8 @@ impl State {
         self.pause = None;
     }
 
-    /// Nothing of the keys, and no pause: what a new term and a withdrawal start from.
+    /// Nothing of the keys, and no pause: what a new term and a withdrawal start from. The rows
+    /// that are known stay, for the store to mark them.
     fn clear(&mut self) {
         self.changes += 1;
         self.read = false;
@@ -186,6 +198,9 @@ enum StepError {
     /// The key was planned before a new term, a keys reload or a withdrawal.
     #[error("the keys were changed while this one was certified")]
     Overtaken,
+    /// The term the step is of has ended ([`Leadership::may_change_memory`]).
+    #[error("this node's term ended")]
+    Ended,
 }
 
 impl StepError {
@@ -197,6 +212,8 @@ impl StepError {
 /// What a withdrawal did.
 #[derive(Debug)]
 pub(crate) struct Withdrawal {
+    /// When it was made, by the clock of this server.
+    pub(crate) asked_at: OffsetDateTime,
     /// The `kid`s of the keys that the store withdrew.
     pub(crate) withdrawn: Vec<String>,
     /// The `kid`s of the keys in force before, one hour back included; those known in memory
@@ -206,6 +223,21 @@ pub(crate) struct Withdrawal {
     pub(crate) read_failed: bool,
     /// The id of its audit record; `None` when it could not be written.
     pub(crate) audit_id: Option<uuid::Uuid>,
+}
+
+impl Withdrawal {
+    /// What an answer says of a withdrawal that marked no row: the store goes by this server's
+    /// clock, which may be wrong. `None` when it marked one.
+    pub(crate) fn found_none(&self) -> Option<String> {
+        self.withdrawn.is_empty().then(|| {
+            format!(
+                "no delegated token key was withdrawn: by this server's clock none was in force \
+                 in the hour before {}. If there should have been one, look whether the clock is \
+                 right and send this request again",
+                shown(self.asked_at.unix_timestamp())
+            )
+        })
+    }
 }
 
 impl Manager {
@@ -338,7 +370,7 @@ impl Manager {
     }
 
     /// The first of the retired keys in `keys` that has a row.
-    fn delegated_among(&self, keys: &IssuerKeys) -> anyhow::Result<Option<String>> {
+    pub(super) fn delegated_among(&self, keys: &IssuerKeys) -> anyhow::Result<Option<String>> {
         for kid in keys.kids().into_iter().skip(1) {
             let row = self.parts.stores.leases.delegated_key(&kid);
             let row = row.with_context(|| {
@@ -372,13 +404,22 @@ impl Manager {
 
     /// Do what is due at this time. `since` counts from the start of the server and is not
     /// moved when the clock is set: the pauses between tries go by it.
+    ///
+    /// A step whose term has ended changes nothing, also when the node leads again by the time
+    /// its turn comes: what is there then is of the new term.
     pub(crate) fn step(&self, since: Duration) {
         let Some(pair) = self.pair() else {
             return;
         };
         let _stepping = self.stepping();
         let done = self.step_in(pair, since);
+        if matches!(done, Err(StepError::Ended)) {
+            return;
+        }
         let mut state = self.lock();
+        if state.pair != Some(pair) {
+            return;
+        }
         match done {
             Ok(done) => {
                 if done && self.failing.fetch_and(false, Ordering::Relaxed) {
@@ -394,6 +435,7 @@ impl Manager {
     fn step_in(&self, pair: (u64, u64), since: Duration) -> Result<bool, StepError> {
         let plan = {
             let mut state = self.lock();
+            self.goes_on()?;
             self.enter(&mut state, pair);
             self.plan(&mut state, since)?
         };
@@ -410,6 +452,13 @@ impl Manager {
         state.pause = None;
         state.not_before = since + BETWEEN;
         Ok(true)
+    }
+
+    /// That the term of the work on this thread is the one served, or the one this node takes
+    /// over now. Asked with the lock held, after every wait.
+    fn goes_on(&self) -> Result<(), StepError> {
+        let goes_on = self.parts.leadership.may_change_memory();
+        goes_on.then_some(()).ok_or(StepError::Ended)
     }
 
     /// Start with nothing when `pair` is another one than before: the keys of an earlier term
@@ -431,6 +480,7 @@ impl Manager {
             );
         }
         state.clear();
+        state.known.clear();
         state.pair = None;
         state.said_none = false;
         self.failing.store(false, Ordering::Relaxed);
@@ -444,12 +494,13 @@ impl Manager {
             return Ok(Plan::Later);
         }
         if let Some(owed) = &state.owed {
-            let kids = self.withdraw_rows(self.now());
+            let kids = self.withdraw_rows(&state.known);
             let kids = kids.map_err(|e| StepError::at(DelegatedKeyStep::Withdraw)(e.into()))?;
             tracing::warn!(kids = ?kids, "the delegated token keys are withdrawn now");
             let args = withdrawal_args(&owed.in_force, None, Some(&kids));
-            self.record_withdrawal(&owed.who, args);
+            self.record_withdrawal(&owed.who, args, owed.dropped || !kids.is_empty());
             state.owed = None;
+            state.known.clear();
         }
         if !state.read {
             self.read_rows(state)?;
@@ -657,9 +708,10 @@ impl Manager {
         if self.delegates() || !certificates.is_empty() {
             self.publish(&certificates, None)?;
         }
-        if rows > 0 {
+        self.know(state, &rows);
+        if !rows.is_empty() {
             tracing::info!(
-                rows,
+                rows = rows.len(),
                 trusted = certificates.len(),
                 "read the delegated token keys in force"
             );
@@ -669,13 +721,21 @@ impl Manager {
         Ok(())
     }
 
-    /// How many rows are in force at `now`, and the certificates among them that `issuer`
+    /// Keep `rows` in mind for a withdrawal.
+    fn know(&self, state: &mut State, rows: &[DelegatedKeyRow]) {
+        let (now, since) = (self.now(), self.since());
+        for row in rows {
+            state.known.add(&row.kid, row.verify_until, now, since);
+        }
+    }
+
+    /// The rows in force at `now`, and the certificates among them that `issuer`
     /// trusts ([`admit`]).
     fn trusted_rows(
         &self,
         issuer: &Issuer,
         now: OffsetDateTime,
-    ) -> Result<(usize, Vec<KeyCertificate>), AuditError> {
+    ) -> Result<(Vec<DelegatedKeyRow>, Vec<KeyCertificate>), AuditError> {
         let rows = self.parts.stores.leases.delegated_keys_in_force(now)?;
         let own = issuer.key_id();
         let changed = if rows.iter().all(|r| r.certified_by == own) {
@@ -683,7 +743,8 @@ impl Manager {
         } else {
             self.changed_at(issuer, now)
         };
-        Ok((rows.len(), admit(issuer, self.tenant(), &rows, changed)))
+        let certificates = admit(issuer, self.tenant(), &rows, changed);
+        Ok((rows, certificates))
     }
 
     /// When the issuer key became the authority, as far as the rows can say: the earliest time
@@ -732,6 +793,7 @@ impl Manager {
         let first_use = due.first_use;
         // From here to the end of this function, nothing more once the server ends.
         let _open = self.gate.enter().ok_or(StepError::Closed)?;
+        self.goes_on()?;
         if state.changes != due.changes {
             return Err(StepError::Overtaken);
         }
@@ -751,7 +813,10 @@ impl Manager {
             certificate: certificate.clone(),
         };
         // It has a row: every later change of keys lists it, whatever becomes of this one.
-        let gone = self.now().unix_timestamp() - KEPT_AFTER;
+        let (now, since) = (self.now(), self.since());
+        let known = &mut state.known;
+        known.add(&certificate.kid, certificate.verify_until, now, since);
+        let gone = now.unix_timestamp() - KEPT_AFTER;
         state.certificates.retain(|c| c.verify_until > gone);
         state.certificates.push(certificate);
         let now = self.now().unix_timestamp();
@@ -893,7 +958,8 @@ impl Manager {
         self.parts
             .leadership
             .change_memory(|c| self.parts.keys.swap(new, c))
-            .map_err(|e| at(DelegatedKeyStep::Publish)(anyhow::anyhow!("{}", e.detail)))?;
+            // The only thing it is refused for.
+            .map_err(|_| StepError::Ended)?;
         Ok(())
     }
 
@@ -938,8 +1004,9 @@ impl Manager {
     ///
     /// They go out of memory first, before anything that can fail. Then the rows in force are
     /// read, those that ended within the hour included, which are the ones the store marks; one
-    /// that cannot be read does not stop the withdrawal. Then the store withdraws them, then the
-    /// record is written. The withdrawal stands when it cannot be recorded, as every action
+    /// that cannot be read does not stop the withdrawal. Then the store withdraws them, and with
+    /// them every row this node had in this term, also when none of them is in force by a clock
+    /// that is wrong now ([`Known`]). Then the record is written. The withdrawal stands when it cannot be recorded, as every action
     /// that only takes trust away does (it is logged and counted). With `record_first`, for a
     /// caller whose rights are a tenant's, the record comes first and has to succeed.
     ///
@@ -958,10 +1025,12 @@ impl Manager {
     ) -> Result<Withdrawal, ApiError> {
         self.parts.leadership.may_change()?;
         let mut state = self.lock();
+        // Once more: the term may have ended during the wait.
+        self.parts.leadership.may_change()?;
         if let Some(pair) = self.pair() {
             self.enter(&mut state, pair);
         }
-        let known = |state: &State| {
+        let in_memory = |state: &State| {
             state
                 .certificates
                 .iter()
@@ -969,19 +1038,26 @@ impl Manager {
                 .collect::<Vec<_>>()
         };
         let now = self.now();
-        let from = now - time::Duration::seconds(WITHDRAWN_BEFORE);
-        let read = |known: Vec<String>| match self.parts.stores.leases.delegated_keys_in_force(from)
-        {
-            Ok(rows) => (rows.into_iter().map(|r| r.kid).collect(), false),
-            Err(error) => {
-                tracing::warn!(%error, "the rows cannot be read: they are withdrawn all the same");
-                (known, true)
-            }
+        let since = self.since();
+        let from = marked_from(state.known.withdraw_at(now, since));
+        let read = |state: &State, in_memory: Vec<String>| {
+            let rows = self.parts.stores.leases.delegated_keys_in_force(from);
+            let (kids, failed) = match rows {
+                Ok(rows) => (rows.into_iter().map(|r| r.kid).collect(), false),
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "the rows cannot be read: they are withdrawn all the same"
+                    );
+                    (in_memory, true)
+                }
+            };
+            (state.known.and(kids, since), failed)
         };
         let mut before = None;
         let mut audit_id = None;
         if record_first {
-            let (in_force, read_failed) = read(known(&state));
+            let (in_force, read_failed) = read(&state, in_memory(&state));
             let args = withdrawal_args(&in_force, Some(read_failed), None);
             let record = withdrawal_record(who, args, now);
             audit_id = Some(record.id);
@@ -990,15 +1066,19 @@ impl Manager {
                 .time_audit_append(|| AuditSink::append(&*self.parts.stores.audit, record))?;
             before = Some((in_force, read_failed));
         }
-        let in_memory = known(&state);
+        let in_memory = in_memory(&state);
         state.clear();
         self.waiting.store(false, Ordering::Relaxed);
+        let mut dropped = state.owed.as_ref().is_some_and(|owed| owed.dropped);
         if self.parts.keys.snapshot().has_delegated_keys() {
-            self.publish(&[], None)
-                .map_err(|e| ApiError::internal(e.to_string()))?;
+            self.publish(&[], None).map_err(|e| match e {
+                StepError::Ended => AuditError::NotLeader { epoch: None }.into(),
+                e => ApiError::internal(e.to_string()),
+            })?;
+            dropped = true;
         }
-        let (in_force, read_failed) = before.unwrap_or_else(|| read(in_memory));
-        let withdrawn = match self.withdraw_rows(now) {
+        let (in_force, read_failed) = before.unwrap_or_else(|| read(&state, in_memory));
+        let withdrawn = match self.withdraw_rows(&state.known) {
             Ok(kids) => kids,
             Err(e @ AuditError::NotLeader { .. }) => return Err(e.into()),
             Err(e) => {
@@ -1008,6 +1088,7 @@ impl Manager {
                 state.owed = Some(Owed {
                     who: who.clone(),
                     in_force,
+                    dropped,
                 });
                 return Err(ApiError::new(
                     axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -1024,6 +1105,7 @@ impl Manager {
             }
         };
         state.owed = None;
+        state.known.clear();
         self.failing.store(false, Ordering::Relaxed);
         tracing::warn!(
             withdrawn = ?withdrawn,
@@ -1033,10 +1115,11 @@ impl Manager {
         );
         if !record_first {
             let args = withdrawal_args(&in_force, Some(read_failed), Some(&withdrawn));
-            audit_id = self.record_withdrawal(who, args);
+            audit_id = self.record_withdrawal(who, args, dropped || !withdrawn.is_empty());
         }
         self.show(&mut state);
         Ok(Withdrawal {
+            asked_at: now,
             withdrawn,
             in_force,
             read_failed,
@@ -1044,16 +1127,21 @@ impl Manager {
         })
     }
 
-    fn withdraw_rows(&self, now: OffsetDateTime) -> Result<Vec<String>, AuditError> {
-        self.parts.stores.leases.withdraw_delegated_keys(now)
+    /// Have the store withdraw the rows in force and those of `known`.
+    fn withdraw_rows(&self, known: &Known) -> Result<Vec<String>, AuditError> {
+        let at = known.withdraw_at(self.now(), self.since());
+        self.parts.stores.leases.withdraw_delegated_keys(at)
     }
 
-    /// The record of a withdrawal that was made. It may use the checkpoint slack: the key
-    /// service that signs the checkpoints may be away, which is a time to withdraw keys in too.
+    /// The record of a withdrawal that was made. One that took a key away (`took`) may use the
+    /// checkpoint slack: the key service that signs the checkpoints may be away, which is a time
+    /// to withdraw keys in too. One that found nothing to take is appended as any other record,
+    /// as with a keys reload that changed nothing.
     fn record_withdrawal(
         &self,
         who: &AdminIdentity,
         arguments: serde_json::Value,
+        took: bool,
     ) -> Option<uuid::Uuid> {
         let record = withdrawal_record(who, arguments.clone(), self.now());
         let (id, logged) = (
@@ -1061,8 +1149,14 @@ impl Manager {
             serde_json::to_string(&record).unwrap_or_default(),
         );
         let metrics = &self.parts.metrics;
-        let appended =
-            metrics.time_audit_append(|| self.parts.stores.audit.append_with_slack(record));
+        let appended = metrics.time_audit_append(|| {
+            let audit = &self.parts.stores.audit;
+            if took {
+                audit.append_with_slack(record)
+            } else {
+                AuditSink::append(&**audit, record)
+            }
+        });
         if let Err(e) = appended {
             crate::routes::log_unaudited(metrics, who, WITHDRAW_TOOL, &arguments, &logged, &e);
             return None;
@@ -1103,6 +1197,8 @@ pub(crate) struct Adopting<'m> {
 /// What [`State`] is once the reload is in force.
 struct After {
     read: bool,
+    /// The rows that were read for it.
+    rows: Vec<DelegatedKeyRow>,
     certificates: Vec<KeyCertificate>,
     signing: Option<Held>,
     next: Option<Held>,
@@ -1130,6 +1226,7 @@ impl Adopting<'_> {
         let after = if super::in_takeover() || self.state.owed.is_some() {
             After {
                 read: false,
+                rows: Vec::new(),
                 certificates: Vec::new(),
                 signing: None,
                 next: None,
@@ -1149,8 +1246,8 @@ impl Adopting<'_> {
 
     fn kept(&self, new: &IssuerKeys) -> After {
         let (m, now) = (self.manager, self.manager.now());
-        let (read, certificates) = match m.trusted_rows(&new.issuer, now) {
-            Ok((_, certificates)) => (true, certificates),
+        let (read, rows, certificates) = match m.trusted_rows(&new.issuer, now) {
+            Ok((rows, certificates)) => (true, rows, certificates),
             Err(error) => {
                 tracing::warn!(
                     %error,
@@ -1164,7 +1261,7 @@ impl Adopting<'_> {
                 // key the change is no later than now.
                 let changed = Some(now.unix_timestamp());
                 let trusted = admit(&new.issuer, m.tenant(), &rows, changed);
-                (self.state.read, trusted)
+                (self.state.read, Vec::new(), trusted)
             }
         };
         let trusted = |h: &&Held| certificates.contains(&h.certificate);
@@ -1174,6 +1271,7 @@ impl Adopting<'_> {
         let next = next.filter(|h| h.certificate.certified_by == own).cloned();
         After {
             read,
+            rows,
             certificates,
             signing,
             next,
@@ -1189,6 +1287,7 @@ impl Adopting<'_> {
         let state = &mut *self.state;
         state.changes += 1;
         state.read = after.read;
+        self.manager.know(state, &after.rows);
         state.certificates = after.certificates;
         state.signing = after.signing;
         state.next = after.next;

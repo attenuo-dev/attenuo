@@ -626,7 +626,7 @@ impl Leadership {
 
     /// Whether the work on this thread may change what this node enforces from memory now
     /// (see [`change_memory`](Self::change_memory)).
-    fn may_change_memory(&self) -> bool {
+    pub(crate) fn may_change_memory(&self) -> bool {
         if self.is_single() {
             return true;
         }
@@ -3349,7 +3349,7 @@ mod tests {
             ("notify.rs", 2, "the approval expiry and outbox prune threads: with a gate (Workers), each step under Scope::Term of the term it began in, nothing while the node does not serve"),
             ("sink.rs", 1, "the delivery thread: with a gate (Workers), each delivery and its settling under Scope::Term of the item's term, nothing while the node does not serve"),
             ("audit_export/mod.rs", 1, "the export thread: with a gate (Workers), each step under Scope::Term of the term it began in, its cursors registered again at each new term"),
-            ("delegated_keys/mod.rs", 1, "the thread that keeps the delegated token keys: it writes the audit log and the store with no scope, as the only node of a store does; a store with a leader lease refuses delegated keys at the start"),
+            ("delegated_keys/mod.rs", 1, "the thread that keeps the delegated token keys: with a leader lease each step is under Scope::Term of the term served, and a step whose term ended changes nothing; the only node of a store has no scope"),
             ("dpop.rs", 1, "the DPoP liveness beat: on SQLite a write to its file; with a gate (Workers), each write under Scope::Term, none while the node does not serve"),
             ("external_signer/core.rs", 2, "the external signer's thread: no store"),
             ("external_signer/test_vault.rs", 2, "tests only: the threads of the Vault the tests start, no store"),

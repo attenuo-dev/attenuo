@@ -7,9 +7,9 @@
 //!
 //! **No setting turns this on.** `token_signing = "delegated"` is refused by every section
 //! ([`crate::config::TokenSigningKeys`]), so on a running server the issuer key signs the
-//! tokens. The tests turn it on through
-//! [`AppState::from_config_with_delegated_keys_for_tests`](crate::state::AppState::from_config_with_delegated_keys_for_tests)
-//! and its twin for Postgres. It is refused there with tenancy on.
+//! tokens. The tests turn it on through `AppState::from_config_with_delegated_keys_for_tests` and
+//! its twin for Postgres, which are in no build without the feature `testing`. It is refused
+//! there with tenancy on.
 //!
 //! Every server has a [`Keeper`] for its default tenant all the same. Where the issuer key signs
 //! the tokens it makes no key and has no thread, unless something is left to do: it trusts the
@@ -63,6 +63,9 @@
 //! promotion and before the node serves ([`Keeper::take_over`]). Every write is fenced by the
 //! epoch, so a node that was replaced stores and records no key.
 //!
+//! A step and a withdrawal act in the term they were admitted in. One that waited while that
+//! term ended changes nothing, also when the node leads again by then.
+//!
 //! A node that was replaced signs nothing more. The requests it still answers are refused when
 //! its lease runs out, by its own clock; within a second of that its keys are dropped from
 //! memory ([`Manager::turn`]). What bounds them for everybody else is the certificate: no token
@@ -80,6 +83,7 @@
 //! handles on the stores from outside, so another tenant is one more of them. The key history of
 //! the authority will take the place of [`Manager::changed_at`].
 
+mod known;
 mod manager;
 mod schedule;
 

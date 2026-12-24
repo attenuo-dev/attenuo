@@ -639,6 +639,33 @@ async fn a_withdrawal_is_recorded_past_the_bound_of_unsigned_records() {
         1,
         "{body}"
     );
+    // Another one finds no key to take, and gets none of the slack.
+    let (status, body) = bed.reload(&server, &withdraw()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["withdrawal"]["withdrawn"], json!([]), "{body}");
+    assert_eq!(body["withdrawal"]["audit_id"], Value::Null, "{body}");
+    let warnings = body["warnings"].to_string();
+    assert!(warnings.contains("no delegated token key"), "{body}");
+}
+
+/// A keys reload while no key signs and none can be made: it is applied, and the answer says
+/// that no token is signed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_keys_reload_says_that_no_key_signs() {
+    let bed = Bed::new();
+    let server = bed.start().await;
+    bed.vault.set_mode(Mode::FailOnly(Asks::Certificates, 503));
+    bed.clock.ahead(LIFETIME);
+    let (status, body) = bed.reload(&server, &json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body.get("token_signing_kid"), Some(&Value::Null), "{body}");
+    bed.vault.set_mode(Mode::Normal);
+    let start = Instant::now();
+    while !bed.reload(&server, &json!({})).await.1["token_signing_kid"].is_string() {
+        assert!(start.elapsed() < Duration::from_secs(20), "no key");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    bed.token(&server).await;
 }
 
 /// The store does not take the withdrawal: `503`, no key is trusted on this server from then
@@ -657,6 +684,14 @@ async fn a_withdrawal_that_the_store_refuses_is_a_503_and_is_made_later() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["code"], "delegated_keys_not_withdrawn", "{body}");
     assert_eq!(body["error"], "temporarily_unavailable", "{body}");
+    // Who asked is in the audit log, though nothing was withdrawn yet.
+    let records = bed.get(&server, "/admin/audit?limit=20").await;
+    let records = records["entries"].as_array().unwrap().iter();
+    let mut asked = records.filter(|e| e["record"]["tool"] == "admin.keys.withdraw");
+    let refusal = &asked.next().expect("a record")["record"];
+    assert_eq!(refusal["decision"], "deny", "{refusal}");
+    assert_eq!(refusal["reason"], "delegated_keys_not_withdrawn");
+    assert!(asked.next().is_none());
     assert!(kids(&bed.get(&server, JWKS).await["keys"]).is_empty());
     assert_eq!(bed.renew(&server, &token).await.0, StatusCode::UNAUTHORIZED);
     assert_eq!(bed.mint(&server).await.0, StatusCode::SERVICE_UNAVAILABLE);

@@ -107,7 +107,8 @@ fn name_limits(named: &mut Value, new: Option<Option<u32>>, before: Option<u32>)
 /// With `withdraw_delegated_keys` they are all withdrawn before anything else, and then the
 /// reload is made. Its answer has `withdrawal` with the `kid`s `withdrawn`, those that were
 /// `in_force` (from an hour before on), whether that read failed (`read_failed`), and the id of
-/// its own audit record (`admin.keys.withdraw`). A reload that is refused after that does not
+/// its own audit record (`admin.keys.withdraw`). When it withdrew none, `warnings` says so, with
+/// the time by this server's clock. A reload that is refused after that does not
 /// undo the withdrawal: the answer is a 200 with `refused` (`error` and `detail`) and the keys in
 /// force, unchanged.
 ///
@@ -175,6 +176,11 @@ pub async fn reload_keys(
         Ok(answer) => answer,
         Err(refusal) => nothing_reloaded(&state, &tenant, &refusal),
     };
+    if let (Some(none), Some(warnings)) =
+        (withdrawal.found_none(), answer["warnings"].as_array_mut())
+    {
+        warnings.push(json!(none));
+    }
     answer["withdrawal"] = json!({
         "withdrawn": withdrawal.withdrawn,
         "in_force": withdrawal.in_force,
@@ -644,7 +650,11 @@ async fn reload_from_file(
                 )));
             }
             // The delegated token keys, held until the swap: nobody makes, uses or withdraws one
-            // meanwhile. Before the audit signer below, which a new key's record may wait for.
+            // meanwhile. Before the audit signer below and not after it: the record of a new key
+            // or of a withdrawal is written under this lock and may wait for that signer, so the
+            // other order could leave each waiting for the other. A withdrawal therefore waits
+            // for the signatures of the record below (`crate::delegated_keys::Manager` says for
+            // how long).
             let mut adopting = state.delegated_keys().adopting();
             let new = match adopting.keys(new) {
                 Ok(new) => new,

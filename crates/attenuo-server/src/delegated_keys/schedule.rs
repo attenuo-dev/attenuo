@@ -338,6 +338,13 @@ mod tests {
         let newest = T + 3 + SPARE;
         assert_eq!(s.wait_for_room(&full[1..], newest), None);
         assert_eq!(s.wait_for_room(&full, newest), Some(57));
+        // A key that ended counts no more, however new the newest one is.
+        let end = full[0].verify_until;
+        let last = full.len() - 1;
+        let mut ended = full.clone();
+        ended[last] = s.key_used_from(end - 1);
+        assert_eq!(s.wait_for_room(&ended, end - 1), Some(57));
+        assert_eq!(s.wait_for_room(&ended, end), None);
         assert_eq!(s.wait_for_room(&full, newest + 56), Some(1));
         assert_eq!(s.wait_for_room(&full, newest + 57), None);
         // A next key that is listed already does not put it off, and one that ended is no key.

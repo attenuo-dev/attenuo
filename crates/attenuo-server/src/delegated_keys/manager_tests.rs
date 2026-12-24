@@ -38,11 +38,42 @@ const CHANGE: i64 = T - LEAD + LIFETIME - TRAIL;
 const END: i64 = T - LEAD + LIFETIME;
 
 /// A clock set by hand, forward and back.
-#[derive(Debug)]
-struct SetClock(AtomicI64);
+struct SetClock(AtomicI64, Mutex<Option<OnRead>>);
+
+/// What to run at a read, and how many reads come before that one.
+type OnRead = (usize, Box<dyn FnOnce() + Send>);
+
+impl SetClock {
+    fn new(now: i64) -> Arc<Self> {
+        Arc::new(Self(AtomicI64::new(now), Mutex::default()))
+    }
+
+    /// Run `f` when it is read, after `reads` other reads.
+    fn on_read_after(&self, reads: usize, f: impl FnOnce() + Send + 'static) {
+        *self.1.lock().unwrap() = Some((reads, Box::new(f)));
+    }
+}
+
+impl std::fmt::Debug for SetClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SetClock").field(&self.0).finish()
+    }
+}
 
 impl Clock for SetClock {
     fn now_utc(&self) -> OffsetDateTime {
+        let mut on_read = self.1.lock().unwrap();
+        let due = match on_read.as_mut() {
+            Some((reads, _)) if *reads > 0 => {
+                *reads -= 1;
+                None
+            }
+            _ => on_read.take(),
+        };
+        drop(on_read);
+        if let Some((_, f)) = due {
+            f();
+        }
         at(self.0.load(Ordering::SeqCst))
     }
     fn now(&self) -> Instant {
@@ -168,7 +199,7 @@ struct Node {
 impl Bed {
     fn new() -> Self {
         Self {
-            clock: Arc::new(SetClock(AtomicI64::new(T))),
+            clock: SetClock::new(T),
             authority: Authority::new(),
             leases: Arc::new(SqliteLeaseStore::open_in_memory().unwrap()),
             audit: Arc::new(SqliteAudit::open_in_memory().unwrap()),
@@ -621,14 +652,19 @@ fn a_key_with_a_row_that_was_not_published_is_listed_by_the_next_start() {
     let node = bed.node_led_by(bed.authority.issuer(), leads.clone());
     Scope::run(scope, || node.manager.start().unwrap());
     let one = node.signer().unwrap();
-    leads.set_serving(None);
+    // The term ends once the row is there: the record and the row each read the clock.
+    let clock = bed.clock.clone();
+    bed.authority.meanwhile(move || {
+        clock.on_read_after(2, move || leads.set_serving(None));
+    });
     Scope::run(scope, || node.step(ASK));
     assert_eq!(node.listed(), [one.as_str()], "nothing changed in memory");
     assert_eq!(node.signer().unwrap(), one);
     assert_eq!((bed.records().len(), bed.row_kids().len()), (2, 2));
     assert_eq!(
         node.metric("delegated_key_failures_total{step=\"publish\"}"),
-        1
+        0,
+        "the end of a term is no failure"
     );
     let next = bed.start();
     assert_eq!(next.listed().len(), 3);
@@ -1217,6 +1253,13 @@ fn operator() -> crate::operators::AdminIdentity {
     crate::operators::AdminIdentity::legacy()
 }
 
+fn named(name: &str) -> crate::operators::AdminIdentity {
+    crate::operators::AdminIdentity {
+        name: name.into(),
+        ..operator()
+    }
+}
+
 /// The issuer key is changed and the old one stays listed: the key in use signs on, the first key
 /// of the new authority is made at once, is listed for the whole lead time before it signs, and
 /// then takes over, long before the old one's time is up.
@@ -1604,6 +1647,218 @@ fn a_withdrawal_that_the_store_refuses_is_owed() {
     assert_eq!(records[0].arguments_digest, withdrawal_digest(args));
 }
 
+/// The record of a withdrawal made later is of the operator who asked for it. Another one who
+/// asks again has it made at once, with a record of their own, and it is not made twice: the
+/// key that comes after it stays.
+#[test]
+fn an_owed_withdrawal_is_of_the_operator_who_asked_last_and_is_made_once() {
+    let bed = Bed::new();
+    let node = bed.start();
+    let ask = |name| node.manager.withdraw(&named(name), false);
+    let owed_and_mended = || {
+        bed.broken_withdrawals();
+        ask("carol").unwrap_err();
+        bed.mended(Table::Rows);
+    };
+    let by = || -> Vec<String> {
+        let all = bed.withdrawals().into_iter();
+        all.map(|r| r.originating_subject).collect()
+    };
+    let one = node.signer().unwrap();
+    owed_and_mended();
+    node.step(T + 5);
+    assert_eq!(by(), ["urn:attenuo:admin:carol"]);
+    let two = node.signer().unwrap();
+    owed_and_mended();
+    let done = ask("dave").unwrap();
+    assert_eq!(done.withdrawn, [two.as_str()]);
+    // It names what the first one took out of memory.
+    assert_eq!(done.in_force, [two.as_str()]);
+    let both = ["urn:attenuo:admin:carol", "urn:attenuo:admin:dave"];
+    assert_eq!(by(), both);
+    node.step(T + 10);
+    let three = node.signer().unwrap();
+    assert!(![&one, &two].contains(&&three));
+    node.step(T + 15);
+    assert_eq!((by().len(), node.signer().unwrap()), (2, three));
+}
+
+/// After many failures the next try is a minute away. A withdrawal and a keys reload end that
+/// wait, and the failure after them has the first pause again.
+#[test]
+fn a_withdrawal_and_a_reload_end_a_long_pause() {
+    for reload in [false, true] {
+        let bed = Bed::new();
+        let node = bed.start();
+        let secs = Duration::from_secs;
+        bed.authority.away(true);
+        for _ in 0..8 {
+            node.step(ASK);
+        }
+        let asked = |after| {
+            let before = bed.authority.asked();
+            node.step_after(ASK, after);
+            bed.authority.asked() - before
+        };
+        assert_eq!(asked(secs(59)), 0, "the pause is a minute now");
+        if reload {
+            node.reload(&bed.authority, &[]).unwrap();
+        } else {
+            node.withdraw().unwrap();
+        }
+        assert_eq!(asked(Duration::ZERO), 1, "{reload}");
+        assert_eq!(asked(secs(1)), 0, "{reload}");
+        assert_eq!(asked(secs(1)), 1, "{reload}");
+    }
+}
+
+const YEAR: i64 = 31_536_000;
+
+/// The clock is a year ahead when the keys are withdrawn, so none of them is in force by it.
+/// The rows this node read or made are marked all the same, whatever the thread did by that
+/// clock before; and once the clock is right again no start trusts the keys.
+#[test]
+fn a_withdrawal_on_a_clock_far_ahead_takes_the_keys_of_before() {
+    // What comes between the clock and the withdrawal.
+    for between in ["nothing", "a step", "a reload", "a failed one"] {
+        let bed = Bed::new();
+        let other = bed.start();
+        let node = bed.start();
+        // Made by another run after this one began: known since the reload.
+        let third = bed.start();
+        node.reload(&bed.authority, &[]).unwrap();
+        let tokens = [&other, &node, &third].map(|n| n.token().unwrap().token);
+        let mut kids = bed.row_kids();
+        assert_eq!(kids.len(), 3);
+        bed.set(T + YEAR);
+        match between {
+            "a step" => {
+                node.step(T + YEAR);
+                kids.push(node.signer().unwrap());
+            }
+            "a reload" => {
+                node.reload(&bed.authority, &[]).unwrap();
+            }
+            "a failed one" => {
+                bed.broken_withdrawals();
+                node.withdraw().unwrap_err();
+                bed.mended(Table::Rows);
+            }
+            _ => {}
+        }
+        let done = node.withdraw().unwrap();
+        assert_eq!(sorted(done.withdrawn.clone()), sorted(kids), "{between}");
+        assert_eq!(done.in_force.len(), done.withdrawn.len(), "{between}");
+        assert_eq!(done.found_none(), None);
+        bed.set(T + 60);
+        let next = bed.start();
+        assert_eq!(next.listed(), [next.signer().unwrap()], "{between}");
+        for token in &tokens {
+            assert!(!next.verifies(token), "{between}");
+        }
+    }
+}
+
+/// Each way in which a node learns of a row is enough: it made the key, it read the rows at its
+/// start, or a keys reload read them.
+#[test]
+fn a_row_is_known_however_the_node_learned_of_it() {
+    for way in ["made", "read at the start", "read at a reload"] {
+        let bed = Bed::new();
+        let direct = || {
+            let node = bed.direct_node(bed.authority.issuer_that_signs());
+            node.manager.start().unwrap();
+            node
+        };
+        let node = match way {
+            "made" => bed.start(),
+            "read at the start" => {
+                bed.start();
+                direct()
+            }
+            _ => {
+                let node = direct();
+                bed.start();
+                let issuer = bed.authority.issuer_that_signs();
+                node.reload_with(issuer).unwrap();
+                node
+            }
+        };
+        let kids = bed.row_kids();
+        assert_eq!(kids.len(), 1);
+        bed.set(T + YEAR);
+        assert_eq!(node.withdraw().unwrap().withdrawn, kids, "{way}");
+    }
+}
+
+/// As above, for one that the store did not take at first and the thread makes later.
+#[test]
+fn an_owed_withdrawal_on_a_clock_far_ahead_takes_the_keys_of_before() {
+    let bed = Bed::new();
+    let (_other, node) = (bed.start(), bed.start());
+    let kids = bed.row_kids();
+    bed.set(T + YEAR);
+    bed.broken_withdrawals();
+    node.withdraw().unwrap_err();
+    bed.mended(Table::Rows);
+    node.step(T + YEAR);
+    bed.set(T);
+    assert!(bed.rows().iter().all(|r| !kids.contains(&r.kid)));
+    let records = bed.withdrawals();
+    let args = |kids: &[String]| {
+        let args = serde_json::json!({ "in_force": kids, "withdrawn": kids });
+        withdrawal_digest(args)
+    };
+    let digest = &records[0].arguments_digest;
+    let back: Vec<String> = kids.iter().rev().cloned().collect();
+    assert!([args(&kids), args(&back)].contains(digest));
+}
+
+/// Once the store took a withdrawal the rows of before are done with: the next one is of its own
+/// time. One that marks no row says so, with the time by the clock.
+#[test]
+fn a_withdrawal_that_finds_no_key_says_so() {
+    let bed = Bed::new();
+    let direct = bed.direct_node(bed.authority.issuer_that_signs());
+    direct.manager.start().unwrap();
+    let done = direct.withdraw().unwrap();
+    assert!(done.withdrawn.is_empty() && done.in_force.is_empty());
+    let said = done.found_none().unwrap();
+    let time = "2026-05-28T20:26:40Z";
+    assert!(said.contains(time) && said.contains("clock"), "{said}");
+
+    let node = bed.start();
+    let done = node.withdraw().unwrap();
+    assert_eq!((done.withdrawn.len(), done.found_none()), (1, None));
+    // A row this node never knew, ended since long by a clock that is ahead.
+    let (_, c) = certified(&bed.authority.issuer(), T, T + LIFETIME);
+    bed.insert(&c);
+    bed.set(T + YEAR);
+    let done = node.withdraw().unwrap();
+    assert!(done.withdrawn.is_empty() && done.in_force.is_empty());
+    assert!(done.found_none().is_some());
+}
+
+/// A certificate past its time stays in memory for an hour, for a clock that is set back: what
+/// its key signed verifies again then, without a read of the rows. After that it is gone.
+#[test]
+fn an_ended_key_is_found_again_when_the_clock_is_set_back() {
+    for (late, known) in [(KEPT / 2, true), (KEPT + 60, false)] {
+        let bed = Bed::new();
+        let node = bed.start();
+        let token = node.token().unwrap().token;
+        // The time of the key ends, and another one is made after that.
+        node.step(END + LONGEST + late);
+        assert_eq!(node.listed().len(), 1);
+        assert!(!node.verifies(&token));
+        bed.set(T + 60);
+        assert_eq!(node.verifies(&token), known, "{late}");
+    }
+}
+
+/// For how long the manager keeps a certificate past its time.
+const KEPT: i64 = 3_600;
+
 /// Where the issuer key signs the tokens there is no key to make. Those of a time before stay
 /// listed until theirs, beside the issuer key, and can be withdrawn; and a server that never had
 /// one says nothing of them.
@@ -1756,6 +2011,64 @@ fn starts_over_and_over_do_not_grow_the_list_without_a_bound() {
     node.step_after(now, Duration::ZERO);
     assert_eq!(node.manager.status(), Some(KeyStatus::Ok));
     assert_eq!(node.listed().len(), 1);
+}
+
+/// The withdrawal of an operator who is a tenant's comes with its record or not at all, over the
+/// route as well; that of a platform's stands without one.
+#[tokio::test]
+async fn the_withdrawal_of_a_tenants_operator_needs_its_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let (key, store) = (dir.path().join("key.pem"), dir.path().join("audit.sqlite"));
+    let config = IssuerConfig {
+        issuer: "https://attenuo.test".into(),
+        audience: "attenuo".into(),
+        max_depth: 4,
+        default_ttl: time::Duration::minutes(5),
+    };
+    std::fs::write(&key, Issuer::generate(config).private_key_pem()).unwrap();
+    let text = format!(
+        "[issuer]\nissuer = \"https://attenuo.test\"\nprivate_key_pem_path = {key:?}\n\
+         [audit]\nsqlite_path = {store:?}\n"
+    );
+    let path = dir.path().join("attenuo.toml");
+    std::fs::write(&path, text).unwrap();
+    let config = crate::Config::load(&path).unwrap();
+    let times = DelegatedKeyTimes::new(None, None).unwrap();
+    let clock = SetClock::new(T);
+    let state =
+        crate::AppState::from_config_with_delegated_keys_for_tests(&config, clock, times).unwrap();
+    let state = Arc::new(state);
+    let raw = rusqlite::Connection::open(&store).unwrap();
+    raw.busy_timeout(Duration::from_secs(20)).unwrap();
+    raw.execute_batch(
+        "CREATE TRIGGER broken BEFORE INSERT ON audit BEGIN SELECT RAISE(ABORT, 'broken'); END;",
+    )
+    .unwrap();
+    let ask = |who| {
+        let state = Arc::clone(&state);
+        async move {
+            let body = axum::body::Bytes::from_static(b"{\"withdraw_delegated_keys\": true}");
+            crate::routes::keys::reload_keys(
+                axum::extract::State(Arc::clone(&state)),
+                crate::tenant::TenantCtx::of(Arc::clone(state.tenants().default_tenant())),
+                axum::Extension(who),
+                crate::routes::extract::Body(body),
+            )
+            .await
+        }
+    };
+    let withdrawn = || -> i64 {
+        let sql = "SELECT count(*) FROM delegated_keys WHERE withdrawn_at IS NOT NULL";
+        raw.query_row(sql, [], |r| r.get(0)).unwrap()
+    };
+    let one = state.delegated_keys().sign_again();
+    let mut tenants = named("carol");
+    tenants.scope = crate::operators::AdminScope::Tenant(TenantId::default_tenant());
+    ask(tenants).await.unwrap_err();
+    assert_eq!((withdrawn(), state.delegated_keys().sign_again()), (0, one));
+    let answer = ask(operator()).await.unwrap().0;
+    assert_eq!(withdrawn(), 1);
+    assert!(answer["withdrawal"]["audit_id"].is_null(), "{answer}");
 }
 
 /// Many keys are in force, and the successor of the one that signs is made in its turn all the
@@ -2026,6 +2339,154 @@ fn a_withdrawal_owed_by_an_ended_term_is_not_made_later() {
     let refused = Scope::run(scope(term, epoch), || a.node.withdraw());
     assert_eq!(refused.unwrap_err().stable_code(), "not_leader");
     assert_eq!(bed.row_kids().len(), 3);
+}
+
+impl Leader {
+    /// The scope of work of the term that is served now.
+    fn scope(&self) -> Scope {
+        let (term, epoch) = self.leads.serving().unwrap();
+        Scope::Term { term, epoch }
+    }
+
+    /// Lose the lead and have it back, with nobody looking.
+    fn lead_again(&self, epoch: u64) {
+        self.leads.set_serving(None);
+        self.leads.set_serving(Some(epoch));
+        self.runtime.block_on(self.leads.ensure_ready());
+    }
+
+    /// A step in `scope`, with no pause in its way.
+    fn step_in(&self, scope: Scope) {
+        let step = || self.node.manager.step(Duration::from_secs(3_600));
+        Scope::run(Some(scope), step);
+    }
+}
+
+/// A step that waited while its term ended, and whose turn comes when the node leads again,
+/// leaves the keys of the new term alone, and the withdrawal it owes.
+#[test]
+fn a_step_of_an_ended_term_changes_nothing() {
+    let bed = Bed::new();
+    let a = Leader::new(&bed);
+    a.lead(1);
+    let old = a.scope();
+    a.lead_again(2);
+    a.node.manager.turn();
+    let (two, asked) = (a.node.signer().unwrap(), bed.authority.asked());
+    let generation = a.node.keys.snapshot().generation();
+    a.step_in(old);
+    assert_eq!(a.node.signer(), Some(two.clone()));
+    assert_eq!(a.node.keys.snapshot().generation(), generation);
+    // The key in use is the one the next step goes on with.
+    a.step_in(a.scope());
+    assert_eq!(a.node.signer(), Some(two));
+    assert_eq!(bed.authority.asked(), asked);
+
+    bed.broken_withdrawals();
+    Scope::run(Some(a.scope()), || a.node.withdraw()).unwrap_err();
+    let ((), log) = logged(|| a.step_in(old));
+    assert!(!log.contains("ask for it again"), "{log}");
+    bed.mended(Table::Rows);
+    a.step_in(a.scope());
+    assert_eq!(bed.withdrawals().len(), 1, "it was still owed");
+    assert_eq!(bed.row_kids(), [a.node.signer().unwrap()]);
+}
+
+/// The term ends while the authority certifies a key: it has no record and no row, and it does
+/// not count as a failure, which a new term would wait for.
+#[test]
+fn a_key_certified_as_the_term_ends_is_dropped() {
+    let bed = Bed::new();
+    let a = Leader::new(&bed);
+    let leads = a.leads.clone();
+    bed.authority.meanwhile(move || leads.set_serving(None));
+    a.lead(1);
+    assert_eq!(bed.authority.asked(), 1);
+    assert!(bed.records().is_empty() && bed.rows().is_empty());
+    let failures = |step| {
+        let name = format!("delegated_key_failures_total{{step=\"{step}\"}}");
+        a.node.metric(&name)
+    };
+    let steps = ["read", "certify", "record", "store", "publish", "withdraw"];
+    assert_eq!(steps.map(failures), [0; 6]);
+}
+
+/// A withdrawal waits for a keys reload, and its term ends meanwhile: it does nothing, and says
+/// so as every request of an ended term does.
+#[test]
+fn a_withdrawal_that_waited_past_its_term_changes_nothing() {
+    let bed = Bed::new();
+    let a = Leader::new(&bed);
+    a.lead(1);
+    let (scope, rows) = (Some(a.scope()), bed.row_kids());
+    let reload = a.node.manager.adopting();
+    let refused = std::thread::scope(|threads| {
+        let withdrawal = threads.spawn(|| {
+            // With its record first: that would be there.
+            Scope::run(scope, || a.node.manager.withdraw(&operator(), true))
+        });
+        // Long enough for it to be admitted and to wait. When it is not, the test shows less.
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!withdrawal.is_finished());
+        a.leads.set_serving(None);
+        drop(reload);
+        withdrawal.join().unwrap().unwrap_err()
+    });
+    assert_eq!(refused.stable_code(), "not_leader");
+    assert!(bed.withdrawals().is_empty());
+    assert_eq!(bed.row_kids(), rows);
+}
+
+/// The term ends after a withdrawal had its turn and before the keys are out of memory: the
+/// answer is the one of a node that does not lead, and not a fault of the server.
+#[test]
+fn a_withdrawal_whose_term_ends_in_it_answers_not_leader() {
+    let bed = Bed::new();
+    let a = Leader::new(&bed);
+    a.lead(1);
+    let leads = a.leads.clone();
+    let scope = Some(a.scope());
+    bed.clock.on_read_after(0, move || leads.set_serving(None));
+    let refused = Scope::run(scope, || a.node.withdraw()).unwrap_err();
+    assert_eq!(refused.stable_code(), "not_leader");
+    assert_eq!(refused.status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(bed.row_kids().len(), 1);
+    a.node.manager.turn();
+    assert!(a.node.listed().is_empty());
+}
+
+/// A withdrawal may be the first thing that a new term does with the keys, before a step of the
+/// thread: what it owes is of that term, and the first step makes it.
+#[test]
+fn a_withdrawal_before_the_first_step_of_a_term_is_of_that_term() {
+    let bed = Bed::new();
+    let a = Leader::new(&bed);
+    a.lead(1);
+    a.lead_again(2);
+    bed.broken_withdrawals();
+    Scope::run(Some(a.scope()), || a.node.withdraw()).unwrap_err();
+    bed.mended(Table::Rows);
+    a.step_in(a.scope());
+    assert_eq!(bed.withdrawals().len(), 1);
+    assert_eq!(bed.row_kids(), [a.node.signer().unwrap()]);
+}
+
+/// The rows a node knew in an ended term are not of the next one: another leader may have
+/// withdrawn them since, and the record names what this withdrawal found.
+#[test]
+fn a_new_term_knows_no_rows_of_the_one_before() {
+    let bed = Bed::new();
+    let (a, b) = (Leader::new(&bed), Leader::new(&bed));
+    a.lead(1);
+    b.lead(2);
+    Scope::run(Some(b.scope()), || b.node.withdraw()).unwrap();
+    b.lose();
+    a.lead_again(3);
+    a.node.manager.turn();
+    let own = a.node.signer().unwrap();
+    let done = Scope::run(Some(a.scope()), || a.node.withdraw()).unwrap();
+    assert_eq!(done.in_force, [own.as_str()]);
+    assert_eq!(done.withdrawn, [own.as_str()]);
 }
 
 /// Run `f` and answer what it logged on this thread.
