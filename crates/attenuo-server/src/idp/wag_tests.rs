@@ -712,6 +712,22 @@ async fn lifetime_and_time_claims_r15() {
     }
     let empty_jti = with(&|c| c["jti"] = json!(""));
     assert_eq!(code(verify(&reg, &empty_jti).await), "missing_claim");
+    // `nbf` is optional (no other WAG here has one). One that is present must be a number.
+    for bad in crate::idp::not_numeric_dates() {
+        let t = with(&|c| c["nbf"] = bad.clone());
+        // The JWT library does not decode claims whose `nbf` is an object or an array with a
+        // member.
+        let want = if crate::idp::stops_the_decoding(&bad) {
+            "bad_signature"
+        } else {
+            "missing_claim"
+        };
+        assert_eq!(code(verify(&reg, &t).await), want, "{bad}");
+    }
+    let past = with(&|c| c["nbf"] = json!(999_000));
+    verify(&reg, &past).await.unwrap();
+    let not_yet = with(&|c| c["nbf"] = json!(1_000_061));
+    assert_eq!(code(verify(&reg, &not_yet).await), "not_yet_valid");
     // `exp` must be after `iat`.
     for (iat, exp) in [(1_000_030, 1_000_030), (1_000_030, 1_000_020)] {
         let t = with(&|c| {
