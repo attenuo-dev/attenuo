@@ -3,17 +3,26 @@
 //! leader answers.
 //!
 //! **Two counts of a minute**, each of `[admin_ui.scim] requests_per_minute`. A call that takes
-//! access away (an `active: false` that can be read, or a delete) is counted in the second one
-//! only, so that the number of lookups and creates in a minute holds no deactivate up.
+//! access away is counted in the second one only, so that the number of lookups and creates in a
+//! minute holds no deactivate up. That is an `active: false` that can be read, a delete, a `PUT` of
+//! a group, and every `PATCH` of a group but one that only adds members and is read in full.
+//!
+//! **Long bodies.** The body of a call for a group can hold as many members as `max_members`
+//! allows ([`group_body_limit`]), so all long bodies together have a bound too
+//! ([`super::body`]).
 //!
 //! **Requests at once** have a bound of this listener's own ([`IN_FLIGHT`]), and are not counted in
 //! `[limits] max_in_flight`: a busy proxy must not hold a deactivate up either. Requests that only
 //! read take at most [`READS_IN_FLIGHT`] of the places, so slow lookups leave some for a
 //! deactivate. A call with a body holds its place while the body comes. Whether it takes access
 //! away is not known before that, so only `[limits] request_body_timeout_seconds` bounds calls
-//! whose bodies come slowly. A create or an activate that waits for its audit record holds a place
+//! whose bodies come slowly. A long body that had to wait for room has that time from then on, and
+//! `[limits] request_timeout_seconds` bounds the whole. A create or an activate that waits for its audit record holds a place
 //! too, up to `[limits] request_timeout_seconds`. All of these need the provider's token: a wrong
 //! one gives its place back at once.
+//!
+//! **Calls inside the store** have a bound too, and a much smaller one ([`super::store_places`]): they
+//! must leave the store to the gateway.
 //!
 //! **Wrong tokens** are counted for each address, with the number of failed admin sign-ins
 //! (`[limits] admin_failed_auth_per_minute`) and a table of their own. The count changes the answer
@@ -26,7 +35,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use attenuo_audit::AccountCounts;
+use attenuo_audit::{AccountCounts, GroupCounts};
 use attenuo_core::log_limit::LogLimit;
 use axum::extract::{MatchedPath, Request, State};
 use axum::http::{Method, StatusCode};
@@ -34,9 +43,11 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use super::arrivals::Arrivals;
 use super::metrics::ScimMetrics;
+use super::store_places::{self, StorePlaces};
 use super::ScimError;
-use crate::config::{ConsoleScimSection, LimitsSection};
+use crate::config::{ConsoleScimSection, LimitsSection, StoreSection};
 use crate::limits::{
     refused_after, RateLimiter, Verdict, OVERLOADED, OVERLOADED_DETAIL, RATE_WINDOW,
 };
@@ -49,10 +60,20 @@ pub(crate) const IN_FLIGHT: usize = 64;
 /// Most of them that only read (`GET` and `HEAD`).
 pub(crate) const READS_IN_FLIGHT: usize = 48;
 
-/// From this share of `max_accounts` on, the log warns.
+/// The bytes of a list of members that the body limit allows for each member: an id, a `$ref`, a
+/// `type` and a `display` of 200 bytes, with some room.
+const MEMBER_BYTES: usize = 512;
+
+/// Most bytes of the body of a call for a group, with `max_members` of `[admin_ui.scim]`. A list of
+/// as many members as the setting allows fits, so a full list is never refused for its size.
+pub(crate) const fn group_body_limit(max_members: usize) -> usize {
+    super::BODY_LIMIT.saturating_add(max_members.saturating_mul(MEMBER_BYTES))
+}
+
+/// From this share of a table on, the log warns.
 const WARN_PERCENT: usize = 80;
 
-/// How often the log says that the table is nearly full.
+/// How often the log says that a table is nearly full.
 const WARN_EVERY: Duration = Duration::from_secs(3600);
 
 /// Which count of the minute a call is in.
@@ -65,6 +86,15 @@ pub(crate) enum Share {
 }
 
 impl Share {
+    /// The share of a call that `takes_away` access, or does not.
+    pub(crate) fn of(takes_away: bool) -> Self {
+        if takes_away {
+            Self::TakesAway
+        } else {
+            Self::Others
+        }
+    }
+
     /// The label of the metric.
     pub(crate) fn label(self) -> &'static str {
         match self {
@@ -77,6 +107,14 @@ impl Share {
 /// The counts of one server.
 pub(crate) struct ScimLimits {
     max_accounts: usize,
+    max_groups: usize,
+    max_members: usize,
+    /// The memory that calls with a long body take now.
+    pub(crate) long_bodies: super::body::LongBodies,
+    /// The calls that are inside the store now.
+    pub(super) store_places: StorePlaces,
+    /// Which of the calls for accounts came first.
+    pub(super) arrivals: Arrivals,
     in_flight: Arc<Semaphore>,
     reads: Arc<Semaphore>,
     takes_away: RateLimiter,
@@ -85,6 +123,7 @@ pub(crate) struct ScimLimits {
     wrong_tokens: Option<RateLimiter>,
     wrong_token_log: LogLimit,
     nearly_full_log: LogLimit,
+    names_nobody_log: LogLimit,
     pub(crate) metrics: Arc<ScimMetrics>,
     /// Tests: what runs once at a step of the next call that changes an account.
     #[cfg(test)]
@@ -95,6 +134,16 @@ pub(crate) struct ScimLimits {
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Step {
+    /// Before a change looks at the account.
+    Look,
+    /// Before the record of a change that gives access is written.
+    FirstRecord,
+    /// After a change of the store, before the accounts or the groups are counted.
+    Changed,
+    /// Before the records are written that follow a change.
+    LateRecords,
+    /// Before each of these.
+    LateRecord,
     /// Between the look at the account and the write.
     Write,
     /// After a write that failed, before the account is looked at again.
@@ -120,11 +169,23 @@ struct Place {
 
 impl ScimLimits {
     /// The limits of checked sections.
-    pub(crate) fn new(section: &ConsoleScimSection, limits: &LimitsSection) -> Self {
+    pub(crate) fn new(
+        section: &ConsoleScimSection,
+        limits: &LimitsSection,
+        store: &StoreSection,
+    ) -> Self {
         let a_minute = || RateLimiter::new(section.requests_per_minute, RATE_WINDOW, 1);
+        let store_places = StorePlaces::new(store_places::for_store(store));
         let addresses = usize::try_from(limits.rate_limit_max_keys).unwrap_or(usize::MAX);
         Self {
             max_accounts: section.max_accounts,
+            max_groups: section.max_groups,
+            max_members: section.max_members,
+            long_bodies: super::body::LongBodies::new(
+                group_body_limit(section.max_members),
+                section.max_accounts.saturating_add(section.max_members),
+            ),
+            arrivals: Arrivals::default(),
             in_flight: Arc::new(Semaphore::new(IN_FLIGHT)),
             reads: Arc::new(Semaphore::new(READS_IN_FLIGHT)),
             takes_away: a_minute(),
@@ -134,7 +195,9 @@ impl ScimLimits {
             }),
             wrong_token_log: LogLimit::new(crate::failed_auth::LOG_WINDOW),
             nearly_full_log: LogLimit::new(WARN_EVERY),
-            metrics: Arc::new(ScimMetrics::new(section.max_accounts)),
+            names_nobody_log: LogLimit::new(crate::failed_auth::LOG_WINDOW),
+            metrics: Arc::new(ScimMetrics::new(section, store_places.clone())),
+            store_places,
             #[cfg(test)]
             hooks: std::sync::Mutex::default(),
         }
@@ -251,15 +314,56 @@ impl ScimLimits {
         )
     }
 
+    /// Tests: how many calls are inside the store, and how many wait to be.
+    #[cfg(test)]
+    pub(crate) fn at_the_store(&self) -> (usize, usize) {
+        self.store_places.now()
+    }
+
+    /// Tests: how many calls that may change an account have a number.
+    #[cfg(all(test, feature = "postgres"))]
+    pub(crate) fn calls_arrived(&self) -> u64 {
+        self.arrivals.arrived()
+    }
+
+    /// Tests: how many names of accounts are kept for the calls that came before a block.
+    #[cfg(test)]
+    pub(crate) fn names_kept(&self) -> usize {
+        self.arrivals.kept()
+    }
+
+    /// Tests: how many bytes of memory are free for calls with a long body, and how many a body of
+    /// `text` bytes takes.
+    #[cfg(test)]
+    pub(crate) fn long_bodies_free(&self, text: usize) -> (usize, usize) {
+        (self.long_bodies.free(), self.long_bodies.memory(text))
+    }
+
+    /// The most ids and operations of one call for a group. No list that is right has more: it names
+    /// each member once, and one call can take out all accounts and then name all members.
+    pub(crate) fn most_ids(&self) -> usize {
+        self.max_accounts.saturating_add(self.max_members)
+    }
+
+    /// A call was there to take members out of the group `id`, and no account could be read in it.
+    /// So it signed nobody out, and whoever was meant may be a member still.
+    pub(crate) fn removal_names_nobody(&self, id: &str, now: Instant) {
+        if let Some(suppressed) = self.names_nobody_log.allow_at("", now) {
+            tracing::warn!(
+                group = id,
+                suppressed,
+                "the identity provider sent a removal from a group of console accounts in which no \
+                 account can be read; it was refused, and nobody was signed out for it"
+            );
+        }
+    }
+
     /// The number of accounts now: for the metrics, and for the warning before the table is
     /// full.
     pub(crate) fn counted(&self, counts: AccountCounts, now: Instant) {
         self.metrics.accounts(counts);
         let (rows, most) = (counts.total(), self.max_accounts);
-        if rows.saturating_mul(100) < most.saturating_mul(WARN_PERCENT) {
-            return;
-        }
-        if let Some(suppressed) = self.nearly_full_log.allow_at("", now) {
+        if let Some(suppressed) = self.nearly_full("max_accounts", rows, most, now) {
             tracing::warn!(
                 accounts = rows,
                 max_accounts = most,
@@ -271,17 +375,50 @@ impl ScimLimits {
             );
         }
     }
+
+    /// The same for the groups and their members.
+    pub(crate) fn counted_groups(&self, counts: GroupCounts, now: Instant) {
+        self.metrics.groups(counts);
+        for (setting, rows, most) in [
+            ("max_groups", counts.groups, self.max_groups),
+            ("max_members", counts.members, self.max_members),
+        ] {
+            if let Some(suppressed) = self.nearly_full(setting, rows, most, now) {
+                tracing::warn!(
+                    setting = %format_args!("[admin_ui.scim] {setting}"),
+                    rows,
+                    most,
+                    suppressed,
+                    "a table of the console's groups is nearly full. A full one refuses new groups \
+                     or members, never a removal. A member counts once for each group, a deleted \
+                     account too. Raise the setting and restart"
+                );
+            }
+        }
+    }
+
+    /// Whether to warn that the table of `setting` is nearly full: how many warnings were left out
+    /// since the last one.
+    fn nearly_full(&self, setting: &str, rows: usize, most: usize, now: Instant) -> Option<u64> {
+        if rows.saturating_mul(100) < most.saturating_mul(WARN_PERCENT) {
+            return None;
+        }
+        self.nearly_full_log.allow_at(setting, now)
+    }
 }
 
-fn limits_of(state: &AppState) -> Result<&Arc<ScimLimits>, ScimError> {
+pub(super) fn limits_of(state: &AppState) -> Result<&Arc<ScimLimits>, ScimError> {
     state.scim_limits.as_ref().ok_or_else(super::not_configured)
 }
 
 /// Middleware: at most [`IN_FLIGHT`] requests at once, and at most [`READS_IN_FLIGHT`] that only
 /// read; one more is answered 503.
+///
+/// A call that may change an account gets its number here ([`super::arrivals`]): this is in front of
+/// the leader gate, where calls can wait for a takeover and go on in another order.
 pub(crate) async fn in_flight(
     State(state): State<Arc<AppState>>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
     let limits = match limits_of(&state) {
@@ -289,7 +426,13 @@ pub(crate) async fn in_flight(
         Err(e) => return e.into_response(),
     };
     match limits.place(req.method()) {
-        Some(_held) => next.run(req).await,
+        Some(_held) => {
+            if !req.method().is_safe() && req.uri().path().starts_with("/scim/v2/Users") {
+                let arrival = Arc::new(limits.arrivals.arrive());
+                req.extensions_mut().insert(arrival);
+            }
+            next.run(req).await
+        }
         None => {
             state.metrics.request_shed();
             crate::error::ApiError::new(
@@ -304,29 +447,25 @@ pub(crate) async fn in_flight(
     }
 }
 
-/// Middleware: counts each call that is known to be one of the others, or a delete, before its
-/// handler runs. The handlers of the calls with a body count theirs once the body was read
-/// ([`count_body`]).
+/// Middleware: counts each call before its handler runs, when its method and path say in which count
+/// it is. The handlers of the other calls count theirs once the body was read ([`count_body`]).
 pub(crate) async fn count(
     State(state): State<Arc<AppState>>,
     req: Request,
     next: Next,
 ) -> Response {
-    let user = req
+    let path = req
         .extensions()
         .get::<MatchedPath>()
-        .map(MatchedPath::as_str)
-        .map(|path| match path {
-            "/scim/v2/Users" => (req.method() == Method::POST, false),
-            "/scim/v2/Users/{id}" => (
-                [Method::PUT, Method::PATCH].contains(req.method()),
-                req.method() == Method::DELETE,
-            ),
-            _ => (false, false),
-        });
-    let share = match user {
-        Some((true, _)) => return next.run(req).await,
-        Some((_, true)) => Share::TakesAway,
+        .map_or("", MatchedPath::as_str);
+    let share = match (path, req.method().as_str()) {
+        ("/scim/v2/Users", "POST")
+        | ("/scim/v2/Users/{id}", "PUT" | "PATCH")
+        | ("/scim/v2/Groups/{id}", "PATCH") => return next.run(req).await,
+        // A `PUT` of a group holds all of its members, so whoever is not on the list leaves.
+        ("/scim/v2/Users/{id}", "DELETE") | ("/scim/v2/Groups/{id}", "PUT" | "DELETE") => {
+            Share::TakesAway
+        }
         _ => Share::Others,
     };
     match limits_of(&state).and_then(|l| l.admit(share, Instant::now())) {
@@ -336,18 +475,13 @@ pub(crate) async fn count(
 }
 
 /// Count a call whose body was read, or could not be: `takes_away` when it says that a person may
-/// not sign in.
+/// not sign in, or can take someone out of a group.
 ///
 /// # Errors
 ///
 /// The 429 of a call past the limit.
 pub(crate) fn count_body(state: &AppState, takes_away: bool) -> Result<(), ScimError> {
-    let share = if takes_away {
-        Share::TakesAway
-    } else {
-        Share::Others
-    };
-    limits_of(state)?.admit(share, Instant::now())
+    limits_of(state)?.admit(Share::of(takes_away), Instant::now())
 }
 
 #[cfg(test)]
@@ -371,6 +505,7 @@ mod tests {
                 rate_limit_max_keys: addresses,
                 ..LimitsSection::default()
             },
+            &StoreSection::default(),
         )
     }
 

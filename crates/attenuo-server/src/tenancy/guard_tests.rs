@@ -1629,8 +1629,7 @@ fn a_start_with_tenancy_installs_the_platform_policy() {
     // The tests' constructor is that start, on a store it marked first.
     let tests = body_of(code, "    pub(crate) fn on_enabled_store_for_tests(");
     let tests: String = tests.split_whitespace().collect();
-    assert!(tests
-        .ends_with("Self::start(&config,clock,storage,TenancyStart::Accepted(resolver),true,)"));
+    assert!(tests.ends_with("Self::start(&config,clock,storage,TenancyStart::Accepted(resolver))"));
     // And the guard's load at start is not test-only either.
     let guard = include_str!("guard.rs");
     let at = guard.find("pub(crate) fn load_at_start(").unwrap();
@@ -1673,12 +1672,7 @@ fn only_the_tests_constructors_start_without_the_store_rules() {
         ),
         (
             "Shipped",
-            vec![
-                "from_config_accepting_scim_for_tests",
-                "from_config_on_postgres_accepting_scim_for_tests",
-                "from_config_with",
-                "from_config_with_clock",
-            ],
+            vec!["from_config_with", "from_config_with_clock"],
         ),
         (
             "WithoutStoreRules",
@@ -1687,68 +1681,6 @@ fn only_the_tests_constructors_start_without_the_store_rules() {
     ]
     .map(|(kind, fns)| (kind, fns.into_iter().collect()));
     assert_eq!(starts, expected.into_iter().collect());
-}
-
-/// Only the tests' own constructors pass `true` for `accept_scim`: every start that a config
-/// reaches, on SQLite and on Postgres, refuses `[admin_ui.scim]`. Each call of
-/// `AppState::start` writes `true` or `false` out, so this list holds all of them.
-#[test]
-fn only_the_tests_constructors_accept_the_scim_section() {
-    let src = include_str!("../state.rs");
-    let code = &src[..src.find("\n#[cfg(test)]\nmod ").unwrap()];
-    let code: String = code
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("//"))
-        .flat_map(|line| [line, "\n"])
-        .collect();
-    let mut starts = std::collections::BTreeMap::<&str, Vec<&str>>::new();
-    assert!(!code.contains("AppState::start"));
-    for (at, call) in code.match_indices("Self::start") {
-        let call = [call, "("].concat();
-        assert!(code[at..].starts_with(&call), "a start that is not called");
-        let name = code[..at].rsplit_once("fn ").unwrap().1;
-        let name = name.split(['(', '<']).next().unwrap();
-        let mut open = 1;
-        let args = &code[at + call.len()..];
-        let end = args
-            .find(|c: char| {
-                open += i32::from(c == '(') - i32::from(c == ')');
-                open == 0
-            })
-            .unwrap();
-        let accepts = args[..end].trim_end().trim_end_matches(',');
-        starts
-            .entry(accepts.rsplit([',', '\n']).next().unwrap().trim())
-            .or_default()
-            .push(name);
-    }
-    let tests_only = vec![
-        "from_config_accepting_scim_for_tests",
-        "from_config_on_postgres_accepting_scim_for_tests",
-        "on_enabled_store_for_tests",
-    ];
-    let real = vec![
-        "from_config_on_configured_store",
-        "from_config_on_configured_postgres",
-        "from_config_with",
-    ];
-    assert_eq!(
-        starts,
-        [("true", tests_only.clone()), ("false", real)]
-            .into_iter()
-            .collect()
-    );
-    // And those that accept it are in no build that a server is released from.
-    for name in tests_only {
-        let at = code.find(&format!("fn {name}(")).unwrap();
-        let attrs = &code[code[..at].rfind("}\n").unwrap()..at];
-        assert!(
-            attrs.contains("#[cfg(test)]")
-                || attrs.contains("#[cfg(all(test, ")
-                || attrs.contains("#[cfg(any(test, feature = \"testing\"))]"),
-            "{name}: {attrs}"
-        );
-    }
 }
 
 /// A real start with `[tenancy] guard_policies` has the guard in force and denies what it

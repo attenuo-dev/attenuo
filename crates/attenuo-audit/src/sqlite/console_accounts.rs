@@ -322,17 +322,46 @@ impl AccountRows for SqliteRows<'_> {
     fn groups_of(
         &mut self,
         issuer: &str,
-        account: &Text<'_>,
-    ) -> Result<Vec<ConsoleGroup>, AuditError> {
-        self.all(
-            groups!(
-                "WHERE issuer = ?1 AND id IN (SELECT m.group_id FROM console_group_members m \
-                 JOIN console_accounts a ON a.id = m.account_id WHERE a.id = ?2 \
-                 AND a.issuer = ?1 AND a.state <> 'deleted') ORDER BY created_at, id"
-            ),
-            params![issuer, account.text()],
-            group_row,
-        )
+        accounts: &[&str],
+    ) -> Result<BTreeMap<String, Vec<ConsoleGroup>>, AuditError> {
+        let mut found = BTreeMap::new();
+        for account in accounts {
+            let rows = self.all(
+                groups!(
+                    "WHERE issuer = ?1 AND id IN (SELECT m.group_id FROM console_group_members m \
+                     JOIN console_accounts a ON a.id = m.account_id WHERE a.id = ?2 \
+                     AND a.issuer = ?1 AND a.state <> 'deleted') ORDER BY created_at, id"
+                ),
+                params![issuer, account],
+                group_row,
+            )?;
+            if !rows.is_empty() {
+                found.insert((*account).to_owned(), rows);
+            }
+        }
+        Ok(found)
+    }
+
+    fn count_shown_members(
+        &mut self,
+        issuer: &str,
+        groups: &[&str],
+    ) -> Result<BTreeMap<String, usize>, AuditError> {
+        let mut found = BTreeMap::new();
+        for group in groups {
+            let n = self.count(
+                "SELECT count(*) FROM console_group_members m \
+                 JOIN console_accounts a ON a.id = m.account_id \
+                 JOIN console_groups g ON g.id = m.group_id \
+                 WHERE m.group_id = ?2 AND g.issuer = ?1 AND a.issuer = ?1 \
+                 AND a.state <> 'deleted'",
+                params![issuer, group],
+            )?;
+            if n > 0 {
+                found.insert((*group).to_owned(), n);
+            }
+        }
+        Ok(found)
     }
 
     fn count_groups(&mut self, issuer: &str) -> Result<usize, AuditError> {

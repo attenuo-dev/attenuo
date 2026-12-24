@@ -477,6 +477,8 @@ impl AuditError {
             AuditError::LeaderFenced { .. }
             | AuditError::NotLeader { .. }
             | AuditError::Poisoned => true,
+            // The wait for the lock is the first thing that such a write does.
+            AuditError::Overloaded(why) => *why == crate::ACCOUNTS_BUSY,
             #[cfg(feature = "postgres")]
             AuditError::Database(e) if crate::postgres::rolled_back(e) => true,
             AuditError::Database(e) => crate::sqlite::rolled_back(e),
@@ -580,6 +582,8 @@ mod tests {
             (AuditError::LeaderFenced { epoch: None }, true),
             (AuditError::NotLeader { epoch: Some(1) }, true),
             (AuditError::Poisoned, true),
+            (AuditError::Overloaded(crate::ACCOUNTS_BUSY), true),
+            (AuditError::Overloaded("another reason"), false),
             (AuditError::OutcomeUnknown { found: false }, false),
             (AuditError::Storage("x".into()), false),
             (

@@ -98,6 +98,8 @@ pub enum List {
     /// `GET /admin/console/accounts`: the position is one more than the number of accounts before
     /// the page, an offset (see `scim::admin`).
     ConsoleAccounts = 6,
+    /// `GET /admin/console/groups`: the same with groups.
+    ConsoleGroups = 7,
 }
 
 impl List {
@@ -110,7 +112,8 @@ impl List {
             | Self::Checkpoints
             | Self::Approvals
             | Self::Anchors
-            | Self::ConsoleAccounts => CURSOR_BYTES,
+            | Self::ConsoleAccounts
+            | Self::ConsoleGroups => CURSOR_BYTES,
         }
     }
 }
@@ -382,6 +385,7 @@ mod tests {
             List::Approvals,
             List::Anchors,
             List::ConsoleAccounts,
+            List::ConsoleGroups,
         ] {
             for dir in [Direction::Ascending, Direction::Descending] {
                 for pos in [1, 2, 4096, u64::MAX] {
@@ -538,6 +542,7 @@ mod tests {
             List::Approvals,
             List::Anchors,
             List::ConsoleAccounts,
+            List::ConsoleGroups,
         ] {
             for dir in [Direction::Ascending, Direction::Descending] {
                 let e = decode(Some(&search), list, dir).unwrap_err();

@@ -15,9 +15,11 @@
 //! takes access away waits for nothing. So the store call names the `last_change` of the look
 //! ([`attenuo_audit::AccountUpdate::seen_last_change`]): when the person was signed out since, the
 //! store gives no access, a second record says that the change was not made, and the answer is a
-//! 409. Two calls at one moment can still have their records in the other order: a block is made,
-//! then a whole other call runs, then the block is recorded. `GET /admin/console/accounts` says
-//! what is true.
+//! 409. That is about a call that came between the two. One that went ahead before the look, while
+//! this one waited for its place, is told by the order in which they arrived ([`super::arrivals`]),
+//! with the same answer. Two calls at one moment can still have their records in the other order: a
+//! block is made, then a whole other call runs, then the block is recorded.
+//! `GET /admin/console/accounts` says what is true.
 //!
 //! **When the log cannot say whether it has the first record** ([`AuditError::OutcomeUnknown`]),
 //! nothing is changed, and the second record is tried here too: the first may be in the log.
@@ -32,8 +34,20 @@
 //! `GET /admin/console/accounts` shows it, and `GET /admin/audit?arguments_digest=` finds them.
 //! How many sessions ended is in the log and in a metric.
 //!
-//! Everything here blocks: it runs in [`AppState::blocking`], as one step that ends also when the
-//! caller has gone away.
+//! **One of a few places.** A call of the provider has a place among those inside the store
+//! ([`super::store_places`]) for as long as it makes store calls, and no longer. [`in_store`] waits
+//! for one before the call has a thread. It writes the records that can wait once the place is free.
+//! The first record of a change that gives access cannot wait: for that one the call steps out and
+//! comes back, so that a slow signer holds no deactivate up. A panic loses no record that waits: it
+//! is written when [`Accounts`] is dropped.
+//!
+//! Everything here blocks: it runs in [`in_store`], as one step that ends also when the caller has
+//! gone away.
+
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::Arc;
 
 use attenuo_audit::{
     is_storable_account_text, AccountBounds, AccountCreate, AccountProblem, AccountState,
@@ -45,10 +59,13 @@ use axum::http::StatusCode;
 use serde_json::{json, Value};
 use time::OffsetDateTime;
 
-use super::limits::ScimLimits;
+use super::arrivals::{Arrival, Name};
+use super::limits::{limits_of, ScimLimits};
 use super::read::{Problem, UserCall};
-use super::ScimError;
+use super::store_places::{InStore, Turn};
+use super::{not_configured, ScimError};
 use crate::config::UnknownAccountsRule;
+use crate::error::ApiError;
 use crate::operators::AdminIdentity;
 use crate::routes::{
     audit_platform, audit_taken_action, not_audited, platform_audit, Slack, REASON_ADMIN_ACTION,
@@ -89,17 +106,93 @@ pub(crate) fn records_digest(issuer: &str, external_id: &str) -> String {
     attenuo_core::digest::sha256_json(&arguments(issuer, external_id))
 }
 
-/// The accounts of the provider in force, for one call.
+/// The accounts of the provider in force, for one call. The groups ([`super::group_calls`]) are
+/// built on it.
 pub(crate) struct Accounts<'a> {
-    state: &'a AppState,
-    store: &'a dyn ConsoleAccountStore,
-    limits: &'a ScimLimits,
+    pub(super) state: &'a AppState,
+    pub(super) store: &'a dyn ConsoleAccountStore,
+    pub(super) limits: &'a ScimLimits,
     /// `unknown_accounts = "allow"`: a person without an account may sign in.
     unknown_may_sign_in: bool,
-    issuer: &'a str,
-    who: AdminIdentity,
-    bounds: AccountBounds,
-    now: OffsetDateTime,
+    pub(super) issuer: &'a str,
+    pub(super) who: AdminIdentity,
+    pub(super) bounds: AccountBounds,
+    pub(super) now: OffsetDateTime,
+    /// The place of the call among those inside the store. Without one this is no call of the
+    /// provider.
+    place: Cell<Option<InStore>>,
+    /// The records that wait until the call has left the store.
+    late: RefCell<VecDeque<LateRecord>>,
+    /// When the call arrived, for one that changes an account.
+    arrival: Option<Arc<Arrival>>,
+}
+
+/// A record that is written after the store calls.
+#[derive(Clone)]
+enum LateRecord {
+    /// A change that is made.
+    Done {
+        tool: &'static str,
+        reason: &'static str,
+        arguments: Value,
+        slack: Slack,
+    },
+    /// The second record of a change that was recorded and not made.
+    Denied {
+        tool: &'static str,
+        reason: &'static str,
+        arguments: Value,
+    },
+}
+
+/// Run `f`, which makes the store calls of one call of the provider, and then `answer`, which makes
+/// none. The call waits for its place in the store first, in the line of `turn`.
+pub(super) async fn in_store<T, R>(
+    state: &Arc<AppState>,
+    turn: Turn,
+    f: impl FnOnce(&Accounts<'_>) -> Result<T, ScimError> + Send + 'static,
+    answer: impl FnOnce(T) -> Result<R, ScimError> + Send + 'static,
+) -> Result<R, ScimError>
+where
+    R: Send + 'static,
+{
+    run(state, None, turn, f, answer).await
+}
+
+/// The same for a call that changes an account, and that has arrived at `arrival`.
+pub(super) async fn change_in_store<R>(
+    state: &Arc<AppState>,
+    arrival: Arc<Arrival>,
+    turn: Turn,
+    f: impl FnOnce(&Accounts<'_>) -> Result<R, ScimError> + Send + 'static,
+) -> Result<R, ScimError>
+where
+    R: Send + 'static,
+{
+    run(state, Some(arrival), turn, f, Ok).await
+}
+
+async fn run<T, R>(
+    state: &Arc<AppState>,
+    arrival: Option<Arc<Arrival>>,
+    turn: Turn,
+    f: impl FnOnce(&Accounts<'_>) -> Result<T, ScimError> + Send + 'static,
+    answer: impl FnOnce(T) -> Result<R, ScimError> + Send + 'static,
+) -> Result<R, ScimError>
+where
+    R: Send + 'static,
+{
+    let place = limits_of(state)?.store_places.enter(turn).await;
+    state
+        .blocking(move |state| {
+            let mut accounts = Accounts::of(state).ok_or_else(not_configured)?;
+            accounts.arrival = arrival;
+            accounts.place.set(Some(place));
+            let done = f(&accounts);
+            accounts.leave_store();
+            answer(done?)
+        })
+        .await
 }
 
 impl<'a> Accounts<'a> {
@@ -121,7 +214,43 @@ impl<'a> Accounts<'a> {
                 max_members: section.max_members,
             },
             now: state.now(),
+            place: Cell::new(None),
+            late: RefCell::default(),
+            arrival: None,
         })
+    }
+
+    /// The last store call was made: give the place up, and write the records that waited.
+    fn leave_store(&self) {
+        drop(self.place.take());
+        #[cfg(test)]
+        if !self.late.borrow().is_empty() {
+            self.limits.run_hook(super::limits::Step::LateRecords);
+        }
+        loop {
+            // One at a time, so that a panic leaves the others to `drop`.
+            let next = self.late.borrow_mut().pop_front();
+            let Some(record) = next else { return };
+            self.write(record);
+        }
+    }
+
+    /// The call says that the person of `row` may not sign in, and is about to ask the store for it:
+    /// no call that arrived before it may undo that. `id` is the one that the call names.
+    fn takes_access(&self, id: &str, row: Option<&ConsoleAccount>) {
+        if let Some(arrival) = &self.arrival {
+            arrival.takes_access(&[Name::Id(id)]);
+            if let Some(row) = row {
+                arrival.takes_access(&names_of(row));
+            }
+        }
+    }
+
+    /// The refusal of a call that gives access to the account with one of `names`, when one that
+    /// arrived later took access away from it. It has to look at the account first.
+    fn overtaken(&self, names: &[Name<'_>]) -> Option<ScimError> {
+        let arrival = self.arrival.as_ref()?;
+        arrival.is_overtaken(names).then(changed_meanwhile)
     }
 
     /// The issuer whose accounts these are.
@@ -153,18 +282,33 @@ impl<'a> Accounts<'a> {
         let mut why_not = refused.or_else(|| call.problems.first().map(|p| of_problem(*p)));
         // Whether the person could sign in before this call, as far as is known.
         let mut could_sign_in = false;
+        let user_name = new.user_name.clone().unwrap_or_default();
+        let external_id = new.external_id.clone();
+        let mut names = vec![Name::ExternalId(&external_id), Name::User(&user_name)];
+        let deleted_id;
+        if let (false, Some(arrival)) = (new.active, &self.arrival) {
+            arrival.takes_access(&names);
+        }
         if why_not.is_none() {
+            #[cfg(test)]
+            self.limits.run_hook(super::limits::Step::Look);
             // The store answers the same; here it is known before a record is written.
             match self.look_before_create(&new.external_id, new.user_name.as_deref()) {
                 Ok(row) => {
                     could_sign_in = row.is_none() && self.unknown_may_sign_in;
-                    new.seen_last_change = Some(row.map_or(0, |deleted| deleted.last_change));
+                    new.seen_last_change = Some(row.as_ref().map_or(0, |a| a.last_change));
+                    deleted_id = row.map(|a| a.id);
+                    names.extend(deleted_id.as_deref().map(Name::Id));
+                    if new.active {
+                        why_not = self.overtaken(&names);
+                    }
                 }
                 Err(e) => why_not = Some(e),
             }
         }
         if why_not.is_none() {
-            why_not = self.record_first(CREATE_TOOL, &new.external_id).err();
+            let names = if new.active { &names[..] } else { &[] };
+            why_not = self.record_first(CREATE_TOOL, &new.external_id, names)?;
         }
         let recorded = why_not.is_none();
         new.refused = !recorded;
@@ -296,8 +440,13 @@ impl<'a> Accounts<'a> {
     ) -> Result<ConsoleAccount, ScimError> {
         let mut update = call.to_update(atomic);
         let mut why_not = refused.or_else(|| call.problems.first().map(|p| of_problem(*p)));
+        #[cfg(test)]
+        self.limits.run_hook(super::limits::Step::Look);
         // A block does not wait for this look, nor depend on it.
         let before = self.store.console_account(self.issuer, id);
+        if call.takes_away() {
+            self.takes_access(id, before.as_ref().ok().and_then(Option::as_ref));
+        }
         let mut recorded = None;
         if why_not.is_none() && update.active.last() == Some(&true) {
             match &before {
@@ -306,6 +455,10 @@ impl<'a> Accounts<'a> {
                 Ok(Some(account)) => match self.why_not_update(account, &update) {
                     Err(e) => why_not = Some(e.into()),
                     Ok(Some(e)) => why_not = Some(e),
+                    // Also for an account that is active: the later call can have failed.
+                    Ok(None) if self.overtaken(&names_of(account)).is_some() => {
+                        why_not = Some(changed_meanwhile());
+                    }
                     Ok(None) if account.usable() && !call.takes_away() => {
                         // It is active already. Without the word, this call cannot lift a block
                         // that another one sets meanwhile, for which there would be no record.
@@ -313,9 +466,10 @@ impl<'a> Accounts<'a> {
                     }
                     Ok(None) => {
                         update.seen_last_change = Some(account.last_change);
-                        match self.record_first(ACTIVATE_TOOL, &account.external_id) {
-                            Ok(()) => recorded = Some(account.external_id.clone()),
-                            Err(e) => why_not = Some(e),
+                        let names = names_of(account);
+                        match self.record_first(ACTIVATE_TOOL, &account.external_id, &names)? {
+                            None => recorded = Some(account.external_id.clone()),
+                            Some(e) => why_not = Some(e),
                         }
                     }
                 },
@@ -436,6 +590,7 @@ impl<'a> Accounts<'a> {
     /// 404 when no account has the id, or it is deleted already.
     pub(crate) fn delete(&self, id: &str) -> Result<(), ScimError> {
         let before = self.store.console_account(self.issuer, id);
+        self.takes_access(id, before.as_ref().ok().and_then(Option::as_ref));
         #[cfg(test)]
         self.limits.run_hook(super::limits::Step::Write);
         let deleted = self
@@ -466,15 +621,18 @@ impl<'a> Accounts<'a> {
     }
 
     /// The accounts now, for the metrics and the warning about a table that is nearly full. A
-    /// store fault leaves the last numbers.
+    /// store fault leaves the last numbers. A change of an account changes no number of the groups:
+    /// the memberships of a deleted account stay.
     pub(crate) fn count(&self) {
+        #[cfg(test)]
+        self.limits.run_hook(super::limits::Step::Changed);
         match self.store.console_count_accounts(self.issuer) {
             Ok(counts) => self.limits.counted(counts, std::time::Instant::now()),
             Err(e) => tracing::warn!(error = %e, "the console accounts could not be counted"),
         }
     }
 
-    fn unix(&self) -> i64 {
+    pub(super) fn unix(&self) -> i64 {
         self.now.unix_timestamp()
     }
 
@@ -493,14 +651,29 @@ impl<'a> Accounts<'a> {
 
     // Records.
 
-    /// The record of a change that gives access, before it is made. When the log cannot say
-    /// whether it has the record, a second one says that the change was not made.
-    fn record_first(&self, tool: &str, external_id: &str) -> Result<(), ScimError> {
-        self.state
-            .leadership
-            .may_change()
-            .map_err(ScimError::from)?;
-        audit_platform(
+    /// The record of a change that gives access, before it is made; why there is none. When the log
+    /// cannot say whether it has the record, a second one says that the change was not made.
+    ///
+    /// The call is not inside the store meanwhile: a signer can be slow, and a call that takes access
+    /// away must not wait for it. When one that arrived later took access away from one of `names`
+    /// meanwhile, the change is not made either.
+    ///
+    /// # Errors
+    ///
+    /// The call finds no place in the store again. Then it ends here, with nothing changed.
+    fn record_first(
+        &self,
+        tool: &'static str,
+        external_id: &str,
+        names: &[Name<'_>],
+    ) -> Result<Option<ScimError>, ScimError> {
+        if let Err(e) = self.state.leadership.may_change() {
+            return Ok(Some(e.into()));
+        }
+        let out = self.place.take().map(InStore::step_out);
+        #[cfg(test)]
+        self.limits.run_hook(super::limits::Step::FirstRecord);
+        let written = audit_platform(
             self.state,
             &self.who,
             tool,
@@ -509,42 +682,53 @@ impl<'a> Accounts<'a> {
             Vec::new(),
             arguments(self.issuer, external_id),
             self.now,
-        )
-        .map(|_| ())
-        .map_err(|e| {
-            if e.stable_code() == "audit_outcome_unknown" {
-                self.deny(tool, NOT_APPLIED, external_id);
+        );
+        let may_have_it = match &written {
+            Ok(_) => true,
+            Err(e) => e.stable_code() == "audit_outcome_unknown",
+        };
+        if let Some(out) = out {
+            match out.come_back(self.state.limits.request_timeout()) {
+                Some(place) => self.place.set(Some(place)),
+                None => {
+                    if may_have_it {
+                        self.deny(tool, NOT_APPLIED, external_id);
+                    }
+                    return Err(ScimError::from(
+                        ApiError::new(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "temporarily_unavailable",
+                            "too many other calls are in progress; retry later",
+                        )
+                        .with_retry_after(1),
+                    ));
+                }
             }
-            let refusal = not_audited(tool, &e);
-            ScimError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                None,
-                format!("{}: {}", refusal.stable_code(), refusal.detail),
-            )
-        })
+        }
+        let why_not = match written {
+            Ok(_) => self.overtaken(names),
+            Err(e) => {
+                let refusal = not_audited(tool, &e);
+                Some(ScimError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    None,
+                    format!("{}: {}", refusal.stable_code(), refusal.detail),
+                ))
+            }
+        };
+        if why_not.is_some() && may_have_it {
+            self.deny(tool, NOT_APPLIED, external_id);
+        }
+        Ok(why_not)
     }
 
     /// The second record of a change that was recorded and then not made, best effort.
-    fn deny(&self, tool: &str, reason: &str, external_id: &str) {
-        let written = audit_platform(
-            self.state,
-            &self.who,
+    fn deny(&self, tool: &'static str, reason: &'static str, external_id: &str) {
+        self.record(LateRecord::Denied {
             tool,
-            Decision::Deny,
             reason,
-            Vec::new(),
-            arguments(self.issuer, external_id),
-            self.now,
-        );
-        if let Err(e) = written {
-            tracing::error!(
-                tool,
-                reason,
-                error = ?e.detail,
-                "the log holds, or may hold, a record of a change of a console account that was \
-                 not made, or may not have been, and the record that says so could not be written"
-            );
-        }
+            arguments: arguments(self.issuer, external_id),
+        });
     }
 
     /// The record of access that was taken away. The change stands when it cannot be written. It
@@ -559,24 +743,88 @@ impl<'a> Accounts<'a> {
         could_sign_in: bool,
     ) {
         let slack = if could_sign_in { Slack::Use } else { Slack::No };
-        let arguments = arguments(self.issuer, external_id);
-        match platform_audit(self.state) {
-            Ok(audit) => {
-                audit_taken_action(
+        self.record_done(tool, reason, arguments(self.issuer, external_id), slack);
+    }
+
+    /// The record of a change that is made already.
+    pub(super) fn record_done(
+        &self,
+        tool: &'static str,
+        reason: &'static str,
+        arguments: Value,
+        slack: Slack,
+    ) {
+        self.record(LateRecord::Done {
+            tool,
+            reason,
+            arguments,
+            slack,
+        });
+    }
+
+    /// Write `record` once the call has left the store: at once when it is not inside.
+    fn record(&self, record: LateRecord) {
+        let place = self.place.take();
+        if place.is_none() {
+            return self.write(record);
+        }
+        self.place.set(place);
+        self.late.borrow_mut().push_back(record);
+    }
+
+    fn write(&self, record: LateRecord) {
+        #[cfg(test)]
+        self.limits.run_hook(super::limits::Step::LateRecord);
+        match record {
+            LateRecord::Done {
+                tool,
+                reason,
+                arguments,
+                slack,
+            } => match platform_audit(self.state) {
+                Ok(audit) => {
+                    audit_taken_action(
+                        self.state,
+                        &audit,
+                        &self.who,
+                        tool,
+                        reason,
+                        Vec::new(),
+                        arguments,
+                        self.now,
+                        slack,
+                    );
+                }
+                Err(e) => {
+                    let e = AuditError::Storage(e.detail);
+                    crate::routes::log_unaudited(self.state, &self.who, tool, &arguments, "", &e);
+                }
+            },
+            LateRecord::Denied {
+                tool,
+                reason,
+                arguments,
+            } => {
+                let written = audit_platform(
                     self.state,
-                    &audit,
                     &self.who,
                     tool,
+                    Decision::Deny,
                     reason,
                     Vec::new(),
                     arguments,
                     self.now,
-                    slack,
                 );
-            }
-            Err(e) => {
-                let e = AuditError::Storage(e.detail);
-                crate::routes::log_unaudited(self.state, &self.who, tool, &arguments, "", &e);
+                if let Err(e) = written {
+                    tracing::error!(
+                        tool,
+                        reason,
+                        error = ?e.detail,
+                        "the log holds, or may hold, a record of a change of a console account that \
+                         was not made, or may not have been, and the record that says so could not \
+                         be written"
+                    );
+                }
             }
         }
     }
@@ -693,7 +941,7 @@ impl<'a> Accounts<'a> {
     }
 
     /// Tests: a step before the look after a fault.
-    fn second_look(&self) {
+    pub(super) fn second_look(&self) {
         #[cfg(test)]
         self.limits.run_hook(super::limits::Step::SecondLook);
     }
@@ -710,6 +958,35 @@ impl<'a> Accounts<'a> {
         self.limits.metrics.sessions_ended(sessions);
         self.count();
     }
+}
+
+/// A panic between a change and its record leaves the record here. The place is free first, as ever.
+/// When writing it panics too, the error log has it, and the count of the actions without a record.
+impl Drop for Accounts<'_> {
+    fn drop(&mut self) {
+        drop(self.place.take());
+        for record in self.late.take() {
+            let (LateRecord::Done {
+                tool, arguments, ..
+            }
+            | LateRecord::Denied {
+                tool, arguments, ..
+            }) = record.clone();
+            if catch_unwind(AssertUnwindSafe(|| self.write(record))).is_err() {
+                let e = AuditError::Storage("a panic stopped the write of the record".into());
+                crate::routes::log_unaudited(self.state, &self.who, tool, &arguments, "", &e);
+            }
+        }
+    }
+}
+
+/// Everything that names an account.
+fn names_of(account: &ConsoleAccount) -> [Name<'_>; 3] {
+    [
+        Name::Id(&account.id),
+        Name::ExternalId(&account.external_id),
+        Name::User(&account.user_name),
+    ]
 }
 
 /// Whether a write came between `before` and `now`: each one that signs the person out raises

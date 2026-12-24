@@ -1,5 +1,5 @@
 //! JSON as [`super::read`] needs it: with every member of an object, and with what is not read
-//! skipped. Pure.
+//! skipped. Pure. [`super::fold`] reads the body of a group with the same [`Rest`].
 //!
 //! A map of `serde_json` keeps one of two members with one name and drops the other in silence. And
 //! its reader refuses a whole body for a number that no type holds, a text that is cut inside a
@@ -13,8 +13,9 @@
 //! special name in it becomes the JSON that is written in a text behind that name.
 
 use std::cell::Cell;
+use std::fmt;
 
-use serde::de::IgnoredAny;
+use serde::de::{Deserializer as _, Error, IgnoredAny, Visitor};
 
 use super::names::{named, Kept, Named};
 
@@ -32,17 +33,15 @@ pub(crate) enum Json {
     Skipped,
 }
 
-/// How many lists and objects inside each other are read outside a value of `active`. With more,
-/// the body is not read. `serde_json` has the same bound for what it reads into a type.
-const LEVELS: u8 = 127;
+/// How many lists and objects inside each other are read outside a value of `active`.
+/// `serde_json` has the same bound for what it reads into a type. The body of a user with more is
+/// not read. In the body of a group, what is deeper is skipped ([`super::fold`]).
+pub(super) const LEVELS: u8 = 127;
 
 /// `body` as the value of `place`; `None` when it is not one JSON value, or holds a text that has
 /// to be readable and is not: a name, or one in [`Place::Plain`].
 pub(crate) fn json(place: Place<'_>, body: &[u8]) -> Option<Json> {
-    // This checks neither the range of a number nor that a text can be read. It keeps what is open
-    // in a list of its own, not on the stack.
-    serde_json::from_slice::<IgnoredAny>(body).ok()?;
-    Rest(body).value(place, LEVELS)
+    Rest::of(body)?.value(place, LEVELS)
 }
 
 /// How the `value` of each operation of a `PATCH` is read, in the order of the body.
@@ -129,13 +128,13 @@ impl Place<'_> {
             Self::Patch(values) if name.eq_ignore_ascii_case("operations") => {
                 Self::Operations(values)
             }
-            Self::User | Self::Users | Self::Patch(_) => match named(name) {
+            Self::User | Self::Users | Self::Patch(_) => match named::<Kept>(name) {
                 Named::Kept(Kept::Active) | Named::Unread(Kept::Active) => {
                     Self::Active(ACTIVE_LEVELS)
                 }
                 Named::Kept(_) => Self::Plain,
-                Named::User => Self::Users,
-                Named::UnreadUser => Self::REFUSED_USER,
+                Named::Whole => Self::Users,
+                Named::UnreadWhole => Self::REFUSED_USER,
                 Named::Schemas => Self::Plains,
                 Named::Unread(_) | Named::ReadOnly | Named::Other => Self::Skipped,
             },
@@ -149,19 +148,19 @@ impl Place<'_> {
                 } else {
                     // Attributes of the user beside the `value` are refused, and read only for a
                     // `false`.
-                    match named(name) {
+                    match named::<Kept>(name) {
                         Named::Kept(Kept::Active) | Named::Unread(Kept::Active) => {
                             Self::Active(ACTIVE_LEVELS)
                         }
-                        Named::User | Named::UnreadUser => Self::REFUSED_USER,
+                        Named::Whole | Named::UnreadWhole => Self::REFUSED_USER,
                         _ => Self::Skipped,
                     }
                 }
             }
             Self::Active(levels) => {
                 let levels = levels.saturating_sub(1);
-                match named(name) {
-                    Named::User | Named::UnreadUser => Self::Active(levels),
+                match named::<Kept>(name) {
+                    Named::Whole | Named::UnreadWhole => Self::Active(levels),
                     Named::Kept(Kept::Active) | Named::Unread(Kept::Active) => {
                         Self::Active(levels.min(ACTIVE_LEVELS))
                     }
@@ -174,18 +173,31 @@ impl Place<'_> {
     }
 }
 
-/// What is not read yet of a text that is JSON, which it does not check.
-struct Rest<'b>(&'b [u8]);
+/// What is not read yet of a text that is JSON. A value that nobody looks at is only skipped, so
+/// nothing in it can make the body one that is not read. Copying it is cheap: the copy reads the same
+/// text again.
+#[derive(Clone, Copy)]
+pub(super) struct Rest<'b>(&'b [u8]);
 
 impl<'b> Rest<'b> {
+    /// All of `body`; `None` when it is not one JSON value.
+    pub(super) fn of(body: &'b [u8]) -> Option<Self> {
+        // Some clients write a byte order mark. RFC 8259 section 8.1 lets a reader ignore it.
+        let body = body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(body);
+        // This checks neither the range of a number nor that a text can be read. It keeps what is
+        // open in a list of its own, not on the stack.
+        serde_json::from_slice::<IgnoredAny>(body).ok()?;
+        Some(Self(body))
+    }
+
     /// The next byte that is no space. It is not taken.
-    fn peek(&mut self) -> Option<u8> {
+    pub(super) fn peek(&mut self) -> Option<u8> {
         self.0 = self.0.trim_ascii_start();
         self.0.first().copied()
     }
 
     /// Takes `byte` when it is the next one that is no space.
-    fn take(&mut self, byte: u8) -> bool {
+    pub(super) fn take(&mut self, byte: u8) -> bool {
         let next = self.peek() == Some(byte);
         if next {
             self.0 = &self.0[1..];
@@ -194,7 +206,7 @@ impl<'b> Rest<'b> {
     }
 
     /// Takes the next value or name whole, of any depth, without recursion.
-    fn raw(&mut self) -> Option<&'b [u8]> {
+    pub(super) fn raw(&mut self) -> Option<&'b [u8]> {
         let len = match self.peek()? {
             b'"' => text_len(self.0),
             b'[' | b'{' => {
@@ -313,9 +325,28 @@ fn text_len(json: &[u8]) -> usize {
         .map_or(json.len(), |at| at + 2)
 }
 
-/// A text of JSON; `None` when it cannot be read: half of a surrogate pair, or no UTF-8.
+/// What `read` makes of a text of JSON, which is not copied for it; `None` when the text cannot be read:
+/// half of a surrogate pair, or no UTF-8.
+pub(super) fn with_text<R>(raw: &[u8], read: impl FnOnce(&str) -> R) -> Option<R> {
+    struct Text<F>(F);
+    impl<R, F: FnOnce(&str) -> R> Visitor<'_> for Text<F> {
+        type Value = R;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a text")
+        }
+
+        fn visit_str<E: Error>(self, text: &str) -> Result<R, E> {
+            Ok((self.0)(text))
+        }
+    }
+    let mut d = serde_json::Deserializer::from_slice(raw);
+    d.deserialize_str(Text(read)).ok()
+}
+
+/// A text of JSON as a value of its own.
 fn text(raw: &[u8]) -> Option<String> {
-    serde_json::from_slice(raw).ok()
+    with_text(raw, str::to_owned)
 }
 
 /// Every value of the member `name` (in lower case), in any case.

@@ -12,14 +12,16 @@
 //! These are platform rows: every case calls the unscoped store (`db.raw`), the same on the
 //! second run for another tenant. The concurrent cases start their threads on a barrier.
 
+use std::collections::BTreeMap;
 use std::sync::Barrier;
 
 use attenuo_audit::{
     is_storable_account_text, AccountBounds, AccountCounts, AccountCreate, AccountProblem,
     AccountRule, AccountState, AccountUpdate, AccountUpdated, ConsoleAccount, ConsoleAccountStore,
     ConsoleGroup, ConsoleLimits, ConsoleLogin, ConsoleRevoke, ConsoleSession, ConsoleSessionStore,
-    GroupChange, GroupChanged, GroupCreate, GroupProblem, JoinSettings, MemberOp, NewAccount,
-    NewGroup, SessionPut, StepUp, StepUpRequest, UnknownAccounts, MAX_ACCOUNT_TEXT_BYTES,
+    GroupChange, GroupChanged, GroupCounts, GroupCreate, GroupProblem, JoinSettings, MemberOp,
+    NewAccount, NewGroup, SessionPut, StepUp, StepUpRequest, UnknownAccounts,
+    MAX_ACCOUNT_TEXT_BYTES,
 };
 use serde_json::Map;
 
@@ -498,9 +500,9 @@ pub fn a_deleted_account_stays_blocked_until_it_is_created_again(f: &dyn Factory
     assert_eq!(members(&db, &g.id), ["bob"], "{name}: not shown");
     assert_eq!(
         accounts(&db)
-            .console_groups_of_account(ISSUER, &ann.id)
+            .console_groups_of_accounts(ISSUER, std::slice::from_ref(&ann.id))
             .unwrap(),
-        [],
+        BTreeMap::new(),
         "{name}"
     );
     assert_eq!(
@@ -1186,10 +1188,17 @@ pub fn a_text_that_cannot_be_stored_finds_nothing(f: &dyn Factory) {
             "{what}"
         );
         assert_eq!(
-            db.console_groups_of_account(ISSUER, bad).unwrap(),
-            [],
+            db.console_groups_of_accounts(ISSUER, &[bad.into()])
+                .unwrap(),
+            BTreeMap::new(),
             "{what}"
         );
+        assert_eq!(
+            db.console_group_sizes(ISSUER, &[bad.into()]).unwrap(),
+            BTreeMap::new(),
+            "{what}"
+        );
+        assert_eq!(db.console_group_row(ISSUER, bad).unwrap(), None, "{what}");
         assert_eq!(
             db.console_update_account(ISSUER, bad, &active(false), &BOUNDS, NOW)
                 .unwrap(),
@@ -1842,8 +1851,8 @@ pub fn a_change_of_a_group_ends_the_sessions_of_whoever_is_taken_out(f: &dyn Fac
     assert_eq!(members(&db, &g.id), ["ann", "bob", "cat", "dan"], "{name}");
     assert_eq!(
         accounts(&db)
-            .console_groups_of_account(ISSUER, &all[3].id)
-            .unwrap()
+            .console_groups_of_accounts(ISSUER, &[all[3].id.clone()])
+            .unwrap()[&all[3].id]
             .len(),
         1,
         "{name}"
@@ -1910,9 +1919,9 @@ pub fn a_change_of_a_group_ends_the_sessions_of_whoever_is_taken_out(f: &dyn Fac
     assert_eq!(accounts(&db).console_group(ISSUER, &g.id).unwrap(), None);
     assert_eq!(
         accounts(&db)
-            .console_groups_of_account(ISSUER, &all[0].id)
+            .console_groups_of_accounts(ISSUER, &[all[0].id.clone()])
             .unwrap(),
-        [],
+        BTreeMap::new(),
         "{name}"
     );
     assert_eq!(
@@ -3270,18 +3279,130 @@ pub fn lists_are_paged_in_one_order(f: &dyn Factory) {
     assert_eq!((p.rows, p.total), (want[1..].to_vec(), 3), "{name}");
     let p = accounts.console_list_groups(OTHER_ISSUER, 0, 5).unwrap();
     assert_eq!((p.rows.len(), p.total), (0, 0), "{name}");
+    let of = [made[0].id.clone()];
     assert_eq!(
-        accounts
-            .console_groups_of_account(ISSUER, &made[0].id)
-            .unwrap(),
-        want,
+        accounts.console_groups_of_accounts(ISSUER, &of).unwrap(),
+        BTreeMap::from([(made[0].id.clone(), want)]),
         "{name}"
     );
     assert_eq!(
         accounts
-            .console_groups_of_account(OTHER_ISSUER, &made[0].id)
+            .console_groups_of_accounts(OTHER_ISSUER, &of)
             .unwrap(),
-        [],
+        BTreeMap::new(),
+        "{name}"
+    );
+}
+
+/// What a list for an admin needs beside the rows: the groups of several accounts, how many
+/// members each group shows, and how full the tables are. A deleted account keeps its memberships.
+/// They count for the cap, and are not shown.
+pub fn groups_and_members_are_counted_and_listed_for_many(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let store = accounts(&db);
+    let counted = |groups, members| GroupCounts { groups, members };
+    assert_eq!(
+        store.console_count_groups(ISSUER).unwrap(),
+        counted(0, 0),
+        "{name}"
+    );
+    let all = people(&db, &["ann", "bob", "cat"]);
+    let (ann, bob, cat) = (&all[0], &all[1], &all[2]);
+    let one = group(&db, "one", &[ann, bob]);
+    let two = group(&db, "two", &[ann]);
+    let none = group(&db, "none", &[]);
+    let account_ids = ids(&[ann, bob, cat]);
+    let group_ids = [one.id.clone(), two.id.clone(), none.id.clone()];
+    let names = |of: &str| {
+        let found = store
+            .console_groups_of_accounts(ISSUER, &account_ids)
+            .unwrap();
+        let mut names: Vec<String> = found
+            .get(of)
+            .into_iter()
+            .flatten()
+            .map(|g| g.display_name.clone())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(names(&ann.id), ["one", "two"], "{name}");
+    assert_eq!(names(&bob.id), ["one"], "{name}");
+    let found = store
+        .console_groups_of_accounts(ISSUER, &account_ids)
+        .unwrap();
+    assert!(!found.contains_key(&cat.id), "{name}: in no group");
+    assert_eq!(
+        store.console_group_sizes(ISSUER, &group_ids).unwrap(),
+        BTreeMap::from([(one.id.clone(), 2), (two.id.clone(), 1)]),
+        "{name}"
+    );
+    assert_eq!(
+        store.console_group_sizes(ISSUER, &group_ids[1..]).unwrap(),
+        BTreeMap::from([(two.id.clone(), 1)]),
+        "{name}: only those asked for"
+    );
+    assert_eq!(
+        store.console_count_groups(ISSUER).unwrap(),
+        counted(3, 3),
+        "{name}"
+    );
+    // Without its members, and as `console_group` has it.
+    assert_eq!(
+        store.console_group_row(ISSUER, &one.id).unwrap(),
+        store
+            .console_group(ISSUER, &one.id)
+            .unwrap()
+            .map(|g| g.group),
+        "{name}"
+    );
+    assert_eq!(store.console_group_row(ISSUER, &ann.id).unwrap(), None);
+
+    // Deleted: not shown, and kept.
+    store
+        .console_delete_account(ISSUER, &ann.id, &BOUNDS, NOW)
+        .unwrap()
+        .unwrap();
+    assert_eq!(names(&ann.id), [""; 0], "{name}");
+    assert_eq!(names(&bob.id), ["one"], "{name}");
+    assert_eq!(
+        store.console_group_sizes(ISSUER, &group_ids).unwrap(),
+        BTreeMap::from([(one.id.clone(), 1)]),
+        "{name}"
+    );
+    assert_eq!(
+        store.console_count_groups(ISSUER).unwrap(),
+        counted(3, 3),
+        "{name}"
+    );
+
+    // Another issuer has none of it.
+    assert_eq!(
+        store.console_count_groups(OTHER_ISSUER).unwrap(),
+        counted(0, 0),
+        "{name}"
+    );
+    assert_eq!(
+        store.console_group_sizes(OTHER_ISSUER, &group_ids).unwrap(),
+        BTreeMap::new(),
+        "{name}"
+    );
+    assert_eq!(
+        store
+            .console_groups_of_accounts(OTHER_ISSUER, &account_ids)
+            .unwrap(),
+        BTreeMap::new(),
+        "{name}"
+    );
+    assert_eq!(
+        store.console_group_row(OTHER_ISSUER, &one.id).unwrap(),
+        None,
+        "{name}"
+    );
+    assert_eq!(
+        store.console_group_sizes(ISSUER, &[]).unwrap(),
+        BTreeMap::new(),
         "{name}"
     );
 }
