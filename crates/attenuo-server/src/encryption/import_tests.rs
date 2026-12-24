@@ -305,8 +305,8 @@ impl Encrypted {
 /// Two processes one after the other, each with a data key of its own: records and values
 /// sealed under both, one index key, the first data key retired, and a spare nobody used. The
 /// log is pruned past the record that encryption was turned on and the first key records, so
-/// the retained ones are those the prune wrote again. The key file has another path from the second process on, as after a move of it, so
-/// the rows name two references of one KEK.
+/// the retained ones are those the prune wrote again. The key file has another path from the
+/// second process on, as after a move of it, so the rows name two references of one KEK.
 fn encrypted_store(dir: &Path) -> Encrypted {
     let (path, key) = (dir.join("source.sqlite"), dir.join("kek"));
     let moved = dir.join("moved-kek");

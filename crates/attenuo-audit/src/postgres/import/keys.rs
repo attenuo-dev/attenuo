@@ -282,8 +282,9 @@ fn finished(source: &Source) -> Result<(), ImportError> {
         Ok(EncryptionState::Enabled | EncryptionState::NotEnabled) => Ok(()),
         Ok(EncryptionState::Unfinished) => Err(refuse(
             "encryption_unfinished",
-            "turning encryption on for this file began and did not end. Run `attenuo store enable-encryption` on it again, which \
-             finishes the step, then import it",
+            "turning encryption on for this file began and did not end. Run \
+             `attenuo store enable-encryption` on it again, which finishes the step, then import \
+             it",
         )),
         Err(e @ (AuditError::Storage(_) | AuditError::Sealing { .. })) => Err(refuse(
             "bad_value",

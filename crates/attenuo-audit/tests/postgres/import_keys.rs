@@ -395,6 +395,11 @@ fn a_store_that_was_not_enabled_to_the_end_is_refused() {
     checkpoint_wal(&lone);
     let why = refused(from(&lone), "bad_value");
     assert!(why.contains("is not 32 bytes in lower-case hex"), "{why}");
+    // A clear key that is none, in a file that has only a forget marker of the encryption.
+    let sql = "INSERT INTO encryption_forget (tenant, generation) VALUES ('gone', 1);
+               UPDATE budget_meta SET value = 'x' WHERE key = 'user_key'";
+    let why = refused(from(&changed(&clear, "no-key.db", sql)), "bad_value");
+    assert!(why.contains("\"user_key\" is not 32 bytes"), "{why}");
     // A file with the keys, first below the version of sealed records, then at it with no record
     // of the step.
     let sql = "INSERT INTO encryption_forget (tenant, generation) VALUES ('gone', 1)";

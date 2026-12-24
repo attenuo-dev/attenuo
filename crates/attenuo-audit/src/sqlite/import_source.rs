@@ -955,7 +955,7 @@ impl Source {
                 if !is_clear_key(v) {
                     return Err(not_a_key(k));
                 }
-            } else if stored.len() == HMAC_KEYS.len() {
+            } else if keys.len() == HMAC_KEYS.len() {
                 // The values are held until all three are there, and no more than three.
                 return Err(not_the_three());
             } else {

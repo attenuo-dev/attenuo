@@ -883,7 +883,7 @@ A store tenancy was turned on for holds records of the second record format, whi
 
 The keys are asked for one after another, with at most 10 seconds for each and at most 10 minutes, and 100 ms more per key, for all of them. Before the first one, a line on stderr says how many keys there are and how long the check can take. The target is not connected to yet, so the command can be stopped then. The file stays locked until the import ends: no server can start on it, and every read is of the state the import started with.
 
-The import also reads each entry and value that can be sealed, without opening it, and refuses (`bad_value`) what a server would refuse whatever its keys are: a damaged envelope, a clear value where every value of the tenant is sealed, keys of the run limits that are not all sealed or all clear, a tag column that does not fit the value beside it, and an audit entry that has the tool of a key record and is none. The refusals about keys, each naming the key's id and its tenant where it is about one key:
+The import also reads each entry and value that can be sealed, without opening it, and refuses (`bad_value`) what a server would refuse whatever its keys are: a damaged envelope, a clear value where every value of the tenant is sealed, keys of the run limits that are not all sealed or all clear, or that are clear although the file says that encryption was turned on for it, encryption keys in a file with no record of that, a tag column that does not fit the value beside it, and an audit entry that has the tool of a key record and is none. The refusals about keys, each naming the key's id and its tenant where it is about one key:
 
 | Code | What it means |
 |---|---|
