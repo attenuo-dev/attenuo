@@ -405,7 +405,7 @@ fn a_key_that_is_not_read_says_whether_it_may_be_later() {
     crate::cloud::gcp::testing::use_metadata_server(&c.endpoint, &c.endpoint);
     c.timeout_ms = 100;
     c.max_attempts = 1;
-    let late = connect(&c, None).err().expect("no answer");
+    let late = connect(&c, None).expect_err("no answer");
     let text = format!("{late:#}");
     assert!(
         text.starts_with("[issuer.gcp_kms] reading the public keys of projects/p-1/"),
@@ -414,6 +414,6 @@ fn a_key_that_is_not_read_says_whether_it_may_be_later() {
     assert_eq!(late.chain().count(), 1, "{late:?}");
     assert!(crate::external_signer::may_pass(&late), "{text}");
     c.timeout_ms = 0;
-    let refused = connect(&c, None).err().expect("refused");
+    let refused = connect(&c, None).expect_err("refused");
     assert!(!crate::external_signer::may_pass(&refused), "{refused:#}");
 }
