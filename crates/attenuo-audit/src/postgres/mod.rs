@@ -202,7 +202,9 @@ pub use cluster::{
     ClockSkew, Fence, FenceScope, LeaderConfig, LeaderLease, LeaderRole, ReconnectCheck,
     DEFAULT_MAX_CLOCK_SKEW, MAX_LEADER_TTL,
 };
-pub use deliveries::{Delivery, DeliveryKind, DELIVERY_CONTEXT, DELIVERY_SCAN_MAX};
+pub use deliveries::{
+    Delivery, DeliveryKind, CHAINS_PER_READ, DELIVERY_CONTEXT, DELIVERY_SCAN_MAX,
+};
 pub use enable::enable_tenancy;
 #[cfg(any(test, feature = "testing"))]
 pub use enable::{enable_tenancy_between_for_tests, migrate_lock_id_for_tests};
@@ -223,6 +225,9 @@ pub use nodes::{
 pub use plain::{MIN_SCRAM_ITERATIONS, NOT_SCRAM, WEAK_SCRAM};
 #[cfg(any(test, feature = "testing"))]
 pub use pool::helper_thread_runs;
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub use pool::statements_of_this_thread;
 use pool::{db_error, Deadline, Manage, PgConn, Pool};
 pub use pool::{on_blocking_thread, DeadlineMissed, PoolExhausted, ServerError};
 pub use recorded::ClusterChange;
