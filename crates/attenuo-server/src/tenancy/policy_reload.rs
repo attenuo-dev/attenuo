@@ -24,6 +24,13 @@
 //! entry, state or decisions change, nor the default tenant's. A reload that is refused changes
 //! nothing and keeps the old spec, and so the old engine.
 //!
+//! **Its log.** The tenant's admin may send it as often as `[limits] tenant_reloads_per_minute`
+//! allows, and the log is the platform's. So the load and the build of the engine log nothing,
+//! and the warnings of the policies, the `[[idps]]`, the `[[upstreams]]` and the
+//! `[[token_brokers]]` are logged once, with the tenant's name, when the reload has put another
+//! policy file in force ([`log_put_in_force`]). A reload that changes nothing or is refused
+//! logs none of them. The answer has the policy warnings each time.
+//!
 //! **Its size.** The policy file is bounded by the tenant's `max_policy_bytes` before any file
 //! is read whole: found by the path rule, opened once without following a link at its last
 //! component and without blocking, checked to be the file at the resolved path (else `409
@@ -361,23 +368,24 @@ async fn reload_policies(
                 .check(&t.load_context(now, guard.clone()))
                 .map_err(Some)?;
             let spec = loaded.spec;
-            let engine = crate::tenancy::files::with_checked(loaded.files, || {
+            let (engine, config) = crate::tenancy::files::with_checked(loaded.files, || {
                 let c = crate::tenancy::runtime::tenant_config(t.platform(), &spec)?;
                 let bounds = PolicyBounds {
                     max_bytes: Some(spec.caps.max_policy_bytes),
                     guard,
                     reserve_platform_ids: true,
                 };
-                crate::state::build_engine_for(&c, i.as_str(), &bounds).map(|(e, _)| e)
+                let inputs = crate::state::PolicyInputs::read(&c, i.as_str(), &bounds)?;
+                inputs.build().map(|(engine, _)| (engine, c))
             })
             .map_err(|e| Some(format!("tenant `{i}`: {e:#}")))?;
-            Ok::<_, Option<String>>((spec, engine))
+            Ok::<_, Option<String>>((spec, engine, config))
         };
         // Here, where the load ends: it goes on when nobody waits for the answer any more.
         load().inspect_err(|_| t.policy_checks.forget(i.as_str()))
     })
     .await;
-    let (spec, engine) = match loaded {
+    let (spec, engine, config) = match loaded {
         Ok(ok) => ok,
         // `tenant.toml` is not the one compared above: say only that.
         Err(None) => {
@@ -462,6 +470,7 @@ async fn reload_policies(
     let digest = spec.digest.clone();
     let name = tenant.to_owned();
     let record_tenant = id.clone();
+    let sha = new_sha.clone();
     let audit_id = state
         .blocking(move |s| {
             let _reloading = reloading;
@@ -508,6 +517,8 @@ async fn reload_policies(
                 // from every change of the entries, as at a tenants reload.
                 crate::tenancy::forget_unserved(s);
                 crate::cluster_status::record_in_force_now(s);
+                // Here, where it came in force: also when the client has gone away.
+                log_put_in_force(&name, &config, &engine, sha.as_deref());
             }
             Ok::<_, ApiError>(audit_id)
         })
@@ -523,6 +534,23 @@ async fn reload_policies(
         "changed": changed,
         "audit_id": audit_id,
     }))
+}
+
+/// Log what the quiet load of this reload did not: the warnings of what it built from
+/// `config`, the platform's config with the sections of `tenant` in place, and `engine`, whose
+/// policy file has the SHA-256 `sha256`. The warnings of the client entries and of the console
+/// roles are not among them: a policy reload changes neither, and a start and a tenants reload
+/// log them.
+fn log_put_in_force(
+    tenant: &str,
+    config: &crate::config::Config,
+    engine: &attenuo_policy::PolicyEngine,
+    sha256: Option<&str>,
+) {
+    crate::state::log_policies(tenant, &config.policy, engine, sha256);
+    crate::idp::log_warnings(tenant, &config.idps);
+    config.log_upstream_warnings(tenant);
+    config.log_unused_brokers(Some(tenant));
 }
 
 /// Run `read`, the next of `reads`, a read of the files of the tenant `id`, on the blocking pool

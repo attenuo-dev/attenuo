@@ -2684,7 +2684,7 @@ pub(crate) fn build_engine_for(
     tenant: &str,
     bounds: &PolicyBounds,
 ) -> anyhow::Result<(PolicyEngine, Option<String>)> {
-    PolicyInputs::read(config, tenant, bounds)?.build()
+    PolicyInputs::read(config, tenant, bounds)?.build_and_log()
 }
 
 /// Everything the build of a policy engine reads. [`PolicyInputs::build`] has nothing else to
@@ -2802,7 +2802,22 @@ impl PolicyInputs {
         Some(h.finalize().into())
     }
 
-    /// Build the engine, with the SHA-256 of the policy text.
+    /// [`build`](Self::build), and log what is loaded and its warnings.
+    ///
+    /// # Errors
+    ///
+    /// As [`build`](Self::build).
+    pub(crate) fn build_and_log(self) -> anyhow::Result<(PolicyEngine, Option<String>)> {
+        let (tenant, section) = (self.tenant.clone(), self.section.clone());
+        log_policy_section(&tenant, &section);
+        let (engine, digest) = self.build()?;
+        log_engine(&tenant, &engine, digest.as_deref());
+        Ok((engine, digest))
+    }
+
+    /// Build the engine, with the SHA-256 of the policy text. Logs nothing: a caller that may
+    /// build the same policies again and again logs them itself ([`log_policies`]) when it puts
+    /// new ones in force.
     ///
     /// # Errors
     ///
@@ -2828,68 +2843,89 @@ impl PolicyInputs {
             .with_track_usage(section.track_usage);
         if let Some(base) = &schema_text {
             builder = builder.with_schema_str(base);
-            if let Some(path) = &section.schema_path {
-                tracing::info!(tenant, path = %path.display(), "custom base schema");
-            }
-        }
-        if section.legacy_bare_actions {
-            tracing::warn!(
-                tenant,
-                "[policy] legacy_bare_actions = true is deprecated: policies name actions as \
-                 Action::\"<tool>\", which matches that tool on every server (SR-13). Rewrite \
-                 them as Action::\"<server>/<tool>\" (`attenuo policy lint` lists them) and \
-                 remove the switch"
-            );
         }
         let user_attrs = attenuo_policy::parse_user_attributes(&section.user_attributes)
             .map_err(|e| anyhow::anyhow!("[policy] {e}"))?;
         for (name, ty) in user_attrs {
             builder = builder.with_user_attr(name, ty);
         }
-        match section.unknown_tools {
-            attenuo_policy::UnknownTools::Deny => {}
-            attenuo_policy::UnknownTools::Sensitive => tracing::info!(
-                tenant,
-                "[policy] unknown_tools = \"sensitive\": tools missing from the catalog are \
-                 evaluated as sensitive"
-            ),
-            attenuo_policy::UnknownTools::Allow => tracing::warn!(
-                tenant,
-                "[policy] unknown_tools = \"allow\": tools missing from the catalog are \
-                 evaluated as neither readonly nor sensitive, so forbids keyed on \
-                 resource.sensitive do not apply to them"
-            ),
-        }
         let digest = match &policies_text {
             Some(text) => {
                 builder = builder.with_policies_str(text);
                 Some(hex::encode(sha2::Sha256::digest(text.as_bytes())))
             }
-            None => {
-                tracing::warn!(
-                    tenant,
-                    "policy.policies_path is not set; no policies are loaded and every call is \
-                     denied"
-                );
-                None
-            }
+            None => None,
         };
         if let Some(guard) = &bounds.guard {
             builder = builder.with_platform_guard(Arc::clone(guard));
         }
         let engine = builder.build().context("loading policies")?;
-        for w in engine.validation_warnings() {
-            tracing::warn!(tenant, warning = %w, "policy validation warning");
-        }
-        tracing::info!(
-            tenant,
-            policies = ?engine.policy_ids(),
-            sha256 = ?digest,
-            run_usage = ?engine.usage_tracking_reasons(),
-            "policies loaded"
-        );
         Ok((engine, digest))
     }
+}
+
+/// Log what [`PolicyInputs::build_and_log`] logs of a build of `section` that gave `engine` from
+/// the policy text whose SHA-256 is `sha256`: for a caller that used [`PolicyInputs::build`] and
+/// has put the engine in force.
+pub(crate) fn log_policies(
+    tenant: &str,
+    section: &crate::config::PolicySection,
+    engine: &PolicyEngine,
+    sha256: Option<&str>,
+) {
+    log_policy_section(tenant, section);
+    log_engine(tenant, engine, sha256);
+}
+
+/// The log lines of a policy load that `[policy]` alone gives.
+fn log_policy_section(tenant: &str, section: &crate::config::PolicySection) {
+    if let Some(path) = &section.schema_path {
+        tracing::info!(tenant, path = %path.display(), "custom base schema");
+    }
+    if section.legacy_bare_actions {
+        tracing::warn!(
+            tenant,
+            "[policy] legacy_bare_actions = true is deprecated: policies name actions as \
+             Action::\"<tool>\", which matches that tool on every server (SR-13). Rewrite \
+             them as Action::\"<server>/<tool>\" (`attenuo policy lint` lists them) and \
+             remove the switch"
+        );
+    }
+    match section.unknown_tools {
+        attenuo_policy::UnknownTools::Deny => {}
+        attenuo_policy::UnknownTools::Sensitive => tracing::info!(
+            tenant,
+            "[policy] unknown_tools = \"sensitive\": tools missing from the catalog are \
+             evaluated as sensitive"
+        ),
+        attenuo_policy::UnknownTools::Allow => tracing::warn!(
+            tenant,
+            "[policy] unknown_tools = \"allow\": tools missing from the catalog are \
+             evaluated as neither readonly nor sensitive, so forbids keyed on \
+             resource.sensitive do not apply to them"
+        ),
+    }
+    if section.policies_path.is_none() {
+        tracing::warn!(
+            tenant,
+            "policy.policies_path is not set; no policies are loaded and every call is denied"
+        );
+    }
+}
+
+/// The log lines of a policy load that the built `engine` gives: the warnings of its
+/// validation, and what is loaded.
+fn log_engine(tenant: &str, engine: &PolicyEngine, sha256: Option<&str>) {
+    for w in engine.validation_warnings() {
+        tracing::warn!(tenant, warning = %w, "policy validation warning");
+    }
+    tracing::info!(
+        tenant,
+        policies = ?engine.policy_ids(),
+        sha256 = ?sha256,
+        run_usage = ?engine.usage_tracking_reasons(),
+        "policies loaded"
+    );
 }
 
 /// A file sink on the same filesystem as the SQLite log does not get the checkpoints off the

@@ -425,15 +425,17 @@ impl Config {
     /// The first rule of ADR-0046 sections 1 to 3 that is broken. The message names the entry
     /// and the key, never the client secret or a URL of the broker.
     pub fn check_token_brokers(&self) -> anyhow::Result<BrokerSecrets> {
-        self.check_token_brokers_of(None)
+        self.check_token_brokers_of(None, false)
     }
 
     /// [`check_token_brokers`](Self::check_token_brokers) for the platform config with the
     /// sections of `tenant` in place: the names of the platform and of the tenant are both
-    /// refused where attenuo's own names are.
+    /// refused where attenuo's own names are. Logs nothing when `quiet`: the caller then logs
+    /// the warnings itself where it needs them ([`Config::log_unused_brokers`]).
     pub(crate) fn check_token_brokers_of(
         &self,
         tenant: Option<&TenantId>,
+        quiet: bool,
     ) -> anyhow::Result<BrokerSecrets> {
         for idp in &self.idps {
             let oid = UserKeyClaim::Oid.as_str();
@@ -468,7 +470,10 @@ impl Config {
             self.check_broker(b, &own)?;
         }
         check_one_idp_per_broker(&self.token_brokers)?;
-        self.check_user_exchange_upstreams(tenant)?;
+        self.check_user_exchange_upstreams()?;
+        if !quiet {
+            self.log_unused_brokers(tenant.map(TenantId::as_str));
+        }
         // Last, because they read files.
         let secrets: anyhow::Result<_> =
             self.token_brokers.iter().map(check_broker_files).collect();
@@ -559,7 +564,7 @@ impl Config {
     }
 
     /// The rules of the upstreams with a user credential that need the brokers.
-    fn check_user_exchange_upstreams(&self, tenant: Option<&TenantId>) -> anyhow::Result<()> {
+    fn check_user_exchange_upstreams(&self) -> anyhow::Result<()> {
         let of_this_kind = self.upstreams.iter().filter(|u| u.takes_user_credentials());
         let count = of_this_kind.count();
         if count > MAX_USER_EXCHANGE_UPSTREAMS {
@@ -568,7 +573,6 @@ impl Config {
                  and the most is {MAX_USER_EXCHANGE_UPSTREAMS}"
             );
         }
-        let mut used = BTreeSet::new();
         // The upstream of each target, by token endpoint, audience, resource and scopes.
         let mut targets = BTreeMap::new();
         for u in &self.upstreams {
@@ -596,7 +600,6 @@ impl Config {
             let Some(b) = self.token_brokers.iter().find(|b| b.name == *broker) else {
                 anyhow::bail!("{at}: broker names no [[token_brokers]] entry");
             };
-            used.insert(b.name.as_str());
             if b.grant == BrokerGrant::JwtBearer && c.audience.is_some() {
                 anyhow::bail!(
                     "{at}: audience is refused with a broker of grant = \"jwt_bearer\": that \
@@ -617,16 +620,27 @@ impl Config {
                 );
             }
         }
+        Ok(())
+    }
+
+    /// Warn of each `[[token_brokers]]` entry that no upstream uses, with the name of the
+    /// tenant whose sections are in place.
+    pub(crate) fn log_unused_brokers(&self, tenant: Option<&str>) {
+        let used: BTreeSet<&str> = self
+            .upstreams
+            .iter()
+            .filter(|u| u.takes_user_credentials())
+            .filter_map(|u| u.credential.as_ref()?.broker.as_deref())
+            .collect();
         for b in self.token_brokers.iter() {
             if !used.contains(b.name.as_str()) {
                 tracing::warn!(
-                    tenant = tenant.map(TenantId::as_str),
+                    tenant,
                     broker = %b.name,
                     "[[token_brokers]]: no upstream uses this entry"
                 );
             }
         }
-        Ok(())
     }
 
     /// The first setting of a call with the user's own token that the file has (ADR-0046): a
