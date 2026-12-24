@@ -178,6 +178,40 @@ fn every_input_of_a_build_is_in_its_key() {
     }
 }
 
+/// The key takes the section as JSON, so that JSON must hold every field, those of a tool
+/// included: a field that is not written, or read back as another value, would be missing from
+/// the key. Each value here is named and is not the default, so a new field does not compile
+/// until it is here too.
+#[test]
+fn a_section_as_json_leaves_no_field_out() {
+    let one = |v: &str| vec![v.to_owned()];
+    let tool = attenuo_policy::ToolAttrs {
+        readonly: true,
+        sensitive: true,
+        destructive: Some(true),
+        output: attenuo_policy::OutputLabel::Trusted,
+        inputs: BTreeMap::from([("n".to_owned(), attenuo_policy::ArgType::Long)]),
+        amount: Some("n".to_owned()),
+        destination: Some("to".to_owned()),
+        outbound: one("body"),
+        allow_control_characters: one("body"),
+    };
+    let section = crate::config::PolicySection {
+        policies_path: Some("p".into()),
+        catalog: BTreeMap::from([("s".to_owned(), BTreeMap::from([("t".to_owned(), tool)]))]),
+        catalog_path: Some("c".into()),
+        schema_path: Some("s".into()),
+        user_attributes: BTreeMap::from([("team".to_owned(), "string".to_owned())]),
+        unknown_tools: attenuo_policy::UnknownTools::Sensitive,
+        legacy_bare_actions: true,
+        import_annotations: attenuo_policy::AnnotationImport::Narrowing,
+        track_usage: attenuo_policy::TrackUsage::Always,
+    };
+    let json = serde_json::to_vec(&section).unwrap();
+    let read: crate::config::PolicySection = serde_json::from_slice(&json).unwrap();
+    assert_eq!(read, section);
+}
+
 /// The build has the inputs and nothing else: it reads no file, no variable and no clock, and
 /// takes no other argument. The key names every field.
 #[test]

@@ -14,7 +14,9 @@
 //!   a tenant builds its own engine from its files ([`crate::tenancy::runtime`]).
 //! - A refusal is not kept, and it removes what was known. A tenant whose policies do not build
 //!   is built, and refused with the reason, at every pass; one refused for another cause is
-//!   built again when that is mended.
+//!   built again when that is mended. Only a guard reload that finds other files than the
+//!   last tenants reload checked keeps what is known: it has not looked at the policies
+//!   ([`crate::tenancy::guard`]).
 //! - The state of a tenant is built from its files only when they are the ones the last tenants
 //!   reload checked ([`crate::tenancy::spec::read_checked`]), as before: a file changed since is
 //!   refused there, whatever is known here.
@@ -24,6 +26,7 @@
 //!   a tenant the other pass has in hand it waits, and takes what that build found.
 //! - Such an old pass may write the key of files that have changed since, or of a tenant that
 //!   is gone. That key is still one of inputs that did build, and other files have another.
+//!   It may also remove what a newer pass wrote, and then the tenant is built once more.
 //!
 //! **Several tenants at a time.** [`in_order`] spreads the tenants over a few threads of its
 //! own and gives the answers in the order of the names. All passes of the process together
@@ -122,13 +125,14 @@ impl PolicyPass<'_> {
     pub(crate) fn check(&self, inputs: PolicyInputs) -> anyhow::Result<()> {
         let tenant = inputs.tenant().to_owned();
         let key = inputs.key();
+        let at_once = at_once();
         let mut known = self.checks.known();
         loop {
             if key.is_some() && known.passed.get(&tenant) == key.as_ref() {
                 self.unchanged.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             }
-            if !known.building.contains(&tenant) && known.building.len() < at_once() {
+            if !known.building.contains(&tenant) && known.building.len() < at_once {
                 break;
             }
             known = self
@@ -190,8 +194,8 @@ pub(crate) fn at_once() -> usize {
 /// `f` of each of `items`, `at_once` at a time, the answers in the order of `items`. `f` runs
 /// on threads of its own, all with the same stack ([`STACK`]) whatever the caller's is; only
 /// when none can be started does the caller do the work. Each logs where the caller logs and
-/// has its runtime. It is in no scope of the cluster's lead ([`crate::cluster::scoped`]), so
-/// `f` cannot use the stores. Blocking.
+/// has its runtime. `f` must not use the stores: it is in no scope of the cluster's lead
+/// ([`crate::cluster::scoped`]), which a Postgres store asks for. Blocking.
 ///
 /// # Panics
 ///

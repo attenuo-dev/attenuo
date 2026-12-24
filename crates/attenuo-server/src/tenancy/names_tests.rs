@@ -409,6 +409,8 @@ async fn a_retired_tenants_name_is_refused_after_a_restart() {
     assert_eq!(acme["kept_previous"], false);
     assert!(!s.serves("acme"));
     assert!(s.serves("beta"));
+    // Its files load, and still nothing is known of its policies.
+    assert_eq!(s.state.tenancy().unwrap().policy_checks.names(), ["beta"]);
     assert_eq!(s.row("acme"), Some(NameState::Retired));
 }
 

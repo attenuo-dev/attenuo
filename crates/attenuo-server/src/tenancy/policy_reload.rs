@@ -296,7 +296,8 @@ pub(crate) async fn reload_tenant_policies(
                     RouteLoadError::FilesChanged => None,
                     RouteLoadError::Refused(why) => Some(why),
                 })?;
-            let files = crate::tenancy::spec::read_checked(t.directory(), &spec).map_err(Some)?;
+            let files = crate::tenancy::spec::read_checked(t.directory(), &spec)
+                .map_err(|e| Some(e.to_string()))?;
             let engine = crate::tenancy::files::with_checked(Arc::new(files), || {
                 let c = crate::tenancy::runtime::tenant_config(t.platform(), &spec)?;
                 let bounds = PolicyBounds {
@@ -473,7 +474,8 @@ fn files_changed(tenancy: &Tenancy, tenant: &str, why: &str) -> ApiError {
 /// Record a refused reload as a `deny` in the tenant's chain, whose reason is the refusal's
 /// code, and hand the refusal back; in the platform's records for a tenant that lost its keys
 /// meanwhile, whose chain takes none
-/// ([`crate::tenancy::key_reload::chain_takes_no_record`]). A failure to record is logged.
+/// ([`crate::tenancy::key_reload::chain_takes_no_record`]). A failure to record is logged. The
+/// tenant's policies are built again by the next check, whatever refused them.
 async fn refused(
     state: &Arc<AppState>,
     id: &TenantId,
@@ -487,6 +489,9 @@ async fn refused(
     let tenant = id.clone();
     let _ = state
         .blocking(move |s| {
+            if let Some(t) = s.tenancy() {
+                t.policy_checks.pass().forget(tenant.as_str());
+            }
             let (deny, leases) = (Decision::Deny, Vec::new());
             if crate::tenancy::key_reload::chain_takes_no_record(s, tenant.as_str()) {
                 return crate::routes::audit_platform(

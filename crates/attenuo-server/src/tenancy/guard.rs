@@ -66,7 +66,7 @@ use crate::operators::AdminIdentity;
 use crate::routes::extract::Body;
 use crate::state::{AppState, PolicyBounds};
 use crate::tenancy::policy_checks::{at_once, in_order, PolicyPass};
-use crate::tenancy::spec::TenantSpec;
+use crate::tenancy::spec::{NotAsChecked, TenantSpec};
 use crate::tenancy::Tenancy;
 use crate::tenant::GuardInForce;
 
@@ -258,6 +258,13 @@ pub(crate) fn load_at_start(
 /// those bytes within its `max_policy_bytes`, with the guard and its ids reserved, unless
 /// `checked` knows that it builds. Blocking.
 ///
+/// What `checked` knew of the tenant is dropped with every refusal but one: when the files are
+/// not the ones the tenants reload checked ([`NotAsChecked::OtherFiles`]). Their policies were
+/// not looked at, so nothing is said about them, and what is known stands for the bytes it was
+/// made from alone. In a takeover that is tried again those can be the changed files: the
+/// tenants reload of the first try built them, and that of this one, which comes after the
+/// guard, need not.
+///
 /// # Errors
 ///
 /// Why not, as text that names the tenant and never a file's contents.
@@ -268,19 +275,25 @@ pub(crate) fn check_tenant(
     checked: &PolicyPass<'_>,
 ) -> Result<(), String> {
     let name = spec.id.as_str();
-    check_files(tenancy, spec, guard, checked).map_err(|why| {
-        checked.forget(name);
-        format!("tenant `{name}`: {why}")
-    })
+    let why = match check_files(tenancy, spec, guard, checked) {
+        Ok(()) => return Ok(()),
+        Err(NotAsChecked::OtherFiles(why)) => why,
+        Err(NotAsChecked::Refused(why)) => {
+            checked.forget(name);
+            why
+        }
+    };
+    Err(format!("tenant `{name}`: {why}"))
 }
 
-/// [`check_tenant`], its refusal without the tenant's name.
+/// [`check_tenant`], its refusal without the tenant's name. Policies that do not build are
+/// among the causes with no name of their own.
 fn check_files(
     tenancy: &Tenancy,
     spec: &TenantSpec,
     guard: &Arc<attenuo_policy::Guard>,
     checked: &PolicyPass<'_>,
-) -> Result<(), String> {
+) -> Result<(), NotAsChecked> {
     let name = spec.id.as_str();
     let files = crate::tenancy::spec::read_checked(tenancy.directory(), spec)?;
     crate::tenancy::files::with_checked(Arc::new(files), || {
@@ -292,7 +305,7 @@ fn check_files(
         };
         checked.check(crate::state::PolicyInputs::read(&c, name, &bounds)?)
     })
-    .map_err(|e| format!("{e:#}"))
+    .map_err(|e| NotAsChecked::Refused(format!("{e:#}")))
 }
 
 fn tenancy_of(state: &AppState) -> Result<&Arc<Tenancy>, ApiError> {

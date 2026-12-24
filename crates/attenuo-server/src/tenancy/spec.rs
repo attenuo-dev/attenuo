@@ -1259,6 +1259,30 @@ fn check_credential_headers(c: &crate::config::Config) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Why [`read_checked`] gives no files.
+#[derive(Debug)]
+pub(crate) enum NotAsChecked {
+    /// The files were read and are other ones than those `spec` was loaded from: a path they
+    /// name resolves elsewhere, or their digest is another. Nothing in them was looked at.
+    OtherFiles(String),
+    /// Anything else, so every cause that is not named above.
+    Refused(String),
+}
+
+impl From<String> for NotAsChecked {
+    fn from(why: String) -> Self {
+        Self::Refused(why)
+    }
+}
+
+impl std::fmt::Display for NotAsChecked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OtherFiles(why) | Self::Refused(why) => f.write_str(why),
+        }
+    }
+}
+
 /// The files of the tenant of `spec` for a build of its state (plan PR 8,
 /// [`crate::tenancy::files`]): `tenant.toml` and every file it names, each read once through
 /// the path rule, and the digest of those very bytes compared with `spec.digest`. The build
@@ -1273,7 +1297,7 @@ fn check_credential_headers(c: &crate::config::Config) -> anyhow::Result<()> {
 pub(crate) fn read_checked(
     parent: &Path,
     spec: &TenantSpec,
-) -> Result<crate::tenancy::files::CheckedFiles, String> {
+) -> Result<crate::tenancy::files::CheckedFiles, NotAsChecked> {
     let mut dir = TenantDir::open(parent, spec.id.clone())?;
     let (file_path, bytes, text) = read_tenant_file(&dir)?;
     let mut fresh: TenantFile =
@@ -1287,19 +1311,19 @@ pub(crate) fn read_checked(
             .collect()
     };
     if paths(&mut fresh) != paths(&mut loaded) {
-        return Err(
+        return Err(NotAsChecked::OtherFiles(
             "a path the tenant's files name resolves elsewhere since they were loaded".into(),
-        );
+        ));
     }
     dir.recheck()?;
     let mut out = crate::tenancy::files::CheckedFiles::default();
     let files = digest_files_keeping(&dir, &file_path, &bytes, &written, Some(&mut out))?;
     if digest(&files) != spec.digest {
-        return Err(
+        return Err(NotAsChecked::OtherFiles(
             "the tenant's files changed since the tenants reload checked them; a \
                     tenants reload checks them and puts them in force"
                 .into(),
-        );
+        ));
     }
     Ok(out)
 }

@@ -1924,8 +1924,8 @@ async fn a_tenant_that_did_not_change_is_not_built_again() {
     std::fs::remove_dir_all(f.policy_file("beta").parent().unwrap()).unwrap();
     reload_tenants(&state).await;
     assert_eq!(known(&state), ["alpha"]);
-    // Refused for a cause that is not its policies: forgotten too, at a tenants reload, at the
-    // tenant's own policy reload, and at a guard reload that finds other files.
+    // Refused for a cause that is not its policies: forgotten too, at a tenants reload and at
+    // the tenant's own policy reload.
     let file = f.tenant_file("alpha");
     let text = std::fs::read_to_string(&file).unwrap();
     let broken = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -1942,16 +1942,54 @@ async fn a_tenant_that_did_not_change_is_not_built_again() {
     broken.store(false, std::sync::atomic::Ordering::SeqCst);
     reload_tenant(&state, "alpha").await.unwrap();
     assert_eq!(known(&state), ["alpha"]);
+    // A guard reload that finds other files does not look at the policies: what is known stays,
+    // and it is not what the other files are.
     std::fs::write(f.policy_file("alpha"), policy("alpha")).unwrap();
     let answer = reload_guard(&state).await.unwrap();
     assert_eq!(answer["stopped"][0]["tenant"], "alpha", "{answer}");
-    assert!(known(&state).is_empty());
+    assert_eq!(known(&state), ["alpha"]);
+    let before = builds(&state);
+    reload_tenants(&state).await;
+    assert_eq!(builds(&state), before + 1);
+    // A guard that does not fit the policies is a refusal of them.
+    std::fs::write(&file, sections("alpha", "policies.cedar", false)).unwrap();
     reload_tenants(&state).await;
     assert_eq!(known(&state), ["alpha"]);
-    std::fs::write(&file, format!("{text}\n[server]\n")).unwrap();
-    let answer = reload_tenants(&state).await;
-    assert_eq!(refused(&answer), ["alpha"], "{answer}");
+    std::fs::write(f.guard_file(), GUARD_NAMES_ACTION).unwrap();
+    let answer = reload_guard(&state).await.unwrap();
+    assert_eq!(answer["stopped"][0]["tenant"], "alpha", "{answer}");
     assert!(known(&state).is_empty());
+    std::fs::write(f.guard_file(), GUARD).unwrap();
+    reload_guard(&state).await.unwrap();
+    assert_eq!(known(&state), ["alpha"]);
+    // Files a guard reload cannot read at all, and any refusal of the tenant's own reload.
+    std::fs::write(&file, "not a tenant file").unwrap();
+    let answer = reload_guard(&state).await.unwrap();
+    assert_eq!(answer["stopped"][0]["tenant"], "alpha", "{answer}");
+    assert!(known(&state).is_empty());
+    std::fs::write(&file, &text).unwrap();
+    reload_tenants(&state).await;
+    assert_eq!(known(&state), ["alpha"]);
+    std::fs::write(&file, format!("{text}# another file than the policies\n")).unwrap();
+    reload_tenant(&state, "alpha").await.unwrap_err();
+    assert!(known(&state).is_empty());
+    std::fs::write(&file, &text).unwrap();
+    reload_tenants(&state).await;
+    assert_eq!(known(&state), ["alpha"]);
+    // The load refuses the file, or the reload refuses the tenant after its load.
+    let operator = format!(
+        "[[operators]]\nname = \"op\"\ntoken_sha256 = \"{}\"\nrole = \"admin\"\n",
+        sha256_hex(&admin_token())
+    );
+    for more in ["[server]\n", &operator] {
+        std::fs::write(&file, format!("{text}\n{more}")).unwrap();
+        let answer = reload_tenants(&state).await;
+        assert_eq!(refused(&answer), ["alpha"], "{answer}");
+        assert!(known(&state).is_empty(), "{more}");
+        std::fs::write(&file, &text).unwrap();
+        reload_tenants(&state).await;
+        assert_eq!(known(&state), ["alpha"]);
+    }
 }
 
 /// What a pass knows of a tenant's policies never puts a file in force: a policy file changed
@@ -2026,6 +2064,55 @@ async fn a_reload_that_ran_out_of_time_leaves_its_checks_to_the_next() {
     assert_eq!(builds(&state), 4);
 }
 
+/// A takeover whose tenants reload ran out of time, with files that changed, is tried again:
+/// its guard reload comes first and finds files that no tenants reload put in force, and its
+/// tenants reload still builds nothing that the first try built. What changed between the
+/// tries is built.
+#[tokio::test]
+async fn a_takeover_tried_again_goes_on_from_the_checks_of_the_first_try() {
+    let digest = |state: &AppState, name: &str| {
+        let entries = &state.tenants().others().entries;
+        entries[name].spec.as_ref().unwrap().digest.clone()
+    };
+    for (between, more) in [("nothing", 0), ("one byte of a file", 1), ("the guard", 2)] {
+        let f = Fixture::new(Some(GUARD));
+        let (_, state) = f.server();
+        let before = digest(&state, "alpha");
+        for name in ["alpha", "beta"] {
+            let text = format!("{}// changed 1\n", policy(name));
+            std::fs::write(f.policy_file(name), text).unwrap();
+        }
+        std::fs::write(f.guard_file(), format!("{GUARD}// changed\n")).unwrap();
+        forget(&state);
+        let answer = reload_guard(&state).await.unwrap();
+        assert_eq!(answer["stopped"].as_array().unwrap().len(), 2, "{answer}");
+        let cut = tokio::time::timeout(std::time::Duration::ZERO, reload_tenants(&state)).await;
+        assert!(cut.is_err(), "the reload is cut off");
+        let checks = &state.tenancy().unwrap().policy_checks;
+        while checks.names() != ["alpha", "beta"] {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(digest(&state, "alpha"), before, "not in force");
+        assert_eq!(builds(&state), 4);
+        match between {
+            "one byte of a file" => {
+                let text = format!("{}// changed 2\n", policy("alpha"));
+                std::fs::write(f.policy_file("alpha"), text).unwrap();
+            }
+            "the guard" => {
+                std::fs::write(f.guard_file(), format!("{GUARD}// changes\n")).unwrap();
+            }
+            _ => {}
+        }
+        crate::takeover::reload_files(&state).await.unwrap();
+        assert_eq!(builds(&state), 4 + more, "{between}");
+        assert_ne!(digest(&state, "alpha"), before, "in force");
+        for name in ["alpha", "beta"] {
+            assert!(built(&state, name).await.is_some(), "{between}: {name}");
+        }
+    }
+}
+
 /// Two servers on the same files, one that builds every tenant's policies at every pass and
 /// one that does not: after any sequence of changed, broken, removed and added tenants and
 /// guards they answer the same, refuse the same tenants for the same reasons, write the same
@@ -2058,32 +2145,43 @@ async fn reuse_and_a_build_of_everything_end_in_the_same_state() {
             for _ in 0..=pick(2) {
                 let name = NAMES[pick(4)];
                 let dir = f.policy_file(name).parent().unwrap().to_owned();
-                match pick(8) {
+                match pick(9) {
                     0 => drop(std::fs::remove_dir_all(&dir)),
                     1 => std::fs::write(f.guard_file(), GUARD).unwrap(),
                     2 => std::fs::write(f.guard_file(), GUARD_NAMES_ACTION).unwrap(),
+                    3 => drop(std::fs::write(f.tenant_file(name), "not a tenant file")),
                     kind => {
                         std::fs::create_dir_all(&dir).unwrap();
                         let text = match kind {
-                            3 => "this is not a policy".to_owned(),
-                            4 => format!("{}// {step}\n", policy(name)),
-                            5 => "permit (principal, action, resource);".to_owned(),
+                            4 => "this is not a policy".to_owned(),
+                            5 => format!("{}// {step}\n", policy(name)),
+                            6 => "permit (principal, action, resource);".to_owned(),
                             _ => policy(name),
                         };
                         std::fs::write(f.policy_file(name), text).unwrap();
-                        let file = sections(name, "policies.cedar", pick(3) > 0);
+                        let mut file = sections(name, "policies.cedar", pick(3) > 0);
+                        file.push_str(match pick(4) {
+                            0 => "[policy.catalog.github.push]\nsensitive = true\n",
+                            1 => "[policy.user_attributes]\nteam = \"string\"\n",
+                            2 => "[policy.user_attributes]\nteam = \"no type\"\n",
+                            _ => "",
+                        });
                         std::fs::write(f.tenant_file(name), file).unwrap();
                     }
                 }
             }
-            let what = pick(3);
+            // 0: a tenants reload, 1: a guard reload, 2: both, 3: a takeover's reload.
+            let what = pick(4);
             let mut answers = Vec::new();
             for state in [&a, &b] {
                 if Arc::ptr_eq(state, &b) {
                     forget(state);
                 }
                 let mut said = Vec::new();
-                if what != 0 {
+                if what == 3 {
+                    said.push(json!(crate::takeover::reload_files(state).await.is_ok()));
+                }
+                if what == 1 || what == 2 {
                     let answer = reload_guard(state).await.unwrap();
                     for s in answer["stopped"].as_array().unwrap() {
                         seen.insert(("stopped", s["tenant"].as_str().unwrap().to_owned()));
@@ -2093,7 +2191,7 @@ async fn reuse_and_a_build_of_everything_end_in_the_same_state() {
                         forget(state);
                     }
                 }
-                if what != 1 {
+                if what == 0 || what == 2 {
                     let answer = reload_tenants(state).await;
                     for name in refused(&answer) {
                         seen.insert(("refused", name));
