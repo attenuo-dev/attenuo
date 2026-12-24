@@ -221,6 +221,9 @@ pub struct ClusterCounters {
     /// Whether this node's files differ from the digests in force, by set
     /// ([`crate::cluster_status::DRIFT_SETS`]), at its last check (`1`) or not (`0`).
     pub digest_drift: [AtomicU64; crate::cluster_status::DRIFT_SETS.len()],
+    /// One more than the number of tenants whose import pin differs from the leader's, at this
+    /// node's last report; `0` when that is not known. Shown only: nothing decides on it.
+    pub import_pins_differing: AtomicU64,
     /// Takeovers this node did not try because its clock was too far from the database's.
     pub takeover_skew_refusals: AtomicU64,
     /// The last gap between this node's clock and the database's, in microseconds (the
@@ -3635,7 +3638,7 @@ mod tests {
             ("client_spiffe.rs", 3, "SPIFFE bundles, fetched from their source"),
             ("client_spiffe_endpoint.rs", 6, "SPIFFE bundles, fetched from their source"),
             ("clientauth.rs", 1, "the agents and peps in force: changed through change_memory"),
-            ("cluster.rs", 49, "the leadership's own state: its role, counters and gauges (the replication and rollback ones too, the unjudged references, the chains the sink was late for, the requests that wait at the gate, and whether the digests in force wait to be recorded again), the clock gap, the in-force lock, the digests a tenant keys reload recorded in force ahead of its swap, the keys digests a takeover kept for tenants it could not read, the accepted digests and the last refused override value, the records a takeover holds back and the full rollback check, set once at start (none of them a set in force)"),
+            ("cluster.rs", 50, "the leadership's own state: its role, counters and gauges (the replication and rollback ones too, the unjudged references, the chains the sink was late for, the import pins that are not the leader's, the requests that wait at the gate, and whether the digests in force wait to be recorded again), the clock gap, the in-force lock, the digests a tenant keys reload recorded in force ahead of its swap, the keys digests a takeover kept for tenants it could not read, the accepted digests and the last refused override value, the records a takeover holds back and the full rollback check, set once at start (none of them a set in force)"),
             ("dpop.rs", 13, "proof jtis seen (only refuses more), the liveness beat, the restart and takeover fence (only rises, so only refuses more), whether a takeover set it (the refusal text only), and the check of the tenants served, set once at start"),
             ("early_close.rs", 1, "one response's own state"),
             ("encryption/ring.rs", 29, "one tenant's key ring (ADR-0040): the keys it keeps, the handle each is used under and when the key service last answered for it, their key records and whether they were written, their order of use, the count of forgets, the lock that makes one key at a time (and a test's hold of it), and nine test hooks; keys, not what the node enforces, and nothing builds a ring yet"),
