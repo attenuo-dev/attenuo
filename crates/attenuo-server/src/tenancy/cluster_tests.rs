@@ -7282,6 +7282,61 @@ async fn a_node_shows_the_import_pins_that_are_not_the_leaders() {
     shows(&c, json!({}), Value::Null).await;
 }
 
+/// A node whose pins do not fit in its report leaves them out of every report, and its log says
+/// so once, not at each of them.
+#[tokio::test]
+async fn pins_that_never_fit_in_a_nodes_reports_are_logged_once() {
+    use std::sync::atomic::Ordering;
+    let Some(db) = Db::new("pins_that_never_fit_in_a_nodes_reports_are_logged_once").await else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    let (a, marker, _) = leader_with_gamma(&db, &url, &["acme"]).await;
+    // A start asks for a marker of each name it pins.
+    db.admin
+        .execute_batch(&format!(
+            "BEGIN; SET LOCAL session_replication_role = replica; \
+             INSERT INTO audit_meta (key, value) SELECT 'tenant_import:t' || n, '{}' \
+             FROM generate_series(1, 250) n; COMMIT",
+            marker.to_text()
+        ))
+        .unwrap();
+    db.pins_as_stored.store(false, Ordering::SeqCst);
+    for (name, digest) in (1..=250)
+        .map(|n| (format!("t{n}"), "0".repeat(64)))
+        .chain([("gamma".to_owned(), marker.digest())])
+    {
+        let marker = format!("sha256:{digest}");
+        let pin = crate::config::PinnedImport { marker };
+        db.imports.lock().unwrap().insert(name, pin);
+    }
+    let b = db.start_with("b", &url, false).await.expect("b starts");
+    let logged = super::routes::routes_tests::proxy_tests::Logged::default();
+    let _log = tracing::subscriber::set_default(logged.subscriber());
+    // Until the node wrote its second report.
+    let id = b.state().leadership.node_id().unwrap().to_owned();
+    let twice = async {
+        let mut seen = std::collections::BTreeSet::new();
+        while seen.len() < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let store = Arc::clone(&db.reader);
+            let nodes = tokio::task::spawn_blocking(move || store.nodes().unwrap());
+            let mut nodes = nodes.await.unwrap().into_iter();
+            let Some(row) = nodes.find(|n| n.node_id == id) else {
+                continue;
+            };
+            assert_eq!(row.report.get("import_pins"), None, "{}", row.report);
+            assert_eq!(row.report["drift"], json!([]), "{}", row.report);
+            seen.insert(row.last_seen);
+        }
+    };
+    crate::cluster_status::report_ticks(Arc::clone(b.state()), twice).await;
+    let lines = logged.lines("too long with this member");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("member=\"import_pins\""), "{lines:?}");
+    drop((a, b));
+}
+
 /// On Postgres the marker is the schema owner's to write, and it is judged under its pin all
 /// the same: one put in its place that agrees with the chain and with both records holds the
 /// tenant at a start, and one changed after a standby started holds it as that node leads,

@@ -3661,14 +3661,24 @@ fn pins_unlike_leaders(
     )
 }
 
+/// The members of a node's report that did not fit in its last one.
+type LeftOut = std::collections::BTreeSet<&'static str>;
+
 /// The most characters the database takes for one node's report (`cluster_node_report`).
 #[cfg(feature = "postgres")]
 const REPORT_MAX: usize = 16_384;
 
 /// Put `pins` and the tenants whose pin is `differing` in `report`. A member that would make
 /// the report longer than the database takes is left out: the rest of the report matters more.
+/// `left_out` has the members the node's report before this one left out: the log says it of a
+/// member when that starts, not at each report while it lasts.
 #[cfg(feature = "postgres")]
-fn put_pins(report: &mut Value, pins: &BTreeMap<String, String>, differing: Option<&Vec<String>>) {
+fn put_pins(
+    report: &mut Value,
+    pins: &BTreeMap<String, String>,
+    differing: Option<&Vec<String>>,
+    left_out: &mut LeftOut,
+) {
     for (member, value) in [
         ("import_pins", json!(pins)),
         ("import_pins_differing", json!(differing)),
@@ -3678,10 +3688,15 @@ fn put_pins(report: &mut Value, pins: &BTreeMap<String, String>, differing: Opti
             if let Some(report) = report.as_object_mut() {
                 report.remove(member);
             }
-            tracing::warn!(
-                member,
-                "this node's cluster report is too long with this member: it is left out"
-            );
+            if left_out.insert(member) {
+                tracing::warn!(
+                    member,
+                    "this node's cluster report is too long with this member: it is left out of \
+                     every report until it fits, which is not logged again"
+                );
+            }
+        } else {
+            left_out.remove(member);
         }
     }
 }
@@ -3690,7 +3705,7 @@ fn put_pins(report: &mut Value, pins: &BTreeMap<String, String>, differing: Opti
 /// not the leader's, and set the gauge of their number. When the store does not give the
 /// leader's row, the gauge stays as it was.
 #[cfg(feature = "postgres")]
-async fn report_pins(state: &Arc<AppState>, report: &mut Value) {
+async fn report_pins(state: &Arc<AppState>, report: &mut Value, left_out: &mut LeftOut) {
     let Some(pins) = shown_pins(state) else {
         return;
     };
@@ -3718,7 +3733,7 @@ async fn report_pins(state: &Arc<AppState>, report: &mut Value) {
             None
         }
     };
-    put_pins(report, &pins, differing.as_ref());
+    put_pins(report, &pins, differing.as_ref(), left_out);
 }
 
 /// How often a node on Postgres writes its own row in `cluster_nodes`.
@@ -4028,6 +4043,12 @@ fn clock_seconds(state: &AppState) -> Option<f64> {
 /// The store's refusal, as text.
 #[doc(hidden)]
 pub async fn report_now(state: &Arc<AppState>) -> Result<(), String> {
+    report_after(state, &mut LeftOut::new()).await
+}
+
+/// [`report_now`], after a report that left out the members `left_out`, which are then those
+/// this one leaves out.
+async fn report_after(state: &Arc<AppState>, left_out: &mut LeftOut) -> Result<(), String> {
     #[cfg(feature = "postgres")]
     {
         if state.leadership.cluster_store().is_none() {
@@ -4035,7 +4056,7 @@ pub async fn report_now(state: &Arc<AppState>) -> Result<(), String> {
         }
         record_in_force_again(state).await;
         let (mut report, drift) = own_report(state).await;
-        report_pins(state, &mut report).await;
+        report_pins(state, &mut report, left_out).await;
         // Not known: the gauges stay as they were.
         if let Some(drift) = &drift {
             set_drift(&state.leadership.counters(), drift);
@@ -4082,7 +4103,7 @@ pub async fn report_now(state: &Arc<AppState>) -> Result<(), String> {
     }
     #[cfg(not(feature = "postgres"))]
     {
-        let _ = state;
+        let _ = (state, left_out);
         Ok(())
     }
 }
@@ -4096,7 +4117,8 @@ fn role_and_epoch(state: &AppState) -> (&'static str, u64) {
 }
 
 /// Write this node's row every [`REPORT_EVERY`] until `stop` resolves (Postgres; nothing
-/// otherwise). A failed report is logged once until one succeeds.
+/// otherwise). A failed report is logged once until one succeeds, and a member that does not fit
+/// in the report once until it does.
 pub(crate) async fn report_ticks(
     state: Arc<AppState>,
     stop: impl std::future::Future<Output = ()>,
@@ -4105,12 +4127,13 @@ pub(crate) async fn report_ticks(
     let mut tick = tokio::time::interval(REPORT_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut failing = false;
+    let mut left_out = LeftOut::new();
     loop {
         tokio::select! {
             () = &mut stop => return,
             _ = tick.tick() => {}
         }
-        match report_now(&state).await {
+        match report_after(&state, &mut left_out).await {
             Ok(()) => failing = false,
             Err(e) => {
                 if !failing {
@@ -5120,7 +5143,7 @@ mod tests {
         let put = |pins: &BTreeMap<String, String>, differing: &[&str]| {
             let mut report = json!({"drift": ["keys"]});
             let differing = differing.iter().map(|n| (*n).to_owned()).collect();
-            put_pins(&mut report, pins, Some(&differing));
+            put_pins(&mut report, pins, Some(&differing), &mut LeftOut::new());
             assert!(report.to_string().len() <= REPORT_MAX);
             assert_eq!(report["drift"], json!(["keys"]));
             report
@@ -5136,13 +5159,43 @@ mod tests {
         full["drift"] = json!("x".repeat(REPORT_MAX - full.to_string().len()));
         let before = full.clone();
         assert_eq!(before.to_string().len(), REPORT_MAX);
-        put_pins(&mut full, &pins(1), None);
+        put_pins(&mut full, &pins(1), None, &mut LeftOut::new());
         assert_eq!(full, before);
         // The limit is the database's.
         let sql = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../attenuo-audit/src/postgres/triggers.sql");
         let sql = std::fs::read_to_string(sql).unwrap();
         assert!(sql.contains(&format!("length(p_report) > {REPORT_MAX} THEN")));
+    }
+
+    /// A member that does not fit in the node's report is logged when that starts, each member
+    /// by itself, and not again while it lasts; once it fitted, it is logged the next time.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn a_member_left_out_of_the_reports_is_logged_when_that_starts() {
+        let logged = crate::tenancy::routes::routes_tests::proxy_tests::Logged::default();
+        let _log = tracing::subscriber::set_default(logged.subscriber());
+        let pins = BTreeMap::from([("t1".to_owned(), "a".repeat(1000))]);
+        let differing = vec!["t1".repeat(100)];
+        let mut left_out = LeftOut::new();
+        // How often each member was logged so far, after a report with room for `room` more.
+        let mut report = |room: usize| {
+            let mut report = json!({"drift": ""});
+            let used = report.to_string().len() + room;
+            report["drift"] = json!("x".repeat(REPORT_MAX - used));
+            put_pins(&mut report, &pins, Some(&differing), &mut left_out);
+            let of = |member: &str| logged.lines(&format!("member=\"{member}\"")).len();
+            (of("import_pins"), of("import_pins_differing"))
+        };
+        assert_eq!(report(2000), (0, 0));
+        assert_eq!(report(500), (1, 0), "it starts");
+        assert_eq!(report(500), (1, 0), "it lasts");
+        assert_eq!(report(100), (1, 1), "the other member too");
+        assert_eq!(report(100), (1, 1), "both last");
+        assert_eq!(report(500), (1, 1), "one of them fits again");
+        assert_eq!(report(100), (1, 2), "and starts again");
+        assert_eq!(report(2000), (1, 2), "both fit");
+        assert_eq!(report(100), (2, 3), "both start again");
     }
 
     /// No decision reads what a report says of the import pins. The members, the counter and
@@ -5188,7 +5241,7 @@ mod tests {
             ("metrics.rs", "{PREFIX}_cluster_import_pins_differing {n}"),
             (
                 "cluster_status.rs",
-                "        report_pins(state, &mut report).await;\n",
+                "        report_pins(state, &mut report, left_out).await;\n",
             ),
         ];
         // What makes them, and the route that shows them, which decides nothing.
