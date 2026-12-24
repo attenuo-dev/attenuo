@@ -3,7 +3,12 @@
 //! [`attenuo_audit::open_check`]'s; the KEK is the one the `--kms` file names, used with the
 //! caller's own identity.
 //!
-//! Nothing that was opened is printed or written: the answer is counts, seqs and key ids.
+//! The files are verified first, and their report is printed whatever `--keys`, `--kms` or the
+//! KEK then says: [`Opened`] is what is added to it. Nothing that was opened is printed or
+//! written: the answer is counts, seqs and key ids.
+//!
+//! On Unix only: the rules of the `--kms` file cannot be checked elsewhere, and there it is
+//! refused ([`read_private_file`]).
 
 use std::io::Read as _;
 use std::path::Path;
@@ -11,8 +16,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use attenuo_audit::key_bundle::{KeyBundle, MAX_BUNDLE_BYTES};
-use attenuo_audit::open_check::{check_bundle, open_exports, NotOpened, OpenReport};
-use attenuo_audit::Export;
+use attenuo_audit::open_check::{
+    check_bundle, open_exports, NotOpened, NotOpenedEntries, OpenReport, VerifiedExport,
+};
 use attenuo_core::TenantId;
 use attenuo_kms::process::{mark_not_dumpable, Dumpable};
 use attenuo_kms::read_private_file;
@@ -27,9 +33,9 @@ use crate::render;
 /// The longest `--kms` file.
 const MAX_KMS_FILE_BYTES: u64 = 64 * 1024;
 
-/// How long all the calls of the key service together may take. One call has a bound of its
-/// own (10 seconds).
-const BUDGET: Duration = Duration::from_secs(30 * 60);
+/// How long all the calls of the key service together may take, in minutes. One call has a bound
+/// of its own (10 seconds).
+const BUDGET_MINUTES: u64 = 30;
 
 /// The `--kms` file: one `[encryption]` section and nothing else.
 #[derive(Deserialize)]
@@ -52,36 +58,92 @@ impl Opening {
         Ok(Self { bundle, section })
     }
 
-    /// Refuse a bundle that is not of these files, before anything else is asked of anybody.
-    pub(crate) fn check(&self, tenant: &TenantId, exports: &[&Export]) -> Result<()> {
-        Ok(check_bundle(tenant, exports, &self.bundle)?)
-    }
-
-    /// Open every sealed entry of `exports`, which verified as one log of `tenant`. The key
-    /// encryption key is read or asked for only when there is a sealed entry.
-    pub(crate) fn run(&self, tenant: &TenantId, exports: &[&Export]) -> Result<OpenReport> {
-        let sealed = exports
-            .iter()
-            .flat_map(|e| &e.entries)
-            .any(|e| e.is_sealed());
-        if !sealed {
+    /// Open every sealed entry of `exports`, which verified as one log of `tenant`. The bundle
+    /// is held to the files first; then the key encryption key is read, and it is read or asked
+    /// for only when there is a sealed entry.
+    pub(crate) fn run(
+        &self,
+        tenant: &TenantId,
+        exports: &[VerifiedExport<'_>],
+    ) -> Result<OpenReport> {
+        check_bundle(tenant, exports, &self.bundle).context("--keys")?;
+        if !exports.iter().any(VerifiedExport::is_sealed) {
             return Ok(OpenReport {
                 ok: true,
                 sealed_entries: 0,
                 opened: 0,
                 not_opened: Vec::new(),
+                records_disagree: None,
                 keys_asked: 0,
             });
         }
         // Before the first key is in this process.
-        match mark_not_dumpable().context("keeping this process out of core dumps")? {
-            Dumpable::Marked | Dumpable::Unsupported => {}
+        let mark = mark_not_dumpable().context("keeping this process out of core dumps")?;
+        if let Some(notice) = not_marked(mark) {
+            errln!("{notice}");
         }
         // The calls block: they are made off the threads that drive this program's I/O.
         tokio::task::block_in_place(|| {
             let kek = KekCheck::new(build_wrapper(&self.section).context("--kms")?);
-            Ok(open_exports(tenant, exports, &self.bundle, &kek, BUDGET)?)
+            let budget = Duration::from_secs(BUDGET_MINUTES * 60);
+            Ok(open_exports(tenant, exports, &self.bundle, &kek, budget)?)
         })
+    }
+}
+
+/// What to say of a process that holds keys and could not be marked.
+fn not_marked(mark: Dumpable) -> Option<&'static str> {
+    match mark {
+        Dumpable::Marked => None,
+        Dumpable::Unsupported => Some(
+            "warning: this system has no way to keep a process out of core dumps and away from \
+             the debuggers of its own account: while the command runs, its memory holds keys and \
+             opened records",
+        ),
+    }
+}
+
+/// What came of `--open`, beside the report of the checks without a key.
+pub(crate) enum Opened {
+    /// The files did not verify, so no key was asked for.
+    Skipped,
+    /// The files verified, and `--keys`, `--kms` or the KEK could not be used: why.
+    Unusable(anyhow::Error),
+    /// The sealed entries were opened, or not.
+    Done(OpenReport),
+}
+
+impl Opened {
+    /// Whether every sealed entry opened.
+    pub(crate) fn ok(&self) -> bool {
+        matches!(self, Self::Done(report) if report.ok)
+    }
+
+    /// The member `open` of the JSON report.
+    pub(crate) fn json(&self) -> Result<Value> {
+        Ok(match self {
+            Self::Skipped => json!({
+                "ok": false,
+                "skipped": "the files do not verify, so no key was asked for",
+            }),
+            Self::Unusable(why) => json!({ "ok": false, "error": format!("{why:#}") }),
+            Self::Done(report) => serde_json::to_value(report)?,
+        })
+    }
+
+    /// The lines of the text report.
+    pub(crate) fn lines(&self) -> Vec<String> {
+        match self {
+            Self::Skipped => {
+                vec!["opened: nothing. The files do not verify, so no key was asked for".into()]
+            }
+            Self::Unusable(why) => vec![format!(
+                "NOT opened: the files verify, and nothing says whether their sealed entries \
+                 open: {}",
+                render::escape_controls(&format!("{why:#}"))
+            )],
+            Self::Done(report) => report_lines(report),
+        }
     }
 }
 
@@ -122,26 +184,9 @@ fn read_kms(path: &Path) -> Result<EncryptionSection> {
     Ok(file.encryption)
 }
 
-/// The member `open` of the JSON report. `None` when the files did not verify, so that nothing
-/// was opened.
-pub(crate) fn report_json(report: Option<&OpenReport>) -> Result<Value> {
-    Ok(match report {
-        Some(r) => serde_json::to_value(r)?,
-        None => json!({
-            "ok": false,
-            "skipped": "the files do not verify, so no key was asked for",
-        }),
-    })
-}
-
-/// The lines of the text report.
-pub(crate) fn report_lines(report: Option<&OpenReport>) -> Vec<String> {
-    let Some(r) = report else {
-        return vec![
-            "opened: nothing. The files do not verify, so no key was asked for".to_owned(),
-        ];
-    };
-    if r.sealed_entries == 0 {
+/// The lines of the text report on what was opened.
+fn report_lines(r: &OpenReport) -> Vec<String> {
+    if r.sealed_entries == 0 && r.ok {
         return vec!["opened: nothing. No entry of the files is sealed".to_owned()];
     }
     let mut out = vec![format!(
@@ -154,23 +199,43 @@ pub(crate) fn report_lines(report: Option<&OpenReport>) -> Vec<String> {
             n.entries,
             n.first_seq,
             render::escape_controls(&n.first_key),
-            why(n.class)
+            why(n)
+        ));
+    }
+    if let Some(d) = &r.records_disagree {
+        out.push(format!(
+            "key records DISAGREE: {} keys have audit records that do not say the same of them, \
+             the first at seq {} (key `{}`). The server signs no checkpoint over such a record",
+            d.keys,
+            d.first_seq,
+            render::escape_controls(&d.first_key)
         ));
     }
     out
 }
 
 /// Why, and what to do about it.
-fn why(class: NotOpened) -> &'static str {
-    match class {
+fn why(n: &NotOpenedEntries) -> String {
+    match n.class {
         NotOpened::NotInBundle => {
             "the key bundle does not have the key. Export the keys again: a bundle holds the \
              keys of the time it was made"
         }
-        NotOpened::NoKeyRecord => {
-            "no file given holds the audit record of the key, so nothing signed says which key \
-             it must be. Give the archive that holds it too"
-        }
+        NotOpened::NoKeyRecord => match n.record_seq {
+            None => {
+                "no file given holds the audit record of the key, so nothing signed says which \
+                 key it must be. Give the archive that holds it too"
+            }
+            Some(seq) => {
+                return format!(
+                    "the audit record of that key is at seq {seq}, and it does not vouch for \
+                     this entry: a record above the last checkpoint counts only for the entries \
+                     after it, and in files that start at seq 1 every record comes before what \
+                     its key sealed. If earlier files are missing, give the archive that holds \
+                     the key's first record"
+                )
+            }
+        },
         NotOpened::KekRefused => {
             "the key encryption key of --kms does not unwrap the key. It is another one, or \
              your identity may not use it, or the wrapped key was changed"
@@ -178,6 +243,14 @@ fn why(class: NotOpened) -> &'static str {
         NotOpened::KeyServiceAway => {
             "the key service of --kms did not answer, or refused your credential. Nothing is \
              known of these entries: run the command again"
+        }
+        NotOpened::TimeUsedUp => {
+            return format!(
+                "the calls of the key service together took the {BUDGET_MINUTES} minutes they \
+                 may take, so the rest of the keys were not asked for. Nothing is known of these \
+                 entries. A new run starts from the beginning: give fewer files at a time, or \
+                 find out why the key service is slow"
+            )
         }
         NotOpened::DoesNotMatch => {
             "the key is not the one the audit log recorded: its commitment or its purpose in \
@@ -188,13 +261,44 @@ fn why(class: NotOpened) -> &'static str {
              the record its header describes"
         }
     }
+    .to_owned()
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A system that cannot mark the process is said to be one, and one that did is not.
+    #[test]
+    fn a_process_that_cannot_be_marked_is_told_of() {
+        assert_eq!(not_marked(Dumpable::Marked), None);
+        let said = not_marked(Dumpable::Unsupported).unwrap();
+        assert!(said.starts_with("warning: ") && said.contains("core dumps"));
+        assert!(!said.contains('\n'), "one line");
+    }
+
+    /// The time that ran out is not told as a key service that is away, and names its bound.
+    #[test]
+    fn a_time_used_up_names_the_bound() {
+        let entries = |class| NotOpenedEntries {
+            class,
+            entries: 1,
+            first_seq: 3,
+            first_key: "dek-1".into(),
+            record_seq: None,
+        };
+        let said = why(&entries(NotOpened::TimeUsedUp));
+        assert!(said.contains("the 30 minutes"), "{said}");
+        assert!(!said.contains("did not answer"), "{said}");
+        let said = why(&entries(NotOpened::KeyServiceAway));
+        assert!(
+            said.contains("did not answer") && !said.contains("minutes"),
+            "{said}"
+        );
+    }
+
     /// The mark is on the process before the KEK is read: here the key file is not even there.
+    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn the_process_is_marked_before_the_first_key() {
         let dir = tempfile::tempdir().unwrap();
@@ -206,11 +310,34 @@ mod tests {
         let at = time::OffsetDateTime::UNIX_EPOCH;
         let key_path = dir.path().join("none");
         let section = format!("backend = \"file\"\nkey_path = {key_path:?}");
+        // A key the files name, so that the bundle is taken for theirs.
+        let row = attenuo_audit::KeyRow {
+            id: "default-d1".into(),
+            purpose: attenuo_audit::KeyRowPurpose::Dek,
+            kek_backend: "file".into(),
+            kek_ref: "/etc/attenuo/kek".into(),
+            kek_version: 1,
+            wrapped: vec![1; 60],
+            commitment: "0".repeat(64),
+            state: attenuo_audit::KeyRowState::Active,
+            claimed_by: None,
+            claimed_epoch: None,
+            created_at: at,
+            retired_at: None,
+        };
         let opening = Opening {
-            bundle: KeyBundle::new(default.clone(), at, Vec::new()).unwrap(),
+            bundle: KeyBundle::new(default.clone(), at, vec![row]).unwrap(),
             section: toml::from_str(&section).unwrap(),
         };
-        let e = opening.run(&default, &[&export]).unwrap_err();
+        let jwks = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/sealed-logs/jwks.json");
+        let trust = crate::jwks_file(&jwks).unwrap();
+        let mut report = attenuo_audit::verify_export(&export, &trust).unwrap();
+        let verified = VerifiedExport::new(&export, &report).unwrap();
+        // A file that does not verify never comes this far.
+        report.report.ok = false;
+        assert!(VerifiedExport::new(&export, &report).is_none());
+        let e = opening.run(&default, &[verified]).unwrap_err();
         assert!(format!("{e:#}").contains("key_path"), "{e:#}");
         assert_eq!(attenuo_kms::process::is_dumpable(), Some(false));
     }

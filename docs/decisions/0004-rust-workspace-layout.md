@@ -177,11 +177,13 @@ top      attenuo-cli     ──► core, token, policy, audit, server
          attenuo-server  ──► core, token, policy, audit, proxy, kms
 ```
 
-No new external crate enters the workspace: the CLI had the server as a dev-dependency already. The two are released together, for the same targets and in one image. ADR-0040 names the missing edge as a reason why the CLI cannot reach the Vault client; the edge is there now, and the function opens no connection.
+No new external crate enters the workspace: the CLI had the server as a dev-dependency already. "Without its optional features" holds for a build of the CLI alone (`cargo build -p attenuo-cli`). The release workflow and the `Dockerfile` build the server and the CLI in one call, and Cargo then builds one `attenuo-server` for both, with `otel` and `postgres`; so in a released `attenuo` the OpenTelemetry client is among the crates it is linked with. The command starts no exporter. The two are released together, for the same targets and in one image. ADR-0040 names the missing edge as a reason why the CLI cannot reach the Vault client; the edge is there now, and the function opens no connection.
 
 ### Amendment 2026-12-24: the CLI depends on `attenuo-kms`
 
 The decision still stands. With plan PR 8 of ADR-0040, `attenuo audit verify --open` opens sealed entries offline. For that the CLI needs the key wrapper of `attenuo-kms`, as the amendments above expected, and two more things of `attenuo-server`: the `[encryption]` section with its checks, and the code that makes a key wrapper from it. A second reader of the section could take what the server refuses, or build another key wrapper from the same words. The CLI holds a key only while `--open` runs, and decides nothing online.
+
+This edge is wider than the need: the section, the code that makes the wrapper and the check of a key row (`KekCheck`) use nothing of the server. They move to a crate of their own (`attenuo-encryption`, over `core`, `audit` and `kms`) before the release in which `[encryption]` can be turned on, as the [plan](../design/byok-plan.md) says; `tenant import` keeps its edge to the server.
 
 ```text
 top      attenuo-cli     ──► core, token, policy, audit, kms, server

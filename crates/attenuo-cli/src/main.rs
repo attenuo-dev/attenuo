@@ -678,11 +678,11 @@ async fn run(cli: Cli) -> Result<Outcome> {
             kms,
         }) if !file.is_empty() => {
             let chain = AuditChain::of(tenant.as_deref(), platform)?;
-            // clap gives neither without `--open`, and `--open` not without both.
+            // clap gives neither without `--open`, and `--open` not without both. One that
+            // cannot be used is said beside the report of the files, not in its place.
             let opening = bundle
                 .zip(kms)
-                .map(|(bundle, kms)| open_cmd::Opening::read(&bundle, &kms))
-                .transpose()?;
+                .map(|(bundle, kms)| open_cmd::Opening::read(&bundle, &kms));
             let keys = VerifyKeys {
                 jwks: jwks.as_deref(),
                 source: source_jwks.as_deref().zip(imported_through),
@@ -695,7 +695,7 @@ async fn run(cli: Cli) -> Result<Outcome> {
                 FileChecks {
                     allow_unsigned_tail,
                     expect_checkpoint_every,
-                    opening: opening.as_ref(),
+                    opening,
                 },
                 &chain,
                 json,
@@ -2231,14 +2231,13 @@ fn read_export(file: &std::path::Path) -> Result<attenuo_audit::Export> {
 }
 
 /// The options of `audit verify --file` that shape each file's report.
-#[derive(Clone, Copy)]
-struct FileChecks<'a> {
+struct FileChecks {
     /// `--allow-unsigned-tail`: for the last file only.
     allow_unsigned_tail: bool,
     /// `--expect-checkpoint-every`.
     expect_checkpoint_every: Option<u64>,
-    /// `--open`, with what `--keys` and `--kms` hold.
-    opening: Option<&'a open_cmd::Opening>,
+    /// `--open`, with what `--keys` and `--kms` hold, or why they cannot be used.
+    opening: Option<Result<open_cmd::Opening>>,
 }
 
 /// `audit verify --file ...`: check one export, or several as one log, with nothing but the
@@ -2247,13 +2246,14 @@ struct FileChecks<'a> {
 ///
 /// With `--open` the sealed entries are opened too, once every check without a key has passed,
 /// and `ok` covers it. Files that fail a check exit 2, as without it; files that pass, with a
-/// sealed entry that did not open, exit 1.
+/// sealed entry that did not open, or with a bundle or a KEK that cannot be used, exit 1. The
+/// report of the files is printed in every case.
 async fn audit_verify_files(
     client: Result<Client>,
     files: &[std::path::PathBuf],
     given: VerifyKeys<'_>,
     shipped: Option<&std::path::Path>,
-    checks: FileChecks<'_>,
+    checks: FileChecks,
     chain: &AuditChain,
     json: bool,
 ) -> Result<Outcome> {
@@ -2280,9 +2280,6 @@ async fn audit_verify_files(
         .collect::<Result<Vec<_>>>()?;
     let refs: Vec<&attenuo_audit::Export> = exports.iter().collect();
     let owner = expected.unwrap_or_else(attenuo_core::TenantId::default_tenant);
-    if let Some(opening) = checks.opening {
-        opening.check(&owner, &refs)?;
-    }
     // With the source's keys, each file's form must end the import where the operator says:
     // the header is not signed, and the source's keys vouch for every seq it puts below its
     // `v2_from_seq`.
@@ -2350,6 +2347,8 @@ async fn audit_verify_files(
     };
     let mut ok = true;
     let mut reports = Vec::new();
+    // What `--open` works on: the files with what their checkpoints cover.
+    let mut to_open = Vec::new();
     for (i, export) in exports.iter().enumerate() {
         // Only the newest file may run past its last checkpoint.
         let options = attenuo_audit::VerifyOptions {
@@ -2374,24 +2373,27 @@ async fn audit_verify_files(
         let signed = form_signed(&chains[i], export, &report, &keys, file_ok);
         v["chain"]["form_signed"] = json!(signed);
         ok &= file_ok;
+        to_open.extend(attenuo_audit::open_check::VerifiedExport::new(
+            export, &report,
+        ));
         reports.push(v);
     }
     let links = attenuo_audit::link_exports(&refs);
     ok &= links.is_empty();
     // Only files that verify say which keys to trust, so no key is asked for before.
     let verified = ok;
-    let opened = match checks.opening {
-        Some(opening) if verified => Some(opening.run(&owner, &refs)?),
-        _ => None,
-    };
-    let open_lines = checks
-        .opening
-        .map_or_else(Vec::new, |_| open_cmd::report_lines(opened.as_ref()));
-    let open_json = checks
-        .opening
-        .map(|_| open_cmd::report_json(opened.as_ref()))
-        .transpose()?;
-    ok &= opened.as_ref().is_none_or(|o| o.ok);
+    let opened = checks.opening.map(|opening| match opening {
+        _ if !verified => open_cmd::Opened::Skipped,
+        Err(why) => open_cmd::Opened::Unusable(why),
+        Ok(opening) => opening
+            .run(&owner, &to_open)
+            .map_or_else(open_cmd::Opened::Unusable, open_cmd::Opened::Done),
+    });
+    let open_lines = opened
+        .as_ref()
+        .map_or_else(Vec::new, open_cmd::Opened::lines);
+    let open_json = opened.as_ref().map(open_cmd::Opened::json).transpose()?;
+    ok &= opened.as_ref().is_none_or(open_cmd::Opened::ok);
     let outcome = match (verified, ok) {
         (false, _) => Outcome::No,
         (true, true) => Outcome::Ok,

@@ -53,6 +53,10 @@ struct Fx {
     index: IndexKey,
     deks: [SealingDek; 2],
     files: Vec<Vec<AuditEntry>>,
+    /// The last seq the checkpoints cover: `None` for all of them.
+    signed_through: Option<u64>,
+    /// The files start at the chain's first entry.
+    from_genesis: bool,
 }
 
 fn row(id: &str, purpose: KeyRowPurpose, commitment: String) -> KeyRow {
@@ -139,6 +143,8 @@ impl Fx {
             index,
             deks,
             files: vec![Vec::new(), Vec::new()],
+            signed_through: None,
+            from_genesis: false,
         };
         let commitments: Vec<_> = fx.rows.iter().map(|r| r.commitment.clone()).collect();
         fx.clear(0, INDEX_KEY_CREATED_TOOL, "ix-1", &commitments[0]);
@@ -195,9 +201,28 @@ impl Fx {
     }
 
     fn open_within(&self, budget: Duration) -> Result<OpenReport, WrongBundle> {
+        self.open_with(&acme(), &self.bundle(), budget)
+    }
+
+    fn open_with(
+        &self,
+        tenant: &TenantId,
+        bundle: &KeyBundle,
+        budget: Duration,
+    ) -> Result<OpenReport, WrongBundle> {
         let exports = self.exports();
-        let refs: Vec<&Export> = exports.iter().collect();
-        open_exports(&acme(), &refs, &self.bundle(), &self.kek, budget)
+        let verified = |export| {
+            let last = export_last(export);
+            VerifiedExport {
+                export,
+                signed_through: self
+                    .signed_through
+                    .map_or(last, |through| last.map(|last| last.min(through))),
+                from_genesis: self.from_genesis && export.entries.iter().any(|e| e.seq == 1),
+            }
+        };
+        let verified: Vec<_> = exports.iter().map(verified).collect();
+        open_exports(tenant, &verified, bundle, &self.kek, budget)
     }
 
     fn open(&self) -> OpenReport {
@@ -216,11 +241,16 @@ impl Fx {
             entries: 2,
             first_seq: 6,
             first_key: key.into(),
+            record_seq: None,
         };
         assert_eq!(r.not_opened, [want]);
         assert_eq!(*self.kek.asked.borrow(), asked);
         assert_eq!(r.keys_asked, asked.len() as u64);
     }
+}
+
+fn export_last(export: &Export) -> Option<u64> {
+    export.entries.last().map(|e| e.seq)
 }
 
 const TWO: [&str; 2] = ["dek-1", "ix-1"];
@@ -237,6 +267,7 @@ fn every_entry_opens_and_each_key_is_asked_for_once() {
             sealed_entries: 4,
             opened: 4,
             not_opened: Vec::new(),
+            records_disagree: None,
             keys_asked: 3,
         }
     );
@@ -263,8 +294,9 @@ fn a_key_that_is_not_in_the_bundle() {
     fx.second_file_fails(NotOpened::NotInBundle, "dek-2", &TWO);
 }
 
-/// The record of a key may be in any of the files, before or after what it sealed. In none of
-/// them, the key is not asked for whatever the bundle says of it.
+/// In files that do not start at the chain's first entry, a signed record of a key counts
+/// before or after what it sealed: a prune writes it again. In none of the files, the key is
+/// not asked for whatever the bundle says of it.
 #[test]
 fn a_key_whose_record_is_in_no_file() {
     let mut fx = Fx::new();
@@ -281,6 +313,162 @@ fn a_key_whose_record_is_in_no_file() {
     assert_eq!(r.not_opened[0].class, NotOpened::NoKeyRecord);
     assert_eq!(r.not_opened[0].first_key, "ix-1");
     assert_eq!(r.not_opened[0].first_seq, 3);
+}
+
+/// From the chain's first entry on, a key's record comes before what it sealed: one that comes
+/// after only does not count for the entry, and the answer says where it is.
+#[test]
+fn from_genesis_a_record_after_the_entry_does_not_count_for_it() {
+    let mut fx = Fx::new();
+    fx.from_genesis = true;
+    assert!(fx.open().ok);
+
+    // Entries under `dek-2` before its first record, at seq 7, and one after it.
+    let commitment = fx.rows[2].commitment.clone();
+    fx.files[1].clear();
+    fx.seal(1, 1);
+    fx.seal(1, 1);
+    fx.clear(1, DEK_CREATED_TOOL, "dek-2", &commitment);
+    fx.seal(1, 1);
+    fx.kek.asked.borrow_mut().clear();
+    let r = fx.open();
+    assert_eq!((r.ok, r.sealed_entries, r.opened), (false, 5, 3), "{r:?}");
+    let want = NotOpenedEntries {
+        class: NotOpened::NoKeyRecord,
+        entries: 2,
+        first_seq: 5,
+        first_key: "dek-2".into(),
+        record_seq: Some(7),
+    };
+    assert_eq!(r.not_opened, [want]);
+    assert_eq!(*fx.kek.asked.borrow(), ALL);
+
+    // The same entries in files that start later: what is before them is not known.
+    fx.from_genesis = false;
+    assert!(fx.open().ok);
+
+    // The record written again after the entries, with the first one before them: an archive
+    // and the log after its prune.
+    let mut fx = Fx::new();
+    fx.from_genesis = true;
+    fx.clear(1, DEK_CREATED_TOOL, "dek-2", &commitment);
+    assert!(fx.open().records_disagree.is_some(), "another key's");
+    let mut fx = Fx::new();
+    fx.from_genesis = true;
+    let commitment = fx.rows[2].commitment.clone();
+    fx.clear(1, DEK_CREATED_TOOL, "dek-2", &commitment);
+    assert!(fx.open().ok);
+}
+
+/// A key record above the last checkpoint counts for the entries after it, and for no other:
+/// whoever has the file can append one.
+#[test]
+fn an_unsigned_record_counts_only_for_the_entries_after_it() {
+    // The record of `dek-2` and its entries, all in the tail.
+    let mut fx = Fx::new();
+    fx.signed_through = Some(4);
+    assert!(fx.open().ok);
+
+    // The record taken out of the signed part and appended after it.
+    let mut fx = Fx::new();
+    let commitment = fx.rows[2].commitment.clone();
+    fx.files[1].remove(0);
+    fx.signed_through = Some(7);
+    let last = fx.last().unwrap().seq;
+    assert_eq!(last, 7);
+    fx.clear(1, DEK_CREATED_TOOL, "dek-2", &commitment);
+    let unsigned = |fx: &Fx, sealed, opened| {
+        let r = fx.open();
+        assert_eq!(
+            (r.ok, r.sealed_entries, r.opened),
+            (false, sealed, opened),
+            "{r:?}"
+        );
+        let want = NotOpenedEntries {
+            class: NotOpened::NoKeyRecord,
+            entries: 2,
+            first_seq: 6,
+            first_key: "dek-2".into(),
+            record_seq: Some(8),
+        };
+        assert_eq!(r.not_opened, [want]);
+    };
+    unsigned(&fx, 4, 2);
+    assert_eq!(*fx.kek.asked.borrow(), TWO);
+    // An entry of the tail after the record opens; the signed ones still do not.
+    fx.seal(1, 1);
+    unsigned(&fx, 5, 3);
+    // Once a checkpoint covers the record it counts.
+    fx.signed_through = None;
+    assert!(fx.open().ok);
+
+    // An unsigned entry before the unsigned record of its key: as unsigned as the record.
+    let mut fx = Fx::new();
+    fx.files[1].remove(0);
+    fx.clear(1, DEK_CREATED_TOOL, "dek-2", &commitment);
+    fx.rows[2].commitment = commitment.clone();
+    fx.signed_through = Some(4);
+    let r = fx.open();
+    assert_eq!(r.not_opened[0].class, NotOpened::NoKeyRecord, "{r:?}");
+    assert_eq!((r.opened, r.not_opened[0].record_seq), (2, Some(8)));
+}
+
+/// A record in the tail that says something else of a key takes nothing from the entries the
+/// checkpoints cover: they open. Those after it do not, and the answer as a whole is not ok.
+#[test]
+fn an_unsigned_record_says_nothing_against_the_signed_entries() {
+    let mut fx = Fx::new();
+    fx.signed_through = Some(7);
+    fx.clear(1, DEK_CREATED_TOOL, "dek-2", &"0".repeat(64));
+    let disagree = RecordsDisagree {
+        keys: 1,
+        first_seq: 8,
+        first_key: "dek-2".into(),
+    };
+    let r = fx.open();
+    assert_eq!((r.ok, r.opened, &r.not_opened[..]), (false, 4, &[][..]));
+    assert_eq!(r.records_disagree.as_ref(), Some(&disagree), "{r:?}");
+
+    fx.seal(1, 1);
+    let r = fx.open();
+    assert_eq!((r.sealed_entries, r.opened), (5, 4), "{r:?}");
+    assert_eq!(r.not_opened[0].class, NotOpened::DoesNotMatch);
+    assert_eq!(r.not_opened[0].first_seq, 9);
+    assert_eq!(r.records_disagree, Some(disagree));
+
+    // Signed, the same record is one against all the entries of the key.
+    fx.signed_through = None;
+    let r = fx.open();
+    assert_eq!((r.opened, r.not_opened[0].first_seq), (2, 6), "{r:?}");
+}
+
+/// The records of one key are compared over both tools and for every key, as the signer
+/// compares them: a key no entry uses, and one recorded as a data key and as an index key.
+#[test]
+fn records_that_disagree_are_not_ok_whether_or_not_the_key_is_used() {
+    let mut fx = Fx::new();
+    fx.clear(1, DEK_CREATED_TOOL, "dek-8", &"1".repeat(64));
+    fx.clear(1, DEK_CREATED_TOOL, "dek-9", &"1".repeat(64));
+    assert!(fx.open().ok, "records of keys nothing was sealed under");
+    fx.clear(1, DEK_CREATED_TOOL, "dek-9", &"2".repeat(64));
+    fx.clear(1, DEK_CREATED_TOOL, "dek-8", &"2".repeat(64));
+    let r = fx.open();
+    assert_eq!((r.ok, r.opened), (false, 4), "{r:?}");
+    assert!(r.not_opened.is_empty(), "{r:?}");
+    let want = RecordsDisagree {
+        keys: 2,
+        first_seq: 10,
+        first_key: "dek-9".into(),
+    };
+    assert_eq!(r.records_disagree, Some(want));
+
+    let mut fx = Fx::new();
+    fx.clear(0, INDEX_KEY_CREATED_TOOL, "dek-1", &"1".repeat(64));
+    let r = fx.open();
+    assert_eq!((r.ok, r.opened), (false, 2), "{r:?}");
+    assert_eq!(r.not_opened[0].class, NotOpened::DoesNotMatch);
+    assert_eq!(r.not_opened[0].first_key, "dek-1");
+    assert_eq!(r.records_disagree.unwrap().first_key, "dek-1");
 }
 
 /// A record that is not one of this chain vouches for no key: of another tenant's chain, one
@@ -425,12 +613,13 @@ fn the_calls_together_have_a_bound() {
     let fx = Fx::new();
     let r = fx.open_within(Duration::ZERO).unwrap();
     assert_eq!((r.opened, r.keys_asked), (0, 0));
-    assert_eq!(r.not_opened[0].class, NotOpened::KeyServiceAway);
+    assert_eq!(r.not_opened[0].class, NotOpened::TimeUsedUp);
     // Used up by the first call: the key it gave is not enough, and no other is asked for.
     let fx = Fx::new();
     fx.kek.slow.set(Duration::from_millis(60));
     let r = fx.open_within(Duration::from_millis(50)).unwrap();
     assert_eq!((r.opened, r.keys_asked), (0, 1), "{r:?}");
+    assert_eq!(r.not_opened[0].class, NotOpened::TimeUsedUp);
 }
 
 /// The keys are right and the entry is not: its ciphertext is another's, or the tags in its
@@ -448,6 +637,7 @@ fn an_entry_that_does_not_hold_what_its_header_says() {
         entries: 1,
         first_seq: 8,
         first_key: "dek-2".into(),
+        record_seq: None,
     };
     assert_eq!(r.not_opened, [want]);
 
@@ -481,6 +671,7 @@ fn the_lowest_seq_of_a_class_is_named() {
         entries: 4,
         first_seq: 3,
         first_key: "dek-1".into(),
+        record_seq: None,
     };
     assert_eq!(fx.open().not_opened, [want]);
 }
@@ -516,18 +707,16 @@ fn the_classes_are_counted_apart() {
 #[test]
 fn a_bundle_of_another_log_is_an_error_before_any_key_is_asked_for() {
     let fx = Fx::new();
-    let exports = fx.exports();
-    let refs: Vec<&Export> = exports.iter().collect();
     let globex = TenantId::parse("globex").unwrap();
     let of_globex = KeyBundle::new(globex, AT, fx.rows.clone()).unwrap();
-    let e = open_exports(&acme(), &refs, &of_globex, &fx.kek, LONG).unwrap_err();
+    let e = fx.open_with(&acme(), &of_globex, LONG).unwrap_err();
     assert!(matches!(e, WrongBundle::OtherTenant { .. }), "{e}");
     assert!(e.to_string().contains("`globex`"), "{e}");
     let mut rows = fx.rows.clone();
     rows[1].id = "dek-8".into();
     rows[2].id = "dek-9".into();
     let of_another_store = KeyBundle::new(acme(), AT, rows).unwrap();
-    let e = open_exports(&acme(), &refs, &of_another_store, &fx.kek, LONG).unwrap_err();
+    let e = fx.open_with(&acme(), &of_another_store, LONG).unwrap_err();
     assert_eq!(e, WrongBundle::NoKeyOfTheFiles { keys: 2 });
     assert!(fx.kek.asked.borrow().is_empty());
 }

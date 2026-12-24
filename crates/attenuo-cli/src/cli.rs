@@ -246,8 +246,11 @@ pub(crate) enum EncryptionCmd {
     /// verify --open --keys` beside the exports. No key is in it in the clear, and it opens
     /// nothing without the use of the key encryption key (KEK). Fetches `GET
     /// /admin/encryption/keys` (role `viewer`), checks the answer, and writes the file with
-    /// mode 0600 on Unix, never over an existing one. A tenant without encryption keys has no
-    /// bundle: the command says so and exits 1. That is every tenant of a released server.
+    /// mode 0600 on Unix, never over an existing one. The server records each bundle it gives
+    /// out in the tenant's audit log. A bundle goes on working after the platform deleted the
+    /// tenant's keys, until the KEK is destroyed: keep it as evidence. A tenant without
+    /// encryption keys has no bundle: the command says so and exits 1. That is every tenant of
+    /// a released server.
     ExportKeys {
         /// The file to write. Must not exist.
         #[arg(long, value_name = "PATH")]
@@ -1612,7 +1615,8 @@ pub(crate) enum AuditCmd {
         /// strictly as without it; when one fails, no key is asked for. A key must be the one
         /// its own record in the files names, so give the archive that holds that record too.
         /// Prints how many entries opened, and why the others did not; never what was in them.
-        /// Exits 1 when a sealed entry did not open in files that verify otherwise.
+        /// The report of the files is printed in any case. Exits 1 when they verify and a sealed
+        /// entry did not open, or `--keys`, `--kms` or the KEK cannot be used.
         #[arg(long, requires_all = ["keys", "kms"])]
         open: bool,
         /// With `--open`: the key bundle of the tenant whose log the files are, from
@@ -1622,8 +1626,9 @@ pub(crate) enum AuditCmd {
         keys: Option<std::path::PathBuf>,
         /// With `--open`: a TOML file with one `[encryption]` section as the server's config
         /// has it, and nothing else: the key encryption key, reached as you, not as the
-        /// server. On Unix the file must be yours and open to nobody else (mode 0600), or
-        /// root's and at most readable by its group.
+        /// server. The file must be yours and open to nobody else (mode 0600), or root's and at
+        /// most readable by its group. That can be checked on Unix only; elsewhere the file is
+        /// refused.
         #[arg(long, value_name = "PATH", requires = "open")]
         kms: Option<std::path::PathBuf>,
     },

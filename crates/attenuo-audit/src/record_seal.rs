@@ -224,6 +224,17 @@ pub fn agreed_key<T: std::borrow::Borrow<EncryptionInfo>>(
     }
 }
 
+/// Whether `record` says the same of its key as each of `others` that is of the same key: the
+/// rule for the key records of one chain, by the key's id, whichever tools the records name.
+/// The signer signs over no record that breaks it, and an offline verify asks the same.
+pub(crate) fn key_record_agrees<'a>(
+    record: &EncryptionInfo,
+    others: impl IntoIterator<Item = &'a EncryptionInfo>,
+) -> bool {
+    let mut others = others.into_iter();
+    others.all(|other| other.key_id != record.key_id || other == record)
+}
+
 /// Whether `record` is a key record, member for member.
 pub(crate) fn is_key_record(record: &DecisionRecord) -> bool {
     record.encryption.is_some() && clear_after_sealed(record)

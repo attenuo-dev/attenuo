@@ -3,7 +3,8 @@
 //! `export-keys` fetches the key bundle of a tenant ([`attenuo_audit::key_bundle`]) from the
 //! server and writes it to a new file. Every key in it is wrapped under the tenant's KEK, so
 //! the file opens nothing by itself; it is still written for its owner only (mode 0600), since
-//! together with the use of the KEK it opens the tenant's whole log.
+//! together with the use of the KEK it opens the tenant's whole log and stored values, also after
+//! the platform deleted the tenant's key rows.
 
 use std::io::Write as _;
 use std::path::Path;

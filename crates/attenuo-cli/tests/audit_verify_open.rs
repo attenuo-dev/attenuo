@@ -148,13 +148,37 @@ impl Auditor {
         (out.status.code(), v)
     }
 
-    /// The error of a run that gave no report.
+    /// What a run says that could not open anything, with files that verify: exit 1, the report
+    /// of the checks without a key as it is without `--open`, and the reason beside it, in the
+    /// text and in the JSON alike.
     #[track_caller]
-    fn error(&self, extra: &[&str]) -> String {
-        let out = self.verify(&[&golden("sealed.jsonl")], extra);
+    fn error(&self) -> String {
+        let file = golden("sealed.jsonl");
+        let (code, mut v) = self.json(&["sealed.jsonl"], &[]);
+        assert_eq!((code, &v["ok"]), (Some(1), &json!(false)), "{v}");
+        let open = v.as_object_mut().unwrap().remove("open").unwrap();
+        let error = open["error"].as_str().unwrap().to_owned();
+        assert_eq!(open, json!({ "ok": false, "error": error }));
+        v["ok"] = json!(true);
+        let mut plain = attenuo();
+        plain.args(["audit", "verify", "--jwks"]);
+        plain.arg(golden("jwks.json")).arg("--file").arg(&file);
+        let alone = |c: &mut std::process::Command| {
+            let out = c.output().unwrap();
+            assert_eq!(out.status.code(), Some(0), "{out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let text = alone(&mut plain);
+        let alone: Value = serde_json::from_str(&alone(plain.arg("--json"))).unwrap();
+        assert_eq!(v, alone);
+
+        let out = self.verify(&[&file], &[]);
         assert_eq!(out.status.code(), Some(1), "{out:?}");
-        assert!(out.stdout.is_empty(), "{out:?}");
-        String::from_utf8(out.stderr).unwrap()
+        let said = String::from_utf8(out.stdout).unwrap();
+        let last = said.strip_prefix(&text).unwrap_or_else(|| panic!("{said}"));
+        assert!(last.starts_with("NOT opened: the files verify"), "{last}");
+        assert!(last.contains(&error), "{last}: {error}");
+        error
     }
 }
 
@@ -165,6 +189,7 @@ fn open_member(sealed: u64, opened: u64, asked: u64, rest: Value) -> Value {
         "sealed_entries": sealed,
         "opened": opened,
         "not_opened": rest,
+        "records_disagree": null,
         "keys_asked": asked,
     })
 }
@@ -280,12 +305,94 @@ fn a_sealed_entry_that_does_not_open_is_not_ok() {
     check(all, 0, 2, 4, rest);
 }
 
+/// `file` with `more` appended to its log as whoever holds the file can append it: entries that
+/// link, and a header whose `to` covers them. No checkpoint does.
+fn with_tail(file: &str, more: Vec<Value>) -> String {
+    let text = std::fs::read_to_string(golden(file)).unwrap();
+    let mut lines: Vec<Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let at = |v: &Value| v["seq"].as_u64().unwrap();
+    let is_entry = |v: &Value| v["type"] == "entry";
+    let last = lines.iter().rposition(is_entry).unwrap();
+    let (mut seq, mut hash) = (at(&lines[last]), lines[last]["entry_hash"].clone());
+    for (n, mut record) in more.into_iter().enumerate() {
+        record["id"] = json!(format!("00000000-0000-4000-9000-{n:012}"));
+        let record: attenuo_core::DecisionRecord = serde_json::from_value(record).unwrap();
+        seq += 1;
+        let entry_hash = attenuo_audit::compute_entry_hash(seq, hash.as_str().unwrap(), &record);
+        let entry = json!({
+            "type": "entry", "seq": seq, "prev_hash": hash, "entry_hash": entry_hash,
+            "record": record,
+        });
+        hash = json!(entry_hash);
+        lines.insert(last + 1 + n, entry);
+    }
+    lines[0]["to"] = json!(seq);
+    lines.iter().map(|l| format!("{l}\n")).collect()
+}
+
+/// A key record that somebody appended after the last checkpoint vouches for no entry the
+/// checkpoints cover, with `--allow-unsigned-tail` as without it: the same log says the same as
+/// before the lines were added.
+#[test]
+fn a_key_record_in_the_unsigned_tail_vouches_for_nothing_signed() {
+    let a = Auditor::new();
+    a.bundle("default", a.rows());
+    let archive = std::fs::read_to_string(golden("sealed-archive.jsonl")).unwrap();
+    let records: Vec<Value> = archive
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap()["record"].clone())
+        .filter(|r| r.get("encryption").is_some())
+        .collect();
+    assert_eq!(records.len(), 2);
+    let file = a.path("with-tail.jsonl");
+    std::fs::write(&file, with_tail("sealed-pruned.jsonl", records)).unwrap();
+    let run = |files: &[&Path], extra: &[&str]| {
+        let out = a.verify(files, &[&["--json"], extra].concat());
+        let v: Value =
+            serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"));
+        (out.status.code(), v)
+    };
+    let tail = ["--allow-unsigned-tail"];
+
+    let (code, v) = run(&[&file], &[]);
+    assert_eq!((code, &v["unsigned_tail"]), (Some(2), &json!(2)), "{v}");
+    assert!(v["open"]["skipped"].is_string(), "{v}");
+
+    let (code, v) = run(&[&file], &tail);
+    assert_eq!((code, &v["ok"]), (Some(1), &json!(false)), "{v}");
+    assert_eq!(
+        (&v["last_signed_seq"], &v["unsigned_tail"]),
+        (&json!(11), &json!(2))
+    );
+    let rest = json!([{
+        "class": "no_key_record", "entries": 3, "first_seq": 6, "first_key": "default-d1",
+        "record_seq": 13,
+    }]);
+    assert_eq!(v["open"], open_member(3, 0, 1, rest));
+    let out = a.verify(&[&file], &tail);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("the audit record of that key is at seq 13"),
+        "{text}"
+    );
+
+    // With the archive that holds the signed records, all of it opens, tail or not.
+    let archive = golden("sealed-archive.jsonl");
+    let (code, v) = run(&[&archive, &file], &tail);
+    assert_eq!((code, &v["ok"]), (Some(0), &json!(true)), "{v}");
+    assert_eq!(v["open"], open_member(4, 4, 3, json!([])));
+}
+
 /// Files that fail a check without a key exit 2, as they do without `--open`, and no key is
 /// asked for: the KEK does not even exist here.
 #[test]
 fn files_that_do_not_verify_ask_for_no_key() {
     let a = Auditor::new();
-    a.bundle("default", a.rows());
+    let rows = a.rows();
+    a.bundle("default", rows.clone());
     std::fs::remove_file(a.path("kek")).unwrap();
     let (code, v) = a.json(&["clear-after-sealed.jsonl"], &[]);
     assert_eq!((code, &v["ok"]), (Some(2), &json!(false)), "{v}");
@@ -303,8 +410,22 @@ fn files_that_do_not_verify_ask_for_no_key() {
     assert_eq!((code, &v["open"]["ok"]), (Some(2), &json!(false)), "{v}");
 
     // Files that verify do need it.
-    let e = a.error(&["--json"]);
+    let e = a.error();
     assert!(e.contains("key_path"), "{e}");
+
+    // A bundle that is not theirs, or no bundle at all, does not hide that they do not verify.
+    a.bundle("acme", rows);
+    let (code, v) = a.json(&["clear-after-sealed.jsonl"], &[]);
+    assert_eq!((code, &v["first_bad_seq"]), (Some(2), &json!(12)), "{v}");
+    assert!(v["open"]["skipped"].is_string(), "{v}");
+    std::fs::remove_file(a.path("keys.json")).unwrap();
+    std::fs::remove_file(a.path("kms.toml")).unwrap();
+    let (code, v) = a.json(&["clear-after-sealed.jsonl"], &[]);
+    assert_eq!((code, &v["first_bad_seq"]), (Some(2), &json!(12)), "{v}");
+    let out = a.verify(&[&golden("clear-after-sealed.jsonl")], &[]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(2), "{text}");
+    assert!(text.contains("so no key was asked for"), "{text}");
 }
 
 /// Files with nothing sealed need no key either: the keyless checks are the whole answer.
@@ -341,7 +462,7 @@ fn a_bundle_of_another_log_is_refused_first() {
     let rows = a.rows();
     std::fs::remove_file(a.path("kek")).unwrap();
     a.bundle("acme", rows.clone());
-    let e = a.error(&[]);
+    let e = a.error();
     let want = "the key bundle is of `acme`, and the files are the audit log of `default`";
     assert!(e.contains(want), "{e}");
     let mut other = rows;
@@ -349,7 +470,7 @@ fn a_bundle_of_another_log_is_refused_first() {
         row.id = format!("x{}", row.id);
     }
     a.bundle("default", other);
-    let e = a.error(&[]);
+    let e = a.error();
     assert!(e.contains("none of the 2 data keys"), "{e}");
 }
 
@@ -388,7 +509,7 @@ fn a_bundle_or_a_kms_file_that_is_not_one_is_refused() {
         (String::new(), "missing field `encryption`"),
     ] {
         a.kms(&text);
-        let e = a.error(&[]);
+        let e = a.error();
         assert!(e.contains("--kms ") && e.contains(want), "{e}");
         assert!(!e.contains(secret), "{e}");
     }
@@ -396,7 +517,7 @@ fn a_bundle_or_a_kms_file_that_is_not_one_is_refused() {
     a.kms(&good);
     let loose = std::fs::Permissions::from_mode(0o644);
     std::fs::set_permissions(a.path("kms.toml"), loose).unwrap();
-    let e = a.error(&[]);
+    let e = a.error();
     assert!(
         e.contains("kms.toml") && e.contains("cannot be used"),
         "{e}"
@@ -406,10 +527,10 @@ fn a_bundle_or_a_kms_file_that_is_not_one_is_refused() {
     let bundle = std::fs::read_to_string(a.path("keys.json")).unwrap();
     let more = bundle.replacen('{', "{\"note\":\"x\",", 1);
     std::fs::write(a.path("keys.json"), more).unwrap();
-    let e = a.error(&[]);
+    let e = a.error();
     assert!(e.contains("--keys ") && e.contains("note"), "{e}");
     std::fs::remove_file(a.path("keys.json")).unwrap();
-    assert!(a.error(&[]).contains("--keys "));
+    assert!(a.error().contains("--keys "));
 }
 
 /// The three options go together and only with `--file`.

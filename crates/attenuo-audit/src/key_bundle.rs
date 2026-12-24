@@ -12,6 +12,7 @@
 //! - `keys` is in the order the stores give the rows: by `created_at`, then by `key_id`.
 //! - `wrapped` is the key as the KEK's backend wrapped it, base64url without padding.
 //! - `node` and `epoch` are there when the row has them, `retired_at` when the key is retired.
+//!   A member that is not there is left out, never `null`.
 //!
 //! **No plaintext key.** The bundle holds what the rows hold, and a row holds the key only
 //! wrapped under the tenant's KEK. There is no member for a key, and the reader refuses a
@@ -23,8 +24,10 @@
 //!
 //! The reader ([`KeyBundle::parse`]) is strict: a member twice, an unknown member, a key id
 //! twice, keys out of order, a row that is not of the stored form, base64 or a time written
-//! another way than the writer writes it, and a bundle over the bounds are each refused. The
-//! writer holds to the same bounds, so it never writes a bundle the reader refuses.
+//! another way than the writer writes it, and a bundle over the bounds are each refused. What
+//! it read is then written again and compared, member by member, so a value the writer would
+//! write another way, or leave out, is refused whichever it is. The writer holds to the same
+//! bounds, so it never writes a bundle the reader refuses.
 
 use std::collections::BTreeSet;
 
@@ -251,7 +254,15 @@ impl KeyBundle {
     ///
     /// A bundle longer than [`MAX_BUNDLE_BYTES`], or a time that cannot be written.
     pub fn to_json(&self) -> Result<String, KeyBundleError> {
-        let wire = WireBundle {
+        let mut text = serde_json::to_string(&self.wire()?)
+            .map_err(|_| bad("the bundle cannot be written as JSON"))?;
+        text.push('\n');
+        in_bounds(text.len())?;
+        Ok(text)
+    }
+
+    fn wire(&self) -> Result<WireBundle, KeyBundleError> {
+        Ok(WireBundle {
             format: KEY_BUNDLE_FORMAT.to_owned(),
             tenant: self.tenant.as_str().to_owned(),
             exported_at: write_time(self.exported_at)?,
@@ -260,12 +271,7 @@ impl KeyBundle {
                 .iter()
                 .map(WireKey::of)
                 .collect::<Result<_, _>>()?,
-        };
-        let mut text = serde_json::to_string(&wire)
-            .map_err(|_| bad("the bundle cannot be written as JSON"))?;
-        text.push('\n');
-        in_bounds(text.len())?;
-        Ok(text)
+        })
     }
 
     /// Read a bundle, strictly (see the module docs).
@@ -298,7 +304,7 @@ impl KeyBundle {
         {
             is_object("a key of the bundle", Some(key))?;
         }
-        let wire: WireBundle = serde_json::from_value(value).map_err(|e| bad(e.to_string()))?;
+        let wire = WireBundle::deserialize(&value).map_err(|e| bad(e.to_string()))?;
         let tenant = tenant_named(&wire.tenant)?;
         let exported_at = read_time("`exported_at`", &wire.exported_at)?;
         let keys = wire
@@ -307,7 +313,16 @@ impl KeyBundle {
             .enumerate()
             .map(|(i, k)| k.row(i + 1))
             .collect::<Result<_, _>>()?;
-        Self::checked(tenant, exported_at, keys)
+        let bundle = Self::checked(tenant, exported_at, keys)?;
+        let again = serde_json::to_value(bundle.wire()?)
+            .map_err(|_| bad("the bundle cannot be written as JSON"))?;
+        if again != value {
+            return Err(bad(
+                "it is not written as a server writes a bundle: a member with no value is left \
+                 out there, never `null`",
+            ));
+        }
+        Ok(bundle)
     }
 }
 
@@ -418,6 +433,10 @@ mod tests {
                 v["keys"][0].as_object_mut().unwrap().remove("commitment");
             }),
             ("`tenant`", |v| v["tenant"] = json!("Team A")),
+            // A member the writer leaves out has no other way of being absent.
+            ("never `null`", |v| v["keys"][0]["node"] = Value::Null),
+            ("never `null`", |v| v["keys"][0]["epoch"] = Value::Null),
+            ("never `null`", |v| v["keys"][2]["retired_at"] = Value::Null),
             ("`exported_at`", |v| v["exported_at"] = json!("yesterday")),
             ("`exported_at`", |v| {
                 v["exported_at"] = json!("2024-10-13T01:00:00+01:00");

@@ -250,7 +250,7 @@ The auditor needs four things:
 
 1. **The files.** The exports and the prune archives (`attenuo audit export`, `attenuo audit prune`). Each data key and each index key is recorded in the log itself when it is taken into use, in the clear (`encryption.dek_created`, `encryption.index_key_created`), so give the archives that hold these records as well. An index key can be older than the oldest entry of an export.
 2. **The issuer's public keys**, from a source the auditor trusts, for `--jwks`.
-3. **The key bundle**, from `attenuo encryption export-keys --out keys.json`: every data key and index key of the tenant, each wrapped under the key encryption key (KEK). Take it after the export, so that it has every key the export names. An operator who may export the log (role `viewer`) may take it.
+3. **The key bundle**, from `attenuo encryption export-keys --out keys.json`: every data key and index key of the tenant, each wrapped under the key encryption key (KEK). Take it after the export, so that it has every key the export names. An operator who may export the log (role `viewer`) may take it, and the server writes an audit record of it first (`admin.encryption.keys.export`).
 4. **The use of the KEK**, in a file of the auditor's own for `--kms`. It holds one `[encryption]` section as the server's config does, with the auditor's own way to the key, and must be readable by nobody else:
 
 ```toml
@@ -266,13 +266,19 @@ attenuo audit verify --file archive.jsonl --file retained.jsonl --jwks jwks.json
     --open --keys keys.json --kms kms.toml
 ```
 
-It exits 0 only when the files verify as one log and every sealed entry in them opened. Then each record is the one its clear header describes, keyed tags included. It prints no record: the answer is counts, seqs and key ids.
+It exits 0 only when the files verify as one log and every sealed entry in them opened. The report of the files is printed in any case, also when the bundle or the KEK cannot be used. Then each record is the one its clear header describes, keyed tags included. It prints no record: the answer is counts, seqs and key ids.
 
 **The bundle is not evidence.** Nobody signs it. It only brings the wrapped keys. Which key an entry must open under is said by the key's own record in the files, whose commitment the signed checkpoints cover. A bundle with other keys, and commitments made to fit them, opens nothing: the report says `does_not_match`. When the files do not hold the record of a key, its entries count as not opened (`no_key_record`), whatever the bundle says of it.
 
+**The unsigned tail.** With `--allow-unsigned-tail` the last file may run past its last checkpoint. Nothing signs those entries, so whoever holds the file could have added them. A key's record there counts only for the entries after it, never for the signed ones. "Opened" says of the entries in the tail that they fit their keys, not that the server wrote them. And in files that start at seq 1, a key's record must come before what the key sealed, as the server writes it.
+
 A key service that does not answer is not a refusal: those entries are `key_service_away`, nothing is known of them, and the command can be run again. The [CLI reference](../reference/cli.md#opening-the-sealed-entries) lists every class and exit code.
 
-**What stays with the auditor.** The bundle and the use of the KEK together open the tenant's whole log, not only the files given. Give the auditor's identity the right to unwrap and nothing else where the key service can say so, and take it back afterwards. A copy of a key file cannot be taken back: with `backend = "file"`, run the command on a host of yours instead of handing the file out.
+**What stays with the auditor.** The bundle and the use of the KEK together open the tenant's whole log, not only the files given. The same data keys seal the values in the lease store (approval arguments, subjects, notices), so with a copy of the database they open those too. Give the auditor's identity the right to unwrap and nothing else where the key service can say so, and take it back afterwards. A copy of a key file cannot be taken back: with `backend = "file"`, run the command on a host of yours instead of handing the file out.
+
+**A bundle outlives a shred.** When the platform shreds a tenant it deletes the tenant's key rows from the database. A bundle taken before is a copy of them and still opens the exports and the backups, for as long as the KEK can be used. So keep bundles as evidence, as safe as the exports and backups they belong to. To make all of them useless, destroy the KEK in the key service, its backups included. Rotating the KEK is not enough: a bundle stays under the KEK version of its day until that version is disabled or destroyed. To see which bundles were given out, look for the tool `admin.encryption.keys.export` in the tenant's audit log ([ADR-0040](../decisions/0040-customer-held-encryption-keys.md), section 7).
+
+**The machine it runs on.** While the command runs, its memory holds keys and opened records. On Linux it keeps itself out of core dumps and away from the debuggers of its own account. macOS has no such mark, and the command says so on stderr. Swap, a hibernation image and a snapshot of a virtual machine can hold that memory on any system, so use a machine whose disk is encrypted and that is not snapshotted while it runs. On Windows `--open` does not work: the rules for the `--kms` file cannot be checked there, and it is refused.
 
 ## Pruning the oldest entries
 
@@ -337,6 +343,6 @@ The checkpoint sink ships what the server signs; entries after the newest checkp
 
 Rows of the log are never deleted unless an admin prunes them (`[audit.retention]`), and there is no rotation, so by default it grows without bound. With `[audit.retention] prune = "manual"` (and `[audit.sink]`, which it needs) the admin can prune the oldest entries behind a signed anchor ([ADR-0015](../decisions/0015-audit-retention.md)); see [Pruning the oldest entries](#pruning-the-oldest-entries). With `prune = "auto"` the server prunes on a timer (see [The automatic prune](#the-automatic-prune)). The server does not shrink the file; `attenuo audit compact` does it offline, with the server stopped.
 
-Revocations, policy reloads, budget refunds (`admin.budget.refund`, naming the refunded decision) and dev root mints are appended to the log as admin actions (reason `admin_action`, or `admin_action_unfinished` for a revocation of console sessions that did not finish; server `attenuo`, subject `urn:attenuo:admin`, which no user can have). To pick out server events, filter on `kind` (anything but `decision`), or on `server = "attenuo"` and the tool (`token.*`, `lease.renew`, `admin.*`); no upstream or agent can use the name `attenuo`. The revoke response carries the `audit_id` of that record, or says that the append failed.
+Revocations, policy reloads, budget refunds (`admin.budget.refund`, naming the refunded decision), key bundles given out (`admin.encryption.keys.export`) and dev root mints are appended to the log as admin actions (reason `admin_action`, or `admin_action_unfinished` for a revocation of console sessions that did not finish; server `attenuo`, subject `urn:attenuo:admin`, which no user can have). To pick out server events, filter on `kind` (anything but `decision`), or on `server = "attenuo"` and the tool (`token.*`, `lease.renew`, `admin.*`); no upstream or agent can use the name `attenuo`. The revoke response carries the `audit_id` of that record, or says that the append failed.
 
 More detail: [RFC-0001 section 7](../spec/rfc-0001-attenuo.md#7-audit-record-and-hash-chaining) and [design/server.md](../design/server.md#audit-convention-for-issuance).
