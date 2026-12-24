@@ -39,7 +39,9 @@ impl KeyUnwrap for Kek {
             return Err(e.clone());
         }
         let name = (tenant.as_str().to_owned(), row.id.clone(), row.purpose);
-        let key = self.keys.get(&name).ok_or(KeyRefusal::NotUnwrapped)?;
+        let key = self.keys.get(&name).ok_or(KeyRefusal::NotUnwrapped {
+            cause: "unwrap_refused",
+        })?;
         Ok(KeyMaterial::from_bytes(Zeroizing::new(*key)))
     }
 }
@@ -620,16 +622,24 @@ fn a_row_of_the_other_purpose_and_records_that_disagree() {
 #[test]
 fn a_kek_that_refuses_is_not_one_that_is_away() {
     let other_kek = KeyRefusal::OtherKek {
+        row_backend: "file".into(),
+        row_reference: "y".into(),
         backend: "vault".into(),
         reference: "x".into(),
+        cause: "other_backend",
     };
-    for refusal in [KeyRefusal::NotUnwrapped, other_kek] {
+    for refusal in [
+        KeyRefusal::NotUnwrapped {
+            cause: "unwrap_refused",
+        },
+        other_kek,
+    ] {
         let mut fx = Fx::new();
         fx.kek.refuse.insert("dek-2".into(), refusal);
         fx.second_file_fails(NotOpened::KekRefused, "dek-2", &ALL);
     }
     let mut fx = Fx::new();
-    let away = KeyRefusal::Unavailable;
+    let away = KeyRefusal::Unavailable { cause: "timeout" };
     fx.kek.refuse.insert("dek-2".into(), away.clone());
     fx.second_file_fails(NotOpened::KeyServiceAway, "dek-2", &ALL);
 
@@ -642,7 +652,9 @@ fn a_kek_that_refuses_is_not_one_that_is_away() {
     assert_eq!(r.not_opened.len(), 1);
     assert_eq!(r.not_opened[0].class, NotOpened::KeyServiceAway);
     let mut fx = Fx::new();
-    let refused = KeyRefusal::NotUnwrapped;
+    let refused = KeyRefusal::NotUnwrapped {
+        cause: "unwrap_refused",
+    };
     fx.kek.refuse.insert("dek-1".into(), refused);
     let r = fx.open();
     assert_eq!((r.opened, r.keys_asked), (2, 3), "{r:?}");
@@ -704,7 +716,12 @@ fn an_entry_that_does_not_hold_what_its_header_says() {
 fn the_lowest_seq_of_a_class_is_named() {
     let mut fx = Fx::new();
     for id in ["dek-1", "dek-2"] {
-        fx.kek.refuse.insert(id.into(), KeyRefusal::NotUnwrapped);
+        fx.kek.refuse.insert(
+            id.into(),
+            KeyRefusal::NotUnwrapped {
+                cause: "unwrap_refused",
+            },
+        );
     }
     fx.files.reverse();
     let want = NotOpenedEntries {
@@ -722,9 +739,12 @@ fn the_lowest_seq_of_a_class_is_named() {
 #[test]
 fn the_classes_are_counted_apart() {
     let mut fx = Fx::new();
-    fx.kek
-        .refuse
-        .insert("dek-1".into(), KeyRefusal::NotUnwrapped);
+    fx.kek.refuse.insert(
+        "dek-1".into(),
+        KeyRefusal::NotUnwrapped {
+            cause: "unwrap_refused",
+        },
+    );
     fx.rows.retain(|r| r.id != "dek-2");
     for turned in [false, true] {
         if turned {

@@ -15,7 +15,8 @@
 //! and each tenant's quotas: their counts' own tenant filters, and migration 16 (`quotas.rs`);
 //! and sealed records, as every kind of write makes them (`sealed_writer.rs`);
 //! and `attenuo store enable-tenancy`, its checks and who may write the marker (`enable.rs`);
-//! and the locks of the accounts of console operators (`console_accounts.rs`).
+//! and the locks of the accounts of console operators (`console_accounts.rs`);
+//! and the import of a store with customer-held encryption keys (`import_keys.rs`).
 //!
 //! The database comes from `ATTENUO_TEST_POSTGRES_URL` (no password in it; `PGPASSWORD` gives
 //! one), as for the conformance suite; without it these tests print why and pass, unless
@@ -48,6 +49,7 @@ mod enable;
 mod fault_matrix;
 mod import;
 mod import_chains;
+mod import_keys;
 mod lock_facts;
 mod locks;
 mod many_chains;
