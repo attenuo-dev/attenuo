@@ -83,6 +83,8 @@
   - [High availability on Postgres](guides/high-availability.md)
     - [Postgres durability](guides/postgres-durability.md)
     - [Moving from SQLite to Postgres](guides/migrate-sqlite-to-postgres.md)
+  - [Encrypting stored data (not in any release yet)](guides/encrypting-stored-data.md)
+    - [When the encryption key is lost](guides/lost-encryption-key.md)
   - [Upgrading](guides/upgrading.md)
   - [Turning tenancy on (not in this release)](guides/turning-tenancy-on.md)
     - [Importing a tenant (not in this release)](guides/importing-a-tenant.md)
