@@ -131,14 +131,35 @@ A sign-in in progress does not say whose it is until the provider sends the brow
 
 To sign everyone out at once, send `{"all": true}` in place of the `sub`. Use it when you cannot tell whose session is a problem, or after the database was restored from a backup, which can bring old sessions back. It ends your own console session too, and it blocks nobody: whoever can still sign in at the provider signs in again. The role, the recent sign-in and the limit are the same as above. A body with both `sub` and `all` is refused.
 
-Reloading a mapping that no longer matches them ends their sessions too. Between sign-ins, a session is checked against the provider again only at a step-up (below), which reads their groups afresh.
+Reloading a mapping that no longer matches them ends their sessions too. Between sign-ins, a session is checked against the provider again only at a step-up (below), which reads their groups afresh. With the calls of the identity provider (next), the provider ends the sessions itself.
+
+### Let the identity provider end access
+
+**Experimental.** With [`[admin_ui.scim]`](../reference/config.md#adminuiscim) the provider tells attenuo when a person is switched off, deleted, or taken out of a group, over SCIM 2.0. It has been tried with no real provider yet. The keys are in the config reference, and the calls in the [HTTP reference](../reference/http-api.md#accounts-from-the-identity-provider).
+
+- A person who is **switched off or deleted** at the provider loses their open sessions with that call, on every node, and cannot sign in again until the provider switches them on. No admin route lifts it.
+- A person who is **taken out of a group** loses their open sessions too, and can sign in again at once. The new ID token then says which role they have. So does everyone in a group that is renamed or deleted.
+- The provider can never give a role this way. Roles come from the claims, as before.
+
+What a person sees at the sign-in:
+
+| Answer | What it means | What to do |
+| --- | --- | --- |
+| `console_account_inactive` | The provider switched the account off, or a call for it was refused. | Look at `GET /admin/console/accounts`. With `held` true, the last call for the person was refused: the provider has to assign them again. |
+| `console_account_unknown` | The provider never sent this person, and `unknown_accounts` is `"refuse"`. | Assign the person to the console's app at the provider. |
+| `console_sign_in_again` | The person was signed out while the sign-in was in progress. | Sign in again. |
+| `console_login_id_token_invalid`, with `join_claim_...` | The ID token has no usable value of `join_claim`. | Make the provider send the claim. |
+
+A [step-up](#step-up-a-recent-sign-in-for-risky-actions) looks at the account as well. The first two of these answers then also **end the session** it was for.
+
+`GET /admin/console/accounts` and `GET /admin/console/groups` (role `admin`) show what the provider has sent. A group with `incomplete` true may miss a member: until the provider sends its whole list again, renaming or deleting it signs everyone out. Admin tokens do not depend on any of this, so keep one for the case that the provider switches off everybody.
 
 ### When a person leaves
 
 Console access can come from three places. Go through all of them:
 
 1. **The provider.** Disable the account, or take it out of the console groups. This stops new sign-ins. With a [SAML bridge](console-saml-bridge.md), do it at the company's own provider. If the bridge was not set up as that guide says, end the person's session at the bridge too.
-2. **Open console sessions.** Run the revocation above with their `sub`. attenuo is not told when an account is disabled, so without this an open session goes on until it is idle for `session_idle_minutes` or reaches `session_max_hours`.
+2. **Open console sessions.** Run the revocation above with their `sub`. Without [the calls of the identity provider](#let-the-identity-provider-end-access), attenuo is not told when an account is disabled, so an open session goes on until it is idle for `session_idle_minutes` or reaches `session_max_hours`. With them, check that the session has ended, and run the revocation when it has not.
 3. **Admin tokens.** The provider does not know about these. Delete the person's `[[admin.operators]]` entry and run `attenuo admin operator reload`. If they knew `[admin] token`, change it and restart the server.
 
 If you cannot run step 2 quickly each time, set `session_max_hours = 1`: an open session then ends within an hour by itself.

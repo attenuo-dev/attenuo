@@ -40,7 +40,8 @@
 //! | `POST /admin/keys/reload` | admin | re-read the `[issuer]` key files named in the config file and swap in the new signing key and verifying keys at once; refuses to drop the current key or a key that signed the audit log unless asked ([`routes::keys::reload_keys`]) |
 //! | `POST /admin/tls/reload` | admin | re-read the `[server.tls]`, `[admin_ui.tls]` and `[admin_ui.scim.tls]` certificate and key files (the paths read at startup) and put them in force for new connections, all or none; open connections keep the old ones; refuses files that startup would refuse, and an expired or not yet valid certificate ([`routes::tls_reload::reload_tls`]) |
 //! | `GET /admin/cluster` | admin (role `admin`) | this node's role, the digests of its files and of what it enforces, the lease, the clock gap, the digests in force, each node's report and the stored key ceilings; read-only, served on a standby too, not on the console listener ([`cluster_status::cluster_status`]) |
-//! | `GET /admin/console/accounts` | admin (role `admin`) | the console accounts of the identity provider, deleted ones too, with the digest that finds each person's records; 404 without `[admin_ui.scim]` (`scim::admin`) |
+//! | `GET /admin/console/accounts` | admin (role `admin`) | the console accounts of the identity provider, deleted ones too, with their groups and the digest that finds each person's records; 404 without `[admin_ui.scim]` (`scim::admin`) |
+//! | `GET /admin/console/groups` | admin (role `admin`) | the groups of those accounts, with the number of members, the mark `incomplete` and the digest that finds each group's records; 404 without `[admin_ui.scim]` (`scim::admin`) |
 //! | `GET /admin/policies` | admin | the policy set in force: ids, text, file digest, load time ([`routes::policies`]) |
 //! | `GET /admin/policies/check` | admin | lint the policy file on disk against the running schema; swaps nothing |
 //! | `POST /admin/policies/evaluate` | admin | dry run: what the loaded policies say about one call, optionally with a stated run-limit state (`budget`); no lease check, no charge, no audit |
@@ -71,7 +72,7 @@
 //! **Identity provider's listener.** With `[admin_ui.scim]` a listener of its own on
 //! `[admin_ui.scim] listen` serves `/scim/v2/*` to the console's identity provider, behind the
 //! provider's own bearer token (the `scim` module, ADR-0045). It serves nothing else, and no other
-//! listener serves those paths. A start refuses the section in this release.
+//! listener serves those paths. Experimental.
 //!
 //! **Forwarding listener.** With `[server.forwarded_client_cert]` a listener of its own serves
 //! the main router to the reverse proxies in `trusted_peers`, which forward the client's TLS
@@ -313,7 +314,8 @@ pub mod fuzzing {
             .map(|c| c.is_some())
     }
 
-    /// Which call to `/scim/v2/Users` a body belongs to (`scim::read::Kind`).
+    /// Which call to `/scim/v2/Users` or `/scim/v2/Groups` a body belongs to
+    /// (`scim::read::Kind`).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum ScimCall {
         /// `POST`.
@@ -341,14 +343,19 @@ pub mod fuzzing {
         pub update_active: Vec<bool>,
     }
 
-    /// `scim::read::read`.
-    pub fn scim_body(call: ScimCall, body: &[u8]) -> ScimBody {
-        use crate::scim::read::{read, Kind};
-        let kind = match call {
+    fn scim_kind(call: ScimCall) -> crate::scim::read::Kind {
+        use crate::scim::read::Kind;
+        match call {
             ScimCall::Create => Kind::Create,
             ScimCall::Replace => Kind::Replace,
             ScimCall::Patch => Kind::Patch,
-        };
+        }
+    }
+
+    /// `scim::read::read`.
+    pub fn scim_body(call: ScimCall, body: &[u8]) -> ScimBody {
+        use crate::scim::read::{read, Kind};
+        let kind = scim_kind(call);
         let read = read(kind, body);
         let update = read.to_update(kind == Kind::Patch);
         ScimBody {
@@ -359,6 +366,29 @@ pub mod fuzzing {
             user_name: read.user_name,
             active: read.active,
         }
+    }
+
+    /// `scim::alike::assert_alike`: panics when the reader of these bodies and `serde_json` do not
+    /// read `body` alike.
+    pub fn scim_json_is_read_alike(body: &[u8]) {
+        crate::scim::alike::assert_alike(body);
+    }
+
+    /// `scim::group_read::read` with the caps as they are without a setting: what the store gets of
+    /// the body as a change of a group, and whether the call can take someone out of it.
+    pub fn scim_group_body(call: ScimCall, body: &[u8]) -> (attenuo_audit::GroupChange, bool) {
+        let read = crate::scim::group_read::read(scim_kind(call), body, 25_000);
+        let takes_away = read.takes_away();
+        (read.into_change(call == ScimCall::Patch), takes_away)
+    }
+
+    /// `scim::filter::read_group`, as [`scim_filter`].
+    pub fn scim_group_filter(text: &str) -> Option<(&'static str, String)> {
+        use crate::scim::filter::{read_group, GroupFilter};
+        read_group(text).map(|filter| match filter {
+            GroupFilter::DisplayName(name) => ("displayName", name),
+            GroupFilter::ExternalId(id) => ("externalId", id),
+        })
     }
 
     /// `scim::filter::read`: the attribute and the value of a filter that is served.
@@ -895,6 +925,7 @@ fn admin_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
             post(console_oidc::revoke_sessions),
         )
         .route("/admin/console/accounts", get(scim::admin::list_accounts))
+        .route("/admin/console/groups", get(scim::admin::list_groups))
         .route("/admin/approvals", get(approvals::admin_list))
         .route(
             "/admin/approvals/{id}",

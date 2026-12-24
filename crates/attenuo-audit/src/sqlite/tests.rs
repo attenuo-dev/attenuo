@@ -1937,10 +1937,14 @@ fn a_prune_gives_each_signature_its_own_budget() {
 }
 
 /// ADR-0045 section 8: the records that a console account lost its access may use the slack,
-/// also the one for a call that was refused. The records that give access never may.
+/// also the one for a call that was refused, and so may those of a group that signed someone
+/// out. The records that give access never may, nor the one of a new group.
 #[test]
 fn of_the_console_account_records_only_the_ones_that_take_access_away_may_use_the_slack() {
-    use crate::sqlite::{ACCOUNT_DEACTIVATE_TOOL, ACCOUNT_DELETE_TOOL, ACCOUNT_REFUSED_CALL};
+    use crate::sqlite::{
+        ACCOUNT_DEACTIVATE_TOOL, ACCOUNT_DELETE_TOOL, ACCOUNT_REFUSED_CALL, GROUP_CHANGE_TOOL,
+        GROUP_DELETE_TOOL,
+    };
     let record = |tool: &str, reason: &str| {
         let mut r = own_record(3, RecordKind::Admin, tool, Decision::Allow);
         r.reason = reason.into();
@@ -1952,6 +1956,13 @@ fn of_the_console_account_records_only_the_ones_that_take_access_away_may_use_th
         (ACCOUNT_DEACTIVATE_TOOL, "policy_allow", false),
         (ACCOUNT_DELETE_TOOL, "admin_action", true),
         (ACCOUNT_DELETE_TOOL, ACCOUNT_REFUSED_CALL, false),
+        (GROUP_CHANGE_TOOL, "admin_action", true),
+        (GROUP_CHANGE_TOOL, ACCOUNT_REFUSED_CALL, true),
+        (GROUP_CHANGE_TOOL, "policy_allow", false),
+        (GROUP_DELETE_TOOL, "admin_action", true),
+        (GROUP_DELETE_TOOL, ACCOUNT_REFUSED_CALL, false),
+        ("admin.console.groups.create", "admin_action", false),
+        ("admin.console.groups.create", ACCOUNT_REFUSED_CALL, false),
         ("admin.console.accounts.create", "admin_action", false),
         ("admin.console.accounts.activate", "admin_action", false),
         (

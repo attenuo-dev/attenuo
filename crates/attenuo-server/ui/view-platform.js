@@ -42,6 +42,7 @@ export const TOOL_GROUPS = [
   ['reloads', 'Operators and TLS reloads', ['admin.operators.reload', 'admin.tls.reload']],
   ['console', 'Console sign-ins', ['admin.console.login', 'admin.console.logout', 'admin.console.step_up', 'admin.console.sessions.revoke', 'console.sessions.reset']],
   ['accounts', 'Console accounts', ['admin.console.accounts.create', 'admin.console.accounts.activate', 'admin.console.accounts.deactivate', 'admin.console.accounts.delete']],
+  ['groups', 'Console groups', ['admin.console.groups.create', 'admin.console.groups.change', 'admin.console.groups.delete']],
   ['keys', 'Platform key reloads', ['admin.platform.keys.reload']],
 ];
 

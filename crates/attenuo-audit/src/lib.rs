@@ -107,8 +107,8 @@ pub use console_accounts::{
     is_storable_account_text, AccountBounds, AccountCounts, AccountCreate, AccountDeleted,
     AccountProblem, AccountRule, AccountState, AccountUpdate, AccountUpdated, ConsoleAccount,
     ConsoleAccountStore, ConsoleGroup, ConsoleGroupWithMembers, GroupChange, GroupChanged,
-    GroupCreate, GroupDeleted, GroupProblem, JoinSettings, MemberOp, NewAccount, NewGroup, Page,
-    UnknownAccounts, MAX_ACCOUNT_TEXT_BYTES,
+    GroupCounts, GroupCreate, GroupDeleted, GroupProblem, JoinSettings, MemberOp, NewAccount,
+    NewGroup, Page, UnknownAccounts, ACCOUNTS_BUSY, MAX_ACCOUNT_TEXT_BYTES,
 };
 pub use delegated_keys::{DelegatedKeyRow, DelegatedKeysIn};
 pub use enable::{
@@ -190,7 +190,8 @@ pub use sqlite::{
 pub use sqlite::{
     checkpoint_slack, ordinary_tail_limit, slack_eligible, slack_tail_limit,
     ACCOUNT_DEACTIVATE_TOOL, ACCOUNT_DELETE_TOOL, ACCOUNT_REFUSED_CALL, CHECKPOINT_SLACK_MAX,
-    PROMOTE_NO_DRIFT, PROMOTE_TOOL, SIGNING_BUDGET, SLACK_TOOLS,
+    GROUP_CHANGE_TOOL, GROUP_DELETE_TOOL, PROMOTE_NO_DRIFT, PROMOTE_TOOL, SIGNING_BUDGET,
+    SLACK_TOOLS,
 };
 pub use sqlite::{
     single_writer_latch, Acknowledged, ForeignRow, SingleWriterAck, SingleWriterMarker,

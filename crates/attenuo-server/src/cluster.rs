@@ -1374,7 +1374,11 @@ pub const LEADER_ONLY_ROUTES: &[(&str, &str)] = &[
     ),
     (
         "/admin/console/accounts",
-        "reads the console accounts from the store",
+        "reads the console accounts and their groups from the store",
+    ),
+    (
+        "/admin/console/groups",
+        "reads the groups of the console accounts from the store",
     ),
     (
         "/scim/v2/Users",
@@ -1383,6 +1387,14 @@ pub const LEADER_ONLY_ROUTES: &[(&str, &str)] = &[
     (
         "/scim/v2/Users/{id}",
         "reads, changes or deletes a console account, with its record",
+    ),
+    (
+        "/scim/v2/Groups",
+        "reads the groups of the console accounts, or creates one, and ends sessions",
+    ),
+    (
+        "/scim/v2/Groups/{id}",
+        "reads, changes or deletes a group, and ends sessions",
     ),
     (
         "/scim/v2/ServiceProviderConfig",
@@ -3753,9 +3765,12 @@ mod tests {
                 1,
                 "tests only (cfg(test)): the store fault a test asks for, enforced nowhere",
             ),
+            ("scim/accounts.rs", 2, "one call's place in the store, and the records it writes after it left the store: gone with the call, enforced nowhere"),
+            ("scim/arrivals.rs", 1, "which calls of the identity provider are there, in which order they came, and which accounts lost access meanwhile: a call finds here that it was overtaken and gives no access, and what it reads after a takeover is empty with the calls gone; it only refuses, never grants"),
             ("scim/json.rs", 1, "the place in the list of operations of one body, while it is read on one thread: gone with the call, enforced nowhere"),
             ("scim/limits.rs", 1, "test hooks called between the look at an account and the write of the call, and before the look after a fault (cfg(test))"),
-            ("scim/metrics.rs", 4, "metrics, read by no decision: refused tokens, refused calls, sessions ended, and the accounts by their state"),
+            ("scim/metrics.rs", 9, "metrics, read by no decision: refused tokens, refused calls, sessions ended, the accounts by their state, the groups and their members, the calls in the store and waiting for it"),
+            ("scim/store_places.rs", 1, "how many calls of the identity provider are inside the store, and those that wait: a bound on work of this process, as that of limits.rs"),
             ("console_scim.rs", 1, "the identity provider's tokens in force: changed through change_memory, by the operators reload"),
             ("in_force.rs", 1, "the cell of a set in force: written only with the Changing proof that change_memory and put_back_memory make"),
             ("issuer_keys.rs", 3, "the keys in force (changed through change_memory) and their generation counter"),

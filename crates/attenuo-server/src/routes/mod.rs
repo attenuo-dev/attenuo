@@ -329,7 +329,7 @@ pub fn is_reserved_subject(subject: &str) -> bool {
 /// off they stay in the default chain, as before. `platform.access` is not among them: its
 /// tenant's record goes to the tenant's chain and its second record to the platform chain
 /// (`crate::tenancy::access`).
-pub(crate) const PLATFORM_TOOLS: [&str; 15] = [
+pub(crate) const PLATFORM_TOOLS: [&str; 18] = [
     "admin.operators.reload",
     "admin.tls.reload",
     "admin.tenants.reload",
@@ -345,6 +345,9 @@ pub(crate) const PLATFORM_TOOLS: [&str; 15] = [
     crate::scim::accounts::ACTIVATE_TOOL,
     crate::scim::accounts::DEACTIVATE_TOOL,
     crate::scim::accounts::DELETE_TOOL,
+    crate::scim::group_calls::CREATE_TOOL,
+    crate::scim::group_calls::CHANGE_TOOL,
+    crate::scim::group_calls::DELETE_TOOL,
 ];
 
 /// Whether `tool` is one of [`PLATFORM_TOOLS`].
@@ -639,6 +642,9 @@ pub(crate) fn log_unaudited(
         "admin.agents.reload" => "agents reload",
         crate::scim::accounts::DEACTIVATE_TOOL => "deactivate of a console account",
         crate::scim::accounts::DELETE_TOOL => "delete of a console account",
+        crate::scim::group_calls::CREATE_TOOL => "create of a group of console accounts",
+        crate::scim::group_calls::CHANGE_TOOL => "change of a group of console accounts",
+        crate::scim::group_calls::DELETE_TOOL => "delete of a group of console accounts",
         other => other,
     };
     tracing::error!(

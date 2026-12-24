@@ -29,8 +29,16 @@ impl Write for Lines {
     }
 }
 
+/// With one subscriber alone, tracing keeps the interest of a call site that another thread met first
+/// without one. A second one makes it ask again.
+fn ask_at_every_line() {
+    static OTHER: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    OTHER.get_or_init(|| tracing::Dispatch::new(tracing_subscriber::registry()));
+}
+
 /// What `f` writes to the log.
 pub(crate) fn lines_of(f: impl FnOnce()) -> String {
+    ask_at_every_line();
     let lines = Lines::default();
     let writer = lines.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -44,10 +52,7 @@ pub(crate) fn lines_of(f: impl FnOnce()) -> String {
 /// What this thread, and the blocking work that it starts, write to the log at `DEBUG` and above
 /// until the guard is dropped.
 pub(crate) fn debug_lines() -> (tracing::subscriber::DefaultGuard, impl Fn() -> String) {
-    // With one subscriber alone, tracing keeps the interest of a call site that another thread met
-    // first without one. A second one makes it ask again.
-    static OTHER: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
-    OTHER.get_or_init(|| tracing::Dispatch::new(tracing_subscriber::registry()));
+    ask_at_every_line();
     let lines = Lines::default();
     let writer = lines.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -84,6 +89,8 @@ fn the_listener_has_the_scim_routes_and_no_other() {
         [
             "/scim/v2/Users",
             "/scim/v2/Users/{id}",
+            "/scim/v2/Groups",
+            "/scim/v2/Groups/{id}",
             "/scim/v2/ServiceProviderConfig",
             "/scim/v2/ResourceTypes",
             "/scim/v2/ResourceTypes/{id}",
