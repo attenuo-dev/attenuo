@@ -856,8 +856,8 @@ impl Refusal {
             Refusal::StepUpAuthTimeMissing => ApiError::new(
                 StatusCode::BAD_REQUEST,
                 "console_step_up_auth_time_missing",
-                "the identity provider sent no auth_time, so the console cannot tell how \
-                 recent the sign-in is; this action is not available to console sessions with \
+                "the identity provider sent no auth_time that is a number, so the console \
+                 cannot tell how recent the sign-in is; this action is not available to console sessions with \
                  this provider: use the CLI with an admin token",
             ),
             Refusal::StepUpNotFresh => ApiError::new(

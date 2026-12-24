@@ -6603,8 +6603,9 @@ mod tests {
         // `nbf` and `iat` are optional. One that is present must be a number.
         for name in ["nbf", "iat"] {
             for bad in crate::idp::not_numeric_dates() {
-                // The JWT library does not decode claims whose `nbf` is an object or an array.
-                let want = if name == "nbf" && (bad.is_object() || bad.is_array()) {
+                // The JWT library does not decode claims whose `nbf` is an object or an array
+                // with a member.
+                let want = if name == "nbf" && crate::idp::stops_the_decoding(&bad) {
                     "client_authentication_failed"
                 } else {
                     "client_assertion_missing_claim"

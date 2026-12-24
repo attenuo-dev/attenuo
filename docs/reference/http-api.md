@@ -411,7 +411,7 @@ An assertion is accepted when all of this holds, checked in this order:
 | `alg` is RS256, ES256 or EdDSA, and `kid`, if present, is a string | `client_assertion_unsupported_alg`, `client_assertion_malformed` |
 | the client exists and has `jwks` or `jwks_url` (whose key set can be fetched); `kid` names one of its keys (it may be left out only when the set has one key); that key is for `alg`; and the signature verifies with it | `client_authentication_failed` |
 | `aud` is `[issuer] issuer`: that string, or an array holding only it | `client_assertion_audience_mismatch` |
-| `exp` and `jti` are present, `jti` at most 256 bytes; `exp`, and `nbf` and `iat` if present, are numbers | `client_assertion_missing_claim` |
+| `exp` and `jti` are present, `jti` at most 256 bytes; `exp`, and `nbf` and `iat` if present, are numbers (an `exp` or `nbf` that is an object or an array with a member fails the signature row above, because the claims cannot be read) | `client_assertion_missing_claim` |
 | `exp` has not passed and is at most `[token] client_assertion_max_lifetime_seconds` ahead; `nbf` and `iat`, if present, are not in the future; all with `[token] client_assertion_clock_skew_seconds` of leeway | `client_assertion_expired`, `client_assertion_lifetime_too_long`, `client_assertion_not_yet_valid` |
 | the `jti` has not been used by this client before | `client_assertion_replayed` |
 

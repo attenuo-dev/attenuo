@@ -715,8 +715,9 @@ async fn lifetime_and_time_claims_r15() {
     // `nbf` is optional (no other WAG here has one). One that is present must be a number.
     for bad in crate::idp::not_numeric_dates() {
         let t = with(&|c| c["nbf"] = bad.clone());
-        // The JWT library does not decode claims whose `nbf` is an object or an array.
-        let want = if bad.is_object() || bad.is_array() {
+        // The JWT library does not decode claims whose `nbf` is an object or an array with a
+        // member.
+        let want = if crate::idp::stops_the_decoding(&bad) {
             "bad_signature"
         } else {
             "missing_claim"

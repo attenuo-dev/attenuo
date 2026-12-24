@@ -945,7 +945,8 @@ fn check_claims(
 }
 
 /// Values that are no NumericDate, for the tests of every path that reads an optional one: digits
-/// in a string, `null`, an object, an array, `true`, and numbers past `i64`.
+/// in a string, `null`, an object and an array (each with a member and empty), `true`, and
+/// numbers past `i64`.
 #[cfg(test)]
 pub(crate) fn not_numeric_dates() -> Vec<Value> {
     use serde_json::json;
@@ -954,10 +955,21 @@ pub(crate) fn not_numeric_dates() -> Vec<Value> {
         Value::Null,
         json!({"seconds": 999_000}),
         json!([999_000]),
+        json!({}),
+        json!([]),
         json!(true),
         json!(i64::MAX as u64 + 1),
         json!(1e300),
     ]
+}
+
+/// Whether the JWT library fails to decode claims with `value` as `exp` or `nbf`: an object or an
+/// array with a member. The token is then refused where its signature is checked, before the
+/// claim checks; an empty object or array is decoded, and the claim checks refuse it.
+#[cfg(test)]
+pub(crate) fn stops_the_decoding(value: &Value) -> bool {
+    value.as_object().is_some_and(|o| !o.is_empty())
+        || value.as_array().is_some_and(|a| !a.is_empty())
 }
 
 #[cfg(test)]

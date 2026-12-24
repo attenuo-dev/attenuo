@@ -442,10 +442,14 @@ async fn bad_id_tokens_are_rejected_with_stable_codes() {
         // Optional time claims: one that is present must be a number.
         bad("missing_claim", with("nbf", json!((now - 60).to_string()))),
         bad("missing_claim", with("nbf", Value::Null)),
-        // The JWT library does not decode claims whose `exp` or `nbf` is an object or an array.
+        // The JWT library does not decode claims whose `exp` or `nbf` is an object or an array
+        // with a member. An empty one is decoded, and is no number.
         bad("bad_signature", with("nbf", json!({"seconds": now - 60}))),
         bad("bad_signature", with("exp", json!({"seconds": now + 60}))),
         bad("bad_signature", with("exp", json!([now + 60]))),
+        bad("missing_claim", with("nbf", json!({}))),
+        bad("missing_claim", with("nbf", json!([]))),
+        bad("missing_claim", with("exp", json!({}))),
         bad(
             "missing_claim",
             with("auth_time", json!((now - 60).to_string())),
