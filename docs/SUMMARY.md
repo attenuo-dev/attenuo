@@ -79,6 +79,8 @@
     - [Postgres durability](guides/postgres-durability.md)
     - [Moving from SQLite to Postgres](guides/migrate-sqlite-to-postgres.md)
   - [Upgrading](guides/upgrading.md)
+  - [Turning tenancy on (not in this release)](guides/turning-tenancy-on.md)
+    - [Importing a tenant (not in this release)](guides/importing-a-tenant.md)
   - [Kubernetes hardening](guides/kubernetes-hardening.md)
   - [Capacity](guides/capacity.md)
 
