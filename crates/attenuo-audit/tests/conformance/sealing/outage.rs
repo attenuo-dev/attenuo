@@ -9,6 +9,7 @@ use attenuo_audit::value_seal::{ValueSealing, SEALED_COLUMNS};
 use attenuo_audit::{
     ApprovalTake, AuditError, ChainOptions, ChangeUnit, Holder, LeaseSelector, SealingFault,
 };
+use attenuo_core::fingerprint::{Fingerprint, FingerprintKind};
 use attenuo_core::{LeaseId, TenantId};
 use time::Duration;
 
@@ -77,6 +78,11 @@ pub fn write_all_recorded(db: &Db, m: Mark) {
     };
     assert_eq!(n, 2);
     console::write_all(db, m);
+}
+
+/// A fingerprint to look up, which takes a run-limit key.
+fn spans() -> [Fingerprint; 1] {
+    [Fingerprint::of(FingerprintKind::Entity, "alpha")]
 }
 
 /// No call of the keys is answered.
@@ -233,6 +239,10 @@ fn a_call_with_no_granted_approval_uses_no_key(f: &dyn Factory) {
     store
         .decide_approval(&root.id, true, &A.approver(), t0())
         .unwrap();
+    // The first unit opens the run-limit keys, which are then held (`hmac.rs`).
+    in_unit(&bed.db, 0, |u| {
+        u.renew(&A.root(), t0() + Duration::hours(1), t0())
+    });
     go_down(&bed);
     let used = bed.keys.calls();
     assert!(matches!(A.take(&bed.db), Ok(ApprovalTake::Nothing)));
@@ -406,6 +416,7 @@ fn nothing_is_held_while_a_key_is_asked_for(f: &dyn Factory) {
             .unwrap();
         // Every read.
         let store = &db.leases;
+        assert!(store.find_spans(&one.root(), &spans()).unwrap().is_empty());
         assert_eq!(store.approvals(None, None, None, 10).unwrap().len(), 3);
         assert!(store.approval(&one.approval().id).unwrap().is_some());
         let granted = attenuo_audit::ApprovalState::Granted;
@@ -430,7 +441,9 @@ fn nothing_is_held_while_a_key_is_asked_for(f: &dyn Factory) {
         assert!(seen.contains(&Call::Prepare));
         assert!(seen.contains(&Call::Tag));
         assert!(seen.contains(&Call::Lookup { fresh: true }));
-        for table in SEALED_COLUMNS.iter().map(|c| c.table) {
+        // The run-limit keys are the store's: the first use of the store opened them.
+        let tables = SEALED_COLUMNS.iter().map(|c| c.table);
+        for table in tables.chain((tenant == "default").then_some("budget_meta")) {
             let opened = seen
                 .iter()
                 .any(|c| matches!(c, Call::Open(t, _) if t == table));

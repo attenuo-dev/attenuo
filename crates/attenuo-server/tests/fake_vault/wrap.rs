@@ -62,7 +62,7 @@ struct Rights {
     may_create: bool,
 }
 
-struct AeadKey {
+pub struct AeadKey {
     ty: String,
     versions: Vec<[u8; 32]>,
     min_decryption: u64,
@@ -391,6 +391,16 @@ impl super::FakeVault {
         self.wrapping(|w| w.keys.remove(name));
     }
 
+    /// Delete the key, and give it for [`Self::put_wrap_key`].
+    pub fn take_wrap_key(&self, name: &str) -> AeadKey {
+        self.wrapping(|w| w.keys.remove(name).expect("a wrapping key"))
+    }
+
+    /// The key that [`Self::take_wrap_key`] gave is back, as from a backup of Vault.
+    pub fn put_wrap_key(&self, name: &str, key: AeadKey) {
+        self.wrapping(|w| w.keys.insert(name.to_owned(), key));
+    }
+
     /// Whether there is a wrapping key `name`.
     pub fn has_wrap_key(&self, name: &str) -> bool {
         self.wrapping(|w| w.keys.contains_key(name))
@@ -406,6 +416,11 @@ impl super::FakeVault {
 
     pub fn set_wrap_key_exportable(&self, name: &str) {
         self.wrap_key(name, |k| k.exportable = true);
+    }
+
+    /// Undo [`Self::set_wrap_key_exportable`], which no Vault does.
+    pub fn set_wrap_key_kept(&self, name: &str) {
+        self.wrap_key(name, |k| k.exportable = false);
     }
 
     pub fn set_wrap_key_plaintext_backup(&self, name: &str) {

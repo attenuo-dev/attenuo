@@ -927,7 +927,6 @@ function exportParams(
   return query;
 }
 
-/** `next_cursor` of a list answer; undefined when absent or null. */
 function auditPageOf(page: Json): AuditPage {
   return {
     entries: entriesOf(page),
@@ -937,6 +936,7 @@ function auditPageOf(page: Json): AuditPage {
   };
 }
 
+/** `next_cursor` of a list answer; undefined when absent or null. */
 function nextCursorOf(b: Record<string, unknown>): string | undefined {
   return typeof b.next_cursor === "string" ? b.next_cursor : undefined;
 }

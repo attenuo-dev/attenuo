@@ -121,7 +121,7 @@ fn anchor_at(conn: &Connection, through: u64) -> Result<Option<StoredAnchor>, Au
         .optional()?)
 }
 
-fn deleting_anchor(conn: &Connection) -> Result<Option<StoredAnchor>, AuditError> {
+pub(super) fn deleting_anchor(conn: &Connection) -> Result<Option<StoredAnchor>, AuditError> {
     Ok(conn
         .prepare_cached(&format!(
             "SELECT {ANCHOR_COLUMNS} FROM audit_anchors WHERE state = 'deleting' \
