@@ -785,7 +785,7 @@ fn a_false_beside_a_mistake_is_kept() {
         assert!(patch(&operations).active.is_empty(), "{operations}");
     }
     let raw = |text: &str| read(Kind::Patch, text.as_bytes());
-    // A member of an operation twice, `Operations` twice, no `schemas`, the form of SCIM 1.1.
+    // A member of an operation twice, `Operations` twice, the form of SCIM 1.1.
     for (text, problem) in [
         (
             r#"{"schemas":["S"],"Operations":[{"op":"replace","path":"active","value":true,"value":false}]}"#,
@@ -803,15 +803,34 @@ fn a_false_beside_a_mistake_is_kept() {
             r#"{"schemas":["S"],"Operations":[{"op":"replace","path":"active","value":false}],"operations":[]}"#,
             Problem::Operations,
         ),
-        (
-            r#"{"Operations":[{"op":"replace","path":"active","value":false}]}"#,
-            Problem::PatchSchemas,
-        ),
         (r#"{"schemas":["S"],"active":false}"#, Problem::Operations),
     ] {
         let text = text.replace("\"S\"", &format!("\"{PATCH_URN}\""));
         assert_eq!(raw(&text), patched(&[false], &[problem]), "{text}");
     }
+}
+
+/// authentik 2026.11.1 leaves `schemas` out of the `PATCH` that renames a group, and one rule holds
+/// for people and groups. The method says what the body is. One that is there and names something
+/// else is refused, and what it takes away still counts.
+#[test]
+fn a_patch_may_leave_out_its_schemas() {
+    let off = json!([{"op": "replace", "path": "active", "value": false}]);
+    let read = |value: Value| read(Kind::Patch, &body(&value));
+    assert_eq!(
+        read(json!({"Operations": off.clone()})),
+        patched(&[false], &[])
+    );
+    for schemas in [json!(null), json!([]), json!(PATCH_URN), json!([USER])] {
+        assert_eq!(
+            read(json!({"schemas": schemas, "Operations": off.clone()})),
+            patched(&[false], &[Problem::PatchSchemas]),
+            "{schemas}"
+        );
+    }
+    let twice = r#"{"schemas":["S"],"schemas":["S"],"Operations":[]}"#.replace('S', PATCH_URN);
+    let twice = super::read(Kind::Patch, twice.as_bytes());
+    assert!(twice.problems.contains(&Problem::PatchSchemas), "{twice:?}");
 }
 
 #[test]

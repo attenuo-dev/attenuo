@@ -969,22 +969,12 @@ const PLATFORM_ENTRIES = [
   platformEntry(1, { tool: 'platform.access', server: 'github', access: { tenant: 'beta', reason: 'forged', expires_at: '2026-12-01T11:00:00Z' } }),
 ];
 
-/** The names in the clear header of a sealed entry that was not opened. */
-const TAG = `t1:${'ab'.repeat(16)}`;
-/** Sealed entries that were not opened, and what the page says in place of the tool. */
-const NOT_OPENED_ENTRIES = Object.entries({
-  not_asked: 'Content not shown: the server did not ask for the encryption key of this entry. Load the page again.',
-  key_withdrawn: 'Content not shown: the key service refuses the encryption key (withdrawn, disabled or destroyed).',
-}).map(([content, text], i) => ({
-  text, entry: { ...platformEntry(9 - i, { originating_subject: TAG, server: TAG, tool: TAG }), content },
-}));
-
 /**
- * Serve `/admin/platform/*` from the fixture above; `verifies` are the verify answers, in
+ * Serve `/admin/platform/*` from `chain`, the fixture above; `verifies` are the verify answers, in
  * order (`{status, body}`). Returns the paths the page asked for and a function that removes
  * the route.
  */
-async function servePlatformChain(page, verifies) {
+async function servePlatformChain(page, verifies, chain = PLATFORM_ENTRIES) {
   const asked = [];
   const pred = (u) => u.pathname.startsWith('/admin/platform/');
   const handler = async (route) => {
@@ -993,9 +983,8 @@ async function servePlatformChain(page, verifies) {
     const json = (body, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
     if (u.pathname === '/admin/platform/audit') {
       const tool = u.searchParams.get('tool');
-      const sealed = NOT_OPENED_ENTRIES.map((s) => s.entry);
-      const entries = [...sealed, ...PLATFORM_ENTRIES].filter((e) => tool === null || e.record.tool === tool);
-      return json({ entries, head: 9, first: 1, next_cursor: null });
+      const entries = chain.filter((e) => tool === null || e.record.tool === tool);
+      return json({ entries, head: 7, first: 1, next_cursor: null });
     }
     if (u.pathname === '/admin/platform/audit/checkpoints') {
       return json({ checkpoints: [{ seq: 7, head_hash: 'ab'.repeat(32), at: '2026-12-01T10:05:00Z', kid: `${HOSTILE}kid`, signature: 'c2ln', tenant: 'platform' }], next_cursor: null });
@@ -1037,13 +1026,7 @@ test('the platform records show the platform chain as text, by tool group, and a
     await p.go('#/platform');
     const rows = p.page.locator('#platform-records-list tbody tr');
     await rows.first().waitFor();
-    assert.equal(await rows.count(), PLATFORM_ENTRIES.length + NOT_OPENED_ENTRIES.length);
-    // A sealed entry that was not opened says why, and no tag is shown as a name.
-    for (const [i, { text }] of NOT_OPENED_ENTRIES.entries()) {
-      const cells = await rows.nth(i).locator('td').allInnerTexts();
-      assert.deepEqual([cells[3], cells[4], cells[6]], [text, '—', 'not known']);
-    }
-    assert.ok(!(await p.page.locator('#platform-records-list').innerText()).includes('t1:'), 'a tag is shown as a name');
+    assert.equal(await rows.count(), PLATFORM_ENTRIES.length);
     // The access: marked, with its tenant, reason and end as text. The agent's call of a tool
     // of that name is not marked.
     const access = p.page.locator('#platform-records-list tr.platform-access');
@@ -1100,6 +1083,44 @@ test('the platform records show the platform chain as text, by tool group, and a
     // Nothing here signs a checkpoint.
     assert.ok(!served.asked.some((a) => a.split('?')[0] === '/admin/platform/audit/checkpoint'), 'a checkpoint was signed');
     assert.deepEqual(await problemsBut(p, [/401.*\/admin\/whoami/, /500.*\/admin\/platform\/audit\/verify/]), []);
+  } finally {
+    await served.unroute();
+    await p.close();
+    await setGroups(BASE_GROUPS);
+  }
+});
+
+test('a platform record that was not opened shows no tag as a name, and an opened access is marked', async () => {
+  await setGroups([...BASE_GROUPS, 'console-viewers']);
+  const p = await Console.open(UI);
+  const tag = (n) => `t1:${String(n).repeat(32)}`;
+  const [opened] = PLATFORM_ENTRIES;
+  const { id, at, kind, decision, reason } = opened.record;
+  const header = { sealed: 'attenuo-sealed-record-v1', dek: 'dek-1', ix: 'ix-1', id, at, kind, decision, reason, subject: tag(1), server: tag(2), tool: tag(3) };
+  const served = await servePlatformChain(p.page, [], [
+    { ...opened, content: 'opened' },
+    { ...opened, seq: 6, record: header, content: 'key_withdrawn' },
+    { ...opened, seq: 5, record: header },
+    { ...opened, seq: 4, record: { ...opened.record, tool: tag(3), originating_subject: tag(1), access: undefined }, content: 'key_unavailable' },
+    { ...opened, seq: 3, record: header, content: 'not_asked' },
+  ]);
+  try {
+    await signIn(p);
+    await p.go('#/platform');
+    const rows = p.page.locator('#platform-records-list tbody tr');
+    await rows.nth(4).waitFor();
+    assert.equal(await p.page.locator('#platform-records-list tr.platform-access').count(), 1);
+    assert.equal(await rows.nth(0).getAttribute('class'), 'platform-access');
+    for (const n of [1, 2, 3, 4]) {
+      const cells = await rows.nth(n).locator('td').allInnerTexts();
+      assert.equal(cells[3], 'sealed may be a platform access or a prune');
+      assert.equal(cells[4], 'sealed');
+      assert.equal(cells[5], reason);
+      assert.equal(cells[6], 'sealed');
+    }
+    assert.equal((await p.page.locator('#platform-records-list').innerText()).includes('t1:'), false);
+    assert.deepEqual(await problemsBut(p, [/401.*\/admin\/whoami/]), []);
+    await signOut(p);
   } finally {
     await served.unroute();
     await p.close();

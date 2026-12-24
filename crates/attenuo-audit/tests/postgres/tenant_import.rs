@@ -14,7 +14,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use attenuo_audit::postgres::{import_sqlite, lead_for_tests, tenant_import_between_for_tests};
+use attenuo_audit::postgres::{
+    import_sqlite, lead_for_tests, tenant_import_between_for_tests, tenant_import_within_for_tests,
+};
 use attenuo_audit::sqlite::tenant_import_on_for_tests;
 use attenuo_audit::tenant_import::{
     self as import, codes, import_in_facts, import_record, imports_named, tenant_import,
@@ -43,7 +45,7 @@ use time::{Duration, OffsetDateTime};
 
 use crate::audit::{issuer, jwks_of, keys, keys_of, now, prune_record};
 use crate::common::{chain, record, user};
-use crate::import::{file_digest, Target};
+use crate::import::{file_digest, HeadChecks, Target, BATCH_BUDGET};
 use crate::import_chains::{enabled_store, hack, options, Keys};
 
 const PLAIN: ChainOptions = ChainOptions {
@@ -826,6 +828,26 @@ fn an_import_into_a_used_name_is_refused() {
             tenant_import(side.target(), &ask("gamma", &changed, &[&other_key])),
             codes::TENANT_EXISTS,
         );
+    }
+}
+
+/// An opened copy of a log is no store: it is refused by its own code, on each target, and
+/// nothing is written.
+#[test]
+fn an_opened_copy_is_no_source_of_an_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let key = issuer();
+    let source = crate::import::opened_copy(dir.path());
+    for side in sides("an_opened_copy_is_no_source_of_an_import", dir.path(), &k) {
+        let why = refused_clean(
+            &side,
+            &side.state(),
+            &source,
+            tenant_import(side.target(), &ask("gamma", &source, &[&key])),
+            "opened_copy",
+        );
+        assert!(why.contains("is an opened copy of an audit log"), "{why}");
     }
 }
 
@@ -3425,4 +3447,68 @@ fn a_long_log_is_imported_whole() {
             assert_eq!(side.text(batches), "1000 1000 488 8 4");
         }
     }
+}
+
+/// A stopped server's file `<dir>/large.db` with `n` records of a mebibyte each, signed at its
+/// head: eight of them are a batch of an import into Postgres.
+fn large_records(dir: &Path, signer: &Issuer, n: usize) -> PathBuf {
+    let source = dir.join("large.db");
+    let log = SqliteAudit::open(&source)
+        .unwrap()
+        .with_checkpointing(signer.detached_signer(), 10_000);
+    for i in 0..n {
+        let mut r = record(i);
+        r.policy_ids = vec!["p".repeat(1024 * 1024)];
+        log.append(r).unwrap();
+    }
+    log.checkpoint_signed(now()).unwrap();
+    log.settle_checkpoints().unwrap();
+    drop(log);
+    drop(SqliteLeaseStore::open(&source).unwrap());
+    checkpoint_wal(&source);
+    source
+}
+
+/// On Postgres the deferred checks of the imported chain's head run after each batch of its
+/// rows, not at the commit, which would then take longer the longer the log is.
+#[test]
+fn an_import_checks_the_head_after_each_batch() {
+    let Some(config) = crate::base("an_import_checks_the_head_after_each_batch") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = large_records(dir.path(), &src_key, 18);
+    let target = postgres_target(&config, dir.path(), &k);
+    let checks = HeadChecks::watch(&target);
+    imported(tenant_import(
+        TenantImportTarget::Postgres(&target.config),
+        &ask("gamma", &source, &[&src_key]),
+    ));
+    assert_eq!(checks.batches("gamma"), "8 to 8, 8 to 16, 2 to 18");
+    assert_eq!(checks.late("gamma"), 0, "a check left to the commit");
+}
+
+/// On Postgres each batch of an import's rows has its own time: an import whose batches together
+/// last longer than one of them may goes through.
+#[test]
+fn each_batch_of_an_import_has_its_own_time() {
+    let Some(config) = crate::base("each_batch_of_an_import_has_its_own_time") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = large_records(dir.path(), &src_key, 18);
+    let target = postgres_target(&config, dir.path(), &k);
+    let checks = HeadChecks::paced(&target);
+    let started = std::time::Instant::now();
+    imported(tenant_import_within_for_tests(
+        &target.config,
+        &ask("gamma", &source, &[&src_key]),
+        BATCH_BUDGET,
+    ));
+    assert!(started.elapsed() > BATCH_BUDGET, "the import was not paced");
+    assert_eq!(checks.batches("gamma"), "8 to 8, 8 to 16, 2 to 18");
 }

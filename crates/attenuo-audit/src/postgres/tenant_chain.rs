@@ -1252,7 +1252,7 @@ fn with_chain_heads<R>(
 
 /// Every tenant chain but the default's, and the platform chain, each with its head, read in
 /// `tx`, a platform transaction.
-fn chain_heads_in(tx: &mut Tx<'_>) -> Result<Vec<(TenantId, u64)>, AuditError> {
+pub(super) fn chain_heads_in(tx: &mut Tx<'_>) -> Result<Vec<(TenantId, u64)>, AuditError> {
     let rows = tx.query(
         "SELECT m.tenant, COALESCE(h.seq, 0) FROM chain_meta m \
          LEFT JOIN tenant_audit_heads h ON h.tenant = m.tenant ORDER BY m.tenant",

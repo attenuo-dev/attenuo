@@ -20,9 +20,13 @@ use attenuo_core::{Decision, DecisionRecord, TenantId};
 use serde_json::{json, Value};
 
 use crate::routes::shown_entry::{
-    shown_until, KeyReaders, KEY_UNAVAILABLE, KEY_WITHDRAWN, NOT_OPENED, OPENED, PAGES_AT_ONCE,
+    shown_alone, shown_until, KeyReaders, KEY_UNAVAILABLE, OPENED, PAGES_AT_ONCE,
     PAGES_OF_ONE_TENANT, PAGE_TIME,
 };
+
+/// The values of `content` that are `Unopened::as_str`, as an answer has them.
+pub(super) const KEY_WITHDRAWN: &str = "key_withdrawn";
+pub(super) const NOT_OPENED: &str = "not_opened";
 
 const PLAIN: ChainOptions = ChainOptions {
     slack: false,
@@ -123,7 +127,12 @@ fn is_header(v: &Value, entry: &AuditEntry) {
     assert_eq!(v["seq"], entry.seq);
     assert_eq!(v["prev_hash"], entry.prev_hash.as_str());
     assert_eq!(v["entry_hash"], entry.entry_hash.as_str());
-    assert_eq!(v["record"], json!(entry.record));
+    let mut header: Value = serde_json::from_str(&entry.envelope().unwrap().to_json()).unwrap();
+    for sealed in ["ct", "nonce"] {
+        header.as_object_mut().unwrap().remove(sealed).unwrap();
+    }
+    assert_eq!(v["record"], header);
+    assert_eq!(v["record"]["sealed"], "attenuo-sealed-record-v1");
     assert_eq!(v["record"]["decision"], "allow");
     assert_eq!(v["record"]["leases"], json!(["lease-root"]));
     let text = v.to_string();
@@ -260,7 +269,54 @@ where
     }
 }
 
+/// The list and a view of one entry are the same to the byte, whatever became of the key.
+fn a_view_is_as_the_list<L>(bed: &Bed<L>)
+where
+    L: AuditLog + AuditChainsIn + ChainKeyRecords + 'static,
+{
+    for t in tenants() {
+        bed.append(&t, record("alice"));
+    }
+    let sealing = bed.turn_on();
+    for t in tenants() {
+        let (view, sealer) = (bed.view(&t), sealing.sealer(&t));
+        bed.append(&t, record("alice"));
+        let entries = bed.entries(&t);
+        let (clear, sealed) = (&entries[0], entries.last().unwrap());
+        assert!(!clear.is_sealed() && sealed.is_sealed());
+        use SealingFault::{KeyRefused, Refused, Unavailable, Withdrawn};
+        for (fault, content) in [
+            (None, OPENED),
+            (Some(Unavailable), KEY_UNAVAILABLE),
+            (Some(Withdrawn), KEY_WITHDRAWN),
+            (Some(KeyRefused), NOT_OPENED),
+            (Some(Refused), NOT_OPENED),
+        ] {
+            let fail = || fault.map(|kind| sealer.fail_open(failing(kind)));
+            fail();
+            let list = shown(&view, std::slice::from_ref(sealed)).unwrap();
+            fail();
+            let alone = shown_alone(&view, sealed).unwrap();
+            assert_eq!(alone.entry["content"], content, "{t} {fault:?}");
+            assert_eq!(
+                alone.entry.to_string(),
+                list[0].to_string(),
+                "{t} {fault:?}"
+            );
+            assert_eq!(alone.keys_unavailable, content == KEY_UNAVAILABLE);
+        }
+        let alone = shown_alone(&view, clear).unwrap();
+        assert_eq!(alone.entry.to_string(), json!(clear).to_string());
+        assert!(!alone.keys_unavailable);
+    }
+}
+
 fn sqlite(check: impl FnOnce(&Bed<SqliteAudit>)) {
+    sqlite_at(|bed, _| check(bed));
+}
+
+/// [`sqlite`], with the path of the store.
+fn sqlite_at(check: impl FnOnce(&Bed<SqliteAudit>, &std::path::Path)) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("audit.sqlite");
     drop(SqliteAudit::open(&path).unwrap());
@@ -269,11 +325,12 @@ fn sqlite(check: impl FnOnce(&Bed<SqliteAudit>)) {
         .execute_batch("UPDATE audit_meta SET value = '3' WHERE key = 'min_reader_version'")
         .unwrap();
     attenuo_audit::read_as_sealed_build_for_tests(&path.to_string_lossy());
-    check(&Bed {
+    let bed = Bed {
         log: Arc::new(SqliteAudit::open(&path).unwrap()),
         rows: Box::new(SqliteLeaseStore::open(&path).unwrap()),
         seal: |log, sealing| log.set_record_sealing(sealing).unwrap(),
-    });
+    };
+    check(&bed, &path);
 }
 
 #[test]
@@ -289,6 +346,30 @@ fn a_failed_key_hides_what_is_sealed_under_it() {
 #[test]
 fn a_view_opens_no_entry_of_another_chain() {
     sqlite(another_chains_entry_is_not_opened);
+}
+
+#[test]
+fn a_view_of_one_entry_shows_it_as_the_list_does() {
+    sqlite(a_view_is_as_the_list);
+}
+
+/// A log that was given no keys cannot say whether an entry would open, so it calls none a
+/// forgery.
+#[test]
+fn a_log_without_its_keys_says_nothing_of_an_entry() {
+    sqlite_at(|bed, path| {
+        let t = TenantId::default_tenant();
+        let _sealing = bed.turn_on();
+        bed.append(&t, record("alice"));
+        let entry = bed.entries(&t).pop().unwrap();
+        let keyless = SqliteAudit::open(path).unwrap();
+        assert!(!keyless.seals_records());
+        let list = shown(&keyless, std::slice::from_ref(&entry)).unwrap();
+        let alone = shown_alone(&keyless, &entry).unwrap();
+        assert_eq!(list[0]["content"], KEY_UNAVAILABLE);
+        is_header(&list[0], &entry);
+        assert_eq!((&alone.entry, alone.keys_unavailable), (&list[0], true));
+    });
 }
 
 /// The bytes of a clear entry, as they were before there were sealed ones.
@@ -417,6 +498,11 @@ mod postgres {
     #[test]
     fn a_failed_key_hides_what_is_sealed_under_it_on_postgres() {
         run("a_failed_key", one_failed_key_on_a_page);
+    }
+
+    #[test]
+    fn a_view_of_one_entry_shows_it_as_the_list_does_on_postgres() {
+        run("a_view_of_one_entry", a_view_is_as_the_list);
     }
 
     #[test]

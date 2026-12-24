@@ -771,8 +771,9 @@ async fn the_audit_list_shows_sealed_entries_opened_or_says_why_not() {
         for ((v, e), before) in without.iter().zip(&entries).zip(shown) {
             if e.is_sealed() {
                 assert_eq!(v["content"], content, "{v}");
-                assert_eq!(v["record"], json!(e.record), "{v}");
-                let subject = v["record"]["originating_subject"].as_str().unwrap();
+                assert!(v["record"]["sealed"].is_string(), "{v}");
+                assert!(v["record"].get("originating_subject").is_none(), "{v}");
+                let subject = v["record"]["subject"].as_str().unwrap();
                 assert!(subject.starts_with("t1:"), "{v}");
                 assert_eq!(v["entry_hash"], before["entry_hash"]);
             } else {

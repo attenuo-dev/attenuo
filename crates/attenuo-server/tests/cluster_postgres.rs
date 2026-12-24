@@ -12,6 +12,8 @@
 
 mod common;
 mod fake_vault;
+#[path = "cluster_postgres/opened_reads.rs"]
+mod opened_reads;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -5901,6 +5903,38 @@ async fn a_new_leader_ships_again_only_a_checkpoint_not_yet_delivered() {
     assert_eq!(v["replication"]["rollback_detected"], false, "{v}");
 }
 
+/// Deliveries that name a key no node holds: a node that starts goes by what the sink answers,
+/// and its metrics count that no delivery of the chain is known.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chain_with_no_delivery_that_counts_is_counted() {
+    let Some(mut db) = Db::new("a_chain_with_no_delivery_that_counts_is_counted").await else {
+        return;
+    };
+    let (_hook, _receiver) = with_reference(&mut db).await;
+    let a = db.node("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    a.mint_root().await;
+    let (status, v) = a.get("/admin/audit/checkpoint").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let newest = checkpoint_kids(&a).await.last().unwrap().0;
+    assert!(eventually(|| delivered_in_db(&db) >= newest).await);
+    let unknown = |node: &Node| metric(node, "cluster_deliveries_unknown_total");
+    let b = db.node("b").await;
+    assert_eq!(unknown(&b), 0);
+    db.admin
+        .with_raw_tx(|tx| {
+            tx.batch(
+                "ALTER TABLE checkpoint_deliveries DISABLE TRIGGER USER; \
+                 UPDATE checkpoint_deliveries SET kid = 'gone'; \
+                 ALTER TABLE checkpoint_deliveries ENABLE TRIGGER USER",
+            )
+        })
+        .unwrap();
+    let c = db.node("c").await;
+    assert!(unknown(&c) > 0);
+}
+
 /// Plan PR 8: the sink holds a checkpoint the database does not (it lost the entries, as a
 /// failover to a standby that was behind does). A standby that takes over runs the full check
 /// and refuses: it never leads, and answers `503 audit_rollback_detected`; a node that starts
@@ -7548,8 +7582,10 @@ async fn a_sealed_logs_export_and_archive_name_its_format() {
     let header = sealed::header(&file);
     assert_eq!(header["format"], attenuo_audit::EXPORT_FORMAT_V4);
     log.postgres().fail_prune_at_step(0);
-    // The failed prune wrote the records of the keys again, with the time of the test keys.
-    append();
+    // The failed prune wrote the records of the keys again, at a time of 200 days before the
+    // node's: they do not count as the newest entry.
+    let newest = serving.run(|| log.head().unwrap().unwrap().record);
+    assert!(newest.encryption.is_some() && newest.at < state.now() - time::Duration::days(100));
     let run = prune().await;
     assert_eq!(
         (run.outcome, run.archive.as_deref()),

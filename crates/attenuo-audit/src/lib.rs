@@ -48,6 +48,7 @@ pub mod lease;
 pub mod log;
 pub mod memory;
 pub mod names;
+mod opened_export;
 mod opening;
 pub mod pending;
 #[cfg(feature = "postgres")]
@@ -126,6 +127,8 @@ pub use export::{
     verify_export_with, Export, ExportChain, ExportFileReport, ExportHeader, ExportReport,
     LinkProblem, RecordFilter, VerifyOptions, EXPORT_FORMAT, EXPORT_FORMAT_V3, EXPORT_FORMAT_V4,
 };
+pub use opened_export::{OpenedEnd, OpenedHeader, Unopened, OPENED_FORMAT};
+
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub use key_rows::SetValuesSealed;
@@ -160,11 +163,12 @@ pub use pending::{
 };
 #[cfg(feature = "postgres")]
 pub use postgres::{
-    CeilingWrite, ClockSkew, ClusterChange, ClusterStore, Fence, FenceScope, InForceRecord,
-    KeyCeiling, LeaderConfig, LeaderLease, LeaderRole, LeaseView, NodeRow, PasswordSource,
-    PostgresAudit, PostgresConfig, PostgresLeaseStore, ReplicationMode, ReplicationReport,
-    RollbackReference, RollbackVerdict, StandbyState, TlsSetting, DEFAULT_MAX_CLOCK_SKEW,
-    IN_FORCE_CONTEXT, IN_FORCE_DIGESTS_MAX, KEY_CEILING_CONTEXT, KEY_CEILING_V2_CONTEXT,
+    CeilingWrite, ClockSkew, ClusterChange, ClusterStore, Fence, FenceScope, InForceDigests,
+    InForceRecord, KeyCeiling, LeaderConfig, LeaderLease, LeaderRole, LeaseView, NodeRow,
+    PasswordSource, PostgresAudit, PostgresConfig, PostgresLeaseStore, ReplicationMode,
+    ReplicationReport, RollbackReference, RollbackVerdict, StandbyState, TlsSetting,
+    DEFAULT_MAX_CLOCK_SKEW, IN_FORCE_CONTEXT, IN_FORCE_DIGESTS_MAX, IN_FORCE_ENTRIES_MAX,
+    KEY_CEILING_CONTEXT, KEY_CEILING_V2_CONTEXT,
 };
 pub use prune::{
     AnchorState, PlanBound, PlanGuards, PruneExpect, PruneGuard, PruneLimits, PruneOutcome,

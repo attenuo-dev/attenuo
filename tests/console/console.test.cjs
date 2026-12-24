@@ -122,20 +122,21 @@ test('audit explorer lists every entry', async () => {
   await bothThemes('audit');
 });
 
-// No server writes sealed entries yet: the answers are the real ones with entries marked as
-// GET /admin/audit marks a sealed one, whose names are keyed tags when it was not opened.
+// No server writes sealed entries yet: the answers are the real ones, with the clear header of a
+// sealed entry in place of its record.
 test('audit explorer and chain timeline: a sealed entry that was not opened says why', async () => {
   const REASONS = {
-    key_unavailable: 'Content not shown: the encryption key cannot be had now. Try again later.',
-    key_withdrawn: 'Content not shown: the key service refuses the encryption key (withdrawn, disabled or destroyed).',
-    not_opened: 'Content not shown: this entry does not open with its encryption key.',
-    not_asked: 'Content not shown: the server did not ask for the encryption key of this entry. Load the page again.',
+    key_unavailable: /its key cannot be had right now/,
+    key_withdrawn: /was withdrawn/,
+    not_opened: /was not opened: it does not open/,
+    not_asked: /the server did not ask for its key.* Load the page again, or open the entry\.$/,
+    something_newer: /the server did not open it/,
   };
   const tag = `t1:${'ab'.repeat(16)}`;
   const { entry } = await admin(`/admin/audit/records/${data.budgetExhaustedDecision}`);
-  const header = { ...entry.record, originating_subject: tag, agents: entry.record.agents.map(() => tag), server: tag, tool: tag };
+  const { id, at, kind, decision, reason, chain_id, leases, agents } = entry.record;
+  const header = { sealed: 'attenuo-sealed-record-v1', dek: 'dek-1', ix: 'ix-1', id, at, kind, decision, reason, chain_id, leases, agents: agents.map(() => tag), subject: tag, server: tag, tool: tag };
   // A denial written while the keys were out: not sealed, and its names are empty.
-  const NOT_RECORDED = 'Content not recorded: the encryption key could not be used when this call was denied.';
   const headerOnly = { ...entry.record, reason: 'encryption_key_unavailable', originating_subject: '', agents: [], server: '', tool: '' };
   const entries = [
     entry,
@@ -151,13 +152,19 @@ test('audit explorer and chain timeline: a sealed entry that was not opened says
   }));
   try {
     const call = `${entry.record.server} / ${entry.record.tool}`;
-    const want = [call, call, ...Object.values(REASONS), NOT_RECORDED];
-    for (const [hash, column] of [['#/audit?decision=deny', 5], [`#/entry/${entry.seq}`, 6]]) {
+    const sealed = Object.values(REASONS);
+    const want = [call, call, ...sealed.map(() => 'sealed'), 'not recorded'];
+    for (const [hash, table, column] of [['#/audit?decision=deny', 0, 5], [`#/entry/${entry.seq}`, -1, 6]]) {
       await c.go(hash);
-      await c.page.locator('#main td.wrap', { hasText: REASONS.not_opened }).waitFor();
-      const cells = c.page.locator(`#main table tbody tr td:nth-child(${column})`);
-      assert.deepEqual((await cells.allInnerTexts()).filter((t) => want.includes(t)), want, hash);
-      assert.ok(!(await c.page.locator('#main table').allInnerTexts()).join().includes(tag), 'no tag is shown as a name');
+      await c.page.locator('#main td', { hasText: 'not recorded' }).first().waitFor();
+      const rows = c.page.locator('#main table').nth(table).locator('tbody tr');
+      const cells = rows.locator(`td:nth-child(${column})`);
+      assert.deepEqual(await cells.allInnerTexts(), want, hash);
+      const why = [...sealed, /content of this record was not written/];
+      for (const [i, text] of why.entries()) {
+        assert.match(await cells.nth(2 + i).locator('span[title]').getAttribute('title'), text, hash);
+      }
+      assert.ok(!(await c.page.locator('#main table').allInnerTexts()).join().includes('t1:'), 'no tag is shown as a name');
       await bothThemes(column === 5 ? 'audit-not-opened' : 'entry-timeline-not-opened');
     }
   } finally {
@@ -165,57 +172,61 @@ test('audit explorer and chain timeline: a sealed entry that was not opened says
   }
 });
 
-// The routes of one entry give the entry as it is stored: a sealed one is its envelope. This one is
-// a denial from a file the server's own code wrote.
-test('decision view of a sealed entry: it says so, and shows the clear fields only', async () => {
+// The sealed entry is a denial from a file the server's own code wrote, as a view of one entry
+// answers it when its key was withdrawn.
+test('decision view of an entry with its clear header only: no name, and what is not known', async () => {
   const lines = fs.readFileSync(nodePath.join(__dirname, '../../testdata/sealed-logs/sealed.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
-  const sealed = lines.find((l) => l.type === 'entry' && l.record.sealed && l.record.decision === 'deny');
-  const r = sealed.record;
+  const { type, ...stored } = lines.find((l) => l.type === 'entry' && l.record.sealed && l.record.decision === 'deny');
+  const { ct, nonce, ...r } = stored.record;
+  assert.ok(ct && nonce, 'the entry has what is sealed');
   const tags = [r.subject, r.server, r.tool, ...r.agents];
   assert.ok(tags.length >= 4 && tags.every((t) => /^t1:[0-9a-f]{32}$/.test(t)), `keyed tags: ${tags}`);
   const real = await admin(`/admin/audit/records/${data.budgetExhaustedDecision}`);
-  const { type, ...entry } = sealed;
   const headerOnly = { ...real.entry.record, reason: 'encryption_key_unavailable', originating_subject: '', agents: [], server: '', tool: '' };
-  // The clear record, so that what the page leaves out is told from what it never had.
-  const views = { sealed: { ...real, entry, policy_reloaded_after: 1 }, headerOnly: { ...real, entry: { ...real.entry, record: headerOnly } }, clear: real };
+  const views = {
+    sealed: { ...real, entry: { ...stored, record: r, content: 'key_withdrawn' } },
+    headerOnly: { ...real, entry: { ...real.entry, record: headerOnly } },
+    clear: real,
+  };
   let view;
-  const pred = (u) => u.pathname === `/admin/audit/entries/${entry.seq}`;
+  const pred = (u) => u.pathname === `/admin/audit/entries/${stored.seq}`;
   await c.page.route(pred, (route) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(view) }));
-  const terms = async () => (await c.page.locator('#main dl.kv dt').allInnerTexts()).map((t) => t.toLowerCase());
+  const main = c.page.locator('#main');
   const show = async (name) => {
     view = views[name];
     await c.go('#/audit');
-    await c.go(`#/entry/${entry.seq}`);
+    await c.go(`#/entry/${stored.seq}`);
     await c.page.locator('.verdict').waitFor();
-    return c.page.locator('#main').innerText();
+    return main.innerText();
   };
-  const UNKNOWN = ['server / tool', 'dpop-bound', 'chain_digest', 'arguments_digest', 'chain_depth'];
+  const UNKNOWN = ['Server / tool', 'chain_digest', 'arguments_digest', 'chain_depth'];
+  const note = c.page.locator('#entry-content');
   try {
     const text = await show('sealed');
-    assert.match(await c.page.locator('#entry-sealed').innerText(), /^This entry is sealed\. This page shows its clear fields only/);
-    for (const hidden of [...tags, r.ct, 'undefined', 'No policy ids are recorded', 'Policies were reloaded']) {
+    assert.match(await note.innerText(), /was withdrawn.*Below is only what the log keeps in the clear/);
+    for (const hidden of [...tags, 'undefined', 'No policy ids are recorded']) {
       assert.ok(!text.includes(hidden), `not on the page: ${hidden.slice(0, 40)}`);
     }
-    const got = await terms();
-    assert.deepEqual(UNKNOWN.filter((t) => got.includes(t)), [], 'nothing the envelope does not say');
-    for (const shown of [r.id, r.dek, r.ix, r.reason, sealed.entry_hash]) {
+    for (const name of UNKNOWN) assert.equal(await kvValue(main, name), 'sealed', name);
+    for (const shown of [r.id, r.dek, r.ix, r.reason, stored.entry_hash]) {
       assert.ok(text.includes(shown), `on the page: ${shown}`);
     }
     assert.equal(await c.page.locator('.verdict .pill').textContent(), 'deny');
     const chain = c.page.locator('ol.chain > li');
     assert.equal(await chain.count(), 1 + r.leases.length, 'the user and one hop for each lease');
-    assert.ok((await chain.allInnerTexts()).every((t) => /not shown/.test(t)), 'no hop has a name');
+    assert.ok((await chain.allInnerTexts()).every((t) => /sealed/.test(t)), 'no hop has a name');
     await bothThemes('entry-sealed');
 
     // A denial written while the keys were out holds no names either.
-    await show('headerOnly');
-    assert.match(await c.page.locator('#entry-sealed').innerText(), /^Content not recorded: /);
-    assert.deepEqual((await terms()).filter((t) => UNKNOWN.includes(t)), []);
+    const denial = await show('headerOnly');
+    assert.match(await note.innerText(), /^The encryption key could not be used when this call was denied, so the content of this record was not written\./);
+    for (const name of UNKNOWN) assert.equal(await kvValue(main, name), 'not recorded', name);
+    assert.ok(denial.includes('This record does not say which policies matched.'), denial);
+    assert.equal(await main.locator('dl.kv dt', { hasText: 'DPoP-bound' }).count(), 0);
 
-    await show('clear');
-    assert.equal(await c.page.locator('#entry-sealed').count(), 0);
-    const clear = await terms();
-    assert.deepEqual(UNKNOWN.filter((t) => !clear.includes(t)), [], 'a clear entry shows them all');
+    const clear = await show('clear');
+    assert.equal(await note.count(), 0);
+    assert.ok(!/sealed|not recorded/.test(clear), clear);
   } finally {
     await c.page.unroute(pred);
   }
@@ -1030,6 +1041,175 @@ async function onlyPruned410s(probe) {
   assert.ok(problems.some((p) => /^HTTP 410: GET .*\/admin\/audit\/entries\/\d+$/.test(p)), problems.join('\n'));
   assert.deepEqual(problems.filter((p) => !/\b410\b/.test(p)), []);
 }
+
+test('a sealed entry, from stubbed answers: opened, and each reason why it is not', async () => {
+  const probe = await Console.open(E.ui);
+  try {
+    const seq = (await admin('/admin/audit?tool=read_file&decision=allow&limit=1')).entries[0].seq;
+    const real = await admin(`/admin/audit/entries/${seq}`);
+    const r = real.entry.record;
+    const tag = (n) => `t1:${String(n).repeat(32)}`;
+    // What the log keeps in the clear of a sealed record.
+    const header = {
+      sealed: 'attenuo-sealed-record-v1', dek: 'dek-1', ix: 'ix-1', id: r.id, at: r.at, kind: r.kind, decision: r.decision,
+      reason: r.reason, chain_id: r.chain_id, leases: r.leases, agents: r.agents.map((_, i) => tag(i + 1)), subject: tag(7), server: tag(8), tool: tag(9),
+    };
+    let view = real;
+    let list = [real.entry];
+    const json = (route, body) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
+    await probe.page.route('**/admin/audit/entries/*', (route) => json(route, view));
+    await probe.page.route('**/admin/audit?*', (route) => json(route, { entries: list, next_cursor: null, head: seq, first: 1 }));
+    await probe.login(E.adminToken);
+    const main = probe.page.locator('#main');
+    const show = async (next) => {
+      view = next;
+      list = [next.entry];
+      await probe.go('#/audit');
+      await probe.go(`#/entry/${seq}`);
+      await main.locator('#entry-title').waitFor();
+      await main.locator('table tbody tr').first().waitFor();
+      return main.innerText();
+    };
+
+    // In the clear: no word of a sealed record.
+    assert.equal((await show(real)).includes('sealed'), false);
+    assert.equal(await main.locator('#entry-content').count(), 0);
+
+    // Opened: the whole record, and a line that says so.
+    let text = await show({ ...real, entry: { ...real.entry, content: 'opened' } });
+    assert.match(await main.locator('#entry-content').innerText(), /stored sealed\. The server opened it/);
+    assert.ok(text.includes(r.originating_subject) && text.includes(`${r.server} / ${r.tool}`), text);
+
+    // Not opened: why, and never a tag shown as a name, or a missing member as an empty one.
+    for (const [content, why] of [
+      ['key_unavailable', /its key cannot be had right now/],
+      ['key_withdrawn', /was withdrawn/],
+      ['not_opened', /was not opened: it does not open under the log’s keys, or the key service refuses its key alone\./],
+    ]) {
+      const { policy_reloaded_after: _, ...rest } = real;
+      text = await show({ ...(content === 'key_unavailable' ? rest : real), entry: { ...real.entry, record: header, content } });
+      const note = main.locator('#entry-content');
+      assert.match(await note.innerText(), why);
+      assert.match(await note.innerText(), /only what the log keeps in the clear/);
+      assert.equal((await note.innerText()).includes('not what the key sealed'), false, 'that is not known');
+      assert.equal(text.includes('t1:'), false, text);
+      for (const wrong of ['undefined', 'No policy ids are recorded', 'not in the policy set', 'NaN']) {
+        assert.equal(text.includes(wrong), false, `${content}: ${wrong} in ${text}`);
+      }
+      assert.equal(await kvValue(main, 'Server / tool'), 'sealed');
+      assert.equal(await main.locator('dl.kv dt', { hasText: 'DPoP-bound' }).count(), 0);
+      assert.ok(text.includes(r.reason) && text.includes(String(seq)), text);
+      assert.equal(await main.locator('ol.chain li a').count(), r.leases.length, 'the leases are in the clear');
+      assert.equal(await main.locator('#reload-unknown').count(), content === 'key_unavailable' ? 1 : 0);
+      await bothThemes(`entry-${content.replaceAll('_', '-')}`, probe);
+    }
+
+    // The clear header of an admin record never reads as a prune, whatever its members say.
+    const prune = { ...header, kind: 'admin', server: 'attenuo', tool: 'admin.audit.prune', reason: 'admin_action', leases: [], agents: [], chain_id: undefined };
+    await probe.go('#/audit');
+    view = { ...real, lease_states: [], entry: { ...real.entry, record: prune, content: 'key_withdrawn' } };
+    await probe.go(`#/entry/${seq}`);
+    await main.locator('#entry-content').waitFor();
+    assert.equal(await main.locator('dl.kv dt', { hasText: 'Prune' }).count(), 0);
+    assert.deepEqual(await probe.allProblems(), []);
+  } finally {
+    await probe.close();
+  }
+});
+
+test('the audit list with sealed entries, from a stubbed answer: no tag as a name, no mark from a header', async () => {
+  const probe = await Console.open(E.ui);
+  try {
+    const clear = (await admin('/admin/audit?tool=read_file&decision=allow&limit=1')).entries[0];
+    const r = clear.record;
+    const tag = (n) => `t1:${String(n).repeat(32)}`;
+    const tags = { agents: [tag(1)], server: tag(8), tool: tag(9) };
+    const header = { sealed: 'attenuo-sealed-record-v1', dek: 'dek-1', ix: 'ix-1', id: r.id, at: r.at, kind: r.kind, decision: 'deny', reason: 'lease_revoked', chain_id: r.chain_id, leases: r.leases, subject: tag(7), ...tags };
+    const access = { ...r, kind: 'admin', server: 'attenuo', tool: 'platform.access', agents: [], leases: [], access: { tenant: 'gamma', reason: 'a look', expires_at: r.at } };
+    const at = (n, record, content) => ({ ...clear, seq: 100 - n, record, ...(content ? { content } : {}) });
+    const entries = [
+      at(0, r),
+      at(1, r, 'opened'),
+      at(2, access, 'opened'),
+      // The clear header, with `content` and without it.
+      at(3, header, 'key_withdrawn'),
+      at(4, header),
+      // The members of a record with tags in it: `content` says that it is not one.
+      at(5, { ...r, ...tags, originating_subject: tag(7) }, 'key_unavailable'),
+      // Nothing is concluded from the header of an admin record, and it says so.
+      at(6, { ...header, kind: 'admin', server: 'attenuo', tool: 'platform.access', agents: undefined }, 'not_opened'),
+    ];
+    await probe.page.route('**/admin/audit?*', (route) => route.fulfill({
+      status: 200, contentType: 'application/json', body: JSON.stringify({ entries, next_cursor: null, head: 100, first: 1 }),
+    }));
+    await probe.login(E.adminToken);
+    const rows = probe.page.locator('#main table tbody tr');
+    await rows.nth(entries.length - 1).waitFor();
+    const text = await probe.page.locator('#main table').innerText();
+    for (const wrong of ['t1:', 'undefined', 'null']) assert.equal(text.includes(wrong), false, `${wrong} in ${text}`);
+    const cells = (n) => rows.nth(n).locator('td').allInnerTexts();
+    // Server / tool, agents and subject.
+    const names = [`${r.server} / ${r.tool}`, r.agents.join(' > '), r.originating_subject];
+    for (const n of [0, 1]) assert.deepEqual((await cells(n)).slice(4, 7), names);
+    for (const n of [3, 4, 5]) assert.deepEqual((await cells(n)).slice(4, 7), ['sealed', 'sealed', 'sealed']);
+    assert.deepEqual((await cells(6)).slice(4, 7), ['sealed may be a platform access or a prune', '—', 'sealed']);
+    // What is in the clear is shown.
+    assert.match((await cells(3))[7], /lease_revoked/);
+    assert.equal(await rows.nth(3).locator('a[href^="#/lease/"]').count(), r.leases.length);
+    assert.equal(await probe.page.locator('#main tr.platform-access').count(), 1);
+    assert.equal(await rows.nth(2).getAttribute('class'), 'platform-access');
+    await bothThemes('audit-sealed', probe);
+    assert.deepEqual(await probe.allProblems(), []);
+  } finally {
+    await probe.close();
+  }
+});
+
+test('a lease tree whose sealed values cannot be read, from a stubbed answer: nothing missing is said to be absent', async () => {
+  const probe = await Console.open(E.ui);
+  try {
+    const real = await admin(`/admin/leases/${data.coderLease}/tree`);
+    const bare = (n) => ({ ...n, agent: null, subject: null, budget: null });
+    const tree = { ...real, ancestors: real.ancestors.map(bare), nodes: real.nodes.map(bare), user_windows: null, keys_unavailable: true };
+    let answer = real;
+    await probe.page.route('**/admin/leases/*/tree', (route) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(answer) }));
+    await probe.login(E.adminToken);
+    const main = probe.page.locator('#main');
+    const show = async (next) => {
+      answer = next;
+      await probe.go('#/audit');
+      await probe.go(`#/lease/${data.coderLease}`);
+      await main.locator('#lease-title').waitFor();
+      return main.innerText();
+    };
+    let text = await show(real);
+    assert.equal(await main.locator('#keys-unavailable').count(), 0);
+    assert.equal(text.includes('sealed'), false, text);
+
+    text = await show(tree);
+    assert.match(await main.locator('#keys-unavailable').innerText(), /not shown is not known/);
+    assert.equal(await main.locator('.lease-node strong').count(), 0, 'no agent is named');
+    assert.match(await main.locator('.lease-node.focus').innerText(), /sealed/);
+    assert.match(await kvValue(main, 'Originating user'), /^not known/);
+    for (const wrong of ['not recorded', 'Not recorded', 'carries run limits', 'undefined']) {
+      assert.equal(text.includes(wrong), false, `${wrong} in ${text}`);
+    }
+    assert.ok(text.includes(`${real.would_revoke} lease`), text);
+    await bothThemes('lease-keys-unavailable', probe);
+
+    // One hop's record does not open: its agent alone is sealed, and nothing else is in doubt.
+    const [first, ...others] = real.nodes;
+    text = await show({ ...real, nodes: [{ ...first, agent: null }, ...others], agents_unopened: [{ lease_id: first.lease_id, unopened: 'not_opened' }] });
+    assert.equal(await main.locator('#keys-unavailable').count(), 0);
+    assert.match(await main.locator('#agents-unopened').innerText(), /issued 1 of these leases .*: their key was withdrawn, they do not open under the log’s keys, or the key service refuses their key alone\./);
+    assert.match(await main.locator('.lease-node.focus').innerText(), /sealed/);
+    assert.ok(real.ancestors.every((a) => text.includes(`(${a.agent})`)), text);
+    assert.equal(text.includes('not known: its key'), false, text);
+    assert.deepEqual(await probe.allProblems(), []);
+  } finally {
+    await probe.close();
+  }
+});
 
 test('a pruned log, from stubbed answers: the explorer line, a pruned seq, the prune record and the verify panel', async () => {
   const probe = await Console.open(E.ui);

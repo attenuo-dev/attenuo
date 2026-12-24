@@ -70,7 +70,7 @@ use std::time::{Duration, Instant};
 
 use attenuo_audit::{
     AuditEntry, AuditError, AuditExportCursors, ExportCursor, ExportProgress, ExportSinkSpec,
-    ExportStart, SealingFault, TenantAuditStore,
+    ExportStart, SealingFault, TenantAuditStore, Unopened,
 };
 use attenuo_core::{Clock, DecisionRecord, RecordKind, TenantId};
 use serde::Serialize;
@@ -79,11 +79,12 @@ use zeroize::Zeroizing;
 
 use crate::config::NOTIFY_SECRET_MIN_LEN;
 use crate::metrics::{ExportCounters, Metrics};
+use crate::opened::unopened;
 use crate::refused_keys::RefusedKeys;
 use crate::sink::{Backoff, Jitter};
 use config::{ExportContent, ExportFormat, ExportSinkConfig, StartAt};
 use http::{Batch, Transport, TransportParts};
-use wire::{Blind, HecFields, SealedAs, StreamInfo, Unopened};
+use wire::{Blind, HecFields, SealedAs, StreamInfo};
 
 /// Most bytes of a CA or client certificate file.
 const MAX_PEM_BYTES: u64 = 1024 * 1024;
@@ -1387,16 +1388,10 @@ struct Closed {
     fault: SealingFault,
 }
 
-/// Why a record that failed to open with `fault` goes out unopened, or `None` when it waits: for
-/// keys that cannot be had for now, and for a fault this code does not know.
+/// Why a record that failed to open with `fault` goes out unopened, or `None` when it waits
+/// ([`unopened`]).
 fn for_good(fault: SealingFault) -> Option<Closed> {
-    let why = match fault {
-        SealingFault::Withdrawn => Unopened::KeyWithdrawn,
-        // The key service gives the tenant's other keys back, so nobody withdrew them.
-        SealingFault::KeyRefused | SealingFault::Refused => Unopened::NotOpened,
-        _ => return None,
-    };
-    Some(Closed { why, fault })
+    unopened(fault).map(|why| Closed { why, fault })
 }
 
 /// Log the start of a run of sealed records that go out unopened for one cause, and the end of

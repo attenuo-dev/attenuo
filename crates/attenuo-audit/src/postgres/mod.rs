@@ -170,9 +170,9 @@ mod signer;
 mod tenant_chain;
 mod tenant_export_cursor;
 mod tenant_import;
-#[cfg(any(test, feature = "testing"))]
-pub use tenant_import::tenant_import_between_for_tests;
 pub(crate) use tenant_import::tenant_import_into;
+#[cfg(any(test, feature = "testing"))]
+pub use tenant_import::{tenant_import_between_for_tests, tenant_import_within_for_tests};
 mod tenant_retention;
 mod tls;
 mod trust;
@@ -221,8 +221,9 @@ pub use log::{PostgresAudit, DEFAULT_DRAIN_INTERVAL, READER_VERSION};
 pub use migrations::undo_key_ceilings_per_chain_sql;
 pub use migrations::{FormatActivation, SchemaVersion, POSTGRES_SCHEMA_VERSION};
 pub use nodes::{
-    CeilingWrite, ClusterStore, InForceRecord, KeyCeiling, LeaseView, NodeRow, IN_FORCE_CONTEXT,
-    IN_FORCE_DIGESTS_MAX, KEY_CEILING_CONTEXT, KEY_CEILING_V2_CONTEXT,
+    CeilingWrite, ClusterStore, InForceDigests, InForceRecord, KeyCeiling, LeaseView, NodeRow,
+    IN_FORCE_CONTEXT, IN_FORCE_DIGESTS_MAX, IN_FORCE_ENTRIES_MAX, KEY_CEILING_CONTEXT,
+    KEY_CEILING_V2_CONTEXT,
 };
 pub use plain::{MIN_SCRAM_ITERATIONS, NOT_SCRAM, WEAK_SCRAM};
 #[cfg(any(test, feature = "testing"))]

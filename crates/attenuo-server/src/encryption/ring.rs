@@ -965,8 +965,9 @@ impl From<u64> for Within<'_> {
 ///   refusal means among them. A key the ring or its cache holds costs none.
 /// - It begins no call that could end after `until`: each call has its whole `kms_timeout`, so
 ///   that a page that runs out of time is never taken for a KEK that does not answer.
-/// - After the KEK could not be used once it makes no other call. An answer that is not valid is
-///   about its one key, and does not end the page.
+/// - After the KEK could not be used once it makes no other call. A key the cache holds is used
+///   on within `max_unavailable_seconds`, as in any outage. An answer that is not valid is about
+///   its one key, and does not end the page.
 /// - What the chain says of its keys is read once, for all the keys of the page. The entries were
 ///   read before it, and a key's record is written before the first entry under the key.
 ///
@@ -1779,7 +1780,16 @@ impl KeyRing {
         if let Some(page) = within.page {
             let wrapper = &*self.wrapper;
             if within.confirm || !self.cache.answers_without_a_call(wrapper, wrapped, ctx) {
-                page.take_call(self.config.kms_timeout)?;
+                match page.take_call(self.config.kms_timeout) {
+                    Ok(()) => {}
+                    // The KEK could not be used a moment ago. That call would fail as the last
+                    // one did, and leave a key the cache holds in use within its bound.
+                    Err(RingError::Unavailable(e)) if !within.confirm => {
+                        let held = self.cache.held_through(e, wrapper, wrapped, ctx);
+                        return self.given(held, within, refused);
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         }
         self.before_unwrap();

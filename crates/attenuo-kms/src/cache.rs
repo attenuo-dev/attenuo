@@ -856,6 +856,28 @@ impl KeyCache {
         st.keys.get(&row.0).is_some_and(fresh) || st.paused(&row, &now).is_some()
     }
 
+    /// The key of `ctx` as [`KeyCache::unwrap`] gives it once a call failed with `error`, but
+    /// with no call made: for a caller that knows that the key service cannot be used now. `error`
+    /// is one of the service or the credential, not of the key.
+    ///
+    /// # Errors
+    ///
+    /// `error`, when the cache does not hold the key for this wrapped key, or its last good
+    /// answer is more than `max_unavailable_seconds` old.
+    pub fn held_through(
+        &self,
+        error: WrapError,
+        wrapper: &dyn KeyWrapper,
+        wrapped: &Wrapped,
+        ctx: &WrapContext,
+    ) -> Result<KeyHandle, WrapError> {
+        let row: RowKey = (
+            (ctx.key_id().to_owned(), ctx.purpose()),
+            source_digest(wrapper, wrapped),
+        );
+        self.kept_or(ctx.tenant(), &row, error)
+    }
+
     /// The tenant's key was withdrawn, as a caller of [`KeyCache::unwrap_row`] found out from a
     /// refusal of `kind`: drop every key of `tenant`, as a key-class error does. A caller that
     /// finds the same again and again, once for each row it reads, is logged at the first time:

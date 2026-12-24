@@ -14,9 +14,8 @@ use attenuo_kms::WrapErrorKind;
 use super::record_sealer_tests::{of, store, Process};
 use super::ring::{RingConfig, RingError, MIN_UNWRAPS_PER_PAGE, REFUSED_FOR};
 use super::ring_tests::{Fx, ACME};
-use crate::routes::shown_entry::{
-    shown_until, KEY_UNAVAILABLE, KEY_WITHDRAWN, NOT_ASKED, NOT_OPENED, OPENED, PAGE_TIME,
-};
+use super::shown_entry_tests::{KEY_WITHDRAWN, NOT_OPENED};
+use crate::routes::shown_entry::{shown_until, KEY_UNAVAILABLE, NOT_ASKED, OPENED, PAGE_TIME};
 
 /// A store file whose default chain has one sealed entry under each of `n` data keys, all under
 /// one index key, and the cache of a new process.
@@ -179,6 +178,46 @@ fn one_bad_answer_hides_one_entry_and_an_outage_costs_one_call() {
         assert_eq!(contents, [OPENED, out, out, out, OPENED], "{kind}");
         assert_eq!((calls, not_asked), (1, None), "{kind}");
     }
+}
+
+/// After the key service could not be used, a page goes on with a key the cache holds, within its
+/// bound, though that key is due: also once the cache would ask again. A page that only has no
+/// call left does not: the key service might have answered that the key is withdrawn.
+#[test]
+fn a_page_uses_on_the_keys_it_holds_through_an_outage() {
+    let mut fx = Fx::new();
+    let mut envelopes = Vec::new();
+    for _ in 0..2 {
+        let ring = fx.ring(ACME);
+        envelopes.push(fx.seal_and_write(&ring, ACME).envelope().clone());
+        drop(ring);
+        fx.restart();
+    }
+    let ring = fx.ring(ACME);
+    let [held, other] = [&envelopes[0], &envelopes[1]];
+    ring.open_record_on(&ring.page(soon()), held).unwrap();
+    let cache = fx.cache.config();
+    let (due, bound) = (cache.cache_for(), cache.max_unavailable());
+    fx.clock.advance(due);
+
+    let e = ring.open_record_on(&ring.page(None), held).unwrap_err();
+    assert!(matches!(e, RingError::NotAsked), "{e}");
+
+    fx.wrapper.fail_all(Some(WrapErrorKind::Unavailable));
+    let page = ring.page(soon());
+    let before = fx.wrapper.calls();
+    let e = ring.open_record_on(&page, other).unwrap_err();
+    assert!(matches!(e, RingError::Unavailable(_)), "{e}");
+    fx.clock.advance(attenuo_kms::RETRY_PAUSE);
+    ring.open_record_on(&page, held).unwrap();
+    let e = ring.open_record_on(&page, other).unwrap_err();
+    assert!(matches!(e, RingError::Unavailable(_)), "{e}");
+    assert_eq!(fx.wrapper.calls() - before, 1, "one call for the page");
+    // The bound is that of the last good answer.
+    fx.clock.advance(bound - due);
+    let e = ring.open_record_on(&page, held).unwrap_err();
+    assert!(matches!(e, RingError::Unavailable(_)), "{e}");
+    assert_eq!(fx.wrapper.calls() - before, 1);
 }
 
 /// Old rows that the key service refuses while it gives the process's own keys back, as after a

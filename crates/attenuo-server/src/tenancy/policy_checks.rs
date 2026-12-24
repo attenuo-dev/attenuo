@@ -154,12 +154,30 @@ pub(crate) struct PolicyPass<'a> {
 
 impl PolicyPass<'_> {
     /// Check that `inputs` build a policy engine: by building it, or because the last build
-    /// for the same tenant that passed had the same inputs. Blocking.
+    /// for the same tenant that passed had the same inputs. A build is logged
+    /// ([`PolicyInputs::build_and_log`]). Blocking.
     ///
     /// # Errors
     ///
     /// Why they do not build ([`PolicyInputs::build`]).
     pub(crate) fn check(&self, inputs: PolicyInputs) -> anyhow::Result<()> {
+        self.check_by(inputs, PolicyInputs::build_and_log)
+    }
+
+    /// [`check`](Self::check), which logs nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`check`](Self::check).
+    pub(crate) fn check_quietly(&self, inputs: PolicyInputs) -> anyhow::Result<()> {
+        self.check_by(inputs, PolicyInputs::build)
+    }
+
+    fn check_by<T>(
+        &self,
+        inputs: PolicyInputs,
+        build: impl FnOnce(PolicyInputs) -> anyhow::Result<T>,
+    ) -> anyhow::Result<()> {
         let tenant = inputs.tenant().to_owned();
         let key = inputs.key();
         let at_once = at_once();
@@ -188,7 +206,7 @@ impl PolicyPass<'_> {
         self.checks.builds.fetch_add(1, Ordering::Relaxed);
         #[cfg(test)]
         self.checks.on_build.call(&tenant);
-        inputs.build()?;
+        build(inputs)?;
         if let Some(key) = key {
             self.checks.known().passed.insert(tenant.clone(), key);
         }
