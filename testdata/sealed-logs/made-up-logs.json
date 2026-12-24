@@ -1,0 +1,7924 @@
+{
+  "logs": [
+    {
+      "files": [
+        "sealed 31 115 31 1 plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 3,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain 113 57 120"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain sealed",
+        "4 plain 2"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 4 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "102 28 plain plain 20",
+        "4 12 33"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 5"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": 3,
+          "ok": false,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 102 20 33 3",
+        "0 28 28 34"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 5"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "101 34 32 20",
+        "28"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 4"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain sealed 2 0 3 30",
+        "12 3"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 6"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed 20 34 plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 4,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed 2 1 3 32 29 4"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed plain plain 4"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 2,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "32",
+        "28"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed 2 32 3 31 121"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 6,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "78 83 30"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "99 30 0 31 28 plain 3 3 33"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 6,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "101",
+        "plain plain 2 33"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 2 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 101"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed 31 33 plain 2 34 28 32"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 4,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "100 30",
+        "20 0 28 70 32"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 6 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": 6,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "101 94 34 20"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 2,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed 12"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed 33 plain 20 17",
+        "20"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 5"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": 3,
+          "ok": false,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "107 1 32"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "29 3 82 30 31"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 3,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 69 90 102 sealed plain 20"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 6,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "28 76 plain 1 4 29 33 0 2"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 2,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain",
+        "sealed 4 3 plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": 6,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "47 51 102"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed 12",
+        "0"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain sealed 4 0 32 2"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 115 plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 83",
+        "plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain plain plain 1 29 20 33 1"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain 118",
+        "25"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 3"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain",
+        "78 sealed 4 0 33 20"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain 31 34 12 32 2 plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 8,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "80 sealed 29"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain sealed",
+        "12 33 20"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "29 plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 2,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "81 102 3 20 12"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "114 plain sealed plain plain 77",
+        "34"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 6"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": 4,
+          "ok": false,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain sealed 1",
+        "31 113"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 6 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 4"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": 6,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 5"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain sealed 28 1 32",
+        "29 plain 32 0"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 7 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 5"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": 7,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain sealed 13 28 12"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 3,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain sealed"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "46 plain 53 1 28",
+        "29 20 4 31"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 5"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 83 sealed 33 30 31 34 4 plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 9,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 41 plain 63 plain 83 plain sealed"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 39 plain",
+        "111 plain plain plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 3"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 30 28 4 plain 93 30 3",
+        "30"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 8"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": 5,
+          "ok": false,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "46 49"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "54 plain plain 119 plain 77 32 plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 8,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain",
+        "70"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 0"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain plain 52"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "43 sealed"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain sealed 2 32",
+        "sealed plain 31"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 6 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 4"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the record id 00000000-0000-4000-8000-000000000067 of a sealed entry is on two entries: seq 2 of the earlier file and seq 5 of the later one"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": 6,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 15 plain 63 plain sealed 29",
+        "sealed"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 7"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the record id 00000000-0000-4000-8000-000000000067 of a sealed entry is on two entries: seq 6 of the earlier file and seq 8 of the later one"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "0 2 7 20"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 3,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "99",
+        "plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 2 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 0",
+        "20 sealed"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "31 31 1 32 4"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "1 33 20 12"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 62 plain plain 68"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed 30 28 30 20"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain sealed 12"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "31 33 104 plain 34"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 3,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "36 plain 99 33 20",
+        "28 plain 4"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 7 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 5"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": 7,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain",
+        "103 4 0 28 2"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain plain plain sealed"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "78",
+        "plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "47",
+        "plain 9 plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "108 99 34 4 30 34 30",
+        "3"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 7"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed",
+        "9"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 2 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "91 28 34 33 2 2 34 0 plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 9,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "103 3 20 plain 31 30"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 4,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed 33 95 plain 0"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 3,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed 2 4",
+        "33 32 12"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 3"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain",
+        "plain plain sealed 28 28 4"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "17 3",
+        "plain plain plain 57 30"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain plain 103 3 109"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 6,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 114",
+        "31 12 28"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed 20 20 32 46 4 2",
+        "4 12"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 7"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": 5,
+          "ok": false,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed 20 sealed"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 0,
+          "reason": "the record id 00000000-0000-4000-8000-000000000067 of a sealed entry is on two entries: seq 1 and seq 3 of the file"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": 3,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain",
+        "99 3 1 28 47 30 29 32"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": 6,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain sealed"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 39"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed 31 55",
+        "4 29 plain 1 plain 32"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 6 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 3"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": 3,
+          "ok": false,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": 6,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "103 0 36 4 1 34 plain",
+        "plain sealed"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 8 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 7"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": 3,
+          "ok": false,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 32 33",
+        "20 12 12 34"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 3"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "1 1 29 plain plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 4,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 41 plain 102 sealed 31 30 1 99"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 9,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "61 plain 115 sealed",
+        "30"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 4"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed 0",
+        "plain 2 plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 3 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain sealed 28 31 20 29 28"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "101 plain 32 4",
+        "34 28 2 4 34"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 4"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": 2,
+          "ok": false,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "47 plain plain plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "100 28 2 34 plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 5,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain plain plain",
+        "plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 4"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain sealed 28 1"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "52 18 62 122 plain plain 121 plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed 1 32 20 plain 34 20 34 20"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 5,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain",
+        "28 34 32 3 plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": 6,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "29 33 20 plain plain 29 32 31 94"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 4,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain plain 13",
+        "plain 103 sealed"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 4"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed 34 32 31 plain 52 4 1"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 5,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 30 0 2 28 26 12 12"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 6,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain plain plain 30 3"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain",
+        "sealed plain 12"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": 3,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain sealed sealed 1 29 plain 12"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 0,
+          "reason": "the record id 00000000-0000-4000-8000-000000000067 of a sealed entry is on two entries: seq 2 and seq 3 of the file"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": 3,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "115 6 48 67 plain plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "99 plain",
+        "28 30 32"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": 2,
+          "ok": false,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain plain plain plain plain 45",
+        "plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 7"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain 89"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "121 2 plain 38 plain plain plain plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 102 33 32 6 31",
+        "28"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 6"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": 5,
+          "ok": false,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 29 sealed"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain",
+        "121"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed",
+        "33 30"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 89 51 54 plain plain",
+        "plain plain plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 6"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain 89 plain plain plain 1 34 plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 9,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "0 2",
+        "29 34 28 sealed 0 1"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain plain 38 12 plain 30 3",
+        "plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 9 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 8"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "54",
+        "102 2 34 29 plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": 6,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain",
+        "99 4 3"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "112 102 4 plain 4 30 plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 4,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "90 plain plain plain",
+        "35 41 sealed 3"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 4"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "31 2 1 29 28 plain 33",
+        "28 plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 9 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 7"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": 6,
+          "ok": false,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": 9,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 67 plain plain 117 plain 52",
+        "plain 103"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 7"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain",
+        "sealed sealed 3"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        },
+        {
+          "earlier": 1,
+          "later": 1,
+          "reason": "the record id 00000000-0000-4000-8000-000000000067 of a sealed entry is on two entries: seq 2 and seq 3 of the file"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": 3,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 99 plain 1 plain 15"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 3,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed 30 12 29 30 2 12 0"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain",
+        "plain plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "31 20 plain plain 4 31"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 3,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "103 29 plain 3 2"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 3,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain 31 plain plain 4",
+        "plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 7 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 6"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": 4,
+          "ok": false,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed",
+        "31"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 31 2 0 27 3 32"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 5,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "100 plain plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 2,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed 2 29",
+        "1 30 plain 34"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 6 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 3"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": 6,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "120 plain",
+        "plain 86 15 sealed 3 3 plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": 9,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "63",
+        "plain sealed"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain 1 0 1 1"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain sealed plain 31 plain 4 12 32"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 4,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain plain 0 32 4 1",
+        "4 33"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 7"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "6 plain plain 28",
+        "34 2 4"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 4"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "6 plain plain 1 plain 4 20 2 plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 5,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 40 37 plain sealed 3 4"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 102 plain sealed"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 3,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "51 77 plain 4",
+        "14"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 4"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain 41 sealed 30 2 32 4 0"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "103 31",
+        "plain 20 30 2"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 3 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain 30 33 plain 31"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 5,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "102 31",
+        "34 plain 28 20 29"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 4 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain",
+        "68"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "106 sealed 20 2 plain 33 61 plain 32"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 5,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 116 29",
+        "29"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 3"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "1",
+        "20"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain",
+        "plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed 32 plain 0",
+        "plain 12"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 5 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 4"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": 3,
+          "ok": false,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "48 99",
+        "3 4 12 33"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "26 plain plain 80 plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain sealed 12 34 28",
+        "plain 2 29"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 7 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 6"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain",
+        "plain sealed 31"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed",
+        "34"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 85 plain plain 6 plain 94 plain sealed"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 52 plain plain 68 81 25 plain plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 49 sealed 30 30 0 29"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 22 plain 96 plain plain 32 4"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain plain plain plain 103 30"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "108 plain 101"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "30 29",
+        "12"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain plain",
+        "100 102"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 3"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": 5,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain 44"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "6",
+        "102 20"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain 7 sealed 0 30 34"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "31",
+        "28"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed",
+        "32 3 0 12 33 sealed"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the record id 00000000-0000-4000-8000-000000000067 of a sealed entry is on two entries: seq 1 of the earlier file and seq 7 of the later one"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed 4 1 20 0 1 1"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 23 28 3 31"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 81 22 plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain plain plain plain 100 plain 60"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 7,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain 103 1 31 33 4"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain plain 26 plain plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 103 4 34 32",
+        "28 32"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 5"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "113",
+        "sealed 1 4 0 32 53"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": 7,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed plain 3 2 plain 28"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 2,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "28",
+        "31 sealed 53 plain 29"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 4 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": 4,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain sealed 28 33 33"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 99 plain 12 plain 14"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 3,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain",
+        "plain plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "103 28 plain 20 34 29",
+        "2 4"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 6"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": 3,
+          "ok": false,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain",
+        "plain plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "0",
+        "28 4 4 4 34 3 28 32"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed 31 plain 4 plain 30 28 plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 3,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed 32 12 29 0 4 4",
+        "plain 2"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 8 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 7"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "7 plain plain 28"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 113 plain plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 30 30"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 102",
+        "31 35"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 4 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": 4,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain",
+        "37 plain plain plain 96"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 117",
+        "104"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "103 plain 34",
+        "plain 31"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 4 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 3"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": 2,
+          "ok": false,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "101 29 28 12 2 32 101 2 12"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 7,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed 20 30 32 0 34 32 plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 8,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "69",
+        "plain plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "100 34 93",
+        "12 4"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 3"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": 3,
+          "ok": false,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain 47 plain plain",
+        "plain 1 2 2"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 5"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "110 plain 81 63"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "29 34 3 34 29 0 31"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "60 54 plain",
+        "plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 3"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed 31 28",
+        "plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 4 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 3"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain 101 32 29 3",
+        "32 4"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 6"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "109",
+        "plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain 120 plain plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "103 30 29"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 79 plain 77 46 plain plain 32 33"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "42 101 30 plain plain 33",
+        "3 34 30"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 6"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": 4,
+          "ok": false,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain sealed sealed plain 31",
+        "plain 1 32 32"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 6 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 5"
+        },
+        {
+          "earlier": 0,
+          "later": 0,
+          "reason": "the record id 00000000-0000-4000-8000-000000000067 of a sealed entry is on two entries: seq 2 and seq 3 of the file"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": 3,
+          "ok": false,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain plain plain plain plain 1"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain",
+        "plain 1 32 32 sealed"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain plain plain plain",
+        "1 34 33"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 5"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "28 28 3 101 34 29"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 4,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed 28 28 0",
+        "1 34 34"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 4"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed 31 12 4 30"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 118 plain plain plain plain",
+        "plain plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 6"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "103",
+        "34 34 sealed plain sealed plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 5 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        },
+        {
+          "earlier": 1,
+          "later": 1,
+          "reason": "the record id 00000000-0000-4000-8000-000000000067 of a sealed entry is on two entries: seq 4 and seq 6 of the file"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": 5,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "102 plain plain plain 28 28"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 2,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain 31 28 2 33 plain 30 32"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 7,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "1 28 34 2 2 4 30 2"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "0 11 32",
+        "2 12 plain 32 plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 6 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 3"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": 2,
+          "ok": false,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": 8,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "92 sealed 29 0 3 32"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain plain plain plain plain 47 110 plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "76 plain plain plain 32 29 plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 7,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain sealed plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 3,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain sealed",
+        "29 10 28"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 4 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": 4,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 69",
+        "plain plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "12 1 1 31",
+        "33 4 0"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 4"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain sealed plain",
+        "29"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 4"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": 4,
+          "ok": false,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "18",
+        "31"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "55 plain",
+        "plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 77",
+        "plain plain sealed"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain 25 122 sealed 31 32 0"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "69 25 plain 101 32 0 sealed",
+        "4"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 7"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "0 30 20 plain",
+        "4"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 4"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": 4,
+          "ok": false,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 90 60"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "31 2 30 33 20 33 plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 7,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain plain sealed 31 29 20 31"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain",
+        "plain plain plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "90 sealed 30",
+        "31"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 3"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 105"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "100 27 plain 0 2 1"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 2,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "91 sealed 29"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "9 101 28 29 28",
+        "plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 6 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 5"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain",
+        "sealed 1 32 85 29"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": 5,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "122 plain sealed sealed 29 31"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 0,
+          "reason": "the record id 00000000-0000-4000-8000-000000000067 of a sealed entry is on two entries: seq 3 and seq 4 of the file"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": 4,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain plain plain 109 plain",
+        "plain sealed"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 6"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "6 7 plain 43 19 plain sealed 20 12"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain",
+        "120 plain plain 96"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed 1 30 12 4"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain 1 1 1 9 plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 6,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "85 plain plain plain 113 100 29 sealed"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "31",
+        "plain 3 33 31 35 plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 2 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": 6,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 32",
+        "20 plain 20"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 4 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed 2 31 0 34"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "12 0",
+        "plain 30 28"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 3 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 30"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "3 plain sealed plain sealed 2 20",
+        "plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 8 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 7"
+        },
+        {
+          "earlier": 0,
+          "later": 0,
+          "reason": "the record id 00000000-0000-4000-8000-000000000067 of a sealed entry is on two entries: seq 3 and seq 5 of the file"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": 4,
+          "ok": false,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain plain 7",
+        "plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 4"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed plain 12",
+        "28 1"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 3"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": 2,
+          "ok": false,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "100 2 31 plain 2 34 3 33 0"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 4,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "30 0 0 2 plain 1 29"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 5,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 36 plain plain",
+        "plain 68 25 sealed plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 4"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": 9,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "44 49 plain 35 plain 98 sealed 32 plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 9,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "0 31 33",
+        "plain 1"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 4 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 3"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 100",
+        "31"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "30 1 sealed 20 33 12 1",
+        "12"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 7"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "42 plain 76 sealed 34",
+        "plain 4"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 6 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 5"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 25 99",
+        "28 33"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 3"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain",
+        "17 plain 100 12"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 97"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed",
+        "32 12 plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 4 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": 4,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "10 plain",
+        "plain sealed 34 plain 28"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": 6,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed 29 30 plain 28"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 4,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "90 plain 32 3 plain 20 2 plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 5,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 47 103 3 1",
+        "28 plain 30"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 7 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 5"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": 7,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "100 31 2 30 0 2"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "1 2 1 31 29 1 4 0 28"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain plain 1 32 2 116",
+        "plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 8 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 7"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": 7,
+          "ok": false,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "106 plain",
+        "plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "0 33",
+        "33 34 29 0"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 80 plain",
+        "41 41 plain plain plain 85"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 3"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "1 4 plain 31 38 29"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 3,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "100 28 plain plain 12",
+        "33"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 5"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": 3,
+          "ok": false,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 30 4 12 3 30 28 plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 8,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "51 33 plain plain 47"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "70 plain plain plain plain plain plain plain",
+        "101"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 8"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 102 29 3 32",
+        "31"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 5"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "117 32 20 33 32 3",
+        "28 30"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 6"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed 28 30",
+        "32 32 sealed"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 3"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the record id 00000000-0000-4000-8000-000000000067 of a sealed entry is on two entries: seq 1 of the earlier file and seq 6 of the later one"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "26 29 34 sealed 29 sealed 4 30 1"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 0,
+          "reason": "the record id 00000000-0000-4000-8000-000000000067 of a sealed entry is on two entries: seq 4 and seq 6 of the file"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": 6,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "30 32 34",
+        "28 plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 5 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 3"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": 5,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain plain plain sealed 33 0 plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 8,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 28 32 plain 2 13"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 4,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain sealed"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed 28 32 31"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 44"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 92 99 plain 29"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 4,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain plain 100 101"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 5,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 46 91 30 34 plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 6,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain",
+        "plain plain sealed 33 30"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "30 2 28 1 29 20",
+        "31 31 3"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 6"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain",
+        "plain plain plain plain sealed sealed 3"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        },
+        {
+          "earlier": 1,
+          "later": 1,
+          "reason": "the record id 00000000-0000-4000-8000-000000000067 of a sealed entry is on two entries: seq 6 and seq 7 of the file"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": 7,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain",
+        "101 34 30"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain",
+        "44 plain plain plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed 30 33 2 33 20"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed sealed 0",
+        "1 32"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 3"
+        },
+        {
+          "earlier": 0,
+          "later": 0,
+          "reason": "the record id 00000000-0000-4000-8000-000000000067 of a sealed entry is on two entries: seq 1 and seq 2 of the file"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": 2,
+          "ok": false,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain",
+        "19 106 plain plain 100"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "4 plain 32 20",
+        "2 3 plain 30"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 7 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 4"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "26 sealed"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 28 20 28",
+        "119 34 1 plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 5 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 4"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": 8,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 67 plain plain plain plain plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "110 101 2 28 32 20 30 99 31"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 8,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "10 37 30 32"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain plain plain 35"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "31 28 0 1 1 1 plain 20",
+        "31"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 8"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": 7,
+          "ok": false,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "1 plain plain 29 28 plain",
+        "31"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 6"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": 2,
+          "ok": false,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 87 100 3"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain plain 103 34 4"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain sealed plain 110 33 1 33"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 3,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 99 0 1"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain",
+        "plain 32"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "89 23 plain 35 plain plain 30"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "17 plain plain 44 plain plain plain 32"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "90 31 29 30",
+        "20 29"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 4"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain 22 plain plain plain 109"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain sealed 12 3 0",
+        "30"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 5"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "26 plain sealed 0 32 plain 3 2 34"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 6,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "31",
+        "39"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 2 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed 30 plain 20 32 32 0 29 plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 3,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain",
+        "29"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain",
+        "plain 35 plain 38 plain plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 29 34",
+        "2 3"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 3"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed 1 2 0 34"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed 34"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed 31 29 sealed 41 plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 0,
+          "reason": "the record id 00000000-0000-4000-8000-000000000067 of a sealed entry is on two entries: seq 1 and seq 4 of the file"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": 4,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain 101 32 34 29 31"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain",
+        "plain plain plain plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "100 1 32 plain 31"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 4,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "33 0",
+        "32"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "104 sealed",
+        "plain 29 plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 3 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": 5,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain 13 plain 120 plain plain",
+        "sealed 20"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 7"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain",
+        "plain 116 plain sealed"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed",
+        "32 4 28 31"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain plain",
+        "12 plain plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 3"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed plain 32 30 29 34"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 2,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain plain",
+        "plain 38 plain plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 3"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain plain 103 0"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "31 plain 34",
+        "34 0 15"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 6 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 3"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": 2,
+          "ok": false,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": 6,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain sealed",
+        "3 1 32 1 plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 7 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": 7,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 43 plain plain sealed plain 33"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 6,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain 79"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "1 12 30 28 20"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "70 plain 48 116 plain plain 104 plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "32 3 77 3 plain 1 28 31 plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 3,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "103 33",
+        "0"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain 29 12 plain 1",
+        "32 33 34"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 6"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": 5,
+          "ok": false,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain 17 sealed 0",
+        "plain plain 20 12"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 6 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 5"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "103 31"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain sealed 12 4"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 100 28 0 33 4 3"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "31",
+        "3 12 34"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed 28 33 33 plain 30",
+        "31 30"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 6"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": 5,
+          "ok": false,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain plain plain plain",
+        "plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 4"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain",
+        "122 plain 22 plain 11 sealed plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": 8,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "64 plain plain 34 sealed 0 30 2 3"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain",
+        "sealed plain 1 plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": 3,
+          "ok": false,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "117 sealed 4",
+        "plain 29"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 4 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 3"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "sealed 34"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 1
+        }
+      ]
+    },
+    {
+      "files": [
+        "45 plain 0",
+        "0 4 4"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 3"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 30",
+        "plain"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 3 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 2"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "plain 101 4 32 plain 34 30 33"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": 5,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "118 plain"
+      ],
+      "links": [],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        }
+      ]
+    },
+    {
+      "files": [
+        "101",
+        "0 31 22 3"
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 4 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the earlier file does not end at a checkpoint: none at its last seq 1"
+        }
+      ],
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true,
+          "sealed_entries": 0
+        },
+        {
+          "first_bad_seq": 4,
+          "ok": false,
+          "sealed_entries": 0
+        }
+      ]
+    }
+  ],
+  "plain": {
+    "agents": [
+      "agent:planner",
+      "agent:coder"
+    ],
+    "arguments_digest": "5fe00dfd0f81b73889a5e645acff874aaa7bc12981111614cd9a51789e3c24a5",
+    "at": "2026-12-10T09:03:20Z",
+    "chain_depth": 2,
+    "chain_digest": "80c1e423f63711b9dd1ded018faa240a43265d27bed9cb99b744d6c5370dcbdc",
+    "chain_id": "l1",
+    "decision": "allow",
+    "id": "00000000-0000-4000-8000-0000000000c8",
+    "kind": "decision",
+    "leases": [
+      "l1",
+      "l2"
+    ],
+    "originating_subject": "user:mudit",
+    "policy_ids": [
+      "policy-0"
+    ],
+    "reason": "policy_allow",
+    "server": "github",
+    "session_id": "sess-2",
+    "tool": "create_issue"
+  },
+  "sealed": {
+    "agents": [
+      "t1:9e6ebedb13f9fe08ba5f9ff375fb25f1",
+      "t1:ac55e44516e268905c34aa1c557079ee"
+    ],
+    "at": "2026-12-10T09:00:03Z",
+    "chain_id": "l1",
+    "ct": "3I6jWGERfZuBtaceST1j3iCoqn9JxfpXq2og4YYCvwOFmMIJKKh5OY2NXuOBV3BZaqBJva22EJQjzimwvzGo2kbTzOZ-xaEl7rhp39z4d-YAkHvEAR5R1JHQD9HIqSN6JZx0dXj_hiSfZNOOfp5EuQPWPG8vea1Jc8HkU54aoiaXXyJ8uzRzOrF28CczT_nknySU2s952gxcmamzpzuHZMirmZ_1pomIB_5qvsV1e73xbSrL_yALpJWEqUfKXsrkdEFI1V4UZfkLu_8ftYZKveLvujFVb3h93oVz9giy9VvYZDPFHpjt0NFPULggx5ELh8ll3U5VvlWWQemJ4bueXq5mH-5ftzRd5MEAz6RchdeSplMWbFgj4eyZOuHXu_RANHQSJkdl2nJfKxMtXWLonXlLBH9v2VozQqhkfDnFuMLebcKDBor79DjJzUkT7OV0_Go7lFYGKUE74wwd2NTrejK246fWevdWdvGoDK_s4U23fa3iVK6IqqmzyecAseJtP2HZpKLvrctKzd24q8s1mNCTdeoLfRrJ1idmiElca5ZCaXGFZGSHEzbk-dpgFggz4YleLxDQ3DZpgEwF08YNTw1PfxJhDT_-LP-hkm9zlCVsmwhUHZQTM2ZrPc_QmnqqHDigEDzLo01EAhSUFbTOOhYmQzXYE9sF_NQN4Nre-dT4kFajGJSZtuk3DgUcpi7icCTRMM8",
+    "decision": "deny",
+    "dek": "default-d1",
+    "id": "00000000-0000-4000-8000-000000000067",
+    "ix": "default-i1",
+    "kind": "decision",
+    "leases": [
+      "l1",
+      "l2"
+    ],
+    "nonce": "ljc7EkRbDf_vRpKE",
+    "reason": "policy_deny",
+    "sealed": "attenuo-sealed-record-v1",
+    "server": "t1:93f26d51f38a423b71c7c871d8cc7351",
+    "subject": "t1:963144549431b0ed908fd431dd1cd105",
+    "tool": "t1:beedac1a6ae3fc1696cb55ebc3a08976"
+  }
+}

@@ -401,6 +401,9 @@ impl Node {
     }
 }
 
+/// The node steps down as it stops, so the lease is free at once, whatever its length: a
+/// standby whose timer runs may lead before the test's next statement. A test that does
+/// something between the two which needs the epoch to stay pauses the standby's ticks first.
 impl Drop for Node {
     fn drop(&mut self) {
         if let Some(state) = self.state.take() {
@@ -3982,7 +3985,10 @@ async fn changed_rows_of_the_digests_in_force_refuse_the_takeover() {
     let a = db.node_with_vault("a", &vault, &tenants).await;
     assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
     assert_eq!(a.ready().await, Some(1));
-    let sql = |sql: &str| db.admin.execute_batch(sql).unwrap();
+    let sql = |sql: &str| {
+        let done = db.admin.execute_batch(sql);
+        done.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    };
     sql("CREATE TABLE rows_before AS SELECT name, digest FROM cluster_in_force_entries");
     // One that is off has the digest of its last keys in a row.
     db.write_tenant("off", "enabled = false\n");
@@ -4022,10 +4028,14 @@ async fn changed_rows_of_the_digests_in_force_refuse_the_takeover() {
 
     let kept = in_force_on(&db).await["tenant-keys-kept:off"].clone();
     assert!(kept.is_string());
+    // b leads only once the test ticks it: a's stop lets the lease go, and b's own timer could
+    // take the next epoch before the row is written, which is then refused.
+    b.state().leadership.pause_ticks(true);
     drop(a);
     sql("UPDATE cluster_in_force_entries SET digest = 'x' WHERE name = 'tenant-keys-kept:off'");
     db.run_out();
     assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    b.state().leadership.pause_ticks(false);
     assert_eq!(b.ready().await, None, "served on rows nobody signed");
     let why = b.state().leadership.takeover_failures();
     assert!(why[0].starts_with("cluster_digest_mismatch"), "{why:?}");

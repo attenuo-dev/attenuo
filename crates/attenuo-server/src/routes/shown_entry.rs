@@ -14,7 +14,8 @@
 //! # What a page may cost
 //!
 //! Anyone who may read the audit log can ask for page after page, and a key service can be slow.
-//! So the opening of a page is bounded, and none of it takes from the calls what they need to decide:
+//! So the opening of a page is bounded, and none of it takes from the calls what they need to
+//! decide:
 //!
 //! - One page makes at most `[encryption] max_unwraps_per_request` calls to the key service, and
 //!   none that could end later than [`PAGE_TIME`] after the opening began. Entries whose keys it
@@ -151,8 +152,8 @@ impl KeyReaders {
 
 /// The `detail` of a read that found no place among the [`KeyReaders`] and needs one.
 pub(crate) const NO_PLACE_DETAIL: &str = "other reads of the audit log are asking the key \
-     service for keys, and none ended in time; retry later. Only the list of entries without a filter by \
-     subject, agent, server or tool is answered without a turn";
+     service for keys, and none ended in time; retry later. Only the list of entries without a \
+     filter by subject, agent, server or tool is answered without a turn";
 
 /// The place of a read of `view` that asks for keys before its answer is known: a search by a
 /// member that is sealed, or a view of one entry. `None` on a server that has no keys, which asks
