@@ -3684,36 +3684,38 @@ async fn a_tenants_export_names_its_chain_and_the_defaults_does_not() {
     assert!(!first_line.contains("\"chain\""), "{first_line}");
 }
 
-/// The key bundle of a tenant is its own rows under its own name, on its own path only: a
-/// tenant with none is told so, and no operator of one tenant gets another's.
-#[tokio::test]
-async fn a_key_bundle_is_its_own_tenants() {
-    use attenuo_audit::{KeyRow, KeyRowPurpose, KeyRowState};
-
-    let f = Fixture::new();
-    let (app, state) = enabled_server(&f, &f.config, None);
-    tenant(&state, "alpha").await;
-    tenant(&state, "beta").await;
-    let row = |id: &str| KeyRow {
+/// A key row of id `id`, in the form a store takes.
+fn key_row(id: &str) -> attenuo_audit::KeyRow {
+    attenuo_audit::KeyRow {
         id: id.into(),
-        purpose: KeyRowPurpose::Dek,
+        purpose: attenuo_audit::KeyRowPurpose::Dek,
         kek_backend: "file".into(),
         kek_ref: "/etc/attenuo/kek".into(),
         kek_version: 1,
         wrapped: vec![7; 60],
         commitment: "ab".repeat(32),
-        state: KeyRowState::Active,
+        state: attenuo_audit::KeyRowState::Active,
         claimed_by: None,
         claimed_epoch: None,
         created_at: time::OffsetDateTime::UNIX_EPOCH,
         retired_at: None,
-    };
+    }
+}
+
+/// The key bundle of a tenant is its own rows under its own name, on its own path only: a
+/// tenant with none is told so, and no operator of one tenant gets another's.
+#[tokio::test]
+async fn a_key_bundle_is_its_own_tenants() {
+    let f = Fixture::new();
+    let (app, state) = enabled_server(&f, &f.config, None);
+    tenant(&state, "alpha").await;
+    tenant(&state, "beta").await;
     let alpha = attenuo_core::TenantId::parse("alpha").unwrap();
     let platform = attenuo_core::TenantId::platform();
     let default = attenuo_core::TenantId::default_tenant();
     for (tenant, id) in [(&alpha, "of-alpha"), (&platform, "of-platform")] {
         let rows = state.unscoped_leases();
-        assert!(rows.insert_key_row(tenant, &row(id)).unwrap());
+        assert!(rows.insert_key_row(tenant, &key_row(id)).unwrap());
     }
 
     let of_alpha = "/t/alpha/admin/encryption/keys";
@@ -3774,7 +3776,9 @@ async fn a_key_bundle_is_its_own_tenants() {
 
     // The default tenant's own, once it has one.
     let rows = state.unscoped_leases();
-    assert!(rows.insert_key_row(&default, &row("of-default")).unwrap());
+    assert!(rows
+        .insert_key_row(&default, &key_row("of-default"))
+        .unwrap());
     let (_, body) = get(&app, "/admin/encryption/keys", &legacy()).await;
     assert_eq!(body["tenant"], "default");
     assert_eq!(body["keys"].as_array().unwrap().len(), 1, "{body}");
@@ -3783,6 +3787,51 @@ async fn a_key_bundle_is_its_own_tenants() {
         (subjects(&in_alpha).len(), subjects(&in_default).len()),
         (2, 1)
     );
+}
+
+/// In a tenant's chain the record of a bundle is on disk before the bundle leaves, on a store at
+/// `durability = "normal"`; the record of another admin action commits as the store is set. A
+/// trigger of the log's own connection notes the level inside each transaction.
+#[tokio::test]
+async fn the_record_of_a_tenants_key_bundle_is_synced() {
+    let f = Fixture::new();
+    let (app, state) = enabled_server(&f, &f.config, None);
+    tenant(&state, "alpha").await;
+    let alpha = attenuo_core::TenantId::parse("alpha").unwrap();
+    let rows = state.unscoped_leases();
+    assert!(rows.insert_key_row(&alpha, &key_row("of-alpha")).unwrap());
+    let log = (**state.unscoped_audit()).as_any();
+    let log: &attenuo_audit::SqliteAudit = log.downcast_ref().unwrap();
+    log.with_connection(|c| {
+        Ok(c.execute_batch(
+            "CREATE TEMP TABLE seen (tool TEXT, level INTEGER);
+             CREATE TEMP TRIGGER on_insert AFTER INSERT ON main.tenant_audit
+             WHEN NEW.tenant = 'alpha' BEGIN
+                 INSERT INTO seen SELECT NEW.tool, synchronous FROM pragma_synchronous;
+             END;",
+        )?)
+    })
+    .unwrap();
+    let admin = tenant_op("alpha", "admin");
+    let reload = "/t/alpha/admin/policies/reload";
+    let (status, body) = post(&app, reload, &admin, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = get(&app, "/t/alpha/admin/encryption/keys", &admin).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let seen: Vec<(String, i64)> = log
+        .with_connection(|c| {
+            let mut read = c.prepare("SELECT tool, level FROM seen ORDER BY rowid")?;
+            let rows = read.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .unwrap();
+    let (normal, full) = (1, 2);
+    let want = [
+        ("admin.policies.reload".to_owned(), normal),
+        (crate::routes::encryption_keys::TOOL.to_owned(), full),
+    ];
+    assert_eq!(seen, want);
 }
 
 /// Seal the records of `tenants` on the SQLite store of `state` from now on, with keys in memory

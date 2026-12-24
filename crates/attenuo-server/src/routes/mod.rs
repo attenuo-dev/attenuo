@@ -474,6 +474,37 @@ pub(crate) fn audit_platform(
     )
 }
 
+/// [`audit_admin`] for an action that cannot be taken back once it is answered (a key bundle):
+/// on `Ok` the record is on disk, whatever `[audit] durability` says
+/// ([`attenuo_audit::AuditSink::append_synced`]). What else can lose a commit the store has
+/// confirmed, a failover of Postgres with `replication = "async_accepted"`, can lose this one.
+/// Only for work of a request: a takeover's record is held back and not yet written on `Ok`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn audit_admin_synced(
+    state: &AppState,
+    tenant: &TenantState,
+    actor: &AdminIdentity,
+    tool: &str,
+    decision: Decision,
+    reason: &str,
+    leases: Vec<LeaseId>,
+    arguments: Value,
+    now: OffsetDateTime,
+) -> Result<uuid::Uuid, ApiError> {
+    append_admin(
+        state,
+        &tenant.stores.audit,
+        actor,
+        tool,
+        decision,
+        reason,
+        leases,
+        arguments,
+        now,
+        Commit::Synced,
+    )
+}
+
 /// [`audit_admin`] through the chain handle `audit`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn audit_admin_in(
@@ -486,6 +517,43 @@ pub(crate) fn audit_admin_in(
     leases: Vec<LeaseId>,
     arguments: Value,
     now: OffsetDateTime,
+) -> Result<uuid::Uuid, ApiError> {
+    append_admin(
+        state,
+        audit,
+        actor,
+        tool,
+        decision,
+        reason,
+        leases,
+        arguments,
+        now,
+        Commit::AsSet,
+    )
+}
+
+/// How the commit of an admin record is made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Commit {
+    /// As `[audit] durability` says, like the record of any decision.
+    AsSet,
+    /// Synced to disk before the call returns, always.
+    Synced,
+}
+
+/// The one way of an admin record to the chain handle `audit`.
+#[allow(clippy::too_many_arguments)]
+fn append_admin(
+    state: &AppState,
+    audit: &attenuo_audit::TenantScoped<dyn attenuo_audit::AuditStore>,
+    actor: &AdminIdentity,
+    tool: &str,
+    decision: Decision,
+    reason: &str,
+    leases: Vec<LeaseId>,
+    arguments: Value,
+    now: OffsetDateTime,
+    commit: Commit,
 ) -> Result<uuid::Uuid, ApiError> {
     refuse_platform_tool_elsewhere(state, audit, tool)?;
     let record = admin_record(
@@ -506,9 +574,10 @@ pub(crate) fn audit_admin_in(
     ) else {
         return Ok(id);
     };
-    state
-        .metrics
-        .time_audit_append(|| attenuo_audit::AuditSink::append(audit, record))?;
+    state.metrics.time_audit_append(|| match commit {
+        Commit::AsSet => attenuo_audit::AuditSink::append(audit, record),
+        Commit::Synced => attenuo_audit::AuditSink::append_synced(audit, record),
+    })?;
     Ok(id)
 }
 

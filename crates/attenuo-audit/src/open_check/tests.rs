@@ -269,6 +269,7 @@ fn every_entry_opens_and_each_key_is_asked_for_once() {
             not_opened: Vec::new(),
             records_disagree: None,
             keys_asked: 3,
+            from_genesis: false,
         }
     );
     assert_eq!(*fx.kek.asked.borrow(), ALL);
@@ -341,11 +342,13 @@ fn from_genesis_a_record_after_the_entry_does_not_count_for_it() {
         record_seq: Some(7),
     };
     assert_eq!(r.not_opened, [want]);
+    assert!(r.from_genesis);
     assert_eq!(*fx.kek.asked.borrow(), ALL);
 
     // The same entries in files that start later: what is before them is not known.
     fx.from_genesis = false;
-    assert!(fx.open().ok);
+    let r = fx.open();
+    assert!(r.ok && !r.from_genesis, "{r:?}");
 
     // The record written again after the entries, with the first one before them: an archive
     // and the log after its prune.

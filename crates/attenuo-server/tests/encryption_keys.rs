@@ -29,6 +29,7 @@ use time::OffsetDateTime;
 const ADMIN: &str = "encryption-keys-test-token";
 const PATH: &str = "/admin/encryption/keys";
 const TOOL: &str = "admin.encryption.keys.export";
+const POLICIES: &str = "policies.cedar";
 
 struct Harness {
     server: Spawned,
@@ -42,12 +43,19 @@ impl Harness {
         let mut cfg = Config::default();
         cfg.audit.sqlite_path = dir.path().join("a.db").to_string_lossy().into_owned();
         cfg.admin.token = Some(ADMIN.into());
+        let policies = dir.path().join(POLICIES);
+        std::fs::write(&policies, "").unwrap();
+        cfg.policy.policies_path = Some(policies);
         let (router, state) = attenuo_server::build(&cfg).unwrap();
         Self {
             server: spawn_router(router).await.unwrap(),
             state,
             dir,
         }
+    }
+
+    fn policies(&self) -> std::path::PathBuf {
+        self.dir.path().join(POLICIES)
     }
 
     async fn get(&self) -> reqwest::Response {
@@ -308,6 +316,44 @@ async fn without_its_record_no_bundle_is_given() {
     let records = h.exports();
     assert_eq!(records.len(), 2);
     assert_eq!(records[1].at, bundle.exported_at());
+}
+
+/// The record of a bundle is on disk before the bundle leaves, on a store at `durability =
+/// "normal"`, whose commits are not synced: a trigger of the log's own connection notes the level
+/// inside each transaction. The record of another admin action commits as the store is set.
+#[tokio::test]
+async fn the_record_of_a_bundle_is_synced_and_other_admin_records_are_not() {
+    let h = Harness::start().await;
+    h.one_key();
+    let log = h.state.unscoped_audit();
+    log.with_connection(|c| {
+        Ok(c.execute_batch(
+            "CREATE TEMP TABLE seen (tool TEXT, level INTEGER);
+             CREATE TEMP TRIGGER on_insert AFTER INSERT ON main.audit BEGIN
+                 INSERT INTO seen SELECT NEW.tool, synchronous FROM pragma_synchronous;
+             END;",
+        )?)
+    })
+    .unwrap();
+    std::fs::write(h.policies(), "not a policy").unwrap();
+    let request = reqwest::Client::new().post(h.server.url("/admin/policies/reload"));
+    let refused = request.bearer_auth(ADMIN).send().await.unwrap();
+    assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(h.get().await.status(), StatusCode::OK);
+
+    let seen: Vec<(String, i64)> = log
+        .with_connection(|c| {
+            let mut read = c.prepare("SELECT tool, level FROM seen ORDER BY rowid")?;
+            let rows = read.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .unwrap();
+    let (normal, full) = (1, 2);
+    let want = [
+        ("admin.policies.reload".to_owned(), normal),
+        (TOOL.to_owned(), full),
+    ];
+    assert_eq!(seen, want);
 }
 
 /// Many calls at once: as many records as bundles given out.

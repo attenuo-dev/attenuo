@@ -19,6 +19,11 @@
 //! The other way round a record can stand for a bundle nobody received: the caller went away, or
 //! the record was written after all.
 //!
+//! The record is on disk before the answer, whatever `[audit] durability` says
+//! ([`super::audit_admin_synced`]): a bundle that has left works on, so a power loss must not take
+//! the only trace of it. A failover of Postgres with `replication = "async_accepted"` still can: it
+//! may lose the newest commits, and this record with them.
+//!
 //! In a chain that is sealed the record is too, so there the route needs the tenant's keys as
 //! every other append does.
 //!
@@ -37,7 +42,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Extension;
 use serde_json::json;
 
-use super::{audit_admin, unrecorded, REASON_ADMIN_ACTION};
+use super::{audit_admin_synced, unrecorded, REASON_ADMIN_ACTION};
 use crate::error::ApiError;
 use crate::operators::AdminIdentity;
 use crate::state::AppState;
@@ -47,7 +52,7 @@ use crate::tenant::TenantCtx;
 pub(crate) const TOOL: &str = "admin.encryption.keys.export";
 
 /// `GET /admin/encryption/keys`: the bundle, format `attenuo-key-bundle-v1`, once the record of
-/// it is in the tenant's chain.
+/// it is durable in the tenant's chain.
 ///
 /// # Errors
 ///
@@ -77,7 +82,7 @@ pub async fn export_keys(
             let body = KeyBundle::new(leases.tenant().clone(), now, rows)
                 .and_then(|bundle| bundle.to_json())
                 .map_err(ApiError::internal)?;
-            let audit_id = audit_admin(
+            let audit_id = audit_admin_synced(
                 state,
                 tenant,
                 &who,

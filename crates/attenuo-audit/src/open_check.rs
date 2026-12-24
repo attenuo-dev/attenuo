@@ -77,9 +77,10 @@ pub trait KeyUnwrap {
 pub enum NotOpened {
     /// The bundle has no row of the key: it was made before the key, or the row is gone.
     NotInBundle,
-    /// No record of the key vouches for the entry: no file given holds one, and an archive
-    /// that is not among them may; or the one that is there does not count for the entry
-    /// ([`NotOpenedEntries::record_seq`]).
+    /// No record of the key vouches for the entry: no file given holds one, or the one that is
+    /// there does not count for the entry ([`NotOpenedEntries::record_seq`]). An archive that is
+    /// not among the files may hold one that does, unless they start at the chain's first entry
+    /// ([`OpenReport::from_genesis`]): then the entry is one the server did not write there.
     NoKeyRecord,
     /// The KEK does not unwrap the key, or is not to be used by who asks.
     KekRefused,
@@ -143,6 +144,12 @@ pub struct OpenReport {
     pub records_disagree: Option<RecordsDisagree>,
     /// How many keys the KEK was asked for: each at most once.
     pub keys_asked: u64,
+    /// The files start at the chain's first entry, so nothing that comes before an entry of
+    /// theirs is missing: an entry with [`NotOpened::NoKeyRecord`] has no record of its key
+    /// before it, which is not what the server writes. Not in the JSON, where each file's own
+    /// report says it.
+    #[serde(skip)]
+    pub from_genesis: bool,
 }
 
 /// Why a bundle cannot be the one of these exports.
@@ -231,9 +238,10 @@ pub fn check_bundle(
 /// Open every sealed entry of `exports` with the keys of `bundle`, unwrapped by `kek` (see the
 /// module docs). `exports` have verified as one log, the chain of `tenant`, and link.
 ///
-/// Each key is asked for at most once. After [`KeyRefusal::Unavailable`] no further key is, and
-/// the entries of the keys left are [`NotOpened::KeyServiceAway`]; once `budget` is used up none
-/// is either, and they are [`NotOpened::TimeUsedUp`].
+/// Each key is asked for at most once, and none when no entry is sealed. After
+/// [`KeyRefusal::Unavailable`] no further key is, and the entries of the keys left are
+/// [`NotOpened::KeyServiceAway`]; once `budget` is used up none is either, and they are
+/// [`NotOpened::TimeUsedUp`].
 ///
 /// # Errors
 ///
@@ -287,6 +295,7 @@ pub fn open_exports(
         not_opened: not_opened.into_values().collect(),
         records_disagree,
         keys_asked: keys.source.asked,
+        from_genesis: records.from_genesis,
     })
 }
 

@@ -17,8 +17,10 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use attenuo_audit::key_bundle::{KeyBundle, MAX_BUNDLE_BYTES};
 use attenuo_audit::open_check::{
-    check_bundle, open_exports, NotOpened, NotOpenedEntries, OpenReport, VerifiedExport,
+    check_bundle, open_exports, KeyUnwrap, NotOpened, NotOpenedEntries, OpenReport, VerifiedExport,
 };
+use attenuo_audit::seal::KeyMaterial;
+use attenuo_audit::{KeyRefusal, KeyRow};
 use attenuo_core::TenantId;
 use attenuo_kms::process::{mark_not_dumpable, Dumpable};
 use attenuo_kms::read_private_file;
@@ -67,15 +69,12 @@ impl Opening {
         exports: &[VerifiedExport<'_>],
     ) -> Result<OpenReport> {
         check_bundle(tenant, exports, &self.bundle).context("--keys")?;
+        let budget = Duration::from_secs(BUDGET_MINUTES * 60);
         if !exports.iter().any(VerifiedExport::is_sealed) {
-            return Ok(OpenReport {
-                ok: true,
-                sealed_entries: 0,
-                opened: 0,
-                not_opened: Vec::new(),
-                records_disagree: None,
-                keys_asked: 0,
-            });
+            // No key is needed. The key records of the files are held against each other all
+            // the same.
+            let report = open_exports(tenant, exports, &self.bundle, &NoKek, budget)?;
+            return Ok(report);
         }
         // Before the first key is in this process.
         let mark = mark_not_dumpable().context("keeping this process out of core dumps")?;
@@ -85,9 +84,17 @@ impl Opening {
         // The calls block: they are made off the threads that drive this program's I/O.
         tokio::task::block_in_place(|| {
             let kek = KekCheck::new(build_wrapper(&self.section).context("--kms")?);
-            let budget = Duration::from_secs(BUDGET_MINUTES * 60);
             Ok(open_exports(tenant, exports, &self.bundle, &kek, budget)?)
         })
+    }
+}
+
+/// In the place of the KEK where no entry is sealed: no key is asked for, and none is given.
+struct NoKek;
+
+impl KeyUnwrap for NoKek {
+    fn unwrap_key(&self, _: &TenantId, _: &KeyRow) -> Result<KeyMaterial, KeyRefusal> {
+        Err(KeyRefusal::Unavailable)
     }
 }
 
@@ -186,20 +193,21 @@ fn read_kms(path: &Path) -> Result<EncryptionSection> {
 
 /// The lines of the text report on what was opened.
 fn report_lines(r: &OpenReport) -> Vec<String> {
-    if r.sealed_entries == 0 && r.ok {
-        return vec!["opened: nothing. No entry of the files is sealed".to_owned()];
-    }
-    let mut out = vec![format!(
-        "opened: {} of {} sealed entries open under their keys and match their clear headers",
-        r.opened, r.sealed_entries
-    )];
+    let mut out = vec![match r.sealed_entries {
+        0 => "opened: nothing. No entry of the files is sealed".to_owned(),
+        sealed => format!(
+            "opened: {} of {sealed} sealed entries open under their keys and match their clear \
+             headers",
+            r.opened
+        ),
+    }];
     for n in &r.not_opened {
         out.push(format!(
             "NOT opened: {} entries, the first at seq {} (key `{}`): {}",
             n.entries,
             n.first_seq,
             render::escape_controls(&n.first_key),
-            why(n)
+            why(n, r.from_genesis)
         ));
     }
     if let Some(d) = &r.records_disagree {
@@ -214,26 +222,35 @@ fn report_lines(r: &OpenReport) -> Vec<String> {
     out
 }
 
-/// Why, and what to do about it.
-fn why(n: &NotOpenedEntries) -> String {
+/// Why, and what to do about it. `from_genesis`: the files start at the chain's first entry.
+fn why(n: &NotOpenedEntries, from_genesis: bool) -> String {
     match n.class {
         NotOpened::NotInBundle => {
             "the key bundle does not have the key. Export the keys again: a bundle holds the \
              keys of the time it was made"
         }
-        NotOpened::NoKeyRecord => match n.record_seq {
-            None => {
+        NotOpened::NoKeyRecord => match (from_genesis, n.record_seq) {
+            (false, None) => {
                 "no file given holds the audit record of the key, so nothing signed says which \
                  key it must be. Give the archive that holds it too"
             }
-            Some(seq) => {
+            (false, Some(seq)) => {
                 return format!(
-                    "the audit record of that key is at seq {seq}, and it does not vouch for \
-                     this entry: a record above the last checkpoint counts only for the entries \
-                     after it, and in files that start at seq 1 every record comes before what \
-                     its key sealed. If earlier files are missing, give the archive that holds \
+                    "the audit record of that key is at seq {seq}, above the last checkpoint and \
+                     after the entry, so it does not vouch for it. Give the archive that holds \
                      the key's first record"
                 )
+            }
+            (true, seq) => {
+                let found = match seq {
+                    Some(seq) => format!("the audit record of that key is at seq {seq}, after"),
+                    None => "no audit record of that key comes before".to_owned(),
+                };
+                return format!(
+                    "{found} the entry. The server writes a key's record before it seals \
+                     anything under the key, and these files start at seq 1, so no archive \
+                     helps: treat the entry as one the server did not write"
+                );
             }
         },
         NotOpened::KekRefused => {
@@ -287,14 +304,42 @@ mod tests {
             first_key: "dek-1".into(),
             record_seq: None,
         };
-        let said = why(&entries(NotOpened::TimeUsedUp));
+        let why = |n: NotOpenedEntries| why(&n, false);
+        let said = why(entries(NotOpened::TimeUsedUp));
         assert!(said.contains("the 30 minutes"), "{said}");
         assert!(!said.contains("did not answer"), "{said}");
-        let said = why(&entries(NotOpened::KeyServiceAway));
+        let said = why(entries(NotOpened::KeyServiceAway));
         assert!(
             said.contains("did not answer") && !said.contains("minutes"),
             "{said}"
         );
+    }
+
+    /// An entry with no record of its key before it: an archive can hold the record only where
+    /// the files do not start at the chain's first entry.
+    #[test]
+    fn an_archive_is_asked_for_only_where_one_can_be_missing() {
+        let said = |record_seq, from_genesis| {
+            let n = NotOpenedEntries {
+                class: NotOpened::NoKeyRecord,
+                entries: 1,
+                first_seq: 3,
+                first_key: "dek-1".into(),
+                record_seq,
+            };
+            why(&n, from_genesis)
+        };
+        for seq in [None, Some(7)] {
+            for from_genesis in [false, true] {
+                let said = said(seq, from_genesis);
+                let where_it_is = said.contains("is at seq 7");
+                assert_eq!(where_it_is, seq.is_some(), "{said}");
+                let give = said.contains("Give the archive");
+                assert_eq!(give, !from_genesis, "{said}");
+                let not_the_servers = said.contains("one the server did not write");
+                assert_eq!(not_the_servers, from_genesis, "{said}");
+            }
+        }
     }
 
     /// The mark is on the process before the KEK is read: here the key file is not even there.
