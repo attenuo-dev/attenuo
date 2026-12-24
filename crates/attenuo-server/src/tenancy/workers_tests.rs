@@ -934,6 +934,70 @@ async fn a_retry_of_held_notifiers_reads_the_held_tenants_alone_and_waits_longer
     ));
 }
 
+/// The reads of a reconcile have limits: a tenant whose files hang keeps the notifier it runs,
+/// and the reload that changed it ends; one whose settings are the ones that run is not read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reconcile_does_not_wait_for_files_that_hang() {
+    let (hook, other) = (Hook::new().await, Hook::new().await);
+    let f = fixture();
+    tenant_notify(&f, "alpha", Some(&hook.url), None);
+    let (_app, state) = f.server();
+    let alpha = TenantId::parse("alpha").unwrap();
+    let before = crate::tenancy::workers::of(&state, &alpha).unwrap();
+    // The tenants reload reads the files once, and then the reconcile does.
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (held, reads) = (Mutex::new(held), AtomicUsize::new(0));
+    let hold: crate::tenancy::TestHook = Arc::new(move |name: &str| {
+        if name.contains("tenant `alpha`") && reads.fetch_add(1, Ordering::SeqCst) == 1 {
+            let _ = held.lock().unwrap().recv();
+        }
+    });
+    *state.tenancy().unwrap().before_files_read.lock().unwrap() = Some(hold);
+    state
+        .reload_reads
+        .set_limit("tenant `alpha`", Duration::from_millis(500));
+    f.edit_tenant("alpha", |t| t.replace(&hook.url, &other.url));
+    let reload = || {
+        let state = Arc::clone(&state);
+        async move {
+            let done = crate::tenancy::admin::reload_tenants(
+                axum::extract::State(state),
+                axum::Extension(crate::operators::AdminIdentity::legacy()),
+            );
+            let done = tokio::time::timeout(Duration::from_secs(20), done).await;
+            done.expect("the reload waits for files that hang")
+                .unwrap()
+                .0
+        }
+    };
+    let answer = reload().await;
+    assert_eq!(answer["changes"]["changed"], json!(["alpha"]), "{answer}");
+    let now = crate::tenancy::workers::of(&state, &alpha).unwrap();
+    assert!(Arc::ptr_eq(&before, &now), "it runs as it did");
+    drop(release);
+    state.reload_reads.all_ended().await;
+    // All of them together have a limit too: here none is left for this one.
+    let of_all = "notifiers and sinks of every tenant";
+    state.reload_reads.set_limit(of_all, Duration::ZERO);
+    reload().await;
+    let now = crate::tenancy::workers::of(&state, &alpha).unwrap();
+    assert!(Arc::ptr_eq(&before, &now), "read past the limit of all");
+    state.reload_reads.set_limits(&[]);
+    reload().await;
+    let now = crate::tenancy::workers::of(&state, &alpha).unwrap();
+    assert!(!Arc::ptr_eq(&before, &now), "the reload puts it in line");
+    // From here on the settings are the ones that run: the reload reads, the reconcile not.
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&reads);
+    let count: crate::tenancy::TestHook = Arc::new(move |name: &str| {
+        let of_alpha = usize::from(name.contains("tenant `alpha`"));
+        counted.fetch_add(of_alpha, Ordering::SeqCst);
+    });
+    *state.tenancy().unwrap().before_files_read.lock().unwrap() = Some(count);
+    reload().await;
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+}
+
 /// The timer of the retries starts a held notifier once its wait is over.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_retry_timer_starts_a_held_notifier() {
@@ -1603,6 +1667,35 @@ async fn a_tenants_reload_starts_changes_and_stops_its_notifier() {
     until("the kept notice", || second.count() >= 2).await;
     assert_eq!(approval_ids(&second).last(), Some(&three));
     until("settled", || open_notices(&state, "alpha") == 0).await;
+}
+
+/// A secret file with other content starts the notifier that signs with it again, though
+/// `tenant.toml` is as it was; the tenant's other notifier runs on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_changed_secret_file_starts_its_notifier_again() {
+    let hook = Hook::new().await;
+    let f = fixture();
+    tenant_notify(&f, "alpha", Some(&hook.url), Some(&hook.url));
+    let (app, state) = f.server();
+    let id = TenantId::parse("alpha").unwrap();
+    let before = crate::tenancy::workers::of(&state, &id).expect("started");
+    let secret = signing("alpha", "approvals again");
+    secret_file(&f.tenant_dir("alpha"), "approvals.secret", &secret);
+    reload(&state).await;
+    let after = crate::tenancy::workers::of(&state, &id).unwrap();
+    assert!(!Arc::ptr_eq(
+        &after.approval_notifier().unwrap(),
+        &before.approval_notifier().unwrap()
+    ));
+    assert!(Arc::ptr_eq(
+        &after.lease_notifier().unwrap(),
+        &before.lease_notifier().unwrap()
+    ));
+    let alpha = tenant(&state, "alpha").await;
+    let (root, _) = mint_root(&state, &alpha);
+    ask(&app, "alpha", &root).await;
+    until("the notice", || hook.count() >= 1).await;
+    assert!(hook.all_signed_with(&secret));
 }
 
 /// `content` in a tenant's `[[audit.export]]`: written with its default it leaves the running
