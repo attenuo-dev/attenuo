@@ -155,12 +155,12 @@ New connections get the new certificate. Open connections keep the old one until
 
 Someone can record encrypted traffic today and decrypt it years later, once a large enough quantum computer exists. The key exchange of a connection decides whether that works. attenuo offers `X25519MLKEM768` first on every TLS connection, with no setting: it combines X25519 with ML-KEM-768 ([FIPS 203](https://csrc.nist.gov/pubs/fips/203/final)), and the traffic stays unreadable while either of the two holds. This covers the main listener and the console, and what attenuo connects to: identity providers, Vault, cloud key services, upstreams, webhooks, SIEMs, S3 and Postgres. `attenuo`, the CLI, does the same.
 
-Both sides have to know the group. With a peer that does not, the connection uses X25519, P-256 or P-384 as before, and can be recorded for later. Clients that have it without a setting include Node.js 24 and programs linked with OpenSSL 3.5 or later.
+Both sides have to know the group. With a peer that does not, the connection uses P-384, X25519 or P-256 as before, and can be recorded for later. Clients that have it without a setting include Node.js 24 and programs linked with OpenSSL 3.5 or later.
 
 To let only quantum-safe clients in:
 
-1. Watch `tls_handshakes_total{key_exchange}`. Every value but `x25519mlkem768` is a client that needs an upgrade first. Health checks and load balancers that open TLS connections count too.
-2. When only `x25519mlkem768` grows, set `key_exchange = "require_post_quantum"` in `[server.tls]` (and in `[admin_ui.tls]` for the console) and restart.
+1. Watch `tls_handshakes_total{key_exchange}`. Every value but `x25519mlkem768` is a client that needs an upgrade first. Health checks and load balancers that open TLS connections count too. The metric adds up the listeners, so it does not say whether an older client uses the main listener or the console.
+2. When only `x25519mlkem768` grows, set `key_exchange = "require_post_quantum"` in `[server.tls]` (and in `[admin_ui.tls]` for the console) and restart. With several nodes, first bring all of them to a version that has the setting: an older one refuses to start with it in the file. Take it out again before a downgrade.
 3. A client that is refused after that gets a failed handshake, and `tls_handshake_failures_total{reason="key_exchange"}` counts it.
 
 What this does not do:

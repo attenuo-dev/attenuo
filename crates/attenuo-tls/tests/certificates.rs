@@ -1,14 +1,16 @@
-//! The certificates and keys `provider` accepts are the ones attenuo accepted before it had a
-//! post-quantum key exchange.
+//! The certificates and keys `provider` accepts: the types of the list in `src/lib.rs`, each
+//! public key in one encoding.
 
 use attenuo_tls::{provider, KeyExchange};
+use aws_lc_rs::encoding::AsDer;
 use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::rsa::{KeyPair as RsaKeyPair, KeySize};
 use aws_lc_rs::signature::{
-    EcdsaKeyPair, EcdsaSigningAlgorithm, Ed25519KeyPair, PqdsaKeyPair,
+    EcdsaKeyPair, EcdsaSigningAlgorithm, Ed25519KeyPair, KeyPair, PqdsaKeyPair,
     ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P384_SHA384_ASN1_SIGNING, ECDSA_P521_SHA512_ASN1_SIGNING,
-    ML_DSA_65_SIGNING,
+    ML_DSA_65_SIGNING, RSA_PKCS1_SHA256,
 };
-use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, SignatureVerificationAlgorithm};
 use rustls::SignatureScheme as S;
 
 fn load(pkcs8: &[u8]) -> bool {
@@ -81,5 +83,62 @@ fn the_signature_schemes_are_a_fixed_list() {
             .as_ref()
             .to_vec();
         assert!(!ids.contains(&p521));
+    }
+}
+
+/// The public key of a certificate counts in one encoding only. The library reads the other one
+/// of each pair as well.
+#[test]
+fn a_public_key_has_one_encoding() {
+    let rng = SystemRandom::new();
+    let msg = b"signed";
+
+    let p256 = ecdsa(&ECDSA_P256_SHA256_ASN1_SIGNING);
+    let p256 = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &p256).unwrap();
+    let point = p256.public_key().as_ref().to_vec();
+    let mut compressed = vec![2 + (point[64] & 1)];
+    compressed.extend(&point[1..33]);
+    let p256_sig = p256.sign(&rng, msg).unwrap().as_ref().to_vec();
+
+    let ed = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let ed = Ed25519KeyPair::from_pkcs8(ed.as_ref()).unwrap();
+    let ed_key = ed.public_key().as_ref().to_vec();
+    let ed_wrapped = ed.public_key().as_der().unwrap().as_ref().to_vec();
+    let ed_sig = ed.sign(msg).as_ref().to_vec();
+
+    let rsa = RsaKeyPair::generate(KeySize::Rsa2048).unwrap();
+    let rsa_key = rsa.public_key().as_ref().to_vec();
+    let rsa_wrapped = rsa.public_key().as_der().unwrap().as_ref().to_vec();
+    let mut rsa_sig = vec![0; rsa.public_modulus_len()];
+    rsa.sign(&RSA_PKCS1_SHA256, &rng, msg, &mut rsa_sig)
+        .unwrap();
+
+    let library = webpki::aws_lc_rs::ECDSA_P256_SHA256;
+    let cases: [(&dyn SignatureVerificationAlgorithm, _, _, _); 3] = [
+        (library, point, compressed, p256_sig),
+        (webpki::aws_lc_rs::ED25519, ed_key, ed_wrapped, ed_sig),
+        (
+            webpki::aws_lc_rs::RSA_PKCS1_2048_8192_SHA256,
+            rsa_key,
+            rsa_wrapped,
+            rsa_sig,
+        ),
+    ];
+    let algs = provider(KeyExchange::PreferPostQuantum).signature_verification_algorithms;
+    for (library, key, other, sig) in cases {
+        let same = |a: &&&dyn SignatureVerificationAlgorithm| {
+            a.public_key_alg_id() == library.public_key_alg_id()
+                && a.signature_alg_id() == library.signature_alg_id()
+        };
+        let mapped = algs.mapping.iter().flat_map(|(_, algs)| algs.iter());
+        let ours: Vec<_> = algs.all.iter().chain(mapped).filter(same).collect();
+        assert_eq!(ours.len(), 2, "{library:?}");
+        for ours in ours {
+            assert!(ours.verify_signature(&key, msg, &sig).is_ok());
+            assert!(ours.verify_signature(&key, b"other", &sig).is_err());
+            assert!(library.verify_signature(&other, msg, &sig).is_ok());
+            assert!(ours.verify_signature(&other, msg, &sig).is_err());
+            assert!(ours.verify_signature(&[], msg, &sig).is_err());
+        }
     }
 }

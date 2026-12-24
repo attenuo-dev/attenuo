@@ -9,11 +9,12 @@
 //!   starts from.
 //! - [`key_exchange_label`]: the name of a connection's group in a metric.
 //!
-//! **Certificates are as before.** `aws-lc-rs` also knows P-521 and ML-DSA certificates and
-//! keys. This provider refuses them: which certificates attenuo accepts is a decision of its
-//! own (a client's certificate can be a credential), and not one that comes along with a key
-//! exchange. The accepted types are RSA of 2048 to 8192 bits, ECDSA with P-256 or P-384, and
-//! Ed25519.
+//! **The certificates it accepts** are RSA of 2048 to 8192 bits, ECDSA with P-256 or P-384, and
+//! Ed25519, each with its public key in one encoding. `aws-lc-rs` also knows P-521 and ML-DSA,
+//! and more encodings. This provider refuses them: which certificates attenuo accepts is a
+//! decision of its own (a client's certificate can be a credential), and not one that comes
+//! along with a key exchange. Private keys, attenuo's own, are of the same types; how a file
+//! holds one is left to `aws-lc-rs`.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -22,15 +23,16 @@ use std::sync::{Arc, OnceLock};
 
 use rustls::crypto::aws_lc_rs::{self, kx_group};
 use rustls::crypto::{CryptoProvider, KeyProvider, SupportedKxGroup, WebPkiSupportedAlgorithms};
-use rustls::pki_types::PrivateKeyDer;
+use rustls::pki_types::{
+    alg_id, AlgorithmIdentifier, InvalidSignature, PrivateKeyDer, SignatureVerificationAlgorithm,
+};
 use rustls::sign::SigningKey;
 use rustls::{Error, NamedGroup, SignatureScheme};
-use webpki::aws_lc_rs as algs;
 
 /// Which key exchange groups a side of a TLS connection offers and accepts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum KeyExchange {
-    /// `X25519MLKEM768` first, then X25519, P-256 and P-384 for a peer that does not know it.
+    /// `X25519MLKEM768` first, then P-384, X25519 and P-256 for a peer that does not know it.
     #[default]
     PreferPostQuantum,
     /// `X25519MLKEM768` only. The handshake with a peer that does not know it fails.
@@ -38,13 +40,15 @@ pub enum KeyExchange {
 }
 
 impl KeyExchange {
-    /// The groups, the preferred one first.
+    /// The groups, the preferred one first, in the order of `rustls`. A connection attenuo makes
+    /// offers them in this order. A `rustls` listener has a ranking of its own, with the same
+    /// first two, and takes the best one that the client offers.
     pub fn groups(self) -> &'static [&'static dyn SupportedKxGroup] {
         static PREFER: [&dyn SupportedKxGroup; 4] = [
             kx_group::X25519MLKEM768,
+            kx_group::SECP384R1,
             kx_group::X25519,
             kx_group::SECP256R1,
-            kx_group::SECP384R1,
         ];
         static REQUIRE: [&dyn SupportedKxGroup; 1] = [kx_group::X25519MLKEM768];
         match self {
@@ -54,60 +58,146 @@ impl KeyExchange {
     }
 }
 
+/// The algorithms of `aws-lc-rs`, each for one encoding of a public key ([`OneEncoding`]).
+mod algs {
+    use super::OneEncoding;
+    use webpki::aws_lc_rs as lc;
+
+    pub(super) static ECDSA_P256_SHA256: OneEncoding = OneEncoding(lc::ECDSA_P256_SHA256);
+    pub(super) static ECDSA_P256_SHA384: OneEncoding = OneEncoding(lc::ECDSA_P256_SHA384);
+    pub(super) static ECDSA_P384_SHA256: OneEncoding = OneEncoding(lc::ECDSA_P384_SHA256);
+    pub(super) static ECDSA_P384_SHA384: OneEncoding = OneEncoding(lc::ECDSA_P384_SHA384);
+    pub(super) static ED25519: OneEncoding = OneEncoding(lc::ED25519);
+    pub(super) static RSA_PSS_2048_8192_SHA256_LEGACY_KEY: OneEncoding =
+        OneEncoding(lc::RSA_PSS_2048_8192_SHA256_LEGACY_KEY);
+    pub(super) static RSA_PSS_2048_8192_SHA384_LEGACY_KEY: OneEncoding =
+        OneEncoding(lc::RSA_PSS_2048_8192_SHA384_LEGACY_KEY);
+    pub(super) static RSA_PSS_2048_8192_SHA512_LEGACY_KEY: OneEncoding =
+        OneEncoding(lc::RSA_PSS_2048_8192_SHA512_LEGACY_KEY);
+    pub(super) static RSA_PKCS1_2048_8192_SHA256: OneEncoding =
+        OneEncoding(lc::RSA_PKCS1_2048_8192_SHA256);
+    pub(super) static RSA_PKCS1_2048_8192_SHA384: OneEncoding =
+        OneEncoding(lc::RSA_PKCS1_2048_8192_SHA384);
+    pub(super) static RSA_PKCS1_2048_8192_SHA512: OneEncoding =
+        OneEncoding(lc::RSA_PKCS1_2048_8192_SHA512);
+    pub(super) static RSA_PKCS1_2048_8192_SHA256_ABSENT_PARAMS: OneEncoding =
+        OneEncoding(lc::RSA_PKCS1_2048_8192_SHA256_ABSENT_PARAMS);
+    pub(super) static RSA_PKCS1_2048_8192_SHA384_ABSENT_PARAMS: OneEncoding =
+        OneEncoding(lc::RSA_PKCS1_2048_8192_SHA384_ABSENT_PARAMS);
+    pub(super) static RSA_PKCS1_2048_8192_SHA512_ABSENT_PARAMS: OneEncoding =
+        OneEncoding(lc::RSA_PKCS1_2048_8192_SHA512_ABSENT_PARAMS);
+}
+
+/// A signature algorithm that takes the public key of a certificate in one encoding only.
+///
+/// `aws-lc-rs` also reads a compressed curve point, and an RSA or Ed25519 key wrapped once more
+/// in a `SubjectPublicKeyInfo`. Attenuo compares and looks up public keys by their bytes (the
+/// revocation lists of a CA, for one), so a key has one encoding: the uncompressed point (RFC
+/// 5480 section 2.2), the 32 bytes of an Ed25519 key (RFC 8410 section 4) and the
+/// `RSAPublicKey` of RFC 8017 appendix A.1.1.
+#[derive(Debug)]
+struct OneEncoding(&'static dyn SignatureVerificationAlgorithm);
+
+impl SignatureVerificationAlgorithm for OneEncoding {
+    fn verify_signature(
+        &self,
+        public_key: &[u8],
+        message: &[u8],
+        signature: &[u8],
+    ) -> Result<(), InvalidSignature> {
+        let kind = self.0.public_key_alg_id();
+        let known = if kind == alg_id::ED25519 {
+            public_key.len() == 32
+        } else if kind == alg_id::RSA_ENCRYPTION {
+            first_element_is_an_integer(public_key)
+        } else {
+            public_key.first() == Some(&0x04)
+        };
+        if !known {
+            return Err(InvalidSignature);
+        }
+        self.0.verify_signature(public_key, message, signature)
+    }
+
+    fn public_key_alg_id(&self) -> AlgorithmIdentifier {
+        self.0.public_key_alg_id()
+    }
+
+    fn signature_alg_id(&self) -> AlgorithmIdentifier {
+        self.0.signature_alg_id()
+    }
+
+    fn fips(&self) -> bool {
+        self.0.fips()
+    }
+}
+
+/// Whether the DER `SEQUENCE` in `der` starts with an `INTEGER`, as an `RSAPublicKey` does. A
+/// `SubjectPublicKeyInfo` starts with another `SEQUENCE`.
+fn first_element_is_an_integer(der: &[u8]) -> bool {
+    // The tag, then the length: one byte, or 0x80 plus the number of bytes that hold it.
+    let header = match der {
+        [0x30, short, ..] if *short < 0x80 => 2,
+        [0x30, long, ..] => 2 + usize::from(long & 0x7f),
+        _ => return false,
+    };
+    der.get(header) == Some(&0x02)
+}
+
 /// The signature algorithms of certificates and handshakes: RSA, ECDSA with P-256 or P-384,
 /// and Ed25519.
 static SIGNATURE_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
     all: &[
-        algs::ECDSA_P256_SHA256,
-        algs::ECDSA_P256_SHA384,
-        algs::ECDSA_P384_SHA256,
-        algs::ECDSA_P384_SHA384,
-        algs::ED25519,
-        algs::RSA_PSS_2048_8192_SHA256_LEGACY_KEY,
-        algs::RSA_PSS_2048_8192_SHA384_LEGACY_KEY,
-        algs::RSA_PSS_2048_8192_SHA512_LEGACY_KEY,
-        algs::RSA_PKCS1_2048_8192_SHA256,
-        algs::RSA_PKCS1_2048_8192_SHA384,
-        algs::RSA_PKCS1_2048_8192_SHA512,
-        algs::RSA_PKCS1_2048_8192_SHA256_ABSENT_PARAMS,
-        algs::RSA_PKCS1_2048_8192_SHA384_ABSENT_PARAMS,
-        algs::RSA_PKCS1_2048_8192_SHA512_ABSENT_PARAMS,
+        &algs::ECDSA_P256_SHA256,
+        &algs::ECDSA_P256_SHA384,
+        &algs::ECDSA_P384_SHA256,
+        &algs::ECDSA_P384_SHA384,
+        &algs::ED25519,
+        &algs::RSA_PSS_2048_8192_SHA256_LEGACY_KEY,
+        &algs::RSA_PSS_2048_8192_SHA384_LEGACY_KEY,
+        &algs::RSA_PSS_2048_8192_SHA512_LEGACY_KEY,
+        &algs::RSA_PKCS1_2048_8192_SHA256,
+        &algs::RSA_PKCS1_2048_8192_SHA384,
+        &algs::RSA_PKCS1_2048_8192_SHA512,
+        &algs::RSA_PKCS1_2048_8192_SHA256_ABSENT_PARAMS,
+        &algs::RSA_PKCS1_2048_8192_SHA384_ABSENT_PARAMS,
+        &algs::RSA_PKCS1_2048_8192_SHA512_ABSENT_PARAMS,
     ],
     mapping: &[
         // In TLS 1.2 the scheme does not fix the curve; in TLS 1.3 it does, and rustls then
         // takes the first algorithm of each row only.
         (
             SignatureScheme::ECDSA_NISTP384_SHA384,
-            &[algs::ECDSA_P384_SHA384, algs::ECDSA_P256_SHA384],
+            &[&algs::ECDSA_P384_SHA384, &algs::ECDSA_P256_SHA384],
         ),
         (
             SignatureScheme::ECDSA_NISTP256_SHA256,
-            &[algs::ECDSA_P256_SHA256, algs::ECDSA_P384_SHA256],
+            &[&algs::ECDSA_P256_SHA256, &algs::ECDSA_P384_SHA256],
         ),
-        (SignatureScheme::ED25519, &[algs::ED25519]),
+        (SignatureScheme::ED25519, &[&algs::ED25519]),
         (
             SignatureScheme::RSA_PSS_SHA512,
-            &[algs::RSA_PSS_2048_8192_SHA512_LEGACY_KEY],
+            &[&algs::RSA_PSS_2048_8192_SHA512_LEGACY_KEY],
         ),
         (
             SignatureScheme::RSA_PSS_SHA384,
-            &[algs::RSA_PSS_2048_8192_SHA384_LEGACY_KEY],
+            &[&algs::RSA_PSS_2048_8192_SHA384_LEGACY_KEY],
         ),
         (
             SignatureScheme::RSA_PSS_SHA256,
-            &[algs::RSA_PSS_2048_8192_SHA256_LEGACY_KEY],
+            &[&algs::RSA_PSS_2048_8192_SHA256_LEGACY_KEY],
         ),
         (
             SignatureScheme::RSA_PKCS1_SHA512,
-            &[algs::RSA_PKCS1_2048_8192_SHA512],
+            &[&algs::RSA_PKCS1_2048_8192_SHA512],
         ),
         (
             SignatureScheme::RSA_PKCS1_SHA384,
-            &[algs::RSA_PKCS1_2048_8192_SHA384],
+            &[&algs::RSA_PKCS1_2048_8192_SHA384],
         ),
         (
             SignatureScheme::RSA_PKCS1_SHA256,
-            &[algs::RSA_PKCS1_2048_8192_SHA256],
+            &[&algs::RSA_PKCS1_2048_8192_SHA256],
         ),
     ],
 };

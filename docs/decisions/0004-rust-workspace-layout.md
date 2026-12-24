@@ -185,7 +185,7 @@ The decision still stands. A tenth crate, `attenuo-tls`, holds the TLS cryptogra
 
 - **Why a crate of its own.** The listeners, the HTTP clients of five crates and the Postgres client need the same provider, and a copy in each could drift. `attenuo-core` is free of I/O and is what the fuzz targets and the verifiers build, so an HTTP client and a TLS library do not belong there.
 - **Where it sits.** It depends on no crate of the workspace. `attenuo-audit` uses it only with its `postgres` feature, and without `http`. `attenuo-bench` uses it too, for its load client.
-- **How it stays the only one.** A test of the crate reads the source of the others and fails when shipped code makes a `reqwest` client or a `rustls` provider without it. `reqwest` is built with no provider of its own, so a client made another way panics when it is built instead of using other cryptography.
+- **How it stays the only one.** A test of the crate reads the source of the others and fails on the usual ways to make a `reqwest` client, a `rustls` configuration or a provider without it. It is a text search, so it does not find every one. `reqwest` is built with no provider of its own, so a client made another way uses the default provider of the process: this one once an attenuo client was made, and before that it panics when it is built.
 
 ```text
 top      attenuo-cli     ──► core, tls, token, policy, audit, server

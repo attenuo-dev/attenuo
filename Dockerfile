@@ -29,6 +29,8 @@ COPY . .
 # runs both architectures at once: sharing one registry made the two unpack the same crate
 # and fail with "File exists" (cargo's unpack lock lives outside the mount). The target dir
 # was shared too; it now is not.
+# Build the AWS-LC that Cargo.lock pins, never one installed in the base image.
+ENV AWS_LC_SYS_USE_SYSTEM=0
 ARG TARGETARCH
 RUN --mount=type=cache,id=attenuo-cargo-registry-${TARGETARCH},sharing=locked,target=/usr/local/cargo/registry \
     --mount=type=cache,id=attenuo-target-${TARGETARCH},sharing=locked,target=/src/target \

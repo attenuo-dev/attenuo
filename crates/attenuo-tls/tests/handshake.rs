@@ -143,6 +143,30 @@ async fn the_listener_prefers_the_hybrid_group_over_the_clients_order() {
     assert_eq!(group, NamedGroup::X25519MLKEM768);
 }
 
+/// The groups and their order are those of `rustls`. A newer `rustls` that orders or adds one
+/// fails here, so that it is looked at.
+#[test]
+fn the_groups_are_those_of_rustls_in_its_order() {
+    let names = |groups: &[&dyn SupportedKxGroup]| -> Vec<NamedGroup> {
+        groups.iter().map(|g| g.name()).collect()
+    };
+    let ours = names(PreferPostQuantum.groups());
+    assert_eq!(ours, names(rustls::crypto::aws_lc_rs::DEFAULT_KX_GROUPS));
+}
+
+/// With a peer that knows the older groups only, both sides choose P-384.
+#[tokio::test]
+async fn p384_comes_before_the_other_older_groups() {
+    let old = || peer(&[kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1]);
+    for (server, client) in [
+        (provider(PreferPostQuantum), old()),
+        (old(), provider(PreferPostQuantum)),
+    ] {
+        let group = handshake(server, client).await.unwrap();
+        assert_eq!(group, NamedGroup::secp384r1);
+    }
+}
+
 /// The HTTP client offers the hybrid group: it reaches a server that accepts nothing else.
 #[tokio::test]
 async fn the_http_client_is_post_quantum() {
@@ -173,7 +197,7 @@ async fn the_http_client_is_post_quantum() {
     server.await.unwrap();
 }
 
-/// The first flight of the HTTP client carries an X25519 share beside the hybrid one, so an
+/// The first flight of the HTTP client carries a P-384 share beside the hybrid one, so an
 /// older server answers it without asking for another. The hybrid one comes first: a server that
 /// follows the client's order takes it.
 #[tokio::test]
@@ -191,10 +215,10 @@ async fn the_first_flight_serves_an_older_server_too() {
     let client = http_client_builder().no_proxy().build().unwrap();
     let _ = client.get(format!("https://{addr}/")).send().await;
     let hello = hello.await.unwrap();
-    // A key share is the group, the length and the value: 0x11ec with 1,216 bytes, and 0x001d
-    // with 32.
+    // A key share is the group, the length and the value: 0x11ec with 1,216 bytes, and 0x0018
+    // with 97.
     let at = |entry: [u8; 4]| hello.windows(4).position(|w| w == entry);
     let hybrid = at([0x11, 0xec, 0x04, 0xc0]).expect("no X25519MLKEM768 share");
-    let x25519 = at([0x00, 0x1d, 0x00, 0x20]).expect("no X25519 share");
-    assert!(hybrid < x25519);
+    let p384 = at([0x00, 0x18, 0x00, 0x61]).expect("no P-384 share");
+    assert!(hybrid < p384);
 }

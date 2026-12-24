@@ -49,6 +49,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  # Build the AWS-LC that Cargo.lock pins, never one installed on the runner.
+  AWS_LC_SYS_USE_SYSTEM: 0
   IMAGE: ghcr.io/${{ github.repository }}
 
 jobs:

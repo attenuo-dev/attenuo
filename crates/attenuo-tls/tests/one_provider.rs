@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 /// What only `attenuo-tls` may use.
-const REFUSED: [&str; 11] = [
+const REFUSED: [&str; 17] = [
     "reqwest::Client::new",
     "reqwest::Client::builder",
     "reqwest::Client::default",
@@ -16,7 +16,27 @@ const REFUSED: [&str; 11] = [
     "reqwest::blocking",
     "rustls::crypto::ring",
     "rustls::crypto::aws_lc_rs",
+    // These take the provider of the process, or bring algorithms of their own.
+    "ClientConfig::builder()",
+    "ServerConfig::builder()",
+    "Verifier::builder(",
+    "ALL_VERIFICATION_ALGS",
+    "webpki::ring",
+    "webpki::aws_lc_rs",
 ];
+
+/// Whether a line refers to something only `attenuo-tls` may use. `reqwest`'s `Client` is
+/// written out where it is used: once imported, `Client::new()` would look like any other.
+fn refused(line: &str) -> bool {
+    let words = |s: &str| {
+        s.split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(|w| w == "Client")
+    };
+    let import = line.contains("use reqwest") && (words(line) || line.contains('*'));
+    // The lines of a longer `use` are not joined, so it has to fit on one.
+    let open = line.contains("use reqwest") && !line.trim_end().ends_with(';');
+    import || open || REFUSED.iter().any(|r| line.contains(r))
+}
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
@@ -30,23 +50,27 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 /// The lines of `text` outside comments and outside `#[cfg(test)]` items that start at the
-/// margin (a test module, a `use`, a function), whose end is a closing brace or a `;` there.
+/// margin. Such an item ends with a closing brace at the margin, or, without a brace that
+/// opened there, with the first `;`.
 fn shipped(text: &str) -> Vec<(usize, &str)> {
     let mut out = Vec::new();
-    let mut in_test = false;
+    // Inside a test item, and whether a line at its margin opened a brace.
+    let mut in_test = None;
     for (i, line) in text.lines().enumerate() {
         if line == "#[cfg(test)]" {
-            in_test = true;
-            continue;
-        }
-        if in_test {
-            let one_line = !line.starts_with([' ', '}', '#', '/']) && line.ends_with(';');
-            if line.starts_with('}') || one_line {
-                in_test = false;
+            in_test = Some(false);
+        } else if let Some(braces) = &mut in_test {
+            let margin = !line.starts_with([' ', '#', '/']);
+            *braces |= margin && line.ends_with('{');
+            let end = if *braces {
+                line.starts_with('}') && !line.ends_with('{')
+            } else {
+                line.ends_with([';', '}']) && !line.starts_with(['#', '/'])
+            };
+            if end {
+                in_test = None;
             }
-            continue;
-        }
-        if !line.trim_start().starts_with("//") {
+        } else if !line.trim_start().starts_with("//") {
             out.push((i + 1, line));
         }
     }
@@ -73,7 +97,7 @@ fn no_other_code_makes_a_client_or_a_provider() {
             let text = std::fs::read_to_string(&file).unwrap();
             for (n, line) in shipped(&text) {
                 builders += usize::from(line.contains("attenuo_tls::http_client_builder()"));
-                if REFUSED.iter().any(|r| line.contains(r)) {
+                if refused(line) {
                     found.push(format!("{}:{n}: {}", file.display(), line.trim()));
                 }
             }
@@ -90,7 +114,41 @@ fn no_other_code_makes_a_client_or_a_provider() {
 
 #[test]
 fn the_scan_leaves_out_tests_and_comments_only() {
-    let text = "a\n// b\n#[cfg(test)]\nuse c;\nd\n#[cfg(test)]\nmod t {\n    e\n}\nf\n";
-    let lines: Vec<&str> = shipped(text).into_iter().map(|(_, l)| l).collect();
-    assert_eq!(lines, ["a", "d", "f"]);
+    for item in [
+        "use c;",
+        "mod t {\n    e;\n}",
+        "const C: u8 =\n    1;",
+        "fn f(\n    a: u8,\n) {\n    e;\n}",
+        "#[path = \"t.rs\"]\nmod t;",
+    ] {
+        let text = format!("a\n// b\n#[cfg(test)]\n{item}\nd\n    e\n}}\nf\n");
+        let lines: Vec<&str> = shipped(&text).into_iter().map(|(_, l)| l).collect();
+        assert_eq!(lines, ["a", "d", "    e", "}", "f"], "{item}");
+    }
+}
+
+#[test]
+fn the_scan_knows_the_ways_around_the_crate() {
+    for line in [
+        "use reqwest::Client;",
+        "use reqwest::Client as Plain;",
+        "    use reqwest::{Certificate, Client, Identity};",
+        "use reqwest::*;",
+        "pub use reqwest::{",
+        "let c = reqwest::Client::new();",
+        "let c = rustls::ClientConfig::builder()",
+        "let c = ServerConfig::builder()",
+        "WebPkiClientVerifier::builder(roots)",
+        "webpki::ALL_VERIFICATION_ALGS",
+    ] {
+        assert!(refused(line), "{line}");
+    }
+    for line in [
+        "use reqwest::{Certificate, ClientBuilder, Identity};",
+        "client: reqwest::Client,",
+        "let c = Client::new(server, None);",
+        "rustls::ClientConfig::builder_with_provider(p)",
+    ] {
+        assert!(!refused(line), "{line}");
+    }
 }

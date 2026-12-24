@@ -794,7 +794,7 @@ pub struct ServerTlsSection {
     #[serde(default)]
     pub client_certificates: ClientCertificates,
     /// The key exchange the listener accepts (ADR-0048). `"prefer_post_quantum"` (the
-    /// default): `X25519MLKEM768` with a client that knows it, X25519, P-256 or P-384 with
+    /// default): `X25519MLKEM768` with a client that knows it, P-384, X25519 or P-256 with
     /// one that does not. `"require_post_quantum"`: the first only, and other clients are
     /// refused in the handshake. Never serialized at its default, so the section digests of a
     /// config without it are as before.
