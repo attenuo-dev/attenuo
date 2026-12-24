@@ -1036,6 +1036,225 @@ fn a_tenant_chain_is_walked_too() {
     assert_eq!(bytes(&path), before, "a refusal leaves the file as it was");
 }
 
+/// The platform chain, which is kept beside the tenants' under a name no tenant can have, is
+/// walked as itself: a file that holds it compacts and backs up, and a break in it is refused
+/// by name.
+#[test]
+fn the_platform_chain_is_walked_too() {
+    use attenuo_audit::{AuditChainsIn, ChainOptions};
+    let plain = ChainOptions {
+        slack: false,
+        synced: false,
+    };
+    let issuer = issuer();
+    let dir = tempfile::tempdir().unwrap();
+    let path = small_file(dir.path(), &issuer);
+    {
+        let log = SqliteAudit::open(&path)
+            .unwrap()
+            .with_checkpointing(issuer.detached_signer(), 2);
+        log.start_checkpoint_signer();
+        for tenant in [
+            attenuo_core::TenantId::platform(),
+            attenuo_core::TenantId::parse("acme").unwrap(),
+        ] {
+            for i in 0..4 {
+                log.chain_append(&tenant, record(i), plain).unwrap();
+            }
+            log.chain_settle_checkpoints(&tenant).unwrap();
+        }
+    }
+    let report = compact(&path, options()).unwrap();
+    let walks = &report.after.as_ref().unwrap().tenant_chains;
+    assert_eq!(
+        walks
+            .iter()
+            .map(|w| (w.tenant.as_str(), w.chain.ok, w.chain.entries))
+            .collect::<Vec<_>>(),
+        [("acme", true, 4), ("platform", true, 4)]
+    );
+    let copy = attenuo_audit::backup(&path, &dir.path().join("copy.sqlite")).unwrap();
+    assert!(copy.consistent(), "{copy:?}");
+    assert_eq!(&copy.state.tenant_chains, walks);
+
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "DROP TRIGGER tenant_audit_no_update; \
+             UPDATE tenant_audit SET record_json = replace(record_json, 'policy_', 'policy-') \
+             WHERE tenant = 'platform' AND seq = 3",
+        )
+        .unwrap();
+    let before = bytes(&path);
+    let (code, detail) = refused(compact(&path, options()));
+    assert_eq!(code, "chain_broken");
+    assert!(
+        detail.contains("the hash chain of the platform does not verify (first bad seq 3)"),
+        "{detail}"
+    );
+    assert_eq!(bytes(&path), before, "a refusal leaves the file as it was");
+    let copy = attenuo_audit::backup(&path, &dir.path().join("broken.sqlite")).unwrap();
+    assert!(!copy.consistent());
+    assert_eq!(copy.checkpoint_problems, Vec::<String>::new());
+}
+
+/// A backup holds the checkpoints and anchors of every chain against that chain's own entries,
+/// and names the chain of each that does not fit.
+#[test]
+fn a_backup_checks_the_checkpoints_and_anchors_of_every_chain() {
+    use attenuo_audit::{AuditChainsIn, ChainOptions};
+    let plain = ChainOptions {
+        slack: false,
+        synced: false,
+    };
+    let issuer = issuer();
+    let dir = tempfile::tempdir().unwrap();
+    let path = small_file(dir.path(), &issuer);
+    let platform = attenuo_core::TenantId::platform();
+    let acme = attenuo_core::TenantId::parse("acme").unwrap();
+    {
+        let log = SqliteAudit::open(&path)
+            .unwrap()
+            .with_checkpointing(issuer.detached_signer(), 2);
+        log.start_checkpoint_signer();
+        for tenant in [&platform, &acme] {
+            // A checkpoint of the chain before its first entry names the chain's genesis.
+            log.chain_checkpoint_signed(tenant, now()).unwrap();
+            for i in 0..6 {
+                log.chain_append(tenant, record(i), plain).unwrap();
+            }
+            log.chain_settle_checkpoints(tenant).unwrap();
+        }
+        let r = log.chain_retention(&acme).unwrap();
+        r.prune_through_expecting(
+            2,
+            None,
+            &Default::default(),
+            &PruneLimits {
+                min_age: Duration::days(90),
+                sink: None,
+                now: now(),
+            },
+            &prune_record,
+        )
+        .unwrap();
+        while !r.prune_step(100).unwrap().done {}
+    }
+    let problems = |name: &str| {
+        let r = attenuo_audit::backup(&path, &dir.path().join(name)).unwrap();
+        assert!(r.state.chain.ok);
+        assert!(r.state.tenant_chains.iter().all(|c| c.chain.ok), "{r:?}");
+        assert_eq!(r.consistent(), r.checkpoint_problems.is_empty());
+        r.checkpoint_problems
+    };
+    assert_eq!(problems("whole.sqlite"), Vec::<String>::new());
+
+    // The file's own guards refuse these rows, so whoever wrote them dropped the guards.
+    let hash = "ab".repeat(32);
+    let c = Connection::open(&path).unwrap();
+    let guards: Vec<String> = c
+        .prepare(
+            "SELECT name FROM sqlite_master \
+             WHERE type = 'trigger' AND tbl_name = 'tenant_checkpoints'",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    for g in guards {
+        c.execute_batch(&format!("DROP TRIGGER {g}")).unwrap();
+    }
+    c.execute_batch(&format!(
+        "INSERT INTO tenant_checkpoints (tenant, seq, head_hash, at, kid, signature) VALUES \
+             ('platform', 9, '{hash}', 't', 'k', 's'), \
+             ('platform', 5, '{hash}', 't', 'k', 's'); \
+         UPDATE tenant_checkpoints SET head_hash = '{hash}' WHERE tenant = 'acme' AND seq = 2"
+    ))
+    .unwrap();
+    drop(c);
+    assert_eq!(
+        problems("planted.sqlite"),
+        [
+            "tenant `acme`: the checkpoint at seq 2 names another hash than the anchor through it",
+            "the platform: the stored checkpoint at seq 5 names another hash than the entry at \
+             that seq",
+            "the platform: a stored checkpoint at seq 9 is past the head 6 (the log is shorter \
+             than what was signed)",
+        ]
+    );
+}
+
+/// The default chain is kept in tables of its own, so a chain named `default` among the
+/// tenants' is none of attenuo's: no reader takes it for the default chain or for a tenant's.
+/// A compact is refused by name and leaves the file, and a backup keeps the copy and names it.
+#[test]
+fn a_chain_named_default_among_the_tenants_is_no_chain() {
+    use attenuo_audit::{AuditChainsIn, ChainOptions};
+    let plain = ChainOptions {
+        slack: false,
+        synced: false,
+    };
+    let issuer = issuer();
+    let dir = tempfile::tempdir().unwrap();
+    let path = small_file(dir.path(), &issuer);
+    let acme = attenuo_core::TenantId::parse("acme").unwrap();
+    {
+        let log = SqliteAudit::open(&path)
+            .unwrap()
+            .with_checkpointing(issuer.detached_signer(), 2);
+        log.start_checkpoint_signer();
+        for i in 0..4 {
+            log.chain_append(&acme, record(i), plain).unwrap();
+        }
+        log.chain_settle_checkpoints(&acme).unwrap();
+    }
+    // The file's own guards refuse the name, so whoever wrote it dropped the guards.
+    let c = Connection::open(&path).unwrap();
+    for table in ["chain_meta", "tenant_audit", "tenant_checkpoints"] {
+        let guards: Vec<String> = c
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ?1")
+            .unwrap()
+            .query_map([table], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for g in guards {
+            c.execute_batch(&format!("DROP TRIGGER {g}")).unwrap();
+        }
+        // The table of the chains' forms refuses the name by a check of its own, which the
+        // integrity check of the file would name first.
+        let change = match table {
+            "chain_meta" => "DELETE FROM chain_meta".to_owned(),
+            _ => format!("UPDATE {table} SET tenant = 'default'"),
+        };
+        assert!(c.execute(&change, []).unwrap() > 0, "{table} has no row");
+    }
+    drop(c);
+
+    let before = bytes(&path);
+    let (code, detail) = refused(compact(&path, options()));
+    assert_eq!(code, "chain_broken");
+    assert!(
+        detail.contains("tenant `default` does not verify (first bad seq 1)"),
+        "{detail}"
+    );
+    assert_eq!(bytes(&path), before, "a refusal leaves the file as it was");
+
+    let copy = dir.path().join("copy.sqlite");
+    let r = attenuo_audit::backup(&path, &copy).unwrap();
+    assert!(copy.exists() && !r.consistent());
+    assert!(r.state.chain.ok);
+    let walks = &r.state.tenant_chains;
+    assert_eq!(walks.len(), 1, "{walks:?}");
+    assert_eq!(walks[0].tenant, "default");
+    assert_eq!(walks[0].chain.first_bad_seq, Some(1));
+    assert_eq!(
+        r.checkpoint_problems,
+        ["tenant `default`: no chain is kept under this name"]
+    );
+}
+
 /// A table `VACUUM` may give new rowids (no `INTEGER PRIMARY KEY`, no index) is refused by
 /// name. None of attenuo's own tables is one; this one was added by hand.
 #[test]
