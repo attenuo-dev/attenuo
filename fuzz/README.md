@@ -3,7 +3,7 @@
 [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) (libFuzzer) targets for the parsers and
 checks an attacker can reach: tokens, DPoP proofs, names and capabilities, the MCP proxy's
 JSON-RPC and SSE handling, the policy engine's context building, and audit export
-verification. Each target calls public APIs only, except those that go through a `fuzzing` feature (attenuo-proxy's SSE helpers, and in attenuo-server the ID-JAG ceiling, the certificate and bundle reads and the bodies of the identity provider), which is not an API. Why, how they are built and what they found:
+verification. Each target calls public APIs only, except those that go through a `fuzzing` feature (attenuo-proxy's SSE helpers, and in attenuo-server the ID-JAG ceiling, the certificate and bundle reads and the bodies of the identity provider), which is not an API, and the P-256 test key of attenuo-token's `testing` feature. Why, how they are built and what they found:
 [docs/design/fuzzing.md](../docs/design/fuzzing.md) and, for the second round, [docs/research/fuzzing-2026-10-24-round2.md](../docs/research/fuzzing-2026-10-24-round2.md).
 
 This crate is not a member of the main workspace (the root `Cargo.toml` excludes it): it
@@ -58,6 +58,8 @@ artifact itself is not kept.
 | --- | --- | --- |
 | `token_verify_bytes` | `Verifier::verify` on arbitrary bytes | whatever verifies came from the fixed issuer and has a sound chain |
 | `token_verify_mutated` | `Verifier::verify` on a valid token: byte flips; claims edits re-signed with the issuer key (deep `act`, hundreds of hops, widened capabilities, unicode, edge numbers, odd headers); and with `ou_sig` re-signed too | byte-mutated tokens never verify with other claims; without a new `ou_sig`, the user block and root hop cannot change; anything accepted has a sound chain and consistent `sub`/`act`/`exp` |
+| `token_header` | `Verifier::verify` on good claims under a built header (members with edge values, some twice), signed by a trusted Ed25519 or P-256 key, the signature sometimes changed | a token is accepted exactly when `alg` and `typ` are there once and right, `kid` is absent, null or the signer's, there is no `crit` and the signature is in its one form |
+| `jwks_reader` | `Verifier::from_jwks`, `VerifyingKey::from_jwk` on raw JSON and on a JWKS with members changed | a key that is read has the members of its kind, strict coordinates and a PEM that gives the same key; a token verifies exactly when the first usable key of its `kid` is its signer's |
 | `chain_validate` | `DelegationChain` from JSON, `validate_at`, digests | an accepted chain narrows at every hop (checked independently) and round-trips |
 | `ou_sig` | `claims::ou_sig_message`, `Issuer::issue_root`, `verify_detached` | the encoding is injective; a signature never verifies for another triple; arbitrary times never panic the issuer |
 | `dpop_proof` | `dpop::verify_proof` and the server's `Dpop::verify` (replay cache) with fuzzed `htm`, `htu`, `iat`, `ath`, `jti`, header and `jwk`, raw or correctly signed | an accepted proof matches the request, is within `max_age`, and is refused the second time |

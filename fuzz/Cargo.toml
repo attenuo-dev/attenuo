@@ -18,7 +18,7 @@ members = ["."]
 libfuzzer-sys = "0.4"
 arbitrary = { version = "1", features = ["derive"] }
 attenuo-core = { path = "../crates/attenuo-core" }
-attenuo-token = { path = "../crates/attenuo-token" }
+attenuo-token = { path = "../crates/attenuo-token", features = ["testing"] }
 attenuo-policy = { path = "../crates/attenuo-policy" }
 attenuo-audit = { path = "../crates/attenuo-audit" }
 attenuo-proxy = { path = "../crates/attenuo-proxy", features = ["fuzzing"] }
@@ -246,6 +246,20 @@ bench = false
 [[bin]]
 name = "scim_body"
 path = "fuzz_targets/scim_body.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jwks_reader"
+path = "fuzz_targets/jwks_reader.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "token_header"
+path = "fuzz_targets/token_header.rs"
 test = false
 doc = false
 bench = false

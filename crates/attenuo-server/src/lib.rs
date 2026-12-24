@@ -146,6 +146,7 @@ pub mod operators;
 pub mod pod_label;
 #[cfg(test)]
 pub(crate) mod read_limits_tests;
+pub(crate) mod refused_keys;
 pub(crate) mod reload_reads;
 pub(crate) mod replay;
 pub(crate) mod resources;
@@ -1392,16 +1393,17 @@ pub const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10
 
 /// How long [`serve`] waits, once [`run`] has returned, for the state to be dropped and the
 /// single-writer fence released. After a clean drain nothing is left to wait for; only
-/// requests abandoned at [`DRAIN_TIMEOUT`], and what the console finishes for a client that
-/// went away, can still hold the state, until they end.
+/// requests abandoned at [`DRAIN_TIMEOUT`], what the console finishes for a client that
+/// went away, and an `[[audit.export]]` sink whose key service has not answered yet can still
+/// hold the state or its stores, until they end.
 pub const RELEASE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Bind `[server] listen` and serve until SIGINT or SIGTERM, then drain for [`DRAIN_TIMEOUT`]
 /// and stop as [`run`] does. Returns once the state has been dropped, so the database's
 /// single-writer fence is released before this returns (a supervisor or an embedder can start
 /// the next server on the same file at once); only a request still running after the
-/// drain, or what the console finishes for a client that went away, can keep it, and that is
-/// logged after [`RELEASE_GRACE`].
+/// drain, what the console finishes for a client that went away, or an `[[audit.export]]` sink
+/// that waits for a key service, can keep it, and that is logged after [`RELEASE_GRACE`].
 ///
 /// # Errors
 ///
@@ -1421,8 +1423,9 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
             }
         }
         Err(_) => tracing::warn!(
-            "requests still running after the drain hold the server state: the database stays \
-             fenced until they end or the process exits"
+            "requests still running after the drain, or an [[audit.export]] sink that waits for \
+             a key service, hold the server's stores: the database stays open and fenced until \
+             they end or the process exits"
         ),
     }
     res

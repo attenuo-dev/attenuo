@@ -1922,6 +1922,10 @@ impl AuditChainsIn for PostgresAudit {
         })
     }
 
+    fn chain_seals_records(&self, tenant: &TenantId) -> Result<bool, AuditError> {
+        Ok(self.inner.sealing.seals(&tenant_chain(tenant)?))
+    }
+
     /// Through `tenant_audit_record_id_idx (tenant, record_id)`.
     fn chain_entry_by_record_id(
         &self,

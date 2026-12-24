@@ -1,7 +1,7 @@
-"""Delegation tokens: decoding without verification, and local Ed25519 verification.
+"""Delegation tokens: decoding without verification, and local verification.
 
-A delegation token is a compact JWS (``typ`` ``attenuo+jwt``, ``alg`` ``EdDSA``) whose claims
-carry the delegation ``chain``: the originating user and one hop per agent, each with its
+A delegation token is a compact JWS (``typ`` ``attenuo+jwt``, ``alg`` ``EdDSA`` or ``ES256``) whose
+claims carry the delegation ``chain``: the originating user and one hop per agent, each with its
 capabilities, expiry and lease id. :func:`decode_token` reads those claims **without checking
 anything**. Use :func:`verify_token` (or ``Client.inspect(jwt, verify=True)``) to check the
 signature against the server's JWKS.
@@ -9,16 +9,15 @@ signature against the server's JWKS.
 
 from __future__ import annotations
 
-import base64
-import binascii
 import itertools
-import json
 import re
-import time
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+from ._jws import ALGORITHMS, check_algorithms, check_signature
+from ._untrusted import clock, json_part, refuses_with, split
 from .capability import Capability
 from .errors import AttenuoError, VerificationError
 
@@ -36,13 +35,6 @@ def parse_time(text: str) -> datetime:
     t = _FRACTION.sub(lambda m: "." + m.group(1)[:6].ljust(6, "0"), t, count=1)
     dt = datetime.fromisoformat(t)
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
-
-
-def _b64url_decode(part: str) -> bytes:
-    try:
-        return base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
-    except (binascii.Error, ValueError) as e:
-        raise AttenuoError(f"not base64url: {e}") from e
 
 
 @dataclass(frozen=True)
@@ -172,14 +164,18 @@ class Token:
 
 
 def decode_token(jwt: str, lease: str | None = None) -> Token:
-    """Decode a delegation token. **Nothing is verified**: this is whatever the sender wrote."""
+    """Decode a delegation token. **Nothing is verified**: this is whatever the sender wrote.
+    Raises :class:`AttenuoError` when it cannot be read as a delegation token."""
+    with refuses_with(AttenuoError):
+        return _decode_token(jwt, lease)
+
+
+def _decode_token(jwt: str, lease: str | None) -> Token:
     jwt = jwt.strip()
-    parts = jwt.split(".")
-    if len(parts) != 3:
-        raise AttenuoError("not a JWT: expected three dot-separated parts")
+    parts = split(jwt)
     try:
-        header = json.loads(_b64url_decode(parts[0]))
-        claims = json.loads(_b64url_decode(parts[1]))
+        header = json_part(parts[0])
+        claims = json_part(parts[1])
     except ValueError as e:
         raise AttenuoError(f"JWT is not JSON: {e}") from e
     if not isinstance(header, dict) or not isinstance(claims, dict):
@@ -210,43 +206,6 @@ def _act_agents(act: Any) -> list[str]:
         out.append(str(act.get("sub")))
         act = act.get("act")
     return out[::-1]
-
-
-def _check_ed25519_signature(jwt: str, header: dict[str, Any], jwks: dict[str, Any]) -> None:
-    """Check that ``alg`` is ``EdDSA`` and the Ed25519 signature of ``jwt`` verifies under the
-    JWKS key its ``kid`` names (the first Ed25519 key without a ``kid``). Raises
-    :class:`VerificationError`. Needs the ``verify`` extra (``cryptography``)."""
-    try:
-        from cryptography.exceptions import InvalidSignature
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-    except ImportError as e:  # pragma: no cover - exercised only without the extra
-        raise AttenuoError(
-            "verifying a token needs the 'cryptography' package: pip install 'attenuo[verify]'"
-        ) from e
-
-    if header.get("alg") != "EdDSA":
-        raise VerificationError(f"unsupported alg {header.get('alg')!r}, expected EdDSA")
-    kid = header.get("kid")
-    keys = [
-        k
-        for k in jwks.get("keys", [])
-        if k.get("kty") == "OKP"
-        and k.get("crv") == "Ed25519"
-        and (kid is None or k.get("kid") == kid)
-    ]
-    if not keys:
-        raise VerificationError(f"JWKS has no Ed25519 key{f' with kid {kid!r}' if kid else ''}")
-    try:
-        raw = _b64url_decode(keys[0]["x"])
-        if len(raw) != 32:
-            raise VerificationError(f"JWK x is {len(raw)} bytes, expected 32")
-        public = Ed25519PublicKey.from_public_bytes(raw)
-        head_b64, payload_b64, sig_b64 = jwt.split(".")
-        public.verify(_b64url_decode(sig_b64), f"{head_b64}.{payload_b64}".encode("ascii"))
-    except InvalidSignature as e:
-        raise VerificationError("signature does not match the server's key") from e
-    except (KeyError, AttenuoError, ValueError) as e:
-        raise VerificationError(f"bad JWKS key: {e}") from e
 
 
 MAX_RESOURCES = 64
@@ -297,6 +256,7 @@ def verify_token(
     now: float | None = None,
     resource: str | None = None,
     ignore_resources: bool = False,
+    algorithms: Collection[str] = ALGORITHMS,
 ) -> Token:
     """Verify ``jwt`` against a JWKS document and return the decoded, verified token.
 
@@ -306,14 +266,23 @@ def verify_token(
     unbound. A token bound to none passes with or without ``resource``. Pass
     ``ignore_resources=True`` only if you check :attr:`Token.resources` yourself.
 
-    Checks: ``alg`` is ``EdDSA``, the Ed25519 signature (key chosen by ``kid`` when the header
-    has one, else the first Ed25519 key), ``typ``, ``exp``, ``iss``/``aud`` (see below), and
+    Checks: the signature, by an Ed25519 key (``EdDSA``) or a P-256 key (``ES256``) of ``jwks``,
+    ``typ``, ``exp``, ``iss``/``aud`` (see below), and
     that ``sub`` and ``act`` agree with ``chain``. ``typ`` must be exactly ``attenuo+jwt`` both in
     the header and in the claims, so another kind of JWT signed with the same key is refused.
-    Raises :class:`VerificationError` for a token that fails a check or cannot be read as a
-    delegation token.
+    Raises :class:`VerificationError` for every token it refuses: one that fails a check, and one
+    that cannot be read as a delegation token. Raises :class:`TypeError` for a ``now`` that is no
+    number.
     A token bound to MCP endpoints has a list ``aud``: the audience first, then its
     :attr:`Token.resources`; ``audience`` pins the first member.
+
+    **Key and algorithm.** The kind of a key fixes its algorithm. The header's ``kid`` names the
+    key, and ``alg`` must be the algorithm of that key; without a ``kid``, each key of the
+    header's ``alg`` is tried. A key in ``jwks`` that cannot be used is skipped: of another kind,
+    with an ``alg`` or ``use`` for something else, or malformed. The three parts of ``jwt`` must be
+    base64url without padding, spelled in the one canonical way. ``algorithms`` narrows what is
+    accepted, for example to ``["EdDSA"]``; any other name in it, or none at all, is a
+    :class:`ValueError`.
 
     **Issuer and audience are checked only when you pass them.** With ``issuer=`` the ``iss``
     claim must equal it, and with ``audience=`` the audience must equal it. Without them the
@@ -325,18 +294,36 @@ def verify_token(
     each hop narrows the one before it), and the header's ``crit``. The server checks all of them
     on every request. Needs the ``verify`` extra (``cryptography``).
     """
+    current = clock(now)
+    accepted = check_algorithms(algorithms)
+    with refuses_with(VerificationError):
+        return _verify_token(
+            jwt, jwks, issuer, audience, current, resource, ignore_resources, accepted
+        )
+
+
+def _verify_token(
+    jwt: str,
+    jwks: dict[str, Any],
+    issuer: str | None,
+    audience: str | None,
+    now: float,
+    resource: str | None,
+    ignore_resources: bool,
+    algorithms: Collection[str],
+) -> Token:
     try:
         tok = decode_token(jwt)
     except AttenuoError as e:
         raise VerificationError(str(e)) from e
-    _check_ed25519_signature(jwt.strip(), tok.header, jwks)
+    check_signature(jwt.strip(), tok.header, jwks, algorithms)
 
     if tok.header.get("typ") != TOKEN_TYPE:
         raise VerificationError(f"header typ is {tok.header.get('typ')!r}, expected {TOKEN_TYPE!r}")
     c = tok.claims
     if c.get("typ") != TOKEN_TYPE:
         raise VerificationError(f"unexpected token type {c.get('typ')!r}")
-    if int(c["exp"]) <= (time.time() if now is None else now):
+    if int(c["exp"]) <= now:
         raise VerificationError("token expired")
     if not isinstance(c.get("iss"), str):
         raise VerificationError("missing iss claim")

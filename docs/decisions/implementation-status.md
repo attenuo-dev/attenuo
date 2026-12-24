@@ -9,9 +9,9 @@ State of `main` on 2026-12-22, just after 0.6.0. The answers come from reading t
 | [Built, with a condition the ADR sets for itself](#built-with-a-condition-the-adr-sets-for-itself) | 0034, 0035, 0036 | 3 |
 | [Built as an experimental feature](#built-as-an-experimental-feature) | 0042 | 1 |
 | [Partly built](#partly-built) | 0037, 0039, 0040, 0046 | 4 |
-| [Not built](#not-built) | 0041, 0043 to 0045, 0047 | 5 |
+| [Not built](#not-built) | 0041, 0043 to 0045, 0048 | 5 |
 
-The 20 ADRs that were built in full (0013, 0014, 0016 to 0033) were accepted on 2026-12-22 and are no longer listed.
+The 20 ADRs that were built in full (0013, 0014, 0016 to 0033) were accepted on 2026-12-22 and are no longer listed. [ADR-0047](0047-tokens-signed-with-es256.md) was accepted on 2026-12-24 with only its first step built: the Rust verifier, the CLI and both SDKs accept ES256 tokens by a P-256 key they trust, and no server signs with one. The [KMS plan](../design/kms-signer-plan.md) says what follows (PR 13).
 
 ## Built, with a condition the ADR sets for itself
 
@@ -46,7 +46,7 @@ The code is complete, but each of these ADRs says that facts written from memory
 | [0043](0043-removing-a-tenants-data.md) | Removing a tenant's data | Design only. The owner's answers were recorded on 2026-12-22. It waits for tenancy to be on. The [plan](../design/tenant-removal-plan.md) has the steps. |
 | [0044](0044-usage-counts-per-tenant.md) | Usage counts per tenant | Design only. The owner's answers were recorded on 2026-12-22. It waits until tenancy is on and a hosted version or a user needs the counts. The [plan](../design/usage-counts-plan.md) has the steps. |
 | [0045](0045-saml-and-scim-for-console-operators.md) | SAML and SCIM for console operators | The [bridge guide](../guides/console-saml-bridge.md) is written, with a test script. The owner's answers were recorded on 2026-12-22. The store part of the SCIM endpoint is built (plan PR 2): the accounts and groups, and the check of the account at a sign-in and a step-up. So are the config and the login rule (plan PR 3), and the listener with the calls for accounts (plan PR 4). `[admin_ui.scim]` is read and checked and then refused at start, so only tests turn them on. The calls for groups are not built. Usable now: `{"all": true}` on `POST /admin/console/sessions/revoke`, which signs everyone out. The [plan](../design/saml-scim-plan.md) has the steps. |
-| [0047](0047-tokens-signed-with-es256.md) | Tokens signed with ES256 | Design only. attenuo signs and verifies its tokens with Ed25519. It comes after the other steps of the [KMS plan](../design/kms-signer-plan.md). |
+| [0048](0048-post-quantum-cryptography.md) | Post-quantum cryptography | Design only. TLS has no post-quantum key exchange, and every signature attenuo makes is Ed25519. Its verifiers also accept ES256 ([ADR-0047](0047-tokens-signed-with-es256.md)). Neither is post-quantum. |
 
 ## Keeping this page
 

@@ -2233,6 +2233,10 @@ impl AuditLog for PostgresAudit {
         })
     }
 
+    fn seals_records(&self) -> bool {
+        self.inner.sealing.seals(&ChainRef::default_chain())
+    }
+
     fn range_filtered(
         &self,
         from_seq: u64,
