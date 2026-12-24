@@ -48,7 +48,7 @@ const AFTER: usize = 15;
 /// opens it until the import finishes).
 pub(crate) struct Target {
     pub(crate) config: PostgresConfig,
-    dropper: PostgresLeaseStore,
+    pub(crate) dropper: PostgresLeaseStore,
 }
 
 impl Target {
@@ -133,6 +133,100 @@ impl Target {
 impl Drop for Target {
     fn drop(&mut self) {
         drop_schema(&self.dropper, &self.config);
+    }
+}
+
+/// The time each batch of a paced copy lasts at least ([`HeadChecks::paced`]), and the time each
+/// may take: two batches together last longer than one may, and a batch that needs no waiting
+/// has the whole of its time for its own work.
+const PACE_SECONDS: u32 = 3;
+pub(crate) const BATCH_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What each deferred check of a tenant chain's head saw when it ran: `tenant_audit_head_check`
+/// of a [`Target`], made to write it down first and otherwise as the migration made it. The
+/// table is in a schema of its own, dropped at the end: an import refuses a table it does not
+/// know.
+pub(crate) struct HeadChecks<'t> {
+    target: &'t Target,
+    schema: String,
+}
+
+impl<'t> HeadChecks<'t> {
+    pub(crate) fn watch(target: &'t Target) -> Self {
+        Self::made(target, "")
+    }
+
+    /// As [`HeadChecks::watch`], and the check of a moved head waits until the copy's
+    /// transaction has lasted [`PACE_SECONDS`] for each batch so far.
+    pub(crate) fn paced(target: &'t Target) -> Self {
+        let sleep = format!(
+            "IF TG_OP = 'UPDATE' THEN PERFORM pg_sleep(greatest(0, {PACE_SECONDS} * \
+             (SELECT count(DISTINCT head) FROM {{seen}} WHERE tenant = NEW.tenant) \
+             - extract(epoch FROM clock_timestamp() - now()))); END IF;"
+        );
+        Self::made(target, &sleep)
+    }
+
+    fn made(target: &'t Target, then: &str) -> Self {
+        let schema = format!("{}_seen", target.config.schema);
+        let seen = format!("{schema}.head_checks");
+        // `signed`: the checkpoint of the head is in, which is written after the batch.
+        let note = format!(
+            "BEGIN INSERT INTO {seen} SELECT NEW.tenant, TG_TABLE_NAME, NEW.seq, r.head_seq, \
+             EXISTS (SELECT 1 FROM {0}.tenant_checkpoints c \
+                     WHERE c.tenant = NEW.tenant AND c.seq = r.head_seq) \
+             FROM {0}.tenant_audit_head_row(NEW.tenant) r; {1}",
+            target.config.schema,
+            then.replace("{seen}", &seen)
+        );
+        target
+            .batch(&format!(
+                "CREATE SCHEMA {schema}; \
+                 CREATE TABLE {seen} (tenant TEXT, tab TEXT, seq BIGINT, head BIGINT, \
+                                      signed BOOLEAN); \
+                 DO $do$ DECLARE made TEXT := pg_get_functiondef(\
+                     '{0}.tenant_audit_head_check()'::regprocedure); \
+                 BEGIN \
+                     IF strpos(made, 'BEGIN') = 0 THEN \
+                         RAISE EXCEPTION 'no body to change'; \
+                     END IF; \
+                     EXECUTE overlay(made PLACING $note${note}$note$ \
+                                     FROM strpos(made, 'BEGIN') FOR 5); \
+                 END $do$;",
+                target.config.schema
+            ))
+            .expect("watch the head checks");
+        Self { target, schema }
+    }
+
+    /// The batches of `tenant`'s rows as their checks saw them: `<rows> to <head>` for each head
+    /// a row was checked at, in order. Rows whose check is left to the commit are all checked at
+    /// the last head.
+    pub(crate) fn batches(&self, tenant: &str) -> String {
+        self.target.text(&format!(
+            "SELECT coalesce(string_agg(n || ' to ' || head, ', ' ORDER BY head), '') FROM \
+             (SELECT head, count(*) AS n FROM {}.head_checks \
+              WHERE tenant = '{tenant}' AND tab = 'tenant_audit' GROUP BY head) b",
+            self.schema
+        ))
+    }
+
+    /// The checks of `tenant`'s chain, of a row or of its head, that ran once the checkpoint of
+    /// the head was in: after the batch was over.
+    pub(crate) fn late(&self, tenant: &str) -> i64 {
+        self.target.int(&format!(
+            "SELECT count(*) FROM {}.head_checks WHERE tenant = '{tenant}' AND signed",
+            self.schema
+        ))
+    }
+}
+
+impl Drop for HeadChecks<'_> {
+    fn drop(&mut self) {
+        let sql = format!("DROP SCHEMA IF EXISTS {} CASCADE", self.schema);
+        if let Err(e) = self.target.batch(&sql) {
+            eprintln!("could not drop the test schema {}: {e}", self.schema);
+        }
     }
 }
 
@@ -534,6 +628,15 @@ pub(crate) fn file_digest(path: &Path) -> Vec<u8> {
 pub(crate) fn tamper(path: &Path, sql: &str) {
     let c = rusqlite::Connection::open(path).unwrap();
     c.execute_batch(sql).unwrap();
+}
+
+/// The opened copy of the sealed log in `testdata/sealed-logs/`, as a file in `dir`.
+pub(crate) fn opened_copy(dir: &std::path::Path) -> std::path::PathBuf {
+    let golden = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../testdata/sealed-logs/opened.jsonl");
+    let path = dir.join("opened.jsonl");
+    std::fs::copy(golden, &path).unwrap();
+    path
 }
 
 pub(crate) fn refused(r: Result<ImportReport, ImportError>, code: &str) -> String {
@@ -1720,6 +1823,25 @@ fn a_source_of_the_version_before_is_refused_until_it_is_migrated() {
     }
 }
 
+/// An opened copy of a log is no store to import: it is refused by its own code, and the answer
+/// says what the file is.
+#[test]
+fn an_opened_copy_is_refused_as_what_it_is() {
+    let Some((config, issuer, dir)) = setup("an_opened_copy_is_refused_as_what_it_is") else {
+        return;
+    };
+    let target = Target::new(&config);
+    let import = import_sqlite(
+        &opened_copy(dir.path()),
+        &target.config,
+        &keys(&issuer),
+        ImportOptions::default(),
+    );
+    let why = refused(import, "opened_copy");
+    assert!(why.contains("is an opened copy of an audit log"), "{why}");
+    assert_eq!(target.marker(), "none");
+}
+
 /// A NUL byte in a text column, or a record holding U+0000, is refused with its table and
 /// key before anything is written (Postgres text cannot hold it).
 #[test]
@@ -1837,6 +1959,13 @@ fn a_target_that_is_not_empty_is_refused() {
     assert!(why.contains("delegated_keys"), "{why}");
 
     for (table, insert) in [
+        (
+            "cluster_in_force_entries",
+            // The guard takes a row at the leader's epoch only, and no node ever led here.
+            "ALTER TABLE cluster_in_force_entries DISABLE TRIGGER USER; \
+             INSERT INTO cluster_in_force_entries VALUES ('tenant:a', 'd', 1, 1); \
+             ALTER TABLE cluster_in_force_entries ENABLE TRIGGER USER",
+        ),
         (
             "console_accounts",
             "INSERT INTO console_accounts (id, issuer, external_id, user_name, user_name_key, \

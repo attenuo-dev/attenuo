@@ -51,6 +51,7 @@ use crate::budget::{ChargeOutcome, CounterSummary, HopLimit};
 use crate::console::ConsoleSessionStore;
 use crate::console_accounts::ConsoleAccountStore;
 use crate::error::AuditError;
+use crate::key_rows::KeyRowsIn;
 use crate::lease::{
     IssuedLease, LeasePrune, LeaseRow, LeaseSelector, LeaseStatus, LeaseSubtree, RunLabel,
     RunStatePrune, SelectorRevocation, SessionBinding, SessionPrune,
@@ -2016,8 +2017,8 @@ impl<T> TenantServerStore for T where T: TenantLeaseStore + LeaseTree + NoticeOu
 {}
 
 /// Everything the server keeps beside the audit log: [`LeaseStore`], [`ReplayStore`],
-/// [`LeaseTreeIn`], [`NoticeOutboxIn`], [`NodeMarker`], [`ConsoleSessionStore`] and
-/// [`ConsoleAccountStore`] together (and `Debug`, which the server's notifiers print). Implemented for every type that implements all of them, so
+/// [`LeaseTreeIn`], [`NoticeOutboxIn`], [`NodeMarker`], [`ConsoleSessionStore`],
+/// [`ConsoleAccountStore`] and [`KeyRowsIn`] together (and `Debug`, which the server's notifiers print). Implemented for every type that implements all of them, so
 /// there is nothing to implement here; the server holds one `Arc<dyn ServerStore>`.
 ///
 /// # Errors
@@ -2031,6 +2032,7 @@ pub trait ServerStore:
     + NodeMarker
     + ConsoleSessionStore
     + ConsoleAccountStore
+    + KeyRowsIn
     + Debug
 {
     /// Tests: the store as [`Any`](std::any::Any), so that the test access below can reach
@@ -2050,6 +2052,7 @@ where
         + NodeMarker
         + ConsoleSessionStore
         + ConsoleAccountStore
+        + KeyRowsIn
         + Debug
         + 'static,
 {

@@ -620,6 +620,21 @@ A review of the stack up to PR 11 found the points below; each is fixed as said.
 
 Related: [multi-replica readiness](../design/multi-replica.md), [ADR-0006](0006-lease-based-in-flight-revocation.md), [ADR-0010](0010-run-limits.md), [ADR-0014](0014-request-limits.md), [ADR-0015](0015-audit-retention.md), [ADR-0035](0035-external-signer.md) (amended by section 6 and section 2, step 4), [Postgres and HA plan](../design/postgres-ha-plan.md).
 
+### Update 2026-12-24: the deliveries of a dropped key
+
+A keys reload that drops an issuer key keeps a signed ceiling for it (`audit_key_ceilings`): a seq of the default chain, up to which the key still counts. The seqs of a tenant's chain and of the platform chain are others, so the ceiling's seq cannot say which of their deliveries count.
+
+- **By time on those chains.** There a delivery by a dropped key counts when the database recorded it (`delivered_at`) before it recorded the key's ceiling (`recorded_at`). Triggers set both, by the database's clock, and no signature covers either. The ceiling must verify. With several ceilings of a key the earliest time counts, also when the key that signed that ceiling was dropped later: a reload that drops it stores the first key's ceiling again, with the time of that reload, and keeps a ceiling for the signer too. So a dropped key can make the recorded drop of another dropped key earlier, never later: fewer deliveries can count by it, not more. When the earliest ceiling of a key names a signer the node does not know, it cannot be checked, so the key has no time and none of its deliveries counts on those chains. That is so after a restart that left out the signer of a ceiling, which stores no ceiling for it. On the default chain the ceiling's seq alone decides, as before.
+- **The leader epoch says nothing here.** A delivery records the epoch it was written at. A ceiling does not, and no column was added for it.
+- **A second read.** When none of the newest 256 rows of a chain counts, the reader looks at up to 256 rows that a key it holds may vouch for: rows that name that key, up to its seq or its time. Rows of other keys take none of that room. When 256 such rows do not verify, the read fails closed, as before. When there are fewer and none counts, no delivery of the chain is known. The log then names the chain and the keys, and `cluster_deliveries_unknown_total` counts it.
+- **Which dropped keys keep a ceiling.** Those that signed a row the default chain still holds, as before, and those that signed the newest delivery that counts, of a checkpoint or of an anchor, of any other chain. The ceiling of the second kind is 0, unless it has one above 0 already. No entry has the seq 0, so such a key vouches for no entry of the default chain. A 0 is there for its time and bounds no other ceiling of the key; since schema 26 the table keeps both, also when one key signed them. A ceiling found in place of the one to store is counted (`cluster_key_ceiling_conflicts_total`) only when it is lower. A store with no chain but the default one keeps the first kind only. When it cannot be told which key signed the newest delivery of a chain, the reload keeps every key it drops.
+- **At a start** the full check takes the stored ceilings into account, as a takeover does.
+- **Not chosen:** to keep every key that ever signed a delivery (the set only grows), and a signed ceiling for each chain (a reload would write one row for each tenant).
+
+### Update 2026-12-24: the tenants' digests in force
+
+- **A second table with rows that change.** From schema 25 on the record of the digests in force signs one digest for all tenants, and the tenants' own digests are rows of `cluster_in_force_entries`, for the newest record only ([tenancy design](../design/tenancy-enable-and-import.md), section 4.14). `cluster_in_force` stays insert-only. The runtime role may insert, change and delete the new rows, so the sentence above that it cannot change or remove a row of these tables does not hold for them. A set of rows that is not the one the record signs does not count: the reports say that the record does not verify, a takeover is refused, and the next record of the leader writes the rows again. The table is empty without tenancy.
+
 ### Facts used from memory, not verified
 
 Vendor documentation could not be reached. PR 5 to PR 10 must check:

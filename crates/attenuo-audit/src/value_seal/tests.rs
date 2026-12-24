@@ -293,8 +293,7 @@ fn with(row: &Row, column: &SealedColumn, value: &Option<Vec<u8>>) -> Row {
 }
 
 fn is_envelope(value: &Option<Vec<u8>>) -> bool {
-    let text = std::str::from_utf8(value.as_ref().unwrap()).unwrap();
-    ValueEnvelope::parse(text).is_ok()
+    std::str::from_utf8(value.as_ref().unwrap()).is_ok_and(|t| ValueEnvelope::parse(t).is_ok())
 }
 
 #[test]
@@ -750,6 +749,58 @@ fn the_read_rule_of_each_kind_of_text() {
             assert!(form(&binary).is_err(), "an envelope and a byte of no text");
         }
     }
+}
+
+/// A command that moves rows as they are stored refuses a row exactly when a reader with the
+/// tenant's keys may not read it, and names the data key of each envelope it takes: for each
+/// column of a sealed and of a clear row, with the column's sealed text, its clear one, every
+/// broken one and a `NULL` in its place.
+#[cfg(feature = "postgres")]
+#[test]
+fn a_moved_row_is_judged_as_a_reader_judges_it() {
+    let s = TestSealer::new(TENANT);
+    each_column(|t, c| {
+        let key = t.keys[0];
+        let bases = [sealed(&s, t, key, "zq"), clear(t, key, "zq")];
+        let envelope = text(&sealed(&s, table("hop_limits"), "lease-1", "zq"), "limits");
+        let mut texts: Vec<_> = bases.iter().map(|row| row[c.column].clone()).collect();
+        texts.extend(broken(&envelope).into_iter().map(|(_, bad)| some(bad)));
+        if ["issuer", "untrusted_args", "approver_subject"].contains(&c.column) {
+            texts.push(None);
+        }
+        for (base, text) in bases.iter().flat_map(|b| texts.iter().map(move |t| (b, t))) {
+            let row = with(base, c, text);
+            for values_sealed in [false, true] {
+                let what = format!("{c}: {row:?}, values sealed: {values_sealed}");
+                let read = read(Some(&s), values_sealed, t, key, &row);
+                // Any other error is of the content of a clear value.
+                let may = !matches!(read, Err(AuditError::Sealing { .. }));
+                let cell = |column: &str| row[column].as_deref();
+                let named = data_keys_of_row(t.name, cell, values_sealed);
+                assert_eq!(named.is_ok(), may, "{what}: {named:?}");
+                let Ok(named) = named else { continue };
+                let clear_hash = !values_sealed && t.name == "approvals" && !is_tag(&text_of(&row));
+                let mut want = Vec::new();
+                for column in SEALED_COLUMNS.iter().filter(|c| c.table == t.name) {
+                    let envelope = row[column.column].is_some() && is_envelope(&row[column.column]);
+                    if envelope && !(clear_hash && column.column == "arguments") {
+                        want.push((*column, "dek-1".to_owned()));
+                    }
+                }
+                assert_eq!(named, want, "{what}");
+            }
+        }
+    });
+}
+
+/// `call_hash`, or nothing for a table without one.
+#[cfg(feature = "postgres")]
+fn text_of(row: &Row) -> String {
+    row.get("call_hash")
+        .cloned()
+        .flatten()
+        .map(|b| String::from_utf8(b).unwrap())
+        .unwrap_or_default()
 }
 
 /// A clear store refuses to write what it would refuse to read, so one such value fails its

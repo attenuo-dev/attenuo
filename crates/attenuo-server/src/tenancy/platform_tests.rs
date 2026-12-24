@@ -560,6 +560,7 @@ fn a_vault_platform_key_is_pinned_and_never_made() {
         pins: Default::default(),
         platform,
         connection: Some(Box::new(connection.clone())),
+        limiter: crate::external_signer::limiter::Limiter::of(None),
     };
     let platform = TenantId::platform();
     let pinned = source(Some(pin)).vault_section(&platform).unwrap();
@@ -757,7 +758,7 @@ fn a_platform_chain_without_its_first_record_refuses_every_key() {
 }
 
 /// Run `f` and answer what it logged on this thread.
-fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
+pub(crate) fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
     #[derive(Clone, Default)]
     struct Lines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
     impl std::io::Write for Lines {
@@ -3294,6 +3295,47 @@ async fn a_record_before_which_the_keys_may_be_read_later_may_be_tried_again() {
     let keys = state.tenants().keyring()["gamma"].keys().unwrap();
     let own = || Ok(keys.checkpoint_keys.clone());
     finish_before_record(&state, &gamma(), &own, now).expect("judged under its keys");
+}
+
+/// A retire that needs the tenant's own keys to judge its import, with the keys in Vault:
+/// `503` while Vault does not serve them, or a node of it cannot serve yet, and `500` for what
+/// Vault refuses until someone changes it. Nothing is written in the chain either way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retire_says_to_try_again_only_when_vault_may_answer_later() {
+    use crate::tenancy::names_tests::{Reply, Transit};
+    let (f, state, source) = gamma_served().await;
+    prune_gamma(&state, true);
+    let file = f.root.join("tenants/gamma/tenant.toml");
+    std::fs::write(file, "enabled = false\n").unwrap();
+    drop(state);
+    let mut state = tokio::task::block_in_place(|| f.start()).unwrap();
+    let transit = Transit::start();
+    let mut pinned = f.config.clone();
+    pin_as_stored(&mut pinned, f.markers());
+    let config = transit.config(&pinned, &f.root, "gamma", &source.key_id());
+    let vault = crate::tenancy::Tenancy::from_config(&config).unwrap();
+    state.set_tenancy_for_tests(vault.unwrap());
+    let state = std::sync::Arc::new(state);
+    let rows = chain_rows(&f, "gamma");
+    let later = [503, 429, 412, 472, 473].map(|answer| (answer, 503));
+    let refused = [403, 404].map(|answer| (answer, 500));
+    for (answer, status) in later.into_iter().chain(refused) {
+        let said = Reply::Text(answer, "{}".to_owned());
+        transit.say(said.clone(), said);
+        let refused = crate::tenancy::names::retire(
+            axum::extract::State(std::sync::Arc::clone(&state)),
+            axum::extract::Path("gamma".to_owned()),
+            axum::Extension(crate::operators::AdminIdentity::legacy()),
+            crate::routes::extract::Body(axum::body::Bytes::from_static(
+                br#"{"reason": "the contract ended"}"#,
+            )),
+        )
+        .await
+        .expect_err("not judged");
+        assert_eq!(refused.stable_code(), "admin_action_not_audited");
+        assert_eq!(refused.status.as_u16(), status, "Vault answers {answer}");
+        assert_eq!(chain_rows(&f, "gamma"), rows);
+    }
 }
 
 /// A confirmed reuse of a retired name whose old chain's import cannot be read now is refused

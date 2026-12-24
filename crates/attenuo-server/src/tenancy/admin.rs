@@ -235,28 +235,36 @@ fn not_in_force(
 /// enabled tenant with no keys: its key files or its Vault key could not be used or not read
 /// in time), both as the keyring in force says once the reload is done, whoever took the keys,
 /// `complete` (whether nothing was refused and every enabled tenant has keys), the tenants now in force as
-/// `GET /admin/tenants` shows them, and `audit_id`.
+/// `GET /admin/tenants` shows them, `warnings` (that `[issuer.vault]
+/// max_signatures_per_second` is too low for the tenants that sign through it now, which are
+/// all served: `Limiter::crowded`), and `audit_id`.
 ///
 /// # Errors
 ///
-/// `500 tenants_directory_unreadable` when the directory cannot be read at all,
+/// `503 not_leader` when the node may not change anything now, or not any more once the reload
+/// has its lock ([`crate::tenancy::key_reload::may_still_change`]),
+/// `500 tenants_directory_unreadable` when the directory cannot be read at all, or not in time
+/// ([`crate::tenancy::reads`]; a tenant whose own files are late is refused, and named),
 /// `admin_action_not_audited` when the record cannot be written, and
-/// `503 cluster_in_force_unrecorded` when the digests in force cannot: nothing changes.
+/// `503 cluster_in_force_unrecorded` when the digests in force cannot: nothing of the reload
+/// comes into force. A tenant held on the way, because its import no longer agrees or cannot be
+/// read, stays held.
 pub(crate) async fn reload_tenants(
     State(state): State<Arc<AppState>>,
     Extension(who): Extension<AdminIdentity>,
 ) -> Result<Json<Value>, ApiError> {
     let tenancy = Arc::clone(tenancy(&state)?);
     let reloading = Arc::clone(&tenancy.reload).lock_owned().await;
+    // Before anything is read: a takeover may wait behind this reload.
+    crate::tenancy::key_reload::may_still_change(&state)?;
     let now = state.now();
-    let scanning = Arc::clone(&tenancy);
     // Each tenant's policies are checked with the guard in force: a tenant the guard does not
     // validate against is refused and keeps what it had (ADR-0039 section 5, rule 5). The
     // guard reload and this one hold the tenants reload's lock, so the guard does not change
     // between this check and the swap.
     let guard = state.tenants().guard();
-    let scan = state.blocking(move |_| scanning.scan(now, guard)).await;
-    let scan = scan.map_err(|why| {
+    let scan = tenancy.scan_within(&state, now, guard).await;
+    let crate::tenancy::WithinLimits { scan, late } = scan.map_err(|why| {
         tracing::error!(why = %why, "tenants reload: the tenants directory cannot be read");
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -268,13 +276,15 @@ pub(crate) async fn reload_tenants(
     })?;
     // The name guard (`crate::tenancy::names`), on the leader under this lock: each name
     // found gets its row, and a directory whose name was retired is refused, unless a
-    // current confirmation serves it again for the same party.
+    // current confirmation serves it again for the same party. The task owns the lock and
+    // hands it back when it ends: it goes on when the request is gone, and no other reload or
+    // retire runs meanwhile. An error drops the lock with the task.
     let guarded = Arc::clone(&tenancy);
     let named_by = who.clone();
-    let (mut scan, verdict) = state
+    let (mut scan, verdict, reloading) = state
         .blocking(move |s| {
             let verdict = crate::tenancy::names::at_reload(s, &guarded, &named_by, &scan, now)?;
-            Ok::<_, ApiError>((scan, verdict))
+            Ok::<_, ApiError>((scan, verdict, reloading))
         })
         .await?;
     crate::tenancy::names::refuse_in_scan(&mut scan, &verdict);
@@ -289,8 +299,11 @@ pub(crate) async fn reload_tenants(
     // not served; the directories counted before are not changed.
     crate::tenancy::refuse_unfit_dirs(scan.scan_mut(), &old, &tenancy);
     let (mut next, mut changes) = crate::tenancy::merge(&old, scan, now);
-    // Whatever refused a tenant, its policies are built again when that is mended.
-    for r in &changes.refused {
+    // Whatever refused a tenant, its policies are built again when that is mended. Only a read
+    // that was late refuses nothing in the files: none was looked at, so what is known stands,
+    // for the bytes it was made from alone.
+    let of_a_late_read = |r: &&crate::tenancy::Refused| late.get(&r.name) == Some(&r.reason);
+    for r in changes.refused.iter().filter(|r| !of_a_late_read(r)) {
         tenancy.policy_checks.forget(&r.name);
     }
     // A tenant refused for its retired name keeps nothing it had.
@@ -349,9 +362,15 @@ pub(crate) async fn reload_tenants(
     let imports_of = Arc::clone(&tenancy);
     let checking = pass.clone();
     // A tenant that has keys, which this reload leaves as they are, is checked too: one whose
-    // import no longer agrees, or cannot be read, is held.
-    let (read, imports) = state
+    // import no longer agrees, or cannot be read, is held. The task owns the lock, as the name
+    // guard's: it writes in the tenants' chains, and a retire's record is a chain's last one.
+    let (read, imports, reloading) = state
         .blocking(move |s| {
+            #[cfg(test)]
+            crate::tenancy::names::hooks::step(
+                &**s.unscoped_audit(),
+                crate::tenancy::names::hooks::IMPORTS,
+            );
             let _pass = checking.enter();
             s.leadership.may_change()?;
             let audit = &**s.unscoped_audit();
@@ -370,7 +389,7 @@ pub(crate) async fn reload_tenants(
             }
             let before = s.tenants().keyring();
             let read = imports.check_reads(audit, &before, read, unwritten);
-            Ok::<_, ApiError>((read, imports))
+            Ok::<_, ApiError>((read, imports, reloading))
         })
         .await?;
     // The record and the swap: one task on the blocking pool that owns the reload lock, as
@@ -501,6 +520,12 @@ pub(crate) async fn reload_tenants(
         "tenants reloaded"
     );
     let mut body = tenants_json(&tenancy, &tenants, None);
+    body["warnings"] = json!(state
+        .signature_limiter
+        .crowded()
+        .map(|c| c.to_string())
+        .into_iter()
+        .collect::<Vec<_>>());
     // An enabled tenant with no keys serves nothing, whatever the reload changed: the reload is
     // not complete.
     body["complete"] = json!(changes.complete() && held.is_empty() && without_keys.is_empty());

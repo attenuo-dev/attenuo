@@ -730,8 +730,7 @@ pub(crate) fn read_key(
     platform: &crate::config::Config,
     metrics: &Arc<crate::metrics::Metrics>,
 ) -> PlatformRead {
-    let config = crate::state::issuer_config(platform)
-        .map_err(|e| KeyLoadError::Signer(format!("{e:#}")))?;
+    let config = crate::state::issuer_config(platform).map_err(|e| KeyLoadError::of_signer(&e))?;
     source.read_platform(config, metrics)
 }
 
@@ -765,7 +764,15 @@ pub(crate) fn make_checked(
     metrics: &Arc<crate::metrics::Metrics>,
     others: &BTreeSet<String>,
 ) -> anyhow::Result<IssuerKeys> {
-    let made = make_key(source, platform, metrics)?;
+    judge_made(state, make_key(source, platform, metrics)?, others)
+}
+
+/// Rule 7 for the key [`make_key`] answered.
+fn judge_made(
+    state: &TenancyState,
+    made: IssuerKeys,
+    others: &BTreeSet<String>,
+) -> anyhow::Result<IssuerKeys> {
     match judge_key(state, Ok(Some(made)), others)? {
         PlatformKey::Use(k) => Ok(*k),
         PlatformKey::Make => Err(refused(
@@ -1055,7 +1062,7 @@ pub(crate) fn load_missing_key(s: &crate::state::AppState) -> Result<(), String>
         let tenancy = s
             .tenancy()
             .context("tenancy is on, but the server holds no tenancy")?;
-        let read = read_key(tenancy.key_source(), tenancy.platform(), &s.metrics);
+        let read = in_time(s, tenancy, read_key).and_then(|read| read);
         // From the check to the install, under the keyring lock, which every reload of a
         // tenant's or the platform's keys takes: none of them can put this key in force
         // elsewhere meanwhile. (The takeover's own install, `finish_step`, takes none: see
@@ -1110,7 +1117,7 @@ pub(crate) fn read_keys_again(
         may_read_again(tenancy.key_source(), when)?;
         let audit = Arc::clone(s.unscoped_audit());
         let state = require(read_state(&*audit)?, rules)?;
-        let read = read_key(tenancy.key_source(), tenancy.platform(), &s.metrics);
+        let read = in_time(s, tenancy, read_key).and_then(|read| read);
         match check_key(&state, read, &others_now(s, &*audit))? {
             PlatformKey::Use(k) => Ok(k.checkpoint_keys.clone()),
             PlatformKey::Make => anyhow::bail!("the platform key is not made yet"),
@@ -1150,6 +1157,47 @@ fn takeover_read(
     read.map(Some)
 }
 
+/// Run `on_source` ([`read_key`] or [`make_key`]) for a takeover or the full rollback check, on
+/// a thread of its own, and wait for it at most
+/// [`KEY_READ_DEADLINE`](crate::tenancy::key_reload::KEY_READ_DEADLINE): key files or a Vault
+/// that do not answer must not hold the takeover, or the thread that renews the lease, which
+/// the check runs on. What a late one gives is dropped; a key it still makes on disk is found
+/// there by the next takeover, as one made before a stop is.
+///
+/// # Errors
+///
+/// It was late, or earlier ones have not ended
+/// ([`KeySource::not_read`](crate::tenancy::keys::KeySource::not_read)): the platform key could
+/// not be read, so the takeover or the check fails and is tried again.
+fn in_time<T: Send + 'static>(
+    s: &crate::state::AppState,
+    tenancy: &Arc<crate::tenancy::Tenancy>,
+    on_source: impl FnOnce(&KeySource, &crate::config::Config, &Arc<crate::metrics::Metrics>) -> T
+        + Send
+        + 'static,
+) -> Result<T, KeyLoadError> {
+    let (from, metrics) = (Arc::clone(tenancy), Arc::clone(&s.metrics));
+    let done = s.reload_reads.within_blocking(
+        crate::reload_reads::PLATFORM_KEYS_AT_TAKEOVER,
+        crate::tenancy::key_reload::KEY_READ_DEADLINE,
+        move || {
+            #[cfg(test)]
+            {
+                let hook = from
+                    .before_key_read
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                if let Some(h) = hook {
+                    h(attenuo_core::tenant::PLATFORM);
+                }
+            }
+            on_source(from.key_source(), from.platform(), &metrics)
+        },
+    );
+    done.map_err(|late| tenancy.key_source().not_read(&TenantId::platform(), &late))
+}
+
 /// [`takeover_read`] with tenancy on: the store's state, then the platform key.
 fn takeover_key(s: &crate::state::AppState, rules: &StoreRules) -> anyhow::Result<TakeoverKey> {
     let audit = Arc::clone(s.unscoped_audit());
@@ -1159,18 +1207,14 @@ fn takeover_key(s: &crate::state::AppState, rules: &StoreRules) -> anyhow::Resul
     let tenancy = s
         .tenancy()
         .context("tenancy is on, but the server holds no tenancy")?;
-    let read = read_key(tenancy.key_source(), tenancy.platform(), &s.metrics);
+    let read = in_time(s, tenancy, read_key).and_then(|read| read);
     let others = others_now(s, &*audit);
     let keys = match check_key(&state, read, &others)? {
         PlatformKey::Use(k) => *k,
-        PlatformKey::Make => make_checked(
-            &state,
-            tenancy.key_source(),
-            tenancy.platform(),
-            &s.metrics,
-            &others,
-        )
-        .inspect_err(|_| s.platform_chain().troubles().make = true)?,
+        PlatformKey::Make => in_time(s, tenancy, make_key)
+            .unwrap_or_else(|late| Err(refused(PLATFORM_KEY_UNAVAILABLE, late)))
+            .and_then(|made| judge_made(&state, made, &others))
+            .inspect_err(|_| s.platform_chain().troubles().make = true)?,
     };
     // The tenants' keys are read again before this one is installed: held from them till then.
     s.platform_chain().set_read(kids_of(&keys));

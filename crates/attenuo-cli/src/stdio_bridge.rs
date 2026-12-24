@@ -755,6 +755,29 @@ pub(crate) struct StopSignals {
 impl StopSignals {
     /// Install the handlers now. A signal that cannot be registered is left out, as before.
     pub(crate) fn new() -> Self {
+        Self::but_for(0)
+    }
+
+    /// As [`StopSignals::new`], but a signal that this process was started to ignore stays
+    /// ignored: SIGHUP under `nohup`, SIGINT for a job that a script starts with `&`. A handler
+    /// would end what its caller wanted to go on.
+    ///
+    /// Only Linux says what a process ignores without a call that is `unsafe`. On another
+    /// system this is [`StopSignals::new`].
+    pub(crate) fn unless_ignored() -> Self {
+        #[cfg(target_os = "linux")]
+        let ignored = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| ignored_signals(&status))
+            .unwrap_or(0);
+        #[cfg(not(target_os = "linux"))]
+        let ignored = 0;
+        Self::but_for(ignored)
+    }
+
+    /// Install a handler for each stop signal that is not in `ignored`, where signal `n` is the
+    /// bit `n - 1`.
+    fn but_for(ignored: u64) -> Self {
         #[cfg(unix)]
         {
             use tokio::signal::unix::{signal, SignalKind};
@@ -764,11 +787,17 @@ impl StopSignals {
                 SignalKind::hangup(),
                 SignalKind::quit(),
             ]
-            .map(|kind| signal(kind).ok());
+            .map(|kind| {
+                let bit = 1 << (kind.as_raw_value() - 1);
+                (ignored & bit == 0).then(|| signal(kind).ok()).flatten()
+            });
             Self { streams }
         }
         #[cfg(not(unix))]
-        Self {}
+        {
+            let _ = ignored;
+            Self {}
+        }
     }
 
     /// Resolve when one of the signals has arrived (also one that arrived before this call).
@@ -796,6 +825,13 @@ impl StopSignals {
             let _ = tokio::signal::ctrl_c().await;
         }
     }
+}
+
+/// The signals that a process ignores, by the text of its `/proc/<pid>/status`.
+#[cfg(target_os = "linux")]
+fn ignored_signals(status: &str) -> Option<u64> {
+    let mask = status.lines().find_map(|l| l.strip_prefix("SigIgn:"))?;
+    u64::from_str_radix(mask.trim(), 16).ok()
 }
 
 /// Resolve on SIGINT, SIGTERM, SIGHUP or SIGQUIT, registering the handlers on the first poll.

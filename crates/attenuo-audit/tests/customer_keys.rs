@@ -468,3 +468,86 @@ fn a_cursor_holds_one_blind_key() {
     })
     .unwrap();
 }
+
+/// A key row of `t`, of the stored form.
+fn key_row_sql(t: &str) -> String {
+    format!(
+        "INSERT INTO encryption_keys (tenant, dek_id, purpose, kek_backend, kek_ref, kek_version, \
+         wrapped, commitment, state, created_at) VALUES ('{t}', 'd1', 'dek', 'file', 'kek', 1, \
+         randomblob(60), '{}', 'active', '2026-12-10T00:00:00Z')",
+        "c".repeat(64)
+    )
+}
+
+/// A row in any of the three key tables says that a store is, or was, encrypted, and whose
+/// row it is. A new store, a store just migrated from a version before the tables, and one
+/// with clear records in every chain have none, whatever `min_reader_version` says.
+#[test]
+fn a_store_says_whether_anything_in_it_was_sealed() {
+    let log = SqliteAudit::open_in_memory().unwrap();
+    assert_eq!(log.encryption_row().unwrap(), None);
+    log.append(record(1)).unwrap();
+    log.chain_append(&tenant("acme"), record(2), ChainOptions::default())
+        .unwrap();
+    log.with_connection(|c| {
+        c.execute_batch("UPDATE audit_meta SET value = '3' WHERE key = 'min_reader_version'")?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(log.encryption_row().unwrap(), None);
+
+    let state = |t: &str| format!("INSERT INTO encryption_state VALUES ('{t}', NULL)");
+    let forget = |t: &str| format!("INSERT INTO encryption_forget VALUES ('{t}', 1)");
+    for (table, sql) in [
+        ("encryption_keys", key_row_sql("zeta")),
+        ("encryption_state", state("zeta")),
+        ("encryption_forget", forget("zeta")),
+    ] {
+        let log = SqliteAudit::open_in_memory().unwrap();
+        log.with_connection(|c| Ok(c.execute_batch(&sql)?)).unwrap();
+        let found = log.encryption_row().unwrap().expect(table);
+        assert_eq!((found.table, &*found.tenant), (table, "zeta"));
+        // Of several, the first by name.
+        let first = sql.replace("zeta", "default");
+        log.with_connection(|c| Ok(c.execute_batch(&first)?))
+            .unwrap();
+        assert_eq!(log.encryption_row().unwrap().unwrap().tenant, "default");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.sqlite");
+    drop(SqliteAudit::open(&path).unwrap());
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(attenuo_audit::sqlite::undo_customer_keys_sql())
+        .unwrap();
+    conn.pragma_update(None, "user_version", 20).unwrap();
+    drop(conn);
+    let log = SqliteAudit::open(&path).unwrap();
+    assert_eq!(log.schema().migrated_from, Some(20));
+    assert_eq!(log.encryption_row().unwrap(), None);
+}
+
+/// The first table of the console's accounts and groups that has a row.
+#[test]
+fn a_store_says_whether_it_holds_console_accounts() {
+    let account = "INSERT INTO console_accounts (id, issuer, external_id, user_name, \
+        user_name_key, state, created_at, updated_at) \
+        VALUES ('a', 'https://idp.example', 'x', 'amy', 'amy', 'active', 1, 1)";
+    let group = "INSERT INTO console_groups (id, issuer, display_name, display_name_key, \
+        created_at, updated_at) VALUES ('g', 'https://idp.example', 'ops', 'ops', 1, 1)";
+    let member = "INSERT INTO console_group_members (group_id, account_id) VALUES ('g', 'a')";
+    for (table, sql) in [
+        ("console_accounts", account),
+        ("console_groups", group),
+        ("console_group_members", member),
+    ] {
+        let log = SqliteAudit::open_in_memory().unwrap();
+        assert_eq!(log.console_account_rows().unwrap(), None);
+        log.with_connection(|c| {
+            c.execute_batch("PRAGMA foreign_keys = OFF")?;
+            Ok(c.execute_batch(sql)?)
+        })
+        .unwrap();
+        assert_eq!(log.console_account_rows().unwrap(), Some(table));
+    }
+}

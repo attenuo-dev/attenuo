@@ -53,6 +53,22 @@ pub(super) fn utc_text(at: OffsetDateTime) -> Result<String, AuditError> {
     fmt_time(at.to_offset(time::UtcOffset::UTC))
 }
 
+/// The key rows of `tenant`, in the order of [`sort_rows`].
+pub(super) fn rows_in(tx: &mut Tx<'_>, tenant: &TenantId) -> Result<Vec<KeyRow>, AuditError> {
+    let mut rows = tx
+        .query(
+            "SELECT dek_id, purpose, kek_backend, kek_ref, kek_version, wrapped, commitment, \
+             state, claimed_by, claimed_epoch, created_at, retired_at FROM encryption_keys \
+             WHERE tenant = $1",
+            &[&tenant.as_str()],
+        )?
+        .iter()
+        .map(read_row)
+        .collect::<Result<Vec<_>, _>>()?;
+    sort_rows(&mut rows);
+    Ok(rows)
+}
+
 impl KeyRowsIn for PostgresLeaseStore {
     fn insert_key_row(&self, tenant: &TenantId, row: &KeyRow) -> Result<bool, AuditError> {
         row.check()?;
@@ -106,20 +122,7 @@ impl KeyRowsIn for PostgresLeaseStore {
     }
 
     fn key_rows(&self, tenant: &TenantId) -> Result<Vec<KeyRow>, AuditError> {
-        let t = tenant.as_str();
-        let mut rows = self.tenant_snapshot(tenant, |tx| {
-            tx.query(
-                "SELECT dek_id, purpose, kek_backend, kek_ref, kek_version, wrapped, commitment, \
-                 state, claimed_by, claimed_epoch, created_at, retired_at FROM encryption_keys \
-                 WHERE tenant = $1",
-                &[&t],
-            )?
-            .iter()
-            .map(read_row)
-            .collect::<Result<Vec<_>, _>>()
-        })?;
-        sort_rows(&mut rows);
-        Ok(rows)
+        self.tenant_snapshot(tenant, |tx| rows_in(tx, tenant))
     }
 
     fn activate_spare(

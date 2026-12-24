@@ -6,8 +6,8 @@ use std::sync::{Arc, Barrier};
 use attenuo_audit::record_seal::testing::{unavailable, TestRecordSealing};
 use attenuo_audit::record_seal::ChainKeyRecords;
 use attenuo_audit::sealed_log::{
-    header_only_denial, header_only_revocation, DEK_CREATED_TOOL, INDEX_KEY_CREATED_TOOL,
-    KEY_UNAVAILABLE_REASON,
+    header_only_denial, header_only_revocation, key_record, DEK_CREATED_TOOL,
+    INDEX_KEY_CREATED_TOOL, KEY_STATE_TOOLS, KEY_UNAVAILABLE_REASON,
 };
 use attenuo_audit::{
     AuditChainsIn, AuditEntry, AuditError, AuditLog, ChainOptions, KeyRowsIn, SealingFault,
@@ -416,6 +416,53 @@ where
         .key_records(&globex(), DEK_CREATED_TOOL)
         .unwrap()
         .is_empty());
+}
+
+/// The records about an outage are written while no key can be had, as they were given, and the
+/// chain verifies and goes on. They vouch for no key: the key records of the chain are the same
+/// after them, also when one names a commitment of its own, and none is taken for the other.
+pub fn an_outage_is_recorded_in_the_clear<L>(s: &Sealed<L>)
+where
+    L: AuditLog + AuditChainsIn + ChainKeyRecords + 'static,
+{
+    for t in encrypted() {
+        let sealer = s.sealing.sealer(&t);
+        s.append(&t, record(0), PLAIN).unwrap();
+        let read = |tool| s.log.key_records(&t, tool).unwrap();
+        let known = [read(DEK_CREATED_TOOL), read(INDEX_KEY_CREATED_TOOL)];
+        let newest = known[0].last().unwrap().encryption.clone().unwrap();
+        let by = "urn:attenuo:admin:key-ring";
+        sealer.go_down(Some(SealingFault::Unavailable));
+        for (i, tool) in KEY_STATE_TOOLS.into_iter().enumerate() {
+            let r = key_record(tool, newest.clone(), by, record(10 + i).id, t0());
+            // No record of a key taken into use, and the record of one is none of these.
+            let e = s.log.append_key_record(&t, r.clone()).unwrap_err();
+            assert!(matches!(e, AuditError::Storage(_)), "{e:?}");
+            let e = s.log.append_key_state(&t, r.clone()).unwrap();
+            assert_eq!(e.record, stamped(&t, r.clone()));
+            assert!(!e.is_sealed() && !e.is_header_only());
+            assert!(s.log.key_records(&t, tool).is_err(), "{tool}");
+            // With any other member it is no such record.
+            let mut more = r.clone();
+            (more.id, more.session_id) = (record(20 + i).id, Some("s".into()));
+            assert!(s.log.append_key_state(&t, more.clone()).is_err());
+            assert!(s.append(&t, more, PLAIN).unwrap_err().is_key_unusable());
+        }
+        let of_a_key = known[0].last().unwrap().clone();
+        assert!(s.log.append_key_state(&t, of_a_key).is_err());
+        // One that names another commitment for the key.
+        let mut other = newest.clone();
+        other.commitment = "cd".repeat(32);
+        let r = key_record(KEY_STATE_TOOLS[2], other, by, record(30).id, t0());
+        s.log.append_key_state(&t, r).unwrap();
+        assert_eq!(
+            [read(DEK_CREATED_TOOL), read(INDEX_KEY_CREATED_TOOL)],
+            known
+        );
+        sealer.go_down(None);
+        assert!(s.append(&t, record(1), PLAIN).unwrap().is_sealed());
+        s.verifies(&t);
+    }
 }
 
 /// A commit that fails: `refused` arms one the store takes back, `answer_lost` one that goes

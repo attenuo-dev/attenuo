@@ -512,6 +512,15 @@ pub(crate) struct BundleSource {
     pub(crate) inner: Arc<Inner>,
 }
 
+impl BundleSource {
+    /// [`crate::client_spiffe_endpoint::Endpoint::set_aside_stale_state`] of this source.
+    pub(crate) fn set_aside_stale_state(&self) {
+        if let Some(ep) = &self.inner.endpoint {
+            ep.set_aside_stale_state(&self.inner.key, &self.inner.trust_domain);
+        }
+    }
+}
+
 impl std::fmt::Debug for BundleSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BundleSource")
@@ -1030,6 +1039,8 @@ pub(crate) struct Sources {
     /// The `[[actor_trust]]` bundle URLs (normalised) and their trust domains: a URL that one
     /// of them reads for a trust domain is that trust domain's here too.
     actor_trust: Vec<(String, String)>,
+    /// Whether making a source logs nothing ([`quietly`](Self::quietly)).
+    quiet: bool,
 }
 
 impl Sources {
@@ -1044,7 +1055,14 @@ impl Sources {
             clock,
             metrics,
             actor_trust,
+            quiet: false,
         }
+    }
+
+    /// These sources, which log nothing as they are made when `quiet`.
+    pub(crate) fn quietly(mut self, quiet: bool) -> Self {
+        self.quiet = quiet;
+        self
     }
 
     /// The source of `url` for `trust_domain`, whose endpoint is checked by `profile`: the
@@ -1187,6 +1205,7 @@ impl Sources {
                     &key,
                     trust_domain,
                     self.clock.now_utc().unix_timestamp(),
+                    self.quiet,
                 )?;
                 let client = crate::client_spiffe_endpoint::client(
                     set.id,

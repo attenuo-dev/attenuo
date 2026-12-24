@@ -17,17 +17,23 @@
 //!   the signature verifies under a key its own keys file lists. Whoever holds the runtime
 //!   credential can insert a row that does not verify, which stops takeovers (fail closed),
 //!   but cannot make one that verifies.
+//! - The entries of the newest record ([`InForceDigests::entries`]) are rows of their own
+//!   (`cluster_in_force_entries`), written in the record's transaction. The runtime role may
+//!   change them, and the text the record signs holds one digest over all of them. This module
+//!   writes and reads both; whoever uses them compares that digest with the rows read.
 //! - A key ceiling ([`KeyCeiling`]) is inserted once per chain, key and signer, never changed,
 //!   and capped at the head of its chain by a trigger. It counts only when it is signed by
 //!   another key the reader's keys file lists, and names a key the file does not list whose
-//!   `kid` is the digest of the public key in the row. A row of the default chain (`chain`
-//!   NULL) is signed under [`KEY_CEILING_CONTEXT`] over its version 1 bytes; a row of a
-//!   tenant's chain or of the platform chain (schema 20) under [`KEY_CEILING_V2_CONTEXT`] over
-//!   bytes that name the chain ([`KeyCeiling::signing_payload_in`]), and counts only for the
-//!   chain it names, read with the keys of that chain. So a row cannot be moved from one chain
-//!   to another, or between the default chain and another, and still verify.
+//!   `kid` is the digest of the public key in the row. When it was recorded says when the key
+//!   was dropped, and for that alone a row signed by a dropped key counts too ([`drops`]). A
+//!   row of the default chain (`chain` NULL) is signed under [`KEY_CEILING_CONTEXT`] over its
+//!   version 1 bytes; a row of a tenant's chain or of the platform chain (schema 20) under
+//!   [`KEY_CEILING_V2_CONTEXT`] over bytes that name the chain
+//!   ([`KeyCeiling::signing_payload_in`]), and counts only for the chain it names, read with
+//!   the keys of that chain. So a row cannot be moved from one chain to another, or between the
+//!   default chain and another, and still verify.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use attenuo_token::DetachedSigner;
 
@@ -60,6 +66,19 @@ const CEILING_ROWS_MAX: i64 = 4096;
 /// The most characters the store takes for the digests of one record of the digests in force
 /// ([`ClusterStore::record_in_force`]): the bound of the trigger on `cluster_in_force`.
 pub const IN_FORCE_DIGESTS_MAX: usize = 4096;
+
+/// The most entries a record of the digests in force may have ([`InForceDigests::entries`]). A
+/// read stops one row past it, and the entries then count for nothing.
+pub const IN_FORCE_ENTRIES_MAX: usize = 65_536;
+
+/// The most entries one statement adds or changes, so that the time a statement may take
+/// (`statement_timeout_ms`) is not the time for all of them. The rows that go are deleted by one
+/// statement, however many they are.
+const IN_FORCE_ENTRIES_AT_ONCE: usize = 8_192;
+
+/// The most characters of an entry's name and of its digest: the checks of
+/// `cluster_in_force_entries`.
+const IN_FORCE_ENTRY_CHARS: usize = 64;
 
 /// Node rows a listing returns, newest report first.
 const NODE_ROWS_MAX: i64 = 64;
@@ -153,10 +172,65 @@ pub struct InForceRecord {
     pub signature: String,
     /// When it was recorded, by the database's clock (none before it is stored).
     pub recorded_at: Option<String>,
+    /// The rows of `cluster_in_force_entries`, name to digest, as they were in the same
+    /// snapshot; `None` when there were more than [`IN_FORCE_ENTRIES_MAX`]. The signature does
+    /// not cover them: only `digests` can say whether they are the ones recorded.
+    pub entries: Option<BTreeMap<String, String>>,
+}
+
+/// What [`ClusterStore::record_in_force`] records: the text the record signs, and the entries
+/// that go in rows of their own.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InForceDigests {
+    /// The text the record holds and signs, at most [`IN_FORCE_DIGESTS_MAX`] characters.
+    pub signed: String,
+    /// The entries, name to digest, at most [`IN_FORCE_ENTRIES_MAX`]: they take the place of
+    /// those of the record before.
+    pub entries: BTreeMap<String, String>,
+}
+
+impl InForceDigests {
+    /// Digests with no entries.
+    pub fn of_text(signed: impl Into<String>) -> Self {
+        Self {
+            signed: signed.into(),
+            entries: BTreeMap::new(),
+        }
+    }
+
+    /// Why the store takes these digests at no time, whatever its state.
+    ///
+    /// # Errors
+    ///
+    /// As text: too many characters or entries, or an entry that is too long or empty.
+    pub fn check_size(&self) -> Result<(), String> {
+        let chars = self.signed.chars().count();
+        if chars > IN_FORCE_DIGESTS_MAX {
+            return Err(format!(
+                "the record of the digests in force would be {chars} characters long, and the \
+                 store takes at most {IN_FORCE_DIGESTS_MAX}"
+            ));
+        }
+        let entries = self.entries.len();
+        if entries > IN_FORCE_ENTRIES_MAX {
+            return Err(format!(
+                "the digests in force would have {entries} entries, and the store takes at most \
+                 {IN_FORCE_ENTRIES_MAX}: there are too many tenants for it"
+            ));
+        }
+        let fits = |text: &String| (1..=IN_FORCE_ENTRY_CHARS).contains(&text.chars().count());
+        match self.entries.iter().find(|(n, d)| !fits(n) || !fits(d)) {
+            None => Ok(()),
+            Some((name, _)) => Err(format!(
+                "the name and the digest of an entry of the digests in force have 1 to \
+                 {IN_FORCE_ENTRY_CHARS} characters, and those of `{name:.64}` do not"
+            )),
+        }
+    }
 }
 
 impl InForceRecord {
-    /// The bytes the signature covers: every field but the signature and the time.
+    /// The bytes the signature covers: every field but the signature, the time and the entries.
     pub fn signing_payload(&self) -> Vec<u8> {
         format!(
             "attenuo cluster in force\nepoch {}\nseq {}\nnode {}\nkid {}\ndigests {}",
@@ -165,7 +239,9 @@ impl InForceRecord {
         .into_bytes()
     }
 
-    /// `Ok` when the signature verifies under the key of `keys` the record names.
+    /// `Ok` when the signature verifies under the key of `keys` the record names. It is the
+    /// signature of [`digests`](Self::digests), not of [`entries`](Self::entries): whoever reads
+    /// those compares them with the digest that the text has of them.
     ///
     /// # Errors
     ///
@@ -272,11 +348,19 @@ impl KeyCeiling {
         if keys.contains(&self.kid) {
             return Err("the keys file lists the key: it is trusted for every seq".into());
         }
-        if self.signer_kid == self.kid {
-            return Err("signed by the key it bounds".into());
-        }
         if keys.is_source(&self.signer_kid) {
             return Err("signed by a source store's key".into());
+        }
+        self.names_its_key()?;
+        let (context, payload) = self.signed_bytes();
+        keys.verify_by(&self.signer_kid, context, &payload, &self.signature)
+    }
+
+    /// `Ok` when the row's public key is the one its `kid` is the digest of (and not a weak
+    /// one), and another key signed it.
+    fn names_its_key(&self) -> Result<(), String> {
+        if self.signer_kid == self.kid {
+            return Err("signed by the key it bounds".into());
         }
         let Ok(raw) = <[u8; 32]>::try_from(self.public_key.as_slice()) else {
             return Err("the public key is not 32 bytes".into());
@@ -287,8 +371,14 @@ impl KeyCeiling {
         if attenuo_token::Issuer::public_key_id(raw) != self.kid {
             return Err("the kid is not the digest of the public key".into());
         }
+        Ok(())
+    }
+
+    /// Whether `public_key`, the signer's, verifies the row, and the row names its own key.
+    fn signed_by(&self, public_key: &[u8]) -> bool {
         let (context, payload) = self.signed_bytes();
-        keys.verify_by(&self.signer_kid, context, &payload, &self.signature)
+        self.names_its_key().is_ok()
+            && attenuo_token::verify_detached(public_key, context, &payload, &self.signature)
     }
 }
 
@@ -350,8 +440,11 @@ fn ceiling_of(row: &tokio_postgres::Row) -> Result<KeyCeiling, AuditError> {
 
 /// Every stored key ceiling of the default chain that counts for a reader whose keys file
 /// lists `keys` ([`KeyCeiling::verify`]), as `kid` to (public key, ceiling): the lowest ceiling
-/// of the rows of one key that verify. Rows that do not verify are passed over (a key with
-/// none is not trusted at all); rows of other chains are not read.
+/// of the rows of one key that verify. A ceiling of 0 is of a key that had signed no row the
+/// chain held when it was dropped, and is there for the time of the drop: it counts only when
+/// the key has no other, so a key that was listed again, signed the chain and was dropped again
+/// has the ceiling of that. Rows that do not verify are passed over (a key with none is not
+/// trusted at all); rows of other chains are not read.
 ///
 /// # Errors
 ///
@@ -364,12 +457,115 @@ pub(super) fn verified_ceilings(
         concat!(
             "SELECT ",
             ceiling_columns!(),
-            " FROM audit_key_ceilings WHERE chain IS NULL ORDER BY kid, signer_kid LIMIT $1"
+            " FROM audit_key_ceilings WHERE chain IS NULL ORDER BY kid, signer_kid, ceiling DESC LIMIT $1"
         ),
         &[&CEILING_ROWS_MAX],
     )?;
     full_read(&rows, None);
     lowest_verified(&rows, None, keys)
+}
+
+/// The keys the default chain's keys dropped, by the stored ceilings of that chain ([`drops`]).
+#[derive(Debug, Default)]
+pub(super) struct Drops {
+    /// When the database recorded the drop of each key, in microseconds since 1970: the
+    /// earliest of its rows that count.
+    pub(super) at: BTreeMap<String, i64>,
+    /// The keys with rows that count and no time all the same: an earlier row of the key names a
+    /// signer that is not known, so it may have been dropped before the time the others give.
+    pub(super) untimed: BTreeSet<String>,
+    /// The keys that signed those rows, for each key.
+    pub(super) signed_by: BTreeMap<String, BTreeSet<String>>,
+    /// The read was full: there may be rows it lacks, so it says nothing of any key.
+    pub(super) full: bool,
+}
+
+/// When each key that the keys of the default chain dropped was dropped, by the stored
+/// ceilings of that chain. `keys` are the ones trusted for every row; a key that `listed` names
+/// has no time.
+///
+/// A row counts when one of `keys` signed it, or a dropped key with a row that counts. The
+/// second kind is needed for the time: a keys reload that drops the signer of a row stores the
+/// ceiling again under the new signer, with the time of that reload, and by that row alone the
+/// key would look dropped later than it was. A dropped key can only add a row, and a row can
+/// only make a time earlier, so fewer deliveries count, never more.
+///
+/// A row whose signer is not known cannot be checked: the signer may have been dropped with no
+/// ceiling of its own, as by a restart. When such a row is earlier than the time the others
+/// give, the key has no time ([`Drops::untimed`]), which is logged.
+///
+/// A read of [`CEILING_ROWS_MAX`] rows may lack the earliest one of a key, so it gives no time
+/// of any key ([`Drops::full`]).
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn drops(
+    tx: &mut Tx<'_>,
+    keys: &CheckpointKeys,
+    listed: impl Fn(&str) -> bool,
+) -> Result<Drops, AuditError> {
+    let rows = tx.query(
+        concat!(
+            "SELECT ",
+            ceiling_columns!(),
+            ", (extract(epoch FROM recorded_at) * 1000000)::bigint \
+             FROM audit_key_ceilings WHERE chain IS NULL ORDER BY kid, signer_kid, ceiling DESC LIMIT $1"
+        ),
+        &[&CEILING_ROWS_MAX],
+    )?;
+    let mut out = Drops::default();
+    if i64::try_from(rows.len()).is_ok_and(|n| n >= CEILING_ROWS_MAX) {
+        full_read(&rows, None);
+        out.full = true;
+        return Ok(out);
+    }
+    let mut left = rows
+        .iter()
+        .map(|r| Ok((ceiling_of(r)?, get::<i64>(r, 7)?)))
+        .collect::<Result<Vec<_>, AuditError>>()?;
+    left.retain(|(c, _)| !listed(&c.kid));
+    let mut signers: BTreeMap<String, Vec<u8>> = keys
+        .entries()
+        .map(|(kid, key)| (kid.to_owned(), key.to_vec()))
+        .collect();
+    while !signers.is_empty() {
+        let mut found = BTreeMap::new();
+        left.retain(|(c, at)| {
+            let Some(key) = signers.get(&c.signer_kid) else {
+                return true;
+            };
+            if c.signed_by(key) {
+                if !out.at.contains_key(&c.kid) {
+                    found.insert(c.kid.clone(), c.public_key.clone());
+                }
+                let first = out.at.entry(c.kid.clone()).or_insert(*at);
+                *first = (*first).min(*at);
+                out.signed_by
+                    .entry(c.kid.clone())
+                    .or_default()
+                    .insert(c.signer_kid.clone());
+            }
+            false
+        });
+        signers = found;
+    }
+    // What is left names a signer that is not known.
+    left.retain(|(c, at)| c.names_its_key().is_ok() && out.at.get(&c.kid).is_some_and(|t| at < t));
+    for (c, _) in left {
+        out.at.remove(&c.kid);
+        if out.untimed.insert(c.kid.clone()) {
+            tracing::warn!(
+                key = %c.kid,
+                signer = %c.signer_kid,
+                "a stored ceiling of a dropped audit key names a signer this node does not know, \
+                 and it is earlier than the ones that verify: when the key was dropped cannot be \
+                 told, so no delivery it signed counts on the chains of tenants and on the \
+                 platform chain. The Postgres durability guide says what to do"
+            );
+        }
+    }
+    Ok(out)
 }
 
 /// [`verified_ceilings`] for the chain of `chain` (a tenant's chain or the platform chain):
@@ -414,7 +610,7 @@ fn full_read(rows: &[tokio_postgres::Row], chain: Option<&str>) {
 }
 
 /// The rows of `rows` that verify as rows of `chain` under `keys`, as `kid` to (public key,
-/// lowest ceiling).
+/// lowest ceiling); on the default chain 0 only when there is no other.
 fn lowest_verified(
     rows: &[tokio_postgres::Row],
     chain: Option<&str>,
@@ -428,7 +624,12 @@ fn lowest_verified(
         }
         match out.get_mut(&c.kid) {
             // Rows of one kid all carry the key the kid is the digest of.
-            Some((_, ceiling)) => *ceiling = (*ceiling).min(c.ceiling),
+            Some((_, ceiling)) => {
+                *ceiling = match (chain, *ceiling, c.ceiling) {
+                    (None, 0, other) | (None, other, 0) => other,
+                    (_, one, other) => one.min(other),
+                }
+            }
             None => {
                 out.insert(c.kid, (c.public_key, c.ceiling));
             }
@@ -480,7 +681,7 @@ impl ClusterStore {
             .map_err(|_| AuditError::Storage("could not generate a node nonce".into()))?;
         let mut config = config.clone();
         config.pool_size = config.pool_size.clamp(1, 2);
-        let store = PostgresLeaseStore::open(&config, fence)?;
+        let store = PostgresLeaseStore::open_for_key_rows(&config, fence)?;
         let budget_keys = store.cached_budget_keys().map(str::to_owned);
         Ok(Self {
             store,
@@ -573,6 +774,22 @@ impl ClusterStore {
             AuditError::Storage("the cluster tables have no audit log for change units".into())
         })?;
         Ok(ClusterChange::new_in(audit, &self.node_id, tenant))
+    }
+
+    /// The row of the name `tenant` after a retire whose commit gave no answer
+    /// ([`ClusterChange::retire_name`]): its state and the id of the record that retired it,
+    /// `None` with no row. The read locks the row, so it waits for the transaction of the
+    /// retire to end when that one is still open.
+    ///
+    /// # Errors
+    ///
+    /// The wait for the row reached the lock timeout: the outcome is still open. The fence's
+    /// refusals; a store fault.
+    pub fn name_settled(
+        &self,
+        tenant: &attenuo_core::TenantId,
+    ) -> Result<Option<(crate::NameState, Option<String>)>, AuditError> {
+        super::names::settled(&self.store, tenant)
     }
 
     /// The takeover's schema and record-format gates (ADR-0037 sections 2 and 9; plan PR
@@ -696,7 +913,8 @@ impl ClusterStore {
     }
 
     /// The newest record of the digests in force (the highest epoch, then seq), whether or
-    /// not it verifies; `None` when none was ever recorded. A plain read.
+    /// not it verifies, with the rows of its entries, both in one snapshot; `None` when none was
+    /// ever recorded. A plain read.
     ///
     /// # Errors
     ///
@@ -712,6 +930,7 @@ impl ClusterStore {
                 &[],
             )?
             .map(|r| {
+                let entries = in_force_entries(tx)?;
                 Ok(InForceRecord {
                     epoch: u64::try_from(get::<i64>(&r, 0)?).unwrap_or(0),
                     seq: u64::try_from(get::<i64>(&r, 1)?).unwrap_or(0),
@@ -720,6 +939,7 @@ impl ClusterStore {
                     kid: get(&r, 4)?,
                     signature: get(&r, 5)?,
                     recorded_at: get(&r, 6)?,
+                    entries,
                 })
             })
             .transpose()
@@ -733,12 +953,13 @@ impl ClusterStore {
     ///
     /// # Errors
     ///
-    /// [`AuditError::LeaderFenced`] when the node does not act at `epoch`; digests longer than
-    /// [`IN_FORCE_DIGESTS_MAX`]; a signer that gave no signature; a store fault.
+    /// [`AuditError::LeaderFenced`] when the node does not act at `epoch`; digests that are too
+    /// large ([`InForceDigests::check_size`], asked before the signer); a signer that gave no
+    /// signature; a store fault.
     pub fn record_in_force(
         &self,
         epoch: u64,
-        digests: &str,
+        digests: &InForceDigests,
         signer: &DetachedSigner,
     ) -> Result<InForceRecord, AuditError> {
         let e = big(epoch, "epoch")?;
@@ -768,8 +989,8 @@ impl ClusterStore {
                 concat!(
                     "SELECT ",
                     ceiling_columns!(),
-                    " FROM audit_key_ceilings WHERE chain IS NULL ORDER BY kid, signer_kid \
-                     LIMIT $1"
+                    " FROM audit_key_ceilings WHERE chain IS NULL ORDER BY kid, signer_kid, \
+                     ceiling DESC LIMIT $1"
                 ),
                 &[&CEILING_ROWS_MAX],
             )?
@@ -810,14 +1031,15 @@ impl ClusterStore {
     }
 
     /// Store `ceiling` for the dropped key `kid` (raw public key `public_key`), signed by
-    /// `signer`, unless a row of that key and signer is there already. A fenced write: only
-    /// the leader stores a ceiling.
+    /// `signer`, unless a row of that key and signer is there already. One above 0 is stored
+    /// beside a row of 0, which only says when the key was dropped. A fenced write: only the
+    /// leader stores a ceiling.
     ///
     /// # Errors
     ///
     /// [`AuditError::LeaderFenced`] when the node does not lead; a signer that gave no
-    /// signature; [`AuditError::Storage`] for a row of that key and signer there already that
-    /// the signer did not make; a store fault.
+    /// signature; [`AuditError::Storage`] for a row that has its place, that the signer did not
+    /// make and that has none beside it that verifies; a store fault.
     pub fn record_key_ceiling(
         &self,
         kid: &str,
@@ -878,24 +1100,19 @@ pub(super) fn signed_in_force(
     epoch: u64,
     seq: i64,
     node_id: &str,
-    digests: &str,
+    digests: &InForceDigests,
     signer: &DetachedSigner,
 ) -> Result<InForceRecord, AuditError> {
-    let chars = digests.chars().count();
-    if chars > IN_FORCE_DIGESTS_MAX {
-        return Err(AuditError::Storage(format!(
-            "the record of the digests in force would be {chars} characters long, and the store \
-             takes at most {IN_FORCE_DIGESTS_MAX}: there are too many tenants for it"
-        )));
-    }
+    digests.check_size().map_err(AuditError::Storage)?;
     let mut record = InForceRecord {
         epoch,
         seq: u64::try_from(seq).unwrap_or(0),
         node_id: node_id.to_owned(),
-        digests: digests.to_owned(),
+        digests: digests.signed.clone(),
         kid: signer.kid(),
         signature: String::new(),
         recorded_at: None,
+        entries: Some(digests.entries.clone()),
     };
     record.signature = signer
         .sign(IN_FORCE_CONTEXT, &record.signing_payload())
@@ -903,8 +1120,59 @@ pub(super) fn signed_in_force(
     Ok(record)
 }
 
-/// Insert `record` at `epoch` (`e`) on `tx`, a write made only at that epoch: its time, or
-/// `None` when its seq was taken.
+/// The rows of `cluster_in_force_entries` as `tx` sees them; `None` when there are more than
+/// [`IN_FORCE_ENTRIES_MAX`].
+fn in_force_entries(tx: &mut Tx<'_>) -> Result<Option<BTreeMap<String, String>>, AuditError> {
+    let past = i64::try_from(IN_FORCE_ENTRIES_MAX).unwrap_or(i64::MAX - 1) + 1;
+    let rows = tx.query(
+        "SELECT name, digest FROM cluster_in_force_entries ORDER BY name LIMIT $1",
+        &[&past],
+    )?;
+    if rows.len() > IN_FORCE_ENTRIES_MAX {
+        return Ok(None);
+    }
+    rows.iter()
+        .map(|r| Ok((get(r, 0)?, get(r, 1)?)))
+        .collect::<Result<_, AuditError>>()
+        .map(Some)
+}
+
+/// Make the rows of `cluster_in_force_entries` those of `record`, just inserted on `tx`: a row
+/// it does not name goes, and only a row that is missing or differs is written. The rows are
+/// compared as they are, so one that was changed by hand is put right.
+fn put_in_force_entries(
+    tx: &mut Tx<'_>,
+    e: i64,
+    seq: i64,
+    entries: &BTreeMap<String, String>,
+) -> Result<(), AuditError> {
+    let names: Vec<&str> = entries.keys().map(String::as_str).collect();
+    let digests: Vec<&str> = entries.values().map(String::as_str).collect();
+    tx.execute(
+        "DELETE FROM cluster_in_force_entries old WHERE NOT EXISTS \
+         (SELECT 1 FROM unnest($1::text[]) AS now (name) WHERE now.name = old.name)",
+        &[&names],
+    )?;
+    for (names, digests) in names
+        .chunks(IN_FORCE_ENTRIES_AT_ONCE)
+        .zip(digests.chunks(IN_FORCE_ENTRIES_AT_ONCE))
+    {
+        tx.execute(
+            "INSERT INTO cluster_in_force_entries AS old (name, digest, epoch, seq) \
+             SELECT now.name, now.digest, $3, $4 \
+             FROM unnest($1::text[], $2::text[]) AS now (name, digest) \
+             LEFT JOIN cluster_in_force_entries here ON here.name = now.name \
+             WHERE here.digest IS DISTINCT FROM now.digest \
+             ON CONFLICT (name) DO UPDATE \
+             SET digest = EXCLUDED.digest, epoch = EXCLUDED.epoch, seq = EXCLUDED.seq",
+            &[&names, &digests, &e, &seq],
+        )?;
+    }
+    Ok(())
+}
+
+/// Insert `record` at `epoch` (`e`) on `tx`, a write made only at that epoch, and make the rows
+/// of the entries its own: its time, or `None`, with nothing written, when its seq was taken.
 pub(super) fn insert_in_force(
     tx: &mut Tx<'_>,
     e: i64,
@@ -916,25 +1184,33 @@ pub(super) fn insert_in_force(
         });
     }
     let seq = big(record.seq, "seq")?;
-    tx.query_opt(
-        concat!(
-            "INSERT INTO cluster_in_force \
+    let at: Option<String> = tx
+        .query_opt(
+            concat!(
+                "INSERT INTO cluster_in_force \
              (epoch, seq, node_id, digests, kid, signature, recorded_at) \
              VALUES ($1, $2, $3, $4, $5, $6, now()) \
              ON CONFLICT (epoch, seq) DO NOTHING RETURNING ",
-            utc!("recorded_at")
-        ),
-        &[
-            &e,
-            &seq,
-            &record.node_id,
-            &record.digests,
-            &record.kid,
-            &record.signature,
-        ],
-    )?
-    .map(|r| get(&r, 0))
-    .transpose()
+                utc!("recorded_at")
+            ),
+            &[
+                &e,
+                &seq,
+                &record.node_id,
+                &record.digests,
+                &record.kid,
+                &record.signature,
+            ],
+        )?
+        .map(|r| get(&r, 0))
+        .transpose()?;
+    if at.is_some() {
+        let entries = record.entries.as_ref().ok_or_else(|| {
+            AuditError::Storage("a record of the digests in force without its entries".into())
+        })?;
+        put_in_force_entries(tx, e, seq, entries)?;
+    }
+    Ok(at)
 }
 
 /// A key ceiling row of `kid` in the chain of `chain` (`None`: the default chain), signed by
@@ -964,10 +1240,15 @@ pub(super) fn signed_ceiling(
     Ok(row)
 }
 
-/// Insert `row` on `tx` unless a row of that chain, key and signer is there already. A row
-/// there already must be one that signer made (`signer_public_key`): one whose signature does
-/// not verify under it as a row of that chain, or that names another public key, was put there
-/// by someone else (a database credential), and is an error naming the key and the signer
+/// Insert `row` on `tx` unless a row of that chain, key and signer is there already. On the
+/// default chain a row of 0 bounds nothing ([`verified_ceilings`]), so a row above 0 is stored
+/// beside it, and a 0 is not stored beside one above 0.
+///
+/// Only a row that signer made (`signer_public_key`) answers. One whose signature does not
+/// verify under it as a row of that chain, or that names another public key, was put there by
+/// someone else (a database credential) or capped by the guard. Readers pass such a row over,
+/// and so does this: it is logged. When it has the place of `row`, a 0 that verifies answers;
+/// with none that is an error naming the key, the signer and the ceiling of the row to delete
 /// (finding B4).
 pub(super) fn insert_ceiling(
     tx: &mut Tx<'_>,
@@ -975,11 +1256,43 @@ pub(super) fn insert_ceiling(
     signer_public_key: &[u8],
 ) -> Result<CeilingWrite, AuditError> {
     let c = big(row.ceiling, "ceiling")?;
+    let there = rows_there(tx, row, signer_public_key)?;
+    for planted in &there.planted {
+        tracing::warn!(
+            key = %row.kid,
+            signer = %row.signer_kid,
+            ceiling = planted.ceiling,
+            "audit_key_ceilings holds a row of this key and signer that does not verify under \
+             that signer (inserted outside attenuo, or capped at the head of the audit log): it \
+             counts for nothing. Delete the row with this ceiling, and no other row of the key"
+        );
+    }
+    if let Some(found) = there.signed {
+        if answers(&found, row) {
+            return Ok(CeilingWrite::Present(found));
+        }
+        // The guard would cap the row at a lower head, and a capped row never verifies.
+        let head: i64 = get(
+            &tx.query_one("SELECT head_seq FROM audit_head_row()", &[])?,
+            0,
+        )?;
+        if c > head {
+            tracing::warn!(
+                key = %row.kid,
+                wanted = row.ceiling,
+                head,
+                "the audit log ends below what this dropped key signed: its ceiling is not \
+                 stored, and the 0 of its earlier drop stays"
+            );
+            return Ok(CeilingWrite::Present(found));
+        }
+    }
     let inserted = tx.query_opt(
         "INSERT INTO audit_key_ceilings \
          (kid, signer_kid, public_key, ceiling, signature, recorded_at, chain) \
          VALUES ($1, $2, $3, $4, $5, now(), $6) \
-         ON CONFLICT ((COALESCE(chain, '')), kid, signer_kid) DO NOTHING RETURNING ceiling",
+         ON CONFLICT ((COALESCE(chain, '')), kid, signer_kid, (chain IS NULL AND ceiling = 0)) \
+         DO NOTHING RETURNING ceiling",
         &[
             &row.kid,
             &row.signer_kid,
@@ -994,30 +1307,79 @@ pub(super) fn insert_ceiling(
             u64::try_from(get::<i64>(&r, 0)?).unwrap_or(0),
         ));
     }
-    let found = tx.query_one(
+    // A row has the place: a planted one, or one stored since the read above.
+    let there = rows_there(tx, row, signer_public_key)?;
+    if let Some(found) = there.signed {
+        // Also a 0 beside a planted row: the key is trusted for less, and the reload goes on.
+        return Ok(CeilingWrite::Present(found));
+    }
+    let planted: Vec<String> = there
+        .planted
+        .iter()
+        .map(|r| r.ceiling.to_string())
+        .collect();
+    Err(AuditError::Storage(format!(
+        "audit_key_ceilings holds a row for key {} signed by {} that does not verify under that \
+         signer (inserted outside attenuo, or capped at the head of the audit log): the ceiling \
+         was not stored. Delete the row with the ceiling {}, and no other row of the key, \
+         then reload the keys again",
+        row.kid,
+        row.signer_kid,
+        planted.join(" and ")
+    )))
+}
+
+/// Whether `found`, a row that verifies, stands for `row` of the same chain, key and signer:
+/// all but a 0 of the default chain, which leaves room for a ceiling above it.
+fn answers(found: &KeyCeiling, row: &KeyCeiling) -> bool {
+    found.ceiling > 0 || row.ceiling == 0 || row.chain.is_some()
+}
+
+/// The rows of one chain, key and signer.
+struct RowsThere {
+    /// Of those that signer made, the highest: one of 0 only when it is alone.
+    signed: Option<KeyCeiling>,
+    /// Those it did not make.
+    planted: Vec<KeyCeiling>,
+}
+
+/// The rows of the chain, key and signer of `row`: two at most, by the unique index.
+fn rows_there(
+    tx: &mut Tx<'_>,
+    row: &KeyCeiling,
+    signer_public_key: &[u8],
+) -> Result<RowsThere, AuditError> {
+    let rows = tx.query(
         concat!(
             "SELECT ",
             ceiling_columns!(),
             " FROM audit_key_ceilings WHERE COALESCE(chain, '') = COALESCE($3, '') \
-             AND kid = $1 AND signer_kid = $2"
+             AND kid = $1 AND signer_kid = $2 ORDER BY ceiling DESC"
         ),
         &[&row.kid, &row.signer_kid, &row.chain],
     )?;
-    let found = ceiling_of(&found)?;
-    let (context, payload) = found.signed_bytes();
-    let signed = found.chain == row.chain
-        && found.public_key == row.public_key
-        && attenuo_token::verify_detached(signer_public_key, context, &payload, &found.signature);
-    if !signed {
-        return Err(AuditError::Storage(format!(
-            "audit_key_ceilings holds a row for key {} signed by {} that does not verify \
-             under that signer (one this leader did not write, as a row planted with a \
-             database credential): the ceiling was not stored. Delete that row, then reload \
-             the keys again",
-            found.kid, found.signer_kid
-        )));
+    let mut there = RowsThere {
+        signed: None,
+        planted: Vec::new(),
+    };
+    for r in &rows {
+        let found = ceiling_of(r)?;
+        let (context, payload) = found.signed_bytes();
+        let signed = found.chain == row.chain
+            && found.public_key == row.public_key
+            && attenuo_token::verify_detached(
+                signer_public_key,
+                context,
+                &payload,
+                &found.signature,
+            );
+        if !signed {
+            there.planted.push(found);
+        } else if there.signed.is_none() {
+            there.signed = Some(found);
+        }
     }
-    Ok(CeilingWrite::Present(found))
+    Ok(there)
 }
 
 #[cfg(test)]

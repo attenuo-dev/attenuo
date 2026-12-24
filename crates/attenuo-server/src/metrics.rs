@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use attenuo_audit::Unopened;
 use attenuo_audit::{AppendStats, SignerStats, WalStats};
 use attenuo_core::{LimitKind, OutputLabel};
 use attenuo_proxy::guard::STREAM_END_TOOL;
@@ -23,7 +24,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 
-use crate::audit_export::wire::Unopened;
 use crate::user_exchange::{CountOutcomes, Outcome};
 
 /// Upper bounds (seconds) of the `authorize_duration_seconds` buckets.
@@ -38,7 +38,7 @@ pub const STAGE_BUCKETS: [f64; 31] = [
     2e-3, 3e-3, 5e-3, 7e-3, 1e-2, 2e-2, 3e-2, 5e-2, 7e-2, 0.1, 0.2, 0.3, 0.5, 0.7, 1.0,
 ];
 
-const PREFIX: &str = "attenuo";
+pub(crate) const PREFIX: &str = "attenuo";
 
 /// The `kind` label values of the run-limit series, in index order (see [`kind_index`]).
 const LIMIT_KINDS: [LimitKind; 4] = [
@@ -98,16 +98,19 @@ pub enum RateLimitedBy {
     AuthzenSearch = 3,
     /// `admin_failed_auth_per_minute`, failed admin sign-ins per peer address.
     AdminFailedAuth = 4,
+    /// `tenant_reloads_per_minute`, a tenant's own keys and policy reloads.
+    TenantReload = 5,
 }
 
 impl RateLimitedBy {
     /// Every limit, in index order.
-    pub const ALL: [RateLimitedBy; 5] = [
+    pub const ALL: [RateLimitedBy; 6] = [
         RateLimitedBy::Token,
         RateLimitedBy::TokenUnauthenticated,
         RateLimitedBy::Mcp,
         RateLimitedBy::AuthzenSearch,
         RateLimitedBy::AdminFailedAuth,
+        RateLimitedBy::TenantReload,
     ];
 
     /// The label value.
@@ -118,6 +121,7 @@ impl RateLimitedBy {
             RateLimitedBy::Mcp => "mcp",
             RateLimitedBy::AuthzenSearch => "authzen_search",
             RateLimitedBy::AdminFailedAuth => "admin_failed_auth",
+            RateLimitedBy::TenantReload => "tenant_reload",
         }
     }
 }
@@ -482,6 +486,9 @@ pub struct Metrics {
     cluster: std::sync::OnceLock<Arc<crate::cluster::ClusterCounters>>,
     /// The tenants' egress counters, once [`Metrics::watch_egress`] set them (tenancy on).
     egress: std::sync::OnceLock<Arc<crate::tenancy::egress::EgressCounters>>,
+    /// The keys of `[encryption]`, once [`Metrics::watch_encryption`] set them (with the
+    /// section).
+    encryption: std::sync::OnceLock<crate::encryption::measure::KeyMetrics>,
     /// The series of the identity provider's listener, once [`Metrics::watch_scim`] set them
     /// (`[admin_ui.scim]` on).
     scim: std::sync::OnceLock<Arc<crate::scim::metrics::ScimMetrics>>,
@@ -658,6 +665,7 @@ impl Default for Metrics {
             cluster: std::sync::OnceLock::new(),
             tenancy_digest_sets: std::sync::atomic::AtomicBool::new(false),
             egress: std::sync::OnceLock::new(),
+            encryption: std::sync::OnceLock::new(),
             scim: std::sync::OnceLock::new(),
             tenancy_store_state: std::sync::OnceLock::new(),
             client_certificate_crl_unchecked: Default::default(),
@@ -680,7 +688,7 @@ impl Default for Metrics {
 
 /// A fixed-bucket histogram.
 #[derive(Debug)]
-struct Histogram {
+pub(crate) struct Histogram {
     /// Upper bounds, ascending.
     bounds: &'static [f64],
     /// Non-cumulative per-bucket counts; the last slot is `+Inf`.
@@ -690,7 +698,7 @@ struct Histogram {
 }
 
 impl Histogram {
-    fn new(bounds: &'static [f64]) -> Self {
+    pub(crate) fn new(bounds: &'static [f64]) -> Self {
         Self {
             bounds,
             buckets: (0..=bounds.len()).map(|_| AtomicU64::new(0)).collect(),
@@ -699,7 +707,7 @@ impl Histogram {
         }
     }
 
-    fn observe(&self, d: Duration) {
+    pub(crate) fn observe(&self, d: Duration) {
         let secs = d.as_secs_f64();
         let i = self
             .bounds
@@ -719,7 +727,7 @@ impl Histogram {
 
     /// The `_bucket`, `_sum` and `_count` lines. `labels` is empty or `key="value",` pairs,
     /// each followed by a comma, placed before `le`.
-    fn render_samples(&self, out: &mut String, name: &str, labels: &str) {
+    pub(crate) fn render_samples(&self, out: &mut String, name: &str, labels: &str) {
         let mut cumulative = 0;
         for (i, bound) in self.bounds.iter().enumerate() {
             cumulative += self.buckets[i].load(Ordering::Relaxed);
@@ -1046,7 +1054,7 @@ impl Metrics {
         header_lines(
             out,
             "tenant_requests_rate_limited_total",
-            "Requests of a tenant answered 429 by one of its own rate tables, by limit (token, mcp, authzen_search) and cause (limit, table_full). Also counted in requests_rate_limited_total.",
+            "Requests of a tenant answered 429 by one of its own rate tables, by limit (token, mcp, authzen_search, tenant_reload) and cause (limit, table_full). Also counted in requests_rate_limited_total.",
             "counter",
         );
         for (t, c) in &tenants {
@@ -1054,6 +1062,7 @@ impl Metrics {
                 RateLimitedBy::Token,
                 RateLimitedBy::Mcp,
                 RateLimitedBy::AuthzenSearch,
+                RateLimitedBy::TenantReload,
             ] {
                 for (cause, n) in ["limit", "table_full"]
                     .iter()
@@ -1295,6 +1304,12 @@ impl Metrics {
     /// when tenancy is on; without it the series is not written.
     pub fn watch_egress(&self, counters: Arc<crate::tenancy::egress::EgressCounters>) {
         let _ = self.egress.set(counters);
+    }
+
+    /// Show the keys of `[encryption]` (`encryption_*`): set once, with the section; without it
+    /// the series are not written.
+    pub(crate) fn watch_encryption(&self, keys: crate::encryption::measure::KeyMetrics) {
+        let _ = self.encryption.set(keys);
     }
 
     /// Write the series of the identity provider's listener from now on. Set once, when the
@@ -1555,7 +1570,8 @@ impl Metrics {
         self.tenant_keys_shared.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Count one tenant's key not read within its deadline (plan PR 7).
+    /// Count one tenant's key not read within its deadline (plan PR 7), at a takeover, a tenants
+    /// reload or its own keys reload.
     pub fn tenant_key_read_late(&self) {
         self.tenant_key_reads_late.fetch_add(1, Ordering::Relaxed);
     }
@@ -2203,7 +2219,8 @@ impl Metrics {
             "requests_rate_limited_total",
             "Requests answered 429 by a [limits] rate limit, by limit (token: per agent, \
              token_unauthenticated: per peer address, mcp: per run, authzen_search: action \
-             searches per run, admin_failed_auth: failed admin sign-ins per peer address) and cause (limit: the caller used up its minute; table_full: a new caller while rate_limit_max_keys \
+             searches per run, admin_failed_auth: failed admin sign-ins per peer address, \
+             tenant_reload: a tenant's own keys and policy reloads) and cause (limit: the caller used up its minute; table_full: a new caller while rate_limit_max_keys \
              callers were inside their minute).",
             "counter",
         );
@@ -2549,7 +2566,7 @@ impl Metrics {
         header_lines(
             out,
             "cluster_key_ceiling_conflicts_total",
-            "Ceilings of dropped audit keys this leader stored and found another row for, or \
+            "Ceilings of dropped audit keys this leader stored and found a lower row for, or \
              found capped at the audit head (Postgres): readers then trust the key less or not \
              at all. Always 0 on SQLite.",
             "counter",
@@ -2579,6 +2596,20 @@ impl Metrics {
         );
         let n = counters.map_or(0, |c| c.rollback_late.load(Ordering::Relaxed));
         let _ = writeln!(out, "{PREFIX}_cluster_rollback_late_total {n}");
+        header_lines(
+            out,
+            "cluster_deliveries_unknown_total",
+            "Reads of the deliveries the checkpoint sink made of a chain that found rows and \
+             none that counts (Postgres): the keys file lists none of the keys that signed \
+             them, they were recorded after their key was dropped, or they were inserted \
+             outside attenuo. No delivery of the chain is known then. The log names the chain \
+             and the keys. Always 0 on SQLite.",
+            "counter",
+        );
+        let n = counters
+            .and_then(|c| c.deliveries_unknown.get())
+            .map_or(0, |n| n.load(Ordering::Relaxed));
+        let _ = writeln!(out, "{PREFIX}_cluster_deliveries_unknown_total {n}");
         for (name, help, read) in [
             (
                 "cluster_replication_refused",
@@ -2842,7 +2873,9 @@ impl Metrics {
             out,
             "tenant_key_reads_late_total",
             "Tenant keys not read within the deadline of a takeover or a tenants reload (a slow \
-             Vault): the tenant has no keys and fails closed until its keys reload.",
+             Vault): the tenant has no keys and fails closed until its keys reload. Also a \
+             tenant's own keys reload that did not get the keys in time: the tenant keeps what \
+             it had.",
             &self.tenant_key_reads_late,
         );
         simple_counter(
@@ -2869,6 +2902,9 @@ impl Metrics {
                     "{PREFIX}_egress_own_listener_refused_total{{stage=\"{stage}\"}} {n}"
                 );
             }
+        }
+        if let Some(keys) = self.encryption.get() {
+            keys.render(out);
         }
         if let Some(n) = self.tenancy_store_state.get().and_then(|s| s.number()) {
             header_lines(

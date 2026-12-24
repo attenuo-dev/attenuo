@@ -181,6 +181,9 @@ pub(crate) enum Command {
     /// Read and verify the audit log.
     #[command(subcommand)]
     Audit(AuditCmd),
+    /// Customer-held encryption keys (ADR-0040).
+    #[command(subcommand)]
+    Encryption(EncryptionCmd),
     /// Administer the policy set.
     #[command(subcommand)]
     Policy(PolicyCmd),
@@ -232,6 +235,31 @@ pub(crate) enum Command {
     /// Bring a tenant into a store offline, with every server stopped. Not available yet.
     #[command(subcommand)]
     Tenant(TenantCmd),
+}
+
+/// `attenuo encryption`.
+#[derive(Debug, Subcommand)]
+pub(crate) enum EncryptionCmd {
+    /// Write the tenant's encryption keys, each wrapped under its KEK, to a new file.
+    ///
+    /// The file is a key bundle (`attenuo-key-bundle-v1`): what an auditor gives to `audit
+    /// verify --open --keys` beside the exports. No key is in it in the clear, and it opens
+    /// nothing without the use of the key encryption key (KEK). Fetches `GET
+    /// /admin/encryption/keys` (role `viewer`), checks the answer, and writes the file with
+    /// mode 0600 on Unix, never over an existing one. The server records each bundle it gives
+    /// out in the tenant's audit log. A bundle goes on working after the platform deleted the
+    /// tenant's keys, until the KEK is destroyed: keep it as evidence. A tenant without
+    /// encryption keys has no bundle: the command says so and exits 1. That is every tenant of
+    /// a released server.
+    ExportKeys {
+        /// The file to write. Must not exist.
+        #[arg(long, value_name = "PATH")]
+        out: std::path::PathBuf,
+        /// The keys of this tenant (`GET /t/<tenant>/admin/encryption/keys`, with a token of
+        /// the tenant's operators), not the default tenant's.
+        #[arg(long)]
+        tenant: Option<String>,
+    },
 }
 
 /// `attenuo tenant`.
@@ -1582,6 +1610,29 @@ pub(crate) enum AuditCmd {
         /// were off: no warning.
         #[arg(long, value_name = "N")]
         expect_checkpoint_every: Option<u64>,
+        /// With `--file`: also open every sealed entry of the files, offline, with the keys of
+        /// `--keys` unwrapped by the KEK that `--kms` names, and check each opened record
+        /// against its clear header, keyed tags included. Every other check runs first and as
+        /// strictly as without it; when one fails, no key is asked for. A key must be the one
+        /// its own record in the files names, so give the archive that holds that record too.
+        /// Prints how many entries opened, and why the others did not; never what was in them.
+        /// The report of the files is printed in any case. Exits 1 when they verify and a sealed
+        /// entry did not open, records of a key disagree, or `--keys`, `--kms` or the KEK cannot
+        /// be used.
+        #[arg(long, requires_all = ["keys", "kms"])]
+        open: bool,
+        /// With `--open`: the key bundle of the tenant whose log the files are, from
+        /// `attenuo encryption export-keys`. One of another tenant or of another store is
+        /// refused before any key is asked for.
+        #[arg(long, value_name = "PATH", requires = "open")]
+        keys: Option<std::path::PathBuf>,
+        /// With `--open`: a TOML file with one `[encryption]` section as the server's config
+        /// has it, and nothing else: the key encryption key, reached as you, not as the
+        /// server. The file must be yours and open to nobody else (mode 0600), or root's and at
+        /// most readable by its group. That can be checked on Unix only; elsewhere the file is
+        /// refused.
+        #[arg(long, value_name = "PATH", requires = "open")]
+        kms: Option<std::path::PathBuf>,
     },
     /// Prune the start of the audit log through a checkpoint, after archiving it. Needs
     /// `[audit.retention] prune = "manual"` on the server.
@@ -1748,6 +1799,15 @@ pub(crate) enum AuditCmd {
         /// --file`.
         #[arg(long)]
         platform: bool,
+        /// Take an opened copy: the records of sealed entries in the clear, for a person or a
+        /// program to read. It is no evidence: `audit verify --file` and the imports refuse
+        /// it. JSON Lines only. The file of `--out` is readable by its owner only (mode 0600),
+        /// wherever it is, and takes its name only when the copy is whole. Exits 1 when an entry
+        /// could not be opened (the copy has its envelope), and when the copy was cut short
+        /// (then `--out` is as it was). A log whose records are not sealed has nothing to open,
+        /// and the server refuses.
+        #[arg(long)]
+        open: bool,
     },
 }
 

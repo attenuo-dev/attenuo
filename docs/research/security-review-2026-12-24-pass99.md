@@ -14,6 +14,8 @@ The guides had three readings of their own, by reading only; the last is a part 
 
 No reader found a call that gives a role or a session. No real identity provider was tried, and no command of the guides was run against one.
 
+The project's own review read all the source of the first change outside its tests at the final commit; the tests rest on the independent readings. Of the second it read every changed line, and compared twelve statements on Entra ID with Microsoft's own pages again. The page on Okta says itself that nothing on it was checked.
+
 ## Summary
 
 | Severity | Found | Fixed | Fixed in part | Accepted | Open |

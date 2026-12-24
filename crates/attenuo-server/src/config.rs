@@ -36,9 +36,11 @@ pub use console_scim::{
     scim_tokens_from_toml, ConsoleScimSection, ConsoleScimToken, UnknownAccountsRule,
     MAX_ACCOUNTS_RANGE, MAX_GROUPS_RANGE, MAX_MEMBERS_RANGE, MAX_SCIM_TOKENS, SCIM_REQUESTS_RANGE,
 };
+pub(crate) use encryption::VAULT_SECTION;
 pub use encryption::{
     EncryptionBackend, EncryptionSection, EncryptionVaultSection, DEFAULT_DEK_MAX_AGE_SECONDS,
-    DEFAULT_INDEX_KEY_MAX_AGE_SECONDS, DEK_MAX_AGE_RANGE, INDEX_KEY_MAX_AGE_RANGE, MIN_CACHED_KEYS,
+    DEFAULT_INDEX_KEY_MAX_AGE_SECONDS, DEFAULT_MAX_UNWRAPS_PER_REQUEST, DEK_MAX_AGE_RANGE,
+    INDEX_KEY_MAX_AGE_RANGE, MAX_UNWRAPS_PER_REQUEST_RANGE, MIN_CACHED_KEYS,
 };
 pub use gcp_kms::{GcpCredentials, GcpKmsSignerSection, GcpProtectionLevel, TokenSigning};
 pub use overrides::{EnvOverride, OVERRIDE_PREFIX};
@@ -46,12 +48,11 @@ pub use store::{
     StoreBackend, StoreReplication, StoreRollbackReference, StoreSection, StoreTls,
     MAX_LEADER_TTL_SECONDS, MAX_POOL_SIZE, MAX_TIMEOUT_MS, START_SKEW_FACTOR,
 };
-pub(crate) use tenancy::check_signature_limit;
 pub use tenancy::{
     default_shares_fit, share_part, tenants_total, DefaultSplit, ExplicitShares, PinnedImport,
     ReuseName, TenancySection, TenancyVaultSection, TenantCaps, TenantOverride, TenantTotals,
-    TenantVaultKey, Unfit, DEFAULT_MAX_POLICY_BYTES, DEFAULT_TENANT_AUDIT_QUEUE, MAX_KEY_PREFIX,
-    MAX_POLICY_BYTES,
+    TenantVaultKey, Unfit, DEFAULT_MAX_POLICY_BYTES, DEFAULT_MAX_POLICY_CHECKS,
+    DEFAULT_TENANT_AUDIT_QUEUE, MAX_KEY_PREFIX, MAX_POLICY_BYTES, MAX_POLICY_CHECKS,
 };
 pub(crate) use token_brokers::check_exchange_keys;
 pub use token_brokers::{
@@ -1074,7 +1075,8 @@ pub struct VaultSignerSection {
     pub max_attempts: u32,
     /// How many signatures this server asks Vault for each second, retries included (at least
     /// 5). A fifth of it, at least 2, is kept for the audit log. Unset (the default): no limit.
-    /// Not with `[tenancy.vault]`, whose tenants would each get this rate.
+    /// One limit for the server: with `[tenancy.vault]` the default tenant, the platform chain
+    /// and every tenant sign through it. A keys reload changes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_signatures_per_second: Option<u32>,
 }
@@ -1347,7 +1349,8 @@ pub struct AuditSection {
     /// `"normal"` (default) or `"full"`: SQLite `synchronous` for a file-backed store, which
     /// always runs in WAL mode. `normal` does not sync on commit, so a power failure (not a
     /// process crash) can lose the newest decisions, never tear one or break the chain; `full`
-    /// syncs every commit. Lease revocations always sync. Ignored for `":memory:"`.
+    /// syncs every commit. Lease revocations and the record of a key bundle always sync.
+    /// Ignored for `":memory:"`.
     #[serde(default)]
     pub durability: attenuo_audit::Durability,
     /// How often (in seconds) a background thread checkpoints SQLite's write-ahead log into
@@ -3399,12 +3402,14 @@ impl ProxySection {
 ///   longer); past it the answer is `503` with `Retry-After`.
 /// - `token_requests_per_minute`, `token_unauthenticated_requests_per_minute`,
 ///   `admin_failed_auth_per_minute`, `mcp_requests_per_minute` and
-///   `authzen_search_requests_per_minute` are per-caller fixed-window rate limits: `POST
+///   `authzen_search_requests_per_minute` are per-caller fixed-window rate limits, and
+///   `tenant_reloads_per_minute` one per tenant: `POST
 ///   /token` per authenticated agent, `POST /token` requests that authenticated no agent per
 ///   peer address (default 1200), failed admin sign-ins per peer address (default 60),
 ///   `/mcp/{server}` per run (the chain's root lease), and `POST /access/v1/search/action` per
-///   run, in a table of its own; the others are off (0) by default. Over the limit the answer
-///   is `429` with `Retry-After`.
+///   run, in a table of its own; and `POST /t/{tenant}/admin/keys/reload` and `POST
+///   /t/{tenant}/admin/policies/reload`, each per tenant (default 10). The others are off (0) by default. Over the limit the answer is `429` with
+///   `Retry-After`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LimitsSection {
@@ -3455,6 +3460,14 @@ pub struct LimitsSection {
     /// counted (they are audited). 0 (the default) turns it off; at most 1000000.
     #[serde(default)]
     pub authzen_search_requests_per_minute: u64,
+    /// Reloads per minute that the admins of each tenant other than the default may ask for
+    /// (`POST /t/{tenant}/admin/keys/reload` and `POST /t/{tenant}/admin/policies/reload`, on
+    /// the admin API and on the console): this many of each of the two, counted once the caller
+    /// is let in as an admin of the tenant and before the reload waits for a lock or reads a
+    /// file. The reloads of the default tenant and of the platform, the tenants reload among
+    /// them, are not counted. 0 turns it off. Default 10, at most 1000000.
+    #[serde(default = "default_tenant_reloads_per_minute")]
+    pub tenant_reloads_per_minute: u64,
     /// Requests and notifications an upstream sends on its own that the proxy records per
     /// minute, per run (the chain's root lease) and upstream (output labelling). Past it, the
     /// rest of the minute's messages are withheld: not relayed and not recorded, counted in
@@ -3494,6 +3507,10 @@ pub const DEFAULT_TOKEN_UNAUTHENTICATED_REQUESTS_PER_MINUTE: u64 = 1_200;
 /// Default `[limits] admin_failed_auth_per_minute`: one a second from one address, far more
 /// than people and scripts with a mistyped or stale token make, and a bound on guessing.
 pub const DEFAULT_ADMIN_FAILED_AUTH_PER_MINUTE: u64 = 60;
+/// Default `[limits] tenant_reloads_per_minute`: a rotation is two or three keys reloads (add
+/// the new key, sign with it, drop the old one), each may first be refused and sent again with
+/// a flag, and a minute is the longest a tenant that used them up waits for the next.
+pub const DEFAULT_TENANT_RELOADS_PER_MINUTE: u64 = 10;
 /// Largest `[limits] max_in_flight` and largest per-minute rate.
 pub const MAX_LIMITS_COUNT: u64 = 1_000_000;
 
@@ -3525,6 +3542,10 @@ fn default_token_unauthenticated_requests_per_minute() -> u64 {
     DEFAULT_TOKEN_UNAUTHENTICATED_REQUESTS_PER_MINUTE
 }
 
+fn default_tenant_reloads_per_minute() -> u64 {
+    DEFAULT_TENANT_RELOADS_PER_MINUTE
+}
+
 fn default_admin_failed_auth_per_minute() -> u64 {
     DEFAULT_ADMIN_FAILED_AUTH_PER_MINUTE
 }
@@ -3542,6 +3563,7 @@ impl Default for LimitsSection {
             admin_failed_auth_per_minute: DEFAULT_ADMIN_FAILED_AUTH_PER_MINUTE,
             mcp_requests_per_minute: 0,
             authzen_search_requests_per_minute: 0,
+            tenant_reloads_per_minute: DEFAULT_TENANT_RELOADS_PER_MINUTE,
             upstream_messages_per_minute: DEFAULT_UPSTREAM_MESSAGES_PER_MINUTE,
             rate_limit_max_keys: DEFAULT_RATE_LIMIT_MAX_KEYS,
         }
@@ -3604,6 +3626,12 @@ impl LimitsSection {
             (
                 "authzen_search_requests_per_minute",
                 self.authzen_search_requests_per_minute,
+                0,
+                MAX_LIMITS_COUNT,
+            ),
+            (
+                "tenant_reloads_per_minute",
+                self.tenant_reloads_per_minute,
                 0,
                 MAX_LIMITS_COUNT,
             ),
@@ -5859,9 +5887,10 @@ mod tests {
                 l.admin_failed_auth_per_minute,
                 l.mcp_requests_per_minute,
                 l.authzen_search_requests_per_minute,
+                l.tenant_reloads_per_minute,
                 l.rate_limit_max_keys,
             ),
-            (0, 1_200, 60, 0, 0, 10_000)
+            (0, 1_200, 60, 0, 0, 10, 10_000)
         );
         l.check().unwrap();
         // The edges of each range are accepted.

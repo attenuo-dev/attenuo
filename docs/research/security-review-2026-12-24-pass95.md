@@ -8,7 +8,7 @@
 
 What a SIEM sink sends of an audit record that is stored sealed under a customer-held key: `[[audit.export]] content`. No server seals records yet, because `[encryption]` is refused at every start. Without encryption each line is as before.
 
-Two independent readings, by reading only. The first found SR-1409 to SR-1418 and asked for changes. The second found SR-1419 to SR-1423 and said to merge. The answers to it had no independent reading. The project's own review read the change before the merge.
+Two independent readings, by reading only. The first found SR-1409 to SR-1418 and asked for changes. The second found SR-1419 to SR-1423 and said to merge. The answers to it had no independent reading. The project's own review read the whole source change at its final commit.
 
 ## Summary
 

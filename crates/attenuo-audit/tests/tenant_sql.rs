@@ -93,6 +93,18 @@ const PLATFORM_TABLES: &[(&str, &str)] = &[
 /// `(file under crates, snippet, why it needs no tenant)`.
 const NO_TENANT: &[(&str, &str, &str)] = &[
     (
+        "attenuo-audit/src/sqlite/enable_encryption.rs",
+        "SELECT 1 FROM encryption_keys LIMIT 1",
+        "how far turning customer-held keys on came: a key row of any tenant is a trace of the \
+         step; it reads no row's data",
+    ),
+    (
+        "attenuo-audit/src/sqlite/encryption_rows.rs",
+        "SELECT EXISTS (SELECT 1 FROM {table})",
+        "whether one of the console's account tables has a row: they have no tenant column \
+         (the table's name is filled in from a fixed list of them)",
+    ),
+    (
         "attenuo-audit/src/sqlite/enable.rs",
         "SELECT EXISTS (SELECT 1 FROM chain_meta LIMIT 1)",
         "the store's tenancy state: whether any tenant chain exists, whatever its tenant, so \
@@ -109,6 +121,17 @@ const NO_TENANT: &[(&str, &str, &str)] = &[
         "SELECT EXISTS (SELECT 1 FROM tenant_audit)",
         "the enable command's checks: a store with any tenant chain row, of any tenant, is \
          refused (`tenant_rows`); it reads no row's data",
+    ),
+    (
+        "attenuo-audit/src/sqlite/enable_encryption.rs",
+        "SELECT 1 FROM chain_meta LIMIT 1",
+        "the checks before encryption is turned on: a store with a tenant chain, of any tenant, \
+         is refused (`tenancy`); it reads no row's data",
+    ),
+    (
+        "attenuo-audit/src/sqlite/enable_encryption.rs",
+        "SELECT 1 FROM tenant_audit LIMIT 1",
+        "the same check, for a tenant's chain rows",
     ),
     (
         "attenuo-audit/src/sqlite/signer.rs",
@@ -217,6 +240,18 @@ const NO_TENANT: &[(&str, &str, &str)] = &[
 
 /// `(file under crates, snippet, why it needs no tenant)`, for the Postgres store.
 const PG_NO_TENANT: &[(&str, &str, &str)] = &[
+    (
+        "attenuo-audit/src/postgres/enable_encryption.rs",
+        "OR EXISTS (SELECT 1 FROM tenant_audit), ",
+        "the checks of `attenuo store enable-encryption`: whether the store holds a tenant's \
+         chain, whatever its tenant, or any pending record; it reads no row's data",
+    ),
+    (
+        "attenuo-audit/src/postgres/enable_encryption.rs",
+        "SELECT EXISTS (SELECT 1 FROM audit_pending)",
+        "its first write: that no pending record of any tenant is left once the default \
+         tenant's were moved into the log; it reads no row's data",
+    ),
     (
         "attenuo-audit/src/postgres/trust.rs",
         "SELECT kid FROM checkpoints UNION SELECT kid FROM audit_anchors",
@@ -494,24 +529,37 @@ fn no_postgres_upsert_on_a_tenant_table_updates_on_conflict() {
 /// [`platform_scope_is_named_only_where_listed`].
 const PLATFORM_SCOPE: &[(&str, &str, usize, &str)] = &[
     (
+        "attenuo-audit/src/postgres/deliveries/owed.rs",
+        "platform_fenced_snapshot",
+        1,
+        "what up to 256 tenant chains at once may still owe the checkpoint sink: the form, the \
+         newest checkpoint, the newest anchor and the newest delivery of each. Each row is put \
+         with its chain by the tenant it names, a signature is checked for that chain, and no \
+         row is written",
+    ),
+    (
         "attenuo-audit/src/postgres/deliveries.rs",
         "platform_snapshot",
-        2,
+        3,
         "what the full rollback check reads of up to 256 tenant chains at once, with no fence \
          because a standby and a node taking over run it: the newest delivery of each, and in \
          one snapshot each chain's head, row and checkpoint at its reference, newest anchor \
          and newest delivery. Each row is put with its chain by the tenant it names, a \
-         signature is checked for that chain, and no row is written",
+         signature is checked for that chain, and no row is written. And the names of the \
+         chains whose newest deliveries the plan of a keys reload reads, to find the keys that \
+         signed them",
     ),
     (
         "attenuo-audit/src/postgres/enable.rs",
         "Scope::Platform",
         1,
-        "the one transaction of an offline command. `store enable-tenancy`: it checks that no \
+        "the transactions of an offline command. `store enable-tenancy`: it checks that no \
          tenant chain of any tenant exists and writes the marker in `audit_meta`; it writes no \
-         tenant table. `tenant import`: it checks that no tenant's row holds the new tenant's \
-         name, a key id or an id of the copy, every tenant's rows; it writes the new tenant's \
-         rows under that tenant's setting, which platform scope does not replace",
+         tenant table. `store enable-encryption`: the same check, and it writes the default \
+         chain, `audit_meta` and `budget_meta`. `tenant import`: it checks that no tenant's row \
+         holds the new tenant's name, a key id or an id of the copy, every tenant's rows; it \
+         writes the new tenant's rows under that tenant's setting, which platform scope does \
+         not replace",
     ),
     (
         "attenuo-audit/src/postgres/enable.rs",
@@ -529,6 +577,30 @@ const PLATFORM_SCOPE: &[(&str, &str, usize, &str)] = &[
         1,
         "`enable_mark`, the store's write of the marker: it checks that no tenant chain of \
          any tenant exists and writes `audit_meta` only; it writes no tenant table",
+    ),
+    (
+        "attenuo-audit/src/postgres/enable_encryption.rs",
+        "Scope::Platform",
+        1,
+        "`attenuo store enable-encryption`: back in the platform scope of its transaction after \
+         the default tenant's pending records were moved in that tenant's own; it reads the \
+         state again there and writes the default chain, `audit_meta` and `budget_meta`",
+    ),
+    (
+        "attenuo-audit/src/postgres/enable_encryption.rs",
+        "platform_snapshot",
+        1,
+        "how far turning customer-held keys on came: whether a key row of any tenant exists, the \
+         default tenant's key ids, the platform chain's record and the HMAC keys, read in one \
+         snapshot with no fence, because a node that does not lead reads it too",
+    ),
+    (
+        "attenuo-audit/src/postgres/encryption_rows.rs",
+        "platform_snapshot",
+        1,
+        "whether anything in the store is or was sealed: the first tenant with a row in one of \
+         the three key tables, whoever it is, read with no fence because a node that does not \
+         lead refuses to start over a sealed store too; it reads the tenant's name only",
     ),
     (
         "attenuo-audit/src/postgres/import.rs",
@@ -589,9 +661,10 @@ const PLATFORM_SCOPE: &[(&str, &str, usize, &str)] = &[
     (
         "attenuo-audit/src/postgres/names.rs",
         "platform_write_with",
-        2,
-        "the insert of a served name (`tenant_names` only) and the retire of a name, whose \
-         update of the tenant's export cursors runs in that tenant's own scope (`retire_in`)",
+        3,
+        "the insert of a served name (`tenant_names` only); the retire of a name, whose \
+         update of the tenant's export cursors runs in that tenant's own scope (`retire_in`); \
+         and the locked read of one name's row (`tenant_names` only), which is rolled back",
     ),
     (
         "attenuo-audit/src/postgres/retention.rs",
@@ -617,10 +690,12 @@ const PLATFORM_SCOPE: &[(&str, &str, usize, &str)] = &[
     (
         "attenuo-audit/src/postgres/tenant_chain.rs",
         "platform_fenced_snapshot",
-        1,
+        2,
         "the list of every tenant's chain and its head (`chain_meta`, `tenant_audit_heads`), \
          read by the one signer that serves every chain and by the timer that checkpoints \
-         every chain whose head moved; checkpoint rows are read there through `trust.rs` only",
+         every chain whose head moved; checkpoint rows are read there through `trust.rs` only. \
+         And which of up to 256 tenants have an administrative record of a tool: their names \
+         only, each tenant's records are then read in a snapshot of that tenant",
     ),
     (
         "attenuo-audit/src/postgres/tenant_chain.rs",

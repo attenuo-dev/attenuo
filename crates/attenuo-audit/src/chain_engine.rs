@@ -1821,11 +1821,12 @@ fn check_expect(
 
 /// Check every guard on `through` that the store decides, plus the sink, inside the caller's
 /// transaction, in this order: already pruned, a prune still deleting, a matching checkpoint
-/// at `through`, the minimum age, a live run, the sink (the previous anchor delivered, then a
-/// checkpoint at or past `through` delivered), the `[[audit.export]]` cursors. `Ok` carries
-/// the checkpoint at `through`.
+/// at `through`, the minimum age, a live run, the sink (the previous anchor delivered, unless
+/// it is that of an imported section, then a checkpoint at or past `through` delivered), the
+/// `[[audit.export]]` cursors. `Ok` carries the checkpoint at `through`.
 fn check_guards<T: PruneTx + ?Sized>(
     tx: &mut T,
+    chain: &ChainRef,
     through: u64,
     floor: u64,
     limits: &PruneLimits,
@@ -1885,8 +1886,10 @@ fn check_guards<T: PruneTx + ?Sized>(
     }
     if let Some(sink) = limits.sink {
         // The anchor of the prune before must be off the host before another prune: it is
-        // the only record of where the log starts that is not in this store.
-        if let Some(prev) = tx.newest_anchor()?.filter(|a| a.shipped_at.is_none()) {
+        // the only record of where the log starts that is not in this store. That of an
+        // imported section is not waited for: the checkpoint asked for below is the tenant's
+        // own, and it covers the record of the import.
+        if let Some(prev) = tx.newest_anchor()?.filter(|a| chain.waits_for_delivery(a)) {
             return Err(refused(
                 PruneGuard::SinkBehind,
                 format!(
@@ -2083,12 +2086,13 @@ fn repeat_of<T: PruneTx + ?Sized>(
 /// boundary, the checkpoint at through)`.
 fn guards_and_expect<T: PruneTx + ?Sized>(
     tx: &mut T,
+    chain: &ChainRef,
     through: u64,
     expect: &PruneExpect,
     limits: &PruneLimits,
 ) -> Result<(Option<u64>, Checkpoint), AuditError> {
     let previous = tx.newest_anchor()?.map(|a| a.anchor.through_seq);
-    let cp_b = check_guards(tx, through, previous.unwrap_or(0), limits)?;
+    let cp_b = check_guards(tx, chain, through, previous.unwrap_or(0), limits)?;
     check_expect(
         expect,
         previous.map_or(1, |p| p + 1),
@@ -2145,7 +2149,7 @@ pub(crate) fn prune_prepare<T: PruneTx + ?Sized>(
             )));
         }
     }
-    let (previous, cp_b) = guards_and_expect(tx, through, expect, limits)?;
+    let (previous, cp_b) = guards_and_expect(tx, chain, through, expect, limits)?;
     // What is sealed under it was judged above, or is for the caller to open.
     if chain.is_default() {
         checked_entry(tx, head, SealedRun::Opened)?;
@@ -2269,6 +2273,7 @@ pub(crate) fn is_moved(e: &AuditError) -> bool {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prune_commit<T: PruneTx + ?Sized>(
     tx: &mut T,
+    chain: &ChainRef,
     p: &PrunePrepared,
     s: &PruneSigned,
     expect: &PruneExpect,
@@ -2283,7 +2288,7 @@ pub(crate) fn prune_commit<T: PruneTx + ?Sized>(
         });
     }
     // 1. The guards, again, inside the transaction, and what the anchor signs of them.
-    let (previous, cp_b) = guards_and_expect(tx, p.through, expect, limits)?;
+    let (previous, cp_b) = guards_and_expect(tx, chain, p.through, expect, limits)?;
     if previous != p.previous || cp_b.head_hash != p.through_hash {
         return Err(moved("the boundary or the previous prune"));
     }

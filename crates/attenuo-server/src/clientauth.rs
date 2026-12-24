@@ -2005,7 +2005,7 @@ impl Clients {
     ///    other value are refused.
     /// 6. `exp` is required, not past (with the skew), and at most
     ///    `client_assertion_max_lifetime_seconds` (plus the skew) ahead; `nbf` and `iat`, when
-    ///    present, are not in the future (with the skew).
+    ///    present, are numbers and not in the future (with the skew).
     /// 7. `jti` is a required non-empty string of at most 256 bytes.
     pub(crate) fn verify_assertion(
         &self,
@@ -2091,8 +2091,9 @@ impl Clients {
             return Err(AssertionError::LifetimeTooLong);
         }
         for name in ["nbf", "iat"] {
-            if crate::idp::numeric_date(&claims, name).is_some_and(|t| t > now.saturating_add(skew))
-            {
+            let at = crate::idp::optional_numeric_date(&claims, name)
+                .map_err(|crate::idp::NotANumericDate| AssertionError::MissingClaim(name))?;
+            if at.is_some_and(|t| t > now.saturating_add(skew)) {
                 return Err(AssertionError::NotYetValid);
             }
         }
@@ -2703,13 +2704,22 @@ impl ClientSets {
     /// ([`crate::client_spiffe_endpoint::Endpoint::set_aside_stale_state`]): called when the
     /// lists go in force, at start and by [`ClientSets::inherit_bundles`].
     pub(crate) fn set_aside_stale_states(&self) {
-        for c in self.agents.iter().chain(self.peps.iter()) {
-            if let Some(s) = &c.spiffe {
-                if let Some(ep) = &s.source.inner.endpoint {
-                    ep.set_aside_stale_state(&s.source.inner.key, &s.source.inner.trust_domain);
-                }
-            }
+        for source in self.stale_states() {
+            source.set_aside_stale_state();
         }
+    }
+
+    /// The sources of these lists whose state file was found stale at load and is not set aside
+    /// yet: what [`set_aside_stale_states`](Self::set_aside_stale_states) sets aside, for a
+    /// caller that gives it a time limit.
+    pub(crate) fn stale_states(&self) -> Vec<crate::client_spiffe::BundleSource> {
+        self.agents
+            .iter()
+            .chain(self.peps.iter())
+            .filter_map(|c| Some(&c.spiffe.as_ref()?.source))
+            .filter(|s| s.inner.endpoint.as_ref().is_some_and(|e| e.is_stale()))
+            .cloned()
+            .collect()
     }
 
     /// The CRLs of every entry of both lists.
@@ -2839,6 +2849,8 @@ pub(crate) struct ClientRules {
     /// ([`crate::config::check_client_secrets`]). Listeners are not reloaded, so the value
     /// taken at startup is the one in force.
     off_loopback: Option<(&'static str, std::net::SocketAddr)>,
+    /// Whether [`check`](Self::check) logs nothing of the SPIFFE bundle sources it makes.
+    quiet: bool,
 }
 
 /// What [`ClientRules`] checks the agents list against for one `[[wag_issuers]]` entry.
@@ -2936,7 +2948,15 @@ impl ClientRules {
                 })
                 .collect(),
             off_loopback: config.listener_off_loopback(),
+            quiet: false,
         }
+    }
+
+    /// These rules, whose [`check`](Self::check) logs nothing when `quiet`: it still answers
+    /// its warnings.
+    pub(crate) fn quietly(mut self, quiet: bool) -> Self {
+        self.quiet = quiet;
+        self
     }
 
     /// `[[wag_issuers]]` against `agents`: no agent id starts with an entry's
@@ -3027,7 +3047,8 @@ impl ClientRules {
             self.clock.0.clone(),
             self.metrics.0.clone(),
             self.spiffe_bundles.clone(),
-        );
+        )
+        .quietly(self.quiet);
         let mut agent_list = Clients::from_config(
             ClientKind::Agent,
             agents,
@@ -6579,6 +6600,30 @@ mod tests {
             v(&sign(patched("coder", &[("iat", 1_000_061.into())], &[]))),
             "client_assertion_not_yet_valid"
         );
+        // `nbf` and `iat` are optional. One that is present must be a number.
+        for name in ["nbf", "iat"] {
+            for bad in crate::idp::not_numeric_dates() {
+                // The JWT library does not decode claims whose `nbf` is an object or an array
+                // with a member.
+                let want = if name == "nbf" && crate::idp::stops_the_decoding(&bad) {
+                    "client_authentication_failed"
+                } else {
+                    "client_assertion_missing_claim"
+                };
+                assert_eq!(
+                    v(&sign(patched("coder", &[(name, bad.clone())], &[]))),
+                    want,
+                    "{name} {bad}"
+                );
+            }
+            for ok in [
+                patched("coder", &[], &[name]),
+                patched("coder", &[(name, 999_000.into())], &[]),
+                patched("coder", &[(name, 1_000_060.into())], &[]),
+            ] {
+                assert!(verify(&c, &sign(ok.clone()), None).is_ok(), "{ok}");
+            }
+        }
         // jti.
         assert_eq!(
             v(&sign(patched("coder", &[], &["jti"]))),

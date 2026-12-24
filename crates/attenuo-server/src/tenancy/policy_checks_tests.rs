@@ -78,6 +78,7 @@ impl Files {
 fn bounds(guard: &str) -> PolicyBounds {
     PolicyBounds {
         max_bytes: Some(1_000),
+        max_checks: Some(2_000),
         guard: Some(Arc::new(attenuo_policy::Guard::parse(guard).unwrap())),
         reserve_platform_ids: true,
     }
@@ -122,6 +123,20 @@ fn every_input_of_a_build_is_in_its_key() {
             "no bound",
             PolicyBounds {
                 max_bytes: None,
+                ..bounds(GUARD)
+            },
+        ),
+        (
+            "the other bound",
+            PolicyBounds {
+                max_checks: Some(2_001),
+                ..bounds(GUARD)
+            },
+        ),
+        (
+            "not the other bound",
+            PolicyBounds {
+                max_checks: None,
                 ..bounds(GUARD)
             },
         ),
@@ -289,6 +304,7 @@ fn a_text_in_another_place_is_another_input() {
     let f = Files::new();
     let b = PolicyBounds {
         max_bytes: None,
+        max_checks: None,
         guard: None,
         reserve_platform_ids: true,
     };
@@ -318,7 +334,10 @@ fn a_text_in_another_place_is_another_input() {
 }
 
 /// Inputs with no key are like no others: they are built each time, and nothing is kept.
-#[cfg(unix)]
+///
+/// Not on macOS: its file systems refuse a file name that is not UTF-8 (`EILSEQ`), so a policy
+/// file with such a path, the one way to inputs with no key, cannot be there.
+#[cfg(all(unix, not(target_vendor = "apple")))]
 #[test]
 fn inputs_with_no_key_are_built_each_time() {
     use std::os::unix::ffi::OsStringExt;

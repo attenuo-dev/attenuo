@@ -21,6 +21,12 @@
 //! the next reload is judged against the store's keys and those together, so it cannot leave
 //! one out either; a reload of the same keys puts the trust back.
 //!
+//! **The time the read has.** The key is read while the reload holds the lock that keeps two of
+//! them apart, and `GET /admin/platform/audit/verify` may wait for that lock too, so the read has
+//! the limit of a tenant's keys reload ([`crate::tenancy::key_reload::RELOADED_KEYS_LIMIT`]). A
+//! late read is refused as a key that cannot be read, and what it gives later is dropped. A
+//! takeover does not wait for this lock.
+//!
 //! **The checks**, under the keyring lock that every change of a tenant's or the platform's
 //! keys holds: no `kid` of the new keys is the default tenant's, a key of the store's own chain
 //! or one it trusts, or a key a tenant holds, signs with or trusts (`tenant_key_shared`); and
@@ -79,7 +85,8 @@ pub(crate) struct PlatformKeysReloadBody {}
 /// `not_leader` on a node that may not change anything now; 422 `key_file_unreadable` (a
 /// missing signing key too: a reload never makes the platform key), `key_file_invalid`,
 /// `key_duplicate`, `keys_signer_failed`, or `tenant_key_shared` (a Vault key named as the
-/// `[issuer.vault]` key), when the key cannot be read or used; 422 `tenant_key_shared` for a
+/// `[issuer.vault]` key), when the key cannot be read or used, or is not read in time
+/// (`key_file_unreadable`, or `keys_signer_failed` for a key in Vault; see the module docs); 422 `tenant_key_shared` for a
 /// key of another chain, found by the checks under the keyring lock or by the store at the
 /// swap; 422 `keys_reload_drops_current` and `keys_reload_drops_audit_key` for keys that
 /// leave out a key the platform chain signs with or trusts; 503
@@ -114,12 +121,15 @@ pub(crate) async fn reload_platform_keys(
     let reloading = Arc::clone(&state.platform_chain().reload)
         .lock_owned()
         .await;
+    // Before the key is read, as every reload under such a lock: its term may be over by now.
+    crate::tenancy::key_reload::may_still_change(&state)?;
     let now = state.now();
-    let read = state
-        .blocking(move |s| {
-            crate::tenancy::platform::read_key(tenancy.key_source(), tenancy.platform(), &s.metrics)
-        })
-        .await;
+    let from = Arc::clone(&tenancy);
+    let whose = TenantId::platform();
+    let read = crate::tenancy::key_reload::read_reloaded_keys(&state, &tenancy, &whose, move |s| {
+        crate::tenancy::platform::read_key(from.key_source(), from.platform(), &s.metrics)
+    })
+    .await;
     let new = match read {
         Ok(Some(k)) => k,
         Ok(None) => {

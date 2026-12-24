@@ -40,14 +40,20 @@ pub mod console_accounts;
 pub mod delegated_keys;
 pub mod enable;
 pub mod enable_encryption;
+pub mod encryption_rows;
 pub mod error;
 pub mod export;
 pub mod fsutil;
+mod hmac_keys;
+pub mod key_bundle;
+pub mod key_check;
 pub mod key_rows;
 pub mod lease;
 pub mod log;
 pub mod memory;
 pub mod names;
+pub mod open_check;
+mod opened_export;
 mod opening;
 pub mod pending;
 #[cfg(feature = "postgres")]
@@ -91,7 +97,7 @@ pub use chain_share::{
     InKeyPass, JobConnections, KeyPass, ShareHold, CHAIN_BUSY, CONNECTIONS_FULL, KEY_STEP_TRIES,
     QUOTA_BUSY, SHARE_FULL,
 };
-pub use chains::{stored_chain_tenant, tenant_chain, AuditChainsIn, ChainImport};
+pub use chains::{stored_chain_tenant, tenant_chain, AuditChainsIn, ChainImport, ChainOwed};
 pub use checkpoint::{
     verify_with_checkpoints, verify_with_checkpoints_in, version_problem, Anchor, BadAnchor,
     BadCheckpoint, Checkpoint, CheckpointGap, CheckpointKeys, CheckpointTrust, SignedVerifyReport,
@@ -117,8 +123,10 @@ pub use enable::{
     TenancyState, UnverifiedAnchor,
 };
 pub use enable_encryption::{
-    enable_encryption_record, ENABLE_ENCRYPTION_SUBJECT_PREFIX, ENABLE_ENCRYPTION_TOOL,
+    enable_encryption_record, EncryptionCheck, EncryptionState, ENABLE_ENCRYPTION_SUBJECT_PREFIX,
+    ENABLE_ENCRYPTION_TOOL,
 };
+pub use encryption_rows::{EncryptionRow, CONSOLE_ACCOUNT_TABLES, ENCRYPTION_TABLES};
 pub use error::{AuditError, DatabaseError, SealingFault};
 pub use export::{
     chain_of_export, checkpoint_line, entry_line, header_line, link_exports, parse_export,
@@ -126,6 +134,9 @@ pub use export::{
     verify_export_with, Export, ExportChain, ExportFileReport, ExportHeader, ExportReport,
     LinkProblem, RecordFilter, VerifyOptions, EXPORT_FORMAT, EXPORT_FORMAT_V3, EXPORT_FORMAT_V4,
 };
+pub use hmac_keys::RunLimitKeys;
+pub use key_bundle::{KeyBundle, KeyBundleError, KEY_BUNDLE_FORMAT};
+pub use key_check::{KeyCheck, KeyRefusal};
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub use key_rows::SetValuesSealed;
@@ -140,8 +151,8 @@ pub use lease::{
 };
 pub use log::{
     canonical_record_json, check_format_gate, compute_entry_hash, entry_hash_from_json,
-    verify_entries, verify_entries_in, AuditEntry, AuditSink, VerifyReport, ENTRY_HASH_VERSION,
-    GENESIS_HASH, READER_VERSION,
+    reads_sealed_records, verify_entries, verify_entries_in, AuditEntry, AuditSink, VerifyReport,
+    ENTRY_HASH_VERSION, GENESIS_HASH, READER_VERSION,
 };
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
@@ -154,17 +165,19 @@ pub use names::{
     ConfirmBinding, NameCounts, NameState, TenantName, TENANT_NAMES_MAX, TOOL_TENANT_NAME_REUSED,
     TOOL_TENANT_RETIRED,
 };
+pub use opened_export::{OpenedEnd, OpenedHeader, Unopened, OPENED_FORMAT};
 pub use pending::{
     ChainOptions, ChangeFailed, ChangeUnit, PendingRecords, PendingRecordsIn, Recorded,
     RecordedChanges, RecordedChangesIn, TenantTwoStep, TwoStep,
 };
 #[cfg(feature = "postgres")]
 pub use postgres::{
-    CeilingWrite, ClockSkew, ClusterChange, ClusterStore, Fence, FenceScope, InForceRecord,
-    KeyCeiling, LeaderConfig, LeaderLease, LeaderRole, LeaseView, NodeRow, PasswordSource,
-    PostgresAudit, PostgresConfig, PostgresLeaseStore, ReplicationMode, ReplicationReport,
-    RollbackReference, RollbackVerdict, StandbyState, TlsSetting, DEFAULT_MAX_CLOCK_SKEW,
-    IN_FORCE_CONTEXT, IN_FORCE_DIGESTS_MAX, KEY_CEILING_CONTEXT, KEY_CEILING_V2_CONTEXT,
+    CeilingWrite, ClockSkew, ClusterChange, ClusterStore, Fence, FenceScope, InForceDigests,
+    InForceRecord, KeyCeiling, LeaderConfig, LeaderLease, LeaderRole, LeaseView, NodeRow,
+    PasswordSource, PostgresAudit, PostgresConfig, PostgresLeaseStore, ReplicationMode,
+    ReplicationReport, RollbackReference, RollbackVerdict, StandbyState, TlsSetting,
+    DEFAULT_MAX_CLOCK_SKEW, IN_FORCE_CONTEXT, IN_FORCE_DIGESTS_MAX, IN_FORCE_ENTRIES_MAX,
+    KEY_CEILING_CONTEXT, KEY_CEILING_V2_CONTEXT,
 };
 pub use prune::{
     AnchorState, PlanBound, PlanGuards, PruneExpect, PruneGuard, PruneLimits, PruneOutcome,
@@ -200,10 +213,10 @@ pub use sqlite::{
 };
 pub use sqlite::{
     AppendStats, Durability, Filesystem, NewNotice, OutboxNotice, SchemaState, SignerStats,
-    SingleWriterLatch, SpanCountMismatch, SqliteAudit, SqliteLeaseStore, WalCheckpoint, WalStats,
-    WriterFence, CHECKPOINT_PRESYNC_LEAD, DEFAULT_APPEND_QUEUE, DEFAULT_APPEND_TIMEOUT,
-    DEFAULT_WAL_CHECKPOINT_INTERVAL, SCHEMA_VERSION, WAL_CHECKPOINT_COMMITS,
-    WAL_WRITER_BACKSTOP_FRAMES,
+    SingleWriterLatch, SpanCountMismatch, SqliteAudit, SqliteEncryptionStep, SqliteLeaseStore,
+    WalCheckpoint, WalStats, WriterFence, CHECKPOINT_PRESYNC_LEAD, DEFAULT_APPEND_QUEUE,
+    DEFAULT_APPEND_TIMEOUT, DEFAULT_WAL_CHECKPOINT_INTERVAL, SCHEMA_VERSION,
+    WAL_CHECKPOINT_COMMITS, WAL_WRITER_BACKSTOP_FRAMES,
 };
 #[cfg(feature = "testing")]
 #[doc(hidden)]

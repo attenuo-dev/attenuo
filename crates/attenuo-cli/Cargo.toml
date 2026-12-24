@@ -26,8 +26,11 @@ attenuo-core = { workspace = true }
 attenuo-token = { workspace = true }
 attenuo-audit = { workspace = true }
 attenuo-policy = { workspace = true }
-# `tenant import --config`: the server's own reading of its config and of the keys it names, so
-# the command does not read them another way. No server runs in this program.
+# `audit verify --open`: the key wrapper of the KEK that the auditor's `[encryption]` section
+# names (ADR-0040, ADR-0004).
+attenuo-kms = { workspace = true }
+# `tenant import --config`, and that section: the server's own reading of its config and of the
+# keys it names, so the commands do not read them another way. No server runs in this program.
 attenuo-server = { workspace = true }
 anyhow = { workspace = true }
 # The HTTP side of `stdio-bridge`; already in the workspace through the server and the proxy.
@@ -37,10 +40,12 @@ clap = { workspace = true, features = ["env"] }
 hex = { workspace = true }
 reqwest = { workspace = true }
 ring = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true }
+toml = { workspace = true }
 # `--tls-ca-cert`, `--tls-client-cert`, `--tls-client-key`: reading the PEM sections (to check
 # each file before any request, without showing a parser message) and zeroing the CLI's own
 # buffers for the key.
@@ -59,7 +64,7 @@ attenuo-audit = { workspace = true, features = ["testing"] }
 # `audit compact` tests change a file's schema version directly.
 rusqlite = { workspace = true }
 attenuo-core = { workspace = true }
-attenuo-server = { path = "../attenuo-server" }
+attenuo-server = { workspace = true, features = ["otel"] }
 attenuo-proxy = { workspace = true, features = ["testing"] }
 # The TLS tests (`tests/tls_options.rs`, the unit tests of `tls.rs`) make a CA, server and
 # client certificates and serve TLS, with the server tests' helpers (`tests/common/tls.rs` of
@@ -67,3 +72,5 @@ attenuo-proxy = { workspace = true, features = ["testing"] }
 rcgen = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
+# The fake Vault of the server's tests (`tests/fake_vault`) makes its token with it.
+uuid = { workspace = true }

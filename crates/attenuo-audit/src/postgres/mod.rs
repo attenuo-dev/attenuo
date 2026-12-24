@@ -146,6 +146,8 @@ mod console_accounts;
 mod delegated_keys;
 mod deliveries;
 mod enable;
+mod enable_encryption;
+mod encryption_rows;
 mod export_cursor;
 pub(crate) mod import;
 mod key_records;
@@ -170,9 +172,9 @@ mod signer;
 mod tenant_chain;
 mod tenant_export_cursor;
 mod tenant_import;
-#[cfg(any(test, feature = "testing"))]
-pub use tenant_import::tenant_import_between_for_tests;
 pub(crate) use tenant_import::tenant_import_into;
+#[cfg(any(test, feature = "testing"))]
+pub use tenant_import::{tenant_import_between_for_tests, tenant_import_within_for_tests};
 mod tenant_retention;
 mod tls;
 mod trust;
@@ -193,6 +195,7 @@ use attenuo_core::TenantId;
 use crate::budget::ValueKey;
 use crate::chain_share::BackgroundJob;
 use crate::error::AuditError;
+use crate::hmac_keys::{HmacKeys, HmacSlot, SealedKeys, HMAC_KEYS};
 use crate::sealed_rows::{with_ready, Ready, StoreSealing, TenantValues, Wanted};
 use crate::spans::SpanKey;
 pub use crate::store_copy::digest::TableDigest;
@@ -210,6 +213,7 @@ pub use deliveries::{
 pub use enable::enable_tenancy;
 #[cfg(any(test, feature = "testing"))]
 pub use enable::{enable_tenancy_between_for_tests, migrate_lock_id_for_tests};
+pub use enable_encryption::PostgresEncryptionStep;
 pub use import::{
     import_sqlite, ChainKeys, ChainReport, ImportError, ImportOptions, ImportReport, ImportStep,
     LeaseLapse, DEFAULT_BATCH_ROWS, IMPORT_MARKER_KEY,
@@ -221,8 +225,9 @@ pub use log::{PostgresAudit, DEFAULT_DRAIN_INTERVAL, READER_VERSION};
 pub use migrations::undo_key_ceilings_per_chain_sql;
 pub use migrations::{FormatActivation, SchemaVersion, POSTGRES_SCHEMA_VERSION};
 pub use nodes::{
-    CeilingWrite, ClusterStore, InForceRecord, KeyCeiling, LeaseView, NodeRow, IN_FORCE_CONTEXT,
-    IN_FORCE_DIGESTS_MAX, KEY_CEILING_CONTEXT, KEY_CEILING_V2_CONTEXT,
+    CeilingWrite, ClusterStore, InForceDigests, InForceRecord, KeyCeiling, LeaseView, NodeRow,
+    IN_FORCE_CONTEXT, IN_FORCE_DIGESTS_MAX, IN_FORCE_ENTRIES_MAX, KEY_CEILING_CONTEXT,
+    KEY_CEILING_V2_CONTEXT,
 };
 pub use plain::{MIN_SCRAM_ITERATIONS, NOT_SCRAM, WEAK_SCRAM};
 #[cfg(any(test, feature = "testing"))]
@@ -302,13 +307,18 @@ fn budget_keys_text(keys: &std::collections::BTreeMap<String, String>) -> String
     keys.iter().map(|(k, v)| format!("{k}={v}\n")).collect()
 }
 
+/// The text of [`not_replicated`].
+const NOT_REPLICATED: &str = "the commit came with a warning from Postgres (a commit not \
+     replicated to a synchronous standby gets one): it is in the primary, but may be lost at a \
+     failover, so its outcome is not known";
+
 pub(crate) fn not_replicated() -> AuditError {
-    AuditError::Storage(
-        "the commit came with a warning from Postgres (a commit not replicated to a \
-         synchronous standby gets one): it is in the primary, but may be lost at a failover, so \
-         its outcome is not known"
-            .into(),
-    )
+    AuditError::Storage(NOT_REPLICATED.into())
+}
+
+/// Whether `e` is [`not_replicated`].
+pub(crate) fn is_not_replicated(e: &AuditError) -> bool {
+    matches!(e, AuditError::Storage(why) if why == NOT_REPLICATED)
 }
 
 /// How many times a method is run again after a deadlock or a serialization failure.
@@ -1122,22 +1132,38 @@ pub(crate) fn busy_as(e: AuditError, why: &'static str) -> AuditError {
     e
 }
 
-/// `e`, or [`AuditError::Overloaded`] with `why` when it ended a statement that does nothing
-/// but wait for one lock: the lock not granted within `lock_timeout` (`55P03`), or the
-/// statement's `statement_timeout` (`57014`) reached first. The two are 5 s each by default,
-/// and the statement's timer starts first, so with the defaults a wait usually ends as
-/// `57014`. Only for such a statement: elsewhere `57014` is a slow statement, a fault.
-pub(crate) fn busy_on_wait(e: AuditError, why: &'static str) -> AuditError {
-    let AuditError::Database(db) = &e else {
-        return e;
+/// Whether `e` ended a statement that does nothing but wait for one lock because the lock was
+/// not granted in time: within `lock_timeout` (`55P03`), or the statement's `statement_timeout`
+/// (`57014`) reached first. The two are 5 s each by default, and the statement's timer starts
+/// first, so with the defaults a wait usually ends as `57014`. Only for such a statement:
+/// elsewhere `57014` is a slow statement, a fault.
+pub(crate) fn waited_out(e: &AuditError) -> bool {
+    has_code(e, &SqlState::LOCK_NOT_AVAILABLE) || has_code(e, &SqlState::QUERY_CANCELED)
+}
+
+/// Whether `e` says that a lock was not granted within `lock_timeout` (`55P03`), whatever else
+/// the statement does.
+pub(crate) fn lock_not_granted(e: &AuditError) -> bool {
+    has_code(e, &SqlState::LOCK_NOT_AVAILABLE)
+}
+
+/// Whether `e` is the server's error `code`.
+fn has_code(e: &AuditError, code: &SqlState) -> bool {
+    let AuditError::Database(db) = e else {
+        return false;
     };
-    if db.downcast_ref::<ServerError>().is_some_and(|s| {
-        s.code() == SqlState::LOCK_NOT_AVAILABLE.code()
-            || s.code() == SqlState::QUERY_CANCELED.code()
-    }) {
-        return AuditError::Overloaded(why);
+    db.downcast_ref::<ServerError>()
+        .is_some_and(|s| s.code() == code.code())
+}
+
+/// `e`, or [`AuditError::Overloaded`] with `why` when a statement waited for its lock in vain
+/// ([`waited_out`]).
+pub(crate) fn busy_on_wait(e: AuditError, why: &'static str) -> AuditError {
+    if waited_out(&e) {
+        AuditError::Overloaded(why)
+    } else {
+        e
     }
-    e
 }
 
 /// A short random wait before attempt `attempt` (1-based) is run again: 5 to 25 ms times the
@@ -1224,6 +1250,9 @@ pub(crate) trait Writer {
     /// it makes once its transaction is open.
     fn ready(&self, tenant: &TenantId, again: bool) -> Result<Ready, AuditError>;
 
+    /// The run-limit keys. In a unit whose transaction is open only the ones held already.
+    fn hmac_keys(&self) -> Result<&HmacKeys, AuditError>;
+
     /// Run `op`, one or more [`run`](Self::run) of `tenant`'s rows, with the tenant's keys
     /// ready ([`with_ready`]).
     fn sealing_write<R>(
@@ -1276,6 +1305,10 @@ impl Writer for PostgresLeaseStore {
 
     fn ready(&self, tenant: &TenantId, _again: bool) -> Result<Ready, AuditError> {
         Ready::prepare(tenant, self.sealing.tenant(tenant))
+    }
+
+    fn hmac_keys(&self) -> Result<&HmacKeys, AuditError> {
+        self.hmac.get(&self.sealing)
     }
 }
 
@@ -1517,9 +1550,9 @@ pub struct PostgresLeaseStore {
     /// and not all of them together, can hold the whole pool ([`TenantConns`]).
     tenant_conns: TenantConns,
     schema: String,
-    value_key: ValueKey,
-    span_key: SpanKey,
-    user_key: UserKey,
+    /// The keys run-limit values, span fingerprints and window users are digested under
+    /// (`budget_meta`). Asked for with no transaction open.
+    hmac: Arc<HmacSlot>,
     /// Where the next `prune_sessions` pass of each tenant starts (`lease_sessions.pos`). Per
     /// handle, as the plan's inventory says: it starts over at a takeover.
     session_cursor: Mutex<HashMap<String, i64>>,
@@ -1691,9 +1724,41 @@ impl PostgresLeaseStore {
     /// its backend across transactions (a pooler in transaction mode), or a server on which
     /// the transaction timeouts do not take effect; [`AuditError::SchemaTooNew`]
     /// for a schema this build cannot run on; [`AuditError::Database`] when the database
-    /// cannot be reached.
+    /// cannot be reached; [`AuditError::Sealing`] when the run-limit keys are sealed under a
+    /// customer-held key (see [`open_sealed`](Self::open_sealed)).
     pub fn open(config: &PostgresConfig, fence: &Fence) -> Result<Self, AuditError> {
-        Self::open_with(config, fence, true)
+        Self::open_with(config, fence, Some(SealedKeys::Refused))
+    }
+
+    /// [`open`](Self::open) for a store with customer-held keys: the values of the tenants
+    /// `sealing` has a sealer for are written sealed, and the run-limit keys, when they are
+    /// stored sealed, are opened with it at the first operation that needs one. Opening the
+    /// store calls no key service.
+    ///
+    /// # Errors
+    ///
+    /// As [`open`](Self::open).
+    pub fn open_sealed(
+        config: &PostgresConfig,
+        fence: &Fence,
+        sealing: Arc<dyn crate::value_seal::ValueSealing>,
+    ) -> Result<Self, AuditError> {
+        let mut store = Self::open_for_key_rows(config, fence)?;
+        store.sealing = StoreSealing::new(sealing);
+        Ok(store)
+    }
+
+    /// [`open`](Self::open) for the key rows only ([`KeyRowsIn`](crate::KeyRowsIn)): a sealing
+    /// reads its keys through a handle like this one, before any store can be given it. On a
+    /// store whose run-limit keys are sealed every operation that needs one fails with
+    /// [`AuditError::Sealing`]. The audit log and the cluster's tables, which need none of
+    /// their own, open the store so too.
+    ///
+    /// # Errors
+    ///
+    /// As [`open`](Self::open).
+    pub fn open_for_key_rows(config: &PostgresConfig, fence: &Fence) -> Result<Self, AuditError> {
+        Self::open_with(config, fence, Some(SealedKeys::Kept))
     }
 
     /// Open a store for a prune's deletes only: the budget keys are not read (the prune role
@@ -1702,7 +1767,12 @@ impl PostgresLeaseStore {
         config: &PostgresConfig,
         fence: &Fence,
     ) -> Result<Self, AuditError> {
-        Self::open_with(config, fence, false)
+        Self::open_with(config, fence, None)
+    }
+
+    /// The run-limit keys as the server that opened the store watches them.
+    pub fn run_limit_keys(&self) -> crate::RunLimitKeys {
+        crate::RunLimitKeys::of(&self.hmac)
     }
 
     /// The node's fence this store was opened with.
@@ -1710,10 +1780,12 @@ impl PostgresLeaseStore {
         &self.fence
     }
 
+    /// Open the store, its budget keys read as `budget_keys` says; `None` for a prune's handle,
+    /// which does not read them.
     fn open_with(
         config: &PostgresConfig,
         fence: &Fence,
-        budget_keys: bool,
+        budget_keys: Option<SealedKeys>,
     ) -> Result<Self, AuditError> {
         Self::open_inner(config, fence, budget_keys).map_err(|e| {
             if pooler_sign(&e) {
@@ -1731,7 +1803,7 @@ impl PostgresLeaseStore {
     fn open_inner(
         config: &PostgresConfig,
         fence: &Fence,
-        budget_keys: bool,
+        budget_keys: Option<SealedKeys>,
     ) -> Result<Self, AuditError> {
         let connector = Connector::new(config)?;
         let pool = Pool::new(connector, config.pool_size, config.checkout_timeout);
@@ -1740,7 +1812,7 @@ impl PostgresLeaseStore {
             let deadline = Deadline::after(config.io_timeout);
             migrations::check(&mut conn, deadline)?;
             let mut keys = std::collections::BTreeMap::new();
-            if budget_keys {
+            if budget_keys.is_some() {
                 // A schema an import began to fill and did not finish is not opened. (A
                 // prune's handle, which cannot read `audit_meta`, is opened only by a log that
                 // passed this.)
@@ -1781,14 +1853,16 @@ impl PostgresLeaseStore {
                     keys.insert(k, v);
                 }
             } else {
-                for name in ["value_key", "span_key", "user_key"] {
+                for name in HMAC_KEYS {
                     keys.insert(name.to_owned(), migrations::key_hex()?);
                 }
             }
             keys
         };
-        let mut store = Self::assemble(config, pool, fence, &keys)?;
-        if budget_keys {
+        let read = budget_keys.is_some();
+        let sealed = budget_keys.unwrap_or(SealedKeys::Refused);
+        let mut store = Self::assemble(config, pool, fence, &keys, sealed)?;
+        if read {
             store.budget_keys = Some(budget_keys_text(&keys));
         }
         Ok(store)
@@ -1829,6 +1903,17 @@ impl PostgresLeaseStore {
         if cached.iter().all(|c| *c == now) {
             return Ok(());
         }
+        // `attenuo store enable-encryption` seals them, and nothing turns them back.
+        // A clear key is hex, a sealed one an envelope in JSON.
+        let sealed = |keys: &str| keys.contains('{');
+        if sealed(&now) && !cached.iter().any(|c| sealed(c)) {
+            return Err(AuditError::Storage(
+                "encryption was turned on for the store (`attenuo store enable-encryption`) since \
+                 this node opened it: it does not lead over it; restart the node, with \
+                 [encryption]"
+                    .into(),
+            ));
+        }
         Err(AuditError::Storage(
             "the budget keys in budget_meta are not the ones this node read when it opened \
              its stores (an import replaced them since): it does not lead with them, or every \
@@ -1842,17 +1927,23 @@ impl PostgresLeaseStore {
         pool: Pool<Connector>,
         fence: &Fence,
         keys: &std::collections::BTreeMap<String, String>,
+        sealed: SealedKeys,
     ) -> Result<Self, AuditError> {
-        let key = |name: &str| -> Result<Vec<u8>, AuditError> {
-            let v = keys
-                .get(name)
-                .ok_or_else(|| AuditError::Storage(format!("budget_meta has no {name}")))?;
-            hex::decode(v).map_err(|e| AuditError::Storage(format!("{name} is not hex: {e}")))
-        };
+        let hmac = HmacSlot::read(keys, sealed, |keys| {
+            let key = |name: &str| -> Result<Vec<u8>, AuditError> {
+                let v = keys
+                    .get(name)
+                    .ok_or_else(|| AuditError::Storage(format!("budget_meta has no {name}")))?;
+                hex::decode(v).map_err(|e| AuditError::Storage(format!("{name} is not hex: {e}")))
+            };
+            Ok(HmacKeys {
+                value: ValueKey::new(&key("value_key")?),
+                span: SpanKey::new(&key("span_key")?),
+                user: UserKey::new(&key("user_key")?),
+            })
+        })?;
         let store = Self {
-            value_key: ValueKey::new(&key("value_key")?),
-            span_key: SpanKey::new(&key("span_key")?),
-            user_key: UserKey::new(&key("user_key")?),
+            hmac: Arc::new(hmac),
             schema: config.schema.clone(),
             tenant_conns: TenantConns::for_pool(config.pool_size, config.checkout_timeout),
             pool,

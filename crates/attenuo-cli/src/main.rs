@@ -26,10 +26,13 @@ mod compact_cmd;
 mod connect;
 mod dpop_key;
 mod enable_cmd;
+mod encryption_cmd;
 mod health;
 mod import_cmd;
 mod init_cmd;
 mod jwt;
+mod open_cmd;
+mod opened_copy;
 mod operator_cmd;
 mod policy_cmd;
 mod prune_cmd;
@@ -58,8 +61,8 @@ use time::OffsetDateTime;
 
 use cli::{
     AdminCmd, AdminKeyCmd, AdminTlsCmd, AgentCmd, ApprovalCmd, AuditCmd, AuthzenCmd, BudgetCmd,
-    Cli, Command, ExportFormat, Field, HealthArgs, KeyCmd, LeaseCmd, OperatorCmd, PolicyCmd,
-    TenantCmd, TokenCmd,
+    Cli, Command, EncryptionCmd, ExportFormat, Field, HealthArgs, KeyCmd, LeaseCmd, OperatorCmd,
+    PolicyCmd, TenantCmd, TokenCmd,
 };
 use client::{query_escape, Client};
 use prune_cmd::{audit_prune, PruneArgs};
@@ -671,8 +674,16 @@ async fn run(cli: Cli) -> Result<Outcome> {
             source_jwks,
             imported_through,
             expect_checkpoint_every,
+            open: _,
+            keys: bundle,
+            kms,
         }) if !file.is_empty() => {
             let chain = AuditChain::of(tenant.as_deref(), platform)?;
+            // clap gives neither without `--open`, and `--open` not without both. One that
+            // cannot be used is said beside the report of the files, not in its place.
+            let opening = bundle
+                .zip(kms)
+                .map(|(bundle, kms)| open_cmd::Opening::read(&bundle, &kms));
             let keys = VerifyKeys {
                 jwks: jwks.as_deref(),
                 source: source_jwks.as_deref().zip(imported_through),
@@ -685,6 +696,7 @@ async fn run(cli: Cli) -> Result<Outcome> {
                 FileChecks {
                     allow_unsigned_tail,
                     expect_checkpoint_every,
+                    opening,
                 },
                 &chain,
                 json,
@@ -708,6 +720,10 @@ async fn run(cli: Cli) -> Result<Outcome> {
                 reuse_archive,
             };
             audit_prune(&client?, &args, json).await
+        }
+        Command::Encryption(EncryptionCmd::ExportKeys { out, tenant }) => {
+            let chain = AuditChain::of(tenant.as_deref(), false)?;
+            encryption_cmd::export_keys(&client?, &chain, &out, json).await
         }
         // Works on the file, talks to no server; the server may be running.
         Command::Audit(AuditCmd::Backup { db, out }) => backup_cmd::audit_backup(&db, &out, json),
@@ -741,6 +757,7 @@ async fn run(cli: Cli) -> Result<Outcome> {
             decision,
             tenant,
             platform,
+            open,
         }) => {
             let filter = attenuo_audit::RecordFilter {
                 kind,
@@ -749,15 +766,31 @@ async fn run(cli: Cli) -> Result<Outcome> {
                 decision: decision.map(Into::into),
             };
             let chain = AuditChain::of(tenant.as_deref(), platform)?;
-            let path = export_path(&chain, from, to, &filter);
-            audit_export(&client?, &path, format, out.as_deref()).await
+            let mut path = export_path(&chain, from, to, &filter);
+            if open {
+                if format == ExportFormat::Json {
+                    anyhow::bail!("`--open` writes JSON Lines only: leave out `--format json`");
+                }
+                path.push_str(if path.contains('?') { "&" } else { "?" });
+                path.push_str("open=true");
+                errln!("{}", opened_copy::WARNING);
+            }
+            audit_export(&client?, &path, format, out.as_deref(), open).await
         }
         Command::Audit(AuditCmd::Verify {
             tenant,
             platform,
             expect_checkpoint_every,
+            open,
             ..
         }) => {
+            if open {
+                anyhow::bail!(
+                    "--open opens the sealed entries of exported files, with keys you hold the \
+                     KEK of: give the files with --file. Without --file the server verifies its \
+                     own log, and it opens each entry itself before it signs a checkpoint over it"
+                );
+            }
             let chain = AuditChain::of(tenant.as_deref(), platform)?;
             let mut resp = client?
                 .admin_get(&format!("{}/verify", chain.admin_base()))
@@ -1908,24 +1941,27 @@ fn export_path(
 /// streamed) leaves no file that looks complete. A file it replaces keeps its mode. Any other
 /// `out` (a symbolic link, `/dev/stdout`, a FIFO, a process substitution, anything under
 /// `/dev` or `/proc`) is written directly, as before.
+///
+/// With `open` the export is an opened copy ([`opened_copy`], [`write_private_copy`]). The exit
+/// status is 1 for one with an entry that could not be opened; the file is kept.
 async fn audit_export(
     client: &Client,
     path: &str,
     format: ExportFormat,
     out: Option<&std::path::Path>,
+    open: bool,
 ) -> Result<Outcome> {
-    use std::io::Write;
-
     let resp = client.admin_get_stream(path).await?;
     let Some(out) = out else {
         // A terminal gets each line escaped; a pipe or a file gets the bytes as the server
         // sent them, which `audit verify --file` checks.
         let terminal = std::io::IsTerminal::is_terminal(&std::io::stdout());
         let mut sink = std::io::BufWriter::new(out::Stdout);
-        write_export(resp, format, terminal, &mut sink).await?;
-        sink.flush()?;
-        return Ok(Outcome::Ok);
+        return copy_export(resp, format, terminal, &mut sink, open).await;
     };
+    if open {
+        return write_private_copy(resp, format, out).await;
+    }
     let existing = match std::fs::symlink_metadata(out) {
         Ok(m) => Some(m),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -1947,31 +1983,147 @@ async fn audit_export(
         // `--out /dev/tty` is a terminal too.
         let terminal = std::io::IsTerminal::is_terminal(&file);
         let mut sink = std::io::BufWriter::new(file);
-        write_export(resp, format, terminal, &mut sink).await?;
-        sink.flush()?;
-        return Ok(Outcome::Ok);
+        return copy_export(resp, format, terminal, &mut sink, false).await;
     }
+    let mode = existing.map(|m| m.permissions());
+    write_then_rename(resp, format, out, mode, false).await
+}
+
+/// Write the export to a temporary file next to `out`, and rename it to `out` once it is whole.
+/// With `mode` it gets those permissions; with `open`, only its owner may read it, from its
+/// first byte on. After an error `out` is as it was, and the temporary file is gone; a line on
+/// stderr names one that could not be removed.
+async fn write_then_rename(
+    resp: reqwest::Response,
+    format: ExportFormat,
+    out: &std::path::Path,
+    mode: Option<std::fs::Permissions>,
+    open: bool,
+) -> Result<Outcome> {
+    // A command that is stopped leaves no part of an opened copy behind either. One that was
+    // started to go on without its terminal (`nohup`) does, as the clear export does.
+    let mut stop = open.then(stdio_bridge::StopSignals::unless_ignored);
     let tmp = partial_path(out);
-    let file = create_partial(&tmp, false)?;
+    let file = create_partial(&tmp, open)?;
     let written = async {
         let mut sink = std::io::BufWriter::new(file);
-        write_export(resp, format, false, &mut sink).await?;
+        let outcome = copy_export(resp, format, false, &mut sink, open).await?;
         let file = sink.into_inner().map_err(|e| e.into_error())?;
-        if let Some(m) = &existing {
-            file.set_permissions(m.permissions())?;
+        if let Some(mode) = mode {
+            file.set_permissions(mode)?;
         }
         file.sync_all()?;
         std::fs::rename(&tmp, out).with_context(|| format!("renaming to {}", out.display()))?;
         // Best effort for an export: the file is complete either way.
         let _ = sync_parent(out);
-        anyhow::Ok(())
+        anyhow::Ok(outcome)
+    };
+    let written = match &mut stop {
+        Some(stop) => tokio::select! {
+            written = written => written,
+            () = stop.recv() => Err(anyhow::anyhow!("stopped by a signal")),
+        },
+        None => written.await,
+    };
+    written.map_err(|e| {
+        match std::fs::remove_file(&tmp) {
+            Err(left) if left.kind() != std::io::ErrorKind::NotFound => errln!(
+                "attenuo: {} could not be removed ({left}). It holds part of the export: \
+                 remove it",
+                tmp.display()
+            ),
+            _ => {}
+        }
+        e.context(format!("the export was not written to {}", out.display()))
+    })
+}
+
+/// Write an opened copy to `out`. What `out` is decides how, not its name:
+///
+/// - No regular file (a terminal, a pipe, `/dev/null`): it is written as it is.
+/// - A regular file, or none yet, wherever it is: [`write_then_rename`], so that only its owner
+///   can read it and nothing of it is changed before the copy is whole. A symbolic link stays,
+///   and the file it leads to is replaced.
+async fn write_private_copy(
+    resp: reqwest::Response,
+    format: ExportFormat,
+    out: &std::path::Path,
+) -> Result<Outcome> {
+    let there = match std::fs::metadata(out) {
+        Ok(m) => Some(m),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("reading {}", out.display())),
+    };
+    if there.as_ref().is_some_and(|m| !m.is_file()) {
+        // Neither made nor emptied: a regular file that took its place since is not touched.
+        let file = std::fs::OpenOptions::new().write(true).open(out);
+        let file = file.with_context(|| format!("opening {}", out.display()))?;
+        if file.metadata()?.is_file() {
+            anyhow::bail!("{} was replaced by a file meanwhile", out.display());
+        }
+        let terminal = std::io::IsTerminal::is_terminal(&file);
+        let mut sink = std::io::BufWriter::new(file);
+        return copy_export(resp, format, terminal, &mut sink, true).await;
     }
-    .await;
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.context(format!("the export was not written to {}", out.display())));
+    let target = behind_links(out)?;
+    // A link of `/proc` can lead to a file that has no name any more.
+    if there.is_some() && !target.is_file() {
+        anyhow::bail!("{} leads to a file that has no name", out.display());
     }
-    Ok(Outcome::Ok)
+    write_then_rename(resp, format, &target, None, true).await
+}
+
+/// The path that `path` leads to when the symbolic links it names are followed. Nothing has to
+/// be there.
+fn behind_links(path: &std::path::Path) -> Result<std::path::PathBuf> {
+    let mut at = path.to_path_buf();
+    // As many as Linux follows.
+    for _ in 0..40 {
+        match std::fs::symlink_metadata(&at) {
+            Ok(m) if m.file_type().is_symlink() => {
+                let to = std::fs::read_link(&at)?;
+                at = at.parent().map_or_else(|| to.clone(), |dir| dir.join(&to));
+            }
+            Ok(_) => return Ok(at),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(at),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", at.display())),
+        }
+    }
+    anyhow::bail!("too many symbolic links at {}", path.display())
+}
+
+/// [`write_export`], then flush `sink`. With `open`, only an opened copy is written, an error
+/// says when it is not a whole one, and a line on stderr how many entries it could not open.
+async fn copy_export(
+    resp: reqwest::Response,
+    format: ExportFormat,
+    terminal: bool,
+    sink: &mut impl std::io::Write,
+    open: bool,
+) -> Result<Outcome> {
+    if !open {
+        write_export(resp, format, terminal, sink).await?;
+        sink.flush()?;
+        return Ok(Outcome::Ok);
+    }
+    let mut copy = opened_copy::OpenedCopy::new(&mut *sink);
+    write_export(resp, format, terminal, &mut copy).await?;
+    std::io::Write::flush(&mut copy)?;
+    // The reader of stdout has gone (`| head`): it has what it wanted.
+    if out::closed() {
+        return Ok(Outcome::Ok);
+    }
+    let end = copy.end()?;
+    if end.unopened == 0 {
+        return Ok(Outcome::Ok);
+    }
+    errln!(
+        "attenuo: {} of the {} sealed entries could not be opened: each is in the copy as its \
+         envelope, with the reason in `unopened`",
+        end.unopened,
+        end.unopened + end.opened
+    );
+    Ok(Outcome::Exit(1))
 }
 
 /// Copy an export body to `sink`: the JSON Lines as they come, or one JSON object. With
@@ -2208,17 +2360,23 @@ fn read_export(file: &std::path::Path) -> Result<attenuo_audit::Export> {
 }
 
 /// The options of `audit verify --file` that shape each file's report.
-#[derive(Debug, Clone, Copy)]
 struct FileChecks {
     /// `--allow-unsigned-tail`: for the last file only.
     allow_unsigned_tail: bool,
     /// `--expect-checkpoint-every`.
     expect_checkpoint_every: Option<u64>,
+    /// `--open`, with what `--keys` and `--kms` hold, or why they cannot be used.
+    opening: Option<Result<open_cmd::Opening>>,
 }
 
 /// `audit verify --file ...`: check one export, or several as one log, with nothing but the
 /// issuer's JWKS. With one file the report is the file's; with several it is `{ok, files,
 /// links}`, where `links` lists each pair of files that does not link.
+///
+/// With `--open` the sealed entries are opened too, once every check without a key has passed,
+/// and `ok` covers it. Files that fail a check exit 2, as without it; files that pass, with a
+/// sealed entry that did not open, with records of a key that disagree, or with a bundle or a
+/// KEK that cannot be used, exit 1. The report of the files is printed in every case.
 async fn audit_verify_files(
     client: Result<Client>,
     files: &[std::path::PathBuf],
@@ -2249,6 +2407,8 @@ async fn audit_verify_files(
                 .with_context(|| format!("{}", f.display()))
         })
         .collect::<Result<Vec<_>>>()?;
+    let refs: Vec<&attenuo_audit::Export> = exports.iter().collect();
+    let owner = expected.unwrap_or_else(attenuo_core::TenantId::default_tenant);
     // With the source's keys, each file's form must end the import where the operator says:
     // the header is not signed, and the source's keys vouch for every seq it puts below its
     // `v2_from_seq`.
@@ -2316,6 +2476,8 @@ async fn audit_verify_files(
     };
     let mut ok = true;
     let mut reports = Vec::new();
+    // What `--open` works on: the files with what their checkpoints cover.
+    let mut to_open = Vec::new();
     for (i, export) in exports.iter().enumerate() {
         // Only the newest file may run past its last checkpoint.
         let options = attenuo_audit::VerifyOptions {
@@ -2340,12 +2502,37 @@ async fn audit_verify_files(
         let signed = form_signed(&chains[i], export, &report, &keys, file_ok);
         v["chain"]["form_signed"] = json!(signed);
         ok &= file_ok;
+        to_open.extend(attenuo_audit::open_check::VerifiedExport::new(
+            export, &report,
+        ));
         reports.push(v);
     }
-    let refs: Vec<&attenuo_audit::Export> = exports.iter().collect();
     let links = attenuo_audit::link_exports(&refs);
     ok &= links.is_empty();
-    if let [v] = reports.as_slice() {
+    // Only files that verify say which keys to trust, so no key is asked for before.
+    let verified = ok;
+    let opened = checks.opening.map(|opening| match opening {
+        _ if !verified => open_cmd::Opened::Skipped,
+        Err(why) => open_cmd::Opened::Unusable(why),
+        Ok(opening) => opening
+            .run(&owner, &to_open)
+            .map_or_else(open_cmd::Opened::Unusable, open_cmd::Opened::Done),
+    });
+    let open_lines = opened
+        .as_ref()
+        .map_or_else(Vec::new, open_cmd::Opened::lines);
+    let open_json = opened.as_ref().map(open_cmd::Opened::json).transpose()?;
+    ok &= opened.as_ref().is_none_or(open_cmd::Opened::ok);
+    let outcome = match (verified, ok) {
+        (false, _) => Outcome::No,
+        (true, true) => Outcome::Ok,
+        (true, false) => Outcome::Exit(1),
+    };
+    if let [v] = reports.as_mut_slice() {
+        if let Some(open) = open_json {
+            v["ok"] = json!(v["ok"] == true && ok);
+            v["open"] = open;
+        }
         if json {
             print_json(v)?;
         } else {
@@ -2364,8 +2551,11 @@ async fn audit_verify_files(
                 };
                 outln!("{word}: {}", render::escape_controls(&l.reason))?;
             }
+            for line in &open_lines {
+                outln!("{line}")?;
+            }
         }
-        return Ok(if ok { Outcome::Ok } else { Outcome::No });
+        return Ok(outcome);
     }
     let name = |i: usize| files[i].display().to_string();
     // Where the set starts: at genesis, right after a prune whose earlier files are not given,
@@ -2398,7 +2588,7 @@ async fn audit_verify_files(
                 })
             })
             .collect();
-        print_json(&json!({
+        let mut whole = json!({
             "ok": ok,
             "chain": head["chain"],
             "from_genesis": start == "genesis",
@@ -2407,7 +2597,11 @@ async fn audit_verify_files(
             "last_seq": reports.last().map_or(Value::Null, |v| v["last_seq"].clone()),
             "files": files_json,
             "links": links_json,
-        }))?;
+        });
+        if let Some(open) = open_json {
+            whole["open"] = open;
+        }
+        print_json(&whole)?;
     } else {
         let names: Vec<String> = (0..files.len()).map(name).collect();
         for line in files_report_lines(&reports, &names, &links) {
@@ -2415,7 +2609,7 @@ async fn audit_verify_files(
         }
         let first = head["first_seq"].as_u64();
         let last = reports.last().and_then(|v| v["last_seq"].as_u64());
-        if let (true, Some(f), Some(l)) = (ok, first, last) {
+        if let (true, Some(f), Some(l)) = (verified, first, last) {
             let from = match start {
                 "genesis" => "from genesis".to_string(),
                 "anchor" => format!(
@@ -2432,6 +2626,9 @@ async fn audit_verify_files(
                 reports.len()
             )?;
         }
+        for line in &open_lines {
+            outln!("{line}")?;
+        }
         outln!(
             "{}",
             if ok {
@@ -2441,7 +2638,7 @@ async fn audit_verify_files(
             }
         )?;
     }
-    Ok(if ok { Outcome::Ok } else { Outcome::No })
+    Ok(outcome)
 }
 
 /// The text of each file's verification under its name, then what does not link, for a set

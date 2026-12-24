@@ -525,6 +525,9 @@ async fn the_limit_holds_tokens_back_and_leaves_the_audit_log_its_part() {
 
     std::thread::sleep(PAST_REFRESH);
     h.reload_as(&Opts::of(&h.gcp)).await;
+    // A higher limit adds no slot, and what it keeps for the audit log comes in first: 200 of
+    // the thousand a second. Tokens have the rest.
+    std::thread::sleep(Duration::from_millis(500));
     let before = held_back();
     for _ in 0..15 {
         h.token().await;

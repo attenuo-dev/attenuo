@@ -493,6 +493,7 @@ pub(crate) const POSTGRES_ONLY: &[&str] = &[
     "cluster_lease",
     "cluster_nodes",
     "cluster_in_force",
+    "cluster_in_force_entries",
     "audit_key_ceilings",
     "checkpoint_deliveries",
     "tenant_audit_heads",
@@ -658,12 +659,52 @@ pub(crate) const CHAIN_TABLES: &[&str] = &[
 /// new store. The target must hold none, as every other table.
 pub(crate) const NOT_COPIED_TABLES: &[&str] = &["console_logins", "console_sessions"];
 
-/// The tables of customer-held encryption keys that both stores have (schema 21). The import
-/// copies none of them: a source file that holds a row of one, or an export cursor whose
-/// blind key is wrapped, is refused (`encryption`), and the target must hold none, as every
-/// other table.
+/// The tables of customer-held encryption keys that both stores have (schema 21). The target
+/// must hold no row of them, as of every other table. A build that does not read sealed
+/// records refuses a source that holds one (`encryption`); one that does copies them by
+/// [`ENCRYPTION_SPECS`], after the check of `postgres/import/keys.rs`.
 pub(crate) const ENCRYPTION_TABLES: &[&str] =
     &["encryption_keys", "encryption_state", "encryption_forget"];
+
+/// The columns of [`ENCRYPTION_TABLES`], in that order. Copied as stored: a wrapped key is
+/// never wrapped again on the way, and a time stays the text it is.
+pub(crate) const ENCRYPTION_SPECS: &[TableSpec] = &[
+    TableSpec {
+        name: "encryption_keys",
+        columns: &[
+            ("tenant", Text),
+            ("dek_id", Text),
+            ("purpose", Text),
+            ("kek_backend", Text),
+            ("kek_ref", Text),
+            ("kek_version", Int),
+            ("wrapped", Blob),
+            ("commitment", Text),
+            ("state", Text),
+            ("claimed_by", OptText),
+            ("claimed_epoch", OptInt),
+            ("created_at", Text),
+            ("retired_at", OptText),
+        ],
+        sqlite_order: "tenant, dek_id",
+        pg_order: "tenant COLLATE \"C\", dek_id COLLATE \"C\"",
+        overriding: false,
+    },
+    TableSpec {
+        name: "encryption_state",
+        columns: &[("tenant", Text), ("values_sealed_at", OptText)],
+        sqlite_order: "tenant",
+        pg_order: "tenant COLLATE \"C\"",
+        overriding: false,
+    },
+    TableSpec {
+        name: "encryption_forget",
+        columns: &[("tenant", Text), ("generation", Int)],
+        sqlite_order: "tenant",
+        pg_order: "tenant COLLATE \"C\"",
+        overriding: false,
+    },
+];
 
 /// Why an import did not happen.
 #[derive(Debug, thiserror::Error)]

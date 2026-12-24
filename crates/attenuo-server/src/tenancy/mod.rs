@@ -47,6 +47,7 @@ pub(crate) mod policy_checks;
 pub(crate) mod policy_reload;
 pub(crate) mod proxy;
 pub(crate) mod readiness;
+pub(crate) mod reads;
 pub(crate) mod routes;
 pub(crate) mod runtime;
 pub mod spec;
@@ -94,6 +95,11 @@ pub struct Tenancy {
     /// The imports in the store that no served tenant stands for and that do not agree with
     /// their marker or were not judged, as the last pass over them found ([`imports::Imports::note_others`]).
     pub(crate) import_faults: std::sync::Mutex<BTreeMap<String, imports::Fault>>,
+    /// The names whose retire ended as not known on this node, each with the record id of that
+    /// retire, until a tenants reload has read them. Written and read only under `reload`'s
+    /// lock, by the blocking tasks of the retire and of the tenants reload, which own it also
+    /// once their request is gone. In memory only: a start reads every name afresh.
+    pub(crate) open_retires: std::sync::Mutex<BTreeMap<attenuo_core::TenantId, String>>,
     /// Tests: run by a tenant's keys reload with the tenant's name once it has read and
     /// checked the key, right before it takes the keyring lock, so a test can make another
     /// reload run in between. A tenants reload runs it at the same place, with the name of its
@@ -107,8 +113,9 @@ pub struct Tenancy {
     #[cfg(test)]
     pub(crate) before_import_read: std::sync::Mutex<Option<TestHook>>,
     /// Tests: run with the tenant's name on the blocking thread that reads a tenant's key at a
-    /// takeover or a tenants reload ([`key_reload::read_keys`]), before it reads, so a test
-    /// can hold a read past its deadline.
+    /// takeover or a tenants reload ([`key_reload::read_keys`]) or at a keys reload
+    /// ([`key_reload::read_reloaded_keys`], with `platform` for the platform chain's), before
+    /// it reads, so a test can hold a read past its deadline.
     #[cfg(test)]
     pub(crate) before_key_read: std::sync::Mutex<Option<TestHook>>,
     /// Tests: the deadline of one tenant's key read in place of
@@ -192,6 +199,17 @@ pub struct Tenancy {
     /// [`readiness::LIST_READS_DEADLINE`].
     #[cfg(test)]
     pub(crate) list_reads_deadline: std::sync::Mutex<Option<std::time::Duration>>,
+    /// Tests: run with the name of each read of [`reads`], on its blocking thread before it
+    /// reads, so a test can hold one.
+    #[cfg(test)]
+    pub(crate) before_files_read: std::sync::Mutex<Option<TestHook>>,
+    /// Tests: run with the name of the read of a tenant's files on the blocking thread that
+    /// checks what it gave ([`reads::each`]), before it does, so a test can slow the checks.
+    #[cfg(test)]
+    pub(crate) before_files_check: std::sync::Mutex<Option<TestHook>>,
+    /// The tenant the next reading of all the tenants' files begins with
+    /// ([`reads::each`]): the first one the last reading that ran out of time had none for.
+    pub(crate) read_first: std::sync::Mutex<Option<String>>,
 }
 
 /// Each tenant directory found, by name: the digest of its files and whether its
@@ -247,6 +265,7 @@ impl Tenancy {
             policy_checks: policy_checks::PolicyChecks::default(),
             import_writes: std::sync::Mutex::default(),
             import_faults: std::sync::Mutex::default(),
+            open_retires: std::sync::Mutex::default(),
             #[cfg(test)]
             before_keyring_lock: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -289,6 +308,11 @@ impl Tenancy {
             head_reads_at_once: std::sync::Mutex::new(None),
             #[cfg(test)]
             list_reads_deadline: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            before_files_read: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            before_files_check: std::sync::Mutex::new(None),
+            read_first: std::sync::Mutex::default(),
         }))
     }
 
@@ -300,6 +324,18 @@ impl Tenancy {
     /// The egress rule of the tenants.
     pub fn egress(&self) -> &egress::Egress {
         &self.egress
+    }
+
+    /// `self`, with the platform's and the tenants' signers (`[tenancy.vault]`) under
+    /// `limiter`, the one of the server's `[issuer.vault]`. Nothing for key files.
+    pub(crate) fn with_signature_limiter(
+        mut self,
+        shared: &Arc<crate::external_signer::limiter::Limiter>,
+    ) -> Self {
+        if let keys::KeySource::Vault { limiter, .. } = &mut self.keys {
+            *limiter = Arc::clone(shared);
+        }
+        self
     }
 
     /// Tests: `self`, with the egress rule resolving names through `resolver`.
@@ -320,6 +356,11 @@ impl Tenancy {
     /// The platform config the tenants are loaded against.
     pub fn platform(&self) -> &Config {
         &self.platform
+    }
+
+    /// [`platform`](Self::platform), for a read that may outlive its caller.
+    pub(crate) fn shared_platform(&self) -> Arc<Config> {
+        Arc::clone(&self.platform)
     }
 
     /// The import markers the platform's config pins.
@@ -411,21 +452,94 @@ impl Tenancy {
         Ok(Scan { tenants, refused })
     }
 
-    /// Load the tenant `id` for one of its own routes ([`spec::load_for_tenant_route`]): from
+    /// [`scan`](Self::scan) for a reload of a server that serves: the list of the directory
+    /// and each tenant's files read within their limits ([`reads`]), and what was read checked
+    /// outside them. A tenant whose files are late is refused, as one whose files do not load,
+    /// and named in [`WithinLimits::late`] too. It goes on to its end when the caller goes away
+    /// ([`reads::to_its_end`]).
+    ///
+    /// # Errors
+    ///
+    /// When the directory itself cannot be read, or not in time: nothing is loaded.
+    pub(crate) async fn scan_within(
+        self: &Arc<Self>,
+        state: &Arc<crate::state::AppState>,
+        now: OffsetDateTime,
+        guard: Option<Arc<attenuo_policy::Guard>>,
+    ) -> Result<WithinLimits, String> {
+        let (tenancy, state) = (Arc::clone(self), Arc::clone(state));
+        reads::to_its_end(async move { tenancy.read_and_check(&state, now, guard).await }).await
+    }
+
+    /// [`scan_within`](Self::scan_within), while the caller waits.
+    async fn read_and_check(
+        self: &Arc<Self>,
+        state: &Arc<crate::state::AppState>,
+        now: OffsetDateTime,
+        guard: Option<Arc<attenuo_policy::Guard>>,
+    ) -> Result<WithinLimits, String> {
+        let total = reads::Total::start(state);
+        let listing = Arc::clone(self);
+        let (ids, refused) = reads::one(state, reads::DIRECTORY, move |_| listing.entries())
+            .await
+            .map_err(|e| format!("the tenants directory cannot be read: {e}"))??;
+        let names = ids.iter().map(|id| id.as_str().to_owned()).collect();
+        let (reading, checking) = (Arc::clone(self), Arc::clone(self));
+        let with = guard.clone();
+        let counts = Arc::new(policy_checks::Counts::default());
+        let counting = Arc::clone(&counts);
+        let loaded = reads::each(
+            state,
+            total,
+            names,
+            move |name| {
+                let id = TenantId::parse(name).map_err(|e| e.to_string())?;
+                let cx = reading.load_context(now, guard.clone());
+                spec::read(&reading.directory, &id, &cx)
+            },
+            move |_, read: Result<spec::ReadTenant, String>| {
+                let cx = spec::LoadContext {
+                    policies: checking.policy_checks.pass_of(&counting),
+                    ..checking.load_context(now, with.clone())
+                };
+                Ok(read?.check(&cx)?.spec)
+            },
+        )
+        .await;
+        counts.log("tenants");
+        self.policy_checks
+            .keep_only(|name| loaded.contains_key(name));
+        let mut late = BTreeMap::new();
+        let mut tenants = BTreeMap::new();
+        for (name, loaded) in loaded {
+            let loaded = loaded.unwrap_or_else(|e| {
+                let why = format!("tenant `{name}`: reading its files: {e}");
+                if matches!(e, reads::NoAnswer::Late(_)) {
+                    late.insert(name.clone(), why.clone());
+                }
+                Err(why)
+            });
+            tenants.insert(name, loaded);
+        }
+        let scan = Scan { tenants, refused };
+        Ok(WithinLimits { scan, late })
+    }
+
+    /// Read the tenant `id` for one of its own routes ([`spec::read_for_tenant_route`]): from
     /// the `tenant.toml` whose SHA-256 is `tenant_file_sha256`, with no egress reason in the
     /// answer. Blocking.
     ///
     /// # Errors
     ///
-    /// As [`spec::load_for_tenant_route`].
-    pub(crate) fn load_for_tenant_route(
+    /// As [`spec::read_for_tenant_route`].
+    pub(crate) fn read_for_tenant_route(
         &self,
         id: &TenantId,
         now: OffsetDateTime,
         guard: Option<Arc<attenuo_policy::Guard>>,
         tenant_file_sha256: &str,
-    ) -> Result<TenantSpec, spec::RouteLoadError> {
-        spec::load_for_tenant_route(
+    ) -> Result<spec::ReadTenant, spec::RouteLoadError> {
+        spec::read_for_tenant_route(
             &self.directory,
             id,
             &self.load_context(now, guard),
@@ -541,8 +655,18 @@ pub struct Scan {
     pub refused: Vec<(String, String)>,
 }
 
+/// What [`Tenancy::scan_within`] gives.
+#[derive(Debug)]
+pub(crate) struct WithinLimits {
+    /// The reading.
+    pub(crate) scan: Scan,
+    /// The tenants refused in it because their files were not read in time, each with that
+    /// reason.
+    pub(crate) late: BTreeMap<String, String>,
+}
+
 /// What the registry holds for one tenant other than the default.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TenantEntry {
     /// The tenant as loaded last, `None` when it never loaded.
     pub spec: Option<Arc<TenantSpec>>,
@@ -550,6 +674,17 @@ pub struct TenantEntry {
     pub loaded_at: Option<OffsetDateTime>,
     /// Why the last reading of its files was refused, `None` when it loaded.
     pub last_error: Option<String>,
+    /// Set while the outcome of a retire of its name is not known: from that retire until the
+    /// next tenants reload is in force. The tenant is then dropped, with no spec.
+    pub retire_unknown: Option<RetireUnknown>,
+}
+
+/// What a retire whose outcome is not known left of a tenant ([`TenantEntry::retire_unknown`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetireUnknown {
+    /// Whether the last reading found a directory of that name. Without one, the entry is there
+    /// only to show the retire: it is no tenant directory, and is not counted as one.
+    pub had_directory: bool,
 }
 
 impl TenantEntry {
@@ -853,6 +988,8 @@ pub(crate) fn before_keys_in_force(hook: StateHook) {
 /// Drop the rate tables and DPoP replay parts of each tenant other than the default that the
 /// tenants in force no longer serve (removed or disabled), after that set changed; a replay
 /// part goes once none of its proofs is live ([`crate::dpop::Dpop::drop_replay_parts_except`]).
+/// The limit of the external signer splits its slots between the tenants that have keys now
+/// ([`crate::state::AppState::signers_changed`]).
 /// A tenant still served keeps them, rebuilt or not, so a reload resets no count. And bring
 /// each tenant's notifiers and export sinks in line with the set ([`workers::reconcile`]), and
 /// its users' tokens for its upstreams ([`user_tokens`]): one got with settings that are no
@@ -884,6 +1021,7 @@ pub(crate) fn forget_unserved(state: &crate::state::AppState) {
     state.limits.retain_tenants(&served);
     state.dpop.drop_replay_parts_except(&served, state.now());
     state.serve_tenant_shares(&others, &mut last_oversubscribed);
+    state.signers_changed(&last_oversubscribed);
     // Each tenant's notifiers and export sinks follow the same set (plan PR 12).
     workers::reconcile(state, &others);
     // The tokens of a tenant with many users take a while to drop, and no other change of the
@@ -1051,14 +1189,19 @@ impl Tenancy {
     }
 }
 
-/// Refuse, in `scan`, each tenant directory that is new to this reload (not in `old`, or
-/// refused by an earlier reload because it did not fit) and does not fit
+/// Refuse, in `scan`, each tenant directory that is new to this reload (not in `old`, in it
+/// only for a retire of a name with no directory, or refused by an earlier reload because it
+/// did not fit) and does not fit
 /// ([`Tenancy::dirs_fit`]), before [`merge`]. The directories counted before stay counted,
 /// whatever their tenants' files now say; the new ones are taken in name order, each refused
 /// (and so not served) if it does not fit beside those counted. A directory gone from the
 /// disk is no longer counted. Nothing else changes: no tenant served is refused here.
 pub(crate) fn refuse_unfit_dirs(scan: &mut Scan, old: &Tenants, tenancy: &Tenancy) {
-    let counted_before = |name: &str| old.entries.get(name).is_some_and(|e| !refused_for_fit(e));
+    let counted_before = |name: &str| {
+        old.entries.get(name).is_some_and(|e| {
+            !refused_for_fit(e) && e.retire_unknown.is_none_or(|r| r.had_directory)
+        })
+    };
     let mut counted: Vec<String> = scan
         .tenants
         .keys()
@@ -1132,12 +1275,14 @@ pub(crate) fn merge(old: &Tenants, scan: Compared, now: OffsetDateTime) -> (Tena
                         spec: before_spec,
                         loaded_at: before.and_then(|e| e.loaded_at),
                         last_error: None,
+                        retire_unknown: None,
                     }
                 } else {
                     TenantEntry {
                         spec: Some(Arc::new(spec)),
                         loaded_at: Some(now),
                         last_error: None,
+                        retire_unknown: None,
                     }
                 };
                 next.entries.insert(name, entry);
@@ -1154,6 +1299,7 @@ pub(crate) fn merge(old: &Tenants, scan: Compared, now: OffsetDateTime) -> (Tena
                         spec: before_spec,
                         loaded_at: before.and_then(|e| e.loaded_at),
                         last_error: Some(reason),
+                        retire_unknown: None,
                     },
                 );
             }
@@ -1182,6 +1328,9 @@ mod registry_tests;
 mod names_tests;
 
 #[cfg(test)]
+mod signature_limit_tests;
+
+#[cfg(test)]
 mod admin_scope_tests;
 
 // Runs in a process of its own: it sets the proxy variables (see the file).
@@ -1190,4 +1339,4 @@ mod egress_proxy_tests;
 
 // Postgres only: the file says so (`#![cfg(feature = "postgres")]`).
 #[cfg(test)]
-mod cluster_tests;
+pub(crate) mod cluster_tests;

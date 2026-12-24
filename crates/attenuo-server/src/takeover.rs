@@ -91,10 +91,11 @@ pub(crate) fn install(state: &Arc<AppState>) {
             // Before anything is written or changed: a schema or record format this build
             // may not lead on (ADR-0037 section 9), then the full rollback check (section 7:
             // nothing may be chained onto a database that lost commits), then the store's
-            // tenancy rules again, with the end of turning tenancy on (ADR-0039 section 6),
+            // encryption rules (ADR-0040) and its tenancy rules again, with the end of turning tenancy on (ADR-0039 section 6),
             // then the DPoP fence (section 2, step 5).
             crate::cluster_status::check_versions(&state).await?;
             let rollback_check = crate::cluster_status::takeover_rollback_check(&state).await?;
+            check_encryption_again(&state).await?;
             // The platform key is read and held to the rules here, and put on the platform
             // chain only at the promotion, once every digest was compared.
             let platform = crate::tenancy::platform::at_takeover(&state).await?;
@@ -161,6 +162,18 @@ fn install_issuer_keys_read(state: &Arc<AppState>) {
     }
     #[cfg(not(feature = "postgres"))]
     let _ = state;
+}
+
+/// The start rules of `[encryption]` about the store, again: encryption may have been turned on
+/// for it since this node started ([`crate::encryption::of_server::OfServer::check_again`]).
+async fn check_encryption_again(state: &Arc<AppState>) -> Result<(), String> {
+    state
+        .blocking(|s| s.encryption().check_again())
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %format!("{e:#}"), "takeover refused: the store's encryption");
+            format!("encryption: {e:#}")
+        })
 }
 
 /// With tenancy on, have the full rollback check hold a tenant whose chain it cannot judge
@@ -325,6 +338,9 @@ struct InForce {
     operators: Arc<crate::operators::AdminCredentials>,
     clients: Arc<crate::clientauth::ClientSets>,
     keys: Arc<crate::issuer_keys::IssuerKeys>,
+    /// The limit of `max_signatures_per_second` of the external signer (the keys reload changes
+    /// it).
+    signature_rate: Option<u32>,
     /// What the audit log trusted for checkpoints and anchors, ceilings included.
     trust: attenuo_audit::CheckpointTrust,
     /// The `[server.tls]` certificate in force (the TLS reload is the last step, but the
@@ -359,6 +375,7 @@ impl InForce {
             operators: state.admin_credentials.snapshot(),
             clients: tenant.clients.snapshot(),
             keys: tenant.keys.snapshot(),
+            signature_rate: state.signature_limiter.rate(),
             trust: state.unscoped_audit().checkpoint_trust(),
             tls: state.main_tls.as_ref().map(|t| t.current()),
             console_tls: state.console_tls.as_ref().map(|t| t.current()),
@@ -417,6 +434,7 @@ impl InForce {
             if let Some(Err(e)) = signer.map(attenuo_audit::SignerSwap::commit) {
                 tracing::error!(error = %e, "the audit checkpoint signer was not put back");
             }
+            state.signature_limiter.set_rate(self.signature_rate);
             // The checkpoint keys trusted before, as they were, and no key the failed
             // reload's file added.
             state.unscoped_audit().apply_checkpoint_trust(self.trust);
@@ -555,6 +573,13 @@ pub(crate) async fn reload_files(state: &Arc<AppState>) -> Result<(), String> {
     Ok(())
 }
 
+/// Tests: what puts back what is in force now, as a failed takeover does.
+#[cfg(test)]
+pub(crate) fn undo_for_tests(state: &AppState) -> impl FnOnce(&AppState) {
+    let kept = InForce::take(state);
+    move |state| kept.restore(state)
+}
+
 #[cfg(test)]
 mod tests {
     /// No reload of the takeover waives `config_file_mismatch`: a file that is another
@@ -587,5 +612,27 @@ mod tests {
                 r#"{}"#,
             ]
         );
+    }
+
+    /// A failed takeover puts back the limit on signatures its keys reload changed, with
+    /// the keys.
+    #[test]
+    fn a_failed_takeover_puts_the_signature_limit_back() {
+        let mut config = crate::config::Config::default();
+        config.audit.sqlite_path = ":memory:".into();
+        // A node that does not serve, as one whose takeover failed.
+        let state = crate::state::AppState::from_config_with_leadership(
+            &config,
+            attenuo_core::clock::system_clock(),
+            crate::cluster::Leadership::manual(None),
+        )
+        .unwrap();
+        for (before, reloaded) in [(None, Some(50)), (Some(20), Some(50)), (Some(20), None)] {
+            state.signature_limiter.set_rate(before);
+            let kept = super::InForce::take(&state);
+            state.signature_limiter.set_rate(reloaded);
+            kept.restore(&state);
+            assert_eq!(state.signature_limiter.rate(), before);
+        }
     }
 }

@@ -16,14 +16,14 @@ use attenuo_audit::{
     ExportStart, InForceMark, PostgresAudit, PruneLimits, SqliteAudit, TenancyMarker, TenancyState,
     TENANCY_READER_VERSION,
 };
-use attenuo_core::TenantId;
+use attenuo_core::{DecisionRecord, TenantId};
 use attenuo_token::Issuer;
 use serde_json::Value;
 use time::Duration;
 
 use crate::audit::{issuer, jwks_of, keys, now, prune_record};
 use crate::common::record;
-use crate::import::{file_digest, populated, refused, setup, Target};
+use crate::import::{file_digest, populated, refused, setup, HeadChecks, Target, BATCH_BUDGET};
 
 const PLAIN: ChainOptions = ChainOptions {
     slack: false,
@@ -247,7 +247,7 @@ pub(crate) fn changed(path: &Path, name: &str, sql: &str) -> PathBuf {
 /// SQL that makes `table` again without any constraint of its own (no key, no `CHECK`, no
 /// collation), its rows kept: a file made by hand, whose tables hold what SQLite would have
 /// refused.
-fn unconstrained(table: &str) -> String {
+pub(crate) fn unconstrained(table: &str) -> String {
     format!(
         "CREATE TABLE loose AS SELECT * FROM {table}; DROP TABLE {table}; \
          ALTER TABLE loose RENAME TO {table};"
@@ -1299,4 +1299,85 @@ fn a_chain_copy_that_differs_is_not_kept() {
             0
         );
     }
+}
+
+/// [`enabled_store`], `acme`'s chain gone on with `records` and signed at its new head only.
+fn enabled_store_with(dir: &Path, k: &Keys, records: Vec<DecisionRecord>) -> PathBuf {
+    let path = enabled_store(dir, k);
+    let log = SqliteAudit::open_reading_for_tests(&path, TENANCY_READER_VERSION)
+        .unwrap()
+        .with_checkpointing(k.default.detached_signer(), 10_000);
+    let acme = tenant("acme");
+    log.chain_set_signer(&acme, Some(k.acme.detached_signer()))
+        .unwrap();
+    for r in records {
+        log.chain_append(&acme, r, PLAIN).unwrap();
+    }
+    log.chain_checkpoint_signed(&acme, now()).unwrap();
+    drop(log);
+    path
+}
+
+/// The rows of a tenant's chain are copied a batch at a time, and the deferred checks of its
+/// head run after each batch, not at the commit. A batch ends at its number of rows or at 8 MiB
+/// of values, whichever comes first.
+#[test]
+fn a_chain_copy_checks_the_head_after_each_batch() {
+    let Some((config, _, dir)) = setup("a_chain_copy_checks_the_head_after_each_batch") else {
+        return;
+    };
+    let k = Keys::new();
+    // `acme` keeps the rows 7 to 13; 14 to 25 are small, and 26 to 31 hold a text of a mebibyte
+    // each, twice: in the record and in its column.
+    let records = (0..18)
+        .map(|i| {
+            let mut r = record(800 + i);
+            if i >= 12 {
+                r.policy_ids = vec!["p".repeat(1024 * 1024)];
+            }
+            r
+        })
+        .collect();
+    let path = enabled_store_with(dir.path(), &k, records);
+    let target = Target::new(&config);
+    let checks = HeadChecks::watch(&target);
+    import_sqlite(
+        &path,
+        &target.config,
+        &keys(&k.default),
+        options(&k.dir(dir.path())).unwrap().batch_rows(10),
+    )
+    .expect("the store imports");
+    assert_eq!(
+        checks.batches("acme"),
+        "10 to 16, 10 to 26, 4 to 30, 1 to 31"
+    );
+    assert_eq!(checks.late("acme"), 0, "a check left to the commit");
+}
+
+/// Each batch of a chain's rows has its own time: a copy whose batches together last longer than
+/// one of them may goes through.
+#[test]
+fn each_batch_of_a_chain_copy_has_its_own_time() {
+    let Some((config, _, dir)) = setup("each_batch_of_a_chain_copy_has_its_own_time") else {
+        return;
+    };
+    let k = Keys::new();
+    // Rows 7 to 28, no checkpoint between 14 and 27.
+    let path = enabled_store_with(dir.path(), &k, (0..15).map(|i| record(800 + i)).collect());
+    let target = Target::new(&config);
+    let checks = HeadChecks::paced(&target);
+    let started = std::time::Instant::now();
+    import_sqlite(
+        &path,
+        &target.config,
+        &keys(&k.default),
+        options(&k.dir(dir.path()))
+            .unwrap()
+            .batch_rows(10)
+            .budget_for_tests(BATCH_BUDGET),
+    )
+    .expect("each batch is within its time");
+    assert!(started.elapsed() > BATCH_BUDGET, "the copy was not paced");
+    assert_eq!(checks.batches("acme"), "10 to 16, 10 to 26, 2 to 28");
 }

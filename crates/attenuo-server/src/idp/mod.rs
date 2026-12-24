@@ -384,8 +384,15 @@ impl IdpRegistry {
         self.idps.iter().map(|i| i.jwks.bound_to()).collect()
     }
 
-    /// Validate the `[[idps]]` entries and build their key caches.
+    /// Validate the `[[idps]]` entries and build their key caches. Logs each entry and its
+    /// warnings.
     pub fn from_config(idps: &[IdpConfig], our_issuer: &str) -> anyhow::Result<Self> {
+        Self::load(idps, our_issuer, false)
+    }
+
+    /// [`from_config`](Self::from_config), which logs nothing when `quiet`: the caller then
+    /// logs the warnings itself where it needs them ([`log_warnings`]).
+    pub(crate) fn load(idps: &[IdpConfig], our_issuer: &str, quiet: bool) -> anyhow::Result<Self> {
         // One client for every entry without `ca_pem_path`; an entry with one gets its own,
         // so its extra roots are trusted for its fetches and no other.
         let shared = jwks::fetch_client(FETCH_TIMEOUT, &[])?;
@@ -394,12 +401,8 @@ impl IdpRegistry {
             if cfg.issuer.is_empty() {
                 anyhow::bail!("[[idps]]: issuer must not be empty");
             }
-            if !cfg.audience.is_empty() {
-                tracing::warn!(
-                    issuer = %cfg.issuer,
-                    "[[idps]] audience is no longer used for ID tokens (SR-37); \
-                     use client_ids = {{ <agent> = \"<client id at the IdP>\" }}"
-                );
+            if !quiet {
+                log_warnings_of(None, cfg);
             }
             if out
                 .iter()
@@ -439,12 +442,6 @@ impl IdpRegistry {
                     cfg.issuer
                 );
             }
-            if let Some(warning) = ceiling_bypass_warning(cfg) {
-                tracing::warn!("{warning}");
-            }
-            if let Some(warning) = unverified_email_warning(cfg) {
-                tracing::warn!("{warning}");
-            }
             if cfg.jwks_ttl_seconds == 0 {
                 anyhow::bail!(
                     "[[idps]] `{}`: jwks_ttl_seconds must be positive",
@@ -470,7 +467,9 @@ impl IdpRegistry {
                 cfg.jwks_url.clone(),
                 Duration::from_secs(cfg.jwks_ttl_seconds),
             );
-            tracing::info!(issuer = %cfg.issuer, algs = ?cfg.allowed_algs, "trusted IdP");
+            if !quiet {
+                tracing::info!(issuer = %cfg.issuer, algs = ?cfg.allowed_algs, "trusted IdP");
+            }
             out.push(TrustedIdp {
                 config: cfg.clone(),
                 algs,
@@ -694,6 +693,32 @@ enum Purpose {
     Approval,
 }
 
+/// Log the warnings of `idps`, the entries of the tenant `tenant`, which
+/// [`IdpRegistry::load`] did not log.
+pub(crate) fn log_warnings(tenant: &str, idps: &[IdpConfig]) {
+    for cfg in idps {
+        log_warnings_of(Some(tenant), cfg);
+    }
+}
+
+/// The warnings of one entry, with the tenant's name when it is given.
+fn log_warnings_of(tenant: Option<&str>, cfg: &IdpConfig) {
+    if !cfg.audience.is_empty() {
+        tracing::warn!(
+            tenant,
+            issuer = %cfg.issuer,
+            "[[idps]] audience is no longer used for ID tokens (SR-37); \
+             use client_ids = {{ <agent> = \"<client id at the IdP>\" }}"
+        );
+    }
+    if let Some(warning) = ceiling_bypass_warning(cfg) {
+        tracing::warn!(tenant, "{warning}");
+    }
+    if let Some(warning) = unverified_email_warning(cfg) {
+        tracing::warn!(tenant, "{warning}");
+    }
+}
+
 /// The start-up warning for an entry whose `[idps.id_jag_ceiling]` an agent can step around:
 /// the entry also accepts ID tokens, which the ceiling never narrows (SR-122). `None` when the
 /// entry has no ceiling or accepts no ID tokens.
@@ -825,13 +850,36 @@ fn peek(token: &str) -> Result<(JsonObject, JsonObject), IntakeError> {
     Ok((part(h, "header")?, part(p, "payload")?))
 }
 
-/// A NumericDate claim as whole seconds.
+/// A claim that is present but is not a NumericDate this server can compare: a string, `null`,
+/// `true`, an object, an array, or a number outside the `i64` range of seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NotANumericDate;
+
+/// An optional NumericDate claim as whole seconds: `None` only when `claims` has no `name`.
+/// [`numeric_date`] says how a number is read, and is the reader for a required claim.
+///
+/// # Errors
+///
+/// [`NotANumericDate`] when the claim is present and is not a usable number. The caller refuses
+/// the credential: such a claim is never read as absent.
+pub(crate) fn optional_numeric_date(
+    claims: &Map<String, Value>,
+    name: &str,
+) -> Result<Option<i64>, NotANumericDate> {
+    match claims.get(name) {
+        None => Ok(None),
+        Some(_) => numeric_date(claims, name).map(Some).ok_or(NotANumericDate),
+    }
+}
+
+/// A required NumericDate claim as whole seconds. `None` when it is absent and when it is not a
+/// usable number, so every caller must refuse `None`; an optional claim is read with
+/// [`optional_numeric_date`], which tells the two apart.
 ///
 /// RFC 7519 §2 allows a NumericDate to be a non-integer: a float is rounded down to the whole
 /// second (`exp` of `5.5` expires at `5`, never later). A float that is not finite or is outside
 /// the `i64` range of seconds (`1e300`) is not a NumericDate this server can compare, so the
-/// claim reads as absent and a required claim is refused with `missing_claim`; it never
-/// saturates into a far-future `exp`.
+/// claim is refused with `missing_claim`; it never saturates into a far-future `exp`.
 pub(crate) fn numeric_date(claims: &Map<String, Value>, name: &str) -> Option<i64> {
     let v = claims.get(name)?;
     v.as_i64().or_else(|| v.as_f64().and_then(float_seconds))
@@ -885,15 +933,43 @@ fn check_claims(
     if iat > now.saturating_add(skew) {
         return Err(IntakeError::NotYetValid);
     }
-    if let Some(nbf) = numeric_date(claims, "nbf") {
-        if nbf > now.saturating_add(skew) {
-            return Err(IntakeError::NotYetValid);
-        }
+    let nbf = optional_numeric_date(claims, "nbf")
+        .map_err(|NotANumericDate| IntakeError::MissingClaim("nbf"))?;
+    if nbf.is_some_and(|t| t > now.saturating_add(skew)) {
+        return Err(IntakeError::NotYetValid);
     }
     match claims.get("sub").and_then(Value::as_str) {
         Some(s) if !s.is_empty() => Ok(s.to_owned()),
         _ => Err(IntakeError::MissingClaim("sub")),
     }
+}
+
+/// Values that are no NumericDate, for the tests of every path that reads an optional one: digits
+/// in a string, `null`, an object and an array (each with a member and empty), `true`, and
+/// numbers past `i64`.
+#[cfg(test)]
+pub(crate) fn not_numeric_dates() -> Vec<Value> {
+    use serde_json::json;
+    vec![
+        json!("999000"),
+        Value::Null,
+        json!({"seconds": 999_000}),
+        json!([999_000]),
+        json!({}),
+        json!([]),
+        json!(true),
+        json!(i64::MAX as u64 + 1),
+        json!(1e300),
+    ]
+}
+
+/// Whether the JWT library fails to decode claims with `value` as `exp` or `nbf`: an object or an
+/// array with a member. The token is then refused where its signature is checked, before the
+/// claim checks; an empty object or array is decoded, and the claim checks refuse it.
+#[cfg(test)]
+pub(crate) fn stops_the_decoding(value: &Value) -> bool {
+    value.as_object().is_some_and(|o| !o.is_empty())
+        || value.as_array().is_some_and(|a| !a.is_empty())
 }
 
 #[cfg(test)]
@@ -947,7 +1023,7 @@ mod tests {
         assert_eq!(float_seconds(5.5), Some(5));
 
         // Through the claim reader: an integer is read as is, a fraction rounds down, and a
-        // float too large for an i64 is absent rather than a saturated far-future date.
+        // float too large for an i64 is no date rather than a saturated far-future one.
         let c = claims(json!({"a": 7, "b": 1_000_100.9, "c": 1e300, "d": -1.0, "e": "5"}));
         assert_eq!(numeric_date(&c, "a"), Some(7));
         assert_eq!(numeric_date(&c, "b"), Some(1_000_100));
@@ -955,6 +1031,13 @@ mod tests {
         assert_eq!(numeric_date(&c, "d"), Some(-1));
         assert_eq!(numeric_date(&c, "e"), None);
         assert_eq!(numeric_date(&c, "missing"), None);
+        // The reader of optional claims tells the claim that is absent from one that is no date.
+        assert_eq!(optional_numeric_date(&c, "a"), Ok(Some(7)));
+        assert_eq!(optional_numeric_date(&c, "b"), Ok(Some(1_000_100)));
+        assert_eq!(optional_numeric_date(&c, "missing"), Ok(None));
+        for (name, v) in ["c", "e"].iter().map(|k| (*k, c[*k].clone())) {
+            assert_eq!(optional_numeric_date(&c, name), Err(NotANumericDate), "{v}");
+        }
 
         // An `exp` of 1e300 used to saturate to i64::MAX and never expire; now it is refused.
         let now = OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
@@ -1003,6 +1086,31 @@ mod tests {
             check_claims(&c, "i", "a", now, 60).unwrap_err(),
             IntakeError::MissingClaim("exp")
         );
+    }
+
+    /// `nbf` is optional, but one that is present must be a number: any other value is refused
+    /// as a missing or mistyped claim, never read as absent.
+    #[test]
+    fn an_nbf_that_is_not_a_number_is_refused() {
+        let now = OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
+        let base = json!({"iss": "i", "aud": "a", "sub": "u", "exp": 1_000_100, "iat": 999_990});
+        let check = |nbf: Option<Value>| {
+            let mut c = claims(base.clone());
+            c.extend(nbf.map(|v| ("nbf".to_owned(), v)));
+            check_claims(&c, "i", "a", now, 60)
+        };
+        for bad in not_numeric_dates() {
+            assert_eq!(
+                check(Some(bad.clone())),
+                Err(IntakeError::MissingClaim("nbf")),
+                "{bad}"
+            );
+        }
+        assert_eq!(check(None).unwrap(), "u");
+        for past in [json!(999_000), json!(999_000.5), json!(1_000_060)] {
+            assert_eq!(check(Some(past.clone())).unwrap(), "u", "{past}");
+        }
+        assert_eq!(check(Some(json!(1_000_061))), Err(IntakeError::NotYetValid));
     }
 
     #[test]

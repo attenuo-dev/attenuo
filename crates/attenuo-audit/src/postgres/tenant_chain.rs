@@ -35,10 +35,12 @@
 //! of a tenant's chain are in `tenant_export_cursor.rs` (plan PR 12).
 
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use attenuo_core::{DecisionRecord, TenantId};
 use time::OffsetDateTime;
 
+use super::deliveries::CHAINS_PER_READ;
 use super::log::{entry_of, seq_of, storable, Inner, PostgresAudit};
 use super::pool::Deadline;
 use super::trust::{self, Trust};
@@ -58,6 +60,7 @@ use crate::error::AuditError;
 use crate::log::{verify_entries_in, AuditEntry, VerifyReport, SEALED_MEMBER};
 use crate::pending::ChainOptions;
 use crate::prune::StoredAnchor;
+use crate::record_seal::PageEntry;
 use crate::seal::TagField;
 
 /// The columns of a tenant's entry, in the order [`entry_of`] reads them.
@@ -87,6 +90,9 @@ pub(super) struct PgTenantTx<'a, 'c> {
     pub(super) trust: &'a Trust,
     /// How a prune's age check walks the chain's rows (`retention.rs`).
     pub(super) walk: super::retention::AgeWalk,
+    /// Set by a prune: the sink whose verified delivery rows make the newest anchor count as
+    /// shipped, and what those rows verify under (the store's trust, not the chain's).
+    pub(super) deliveries: Option<(&'a str, &'a Trust)>,
     /// A write transaction: the head is made when missing and locked `FOR UPDATE`.
     lock: bool,
     head: Option<(u64, String)>,
@@ -111,6 +117,7 @@ impl<'a, 'c> PgTenantTx<'a, 'c> {
             tenant,
             trust,
             walk: super::retention::AgeWalk::default(),
+            deliveries: None,
             lock,
             head: None,
             last: None,
@@ -418,7 +425,11 @@ impl CheckpointTx for PgTenantTx<'_, '_> {
     fn newest_anchor(&mut self) -> Result<Option<crate::prune::StoredAnchor>, AuditError> {
         self.flush()?;
         let stored = self.stored()?;
-        trust::tenant_signed_anchor(self.tx, self.trust, &stored)
+        let mut a = trust::tenant_signed_anchor(self.tx, self.trust, &stored)?;
+        if let (Some((sink, node)), Some(found)) = (self.deliveries, a.as_mut()) {
+            super::deliveries::mark_shipped_in(self.tx, node, self.chain, sink, found)?;
+        }
+        Ok(a)
     }
 
     fn first_sealed_row(&mut self, after: u64, through: u64) -> Result<Option<u64>, AuditError> {
@@ -1250,7 +1261,7 @@ fn with_chain_heads<R>(
 
 /// Every tenant chain but the default's, and the platform chain, each with its head, read in
 /// `tx`, a platform transaction.
-fn chain_heads_in(tx: &mut Tx<'_>) -> Result<Vec<(TenantId, u64)>, AuditError> {
+pub(super) fn chain_heads_in(tx: &mut Tx<'_>) -> Result<Vec<(TenantId, u64)>, AuditError> {
     let rows = tx.query(
         "SELECT m.tenant, COALESCE(h.seq, 0) FROM chain_meta m \
          LEFT JOIN tenant_audit_heads h ON h.tenant = m.tenant ORDER BY m.tenant",
@@ -1449,6 +1460,14 @@ impl AuditChainsIn for PostgresAudit {
 
     fn chains_require_own_keys(&self) {
         self.inner.chain_keys.require_own();
+    }
+
+    fn chains_owed(
+        &self,
+        tenants: &[TenantId],
+        _store_keys: &CheckpointKeys,
+    ) -> Result<Vec<Result<crate::ChainOwed, AuditError>>, AuditError> {
+        self.owed_each(tenants)
     }
 
     fn chain_retention<'a>(
@@ -1814,6 +1833,51 @@ impl AuditChainsIn for PostgresAudit {
         Ok(meta)
     }
 
+    /// Which of the chains have such a record at all is read for [`CHAINS_PER_READ`] of them in
+    /// one statement, and only those are read on their own; both reads go through
+    /// `tenant_audit_admin_idx`.
+    fn chains_newest_admin(
+        &self,
+        tenants: &[TenantId],
+        tool: &str,
+        n: usize,
+    ) -> Result<Vec<Vec<AuditEntry>>, AuditError> {
+        let forms = |tenant| {
+            let chain = tenant_chain(tenant)?;
+            self.inner.sealing.stored_as(&chain, TagField::Tool, tool)
+        };
+        let forms: Vec<_> = tenants.iter().map(forms).collect::<Result<_, _>>()?;
+        let mut found = std::collections::BTreeSet::new();
+        let each: Vec<_> = tenants.iter().zip(&forms).collect();
+        for page in each.chunks(CHAINS_PER_READ) {
+            let (mut names, mut tools) = (Vec::new(), Vec::new());
+            for (tenant, forms) in page {
+                for form in *forms {
+                    names.push(tenant.as_str());
+                    tools.push(form.as_str());
+                }
+            }
+            let rows = self
+                .inner
+                .store
+                .platform_fenced_snapshot(|tx| tx.query(WITH_ADMIN, &[&names, &tools]))?;
+            for row in &rows {
+                found.insert(get::<String>(row, 0)?);
+            }
+        }
+        let batch = limit(n);
+        let newest = |(tenant, forms): &(&TenantId, &Vec<String>)| {
+            if !found.contains(tenant.as_str()) {
+                return Ok(Vec::new());
+            }
+            crate::chains::newest_admin(forms, n, |form| {
+                let t = tenant.as_str();
+                self.tenant_rows(tenant, NEWEST_ADMIN, &[&t, &form, &batch])
+            })
+        };
+        each.iter().map(newest).collect()
+    }
+
     /// As the default chain's (`log.rs`), on `tenant_audit` under the tenant's scope, with
     /// the tenant bound as `$1` and the floor of the tenant's trusted anchor in place of the
     /// default chain's. The seq range is the primary key `(tenant, seq)`; the columns narrow
@@ -1922,6 +1986,16 @@ impl AuditChainsIn for PostgresAudit {
         })
     }
 
+    fn chain_open_page(
+        &self,
+        tenant: &TenantId,
+        entries: &[AuditEntry],
+        until: Option<Instant>,
+    ) -> Result<Vec<PageEntry>, AuditError> {
+        let chain = tenant_chain(tenant)?;
+        self.inner.sealing.open_page(&chain, entries, until)
+    }
+
     fn chain_seals_records(&self, tenant: &TenantId) -> Result<bool, AuditError> {
         Ok(self.inner.sealing.seals(&tenant_chain(tenant)?))
     }
@@ -2025,6 +2099,21 @@ macro_rules! matching {
 
 const MATCHING_ASC: &str = matching!("ASC");
 const MATCHING_DESC: &str = matching!("DESC");
+/// The allowed administrative records whose stored tool is `$2`, as `tenant_audit_admin_idx` has
+/// them: its conditions stand here word for word, so the statement can use it.
+const NEWEST_ADMIN: &str = concat!(
+    "SELECT ",
+    tenant_entry_columns!(),
+    " FROM tenant_audit WHERE tenant = $1 AND tool = $2 AND kind = 'admin' \
+     AND decision = 'allow' AND ",
+    tenant_retained!("$4"),
+    " ORDER BY seq DESC LIMIT $3"
+);
+/// The tenants of `$1` whose chain has a row [`NEWEST_ADMIN`] may read, the stored tool of each
+/// beside it in `$2`.
+const WITH_ADMIN: &str = "SELECT DISTINCT a.t FROM unnest($1::text[], $2::text[]) AS a(t, tool) \
+     WHERE EXISTS (SELECT 1 FROM tenant_audit WHERE tenant = a.t AND tool = a.tool \
+     AND kind = 'admin' AND decision = 'allow')";
 const BY_RECORD_ID: &str = concat!(
     "SELECT ",
     tenant_entry_columns!(),
@@ -2607,5 +2696,25 @@ mod chain_key_tests {
             .state();
         assert_eq!(trust.kids().collect::<Vec<_>>(), vec![free.as_str()]);
         assert_eq!(trust.ceilings().count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod statement_tests {
+    use super::{NEWEST_ADMIN, WITH_ADMIN};
+
+    /// A statement whose conditions are parameters would pass by the index of the admin records
+    /// in a general plan, which knows no value of them.
+    #[test]
+    fn the_newest_admin_reads_name_the_conditions_of_their_index() {
+        let conditions = "kind = 'admin' AND decision = 'allow'";
+        let index = super::super::migrations::V24
+            .split(';')
+            .find(|s| s.contains("tenant_audit_admin_idx"))
+            .unwrap();
+        assert!(index.ends_with(&format!("WHERE {conditions}")), "{index}");
+        for sql in [NEWEST_ADMIN, WITH_ADMIN] {
+            assert!(sql.contains(conditions), "{sql}");
+        }
     }
 }

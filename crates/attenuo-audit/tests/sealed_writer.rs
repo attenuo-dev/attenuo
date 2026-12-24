@@ -17,12 +17,14 @@ use attenuo_core::TenantId;
 use common::sealed::{
     a_failed_commit_of_a_sealed_record_is_told_apart,
     a_record_that_cannot_be_sealed_is_not_written, acme, an_entry_gives_its_record,
-    chains_link_under_load, denials_and_revocations_are_recorded_without_keys, encrypted, globex,
+    an_outage_is_recorded_in_the_clear, chains_link_under_load,
+    denials_and_revocations_are_recorded_without_keys, encrypted, globex,
     records_are_sealed_after_their_keys, revocation, sealing_of,
     the_key_records_of_a_chain_are_read_back, Sealed, PLAIN, SLACK,
 };
 use common::searching::{
     a_sealed_chain_is_searched_as_a_clear_one, a_search_without_its_keys_fails,
+    the_newest_admin_records_of_sealed_chains_are_found,
 };
 use common::{dt, record};
 use rusqlite::Connection;
@@ -113,6 +115,25 @@ fn a_sealed_log_is_searched_as_a_clear_one() {
 #[test]
 fn a_search_fails_without_its_keys() {
     on_file(a_search_without_its_keys_fails);
+}
+
+#[test]
+fn an_outage_is_recorded_while_the_keys_are_out() {
+    on_file(an_outage_is_recorded_in_the_clear);
+}
+
+#[test]
+fn newest_admin_records_of_sealed_chains() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.sqlite");
+    drop(SqliteAudit::open(&path).unwrap());
+    raise_gate(&path);
+    attenuo_audit::read_as_sealed_build_for_tests(&path.to_string_lossy());
+    let log = Arc::new(SqliteAudit::open(&path).unwrap());
+    let rows = SqliteLeaseStore::open(&path).unwrap();
+    the_newest_admin_records_of_sealed_chains_are_found(log, &rows, |log, sealing| {
+        log.set_record_sealing(sealing).unwrap();
+    });
 }
 
 #[test]

@@ -92,7 +92,7 @@ Put the two lines into the config **of every server of the target**. A server re
 
 The lines are there because the store alone cannot vouch for itself. Whoever can write to the store could put foreign records into it. The config says which import you made, so the server serves no other.
 
-A server without the lines does not fail. It holds the tenant: no routes, no keys, and `tenant_import_unpinned` in its log. The other tenants are served. On Postgres this is easy to miss on a standby: it writes one error line with that code when it starts, `drift` does not name it, and the tenant is gone only when that node takes the lead. So check each node's file now, and its log after the start.
+A server without the lines does not fail. It holds the tenant: no routes, no keys, and `tenant_import_unpinned` in its log. The other tenants are served. On Postgres this is easy to miss on a standby: it writes one error line with that code when it starts, `drift` does not name it, and the tenant is gone only when that node takes the lead. So check each node's file now. When the nodes run and one leads, ask each standby for `GET /admin/cluster`: `import_pins_differing` must be `[]`. It names the tenants whose lines are not the leader's, and the gauge `cluster_import_pins_differing` counts them ([reference](../reference/http-api.md#import-pins-of-the-nodes)). It compares with the leader only, so it does not find lines that are missing on every node: step 7 does.
 
 ### 6. Write the tenant's files and give it a key
 
@@ -186,7 +186,7 @@ A held tenant has no routes, so its own keys reload answers `404 tenant_unknown`
 - **On Postgres the command sees neither a standby nor the key files of another node.**
 - **A renamed key directory is not read** ([step 3](#3-run-the-command-dry)).
 - **Records before the source's last prune are not there.** The archive files of the source hold them. Keep those with the source's key set.
-- **An import takes a tenant's place in the limits** of [Turning tenancy on](turning-tenancy-on.md#known-limits): on Postgres, about 20 tenants.
+- **An import takes a tenant's place in the limits** of [Turning tenancy on](turning-tenancy-on.md#known-limits).
 
 ## See also
 

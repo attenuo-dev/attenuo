@@ -5,7 +5,8 @@
 //! past any row-level security) where only the schema's owner could.
 
 use attenuo_audit::{
-    AuditChainsIn, AuditError, AuditLog, CeilingWrite, CheckpointTrust, ClusterStore, PostgresAudit,
+    AuditChainsIn, AuditError, AuditLog, AuditSink, CeilingWrite, CheckpointTrust, ClusterStore,
+    KeyCeiling, PostgresAudit, KEY_CEILING_CONTEXT, KEY_CEILING_V2_CONTEXT,
 };
 use attenuo_core::TenantId;
 
@@ -682,7 +683,7 @@ fn migration_20_from(base: &attenuo_audit::PostgresConfig, from: u32) {
             .detached_signer()
             .sign(
                 attenuo_audit::KEY_CEILING_CONTEXT,
-                &attenuo_audit::KeyCeiling::signing_payload(&dropped.key_id(), &pk, 0),
+                &KeyCeiling::signing_payload(&dropped.key_id(), &pk, 0),
             )
             .unwrap();
         format!(
@@ -764,6 +765,219 @@ fn migration_20_from(base: &attenuo_audit::PostgresConfig, from: u32) {
     }
     drop((log, store));
     crate::drop_schema(admin, &config);
+}
+
+/// A schema at version 25 with ceilings stored, a 0 and one above it on the default chain and a 0
+/// on a tenant's: migration 26 leaves each row as it is, signature, time and place in the table
+/// included, and makes room for a second ceiling of the key whose first is a 0 of the default
+/// chain, and for no other.
+#[test]
+fn migration_26_makes_room_beside_a_zero_and_writes_no_row() {
+    let test = "migration_26_makes_room_beside_a_zero_and_writes_no_row";
+    let Some(base) = base(test) else {
+        return;
+    };
+    let schema = Schema::new(base.clone());
+    let mut config = base;
+    config.schema = crate::fresh("pgceilings");
+    let at = attenuo_audit::PostgresLeaseStore::migrate_to_for_tests(&config, 25).unwrap();
+    assert_eq!(at.version, 25);
+    let (s, admin) = (config.schema.clone(), &schema.admin);
+    let (once, twice, leader) = (issuer(), issuer(), issuer());
+    let signer = leader.detached_signer();
+    let of = |key: &attenuo_token::Issuer, chain: Option<&str>, ceiling: u64| {
+        let (kid, pk) = (key.key_id(), key.detached_signer().public_key());
+        let mut row = KeyCeiling {
+            chain: chain.map(str::to_owned),
+            kid,
+            signer_kid: signer.kid(),
+            public_key: pk,
+            ceiling,
+            signature: String::new(),
+            recorded_at: None,
+        };
+        let (context, payload) = match chain {
+            None => (
+                KEY_CEILING_CONTEXT,
+                KeyCeiling::signing_payload(&row.kid, &row.public_key, ceiling),
+            ),
+            Some(c) => (
+                KEY_CEILING_V2_CONTEXT,
+                KeyCeiling::signing_payload_in(c, &row.kid, &row.public_key, ceiling),
+            ),
+        };
+        row.signature = signer.sign(context, &payload).unwrap();
+        format!(
+            "INSERT INTO {s}.audit_key_ceilings (kid, signer_kid, public_key, ceiling, \
+             signature, recorded_at, chain) VALUES ('{}', '{}', '\\x{}', {ceiling}, '{}', now(), {});",
+            row.kid,
+            row.signer_kid,
+            hex::encode(&row.public_key),
+            row.signature,
+            chain.map_or("NULL".into(), |c| format!("'{c}'")),
+        )
+    };
+    // The guard caps a ceiling at the head of its chain, and these chains are empty.
+    let insert = |rows: &str| {
+        admin.execute_batch(&format!(
+            "ALTER TABLE {s}.audit_key_ceilings DISABLE TRIGGER USER; {rows} \
+             ALTER TABLE {s}.audit_key_ceilings ENABLE TRIGGER USER;"
+        ))
+    };
+    insert(&(of(&twice, None, 0) + &of(&once, None, 4) + &of(&twice, Some("chain-a"), 0))).unwrap();
+    refused_with(
+        insert(&of(&twice, None, 7)),
+        "23505",
+        "audit_key_ceilings_key",
+    );
+    let text = |sql: &str| admin.with_raw_tx(|tx| tx.value_text(sql)).unwrap();
+    let rows = || {
+        text(&format!(
+            "SELECT pg_relation_filenode('{s}.audit_key_ceilings') || string_agg(\
+                 c.ctid || ' ' || c.xmin || ' ' || c.*::text, ',' ORDER BY c.ctid) \
+             FROM {s}.audit_key_ceilings c"
+        ))
+    };
+    let before = rows();
+
+    let done = attenuo_audit::PostgresLeaseStore::migrate_to_for_tests(&config, 26).unwrap();
+    assert_eq!((done.version, done.migrated_from), (26, Some(25)));
+    assert_eq!(rows(), before, "a stored row changed");
+    assert_eq!(
+        text(&format!(
+            "SELECT string_agg(c.relname, ',' ORDER BY c.relname) FROM pg_index i \
+             JOIN pg_class c ON c.oid = i.indexrelid \
+             WHERE i.indrelid = '{s}.audit_key_ceilings'::regclass AND i.indisunique"
+        )),
+        "audit_key_ceilings_key"
+    );
+    // One more beside the 0 of the default chain, and only one.
+    insert(&of(&twice, None, 7)).unwrap();
+    for (key, chain, ceiling) in [
+        (&twice, None, 0),
+        (&twice, None, 8),
+        (&once, None, 5),
+        (&twice, Some("chain-a"), 7),
+        (&twice, Some("chain-a"), 0),
+    ] {
+        let again = insert(&of(key, chain, ceiling));
+        refused_with(again, "23505", "audit_key_ceilings_key");
+    }
+    let on = attenuo_audit::PostgresLeaseStore::migrate(&config).unwrap();
+    assert_eq!(on.version, attenuo_audit::postgres::POSTGRES_SCHEMA_VERSION);
+    let fence = attenuo_audit::postgres::lead_for_tests(&config).unwrap();
+    let log = PostgresAudit::open(&config, &fence).unwrap();
+    let trust = log.listed_checkpoint_trust(&keys(&leader)).unwrap();
+    assert_eq!(trust.ceiling(&twice.key_id()), Some(7));
+    assert_eq!(trust.ceiling(&once.key_id()), Some(4));
+    drop(log);
+    crate::drop_schema(admin, &config);
+}
+
+/// What the store keeps of the ceilings of one key and one signer. On the default chain a 0 and
+/// the first one above it, in whichever order they come: the 0 is not stored beside the other.
+/// On a tenant's chain the first one, a 0 too. A row that the signer did not make is passed
+/// over, and is an error that names it when it has the place of the one to store and no other
+/// row answers.
+#[test]
+fn a_ceiling_is_stored_beside_a_zero_of_the_default_chain_only() {
+    let test = "a_ceiling_is_stored_beside_a_zero_of_the_default_chain_only";
+    let Some(schema) = ready(test) else {
+        return;
+    };
+    let log = signed(&schema, &issuer(), 100);
+    let a = t("chain-a");
+    for i in 0..9 {
+        log.append(record(i)).unwrap();
+        log.chain_append(&a, record(i), PLAIN).unwrap();
+    }
+    let store = cluster(&schema);
+    let (up, down, leader) = (issuer(), issuer(), issuer());
+    let signer = leader.detached_signer();
+    let write = |chain: Option<&TenantId>, key: &attenuo_token::Issuer, ceiling| {
+        let (kid, pk) = (key.key_id(), key.detached_signer().public_key());
+        match chain {
+            Some(t) => store.record_chain_key_ceiling(t, &kid, &pk, ceiling, &signer),
+            None => store.record_key_ceiling(&kid, &pk, ceiling, &signer),
+        }
+    };
+    let present = |r: Result<CeilingWrite, AuditError>| match r.unwrap() {
+        CeilingWrite::Present(row) => row.ceiling,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(write(None, &up, 0).unwrap(), CeilingWrite::Inserted(0));
+    assert_eq!(present(write(None, &up, 0)), 0);
+    assert_eq!(write(None, &up, 5).unwrap(), CeilingWrite::Inserted(5));
+    for (ceiling, there) in [(8, 5), (5, 5), (3, 5), (0, 5)] {
+        assert_eq!(present(write(None, &up, ceiling)), there, "{ceiling}");
+    }
+    assert_eq!(write(None, &down, 4).unwrap(), CeilingWrite::Inserted(4));
+    assert_eq!(present(write(None, &down, 0)), 4);
+    assert_eq!(write(Some(&a), &up, 0).unwrap(), CeilingWrite::Inserted(0));
+    assert_eq!(present(write(Some(&a), &up, 6)), 0);
+    let count = |key: &attenuo_token::Issuer| {
+        let sql = format!(
+            "SELECT count(*) FROM {}.audit_key_ceilings WHERE kid = '{}'",
+            schema.config.schema,
+            key.key_id()
+        );
+        schema.admin.with_raw_tx(|tx| tx.value_i64(&sql)).unwrap()
+    };
+    assert_eq!((count(&up), count(&down)), (3, 1));
+
+    // A ceiling above the head of the log would be capped, and never verify: the 0 stays alone.
+    let lost = issuer();
+    write(None, &lost, 0).unwrap();
+    assert_eq!(present(write(None, &lost, 10)), 0);
+    assert_eq!(count(&lost), 1);
+    assert_eq!(write(None, &lost, 9).unwrap(), CeilingWrite::Inserted(9));
+
+    // A row that the signer did not make stops only the row whose place it has.
+    let plant = |key: &attenuo_token::Issuer, ceiling: u64| {
+        schema
+            .admin
+            .execute_batch(&format!(
+                "INSERT INTO {0}.audit_key_ceilings (kid, signer_kid, public_key, ceiling, \
+                     signature, recorded_at) \
+                 VALUES ('{1}', '{2}', '\\x{3}', {ceiling}, 'AAAA', now())",
+                schema.config.schema,
+                key.key_id(),
+                signer.kid(),
+                hex::encode(key.detached_signer().public_key())
+            ))
+            .unwrap();
+    };
+    let refused = |r: Result<CeilingWrite, AuditError>, key: &attenuo_token::Issuer, at: u64| {
+        let err = r.unwrap_err().to_string();
+        let which = format!("Delete the row with the ceiling {at}, and no other");
+        for part in [key.key_id().as_str(), "does not verify", which.as_str()] {
+            assert!(err.contains(part), "{err}");
+        }
+    };
+    let read = |key: &attenuo_token::Issuer| {
+        let trust = log.listed_checkpoint_trust(&keys(&leader)).unwrap();
+        trust.ceiling(&key.key_id())
+    };
+    let (above, below) = (issuer(), issuer());
+    write(None, &above, 0).unwrap();
+    plant(&above, 6);
+    assert_eq!(present(write(None, &above, 0)), 0);
+    for ceiling in [5, 6, 7] {
+        assert_eq!(present(write(None, &above, ceiling)), 0);
+    }
+    let alone = issuer();
+    plant(&alone, 6);
+    for ceiling in [5, 6, 7] {
+        refused(write(None, &alone, ceiling), &alone, 6);
+    }
+    assert_eq!(read(&above), Some(0));
+    plant(&below, 0);
+    refused(write(None, &below, 0), &below, 0);
+    assert_eq!(write(None, &below, 6).unwrap(), CeilingWrite::Inserted(6));
+    for ceiling in [0, 6, 7] {
+        assert_eq!(present(write(None, &below, ceiling)), 6);
+    }
+    assert_eq!(read(&below), Some(6));
 }
 
 /// The undo of migration 20 that tests use gives a schema at version 20 the catalogue of one
@@ -1004,6 +1218,29 @@ fn a_running_node_and_a_started_one_agree_on_a_chains_ceilings() {
     .unwrap();
     log.chain_apply_trust(&a, log.chain_trust(&a)).unwrap();
     assert!(!log.chain_trust(&a).kids().any(|k| k == old.key_id()));
+    assert_eq!(counted(&log, &a), []);
+}
+
+/// On a tenant's chain the lowest ceiling of a key counts, also when it is 0: the key signed no
+/// row at or below it, so it is not trusted there. Only the default chain passes a 0 over.
+#[test]
+fn a_ceiling_of_zero_holds_on_a_tenants_chain() {
+    let Some(schema) = ready("a_ceiling_of_zero_holds_on_a_tenants_chain") else {
+        return;
+    };
+    let log = signed(&schema, &issuer(), 3);
+    let a = t("chain-a");
+    let (old, k2, k3) = (issuer(), issuer(), issuer());
+    chain_moved_on(&log, &a, &old, &k3);
+    let store = cluster(&schema);
+    let pk = old.detached_signer().public_key();
+    for (signer, ceiling) in [(&k2, 0), (&k3, 6)] {
+        store
+            .record_chain_key_ceiling(&a, &old.key_id(), &pk, ceiling, &signer.detached_signer())
+            .unwrap();
+    }
+    give(&log, &a, &keys_of(&[&k2, &k3]));
+    assert_eq!(log.chain_trust(&a).ceiling(&old.key_id()), None);
     assert_eq!(counted(&log, &a), []);
 }
 

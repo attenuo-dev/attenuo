@@ -40,6 +40,13 @@ pub const DEFAULT_MAX_POLICY_BYTES: u64 = 1024 * 1024;
 /// Largest `[tenancy] max_policy_bytes`: 64 MiB.
 pub const MAX_POLICY_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Default `[tenancy] max_policy_checks`: 5,000,000, about 10 to 20 seconds of one
+/// processor.
+pub const DEFAULT_MAX_POLICY_CHECKS: u64 = 5_000_000;
+
+/// Largest `[tenancy] max_policy_checks`.
+pub const MAX_POLICY_CHECKS: u64 = 100_000_000;
+
 /// Longest `[tenancy.vault] key_prefix`, so that the prefix and the longest tenant name stay
 /// a short Vault key name.
 pub const MAX_KEY_PREFIX: usize = 64;
@@ -124,6 +131,11 @@ pub struct TenancySection {
     /// only; PR 9 enforces it.
     #[serde(default = "default_max_policy_bytes")]
     pub max_policy_bytes: u64,
+    /// The most checks the policies of one tenant, and the guard, may take against the tenant's
+    /// schema: it bounds the time and the memory that checking them takes. Default 5,000,000,
+    /// at most 100,000,000.
+    #[serde(default = "default_max_policy_checks")]
+    pub max_policy_checks: u64,
     /// MCP session bindings one tenant's proxy may hold at once, a share of `[proxy]
     /// max_sessions`. Default: an even part of what all tenants may use together
     /// ([`tenants_total`] of `[proxy] max_sessions`); at most that.
@@ -202,13 +214,28 @@ pub struct TenantOverride {
     /// Bytes of the policy file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_policy_bytes: Option<u64>,
+    /// Checks the policies may take against the tenant's schema.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_policy_checks: Option<u64>,
     /// MCP session bindings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_sessions: Option<u64>,
 }
 
+/// Refuse the value `v` of `key` when it is not between 1 and `max`.
+fn policy_bound(key: &str, v: u64, max: u64) -> anyhow::Result<()> {
+    if !(1..=max).contains(&v) {
+        anyhow::bail!("{key} must be between 1 and {max}, not {v}");
+    }
+    Ok(())
+}
+
 fn default_max_policy_bytes() -> u64 {
     DEFAULT_MAX_POLICY_BYTES
+}
+
+fn default_max_policy_checks() -> u64 {
+    DEFAULT_MAX_POLICY_CHECKS
 }
 
 impl Default for TenancySection {
@@ -229,6 +256,7 @@ impl Default for TenancySection {
             max_live_leases: None,
             max_pending_approvals: None,
             max_policy_bytes: DEFAULT_MAX_POLICY_BYTES,
+            max_policy_checks: DEFAULT_MAX_POLICY_CHECKS,
             max_sessions: None,
             overrides: std::collections::BTreeMap::new(),
             reuse_names: Vec::new(),
@@ -301,6 +329,8 @@ pub struct TenantCaps {
     pub max_pending_approvals: Option<u64>,
     /// Bytes of the policy file.
     pub max_policy_bytes: u64,
+    /// Checks the policies may take against the tenant's schema.
+    pub max_policy_checks: u64,
     /// MCP session bindings of the tenant's proxy.
     pub max_sessions: u64,
     /// Which of the four shares the platform set by hand (in `[tenancy]` for every tenant, or
@@ -711,6 +741,7 @@ impl TenancySection {
             max_live_leases: self.max_live_leases,
             max_pending_approvals: self.max_pending_approvals,
             max_policy_bytes: self.max_policy_bytes,
+            max_policy_checks: self.max_policy_checks,
             max_sessions: share(
                 "max_sessions",
                 self.max_sessions,
@@ -733,12 +764,16 @@ impl TenancySection {
                 anyhow::bail!("[tenancy] {key} must be at least 1; leave it out for no cap");
             }
         }
-        if !(1..=MAX_POLICY_BYTES).contains(&caps.max_policy_bytes) {
-            anyhow::bail!(
-                "[tenancy] max_policy_bytes must be between 1 and {MAX_POLICY_BYTES}, not {}",
-                caps.max_policy_bytes
-            );
-        }
+        policy_bound(
+            "[tenancy] max_policy_bytes",
+            caps.max_policy_bytes,
+            MAX_POLICY_BYTES,
+        )?;
+        policy_bound(
+            "[tenancy] max_policy_checks",
+            caps.max_policy_checks,
+            MAX_POLICY_CHECKS,
+        )?;
         Ok(caps)
     }
 
@@ -806,12 +841,12 @@ impl TenancySection {
             }
         }
         if let Some(v) = o.max_policy_bytes {
-            if !(1..=MAX_POLICY_BYTES).contains(&v) {
-                anyhow::bail!(
-                    "{s} max_policy_bytes must be between 1 and {MAX_POLICY_BYTES}, not {v}"
-                );
-            }
+            policy_bound(&format!("{s} max_policy_bytes"), v, MAX_POLICY_BYTES)?;
             caps.max_policy_bytes = v;
+        }
+        if let Some(v) = o.max_policy_checks {
+            policy_bound(&format!("{s} max_policy_checks"), v, MAX_POLICY_CHECKS)?;
+            caps.max_policy_checks = v;
         }
         Ok(caps)
     }
@@ -938,7 +973,6 @@ impl TenancySection {
                 }
             }
             (None, Some(v)) => {
-                check_signature_limit(true, platform.issuer.vault.as_ref())?;
                 check_key_prefix(&v.key_prefix)?;
                 // The platform's own Vault key is never a tenant's: `<key_prefix><tenant>` must
                 // not name it for any tenant there is or may be.
@@ -1087,27 +1121,6 @@ impl TenancySection {
         }
         Ok(())
     }
-}
-
-/// `[issuer.vault] max_signatures_per_second` with tenants whose keys Vault holds: refused
-/// until every signer of the connection shares one limiter. Each has its own today, so the
-/// number would count for each tenant alone, and Vault would be asked for more than it says.
-///
-/// # Errors
-///
-/// When `tenants_use_vault` and `vault` sets the limit.
-pub(crate) fn check_signature_limit(
-    tenants_use_vault: bool,
-    vault: Option<&super::VaultSignerSection>,
-) -> anyhow::Result<()> {
-    if tenants_use_vault && vault.is_some_and(|v| v.max_signatures_per_second.is_some()) {
-        anyhow::bail!(
-            "[issuer.vault] max_signatures_per_second is not accepted with [tenancy.vault] yet: \
-             the limit is not shared between the tenants' keys, so it would hold for each of \
-             them alone and not for Vault. Remove it"
-        );
-    }
-    Ok(())
 }
 
 /// `path` canonical, when it is an existing directory.
@@ -1316,15 +1329,11 @@ mod tests {
             ..TenancyVaultSection::default()
         });
         s.check_enabled(&with_vault).unwrap();
-        // A limit that would hold for each tenant alone is refused. With the tenants' keys in
-        // files, only the platform's key is asked of Vault, and the limit is the whole one.
+        // The connection's limit goes with tenants in Vault, who share it, and with tenants'
+        // keys in files, where only the default tenant's key is asked of Vault.
         let limited = with_vault.issuer.vault.as_mut().unwrap();
         limited.max_signatures_per_second = Some(50);
-        let e = s.check_enabled(&with_vault).unwrap_err().to_string();
-        assert!(
-            e.contains("max_signatures_per_second is not accepted"),
-            "{e}"
-        );
+        s.check_enabled(&with_vault).unwrap();
         let mut files = s.clone();
         files.vault = None;
         files.keys_directory = Some(outside.path().to_path_buf());
@@ -1489,6 +1498,13 @@ mod tests {
                 },
                 "max_policy_bytes",
             ),
+            (
+                TenancySection {
+                    max_policy_checks: MAX_POLICY_CHECKS + 1,
+                    ..TenancySection::default()
+                },
+                "max_policy_checks",
+            ),
         ] {
             let e = s.caps(&platform).unwrap_err().to_string();
             assert!(e.contains(key), "{key}: {e}");
@@ -1569,7 +1585,7 @@ mod tests {
             "enabled = false\nmax_in_flight = 10\nmax_sessions = 20\nmax_live_leases = 5\n\
              [overrides.acme]\nmax_in_flight = 100\nmax_sessions = 4\nrate_limit_max_keys = 7\n\
              max_live_leases = 50\nmax_pending_approvals = 3\nmax_policy_bytes = 2048\n\
-             replay_capacity = 9\naudit_queue_max = 2\n",
+             max_policy_checks = 4096\nreplay_capacity = 9\naudit_queue_max = 2\n",
         )
         .unwrap();
         let base = s.caps(&platform).unwrap();
@@ -1596,6 +1612,8 @@ mod tests {
             ),
             (2048, 9, 2)
         );
+        assert_eq!(acme.max_policy_checks, 4096);
+        assert_eq!(base.max_policy_checks, DEFAULT_MAX_POLICY_CHECKS);
         assert!(
             acme.explicit.max_in_flight
                 && acme.explicit.max_sessions
@@ -1680,6 +1698,14 @@ mod tests {
             (
                 "[overrides.acme]\nmax_policy_bytes = 67108865\n",
                 "[tenancy.overrides.acme] max_policy_bytes must be between",
+            ),
+            (
+                "[overrides.acme]\nmax_policy_checks = 0\n",
+                "[tenancy.overrides.acme] max_policy_checks must be between 1 and 100000000",
+            ),
+            (
+                "[overrides.acme]\nmax_policy_checks = 100000001\n",
+                "[tenancy.overrides.acme] max_policy_checks must be between 1 and 100000000",
             ),
             (
                 "[overrides.Acme]\nmax_sessions = 1\n",
