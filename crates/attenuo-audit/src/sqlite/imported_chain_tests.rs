@@ -205,8 +205,7 @@ fn a_backup_holds_an_imported_chain_to_its_own_rows() {
             false,
             "UPDATE tenant_checkpoints SET head_hash = CAST(head_hash AS BLOB) WHERE seq = 2"
                 .into(),
-            "tenant `chain-a`: a stored checkpoint or anchor does not read: Invalid column type \
-             Blob at index: 1, name: head_hash",
+            "tenant `chain-a`: the hash of the stored checkpoint at seq 2 is no text",
         ),
         (
             false,

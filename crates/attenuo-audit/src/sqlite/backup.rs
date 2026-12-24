@@ -366,17 +366,13 @@ fn copy_and_check(src: &Connection, tmp: &Path) -> Result<Checked, BackupError> 
         .into_iter()
         .map(|(_, m)| m)
         .collect();
-    let newest: Option<(i64, String)> = dst
-        .query_row(
-            "SELECT seq, head_hash FROM checkpoints ORDER BY seq DESC LIMIT 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .map(Some)
-        .or_else(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => Ok(None),
-            e => Err(e),
-        })?;
+    // One that does not read is among the problems.
+    let newest = dst
+        .prepare("SELECT seq, head_hash FROM checkpoints ORDER BY seq DESC LIMIT 1")?
+        .query_map([], |r| Ok(checkpoint_at(r)))?
+        .next()
+        .transpose()?
+        .and_then(Result::ok);
     dst.close().map_err(|(_, e)| BackupError::from(e))?;
     Ok((
         before,
@@ -526,24 +522,24 @@ impl ChainRows<'_> {
 /// `audit verify` would report about them, other than the signatures. One line per problem,
 /// which names the chain when it is not the default one.
 fn checkpoint_problems(conn: &Connection) -> Result<Vec<String>, BackupError> {
-    let mut problems = readable(chain_problems(&ChainRows {
+    let mut problems = chain_problems(&ChainRows {
         conn,
         audit: "audit",
         checkpoints: "checkpoints",
         anchors: "audit_anchors",
         tenant: None,
         genesis: crate::log::GENESIS_HASH.to_string(),
-    }))?;
-    // Read as they are: a row whose name is no text is a problem too.
-    let names: Vec<rusqlite::types::Value> = conn
+    })?;
+    // `None` for a name that is no text.
+    let names: Vec<Option<String>> = conn
         .prepare(
             "SELECT tenant FROM tenant_checkpoints UNION SELECT tenant FROM tenant_audit_anchors \
              ORDER BY 1",
         )?
-        .query_map([], |r| r.get(0))?
+        .query_map([], |r| Ok(r.get_ref(0)?.as_str().ok().map(str::to_owned)))?
         .collect::<Result<_, _>>()?;
     for name in names {
-        let rusqlite::types::Value::Text(name) = name else {
+        let Some(name) = name else {
             problems.push("a stored checkpoint or anchor of a tenant names no chain".into());
             continue;
         };
@@ -552,41 +548,61 @@ fn checkpoint_problems(conn: &Connection) -> Result<Vec<String>, BackupError> {
             problems.push(format!("{whose}: no chain is kept under this name"));
             continue;
         };
-        let found = readable(chain_problems(&ChainRows {
+        let found = chain_problems(&ChainRows {
             conn,
             audit: "tenant_audit",
             checkpoints: "tenant_checkpoints",
             anchors: "tenant_audit_anchors",
             tenant: Some(&name),
             genesis: super::tenant_chain::stored_chain(conn, &tenant)?.genesis_hash(),
-        }))?;
+        })?;
         problems.extend(found.into_iter().map(|p| format!("{whose}: {p}")));
     }
     Ok(problems)
 }
 
-/// `found`, or one problem when a value does not read as its column's type: the file is
-/// damaged, and the copy is kept to show it.
-fn readable(found: rusqlite::Result<Vec<String>>) -> Result<Vec<String>, BackupError> {
+/// Whether `e` says that a stored value does not read as its column's type, rather than that
+/// the file could not be read.
+fn wrong_type(e: &rusqlite::Error) -> bool {
     use rusqlite::Error::{
         FromSqlConversionFailure, IntegralValueOutOfRange, InvalidColumnType, Utf8Error,
     };
-    match found {
-        Err(
-            e @ (InvalidColumnType(..)
-            | FromSqlConversionFailure(..)
+    matches!(
+        e,
+        FromSqlConversionFailure(..)
             | IntegralValueOutOfRange(..)
-            | Utf8Error(..)),
-        ) => Ok(vec![format!(
-            "a stored checkpoint or anchor does not read: {e}"
-        )]),
-        other => Ok(other?),
-    }
+            | InvalidColumnType(..)
+            | Utf8Error(..)
+    )
 }
 
-/// [`checkpoint_problems`] of one chain.
-fn chain_problems(rows: &ChainRows<'_>) -> rusqlite::Result<Vec<String>> {
+/// The `(seq, head_hash)` of a checkpoint's row, or what does not read in it.
+fn checkpoint_at(row: &rusqlite::Row<'_>) -> Result<(i64, String), String> {
+    let seq = row
+        .get::<_, i64>(0)
+        .map_err(|_| "the seq of a stored checkpoint is no number".to_owned())?;
+    let hash = row
+        .get(1)
+        .map_err(|_| format!("the hash of the stored checkpoint at seq {seq} is no text"))?;
+    Ok((seq, hash))
+}
+
+/// [`checkpoint_problems`] of one chain. A value of another type than its column's is a problem
+/// of the damaged file, not a failure: the copy is kept to show it. (The walk of the chains,
+/// which [`compact`](super::compact()) shares, still fails on such a value in an anchor it
+/// starts from.)
+fn chain_problems(rows: &ChainRows<'_>) -> Result<Vec<String>, BackupError> {
     let mut problems = Vec::new();
+    match find_problems(rows, &mut problems) {
+        Err(e) if wrong_type(&e) => {
+            problems.push(format!("a stored checkpoint or anchor does not read: {e}"));
+        }
+        other => other?,
+    }
+    Ok(problems)
+}
+
+fn find_problems(rows: &ChainRows<'_>, problems: &mut Vec<String>) -> rusqlite::Result<()> {
     let head = rows.head()?;
 
     type AnchorRow = (i64, String, i64, String, Option<i64>);
@@ -641,7 +657,7 @@ fn chain_problems(rows: &ChainRows<'_>) -> rusqlite::Result<Vec<String>> {
         }
     }
 
-    let checkpoints: Vec<(i64, String)> = rows
+    let checkpoints: Vec<Result<(i64, String), String>> = rows
         .conn
         .prepare(&format!(
             "SELECT seq, head_hash FROM {} WHERE {} AND seq >= ?2 ORDER BY seq",
@@ -649,10 +665,17 @@ fn chain_problems(rows: &ChainRows<'_>) -> rusqlite::Result<Vec<String>> {
             rows.own()
         ))?
         .query_map(rusqlite::params![rows.tenant, floor], |r| {
-            Ok((r.get(0)?, r.get(1)?))
+            Ok(checkpoint_at(r))
         })?
         .collect::<Result<_, _>>()?;
-    for (seq, hash) in checkpoints {
+    for checkpoint in checkpoints {
+        let (seq, hash) = match checkpoint {
+            Ok(c) => c,
+            Err(problem) => {
+                problems.push(problem);
+                continue;
+            }
+        };
         if !anchors.is_empty() && seq == floor {
             continue; // checked with the anchor above
         }
@@ -678,7 +701,7 @@ fn chain_problems(rows: &ChainRows<'_>) -> rusqlite::Result<Vec<String>> {
             )),
         }
     }
-    Ok(problems)
+    Ok(())
 }
 
 /// An error after the copy was placed at `out`: the copy is complete and stays there.
