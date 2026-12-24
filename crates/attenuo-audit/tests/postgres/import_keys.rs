@@ -13,7 +13,9 @@ use attenuo_audit::postgres::{
 use attenuo_audit::record_seal::testing::TestRecordSealing;
 use attenuo_audit::record_seal::ChainKeyRecords;
 use attenuo_audit::seal::{Cell, KeyPart};
-use attenuo_audit::sealed_log::{key_record, DEK_CREATED_TOOL};
+use attenuo_audit::sealed_log::{
+    key_record, DEK_CREATED_TOOL, KEY_RESTORED_TOOL, KEY_UNREACHABLE_TOOL,
+};
 use attenuo_audit::{
     AuditChainsIn, AuditEntry, AuditLog, AuditSink, ChainOptions, KeyCheck, KeyRefusal, KeyRow,
     KeyRowsIn, PostgresAudit, PostgresConfig, PostgresLeaseStore, SealingFault, SetValuesSealed,
@@ -108,12 +110,26 @@ fn sealed_store_after(dir: tempfile::TempDir, before: impl Fn(&SqliteAudit)) -> 
     for (t, n) in tenants.iter().zip([800, 900]) {
         assert!(append(t, record(n)).is_sealed());
         // While no key can be had, a denial and an operator's revocation go in with their
-        // header only, in the clear after a sealed entry.
+        // header only, in the clear after a sealed entry. The records of the outage itself are in
+        // the clear too, and name the data key.
+        let entries = match t.is_default() {
+            true => log.range(1, 10_000).unwrap(),
+            false => log.chain_range(t, 1, 10_000).unwrap(),
+        };
+        let mut of_a_key = entries.iter().filter_map(|e| e.record.encryption.clone());
+        let info = of_a_key.find(|i| i.key_id == "dek-1").unwrap();
+        let about = |tool, n| {
+            let subject = "urn:attenuo:admin:key-ring";
+            let made = record(n);
+            append(t, key_record(tool, info.clone(), subject, made.id, made.at))
+        };
         sealing.sealer(t).go_down(Some(SealingFault::Unavailable));
+        assert!(!about(KEY_UNREACHABLE_TOOL, n + 10).is_sealed());
         for r in [record(n + 1), revocation(n + 2)] {
             assert!(append(t, r).is_header_only());
         }
         sealing.sealer(t).go_down(None);
+        assert!(!about(KEY_RESTORED_TOOL, n + 11).is_sealed());
         for i in 3..5 {
             assert!(append(t, record(n + i)).is_sealed());
         }
@@ -268,6 +284,12 @@ fn copy_every_tenant(test: &str, role: Option<&str>) {
             (RecordKind::LeaseRevoke, "urn:attenuo:admin:ops"),
         ];
         assert_eq!(of_the_outage, want, "{t}");
+        let about: Vec<_> = copied
+            .iter()
+            .filter(|e| [KEY_UNREACHABLE_TOOL, KEY_RESTORED_TOOL].contains(&e.record.tool.as_str()))
+            .map(|e| e.record.encryption.as_ref().unwrap().key_id.as_str())
+            .collect();
+        assert_eq!(about, ["dek-1", "dek-1"], "{t}");
         for envelope in sealed {
             keys.dek.open_record(&keys.index, envelope).unwrap();
         }
