@@ -747,7 +747,7 @@ PR 1 to PR 7 give encryption at rest with a local key file for a single-tenant d
   | the key service's words in the status | `a_sink_waits_for_a_key_that_cannot_be_had` |
   | `content` serialized at its default | `content_is_opened_unless_the_file_says_otherwise` (`config.rs`) |
   | plain hashes on a sealed line with `omit_arguments` | `each_content_shows_a_sealed_record_as_it_says` and two more |
-  | a log line for each unopened record | `a_run_of_unopened_records_is_logged_once` |
+  | a log line for each unopened record, or none when the cause changes and `stream.unopened` does not (two mutations) | `a_run_of_unopened_records_is_logged_once` |
   | a stopped sink goes on asking for keys | `a_slow_key_service_holds_up_its_own_sink_only` |
   | a key refused alone taken for a withdrawn one, or one that holds the sink (two mutations) | `a_refused_key_is_asked_for_once_for_all_its_records`, `a_record_that_never_opens_goes_out_unopened` |
   | a refused key asked for again for each record | `a_refused_key_is_asked_for_once_for_all_its_records`, `a_record_that_never_opens_goes_out_unopened` |

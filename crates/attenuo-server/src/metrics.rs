@@ -2477,6 +2477,20 @@ impl Metrics {
             let n = counters.map_or(0, |c| c.digest_drift[i].load(Ordering::Relaxed));
             let _ = writeln!(out, "{PREFIX}_cluster_digest_drift{{set=\"{set}\"}} {n}");
         }
+        // One more than the count, 0 while it is not known: no series then, since a 0 would say
+        // that the pins are the leader's.
+        let pins = counters.map_or(0, |c| c.import_pins_differing.load(Ordering::Relaxed));
+        if let (true, Some(n)) = (tenancy, pins.checked_sub(1)) {
+            header_lines(
+                out,
+                "cluster_import_pins_differing",
+                "Tenants whose import pin on this node is not the leader's, at this node's last \
+                 report (Postgres); a tenant that only one of them pins counts too. Not written \
+                 on the leader, nor while the leader's pins are not known.",
+                "gauge",
+            );
+            let _ = writeln!(out, "{PREFIX}_cluster_import_pins_differing {n}");
+        }
         header_lines(
             out,
             "cluster_in_force_unrecorded",
@@ -4092,6 +4106,25 @@ mod tests {
         for set in ["tenants", "platform_keys"] {
             assert!(drift.contains(&format!("{PREFIX}_cluster_digest_drift{{set=\"{set}\"}} 0")));
         }
+    }
+
+    /// The series of the import pins is written only with tenancy on, and only while the
+    /// leader's pins are known: a 0 says that they are this node's.
+    #[test]
+    fn the_import_pins_series_is_written_only_while_the_leaders_pins_are_known() {
+        let m = Metrics::new();
+        let counters = Arc::new(crate::cluster::ClusterCounters::default());
+        m.watch_cluster(Arc::clone(&counters));
+        let name = format!("{PREFIX}_cluster_import_pins_differing");
+        let set = |n: u64| counters.import_pins_differing.store(n, Ordering::SeqCst);
+        set(3);
+        assert!(!m.render().contains(&name), "tenancy is off");
+        m.show_tenancy_digest_sets();
+        assert!(m.render().contains(&format!("\n{name} 2\n")));
+        set(1);
+        assert!(m.render().contains(&format!("\n{name} 0\n")));
+        set(0);
+        assert!(!m.render().contains(&name), "not known");
     }
 
     /// The `console_roles` set of the drift and mismatch series is written only with console

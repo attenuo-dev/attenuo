@@ -3204,6 +3204,23 @@ async fn the_first_leader_records_the_digests_in_force_and_each_reload_updates_t
         mine["in_memory"]["digests"].get("console_roles").is_none(),
         "{mine}"
     );
+    // Without tenancy no import pins are shown, by the route or in a node's row.
+    let state = Arc::clone(a.state.as_ref().unwrap());
+    attenuo_server::cluster_status::report_now(&state)
+        .await
+        .unwrap();
+    let rows = tokio::task::spawn_blocking(move || {
+        let store = state.leadership.cluster_store().unwrap();
+        store.nodes().unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(rows[0].report["files"].is_object(), "{rows:?}");
+    assert_eq!(rows[0].report.get("import_pins"), None);
+    assert_eq!(rows[0].report.get("import_pins_differing"), None);
+    let mine = cluster(&a).await;
+    assert!(mine["nodes"][0].is_object(), "{mine}");
+    assert!(!mine.to_string().contains("import_pins"), "{mine}");
 
     // A reload records the digests again, the policy's new digest in them.
     let text = "permit(principal, action, resource) when { context has nothing };";
@@ -5675,6 +5692,89 @@ fn shipped_ahead_by(db: &Db, file: &str, seq: u64) -> attenuo_audit::ShippedChec
     attenuo_audit::ShippedCheckpoint::new(&cp, None)
 }
 
+/// The issuer key is in Vault, and the leader takes a new version of it and ships a checkpoint
+/// signed with that version. A standby that holds the old version reads the key from Vault at
+/// its takeover and judges the log under it. When its database connection is opened again
+/// before that, it asks Vault nothing, and does not go on until it is restarted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_standby_takes_over_after_a_new_version_of_the_key_in_vault() {
+    let Some(mut db) =
+        Db::new("a_standby_takes_over_after_a_new_version_of_the_key_in_vault").await
+    else {
+        return;
+    };
+    let vault = fake_vault::FakeVault::start("transit", "attenuo-issuer");
+    let token = db.path("vault-token");
+    std::fs::write(&token, vault.token()).unwrap();
+    std::fs::set_permissions(
+        &token,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
+    )
+    .unwrap();
+    let (_hook, _receiver) = with_reference(&mut db).await;
+    let path = db.path("attenuo.toml");
+    let files = std::fs::read_to_string(&path).unwrap();
+    let kid = |version| attenuo_token::Issuer::public_key_id(vault.public_key(version));
+    let write = |version: u64, pinned: &[u64]| {
+        let start = files.find("private_key_pem_path").unwrap();
+        let end = files.find("[audit]").unwrap();
+        let kids: Vec<String> = pinned.iter().copied().map(kid).collect();
+        let section = format!(
+            "[issuer.vault]\naddress = {:?}\nkey = \"attenuo-issuer\"\ntoken_path = {:?}\n\
+             key_version = {version}\nexpected_kids = {}\n\n",
+            vault.address(),
+            token.display().to_string(),
+            serde_json::to_string(&kids).unwrap(),
+        );
+        let text = format!("{}{section}{}", &files[..start], &files[end..]);
+        std::fs::write(&path, text).unwrap();
+    };
+    write(1, &[1]);
+    let a = db.node("a").await;
+    let b = db.node("b").await;
+    let c = db.node("c").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(c.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+
+    assert_eq!(vault.rotate_key(), 2);
+    write(2, &[1, 2]);
+    let (status, v) = reload(&a, "/admin/keys/reload", &json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    a.mint_root().await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let signed = loop {
+        if let Some(seq) = signed_by(&a, &kid(2)).await.pop() {
+            break seq;
+        }
+        assert!(Instant::now() < deadline, "no checkpoint was signed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(
+        eventually(|| delivered_in_db(&db) >= signed).await,
+        "the delivery of {signed} was not recorded"
+    );
+
+    let state = c.state.clone().unwrap();
+    let out = tokio::task::spawn_blocking(move || {
+        state
+            .leadership
+            .with_lease_for_tests(|l| l.reconnect_from_timeline_for_tests(None))
+    })
+    .await
+    .unwrap();
+    assert!(out.is_some(), "c has a lease");
+    let e = c.try_tick().await.expect_err("the check cannot be made");
+    assert!(e.contains("restart this node"), "{e}");
+
+    let stalled = a.stall();
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(b.ready().await, Some(2));
+    drop(stalled);
+}
+
 /// Plan PR 8: what the sink delivers is kept in the database, so a new leader ships again
 /// only the newest checkpoint no node delivered, not every checkpoint at each term. `a`'s
 /// deliveries are recorded; `b` takes over (its promotion record signs no checkpoint, at
@@ -7046,34 +7146,6 @@ impl attenuo_server::sink::reference::ReadReference for MapReference {
     }
 }
 
-/// The checkpoint keys of the key file `file`, as a JWKS would give them.
-fn keys_of(db: &Db, file: &str) -> attenuo_audit::CheckpointKeys {
-    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-    use base64::Engine;
-    let pem = std::fs::read_to_string(db.path(file)).unwrap();
-    let issuer = attenuo_token::Issuer::from_pem(
-        attenuo_token::IssuerConfig {
-            issuer: "https://attenuo.example".into(),
-            audience: "attenuo-test".into(),
-            max_depth: 4,
-            default_ttl: time::Duration::minutes(5),
-        },
-        &pem,
-    )
-    .unwrap();
-    let keys: Vec<Value> = issuer
-        .trusted_public_keys()
-        .into_iter()
-        .map(|(kid, pem)| {
-            let b64: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
-            let der = STANDARD.decode(b64).unwrap();
-            json!({"kty": "OKP", "crv": "Ed25519", "kid": kid,
-                   "x": URL_SAFE_NO_PAD.encode(&der[der.len() - 32..])})
-        })
-        .collect();
-    attenuo_audit::CheckpointKeys::from_jwks(&json!({ "keys": keys })).unwrap()
-}
-
 /// The full check judges the registered tenants too, not only the chains the database lists
 /// (plan PR 5, part 5c): a database restored from before a tenant's chain was born holds no
 /// row of it. A checkpoint of that chain in the sink that verifies is a rollback; a sink that
@@ -7113,20 +7185,17 @@ async fn a_registered_tenant_whose_chain_the_database_lost_is_a_rollback() {
         ShippedCheckpoint::new(&c, None)
     };
     let signed_for = |t: &str, seq: u64| signed_with(&format!("tenant-{t}.pem"), t, seq);
-    let keys = keys_of(&db, "k1.pem");
     let check = |sink: Vec<(&str, ShippedCheckpoint)>, registered: Vec<TenantId>, required| {
         let map = sink
             .into_iter()
             .map(|(t, s)| (Some(t.to_owned()), s))
             .collect();
         let audit = Arc::clone(&audit);
-        let keys = keys.clone();
         async move {
             tokio::task::spawn_blocking(move || {
                 FullCheck::new(
                     audit,
                     Some(Box::new(MapReference(map))),
-                    keys,
                     required,
                     SharedFacts::default(),
                     registered,
@@ -7188,13 +7257,11 @@ async fn a_registered_tenant_whose_chain_the_database_lost_is_a_rollback() {
                 .into_iter()
                 .collect(),
         );
-        let keys = keys.clone();
         let registered = vec![acme.clone()];
         let (out, held) = tokio::task::spawn_blocking(move || {
             let check = FullCheck::new(
                 checked,
                 Some(Box::new(sink)),
-                keys,
                 required,
                 SharedFacts::default(),
                 registered,
@@ -7221,7 +7288,6 @@ async fn a_registered_tenant_whose_chain_the_database_lost_is_a_rollback() {
                 .into_iter()
                 .collect(),
         );
-        let keys = keys.clone();
         let registered = vec![acme.clone()];
         let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = Arc::clone(&asked);
@@ -7229,7 +7295,6 @@ async fn a_registered_tenant_whose_chain_the_database_lost_is_a_rollback() {
             let check = FullCheck::new(
                 checked,
                 Some(Box::new(sink)),
-                keys,
                 required,
                 SharedFacts::default(),
                 registered,
@@ -7285,18 +7350,10 @@ async fn a_registered_tenant_whose_chain_the_database_lost_is_a_rollback() {
                 .into_iter()
                 .collect(),
         );
-        let keys = keys.clone();
         let registered = vec![beta.clone()];
         let out = tokio::task::spawn_blocking(move || {
-            FullCheck::new(
-                checked,
-                Some(Box::new(sink)),
-                keys,
-                required,
-                facts,
-                registered,
-            )
-            .run(When::Start)
+            FullCheck::new(checked, Some(Box::new(sink)), required, facts, registered)
+                .run(When::Start)
         })
         .await
         .unwrap();
@@ -7317,7 +7374,6 @@ async fn a_registered_tenant_whose_chain_the_database_lost_is_a_rollback() {
         FullCheck::new(
             checked,
             Some(Box::new(MapReference(Default::default()))),
-            keys,
             true,
             facts,
             vec![beta],

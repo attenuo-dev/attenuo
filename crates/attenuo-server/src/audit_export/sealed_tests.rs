@@ -1134,9 +1134,11 @@ fn a_start_warns_of_each_copy_in_the_clear() {
 /// the run.
 #[test]
 fn a_run_of_unopened_records_is_logged_once() {
-    let (gone, broken) = (Some(Unopened::KeyWithdrawn), Some(Unopened::NotOpened));
+    let gone = for_good(SealingFault::Withdrawn);
+    let refused = for_good(SealingFault::KeyRefused);
+    let broken = for_good(SealingFault::Refused);
     let mut run = None;
-    let mut warnings = |opened: &[(u64, Option<Unopened>)]| {
+    let mut warnings = |opened: &[(u64, Option<Closed>)]| {
         let ((), text) = logged(|| note_unopened("siem", &mut run, opened));
         let of = |level: &str| text.matches(level).count();
         (of(" WARN "), of(" INFO "))
@@ -1149,4 +1151,12 @@ fn a_run_of_unopened_records_is_logged_once() {
     assert_eq!(warnings(&[(9, gone), (10, broken), (11, broken)]), (1, 0));
     assert_eq!(warnings(&[(12, None), (13, None)]), (0, 1));
     assert_eq!(warnings(&[(14, broken)]), (1, 0));
+    // The line and the metric say the same of both, the log tells them apart.
+    assert_eq!(warnings(&[(15, refused), (16, refused)]), (1, 0));
+    let ((), text) = logged(|| note_unopened("siem", &mut None, &[(1, refused)]));
+    assert!(text.contains("why=\"not_opened\""), "{text}");
+    assert!(
+        text.contains("cause=the key service refuses the key"),
+        "{text}"
+    );
 }

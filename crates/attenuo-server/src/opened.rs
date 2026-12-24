@@ -8,8 +8,8 @@
 //!
 //! **How often a key is asked for.** Once a key cannot be had, none is asked for again. A key
 //! that was withdrawn, or that the key service refuses alone, is not asked for again for the
-//! other entries under it ([`RefusedKeys`]), while entries under other keys are still opened. An entry that does not
-//! open says nothing of its key, so it stops nothing.
+//! other entries under it for a minute ([`RefusedKeys`]), while entries under other keys are
+//! still opened. An entry that does not open says nothing of its key, so it stops nothing.
 //!
 //! **How long.** An answer holds a thread while it opens, and each key may take as long as the
 //! ring lets a call take. So after [`MOST_TIME`] spent on opening, no further record is opened
