@@ -8,7 +8,9 @@ use attenuo_audit::postgres::{
     statements_of_this_thread, DeliveryKind, PostgresLeaseStore, RollbackView, CHAINS_PER_READ,
     POSTGRES_SCHEMA_VERSION,
 };
-use attenuo_audit::{AuditChainsIn, AuditLog, AuditSink, ChainOptions, ChainRef, PostgresAudit};
+use attenuo_audit::{
+    AuditChainsIn, AuditLog, AuditSink, ChainOptions, ChainRef, CheckpointTrust, PostgresAudit,
+};
 use attenuo_core::TenantId;
 
 use crate::audit::{issuer, limits, prune_record};
@@ -629,8 +631,12 @@ fn a_chain_is_read_under_the_keys_it_is_about_to_be_given() {
         .chain_set_signer(&t("beta"), Some(own[1].detached_signer()))
         .unwrap();
     let forged = Some((String::new(), String::new()));
-    let own_keys = crate::audit::keys_of(&[&own[0]]);
-    let wrong = crate::audit::keys_of(&[&issuer()]);
+    let own_keys = CheckpointTrust::of_keys(&crate::audit::keys_of(&[&own[0]]));
+    let wrong = CheckpointTrust::of_keys(&crate::audit::keys_of(&[&issuer()]));
+    // The mark of a source's key is kept: it vouches for no row of the tenant's own section.
+    let as_source = own_keys
+        .clone()
+        .with_source_keys(&crate::audit::keys_of(&[&own[0]]));
     let once = vec![(t("acme"), Some(8)), (t("beta"), Some(8))];
     let twice = [once.clone(), once.clone()].concat();
     for older in [false, true] {
@@ -641,17 +647,17 @@ fn a_chain_is_read_under_the_keys_it_is_about_to_be_given() {
         }
         for asked in [&once, &twice] {
             let want = log.rollback_view_each(asked).unwrap();
-            let read = |keys: Option<&attenuo_audit::CheckpointKeys>| {
-                let keys = keys.map(|k| (t("acme"), k.clone())).into_iter().collect();
+            let read = |trust: Option<CheckpointTrust>| {
+                let keys = trust.map(|k| (t("acme"), k)).into_iter().collect();
                 other.rollback_view_each_under(asked, &keys).unwrap()
             };
-            for (i, view) in read(Some(&own_keys)).iter().enumerate() {
+            for (i, view) in read(Some(own_keys.clone())).iter().enumerate() {
                 let want = want[i].as_ref().unwrap();
                 assert_eq!(view.as_ref().unwrap(), want, "older {older}: {i}");
                 assert_eq!(want.anchor.as_ref().map(|a| a.0), Some(4));
                 assert!(want.checkpoint_at_reference > forged);
             }
-            for keys in [None, Some(&wrong)] {
+            for keys in [None, Some(wrong.clone()), Some(as_source.clone())] {
                 for (i, view) in read(keys).iter().enumerate() {
                     let view = view.as_ref().unwrap();
                     let is_acme = asked[i].0.as_str() == "acme";

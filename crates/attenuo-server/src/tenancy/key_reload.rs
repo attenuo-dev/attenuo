@@ -1105,14 +1105,16 @@ pub async fn reload_tenant_keys(
                         );
                         s.tenants().replace_keyring(c, Arc::new(next));
                     })?;
+                    crate::state::close_chain(s, &name);
                     // A reload that judges the chain while the sink is silent does not end it.
+                    // Kept once the chain has no key: a check that takes its keys later finds
+                    // none, and one that took them before does not end it either.
                     #[cfg(feature = "postgres")]
                     if let Some(check) = s.leadership.full_check() {
                         check.await_answer(&id, &new.checkpoint_keys, why);
                     }
                     #[cfg(not(feature = "postgres"))]
                     let _ = why;
-                    crate::state::close_chain(s, &name);
                     holders_changed = true;
                 } else if let Some(losers) = settled {
                     // The tenants that list among their retired keys a key this one signs with

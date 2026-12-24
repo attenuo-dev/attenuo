@@ -738,9 +738,13 @@ pub(crate) fn put_keyring_in_force(
         with(c);
         s.tenants().replace_keyring(c, Arc::new(shown));
     })?;
-    #[cfg(test)]
-    run_before_keys_in_force(s);
-    let refused = crate::state::install_chain_keys(s, &next, before);
+    // The comparison below comes after this step. A run of the check that begins before a chain
+    // has its keys is seen by it, and a later run judges the chain under them.
+    let refused = {
+        #[cfg(test)]
+        run_before_keys_in_force(s);
+        crate::state::install_chain_keys(s, &next, before)
+    };
     hold_refused(s, refused.clone());
     if fresh.is_empty() {
         return Ok(());
@@ -756,8 +760,8 @@ pub(crate) fn put_keyring_in_force(
         Err(crate::error::ApiError::new(
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             "temporarily_unavailable",
-            "the database connection was opened again while the tenants' keys were read again, \
-             so their audit chains must be judged once more",
+            "a tenant's audit chain must be judged once more: since it was judged, the database \
+             connection was opened again or the tenant was held for an answer of the sink",
         ))
     } else {
         close(&imports::hold_in(&mut next, early));
@@ -786,13 +790,14 @@ pub(crate) fn judged_too_early(
                 (!check.judged_since_the_last_run(&tenant, &keys.checkpoint_keys)).then(|| {
                     tracing::error!(
                         tenant = %tenant,
-                        "the full rollback check ran again after a tenant's chain was judged and \
-                         before its keys went in force: the tenant is held with no keys"
+                        "the full rollback check ran again, or the tenant was held for an answer \
+                         of the sink, after its chain was judged and before its keys went in \
+                         force: the tenant is held with no keys"
                     );
                     let why = keys::KeyLoadError::Unjudged(keys::Unjudged::of(
-                        "the node's database connection was opened again after its audit chain \
-                         was judged and before its keys went in force; it has no keys until a \
-                         reload judges it"
+                        "after its audit chain was judged and before its keys went in force, the \
+                         node's database connection was opened again or the tenant was held for \
+                         an answer of the sink; it has no keys until a reload judges its chain"
                             .into(),
                         Some(&keys),
                     ));

@@ -2184,7 +2184,7 @@ async fn keys_judged_before_a_reconnects_run_do_not_go_in_force() {
             Ok(_) => panic!("{reload}: acme is held"),
         };
         assert!(
-            why.contains("opened again after its audit chain"),
+            why.contains("after its audit chain was judged"),
             "{reload}: {why}"
         );
         assert_eq!(chain_signer(&b, "acme"), None, "{reload}");

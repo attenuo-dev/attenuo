@@ -619,9 +619,10 @@ impl PostgresAudit {
     }
 
     /// [`rollback_view_each`](Self::rollback_view_each), with the chain of each tenant of
-    /// `keys` judged under the keys beside it and not under those it has here: the keys it is
-    /// about to be given. A chain with no key yet, or with older ones, vouches for none of the
-    /// checkpoints and anchors that its next keys signed.
+    /// `under` judged under the trust beside it and not under the one it has here now: the keys
+    /// it is about to be given, or those it had when its checkpoint in the sink was verified. A
+    /// chain with no key, or with other ones, vouches for none of the checkpoints and anchors
+    /// that those keys signed.
     ///
     /// # Errors
     ///
@@ -629,11 +630,11 @@ impl PostgresAudit {
     pub fn rollback_view_each_under(
         &self,
         asked: &[(TenantId, Option<u64>)],
-        keys: &BTreeMap<TenantId, crate::CheckpointKeys>,
+        under: &BTreeMap<TenantId, crate::CheckpointTrust>,
     ) -> Result<Vec<OfChain<super::RollbackView>>, AuditError> {
-        let given: BTreeMap<&TenantId, Arc<super::trust::Trust>> = keys
+        let given: BTreeMap<&TenantId, Arc<super::trust::Trust>> = under
             .iter()
-            .map(|(t, keys)| (t, Arc::new(super::trust::Trust::of_keys(keys))))
+            .map(|(t, trust)| (t, Arc::new(super::trust::Trust::of(trust.clone()))))
             .collect();
         // The keys of each chain once for a read: a reload in between judges no chain by two
         // sets of them.

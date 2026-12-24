@@ -162,6 +162,20 @@ fn record() -> attenuo_core::DecisionRecord {
     .unwrap()
 }
 
+/// The record of a prune with `arguments`.
+fn prune_record(arguments: &serde_json::Value) -> attenuo_core::DecisionRecord {
+    let call = attenuo_core::ToolCall::new("attenuo", attenuo_audit::PRUNE_TOOL, arguments.clone());
+    let mut r = record();
+    r.kind = attenuo_core::RecordKind::Admin;
+    r.chain_id = None;
+    r.decision = attenuo_core::Decision::Allow;
+    r.reason = "admin_action".into();
+    r.server = "attenuo".into();
+    r.tool = call.tool.clone();
+    r.arguments_digest = call.arguments_digest();
+    r
+}
+
 fn write(audit: &PostgresAudit, name: &str, n: usize) -> ShippedCheckpoint {
     let tenant = t(name);
     for _ in 0..n {
@@ -857,7 +871,14 @@ fn the_chains_of_a_run_share_the_time_to_wait_for_the_sink() {
     let mut time = SinkTime::new(Duration::from_secs(3));
     assert_eq!(time.logged, Duration::from_millis(500));
     let mut held = BTreeMap::new();
-    let page = |name: &str| [Due::new(t(name), uncapped(&bed.keys[name]), true)];
+    let page = |name: &str| {
+        [Due::new(
+            t(name),
+            attenuo_audit::CheckpointTrust::of_keys(&uncapped(&bed.keys[name])),
+            0,
+            true,
+        )]
+    };
     let mut judge = |time: &mut SinkTime, page: &[Due]| {
         check.judge_page(When::Takeover, 1, page, time, &mut held)
     };
@@ -870,7 +891,12 @@ fn the_chains_of_a_run_share_the_time_to_wait_for_the_sink() {
     assert_eq!(time.judged, left);
     // Two calls for a chain with no key: the second finds the time of its kind over, and that
     // of the others as it was.
-    let keyless = [Due::new(t("zed"), CheckpointKeys::default(), true)];
+    let keyless = [Due::new(
+        t("zed"),
+        attenuo_audit::CheckpointTrust::default(),
+        0,
+        true,
+    )];
     for _ in 0..2 {
         assert_eq!(judge(&mut time, &keyless), Ok(()));
     }
@@ -1089,7 +1115,7 @@ fn a_chain_whose_keys_change_during_the_check_is_judged_under_the_new_ones() {
         assert_eq!(held.contains_key(&t("acme")), planted, "{held:?}");
         assert_eq!(asked.lock().unwrap()["acme"].len(), 2, "read again once");
         // The judgement stands for the keys of the second read, which are the chain's now.
-        let now = check.keys_for(&t("acme"));
+        let now = check.trust_for(&t("acme")).uncapped_keys();
         assert_eq!(check.judged_since_the_last_run(&t("acme"), &now), !planted);
     }
 }
@@ -1992,7 +2018,7 @@ fn a_delivery_of_a_platform_chain_that_is_not_there_is_a_rollback() {
         }
         for required in [true, false] {
             let check = bed.check(Sink::default(), required, &[]);
-            assert_eq!(check.keys_for(&platform).is_empty(), !key);
+            assert_eq!(check.trust_for(&platform).uncapped_keys().is_empty(), !key);
             let out = check.judging_platform(true).run(When::Takeover);
             assert!(
                 rollback(&out).contains("records a delivery"),
@@ -2052,7 +2078,7 @@ fn what_the_sink_showed_of_a_chain_with_no_key_does_not_count() {
         ..Sink::default()
     };
     let check = bed.check(sink, false, &["acme"]).holding(true);
-    assert!(check.keys_for(&t("acme")).is_empty());
+    assert!(check.trust_for(&t("acme")).uncapped_keys().is_empty());
     assert_eq!(check.run(When::Takeover), Ok(None));
     healed.store(false, Ordering::Relaxed);
     let keys = uncapped(&bed.keys["acme"]);
@@ -2183,4 +2209,242 @@ fn a_judgement_stands_for_its_own_keys_and_until_the_next_run() {
     assert!(!stands(&keys));
     assert_eq!(check.judge_tenant(&acme, &keys), Ok(()));
     assert!(stands(&keys));
+}
+
+/// A chain that loses its key while a run waits for the sink, as when its tenant is turned off,
+/// is judged under the keys the run took: its own checkpoint row is still the one the sink
+/// holds, and the run finds no rollback. Before it gets keys, a chain that has none is judged
+/// under those it is about to get.
+#[test]
+fn a_chain_closed_while_the_sink_is_asked_is_no_rollback() {
+    let Some(mut bed) = Bed::new("a_chain_closed_while_the_sink_is_asked_is_no_rollback") else {
+        return;
+    };
+    bed.key("acme");
+    let own = bed.write("acme", 2);
+    let audit = Arc::clone(&bed.audit);
+    let sink = Sink {
+        holds: BTreeMap::from([("acme".to_owned(), own)]),
+        on_read: Some(Box::new(move |asked: &str| {
+            if asked == "acme" {
+                close(&audit, "acme");
+            }
+            None
+        })),
+        ..Sink::default()
+    };
+    let check = bed.check(sink, true, &[]).holding(true);
+    let keys = uncapped(&bed.keys["acme"]);
+    for when in [When::Reconnect, When::Takeover] {
+        bed.audit
+            .chain_set_signer(&t("acme"), Some(bed.keys["acme"].detached_signer()))
+            .unwrap();
+        assert_eq!(check.run(when), Ok(None), "{when:?}");
+        assert!(check.trust_for(&t("acme")).uncapped_keys().is_empty());
+        assert!(check.judged_since_the_last_run(&t("acme"), &keys));
+        assert!(check.take_held().is_empty());
+    }
+    assert_eq!(check.judge_tenant(&t("acme"), &keys), Ok(()));
+}
+
+/// A hold that waits for an answer of the sink is not ended by an answer that the sink was
+/// asked for before the hold: the operator had the tenant held while the check ran.
+#[test]
+fn an_answer_asked_for_before_a_hold_does_not_end_it() {
+    let Some(mut bed) = Bed::new("an_answer_asked_for_before_a_hold_does_not_end_it") else {
+        return;
+    };
+    bed.key("acme");
+    let own = bed.write("acme", 2);
+    let healed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let during = Arc::new(Mutex::new(None::<Arc<FullCheck>>));
+    let (hold, keys) = (Arc::clone(&during), uncapped(&bed.keys["acme"]));
+    let of_hold = keys.clone();
+    let sink = Sink {
+        holds: BTreeMap::from([("acme".to_owned(), own)]),
+        on_read: Some(Box::new(move |asked: &str| {
+            let check = (asked == "acme").then(|| hold.lock().unwrap().take());
+            if let Some(Some(check)) = check {
+                check.await_answer(&t("acme"), &of_hold, "an operator had it held".into());
+            }
+            None
+        })),
+        healed: Arc::clone(&healed),
+        refuses: Some("acme".into()),
+        ..Sink::default()
+    };
+    let check = Arc::new(bed.check(sink, false, &[]).holding(true));
+    for run in [false, true] {
+        healed.store(true, Ordering::Relaxed);
+        *during.lock().unwrap() = Some(Arc::clone(&check));
+        if run {
+            assert_eq!(check.run(When::Takeover), Ok(None));
+        } else {
+            assert_eq!(check.judge_tenant(&t("acme"), &keys), Ok(()));
+        }
+        assert!(during.lock().unwrap().is_none(), "run {run}");
+        // Nor does it stand for the keys.
+        assert!(!check.judged_since_the_last_run(&t("acme"), &keys));
+        healed.store(false, Ordering::Relaxed);
+        assert!(check.judge_tenant(&t("acme"), &keys).is_err(), "run {run}");
+    }
+    // An answer asked for since ends it.
+    healed.store(true, Ordering::Relaxed);
+    assert_eq!(check.judge_tenant(&t("acme"), &keys), Ok(()));
+    healed.store(false, Ordering::Relaxed);
+    assert_eq!(check.judge_tenant(&t("acme"), &keys), Ok(()));
+}
+
+/// A chain whose keys change and that is pruned through the sink's checkpoint while a run waits
+/// for the sink is no rollback: the anchor counts under the keys the chain has now. A chain the
+/// database lost stays one whatever its keys are by then: when the sink has a later checkpoint
+/// of the new history by now, when it is silent, and when the chain has no key any more. The
+/// sink is asked once.
+#[test]
+fn a_rollback_found_while_the_keys_change_is_looked_at_once_more_in_the_rows_only() {
+    let test = "a_rollback_found_while_the_keys_change_is_looked_at_once_more_in_the_rows_only";
+    let Some(mut bed) = Bed::new(test) else {
+        return;
+    };
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Meanwhile {
+        Pruned,
+        WrittenOn,
+        Silent,
+        Closed,
+    }
+    for (name, then) in [
+        ("acme", Meanwhile::Pruned),
+        ("beta", Meanwhile::WrittenOn),
+        ("gamma", Meanwhile::Silent),
+        ("delta", Meanwhile::Closed),
+    ] {
+        bed.key(name);
+        let own = bed.write(name, 4);
+        let shown = if then == Meanwhile::Pruned {
+            own
+        } else {
+            bed.lost(name, 5, name)
+        };
+        let (audit, next) = (Arc::clone(&bed.audit), issuer());
+        let through = shown.checkpoint.seq;
+        let first = Mutex::new(Some(shown));
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        let sink = Sink {
+            on_read: Some(Box::new(move |read: &str| {
+                if read != name {
+                    return None;
+                }
+                count.fetch_add(1, Ordering::Relaxed);
+                let Some(shown) = first.lock().unwrap().take() else {
+                    return (then == Meanwhile::WrittenOn).then(|| newest(&audit, name));
+                };
+                let tenant = t(name);
+                audit
+                    .chain_set_signer(&tenant, Some(next.detached_signer()))
+                    .unwrap();
+                // Past the checkpoint the sink shows.
+                write(&audit, name, 2);
+                match then {
+                    Meanwhile::Pruned => prune(&audit, name, through),
+                    Meanwhile::Closed => close(&audit, name),
+                    Meanwhile::WrittenOn | Meanwhile::Silent => {}
+                }
+                Some(shown)
+            })),
+            ..Sink::default()
+        };
+        let check = bed.check(sink, false, &[]).holding(true);
+        let out = check.run(When::Reconnect);
+        assert_eq!(asked.load(Ordering::Relaxed), 1, "{then:?}");
+        if then == Meanwhile::Pruned {
+            assert_eq!(out, Ok(None), "{then:?}");
+        } else {
+            let why = rollback(&out);
+            assert!(why.contains(&format!("tenant `{name}`")), "{then:?}: {why}");
+        }
+        // The next case judges its own chain only.
+        close(&bed.audit, name);
+    }
+}
+
+/// A rollback stands when the rows cannot be read once more under the chain's new keys, and
+/// when the chain has the keys it was judged under.
+#[test]
+fn a_rollback_stands_when_the_rows_cannot_be_read_again() {
+    let Some(mut bed) = Bed::new("a_rollback_stands_when_the_rows_cannot_be_read_again") else {
+        return;
+    };
+    bed.key("acme");
+    let own = bed.write("acme", 4);
+    let through = own.checkpoint.seq;
+    let sink = Sink {
+        holds: BTreeMap::from([("acme".to_owned(), own)]),
+        ..Sink::default()
+    };
+    let check = bed.check(sink, false, &[]).holding(true);
+    let due = check.due(t("acme"), true);
+    let mut time = SinkTime::new(SINK_TIME);
+    let mut seen = check.read(std::slice::from_ref(&due), &mut time).unwrap();
+    let seen = &mut seen[0];
+    assert!(!check.passes_under_new_keys(&due, seen));
+    bed.key("acme");
+    bed.write("acme", 2);
+    prune(&bed.audit, "acme", through);
+    let away = |from: &str, to: &str| {
+        format!(
+            "ALTER TABLE {0}.checkpoint_deliveries{from} RENAME TO checkpoint_deliveries{to}",
+            bed.config.schema
+        )
+    };
+    bed.admin.execute_batch(&away("", "_away")).unwrap();
+    let passes = check.passes_under_new_keys(&due, seen);
+    bed.admin.execute_batch(&away("_away", "")).unwrap();
+    assert!(!passes);
+    // No key changes these.
+    let first = seen.view.clone();
+    for of in ["a delivery above the head", "a head below", "another row"] {
+        let mut view = first.clone().unwrap().unwrap();
+        match of {
+            "a delivery above the head" => view.delivered_seq = Some(99),
+            "a head below" => view.head_seq = through - 1,
+            _ => view.entry_at_reference = Some("ab".repeat(32)),
+        }
+        seen.view = Some(Ok(view));
+        assert!(!check.passes_under_new_keys(&due, seen), "{of}");
+    }
+    seen.view = first.clone();
+    assert!(check.passes_under_new_keys(&due, seen));
+    // With no key any more, no anchor counts for the rows that are gone.
+    close(&bed.audit, "acme");
+    seen.view = first;
+    assert!(!check.passes_under_new_keys(&due, seen));
+}
+
+/// The chain of `name` with no key, as after its tenant is turned off.
+fn close(audit: &PostgresAudit, name: &str) {
+    audit.chain_set_signer(&t(name), None).unwrap();
+    audit
+        .chain_apply_trust(&t(name), attenuo_audit::CheckpointTrust::default())
+        .unwrap();
+}
+
+/// Prune the chain of `name` through `through`, all of its rows removed.
+fn prune(audit: &PostgresAudit, name: &str, through: u64) {
+    let retention = audit.chain_retention(&t(name)).unwrap();
+    retention
+        .prune_through_expecting(
+            through,
+            None,
+            &attenuo_audit::PruneExpect::default(),
+            &attenuo_audit::PruneLimits {
+                min_age: time::Duration::ZERO,
+                sink: None,
+                now: time::OffsetDateTime::now_utc(),
+            },
+            &prune_record,
+        )
+        .unwrap();
+    while !retention.prune_step(100).unwrap().done {}
 }
