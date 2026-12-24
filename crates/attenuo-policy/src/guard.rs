@@ -27,11 +27,9 @@
 //! with, so a guard that names an attribute or entity type a tenant's schema lacks is found at
 //! load, not as an evaluation error at every call.
 
-use std::str::FromStr;
-
 use cedar_policy::{Effect, PolicyId, PolicySet, Schema, ValidationMode, Validator};
 
-use crate::{PolicyError, Reads, OBLIGATION_ANNOTATION};
+use crate::{nesting, PolicyError, Reads, OBLIGATION_ANNOTATION};
 
 /// The prefix of every policy id of the platform guard, in decisions and audit records.
 pub const PLATFORM_POLICY_PREFIX: &str = "platform:";
@@ -105,8 +103,13 @@ impl Guard {
     /// [`PolicyError::Validation`] when it holds a `permit` or a template. Every message starts
     /// with `platform guard:`.
     pub fn parse(text: &str) -> Result<Self, PolicyError> {
-        let parsed = PolicySet::from_str(text)
-            .map_err(|e| PolicyError::Parse(format!("platform guard: {e}")))?;
+        nesting::on_a_large_stack(|| Self::parse_on_this_stack(text))
+    }
+
+    fn parse_on_this_stack(text: &str) -> Result<Self, PolicyError> {
+        let parsed = nesting::parse(text).map_err(|e| {
+            PolicyError::Parse(format!("platform guard: {}", nesting::load_message(&e)))
+        })?;
         let mut shape = Vec::new();
         let mut obligations = Vec::new();
         for t in parsed.templates() {
@@ -188,8 +191,10 @@ impl Guard {
 
     /// Validate the guard against `schema` (strict mode); its warnings on success.
     pub(crate) fn validate(&self, schema: &Schema) -> Result<Vec<String>, PolicyError> {
-        let result =
-            Validator::new(schema.clone()).validate(&self.policies, ValidationMode::Strict);
+        // Cedar's validator does not say that its stack ran out.
+        let result = nesting::on_a_large_stack(|| {
+            Validator::new(schema.clone()).validate(&self.policies, ValidationMode::Strict)
+        });
         if !result.validation_passed() {
             let msgs: Vec<String> = result
                 .validation_errors()
