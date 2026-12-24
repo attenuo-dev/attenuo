@@ -604,9 +604,9 @@ pub struct VerifyReport {
 /// Verify an ordered stream of entries. An entry is bad when its seq is not the previous seq + 1
 /// (starting at 1), its `prev_hash` does not equal the previous `entry_hash`, its own hash
 /// does not recompute, its seq is `u64::MAX` (no entry could follow it), or it is in the clear
-/// after a sealed entry and not one of the records that may be ([`clear_after_sealed`]). A
-/// sealed entry is checked
-/// without its key: its hash covers the envelope. An item carrying
+/// where the chain is sealed and not one of the records that may be ([`clear_after_sealed`]): after
+/// a sealed entry, the record that encryption was turned on or that of a key taken into use. A
+/// sealed entry is checked without its key: its hash covers the envelope. An item carrying
 /// [`AuditError::Corrupt`] (a row that could not be decoded) is reported as a break at that seq.
 ///
 /// # Errors
@@ -654,8 +654,8 @@ where
     walk_page(chain, entries, first, &mut AfterSealed::default(), on_ok)
 }
 
-/// [`walk_entries`] for one page of a longer walk. `after_sealed` says whether an entry before
-/// the page was sealed, and is moved on for the next page.
+/// [`walk_entries`] for one page of a longer walk. `after_sealed` says whether the chain
+/// is sealed before the page, and is moved on for the next page.
 pub(crate) fn walk_page<I>(
     chain: &ChainRef,
     entries: I,

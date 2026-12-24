@@ -144,6 +144,7 @@ dependencies = [
  "thiserror",
  "time",
  "tracing",
+ "unicode-normalization",
  "uuid",
  "zeroize",
 ]

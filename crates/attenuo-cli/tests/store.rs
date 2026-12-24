@@ -157,6 +157,7 @@ fn fill_accounts(db: &Path) {
         user_name: Some("carol".into()),
         active: false,
         refused: false,
+        seen_last_change: None,
     };
     let made = s
         .console_create_account("https://idp.example", &blocked, &bounds, now)

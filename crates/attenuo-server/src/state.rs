@@ -160,6 +160,13 @@ pub struct AppState {
     /// read at startup and swapped by `POST /admin/tls/reload` together with
     /// [`main_tls`](Self::main_tls); `None` for plain HTTP.
     pub(crate) console_tls: Option<Arc<crate::tls::ServerTls>>,
+    /// `[admin_ui.scim.tls]`: the TLS configuration of the identity provider's listener
+    /// ([`crate::scim`]), read at startup and swapped as [`console_tls`](Self::console_tls);
+    /// `None` for plain HTTP and without the section.
+    pub(crate) scim_tls: Option<Arc<crate::tls::ServerTls>>,
+    /// The calls of the identity provider: their limits ([`crate::scim`]); `None` without
+    /// `[admin_ui.scim]`.
+    pub(crate) scim_limits: Option<Arc<crate::scim::limits::ScimLimits>>,
     /// `[server.forwarded_client_cert]`, checked at startup ([`crate::forwarded`]); `None`
     /// when the section is absent. [`crate::run`] serves its listener, and every router
     /// refuses the `Client-Cert` headers anywhere else.
@@ -589,11 +596,20 @@ impl AppState {
         // stop the server; it is named in a warning.
         admin_credentials.warn_expired(clock.now_utc(), "at startup");
         // `[admin_ui.scim]` (ADR-0045): checked, so that a mistake is named, and then refused
-        // until its listener is built.
+        // until a release turns it on.
         config.check_console_scim()?;
         if !accept_scim {
             config.refuse_console_scim_at_start()?;
         }
+        // Its certificate too is read here: a file that cannot be used stops the server.
+        let scim_tls = config
+            .admin_ui
+            .scim
+            .as_ref()
+            .and_then(|scim| scim.tls.as_ref())
+            .map(|t| crate::tls::ServerTls::load(t, crate::tls::ADMIN_UI_SCIM_TLS))
+            .transpose()?
+            .map(Arc::new);
         config.metrics.check_listen()?;
         config.admin_ui.check_listen()?;
         if config.authzen.max_batch == 0 {
@@ -907,6 +923,15 @@ impl AppState {
         if let Some(scim) = console_oidc.as_ref().and_then(|o| o.scim()) {
             scim.tokens().warn_expired(clock.now_utc(), "at startup");
         }
+        let scim_limits = config.admin_ui.scim.as_ref().map(|section| {
+            Arc::new(crate::scim::limits::ScimLimits::new(
+                section,
+                &config.limits,
+            ))
+        });
+        if let Some(limits) = &scim_limits {
+            metrics.watch_scim(Arc::clone(&limits.metrics));
+        }
 
         let user_exchange = crate::user_exchange::UserExchange::from_config(
             config,
@@ -1007,6 +1032,8 @@ impl AppState {
             )),
             main_tls,
             console_tls,
+            scim_tls,
+            scim_limits,
             forwarded,
             worker_gate: workers.clone(),
             leadership,
@@ -1962,6 +1989,7 @@ impl TenancyAtStart {
             crate::tenancy::merge(&crate::tenancy::Tenants::default(), scan, now);
         for r in &changes.refused {
             tracing::warn!(tenant = %r.name, reason = %r.reason, "tenant refused at start");
+            tenancy.policy_checks.forget(&r.name);
         }
         // The overrides must leave each tenant directory with a default share at least one
         // place of each pool, every directory counted at the platform's value whatever its
@@ -2101,6 +2129,7 @@ impl TenancyAtStart {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for name in verdict.refused.keys() {
             read.remove(name);
+            self.tenancy.policy_checks.forget(name);
         }
         Ok(())
     }
@@ -2625,75 +2654,212 @@ pub(crate) fn build_engine_for(
     tenant: &str,
     bounds: &PolicyBounds,
 ) -> anyhow::Result<(PolicyEngine, Option<String>)> {
-    let catalog = config.policy.load_catalog()?;
-    let mut builder = PolicyEngineBuilder::new()
-        .with_tenant(tenant)
-        .with_platform_ids_reserved(bounds.reserve_platform_ids)
-        .with_catalog(catalog)
-        .with_unknown_tools(config.policy.unknown_tools)
-        .with_legacy_bare_actions(config.policy.legacy_bare_actions)
-        .with_annotation_import(config.policy.import_annotations)
-        .with_track_usage(config.policy.track_usage);
-    if let Some(path) = &config.policy.schema_path {
-        let base = crate::tenancy::files::read_to_string(path)
-            .with_context(|| format!("[policy] schema_path: reading {}", path.display()))?;
-        builder = builder.with_schema_str(&base);
-        tracing::info!(path = %path.display(), "custom base schema");
+    PolicyInputs::read(config, tenant, bounds)?.build()
+}
+
+/// Everything the build of a policy engine reads. [`PolicyInputs::build`] has nothing else to
+/// build from, and [`PolicyInputs::key`] names every field, so an input added here and left out
+/// of the key does not compile.
+#[derive(Debug)]
+pub(crate) struct PolicyInputs {
+    /// The tenant's name (`context.attenuo_tenant`).
+    tenant: String,
+    /// The `[policy]` section: the inline catalog, the user attributes and every switch.
+    section: crate::config::PolicySection,
+    /// The effective catalog, made from the section and `catalog_text`.
+    catalog: attenuo_policy::ToolCatalog,
+    /// The text of `catalog_path`.
+    pub(crate) catalog_text: Option<String>,
+    /// The text of `schema_path`; `None`: [`attenuo_policy::DEFAULT_SCHEMA`].
+    pub(crate) schema_text: Option<String>,
+    /// The text of `policies_path`.
+    pub(crate) policies_text: Option<String>,
+    /// The size bound, the platform guard and the reservation of its ids.
+    bounds: PolicyBounds,
+}
+
+impl PolicyInputs {
+    /// Read the files `config`'s `[policy]` names, each once. Blocking.
+    ///
+    /// # Errors
+    ///
+    /// When a file cannot be read, the catalog file does not parse, or the policy file is
+    /// larger than `bounds` allows.
+    pub(crate) fn read(
+        config: &Config,
+        tenant: &str,
+        bounds: &PolicyBounds,
+    ) -> anyhow::Result<Self> {
+        let section = &config.policy;
+        let (catalog, catalog_text) = section.read_catalog()?;
+        let schema_text = match &section.schema_path {
+            Some(path) => Some(
+                crate::tenancy::files::read_to_string(path)
+                    .with_context(|| format!("[policy] schema_path: reading {}", path.display()))?,
+            ),
+            None => None,
+        };
+        let policies_text = match &section.policies_path {
+            Some(path) => {
+                let text = crate::tenancy::files::read_to_string(path)
+                    .with_context(|| format!("loading policies: reading {}", path.display()))?;
+                // The bound before the text is parsed.
+                bounds.check_size("[policy] policies_path", text.len() as u64)?;
+                Some(text)
+            }
+            None => None,
+        };
+        Ok(Self {
+            tenant: tenant.to_owned(),
+            section: section.clone(),
+            catalog,
+            catalog_text,
+            schema_text,
+            policies_text,
+            bounds: bounds.clone(),
+        })
     }
-    if config.policy.legacy_bare_actions {
-        tracing::warn!(
-            "[policy] legacy_bare_actions = true is deprecated: policies name actions as \
-             Action::\"<tool>\", which matches that tool on every server (SR-13). Rewrite them as \
-             Action::\"<server>/<tool>\" (`attenuo policy lint` lists them) and remove the switch"
-        );
+
+    /// The tenant the engine is for.
+    pub(crate) fn tenant(&self) -> &str {
+        &self.tenant
     }
-    let user_attrs = attenuo_policy::parse_user_attributes(&config.policy.user_attributes)
-        .map_err(|e| anyhow::anyhow!("[policy] {e}"))?;
-    for (name, ty) in user_attrs {
-        builder = builder.with_user_attr(name, ty);
-    }
-    match config.policy.unknown_tools {
-        attenuo_policy::UnknownTools::Deny => {}
-        attenuo_policy::UnknownTools::Sensitive => tracing::info!(
-            "[policy] unknown_tools = \"sensitive\": tools missing from the catalog are \
-             evaluated as sensitive"
-        ),
-        attenuo_policy::UnknownTools::Allow => tracing::warn!(
-            "[policy] unknown_tools = \"allow\": tools missing from the catalog are evaluated \
-             as neither readonly nor sensitive, so forbids keyed on resource.sensitive do not \
-             apply to them"
-        ),
-    }
-    let (mut builder, digest) = match &config.policy.policies_path {
-        Some(path) => {
-            let text = crate::tenancy::files::read_to_string(path)
-                .with_context(|| format!("loading policies: reading {}", path.display()))?;
-            // The bound before the text is parsed.
-            bounds.check_size("[policy] policies_path", text.len() as u64)?;
-            let digest = hex::encode(sha2::Sha256::digest(text.as_bytes()));
-            (builder.with_policies_str(&text), Some(digest))
+
+    /// The SHA-256 of every input, each with its length: two builds with the same key are the
+    /// same build. Of each file it takes the text that was read, never a size or a time.
+    /// `None` when the section cannot be written as JSON (a path that is not UTF-8): such a
+    /// build is like no other.
+    pub(crate) fn key(&self) -> Option<[u8; 32]> {
+        // Every field by name, with no `..`: see the type.
+        let Self {
+            tenant,
+            section,
+            // Made from `section` and `catalog_text`.
+            catalog: _,
+            catalog_text,
+            schema_text,
+            policies_text,
+            bounds,
+        } = self;
+        let PolicyBounds {
+            max_bytes,
+            guard,
+            reserve_platform_ids,
+        } = bounds;
+        let section = serde_json::to_vec(section).ok()?;
+        let max_bytes = max_bytes.map(u64::to_be_bytes);
+        let mut h = sha2::Sha256::new();
+        for part in [
+            Some(tenant.as_bytes()),
+            Some(section.as_slice()),
+            catalog_text.as_deref().map(str::as_bytes),
+            schema_text.as_deref().map(str::as_bytes),
+            Some(attenuo_policy::DEFAULT_SCHEMA.as_bytes()),
+            policies_text.as_deref().map(str::as_bytes),
+            max_bytes.as_ref().map(<[u8; 8]>::as_slice),
+            guard.as_deref().map(|g| g.text().as_bytes()),
+            Some(&[u8::from(*reserve_platform_ids)]),
+        ] {
+            match part {
+                None => h.update([0]),
+                Some(bytes) => {
+                    h.update([1]);
+                    h.update((bytes.len() as u64).to_be_bytes());
+                    h.update(bytes);
+                }
+            }
         }
-        None => {
+        Some(h.finalize().into())
+    }
+
+    /// Build the engine, with the SHA-256 of the policy text.
+    ///
+    /// # Errors
+    ///
+    /// When a user attribute's type is unknown, or the catalog, the schema, the policies or
+    /// the guard do not build.
+    pub(crate) fn build(self) -> anyhow::Result<(PolicyEngine, Option<String>)> {
+        let Self {
+            tenant,
+            section,
+            catalog,
+            catalog_text: _,
+            schema_text,
+            policies_text,
+            bounds,
+        } = self;
+        let mut builder = PolicyEngineBuilder::new()
+            .with_tenant(&tenant)
+            .with_platform_ids_reserved(bounds.reserve_platform_ids)
+            .with_catalog(catalog)
+            .with_unknown_tools(section.unknown_tools)
+            .with_legacy_bare_actions(section.legacy_bare_actions)
+            .with_annotation_import(section.import_annotations)
+            .with_track_usage(section.track_usage);
+        if let Some(base) = &schema_text {
+            builder = builder.with_schema_str(base);
+            if let Some(path) = &section.schema_path {
+                tracing::info!(tenant, path = %path.display(), "custom base schema");
+            }
+        }
+        if section.legacy_bare_actions {
             tracing::warn!(
-                "policy.policies_path is not set; no policies are loaded and every call is denied"
+                tenant,
+                "[policy] legacy_bare_actions = true is deprecated: policies name actions as \
+                 Action::\"<tool>\", which matches that tool on every server (SR-13). Rewrite \
+                 them as Action::\"<server>/<tool>\" (`attenuo policy lint` lists them) and \
+                 remove the switch"
             );
-            (builder, None)
         }
-    };
-    if let Some(guard) = &bounds.guard {
-        builder = builder.with_platform_guard(Arc::clone(guard));
+        let user_attrs = attenuo_policy::parse_user_attributes(&section.user_attributes)
+            .map_err(|e| anyhow::anyhow!("[policy] {e}"))?;
+        for (name, ty) in user_attrs {
+            builder = builder.with_user_attr(name, ty);
+        }
+        match section.unknown_tools {
+            attenuo_policy::UnknownTools::Deny => {}
+            attenuo_policy::UnknownTools::Sensitive => tracing::info!(
+                tenant,
+                "[policy] unknown_tools = \"sensitive\": tools missing from the catalog are \
+                 evaluated as sensitive"
+            ),
+            attenuo_policy::UnknownTools::Allow => tracing::warn!(
+                tenant,
+                "[policy] unknown_tools = \"allow\": tools missing from the catalog are \
+                 evaluated as neither readonly nor sensitive, so forbids keyed on \
+                 resource.sensitive do not apply to them"
+            ),
+        }
+        let digest = match &policies_text {
+            Some(text) => {
+                builder = builder.with_policies_str(text);
+                Some(hex::encode(sha2::Sha256::digest(text.as_bytes())))
+            }
+            None => {
+                tracing::warn!(
+                    tenant,
+                    "policy.policies_path is not set; no policies are loaded and every call is \
+                     denied"
+                );
+                None
+            }
+        };
+        if let Some(guard) = &bounds.guard {
+            builder = builder.with_platform_guard(Arc::clone(guard));
+        }
+        let engine = builder.build().context("loading policies")?;
+        for w in engine.validation_warnings() {
+            tracing::warn!(tenant, warning = %w, "policy validation warning");
+        }
+        tracing::info!(
+            tenant,
+            policies = ?engine.policy_ids(),
+            sha256 = ?digest,
+            run_usage = ?engine.usage_tracking_reasons(),
+            "policies loaded"
+        );
+        Ok((engine, digest))
     }
-    let engine = builder.build().context("loading policies")?;
-    for w in engine.validation_warnings() {
-        tracing::warn!(warning = %w, "policy validation warning");
-    }
-    tracing::info!(
-        policies = ?engine.policy_ids(),
-        sha256 = ?digest,
-        run_usage = ?engine.usage_tracking_reasons(),
-        "policies loaded"
-    );
-    Ok((engine, digest))
 }
 
 /// A file sink on the same filesystem as the SQLite log does not get the checkpoints off the

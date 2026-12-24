@@ -150,6 +150,13 @@ const ALLOWED: &[(&str, &str, &str)] = &[
      parse error itself decides nothing",
     ),
     (
+        "attenuo-server/src/scim/accounts.rs",
+        "e.stable_code()",
+        "the stable error code of an `ApiError` (`audit_outcome_unknown`, set where the store's \
+     typed error is mapped, never a store's or library's message): after a first record whose \
+     fate nobody knows, a second one says that the change was not made",
+    ),
+    (
         "attenuo-server/src/takeover.rs",
         "e.stable_code()",
         "the stable error code of an `ApiError` (one of `ERROR_CODES`, set by the reload route, \

@@ -307,6 +307,8 @@ pub struct LoadContext<'a> {
     /// a tenant whose schema the guard does not validate against is refused and keeps what it
     /// had.
     pub guard: Option<std::sync::Arc<attenuo_policy::Guard>>,
+    /// Which tenants' policies are known to build, so that unchanged ones are not built again.
+    pub(crate) policies: crate::tenancy::policy_checks::PolicyPass<'a>,
 }
 
 /// Load the tenant `id` from its directory under `parent` (canonical).
@@ -316,7 +318,10 @@ pub struct LoadContext<'a> {
 /// Why the tenant is refused, as text that starts with ``tenant `<name>`:`` and names the
 /// section and the rule; never a file's contents.
 pub fn load(parent: &Path, id: &TenantId, cx: &LoadContext<'_>) -> Result<TenantSpec, String> {
-    load_inner(parent, id, cx, &LoadMode::default()).map_err(|e| format!("tenant `{id}`: {e}"))
+    load_inner(parent, id, cx, &LoadMode::default()).map_err(|e| {
+        cx.policies.forget(id.as_str());
+        format!("tenant `{id}`: {e}")
+    })
 }
 
 /// Why a load for a tenant's own route ([`load_for_tenant_route`]) refused the tenant.
@@ -1170,7 +1175,7 @@ fn check_sections(
             tenant_notify_secret(n.section(), n.secret_path.as_deref())?;
         }
         crate::audit_export::config::check(&c.audit.export)?;
-        crate::state::build_engine_for(
+        let policies = crate::state::PolicyInputs::read(
             &c,
             id.as_str(),
             &crate::state::PolicyBounds {
@@ -1179,6 +1184,7 @@ fn check_sections(
                 reserve_platform_ids: true,
             },
         )?;
+        cx.policies.check(policies)?;
         let idps = crate::idp::IdpRegistry::from_config(&c.idps, &c.issuer.issuer)?;
         let actor_trust = crate::actor::ActorTrustRegistry::from_config(&c.actor_trust)?;
         #[cfg(test)]
@@ -1252,6 +1258,30 @@ fn check_credential_headers(c: &crate::config::Config) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Why [`read_checked`] gives no files.
+#[derive(Debug)]
+pub(crate) enum NotAsChecked {
+    /// The files were read and are other ones than those `spec` was loaded from: a path they
+    /// name resolves elsewhere, or their digest is another. Nothing in them was looked at.
+    OtherFiles(String),
+    /// Anything else, so every cause that is not named above.
+    Refused(String),
+}
+
+impl From<String> for NotAsChecked {
+    fn from(why: String) -> Self {
+        Self::Refused(why)
+    }
+}
+
+impl std::fmt::Display for NotAsChecked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OtherFiles(why) | Self::Refused(why) => f.write_str(why),
+        }
+    }
+}
+
 /// The files of the tenant of `spec` for a build of its state (plan PR 8,
 /// [`crate::tenancy::files`]): `tenant.toml` and every file it names, each read once through
 /// the path rule, and the digest of those very bytes compared with `spec.digest`. The build
@@ -1266,7 +1296,7 @@ fn check_credential_headers(c: &crate::config::Config) -> anyhow::Result<()> {
 pub(crate) fn read_checked(
     parent: &Path,
     spec: &TenantSpec,
-) -> Result<crate::tenancy::files::CheckedFiles, String> {
+) -> Result<crate::tenancy::files::CheckedFiles, NotAsChecked> {
     let mut dir = TenantDir::open(parent, spec.id.clone())?;
     let (file_path, bytes, text) = read_tenant_file(&dir)?;
     let mut fresh: TenantFile =
@@ -1280,19 +1310,19 @@ pub(crate) fn read_checked(
             .collect()
     };
     if paths(&mut fresh) != paths(&mut loaded) {
-        return Err(
+        return Err(NotAsChecked::OtherFiles(
             "a path the tenant's files name resolves elsewhere since they were loaded".into(),
-        );
+        ));
     }
     dir.recheck()?;
     let mut out = crate::tenancy::files::CheckedFiles::default();
     let files = digest_files_keeping(&dir, &file_path, &bytes, &written, Some(&mut out))?;
     if digest(&files) != spec.digest {
-        return Err(
+        return Err(NotAsChecked::OtherFiles(
             "the tenant's files changed since the tenants reload checked them; a \
                     tenants reload checks them and puts them in force"
                 .into(),
-        );
+        ));
     }
     Ok(out)
 }
