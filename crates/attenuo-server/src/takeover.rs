@@ -175,9 +175,15 @@ fn install_reconnect_hold(state: &Arc<AppState>) {
 fn install_platform_key_load(state: &Arc<AppState>) {
     #[cfg(feature = "postgres")]
     {
-        let (Some(_), Some(check)) = (state.store_rules(), state.leadership.full_check()) else {
+        // Every server runs the store's rules: only with tenancy on is there a platform key.
+        let (true, Some(check)) = (
+            state.platform_records_required(),
+            state.leadership.full_check(),
+        ) else {
             return;
         };
+        let chain = state.platform_chain_shared();
+        check.tell_platform_judged(Box::new(move |judged| chain.judged_by_the_check(judged)));
         let weak = Arc::downgrade(state);
         check.load_platform_key_with(Box::new(move || {
             let Some(state) = weak.upgrade() else {
@@ -298,6 +304,9 @@ struct InForce {
     /// The console's role mappings (`[[admin_ui.oidc.roles]]`, which the operators reload
     /// swaps), with console sign-in on.
     console_roles: Option<Arc<Vec<crate::config::ConsoleRoleMapping>>>,
+    /// The provider's tokens (`[[admin_ui.scim.tokens]]`, which the operators reload swaps),
+    /// with `[admin_ui.scim]` on.
+    scim_tokens: Option<Arc<crate::console_scim::ScimTokens>>,
 }
 
 impl InForce {
@@ -318,6 +327,7 @@ impl InForce {
             keyring: state.tenants().keyring(),
             guard: state.tenants().guard_in_force(),
             console_roles: state.console_oidc().map(|o| o.roles()),
+            scim_tokens: state.console_scim().map(|s| s.tokens()),
         }
     }
 
@@ -382,6 +392,9 @@ impl InForce {
             state.tenants().replace_guard(c, self.guard);
             if let (Some(oidc), Some(roles)) = (state.console_oidc(), self.console_roles) {
                 oidc.set_roles(roles.as_ref().clone());
+            }
+            if let (Some(scim), Some(tokens)) = (state.console_scim(), self.scim_tokens) {
+                scim.swap(tokens, c);
             }
             replaced = Some(
                 state

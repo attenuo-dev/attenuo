@@ -290,7 +290,6 @@ fn the_marker_of_a_tenant_is_found_by_its_key() {
 /// A refusal's detail carries the source's text escaped and cut: no control character (a
 /// line break, an escape sequence) reaches a terminal or a log, and no detail is longer than
 /// its bound, whatever the source holds.
-#[cfg(feature = "postgres")]
 #[test]
 fn a_refusal_detail_is_escaped_and_bounded() {
     let hostile = format!("kid\n\u{1b}[31mred\r{}", "x".repeat(20_000));
@@ -305,9 +304,87 @@ fn a_refusal_detail_is_escaped_and_bounded() {
     );
     assert!(shown.ends_with("[cut]"));
     // A refusal of the source's reader is bounded the same way.
-    let e = command::TenantImportError::from(crate::postgres::import::ImportError::Refused {
+    let e = command::TenantImportError::from(crate::store_copy::ImportError::Refused {
         code: "bad_value",
         detail: hostile,
     });
     assert!(!e.to_string().chars().any(char::is_control));
+    // So are the errors that are no refusal: a database's error may quote a value of the
+    // source.
+    let hostile = || format!("value\n\u{1b}[2K{}", "y".repeat(20_000));
+    let stored = || crate::error::AuditError::Storage(hostile());
+    for (e, exit) in [
+        (command::TenantImportError::Failed(stored()), 3),
+        (command::TenantImportError::NotConfirmed(hostile()), 4),
+        (command::TenantImportError::Error(stored()), 1),
+    ] {
+        let shown = e.to_string();
+        assert!(!shown.chars().any(char::is_control), "{shown:?}");
+        assert!(shown.contains("value\\n\\u{1b}[2K"), "{shown:?}");
+        assert!(shown.chars().count() < command::DETAIL_MAX + 128);
+        assert_eq!(e.exit_code(), exit);
+        assert_eq!(e.code(), None);
+    }
+}
+
+/// The digest a config pins covers every member of the marker: a change of any of them is
+/// another digest.
+#[test]
+fn a_markers_digest_covers_every_member() {
+    let m = marker();
+    let digest = m.digest();
+    assert_eq!(
+        digest,
+        attenuo_core::digest::sha256_bytes(m.to_text().as_bytes())
+    );
+    let members: Vec<String> = serde_json::to_value(&m)
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    let other = serde_json::to_value(marker()).unwrap();
+    for member in &members {
+        let mut v = serde_json::to_value(&m).unwrap();
+        v[member] = match member.as_str() {
+            "state" => "undone".into(),
+            "source_head_seq" => 11.into(),
+            "source_head_hash" | "source_digest" => "ef".repeat(32).into(),
+            "operator" => "someone-else".into(),
+            "at" => "2020-01-01T00:00:00Z".into(),
+            // Keys and ids: those of another marker.
+            _ => other[member].clone(),
+        };
+        let changed: TenantImportMarker = serde_json::from_value(v).unwrap();
+        assert_ne!(changed.digest(), digest, "{member}");
+    }
+    assert_eq!(members.len(), 10, "{members:?}");
+}
+
+/// A pin is `sha256:` and 64 lower-case hex digits, nothing else, and stands for one marker.
+#[test]
+fn a_pin_is_a_digest_of_the_marker_as_stored() {
+    let acme = TenantId::parse("acme").unwrap();
+    let text = marker().to_text();
+    let hex = attenuo_core::digest::sha256_bytes(text.as_bytes());
+    for bad in [
+        "".to_owned(),
+        hex.clone(),
+        format!("sha256:{}", &hex[1..]),
+        format!("sha256:{hex}0"),
+        format!("sha256:{}", "AB".repeat(32)),
+        format!("sha512:{hex}"),
+        format!(" sha256:{hex}"),
+    ] {
+        let mut pins = ImportPins::none();
+        assert!(pins.pin(acme.clone(), &bad).is_err(), "{bad:?}");
+        assert_eq!(pins, ImportPins::none(), "{bad:?}");
+    }
+    let mut pins = ImportPins::none();
+    pins.pin(acme.clone(), &format!("sha256:{hex}")).unwrap();
+    assert_eq!(pins.matches(&acme, &text), Some(true));
+    assert_eq!(pins.matches(&acme, &marker().to_text()), Some(false));
+    let beta = TenantId::parse("beta").unwrap();
+    assert_eq!(pins.matches(&beta, &text), None);
 }

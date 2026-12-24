@@ -56,18 +56,16 @@ use attenuo_core::{EncryptionInfo, TenantId};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
-use super::super::digest::{Digester, TableDigest, Value};
 use super::super::pool::Deadline;
 use super::super::Tx;
-use super::{
-    copy_table, insert_sql, refuse, with_trigger_off, Batch, GuardOff, ImportError, TableSpec,
-    ENCRYPTION_SPECS, TABLES,
-};
+use super::{copy_table, insert_sql, with_trigger_off, Batch, GuardOff};
 use crate::error::AuditError;
 use crate::key_check::{KeyCheck, KeyRefusal};
 use crate::key_rows::{KeyRow, KeyRowPurpose, KeyRowState};
 use crate::sealed_log::DEK_CREATED_TOOL;
 use crate::sqlite::import_source::{key_tenant, Source};
+use crate::store_copy::digest::{Digester, TableDigest, Value};
+use crate::store_copy::{refuse, ImportError, TableSpec, ENCRYPTION_SPECS, TABLES};
 
 const KEYS: &TableSpec = &ENCRYPTION_SPECS[0];
 const STATE: &TableSpec = &ENCRYPTION_SPECS[1];

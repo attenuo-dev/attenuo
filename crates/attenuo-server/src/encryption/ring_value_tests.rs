@@ -415,6 +415,67 @@ fn a_lookup_fails_when_one_vouched_index_key_cannot_be_used() {
     }
 }
 
+/// Asked key by key, a lookup says which index key cannot be used and why, and still has the tag
+/// under each other one: when a row is refused, when nothing is answered, and when the keys were
+/// all let go of in the middle of it. A chain that cannot be read is an error, never a list.
+#[test]
+fn a_lookup_key_by_key_goes_on_past_a_key_that_cannot_be_used() {
+    let mut fx = Fx::new();
+    let ring = fx.ring(ACME);
+    let first = ready(&fx, &ring).index_key_id().to_owned();
+    next_epoch(&fx);
+    let second = ready(&fx, &ring).index_key_id().to_owned();
+    let each = |ring: &KeyRing| {
+        let found = ring.lookup_each(TagField::Subject, "alice").unwrap();
+        let mut found: Vec<_> = found.into_iter().collect();
+        found.sort_by_key(|(ix, _)| *ix != first);
+        let [(a, one), (b, two)] = <[_; 2]>::try_from(found).unwrap();
+        assert_eq!((a, b), (first.clone(), second.clone()));
+        [one, two]
+    };
+    let tag = |ring: &KeyRing, ix: &str| ring.tag_under(ix, TagField::Subject, "alice").unwrap();
+    let (one, two) = (tag(&ring, &first), tag(&ring, &second));
+    assert_eq!(each(&ring).map(|t| t.unwrap()), [one, two.clone()]);
+
+    let weak = Arc::new(fx.ring(ACME));
+    ready(&fx, &weak);
+    let ring = weak.clone();
+    *ring.hooks.before_use.lock().unwrap() = Some(Box::new(move || weak.drop_all_for_tests()));
+    let mut met = each(&ring);
+    // The keys are asked for in the order of their ids, which says nothing of their age.
+    met.sort_by_key(Result::is_ok);
+    let [lost, other] = met;
+    assert!(matches!(lost, Err(RingError::Dropped)), "{lost:?}");
+    other.unwrap();
+
+    fx.chain.fail_list.store(true, Ordering::SeqCst);
+    let unread = ring.lookup_each(TagField::Subject, "alice");
+    assert!(matches!(unread, Err(RingError::Store(_))), "{unread:?}");
+    drop(ring);
+
+    let good = fx.rows.row(ACME, &first);
+    fx.restart();
+    let mut row = good.clone();
+    row.commitment = "0".repeat(64);
+    fx.rows.change(ACME, row);
+    let [a, b] = each(&fx.ring(ACME));
+    assert!(matches!(a, Err(RingError::CommitmentMismatch(_))), "{a:?}");
+    assert_eq!(b.unwrap(), two);
+    fx.rows.change(ACME, good);
+
+    fx.restart();
+    swap_wrapped(&fx, &first, &second);
+    let [a, b] = each(&fx.ring(ACME));
+    assert!(matches!(a, Err(RingError::Withdrawn(_))), "{a:?}");
+    assert_eq!(b.unwrap(), two);
+
+    fx.restart();
+    fx.wrapper.fail_all(Some(WrapErrorKind::Unavailable));
+    for tag in each(&fx.ring(ACME)) {
+        assert!(matches!(tag, Err(RingError::Unavailable(_))), "{tag:?}");
+    }
+}
+
 #[test]
 fn a_lookup_ignores_an_index_row_no_chain_record_vouches_for() {
     let fx = Fx::new();

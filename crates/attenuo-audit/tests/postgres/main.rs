@@ -43,6 +43,7 @@ mod cluster_tables;
 mod connection;
 mod console_accounts;
 mod customer_keys;
+mod delegated_keys;
 mod enable;
 mod fault_matrix;
 mod import;
@@ -50,6 +51,7 @@ mod import_chains;
 mod import_keys;
 mod lock_facts;
 mod locks;
+mod many_chains;
 mod migrate_tenant;
 mod names;
 mod notify_tenant;
@@ -565,28 +567,36 @@ fn the_migration_gate() {
     assert!(err.to_string().contains("not migrated"), "{err}");
 
     let a = &schema.admin;
-    a.execute_batch(
+    let v = attenuo_audit::postgres::POSTGRES_SCHEMA_VERSION;
+    a.execute_batch(&format!(
         "INSERT INTO schema_migrations (version, compatible_from, description) \
-         VALUES (23, 22, 'a later step this build can run on')",
-    )
+         VALUES ({}, {v}, 'a later step this build can run on')",
+        v + 1
+    ))
     .unwrap();
     PostgresLeaseStore::open(&schema.config, &schema.fence).expect("compatible");
-    a.execute_batch(
+    a.execute_batch(&format!(
         "INSERT INTO schema_migrations (version, compatible_from, description) \
-         VALUES (24, 24, 'a later step this build cannot run on')",
-    )
+         VALUES ({n}, {n}, 'a later step this build cannot run on')",
+        n = v + 2
+    ))
     .unwrap();
     let err = PostgresLeaseStore::open(&schema.config, &schema.fence).unwrap_err();
     assert!(
-        matches!(err, AuditError::SchemaTooNew { found: 24, .. }),
+        matches!(err, AuditError::SchemaTooNew { found, .. } if found == v + 2),
         "{err:?}"
     );
     let err = PostgresLeaseStore::migrate(&schema.config).unwrap_err();
     assert!(matches!(err, AuditError::SchemaTooNew { .. }), "{err:?}");
-    a.execute_batch("DELETE FROM schema_migrations WHERE version >= 22")
-        .unwrap();
+    a.execute_batch(&format!(
+        "DELETE FROM schema_migrations WHERE version >= {v}"
+    ))
+    .unwrap();
     let err = PostgresLeaseStore::open(&schema.config, &schema.fence).unwrap_err();
-    assert!(err.to_string().contains("version 21"), "{err}");
+    assert!(
+        err.to_string().contains(&format!("version {}", v - 1)),
+        "{err}"
+    );
 }
 
 /// A wrong password is refused without the password in the error, its `Debug` output, or the
@@ -731,8 +741,8 @@ fn the_role_script_limits_the_runtime_role() {
         );
         return;
     }
-    a.execute_batch(ROLES_SQL).unwrap();
-    a.execute_batch(ROLES_SQL).unwrap();
+    audit::run_role_script(a, ROLES_SQL).unwrap();
+    audit::run_role_script(a, ROLES_SQL).unwrap();
     // Passwords made here, for this run only.
     let dir = tempfile::tempdir().unwrap();
     let login = |role: &str| {
@@ -995,21 +1005,24 @@ fn the_role_script_limits_the_runtime_role() {
     // A schema of that name owned by another role is refused, not taken over.
     let taken = fresh("pgroles");
     a.execute_batch(&format!("CREATE SCHEMA {taken}")).unwrap();
-    let err = a
-        .execute_batch(&attenuo_audit::postgres::roles_sql(&taken).unwrap())
+    let err = audit::run_role_script(a, &attenuo_audit::postgres::roles_sql(&taken).unwrap())
         .unwrap_err();
     a.execute_batch(&format!("DROP SCHEMA {taken}")).unwrap();
     assert!(err.to_string().contains("not attenuo_migrate"), "{err}");
-    // An existing attenuo role with more power than the script gives is refused, not kept.
-    a.execute_batch("ALTER ROLE attenuo_prune CREATEDB")
-        .unwrap();
-    let refused = a.execute_batch(ROLES_SQL);
-    // Put the role back before any assert, so a failure leaves the cluster as it was.
+    // An existing attenuo role with more power than the script gives is refused, not kept. The
+    // change and the script are one batch, so one transaction: the refusal undoes the change,
+    // and no other test of this binary sees the role with it.
+    let refused = audit::run_role_script(
+        a,
+        &format!("ALTER ROLE attenuo_prune CREATEDB; {ROLES_SQL}"),
+    );
+    // Had the script kept the role, the change would be committed: put the role back before
+    // any assert, so a failure leaves the cluster as it was.
     a.execute_batch("ALTER ROLE attenuo_prune NOCREATEDB")
         .unwrap();
     let err = refused.expect_err("a role with CREATEDB was kept");
     assert!(err.to_string().contains("attenuo_prune"), "{err}");
-    a.execute_batch(ROLES_SQL).unwrap();
+    audit::run_role_script(a, ROLES_SQL).unwrap();
 }
 
 /// `url` with its user replaced by `user` (a `postgres://` URL or a `key=value` string).

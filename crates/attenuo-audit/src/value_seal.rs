@@ -17,7 +17,8 @@
 //!   and the index key, and has their key records written to the tenant's audit chain. The key
 //!   rows live in the same store as the values, so **no store lock may be held and no
 //!   transaction may be open** when it is called, nor for [`TenantSealer::open`],
-//!   [`TenantSealer::tag_under`] and [`TenantSealer::lookup_tags`].
+//!   [`TenantSealer::tag_under`], [`TenantSealer::lookup_tags`] and
+//!   [`TenantSealer::lookup_each`].
 //! - The [`ReadySealer`] it gives works in memory only, so it is safe under a store's lock or
 //!   inside a transaction. It is for one operation. An error of kind
 //!   [`SealingFault::Unavailable`] from it means its keys are no longer in use (dropped, or a
@@ -158,6 +159,16 @@ pub trait TenantSealer: Send + Sync {
         value: &str,
         fresh: bool,
     ) -> Result<Vec<String>, AuditError>;
+
+    /// [`lookup_tags`](Self::lookup_tags) with `fresh`, key by key: each index key the
+    /// tenant's audit chain vouches for, with the tag of `value` under it or why that key cannot
+    /// be used. Only for a caller that finds the rows of a key it has no tag for in another way:
+    /// to leave them out would be to miss rows and not say so.
+    ///
+    /// # Errors
+    ///
+    /// It is not known which keys there are: a store or chain fault.
+    fn lookup_each(&self, field: TagField, value: &str) -> Result<Vec<IndexTag>, AuditError>;
 }
 
 /// Seals and tags with keys already in memory ([`TenantSealer::prepare`]): no I/O, so it may
@@ -186,6 +197,15 @@ pub struct ValueTag {
     pub tag: String,
     /// The index key's id, as the carrier's envelope holds it.
     pub ix: String,
+}
+
+/// One index key, and the tag of a value under it ([`TenantSealer::lookup_each`]).
+#[derive(Debug)]
+pub struct IndexTag {
+    /// The index key's id.
+    pub ix: String,
+    /// The tag, or why the key cannot be used.
+    pub tag: Result<String, AuditError>,
 }
 
 // ------------------------------------------------------------------------------------------
@@ -1171,6 +1191,29 @@ impl<'a> ValueReader<'a> {
         })
     }
 
+    /// Whose session it is, from `display` alone: the data key is used and no index key, so the
+    /// stored tag is not compared with what `display` says. For a session that cannot be looked
+    /// up because an index key cannot be used; no session is used on this word.
+    ///
+    /// # Errors
+    ///
+    /// As [`approval`](Self::approval). Of kind [`SealingFault::Refused`] only for a session that
+    /// [`console_session`](Self::console_session) refuses too, whatever the index keys are.
+    pub(crate) fn console_subject(
+        &self,
+        id_sha256: &[u8; 32],
+        cells: &ConsoleCells,
+    ) -> Result<String, AuditError> {
+        let key = session_key(id_sha256);
+        match self.open(&DISPLAY, &key, cells.display.as_bytes())? {
+            Opened::Sealed(b) => Ok(sealed_json::<DisplayCarrier>(&DISPLAY, &b)?.subject),
+            Opened::Clear(_) => {
+                clear_beside_clear(&SESSION_SUBJECT, &cells.subject)?;
+                Ok(cells.subject.clone())
+            }
+        }
+    }
+
     /// What a tag column can hold in the rows whose value is `value`: with no sealer the value
     /// itself; with one, its tag under each index key of the tenant
     /// ([`TenantSealer::lookup_tags`]), and the value itself too while clear rows are still
@@ -1189,11 +1232,33 @@ impl<'a> ValueReader<'a> {
             return Ok(vec![value.to_owned()]);
         };
         let mut out = sealer.lookup_tags(field, value, fresh)?;
-        // No clear row holds a text of the form of a tag, and one would match another value's
-        // sealed rows.
-        if !self.values_sealed && !is_tag(value) {
-            out.push(value.to_owned());
-        }
+        out.extend(self.clear_form(value));
         Ok(out)
+    }
+
+    /// [`lookup`](Self::lookup) with `fresh`, key by key ([`TenantSealer::lookup_each`]): what
+    /// the column can hold of `value` in a clear row, if it can hold one, and the tag under each
+    /// index key or why that key cannot be used.
+    ///
+    /// # Errors
+    ///
+    /// As [`TenantSealer::lookup_each`].
+    pub(crate) fn lookup_each(
+        &self,
+        field: TagField,
+        value: &str,
+    ) -> Result<(Option<String>, Vec<IndexTag>), AuditError> {
+        let keys = match self.sealer {
+            Some(sealer) => sealer.lookup_each(field, value)?,
+            None => return Ok((Some(value.to_owned()), Vec::new())),
+        };
+        Ok((self.clear_form(value), keys))
+    }
+
+    /// `value` as a clear row of an encrypted tenant holds it in a tag column, while clear rows
+    /// are still read. No clear row holds a text of the form of a tag, and one would match
+    /// another value's sealed rows.
+    fn clear_form(&self, value: &str) -> Option<String> {
+        (!self.values_sealed && !is_tag(value)).then(|| value.to_owned())
     }
 }

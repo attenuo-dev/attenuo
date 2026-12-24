@@ -701,6 +701,8 @@ pub fn a_tenants_reads_never_yield_another_chains_row(f: &dyn Factory) {
     );
     for e in &own {
         assert_eq!(e.record.tenant.as_deref(), Some("chain-a"), "{name}");
+        // An entry in the clear gives its record as it is, and needs no key.
+        assert_eq!(log.chain_open_entry(&a, e).unwrap(), e.record, "{name}");
     }
 
     // A chain never written answers nothing, not another chain's rows.
@@ -731,6 +733,7 @@ pub fn a_tenants_reads_never_yield_another_chains_row(f: &dyn Factory) {
         log.chain_first_entry_after(&d, 0, RecordKind::Decision, &tool, &Decision::Deny)
             .err(),
         log.chain_issuance_records(&d, "l1", &[&l1]).err(),
+        log.chain_open_entry(&d, &own[0]).err(),
     ];
     for err in refused {
         assert!(

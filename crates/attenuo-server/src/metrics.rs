@@ -478,6 +478,9 @@ pub struct Metrics {
     cluster: std::sync::OnceLock<Arc<crate::cluster::ClusterCounters>>,
     /// The tenants' egress counters, once [`Metrics::watch_egress`] set them (tenancy on).
     egress: std::sync::OnceLock<Arc<crate::tenancy::egress::EgressCounters>>,
+    /// The store's tenancy state as this node last read it, once
+    /// [`Metrics::watch_tenancy_store_state`] set it (tenancy on).
+    tenancy_store_state: std::sync::OnceLock<Arc<crate::tenancy::platform::StoreStateSeen>>,
     /// Tenancy is on: the drift and mismatch series of the cluster's digests also name the
     /// sets of `[tenancy]` ([`Metrics::show_tenancy_digest_sets`]); without it they name the
     /// five they always named.
@@ -531,14 +534,22 @@ pub const UNDO_KINDS: [&str; 4] = [
 
 /// The tools of `admin_actions_unaudited_total`: the operator actions that stand without
 /// their audit record when it cannot be written ([`attenuo_audit::SLACK_TOOLS`] and a budget
-/// refund).
-pub const UNAUDITED_TOOLS: [&str; 5] = [
+/// refund), and [`UNAUDITED_FOR_A_KEY`].
+pub const UNAUDITED_TOOLS: [&str; 7] = [
     attenuo_audit::SLACK_TOOLS[0],
     attenuo_audit::SLACK_TOOLS[1],
     attenuo_audit::SLACK_TOOLS[2],
     attenuo_audit::SLACK_TOOLS[3],
     "admin.budget.refund",
+    UNAUDITED_FOR_A_KEY[0],
+    UNAUDITED_FOR_A_KEY[1],
 ];
+
+/// Those of [`UNAUDITED_TOOLS`] that are counted only when the keys of a sealed audit log cannot
+/// be used (ADR-0040): the console's. The series of each is written once it was counted, so a
+/// server with no customer-held keys writes the series it always wrote.
+pub const UNAUDITED_FOR_A_KEY: [&str; 2] =
+    ["admin.console.logout", "admin.console.sessions.revoke"];
 
 /// The reasons of `proxy_list_entries_hidden_total`, the list screen's hide reasons.
 pub const LIST_HIDE_REASONS: [&str; 3] = [
@@ -630,6 +641,7 @@ impl Default for Metrics {
             cluster: std::sync::OnceLock::new(),
             tenancy_digest_sets: std::sync::atomic::AtomicBool::new(false),
             egress: std::sync::OnceLock::new(),
+            tenancy_store_state: std::sync::OnceLock::new(),
             client_certificate_crl_unchecked: Default::default(),
             spiffe_bundle_fetches: Default::default(),
             spiffe_bundle_sources: crate::client_spiffe::StatusList::default(),
@@ -1231,6 +1243,15 @@ impl Metrics {
     /// when tenancy is on; without it the series is not written.
     pub fn watch_egress(&self, counters: Arc<crate::tenancy::egress::EgressCounters>) {
         let _ = self.egress.set(counters);
+    }
+
+    /// Show the store's tenancy state (`tenancy_store_state`): set once, when tenancy is on;
+    /// without it the series is not written.
+    pub(crate) fn watch_tenancy_store_state(
+        &self,
+        seen: Arc<crate::tenancy::platform::StoreStateSeen>,
+    ) {
+        let _ = self.tenancy_store_state.set(seen);
     }
 
     /// Count one TLS certificate reload that read the files: `ok` when it put them in force.
@@ -2387,12 +2408,13 @@ impl Metrics {
         header_lines(
             out,
             "cluster_in_force_unrecorded",
-            "1 while the leader could not record the digests of what it enforces in force after \
-             a change (Postgres): its report tries again every 5 s, and it is 0 once one is \
-             written. Always 0 on SQLite.",
+            "1 while the digests of what the leader enforces wait to be recorded in force again \
+             after a change (Postgres), because a record failed or a tenant was held during \
+             its keys reload: its report tries every 5 s, and it is 0 once one is written. \
+             Always 0 on SQLite.",
             "gauge",
         );
-        let n = counters.map_or(0, |c| c.in_force_unrecorded.load(Ordering::Relaxed));
+        let n = counters.map_or(0, |c| c.in_force_unrecorded.load(Ordering::Relaxed).min(1));
         let _ = writeln!(out, "{PREFIX}_cluster_in_force_unrecorded {n}");
         header_lines(
             out,
@@ -2442,6 +2464,16 @@ impl Metrics {
         );
         let n = counters.map_or(0, |c| c.rollback_unjudged.load(Ordering::Relaxed));
         let _ = writeln!(out, "{PREFIX}_cluster_rollback_unjudged_total {n}");
+        header_lines(
+            out,
+            "cluster_rollback_late_total",
+            "Chains of tenants and of the platform that the sink did not answer for in the time \
+             a full rollback check has for it (Postgres), counted once per chain and read: they \
+             were not compared with what the sink holds. Always 0 on SQLite.",
+            "counter",
+        );
+        let n = counters.map_or(0, |c| c.rollback_late.load(Ordering::Relaxed));
+        let _ = writeln!(out, "{PREFIX}_cluster_rollback_late_total {n}");
         for (name, help, read) in [
             (
                 "cluster_replication_refused",
@@ -2520,10 +2552,13 @@ impl Metrics {
             "counter",
         );
         for (tool, c) in UNAUDITED_TOOLS.iter().zip(&self.admin_actions_unaudited) {
+            let n = c.load(Ordering::Relaxed);
+            if n == 0 && UNAUDITED_FOR_A_KEY.contains(tool) {
+                continue;
+            }
             let _ = writeln!(
                 out,
-                "{PREFIX}_admin_actions_unaudited_total{{tool=\"{tool}\"}} {}",
-                c.load(Ordering::Relaxed)
+                "{PREFIX}_admin_actions_unaudited_total{{tool=\"{tool}\"}} {n}"
             );
         }
         header_lines(
@@ -2726,6 +2761,17 @@ impl Metrics {
                     "{PREFIX}_egress_own_listener_refused_total{{stage=\"{stage}\"}} {n}"
                 );
             }
+        }
+        if let Some(n) = self.tenancy_store_state.get().and_then(|s| s.number()) {
+            header_lines(
+                out,
+                "tenancy_store_state",
+                "How far the store is on the way to tenancy, as this node last read it (at its \
+                 start and at each takeover): 0 not enabled, 1 pending (marked by the command, \
+                 the enable records not written yet), 2 enabled.",
+                "gauge",
+            );
+            let _ = writeln!(out, "{PREFIX}_tenancy_store_state {n}");
         }
         simple_counter(
             out,
@@ -3555,6 +3601,13 @@ mod tests {
         assert!(text
             .contains("attenuo_admin_actions_unaudited_total{tool=\"admin.agents.reload\"} 0\n"));
         assert!(!text.contains("admin.policies.reload"));
+        // The console's are written once there is one.
+        for tool in UNAUDITED_FOR_A_KEY {
+            assert!(!m.render().contains(tool));
+            m.admin_action_unaudited(tool);
+            let line = format!("attenuo_admin_actions_unaudited_total{{tool=\"{tool}\"}} 1\n");
+            assert!(m.render().contains(&line), "{tool}");
+        }
     }
 
     /// Responses the proxy dropped are counted by stream, every stream shown.

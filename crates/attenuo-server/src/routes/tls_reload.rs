@@ -13,9 +13,10 @@ use serde_json::{json, Value};
 use super::{audit_platform, not_audited, REASON_ADMIN_ACTION};
 use crate::error::ApiError;
 use crate::operators::AdminIdentity;
+use crate::reload_reads::READ_LIMIT;
 use crate::state::AppState;
 use crate::tenant::TenantCtx;
-use crate::tls::{LoadError, Material, Problem, ServerTls};
+use crate::tls::{LoadError, Material, Problem, ServerTls, Setting, ADMIN_UI_TLS, SERVER_TLS};
 
 /// The audit record's tool.
 const TOOL: &str = "admin.tls.reload";
@@ -47,7 +48,8 @@ const CONSOLE: &str = "admin_ui";
 ///
 /// Nothing changes on any error: every certificate in force keeps serving. 409
 /// `reload_unavailable` with neither section; 422 `tls_file_unreadable` (a file cannot be
-/// read, is not a regular file, is too large, or the key file's owner or mode is refused), 422
+/// read, is not a regular file, is too large, or the key file's owner or mode is refused; or
+/// the files of all sections were not read within 10 s), 422
 /// `tls_file_invalid` (empty, no certificate or key, not PEM, a key in the certificate file,
 /// more than one key, a key or certificate that cannot be used, undated, a CA first
 /// certificate, more than 10 certificates or more than 64 KiB of DER), 422
@@ -85,17 +87,67 @@ pub async fn reload_tls(
     for tls in main.iter().chain(console.iter()) {
         guards.push(Arc::clone(&tls.reloading).lock_owned().await);
     }
-    // From here the whole reload, from reading the files to the swap and its audit record, is
-    // one task on the blocking pool that owns the locks. Once started, it runs to its end even
-    // when this handler is dropped (the client went away, the request deadline): a
-    // certificate is never put in force without its audit record, and the locks are never
-    // released half way.
+    // Taken under the locks, so a reload that waited checks the dates at the time it reads.
+    let now = state.now();
+    // The locks stay with this handler while the files are read: when it is dropped here (the
+    // client went away, a takeover ran out of time), the reload ends and nothing has changed.
+    let read = read_files(&state, main.clone(), console.clone(), now).await;
+    // From here the record and the swap are one task on the blocking pool that owns the locks.
+    // Nothing is awaited between the end of the read and its start, and once started it runs
+    // to its end even when this handler is dropped: a certificate is never put in force
+    // without its audit record, no client that goes away can keep a recorded one from being
+    // put in force, and the locks are never released half way.
     state
         .blocking(move |state| {
             let _reloading = guards;
-            reload(state, main.as_deref(), console.as_deref(), &who)
+            record_and_swap(state, main.as_deref(), console.as_deref(), read, &who, now)
         })
         .await
+}
+
+/// The new certificates of the main and of the console listener, each when it speaks TLS.
+type NewMaterial = (Option<Material>, Option<Material>);
+
+/// Read and check the files of `main`, then those of `console`, all within [`READ_LIMIT`]. A
+/// read that is late goes on by itself, counted under the name of its section
+/// ([`crate::reload_reads::MAX_UNENDED`]), and what it gives is dropped.
+async fn read_files(
+    state: &Arc<AppState>,
+    main: Option<Arc<ServerTls>>,
+    console: Option<Arc<ServerTls>>,
+    now: time::OffsetDateTime,
+) -> Result<NewMaterial, LoadError> {
+    let until = tokio::time::Instant::now() + READ_LIMIT;
+    let read = async |section: &'static str, tls: Option<Arc<ServerTls>>| {
+        let Some(tls) = tls else {
+            return Ok(None);
+        };
+        let what = format!("the files of {section}");
+        let reader = Arc::clone(state);
+        #[cfg(test)]
+        let held = crate::read_limits_tests::held(state, &what);
+        let read = state.reload_reads.within(&what, READ_LIMIT, async move {
+            #[cfg(test)]
+            held.await;
+            reader.blocking(move |_| tls.read_new(now)).await
+        });
+        // The second section has what the first one left of the limit.
+        let read = tokio::time::timeout_at(until, read)
+            .await
+            .unwrap_or_else(|_| Err(format!("not done within {} s", READ_LIMIT.as_secs())));
+        match read {
+            Ok(read) => read.map(Some),
+            Err(why) => Err(LoadError {
+                problem: Problem::Unreadable,
+                setting: Setting::Both,
+                why: format!("reading the files: {why}"),
+                section,
+            }),
+        }
+    };
+    let main = read(SERVER_TLS, main).await?;
+    let console = read(ADMIN_UI_TLS, console).await?;
+    Ok((main, console))
 }
 
 /// What a reload answers and records of one listener's new certificate.
@@ -115,17 +167,18 @@ fn summary(new: &Material, previous_certificate_sha256: &str) -> Value {
     })
 }
 
-/// The reload itself, on the blocking pool, with the reload locks held. Every file is read
-/// and checked before anything changes; the audit record is appended before the swap: when it
-/// cannot be appended, nothing is swapped (fail closed) and the answer is the audit error.
-fn reload(
+/// The end of a reload, on the blocking pool, with the reload locks held: `read` is what its
+/// files gave, read and checked at `now`. The audit record is appended before the swap: when it
+/// cannot be appended, nothing is swapped (fail closed) and the answer is the audit error. A
+/// refused read is recorded and changes nothing.
+fn record_and_swap(
     state: &AppState,
     main: Option<&ServerTls>,
     console: Option<&ServerTls>,
+    read: Result<NewMaterial, LoadError>,
     who: &AdminIdentity,
+    now: time::OffsetDateTime,
 ) -> Result<Json<Value>, ApiError> {
-    // Taken under the locks, so a reload that waited checks the dates at the time it reads.
-    let now = state.now();
     let paths = |tls: &ServerTls| {
         let section = tls.section();
         json!({
@@ -143,9 +196,7 @@ fn reload(
     // the swap below.
     let previous_main = main.map(|t| t.current().leaf_sha256_hex());
     let previous_console = console.map(|t| t.current().leaf_sha256_hex());
-    let read = |tls: Option<&ServerTls>| tls.map(|t| t.read_new(now)).transpose();
-    let new = read(main).and_then(|m| read(console).map(|c| (m, c)));
-    let (new_main, new_console) = match new {
+    let (new_main, new_console) = match read {
         Ok(new) => new,
         Err(e) => {
             state.metrics.tls_reload(false);
@@ -232,8 +283,8 @@ fn reload(
     }
     state.metrics.tls_reload(true);
     for (section, s) in [
-        (crate::tls::SERVER_TLS, &main_summary),
-        (crate::tls::ADMIN_UI_TLS, &console_summary),
+        (SERVER_TLS, &main_summary),
+        (ADMIN_UI_TLS, &console_summary),
     ] {
         if let Some(s) = s {
             tracing::info!(
@@ -286,7 +337,6 @@ fn refusal(e: &LoadError) -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tls::Setting;
 
     /// Every problem has its own code, registered as a 422.
     #[test]
@@ -304,7 +354,7 @@ mod tests {
                 problem,
                 setting: Setting::Cert,
                 why: "why".into(),
-                section: crate::tls::SERVER_TLS,
+                section: SERVER_TLS,
             };
             let r = refusal(&e);
             let code = r.stable_code().to_string();

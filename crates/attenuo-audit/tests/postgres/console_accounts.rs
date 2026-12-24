@@ -14,12 +14,13 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use attenuo_audit::postgres::{lead_for_tests, POSTGRES_SCHEMA_VERSION};
+use attenuo_audit::postgres::{lead_for_tests, CommitFault, POSTGRES_SCHEMA_VERSION};
+use attenuo_audit::value_seal::testing::TestSealing;
 use attenuo_audit::{
-    AccountBounds, AccountCreate, AccountRule, AccountUpdate, ConsoleAccount, ConsoleAccountStore,
-    ConsoleLimits, ConsoleLogin, ConsoleRevoke, ConsoleSession, ConsoleSessionStore, Fence,
-    GroupChange, GroupCreate, JoinSettings, MemberOp, NewAccount, NewGroup, PostgresLeaseStore,
-    SessionPut, StepUp, StepUpRequest, UnknownAccounts,
+    AccountBounds, AccountCreate, AccountRule, AccountUpdate, AuditError, ConsoleAccount,
+    ConsoleAccountStore, ConsoleLimits, ConsoleLogin, ConsoleRevoke, ConsoleSession,
+    ConsoleSessionStore, Fence, FenceScope, GroupChange, GroupCreate, JoinSettings, MemberOp,
+    NewAccount, NewGroup, PostgresLeaseStore, SessionPut, StepUp, StepUpRequest, UnknownAccounts,
 };
 
 use crate::{base, drop_schema, fresh, hold, sqlstate, wait_blocked, Schema};
@@ -500,13 +501,23 @@ fn migration_22_adds_the_accounts_and_groups() {
         (done.version, done.migrated_from),
         (POSTGRES_SCHEMA_VERSION, Some(21))
     );
-    assert_eq!(done.version, 22);
+    // Through all the steps, one after the other.
+    let steps = admin
+        .with_raw_tx(|tx| {
+            tx.value_text(&format!(
+                "SELECT string_agg(version::text, ' ' ORDER BY version) \
+                 FROM {s}.schema_migrations WHERE version > 21"
+            ))
+        })
+        .unwrap();
+    assert_eq!(steps, "22 23 24");
     assert_eq!(files(), before, "a table was rewritten");
     for t in [
         "console_accounts",
         "console_groups",
         "console_group_members",
         "console_scim_state",
+        "delegated_keys",
     ] {
         assert_eq!(int(&format!("SELECT count(*) FROM {s}.{t}")), 0, "{t}");
     }
@@ -534,4 +545,63 @@ fn migration_22_adds_the_accounts_and_groups() {
     );
     drop_schema(&store, &config);
     drop_schema(&admin, &admin_config);
+}
+
+/// The commit of the first transaction that ends an account's sessions fails, and nobody knows
+/// whether it was made. On an encrypted platform the error says that sessions may have been ended;
+/// one that was fenced before its commit ended none, and says that. A platform that is not
+/// encrypted gives the plain error, as ever.
+#[test]
+fn an_end_of_sessions_whose_commit_is_not_known_is_an_end_in_part() {
+    let Some(schema) = base("an_end_of_sessions_whose_commit_is_not_known").map(Schema::new) else {
+        return;
+    };
+    let sealed = schema
+        .open(|_| {})
+        .with_value_sealing(std::sync::Arc::new(TestSealing::default()));
+    let end = |s: &PostgresLeaseStore| s.console_revoke_subject(ISSUER, "sub-ann", &LIMITS, NOW);
+    let sign_in = |s: &PostgresLeaseStore| {
+        let put = s.console_create_session(&session(1), &LIMITS, NOW);
+        assert_eq!(put.unwrap(), SessionPut::Created { ended: 0 });
+    };
+    for fault in [CommitFault::ErrorAfterCommit, CommitFault::NotReplicated] {
+        sign_in(&sealed);
+        sealed.fail_next_write_commit(fault);
+        match end(&sealed) {
+            Err(AuditError::SessionsEndedInPart { ended, .. }) => {
+                assert_eq!(ended, ConsoleRevoke::default());
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(sealed.console_live_sessions(&LIMITS, NOW).unwrap(), 0);
+        assert_eq!(end(&sealed).unwrap().sessions, 0);
+    }
+    sign_in(&sealed);
+    let fence = schema.fence.clone();
+    let epoch = fence.held_epoch().unwrap();
+    fence.require_admission();
+    assert!(fence.begin_takeover(epoch, 1, 1) && fence.admit(epoch, 1, 1));
+    let term = FenceScope::Term { term: 1, epoch };
+    let withdraw = fence.clone();
+    sealed.before_next_write_commit(move || withdraw.withdraw());
+    let got = term.run(|| end(&sealed));
+    assert!(
+        matches!(got, Err(AuditError::LeaderFenced { .. })),
+        "{got:?}"
+    );
+    assert!(fence.begin_takeover(epoch, 1, 2) && fence.admit(epoch, 1, 2));
+    let left = term.run(|| end(&sealed));
+    assert_eq!(left.unwrap().sessions, 1);
+
+    let Some(schema) = base("an_end_of_clear_sessions_whose_commit_fails").map(Schema::new) else {
+        return;
+    };
+    let clear = schema.open(|_| {});
+    sign_in(&clear);
+    clear.fail_next_write_commit(CommitFault::ErrorAfterCommit);
+    let got = end(&clear);
+    assert!(
+        matches!(&got, Err(e) if !matches!(e, AuditError::SessionsEndedInPart { .. })),
+        "{got:?}"
+    );
 }

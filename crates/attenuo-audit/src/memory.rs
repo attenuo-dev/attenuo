@@ -526,6 +526,15 @@ impl AuditChainsIn for MemoryAudit {
         own_entries(&ChainRef::of(tenant), entries)
     }
 
+    /// The memory log seals nothing.
+    fn chain_open_entry(
+        &self,
+        tenant: &TenantId,
+        entry: &AuditEntry,
+    ) -> Result<DecisionRecord, AuditError> {
+        crate::record_seal::open_entry(None, &tenant_chain(tenant)?, entry)
+    }
+
     fn chain_entry_by_record_id(
         &self,
         tenant: &TenantId,

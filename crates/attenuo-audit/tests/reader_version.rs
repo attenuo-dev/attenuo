@@ -143,7 +143,8 @@ fn the_shipped_reader_version_is_one_until_the_config_is_accepted() {
 /// The platform tenant is made only by its constructor in `tenant.rs`, and named only by the
 /// code that turns tenancy on and keeps the platform chain: the step that finishes it
 /// (`enable.rs`), the store's tenancy rules and the platform key (`tenancy/platform.rs` and
-/// its tests, `tenancy/keys.rs`, `tenancy/key_reload.rs`), the platform chain's lane
+/// its tests, `tenancy/keys.rs`, `tenancy/key_reload.rs`, and the list of the key ids a server
+/// holds, `tenancy/held.rs` and its tests), the platform chain's lane
 /// (`tenancy/workers.rs`), its rollback check (`rollback.rs`), the store's refusal to prune
 /// it (`chains.rs`), the store import that moves the platform chain to Postgres
 /// (`sqlite/import_source.rs`) and the name of a stored chain it reads back
@@ -152,7 +153,8 @@ fn the_shipped_reader_version_is_one_until_the_config_is_accepted() {
 /// `routes/mod.rs`, the handle in `state.rs`, the promotion in `cluster_status.rs`, the access
 /// in `tenancy/access.rs`) and the tenants' shares the platform chain takes no part of
 /// (`chain_share.rs`, `postgres/mod.rs`); the names tenants were served under, where the
-/// platform has no name row (`names.rs`), a name is retired only in a change unit of the
+/// platform has no name row (`names.rs`); the delegated token keys, of which the platform has
+/// none, since it signs no tokens (`delegated_keys.rs`); a name is retired only in a change unit of the
 /// platform chain (`postgres/recorded.rs`), and the server's name guard and retire read and
 /// write the platform's records (`tenancy/names.rs`); the platform chain's keys reload
 /// (`tenancy/platform_keys.rs`), the export header that names the platform chain
@@ -167,6 +169,7 @@ fn the_platform_tenant_is_named_only_where_it_is_defined() {
         "attenuo-core/src/tenant.rs",
         "attenuo-audit/src/chain_share.rs",
         "attenuo-audit/src/chains.rs",
+        "attenuo-audit/src/delegated_keys.rs",
         "attenuo-audit/src/enable.rs",
         "attenuo-audit/src/export.rs",
         "attenuo-audit/src/names.rs",
@@ -180,6 +183,8 @@ fn the_platform_tenant_is_named_only_where_it_is_defined() {
         "attenuo-server/src/routes/mod.rs",
         "attenuo-server/src/state.rs",
         "attenuo-server/src/tenancy/access.rs",
+        "attenuo-server/src/tenancy/held.rs",
+        "attenuo-server/src/tenancy/held_tests.rs",
         "attenuo-server/src/tenancy/key_reload.rs",
         "attenuo-server/src/tenancy/keys.rs",
         "attenuo-server/src/tenancy/names.rs",

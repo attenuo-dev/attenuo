@@ -435,7 +435,6 @@ END;
 
 /// The names of migration 14's tables, of the tenants' export cursors (migration 17) and of
 /// the names of tenants (migration 18), which `attenuo store import` reads.
-#[cfg(feature = "postgres")]
 pub(crate) const TENANT_CHAIN_TABLES: &[&str] = &[
     "chain_meta",
     "tenant_audit",
@@ -1632,6 +1631,14 @@ impl AuditChainsIn for SqliteAudit {
             }
         }
         Ok(out)
+    }
+
+    fn chain_open_entry(
+        &self,
+        tenant: &TenantId,
+        entry: &AuditEntry,
+    ) -> Result<DecisionRecord, AuditError> {
+        self.inner.sealing.open(&tenant_chain(tenant)?, entry)
     }
 
     /// Through `tenant_audit_record_id_idx (tenant, record id)`.

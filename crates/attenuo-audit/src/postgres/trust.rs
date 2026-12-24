@@ -36,6 +36,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
+use attenuo_core::TenantId;
 use tokio_postgres::Row;
 
 use super::log::{bound, seq_of};
@@ -2113,6 +2114,97 @@ pub(super) fn tenant_checkpoint_row_at(
     }))
 }
 
+/// [`tenant_checkpoint_row_at`] for many chains in one statement, by the tenant the row names:
+/// the row of each tenant of `asked` at the seq beside it, judged under the trust `trust_of` has
+/// for that tenant. A chain with no such row is not in the answer.
+///
+/// # Errors
+///
+/// A store fault; a row that names a tenant not asked for.
+pub(super) fn tenant_checkpoint_rows_at(
+    tx: &mut Tx<'_>,
+    asked: &[(&TenantId, i64)],
+    trust_of: &BTreeMap<&str, &std::sync::Arc<Trust>>,
+) -> Result<BTreeMap<String, (String, String)>, AuditError> {
+    let (tenants, seqs): (Vec<&str>, Vec<i64>) =
+        asked.iter().map(|(t, seq)| (t.as_str(), *seq)).unzip();
+    let asked = by_name(asked.iter().map(|(t, _)| *t));
+    tx.query(
+        concat!(
+            "SELECT k.* FROM unnest($1::text[], $2::bigint[]) AS r(t, s) CROSS JOIN LATERAL \
+             (SELECT ",
+            checkpoint_columns!(),
+            ", tenant FROM tenant_checkpoints WHERE tenant = r.t AND seq = r.s LIMIT 1) k"
+        ),
+        &[&tenants, &seqs],
+    )?
+    .iter()
+    .map(|row| {
+        let tenant = named(&asked, row, 5)?;
+        let chain = ChainRef::of(tenant);
+        let cp = tenant_checkpoint_of(&chain, row)?;
+        let vouched = trust_of
+            .get(tenant.as_str())
+            .is_some_and(|trust| trust.tenant_checkpoint_as_reference(&chain, &cp));
+        let found = if vouched {
+            (cp.head_hash, cp.signature)
+        } else {
+            (String::new(), String::new())
+        };
+        Ok((tenant.as_str().to_owned(), found))
+    })
+    .collect()
+}
+
+/// The newest anchor of each chain of `tenants`, whatever its state and whether or not it
+/// verifies, by the tenant the row names: one statement, one row for each chain. When it
+/// verifies it is [`tenant_signed_anchor`]'s answer; when it does not, that chain's anchors are
+/// to be read on their own.
+///
+/// # Errors
+///
+/// As [`tenant_checkpoint_rows_at`].
+pub(super) fn tenant_newest_anchors(
+    tx: &mut Tx<'_>,
+    tenants: &[&TenantId],
+) -> Result<BTreeMap<String, StoredAnchor>, AuditError> {
+    let names: Vec<&str> = tenants.iter().map(|t| t.as_str()).collect();
+    let asked = by_name(tenants.iter().copied());
+    tx.query(
+        concat!(
+            "SELECT a.* FROM unnest($1::text[]) AS c(name) CROSS JOIN LATERAL (SELECT ",
+            anchor_columns!(),
+            ", tenant FROM tenant_audit_anchors WHERE tenant = c.name \
+             ORDER BY through_seq DESC LIMIT 1) a"
+        ),
+        &[&names],
+    )?
+    .iter()
+    .map(|row| {
+        let tenant = named(&asked, row, 11)?;
+        let anchor = tenant_anchor_of(&ChainRef::of(tenant), row)?;
+        Ok((tenant.as_str().to_owned(), anchor))
+    })
+    .collect()
+}
+
+/// `tenants` by their names.
+fn by_name<'a>(tenants: impl Iterator<Item = &'a TenantId>) -> BTreeMap<&'a str, &'a TenantId> {
+    tenants.map(|t| (t.as_str(), t)).collect()
+}
+
+/// The one of `asked` that column `i` of `row` names.
+fn named<'a>(
+    asked: &BTreeMap<&str, &'a TenantId>,
+    row: &Row,
+    i: usize,
+) -> Result<&'a TenantId, AuditError> {
+    let name: String = get(row, i)?;
+    asked.get(name.as_str()).copied().ok_or_else(|| {
+        AuditError::Storage("a row of a tenant's chain that was not asked for".into())
+    })
+}
+
 /// Names on rows that do not verify that [`named_kids`] reports, at most, from each table (they
 /// are for a warning only).
 const OTHER_KIDS_MAX: i64 = 64;
@@ -2323,15 +2415,16 @@ mod tests {
         ("postgres/privileges.rs", "tenant_audit_anchors(shipped_at)"),
         ("postgres/mod.rs", "tenant_checkpoints"),
         ("postgres/mod.rs", "tenant_audit_anchors"),
-        // `attenuo store import` refuses a target that holds rows of a tenant's chain: the
-        // names of those tables (`CHAIN_TABLES`), and their emptiness check (`NON_EMPTY`).
-        ("postgres/import.rs", "tenant_checkpoints"),
-        ("postgres/import.rs", "tenant_audit_anchors"),
-        // `attenuo store import`: the table names of its specs, the copy's inserts, the check
-        // that the target is empty, and the one trigger it turns off and on again (and checks
-        // on). It reads the rows back for its verify through `rows_for_verify`.
-        ("postgres/import.rs", "checkpoints"),
-        ("postgres/import.rs", "audit_anchors"),
+        // The tables a copy reads and writes, by name: the specs of `attenuo store import` and
+        // `attenuo tenant import`, and the tables of a tenant's chain (`CHAIN_TABLES`). They
+        // read no row.
+        ("store_copy.rs", "checkpoints"),
+        ("store_copy.rs", "audit_anchors"),
+        ("store_copy.rs", "tenant_checkpoints"),
+        ("store_copy.rs", "tenant_audit_anchors"),
+        // `attenuo store import`: the copy's inserts, the check that the target is empty
+        // (`NON_EMPTY`), and the one trigger it turns off and on again (and checks on). It
+        // reads the rows back for its verify through `rows_for_verify`.
         (
             "postgres/import.rs",
             "INSERT INTO checkpoints (seq, head_hash, at, kid, signature) SELECT * FROM \
@@ -2436,12 +2529,15 @@ mod tests {
             "postgres/enable.rs",
             "SELECT max(through_seq) FROM tenant_audit_anchors WHERE tenant = 'platform'",
         ),
-        // The enable command's hash walk of the default chain starts at the newest anchor's
-        // seq and hash, as `attenuo audit verify` does without keys; the signed verify is the
-        // server's.
+        // The enable command's hash walk of the default chain starts at the anchor
+        // `trusted_anchor` gives without keys. When the first rows after it are missing, this
+        // tells a prune that did not finish from a broken chain: either way the command
+        // refuses, so an anchor taken here at its word lets nothing pass.
         (
             "postgres/enable.rs",
-            "SELECT through_seq, through_hash FROM audit_anchors ORDER BY through_seq DESC LIMIT 1",
+            "SELECT (SELECT min(a.through_seq) FROM audit_anchors a WHERE a.state = 'deleting' \
+             AND x.low > $1 AND a.through_seq >= x.low - 1) \
+             FROM (SELECT min(seq) AS low FROM audit WHERE seq >= $1) x",
         ),
         // The import of a tenant's chain (schema 19), as the owner: whether the tenant holds
         // a chain already, the imported anchors written as they were stored (`done`, in

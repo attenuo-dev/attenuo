@@ -1343,7 +1343,7 @@ fn migration_21_rewrites_no_table() {
         1
     );
     let fence = attenuo_audit::postgres::lead_for_tests(&config).unwrap();
-    PostgresLeaseStore::open(&config, &fence).expect("the store opens on it");
+    PostgresLeaseStore::open(&config, &fence).expect("the store opens after the migration");
     crate::drop_schema(admin, &config);
 
     // A record id twice in a tenant's chain: the step stops, naming the index, and changes

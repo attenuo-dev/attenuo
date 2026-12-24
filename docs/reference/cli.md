@@ -834,7 +834,7 @@ A store tenancy was turned on for holds records of the second record format, whi
 | `key_record_missing` | Something is sealed under a key that has no record in the retained chain. |
 | `key_record_mismatch` | Two records of one key in the chain disagree. |
 
-It prints the source's size, the schema version, the head, the prune boundary, the verify report, the bytes copied and the time the copy took, each table with its rows and SHA-256 digest, the leases (active, expired, revoked, and those that expire within the copy's time from now), and what is not carried over. When entries after the last checkpoint are not signed, a `warning:` line says how many: they are copied as they are, and the first leader signs them. For a store tenancy was turned on for, it also prints the tenancy state and the markers copied, and one line per chain other than the default with its verify report, followed by a `warning:` line when that chain's newest entries are not signed by a checkpoint. With `--json`: `{ok: true, source, source_bytes, dry_run, schema, schema_version, head, pruned_through, verify, tables: [{table, rows, sha256}], bytes_copied, dpop_max_iat, copy_millis, leases: {active, expired, expire_within_estimate, revoked}, not_copied, chains: [{tenant, genesis_version, base_seq, v2_from_seq, head, pruned_through, verify}], tenancy, markers}` (`tenancy` is `pending`, `enabled` or null).
+It prints the source's size, the schema version, the head, the prune boundary, the verify report, the bytes copied and the time the copy took, each table with its rows and SHA-256 digest, the leases (active, expired, revoked, and those that expire within the copy's time from now), and what is not carried over. When entries after the last checkpoint are not signed, a `warning:` line says how many: they are copied as they are, and the first leader signs them. For a store tenancy was turned on for, it also prints the tenancy state and the markers copied, and one line per chain other than the default with its verify report, followed by a `warning:` line when that chain's newest entries are not signed by a checkpoint. With `--json`: `{ok: true, source, source_bytes, dry_run, schema, schema_version, head, pruned_through, verify, tables: [{table, rows, sha256}], bytes_copied, dpop_max_iat, copy_millis, leases: {active, expired, expire_within_estimate, revoked}, not_copied, chains: [{tenant, genesis_version, base_seq, v2_from_seq, head, pruned_through, verify}], tenancy, markers, config_lines}` (`tenancy` is `pending`, `enabled` or null; `config_lines` are the `[tenancy.imports.<tenant>]` lines that pin the import markers copied, empty when there are none).
 
 Exit status:
 
@@ -850,60 +850,183 @@ Exit status:
 |---|---|
 | `--reader-version <N>` | Required. The record format version every node must read. |
 
-Raises the schema's `min_reader_version` to `N` (ADR-0037 section 9). A node whose build reads a lower version refuses the schema from then on, at start and at a takeover. Run it only after every node runs a build that reads `N`. The version never goes down: a lower `N` is refused. `N` above what this build reads, or 0, is refused; the same `N` changes nothing. It refuses a schema this build does not run on and one whose import did not finish. It prints the version before and after; with `--json`, `{ok, schema, min_reader_version_before, min_reader_version, this_build_reads}`. Exit 0 when the version is set (or already was), 1 on an error.
+Raises the schema's `min_reader_version` to `N` (ADR-0037 section 9). A node whose build reads a lower version refuses the schema from then on, at start and at a takeover. Run it only after every node runs a build that reads `N`. The version never goes down: a lower `N` is refused. `N` = 2 is the format tenancy needs, and [`store enable-tenancy`](#store-enable-tenancy) is what activates it, together with the marker it writes: a schema without that marker is refused here. `N` above what this build reads, or 0, is refused; the same `N` changes nothing. It refuses a schema this build does not run on and one whose import did not finish. It prints the version before and after; with `--json`, `{ok, schema, min_reader_version_before, min_reader_version, this_build_reads}`. Exit 0 when the version is set (or already was), 1 on an error.
 
 ### `store enable-tenancy`
 
-Not available yet. In this release the command checks nothing and writes nothing, in every build (with or without Postgres support): it prints the refusal `not_available` and exits 2. With `--json` it prints `{"ok": false, "refused": {"code": "not_available", "detail": "..."}}`.
+Not available yet. In this release the command checks nothing and writes nothing, in every build (with or without Postgres support): it prints the refusal `not_available` and exits 2. With `--json` it prints `{"ok": false, "refused": {"code": "not_available", "detail": "..."}}`. The rest of this section says what it will do.
 
 ```sh
 attenuo store enable-tenancy --db /var/lib/attenuo/audit.sqlite --operator ops --dry-run
-attenuo store enable-tenancy --url postgres://attenuo_migrate@db.internal/attenuo --schema attenuo --operator ops
+attenuo store enable-tenancy --db /var/lib/attenuo/audit.sqlite --operator ops --acknowledge-no-way-back
+attenuo store enable-tenancy --url postgres://attenuo_migrate@db.internal/attenuo --schema attenuo \
+  --password-file /etc/attenuo/pg-migrate.pw --ca-file /etc/attenuo/pg-ca.pem \
+  --operator ops --acknowledge-no-way-back
 ```
 
 | Flag | Meaning |
 |---|---|
 | `--db <PATH>` | The stopped server's SQLite file (`[audit] sqlite_path`). Not with `--url`. |
-| `--url <URL>` | The Postgres database URL, without a password, as for `store migrate`. |
+| `--url <URL>` | The Postgres database URL, without a password, as for `store migrate`. Log in as the schema's owner (`attenuo_migrate`). Needs a build with Postgres support; `--db` does not. |
 | `--schema <NAME>` | The Postgres schema that holds the store. Default `attenuo`; only with `--url`. |
-| `--operator <NAME>` | Required. Who turns tenancy on: 1 to 64 characters of `a-z`, `0-9`, `.`, `_` and `-`. |
-| `--dry-run` | Make every check and write nothing. |
+| `--password-file <PATH>`, `--password-env <NAME>`, `--ca-file <PATH>`, `--client-cert <PATH>`, `--client-key <PATH>` | The Postgres connection, as for [`store migrate`](#store-migrate--import--activate-format). Only with `--url`. |
+| `--operator <NAME>` | Required. Who turns tenancy on: 1 to 64 characters of `a-z`, `0-9`, `.`, `_` and `-`. Recorded in the marker and in the two records the first server writes. |
+| `--acknowledge-no-way-back` | Says that you know tenancy cannot be turned off again for this store. A run without `--dry-run` is refused (`not_acknowledged`) without it, before the store is opened. Not with `--dry-run`. |
+| `--dry-run` | Make every check and write nothing to the store. On SQLite the lock file beside the database (`<file>.lock`) gets this process's id, as for every command that takes it, and empty `-wal` and `-shm` files can stay. |
 
-When it is available, it will run with every server stopped. It will check that no server runs on the store, that the store's schema is this build's, that the store holds no tenant chain and no unacknowledged single-writer marker, and that its audit log verifies by hash. Then it will write the tenancy marker and raise the store's `min_reader_version` to 2, in one transaction. The first server that starts with `[tenancy] enabled = true` (on Postgres, the first node that takes the lead) then makes the platform chain's key and writes the two records that finish turning tenancy on. An older build refuses the store from then on. On Postgres it will take the migration's advisory lock on its own session, so it needs a session of its own: a direct connection to the server, or a pooler in session mode, not a pooler in transaction mode. When it finds that its transaction runs on another server session than the lock (as a pooler in transaction mode can do), it refuses with `session_moved` before it writes anything. Exit codes will be 0 when done (or when the store was already enabled), 2 when a check refused and nothing was written, 4 when a Postgres commit was not confirmed (run it again: it reads the marker), and 1 on any other error.
+Run it with every server stopped, on a store you have just backed up: a backup made before is the only way back. It never migrates the store. On Postgres it sees a node that leads, but not a standby: stop those yourself.
+
+**What it checks.** Each check that fails is a refusal with its code; nothing is written.
+
+| Code | Refused when |
+|---|---|
+| `not_acknowledged` | The run is not a dry run and `--acknowledge-no-way-back` is missing. |
+| `operator_invalid` | `--operator` is not a name it takes. |
+| `not_owner` | Postgres: the login does not have the rights of the role that owns the schema's tables: it is no member of that role, it is one that does not inherit its rights, or it may not use the schema. The detail names the login. |
+| `network_filesystem` | SQLite: the file is on a network filesystem, where its lock cannot show that no server has it open. Also with `[audit] allow_network_filesystem = true` in the server's config. When the filesystem type cannot be read, the command goes on. |
+| `in_use` | A server runs on the file, or a node holds the leader lease, or another session keeps the lease's row locked for longer than the store's lock timeout, or holds the migration's lock (`store migrate` or another offline store command, or a pooler that kept the lock of an earlier run). |
+| `session_moved` | Postgres: the command's statements ran on more than one server session. It needs one of its own: a direct connection, or a pooler in session mode, not one in transaction mode. It is answered when the transaction's session does not hold the lock the command took, when a session does not have the search path the command set, and when the server answers `26000` (a prepared statement is not there) or `42P05` (it is there already) before the commit; no other error is reported as this one. Such a pooler can keep the command's lock after the run, and the next run then answers `in_use`: make the pooler close its server connections (PgBouncer: `RECONNECT`). |
+| `schema_not_current` | The store is not at this build's schema version, or needs a build that reads a later record format. For SQLite, start this build's server once and stop it; for Postgres, run `store migrate`. |
+| `import_pending` | Postgres: a `store import` into the schema did not finish. |
+| `latched` | SQLite: the single-writer latch closed on the file ([`audit single-writer`](#audit-single-writer---db-path)). |
+| `tenant_rows` | The store holds a tenant chain but no tenancy marker. |
+| `prune_unfinished` | Postgres: a prune of the audit log began to delete rows and did not finish. Start the server, without tenancy, until it has finished the prune (the anchor's `state` is `done`), and stop it. |
+| `chain_broken` | The audit log does not verify by hash, from its first entry or its last prune on (on Postgres, its last finished prune), to its newest entry. |
+| `tenant_rows_without_tenancy`, `tenancy_marker_mismatch`, `tenancy_records_mismatch` | What the store holds of tenancy does not agree with itself: it was changed outside attenuo. |
+
+**What it writes.** In one transaction, the tenancy marker (who ran the command, when, the head of the audit log, and the ids of the two records to come) and the store's `min_reader_version`, raised to 2: an older build refuses the store from then on. The state is then `pending`. The first server that starts with `[tenancy] enabled = true` (on Postgres, the first node that takes the lead) makes the platform chain's key when it is kept in files, and writes the two records: the first one of the platform chain, which names the platform key's `kid`, and one in the default chain. The state is then `enabled`. Run on a store that is `pending` or `enabled` already, with every server stopped, the command reports what it finds, writes nothing and exits 0.
+
+**How long it takes.** A dry run and a real run each read the whole audit log since its last prune. On Postgres each page of 1,000 entries may take 60 s (or the connection's own limit, if that is longer), and there is no limit on the whole. Meanwhile the command holds the migration's lock, and a real run also holds the row of the leader lease and keeps new digests from being recorded: no node can take the lead and no `store migrate` can run until it ends. A dry run first shows how long that is.
+
+**The report.** The text says what was checked, what was written and what to do next. With `--json`:
+
+| Field | Meaning |
+|---|---|
+| `ok` | `true`. |
+| `store` | `{"kind": "sqlite", "path": "..."}` or `{"kind": "postgres", "schema": "..."}`. |
+| `dry_run` | Whether `--dry-run` was given. |
+| `written` | Whether this run wrote the marker. |
+| `state` | `not_enabled` (a dry run that passed), `pending` or `enabled`, as the store is after the run. |
+| `checks_passed` | The codes above whose checks the store passed. A store that already has a marker is held to fewer of them. |
+| `marker` | `null` without a marker, else `sha256` (the digest of the marker as stored, which both records carry), `operator`, `at`, `min_reader_version_before`, `min_reader_version`, `default_head_seq` (the audit log's head when the store was marked) and `digests_in_force` (Postgres: the `epoch` and `seq` of the newest record of the cluster's digests at that time, else `null`). |
+| `records` | `null` without a marker, else `platform` with `id`, `written` and `kid` (the platform key's id, `null` while the record is not there), and `default` with `id` and `written`. |
+| `next_steps` | What to do next, in order, as sentences for a person. Their wording may change. |
+
+A refusal is `{"ok": false, "refused": {"code": "...", "detail": "..."}}`. A commit that failed, or whose answer was lost, is `{"ok": false, "not_confirmed": "..."}`: start no server, and run the command again; it reads the marker. A text that comes from the store is escaped and cut.
+
+| Exit | Meaning |
+|---|---|
+| 0 | The store was marked, was `pending` or `enabled` already, or passed a dry run. |
+| 1 | Any other error: the store cannot be read, the database does not answer, or `--url` in a build without Postgres support. A usage error too, and a report that could not be printed: the store may be marked then, and running the command again says so. |
+| 2 | A check refused; nothing was written. |
+| 4 | The commit was not confirmed: the store may or may not be marked. |
 
 ### `tenant import`
 
-Not available yet. In this release the command reads nothing and writes nothing, in every build (with or without Postgres support): it prints the refusal `not_available` and exits 2. With `--json` it prints `{"ok": false, "refused": {"code": "not_available", "detail": "..."}}`.
+Not available yet. In this release the command reads nothing and writes nothing, in every build (with or without Postgres support): it prints the refusal `not_available` and exits 2. With `--json` it prints `{"ok": false, "refused": {"code": "not_available", "detail": "..."}}`. The rest of this section says what it will do.
 
 ```sh
 attenuo tenant import --from /backup/single.sqlite --as gamma --jwks single-jwks.json \
     --config /etc/attenuo/attenuo.toml --db /var/lib/attenuo/audit.sqlite --operator ops --dry-run
 attenuo tenant import --from /backup/single.sqlite --as gamma --jwks single-jwks.json \
-    --config /etc/attenuo/attenuo.toml --url postgres://attenuo_migrate@db.internal/attenuo --schema attenuo
+    --config /etc/attenuo/attenuo.toml --url postgres://attenuo_migrate@db.internal/attenuo --schema attenuo \
+    --password-file /etc/attenuo/pg-migrate.pw --ca-file /etc/attenuo/pg-ca.pem --operator ops
 ```
 
 | Flag | Meaning |
 |---|---|
-| `--from <PATH>` | Required. The stopped single-tenant server's SQLite file, at this build's schema. |
+| `--from <PATH>` | Required. The stopped single-tenant server's SQLite file, at this build's schema (start this build's server on it once and stop it). |
 | `--as <TENANT>` | Required. The new tenant's name. `default` and `platform` are refused. |
-| `--jwks <PATH>` | Required. The public keys that signed the source's checkpoints and anchors (its `/.well-known/jwks.json`, with retired keys). A private key is refused. |
-| `--config <PATH>` | Required. The target servers' config file. |
-| `--db <PATH>` | The target's SQLite file (`[audit] sqlite_path`). Not with `--url`. |
-| `--url <URL>` | The target's Postgres database URL, without a password, as for `store migrate`, with `--schema`, `--password-file` or `--password-env`, `--ca-file`, `--client-cert` and `--client-key` as there. |
-| `--operator <NAME>` | Who imports: 1 to 64 characters of `a-z`, `0-9`, `.`, `_` and `-`. Recorded in the import's marker and records. |
-| `--dry-run` | Make every check and the copy, then roll it back. |
-| `--batch-rows <N>` | Taken for later use, and not used yet: rows are written one at a time. |
+| `--jwks <PATH>` | Required. The public keys that signed the source's checkpoints and anchors (its `/.well-known/jwks.json`, with retired keys). At most 1 MiB. A private key is refused. |
+| `--config <PATH>` | Required. The config file of the target's servers, for the keys they hold ([below](#what---config-is-for)). |
+| `--db <PATH>` | The target's SQLite file (`[audit] sqlite_path`). Not with `--url`. Works in every build. |
+| `--url <URL>` | The target's Postgres database URL, without a password, as for `store migrate`, with `--schema`, `--password-file` or `--password-env`, `--ca-file`, `--client-cert` and `--client-key` as there. Log in as the schema's owner (`attenuo_migrate`). Needs a build with Postgres support. |
+| `--operator <NAME>` | Required. Who imports: 1 to 64 characters of `a-z`, `0-9`, `.`, `_` and `-`. Recorded in the import's marker and in the two records the server writes. |
+| `--dry-run` | Make every check and the copy, then roll it back. On SQLite the lock files (`<file>.lock`) get this process's id, and empty `-wal` and `-shm` files can stay. |
 | `--max-rows <N>` | The most rows any copied table of the source may hold. Default 50,000,000. |
 
-When it is available, it will run with every server of the target stopped, on a target with tenancy on. It moves a single-tenant deployment's history, not its live state:
+Run it with the source's server and every server of the target stopped, on a target with tenancy on that you have just backed up: no command takes an import out again. On Postgres it sees a node that leads, but not a standby: stop those yourself. It moves a single-tenant deployment's history, not its live state:
 
-- **The source is treated as hostile.** It is opened read-only and its triggers and views never run. Before anything is written it checks: types, sizes (16 MiB at most for a value), names matched by their bytes, duplicate record ids, unsigned rows, records from the future, export cursors past the source's head, and a chain that does not verify under the keys of `--jwks`. Rows at or below a prune boundary are skipped, not copied. A duplicate key in a copied table, or a value only a Postgres constraint refuses, is caught by the target's insert, which rolls everything back (exit 3). A source with a live lease (at now), a pending approval, a tenant of its own, or a single-writer marker is refused. A refusal's detail has the source's text escaped and cut.
+- **The source is treated as hostile.** It is opened read-only and its triggers and views never run. Before anything is written it checks: types, sizes (16 MiB at most for a value), names matched by their bytes, duplicate record ids, unsigned rows, records from the future, export cursors past the source's head, and a chain that does not verify under the keys of `--jwks`. Rows at or below a prune boundary are skipped, not copied. A duplicate key in a copied table, or a value only a Postgres constraint refuses, is caught by the target's insert, which rolls everything back (exit 3). A source with a live lease (at now), a pending approval, a tenant of its own, a certificate of a delegated token key, or a single-writer marker is refused. Every text of the source is printed escaped and cut.
 - **What it copies.** The audit log above the newest prune anchor, its checkpoints and anchors, the history of its leases, approvals and budget counters, its export cursors and its open notices, all under the new tenant's name. Per-user windows, span indexes, replay markers and MCP sessions are not copied.
 - **What it never does.** It never writes to a tenant that already exists (a name with any row, a retired name, or another import's marker), never reuses a key the target holds for anything else, and never writes a row of another tenant. An id of a copied table that the target already holds, or a row naming a lease the target holds, is refused (`uuid_collision`).
 - **One transaction.** The copy is read back, compared table by table and verified under the source's keys before it commits. The source's public keys are kept with the import in the store, and verify the imported records only: they never verify a token and never sign.
-- **The tenant is held** until the server has a signing key of the tenant's own (not a source key, which is refused as `tenant_key_imported`) and has written the `tenant.import` records, one in the tenant's chain and one in the platform chain. The server writes them before it serves the tenant: at a SQLite start, at a Postgres takeover and at a tenants reload. So after the import, add the tenant's directory and its key and reload the tenants (`POST /admin/tenants/reload`). A held tenant has no routes, so its own keys reload answers `404 tenant_unknown`: the tenants reload is the way out of a hold. A Postgres node that does not lead writes nothing and holds the tenant. An import whose records or marker do not agree keeps the tenant held (`tenant_import_mismatch`, `tenant_import_unrecorded`), and no reload lifts that. A tenants reload checks a tenant that is already served too, and holds it when its import no longer agrees or cannot be read; the tenant's own keys reload holds it when its import no longer agrees ([tenancy design](../design/tenancy-enable-and-import.md) section 4.2). Tokens of the source do not verify at the tenant: agents must get new tokens from `/t/<TENANT>/token`.
+- **The tenant is held** until the platform's config names the import ([`[tenancy.imports.<tenant>]`](config.md#tenancyimportstenant)), the server has a signing key of the tenant's own (not a source key, which is refused as `tenant_key_imported`) and has written the `tenant.import` records, one in the tenant's chain and one in the platform chain. The server writes them before it serves the tenant: at a SQLite start, at a Postgres takeover and at a tenants reload. So after the import, do what `next:` in the report says, in that order. A held tenant has no routes, so its own keys reload answers `404 tenant_unknown`: the tenants reload is the way out of a hold. A Postgres node that does not lead writes nothing and holds the tenant. An import whose records or marker do not agree keeps the tenant held (`tenant_import_mismatch`, `tenant_import_unrecorded`), and no reload lifts that. A tenants reload checks a tenant that is already served too, and holds it when its import no longer agrees or cannot be read; the tenant's own keys reload holds it when its import no longer agrees ([tenancy design](../design/tenancy-enable-and-import.md) section 4.2). Tokens of the source do not verify at the tenant: agents must get new tokens from `/t/<TENANT>/token`.
 
-Exit codes will be 0 when done (or when the same source was already imported), 2 when a check refused and nothing was written, 3 when it failed after it began writing (rolled back), 4 when a Postgres commit was not confirmed (run it again: it reads the import's marker), and 1 on any other error.
+#### What `--config` is for
+
+A key that signed the source must not be a key the target's servers sign or verify with. The store does not hold those keys, so the command reads them where the servers do: the `[issuer]` key and its retired ones, the platform chain's, and each tenant's, also of a tenant that is disabled or no longer in the tenants directory.
+
+- **Run it as a server runs: on its machine, as its account, from the directory it starts in, with its `ATTENUO__` variables.** A relative path in the config is read from the current directory, and the variables change the config, as they do for the server. The report names the file and each variable that changed it, never a value. On Postgres it sees the key files of this node only.
+- **It must be the config of the target's own servers.** The platform key it names must be, or list among its retired ones, the key the target's platform chain was started with; a server does not start otherwise. If it is not, the config is another deployment's, and the answer is `config_mismatch`.
+- **It only reads.** It makes no key and writes nothing in those directories. For a key that Vault holds it takes the ids listed in `expected_kids` and does not ask Vault.
+- **The answer is whole or a refusal.** A config that is not one of a server with tenancy on, whose store is of the other kind, that names no signing key, or whose tenants directory cannot be read is `config_invalid`. A key file that is missing or cannot be read is `keys_unreadable`: the message says whose key it is. A config whose store has another path or schema than the target given is a `warning:`, and so is a key of the source that a server got after the import was made.
+
+#### Refusals
+
+Each check that fails is a refusal with its code; nothing is written (exit 2).
+
+| Code | Refused when |
+|---|---|
+| `bad_name` | `--as` is not a tenant name, or is `default` or `platform`. |
+| `operator_invalid` | `--operator` is not a name it takes. |
+| `jwks_invalid` | `--jwks` cannot be read, is over 1 MiB, or is not a JWK Set of Ed25519 public keys. |
+| `keys_missing` | `--jwks` lacks a key that signed a checkpoint or anchor of the source (the key ids are listed), or holds a private key. |
+| `config_invalid`, `keys_unreadable` | What `--config` names does not say which keys the target's servers hold ([above](#what---config-is-for)). |
+| `config_mismatch` | The config of `--config` is not one of the target's own servers ([above](#what---config-is-for)). |
+| `not_a_file`, `not_attenuo`, `schema_version`, `integrity`, `unknown_schema`, `bad_value`, `encryption` | The source is not a file this build can import, as for [`store import`](#store-import). `bad_value` is also an export cursor past the source's head. |
+| `network_filesystem` | The source, or a SQLite target, is on a network filesystem, where its lock cannot show that no server has it open. Also with `[audit] allow_network_filesystem = true` in the config. |
+| `in_use` | A server runs on the source or on a SQLite target. On Postgres, a node holds the leader lease, or another session keeps its row locked for longer than the store's lock timeout, or holds the migration's lock (`store migrate` or another offline store command, or a pooler that kept the lock of an earlier run). |
+| `latched` | The single-writer latch closed on the source or on a SQLite target ([`audit single-writer`](#audit-single-writer---db-path)). |
+| `source_has_tenants` | The source served tenants: it holds a tenancy marker, the marker of an import, a chain other than the default, or a row of a tenant. |
+| `delegated_keys` | The source holds a certificate of a delegated token key, of an ended or withdrawn one too. The import does not copy these certificates, and does not leave them behind without a word. No server of this release writes one. |
+| `live_leases` | The source holds a lease that is neither revoked nor expired now. The detail says how many. |
+| `pending_approvals` | The source holds an approval that nobody has decided and that has not expired, or whose end does not read. |
+| `too_large` | A table of the source holds more rows than `--max-rows`, or so many keys signed the source that the import's marker would be over 64 KiB. |
+| `bad_record` | A record of the source is not one a single-tenant store writes: it does not read, names a tenant, has the id of another one, or is of a later format. Also a lease whose times do not read, or an approval in a state this build does not know. |
+| `future_record` | A record, checkpoint or anchor of the source is timed more than five minutes after this machine's clock. |
+| `source_unverified` | The source's audit log does not verify under the keys of `--jwks`, holds no record, or its newest record is not covered by a checkpoint. Start its server until it signs one, and stop it. |
+| `target_not_enabled` | The target is not marked for tenancy ([`store enable-tenancy`](#store-enable-tenancy)), no server has written the platform chain's first record yet (with keys in files, the missing platform key is usually `keys_unreadable` first), or its marker does not agree with its chains. |
+| `schema_not_current` | The target is not at this build's schema version, or needs a build that reads a later record format. |
+| `not_owner` | Postgres: the login does not have the rights of the role that owns the schema's tables. |
+| `session_moved` | Postgres: the command's statements ran on more than one server session, as through a pooler in transaction mode. See [`store enable-tenancy`](#store-enable-tenancy). |
+| `tenant_exists` | The target holds a row of the tenant, or another source was imported under this name. |
+| `tenant_name_retired` | The name was used by a tenant that was removed. Take another. |
+| `key_shared` | A key that signed the source is a key of the target: of its servers, of another tenant's chain, or of another import. |
+| `uuid_collision`, `event_id_collision` | An id of a row to copy exists in the target, or a row to copy names a lease the target holds. The detail lists the first ten. |
+
+#### The report
+
+The text says what was copied, what comes next, and ends with the config lines to paste. With `--json`:
+
+| Field | Meaning |
+|---|---|
+| `ok` | `true`. |
+| `tenant`, `source` | The tenant's name and the source's path, as given. |
+| `store` | `{"kind": "sqlite", "path": "..."}` or `{"kind": "postgres", "schema": "..."}`. |
+| `config` | `path`, `overrides` (the names of the `ATTENUO__` variables that changed it) and `keys` (how many key ids were read). |
+| `dry_run` | Whether `--dry-run` was given. |
+| `written` | Whether this run made the import. |
+| `state` | `imported`, `already_imported` (the same source under the same name: nothing is written) or `not_imported` (a dry run that passed). |
+| `source_chain` | The source's audit log: `head_seq`, `head_hash`, `pruned_through` (or `null`), `entries`, `checkpoints`, `anchors`, and `kids`, the ids of the keys that signed it. |
+| `tables` | For each other table copied, `table`, `rows` and `sha256`, a digest of its rows as stored. |
+| `marker` | `null` when the import is not in the target, else `sha256`, `operator`, `at`, and the ids of the two records to come, `tenant_record_id` and `platform_record_id`. |
+| `warnings` | The warnings of [the section above](#what---config-is-for), as sentences. |
+| `tokens_note` | Agents must get new tokens. |
+| `next_steps` | What to do next, in order, as sentences for a person. Their wording may change. |
+| `config_note`, `config_lines` | A sentence, and the lines that pin this import: `[tenancy.imports.<tenant>]` and `marker = "sha256:..."`. Add them to the platform's config on every node; a server reads them at its start only. A dry run of a new import gives no lines, since the marker is made by the run that writes. To print them again, run the command again with every server stopped. |
+
+A refusal is `{"ok": false, "refused": {"code": "...", "detail": "..."}}`, a failure `{"ok": false, "failed": "..."}`, a commit not confirmed `{"ok": false, "not_confirmed": "..."}`.
+
+| Exit | Meaning |
+|---|---|
+| 0 | The source was imported, was imported as this tenant already, or passed a dry run. |
+| 1 | Any other error: a file cannot be opened, the database does not answer, or `--url` in a build without Postgres support. A usage error too, and a report that could not be printed: the import may be made then, and running the command again says so. |
+| 2 | A check refused; nothing was written. |
+| 3 | The import failed after it began writing. It was rolled back whole: nothing is kept. |
+| 4 | The commit failed or its answer was lost, on either store: the import may or may not be in the target. |
+
+**After exit 4**, start no server yet, and run no other store command. On SQLite, look at what stopped the commit first: a full disk, or a disk with errors. On Postgres, wait until the database answers and no session of the import is left in `pg_stat_activity`: a commit that waits for a synchronous standby may still go through. Then run the same command again. It reads the import's marker: `already_imported` with the config lines when the commit went through, a new import when it did not.
 
 ### `policy reload`
 

@@ -80,7 +80,7 @@ What it does, in order:
 2. Verifies the audit log with your JWKS: the hash chain, every checkpoint and every prune anchor.
 3. Checks the schema: this build's version, every audit trigger on, empty, and owned by the login.
 4. Marks the schema `pending` (the `audit_meta` row `import_from_sqlite`). While the mark is there and not `done`, no server opens the schema, and a node that tries to take the lead refuses. A node already waiting as a standby waits for the copy, and then refuses to lead, as its budget keys are not the imported ones: restart it.
-5. Copies everything in one transaction. Rows are copied as stored; nothing is hashed or signed again. The audit rows pass the same trigger that checks every new entry.
+5. Copies everything in one transaction. Rows are copied as stored; nothing is hashed or signed again. The audit rows pass the same trigger that checks every new entry. The certificates of delegated token keys (`delegated_keys`, a table no server writes yet) are copied too, with the withdrawn and expired ones.
 6. Reads it all back in the same transaction: each table's digest must equal the file's, and the copy must verify with your JWKS just as the file did. Only then is the mark set to `done` and the transaction committed.
 
 Exit 0 means the copy is committed and checked. The file was not changed.
