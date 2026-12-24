@@ -2626,7 +2626,6 @@ async fn a_tenant_that_did_not_change_is_not_built_again() {
     }
 
     // Nothing is known of a refused tenant, and none of one that is gone.
-    let known = |state: &AppState| state.tenancy().unwrap().policy_checks.names();
     assert_eq!(known(&state), ["alpha"]);
     std::fs::write(f.policy_file("beta"), policy("beta")).unwrap();
     reload_tenants(&state).await;
@@ -2783,9 +2782,12 @@ async fn a_reload_that_ran_out_of_time_leaves_its_checks_to_the_next() {
     });
     let cut = tokio::time::timeout(std::time::Duration::ZERO, reload_tenants(&state)).await;
     assert!(cut.is_err(), "the reload is cut off");
-    while builds(&state) == 2 {
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
+    let begun = async {
+        while builds(&state) == 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    in_time(begun).await;
     let open = async {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         drop(go);
@@ -2857,6 +2859,246 @@ async fn a_refusal_that_nobody_waits_for_is_forgotten_too() {
     assert!(err.detail.contains("ca.crl"), "{}", err.detail);
 }
 
+/// The tenants whose policies `state` knows to build.
+fn known(state: &AppState) -> Vec<String> {
+    state.tenancy().unwrap().policy_checks.names()
+}
+
+/// Hold every build of `state`'s checks until the answer is dropped.
+fn hold_builds(state: &AppState) -> std::sync::mpsc::Sender<()> {
+    let (go, gate) = std::sync::mpsc::channel::<()>();
+    let gate = std::sync::Mutex::new(gate);
+    let checks = &state.tenancy().unwrap().policy_checks;
+    checks.on_build.set(move |_| {
+        let _ = gate
+            .lock()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(20));
+    });
+    go
+}
+
+/// Poll `reload` until `begun`, then drop it, as when its caller goes away.
+async fn cut_off<T>(reload: impl std::future::Future<Output = T>, begun: impl Fn() -> bool) {
+    let mut reload = Box::pin(reload);
+    let until_begun = async {
+        while !begun() {
+            let step = std::time::Duration::from_millis(5);
+            assert!(tokio::time::timeout(step, &mut reload).await.is_err());
+        }
+    };
+    in_time(until_begun).await;
+}
+
+/// Wait until only `holders` hold the tenants, as before the work that a test started.
+async fn work_ended(state: &AppState, holders: usize) {
+    let end = async {
+        while Arc::strong_count(state.tenancy().unwrap()) > holders {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    in_time(end).await;
+}
+
+/// A read that is late says nothing about the policies: what is known of them stands, at a
+/// tenants reload and at a guard reload, whether the tenant's own limit is up, that of all the
+/// tenants, or the files are not read at all since earlier reads hang. It stands for the bytes
+/// it was made from alone, so files that changed meanwhile are built once they are read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_read_leaves_what_is_known_of_the_policies() {
+    for limited in ["the files of tenant `alpha`", "the files of every tenant"] {
+        let f = Fixture::new(Some(GUARD));
+        let (_, state) = f.server();
+        assert_eq!((known(&state).len(), builds(&state)), (2, 2));
+        let release = hold_reads(&state, "tenant `alpha`", limited);
+        let mut reasons = Vec::new();
+        for _ in 0..=crate::reload_reads::MAX_UNENDED_OF_TENANT {
+            let answer = in_time(reload_tenants(&state)).await;
+            assert_eq!(refused(&answer), ["alpha"], "{answer}");
+            let why = &answer["changes"]["refused"][0]["reason"];
+            reasons.push(why.as_str().unwrap().to_owned());
+            assert_eq!(known(&state), ["alpha", "beta"], "{answer}");
+        }
+        assert!(reasons[0].contains("not done within"), "{reasons:?}");
+        let last = reasons.last().unwrap();
+        assert!(last.contains("earlier reads have not ended"), "{last}");
+        let answer = in_time(reload_guard(&state)).await.unwrap();
+        assert_eq!(answer["not_checked"][0]["tenant"], "alpha", "{answer}");
+        assert_eq!(answer["stopped"], json!([]), "{answer}");
+        assert_eq!(known(&state), ["alpha", "beta"]);
+
+        let changed = format!("{}// changed\n", policy("beta"));
+        std::fs::write(f.policy_file("beta"), changed).unwrap();
+        drop(release);
+        in_time(state.reload_reads.all_ended()).await;
+        state.reload_reads.set_limits(&[]);
+        assert_eq!(builds(&state), 2, "{limited}");
+        let answer = in_time(reload_tenants(&state)).await;
+        assert!(refused(&answer).is_empty(), "{answer}");
+        assert_eq!(builds(&state), 3, "beta alone");
+
+        // Another guard, and other files of a tenant that is late with them.
+        std::fs::write(f.guard_file(), format!("{GUARD}// changed\n")).unwrap();
+        let changed = format!("{}// changed\n", policy("alpha"));
+        std::fs::write(f.policy_file("alpha"), changed).unwrap();
+        let release = hold_reads(&state, "tenant `alpha`", limited);
+        let answer = in_time(reload_guard(&state)).await.unwrap();
+        assert_eq!(answer["not_checked"][0]["tenant"], "alpha", "{answer}");
+        assert_eq!(known(&state), ["alpha", "beta"]);
+        assert_eq!(builds(&state), 4, "beta with the new guard");
+        drop(release);
+        in_time(state.reload_reads.all_ended()).await;
+        state.reload_reads.set_limits(&[]);
+        in_time(reload_tenants(&state)).await;
+        assert_eq!(builds(&state), 5, "{limited}");
+        assert!(in_time(built(&state, "alpha")).await.is_some());
+    }
+}
+
+/// A read that ends after its reload gave it up decides then: files that are refused leave
+/// nothing known, although nobody waits for the read any more. A tenant's own policy reload
+/// forgets for a late read at once, as for every answer of it but a success.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_read_that_refuses_in_the_end_is_forgotten() {
+    let f = Fixture::new(Some(GUARD));
+    let (_, state) = f.server();
+    let text = std::fs::read_to_string(f.tenant_file("alpha")).unwrap();
+    for by_guard in [false, true] {
+        let release = hold_reads(&state, "tenant `alpha`", "the files of tenant `alpha`");
+        if by_guard {
+            let answer = in_time(reload_guard(&state)).await.unwrap();
+            assert_eq!(answer["not_checked"][0]["tenant"], "alpha", "{answer}");
+        } else {
+            let answer = in_time(reload_tenants(&state)).await;
+            assert_eq!(refused(&answer), ["alpha"], "{answer}");
+        }
+        assert_eq!(known(&state), ["alpha", "beta"]);
+        std::fs::write(f.tenant_file("alpha"), "not a tenant file").unwrap();
+        drop(release);
+        in_time(state.reload_reads.all_ended()).await;
+        assert_eq!(known(&state), ["beta"], "by a guard reload: {by_guard}");
+        std::fs::write(f.tenant_file("alpha"), &text).unwrap();
+        in_time(reload_tenants(&state)).await;
+        assert_eq!(known(&state), ["alpha", "beta"]);
+    }
+
+    let release = hold_reads(&state, "tenant `alpha`", "the files of tenant `alpha`");
+    let err = in_time(reload_tenant(&state, "alpha")).await.unwrap_err();
+    assert_eq!(err.stable_code(), "tenant_files_not_read", "{}", err.detail);
+    assert_eq!(known(&state), ["beta"]);
+    drop(release);
+    in_time(state.reload_reads.all_ended()).await;
+    in_time(reload_tenants(&state)).await;
+    assert_eq!(known(&state), ["alpha", "beta"]);
+
+    // Its own reload, cut off in the read of all its files, which another reload overtakes.
+    let (reading, (go, gate)) = (Arc::default(), std::sync::mpsc::channel::<()>());
+    let begun: Arc<std::sync::atomic::AtomicBool> = Arc::clone(&reading);
+    let gate = std::sync::Mutex::new(gate);
+    let hold = move |_: &str| {
+        begun.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = gate.lock().unwrap().recv();
+    };
+    *state.tenancy().unwrap().before_policy_load.lock().unwrap() = Some(Arc::new(hold));
+    cut_off(reload_tenant(&state, "alpha"), || {
+        reading.load(std::sync::atomic::Ordering::SeqCst)
+    })
+    .await;
+    assert_eq!(known(&state), ["beta"]);
+    in_time(reload_tenants(&state)).await;
+    assert_eq!(known(&state), ["alpha", "beta"]);
+    std::fs::write(f.tenant_file("alpha"), format!("{text}# changed\n")).unwrap();
+    drop(go);
+    in_time(state.reload_reads.all_ended()).await;
+    assert_eq!(known(&state), ["beta"]);
+}
+
+/// A tenant whose read or whose check panics is no late one: nothing is known of it after, at a
+/// tenants reload and at a guard reload, which names it in `not_checked`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_is_known_of_a_tenant_whose_read_or_check_panics() {
+    let f = Fixture::new(Some(GUARD));
+    let (_, state) = f.server();
+    for by_guard in [false, true] {
+        assert_eq!(known(&state), ["alpha", "beta"]);
+        let of_alpha: crate::tenancy::TestHook = Arc::new(|name: &str| {
+            assert!(!name.contains("tenant `alpha`"), "the read of alpha fails");
+        });
+        *state.tenancy().unwrap().before_files_read.lock().unwrap() = Some(of_alpha);
+        before_checks(&state, |name| {
+            assert!(!name.contains("tenant `beta`"), "the check of beta fails");
+        });
+        if by_guard {
+            let answer = in_time(reload_guard(&state)).await.unwrap();
+            assert_eq!(answer["stopped"], json!([]), "{answer}");
+            let named = answer["not_checked"].as_array().unwrap();
+            assert_eq!(named.len(), 2, "{answer}");
+        } else {
+            let answer = in_time(reload_tenants(&state)).await;
+            assert_eq!(refused(&answer), ["alpha", "beta"], "{answer}");
+        }
+        assert!(known(&state).is_empty(), "by a guard reload: {by_guard}");
+        *state.tenancy().unwrap().before_files_read.lock().unwrap() = None;
+        before_checks(&state, |_| ());
+        in_time(reload_tenants(&state)).await;
+    }
+}
+
+/// A reload that is cut off while it checks goes on to its end. A guard reload leaves its
+/// builds to the next one, and a tenants reload that refuses a tenant after its policies built
+/// forgets them, although nobody waits for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_that_is_cut_off_goes_on_and_forgets_what_it_refuses() {
+    let f = Fixture::new(Some(GUARD));
+    let (_, state) = f.server();
+    let holders = Arc::strong_count(state.tenancy().unwrap());
+    std::fs::write(f.guard_file(), format!("{GUARD}// changed\n")).unwrap();
+    let go = hold_builds(&state);
+    cut_off(reload_guard(&state), || builds(&state) > 2).await;
+    drop(go);
+    work_ended(&state, holders).await;
+    assert_eq!((known(&state).len(), builds(&state)), (2, 4));
+    in_time(reload_guard(&state)).await.unwrap();
+    in_time(reload_tenants(&state)).await;
+    assert_eq!(builds(&state), 4);
+
+    // Another policy, and an agent that is there twice: that is found after the policies.
+    let changed = format!("{}// changed\n", policy("alpha"));
+    std::fs::write(f.policy_file("alpha"), changed).unwrap();
+    let text = std::fs::read_to_string(f.tenant_file("alpha")).unwrap();
+    let at = text.find("[[agents]]").unwrap();
+    let end = text.find("[[upstreams]]").unwrap();
+    std::fs::write(f.tenant_file("alpha"), format!("{text}{}", &text[at..end])).unwrap();
+    let go = hold_builds(&state);
+    cut_off(reload_tenants(&state), || builds(&state) > 4).await;
+    drop(go);
+    work_ended(&state, holders).await;
+    assert_eq!(builds(&state), 5, "its policies were built");
+    assert_eq!(known(&state), ["beta"]);
+}
+
+/// Policies are built outside of the limits of the reads: builds that take longer than the
+/// files may take, one tenant's and all of them, make no tenant late.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_build_of_policies_is_in_no_read() {
+    let f = Fixture::new(Some(GUARD));
+    let (_, state) = f.server();
+    let limit = std::time::Duration::from_millis(500);
+    state.reload_reads.set_limit("the files of", limit);
+    let checks = &state.tenancy().unwrap().policy_checks;
+    checks.on_build.set(move |_| std::thread::sleep(limit * 2));
+    forget(&state);
+    let answer = in_time(reload_tenants(&state)).await;
+    assert!(refused(&answer).is_empty(), "{answer}");
+    forget(&state);
+    let answer = in_time(reload_guard(&state)).await.unwrap();
+    assert_eq!(answer["complete"], true, "{answer}");
+    let changed = format!("{}// changed\n", policy("alpha"));
+    std::fs::write(f.policy_file("alpha"), changed).unwrap();
+    in_time(reload_tenant(&state, "alpha")).await.unwrap();
+    assert_eq!(builds(&state), 2 + 2 + 2 + 1);
+}
+
 /// A takeover whose tenants reload ran out of time, with files that changed, is tried again:
 /// its guard reload comes first and finds files that no tenants reload put in force, and its
 /// tenants reload still builds nothing that the first try built. What changed between the
@@ -2886,9 +3128,12 @@ async fn a_takeover_tried_again_goes_on_from_the_checks_of_the_first_try() {
         let cut = tokio::time::timeout(std::time::Duration::ZERO, reload_tenants(&state)).await;
         assert!(cut.is_err(), "the reload is cut off");
         let checks = &state.tenancy().unwrap().policy_checks;
-        while checks.names() != ["alpha", "beta"] {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
+        let ended = async {
+            while checks.names() != ["alpha", "beta"] {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        in_time(ended).await;
         assert_eq!(digest(&state, "alpha"), before, "not in force");
         assert_eq!(builds(&state), 4);
         match between {
