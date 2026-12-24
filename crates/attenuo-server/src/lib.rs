@@ -743,7 +743,7 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
         // The tenants' admin routes, under `/t/{tenant}/admin/` (ADR-0039 section 4, plan
         // PR 10): where the admin routes are, and only with tenancy on.
         if state.tenancy().is_some() {
-            api = api.merge(tenancy::admin_routes::routes(&state));
+            api = api.merge(tenancy::admin_routes::routes(&state, None));
         }
     }
     // The routes of the tenants other than the default, under `/t/{tenant}/` (ADR-0039
@@ -829,7 +829,10 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
             cluster::gate,
         ))
         .layer(axum::middleware::from_fn_with_state(
-            state.limits.clone(),
+            limits::Shed {
+                limits: state.limits.clone(),
+                tenant_admin: config.admin.on_main_listener(),
+            },
             limits::shed,
         ));
     takeover::install(&state);
@@ -860,9 +863,10 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
 /// serves it when `[admin] listen` is set.
 pub fn admin_router(state: Arc<AppState>) -> Router {
     let mut admin = admin_routes(&state);
-    // The tenants' admin routes, under `/t/{tenant}/admin/`: only with tenancy on.
+    // The tenants' admin routes, under `/t/{tenant}/admin/`: only with tenancy on. Each takes a
+    // place of its tenant's admin share; no other route here has a cap.
     if state.tenancy().is_some() {
-        admin = admin.merge(tenancy::admin_routes::routes(&state));
+        admin = admin.merge(tenancy::admin_routes::routes(&state, Some(&state.limits)));
     }
     let admin = admin
         .with_state(state.clone())
