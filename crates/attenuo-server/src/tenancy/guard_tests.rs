@@ -2465,6 +2465,42 @@ async fn a_tenant_whose_files_hang_takes_no_route_from_another_over_many_reloads
     assert!(in_time(built(&state, "alpha")).await.is_some());
 }
 
+/// Four reads for a tenant's routes that never end keep it from being built, although its files
+/// can be read again and were by a tenants reload. The log line of the build that failed says why
+/// and what ends it.
+#[tokio::test]
+async fn the_log_says_why_a_tenant_whose_reads_never_ended_is_not_built() {
+    let f = Fixture::new(None);
+    let (_, state) = f.server();
+    let logged = crate::tenancy::routes::routes_tests::proxy_tests::Logged::default();
+    let _log = tracing::subscriber::set_default(logged.subscriber());
+    let release = hold_reads(&state, "routes of `alpha`", "routes of `alpha`");
+    let short = std::time::Duration::from_millis(10);
+    state.reload_reads.set_limit("routes of `alpha`", short);
+    let most = crate::reload_reads::MAX_UNENDED_FOR_ROUTES;
+    for _ in 0..most {
+        in_time(reload_tenants(&state)).await;
+        assert!(in_time(built(&state, "alpha")).await.is_none());
+    }
+    // From here on every new read would end at once.
+    *state.tenancy().unwrap().before_files_read.lock().unwrap() = None;
+    let cause = "until one ends or the server restarts";
+    assert!(logged.lines(cause).is_empty());
+    let answer = in_time(reload_tenants(&state)).await;
+    assert!(refused(&answer).is_empty(), "{answer}");
+    assert!(in_time(built(&state, "alpha")).await.is_none());
+    let lines = logged.lines(cause);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    for part in ["tenant=alpha", "routes cannot be built", "4 earlier reads"] {
+        assert!(lines[0].contains(part), "{lines:?}");
+    }
+    drop(release);
+    in_time(state.reload_reads.all_ended()).await;
+    state.reload_reads.set_limits(&[]);
+    in_time(reload_tenants(&state)).await;
+    assert!(in_time(built(&state, "alpha")).await.is_some());
+}
+
 /// A request to a tenant whose files hang is answered `404 tenant_unknown` within the limit of
 /// a tenant's read, on every route, and so are the next ones; the other tenants are served
 /// meanwhile, and the tenant again once its files answer.

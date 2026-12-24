@@ -75,6 +75,10 @@ pub(crate) const MAX_UNENDED_OF_TENANT: usize = 2;
 /// tenants reload checked the files ([`for_routes`]): those of two reloads. Without it a tenant
 /// whose files hang would take two more of the [`MAX_UNENDED_TENANTS`] with each reload, and in
 /// the end every other tenant's.
+///
+/// Reads that never end (of a mount that is gone, also when another one has taken its place) keep
+/// their places until the server restarts, and past this bound the tenant is not built although
+/// its files can be read again. The log line of the build that failed says so.
 pub(crate) const MAX_UNENDED_FOR_ROUTES: usize = 2 * MAX_UNENDED_OF_TENANT;
 
 /// How the name of a read of a tenant's files starts, for a reload and for its routes, and the
@@ -346,16 +350,21 @@ impl ReloadReads {
             .unwrap_or_else(PoisonError::into_inner);
         under_way.retain(|(_, read)| !read.is_finished());
         let group = GROUPS.iter().find(|(start, _)| what.starts_with(start));
-        let unended = under_way.iter().filter(|(w, _)| w == what).count();
-        if unended >= group.map_or(MAX_UNENDED, |_| MAX_UNENDED_OF_TENANT) {
-            return Err(format!("{unended} earlier reads have not ended"));
-        }
+        // The wider bound first: no reload makes room under it, which its reason says.
         if let Some((start, bound)) = wider_bound(what) {
             let together = under_way.iter().filter(|(w, _)| w.starts_with(start));
             let unended = together.count();
             if unended >= bound {
-                return Err(format!("{unended} earlier reads have not ended"));
+                return Err(format!(
+                    "{unended} earlier reads have not ended, the most there may be for the \
+                     routes of one tenant: its files are not read for them again until one ends \
+                     or the server restarts"
+                ));
             }
+        }
+        let unended = under_way.iter().filter(|(w, _)| w == what).count();
+        if unended >= group.map_or(MAX_UNENDED, |_| MAX_UNENDED_OF_TENANT) {
+            return Err(format!("{unended} earlier reads have not ended"));
         }
         if let Some((start, name)) = group {
             let of_group = under_way.iter().filter(|(w, _)| w.starts_with(start));
@@ -533,7 +542,8 @@ mod tests {
         for reading in [None, at(2), at(3)] {
             let what = for_routes("a", reading);
             let more = reads.within(&what, READ_LIMIT, async {}).await.unwrap_err();
-            assert!(more.ends_with(" earlier reads have not ended"), "{more}");
+            assert!(more.starts_with("4 earlier reads have not ended"), "{more}");
+            assert!(more.ends_with("one ends or the server restarts"), "{more}");
         }
         // Another tenant's do not count, also one whose name begins the same.
         for other in ["ab", "b"] {
