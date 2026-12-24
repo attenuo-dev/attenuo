@@ -126,6 +126,7 @@ export interface LeaseStatus {
 export interface AuditEntry {
   seq: number;
   record: Json;
+  /** The entry as the server answered it. */
   raw: Json;
   /**
    * What `record` is, for an entry that is stored sealed: `opened`, the whole record;
@@ -161,6 +162,12 @@ export interface AuditPage {
   nextCursor: string | undefined;
   /** The newest `seq` in the log (0 for an empty log). */
   head: number;
+  /**
+   * Set when the page has entries whose `content` is `not_asked`: one page asks for a bounded
+   * number of keys. As `cursor` it fetches a page that starts at the first of them, with the same
+   * filters, range and order. No released server sends it.
+   */
+  notAskedCursor: string | undefined;
 }
 
 /** One parsed JSON Lines object of an audit export, tagged with `type`. */
@@ -921,6 +928,15 @@ function exportParams(
 }
 
 /** `next_cursor` of a list answer; undefined when absent or null. */
+function auditPageOf(page: Json): AuditPage {
+  return {
+    entries: entriesOf(page),
+    nextCursor: nextCursorOf(page),
+    head: headOf(page),
+    notAskedCursor: strOrUndef(page.not_asked_cursor),
+  };
+}
+
 function nextCursorOf(b: Record<string, unknown>): string | undefined {
   return typeof b.next_cursor === "string" ? b.next_cursor : undefined;
 }
@@ -1387,7 +1403,7 @@ export class AdminClient {
     if (cursor !== undefined) query.cursor = cursor;
     const res = await this.http.get("/admin/audit", { query });
     const page = w.asObject(await w.jsonBody(res), "audit");
-    return { entries: entriesOf(page), nextCursor: nextCursorOf(page), head: headOf(page) };
+    return auditPageOf(page);
   }
 
   /**
@@ -1654,7 +1670,7 @@ export class AdminClient {
   async auditQuery(query: AuditQuery = {}): Promise<AuditPage> {
     const res = await this.http.get("/admin/audit", { query: auditParams(query) });
     const page = w.asObject(await w.jsonBody(res), "audit");
-    return { entries: entriesOf(page), nextCursor: nextCursorOf(page), head: headOf(page) };
+    return auditPageOf(page);
   }
 
   /**

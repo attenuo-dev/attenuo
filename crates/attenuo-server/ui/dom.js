@@ -198,6 +198,24 @@ export function contentNote(entry) {
     held ? null : ' Below is only what the log keeps in the clear. The names, the policies, the arguments and the limits are missing here, not empty.');
 }
 
+/** Seqs as text: the first three, and how many more. */
+function seqs(entries) {
+  const some = entries.slice(0, 3).map((e) => e.seq).join(', ');
+  return entries.length > 3 ? `${some} and ${entries.length - 3} more` : some;
+}
+
+/** Above a list of entries: why some of them show no names, each reason once; else null. */
+export function notHeldNote(entries) {
+  const by = new Map();
+  for (const e of entries.filter((x) => !holdsRecord(x))) {
+    const why = contentText(e);
+    by.set(why, [...(by.get(why) ?? []), e]);
+  }
+  if (!by.size) return null;
+  return h('div', { class: 'callout warn entries-not-held' },
+    [...by].map(([why, some]) => h('p', { class: 'small' }, h('strong', null, `Seq ${seqs(some)}: `), why)));
+}
+
 /** In place of a value that is sealed and was not opened, or that `entry` was written without. */
 export function sealedValue(entry) {
   const title = entry ? contentText(entry) : 'Sealed: this record was not opened';

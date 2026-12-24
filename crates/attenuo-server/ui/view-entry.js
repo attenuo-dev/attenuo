@@ -5,7 +5,7 @@
 
 import {
   h, append, replace, link, mono, short, time, recordPill, leaseStatePill, table,
-  empty, loading, kv, explainReason, jsonTree, holdsRecord, contentNote, sealedValue,
+  empty, loading, kv, explainReason, jsonTree, holdsRecord, contentNote, sealedValue, notHeldNote,
 } from './dom.js';
 import { api, qs, newestPrune, PRUNE_TOOL } from './api.js';
 import { loadPolicies } from './view-policy.js';
@@ -334,6 +334,7 @@ function timelinePanel(entry) {
       h('td', { class: 'wrap' }, holdsRecord(e) ? mono(`${e.record.server} / ${e.record.tool}`) : sealedValue(e)),
       h('td', null, mono(e.record.reason))));
     replace(box,
+      notHeldNote(page.entries),
       table(['Seq', 'Time', 'Kind', 'Decision', 'Agents', 'Server / tool', 'Reason'], rows, { short: true }),
       page.next_cursor !== null ? h('p', { class: 'small muted' }, `Showing the first ${TIMELINE_LIMIT}; the explorer has the rest.`) : null);
   }).catch((e) => replace(box, empty(`Could not load the chain: ${e.message}`)));

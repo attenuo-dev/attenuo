@@ -110,9 +110,11 @@ describe("AdminClient", () => {
         ),
         next_cursor: null,
         head: 6,
+        not_asked_cursor: "c6",
       }),
     );
     const page = await new AdminClient(URL_, "adm", { fetch }).auditQuery();
+    expect([page.nextCursor, page.notAskedCursor]).toEqual([undefined, "c6"]);
     expect(page.entries.map((e) => e.content)).toEqual(contents);
     expect(page.entries.map((e) => e.holdsRecord)).toEqual([
       true,

@@ -25,8 +25,11 @@
 //!   the keys that are in memory already. A request that is given up keeps its place until its
 //!   work ends.
 //!
-//! A view of one entry takes no place. It asks for the keys of that entry only, once, and for an
-//! index key when it looks for a reload of the policies ([`crate::opened::Opener`]).
+//! A view of one entry takes no place. It asks for the two keys of that entry
+//! ([`crate::opened::Opener`]), and then, to look for a reload of the policies, for the index keys
+//! of the chain that are not in memory, as a search does. Views that need the same key share one
+//! call, but each waits for it on a blocking thread of its own. No bound of this module counts
+//! those threads; with tenancy on, the admin share of a tenant does.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};

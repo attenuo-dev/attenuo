@@ -170,10 +170,12 @@ async def test_audit_page_with_sealed_entries(make: Any) -> None:
                 e["content"] = content
             if content not in (None, "opened"):
                 e["record"] = _HEADER
-        return httpx.Response(200, json={"entries": entries, "next_cursor": None, "head": 6})
+        page = {"entries": entries, "next_cursor": None, "head": 6, "not_asked_cursor": "c6"}
+        return httpx.Response(200, json=page)
 
     client, _ = make(handler)
     page = await call(client, "audit_query")
+    assert (page.next_cursor, page.not_asked_cursor) == (None, "c6")
     assert [e.content for e in page.entries] == contents
     assert "content" not in page.entries[0].raw
     assert [e.holds_record for e in page.entries] == [True, True, False, False, False, False]

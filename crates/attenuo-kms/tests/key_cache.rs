@@ -216,6 +216,37 @@ fn a_marked_key_is_asked_for_at_its_next_use() {
     assert!(f.get(&k).is_err());
 }
 
+/// A caller that knows the service is out gets what the cache holds within the bound, with no call:
+/// for this wrapped key only, and nothing after a withdrawal.
+#[test]
+fn a_held_key_is_given_through_an_outage_with_no_call() {
+    let f = Fixture::new();
+    let (k, never) = (f.key("acme", "dek-1"), f.key("acme", "dek-2"));
+    let error = || WrapError::new(WrapErrorKind::Timeout, "the call before");
+    let held = |k: &Key| {
+        let given = f.cache.held_through(error(), &f.kms, &k.wrapped, &k.ctx);
+        given.map_err(|e| e.kind())
+    };
+    f.ok(&k);
+    f.clock.advance(CACHE);
+    assert!(f.cache.is_current(&held(&k).unwrap()));
+    assert_eq!(held(&never).unwrap_err(), WrapErrorKind::Timeout);
+    // The same key under another wrapped form is not the one that was asked for.
+    assert_eq!(
+        held(&f.key("acme", "dek-1")).unwrap_err(),
+        WrapErrorKind::Timeout
+    );
+    f.clock.advance(BOUND - CACHE - SEC);
+    held(&k).unwrap();
+    f.clock.advance(SEC);
+    assert_eq!(held(&k).unwrap_err(), WrapErrorKind::Timeout);
+
+    f.ok(&k);
+    f.cache.withdraw("acme", WrapErrorKind::KeyDisabled);
+    assert_eq!(held(&k).unwrap_err(), WrapErrorKind::Timeout);
+    assert_eq!(f.kms.unwraps(), 2, "none but the two of `ok`");
+}
+
 #[test]
 fn a_hit_must_match_the_purpose() {
     let f = Fixture::new();

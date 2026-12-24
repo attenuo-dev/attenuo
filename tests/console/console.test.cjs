@@ -164,6 +164,13 @@ test('audit explorer and chain timeline: a sealed entry that was not opened says
       for (const [i, text] of why.entries()) {
         assert.match(await cells.nth(2 + i).locator('span[title]').getAttribute('title'), text, hash);
       }
+      // The reasons are text above the list too, each with the seqs it is of.
+      const notes = await c.page.locator('#main .entries-not-held p').allInnerTexts();
+      assert.equal(notes.length, why.length, hash);
+      for (const [i, text] of why.entries()) {
+        assert.ok(notes[i].startsWith(`Seq ${entry.seq + 2 + i}: `), notes[i]);
+        assert.match(notes[i], text);
+      }
       assert.ok(!(await c.page.locator('#main table').allInnerTexts()).join().includes('t1:'), 'no tag is shown as a name');
       await bothThemes(column === 5 ? 'audit-not-opened' : 'entry-timeline-not-opened');
     }

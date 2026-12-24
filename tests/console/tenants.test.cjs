@@ -1118,6 +1118,9 @@ test('a platform record that was not opened shows no tag as a name, and an opene
       assert.equal(cells[5], reason);
       assert.equal(cells[6], 'sealed');
     }
+    const notes = await p.page.locator('#platform-records-list .entries-not-held p').allInnerTexts();
+    assert.deepEqual(notes.map((t) => t.split(':')[0]), ['Seq 6', 'Seq 5', 'Seq 4', 'Seq 3']);
+    assert.match(notes[3], /did not ask for its key/);
     assert.equal((await p.page.locator('#platform-records-list').innerText()).includes('t1:'), false);
     assert.deepEqual(await problemsBut(p, [/401.*\/admin\/whoami/]), []);
     await signOut(p);

@@ -1846,7 +1846,7 @@ Range and order:
 | --- | --- |
 | absent | the record as the log stores it: the entry is not sealed |
 | `opened` | the record the entry holds, opened with the tenant's keys |
-| `key_unavailable` | the clear header: a key cannot be had now, because the key service does not answer or refuses the server. A later request may show the record |
+| `key_unavailable` | the clear header: a key cannot be had now, because the key service does not answer or refuses the server, or the server was given no keys for this log. A later request may show the record |
 | `key_withdrawn` | the clear header: the key service refuses the tenant's key, which was withdrawn, disabled or destroyed |
 | `not_opened` | the clear header: the entry does not open under the tenant's keys, its `entry_hash` does not fit it, or its one key is refused, or answered with something that is no key, though the tenant's others are not |
 | `not_asked` | the clear header: the server did not ask for the entry's key, because one answer asks for a bounded number of keys. `not_asked_cursor` says how to go on |

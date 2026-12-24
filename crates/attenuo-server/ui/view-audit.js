@@ -10,7 +10,7 @@
 
 import {
   h, append, replace, link, mono, short, time, recordPill, table, empty, loading,
-  explainReason, pill, isPlatformAccess, accessDetails, holdsRecord, sealedValue, sealedTool,
+  explainReason, pill, isPlatformAccess, accessDetails, holdsRecord, sealedValue, sealedTool, notHeldNote,
 } from './dom.js';
 import { api, download, qs, newestPrune } from './api.js';
 
@@ -278,7 +278,7 @@ export async function auditView(root, params) {
         : 'The audit log is empty. Decisions appear here once agents start calling tools.'));
       return;
     }
-    replace(tableBox, table(HEADERS, state.entries.map((e) => row(e, onChain, state.fresh.has(e.seq)))));
+    replace(tableBox, notHeldNote(state.entries), table(HEADERS, state.entries.map((e) => row(e, onChain, state.fresh.has(e.seq)))));
   }
 
   async function load(which) {

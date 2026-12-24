@@ -18,7 +18,7 @@
 
 import {
   h, append, replace, mono, short, kv, table, time, empty, loading, pill, decisionPill,
-  isPlatformAccess, accessDetails, holdsRecord, sealedValue, sealedTool,
+  isPlatformAccess, accessDetails, holdsRecord, sealedValue, sealedTool, notHeldNote,
 } from './dom.js';
 import {
   api, qs, writesAllowed, platformRole, platformRoleAllows, tenantsOf, tenantNameOk, showNotice,
@@ -241,7 +241,7 @@ async function loadRecords(box, key, current) {
     replace(box, empty(key ? 'No record of these tools among the newest.' : 'The platform chain holds no record yet.'));
     return;
   }
-  replace(box, table(['Seq', 'Time', 'Decision', 'Tool', 'Who', 'Reason', 'Access'], entries.map((e) => {
+  replace(box, notHeldNote(entries), table(['Seq', 'Time', 'Decision', 'Tool', 'Who', 'Reason', 'Access'], entries.map((e) => {
     const r = e.record;
     const held = holdsRecord(e);
     const access = held && isPlatformAccess(r);
