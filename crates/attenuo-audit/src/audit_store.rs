@@ -563,7 +563,8 @@ pub trait AuditRetention: Send + Sync {
     fn anchors_before(&self, before: u64, limit: usize) -> Result<Vec<StoredAnchor>, AuditError>;
 
     /// The anchors `[audit.sink]` has not delivered yet (`shipped_at` null), oldest first: the
-    /// server queues them again at start-up.
+    /// server queues them again at start-up, but for those of an imported section, which are
+    /// the source store's.
     ///
     /// # Errors
     ///

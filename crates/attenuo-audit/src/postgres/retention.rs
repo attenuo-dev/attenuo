@@ -801,8 +801,9 @@ impl PostgresAudit {
             }
             ctx.head_link()?;
             inner.check_handed_off(&mut ctx)?;
-            let pruned =
-                chain_engine::prune_commit(&mut ctx, &prepared, &signed, expect, &limits, &kid)?;
+            let pruned = chain_engine::prune_commit(
+                &mut ctx, &chain, &prepared, &signed, expect, &limits, &kid,
+            )?;
             ctx.flush()?;
             // A repeat only read: it rolls back.
             Ok(if pruned.wrote() {

@@ -477,6 +477,7 @@ impl SqliteAudit {
                 conn: &tx,
                 log: None,
             },
+            &ChainRef::default_chain(),
             bound,
             limits,
             scan,
@@ -616,6 +617,7 @@ impl SqliteAudit {
                     conn: &tx,
                     log: Some(self),
                 },
+                &chain,
                 &prepared,
                 &signed,
                 expect,
@@ -849,9 +851,10 @@ impl PlanScan for SqliteTx<'_> {
 
 /// The largest boundary the guards allow at or below `bound` ([`AuditRetention::prune_plan`]),
 /// read in `tx` on one chain's tables: the default chain's ([`SqliteTx`]) or a tenant's
-/// (`tenant_chain::TenantTx`).
+/// (`tenant_chain::TenantTx`), `chain` naming which.
 pub(super) fn plan_in<T: PruneTx + PlanScan>(
     tx: &mut T,
+    chain: &ChainRef,
     bound: PlanBound,
     limits: &PruneLimits,
     scan: i64,
@@ -868,7 +871,7 @@ pub(super) fn plan_in<T: PruneTx + PlanScan>(
     let in_progress = tx.deleting_anchor()?.is_some();
     let sink = limits.sink;
     let anchor_undelivered =
-        sink.is_some() && anchor.as_ref().is_some_and(|a| a.shipped_at.is_none());
+        sink.is_some() && anchor.as_ref().is_some_and(|a| chain.waits_for_delivery(a));
     let mut guards = PlanGuards {
         requested,
         before: before.map(fmt_utc),
