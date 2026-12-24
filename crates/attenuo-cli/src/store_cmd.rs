@@ -165,7 +165,8 @@ mod imp {
                 let options = ImportOptions::default()
                     .dry_run(dry_run)
                     .batch_rows(usize::try_from(batch_rows).unwrap_or(usize::MAX))
-                    .chain_keys(chain_keys);
+                    .chain_keys(chain_keys)
+                    .on_notice(|line| errln!("{line}"));
                 import(&from, &config(&pg), &keys, options, json)
             }
             StoreCmd::ActivateFormat { pg, reader_version } => {

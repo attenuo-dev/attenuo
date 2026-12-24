@@ -49,7 +49,7 @@ use time::OffsetDateTime;
 use crate::config::{ActorTrustConfig, SubjectToAgent};
 use crate::error::ApiError;
 use crate::idp::jwks::{JwksCache, JwksError};
-use crate::idp::numeric_date;
+use crate::idp::{numeric_date, optional_numeric_date, NotANumericDate};
 
 /// RFC 8693 §3 token type the `actor_token_type` must name.
 pub(crate) const ACTOR_TOKEN_TYPE: &str = attenuo_token::JWT_TOKEN_TYPE_URN;
@@ -619,7 +619,9 @@ fn check_claims(
         return Err(ActorTokenError::Expired);
     }
     for name in ["nbf", "iat"] {
-        if numeric_date(claims, name).is_some_and(|t| t > now.saturating_add(skew)) {
+        let at = optional_numeric_date(claims, name)
+            .map_err(|NotANumericDate| ActorTokenError::MissingClaim(name))?;
+        if at.is_some_and(|t| t > now.saturating_add(skew)) {
             return Err(ActorTokenError::NotYetValid);
         }
     }
@@ -1009,6 +1011,24 @@ mod tests {
         assert_eq!(code(check(&[], Some("sub"))), "actor_token_missing_claim");
         // Within the skew is still fine.
         assert!(check(&[("exp", 999_970.into())], None).is_ok());
+        // `nbf` and `iat` are optional. One that is present must be a number.
+        for name in ["nbf", "iat"] {
+            for bad in crate::idp::not_numeric_dates() {
+                assert_eq!(
+                    check(&[(name, bad.clone())], None),
+                    Err(ActorTokenError::MissingClaim(name)),
+                    "{name} {bad}"
+                );
+            }
+            assert!(check(&[], Some(name)).is_ok(), "{name}");
+            assert!(check(&[(name, 999_000.into())], None).is_ok(), "{name}");
+            assert!(check(&[(name, 1_000_060.into())], None).is_ok(), "{name}");
+            assert_eq!(
+                code(check(&[(name, 1_000_061.into())], None)),
+                "actor_token_not_yet_valid",
+                "{name}"
+            );
+        }
     }
 
     #[test]

@@ -816,3 +816,72 @@ fn nothing_is_left_under_way() {
         f.ok(k);
     }
 }
+
+/// A use that waits for the call another made for the same row as one that may be damaged takes
+/// its refusal for a withdrawal, as it would its own call's.
+#[test]
+fn a_use_that_waited_for_a_refused_row_withdraws() {
+    for confirms in [false, true] {
+        let f = Fixture::new();
+        let (k, other) = (f.key("acme", "dek-1"), f.key("acme", "dek-2"));
+        f.ok(&other);
+        std::thread::scope(|s| {
+            let go = f.kms.hold();
+            let reads = s.spawn(|| f.cache.unwrap_row(&f.kms, &k.wrapped, &k.ctx, soon()));
+            f.wait_until_under_way(1);
+            let uses = s.spawn(|| match confirms {
+                true => f.cache.confirm(&f.kms, &k.wrapped, &k.ctx, soon()),
+                false => f.get(&k),
+            });
+            f.wait_until_under_way(2);
+            go.send(Then::Fail(WrapErrorKind::KeyDisabled)).unwrap();
+            for t in [reads, uses] {
+                let e = t.join().unwrap().unwrap_err();
+                assert_eq!(e.kind(), WrapErrorKind::KeyDisabled);
+            }
+        });
+        assert_eq!(f.cache.cached_keys("acme"), 0, "{confirms}");
+    }
+}
+
+/// A request that finds another's call for a key that is only asked about, and not kept, asks for
+/// the key itself.
+#[test]
+fn a_use_that_waited_for_a_key_that_is_not_kept_asks_itself() {
+    let f = Fixture::new();
+    let k = f.key("acme", "dek-1");
+    std::thread::scope(|s| {
+        let go = f.kms.hold();
+        let asks = s.spawn(|| f.cache.unwrap_anew(&f.kms, &k.wrapped, &k.ctx, soon()));
+        f.wait_until_under_way(1);
+        let uses = s.spawn(|| f.ok(&k));
+        f.wait_until_under_way(2);
+        go.send(Then::Answer).unwrap();
+        assert!(!f.cache.is_current(&asks.join().unwrap().unwrap()));
+        assert!(f.cache.is_current(&uses.join().unwrap()));
+    });
+    assert_eq!(f.kms.calls(), 2);
+}
+
+/// Requests that begin together have deadlines that lie a moment apart. The one whose time is over
+/// first begins no other call to a backend that does not come back.
+#[test]
+fn a_request_whose_time_ends_just_before_the_calls_own_pauses_the_tenant() {
+    let f = Fixture::new();
+    let (k, other) = (f.key("acme", "dek-1"), f.key("acme", "dek-2"));
+    let first = Instant::now() + Duration::from_millis(100);
+    let of_the_call = first + Duration::from_millis(100);
+    std::thread::scope(|s| {
+        let go = f.kms.hold();
+        let leader = s.spawn(|| f.get_by(&k, of_the_call));
+        f.kms.wait_for_calls(1);
+        let e = f.get_by(&k, first).unwrap_err();
+        assert_eq!(e.kind(), WrapErrorKind::Timeout);
+        assert_eq!(f.get(&other).unwrap_err().kind(), WrapErrorKind::Timeout);
+        assert_eq!(f.kms.calls(), 1);
+        // A good answer that comes all the same ends the pause.
+        go.send(Then::Answer).unwrap();
+        leader.join().unwrap().unwrap();
+        f.ok(&other);
+    });
+}

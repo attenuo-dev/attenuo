@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use attenuo_server::config::AgentConfig;
 
 pub mod console_idp;
+#[path = "../../../attenuo-audit/tests/common/hang_watchdog.rs"]
+pub mod hang_watchdog;
 pub mod sealed;
 pub mod second_issuer;
 pub mod signed_chain;

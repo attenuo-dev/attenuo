@@ -53,6 +53,7 @@ use super::{fmt_time, get, limit, parse_time, End, PostgresLeaseStore, Tx, Write
 use crate::approval::LeaseCnf;
 use crate::budget::USAGE_KINDS;
 use crate::error::AuditError;
+use crate::hmac_keys;
 use crate::lease::{
     ancestors_of, breadth_first, classify, prune_pass, revoked_ancestor, session_prunable,
     IssuedLease, LeasePrune, LeasePruneState, LeaseRow, LeaseSelector, LeaseStatus, LeaseSubtree,
@@ -62,9 +63,7 @@ use crate::sealed_rows::{
     open_rows, open_subjects, revoke_until_stable, wanted, with_user, Ready, Reason, StoredLease,
     StoredReason, StoredReasons, UserWrite, Wanted,
 };
-use crate::spans::{
-    distinct_hashes, evictions, message_room, SpanHit, MAX_SEQS_PER_PROBE, MAX_SPANS_PER_RUN,
-};
+use crate::spans::{evictions, message_room, SpanHit, MAX_SEQS_PER_PROBE, MAX_SPANS_PER_RUN};
 use crate::sqlite::SpanCountMismatch;
 use crate::store::{LeaseRegistryIn, LeaseTreeIn, RunStateIn};
 use crate::value_seal::{LeaseUser, LeaseUserCells, ValueWriter};
@@ -1176,7 +1175,7 @@ impl PostgresLeaseStore {
         let t = tenant.as_str();
         let seq = i64::try_from(seq)
             .map_err(|_| AuditError::Storage(format!("span seq {seq} out of range")))?;
-        let mut hashes = distinct_hashes(&self.span_key, spans);
+        let mut hashes = hmac_keys::spans(spans, || w.hmac_keys())?;
         hashes.truncate(MAX_SPANS_PER_RUN);
         let hashes: Vec<Vec<u8>> = hashes.iter().map(|h| h.to_vec()).collect();
         w.run(tenant, |tx| {
@@ -1286,7 +1285,7 @@ impl PostgresLeaseStore {
         let t = tenant.as_str();
         let seq = i64::try_from(seq)
             .map_err(|_| AuditError::Storage(format!("span seq {seq} out of range")))?;
-        let hashes = distinct_hashes(&self.span_key, spans);
+        let hashes = hmac_keys::spans(spans, || w.hmac_keys())?;
         w.run(tenant, |tx| {
             // The run's root row, as every write to the run takes it.
             if tx
@@ -1769,10 +1768,8 @@ impl RunStateIn for PostgresLeaseStore {
         probes: &[Fingerprint],
     ) -> Result<Vec<SpanHit>, AuditError> {
         let t = tenant.as_str();
-        let hashes: Vec<Vec<u8>> = probes
-            .iter()
-            .map(|f| self.span_key.hash(f).to_vec())
-            .collect();
+        let hashes = hmac_keys::probes(probes, || self.hmac_keys())?;
+        let hashes: Vec<Vec<u8>> = hashes.iter().map(|h| h.to_vec()).collect();
         let per = limit(MAX_SEQS_PER_PROBE);
         self.tenant_fenced_snapshot(tenant, |tx| {
             tx.query(

@@ -3,6 +3,7 @@
 //! record of each lease, checkpoints before a seq, the signing keys and a key rotation, the
 //! flush at shutdown, the verify before an automatic prune, and the anchors a sink delivers.
 
+use attenuo_audit::record_seal::PageEntry;
 use attenuo_audit::{RecordFilter, TenantAuditStore};
 use attenuo_core::{Decision, DelegationChain, LeaseId, RecordKind};
 use time::Duration;
@@ -90,6 +91,8 @@ pub fn filtered_and_indexed_reads(f: &dyn Factory) {
         assert_eq!(got.map(|g| g.seq), Some(seq), "{name}");
         // An entry in the clear gives its record as it is, and needs no key.
         assert_eq!(log.open_entry(&e).unwrap(), e.record, "{name}");
+        let page = log.open_page(std::slice::from_ref(&e), None).unwrap();
+        assert!(matches!(page[..], [PageEntry::Clear]), "{name}");
     }
     assert!(!log.seals_records(), "{name}: the log was given no keys");
     assert_eq!(

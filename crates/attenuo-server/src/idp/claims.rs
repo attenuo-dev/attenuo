@@ -12,7 +12,7 @@ use attenuo_core::OriginatingUser;
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
 
-use super::{numeric_date, IntakeError, VerifiedAssertion};
+use super::{numeric_date, optional_numeric_date, IntakeError, NotANumericDate, VerifiedAssertion};
 
 /// Name of the derived attribute that says whether the user authenticated with more than one
 /// factor.
@@ -26,16 +26,23 @@ pub(crate) const MFA_AMR_VALUES: &[&str] = &["mfa", "otp", "hwk", "swk"];
 /// Build the originating user from a verified credential.
 ///
 /// - `subject` = `sub`, `issuer` = `iss`;
-/// - `authenticated_at` = `auth_time` if present, else `iat`;
+/// - `authenticated_at` = `auth_time` if present, else `iat`. An `auth_time` that is present and
+///   is not a time this server can represent is refused, never replaced by `iat`;
 /// - `attributes` = every claim named in the IdP's `attribute_claims` that is present and not
 ///   null, copied verbatim, plus `mfa: bool` from `amr` ([`MFA_AMR_VALUES`]). The derived `mfa`
 ///   overrides a claim of the same name.
 pub(crate) fn originating_user(v: &VerifiedAssertion) -> Result<OriginatingUser, IntakeError> {
-    let at = numeric_date(&v.claims, "auth_time")
-        .or_else(|| numeric_date(&v.claims, "iat"))
-        .ok_or(IntakeError::MissingClaim("iat"))?;
+    let auth_time = optional_numeric_date(&v.claims, "auth_time")
+        .map_err(|NotANumericDate| IntakeError::MissingClaim("auth_time"))?;
+    let (name, at) = match auth_time {
+        Some(at) => ("auth_time", at),
+        None => (
+            "iat",
+            numeric_date(&v.claims, "iat").ok_or(IntakeError::MissingClaim("iat"))?,
+        ),
+    };
     let authenticated_at =
-        OffsetDateTime::from_unix_timestamp(at).map_err(|_| IntakeError::MissingClaim("iat"))?;
+        OffsetDateTime::from_unix_timestamp(at).map_err(|_| IntakeError::MissingClaim(name))?;
     let mut attributes: BTreeMap<String, Value> = v
         .attribute_claims
         .iter()
@@ -220,6 +227,31 @@ mod tests {
         assert_eq!(u.attributes["groups"], json!(["dev"]));
         assert_eq!(u.attributes[MFA_ATTRIBUTE], json!(true));
         assert!(!u.attributes.contains_key("phone"));
+    }
+
+    /// `iat` stands in for an `auth_time` that is absent, never for one that is no time.
+    #[test]
+    fn an_auth_time_that_is_not_a_number_is_refused() {
+        let user = |auth_time: Option<Value>| {
+            let mut c = json!({"iat": 2000});
+            if let Some(v) = auth_time {
+                c["auth_time"] = v;
+            }
+            originating_user(&assertion(c)).map(|u| u.authenticated_at.unix_timestamp())
+        };
+        let mut bad = crate::idp::not_numeric_dates();
+        // Fits an i64, but is no year this server can represent.
+        bad.push(json!(i64::MAX));
+        for v in bad {
+            assert_eq!(
+                user(Some(v.clone())),
+                Err(IntakeError::MissingClaim("auth_time")),
+                "{v}"
+            );
+        }
+        assert_eq!(user(None), Ok(2000));
+        assert_eq!(user(Some(json!(1000))), Ok(1000));
+        assert_eq!(user(Some(json!(1000.9))), Ok(1000));
     }
 
     #[test]

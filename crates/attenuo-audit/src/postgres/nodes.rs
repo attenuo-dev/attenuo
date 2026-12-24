@@ -457,7 +457,7 @@ pub(super) fn verified_ceilings(
         concat!(
             "SELECT ",
             ceiling_columns!(),
-            " FROM audit_key_ceilings WHERE chain IS NULL ORDER BY kid, signer_kid LIMIT $1"
+            " FROM audit_key_ceilings WHERE chain IS NULL ORDER BY kid, signer_kid, ceiling DESC LIMIT $1"
         ),
         &[&CEILING_ROWS_MAX],
     )?;
@@ -510,7 +510,7 @@ pub(super) fn drops(
             "SELECT ",
             ceiling_columns!(),
             ", (extract(epoch FROM recorded_at) * 1000000)::bigint \
-             FROM audit_key_ceilings WHERE chain IS NULL ORDER BY kid, signer_kid LIMIT $1"
+             FROM audit_key_ceilings WHERE chain IS NULL ORDER BY kid, signer_kid, ceiling DESC LIMIT $1"
         ),
         &[&CEILING_ROWS_MAX],
     )?;
@@ -681,7 +681,7 @@ impl ClusterStore {
             .map_err(|_| AuditError::Storage("could not generate a node nonce".into()))?;
         let mut config = config.clone();
         config.pool_size = config.pool_size.clamp(1, 2);
-        let store = PostgresLeaseStore::open(&config, fence)?;
+        let store = PostgresLeaseStore::open_for_key_rows(&config, fence)?;
         let budget_keys = store.cached_budget_keys().map(str::to_owned);
         Ok(Self {
             store,
@@ -989,8 +989,8 @@ impl ClusterStore {
                 concat!(
                     "SELECT ",
                     ceiling_columns!(),
-                    " FROM audit_key_ceilings WHERE chain IS NULL ORDER BY kid, signer_kid \
-                     LIMIT $1"
+                    " FROM audit_key_ceilings WHERE chain IS NULL ORDER BY kid, signer_kid, \
+                     ceiling DESC LIMIT $1"
                 ),
                 &[&CEILING_ROWS_MAX],
             )?
@@ -1031,14 +1031,15 @@ impl ClusterStore {
     }
 
     /// Store `ceiling` for the dropped key `kid` (raw public key `public_key`), signed by
-    /// `signer`, unless a row of that key and signer is there already. A fenced write: only
-    /// the leader stores a ceiling.
+    /// `signer`, unless a row of that key and signer is there already. One above 0 is stored
+    /// beside a row of 0, which only says when the key was dropped. A fenced write: only the
+    /// leader stores a ceiling.
     ///
     /// # Errors
     ///
     /// [`AuditError::LeaderFenced`] when the node does not lead; a signer that gave no
-    /// signature; [`AuditError::Storage`] for a row of that key and signer there already that
-    /// the signer did not make; a store fault.
+    /// signature; [`AuditError::Storage`] for a row that has its place, that the signer did not
+    /// make and that has none beside it that verifies; a store fault.
     pub fn record_key_ceiling(
         &self,
         kid: &str,
@@ -1239,10 +1240,15 @@ pub(super) fn signed_ceiling(
     Ok(row)
 }
 
-/// Insert `row` on `tx` unless a row of that chain, key and signer is there already. A row
-/// there already must be one that signer made (`signer_public_key`): one whose signature does
-/// not verify under it as a row of that chain, or that names another public key, was put there
-/// by someone else (a database credential), and is an error naming the key and the signer
+/// Insert `row` on `tx` unless a row of that chain, key and signer is there already. On the
+/// default chain a row of 0 bounds nothing ([`verified_ceilings`]), so a row above 0 is stored
+/// beside it, and a 0 is not stored beside one above 0.
+///
+/// Only a row that signer made (`signer_public_key`) answers. One whose signature does not
+/// verify under it as a row of that chain, or that names another public key, was put there by
+/// someone else (a database credential) or capped by the guard. Readers pass such a row over,
+/// and so does this: it is logged. When it has the place of `row`, a 0 that verifies answers;
+/// with none that is an error naming the key, the signer and the ceiling of the row to delete
 /// (finding B4).
 pub(super) fn insert_ceiling(
     tx: &mut Tx<'_>,
@@ -1250,11 +1256,43 @@ pub(super) fn insert_ceiling(
     signer_public_key: &[u8],
 ) -> Result<CeilingWrite, AuditError> {
     let c = big(row.ceiling, "ceiling")?;
+    let there = rows_there(tx, row, signer_public_key)?;
+    for planted in &there.planted {
+        tracing::warn!(
+            key = %row.kid,
+            signer = %row.signer_kid,
+            ceiling = planted.ceiling,
+            "audit_key_ceilings holds a row of this key and signer that does not verify under \
+             that signer (inserted outside attenuo, or capped at the head of the audit log): it \
+             counts for nothing. Delete the row with this ceiling, and no other row of the key"
+        );
+    }
+    if let Some(found) = there.signed {
+        if answers(&found, row) {
+            return Ok(CeilingWrite::Present(found));
+        }
+        // The guard would cap the row at a lower head, and a capped row never verifies.
+        let head: i64 = get(
+            &tx.query_one("SELECT head_seq FROM audit_head_row()", &[])?,
+            0,
+        )?;
+        if c > head {
+            tracing::warn!(
+                key = %row.kid,
+                wanted = row.ceiling,
+                head,
+                "the audit log ends below what this dropped key signed: its ceiling is not \
+                 stored, and the 0 of its earlier drop stays"
+            );
+            return Ok(CeilingWrite::Present(found));
+        }
+    }
     let inserted = tx.query_opt(
         "INSERT INTO audit_key_ceilings \
          (kid, signer_kid, public_key, ceiling, signature, recorded_at, chain) \
          VALUES ($1, $2, $3, $4, $5, now(), $6) \
-         ON CONFLICT ((COALESCE(chain, '')), kid, signer_kid) DO NOTHING RETURNING ceiling",
+         ON CONFLICT ((COALESCE(chain, '')), kid, signer_kid, (chain IS NULL AND ceiling = 0)) \
+         DO NOTHING RETURNING ceiling",
         &[
             &row.kid,
             &row.signer_kid,
@@ -1269,30 +1307,79 @@ pub(super) fn insert_ceiling(
             u64::try_from(get::<i64>(&r, 0)?).unwrap_or(0),
         ));
     }
-    let found = tx.query_one(
+    // A row has the place: a planted one, or one stored since the read above.
+    let there = rows_there(tx, row, signer_public_key)?;
+    if let Some(found) = there.signed {
+        // Also a 0 beside a planted row: the key is trusted for less, and the reload goes on.
+        return Ok(CeilingWrite::Present(found));
+    }
+    let planted: Vec<String> = there
+        .planted
+        .iter()
+        .map(|r| r.ceiling.to_string())
+        .collect();
+    Err(AuditError::Storage(format!(
+        "audit_key_ceilings holds a row for key {} signed by {} that does not verify under that \
+         signer (inserted outside attenuo, or capped at the head of the audit log): the ceiling \
+         was not stored. Delete the row with the ceiling {}, and no other row of the key, \
+         then reload the keys again",
+        row.kid,
+        row.signer_kid,
+        planted.join(" and ")
+    )))
+}
+
+/// Whether `found`, a row that verifies, stands for `row` of the same chain, key and signer:
+/// all but a 0 of the default chain, which leaves room for a ceiling above it.
+fn answers(found: &KeyCeiling, row: &KeyCeiling) -> bool {
+    found.ceiling > 0 || row.ceiling == 0 || row.chain.is_some()
+}
+
+/// The rows of one chain, key and signer.
+struct RowsThere {
+    /// Of those that signer made, the highest: one of 0 only when it is alone.
+    signed: Option<KeyCeiling>,
+    /// Those it did not make.
+    planted: Vec<KeyCeiling>,
+}
+
+/// The rows of the chain, key and signer of `row`: two at most, by the unique index.
+fn rows_there(
+    tx: &mut Tx<'_>,
+    row: &KeyCeiling,
+    signer_public_key: &[u8],
+) -> Result<RowsThere, AuditError> {
+    let rows = tx.query(
         concat!(
             "SELECT ",
             ceiling_columns!(),
             " FROM audit_key_ceilings WHERE COALESCE(chain, '') = COALESCE($3, '') \
-             AND kid = $1 AND signer_kid = $2"
+             AND kid = $1 AND signer_kid = $2 ORDER BY ceiling DESC"
         ),
         &[&row.kid, &row.signer_kid, &row.chain],
     )?;
-    let found = ceiling_of(&found)?;
-    let (context, payload) = found.signed_bytes();
-    let signed = found.chain == row.chain
-        && found.public_key == row.public_key
-        && attenuo_token::verify_detached(signer_public_key, context, &payload, &found.signature);
-    if !signed {
-        return Err(AuditError::Storage(format!(
-            "audit_key_ceilings holds a row for key {} signed by {} that does not verify \
-             under that signer (one this leader did not write, as a row planted with a \
-             database credential): the ceiling was not stored. Delete that row, then reload \
-             the keys again",
-            found.kid, found.signer_kid
-        )));
+    let mut there = RowsThere {
+        signed: None,
+        planted: Vec::new(),
+    };
+    for r in &rows {
+        let found = ceiling_of(r)?;
+        let (context, payload) = found.signed_bytes();
+        let signed = found.chain == row.chain
+            && found.public_key == row.public_key
+            && attenuo_token::verify_detached(
+                signer_public_key,
+                context,
+                &payload,
+                &found.signature,
+            );
+        if !signed {
+            there.planted.push(found);
+        } else if there.signed.is_none() {
+            there.signed = Some(found);
+        }
     }
-    Ok(CeilingWrite::Present(found))
+    Ok(there)
 }
 
 #[cfg(test)]

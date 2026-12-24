@@ -249,3 +249,85 @@ fn the_cross_checks_take_the_default_chain_only() {
     assert!(cross_check(&export, &[], &keys(&iss)).ok);
     assert!(cross_check_anchors(&export, &[], &keys(&iss)).ok);
 }
+
+/// What a chain owes: the `through_seq` of its anchors; the seq and the tenant of its checkpoint.
+type Owed = (Vec<u64>, Option<(u64, Option<String>)>);
+
+/// What a SQLite log holds for the sink: the newest checkpoint of each chain that verifies,
+/// each time it is asked (no delivery of one is recorded), and each anchor that verifies. The
+/// default chain is judged under the keys given, a tenant's under its own.
+#[test]
+fn a_sqlite_log_answers_the_newest_checkpoint_of_each_chain() {
+    use attenuo_audit::{
+        AuditChainsIn, AuditRetention, ChainOptions, CheckpointTrust, PruneLimits, PRUNE_TOOL,
+    };
+    use attenuo_core::{RecordKind, TenantId, ToolCall};
+    let (iss, own) = (issuer(), issuer());
+    let default = TenantId::default_tenant();
+    let [acme, beta] = ["acme", "beta"].map(|n| TenantId::parse(n).unwrap());
+    let a = log(&iss, 0, 7);
+    a.chains_require_own_keys();
+    a.chain_set_signer(&acme, Some(own.detached_signer()))
+        .unwrap();
+    let plain = ChainOptions {
+        slack: false,
+        synced: false,
+    };
+    let now = time::OffsetDateTime::now_utc();
+    // More of them than one page of the read holds.
+    for i in 0..70 {
+        a.chain_append(&acme, record(i), plain).unwrap();
+        a.chain_checkpoint_signed(&acme, now).unwrap();
+    }
+    let asked = [default, acme.clone(), beta];
+    let read = |keys: &CheckpointKeys| -> Vec<Owed> {
+        let owed = a.chains_owed(&asked, keys).unwrap();
+        owed.into_iter()
+            .map(|o| {
+                let o = o.unwrap();
+                let anchors = o.anchors.iter().map(|a| a.anchor.through_seq);
+                let checkpoint = o.checkpoint.map(|cp| (cp.seq, cp.tenant));
+                (anchors.collect(), checkpoint)
+            })
+            .collect()
+    };
+    let of_acme = |seq| (vec![], Some((seq, Some("acme".to_owned()))));
+    let want = [(vec![], Some((6, None))), of_acme(70), (vec![], None)];
+    assert_eq!(read(&keys(&iss)), want);
+    assert_eq!(read(&keys(&iss)), want);
+    let pruned = |arguments: &Value| {
+        let call = ToolCall::new("attenuo", PRUNE_TOOL, arguments.clone());
+        let mut record = record(0).with_kind(RecordKind::Admin);
+        record.arguments_digest = call.arguments_digest();
+        record.tool = call.tool;
+        record.server = "attenuo".into();
+        record
+    };
+    let limits = PruneLimits {
+        min_age: Duration::ZERO,
+        sink: None,
+        now,
+    };
+    a.prune_through_expecting(4, None, &Default::default(), &limits, &pruned)
+        .unwrap();
+    a.settle_checkpoints().unwrap();
+    assert_eq!(read(&keys(&iss))[0], (vec![4], Some((8, None))));
+    // Keys that signed none of its rows: the default chain has nothing to ship.
+    let stranger = read(&keys(&issuer()));
+    assert_eq!(stranger[0], (vec![], None));
+    assert_eq!(stranger[1], want[1]);
+    // The tenant's newest one that verifies lies 66 rows back.
+    a.with_connection(|c| {
+        c.execute_batch(
+            "DROP TRIGGER tenant_checkpoints_no_update; \
+             UPDATE tenant_checkpoints SET signature = 'x' WHERE seq > 4",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(read(&keys(&iss))[1], of_acme(4));
+    a.chain_set_signer(&acme, None).unwrap();
+    a.chain_apply_trust(&acme, CheckpointTrust::default())
+        .unwrap();
+    assert_eq!(read(&keys(&iss))[1], (vec![], None));
+}

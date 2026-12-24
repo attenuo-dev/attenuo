@@ -372,11 +372,7 @@ async fn reload_policies(
             let spec = loaded.spec;
             let (engine, config) = crate::tenancy::files::with_checked(loaded.files, || {
                 let c = crate::tenancy::runtime::tenant_config(t.platform(), &spec)?;
-                let bounds = PolicyBounds {
-                    max_bytes: Some(spec.caps.max_policy_bytes),
-                    guard,
-                    reserve_platform_ids: true,
-                };
+                let bounds = PolicyBounds::of_caps(&spec.caps, guard);
                 let inputs = crate::state::PolicyInputs::read(&c, i.as_str(), &bounds)?;
                 inputs.build().map(|(engine, _)| (engine, c))
             })

@@ -28,6 +28,7 @@ use crate::budget::{
     USAGE_KINDS,
 };
 use crate::error::AuditError;
+use crate::hmac_keys::{self, HmacKeys, HmacSlot, SealedKeys, HMAC_KEYS};
 use crate::lease::{
     ancestors_of, breadth_first, classify, prune_pass, run_state_prunable, session_prunable,
     IssuedLease, LeasePrune, LeasePruneState, LeaseRow, LeaseSelector, LeaseStatus, LeaseSubtree,
@@ -42,8 +43,7 @@ use crate::sealed_rows::{
     StoreSealing, StoredLease, StoredReason, StoredReasons, TenantValues, UserWrite, Wanted,
 };
 use crate::spans::{
-    distinct_hashes, evictions, message_room, SpanHit, SpanKey, MAX_SEQS_PER_PROBE,
-    MAX_SPANS_PER_RUN,
+    evictions, message_room, SpanHit, SpanKey, MAX_SEQS_PER_PROBE, MAX_SPANS_PER_RUN,
 };
 use crate::store::{
     ApprovalStoreIn, LeaseRegistryIn, LeaseTreeIn, RunLimitsIn, RunStateIn, StoreRetention,
@@ -73,12 +73,9 @@ pub struct SqliteLeaseStore {
     /// Held across every write (see [`WriteGate`]); shared with a [`SqliteAudit`](super::SqliteAudit) on the same
     /// file.
     pub(super) gate: WriteGate,
-    /// The key `calls_per` values are hashed under (`budget_meta`, ADR-0010).
-    pub(super) value_key: ValueKey,
-    /// The key span-index fingerprints are hashed under (`budget_meta`, ADR-0009 phase 2).
-    span_key: SpanKey,
-    /// The key per-user window users are digested under (`budget_meta`, run limits phase 3).
-    pub(super) user_key: UserKey,
+    /// The keys run-limit values, span fingerprints and window users are digested under
+    /// (`budget_meta`). Asked for with no lock of the store held.
+    pub(super) hmac: Arc<HmacSlot>,
     /// The `rowid` of the last `lease_sessions` row a `prune_sessions` pass looked at; 0 to
     /// start from the first.
     session_cursor: Mutex<HashMap<String, i64>>,
@@ -135,6 +132,26 @@ pub struct SqliteLeaseStore {
     /// ([`hold_until_closed`](Self::hold_until_closed)). Declared last: dropped after the
     /// connection is closed.
     held: Option<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+/// The keys of `budget_meta`, clear or, when `sealed` allows it, sealed.
+fn hmac_slot(conn: &Connection, sealed: SealedKeys) -> Result<HmacSlot, AuditError> {
+    let mut rows = BTreeMap::new();
+    for name in HMAC_KEYS {
+        let sql = format!("SELECT value FROM budget_meta WHERE key = '{name}'");
+        rows.insert(name.to_owned(), conn.query_row(&sql, [], |r| r.get(0))?);
+    }
+    HmacSlot::read(&rows, sealed, |rows| {
+        let key = |name: &str, what: &str| {
+            hex::decode(&rows[name])
+                .map_err(|e| AuditError::Storage(format!("{what} is not hex: {e}")))
+        };
+        Ok(HmacKeys {
+            value: ValueKey::new(&key("value_key", "budget value key")?),
+            span: SpanKey::new(&key("span_key", "span key")?),
+            user: UserKey::new(&key("user_key", "user window key")?),
+        })
+    })
 }
 
 /// A test hook run inside `add_spans`'s redo transaction, on its connection.
@@ -194,11 +211,53 @@ impl SqliteLeaseStore {
     ///
     /// [`AuditError::Database`] when the file cannot be opened or the schema cannot be created or
     /// upgraded, and [`AuditError::Storage`] when the file cannot be switched to WAL mode or a
-    /// stored budget or span key is not hex.
+    /// stored budget or span key is not hex; [`AuditError::Sealing`] when those keys are sealed
+    /// under a customer-held key (see [`open_sealed`](Self::open_sealed)).
     pub fn open_with(path: impl AsRef<Path>, durability: Durability) -> Result<Self, AuditError> {
-        let conn = open_connection(path.as_ref(), durability)?;
+        Self::open_as(path.as_ref(), durability, SealedKeys::Refused)
+    }
+
+    /// [`open_with`](Self::open_with) for a store with customer-held keys: the values of the
+    /// tenants `sealing` has a sealer for are written sealed, and the run-limit keys, when they
+    /// are stored sealed, are opened with it at the first operation that needs one. Opening the
+    /// store calls no key service.
+    ///
+    /// # Errors
+    ///
+    /// As [`open_with`](Self::open_with).
+    pub fn open_sealed(
+        path: impl AsRef<Path>,
+        durability: Durability,
+        sealing: Arc<dyn crate::value_seal::ValueSealing>,
+    ) -> Result<Self, AuditError> {
+        let mut store = Self::open_for_key_rows(path, durability)?;
+        store.sealing = StoreSealing::new(sealing);
+        Ok(store)
+    }
+
+    /// [`open_with`](Self::open_with) for the key rows only ([`KeyRowsIn`](crate::KeyRowsIn)):
+    /// a sealing reads its keys through a handle like this one, before any store can be given
+    /// it. On a store whose run-limit keys are sealed every operation that needs one fails with
+    /// [`AuditError::Sealing`].
+    ///
+    /// # Errors
+    ///
+    /// As [`open_with`](Self::open_with).
+    pub fn open_for_key_rows(
+        path: impl AsRef<Path>,
+        durability: Durability,
+    ) -> Result<Self, AuditError> {
+        Self::open_as(path.as_ref(), durability, SealedKeys::Kept)
+    }
+
+    fn open_as(
+        path: &Path,
+        durability: Durability,
+        sealed: SealedKeys,
+    ) -> Result<Self, AuditError> {
+        let conn = open_connection(path, durability)?;
         let file = file_of(&conn);
-        let mut store = Self::from_connection(conn)?;
+        let mut store = Self::on_connection(conn, sealed)?;
         store.durability = Some(durability);
         store.file = file;
         Ok(store)
@@ -226,33 +285,18 @@ impl SqliteLeaseStore {
     /// version refuses to adopt, its `min_reader_version` is above what this build reads, or a
     /// stored budget or span key is not hex;
     /// [`AuditError::Database`] when the schema cannot be read or written on `conn` (a read-only
-    /// or foreign database, for example).
-    pub fn from_connection(mut conn: Connection) -> Result<Self, AuditError> {
+    /// or foreign database, for example); [`AuditError::Sealing`] when those keys are sealed
+    /// under a customer-held key (see [`open_sealed`](Self::open_sealed)).
+    pub fn from_connection(conn: Connection) -> Result<Self, AuditError> {
+        Self::on_connection(conn, SealedKeys::Refused)
+    }
+
+    fn on_connection(mut conn: Connection, sealed: SealedKeys) -> Result<Self, AuditError> {
         let schema = migrate(&mut conn)?;
         // A file that may hold records of a format this build does not read is not opened,
         // by the lease store either.
         super::migrations::check_reader_version(&conn, super::reader_of(&conn))?;
-        let key: String = conn.query_row(
-            "SELECT value FROM budget_meta WHERE key = 'value_key'",
-            [],
-            |r| r.get(0),
-        )?;
-        let key = hex::decode(&key)
-            .map_err(|e| AuditError::Storage(format!("budget value key is not hex: {e}")))?;
-        let span_key: String = conn.query_row(
-            "SELECT value FROM budget_meta WHERE key = 'span_key'",
-            [],
-            |r| r.get(0),
-        )?;
-        let span_key = hex::decode(&span_key)
-            .map_err(|e| AuditError::Storage(format!("span key is not hex: {e}")))?;
-        let user_key: String = conn.query_row(
-            "SELECT value FROM budget_meta WHERE key = 'user_key'",
-            [],
-            |r| r.get(0),
-        )?;
-        let user_key = hex::decode(&user_key)
-            .map_err(|e| AuditError::Storage(format!("user window key is not hex: {e}")))?;
+        let hmac = hmac_slot(&conn, sealed)?;
         let gate = WriteGate::for_file(file_of(&conn).as_deref());
         // Every run's span count is compared with its index here, and one that differs is
         // recounted and logged; a missing count table is made again. The store opens either
@@ -267,9 +311,7 @@ impl SqliteLeaseStore {
             durability: None,
             file: None,
             gate,
-            value_key: ValueKey::new(&key),
-            span_key: SpanKey::new(&span_key),
-            user_key: UserKey::new(&user_key),
+            hmac: Arc::new(hmac),
             session_cursor: Mutex::default(),
             lease_prune: Mutex::default(),
             run_state_cursor: Mutex::default(),
@@ -339,6 +381,29 @@ impl SqliteLeaseStore {
         Ok(self)
     }
 
+    /// Have SQLite overwrite what a change of this connection deletes with zeros
+    /// (`secure_delete`), so that a clear value replaced by a sealed one, or a row that was
+    /// deleted, does not stay readable in the database file. For a store with customer-held
+    /// keys. The copies SQLite keeps in the write-ahead log go with its next reset.
+    ///
+    /// # Errors
+    ///
+    /// The database refuses the setting.
+    pub fn secure_delete(&self) -> Result<(), AuditError> {
+        super::secure_delete(&*self.conn.lock()?)
+    }
+
+    /// Tests: whether [`secure_delete`](Self::secure_delete) is on.
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn secure_delete_is_on_for_tests(&self) -> Result<bool, AuditError> {
+        super::secure_delete_is_on(&*self.conn.lock()?)
+    }
+
     /// Keep `held` until this store is closed: it is dropped after the store's connection.
     /// For what must outlive every write to the file, whoever drops the store last (a
     /// server's single-writer fence).
@@ -357,6 +422,17 @@ impl SqliteLeaseStore {
     pub fn with_value_sealing(mut self, sealing: Arc<dyn crate::value_seal::ValueSealing>) -> Self {
         self.sealing = StoreSealing::new(sealing);
         self
+    }
+
+    /// The run-limit keys as the server that opened the store watches them.
+    pub fn run_limit_keys(&self) -> crate::RunLimitKeys {
+        crate::RunLimitKeys::of(&self.hmac)
+    }
+
+    /// The run-limit keys. They may have to be opened, which reads the store: call it with no
+    /// lock of the store held.
+    pub(super) fn hmac_keys(&self) -> Result<&HmacKeys, AuditError> {
+        self.hmac.get(&self.sealing)
     }
 
     /// How an operation reads the values of `tenant`. It can read the store: call it with no
@@ -1897,7 +1973,7 @@ impl SqliteLeaseStore {
         let t = tenant.as_str();
         let seq = i64::try_from(seq)
             .map_err(|_| AuditError::Storage(format!("span seq {seq} out of range")))?;
-        let mut hashes = distinct_hashes(&self.span_key, spans);
+        let mut hashes = hmac_keys::spans(spans, || self.hmac_keys())?;
         hashes.truncate(MAX_SPANS_PER_RUN);
         let _gate = self.gate.hold();
         let mut conn = self.conn.lock()?;
@@ -2085,6 +2161,7 @@ impl RunStateIn for SqliteLeaseStore {
             self.span_lookups.0.fetch_add(1, SeqCst);
             self.span_lookups.1.fetch_add(probes.len() as u64, SeqCst);
         }
+        let hashes = hmac_keys::probes(probes, || self.hmac_keys())?;
         let mut conn = self.conn.lock()?;
         let tx = conn.transaction()?;
         let mut hits = Vec::new();
@@ -2094,8 +2171,7 @@ impl RunStateIn for SqliteLeaseStore {
                  ORDER BY seq LIMIT ?3",
             )?;
             let limit = i64::try_from(MAX_SEQS_PER_PROBE).unwrap_or(i64::MAX);
-            for (probe, f) in probes.iter().enumerate() {
-                let h = self.span_key.hash(f);
+            for (probe, h) in hashes.iter().enumerate() {
                 let seqs = stmt.query_map(params![chain_id.0, &h[..], limit, t], |r| {
                     r.get::<_, i64>(0)
                 })?;
@@ -2574,10 +2650,7 @@ impl ApprovalStoreIn for SqliteLeaseStore {
 impl RunLimitsIn for SqliteLeaseStore {
     fn budget_used(&self, tenant: &TenantId, charges: &[Charge]) -> Result<Vec<u64>, AuditError> {
         let t = tenant.as_str();
-        let keys = charges
-            .iter()
-            .map(|c| self.value_key.counter(c))
-            .collect::<Result<Vec<_>, _>>()?;
+        let keys = hmac_keys::counters(charges, || self.hmac_keys())?;
         let mut conn = self.conn.lock()?;
         // One read transaction, so every counter is read at the same moment.
         let tx = conn.transaction()?;
@@ -2601,10 +2674,7 @@ impl RunLimitsIn for SqliteLeaseStore {
         windows: &[WindowCharge],
     ) -> Result<Vec<u64>, AuditError> {
         let t = tenant.as_str();
-        let keys = windows
-            .iter()
-            .map(|w| self.user_key.key_in(tenant, w))
-            .collect::<Result<Vec<_>, _>>()?;
+        let keys = hmac_keys::users(tenant, windows, || self.hmac_keys())?;
         let mut conn = self.conn.lock()?;
         let tx = conn.transaction()?;
         keys.iter().map(|k| window_in(&tx, t, k)).collect()

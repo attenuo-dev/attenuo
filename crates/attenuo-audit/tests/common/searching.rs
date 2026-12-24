@@ -228,3 +228,69 @@ where
         }
     }
 }
+
+/// The newest admin records of a tool, read for many chains at once, are those a search of each
+/// chain finds: in a chain that begins in the clear, goes on sealed and is then sealed under a
+/// second index key, the tool is stored in three forms.
+pub fn the_newest_admin_records_of_sealed_chains_are_found<L>(
+    log: Arc<L>,
+    rows: &dyn KeyRowsIn,
+    set: impl FnOnce(&L, Arc<TestRecordSealing>),
+) where
+    L: AuditLog + AuditChainsIn + ChainKeyRecords + 'static,
+{
+    let s = Sealed {
+        sealing: sealing_of(&log, rows),
+        log,
+    };
+    let mut set = Some(set);
+    let asked = [acme(), globex()];
+    let filter = |tool: &str| EntryFilter {
+        kinds: vec![RecordKind::Admin],
+        decision: Some(Decision::Allow),
+        tool: Some(tool.into()),
+        ..EntryFilter::default()
+    };
+    let tools = ["tenant.retired", "tenant.name_reused"];
+    // Written once, under the first key: no other form of it is in the chain.
+    let once = "tenant.once";
+    for part in 0..3 {
+        match part {
+            1 => set.take().unwrap()(&s.log, s.sealing.clone()),
+            2 => s.sealing.sealer(&acme()).new_index_key(),
+            _ => (),
+        }
+        for i in 0..6 + usize::from(part == 1) {
+            let mut r = record(part * 7 + i);
+            r.kind = [RecordKind::Admin, RecordKind::Decision][usize::from(i == 4)];
+            r.decision = [Decision::Allow, Decision::Deny][usize::from(i == 5)].clone();
+            r.tool = [tools[i % 2], once][usize::from(i == 6)].into();
+            for t in &asked {
+                s.append(t, r.clone(), PLAIN).unwrap();
+            }
+        }
+    }
+    let sealed = s.entries(&acme()).iter().filter(|e| e.is_sealed()).count();
+    assert_eq!(sealed, 13);
+    for (tool, of_tool) in [(tools[0], 6), (tools[1], 6), (once, 1)] {
+        for limit in [1, 3, 5, 64] {
+            let found = s.log.chains_newest_admin(&asked, tool, limit).unwrap();
+            for (t, found) in asked.iter().zip(found) {
+                let alone = s.log.chain_entries_matching(
+                    t,
+                    1,
+                    10_000,
+                    &filter(tool),
+                    Order::Descending,
+                    limit,
+                );
+                assert_eq!(found, alone.unwrap(), "{t}: {tool} {limit}");
+                assert_eq!(found.len(), limit.min(of_tool), "{t}: {tool} {limit}");
+            }
+        }
+    }
+    // With no key to find the tags by, it fails and never answers less than there is.
+    s.sealing.sealer(&acme()).fail_tags(unavailable());
+    let e = s.log.chains_newest_admin(&asked, tools[0], 1).unwrap_err();
+    assert!(matches!(e, AuditError::Sealing { .. }), "{e:?}");
+}

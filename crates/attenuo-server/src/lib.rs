@@ -34,6 +34,7 @@
 //! | `GET /admin/audit/export/sinks` | admin | each `[[audit.export]]` sink's cursor, lag and state, and the cursor rows of sinks no longer configured ([`audit_export`]) |
 //! | `GET /admin/audit/prune/plan?through` or `?before`, `POST /admin/audit/prune` | admin | plan and commit a prune of the oldest entries behind a signed anchor, with `[audit.retention] prune = "manual"` or `"auto"` ([`routes::retention`]; the automatic prune is [`auto_prune`]) |
 //! | `GET /admin/audit/anchors` | admin | the signed anchors of past prunes, newest first (read-only) |
+//! | `GET /admin/encryption/keys` | admin | the tenant's encryption keys, each wrapped under its KEK, as one bundle for an offline verify, audited before it is given ([`routes::encryption_keys`]) |
 //! | `POST /admin/policies/reload` | admin | hot-reload the Cedar policy file |
 //! | `POST /admin/operators/reload` | admin | re-read `[[admin.operators]]` from the config file and swap them in ([`routes::admin::reload_operators`]) |
 //! | `POST /admin/agents/reload` | admin | re-read `[[agents]]` and `[[peps]]` from the config file, check them as startup does and swap both in at once; tokens already issued are not revoked ([`routes::admin::reload_agents`]) |
@@ -889,7 +890,9 @@ pub fn admin_router(state: Arc<AppState>) -> Router {
 /// Every `/admin/*` route of the table above, behind [`routes::admin::require_admin`]. Mounted
 /// on the main listener ([`router`]) or on its own ([`admin_router`]), never on both.
 fn admin_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
-    use routes::{admin, approvals, dev_root, keys, policies, retention, tls_reload};
+    use routes::{
+        admin, approvals, dev_root, encryption_keys, keys, policies, retention, tls_reload,
+    };
 
     let mut admin_routes = Router::new()
         .route("/admin/whoami", get(admin::whoami))
@@ -909,6 +912,7 @@ fn admin_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/admin/audit/prune/plan", get(retention::prune_plan))
         .route("/admin/audit/prune", post(retention::prune))
         .route("/admin/audit/anchors", get(retention::anchors))
+        .route("/admin/encryption/keys", get(encryption_keys::export_keys))
         .route("/admin/policies", get(policies::get_policies))
         .route("/admin/policies/check", get(policies::check_policies))
         .route(
@@ -1419,6 +1423,59 @@ async fn maintenance_ticks(state: Arc<AppState>, stop: impl std::future::Future<
     }
 }
 
+/// The timer of the keys of `[encryption]` ([`encryption::service::Encryption::run`]), until
+/// `stop` resolves; it ends at once without the section. It also runs when a record about an
+/// outage waits, and on a node that does not lead, which lets go of its keys. A key service
+/// that hangs holds a thread for blocking work until the call's own deadline, and neither the
+/// runs' caller nor the stop, which does not wait for a run in progress.
+async fn key_ticks(state: Arc<AppState>, stop: impl std::future::Future<Output = ()>) {
+    let Some(keys) = state.encryption().keys().cloned() else {
+        return;
+    };
+    let leadership = Arc::clone(&state.leadership);
+    // The run holds the keys and not the state: a stop that goes past it can drop the state.
+    drop(state);
+    tokio::pin!(stop);
+    let mut timer = cluster::JobTimer::new(keys.period(), &leadership);
+    let mut idle = tokio::time::interval(keys.period());
+    // It is asked all the time, also while the node serves; one run is due after a gap, not one
+    // for each period of it.
+    idle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let scope = tokio::select! {
+            () = &mut stop => return,
+            scope = timer.next(&leadership) => scope,
+            () = keys.record_due() => leadership
+                .serving()
+                .map(|(term, epoch)| cluster::Scope::Term { term, epoch }),
+            () = tick_not_serving(&mut idle, &leadership) => None,
+        };
+        let run = keys.clone();
+        let run = cluster::scoped(scope, async move {
+            let carry = telemetry::Carry::capture();
+            let work = move || state::on_blocking_thread(|| carry.run(|| run.run()));
+            tokio::task::spawn_blocking(work).await
+        });
+        tokio::select! {
+            () = &mut stop => return,
+            ran = run => if ran.is_err() {
+                tracing::error!("a run of the timer of [encryption] panicked; it goes on");
+            },
+        }
+    }
+}
+
+/// Resolves at a tick of `idle` at which the node does not serve. The role is asked at each
+/// tick: a wait that began while the node led ends once it lost its lease.
+async fn tick_not_serving(idle: &mut tokio::time::Interval, leadership: &cluster::Leadership) {
+    loop {
+        idle.tick().await;
+        if leadership.serving().is_none() {
+            return;
+        }
+    }
+}
+
 /// How long `[audit.sink]`, `[approvals.notify]`, `[leases.notify]` and `[[audit.export]]`
 /// keep delivering what they have queued after a shutdown signal. They share this one grace:
 /// [`run`] stops them side by side, by the same deadline.
@@ -1579,6 +1636,26 @@ pub async fn run(
         let ticks = checkpoint_ticks(state.clone(), state.checkpoint_interval, stopped());
         tasks.push((
             "checkpoint timer",
+            tokio::spawn(async move {
+                ticks.await;
+                Ok(())
+            }),
+        ));
+    }
+    if state.encryption().keys().is_some() {
+        let ticks = key_ticks(state.clone(), stopped());
+        tasks.push((
+            "encryption keys",
+            tokio::spawn(async move {
+                ticks.await;
+                Ok(())
+            }),
+        ));
+    }
+    if state.checkpoint_sink.is_some() {
+        let ticks = sink::owed::owed_ticks(state.clone(), sink::owed::Pace::default(), stopped());
+        tasks.push((
+            "checkpoint sink",
             tokio::spawn(async move {
                 ticks.await;
                 Ok(())
@@ -2157,7 +2234,8 @@ mod maintenance_tests {
     use attenuo_audit::LeaseRegistry;
     use attenuo_core::LeaseId;
 
-    /// The leader-only jobs (checkpoint timer, lease maintenance, automatic prune) run nothing
+    /// The leader-only jobs (checkpoint timer, lease maintenance, automatic prune, what the
+    /// checkpoint sink is owed) run nothing
     /// on a node that does not serve, however many periods pass, and each runs at once when it
     /// takes over, then stops again when it steps down.
     #[tokio::test(start_paused = true)]
@@ -2188,13 +2266,23 @@ mod maintenance_tests {
                 state.clone(),
                 std::future::pending(),
             )),
+            tokio::spawn(sink::owed::owed_ticks(
+                state.clone(),
+                sink::owed::Pace::default(),
+                std::future::pending(),
+            )),
         ];
-        let jobs = [Job::Checkpoint, Job::LeaseMaintenance, Job::AutoPrune];
+        let jobs = [
+            Job::Checkpoint,
+            Job::LeaseMaintenance,
+            Job::AutoPrune,
+            Job::SinkOwed,
+        ];
         let counters = state.leadership.counters();
         let runs = || jobs.map(|j| counters.job_runs(j));
         // Ten of the longest periods on a standby: nothing ran.
         tokio::time::sleep(longest * 10).await;
-        assert_eq!(runs(), [0, 0, 0]);
+        assert_eq!(runs(), [0, 0, 0, 0]);
         // A takeover: each job runs at once, without waiting a period.
         let at = tokio::time::Instant::now();
         state.leadership.set_serving(Some(1));

@@ -3223,3 +3223,27 @@ fn the_tenant_filter_keeps_each_hot_statement_on_its_index() {
         "{got:?}"
     );
 }
+
+/// Each store of a server can have what it deletes overwritten: a connection's own setting.
+#[test]
+fn a_store_overwrites_what_it_deletes_once_told_to() {
+    let setting = |conn: &Connection| -> i64 {
+        conn.pragma_query_value(None, "secure_delete", |r| r.get(0))
+            .unwrap()
+    };
+    let off = |conn: &Connection| {
+        conn.pragma_update_and_check(None, "secure_delete", "OFF", |_| Ok(()))
+            .unwrap();
+        assert_eq!(setting(conn), 0);
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.sqlite");
+    let log = SqliteAudit::open(&path).unwrap();
+    let store = SqliteLeaseStore::open(&path).unwrap();
+    off(&log.inner.conn.lock().unwrap());
+    off(&store.conn.lock().unwrap());
+    log.secure_delete().unwrap();
+    store.secure_delete().unwrap();
+    assert_eq!(setting(&log.inner.conn.lock().unwrap()), 1);
+    assert_eq!(setting(&store.conn.lock().unwrap()), 1);
+}
