@@ -72,3 +72,5 @@ attenuo-proxy = { workspace = true, features = ["testing"] }
 rcgen = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
+# The fake Vault of the server's tests (`tests/fake_vault`) makes its token with it.
+uuid = { workspace = true }

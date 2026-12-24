@@ -62,6 +62,21 @@ Two top-level fields let you filter and join an export without reading anything 
 
 A record of a request made with a token bound to a DPoP key carries `"dpop_bound": true`, and one made with a token bound to a TLS client certificate carries `"cert_bound": true` ([binding tokens](../guides/binding-tokens-to-keys.md#binding-tokens-to-a-tls-client-certificate)). So does the record of an issuance that bound the new token. Each member is left out when false, so other records hash as before. A root token minted from an ID-JAG bound to a certificate (`cnf.x5t#S256`, [ADR-0025](../decisions/0025-id-jag-certificate-binding.md)) also has `"id_jag_cnf": "x5t#S256"` in the arguments its record digests; other records do not.
 
+### Records about the encryption keys
+
+A store with customer-held keys ([ADR-0040](../decisions/0040-customer-held-encryption-keys.md)) also has these records. They have kind `admin` and are always in the clear, so they can be read when nothing else can. No release writes them yet.
+
+| `tool` | Subject | Written when |
+| --- | --- | --- |
+| `encryption.enable` | `urn:attenuo:admin:<operator>` | Sealing was turned on for the store. The command that does it is not there yet. |
+| `encryption.index_key_created` | `urn:attenuo:admin:key-ring` | An index key was made. |
+| `encryption.dek_created` | `urn:attenuo:admin:key-ring` | A data key was made. |
+| `encryption.key_unreachable` | `urn:attenuo:admin:key-ring` | The server has no key to seal with, because the key service cannot be used or refuses the server's token. |
+| `encryption.key_withdrawn` | `urn:attenuo:admin:key-ring` | The key service refuses the key. |
+| `encryption.key_restored` | `urn:attenuo:admin:key-ring` | The keys have worked for 60 seconds after one of the two above. |
+
+The records of a new key hold a commitment to it, which ties the key in the database to the signed chain. An outage has each of its records once. A server that starts during an outage writes its own; one that starts after it writes no `encryption.key_restored` for it.
+
 Checkpoints are not records, so they have no kind: they sit in their own table and appear as `checkpoint` lines in an export.
 
 `chain_id` is the lease id of the chain's first hop. Every hop issued from a root token descends from it, so it is the same for the root token's issuance, each exchange, every call made with any token of the run, and each renewal, and it does not change as hops are added (`chain_digest` does). It is not a new token claim: the lease is already in the token. Admin records have no chain and no `chain_id`.
@@ -267,6 +282,18 @@ The auditor needs four things:
 [encryption]
 backend = "file"
 key_path = "/home/auditor/kek"
+```
+
+With the KEK in Vault, the file names the Vault key and a file with the auditor's own token. The token needs `update` on `transit/decrypt/attenuo-kek` and `read` on `auth/token/lookup-self`, which Vault's default policy gives, and nothing else:
+
+```toml
+[encryption]
+backend = "vault"
+
+[encryption.vault]
+address = "https://vault.example.com:8200"
+key = "attenuo-kek"
+token_path = "/home/auditor/vault-token"
 ```
 
 Then one command says whether the log is whole and opens:
