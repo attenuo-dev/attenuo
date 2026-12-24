@@ -33,8 +33,8 @@ test-postgres:
 # `[issuer.pkcs11]` with its feature on: the unit tests, and the server against SoftHSM (Debian
 # and Ubuntu: apt-get install softhsm2 opensc); then what a default build has of it
 test-pkcs11:
-    ATTENUO_REQUIRE_SOFTHSM=1 cargo test -p attenuo-server --features pkcs11 --lib external_signer --locked
-    ATTENUO_REQUIRE_SOFTHSM=1 cargo test -p attenuo-server --features pkcs11 --test pkcs11_signer --locked
+    ATTENUO_REQUIRE_SOFTHSM=1 cargo test -p attenuo-server --features pkcs11,postgres --lib external_signer --locked
+    ATTENUO_REQUIRE_SOFTHSM=1 cargo test -p attenuo-server --features pkcs11,postgres --test pkcs11_signer --locked
     scripts/check-pkcs11-build.sh
 
 # the fault suite's tests that need a real streaming standby (docs/design/postgres-fault-suite.md):
