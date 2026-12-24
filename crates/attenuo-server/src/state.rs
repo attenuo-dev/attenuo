@@ -1241,7 +1241,8 @@ impl AppState {
     /// The admin credentials in force for one request: the platform config's
     /// ([`AppState::admin_credentials`]) and, with tenancy on and `routed` naming a tenant
     /// other than the default (the request came by `/t/{tenant}/admin/`), the `[[operators]]`
-    /// of that tenant when it is enabled (ADR-0039 section 4), each set as one snapshot. A
+    /// of that tenant when it is enabled (ADR-0039 section 4), with the identity provider's
+    /// tokens, none of which is such an operator (ADR-0045), each set as one snapshot. A
     /// tenant's operators are never tried for another tenant, so a handler authenticates
     /// against this and never reaches the tenant registry itself.
     pub(crate) fn admin_credentials_now(
@@ -1260,7 +1261,15 @@ impl AppState {
                 .map(|spec| Arc::clone(&spec.operators)),
             _ => None,
         };
-        crate::operators::CredentialsNow { platform, tenant }
+        let provider = tenant
+            .as_ref()
+            .and_then(|_| self.console_scim())
+            .map(crate::console_scim::ConsoleScim::tokens);
+        crate::operators::CredentialsNow {
+            platform,
+            tenant,
+            provider,
+        }
     }
 
     /// Write the DPoP liveness marker now, as the heartbeat thread does (`crate::dpop`,
