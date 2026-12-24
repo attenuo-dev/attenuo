@@ -284,6 +284,18 @@ impl KeyLoadError {
         Self::Chain(code, Unjudged::of(shown, Some(keys)))
     }
 
+    /// The same hold with the digest of `keys`, those a tenant had in force, in place of the
+    /// digest of the ones it was refused. An error that holds no keys stays as it is.
+    pub(crate) fn holding(self, keys: &IssuerKeys) -> Self {
+        let of = |held: Unjudged| Unjudged::of(held.shown, Some(keys));
+        match self {
+            Self::Unjudged(held) => Self::Unjudged(of(held)),
+            Self::Import(code, held) => Self::Import(code, of(held)),
+            Self::Chain(code, held) => Self::Chain(code, of(held)),
+            other => other,
+        }
+    }
+
     /// The hold of a tenant for as long as it takes to put its new `keys` on its chain.
     pub(crate) fn being_given(keys: &IssuerKeys) -> Self {
         Self::Chain(
