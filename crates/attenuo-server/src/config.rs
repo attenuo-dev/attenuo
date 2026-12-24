@@ -1295,6 +1295,16 @@ impl PolicySection {
     ///
     /// When `catalog_path` is set and the file cannot be read or does not parse as a catalog.
     pub fn load_catalog(&self) -> anyhow::Result<ToolCatalog> {
+        self.read_catalog().map(|(catalog, _)| catalog)
+    }
+
+    /// [`load_catalog`](Self::load_catalog), with the text of `catalog_path` it was made from
+    /// (`None` without the key).
+    ///
+    /// # Errors
+    ///
+    /// As [`load_catalog`](Self::load_catalog).
+    pub(crate) fn read_catalog(&self) -> anyhow::Result<(ToolCatalog, Option<String>)> {
         let mut catalog = ToolCatalog::new();
         let mut add = |tables: &BTreeMap<String, BTreeMap<String, ToolAttrs>>| {
             for (server, tools) in tables {
@@ -1304,14 +1314,16 @@ impl PolicySection {
             }
         };
         add(&self.catalog);
+        let mut read = None;
         if let Some(path) = &self.catalog_path {
             let text = crate::tenancy::files::read_to_string(path)
                 .map_err(|e| anyhow::anyhow!("reading catalog {}: {e}", path.display()))?;
             let tables: BTreeMap<String, BTreeMap<String, ToolAttrs>> = serde_json::from_str(&text)
                 .map_err(|e| anyhow::anyhow!("parsing catalog {}: {e}", path.display()))?;
             add(&tables);
+            read = Some(text);
         }
-        Ok(catalog)
+        Ok((catalog, read))
     }
 }
 

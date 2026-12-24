@@ -2929,6 +2929,10 @@ async fn whether_the_shares_fit_depends_on_the_platform_only() {
         );
         assert_eq!(served_names(&state), served);
         assert_eq!(state.session_shares.share_size("delta"), None);
+        // Its files load, and still nothing is known of its policies.
+        let known = state.tenancy().unwrap().policy_checks.names();
+        assert!(!known.contains(&"delta".to_owned()), "{known:?}");
+        assert!(known.contains(&"gamma".to_owned()), "{known:?}");
     }
     // While it is there, a restart is refused, naming the key.
     drop((app, state));
