@@ -35,7 +35,10 @@
 //!
 //! **Key records that disagree** make the answer not ok even when no entry of the files uses
 //! the key ([`OpenReport::records_disagree`]): the signer signs over no such record
-//! (`key_record_agrees`, the same function).
+//! (`key_record_agrees`, the same function). Compared here are the records of a key taken into
+//! use. The records about an outage ([`crate::sealed_log::KEY_STATE_TOOLS`]) name a key too and
+//! vouch for none. The signer holds them to the key's own records before it signs; this check
+//! leaves them out.
 //!
 //! **What comes out** is counts, seqs and key ids ([`OpenReport`]). An opened record is dropped
 //! before the next one is opened; nothing of it leaves this module.
@@ -116,8 +119,8 @@ pub struct NotOpenedEntries {
     pub record_seq: Option<u64>,
 }
 
-/// The keys whose records in the files do not all say the same of them. The server signs no
-/// checkpoint over such a record.
+/// The keys whose own records in the files, those of the key taken into use, do not all say the
+/// same of them. The server signs no checkpoint over such a record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RecordsDisagree {
     /// How many keys.
@@ -324,7 +327,8 @@ impl<'a> KeyRecords<'a> {
         let mut found: Vec<(u64, KeyRowPurpose, &EncryptionInfo)> = Vec::new();
         let entries = exports.iter().flat_map(|e| &e.export.entries);
         for entry in entries.filter(|e| e.record.encryption.is_some()) {
-            // An entry that is not a key record of this chain vouches for no key.
+            // An entry that is not a key record of this chain vouches for no key. That includes
+            // the records about an outage, whose key the signer compares.
             let Ok(info) = key_record_of(chain, entry) else {
                 continue;
             };

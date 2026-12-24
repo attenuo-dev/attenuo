@@ -266,7 +266,7 @@ attenuo audit verify --file archive.jsonl --file retained.jsonl --jwks jwks.json
     --open --keys keys.json --kms kms.toml
 ```
 
-It exits 0 only when the files verify as one log and every sealed entry in them opened. The report of the files is printed in any case, also when the bundle or the KEK cannot be used. Then each record is the one its clear header describes, keyed tags included. It prints no record: the answer is counts, seqs and key ids.
+It exits 0 only when the files verify as one log, every sealed entry in them opened, and no two records of a key taken into use disagree. The report of the files is printed in any case, also when the bundle or the KEK cannot be used. Then each record is the one its clear header describes, keyed tags included. It prints no record: the answer is counts, seqs and key ids.
 
 **The bundle is not evidence.** Nobody signs it. It only brings the wrapped keys. Which key an entry must open under is said by the key's own record in the files, whose commitment the signed checkpoints cover. A bundle with other keys, and commitments made to fit them, opens nothing: the report says `does_not_match`. When the files do not hold the record of a key, its entries count as not opened (`no_key_record`), whatever the bundle says of it.
 

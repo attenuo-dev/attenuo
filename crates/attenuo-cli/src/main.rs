@@ -2246,8 +2246,8 @@ struct FileChecks {
 ///
 /// With `--open` the sealed entries are opened too, once every check without a key has passed,
 /// and `ok` covers it. Files that fail a check exit 2, as without it; files that pass, with a
-/// sealed entry that did not open, or with a bundle or a KEK that cannot be used, exit 1. The
-/// report of the files is printed in every case.
+/// sealed entry that did not open, with records of a key that disagree, or with a bundle or a
+/// KEK that cannot be used, exit 1. The report of the files is printed in every case.
 async fn audit_verify_files(
     client: Result<Client>,
     files: &[std::path::PathBuf],

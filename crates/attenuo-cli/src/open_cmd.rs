@@ -121,7 +121,7 @@ pub(crate) enum Opened {
 }
 
 impl Opened {
-    /// Whether every sealed entry opened.
+    /// Whether every sealed entry opened and no records of a key disagree.
     pub(crate) fn ok(&self) -> bool {
         matches!(self, Self::Done(report) if report.ok)
     }

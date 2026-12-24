@@ -238,7 +238,8 @@ pub fn agreed_key<T: std::borrow::Borrow<EncryptionInfo>>(
 
 /// Whether `record` says the same of its key as each of `others` that is of the same key: the
 /// rule for the key records of one chain, by the key's id, whichever tools the records name.
-/// The signer signs over no record that breaks it, and an offline verify asks the same.
+/// The signer signs over no record that breaks it, the records about an outage included. An
+/// offline verify that opens a log asks the same of the records of keys taken into use only.
 pub(crate) fn key_record_agrees<'a>(
     record: &EncryptionInfo,
     others: impl IntoIterator<Item = &'a EncryptionInfo>,

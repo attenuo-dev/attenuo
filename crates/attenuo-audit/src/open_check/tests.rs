@@ -12,7 +12,7 @@ use super::*;
 use crate::export::ExportHeader;
 use crate::key_rows::KeyRowState;
 use crate::seal::SealingDek;
-use crate::sealed_log::{header_only_denial, key_record, INDEX_KEY_CREATED_TOOL};
+use crate::sealed_log::{header_only_denial, key_record, INDEX_KEY_CREATED_TOOL, KEY_STATE_TOOLS};
 
 const LONG: Duration = Duration::from_secs(60);
 const AT: OffsetDateTime = datetime!(2026-12-23 09:00 UTC);
@@ -445,8 +445,8 @@ fn an_unsigned_record_says_nothing_against_the_signed_entries() {
     assert_eq!((r.opened, r.not_opened[0].first_seq), (2, 6), "{r:?}");
 }
 
-/// The records of one key are compared over both tools and for every key, as the signer
-/// compares them: a key no entry uses, and one recorded as a data key and as an index key.
+/// The records of a key taken into use are compared over both tools and for every key, by the
+/// signer's rule: a key no entry uses, and one recorded as a data key and as an index key.
 #[test]
 fn records_that_disagree_are_not_ok_whether_or_not_the_key_is_used() {
     let mut fx = Fx::new();
@@ -475,7 +475,8 @@ fn records_that_disagree_are_not_ok_whether_or_not_the_key_is_used() {
 }
 
 /// A record that is not one of this chain vouches for no key: of another tenant's chain, one
-/// that does not match its hash, one with a member more, or one of the other purpose.
+/// that does not match its hash, one with a member more, one of the other purpose, or one about
+/// an outage.
 #[test]
 fn a_record_that_is_no_key_record_of_this_chain_vouches_for_nothing() {
     let commitment = |fx: &Fx| fx.rows[2].commitment.clone();
@@ -512,6 +513,43 @@ fn a_record_that_is_no_key_record_of_this_chain_vouches_for_nothing() {
     let of_index = record_of("acme", INDEX_KEY_CREATED_TOOL, "dek-2", &commitment(&fx));
     replace(&mut fx, of_index);
     fx.second_file_fails(NotOpened::NoKeyRecord, "dek-2", &TWO);
+
+    // The records about an outage name a key with all that its own record says. The index key's
+    // own record is gone, so nothing opens, and no seq is told as that of its record.
+    for tool in KEY_STATE_TOOLS {
+        let mut fx = Fx::new();
+        let recorded = fx.rows[0].commitment.clone();
+        let chain = ChainRef::of(&acme());
+        fx.files[0][0] =
+            AuditEntry::next_in(&chain, None, record_of("acme", tool, "ix-1", &recorded));
+        let r = fx.open();
+        assert_eq!((r.ok, r.opened), (false, 0), "{tool}: {r:?}");
+        let want = NotOpenedEntries {
+            class: NotOpened::NoKeyRecord,
+            entries: 4,
+            first_seq: 3,
+            first_key: "ix-1".into(),
+            record_seq: None,
+        };
+        assert_eq!(r.not_opened, [want], "{tool}");
+        assert!(!fx.kek.asked.borrow().contains(&"ix-1".into()), "{tool}");
+    }
+}
+
+/// What a record about an outage says of a key is for the signer to compare. Here it takes
+/// nothing from the entries of the key, whose own record is in the files.
+#[test]
+fn a_record_about_an_outage_is_not_held_against_the_key() {
+    for tool in KEY_STATE_TOOLS {
+        let mut fx = Fx::new();
+        for id in ["ix-1", "dek-2"] {
+            fx.clear(1, tool, id, &"0".repeat(64));
+        }
+        fx.seal(1, 1);
+        let r = fx.open();
+        assert_eq!((r.ok, r.sealed_entries, r.opened), (true, 5, 5), "{r:?}");
+        assert_eq!(r.records_disagree, None, "{tool}");
+    }
 }
 
 /// A bundle made up whole: another key under the id, wrapped, with a commitment that fits it,

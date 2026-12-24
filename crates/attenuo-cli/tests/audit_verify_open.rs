@@ -216,6 +216,29 @@ fn every_sealed_entry_opens() {
     assert!(text.contains(line), "{text}");
 }
 
+/// A log that encryption was turned on for later, with the three records about an outage and what
+/// was recorded in the clear meanwhile; and one that was pruned through the record that
+/// encryption was turned on, alone and with its archive. All of it opens, each key asked for once.
+#[test]
+fn a_log_enabled_later_with_an_outage_opens() {
+    let a = Auditor::new();
+    a.bundle("default", a.rows());
+    for (files, sealed) in [
+        (&["enabled.jsonl"][..], 2),
+        (&["enabled-pruned.jsonl"], 1),
+        (&["enabled-archive.jsonl", "enabled-pruned.jsonl"], 1),
+    ] {
+        let (code, v) = a.json(files, &[]);
+        assert_eq!((code, &v["ok"]), (Some(0), &json!(true)), "{files:?}: {v}");
+        let want = open_member(sealed, sealed, 2, json!([]));
+        assert_eq!(v["open"], want, "{files:?}");
+    }
+    let text = std::fs::read_to_string(golden("enabled.jsonl")).unwrap();
+    for tool in attenuo_audit::sealed_log::KEY_STATE_TOOLS {
+        assert!(text.contains(tool), "the file has no record of {tool}");
+    }
+}
+
 /// A tenant's log, whose sealed records hold everything but the header: nothing of them is in
 /// what the command prints, on either stream, with its log at the lowest level.
 #[test]

@@ -1617,7 +1617,8 @@ pub(crate) enum AuditCmd {
         /// its own record in the files names, so give the archive that holds that record too.
         /// Prints how many entries opened, and why the others did not; never what was in them.
         /// The report of the files is printed in any case. Exits 1 when they verify and a sealed
-        /// entry did not open, or `--keys`, `--kms` or the KEK cannot be used.
+        /// entry did not open, records of a key disagree, or `--keys`, `--kms` or the KEK cannot
+        /// be used.
         #[arg(long, requires_all = ["keys", "kms"])]
         open: bool,
         /// With `--open`: the key bundle of the tenant whose log the files are, from
