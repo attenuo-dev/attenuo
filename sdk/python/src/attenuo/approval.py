@@ -30,7 +30,6 @@ grant was made, not that it has not been used.
 from __future__ import annotations
 
 import hashlib
-import json
 from collections.abc import Collection
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -39,9 +38,9 @@ from typing import Any
 
 import rfc8785
 
-from ._jws import ALGORITHMS, check_signature
+from ._jws import ALGORITHMS, check_algorithms, check_signature
+from ._untrusted import clock, json_part, refuses_with, split
 from .errors import AttenuoError, VerificationError
-from .token import _b64url_decode
 
 APPROVAL_TOKEN_TYPE = "attenuo-approval+jwt"
 """Header ``typ`` of an approval token."""
@@ -85,7 +84,7 @@ def call_hash(server: str, tool: str, arguments: dict[str, Any] | None = None) -
 
 def _decode(part: str, what: str) -> dict[str, Any]:
     try:
-        value = json.loads(_b64url_decode(part))
+        value = json_part(part)
     except ValueError as e:
         raise VerificationError(f"approval token {what} is not JSON: {e}") from e
     if not isinstance(value, dict):
@@ -123,15 +122,46 @@ def verify_approval_token(
     hop, whose token must then carry no ``cnf``; leave it out to skip the check), or instead
     ``x5t_s256`` (the certificate thumbprint of a certificate-bound hop, with the same rules).
     ``cnf`` must hold exactly one of ``jkt`` and ``x5t#S256``. Raises
-    :class:`~attenuo.VerificationError` on any failure, and :class:`ValueError` when both
-    ``jkt`` and ``x5t_s256`` are given. Needs the ``verify`` extra.
+    :class:`~attenuo.VerificationError` for every token it refuses, :class:`ValueError` when both
+    ``jkt`` and ``x5t_s256`` are given or ``algorithms`` names none or an unknown one, and
+    :class:`TypeError` for a ``now`` that is no number.
+    Needs the ``verify`` extra.
     """
     if not isinstance(jkt, EllipsisType) and not isinstance(x5t_s256, EllipsisType):
         raise ValueError("pass at most one of jkt and x5t_s256")
-    parts = token.strip().split(".")
-    if len(parts) != 3:
-        raise VerificationError("not a JWT: expected three dot-separated parts")
+    current = clock(now)
+    accepted = check_algorithms(algorithms)
+    with refuses_with(VerificationError):
+        return _verify(
+            token,
+            jwks,
+            chain_id,
+            lease,
+            call_hash,
+            jkt,
+            x5t_s256,
+            issuer,
+            audience,
+            current,
+            accepted,
+        )
+
+
+def _verify(
+    token: str,
+    jwks: dict[str, Any],
+    chain_id: str | None,
+    lease: str | None,
+    call_hash: str | None,
+    jkt: str | EllipsisType | None,
+    x5t_s256: str | EllipsisType | None,
+    issuer: str | None,
+    audience: str | None,
+    now: float,
+    algorithms: Collection[str],
+) -> ApprovalClaims:
     try:
+        parts = split(token.strip())
         header = _decode(parts[0], "header")
         claims = _decode(parts[1], "payload")
     except AttenuoError as e:
@@ -140,8 +170,7 @@ def verify_approval_token(
     if header.get("typ") != APPROVAL_TOKEN_TYPE:
         raise VerificationError(f"typ is {header.get('typ')!r}, expected {APPROVAL_TOKEN_TYPE!r}")
     expires_at = _time(claims.get("exp"), "exp")
-    current = datetime.now(timezone.utc).timestamp() if now is None else now
-    if expires_at.timestamp() <= current:
+    if expires_at.timestamp() <= now:
         raise VerificationError("approval token expired")
     strings = {}
     for claim in ("iss", "aud", "sub", "by", "chain_id", "lease", "ch", "jti"):
