@@ -3647,7 +3647,7 @@ fn open_postgres(
     // With tenancy on, a tenant whose chain cannot be judged under its keys is held, with no
     // keys, rather than failing the start (`TenancyAtStart::hold`).
     .holding(at_start.is_some())
-    // The platform chain, with the default chain's rules: never held, never unjudged.
+    // The platform chain too: never held, never passed unjudged.
     .judging_platform(rules.is_some_and(|r| r.tenancy_on));
     match start_check.run(crate::rollback::When::Start) {
         Ok(seq) => {

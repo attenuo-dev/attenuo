@@ -8,7 +8,9 @@ use attenuo_audit::postgres::{
     statements_of_this_thread, DeliveryKind, PostgresLeaseStore, RollbackView, CHAINS_PER_READ,
     POSTGRES_SCHEMA_VERSION,
 };
-use attenuo_audit::{AuditChainsIn, AuditLog, AuditSink, ChainOptions, ChainRef, PostgresAudit};
+use attenuo_audit::{
+    AuditChainsIn, AuditLog, AuditSink, ChainOptions, ChainRef, CheckpointTrust, PostgresAudit,
+};
 use attenuo_core::TenantId;
 
 use crate::audit::{issuer, limits, prune_record};
@@ -68,7 +70,10 @@ fn many_chains_are_read_as_each_alone() {
     append(&log, &t("node-signed"), 0..9);
     lease.tick().unwrap();
     let node_signed = deliver(&log, &t("node-signed"));
+    // A checkpoint is signed after the append commits, and a prune is refused at an entry whose
+    // checkpoint is not signed yet: wait for it first.
     let prune = |name: &str, through: u64| {
+        log.chain_settle_checkpoints(&t(name)).unwrap();
         log.chain_retention(&t(name))
             .unwrap()
             .prune_through_expecting(through, None, &Default::default(), &limits(), &prune_record)
@@ -592,4 +597,77 @@ fn migration_24_changes_indexes_only() {
     );
     crate::drop_schema(&admin, &config);
     crate::drop_schema(&admin, &admin_config);
+}
+
+/// A chain that holds no key here yet, or another one, is read under the keys it is about to
+/// be given: its checkpoint and its prune anchor are those a node that holds these keys reads,
+/// read in a page and on its own (a chain asked for twice). The chains beside it are read under
+/// the keys they have.
+#[test]
+fn a_chain_is_read_under_the_keys_it_is_about_to_be_given() {
+    let Some(db) = Bare::new("a_chain_is_read_under_the_keys_it_is_about_to_be_given") else {
+        return;
+    };
+    let node = issuer();
+    let (mut lease, log) = led_log(&db, "sink-a", &node);
+    log.chains_require_own_keys();
+    let names = ["acme", "beta"];
+    let own = [issuer(), issuer()];
+    for (name, key) in names.iter().zip(&own) {
+        log.chain_set_signer(&t(name), Some(key.detached_signer()))
+            .unwrap();
+        append(&log, &t(name), 0..9);
+        lease.tick().unwrap();
+        log.chain_settle_checkpoints(&t(name)).unwrap();
+        log.chain_retention(&t(name))
+            .unwrap()
+            .prune_through_expecting(4, None, &Default::default(), &limits(), &prune_record)
+            .unwrap();
+        lease.tick().unwrap();
+    }
+    let other = PostgresAudit::open(&db.config, &lease.fence())
+        .unwrap()
+        .with_checkpointing(node.detached_signer(), 4)
+        .with_delivery_sink("sink-a");
+    other.chains_require_own_keys();
+    other
+        .chain_set_signer(&t("beta"), Some(own[1].detached_signer()))
+        .unwrap();
+    let forged = Some((String::new(), String::new()));
+    let own_keys = CheckpointTrust::of_keys(&crate::audit::keys_of(&[&own[0]]));
+    let wrong = CheckpointTrust::of_keys(&crate::audit::keys_of(&[&issuer()]));
+    // The mark of a source's key is kept: it vouches for no row of the tenant's own section.
+    let as_source = own_keys
+        .clone()
+        .with_source_keys(&crate::audit::keys_of(&[&own[0]]));
+    let once = vec![(t("acme"), Some(8)), (t("beta"), Some(8))];
+    let twice = [once.clone(), once.clone()].concat();
+    for older in [false, true] {
+        if older {
+            other
+                .chain_set_signer(&t("acme"), Some(issuer().detached_signer()))
+                .unwrap();
+        }
+        for asked in [&once, &twice] {
+            let want = log.rollback_view_each(asked).unwrap();
+            let read = |trust: Option<CheckpointTrust>| {
+                let keys = trust.map(|k| (t("acme"), k)).into_iter().collect();
+                other.rollback_view_each_under(asked, &keys).unwrap()
+            };
+            for (i, view) in read(Some(own_keys.clone())).iter().enumerate() {
+                let want = want[i].as_ref().unwrap();
+                assert_eq!(view.as_ref().unwrap(), want, "older {older}: {i}");
+                assert_eq!(want.anchor.as_ref().map(|a| a.0), Some(4));
+                assert!(want.checkpoint_at_reference > forged);
+            }
+            for keys in [None, Some(wrong.clone()), Some(as_source.clone())] {
+                for (i, view) in read(keys).iter().enumerate() {
+                    let view = view.as_ref().unwrap();
+                    let is_acme = asked[i].0.as_str() == "acme";
+                    assert_eq!(view.checkpoint_at_reference == forged, is_acme, "{i}");
+                    assert_eq!(view.anchor.is_none(), is_acme, "{i}");
+                }
+            }
+        }
+    }
 }
