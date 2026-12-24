@@ -17,8 +17,9 @@
 //!    this build's, `PRAGMA integrity_check` answers `ok`, the tables are exactly the ones this
 //!    build writes, each with exactly its columns, `audit_meta` holds only keys this build
 //!    knows (a single-writer latch marker or an acknowledgement not yet in the log is refused:
-//!    ADR-0038), `budget_meta` holds exactly the three keys, and every value has the type its
-//!    column must have (see [`Source::rows`]).
+//!    ADR-0038), `budget_meta` holds exactly the three keys, all clear or, in a file with
+//!    encryption keys, all sealed, and every value has the type its column must have (see
+//!    [`Source::rows`]).
 //! 5. The `tenant` column of each lease-store table (schema 11, ADR-0039) is copied as any
 //!    other column: the Postgres tables have it too (its schema 11), with the same keys, so
 //!    every tenant's rows land as they were.
@@ -48,6 +49,7 @@
 // The chains of a source that served tenants are `store import`'s, in a build with Postgres.
 #![cfg_attr(not(feature = "postgres"), allow(dead_code))]
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use rusqlite::types::ValueRef;
@@ -67,7 +69,9 @@ use crate::checkpoint::{
 use crate::enable::{
     TenancyState, TENANCY_MARKER_KEY, TENANCY_MARKER_MISMATCH, TENANT_ROWS_WITHOUT_TENANCY,
 };
+use crate::enable_encryption::{judge, EncryptionState};
 use crate::error::AuditError;
+use crate::hmac_keys::{StoredForm, HMAC_KEYS};
 use crate::log::{entry_from_columns, AuditEntry, EntryColumns, ENTRY_HASH_VERSION, GENESIS_HASH};
 use crate::prune::{AnchorState, StoredAnchor};
 use crate::store_copy::digest::Value;
@@ -172,6 +176,30 @@ fn chain_tenant(name: &str) -> Result<TenantId, String> {
     TenantId::parse(name).map_err(|e| e.to_string())
 }
 
+/// Whether `text` is a run-limit key in the clear: 32 bytes in lower-case hex.
+fn is_clear_key(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+/// What [`Source::sealed_run_limit_keys`] says of the `stored` rows of `budget_meta`, by the code
+/// a store reads them with: all three are sealed or none is.
+fn sealed_run_limit_keys(
+    stored: &BTreeMap<String, String>,
+) -> Result<Vec<(&'static str, String)>, ImportError> {
+    let form = StoredForm::of(stored)
+        .map_err(|e| refuse("bad_value", format!("{e}; it cannot be imported as it is")))?;
+    Ok(match form {
+        StoredForm::Clear => Vec::new(),
+        StoredForm::Sealed(envelopes) => HMAC_KEYS
+            .into_iter()
+            .zip(envelopes.iter().map(|e| e.dek().to_owned()))
+            .collect(),
+    })
+}
+
 /// The tenant a row of the encryption tables is kept under: `default` too.
 pub(crate) fn key_tenant(name: &str) -> Result<TenantId, String> {
     if name == attenuo_core::tenant::DEFAULT_TENANT {
@@ -225,6 +253,9 @@ pub(crate) struct Source {
     takes_keys: bool,
     /// A table of the encryption keys holds a row: only with `takes_keys`.
     pub(crate) encryption_rows: bool,
+    /// The three run-limit keys of `budget_meta` when they are sealed: the name of each and the
+    /// data key it is under. Only with `encryption_rows`; empty when the keys are clear.
+    pub(crate) sealed_run_limit_keys: Vec<(&'static str, String)>,
     /// The highest `approvals.position` SQLite ever gave (`sqlite_sequence`), when it has one.
     pub(crate) approvals_sequence: Option<i64>,
     /// The file's size and its `-wal`'s, in bytes, for the report.
@@ -567,6 +598,7 @@ impl Source {
             reader,
             takes_keys,
             encryption_rows: false,
+            sealed_run_limit_keys: Vec::new(),
             approvals_sequence: None,
             file_bytes,
             tenancy_marker: None,
@@ -899,31 +931,49 @@ impl Source {
                 ),
             ));
         }
-        // `budget_meta`: the three keys, each 32 bytes in lower-case hex.
+        // `budget_meta`: the three keys, each 32 bytes in lower-case hex. In a store with
+        // customer-held keys they are three envelopes, taken only with the keys themselves.
+        let not_the_three = || {
+            refuse(
+                "unknown_schema",
+                "budget_meta does not hold exactly value_key, span_key and user_key",
+            )
+        };
+        let not_a_key = |k: &str| {
+            refuse(
+                "bad_value",
+                format!("budget_meta {k:?} is not 32 bytes in lower-case hex"),
+            )
+        };
         let mut keys: Vec<String> = Vec::new();
+        let mut stored = BTreeMap::new();
         self.rows(&crate::store_copy::BUDGET_META, |row| {
             let (Value::Text(k), Value::Text(v)) = (&row[0], &row[1]) else {
                 unreachable!("typed by the spec");
             };
-            if v.len() != 64
-                || !v
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-            {
-                return Err(refuse(
-                    "bad_value",
-                    format!("budget_meta {k:?} is not 32 bytes in lower-case hex"),
-                ));
+            if !self.encryption_rows {
+                if !is_clear_key(v) {
+                    return Err(not_a_key(k));
+                }
+            } else if stored.len() == HMAC_KEYS.len() {
+                // The values are held until all three are there, and no more than three.
+                return Err(not_the_three());
+            } else {
+                stored.insert(k.clone(), v.clone());
             }
             keys.push(k.clone());
             Ok(())
         })?;
         if keys != ["span_key", "user_key", "value_key"] {
-            return Err(refuse(
-                "unknown_schema",
-                "budget_meta does not hold exactly value_key, span_key and user_key",
-            ));
+            return Err(not_the_three());
         }
+        let sealed = sealed_run_limit_keys(&stored)?;
+        if sealed.is_empty() {
+            if let Some((k, _)) = stored.iter().find(|(_, v)| !is_clear_key(v)) {
+                return Err(not_a_key(k));
+            }
+        }
+        self.sealed_run_limit_keys = sealed;
         // The anchors, oldest first, as stored; the floor is the newest one's boundary.
         let mut anchors = Vec::new();
         self.rows(&ANCHORS, |r| {
@@ -1654,6 +1704,12 @@ impl Source {
             ));
         }
         Ok(())
+    }
+
+    /// How far turning customer-held keys on came for the file, as a server judges it at its
+    /// start ([`crate::enable_encryption`]).
+    pub(crate) fn encryption_state(&self) -> Result<EncryptionState, AuditError> {
+        judge(&super::enable_encryption::facts_of(&self.conn)?)
     }
 
     /// Whether the file may hold anything sealed: it has rows of encryption keys, or its

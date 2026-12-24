@@ -73,7 +73,7 @@ impl KeyFile {
 }
 
 /// Turn encryption on for a new store in `dir`, as `attenuo store enable-encryption` does.
-pub(super) fn enabled_store(d: &Deployment) -> tempfile::TempDir {
+pub(crate) fn enabled_store(d: &Deployment) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let path = Server::database(&dir);
     drop(SqliteAudit::open(&path).unwrap());
