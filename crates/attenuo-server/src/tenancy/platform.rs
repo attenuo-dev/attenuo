@@ -1089,6 +1089,56 @@ pub(crate) fn load_missing_key(s: &crate::state::AppState) -> Result<(), String>
     })
 }
 
+/// What the full rollback check calls when the keys this node holds do not verify the sink's
+/// newest checkpoint of the platform chain
+/// ([`crate::rollback::FullCheck::read_platform_key_again_with`]): the platform keys as they
+/// are kept now, held to the store's rules and to rule 7 as at a start. Nothing is installed
+/// or kept: they only judge that checkpoint, as the takeover's own step judges the chain
+/// again under the key it reads, after its digests were compared ([`finish_takeover`]).
+///
+/// A reconnect runs on the lease's thread, which waits on no key service: there only key files
+/// are read.
+///
+/// # Errors
+///
+/// Why the keys could not be read, or are refused, as text.
+#[cfg(feature = "postgres")]
+pub(crate) fn read_keys_again(
+    s: &crate::state::AppState,
+    when: crate::rollback::When,
+) -> Result<attenuo_audit::CheckpointKeys, String> {
+    let read = || -> anyhow::Result<attenuo_audit::CheckpointKeys> {
+        let rules = s
+            .store_rules()
+            .filter(|r| r.tenancy_on)
+            .context("tenancy is not on")?;
+        let tenancy = s
+            .tenancy()
+            .context("tenancy is on, but the server holds no tenancy")?;
+        may_read_again(tenancy.key_source(), when)?;
+        let audit = Arc::clone(s.unscoped_audit());
+        let state = require(read_state(&*audit)?, rules)?;
+        let read = in_time(s, tenancy, read_key).and_then(|read| read);
+        match check_key(&state, read, &others_now(s, &*audit))? {
+            PlatformKey::Use(k) => Ok(k.checkpoint_keys.clone()),
+            PlatformKey::Make => anyhow::bail!("the platform key is not made yet"),
+        }
+    };
+    read().map_err(|e| format!("{e:#}"))
+}
+
+/// Whether [`read_keys_again`] reads the keys of `source` at `when`.
+#[cfg(feature = "postgres")]
+fn may_read_again(source: &KeySource, when: crate::rollback::When) -> anyhow::Result<()> {
+    if when == crate::rollback::When::Reconnect && !matches!(source, KeySource::Directory(_)) {
+        anyhow::bail!(
+            "a platform key in Vault is read again at a takeover only: put the leader's \
+             `[tenancy.vault.platform]` pin in this node's config and restart it"
+        );
+    }
+    Ok(())
+}
+
 fn takeover_read(
     s: &crate::state::AppState,
     rules: &StoreRules,

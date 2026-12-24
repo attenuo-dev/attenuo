@@ -625,6 +625,22 @@ jobs:
           kubectl version --client
       - name: Create the cluster
         run: kind create cluster --wait 180s
+      # The fake MCP server runs in the stock Python image. The node pulls it here, with up to
+      # three tries, so the test does not depend on one pull going through while the rollout
+      # waits. (`kind load docker-image` cannot be used: the import of an image with several
+      # platforms fails on a runner whose Docker keeps only its own platform's layers.)
+      - name: Pull the fake MCP server's image into the cluster
+        run: |
+          image=$(sed -n 's/^ *image: \(python:[^ ]*\)$/\1/p' scripts/helm-smoke.sh)
+          [ -n "$image" ] || { echo "no python image named in scripts/helm-smoke.sh" >&2; exit 1; }
+          node=$(kind get nodes | head -n 1)
+          [ -n "$node" ] || { echo "the kind cluster has no node" >&2; exit 1; }
+          for try in 1 2 3; do
+            docker exec "$node" crictl pull "$image" && break
+            [ "$try" = 3 ] && { echo "could not pull $image on $node" >&2; exit 1; }
+            sleep $((try * 20))
+          done
+          docker exec "$node" crictl images | grep python
       # Installs the chart's default image (its appVersion, a published release). When a
       # release is being prepared, the appVersion names an image that exists only once the tag
       # is pushed: set ATTENUO_IMAGE_TAG here to the newest published one until then.

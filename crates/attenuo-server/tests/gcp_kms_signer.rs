@@ -557,6 +557,11 @@ async fn a_slow_answer_ends_within_the_bound() {
 #[tokio::test]
 async fn an_answer_that_is_not_what_was_asked_for_is_never_used() {
     let h = Harness::start().await;
+    // An `INVALID_ARGUMENT` is about something else than the size only for a message no longer
+    // than one Google signed. A whole token is far longer than what each case below asks for
+    // first, the signature over the user, whose length changes with the digits of its times.
+    // `an_invalid_message_is_too_long_until_a_longer_one_was_signed` has the other side.
+    h.token().await;
     for (mode, result, asked) in [
         (Mode::OtherKey, "bad_signature", 1),
         (Mode::Flipped, "bad_signature", 1),
@@ -922,6 +927,31 @@ async fn a_message_google_refuses_for_its_size_is_the_callers_to_change() {
     h.settle();
     h.gcp.set_mode(Mode::Refuse(400, "INVALID_ARGUMENT"));
     assert_signer_unavailable(h.mint().await);
+}
+
+/// Google does not say that a message is too long: an `INVALID_ARGUMENT` for one that is longer
+/// than all it signed is taken for that. After a start it has signed the self-test only, so the
+/// same refusal of the same request is the caller's to change before the first token, and a
+/// failure of the signer after it.
+#[tokio::test]
+async fn an_invalid_message_is_too_long_until_a_longer_one_was_signed() {
+    let h = Harness::start().await;
+    let refuse = Mode::Refuse(400, "INVALID_ARGUMENT");
+    let counted = |h: &Harness| (h.metric("message_too_large"), h.metric("bad_response"));
+
+    h.gcp.set_mode(refuse);
+    let (status, v) = h.mint().await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["code"], "signer_message_too_large", "{v}");
+    assert_eq!(counted(&h), (1, 0));
+
+    // No window opened, so a token is signed at once.
+    h.gcp.set_mode(Mode::Normal);
+    h.token().await;
+    h.settle();
+    h.gcp.set_mode(refuse);
+    assert_signer_unavailable(h.mint().await);
+    assert_eq!(counted(&h), (1, 1));
 }
 
 fn start_error_in(dir: &Path, opts: &Opts) -> String {

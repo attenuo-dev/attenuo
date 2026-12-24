@@ -25,10 +25,14 @@
 //! - its notifiers and export sinks, the ones the registry runs for it now
 //!   (`crate::tenancy::workers`): a state built with others is built again, so its routes
 //!   store their notices through the ones that run;
-//! - its handles on the stores ([`AppState::stores_of`]).
+//! - its handles on the stores ([`AppState::stores_of`]);
+//! - the source of its users' own tokens, for its upstreams with `kind = "user_exchange"`
+//!   ([`crate::user_exchange::UserExchange`]): its own `[[token_brokers]]` with the secrets in
+//!   its own files, and statements with its own issuer, signed with its own key. The tokens are
+//!   kept in the registry and not in the state ([`crate::tenancy::user_tokens`]).
 //!
 //! **Egress.** Every HTTP client the build makes (the key fetches of its IdPs, agents, PEPs and
-//! actor trust, and its SPIFFE bundle fetches) is made under the platform's `[tenancy]
+//! actor trust, its SPIFFE bundle fetches, and the requests to its token brokers) is made under the platform's `[tenancy]
 //! egress_allow` ([`crate::idp::jwks::with_egress`]), and every URL such a client fetches,
 //! one learnt from a discovery document included, is checked against it first.
 //!
@@ -201,7 +205,7 @@ fn build_checked(
 
     // Every client of the tenant is made under the egress rule.
     let egress = tenancy.egress().clone();
-    let (idps, wags, actor_trust, client_rules, clients) =
+    let (idps, wags, actor_trust, client_rules, clients, user_exchange) =
         crate::idp::jwks::with_egress(&egress, name, || -> anyhow::Result<_> {
             let idps = crate::idp::IdpRegistry::from_config(&c.idps, &c.issuer.issuer)?;
             // Empty: a tenant file cannot hold `[[wag_issuers]]` yet (`spec::as_config`). Built
@@ -214,9 +218,17 @@ fn build_checked(
                 .with_metrics(state.metrics.clone())
                 .with_clock(state.clock.clone());
             let (clients, _warnings) = client_rules.check(&c.agents, &c.peps, now)?;
-            Ok((idps, wags, actor_trust, client_rules, clients))
+            let user_exchange = user_exchange(state, spec, &c, &shared)?;
+            Ok((
+                idps,
+                wags,
+                actor_trust,
+                client_rules,
+                clients,
+                user_exchange,
+            ))
         })?;
-    // Every key source of the tenant fetches under its egress rule, bound to it: one made
+    // Every key source and token broker of the tenant is asked under its egress rule, bound to it: one made
     // outside `with_egress` (on another thread, or lazily later) would be the platform's,
     // with no egress rule, so the build fails rather than serve it.
     all_bound_to(
@@ -225,7 +237,8 @@ fn build_checked(
             .into_iter()
             .chain(wags.bound_to())
             .chain(actor_trust.bound_to())
-            .chain(clients.bound_to()),
+            .chain(clients.bound_to())
+            .chain(user_exchange.iter().flat_map(|source| source.bound_to())),
     )?;
     set_aside_stale_states(state, name, &clients);
 
@@ -288,14 +301,59 @@ fn build_checked(
             .as_deref()
             .and_then(crate::tenancy::workers::TenantWorkers::lease_notifier),
         upstream_credentials,
-        // A tenant's file with `kind = "user_exchange"` does not load
-        // (`Config::refuse_user_credentials_with_tenancy`).
-        user_exchange: None,
+        user_exchange,
     }))
 }
 
-/// Refuse the build of the tenant `name`'s state unless every one of its key sources
-/// (`sources`: the tenant each fetches under, `None` for the platform's rule) is bound to it.
+/// The source of the users' own tokens for the upstreams of `c` (the tenant's [`tenant_config`])
+/// with `kind = "user_exchange"`, or `None` when there is none. The statements are signed with
+/// the tenant's `keys`. Called with the tenant's checked files in place and inside its egress
+/// rule: the client secrets and the CAs are those that the tenants reload checked, and nothing
+/// else can give one.
+///
+/// # Errors
+///
+/// When a check fails, a client cannot be made, or the tenant is no longer served.
+fn user_exchange(
+    state: &AppState,
+    spec: &TenantSpec,
+    c: &Config,
+    keys: &crate::issuer_keys::SharedKeys,
+) -> anyhow::Result<Option<Arc<crate::user_exchange::UserExchange>>> {
+    if spec.user_exchange.routes.is_empty() {
+        return Ok(None);
+    }
+    let secrets = c.check_token_brokers_of(Some(&spec.id))?;
+    // This build may be the first to see the tenants in force. A tenant that was disabled or
+    // removed since the build began has no place for tokens any more.
+    drop(state.tenants().follow_user_tokens(&state.metrics));
+    let kept = state
+        .tenants()
+        .user_tokens_of(spec.id.as_str())
+        .ok_or_else(|| anyhow::anyhow!("the tenant is no longer served"))?;
+    crate::user_exchange::UserExchange::with_tokens(
+        c,
+        secrets,
+        &spec.user_exchange,
+        kept.tokens,
+        keys.clone(),
+        state.clock.clone(),
+        kept.counts,
+    )
+    // Tests: once the source is there, with the place of its tokens (the tenant may be disabled
+    // or removed after this).
+    .inspect(|_| {
+        #[cfg(test)]
+        state
+            .tenants()
+            .run_build_hook(&format!("user_exchange:{}", spec.id.as_str()));
+    })
+    .map(Some)
+}
+
+/// Refuse the build of the tenant `name`'s state unless every one of its key sources and token
+/// brokers (`sources`: the tenant each is asked under, `None` for the platform's rule) is bound
+/// to it.
 ///
 /// # Errors
 ///
@@ -307,8 +365,8 @@ fn all_bound_to<'a>(
     let unbound = sources.into_iter().filter(|b| *b != Some(name)).count();
     if unbound > 0 {
         anyhow::bail!(
-            "{unbound} key source(s) of the tenant are not bound to its egress rule; refusing \
-             to serve them"
+            "{unbound} key source(s) or token broker(s) of the tenant are not bound to its \
+             egress rule; refusing to serve them"
         );
     }
     Ok(())
@@ -324,6 +382,7 @@ mod tests {
         for bad in [None, Some("beta")] {
             let e = super::all_bound_to("alpha", [Some("alpha"), bad]).unwrap_err();
             assert!(e.to_string().starts_with("1 key source(s)"), "{e}");
+            assert!(e.to_string().contains("not bound to its egress"), "{e}");
         }
     }
 }

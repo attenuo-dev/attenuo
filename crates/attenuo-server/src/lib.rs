@@ -144,6 +144,7 @@ pub mod operators;
 pub mod pod_label;
 #[cfg(test)]
 pub(crate) mod read_limits_tests;
+pub(crate) mod refused_keys;
 pub(crate) mod reload_reads;
 pub(crate) mod replay;
 pub(crate) mod resources;
@@ -685,20 +686,10 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
     if state.tenancy().is_some() {
         proxy_config = proxy_config.with_session_pool(state.session_shares.whole());
     }
-    // `kind = "user_exchange"` (ADR-0046): the source is given to the upstreams it has a broker
-    // for, by name and URL. The proxy mounts no other upstream of this kind.
+    // `kind = "user_exchange"` (ADR-0046).
     if let Some(source) = &tenant.user_exchange {
-        let served: Vec<String> = proxy_config
-            .upstreams
-            .iter()
-            .filter(|u| u.takes_user_credentials() && source.serves(&u.name, &u.url))
-            .map(|u| u.name.clone())
-            .collect();
-        for name in served {
-            proxy_config = proxy_config
-                .with_user_credential_source(&name, source.clone())
-                .expect("checked at start: one upstream of this name, with no other credential");
-        }
+        proxy_config = user_exchange::give_to_upstreams(source, proxy_config)
+            .expect("checked at start: one upstream of this name, with no other credential");
     }
     let proxy = attenuo_proxy::router_with_clock(
         proxy_config
@@ -952,17 +943,18 @@ async fn checkpoint_ticks(
     }
 }
 
-/// What one run of the checkpoint timer did: the default chain's answer, then the tenant
-/// chains'.
+/// What one run of the checkpoint timer did: the default chain's answer, then that of the
+/// tenants' chains and the platform chain.
 type TickResult = (
     Result<Option<attenuo_audit::Checkpoint>, attenuo_audit::AuditError>,
     Result<usize, attenuo_audit::AuditError>,
 );
 
 /// One run of the checkpoint timer: a checkpoint of the default chain's head, then of the
-/// head of every tenant's chain that moved since its newest checkpoint (ADR-0039 section 6,
-/// point 7), each logged. Every tenant's chain is asked for at once; the store's signer
-/// serves them in turn, a few a pass. A failure on one does not stop the other.
+/// head of every tenant's chain, and of the platform chain, that moved since its newest
+/// checkpoint (ADR-0039 section 6, point 7), each logged. All of them are asked for at once;
+/// the store's signer serves them in turn, a few a pass. A failure on one does not stop the
+/// other.
 fn checkpoint_tick(s: &AppState) -> TickResult {
     let now = time::OffsetDateTime::now_utc();
     let log = s.unscoped_audit();
@@ -975,9 +967,15 @@ fn checkpoint_tick(s: &AppState) -> TickResult {
     let tenants = log.chains_checkpoint_if_new(now);
     match &tenants {
         Ok(0) => {}
-        Ok(n) => tracing::info!(chains = n, "audit checkpoints of tenant chains signed"),
+        Ok(n) => tracing::info!(
+            chains = n,
+            "audit checkpoints of the tenants' chains and the platform chain signed"
+        ),
         Err(e) => {
-            tracing::error!(error = %e, "signing the tenant chains' audit checkpoints failed")
+            tracing::error!(
+                error = %e,
+                "signing the audit checkpoints of the tenants' chains and the platform chain failed"
+            )
         }
     }
     (default, tenants)
@@ -1332,16 +1330,17 @@ pub const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10
 
 /// How long [`serve`] waits, once [`run`] has returned, for the state to be dropped and the
 /// single-writer fence released. After a clean drain nothing is left to wait for; only
-/// requests abandoned at [`DRAIN_TIMEOUT`], and what the console finishes for a client that
-/// went away, can still hold the state, until they end.
+/// requests abandoned at [`DRAIN_TIMEOUT`], what the console finishes for a client that
+/// went away, and an `[[audit.export]]` sink whose key service has not answered yet can still
+/// hold the state or its stores, until they end.
 pub const RELEASE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Bind `[server] listen` and serve until SIGINT or SIGTERM, then drain for [`DRAIN_TIMEOUT`]
 /// and stop as [`run`] does. Returns once the state has been dropped, so the database's
 /// single-writer fence is released before this returns (a supervisor or an embedder can start
 /// the next server on the same file at once); only a request still running after the
-/// drain, or what the console finishes for a client that went away, can keep it, and that is
-/// logged after [`RELEASE_GRACE`].
+/// drain, what the console finishes for a client that went away, or an `[[audit.export]]` sink
+/// that waits for a key service, can keep it, and that is logged after [`RELEASE_GRACE`].
 ///
 /// # Errors
 ///
@@ -1361,8 +1360,9 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
             }
         }
         Err(_) => tracing::warn!(
-            "requests still running after the drain hold the server state: the database stays \
-             fenced until they end or the process exits"
+            "requests still running after the drain, or an [[audit.export]] sink that waits for \
+             a key service, hold the server's stores: the database stays open and fenced until \
+             they end or the process exits"
         ),
     }
     res

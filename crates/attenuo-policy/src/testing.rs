@@ -1125,9 +1125,8 @@ impl std::fmt::Display for PolicyRef {
 /// [`HarnessError::Policy`] ([`PolicyError::Parse`]) when `text` is not a Cedar policy set.
 /// Ids are not checked: a duplicate `@id` is reported twice, not refused.
 pub fn policy_refs(text: &str, file: Option<&Path>) -> Result<Vec<PolicyRef>, HarnessError> {
-    use std::str::FromStr as _;
-    let parsed = cedar_policy::PolicySet::from_str(text)
-        .map_err(|e| HarnessError::Policy(PolicyError::Parse(e.to_string())))?;
+    let parsed = crate::nesting::on_a_large_stack(|| crate::nesting::parse_for_load(text))
+        .map_err(HarnessError::Policy)?;
     let lines = crate::lint::statement_lines(text);
     let mut refs: Vec<PolicyRef> = parsed
         .policies()

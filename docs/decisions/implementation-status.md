@@ -9,9 +9,9 @@ State of `main` on 2026-12-22, just after 0.6.0. The answers come from reading t
 | [Built, with a condition the ADR sets for itself](#built-with-a-condition-the-adr-sets-for-itself) | 0034, 0035, 0036 | 3 |
 | [Built as an experimental feature](#built-as-an-experimental-feature) | 0042 | 1 |
 | [Partly built](#partly-built) | 0037, 0039, 0040, 0046 | 4 |
-| [Not built](#not-built) | 0041, 0043 to 0045, 0047 | 5 |
+| [Not built](#not-built) | 0041, 0043 to 0045, 0048 | 5 |
 
-The 20 ADRs that were built in full (0013, 0014, 0016 to 0033) were accepted on 2026-12-22 and are no longer listed.
+The 20 ADRs that were built in full (0013, 0014, 0016 to 0033) were accepted on 2026-12-22 and are no longer listed. [ADR-0047](0047-tokens-signed-with-es256.md) was accepted on 2026-12-24 with only its first step built: the Rust verifier, the CLI and both SDKs accept ES256 tokens by a P-256 key they trust, and no server signs with one. The [KMS plan](../design/kms-signer-plan.md) says what follows (PR 13).
 
 ## Built, with a condition the ADR sets for itself
 
@@ -36,7 +36,7 @@ The code is complete, but each of these ADRs says that facts written from memory
 | [0037](0037-postgres-and-high-availability.md) | Postgres and high availability | `[store] backend = "postgres"` with one leader and hot standbys, since 0.3.0, marked experimental. | The fork acknowledgement (`audit.fork_ack`, step 4 of the rollback recovery) and part of the fault suite ([plan](../design/postgres-ha-plan.md)). The error code `store_conflict` does not exist: the retry it follows does. It has not run on a managed Postgres. |
 | [0039](0039-multi-tenancy-and-console-sso.md) | Multi-tenancy and console SSO | Console sign-in through OIDC, since 0.3.0, marked experimental. | Tenancy cannot be turned on: the server refuses `[tenancy] enabled = true`. So no running server can have tenants, and `attenuo tenant import` is refused too. The [plan](../design/multi-tenancy-plan.md) and its [part on enabling and importing](../design/tenancy-enable-and-import.md) say which steps are merged. For console sign-in, `client_key_path` is refused as not supported yet. |
 | [0040](0040-customer-held-encryption-keys.md) | Customer-held encryption keys | Nothing an operator can use. | The server refuses a config with an `[encryption]` section, so it seals no stored data. Groundwork is merged; the [plan](../design/byok-plan.md) says which steps. |
-| [0046](0046-per-user-upstream-credentials.md) | Per-user upstream credentials | The first step, experimental and not in a release yet: a token exchanged at a broker the company runs, for each user, on a server without tenants ([guide](../guides/per-user-credentials.md)). Run with a local Keycloak. | Brokers of tenants, and the second step, a sign-in the user does once. The [plan](../design/per-user-credentials-plan.md) says which steps are done. |
+| [0046](0046-per-user-upstream-credentials.md) | Per-user upstream credentials | The first step, experimental and not in a release yet: a token exchanged at a broker the company runs, for each user ([guide](../guides/per-user-credentials.md)). Run with a local Keycloak. A tenant's file can have it too, but tenancy cannot be turned on yet. | The second step, a sign-in the user does once. The [plan](../design/per-user-credentials-plan.md) says which steps are done. |
 
 ## Not built
 
@@ -46,7 +46,7 @@ The code is complete, but each of these ADRs says that facts written from memory
 | [0043](0043-removing-a-tenants-data.md) | Removing a tenant's data | Design only. The owner's answers were recorded on 2026-12-22. It waits for tenancy to be on. The [plan](../design/tenant-removal-plan.md) has the steps. |
 | [0044](0044-usage-counts-per-tenant.md) | Usage counts per tenant | Design only. The owner's answers were recorded on 2026-12-22. It waits until tenancy is on and a hosted version or a user needs the counts. The [plan](../design/usage-counts-plan.md) has the steps. |
 | [0045](0045-saml-and-scim-for-console-operators.md) | SAML and SCIM for console operators | The [bridge guide](../guides/console-saml-bridge.md) is written, with a test script. The owner's answers were recorded on 2026-12-22. The store part of the SCIM endpoint is built (plan PR 2): the accounts and groups, and the check of the account at a sign-in and a step-up. So are the config and the login rule (plan PR 3): `[admin_ui.scim]` is read and checked and then refused at start, and only tests turn it on. There is no endpoint. Usable now: `{"all": true}` on `POST /admin/console/sessions/revoke`, which signs everyone out. The [plan](../design/saml-scim-plan.md) has the steps. |
-| [0047](0047-tokens-signed-with-es256.md) | Tokens signed with ES256 | Design only. attenuo signs and verifies its tokens with Ed25519. It comes after the other steps of the [KMS plan](../design/kms-signer-plan.md). |
+| [0048](0048-post-quantum-cryptography.md) | Post-quantum cryptography | Design only. TLS has no post-quantum key exchange, and every signature attenuo makes is Ed25519. Its verifiers also accept ES256 ([ADR-0047](0047-tokens-signed-with-es256.md)). Neither is post-quantum. |
 
 ## Keeping this page
 

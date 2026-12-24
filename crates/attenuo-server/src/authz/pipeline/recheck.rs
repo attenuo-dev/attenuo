@@ -194,7 +194,8 @@ impl Pipeline {
                 self.metrics.audit_append_error();
                 self.metrics.lease_recheck_unrecorded();
                 diagnostics.push(format!(
-                    "the follow-up deny record could not be written: {e}"
+                    "the follow-up deny record could not be written: {}",
+                    super::told(&e)
                 ));
                 None
             }

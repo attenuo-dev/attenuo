@@ -32,6 +32,8 @@ use super::sealer::{KeyRecorder, RingSealer};
 use crate::config::{LeaseNotifySection, NotifySection};
 use crate::{AppState, Config};
 
+mod outage_tests;
+
 const POLICY: &str = r#"
 @id("allow")
 permit(principal, action, resource);
@@ -243,6 +245,15 @@ async fn receiver() -> (Arc<Mutex<Vec<Value>>>, Spawned) {
 
 impl Server {
     async fn start(d: &Deployment, dir: tempfile::TempDir, notify: Option<&str>) -> Self {
+        Self::start_with(d, dir, notify, |_| {}).await
+    }
+
+    async fn start_with(
+        d: &Deployment,
+        dir: tempfile::TempDir,
+        notify: Option<&str>,
+        change: impl FnOnce(&mut Config),
+    ) -> Self {
         let upstream = FakeMcpServer::new(&["read_web", "delete_repo"]);
         let task = upstream.spawn().await.unwrap();
         let admin = uuid::Uuid::new_v4().to_string();
@@ -280,6 +291,7 @@ impl Server {
             approvals.max_backoff_seconds = 1;
             cfg.approvals.notify = Some(approvals);
         }
+        change(&mut cfg);
         d.seal_the_next_store();
         let clock = ManualClock::new();
         let (router, state) = crate::build_with_clock(&cfg, clock.clone()).unwrap();
@@ -562,8 +574,10 @@ async fn both_notifiers_deliver_sealed_notices_across_a_restart() {
 
 /// With the key service gone, or its key disabled, and the keys out of the cache, calls with no
 /// approval are decided and a lease is revoked. What needs a key is refused and stores nothing:
-/// for now while the service is gone, and as a fault of the server for a withdrawn key. A
-/// revocation by user says in both cases that no lease was revoked.
+/// for now while the service is gone (503), and until access is given back for a withdrawn key
+/// (410), of which an agent that asks for a token is told as of the first. A revocation by user
+/// says in both cases that no lease was revoked. The audit log is not sealed here
+/// (`outage_tests` has one that is).
 #[tokio::test]
 async fn an_outage_of_the_key_service_stops_only_what_needs_a_key() {
     for (fault, refused) in [
@@ -576,10 +590,7 @@ async fn an_outage_of_the_key_service_stops_only_what_needs_a_key() {
         ),
         (
             WrapErrorKind::KeyDisabled,
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                crate::error::INTERNAL_DETAIL,
-            ),
+            (StatusCode::GONE, crate::error::SEALING_WITHDRAWN_DETAIL),
         ),
     ] {
         what_an_outage_stops(fault, refused).await;
@@ -594,7 +605,7 @@ async fn what_an_outage_stops(fault: WrapErrorKind, refused: (StatusCode, &str))
     d.lose_the_keys(fault);
     let code = match refused.0 {
         StatusCode::SERVICE_UNAVAILABLE => "encryption_key_unavailable",
-        _ => "server_error",
+        _ => "encryption_key_withdrawn",
     };
     let is_refused_as = |(status, v): (StatusCode, Value), detail: &str| {
         assert_eq!((status, v["detail"].as_str().unwrap()), (refused.0, detail));
@@ -613,7 +624,9 @@ async fn what_an_outage_stops(fault: WrapErrorKind, refused: (StatusCode, &str))
     let path = format!("/admin/approvals/{id}");
     is_refused(s.admin(&path, Some(json!({"decision": "grant"}))).await);
     assert_eq!(s.stored("SELECT state FROM approvals"), "pending");
-    is_refused(s.mint("bob").await);
+    let (status, v) = s.mint("bob").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert_eq!(v["code"], "encryption_key_unavailable", "{v}");
     let leases = s.stored("SELECT CAST(count(*) AS TEXT) FROM leases");
     assert_eq!(leases, "1", "a lease of a refused token is stored");
     let user = json!({"user": "alice"});

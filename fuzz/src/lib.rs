@@ -10,6 +10,7 @@ use arbitrary::{Result, Unstructured};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use attenuo_core::{AgentId, Capability, CapabilitySet, OriginatingUser};
+use attenuo_token::testing::Es256Key;
 use attenuo_token::{Issuer, IssuerConfig, Verifier};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::{Map, Number, Value};
@@ -280,6 +281,25 @@ impl Fixture {
             }
         }
     }
+}
+
+/// A P-256 key that signs tokens as ADR-0047 describes: another one in each process.
+pub fn es256_key() -> &'static Es256Key {
+    static KEY: OnceLock<Es256Key> = OnceLock::new();
+    KEY.get_or_init(Es256Key::generate)
+}
+
+/// The fixture's Ed25519 key and [`es256_key`] as a JWKS lists them, in this order.
+pub fn public_jwks() -> [Value; 2] {
+    let b64 = |bytes: &[u8]| URL_SAFE_NO_PAD.encode(bytes);
+    let f = fixture();
+    let ec = es256_key();
+    [
+        serde_json::json!({"kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "use": "sig",
+            "kid": f.kid, "x": b64(f.pair.public_key().as_ref())}),
+        serde_json::json!({"kty": "EC", "crv": "P-256", "alg": "ES256", "use": "sig",
+            "kid": ec.public().kid(), "x": b64(&ec.point()[1..33]), "y": b64(&ec.point()[33..])}),
+    ]
 }
 
 /// Check, independently of `validate_at`, the properties an accepted chain must have:

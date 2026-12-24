@@ -339,6 +339,40 @@ fn an_enabled_store_is_backed_up_and_compacted() {
     drop(f.start().unwrap());
 }
 
+/// The checkpoint timer signs the platform chain's head when it moved, with the platform's
+/// key, and leaves it when it did not.
+#[test]
+fn the_checkpoint_timer_signs_the_platform_chain() {
+    let (f, _) = Fixture::new().pending();
+    let state = f.start().unwrap();
+    let platform = TenantId::platform();
+    let log = state.unscoped_audit();
+    let newest = || {
+        let of_chain = log.chain_checkpoints_before(&platform, u64::MAX, 1);
+        of_chain.unwrap().into_iter().next().map(|c| (c.seq, c.kid))
+    };
+    let tick = || {
+        let (default, chains) = crate::checkpoint_tick(&state);
+        default.unwrap();
+        chains.unwrap()
+    };
+    tick();
+    let head = log.chain_head(&platform).unwrap().unwrap();
+    let kid = log.chain_signer_kid(&platform).unwrap();
+    assert_eq!(newest(), Some((head.seq, kid.clone())));
+    // A second record of the platform, as a later step of an operator leaves one.
+    let mut record = head.record;
+    record.id = uuid::Uuid::new_v4();
+    let opts = attenuo_audit::ChainOptions {
+        slack: false,
+        synced: false,
+    };
+    let next = log.chain_append(&platform, record, opts).unwrap();
+    assert_eq!(tick(), 1, "the platform chain alone moved");
+    assert_eq!(newest(), Some((next.seq, kid)));
+    assert_eq!(tick(), 0);
+}
+
 /// A stop between the steps (made by a test hook, as a crash would stop it): the start
 /// refuses, and the next start finishes with the key the first made and each record once.
 #[test]
@@ -538,6 +572,16 @@ fn a_vault_platform_key_is_pinned_and_never_made() {
     );
     let e = source(None).vault_section(&platform).unwrap_err();
     assert!(e.to_string().contains("[tenancy.vault.platform]"), "{e}");
+    // A reconnect runs on the lease's thread: it reads key files again, and asks Vault nothing.
+    #[cfg(feature = "postgres")]
+    {
+        use crate::rollback::When;
+        let files = KeySource::Directory("/tenant-keys".into());
+        assert!(may_read_again(&files, When::Reconnect).is_ok());
+        assert!(may_read_again(&source(None), When::Takeover).is_ok());
+        let e = may_read_again(&source(None), When::Reconnect).unwrap_err();
+        assert!(e.to_string().contains("[tenancy.vault.platform]"), "{e}");
+    }
     let f = Fixture::new();
     let metrics = crate::metrics::Metrics::new();
     let e = make_key(&source(None), &f.config, &metrics).unwrap_err();
@@ -1119,6 +1163,50 @@ fn a_start_writes_an_imported_tenants_import_records_and_serves_it() {
         );
         drop(state);
     }
+}
+
+/// The verify route of an imported tenant checks the imported section too: the source's keys
+/// that the import marker holds verify its checkpoints, and the tenant's own key the rest. An
+/// imported checkpoint that none of them signed fails it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_verify_route_of_an_imported_tenant_knows_the_sources_keys() {
+    let (f, _) = Fixture::new().pending();
+    drop(tokio::task::block_in_place(|| f.start()).unwrap());
+    let source = attenuo_token::Issuer::generate(crate::state::issuer_config(&f.config).unwrap());
+    imported_by_hand(&f, &source, |_| {});
+    gamma_with_key(&f, &f.new_key_pem());
+    let state = std::sync::Arc::new(tokio::task::block_in_place(|| f.start()).unwrap());
+    let tenant = crate::tenancy::routes::resolve(&state, &gamma()).await;
+    let ctx = crate::tenant::TenantCtx::of(tenant.expect("gamma is served"));
+    let verify = || async {
+        let view = crate::routes::admin::ChainView::of_tenant(&ctx);
+        let answer = crate::routes::admin::audit_verify_in(&state, view).await;
+        serde_json::to_value(answer.expect("an answer").0).unwrap()
+    };
+    // The tenant's own key signs the head, above the four imported records.
+    let audit = std::sync::Arc::clone(&ctx.stores.audit);
+    let now = time::OffsetDateTime::now_utc();
+    let own = tokio::task::spawn_blocking(move || {
+        attenuo_audit::AuditLog::checkpoint_signed(&*audit, now)
+    });
+    let own = own.await.unwrap().unwrap();
+    assert!(own.seq > 4 && own.kid != source.key_id(), "{own:?}");
+    let r = verify().await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["last_signed_seq"], own.seq, "{r}");
+    assert!(r["checkpoints"].as_u64().unwrap() >= 2, "{r}");
+    let c = rusqlite::Connection::open(f.db()).unwrap();
+    c.execute_batch("DROP TRIGGER IF EXISTS tenant_checkpoints_no_update")
+        .unwrap();
+    let changed = c
+        .execute(
+            "UPDATE tenant_checkpoints SET signature = 'x' WHERE tenant = 'gamma' AND seq = 2",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    let r = verify().await;
+    assert_eq!(r["ok"], false, "{r}");
 }
 
 /// An imported tenant whose signing key is the source's key is held with no keys
@@ -1757,7 +1845,8 @@ async fn held_on_every_path(f: &Fixture, state: &std::sync::Arc<AppState>, code:
 
 /// An imported tenant whose marker the platform's config does not pin is held
 /// (`tenant_import_unpinned`), on every path, and the other tenants are served; with the lines
-/// the import printed, the next start serves it.
+/// the import printed, the next start serves it. `GET /admin/cluster` shows the pins, and no
+/// leader to compare them with: this node is the only one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_import_with_no_pin_is_held_and_its_printed_lines_serve_it() {
     let (mut f, _) = Fixture::new().pending();
@@ -1769,11 +1858,24 @@ async fn an_import_with_no_pin_is_held_and_its_printed_lines_serve_it() {
     tenant_with_key(&f, "beta", &f.new_key_pem());
     let state = std::sync::Arc::new(tokio::task::block_in_place(|| f.start()).unwrap());
     held_on_every_path(&f, &state, "tenant_import_unpinned").await;
+    let shows = async |state: &std::sync::Arc<AppState>, pins: serde_json::Value| {
+        let state = axum::extract::State(std::sync::Arc::clone(state));
+        let body = crate::cluster_status::cluster_status(state)
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(body["import_pins"], pins, "{body}");
+        let differing = body.get("import_pins_differing");
+        assert_eq!(differing, Some(&serde_json::Value::Null), "{body}");
+    };
+    shows(&state, serde_json::json!({})).await;
     drop(state);
     pin(&mut f, "gamma", &marker);
     gamma_with_key(&f, &f.new_key_pem());
-    let state = tokio::task::block_in_place(|| f.start()).unwrap();
+    let state = std::sync::Arc::new(tokio::task::block_in_place(|| f.start()).unwrap());
     served_with_its_records(&state, &marker);
+    let pinned = format!("sha256:{}", marker.digest());
+    shows(&state, serde_json::json!({ "gamma": pinned })).await;
 }
 
 /// Whoever can write a SQLite file can put another import in the place of the one the command
@@ -3720,12 +3822,12 @@ fn a_config_fault_leaves_a_pending_store_as_it_was() {
     type Fault = fn(&mut Config, &std::path::Path);
     let faults: [(&str, &str, Fault); 6] = [
         (
-            "an upstream credential of the user's own",
-            "[[idps]] user_key_claim is not available yet with tenants",
+            "a user key claim that no token carries",
+            "[[idps]] `https://idp.test`: user_key_claim = \"oid\" needs \"oid\"",
             |c, _| {
                 c.idps.push(
                     serde_json::from_value(serde_json::json!({
-                        "issuer": "https://idp.test", "user_key_claim": "sub"
+                        "issuer": "https://idp.test", "user_key_claim": "oid"
                     }))
                     .unwrap(),
                 );

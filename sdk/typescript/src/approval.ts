@@ -17,9 +17,10 @@
  * made, not that it has not been used.
  */
 
+import { b64urlDecode } from "./b64.js";
 import { VerificationError } from "./errors.js";
 import { canonicalize } from "./jcs.js";
-import { b64urlDecode, checkEd25519Signature, type Jwks } from "./token.js";
+import { checkSignature, type Jwks, type TokenAlgorithm } from "./jws.js";
 
 /** Header `typ` of an approval token. */
 export const APPROVAL_TOKEN_TYPE = "attenuo-approval+jwt";
@@ -72,6 +73,8 @@ export interface ApprovalVerifyOptions {
   audience?: string;
   /** Seconds since the epoch (default: the clock). */
   now?: number;
+  /** The signature algorithms to accept, as for `verifyToken`. */
+  algorithms?: readonly TokenAlgorithm[];
 }
 
 /**
@@ -110,10 +113,11 @@ function seconds(v: unknown, claim: string): Date {
 }
 
 /**
- * Verify an approval token offline against the issuer's JWKS and return its claims: the EdDSA
- * signature (key chosen by `kid`), header `typ`, `exp` against `now`, and each option that is
- * given. `cnf` must hold exactly one of `jkt` and `x5t#S256`. Throws `VerificationError` on
- * any failure, and `TypeError` when both `jkt` and `x5tS256` are given.
+ * Verify an approval token offline against the issuer's JWKS and return its claims: the
+ * signature (the key and `algorithms` are as in `verifyToken`), header `typ`, `exp` against
+ * `now`, and each option that is given. `cnf` must hold exactly one of `jkt` and `x5t#S256`.
+ * Throws `VerificationError` on any failure, and `TypeError` when both `jkt` and `x5tS256` are
+ * given or `algorithms` is not one or both of the two.
  */
 export async function verifyApprovalToken(
   token: string,
@@ -130,7 +134,7 @@ export async function verifyApprovalToken(
   }
   const header = decodePart(parts[0] as string, "header");
   const claims = decodePart(parts[1] as string, "payload");
-  await checkEd25519Signature(jwt, header, jwks);
+  await checkSignature(jwt, header, jwks, opts.algorithms);
   if (header.typ !== APPROVAL_TOKEN_TYPE) {
     throw new VerificationError(
       `typ is ${JSON.stringify(header.typ)}, expected ${JSON.stringify(APPROVAL_TOKEN_TYPE)}`,

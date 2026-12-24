@@ -1599,10 +1599,9 @@ scope = "jira.read"
 "#;
 
 /// `[[token_brokers]]` in a tenant's file: every check of the platform's start is made, with
-/// the tenant's own names beside the platform's, and a file that passes them all is refused
-/// as not available yet.
+/// the tenant's own names beside the platform's, and a file that passes them all loads.
 #[test]
-fn a_tenants_token_broker_is_checked_and_then_refused() {
+fn a_tenants_token_broker_loads_when_it_passes_every_check() {
     let mut f = Fixture::new();
     f.config.issuer.issuer = "https://issuer.example".into();
     f.config.issuer.audience = "platform-audience".into();
@@ -1615,12 +1614,11 @@ fn a_tenants_token_broker_is_checked_and_then_refused() {
         assert!(!e.contains(&secret), "{e}");
         e
     };
-    let not_yet = "[[token_brokers]] is not available yet";
-    let e = refused(&f, "corp", "corp");
-    assert!(
-        e.starts_with("tenant `acme`: ") && e.contains(not_yet),
-        "{e}"
-    );
+    f.write("acme", EXCHANGE_TENANT);
+    let spec = f.load("acme").unwrap();
+    assert_eq!(spec.file.token_brokers[0].name, "corp");
+    let shown = format!("{spec:?}");
+    assert!(!shown.contains(&secret), "{shown}");
 
     let audience = "assertion_audience = \"https://idp.example.com/realms/corp\"";
     let client = "client_id = \"attenuo-proxy\"";
@@ -1725,7 +1723,8 @@ fn a_tenants_token_broker_is_checked_and_then_refused() {
         assert!(e.contains(want), "{want}: {e}");
     }
 
-    // The development root mint is the platform's switch and mints for every tenant.
+    // The development root mint is the platform's switch and mints for the default tenant only. A
+    // tenant with a user credential is refused with it all the same.
     f.config.dev.allow_root_mint = true;
     let e = refused(&f, "corp", "corp");
     assert!(e.contains("is refused with [dev] allow_root_mint"), "{e}");
@@ -1775,7 +1774,6 @@ fn a_tenants_token_broker_stays_within_the_tenants_bounds() {
         f.write("acme", &EXCHANGE_TENANT.replace(from, &to));
         let e = f.refused("acme");
         assert!(e.contains(want), "{want}: {e}");
-        assert!(!e.contains("is not available yet"), "{e}");
     }
 }
 
@@ -1798,7 +1796,7 @@ fn a_brokers_provider_is_compared_within_one_tenant() {
         f.write(tenant, text);
     }
     for tenant in ["acme", "beta"] {
-        assert!(f.refused(tenant).contains("is not available yet"));
+        f.load(tenant).unwrap();
     }
     let second = EXCHANGE_TENANT
         .replace("name = \"corp\"", "name = \"two\"")

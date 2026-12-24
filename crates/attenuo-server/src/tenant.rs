@@ -226,8 +226,9 @@ pub struct TenantState {
     /// value. A new secret takes a restart.
     pub(crate) upstream_credentials: attenuo_proxy::UpstreamCredentials,
     /// The users' own tokens for the upstreams with `kind = "user_exchange"` (experimental,
-    /// ADR-0046), in memory only; `None` when no upstream has it, and always for a tenant other
-    /// than the default, whose file cannot have it yet.
+    /// ADR-0046), in memory only; `None` when no upstream has it. The state of a tenant other
+    /// than the default keeps them in the registry ([`TenantRegistry::user_tokens_of`]), so that
+    /// they outlive it.
     pub(crate) user_exchange: Option<Arc<crate::user_exchange::UserExchange>>,
     /// What the tenant's routes start with: empty for the default tenant, whose routes have no
     /// prefix, and `/t/<name>` for any other (ADR-0039 section 3). Every URL a handler
@@ -438,6 +439,10 @@ pub struct TenantRegistry {
     /// force, under the lock of `crate::tenancy::forget_unserved`. A state is built with the
     /// ones in force, and one built with others is built again ([`TenantRegistry::built`]).
     workers: std::sync::Mutex<BTreeMap<String, Arc<crate::tenancy::workers::TenantWorkers>>>,
+    /// The tokens of the users of each tenant other than the default for its upstreams with
+    /// `kind = "user_exchange"`: they outlive the states built for the tenant, for as long as
+    /// the settings that decide them are the same and the tenant is served.
+    user_tokens: crate::tenancy::user_tokens::UserTokens,
     /// Set, with `workers` locked, when the server's shutdown takes the workers to stop them:
     /// no reconcile puts workers in place after that ([`TenantRegistry::close_workers`]).
     workers_closed: std::sync::atomic::AtomicBool,
@@ -521,6 +526,7 @@ impl TenantRegistry {
             quarantines: std::sync::Mutex::new(BTreeMap::new()),
             workers: std::sync::Mutex::new(BTreeMap::new()),
             workers_closed: std::sync::atomic::AtomicBool::new(false),
+            user_tokens: crate::tenancy::user_tokens::UserTokens::default(),
             guard: InForce::new(Arc::new(GuardInForce::default())),
             reloads: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -561,7 +567,9 @@ impl TenantRegistry {
     /// reload swapped it) is to be built again, so a tenant never decides with a guard that is
     /// no longer in force. So is a state built with other notifiers or export sinks than the
     /// ones that run for the tenant now ([`crate::tenancy::workers::same_workers`]), so that its
-    /// routes store their notices through the ones that run. A `now` before the failure itself
+    /// routes store their notices through the ones that run, and one whose users' tokens are not
+    /// kept where the tenant's are now ([`crate::tenancy::user_tokens`]), which is one built
+    /// before the tenant was disabled and served again. A `now` before the failure itself
     /// (the clock stepped back) ends the wait too, so a step back of the clock never stretches
     /// it.
     pub(crate) fn built(
@@ -579,7 +587,8 @@ impl TenantRegistry {
         match &b.state {
             Ok(state)
                 if same_guard(&state.pipeline.policy_snapshot(), &self.guard())
-                    && crate::tenancy::workers::same_workers(state, self.workers_of(name)) =>
+                    && crate::tenancy::workers::same_workers(state, self.workers_of(name))
+                    && crate::tenancy::user_tokens::UserTokens::are_those_of(state) =>
             {
                 Some(Some(Arc::clone(state)))
             }
@@ -641,6 +650,32 @@ impl TenantRegistry {
             .unwrap_or_else(PoisonError::into_inner)
             .get(name)
             .cloned()
+    }
+
+    /// Bring the users' tokens of every tenant in line with the tenants in force now
+    /// ([`crate::tenancy::user_tokens::UserTokens::follow`]). What it gives back is dropped with
+    /// no lock held that a request of another tenant needs. A build that is the first to see a
+    /// tenant gone holds the lock of its own tenant's builds.
+    pub(crate) fn follow_user_tokens(
+        &self,
+        metrics: &crate::metrics::Metrics,
+    ) -> crate::tenancy::user_tokens::Closed {
+        self.user_tokens.follow(&self.others, metrics)
+    }
+
+    /// Tests: whether the lock of the users' tokens of all tenants is held now.
+    #[cfg(test)]
+    pub(crate) fn user_tokens_locked(&self) -> bool {
+        self.user_tokens.is_locked()
+    }
+
+    /// Where the users' tokens of the tenant `name` are kept now, `None` when it is not served
+    /// or never had an upstream that takes them.
+    pub(crate) fn user_tokens_of(
+        &self,
+        name: &str,
+    ) -> Option<crate::tenancy::user_tokens::OfTenant> {
+        self.user_tokens.of(name)
     }
 
     /// The map of every tenant's notifiers and export sinks, for

@@ -1203,11 +1203,11 @@ pub(super) fn tenant_entries_at(
     .collect()
 }
 
-/// Every tenant's chain with its head seq, in tenant order, read under the platform scope (the
-/// policies let it read every tenant's rows and write none): the signer's list of chains
-/// (`signer.rs`), the timer's (`chains_checkpoint_if_new`) and the store's signing kids. It
-/// reads `chain_meta` and `tenant_audit_heads` only; a chain whose name is not a tenant name
-/// this version accepts is left out.
+/// Every tenant's chain and the platform chain, each with its head seq, by name, read under the
+/// platform scope (the policies let it read every tenant's rows and write none): the signer's
+/// list of chains (`signer.rs`), the timer's (`chains_checkpoint_if_new`) and the store's
+/// signing kids. It reads `chain_meta` and `tenant_audit_heads` only; a name no chain is kept
+/// under ([`stored_chain_tenant`](crate::chains::stored_chain_tenant)) is left out.
 ///
 /// # Errors
 ///
@@ -1221,14 +1221,19 @@ pub(super) fn list_chain_heads(
 impl PostgresAudit {
     /// Every tenant chain but the default's, by name, read with no fence (a standby and a
     /// node taking over read it): the chains the full rollback check compares with the sink
-    /// (ADR-0037 section 7, per chain from plan PR 5, part 5c).
+    /// (ADR-0037 section 7, per chain from plan PR 5, part 5c). The platform chain is not
+    /// among them: that check asks for it by itself, and judges it by rules of its own.
     ///
     /// # Errors
     ///
     /// A store fault.
     pub fn tenant_chains(&self) -> Result<Vec<TenantId>, AuditError> {
         let heads = self.inner.store.platform_snapshot(chain_heads_in)?;
-        Ok(heads.into_iter().map(|(t, _)| t).collect())
+        Ok(heads
+            .into_iter()
+            .map(|(t, _)| t)
+            .filter(|t| !t.is_platform())
+            .collect())
     }
 }
 
@@ -1243,7 +1248,8 @@ fn with_chain_heads<R>(
     })
 }
 
-/// Every tenant chain but the default's and its head, read in `tx`, a platform transaction.
+/// Every tenant chain but the default's, and the platform chain, each with its head, read in
+/// `tx`, a platform transaction.
 fn chain_heads_in(tx: &mut Tx<'_>) -> Result<Vec<(TenantId, u64)>, AuditError> {
     let rows = tx.query(
         "SELECT m.tenant, COALESCE(h.seq, 0) FROM chain_meta m \
@@ -1253,10 +1259,9 @@ fn chain_heads_in(tx: &mut Tx<'_>) -> Result<Vec<(TenantId, u64)>, AuditError> {
     let mut heads = Vec::with_capacity(rows.len());
     for row in &rows {
         let name: String = get(row, 0)?;
-        if let Ok(t) = TenantId::parse(&name) {
-            if !t.is_default() {
-                heads.push((t, seq_of(get(row, 1)?)?));
-            }
+        // The platform chain too: left out, nothing would sign its head as it moves.
+        if let Ok(t) = crate::chains::stored_chain_tenant(&name) {
+            heads.push((t, seq_of(get(row, 1)?)?));
         }
     }
     Ok(heads)
@@ -1916,6 +1921,10 @@ impl AuditChainsIn for PostgresAudit {
         })
     }
 
+    fn chain_seals_records(&self, tenant: &TenantId) -> Result<bool, AuditError> {
+        Ok(self.inner.sealing.seals(&tenant_chain(tenant)?))
+    }
+
     /// Through `tenant_audit_record_id_idx (tenant, record_id)`.
     fn chain_entry_by_record_id(
         &self,
@@ -2100,7 +2109,8 @@ impl PostgresAudit {
             let heads = chain_heads_in(tx)?;
             let mut out = std::collections::BTreeSet::new();
             for (t, _) in heads {
-                if self.inner.chain_keys.is_own(&t) {
+                // The platform chain has a key of its own from its first record on.
+                if t.is_platform() || self.inner.chain_keys.is_own(&t) {
                     continue;
                 }
                 out.extend(trust::tenant_named_kids(

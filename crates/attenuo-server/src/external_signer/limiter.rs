@@ -43,8 +43,10 @@
 //!   the reload may be what raises a limit that is too low, or what replaces a key that must go.
 //!   When there is no slot for it, it owes one, and the next to come in pays for it, before
 //!   anyone gets another. It may owe [`CREDIT_LINE`] at once, and that line comes back at half
-//!   the rate, so reloads sent one after another never take more than half of what comes in: the
-//!   audit log waits for its next slot at most `(CREDIT_LINE + 1) / rate` seconds after one
+//!   the rate, so of what comes in never more than half goes to pay for slots that were owed,
+//!   also when reloads are sent one after another. That holds for the owed slots only: while
+//!   there are two slots or more, a reload takes one of them with no such limit. The audit log
+//!   never waits then, since it may take any slot there is. So the audit log waits for its next slot at most `(CREDIT_LINE + 1) / rate` seconds after one
 //!   reload (0.6 s at the lowest limit), and twice that whatever is sent. One signature may
 //!   take 2.1 s with the default timeouts; only a `timeout_ms` and `max_attempts` that leave it
 //!   less than that wait can make a checkpoint fail for it, and the next one is tried again.
@@ -1110,9 +1112,11 @@ mod tests {
     }
 
     /// The part kept for the audit log is that of the higher limit from the change on, and it
-    /// fills first: tokens wait for a fifth of a second for it, however far the limit was raised.
+    /// fills first: tokens wait a fifth of a second for it, however far the limit was raised.
+    /// At the lowest limits that part is more than a fifth of the rate, and what the reload's
+    /// own self-test owes comes before it: a root token waits a second at most.
     #[test]
-    fn a_raised_limit_gives_tokens_after_a_fifth_of_a_second() {
+    fn a_raised_limit_gives_tokens_within_a_second() {
         for to in [10, 50, 1_000, 100_000] {
             let (l, time) = limiter(5);
             let s = l.share("a");
@@ -1123,6 +1127,23 @@ mod tests {
             time.advance(Duration::from_millis(100));
             assert_eq!(drain(&s, Token), usize::try_from(to / 10).unwrap());
         }
+        // The slots there are for tokens so long after the smallest raise there is.
+        let after = |owes: bool, millis| {
+            let (l, time) = limiter(MIN_RATE);
+            let s = l.share("default");
+            drain(&s, Audit);
+            if owes {
+                let new = l.share("default").connecting(Duration::ZERO);
+                assert_eq!(drain(&new, Token), 2, "the self-test");
+            }
+            l.set_rate(Some(MIN_RATE + 1));
+            time.advance(Duration::from_millis(millis));
+            drain(&s, Token)
+        };
+        assert_eq!([499, 500].map(|t| after(false, t)), [0, 1]);
+        assert_eq!([833, 834].map(|t| after(true, t)), [0, 1]);
+        // The two of a root token.
+        assert_eq!([999, 1_000].map(|t| after(true, t)), [1, 2]);
     }
 
     /// Whatever the limit is changed to and when, no span of time gets more than the higher of
@@ -1401,8 +1422,9 @@ mod tests {
         );
     }
 
-    /// Reloads of the platform sent one after another take half of what comes in at most: the
-    /// audit log's signatures still all come inside their bound.
+    /// Reloads of the platform sent one after another while the audit log uses every slot have
+    /// owed slots only, so they take half of what comes in at most: the audit log's signatures
+    /// still all come inside their bound.
     #[test]
     fn reloads_sent_one_after_another_leave_the_audit_log_its_slots() {
         let (l, time) = limiter(MIN_RATE);

@@ -494,6 +494,18 @@ fn signer_error(e: ClientError) -> SignerError {
              any path the policy does not cover)"
         }
         Some(404) => " (no such mount or key: check mount and key)",
+        Some(412) => {
+            " (this Vault node does not yet have the data the request needs, such as a token \
+             made on another node; it may serve the request once it has caught up)"
+        }
+        Some(472) => {
+            " (the status of a disaster recovery secondary, which does not serve requests: set \
+             address to the primary cluster or to a load balancer that leads there)"
+        }
+        Some(473) => {
+            " (the status of a performance standby: set address to the active node or to a \
+             load balancer that sends requests to it)"
+        }
         Some(400) => {
             " (Vault refused the request; a key_version below the key's \
              min_encryption_version is one cause)"

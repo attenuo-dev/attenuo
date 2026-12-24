@@ -17,8 +17,9 @@ use attenuo_core::TenantId;
 use common::sealed::{
     a_failed_commit_of_a_sealed_record_is_told_apart,
     a_record_that_cannot_be_sealed_is_not_written, acme, an_entry_gives_its_record,
-    chains_link_under_load, encrypted, globex, records_are_sealed_after_their_keys, revocation,
-    sealing_of, the_key_records_of_a_chain_are_read_back, Sealed, PLAIN, SLACK,
+    chains_link_under_load, denials_and_revocations_are_recorded_without_keys, encrypted, globex,
+    records_are_sealed_after_their_keys, revocation, sealing_of,
+    the_key_records_of_a_chain_are_read_back, Sealed, PLAIN, SLACK,
 };
 use common::searching::{
     a_sealed_chain_is_searched_as_a_clear_one, a_search_without_its_keys_fails,
@@ -59,6 +60,11 @@ fn on_file(check: impl FnOnce(&Sealed<SqliteAudit>)) {
 #[test]
 fn records_of_an_encrypted_tenant_are_sealed_after_its_key_records() {
     on_file(records_are_sealed_after_their_keys);
+}
+
+#[test]
+fn denials_and_revocations_are_written_while_the_keys_cannot_be_used() {
+    on_file(denials_and_revocations_are_recorded_without_keys);
 }
 
 #[test]
@@ -395,6 +401,38 @@ fn an_acknowledgement_is_sealed_with_the_next_append() {
     for t in &chains {
         s.verifies(t);
     }
+}
+
+/// A chain whose acknowledgement waits takes no header-only record either: the acknowledgement
+/// goes first and is a whole record. So a denial is refused until the keys are back, and is
+/// then written after it.
+#[test]
+fn a_denial_waits_with_the_acknowledgement_of_its_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.sqlite");
+    SqliteAudit::open(&path).unwrap().append(record(0)).unwrap();
+    plant_latch(&path, &dt());
+    let r = single_writer_latch(&path, SingleWriterAck::Head(1)).unwrap();
+    assert_eq!(r.outcome, Acknowledged::Acknowledged);
+    let s = sealed_as(&path, |log| log.with_single_writer().unwrap());
+    let denied = record(1);
+    assert_eq!(denied.decision, attenuo_core::Decision::Deny);
+
+    let sealer = s.sealing.sealer(&dt());
+    sealer.go_down(Some(attenuo_audit::SealingFault::Unavailable));
+    let e = s.append(&dt(), denied.clone(), PLAIN).unwrap_err();
+    assert!(e.is_key_unusable(), "{e:?}");
+    assert_eq!(s.entries(&dt()).len(), 1);
+
+    sealer.go_down(None);
+    s.append(&dt(), denied, PLAIN).unwrap();
+    let opened = s.opened(&dt(), 3);
+    assert_eq!(opened[0].tool, ACKNOWLEDGE_TOOL);
+    // With nothing left to go before it, the next one is written with its header only.
+    sealer.go_down(Some(attenuo_audit::SealingFault::Unavailable));
+    let e = s.append(&dt(), record(3), PLAIN).unwrap();
+    assert!(e.is_header_only());
+    s.verifies(&dt());
 }
 
 /// What goes before an acknowledgement is handed to the signer too, and is still checked when

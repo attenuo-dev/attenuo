@@ -56,7 +56,8 @@ sha2 = "0.11"
 hex = "0.4"
 base64 = "0.23"
 jsonwebtoken = "9"
-cedar-policy = "4"
+cedar-policy = "4.16"
+stacker = "0.1.25"
 rusqlite = { version = "0.44", features = ["backup", "bundled", "hooks"] }
 reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
 # The attenuo CLI's `--tls-*` options: reading PEM sections and zeroing its buffers for the

@@ -249,7 +249,8 @@ impl Issuer {
 
 impl Verifier {
     /// Verify an approval token as of `now`: no `crit` in the header ([`crate::jose`]), the
-    /// EdDSA signature under a trusted key (by `kid`), header `typ` = [`APPROVAL_TOKEN_TYPE`], `iss`, `aud`, and `exp` after `now`.
+    /// signature under a trusted key (by `kid`) and by that key's algorithm, header `typ` =
+    /// [`APPROVAL_TOKEN_TYPE`], `iss`, `aud`, and `exp` after `now`.
     /// The binding claims are checked separately ([`ApprovalClaims::check_binding`]). A
     /// delegation token is refused here ([`TokenError::WrongType`]), as an approval token is
     /// refused by [`Verifier::verify`].
@@ -258,7 +259,8 @@ impl Verifier {
     ///
     /// [`TokenError::UnknownKeyId`] for a `kid` no trusted key has,
     /// [`TokenError::InvalidSignature`] for a signature no candidate key verifies,
-    /// [`TokenError::Malformed`] for a header with `crit`, a token that is not a JWT of
+    /// [`TokenError::Malformed`] for a header with `crit` or an `alg` that is not the key's, a
+    /// token that is not a JWT of
     /// approval claims or one with a malformed `cnf.jkt` or `cnf.x5t#S256`,
     /// [`TokenError::WrongType`], [`TokenError::WrongIssuer`],
     /// [`TokenError::WrongAudience`], and [`TokenError::Expired`] when `exp` is at or before
@@ -268,8 +270,8 @@ impl Verifier {
         token: &str,
         now: OffsetDateTime,
     ) -> Result<ApprovalClaims, TokenError> {
-        let (header, claims) = self.decode_signed::<ApprovalClaims>(token, now)?;
-        if header.typ.as_deref() != Some(APPROVAL_TOKEN_TYPE) {
+        let (typ, claims) = self.decode_signed::<ApprovalClaims>(token, now)?;
+        if typ.as_deref() != Some(APPROVAL_TOKEN_TYPE) {
             return Err(TokenError::WrongType);
         }
         if claims.iss != self.issuer() {
