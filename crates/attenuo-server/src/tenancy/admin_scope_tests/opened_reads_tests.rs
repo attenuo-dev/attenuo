@@ -275,7 +275,8 @@ async fn an_opened_export_marks_what_it_could_not_open() {
     }
 }
 
-/// A withdrawn key is asked for once for the whole copy, over its steps and its pages.
+/// A copy that takes less than a minute asks for a withdrawn key once, over its steps and its
+/// pages.
 #[tokio::test]
 async fn an_opened_export_asks_once_for_a_withdrawn_key() {
     let s = Sealed::new().await;

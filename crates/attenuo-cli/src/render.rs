@@ -345,7 +345,9 @@ fn unopened(e: &Value) -> Option<&'static str> {
         Some("opened") => None,
         Some("key_unavailable") => Some("its key cannot be had now"),
         Some("key_withdrawn") => Some("its key was withdrawn"),
-        Some("not_opened") => Some("it does not open under the log's keys"),
+        Some("not_opened") => {
+            Some("it does not open under the log's keys, or the key service refuses its key alone")
+        }
         None if e["record"]["sealed"].is_null() => None,
         _ => Some("the server did not open it"),
     }
@@ -859,12 +861,15 @@ pub(crate) fn render_lease_tree(v: &Value) -> String {
     }
     for (why, says) in [
         ("key_withdrawn", "their key was withdrawn"),
-        ("not_opened", "they do not open under the log's keys"),
+        (
+            "not_opened",
+            "they do not open under the log's keys, or the key service refuses their key alone",
+        ),
     ] {
         let leases = agents_unopened(v).filter(|(_, w)| *w == why).count();
         if leases > 0 {
             out.push_str(&format!(
-                "sealed: the agents of {leases} lease(s) are not known: the records that issued them were not opened, {says}\n"
+                "sealed: the agents of {leases} lease(s) are not known: the records that issued them were not opened: {says}\n"
             ));
         }
     }
@@ -2044,7 +2049,13 @@ would revoke 1 lease(s) if revoked now
             text.contains("\nsealed: the agents of 1 lease(s) are not known"),
             "{text}"
         );
-        assert!(text.contains("they do not open"), "{text}");
+        assert!(
+            text.contains(
+                "were not opened: they do not open under the log's keys, or the key service \
+                 refuses their key alone\n"
+            ),
+            "{text}"
+        );
         assert!(!text.contains("withdrawn"), "{text}");
     }
 
@@ -2109,7 +2120,10 @@ would revoke 1 lease(s) if revoked now
         for (content, why) in [
             (json!("key_unavailable"), "its key cannot be had now"),
             (json!("key_withdrawn"), "its key was withdrawn"),
-            (json!("not_opened"), "it does not open under the log's keys"),
+            (
+                json!("not_opened"),
+                "it does not open under the log's keys, or the key service refuses its key alone",
+            ),
             (json!("later"), "the server did not open it"),
             (Value::Null, "the server did not open it"),
         ] {

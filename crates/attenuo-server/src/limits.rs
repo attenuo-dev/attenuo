@@ -65,10 +65,11 @@
 //! sealed records, and each key it needs can cost a call to a key service that holds a thread of
 //! the blocking pool for as long as it takes. All handlers do their store work on that pool, and
 //! a streamed answer has no place in the in-flight cap. So a copy holds a place of its own from
-//! its request until it asks for no more keys: at most [`OPENED_COPIES_PER_CHAIN`] of one chain, at most
-//! [`OPENED_COPIES_OF_TENANTS`] of the chains of tenants other than the default together, and at
-//! most [`OPENED_COPIES`] on the server. One more is answered `503` `overloaded` before a line is
-//! sent. The numbers are fixed, and hold on every listener, also with `max_in_flight = 0`.
+//! its request until it asks for no more keys: at most [`OPENED_COPIES_PER_CHAIN`] of one chain,
+//! at most [`OPENED_COPIES_OF_TENANTS`] of the chains of tenants other than the default together,
+//! and at most [`OPENED_COPIES`] on the server. One more is answered `503` `overloaded` before a
+//! line is sent. The numbers are fixed, and hold on every listener, also with
+//! `max_in_flight = 0`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future as _;
