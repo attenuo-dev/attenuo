@@ -11,7 +11,8 @@ use std::sync::Arc;
 use attenuo_audit::record_seal::testing::TestRecordSealing;
 use attenuo_audit::record_seal::{RecordSealer, RecordSealing};
 use attenuo_audit::{
-    AuditChainsIn, AuditError, AuditLog, CommitFault, KeyRowsIn, SqliteAudit, SqliteLeaseStore,
+    AuditChainsIn, AuditError, AuditLog, ChainRef, CommitFault, KeyRowsIn, SqliteAudit,
+    SqliteLeaseStore,
 };
 use attenuo_core::TenantId;
 use attenuo_token::{Issuer, IssuerConfig};
@@ -20,7 +21,7 @@ use common::archives::{
     an_archive_has_the_format_of_its_rows,
 };
 use common::imported::{
-    a_store_judges_the_golden_file, an_imported_chain_is_pruned,
+    a_changed_form_is_not_followed, a_store_judges_the_golden_file, an_imported_chain_is_pruned,
     an_imported_chain_starts_its_own_encryption, another_record_after_the_source_latches, Rows,
     WHOLE,
 };
@@ -349,6 +350,44 @@ fn plant(path: &Path, rows: &Rows) {
     for sql in triggers {
         conn.execute_batch(&sql).unwrap();
     }
+}
+
+/// Write the `chain_meta` row of `acme` for `chain`, and the marker of an import, over what the file
+/// has, as someone who can write it could. Its triggers stay off.
+fn write_form(path: &Path, chain: &ChainRef, marker: &str) {
+    let conn = Connection::open(path).unwrap();
+    drop_triggers(&conn);
+    let meta = chain.meta();
+    let changed = conn
+        .execute(
+            "UPDATE chain_meta SET genesis_version = ?1, v2_from_seq = ?2, genesis_hash = ?3, \
+             base_seq = ?4 WHERE tenant = 'acme'",
+            params![
+                meta.genesis_version(),
+                meta.v2_from_seq() as i64,
+                chain.genesis_hash(),
+                meta.base_seq() as i64
+            ],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    conn.execute(
+        "INSERT OR REPLACE INTO audit_meta (key, value) VALUES ('tenant_import:acme', ?1)",
+        [marker],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_chain_whose_stored_form_was_changed_is_not_signed() {
+    on_file(|s, path, issuer| {
+        a_changed_form_is_not_followed(
+            s,
+            |chain, marker| write_form(path, chain, marker),
+            || SqliteAudit::open(path).unwrap(),
+            || signed(path, issuer),
+        );
+    });
 }
 
 /// Every whole golden file of an imported chain, walked in a store as it is in a file.

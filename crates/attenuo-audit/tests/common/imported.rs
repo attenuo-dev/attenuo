@@ -11,8 +11,8 @@ use attenuo_audit::tenant_import::{
     import_record, ImportRecord, TenantImportMarker, IMPORT_MARKER_DONE,
 };
 use attenuo_audit::{
-    parse_export, AuditChainsIn, AuditEntry, AuditError, AuditLog, AuditRetention, ChainRef,
-    Checkpoint,
+    parse_export, AuditChainsIn, AuditEntry, AuditError, AuditLog, AuditRetention, ChainMeta,
+    ChainRef, Checkpoint,
 };
 use attenuo_core::TenantId;
 
@@ -173,6 +173,56 @@ pub fn an_imported_chain_starts_its_own_encryption<L>(
     assert_eq!(report.first_bad_seq, Some(planted), "{what}: {report:?}");
     latched(&next, &t, planted, &held, &what);
     latched(&reopened(signed(), &s.sealing), &t, planted, &held, &what);
+}
+
+/// The row that says which form `acme`'s chain has is changed under a server: a sealed chain that
+/// the store started for its tenant is called an imported one, whose own section starts right
+/// after its head, with a `tenant.import` record and a clear entry there. `form` writes the row of
+/// a chain, and the marker of an import with it. No handle signs over those entries: not the one
+/// that opened the chain before, not a new one, and neither once the row is as it was.
+pub fn a_changed_form_is_not_followed<L>(
+    s: &Sealed<L>,
+    form: impl Fn(&ChainRef, &str),
+    open: impl Fn() -> L,
+    signed: impl Fn() -> L,
+) where
+    L: AuditLog + AuditChainsIn + ChainKeyRecords + TakesSealing + 'static,
+{
+    let t = acme();
+    s.append_all(&t, 0..3);
+    let last = s.checkpoint(&t).unwrap().seq;
+    let held = s.checkpoints(&t);
+    let marker = marker(s.entries(&t).last().unwrap());
+    let native = ChainRef::of(&t);
+    let imported = ChainMeta::imported(0, last + 1).unwrap();
+    form(
+        &ChainRef::with_meta(&t, imported).unwrap(),
+        &marker.to_text(),
+    );
+    let clear = Sealed {
+        log: Arc::new(open()),
+        sealing: s.sealing.clone(),
+    };
+    let made = import_record(&marker, &t, ImportRecord::Tenant, t0());
+    assert_eq!(clear.append(&t, made, PLAIN).unwrap().seq, last + 1);
+    clear.append(&t, record(10), PLAIN).unwrap();
+
+    latched(s, &t, last + 1, &held, "the handle that opened the chain");
+    let next = reopened(signed(), &s.sealing);
+    let e = next.checkpoint(&t).unwrap_err();
+    assert_eq!(s.checkpoints(&t), held, "a new handle: {e}");
+
+    form(&native, &marker.to_text());
+    latched(s, &t, last + 1, &held, "the row put back");
+    for (next, what) in [
+        (next, "the row put back, the second handle"),
+        (
+            reopened(signed(), &s.sealing),
+            "the row put back, a new one",
+        ),
+    ] {
+        latched(&next, &t, last + 1, &held, what);
+    }
 }
 
 /// With another record where the tenant's own section starts, the source's encryption counts: the
