@@ -23,7 +23,8 @@
 //! A call takes a good session. When there is none it waits for the test of one or for a new
 //! one, until only the time is left that a signature needs ([`time_needed`]) and a tenth of its
 //! time more; then it takes whatever session there is. When a session cannot be opened and no
-//! other may work, the calls that wait are told why at once.
+//! other may work, the calls that wait are told why at once. While one that is busy may still
+//! work they wait, and the next is opened [`super::sessions::RETRY_PAUSE`] later.
 //!
 //! An HSM that is slow is not one that hangs. When more is asked for than it signs, calls wait,
 //! and one that has waited until too little of its time is left is not made: it would be given
@@ -36,7 +37,7 @@
 //! as long as a new one is about to take its place. No session is opened by the last thread
 //! that is there while a session could sign on it.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -47,6 +48,7 @@ use super::fault::error;
 use super::lost::{Lost, Recount, MAX_LOST};
 use super::sessions::{Kept, NotOpened, Sessions, Went, MAX_OPENING};
 use crate::external_signer::core::LOG_TARGET;
+use crate::forwarded::Throttle;
 
 /// Most calls that wait for a thread, for the tokens and for the rest alike. More than this
 /// means that the HSM is far behind.
@@ -204,6 +206,8 @@ struct State<S> {
     sessions: Sessions<S>,
     /// How long the last signatures took.
     recent: VecDeque<Duration>,
+    /// Which failures to open a session were logged of late, by their kind.
+    said: BTreeMap<&'static str, Throttle>,
     /// Threads that wait for something to do or look for it next: one that was just started, or
     /// that hands over an answer, is there for the next call, and no other is started for it.
     idle: usize,
@@ -352,6 +356,7 @@ impl<S: Send + 'static> Pool<S> {
                 refused: Vec::new(),
                 sessions: Sessions::new(most),
                 recent: VecDeque::new(),
+                said: BTreeMap::new(),
                 idle: 0,
                 live: 0,
                 next: 0,
@@ -427,6 +432,18 @@ impl<S: Send + 'static> Pool<S> {
         let mut state = self.0.state();
         let quiet = state.running.is_empty() && state.chores.is_empty();
         quiet && state.sessions.is_quiet()
+    }
+
+    /// What is done between the calls has taken too long by now.
+    pub(super) fn chores_are_late(&self) {
+        let mut state = self.0.state();
+        let now = Instant::now();
+        for (id, (_, late)) in &mut state.chores {
+            *late = now;
+            self.0.lost.begins(self.0.id, *id, now);
+        }
+        drop(state);
+        self.0.changed.notify_all();
     }
 
     /// Take away every session that nobody uses.
@@ -713,11 +730,32 @@ impl<S: Send + 'static> Shared<S> {
         if state.sessions.could_not_open(why, now) {
             state.refuse_all(&Refused::NotOpened(why.error.clone()));
         }
-        tracing::warn!(
-            target: LOG_TARGET,
-            error = %why.error.detail,
-            "[issuer.pkcs11]: no new session with the HSM"
-        );
+        let said = state.said.entry(why.error.kind.label());
+        let Some(suppressed) = said.or_insert(Throttle::new()).warn() else {
+            tracing::debug!(
+                target: LOG_TARGET,
+                error = %why.error.detail,
+                "[issuer.pkcs11]: no new session with the HSM"
+            );
+            return;
+        };
+        if why.error.kind == SignerErrorKind::BadSignature && !state.sessions.any_good() {
+            tracing::warn!(
+                target: LOG_TARGET,
+                suppressed,
+                "[issuer.pkcs11]: no session with the HSM signs with the issuer's key, a new one \
+                 included: the key in the token was probably replaced. Put it back, or list the \
+                 new key's kid in expected_kids and reload the keys"
+            );
+        } else {
+            tracing::warn!(
+                target: LOG_TARGET,
+                suppressed,
+                error = %why.error.detail,
+                "[issuer.pkcs11]: no new session with the HSM (suppressed: such failures not \
+                 logged since the last line)"
+            );
+        }
     }
 
     /// What a thread that is free does now.
@@ -758,7 +796,10 @@ impl<S: Send + 'static> Shared<S> {
         let calls = calls.map(|call| self.at_last(state, call));
         // One that is past that time waits for a session to be free, whichever.
         let calls = calls.filter(|at| *at > now && state.sessions.any_idle());
-        Next::Wait(calls.chain(chores).min())
+        let waits = !(state.first.is_empty() && state.tokens.is_empty());
+        let again = state.sessions.opens_again();
+        let again = again.filter(|at| waits && *at > now);
+        Next::Wait(calls.chain(chores).chain(again).min())
     }
 
     /// What a thread does until the pool closes or it is not needed any more.
@@ -938,6 +979,7 @@ impl<S: Send + 'static> Shared<S> {
         }
         let mut state = self.state();
         let in_time = state.chores.remove(&id).is_some();
+        let mut login_gone = false;
         let left = match opened {
             Ok((session, failures)) if in_time => {
                 self.say_what_it_took(started.elapsed());
@@ -947,11 +989,17 @@ impl<S: Send + 'static> Shared<S> {
             Err(why) => {
                 if in_time {
                     self.not_opened(&mut state, &why, Instant::now());
+                    let lost = why.login_lost && !state.sessions.any_good();
+                    login_gone = lost || state.sessions.is_resetting();
                 }
                 None
             }
         };
-        self.over(state, id, in_time, left)
+        let goes_on = self.over(state, id, in_time, left);
+        if login_gone {
+            self.lost.login_may_be_gone();
+        }
+        goes_on
     }
 
     /// Log how long opening a session took, as a warning when that is more than a signature may.
@@ -1046,10 +1094,19 @@ impl<S: Send + 'static> Recount for Shared<S> {
             refuse(job, why);
         }
     }
+
+    fn login_may_be_gone(self: Arc<Self>) {
+        let mut state = self.state();
+        state.sessions.login_may_be_gone();
+        self.staff_or_warn(&mut state);
+        drop(state);
+        self.changed.notify_all();
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::fake::logged;
     use super::*;
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1299,18 +1356,6 @@ mod tests {
             }
             hanging
         }
-
-        /// What is done between the calls has taken too long by now.
-        fn chores_are_late(&self) {
-            let mut state = self.pool.0.state();
-            let now = Instant::now();
-            for (id, (_, late)) in &mut state.chores {
-                *late = now;
-                self.lost.begins(self.pool.0.id, *id, now);
-            }
-            drop(state);
-            self.pool.0.changed.notify_all();
-        }
     }
 
     fn given(answer: &Answer) -> Result<usize, Refused> {
@@ -1555,6 +1600,8 @@ mod tests {
         fn recount(self: Arc<Self>) {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
+
+        fn login_may_be_gone(self: Arc<Self>) {}
     }
 
     /// The threads that are lost may be another pool's, as after a keys reload. Every pool hears
@@ -2047,7 +2094,7 @@ mod tests {
             until("it is tested", || p.fake.state().holding == 1);
         }
         for p in &both {
-            p.chores_are_late();
+            p.pool.chores_are_late();
         }
         assert_eq!(lost.count(), 2);
         both[0].fake.hold(false);
@@ -2068,7 +2115,7 @@ mod tests {
         until("it is tested", || p.fake.state().holding == 1);
         let (_ticket, answer, _go) = p.submit(Token, TIMEOUT).unwrap();
         falls_asleep();
-        p.chores_are_late();
+        p.pool.chores_are_late();
         assert!(matches!(given(&answer), Err(Refused::AllLost)));
         p.fake.hold(false);
     }
@@ -2086,11 +2133,11 @@ mod tests {
         p.ask(Went::MayPass).unwrap();
         until("it is tested", || p.fake.state().holding == 1);
         assert_eq!(p.lost.count(), 0);
-        p.chores_are_late();
+        p.pool.chores_are_late();
         until("a new one is opened", || p.fake.state().holding == 2);
         assert_eq!((p.lost.count(), p.fake.made()), (1, 1));
         let (_ticket, answer, _go) = p.submit(Audit, TIMEOUT).unwrap();
-        p.chores_are_late();
+        p.pool.chores_are_late();
         let Err(Refused::NotOpened(e)) = given(&answer) else {
             panic!("it was made");
         };
@@ -2163,6 +2210,117 @@ mod tests {
         assert_eq!(p.fake.made(), 1);
     }
 
+    /// What the pool says of its sessions: what hangs and what was given up, how long opening
+    /// one took, and why there is none. The last is said once in a while for each kind, however
+    /// often it happens; the others are at most as many as the calls and the threads.
+    #[test]
+    fn the_log_says_what_is_wrong_with_the_sessions() {
+        let p = pool(2, &Arc::default());
+        let shared = &p.pool.0;
+        let (ticket, _, go) = p.hang().unwrap();
+        let out = logged(|| drop(ticket));
+        assert!(out.contains("a call into the module did not come back in time"));
+        assert!(out.contains("lost=1") && out.contains("no_new_thread_at=8"));
+        go.send(Went::Well).unwrap();
+        until("it is back", || p.lost.count() == 0);
+        p.quiet(2);
+
+        let chores = [
+            (Chore::Open, "a session was not open in time"),
+            (
+                Chore::Test(99),
+                "a test signature did not come back in time",
+            ),
+            (Chore::Reset, "a session was not closed in time"),
+            (Chore::Close, "a session was not closed in time"),
+        ];
+        for (chore, says) in chores {
+            let mut state = shared.state();
+            // As if a thread were at it.
+            state.live += 1;
+            match chore {
+                Chore::Open => state.sessions.begins_opening(),
+                Chore::Reset => state.sessions.closes_one(),
+                Chore::Close => state.sessions.leaves_one(),
+                Chore::Test(_) => {}
+            }
+            let now = Instant::now();
+            shared.begin(&mut state, chore, now);
+            let late = now + TIMEOUT;
+            let out = logged(|| shared.sweep(&mut state, late));
+            assert!(out.contains(says), "{chore:?}: {out}");
+            assert!(state.chores.is_empty());
+        }
+
+        let slow = logged(|| shared.say_what_it_took(TIMEOUT * 2));
+        assert!(slow.contains("WARN") && slow.contains("took longer than timeout_ms"));
+        assert!(logged(|| shared.say_what_it_took(TIMEOUT)).contains("INFO"));
+
+        let fails = |kind, times: usize| {
+            let why = no(kind);
+            let mut state = shared.state();
+            logged(|| {
+                for _ in 0..times {
+                    state.sessions.begins_opening();
+                    shared.not_opened(&mut state, &why, Instant::now());
+                }
+            })
+        };
+        let lines = |out: &str| out.lines().filter(|l| l.contains("WARN")).count();
+        let out = fails(SignerErrorKind::Unavailable, 1_000);
+        // More than one only when this took more than ten seconds.
+        assert!((1..5).contains(&lines(&out)), "{out}");
+        assert!(out.contains("no new session with the HSM") && out.contains("suppressed=0"));
+        // Another reason is said at once.
+        let out = fails(SignerErrorKind::Denied, 1);
+        assert_eq!(lines(&out), 1, "{out}");
+        // A wrong signature of a new session: with good ones it is that session's.
+        let out = fails(SignerErrorKind::BadSignature, 1);
+        assert!(out.contains("no new session with the HSM"), "{out}");
+        drop(p.pool.without_sessions());
+        shared.state().said.clear();
+        let out = fails(SignerErrorKind::BadSignature, 1_000);
+        assert!((1..5).contains(&lines(&out)), "{out}");
+        assert!(out.contains("no session with the HSM signs with the issuer's key"));
+    }
+
+    /// A thread that sleeps wakes when what another one does has taken too long, though nobody
+    /// says so.
+    #[test]
+    fn work_that_hangs_is_noticed_without_a_word() {
+        let p = empty_pool(2, Duration::from_millis(200), &Arc::default());
+        p.start(TIMEOUT).unwrap().1.recv().unwrap();
+        p.quiet(2);
+        p.fake.hold(true);
+        p.ask(Went::ForGood).unwrap();
+        until("a new one is opened in its place", || {
+            p.fake.state().holding == 2
+        });
+        p.fake.hold(false);
+        until("the test is back", || p.lost.count() == 0);
+    }
+
+    /// A test that comes back late and bad leaves its session in doubt: it is tested again.
+    #[test]
+    fn a_late_bad_test_is_no_good_one() {
+        let p = pool(2, &Arc::default());
+        p.fake.hold(true);
+        // The younger one, in whose place none can be opened.
+        let tested = p.ask(Went::ForGood).unwrap();
+        until("it is tested", || p.fake.state().holding == 1);
+        p.fake.state().fails = Some(no(SignerErrorKind::Unavailable));
+        p.fake.state().bad = HashSet::from([tested]);
+        p.pool.chores_are_late();
+        until("one is opened", || p.fake.state().holding == 2);
+        p.fake.hold(false);
+        until("both are back", || {
+            p.lost.count() == 0 && p.pool.0.state().chores.is_empty()
+        });
+        let state = p.fake.state();
+        let tests = state.tested.iter().filter(|n| **n == tested);
+        assert_eq!(tests.count(), 3, "when it was new, the late one, and again");
+    }
+
     /// A pool that is dropped while a session is opened closes that one too.
     #[test]
     fn a_dropped_pool_ends_whatever_is_under_way() {
@@ -2173,7 +2331,7 @@ mod tests {
             let _second = p.hang().unwrap();
             until("a third is opened", || p.fake.state().holding == 1);
             if late {
-                p.chores_are_late();
+                p.pool.chores_are_late();
             }
             let (lost, fake) = (Arc::clone(&p.lost), Arc::clone(&p.fake));
             drop(p);

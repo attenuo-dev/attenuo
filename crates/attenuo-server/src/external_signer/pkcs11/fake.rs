@@ -138,6 +138,35 @@ impl Drop for TestHsm {
     }
 }
 
+/// What `f` logs on this thread, in the text format.
+pub(super) fn logged(f: impl FnOnce()) -> String {
+    #[derive(Clone, Default)]
+    struct Buf(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            all.extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    // A second dispatcher that lives as long as the process: without it, the interest that
+    // `tracing` keeps for each event can come from another test's alone, and miss these.
+    static KEEP: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    KEEP.get_or_init(|| tracing::Dispatch::new(tracing_subscriber::registry()));
+    let buf = Buf::default();
+    let writer = buf.clone();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .finish();
+    tracing::subscriber::with_default(sub, f);
+    let out = buf.0.lock().unwrap_or_else(PoisonError::into_inner);
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// The calls that can be held back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Call {
@@ -201,6 +230,14 @@ pub(super) struct State {
     pub(super) sticks: bool,
     /// Test signatures are of something else.
     pub(super) garbage: bool,
+    /// So is every signature of these sessions, by the order in which they were opened; or of
+    /// all, as when the key was replaced in the token.
+    pub(super) wrong: HashSet<usize>,
+    pub(super) all_wrong: bool,
+    /// Every test signature fails so.
+    pub(super) tests_fail: Option<RvError>,
+    /// The session that was last asked for a signature, by that order.
+    pub(super) last: usize,
     /// How long one call of the module takes, and opening a session on top of its calls.
     pub(super) call_takes: Duration,
     pub(super) open_takes: Duration,
@@ -223,6 +260,8 @@ pub(super) struct State {
     /// Sessions open now, and opened so far.
     pub(super) sessions: usize,
     pub(super) opened: usize,
+    /// How often one was asked for, given or not.
+    pub(super) openings: usize,
     pub(super) most_seen: usize,
     held: HashSet<Call>,
     /// Calls that hang now.
@@ -241,6 +280,8 @@ pub(super) struct FakeHsm(Arc<Inner>);
 
 pub(super) struct FakeSession {
     hsm: FakeHsm,
+    /// Its place in the order in which they were opened, from 1.
+    nth: usize,
     age: u64,
     stuck: Cell<bool>,
 }
@@ -421,6 +462,7 @@ impl Token for FakeHsm {
         std::thread::sleep(takes);
         let mut state = self.state();
         assert_eq!(state.tokens[0].0, slot, "a session with another token");
+        state.openings += 1;
         if let Some(rv) = state.open_fails {
             return Err(Fault::new(rv, Function::OpenSession));
         }
@@ -436,6 +478,7 @@ impl Token for FakeHsm {
         state.most_seen = state.most_seen.max(state.sessions);
         Ok(FakeSession {
             hsm: self.clone(),
+            nth: state.opened,
             age: state.age,
             stuck: Cell::new(false),
         })
@@ -582,11 +625,15 @@ impl FakeSession {
         if let Some(rv) = state.poison.filter(|_| message == FakeHsm::POISON) {
             return failed(rv);
         }
+        state.last = self.nth;
         let next = if test {
-            state.garbage.then_some(Sign::Garbage)
+            let garbage = state.garbage.then_some(Sign::Garbage);
+            state.tests_fail.map(Sign::Fails).or(garbage)
         } else {
             state.signs.pop_front()
         };
+        let wrong = state.all_wrong || state.wrong.contains(&self.nth);
+        let next = next.or(wrong.then_some(Sign::Garbage));
         match next {
             Some(Sign::Fails(rv)) => failed(rv),
             Some(Sign::LosesAll) => {

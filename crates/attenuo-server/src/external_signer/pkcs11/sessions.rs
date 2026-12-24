@@ -18,6 +18,9 @@
 //! Only a module that was seen to leave the operation open after that, against the standard,
 //! costs a test and a new session each time.
 //!
+//! A signature that does not verify under the key speaks against its own session alone: that
+//! one is tested, and replaced when it fails or gives a second such signature.
+//!
 //! Nothing here calls the module or waits. [`super::workers`] does what this decides.
 
 use std::time::{Duration, Instant};
@@ -32,6 +35,10 @@ pub(super) const MAX_OPENING: usize = 2;
 /// After a session could not be opened while others sign, the next is tried only so much later:
 /// an HSM that has no more to give is not asked for one with every signature.
 pub(super) const OPEN_PAUSE: Duration = Duration::from_secs(5);
+/// The same when none signs and somebody waits: short, since that signature needs it, and long
+/// enough that an HSM that comes back is not met by a flood of openings and logins, however fast
+/// each of them fails.
+pub(super) const RETRY_PAUSE: Duration = Duration::from_millis(100);
 /// How long nothing has to work before the old sessions are closed for the sake of a new login,
 /// when the module does not say that it is the login that is gone. An HSM that is only in
 /// trouble for a moment keeps its sessions, and needs no login after it. Less than the core's
@@ -67,6 +74,8 @@ pub(super) enum Went {
     MayPass,
     /// It failed for good. That says nothing of the other sessions.
     ForGood,
+    /// The signature does not verify under the key. That says nothing of the other sessions.
+    Wrong,
     /// The message was refused for its size. That says nothing of any session, this one
     /// included: it is about the message, which the standard says ends the operation.
     TooLong,
@@ -97,6 +106,8 @@ struct Record {
     dead: bool,
     /// Its last message was refused for its size.
     refused: bool,
+    /// It gave a signature that does not verify. After another one no good test helps it.
+    wrong: bool,
 }
 
 /// A session with what is known of it.
@@ -138,6 +149,10 @@ pub(super) struct Sessions<S> {
     not_opened: Option<Instant>,
     /// Every session is closed, so that the next one logs in.
     resetting: bool,
+    /// The session that is opened now is that next one.
+    logs_in: bool,
+    /// Another signer of the module found the login gone, and no session was good since.
+    told: bool,
     /// One hangs, and no other came for it yet.
     one_hangs: bool,
     /// One failed right after a message was refused for its size. So this module may leave the
@@ -161,6 +176,8 @@ impl<S> Sessions<S> {
             nothing_works: None,
             not_opened: None,
             resetting: false,
+            logs_in: false,
+            told: false,
             one_hangs: false,
             sticks: false,
         }
@@ -279,6 +296,10 @@ impl<S> Sessions<S> {
                 record.failed = true;
             }
             Went::ForGood => record.failed = true,
+            Went::Wrong => {
+                record.dead |= record.wrong;
+                (record.failed, record.wrong) = (true, true);
+            }
             Went::TooLong if self.sticks => record.failed = true,
             Went::TooLong => record.refused = true,
         }
@@ -309,6 +330,23 @@ impl<S> Sessions<S> {
         }
         let session = kept.session;
         self.idle.push(Kept { session, record });
+        self.reset_when_told();
+    }
+
+    /// Another signer of the module found that the login is gone, or that nothing works. A login
+    /// ends only when the process has no session any more, so if it is gone these have to be
+    /// closed as well, also when nobody uses them. Their tests decide.
+    pub(super) fn login_may_be_gone(&mut self) {
+        if self.kept() == 0 || self.resetting {
+            return;
+        }
+        self.failures += 1;
+        self.told = true;
+        self.reset_when_told();
+    }
+
+    fn reset_when_told(&mut self) {
+        self.resetting |= self.told && self.kept() > 0 && self.usable() == 0;
     }
 
     /// The session `of` made a signature. The HSM was not started again between the time it was
@@ -331,6 +369,7 @@ impl<S> Sessions<S> {
         }
         self.bad_tests = 0;
         self.nothing_works = None;
+        self.told &= of.good < self.failures;
     }
 
     /// The test of the session `nth` failed. With another one that did, that says that the HSM
@@ -351,6 +390,7 @@ impl<S> Sessions<S> {
         self.one_hangs = true;
         if tested {
             self.bad_test(nth);
+            self.reset_when_told();
         }
     }
 
@@ -379,7 +419,7 @@ impl<S> Sessions<S> {
         let allowed = match self.not_opened {
             Some(at) if good => now.saturating_duration_since(at) >= OPEN_PAUSE,
             // Nothing works: when somebody asks.
-            Some(_) => waiting > 0,
+            Some(at) => waiting > 0 && now.saturating_duration_since(at) >= RETRY_PAUSE,
             None => true,
         };
         let most = if good { MAX_OPENING } else { 1 };
@@ -387,8 +427,21 @@ impl<S> Sessions<S> {
         allowed && self.opening + self.leaving < most && self.usable() + self.opening < self.target
     }
 
+    /// When a session may be opened for those who wait, while none works and the last one could
+    /// not be opened a moment ago.
+    pub(super) fn opens_again(&self) -> Option<Instant> {
+        let at = self.not_opened.filter(|_| !self.any_good())?;
+        Some(at + RETRY_PAUSE)
+    }
+
     pub(super) fn begins_opening(&mut self) {
         self.opening += 1;
+        self.logs_in = self.resetting;
+    }
+
+    /// Whether every session is closed now for a new login.
+    pub(super) fn is_resetting(&self) -> bool {
+        self.resetting
     }
 
     /// Failures that may pass, so far.
@@ -415,6 +468,7 @@ impl<S> Sessions<S> {
                 failed: false,
                 dead: false,
                 refused: false,
+                wrong: false,
             },
         });
     }
@@ -423,7 +477,7 @@ impl<S> Sessions<S> {
     /// one to close in its place.
     pub(super) fn opened(&mut self, session: S, failures: u64) -> Option<S> {
         self.opening -= 1;
-        (self.resetting, self.one_hangs) = (false, false);
+        (self.resetting, self.told, self.one_hangs) = (false, false, false);
         (self.nothing_works, self.not_opened) = (None, None);
         self.push(session, failures);
         let left = self.take_dead().or_else(|| {
@@ -469,8 +523,12 @@ impl<S> Sessions<S> {
     /// not when others sign or may still, nor when all are closed now for a new login.
     pub(super) fn could_not_open(&mut self, why: &NotOpened, now: Instant) -> bool {
         self.opening -= 1;
-        self.resetting = false;
         self.not_opened = Some(now);
+        if self.resetting && !self.logs_in {
+            // It began before the others were closed, so it says nothing of the new login.
+            return false;
+        }
+        self.resetting = false;
         if why.full {
             self.target = self.target.min(self.usable().max(1));
         }
@@ -536,6 +594,16 @@ impl<S> Sessions<S> {
 
 #[cfg(test)]
 impl<S> Sessions<S> {
+    /// As if one were closed for a new login.
+    pub(super) fn closes_one(&mut self) {
+        self.closing += 1;
+    }
+
+    /// As if one were closed since another came.
+    pub(super) fn leaves_one(&mut self) {
+        self.leaving += 1;
+    }
+
     /// There are as many as there should be, and all are good.
     pub(super) fn is_quiet(&mut self) -> bool {
         let all_good = self.records().all(|r| self.standing(r) == Standing::Good);
@@ -870,9 +938,156 @@ mod tests {
         assert!(!b.cannot_open(SignerErrorKind::Unavailable, false));
         while b.test(|_| false).is_some() {}
         assert!(b.cannot_open(SignerErrorKind::Unavailable, false));
+        assert!(!b.wants(0, 0) && !b.wants(0, 1), "not at once");
+        assert_eq!(b.0.opens_again(), Some(b.1 + RETRY_PAUSE));
+        b.1 += RETRY_PAUSE;
         assert!(!b.wants(0, 0) && b.wants(0, 1));
         b.open();
+        assert_eq!(b.0.opens_again(), None);
         assert!(b.wants(0, 0), "the other one now");
+    }
+
+    /// While another session is busy that may still work, nobody is told that none can be
+    /// opened, and the next is tried after the same pause.
+    #[test]
+    fn a_busy_session_does_not_make_the_others_open_faster() {
+        let mut b = Books::with(3, 3);
+        let busy = b.take(2);
+        b.sign(1, Went::MayPass);
+        while b.test(|_| false).is_some() {}
+        for _ in 0..3 {
+            assert!(b.wants(1, 1));
+            assert!(!b.cannot_open(SignerErrorKind::BadResponse, false));
+            assert!(!b.wants(1, 1));
+            b.1 += RETRY_PAUSE;
+        }
+        b.0.signed(busy, Went::MayPass);
+    }
+
+    /// A signature that does not verify speaks for its own session alone. That one is tested,
+    /// and when it gives a second one it is replaced whatever its test said.
+    #[test]
+    fn a_wrong_signature_doubts_its_own_session_alone() {
+        for bad in [0, 1, 3] {
+            let mut b = Books::with(4, 4);
+            let mut want = [Good; 4];
+            want[usize::try_from(bad).unwrap()] = Failed;
+            b.sign(bad, Went::Wrong);
+            assert_eq!(b.standings(), want);
+            assert!(b.0.pick(false).is_some() && !b.wants(0, 1));
+            assert_eq!(b.test(|n| n != bad), Some(bad));
+            assert_eq!(b.test(|_| false), None, "nor by a bad test");
+            assert!(b.wants(0, 0));
+            assert_eq!(b.open(), Some(bad));
+            assert_eq!(b.standings(), [Good; 4]);
+
+            let mut b = Books::with(4, 4);
+            b.sign(bad, Went::Wrong);
+            assert_eq!(b.test(|_| true), Some(bad));
+            assert_eq!(b.standings(), [Good; 4]);
+            b.sign(bad, Went::Well);
+            b.sign(bad, Went::Wrong);
+            assert_eq!(b.test(|_| true), None);
+            assert!(b.wants(0, 0));
+            assert_eq!(b.open(), Some(bad));
+        }
+    }
+
+    /// A test that hangs speaks as a bad one does: the oldest is tested next, and then the
+    /// youngest.
+    #[test]
+    fn a_test_that_hangs_is_a_bad_one() {
+        let mut b = Books::with(5, 5);
+        b.sign(2, Went::MayPass);
+        for asked in [2, 0, 4] {
+            let kept = b.0.to_test().map(|at| b.0.take(at)).unwrap();
+            assert_eq!(kept.session, asked);
+            b.0.lost(kept.nth(), true);
+        }
+        assert_eq!(b.standings(), [Dead; 2]);
+    }
+
+    /// After a session hung, tokens leave the last one to the audit log while another comes,
+    /// and only until it is there.
+    #[test]
+    fn the_last_session_is_the_audit_logs_after_one_hung() {
+        let mut b = Books::with(2, 2);
+        let kept = b.take(0);
+        b.0.lost(kept.nth(), false);
+        assert_eq!((b.0.for_tokens(true), b.0.for_tokens(false)), (0, 1));
+        b.open();
+        b.sign(1, Went::ForGood);
+        assert_eq!(b.test(|_| false), Some(1));
+        assert_eq!(b.0.for_tokens(true), 1, "nothing hung since");
+    }
+
+    /// An opening that began before all are closed for a new login says nothing of that login
+    /// when it fails: the next one logs in, without anybody told in between.
+    #[test]
+    fn an_opening_from_before_does_not_end_the_reset() {
+        use SignerErrorKind::Unavailable;
+        for first_closed in [false, true] {
+            let mut b = Books::with(4, 3);
+            // Two are opened when the login goes.
+            b.0.begins_opening();
+            b.sign(0, Went::MayPass);
+            while b.test(|_| false).is_some() {}
+            assert!(!b.cannot_open(Unavailable, true));
+            assert!(b.0.is_resetting());
+            let close = |b: &mut Books| {
+                while b.0.next_to_reset().is_some() {
+                    b.0.is_closed();
+                }
+            };
+            if first_closed {
+                close(&mut b);
+            }
+            assert!(!b.wants(0, 1));
+            let why = SignerError::new("test", Unavailable, "no").into();
+            assert!(!b.0.could_not_open(&why, b.1), "nobody is told");
+            assert!(b.0.is_resetting());
+            close(&mut b);
+            assert!(b.wants(0, 0), "at once");
+            assert!(b.cannot_open(Unavailable, false), "this one counts");
+            assert!(!b.0.is_resetting() && !b.wants(0, 1));
+        }
+    }
+
+    /// Another signer of the module found the login gone. The sessions here are tested, one
+    /// good answer ends it, and when none works all are closed though nobody asked for one.
+    #[test]
+    fn a_login_that_another_signer_lost_is_looked_for() {
+        let mut b = Books::with(4, 3);
+        b.0.login_may_be_gone();
+        assert_eq!(b.standings(), [Doubted; 3]);
+        assert_eq!(b.test(|_| true), Some(0));
+        assert_eq!(b.standings(), [Good; 3]);
+        // That is over: a restart later is one like any other.
+        b.sign(0, Went::MayPass);
+        while b.test(|_| false).is_some() {}
+        assert!(!b.0.is_resetting());
+
+        for dead_before in [false, true] {
+            let mut b = Books::with(4, 3);
+            if dead_before {
+                b.sign(0, Went::MayPass);
+                while b.test(|_| false).is_some() {}
+            }
+            b.0.login_may_be_gone();
+            while b.test(|_| false).is_some() {}
+            assert!(b.0.any_to_reset() && !b.wants(0, 0));
+            while b.0.next_to_reset().is_some() {
+                b.0.is_closed();
+            }
+            assert!(b.wants(0, 0));
+            b.0.begins_opening();
+            assert_eq!(b.0.opened(9, b.0.failures()), None);
+            assert!(!b.0.is_resetting() && !b.0.told);
+        }
+        // One with no session has nothing to close.
+        let mut none = Sessions::<u64>::new(4);
+        none.login_may_be_gone();
+        assert!(!none.is_resetting() && none.failures() == 0);
     }
 
     /// The module believes in a login that the HSM lost. All sessions are closed, those in use

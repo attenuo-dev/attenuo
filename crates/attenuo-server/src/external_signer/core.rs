@@ -1280,6 +1280,11 @@ mod tests {
             f.answer(&[answer]);
             assert_eq!(f.sign(Token), (Err(kind), 1));
         }
+        // Without a queue of the backend's own, "too many" is the service's last word, also
+        // after another failure.
+        let f = Fixture::new(None, 5);
+        f.answer(&[DOWN, BUSY]);
+        assert_eq!(f.sign(Token), (Err(SignerErrorKind::Throttled), 2));
     }
 
     /// With its slots used up a token signature fails at once, asks nothing, opens no window

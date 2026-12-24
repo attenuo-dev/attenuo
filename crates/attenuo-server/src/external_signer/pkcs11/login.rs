@@ -475,7 +475,7 @@ impl TokenLogin {
 
 #[cfg(test)]
 mod tests {
-    use super::super::fake::{Call, FakeHsm, FakeSession};
+    use super::super::fake::{logged, Call, FakeHsm, FakeSession};
     use super::super::token::Token as _;
     use super::*;
     use crate::external_signer::limiter::ManualTime;
@@ -508,12 +508,17 @@ mod tests {
         }
 
         fn login(&self, pin: &str) -> Result<(), String> {
+            self.already(pin).map(drop)
+        }
+
+        /// As [`Self::login`]. Whether the user was logged in already.
+        fn already(&self, pin: &str) -> Result<bool, String> {
             let session = self.hsm.open(7).unwrap();
             let facts = || self.hsm.facts(7);
             let by = Instant::now() + SOON;
             let done = self.login.ensure(&session, &Pin::new(pin), facts, by);
             *self.last.lock().unwrap() = Some(session);
-            done.map(drop).map_err(|e| {
+            done.map_err(|e| {
                 assert!(!e.to_string().contains(pin), "{e}");
                 format!("{:?}: {}", e.kind, e.detail)
             })
@@ -544,38 +549,62 @@ mod tests {
         t.hsm.lose_sessions();
         let faster = RvError::UserAlreadyLoggedIn;
         t.hsm.state().login_answers.push_back(faster);
-        t.login(&t.right()).unwrap();
+        assert!(t.already(&t.right()).unwrap(), "and none of this session's");
     }
 
     /// Each wrong PIN reaches the token once, however often it is asked for, also after a right
-    /// one and with others tried in between.
+    /// one and with others tried in between. That is so for each code that refuses a PIN.
     #[test]
     fn a_wrong_pin_is_tried_once() {
-        let t = Hsm::new();
-        let e = t.login("wrong 1").unwrap_err();
-        assert!(
-            e.starts_with("Denied") && e.contains("CKR_PIN_INCORRECT"),
-            "{e}"
-        );
-        for _ in 0..5 {
+        for (rv, name) in [
+            (RvError::PinIncorrect, "CKR_PIN_INCORRECT"),
+            (RvError::PinInvalid, "CKR_PIN_INVALID"),
+            (RvError::PinLenRange, "CKR_PIN_LEN_RANGE"),
+            (RvError::PinExpired, "CKR_PIN_EXPIRED"),
+            (RvError::PinTooWeak, "CKR_PIN_TOO_WEAK"),
+        ] {
+            let t = Hsm::new();
+            // What the token answers to the next login, whatever its PIN.
+            let refuses = || t.hsm.state().login_answers.push_back(rv);
+            refuses();
             let e = t.login("wrong 1").unwrap_err();
-            assert!(e.starts_with("Denied") && e.contains("refused"), "{e}");
+            assert!(e.starts_with("Denied") && e.contains(name), "{e}");
+            for _ in 0..5 {
+                let e = t.login("wrong 1").unwrap_err();
+                assert!(e.starts_with("Denied") && e.contains("refused"), "{e}");
+            }
+            assert_eq!(t.tried(), 1, "{name}");
+            refuses();
+            t.login("wrong 2").unwrap_err();
+            t.login(&t.right()).unwrap();
+            t.hsm.lose_sessions();
+            for pin in ["wrong 1", "wrong 2", "wrong 1"] {
+                t.login(pin).unwrap_err();
+            }
+            assert_eq!(t.tried(), 3, "{name}");
+            // The right PIN was changed at the HSM: the old one is a wrong one now, once.
+            let old = t.right();
+            t.hsm.state().pin = "new".into();
+            refuses();
+            t.login(&old).unwrap_err();
+            t.login(&old).unwrap_err();
+            assert_eq!(t.tried(), 4, "{name}");
+            t.login("new").unwrap();
         }
-        assert_eq!(t.tried(), 1);
-        t.login("wrong 2").unwrap_err();
-        t.login(&t.right()).unwrap();
+    }
+
+    /// A wrong PIN that somebody gave the token is said in the log: a few lock it.
+    #[test]
+    fn a_wrong_pin_of_somebody_else_is_said() {
+        let t = Hsm::new();
+        assert!(!logged(|| t.login(&t.right()).unwrap()).contains("wrong PIN"));
         t.hsm.lose_sessions();
-        for pin in ["wrong 1", "wrong 2", "wrong 1"] {
-            t.login(pin).unwrap_err();
-        }
-        assert_eq!(t.tried(), 3);
-        // The right PIN was changed at the HSM: the old one is a wrong one now, once.
-        let old = t.right();
-        t.hsm.state().pin = "new".into();
-        t.login(&old).unwrap_err();
-        t.login(&old).unwrap_err();
-        assert_eq!(t.tried(), 4);
-        t.login("new").unwrap();
+        t.hsm.state().tokens[0].1.as_mut().unwrap().pin_count_low = true;
+        let out = logged(|| t.login(&t.right()).unwrap());
+        assert!(
+            out.contains("a wrong PIN was given since its last login"),
+            "{out}"
+        );
     }
 
     /// A locked PIN ends every login, also with another PIN.

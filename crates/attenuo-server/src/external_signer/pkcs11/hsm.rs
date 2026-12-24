@@ -79,6 +79,14 @@ struct First {
 }
 
 impl<T: Token> Access<T> {
+    /// Whether `signature` of `message` is one of the key that the first session found.
+    fn verifies(&self, message: &[u8], signature: &[u8]) -> bool {
+        self.public.get().is_some_and(|public| {
+            let public = UnparsedPublicKey::new(&ED25519, public);
+            public.verify(message, signature).is_ok()
+        })
+    }
+
     fn pin(&self) -> Arc<Pin> {
         Arc::clone(&self.pin.lock().unwrap_or_else(PoisonError::into_inner))
     }
@@ -163,13 +171,12 @@ impl<T: Token> Opener<Open<T::Session>> for Arc<Access<T>> {
             login_lost: open.already && fault.rv() == Some(RvError::UserNotLoggedIn),
             ..fault.signer_error().into()
         })?;
-        UnparsedPublicKey::new(&ED25519, public)
-            .verify(&message, &signature)
-            .map_err(|_| {
-                let detail = "the HSM answered a test with a signature that does not verify \
-                              under the key's public key";
-                error(SignerErrorKind::BadSignature, detail).into()
-            })
+        if self.verifies(&message, &signature) {
+            return Ok(());
+        }
+        let detail = "the HSM answered a test with a signature that does not verify under the \
+                      key's public key";
+        Err(error(SignerErrorKind::BadSignature, detail).into())
     }
 }
 
@@ -377,11 +384,15 @@ impl<T: Token> Backend for Hsm<T> {
         let (send, mut answer) = tokio::sync::oneshot::channel();
         // Dropped at the end, also when the core stops waiting for this: that gives the call up.
         let job = move |open: Result<&mut Open<T::Session>, Refused>| -> (Went, Deliver) {
+            let mut verifies = false;
             let signature = open.map_err(|why| not_made(&why)).and_then(|open| {
                 let (signed, len) = (open.session.sign(open.key, &message), message.len());
                 match signed {
                     Ok(signature) => {
-                        access.longest.fetch_max(len, Ordering::Relaxed);
+                        verifies = access.verifies(&message, &signature);
+                        if verifies {
+                            access.longest.fetch_max(len, Ordering::Relaxed);
+                        }
                         Ok(signature)
                     }
                     Err(fault) => {
@@ -390,7 +401,10 @@ impl<T: Token> Backend for Hsm<T> {
                 }
             });
             let went = match &signature {
-                Ok(_) => Went::Well,
+                Ok(_) if verifies => Went::Well,
+                // The core checks every signature by itself, whatever is found here, and refuses
+                // this one. Here it is about the session, which nobody else can tell.
+                Ok(_) => Went::Wrong,
                 Err(e) if e.kind == SignerErrorKind::Unavailable => Went::MayPass,
                 Err(e) if e.kind == SignerErrorKind::MessageTooLarge => Went::TooLong,
                 Err(_) => Went::ForGood,
@@ -607,9 +621,10 @@ fn pin_key(
 
 #[cfg(test)]
 mod tests {
-    use super::super::fake::{Call, FakeHsm, Sign, PASSING};
+    use super::super::fake::{facts, logged, Call, FakeHsm, Sign, State, PASSING};
     use super::super::login::UNCLEAR_PAUSE;
-    use super::super::sessions::MAX_OPENING;
+    use super::super::sessions::{MAX_OPENING, RETRY_PAUSE};
+    use super::super::token::Flag;
     use super::*;
     use crate::config::Config;
     use crate::external_signer::limiter::ManualTime;
@@ -713,6 +728,17 @@ mod tests {
             }
             panic!("threads are still lost");
         }
+    }
+
+    /// Wait until `done`, at most ten seconds, with nothing of the HSM locked.
+    fn until(what: &str, done: impl Fn() -> bool) {
+        for _ in 0..1000 {
+            if done() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("never: {what}");
     }
 
     fn verifies(hsm: &FakeHsm, message: &[u8], signature: &[u8]) -> bool {
@@ -1171,8 +1197,11 @@ mod tests {
     }
 
     /// An HSM far away is started again, or forgets the login without a word of it. Opening a
-    /// session takes longer than a signature may, so signatures fail until the first is there:
-    /// within one fail-fast window, however many sessions there are.
+    /// session after a restart takes longer than a signature may, so signatures fail until the
+    /// first is there: within one fail-fast window, however many sessions there are.
+    ///
+    /// Three cases at a time, and far from what the probe after the window has time for, so that
+    /// a slow machine does not make a second one of it.
     #[test]
     fn a_restart_with_slow_sessions_costs_one_window() {
         let window = Duration::from_secs(2);
@@ -1181,72 +1210,43 @@ mod tests {
             ("the login", Some(RvError::UserNotLoggedIn)),
             ("the login, unsaid", Some(RvError::DeviceError)),
         ];
-        std::thread::scope(|all| {
-            for sessions in [1, 4, 16] {
-                for (what, login) in ways {
-                    all.spawn(move || {
-                        let (call, open) = if login.is_some() {
-                            (1, 300)
-                        } else {
-                            (10, 1_500)
-                        };
-                        let (setup, signer) = far_away(sessions, call, open);
-                        match login {
-                            None => setup.hsm.restart(RvError::GeneralError),
-                            Some(rv) => {
-                                setup.hsm.state().no_login_answer = Some(rv);
-                                setup.hsm.lose_the_login_unnoticed(false);
-                            }
-                        }
-                        let (pause, time) = (Duration::from_millis(20), Duration::from_secs(9));
-                        let got = std::thread::scope(|both| {
-                            let ask = |class| keep_asking(&signer, class, b"m", pause, time);
-                            let audit = both.spawn(move || ask(SignatureClass::Audit));
-                            let token = ask(SignatureClass::Token);
-                            [audit.join().unwrap(), token]
-                        });
-                        for got in &got {
-                            eprintln!("{what}, {sessions} sessions: failed at {:?}", got.failed);
-                            // Each class asks one at a time, so one failure is one window.
-                            assert!(got.failed.len() <= 1, "{what} {sessions}: {:?}", got.failed);
-                            assert!(got.failed.iter().all(|(at, _)| *at < window));
-                        }
-                        assert_eq!(setup.logins(), 2, "{what} {sessions}");
-                        let state = setup.hsm.state();
-                        assert!(state.most_seen <= sessions + MAX_OPENING);
-                    });
+        let run = |sessions: usize, what: &str, login: Option<RvError>| {
+            let (call, open) = if login.is_some() {
+                (1, 100)
+            } else {
+                (5, 1_200)
+            };
+            let (setup, signer) = far_away(sessions, call, open);
+            match login {
+                None => setup.hsm.restart(RvError::GeneralError),
+                Some(rv) => {
+                    setup.hsm.state().no_login_answer = Some(rv);
+                    setup.hsm.lose_the_login_unnoticed(false);
                 }
             }
-        });
-    }
-
-    /// What `f` logs on this thread, in the text format.
-    fn logged(f: impl FnOnce()) -> String {
-        #[derive(Clone, Default)]
-        struct Buf(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Buf {
-            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-                let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-                all.extend_from_slice(b);
-                Ok(b.len())
+            let (pause, time) = (Duration::from_millis(20), Duration::from_secs(6));
+            let got = std::thread::scope(|both| {
+                let ask = |class| keep_asking(&signer, class, b"m", pause, time);
+                let audit = both.spawn(move || ask(SignatureClass::Audit));
+                let token = ask(SignatureClass::Token);
+                [audit.join().unwrap(), token]
+            });
+            for got in &got {
+                eprintln!("{what}, {sessions} sessions: failed at {:?}", got.failed);
+                // Each class asks one at a time, so one failure is one window.
+                assert!(got.failed.len() <= 1, "{what} {sessions}: {:?}", got.failed);
+                assert!(got.failed.iter().all(|(at, _)| *at < window));
             }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
+            assert_eq!(setup.logins(), 2, "{what} {sessions}");
+            assert!(setup.hsm.state().most_seen <= sessions + MAX_OPENING);
+        };
+        for sessions in [1, 4, 16] {
+            std::thread::scope(|all| {
+                for (what, login) in ways {
+                    all.spawn(move || run(sessions, what, login));
+                }
+            });
         }
-        // A second dispatcher that lives as long as the process: without it, the interest that
-        // `tracing` keeps for each event can come from another test's alone, and miss these.
-        static KEEP: OnceLock<tracing::Dispatch> = OnceLock::new();
-        KEEP.get_or_init(|| tracing::Dispatch::new(tracing_subscriber::registry()));
-        let buf = Buf::default();
-        let writer = buf.clone();
-        let sub = tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .with_ansi(false)
-            .finish();
-        tracing::subscriber::with_default(sub, f);
-        let out = buf.0.lock().unwrap_or_else(PoisonError::into_inner);
-        String::from_utf8_lossy(&out).into_owned()
     }
 
     /// What a session costs is measured at the start, and said as a warning when it is more
@@ -1283,6 +1283,401 @@ mod tests {
         let whole = began.elapsed();
         let took = first.unwrap().took;
         assert!(took < whole / 2, "{took:?} of {whole:?}");
+    }
+
+    /// What `hsm` is told to do, and how often a session may be asked for then.
+    struct Away {
+        what: &'static str,
+        set: fn(&mut State),
+        /// It is asked again and again, and not once.
+        again: bool,
+        /// Each opening sends the PIN.
+        logs_in: bool,
+    }
+
+    const AWAY: [Away; 6] = [
+        Away {
+            what: "no session is opened",
+            set: |s| s.open_fails = Some(RvError::DeviceError),
+            again: true,
+            logs_in: false,
+        },
+        Away {
+            what: "a new session fails its test",
+            set: |s| s.tests_fail = Some(RvError::DeviceError),
+            again: true,
+            logs_in: true,
+        },
+        Away {
+            what: "C_Login: not initialized",
+            set: |s| {
+                let rv = RvError::CryptokiNotInitialized;
+                s.login_answers.extend(vec![rv; 100_000]);
+            },
+            again: true,
+            logs_in: true,
+        },
+        Away {
+            what: "C_Login: no such session",
+            set: |s| {
+                let rv = RvError::SessionHandleInvalid;
+                s.login_answers.extend(vec![rv; 100_000]);
+            },
+            again: true,
+            logs_in: true,
+        },
+        Away {
+            what: "C_Login: a wrong PIN",
+            set: |s| s.pin = "another".into(),
+            again: true,
+            logs_in: false,
+        },
+        Away {
+            what: "C_Login: a code of the vendor's own",
+            set: |s| {
+                let rv = RvError::VendorDefined(0x8000_0001);
+                s.login_answers.extend(vec![rv; 100_000]);
+            },
+            again: true,
+            logs_in: false,
+        },
+    ];
+
+    /// The HSM went away while one signature hangs, or takes a while, and another waits for a
+    /// session. One is asked for about ten times a second, however fast each of them fails: so
+    /// are the logins that say the PIN was not looked at, and a PIN that may have been is sent
+    /// once.
+    #[test]
+    fn an_hsm_that_is_away_is_not_flooded() {
+        std::thread::scope(|all| {
+            for Away {
+                what,
+                set,
+                again,
+                logs_in,
+            } in &AWAY
+            {
+                for hangs in [true, false] {
+                    all.spawn(move || {
+                        let mut setup = Setup::new();
+                        setup.section.max_sessions = 3;
+                        let hsm = setup.open_for(Duration::from_millis(2_400));
+                        setup.hsm.until("the other one is open", |s| s.opened == 2);
+                        until("they are quiet", || hsm.pool.is_quiet());
+                        setup.hsm.hold(Call::SignToken);
+                        let within = |class, message, ms| {
+                            let by = Instant::now() + Duration::from_millis(ms);
+                            block_on(hsm.sign_once(class, &String::new(), message, by))
+                        };
+                        std::thread::scope(|both| {
+                            let token =
+                                both.spawn(|| within(SignatureClass::Token, FakeHsm::TOKEN, 9_000));
+                            setup.hsm.until("the token's hangs", |s| s.hanging == 1);
+                            let (openings, logins) = {
+                                let mut state = setup.hsm.state();
+                                set(&mut state);
+                                (state.openings, state.logins.len())
+                            };
+                            setup.hsm.lose_sessions();
+                            let began = Instant::now();
+                            // The first finds out, and the second waits.
+                            within(SignatureClass::Audit, b"m", 1_500).unwrap_err();
+                            if !hangs {
+                                std::thread::sleep(Duration::from_millis(300));
+                                setup.hsm.release(Call::SignToken);
+                            }
+                            within(SignatureClass::Audit, b"m", 1_500).unwrap_err();
+                            let state = setup.hsm.state();
+                            let openings = state.openings - openings;
+                            let logins = state.logins.len() - logins;
+                            drop(state);
+                            let most = began.elapsed().as_millis() / RETRY_PAUSE.as_millis() + 2;
+                            let most = usize::try_from(most).unwrap();
+                            eprintln!(
+                                "{what}, hangs: {hangs}: {openings} openings, {logins} logins, at \
+                                 most {most}"
+                            );
+                            assert!(openings <= most, "{what}: {openings} of {most}");
+                            assert!(!(*again && hangs) || openings > 2, "{what}: {openings}");
+                            match (*logs_in, what.contains("PIN") || what.contains("own")) {
+                                (true, _) => assert_eq!(logins, openings, "{what}"),
+                                (false, true) => assert_eq!(logins, 1, "{what}"),
+                                (false, false) => assert_eq!(logins, 0, "{what}"),
+                            }
+                            setup.hsm.release(Call::SignToken);
+                            token.join().unwrap().unwrap_err();
+                        });
+                    });
+                }
+            }
+        });
+    }
+
+    /// Opening a session or its test hangs: that is one opening for as long as it may take, and
+    /// not one for each signature that waits.
+    #[test]
+    fn an_opening_that_hangs_is_one() {
+        for call in [Call::Slots, Call::Login, Call::Test] {
+            let mut setup = Setup::new();
+            setup.section.max_sessions = 1;
+            let hsm = setup.open_for(Duration::from_millis(300));
+            let openings = setup.hsm.state().openings;
+            setup.hsm.hold(call);
+            setup.hsm.lose_sessions();
+            for class in [SignatureClass::ALL; 3].concat() {
+                ask(&hsm, class).unwrap_err();
+            }
+            let state = setup.hsm.state();
+            assert!(state.openings - openings <= 2 && state.logins.len() <= 3);
+            drop(state);
+            setup.hsm.release(call);
+        }
+    }
+
+    /// One session signs with something else than the key, and the others do not. Its signature
+    /// is refused as every wrong one is, and that is the last one it is asked for: it is
+    /// tested and replaced, and no other session is touched.
+    #[test]
+    fn a_session_that_signs_wrong_is_replaced_alone() {
+        std::thread::scope(|all| {
+            for (youngest, busy) in [(true, false), (true, true), (false, false), (false, true)] {
+                all.spawn(move || {
+                    let (setup, signer) = far_away(4, u64::from(busy), 0);
+                    sign(&signer).unwrap();
+                    let bad = if youngest { setup.hsm.state().last } else { 1 };
+                    setup.hsm.state().wrong.insert(bad);
+                    let opened = setup.hsm.state().opened;
+                    let (pause, time) = (Duration::from_millis(5), Duration::from_secs(4));
+                    let got = std::thread::scope(|asks| {
+                        let asks: Vec<_> = (0..if busy { 4 } else { 1 })
+                            .flat_map(|_| SignatureClass::ALL)
+                            .map(|class| {
+                                let signer = &signer;
+                                asks.spawn(move || keep_asking(signer, class, b"m", pause, time))
+                            })
+                            .collect();
+                        let got = asks.into_iter().map(|one| one.join().unwrap());
+                        got.collect::<Vec<_>>()
+                    });
+                    let failed: Vec<_> = got.iter().flat_map(|got| &got.failed).collect();
+                    let at = format!("youngest: {youngest}, busy: {busy}: {failed:?}");
+                    eprintln!("{at}");
+                    assert!(
+                        failed.len() <= 1 && !(youngest && failed.is_empty()),
+                        "{at}"
+                    );
+                    assert!(
+                        failed
+                            .iter()
+                            .all(|(_, why)| why.contains("id 01) with a signature that does not")),
+                        "{at}"
+                    );
+                    let wrong = "attenuo_signer_requests_total{result=\"bad_signature\"}";
+                    assert_eq!(setup.metric(wrong), failed.len().to_string());
+                    let state = setup.hsm.state();
+                    assert_eq!(state.opened, opened + failed.len(), "{at}");
+                    assert_eq!(state.logins.len(), 1);
+                    drop(state);
+                    for class in SignatureClass::ALL {
+                        until("both classes sign", || {
+                            signer.sign_class(class, b"m", None).is_ok()
+                        });
+                        assert_eq!(setup.metrics.signer_failing(class), Some(false));
+                    }
+                });
+            }
+        });
+    }
+
+    /// The key was replaced in the token under the same name, so every session signs with
+    /// another one, the new ones too. Nothing it signs gets out, the state shows as for any
+    /// wrong signature, and it costs few sessions and no login. When the key is back, the
+    /// server signs without a restart.
+    #[test]
+    fn a_key_that_was_replaced_signs_nothing_until_it_is_back() {
+        let (setup, signer) = far_away(4, 0, 0);
+        let openings = setup.hsm.state().openings;
+        setup.hsm.state().all_wrong = true;
+        let class = SignatureClass::Audit;
+        let (pause, time) = (Duration::from_millis(5), Duration::from_secs(9));
+        let got = keep_asking(&signer, class, b"m", pause, time);
+        let failed = got.failed.len();
+        eprintln!("{} asked, {failed} failed", got.asked);
+        assert_eq!(got.slowest, Duration::ZERO, "none was signed");
+        assert!(failed > 1);
+        for (_, why) in &got.failed {
+            assert!(why.contains("does not verify"), "{why}");
+        }
+        let wrong = "attenuo_signer_requests_total{result=\"bad_signature\"}";
+        assert_eq!(setup.metric(wrong), failed.to_string());
+        assert_eq!(setup.metrics.signer_failing(class), Some(true));
+        let state = setup.hsm.state();
+        assert!(state.openings - openings <= 2 * failed + 1);
+        assert_eq!(state.logins.len(), 1);
+        drop(state);
+        setup.hsm.state().all_wrong = false;
+        until("it signs again", || {
+            signer.sign_class(class, b"m", None).is_ok()
+        });
+        assert_eq!(setup.metrics.signer_failing(class), Some(false));
+        assert_eq!(setup.logins(), 1);
+    }
+
+    /// What is wrong with one session alone does not make a signature on another one wait: a
+    /// wrong signature, and a failure that cannot pass.
+    #[test]
+    fn a_failure_of_one_session_holds_up_no_other() {
+        for fails in [Sign::Garbage, Sign::Fails(RvError::MechanismInvalid)] {
+            let setup = Setup::new();
+            let hsm = setup.open_for(Duration::from_secs(60));
+            setup.hsm.until("the other one is open", |s| s.opened == 2);
+            until("they are quiet", || hsm.pool.is_quiet());
+            setup.hsm.hold(Call::Test);
+            setup.hsm.state().signs.push_back(fails);
+            // The core is what refuses a wrong signature.
+            let first = ask(&hsm, SignatureClass::Token);
+            assert!(first.map_or(true, |s| !verifies(&setup.hsm, b"m", &s)));
+            setup.hsm.until("its session is tested", |s| s.hanging == 1);
+            // One that waited would take a session whose standing is not known after 18 s.
+            let asked = Instant::now();
+            ask(&hsm, SignatureClass::Audit).unwrap();
+            assert!(asked.elapsed() < Duration::from_secs(9), "{fails:?}");
+            setup.hsm.release(Call::Test);
+        }
+    }
+
+    /// Two signers on one module, as during a keys reload. The HSM lost the login and the module
+    /// does not know: it logs in again only when the process has no session any more. The signer
+    /// that is used finds out, and has the other one close its sessions too.
+    #[test]
+    fn a_lost_login_is_found_for_every_signer() {
+        std::thread::scope(|all| {
+            for (hides_key, rv) in [
+                (true, RvError::UserNotLoggedIn),
+                (false, RvError::UserNotLoggedIn),
+                (false, RvError::DeviceError),
+            ] {
+                all.spawn(move || {
+                    let setup = Setup::new();
+                    let (used, idle) = (setup.open(), setup.open());
+                    until("both are quiet", || {
+                        used.pool.is_quiet() && idle.pool.is_quiet()
+                    });
+                    setup.hsm.state().no_login_answer = Some(rv);
+                    setup.hsm.lose_the_login_unnoticed(hides_key);
+                    let within = |hsm| {
+                        let by = Instant::now() + Duration::from_secs(1);
+                        let class = SignatureClass::Audit;
+                        block_on(Hsm::sign_once(hsm, class, &String::new(), b"m", by)).is_ok()
+                    };
+                    until("the used one signs", || within(&used));
+                    until("the idle one signs", || within(&idle));
+                    assert_eq!(setup.logins(), 2, "{hides_key} {rv:?}");
+                });
+            }
+        });
+    }
+
+    /// Closing an old session hangs, one that another replaced or one that is closed for a new
+    /// login. It is given up as any call is, and new sessions are opened.
+    #[test]
+    fn sessions_that_never_close_do_not_end_the_opening() {
+        // One that another replaced: each of the two that may be opened at a time.
+        let setup = Setup::new();
+        let hsm = setup.open();
+        until("they are quiet", || hsm.pool.is_quiet());
+        setup.hsm.hold(Call::Close);
+        setup.hsm.lose_sessions();
+        let signs = || ask(&hsm, SignatureClass::Audit).is_ok();
+        until("a new one signs", signs);
+        setup.hsm.until("both close", |s| s.hanging == 2);
+        assert_eq!(setup.module.lost.count(), 0);
+        hsm.pool.chores_are_late();
+        until("they are given up", || setup.module.lost.count() == 2);
+        setup.hsm.lose_sessions();
+        until("a newer one signs", signs);
+        setup.hsm.release(Call::Close);
+        setup.settled();
+
+        // The only one, closed for a new login.
+        let mut setup = Setup::new();
+        setup.section.max_sessions = 1;
+        let hsm = setup.open();
+        setup.hsm.hold(Call::Close);
+        setup.hsm.lose_the_login_unnoticed(true);
+        setup.module.lost.login_may_be_gone();
+        setup.hsm.until("it closes", |s| s.hanging == 1);
+        hsm.pool.chores_are_late();
+        until("it is given up", || setup.module.lost.count() == 1);
+        // The module lets go of the login with the last session.
+        setup.hsm.release(Call::Close);
+        until("a new one signs", || {
+            ask(&hsm, SignatureClass::Audit).is_ok()
+        });
+        setup.settled();
+        assert_eq!(setup.logins(), 2);
+    }
+
+    /// Which key signs is what the section says in full: the token's serial number and the
+    /// key's id count beside the labels, at the start and for each later session.
+    #[test]
+    fn the_serial_and_the_id_choose_the_key() {
+        let mut setup = Setup::new();
+        let another = facts("attenuo", "s2");
+        setup.hsm.state().tokens.push((8, Ok(another)));
+        assert!(setup.refused().contains("set slot_serial"));
+        setup.section.slot_serial = Some("s1".into());
+        {
+            let mut state = setup.hsm.state();
+            let mut twin = state.objects[0].clone();
+            twin.id = vec![2];
+            state.objects.push(twin);
+        }
+        assert!(setup.refused().contains("2 private keys have"));
+        setup.section.key_id = Some("02".into());
+        assert_eq!(setup.section.key_label.as_deref(), Some("issuer"));
+        assert!(
+            !setup.refused().contains("private keys have"),
+            "that is the twin"
+        );
+        setup.section.key_id = Some("01".into());
+        let signer = setup.connect().unwrap();
+        assert_eq!(signer.signing_version().version, "01");
+        setup.hsm.lose_sessions();
+        until("a new session signs", || sign(&signer).is_ok());
+    }
+
+    /// Some tokens show the public key only to a user who is not logged in. It is looked for
+    /// before the login too.
+    #[test]
+    fn a_public_key_seen_only_before_the_login_is_used() {
+        let setup = Setup::new();
+        setup.hsm.public_object(|key| key.before_login = true);
+        let signer = setup.connect().unwrap();
+        assert!(verifies(&setup.hsm, b"message", &sign(&signer).unwrap()));
+    }
+
+    /// Only a login that the module believed in can be lost, and a key that is there and must
+    /// not be used is no lost login: closing every session would change neither.
+    #[test]
+    fn what_a_new_login_does_not_mend_is_no_lost_login() {
+        let setup = Setup::new();
+        let hsm = setup.open();
+        let by = Instant::now() + Duration::from_secs(60);
+        let ready = || hsm.access.ready(by, false);
+        let (mut second, _) = ready().unwrap_or_else(|e| panic!("{e:?}"));
+        let extractable = |is| {
+            setup.hsm.private(|key| {
+                key.flags.insert(Flag::Extractable, is);
+            });
+        };
+        extractable(true);
+        assert!(!ready().err().unwrap().login_lost);
+        extractable(false);
+        setup.hsm.lose_the_login_unnoticed(false);
+        assert!(hsm.access.test(&mut second).unwrap_err().login_lost);
+        second.already = false;
+        assert!(!hsm.access.test(&mut second).unwrap_err().login_lost);
     }
 
     /// The answer to a test must be a signature of the key, and not only an answer.

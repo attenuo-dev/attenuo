@@ -66,9 +66,9 @@ impl Fault {
         };
         match rv {
             // Unavailable: the HSM cannot be reached, is busy, or lost what the session held.
-            // Asked again within the signature's bound, in a new session, and every other
-            // thread opens a new one too: after a restart of the HSM any of these can be what
-            // the old sessions answer.
+            // Asked again within the signature's bound, in a session that works. After a
+            // restart of the HSM any of these can be what the old sessions answer, so the others
+            // are doubted until a test signature says how they are (`super::sessions`).
             RvError::DeviceError
             | RvError::DeviceMemory
             | RvError::DeviceRemoved

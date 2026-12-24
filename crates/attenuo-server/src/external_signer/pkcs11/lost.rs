@@ -43,9 +43,12 @@ struct Closing {
     late: Instant,
 }
 
-/// What a pool does when the count of lost threads changed.
+/// What a pool does when something changed that concerns every pool of the module.
 pub(super) trait Recount: Send + Sync {
+    /// The count of lost threads changed.
     fn recount(self: Arc<Self>);
+    /// A pool found that the login is gone, or that nothing works.
+    fn login_may_be_gone(self: Arc<Self>);
 }
 
 fn locked<T>(it: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -81,13 +84,22 @@ impl Lost {
 
     /// Have every pool look again at the calls that wait. Never with the state of one locked.
     pub(super) fn tell(&self) {
-        let pools: Vec<_> = locked(&self.pools)
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect();
-        for pool in pools {
+        for pool in self.pools() {
             pool.recount();
         }
+    }
+
+    /// Have every pool see whether its own sessions still work, the one that says so included.
+    /// Never with the state of one locked.
+    pub(super) fn login_may_be_gone(&self) {
+        for pool in self.pools() {
+            pool.login_may_be_gone();
+        }
+    }
+
+    fn pools(&self) -> Vec<Arc<dyn Recount>> {
+        let pools = locked(&self.pools);
+        pools.iter().filter_map(Weak::upgrade).collect()
     }
 
     /// A thread did not come back with its signature.
@@ -169,6 +181,8 @@ mod tests {
         fn recount(self: Arc<Self>) {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
+
+        fn login_may_be_gone(self: Arc<Self>) {}
     }
 
     /// Threads that close their sessions after their pool was dropped are lost once none of them
