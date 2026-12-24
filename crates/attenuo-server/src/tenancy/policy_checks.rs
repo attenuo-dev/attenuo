@@ -26,7 +26,8 @@
 //!   takeover that ran out of time) goes on to its end. The next one builds only the rest: for
 //!   a tenant the other pass has in hand it waits, and takes what that build found.
 //! - Such an old pass may write the key of files that have changed since, or of a tenant that
-//!   is gone. That key is still one of inputs that did build, and other files have another.
+//!   is gone or that a newer pass refused. That key is still one of inputs that did build, and
+//!   other files have another.
 //!   It may also remove what a newer pass wrote, and then the tenant is built once more.
 //!
 //! **Several tenants at a time.** [`in_order`] spreads the tenants over a few threads of its
