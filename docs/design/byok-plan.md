@@ -814,9 +814,18 @@ PR 1 to PR 7 give encryption at rest with a local key file for a single-tenant d
   | across files, an earlier file does not reset, or a later file of an imported chain is not checked (two mutations) | the same; each SDK: "cut after the import record", and 6 cases |
   | the signer judges the entries in the form the caller names, or a store gives it the native form (three mutations, one for each store) | `an_imported_chain_of_an_encrypted_source_goes_on`, `an_imported_chain_of_an_encrypted_source_is_pruned` |
   | the signer starts in the form the caller names | `a_run_starts_in_the_form_the_store_keeps` |
-  | with an entry gone, the sealed rows or the key records of the source count (two mutations) | `a_start_in_an_own_section_is_not_sealed_by_the_source`, `a_source_is_told_apart_by_the_import_record_only` |
+  | with an entry gone, the sealed rows or the key records of the source are left out (two mutations) | `a_start_in_an_own_section_is_not_sealed_by_the_source` |
   | at an anchor, the rows of the source count | `a_start_at_an_anchor_leaves_out_the_source` |
-  | the source is left out with an import record that does not hash, is another record or is gone (three mutations) | `a_source_is_told_apart_by_the_import_record_only` |
+  | at an anchor, the source is left out with an import record that does not hash or is another record, with no link between the two entries, or whatever the entry before it is (four mutations) | `a_source_is_told_apart_by_the_two_entries_where_it_ends` |
+  | a run does not compare the form with the one it found before | `a_chain_whose_stored_form_was_changed_is_not_signed` on each store, `a_run_latches_on_another_form_than_the_one_it_went_on_from` |
+  | it compares only whether the chain is an imported one, or only for a target past the place it stopped at (two mutations) | `a_run_latches_on_another_form_than_the_one_it_went_on_from` |
+  | it latches at the entry it had passed | `a_run_latches_on_another_form_than_the_one_it_went_on_from`, `a_chain_whose_stored_form_was_changed_is_not_signed` |
+  | a run starts after the source's section whatever its last entry is | `a_chain_whose_stored_form_was_changed_is_not_signed` on each store, `a_run_starts_in_the_imported_form_after_a_source_only` |
+  | that entry is not hashed, or may name a tenant (two mutations) | `a_run_starts_in_the_imported_form_after_a_source_only`, `a_source_is_told_apart_by_the_two_entries_where_it_ends` |
+  | a run starts at an anchor at the end of the source's section | `a_run_starts_in_the_imported_form_after_a_source_only` |
+  | the form of an empty chain is kept | `an_empty_chain_can_still_be_imported` |
+  | `encryption.enable` starts the rule in a tenant's chain | `only_the_import_record_of_the_chain_starts_the_rule_again` and 2 more; each SDK: "a clear entry after encryption.enable in the tenant's own section" |
+  | the rule starts again only where the source was not pruned | the same and `an_imported_chain_of_an_encrypted_source_goes_on`; each SDK: 2 cases |
   | the source is left out for a start in its own section | `a_start_at_an_anchor_leaves_out_the_source` |
   | the search asks for the import record in a chain of any form | none: the shared function asks for the form too. The check saves a read |
 
