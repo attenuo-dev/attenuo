@@ -1074,6 +1074,61 @@ impl SqliteAudit {
     }
 }
 
+/// Checkpoints that a read of the newest one that verifies takes at a time.
+const OWED_PAGE: usize = 64;
+
+impl SqliteAudit {
+    /// [`AuditChainsIn::chains_owed`] of one chain.
+    fn owed_of(
+        &self,
+        tenant: &TenantId,
+        store_keys: &CheckpointKeys,
+    ) -> Result<crate::ChainOwed, AuditError> {
+        let own;
+        let (keys, chain) = if tenant.is_default() {
+            (store_keys, ChainRef::default_chain())
+        } else {
+            own = self.chain_trust(tenant).uncapped_keys();
+            (&own, stored_chain(&*self.read_conn()?, tenant)?)
+        };
+        // The row of an imported section names no tenant: it is not the tenant's to ship.
+        let names = |of: &Option<String>| of.is_some() != chain.is_default();
+        let mut before = u64::MAX;
+        let checkpoint = loop {
+            let page = if chain.is_default() {
+                crate::AuditLog::checkpoints_before(self, before, OWED_PAGE)?
+            } else {
+                self.chain_checkpoints_before(tenant, before, OWED_PAGE)?
+            };
+            let last = page.last().map(|cp| cp.seq);
+            // Below a row of the imported section lie only others.
+            let more = page.len() == OWED_PAGE && page.iter().all(|cp| names(&cp.tenant));
+            if let Some(cp) = page
+                .into_iter()
+                .find(|cp| names(&cp.tenant) && keys.verify_in(&chain, cp).is_ok())
+            {
+                break Some(cp);
+            }
+            match last {
+                Some(seq) if more => before = seq,
+                _ => break None,
+            }
+        };
+        let mut anchors = if chain.is_default() {
+            crate::AuditRetention::unshipped_anchors(self)?
+        } else {
+            self.chain_retention(tenant)?.unshipped_anchors()?
+        };
+        anchors.retain(|a| {
+            names(&a.anchor.tenant) && keys.verify_anchor_in(&chain, &a.anchor).is_ok()
+        });
+        Ok(crate::ChainOwed {
+            anchors,
+            checkpoint,
+        })
+    }
+}
+
 impl AuditChainsIn for SqliteAudit {
     /// Through the writer, as an append to the log: on the caller's thread when nothing is
     /// queued and the connection is free, else in the writer's next batch, which takes the
@@ -1364,6 +1419,19 @@ impl AuditChainsIn for SqliteAudit {
             checkpoint_of(&stored),
         )?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Each chain read on its own: its form, its newest checkpoints a page at a time until one
+    /// verifies, and its anchors.
+    fn chains_owed(
+        &self,
+        tenants: &[TenantId],
+        store_keys: &CheckpointKeys,
+    ) -> Result<Vec<Result<crate::ChainOwed, AuditError>>, AuditError> {
+        Ok(tenants
+            .iter()
+            .map(|t| self.owed_of(t, store_keys))
+            .collect())
     }
 
     fn chain_retention<'a>(

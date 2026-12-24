@@ -244,6 +244,7 @@ macro_rules! with_cases {
             chains_the_platform_chain_is_signed_as_the_others_are => cases::chains::the_platform_chain_is_signed_as_the_others_are, [SignedLog];
             chains_the_platform_chains_key_is_never_the_stores_to_keep => cases::chains::the_platform_chains_key_is_never_the_stores_to_keep, [SignedLog, SecondHandle];
             chains_a_tenants_prune_leaves_the_other_chains => cases::chains::a_tenants_prune_leaves_the_other_chains, [SignedLog];
+            chains_each_prune_anchor_is_owed_until_it_is_shipped => cases::chains::each_prune_anchor_is_owed_until_it_is_shipped, [SignedLog];
             chains_a_tenants_export_never_yields_another_tenants_row => cases::chains::a_tenants_export_never_yields_another_tenants_row, [SignedLog];
             chains_a_tenants_export_cursors_are_its_own => cases::chains::a_tenants_export_cursors_are_its_own, [SignedLog];
             // The keys of the tenants' chains (multi-tenancy plan PR 7).
@@ -262,6 +263,7 @@ macro_rules! with_cases {
             // A tenant's chain imported from a single-tenant store.
             imported_chains_the_form_of_a_chain_is_answered => cases::imported_chains::the_form_of_a_chain_is_answered, [];
             imported_chains_an_imported_chain_goes_on_as_the_tenants => cases::imported_chains::an_imported_chain_goes_on_as_the_tenants, [SignedLog, RawEdit];
+            imported_chains_an_imported_section_is_not_owed_to_the_sink => cases::imported_chains::an_imported_section_is_not_owed_to_the_sink, [SignedLog, RawEdit];
             imported_chains_an_unpruned_import_starts_at_the_genesis => cases::imported_chains::an_unpruned_import_starts_at_the_genesis, [SignedLog, RawEdit];
             imported_chains_an_import_that_is_not_as_stored_is_refused => cases::imported_chains::an_import_that_is_not_as_stored_is_refused, [SignedLog];
             imported_chains_an_import_no_key_authenticates_is_refused => cases::imported_chains::an_import_no_key_authenticates_is_refused, [SignedLog];

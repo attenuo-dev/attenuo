@@ -5,8 +5,8 @@
 //! that tenant, which do not verify for another chain.
 
 use attenuo_audit::{
-    genesis_v2, AuditEntry, AuditError, ChainOptions, ChainRef, CheckpointKeys, EntryFilter, Order,
-    GENESIS_HASH,
+    genesis_v2, AuditEntry, AuditError, AuditRetention, ChainOptions, ChainRef, CheckpointKeys,
+    EntryFilter, Order, GENESIS_HASH,
 };
 use attenuo_core::{Decision, DecisionRecord, DelegationChain, LeaseId, RecordKind, TenantId};
 
@@ -1269,4 +1269,58 @@ pub fn a_tenants_export_cursors_are_its_own(f: &dyn Factory) {
     );
     // A sink one tenant never registered is not another's.
     assert_eq!(ca.export_cursor("other").unwrap(), None, "{name}");
+}
+
+/// The sink is owed the anchor of each prune of a chain, the oldest first, until it is marked as
+/// shipped, on the default chain as on a tenant's.
+pub fn each_prune_anchor_is_owed_until_it_is_shipped(f: &dyn Factory) {
+    let (_switch, issuer, db) = signed(f, 2);
+    let log = db.raw_audit();
+    let name = f.name();
+    let a = tenant("chain-a");
+    let (_own_switch, own) = switched_issuer();
+    log.chain_set_signer(&a, Some(own.detached_signer()))
+        .unwrap();
+    for i in 0..6 {
+        log.chain_append(&a, record(i), PLAIN).unwrap();
+        log.append(record(20 + i)).unwrap();
+        // Settled each time: a signer that runs behind the appends signs the newest boundary only.
+        log.chain_settle_checkpoints(&a).unwrap();
+        log.settle_checkpoints().unwrap();
+    }
+    let both = [TenantId::default_tenant(), a.clone()];
+    let owed = || -> Vec<Vec<u64>> {
+        let read = log.chains_owed(&both, &keys(&issuer)).unwrap();
+        read.into_iter()
+            .map(|o| {
+                let anchors = o.unwrap().anchors;
+                anchors.iter().map(|a| a.anchor.through_seq).collect()
+            })
+            .collect()
+    };
+    assert_eq!(owed(), vec![Vec::<u64>::new(); 2], "{name}");
+    let of_a = log.chain_retention(&a).unwrap();
+    let chains: [&dyn AuditRetention; 2] = [log, &*of_a];
+    for through in [2, 4] {
+        for chain in chains {
+            chain
+                .prune_through_expecting(
+                    through,
+                    None,
+                    &Default::default(),
+                    &limits(),
+                    &prune_record,
+                )
+                .unwrap();
+            while !chain.prune_step(100).unwrap().done {}
+        }
+    }
+    assert_eq!(owed(), [vec![2, 4], vec![2, 4]], "{name}");
+    of_a.mark_anchor_shipped(2, now()).unwrap();
+    assert_eq!(owed(), [vec![2, 4], vec![4]], "{name}");
+    log.mark_anchor_shipped(2, now()).unwrap();
+    of_a.mark_anchor_shipped(4, now()).unwrap();
+    assert_eq!(owed(), [vec![4], vec![]], "{name}");
+    log.mark_anchor_shipped(4, now()).unwrap();
+    assert_eq!(owed(), vec![Vec::<u64>::new(); 2], "{name}");
 }

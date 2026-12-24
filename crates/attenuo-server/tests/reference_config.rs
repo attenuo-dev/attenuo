@@ -406,6 +406,7 @@ audit_queue_max = 1000
 max_live_leases = 1000
 max_pending_approvals = 100
 max_policy_bytes = 1048576
+max_policy_checks = 5000000
 max_sessions = 1000
 reuse_names = [{ name = "beta", confirm = "0000000000000000000000000000000000000000000000000000000000000000" }]
 
@@ -417,6 +418,7 @@ audit_queue_max = 500
 max_live_leases = 2000
 max_pending_approvals = 50
 max_policy_bytes = 65536
+max_policy_checks = 500000
 max_sessions = 500
 
 [tenancy.imports.gamma]

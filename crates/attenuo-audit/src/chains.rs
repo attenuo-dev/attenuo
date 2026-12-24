@@ -29,8 +29,18 @@ use crate::pending::ChainOptions;
 use crate::prune::{AnchorState, StoredAnchor};
 use crate::query::{EntryFilter, Order};
 
-/// The chains of the tenants other than the default (see the module docs). Every method
-/// refuses the default tenant ([`tenant_chain`]): its chain is the store's log itself.
+/// What one chain may still owe the checkpoint sink ([`AuditChainsIn::chains_owed`]).
+#[derive(Debug, Clone, Default)]
+pub struct ChainOwed {
+    /// Its prune anchors not known as shipped, oldest first.
+    pub anchors: Vec<StoredAnchor>,
+    /// Its newest checkpoint, unless a delivery of it or of a later one is recorded.
+    pub checkpoint: Option<Checkpoint>,
+}
+
+/// The chains of the tenants other than the default (see the module docs). Every method but
+/// [`chains_owed`](Self::chains_owed) refuses the default tenant ([`tenant_chain`]): its chain
+/// is the store's log itself.
 pub trait AuditChainsIn: Send + Sync {
     /// Append `record` to the chain of `tenant`, as an append to the log does: chained onto
     /// the chain's head in one transaction, under the chain's own bound of unsigned entries,
@@ -206,6 +216,28 @@ pub trait AuditChainsIn: Send + Sync {
     /// error of the first chain (in tenant order) whose pass failed, a timeout, or a store
     /// fault. The chains served before the error keep their checkpoints.
     fn chains_checkpoint_if_new(&self, now: OffsetDateTime) -> Result<usize, AuditError>;
+
+    /// What the log holds of each chain of `tenants` that the checkpoint sink may not have, in
+    /// their order, the default tenant's chain among them when it is named. On Postgres a
+    /// checkpoint or anchor recorded as delivered to the store's sink is left out, and one
+    /// whose delivery cannot be told is not. SQLite records the deliveries of anchors only, so
+    /// there the newest checkpoint is always answered, and the caller knows what its own
+    /// process delivered.
+    ///
+    /// Only what verifies under the chain's own trust is answered, and of a tenant's chain only
+    /// what names the tenant: never a checkpoint or an anchor of an imported section, whose
+    /// source shipped it. `store_keys` is what the default chain is judged under on a store
+    /// that is given no trust for it (SQLite); Postgres goes by the trust put in force.
+    ///
+    /// # Errors
+    ///
+    /// A fault of a shared read, and the fence's refusal: it says nothing of any chain. The
+    /// error of one chain's own read is in that chain's place.
+    fn chains_owed(
+        &self,
+        tenants: &[TenantId],
+        store_keys: &CheckpointKeys,
+    ) -> Result<Vec<Result<ChainOwed, AuditError>>, AuditError>;
 
     /// Audit retention of the chain of `tenant` (plan PR 5, part 5c): a view of that chain
     /// that answers every method of [`AuditRetention`] for it alone, as the store answers them
