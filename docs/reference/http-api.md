@@ -687,7 +687,9 @@ In this table a `typ` is compared as RFC 7515 section 4.1.9 says: letter case do
 
 ### Keys and algorithms of tokens
 
-This server signs delegation and approval tokens with Ed25519 (`alg` `EdDSA`), and lists only such keys in its JWKS. The verifier in the server, the proxy and the CLI, and both SDKs, can also check tokens by a P-256 key (`ES256`), so that they are ready before a server signs with one ([ADR-0047](../decisions/0047-tokens-signed-with-es256.md)). A server or a proxy cannot be given such a key yet; the CLI and the SDKs take it from the JWKS. They share these rules, and so should any other verifier of these tokens:
+This server signs delegation and approval tokens with Ed25519 (`alg` `EdDSA`), and lists only such keys in its JWKS. The verifier in the server, the proxy and the CLI, and both SDKs, can also check tokens by a P-256 key (`ES256`), so that they are ready before a server signs with one ([ADR-0047](../decisions/0047-tokens-signed-with-es256.md)). A server or a proxy cannot be given such a key yet; the CLI and the SDKs take it from the JWKS. Ed25519 is the default. ES256 is a further choice for deployments whose token key may not leave a key service. Neither is safe against a large quantum computer.
+
+The verifiers share these rules, and so should any other verifier of these tokens:
 
 | Key | Members in the JWKS | `alg` of its tokens | Signature |
 | --- | --- | --- | --- |

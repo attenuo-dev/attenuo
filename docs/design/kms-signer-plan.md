@@ -59,7 +59,7 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
 
 1. PR 0, PR 1, PR 2a, PR 5, PR 7 and PR 11 can start at once.
 2. PR 3 and PR 4 need PR 2b. PR 6 needs PR 3, PR 4, PR 5 and the gate. PR 8 needs PR 3, PR 4 and PR 7.
-3. PR 9a needs PR 6; PR 9b needs PR 8. PR 10 needs PR 2b. PR 12 is last of these: it does not wait for PR 13. PR 13 (tokens signed directly with ES256) needs ADR-0047 accepted. Its step for AWS, 13c, needs PR 4, PR 6 and PR 11, and waits for neither PR 8 nor PR 10. 13d needs the backend it is for.
+3. PR 9a needs PR 6; PR 9b needs PR 8. PR 10 needs PR 2b. PR 12 is last of these: it does not wait for PR 13. PR 13 (tokens signed directly with ES256) needs ADR-0047 accepted, which it is since 2026-12-24. Its step for AWS, 13c, needs PR 4, PR 6 and PR 11, and waits for neither PR 8 nor PR 10. 13d needs the backend it is for.
 
 ### PR 0. A live probe against real accounts
 
@@ -506,7 +506,7 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
 - **Why last.** A second algorithm touches the server, the proxy, both SDKs and `ou_sig`. The backends of PR 6, PR 8 and PR 10 can be used without it.
 - **Until then.** AWS CloudHSM through PR 10 is the one route on AWS with no token key outside an HSM, in non-FIPS mode only.
 - **Must not break.** A verifier that knows only Ed25519 refuses an ES256 token and does not guess. A server with an Ed25519 key issues the same bytes as before.
-- **As built (13a).** The verifiers accept ES256; no server signs with a P-256 key, publishes one or has a setting for one. It waits for the acceptance of ADR-0047, which records [the points the ADR left open](../decisions/0047-tokens-signed-with-es256.md#step-13a-as-built-2026-12-23).
+- **As built (13a).** The verifiers accept ES256; no server signs with a P-256 key, publishes one or has a setting for one. ADR-0047 records [the points the ADR left open](../decisions/0047-tokens-signed-with-es256.md#step-13a-as-built-2026-12-23).
   1. `attenuo-token`: `src/verifying_key.rs` has `VerifyingKey`, an Ed25519 or a P-256 key, whose kind gives its `KeyAlgorithm`. `Verifier` holds these. The issuer's own `PublicKey` stays an Ed25519 key, so the signing side, `delegation.rs`, `detached.rs` and the audit chain are as they were. 13b has to widen `ExternalSigner::public_key`, `Issuer` and `previous_key_paths`.
   2. The verifier takes a token apart itself (`jose::CompactJws`) and no longer goes through `jsonwebtoken`, whose list of accepted algorithms belongs to the verifier and not to the key. The HTTP codes are the same; a few refusals have another variant of `TokenError` than before (for example, a token without a `kid` whose `alg` is `ES256` is `InvalidSignature` where only Ed25519 keys are trusted). One thing is looser: a header member that is not read (`jwk`, `x5c` and the like) may now hold anything, where the library refused some malformed ones.
   3. `ring` checks a P-256 point when it uses it and has no call that only checks. So reading such a key runs one key agreement with a throwaway key and drops the result.

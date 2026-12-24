@@ -1082,7 +1082,7 @@ try {
 
 ### Keys and algorithms
 
-`verifyToken` and `verifyApprovalToken` accept a signature by an Ed25519 key (`EdDSA`) or by a P-256 key (`ES256`). No released attenuo server signs with a P-256 key; a server that does later needs no other version of this SDK.
+`verifyToken` and `verifyApprovalToken` accept a signature by an Ed25519 key (`EdDSA`) or by a P-256 key (`ES256`). No released attenuo server signs with a P-256 key; a server that does later needs no other version of this SDK. Ed25519 is the default. ES256 is a further choice for deployments whose token key may not leave a key service. Neither is safe against a large quantum computer.
 
 - **The kind of a key fixes its algorithm.** With a `kid` in the header, that key of the JWKS is used and `alg` must be its algorithm. Without one, each key of the header's `alg` is tried. Nothing else in the header names a key: `jwk`, `jku`, `x5c` and `x5u` are not read.
 - **A key that cannot be used is skipped**: one of another kind, one whose `alg` or `use` says something else than its kind, one with a coordinate that is missing or is not 32 bytes, a P-256 key that is not a point on the curve, and a weak Ed25519 key. The error says why when the token names that key. Of two usable keys with one `kid`, the first is used, so give each its own.

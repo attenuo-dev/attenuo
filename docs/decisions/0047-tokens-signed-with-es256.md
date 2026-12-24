@@ -1,7 +1,7 @@
 ---
-status: proposed
-date: 2026-12-22
-decision-makers: []
+status: accepted
+date: 2026-12-24
+decision-makers: [7Mudit]
 consulted: []
 informed: []
 ---
@@ -22,7 +22,7 @@ All three sign ECDSA over P-256 with SHA-256. The key service gets a 32-byte dig
 
 How does attenuo issue and verify ES256 tokens beside Ed25519 ones, without a way for a token to choose how it is checked, and what do verifiers have to do?
 
-Only the verifiers are built (step 13a, under More Information). Names marked *(proposed)* do not exist today.
+What is built is noted by step under More Information. Names marked *(proposed)* did not exist when this was written.
 
 ## Decision Drivers
 
@@ -240,12 +240,26 @@ All four are answered, each as recommended: see [More Information](#answers-of-2
 
 ### Answers of 2026-12-23
 
-The owner answered the four open questions, each with its recommendation. The rules above were written with these answers in mind and do not change. The status stays `proposed`.
+The owner answered the four open questions, each with its recommendation. The rules above were written with these answers in mind and do not change. The status stayed `proposed` that day.
 
 1. **The SDKs accept both algorithms by default** (section 7).
 2. **A signature with a high `S` is refused.** That is stricter than the RFC. It costs nothing, since only attenuo issues these tokens and it always writes the low one.
 3. **No ES384 for now.** It is added when a customer's rules ask for it.
 4. **No P-256 keys in a file in these steps.** They can come later as a small addition.
+
+### Accepted on 2026-12-24
+
+The owner accepted this ADR with the four answers above. Step 13a was built by then, and nothing after it.
+
+ES256 is one more choice, not a move away from Ed25519: a deployment that changes nothing keeps signing with Ed25519. The owner also wants post-quantum signatures offered beside the two. They get an ADR of their own (option D).
+
+What was known about P-256 that day:
+
+- **Neither ES256 nor Ed25519 is safe against a large quantum computer.** ES256 is no step towards that.
+- On 5 December 2026 Anthropic and OpenAI [said](https://www.anthropic.com/news/joint-statement-cryptography) that they had found weaknesses in some of the cryptography in wide use. They did not name it, said that the NIST post-quantum standards are not affected, and saw no immediate threat to the public.
+- Chrome [intends to stop trusting](https://blog.google/security/keeping-https-connections-safe-in-chrome/) public certificate authorities with a P-256 key on 15 March 2027, and advises website operators to move their own keys away from P-256. That is about TLS certificates, not about tokens.
+
+So choose ES256 only where a rule asks for a token key that never leaves the key service.
 
 ### Step 13a as built, 2026-12-23
 
