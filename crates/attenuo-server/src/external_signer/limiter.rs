@@ -43,8 +43,10 @@
 //!   the reload may be what raises a limit that is too low, or what replaces a key that must go.
 //!   When there is no slot for it, it owes one, and the next to come in pays for it, before
 //!   anyone gets another. It may owe [`CREDIT_LINE`] at once, and that line comes back at half
-//!   the rate, so reloads sent one after another never take more than half of what comes in: the
-//!   audit log waits for its next slot at most `(CREDIT_LINE + 1) / rate` seconds after one
+//!   the rate, so of what comes in never more than half goes to pay for slots that were owed,
+//!   also when reloads are sent one after another. That holds for the owed slots only: while
+//!   there are two slots or more, a reload takes one of them with no such limit. The audit log
+//!   never waits then, since it may take any slot there is. So the audit log waits for its next slot at most `(CREDIT_LINE + 1) / rate` seconds after one
 //!   reload (0.6 s at the lowest limit), and twice that whatever is sent. One signature may
 //!   take 2.1 s with the default timeouts; only a `timeout_ms` and `max_attempts` that leave it
 //!   less than that wait can make a checkpoint fail for it, and the next one is tried again.
@@ -1420,8 +1422,9 @@ mod tests {
         );
     }
 
-    /// Reloads of the platform sent one after another take half of what comes in at most: the
-    /// audit log's signatures still all come inside their bound.
+    /// Reloads of the platform sent one after another while the audit log uses every slot have
+    /// owed slots only, so they take half of what comes in at most: the audit log's signatures
+    /// still all come inside their bound.
     #[test]
     fn reloads_sent_one_after_another_leave_the_audit_log_its_slots() {
         let (l, time) = limiter(MIN_RATE);
