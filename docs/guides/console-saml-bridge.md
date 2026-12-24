@@ -109,6 +109,22 @@ role = "viewer"
 
 Restart the server. The other keys, such as shorter sessions, are in the [config reference](../reference/config.md#adminuioidc).
 
+## The company's user id, for SCIM
+
+With [SCIM](console-scim.md) your company's IdP can end console access. The IdP calls attenuo directly. The bridge has no part in these calls, and Keycloak cannot make them. attenuo then has to know which sign-in belongs to which account, and `sub` does not help: it is the person's id at the bridge, which your IdP does not know. So bring the user id of your IdP through the bridge into a claim of its own, here `corp_id`.
+
+**This part was not run by the test script.** The labels were looked up in the documentation and the text files of Keycloak 26.8.2.
+
+1. **At your IdP**, find the id of a person that never changes and is never given to somebody else. Send it as an attribute of the SAML app. The IdP must send the same value as `externalId` over SCIM. With Microsoft Entra ID it is the object id, which its SAML tokens carry as `http://schemas.microsoft.com/identity/claims/objectidentifier` ([Microsoft](https://learn.microsoft.com/entra/identity-platform/reference-saml-tokens), read in its public repository on 2026-12-23).
+2. **In the bridge realm**, open **Realm settings**, **User profile**, and press **Create attribute** to add `corp_id`. Under **Who can edit?** leave only **Admin**, not **User**. Keycloak ignores an attribute that is not in the profile, unless unmanaged attributes are turned on ([Keycloak](https://github.com/keycloak/keycloak/blob/26.8.2/docs/documentation/server_admin/topics/users/user-profile.adoc), read 2026-12-23). **If people could edit it, they could take the id of someone else.**
+3. **In the `corp` provider**, add an **Attribute Importer** mapper: from your IdP's attribute to the user attribute `corp_id`, with **Sync mode override** `Force`.
+4. **In the client `attenuo-console`**, on its dedicated scope, add a **User Attribute** mapper: **User Attribute** `corp_id`, **Token Claim Name** `corp_id`, type String, in the ID token. Leave **Multivalued** off, because attenuo refuses a list.
+5. **In attenuo**, set `join_claim = "corp_id"` in `[admin_ui.scim]`.
+
+Then check the value. Sign in as a test person, open them under **Users** in Keycloak, and compare their `corp_id` with `external_id` in `GET /admin/console/accounts`. If the claim is missing, the sign-in is refused and the server log says `join_claim_missing`. Do the [day-one test](console-scim.md#the-day-one-test).
+
+Send groups over SCIM with the names or ids your IdP has. They need not be equal to the groups of the bridge, because a group in SCIM only ends sessions and never gives a role.
+
 ## Step-up through the bridge
 
 For [risky actions](admin-console.md#step-up-a-recent-sign-in-for-risky-actions) attenuo asks for a fresh sign-in (`prompt=login`, `max_age=0`). In our test Keycloak passed this on: its SAML request carried `ForceAuthn="true"`, and the company's realm asked for the password again.
@@ -134,7 +150,7 @@ Use a test person at your IdP.
 
 ## When a person leaves
 
-Disabling someone at your IdP stops their **next** sign-in. attenuo is not told, so a console session that is open goes on until it is idle for 15 minutes, or 8 hours after the sign-in, whichever comes first (the defaults). To end it at once, work through the [offboarding checklist](admin-console.md#when-a-person-leaves). Their `sub` is their user id in the bridge realm: open **Users** there and copy the **ID**.
+Disabling someone at your IdP stops their **next** sign-in. Without [SCIM](#the-companys-user-id-for-scim) attenuo is not told, so a console session that is open goes on until it is idle for 15 minutes, or 8 hours after the sign-in, whichever comes first (the defaults). To end it at once, work through the [offboarding checklist](admin-console.md#when-a-person-leaves). Their `sub` is their user id in the bridge realm: open **Users** there and copy the **ID**.
 
 ## Run the test yourself
 
