@@ -25,11 +25,15 @@
 //!   the keys that are in memory already. A request that is given up keeps its place until its
 //!   work ends.
 //!
-//! A view of one entry takes no place. It asks for the two keys of that entry
-//! ([`crate::opened::Opener`]), and then, to look for a reload of the policies, for the index keys
-//! of the chain that are not in memory, as a search does. Views that need the same key share one
-//! call, but each waits for it on a blocking thread of its own. No bound of this module counts
-//! those threads; with tenancy on, the admin share of a tenant does.
+//! A search by a member that is sealed needs the index keys of the chain before it can read, so it
+//! takes its place first and is refused without one ([`place_for_keys`]). Its calls for index keys
+//! are made one after the other, each with its own deadline, and count for neither bound of the
+//! page: those begin with the opening.
+//!
+//! A view of one entry is such a search too: it asks for the two keys of its entry
+//! ([`crate::opened::Opener`]), and then looks for a reload of the policies by the tag of its tool.
+//! So it takes its place in the same way, before it reads. Views that need the same key share one
+//! call, but each waits for it on a blocking thread of its own, and the places bound those.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -39,10 +43,14 @@ use attenuo_audit::record_seal::PageEntry;
 use attenuo_audit::seal::RecordEnvelope;
 use attenuo_audit::{AuditEntry, AuditError, AuditLog, Unopened};
 use attenuo_core::{DecisionRecord, TenantId};
+use axum::http::StatusCode;
 use serde_json::{json, Value};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use super::admin::ChainView;
+use crate::error::ApiError;
 use crate::opened::{unopened, Opener};
+use crate::state::AppState;
 
 /// `content` of a sealed entry whose `record` is the one it holds.
 pub(crate) const OPENED: &str = "opened";
@@ -52,20 +60,21 @@ pub(crate) const KEY_UNAVAILABLE: &str = "key_unavailable";
 /// that starts at this entry asks for it.
 pub(crate) const NOT_ASKED: &str = "not_asked";
 
-/// How many pages ask for keys at the same time in one process.
+/// How many reads of the log (pages, searches and views of one entry) ask for keys at the same time
+/// in one process.
 pub(crate) const PAGES_AT_ONCE: usize = 4;
 /// How many of them may be of one tenant's chain with tenancy on, so that the readers of one
 /// tenant never take every place from the others. The one tenant of a server without tenancy may
 /// have them all.
 pub(crate) const PAGES_OF_ONE_TENANT: usize = 2;
-/// How long a page waits for its place among them.
+/// How long a read waits for its place among them.
 pub(crate) const PLACE_WAIT: Duration = Duration::from_secs(5);
 /// How long the calls of one page may take in all. With the wait for a place it stays under the
 /// 30 seconds after which the admin clients give up, and it is twice the longest single call, so
 /// that a page always gets to ask for the two keys of one entry.
 pub(crate) const PAGE_TIME: Duration = Duration::from_secs(20);
 
-/// The places of the pages that ask for keys, one set for a server.
+/// The places of the reads of the log that ask for keys, one set for a server.
 #[derive(Debug)]
 pub(crate) struct KeyReaders {
     places: Arc<Semaphore>,
@@ -138,6 +147,45 @@ impl KeyReaders {
     pub(crate) fn free(&self) -> usize {
         self.places.available_permits()
     }
+}
+
+/// The `detail` of a read that found no place among the [`KeyReaders`] and needs one.
+pub(crate) const NO_PLACE_DETAIL: &str = "other reads of the audit log are asking the key \
+     service for keys, and none ended in time; retry later. Only the list of entries without a filter by \
+     subject, agent, server or tool is answered without a turn";
+
+/// The place of a read of `view` that asks for keys before its answer is known: a search by a
+/// member that is sealed, or a view of one entry. `None` on a server that has no keys, which asks
+/// nobody.
+///
+/// # Errors
+///
+/// 503 `overloaded` when none is free in time.
+pub(crate) async fn place_for_keys(
+    state: &AppState,
+    view: &ChainView,
+) -> Result<Option<Place>, ApiError> {
+    let encryption = state.encryption();
+    if encryption.keys().is_none() {
+        return Ok(None);
+    }
+    // The platform's own chain has no tenant.
+    let whose = view.tenant().map(|t| t.id());
+    let place = encryption.readers.place(whose).await;
+    place.map(Some).ok_or_else(no_place)
+}
+
+/// The answer to a read that found no place and needs one: an overload, as that of the in-flight
+/// cap, and no fault of the keys.
+fn no_place() -> ApiError {
+    tracing::debug!("a read of the audit log is refused: other reads are asking for keys");
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "temporarily_unavailable",
+        NO_PLACE_DETAIL,
+    )
+    .with_description(crate::limits::OVERLOADED)
+    .with_retry_after(1)
 }
 
 /// The JSON of `entry`, a sealed one with what became of opening it: its record, or the `content`

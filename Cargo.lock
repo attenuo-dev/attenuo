@@ -249,6 +249,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "toml",
+ "uuid",
  "zeroize",
 ]
 
