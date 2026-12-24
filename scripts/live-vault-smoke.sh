@@ -209,7 +209,7 @@ for _ in $(seq 1 100); do
   sleep 0.1
 done
 curl -sf "http://127.0.0.1:$OB_PORT/healthz" >/dev/null || fail "server did not start"
-grep -q "self-test signature verified" "$WORK/server.log" || fail "no self-test line"
+grep -q "and its self-test passed" "$WORK/server.log" || fail "no self-test line"
 ok "started; the self-test signature verified"
 export ATTENUO_SERVER="http://127.0.0.1:$OB_PORT"
 [ "$(curl -s "$ATTENUO_SERVER/.well-known/jwks.json" | jq_py '[k["kid"] for k in d["keys"]]')" = "['$KID1']" ] \

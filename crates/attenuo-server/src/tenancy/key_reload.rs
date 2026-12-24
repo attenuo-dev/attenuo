@@ -1569,6 +1569,9 @@ async fn read_keys_noting_late(
     let mut out: BTreeMap<String, KeyRead> = BTreeMap::new();
     let mut pending: BTreeSet<String> = BTreeSet::new();
     let mut was_late: BTreeSet<String> = BTreeSet::new();
+    // Each read runs as its caller does: in a takeover it tests no key that passed before
+    // ([`crate::external_signer::SelfTest`]).
+    let scope = crate::cluster::Scope::current();
     specs.sort_by_cached_key(|s| state.reload_reads.unended(&reads_for.of(s.id.as_str())));
     let mut waiting = VecDeque::new();
     for spec in specs {
@@ -1625,6 +1628,7 @@ async fn read_keys_noting_late(
                     reader.blocking(read).await
                 };
                 let what = reads_for.of(&name);
+                let read = crate::cluster::scoped(scope, read);
                 let read = state.reload_reads.try_within(&what, deadline, read).await;
                 (name, url, read)
             });

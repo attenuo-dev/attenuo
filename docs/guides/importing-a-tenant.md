@@ -186,7 +186,7 @@ A held tenant has no routes, so its own keys reload answers `404 tenant_unknown`
 - **On Postgres the command sees neither a standby nor the key files of another node.**
 - **A renamed key directory is not read** ([step 3](#3-run-the-command-dry)).
 - **Records before the source's last prune are not there.** The archive files of the source hold them. Keep those with the source's key set.
-- **An import takes a tenant's place in the limits** of [Turning tenancy on](turning-tenancy-on.md#known-limits): on Postgres, about 20 tenants.
+- **An import takes a tenant's place in the limits** of [Turning tenancy on](turning-tenancy-on.md#known-limits).
 
 ## See also
 
