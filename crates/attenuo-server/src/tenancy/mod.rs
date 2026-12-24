@@ -144,6 +144,11 @@ pub struct Tenancy {
     /// the tenants in force that it puts its own among.
     #[cfg(test)]
     pub(crate) before_policy_swap: std::sync::Mutex<Option<TestHook>>,
+    /// Tests: run by each try to record the digests in force after a change
+    /// ([`crate::cluster_status::record_in_force_now`]), right after it read them from memory, so
+    /// a test can make a change that they do not hold, and count the tries.
+    #[cfg(all(test, feature = "postgres"))]
+    pub(crate) after_in_force_read: std::sync::Mutex<Option<TestHook>>,
     /// Tests: make the grant of `POST /admin/tenants/{tenant}/access` fail as a node that lost
     /// its term between the records and the grant does (`not_leader`).
     #[cfg(test)]
@@ -289,6 +294,8 @@ impl Tenancy {
             before_policy_load: std::sync::Mutex::new(None),
             #[cfg(test)]
             before_policy_swap: std::sync::Mutex::new(None),
+            #[cfg(all(test, feature = "postgres"))]
+            after_in_force_read: std::sync::Mutex::new(None),
             #[cfg(test)]
             fail_access_grant: Default::default(),
             #[cfg(test)]
@@ -1330,6 +1337,9 @@ pub(crate) fn merge(old: &Tenants, scan: Compared, now: OffsetDateTime) -> (Tena
     }
     (next, changes)
 }
+
+#[cfg(test)]
+mod meeting_for_tests;
 
 #[cfg(test)]
 mod registry_tests;

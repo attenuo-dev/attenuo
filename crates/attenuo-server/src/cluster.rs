@@ -3541,6 +3541,38 @@ mod tests {
         out
     }
 
+    /// How often `code`, squeezed, takes the lock of the tenants' reloads
+    /// (`tenancy::reload_lock::ReloadLock`), whole or for one tenant: by the names of its two
+    /// methods, whatever the lock is called there and however its wait is awaited.
+    fn takers_of_the_reload_lock(code: &str) -> usize {
+        // Another `whole`, which takes no lock: the pool of the MCP sessions of all tenants.
+        const NO_LOCK: &str = "session_shares.whole()";
+        let called = [
+            ".whole(",
+            ".of_tenant(",
+            "ReloadLock::whole",
+            "ReloadLock::of_tenant",
+        ];
+        let called: usize = called.iter().map(|c| code.matches(c).count()).sum();
+        called - code.matches(NO_LOCK).count()
+    }
+
+    /// [`takers_of_the_reload_lock`] sees each way to write a taker.
+    #[test]
+    fn a_taker_of_the_reload_lock_is_seen_by_any_name() {
+        for (code, takers) in [
+            ("let_held=tenancy.reload.whole().await;", 1),
+            ("letlock=&tenancy.reload;let_held=lock.whole().await;", 1),
+            ("timeout(LIMIT,lock.of_tenant(&id)).await", 1),
+            ("ReloadLock::whole(&tenancy.reload).await", 1),
+            ("lock.whole().await;lock.of_tenant(&id).await;", 2),
+            ("with_session_pool(state.session_shares.whole());", 0),
+            ("crate::reload_reads::of_tenant(id.as_str())", 0),
+        ] {
+            assert_eq!(takers_of_the_reload_lock(code), takers, "{code}");
+        }
+    }
+
     /// Every reload that reads files or keys under a lock of the tenants' or the platform chain's
     /// asks for its term as soon as it has it, before it reads: a takeover takes the same locks,
     /// and stands behind any number of them. A new taker of such a lock fails this test until it
@@ -3580,8 +3612,7 @@ mod tests {
             let code = code.replace("crate::tenancy::key_reload::may_still", "may_still");
             let reload = RELOADS.iter().find(|(file, _)| *file == name);
             let taken = code.matches(".reload).lock_owned()").count()
-                + code.matches(".reload.whole()").count()
-                + code.matches(".reload.of_tenant(").count()
+                + takers_of_the_reload_lock(&code)
                 + code
                     .matches("=crate::tenancy::lock_tenants_reload(")
                     .count();
@@ -3835,7 +3866,7 @@ mod tests {
             ("tenancy/egress.rs", 5, "the origins a set of tenant clients is bound to (the key fetches learn more, up to a bound; a learnt origin only lets a client send where the egress rule already allows), the counts of refusals of the server's own listeners, and the snapshot of this host's interface addresses; none is read by a decision of policy, only by the egress check, whose answer for a new address is refused until read"),
             ("tenancy/keys.rs", 1, "a tenant's keys reload lock"),
             ("tenancy/imports.rs", 1, "a reference to the lock of tenancy/mod.rs that one completion of an import holds; it holds no state of its own"),
-            ("tenancy/mod.rs", 29, "the names whose retire ended as not known, which a tenants reload reads again under their row's lock before it judges them (written and read only by the blocking tasks of a retire and of a tenants reload, each of which owns the tenants reload lock also once its request is gone; they only make a reload wait or fail); the lock one completion of a tenant's import holds while it reads and writes the import's records; the imports of the store that the last pass over them found not to agree with their marker or did not judge, kept so each is logged once and read by no decision; the reads of a tenant's chain head for readiness in flight now, so a request meanwhile shares one and a stalled read is not started again; the tenants whose key files a cluster report reads now, so a late read is not started again; the name the next reading of all the tenants' files begins with, which only orders the reads; and test hooks and test overrides (cfg(test))"),
+            ("tenancy/mod.rs", 30, "the names whose retire ended as not known, which a tenants reload reads again under their row's lock before it judges them (written and read only by the blocking tasks of a retire and of a tenants reload, each of which owns the tenants reload lock also once its request is gone; they only make a reload wait or fail); the lock one completion of a tenant's import holds while it reads and writes the import's records; the imports of the store that the last pass over them found not to agree with their marker or did not judge, kept so each is logged once and read by no decision; the reads of a tenant's chain head for readiness in flight now, so a request meanwhile shares one and a stalled read is not started again; the tenants whose key files a cluster report reads now, so a late read is not started again; the name the next reading of all the tenants' files begins with, which only orders the reads; and test hooks and test overrides (cfg(test))"),
             ("tenancy/reload_lock.rs", 2, "the lock of the tenants reload, which the policy reloads of tenants share, and the own lock of each tenant whose policy reload runs or waits"),
             ("tenancy/platform.rs", 11, "the ids of a platform key a takeover read and has not installed yet, which only keep tenants from claiming it; the platform chain's key as this node installed it, with its JWK Set and the count of installs (what the platform chain's audit reads verify with and the platform keys route shows), the platform keys reload's lock (held around a reload, changes nothing), whether the store is enabled for tenancy, and the record of the digests in force the store's marker names as the last made before the enable (PlatformChain): set at a start, by the takeover's step, by the full rollback check's loader and by the platform keys reload, each where it installs the platform key on the chain itself, the last once, from the marker; they choose the chain the platform's records go to and the key the digests in force are signed and checked with, never what a request is allowed; the store's tenancy state as last read and why the node could not take the platform chain at its last try, which only the metrics and readiness show; and test hooks the platform chain's verify runs after it took the keys and before it waits for a reload to end (cfg(test))"),
             ("tenancy/policy_checks.rs", 5, "the digest of what each tenant's policies were last built from by a check that passed: it only spares a reload the build of the same policies again, and what goes in force is built from the files; the names whose build is in hand, so another pass waits for it; how many tenants a pass built and knew, which only the log shows; the next item of a pass; and the count of builds and the build hook of the tests (cfg(test))"),

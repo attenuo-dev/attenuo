@@ -781,6 +781,12 @@ impl Limits {
         cap.try_acquire_many_owned(free).unwrap()
     }
 
+    /// Tests: every place of the tenants' total that is free, held while the returned value lives.
+    #[cfg(test)]
+    pub(crate) fn take_tenants_total(&self) -> Vec<Held> {
+        std::iter::from_fn(|| self.tenants_in_flight.try_take()).collect()
+    }
+
     /// Tests: the size of the share a tenant served before its own share is set gets.
     #[cfg(test)]
     pub(crate) fn default_share(&self) -> usize {
