@@ -1105,6 +1105,68 @@ fn a_new_key_and_a_keys_reload_go_in_force_one_after_the_other() {
     assert_eq!(node.listed().len(), 2);
 }
 
+/// What came with the issuer keys from the config stays with every set that is made for a new key:
+/// the longest lifetime of a token, and the files that a reload compares.
+#[test]
+fn a_new_key_changes_neither_the_longest_lifetime_nor_the_files_of_the_keys() {
+    let bed = Bed::new();
+    let node = bed.node();
+    let longest = time::Duration::seconds(LONGEST);
+    let paths = crate::issuer_keys::KeyPaths {
+        previous: vec!["retired.pem".into()],
+        ..Default::default()
+    };
+    let keys = IssuerKeys::new(bed.authority.issuer()).unwrap();
+    let keys = keys.with_max_ttl(longest).with_paths(paths.clone());
+    let changing = crate::cluster::Changing::for_tests();
+    node.keys.swap(keys, &changing);
+    node.manager.start().unwrap();
+    for change in ["the first key", "the next key", "its first use", "none"] {
+        let keys = node.keys.snapshot();
+        assert_eq!(
+            (keys.max_ttl(), keys.paths()),
+            (longest, &paths),
+            "{change}"
+        );
+        match change {
+            "the first key" => node.step(ASK),
+            "the next key" => node.step(CHANGE),
+            "its first use" => drop(node.withdraw().unwrap()),
+            _ => assert!(!keys.has_delegated_keys()),
+        }
+    }
+}
+
+/// The end of the server waits for a key that is being recorded, stored and published: none has a
+/// record and a row and is not listed.
+#[test]
+fn the_end_waits_for_a_key_that_is_being_published() {
+    let bed = Bed::new();
+    let node = bed.start();
+    let (manager, clock) = (node.manager.clone(), bed.clock.clone());
+    let ended = Arc::new(AtomicBool::new(false));
+    let (in_it, closer) = (ended.clone(), Arc::new(Mutex::new(None)));
+    let closes = closer.clone();
+    // The first look at the clock after the signature is for the record.
+    bed.authority.meanwhile(move || {
+        clock.on_read_after(0, move || {
+            let ended = in_it.clone();
+            *closes.lock().unwrap() = Some(std::thread::spawn(move || {
+                manager.gate().close();
+                ended.store(true, Ordering::SeqCst);
+            }));
+            // Long enough for a close that does not wait.
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!in_it.load(Ordering::SeqCst), "it did not wait");
+        });
+    });
+    node.step(ASK);
+    closer.lock().unwrap().take().unwrap().join().unwrap();
+    assert!(ended.load(Ordering::SeqCst));
+    assert_eq!((bed.records().len(), node.listed().len()), (2, 2));
+    assert_eq!(node.listed(), bed.row_kids());
+}
+
 /// The server ends while the authority signs: the key is not recorded, stored or published.
 #[test]
 fn nothing_is_written_once_the_server_ends() {
@@ -1647,6 +1709,45 @@ fn a_withdrawal_that_the_store_refuses_is_owed() {
     assert_eq!(records[0].arguments_digest, withdrawal_digest(args));
 }
 
+/// The store took a withdrawal and answered with an error, so it is owed. Asking again marks no
+/// row, but the first one took a key out of memory: the record may use the checkpoint slack, and
+/// that of one that takes nothing may not.
+#[test]
+fn a_withdrawal_after_an_owed_one_that_took_keys_may_use_the_slack() {
+    let mut bed = Bed::new();
+    let signer = bed.authority.issuer().detached_signer();
+    let audit = SqliteAudit::open_in_memory().unwrap();
+    bed.audit = Arc::new(audit.with_checkpointing(signer, 2));
+    let node = bed.start();
+    bed.authority.away(true);
+    let ordinary = || {
+        let (who, now) = (operator(), bed.clock.now_utc());
+        crate::routes::admin_record(
+            &who,
+            "admin.test",
+            Decision::Allow,
+            "ok",
+            Vec::new(),
+            serde_json::json!({}),
+            now,
+        )
+    };
+    let mut appended = 0;
+    while AuditSink::append(&*bed.audit, ordinary()).is_ok() {
+        appended += 1;
+        assert!(appended < 20, "the log has a bound");
+    }
+    bed.broken_withdrawals();
+    node.withdraw().unwrap_err();
+    bed.mended(Table::Rows);
+    let took = "UPDATE delegated_keys SET withdrawn_at = created_at";
+    bed.sql(Table::Rows, took);
+    let done = node.withdraw().unwrap();
+    assert!(done.withdrawn.is_empty() && done.audit_id.is_some());
+    let done = node.withdraw().unwrap();
+    assert!(done.withdrawn.is_empty() && done.audit_id.is_none());
+}
+
 /// The record of a withdrawal made later is of the operator who asked for it. Another one who
 /// asks again has it made at once, with a record of their own, and it is not made twice: the
 /// key that comes after it stays.
@@ -1947,6 +2048,7 @@ fn after_a_change_back_a_damaged_row_takes_the_old_keys_only() {
     assert_eq!(node.manager.status(), Some(KeyStatus::Failing));
     assert!(node.manager.has_work());
     node.withdraw().unwrap();
+    assert_eq!(node.manager.status(), None, "at once");
     node.step(T + 5);
     assert_eq!(node.manager.status(), None);
     assert!(!node.manager.has_work());

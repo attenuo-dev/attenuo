@@ -428,6 +428,10 @@ async fn a_keys_reload_keeps_the_key_in_use_and_has_the_next_one_certified() {
     assert_eq!(body["audit_signing_kid"], json!(authority), "{body}");
     assert_eq!(body["token_signing_kid"], json!(one), "{body}");
     assert!(body.get("withdrawal").is_none() && body.get("refused").is_none());
+    // The file asks for direct signing, which is not what this server started with.
+    let at_a_start = "read at a start only";
+    let warnings = body["warnings"].to_string();
+    assert!(warnings.contains(at_a_start), "{body}");
 
     // The key before, the next one, and the retired issuer key, which may have signed tokens.
     let listed = bed.listed(&server, 3).await;
@@ -759,6 +763,8 @@ async fn after_a_change_back_the_keys_of_before_are_trusted_until_withdrawn() {
     let (status, body) = bed.reload(&direct, &json!({})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body.get("token_signing_kid").is_none(), "{body}");
+    let warnings = body["warnings"].to_string();
+    assert!(!warnings.contains("read at a start only"), "{body}");
     assert_eq!(bed.renew(&direct, &token).await.0, StatusCode::OK);
     let (status, body) = bed.reload(&direct, &withdraw()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
