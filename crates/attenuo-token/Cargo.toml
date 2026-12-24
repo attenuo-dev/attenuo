@@ -13,8 +13,8 @@ categories = ["authentication", "cryptography"]
 
 [features]
 default = []
-# An in-memory external signer that hedges its nonce, for this crate's tests and for the tests
-# of the crates that use it. Never on in a release build. Not an API.
+# An in-memory external signer that hedges its nonce and an in-memory P-256 key, for this
+# crate's tests and for the tests of the crates that use it. Never on in a release build. Not an API.
 testing = []
 
 [dependencies]

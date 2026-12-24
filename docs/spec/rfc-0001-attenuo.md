@@ -117,7 +117,7 @@ Implemented since this section was first written: **`may_act`** and a verified *
 
 ## 4. Token exchange
 
-A delegation token is a compact JWS, EdDSA (Ed25519), with header `typ` = `attenuo+jwt`. Its claims (`attenuo-token::Claims`):
+A delegation token is a compact JWS with header `typ` = `attenuo+jwt`. Issuers sign it with EdDSA (Ed25519); a verifier also accepts ES256 (P-256) by a key it trusts ([ADR-0047](../decisions/0047-tokens-signed-with-es256.md)). Its claims (`attenuo-token::Claims`):
 
 ```json
 {
@@ -196,7 +196,7 @@ When both are sent, both are checked. An agent id MUST NOT appear more than once
 **Exchange** (`Issuer::exchange` / `exchange_with`) verifies the parent at `now`, checks the parent's `may_act` against the actor, then calls `DelegationChain::extend`: the requested set MUST be non-empty and covered per section 3, the new depth MUST NOT exceed `max_depth`, and the child's expiry is `min(now + ttl, parent.expires_at)` (default TTL from issuer config), further capped by `IssueOptions::not_after` (the actor token's `exp` when one authenticated the exchange). The child gets a fresh lease and `jti`, and the parent's `ou_sig`, `ou_sig_v` and `ou_kid`. The server lets a parent token delegate to a given actor once (replay cache keyed by parent `jti` and actor, until the parent's `exp`).
 
 **Verification order** (`Verifier::verify`; `now` is supplied by the caller, never read from the system clock):
-1. EdDSA signature and algorithm;
+1. the signature, under the trusted key that `kid` names and by that key's algorithm (Ed25519: `EdDSA`; P-256: `ES256`, with the lower `S`), which the header's `alg` MUST name; without a `kid`, under a trusted key of the header's `alg`;
 2. header and claim `typ` equal `attenuo+jwt`;
 3. `iss`, then 4. `aud` (its first element, when it is a list; the rest must be sorted, unique resources), then 5. `exp > now`;
 6. `sub` equals `chain.originating_user.subject`, and `act` equals the actor chain rebuilt from `chain.hops`;
