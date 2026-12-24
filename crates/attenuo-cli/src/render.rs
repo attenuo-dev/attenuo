@@ -647,10 +647,18 @@ pub(crate) fn render_checkpoints(v: &Value, flags: &str) -> String {
     out
 }
 
-/// One lease of a tree: id, agent, state and the audit seq that issued it.
-fn fmt_tree_node(n: &Value, keys_unavailable: bool) -> String {
+/// The leases of `tree` whose issuance record does not open, and why (`agents_unopened`).
+fn agents_unopened(tree: &Value) -> impl Iterator<Item = (&str, &str)> {
+    let listed = tree["agents_unopened"].as_array().into_iter().flatten();
+    listed.map(|e| (raw(e, "lease_id"), raw(e, "unopened")))
+}
+
+/// One lease of `tree`: id, agent, state and the audit seq that issued it.
+fn fmt_tree_node(n: &Value, tree: &Value) -> String {
     // The record that issued the lease is there, and is sealed.
-    let unknown = match keys_unavailable && !n["issued_seq"].is_null() {
+    let unopened = tree["keys_unavailable"] == true
+        || agents_unopened(tree).any(|(lease, _)| lease == raw(n, "lease_id"));
+    let unknown = match unopened && !n["issued_seq"].is_null() {
         true => "(agent sealed)",
         false => "(agent unknown)",
     };
@@ -786,7 +794,8 @@ fn tree_budget(
 /// tree, then what a revoke would change. Each lease with a `budget` has its limit and usage
 /// lines under it, indented to stay inside its branch, and the run's root lease (the last
 /// ancestor, or the first node when there is none) has the user's window lines after them. When
-/// the server could not read what it keeps sealed (`keys_unavailable`), a line says so.
+/// the server could not read what it keeps sealed (`keys_unavailable`, `agents_unopened`), a line
+/// says so.
 pub(crate) fn render_lease_tree(v: &Value) -> String {
     let root = raw(v, "root");
     // Some of what the server keeps sealed is missing here: nothing may be said of why.
@@ -807,7 +816,7 @@ pub(crate) fn render_lease_tree(v: &Value) -> String {
             s(v, "root")
         ));
         for a in &ancestors {
-            out.push_str(&format!("  {}\n", fmt_tree_node(a, keys_unavailable)));
+            out.push_str(&format!("  {}\n", fmt_tree_node(a, v)));
             let mut lines = fmt_budget(&a["budget"]);
             lines.extend(windows(a).map(fmt_user_windows).unwrap_or_default());
             for line in lines {
@@ -821,13 +830,7 @@ pub(crate) fn render_lease_tree(v: &Value) -> String {
     for n in nodes.iter().skip(1) {
         children.entry(raw(n, "parent")).or_default().push(n);
     }
-    fn draw(
-        out: &mut String,
-        n: &Value,
-        prefix: &str,
-        children: &Children,
-        keys_unavailable: bool,
-    ) {
+    fn draw(out: &mut String, n: &Value, prefix: &str, children: &Children, tree: &Value) {
         let kids = children
             .get(raw(n, "lease_id"))
             .cloned()
@@ -837,22 +840,33 @@ pub(crate) fn render_lease_tree(v: &Value) -> String {
             out.push_str(&format!(
                 "{prefix}{}{}\n",
                 if last { "└─ " } else { "├─ " },
-                fmt_tree_node(k, keys_unavailable)
+                fmt_tree_node(k, tree)
             ));
             let deeper = format!("{prefix}{}", if last { "   " } else { "│  " });
             tree_budget(out, k, &deeper, children, None);
-            draw(out, k, &deeper, children, keys_unavailable);
+            draw(out, k, &deeper, children, tree);
         }
     }
     if let Some(first) = nodes.first() {
-        out.push_str(&format!("{}\n", fmt_tree_node(first, keys_unavailable)));
+        out.push_str(&format!("{}\n", fmt_tree_node(first, v)));
         tree_budget(&mut out, first, "", &children, windows(first));
-        draw(&mut out, first, "", &children, keys_unavailable);
+        draw(&mut out, first, "", &children, v);
     }
     if keys_unavailable {
         out.push_str(
             "sealed: a key cannot be used now, so an agent, a limit or a window that is not shown is not known\n",
         );
+    }
+    for (why, says) in [
+        ("key_withdrawn", "their key was withdrawn"),
+        ("not_opened", "they do not open under the log's keys"),
+    ] {
+        let leases = agents_unopened(v).filter(|(_, w)| *w == why).count();
+        if leases > 0 {
+            out.push_str(&format!(
+                "sealed: the agents of {leases} lease(s) are not known: the records that issued them were not opened, {says}\n"
+            ));
+        }
     }
     out.push_str(&format!(
         "would revoke {} lease(s) if revoked now\n",
@@ -2019,6 +2033,17 @@ would revoke 1 lease(s) if revoked now
         assert!(text.contains("L1  (agent unknown)  "), "{text}");
         assert!(text.contains("user windows not recorded"), "{text}");
         assert!(!text.contains("sealed"), "{text}");
+        // One hop's record does not open: that is said of its lease only.
+        keyed["agents_unopened"] = json!([{"lease_id": "L1", "unopened": "not_opened"}]);
+        let text = render_lease_tree(&keyed);
+        assert!(text.contains("L1  (agent sealed)  "), "{text}");
+        assert!(text.contains("L2  (agent unknown)  "), "{text}");
+        assert!(
+            text.contains("\nsealed: the agents of 1 lease(s) are not known"),
+            "{text}"
+        );
+        assert!(text.contains("they do not open"), "{text}");
+        assert!(!text.contains("withdrawn"), "{text}");
     }
 
     #[test]

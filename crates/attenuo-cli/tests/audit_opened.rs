@@ -180,6 +180,10 @@ async fn an_opened_copy_is_written_for_its_owner_only() {
             stdout.lines().skip(1).collect::<Vec<_>>()
         );
         assert_eq!(mode(&file), 0o600, "{name}");
+        let is_link = std::fs::symlink_metadata(s.path(name))
+            .unwrap()
+            .is_symlink();
+        assert_eq!(is_link, file != s.path(name), "a link stays: {name}");
         let verify = ["audit", "verify", "--file", file.to_str().unwrap()];
         let (_, stderr) = exits(&s.run(&verify).await, 1);
         assert!(
@@ -190,12 +194,153 @@ async fn an_opened_copy_is_written_for_its_owner_only() {
     s.no_partial_files();
 }
 
+/// A name in `/dev/shm`, removed at the end.
+struct InShm(PathBuf);
+
+impl InShm {
+    /// `None` on a host with no such directory.
+    fn new(name: &str) -> Option<Self> {
+        let dir = Path::new("/dev/shm");
+        let name = format!("attenuo-test-{}-{name}", std::process::id());
+        dir.is_dir().then(|| Self(dir.join(name)))
+    }
+}
+
+impl Drop for InShm {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// What `--out` is decides how it is written, not where it is or how it is named: a file under
+/// `/dev` is as private as any other, and so is the file that `/dev/stdout` leads to. A device
+/// and a pipe are written as they are.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_opened_copy_is_private_wherever_its_file_is() {
+    let s = Server::start(true).await;
+    s.append("mallory");
+    let whole = |text: &str| {
+        assert!(text.contains("user:mallory"), "{text}");
+        assert!(OpenedEnd::parse(text.lines().last().unwrap()).is_some());
+    };
+    let open_to = |out: &str| {
+        let args = ["audit", "export", "--open", "--out", out];
+        args.map(str::to_owned)
+    };
+    if let Some(shm) = InShm::new("copy.jsonl") {
+        let out = open_to(shm.0.to_str().unwrap());
+        let out = out.each_ref().map(String::as_str);
+        for before in [None, Some("old")] {
+            if let Some(text) = before {
+                std::fs::write(&shm.0, text).unwrap();
+                std::fs::set_permissions(&shm.0, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            exits(&s.run(&out).await, 0);
+            whole(&std::fs::read_to_string(&shm.0).unwrap());
+            assert_eq!(mode(&shm.0), 0o600, "{before:?}");
+        }
+        // One that is cut leaves it.
+        s.sealer().fail_open(unavailable());
+        exits(&s.run(&out).await, 1);
+        whole(&std::fs::read_to_string(&shm.0).unwrap());
+    }
+
+    let (stdout, _) = exits(
+        &s.run(&open_to("/dev/stdout").each_ref().map(|a| &**a))
+            .await,
+        0,
+    );
+    whole(&stdout);
+    exits(
+        &s.run(&open_to("/dev/null").each_ref().map(|a| &**a)).await,
+        0,
+    );
+    let null = std::fs::metadata("/dev/null").unwrap().file_type();
+    assert!(std::os::unix::fs::FileTypeExt::is_char_device(&null));
+
+    let fifo = s.path("fifo");
+    let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(made.success());
+    let reader = fifo.clone();
+    let reader = std::thread::spawn(move || std::fs::read_to_string(reader).unwrap());
+    exits(&s.export_to("fifo").await, 0);
+    whole(&reader.join().unwrap());
+
+    let redirected = s.path("redirected.jsonl");
+    let file = std::fs::File::create(&redirected).unwrap();
+    std::fs::set_permissions(&redirected, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let mut c: Command = attenuo();
+    c.env("ATTENUO_ADMIN_TOKEN", ADMIN)
+        .args(["--server", &s.server.url("")])
+        .args(open_to("/dev/stdout"))
+        .stdout(file)
+        .stderr(std::process::Stdio::piped());
+    let run = tokio::task::spawn_blocking(move || c.spawn().unwrap().wait_with_output());
+    exits(&run.await.unwrap().unwrap(), 0);
+    whole(&std::fs::read_to_string(&redirected).unwrap());
+    assert_eq!(mode(&redirected), 0o600);
+    s.no_partial_files();
+}
+
+/// A command that is stopped before the copy is whole leaves nothing of it, and the file it was
+/// to replace.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_that_is_stopped_is_no_file() {
+    let s = Server::start(true).await;
+    let out = s.path("copy.jsonl");
+    std::fs::write(&out, "old").unwrap();
+    // An answer whose body never ends.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        read_head(&mut stream);
+        let header = json!({"type": "header", "format": OPENED_FORMAT, "from": 1, "to": 1, "exported_at": "x"});
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\ncontent-length: 100000\r\n\r\n{header}\n"
+        )
+        .unwrap();
+        let _ = stream.read_to_end(&mut Vec::new());
+    });
+    let mut c: Command = attenuo();
+    c.env("ATTENUO_ADMIN_TOKEN", ADMIN)
+        .args(["--server", &url, "audit", "export", "--open", "--out"])
+        .arg(&out)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = c.spawn().unwrap();
+    let partial = || {
+        let mut names = std::fs::read_dir(s.dir.path()).unwrap();
+        names.any(|e| {
+            let name = e.unwrap().file_name();
+            name.to_string_lossy().contains(".partial-")
+        })
+    };
+    for _ in 0..500 {
+        if partial() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(partial(), "the copy did not start");
+    let pid = child.id().to_string();
+    let kill = Command::new("kill").args(["-TERM", &pid]).status().unwrap();
+    assert!(kill.success());
+    let done = tokio::task::spawn_blocking(move || child.wait_with_output().unwrap());
+    let (_, stderr) = exits(&done.await.unwrap(), 1);
+    assert!(stderr.contains("stopped by a signal"), "{stderr}");
+    s.no_partial_files();
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "old");
+}
+
 /// An entry that could not be opened makes the exit status 1, and a line says how many there
 /// were; the copy is kept.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_copy_with_an_entry_that_was_not_opened_exits_1() {
     let s = Server::start(true).await;
     s.append("mallory");
+    s.sealer().new_index_key();
     s.append("trent");
     s.sealer().fail_open(AuditError::Sealing {
         kind: SealingFault::Withdrawn,
@@ -245,7 +390,8 @@ async fn a_sealed_entry_is_shown_opened_or_said_to_be_sealed() {
     }
 }
 
-/// A copy the server could not finish is no file, and the file it was to replace stays: a key
+/// A copy the server could not finish is no file, and the file it was to replace stays, also the
+/// one behind a symbolic link: a key
 /// that cannot be had for now, a log with nothing sealed in it, and an answer that ends without
 /// its last line, or is no opened copy at all.
 #[tokio::test(flavor = "multi_thread")]
@@ -259,7 +405,9 @@ async fn a_copy_that_is_not_whole_is_no_file() {
         assert!(!s.path("none.jsonl").exists());
     };
     std::fs::write(s.path("copy.jsonl"), "old").unwrap();
-    for name in ["copy.jsonl", "none.jsonl"] {
+    std::os::unix::fs::symlink(s.path("copy.jsonl"), s.path("link.jsonl")).unwrap();
+    std::os::unix::fs::symlink(s.path("none.jsonl"), s.path("dangling.jsonl")).unwrap();
+    for name in ["copy.jsonl", "none.jsonl", "link.jsonl", "dangling.jsonl"] {
         s.sealer().fail_open(unavailable());
         let (_, stderr) = exits(&s.export_to(name).await, 1);
         assert!(stderr.contains("the export was not written"), "{stderr}");
@@ -283,7 +431,7 @@ async fn a_copy_that_is_not_whole_is_no_file() {
         ),
     ] {
         let url = answers(body);
-        let out = s.path("copy.jsonl");
+        let out = s.path("link.jsonl");
         let args = ["audit", "export", "--open", "--out", out.to_str().unwrap()];
         let (_, stderr) = exits(&run_at(&url, &args).await, 1);
         assert!(stderr.contains(why), "{stderr}");
@@ -304,6 +452,14 @@ async fn an_opened_copy_is_json_lines_only() {
     assert!(stderr.contains("JSON Lines only"), "{stderr}");
 }
 
+/// Read `stream` to the end of a request's head.
+fn read_head(stream: &mut std::net::TcpStream) {
+    let (mut head, mut byte) = (Vec::new(), [0u8; 1]);
+    while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+        head.push(byte[0]);
+    }
+}
+
 /// The address of a server that answers each request with `body`, whole.
 fn answers(body: String) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -311,10 +467,7 @@ fn answers(body: String) -> String {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { return };
-            let (mut head, mut byte) = (Vec::new(), [0u8; 1]);
-            while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
-                head.push(byte[0]);
-            }
+            read_head(&mut stream);
             let _ = write!(
                 stream,
                 "HTTP/1.1 200 OK\r\ncontent-type: application/x-ndjson\r\ncontent-length: {}\r\n\
