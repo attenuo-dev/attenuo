@@ -171,7 +171,9 @@ fn install_reconnect_hold(state: &Arc<AppState>) {
 /// takeover and at a reconnect alike: a node that started while the store was pending holds
 /// no platform key, and another node may have made it since. The key is held to the rules of
 /// a start (`crate::tenancy::platform::load_missing_key`); the check still judges the chain
-/// under it, and fails when it cannot be installed.
+/// under it, and fails when it cannot be installed. And have it read the keys again, and
+/// install nothing, when those the node holds do not verify the sink's newest checkpoint of
+/// that chain (`FullCheck::read_platform_key_again_with`): the leader rotated the key since.
 fn install_platform_key_load(state: &Arc<AppState>) {
     #[cfg(feature = "postgres")]
     {
@@ -190,6 +192,13 @@ fn install_platform_key_load(state: &Arc<AppState>) {
                 return Err("the server is stopping".to_owned());
             };
             crate::tenancy::platform::load_missing_key(&state)
+        }));
+        let weak = Arc::downgrade(state);
+        check.read_platform_key_again_with(Box::new(move |when| {
+            let Some(state) = weak.upgrade() else {
+                return Err("the server is stopping".to_owned());
+            };
+            crate::tenancy::platform::read_keys_again(&state, when)
         }));
     }
     #[cfg(not(feature = "postgres"))]

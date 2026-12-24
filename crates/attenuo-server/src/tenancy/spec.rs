@@ -12,8 +12,9 @@
 //! - `[policy]`, `[[idps]]`, `[[agents]]`, `[[peps]]`, `[[actor_trust]]`, `[[root_grants]]`,
 //!   `[[upstreams]]`, `[[ext_authz]]`, `[approvals]` with `[approvals.notify]`,
 //!   `[leases.notify]` and `[[audit.export]]`, each with the platform's own keys and checks;
-//! - `[[token_brokers]]` (ADR-0046), checked and then refused, as at the platform's start: a
-//!   tenant with one does not load yet;
+//! - `[[token_brokers]]` (ADR-0046, experimental), with the platform's own keys and checks: the
+//!   token endpoints that give its users' own tokens for its upstreams with `kind =
+//!   "user_exchange"`;
 //! - `[limits]` with the caps of ADR-0039 section 8, each at most the platform's;
 //! - `[[operators]]`, the tenant's own admin operators (ADR-0039 section 4): `name`,
 //!   `token_sha256`, `role` and `expires_at`, as `[[admin.operators]]`, each in the scope of
@@ -215,7 +216,7 @@ pub struct TenantFile {
     /// `[[idps]]`.
     #[serde(default)]
     pub idps: Vec<IdpConfig>,
-    /// `[[token_brokers]]`. Refused after its checks until a later release accepts it.
+    /// `[[token_brokers]]`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub token_brokers: Vec<crate::config::TokenBroker>,
     /// `[[agents]]`.
@@ -283,6 +284,10 @@ pub struct TenantSpec {
     /// `[admin_ui.oidc] tenant_claims` does not list ([`console_roles_refusal`]): the tenant is
     /// served all the same, with no console role, and `GET /admin/tenants` shows the reason.
     pub console_roles_refused: Option<String>,
+    /// What decides the token of a user at each upstream with `kind = "user_exchange"`
+    /// (ADR-0046), with the digests in `files` of the files it names: which of the tenant's
+    /// tokens outlive a tenants reload ([`crate::user_exchange::Tokens::put_in_force`]).
+    pub(crate) user_exchange: std::sync::Arc<crate::user_exchange::Settings>,
 }
 
 /// What [`load`] needs from the platform.
@@ -341,6 +346,8 @@ pub(crate) struct ReadTenant {
     files: Vec<(String, String)>,
     console_roles_refused: Option<String>,
     bytes: std::sync::Arc<crate::tenancy::files::CheckedFiles>,
+    /// Where they are: how `files` names them.
+    dir: TenantDir,
 }
 
 /// A tenant that loaded, with the bytes it was checked from: what is built from them needs no
@@ -368,15 +375,28 @@ impl ReadTenant {
             files,
             console_roles_refused,
             bytes,
+            dir,
         } = self;
         let check = || -> Result<_, String> {
             crate::tenancy::files::with_checked(std::sync::Arc::clone(&bytes), || {
                 check_sections(cx, &id, &caps, &file)
             })?;
-            crate::operators::AdminCredentials::of_tenant(&id, &file.operators)
-                .map_err(|e| format!("{e:#}"))
+            let operators = crate::operators::AdminCredentials::of_tenant(&id, &file.operators)
+                .map_err(|e| format!("{e:#}"))?;
+            let user_exchange = crate::user_exchange::Settings::of(
+                &file.upstreams,
+                &file.token_brokers,
+                &file.idps,
+                |path| {
+                    let name = dir.relative_name(path);
+                    let digest = files.iter().find(|(n, _)| *n == name);
+                    digest.map(|(_, sha256)| sha256.clone())
+                },
+            )
+            .map_err(|e| format!("{e:#}"))?;
+            Ok((operators, user_exchange))
         };
-        let operators = check().map_err(|e| format!("tenant `{id}`: {e}"))?;
+        let (operators, user_exchange) = check().map_err(|e| format!("tenant `{id}`: {e}"))?;
         Ok(LoadedTenant {
             spec: TenantSpec {
                 enabled: file.enabled,
@@ -387,6 +407,7 @@ impl ReadTenant {
                 caps,
                 operators: std::sync::Arc::new(operators),
                 console_roles_refused,
+                user_exchange: std::sync::Arc::new(user_exchange),
             },
             files: bytes,
         })
@@ -660,6 +681,7 @@ fn read_inner(
         files,
         console_roles_refused,
         bytes: std::sync::Arc::new(checked),
+        dir,
     })
 }
 
@@ -1211,7 +1233,6 @@ fn check_sections(
         check_credential_headers(&c)?;
         // `c` has the platform's own `[issuer]`, so the tenant's names are given beside it.
         c.check_token_brokers_of(Some(id))?;
-        c.refuse_user_credentials_with_tenancy()?;
         // The secret files only: no variable of the platform is read.
         crate::upstream_credentials::resolve(&c, |_| None)?;
         c.approvals.check()?;

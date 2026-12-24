@@ -510,8 +510,17 @@ async fn a_guard_that_does_not_fit_a_tenant_stops_only_that_tenant() {
     assert!(allows(&decide(&app, "default", &token, "push").await));
 }
 
+/// A policy file with a policy that is nested deeper than the bound.
+fn too_deep() -> String {
+    format!(
+        "forbid (principal, action, resource) when {{ {}true{} }};\n",
+        "(".repeat(900),
+        ")".repeat(900)
+    )
+}
+
 /// A guard reload refuses a `permit`, an `@obligation`, a template, a file above
-/// `max_policy_bytes`, a file that does not parse and a guard that does not validate against
+/// `max_policy_bytes`, a policy nested too deeply, a file that does not parse and a guard that does not validate against
 /// the default tenant's schema: each answers its code, is recorded as a `deny` in the default
 /// chain, and leaves the guard in force (the same allocation) and every decision as it was. A
 /// guard that loads is recorded with its digest and ids.
@@ -525,7 +534,8 @@ async fn a_guard_reload_refuses_what_the_guard_may_not_hold() {
     let alpha = tenant(&state, "alpha").await;
 
     let padded = format!("{}{GUARD}", "// padding\n".repeat(400));
-    let cases: [(&str, String, &str); 6] = [
+    let cases: [(&str, String, &str); 7] = [
+        ("nested too deeply", too_deep(), "guard_invalid"),
         (
             "permit",
             format!("{GUARD}@id(\"allow-all\")\npermit (principal, action, resource);\n"),
@@ -787,7 +797,7 @@ async fn a_tenants_policy_reload_changes_no_other_tenant() {
 }
 
 /// A tenant's policy reload that is refused keeps the engine in force, and its state: a file
-/// that does not parse, a set that names a `platform:` id (in any case, as a template too),
+/// that does not parse, a policy nested too deeply, a set that names a `platform:` id (in any case, as a template too),
 /// a file above the tenant's `max_policy_bytes`, and a change of another file of the tenant.
 /// Each is recorded as a `deny` in the tenant's chain. The default and unknown names are
 /// `tenant_unknown`.
@@ -802,8 +812,9 @@ async fn a_refused_tenant_policy_reload_keeps_the_engine_in_force() {
         .clone()
         .unwrap();
     let good = policy("alpha");
-    let cases: [(&str, String, &str); 5] = [
+    let cases: [(&str, String, &str); 6] = [
         ("not cedar", "permit (".to_owned(), "policy_invalid"),
+        ("nested too deeply", too_deep(), "policy_invalid"),
         (
             "a guard id",
             format!("{good}@id(\"platform:no-push\")\npermit (principal, action, resource);\n"),
@@ -880,8 +891,8 @@ async fn a_refused_tenant_policy_reload_keeps_the_engine_in_force() {
 }
 
 /// The default tenant's policy reload with tenancy on is bounded too: a file above
-/// `max_policy_bytes` is refused before it is parsed, and a `platform:` id is refused; the
-/// engine in force stays.
+/// `max_policy_bytes` is refused before it is parsed, and so are a policy nested too deeply and
+/// a `platform:` id; the engine in force stays.
 #[tokio::test]
 async fn the_default_tenants_policy_reload_is_bounded_with_tenancy_on() {
     let f = Fixture::new(Some(GUARD)).with_max_policy_bytes(2048);
@@ -894,6 +905,7 @@ async fn the_default_tenants_policy_reload_is_bounded_with_tenancy_on() {
             format!("{}{good}", "// padding\n".repeat(300)),
             "policy_too_large",
         ),
+        (too_deep(), "policy_invalid"),
         (
             format!("{good}@id(\"PLATFORM:x\")\nforbid (principal, action, resource);\n"),
             "policy_invalid",

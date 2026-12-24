@@ -396,20 +396,33 @@ impl PostgresAudit {
         };
         self.ensure_threads();
         // Sealed when it is written, not when it is drained: a pending row leaves only for the
-        // entry that holds the same text. The keys are got ready before the transaction.
+        // entry that holds the same text. The keys are got ready before the transaction. A
+        // revocation goes on without them: its record then holds its header only, or, when they
+        // failed for another cause than an outage or a refusal, gives that error, and the caller
+        // revokes with no record.
         let of_chain = chain.clone().unwrap_or_else(ChainRef::default_chain);
-        let mut seal = self.inner.sealing.ready(&of_chain)?;
+        let sealing = &self.inner.sealing;
+        let keys = || match bounded {
+            true => sealing.ready(&of_chain),
+            false => Ok(sealing.ready_or_without(&of_chain)),
+        };
+        let mut seal = keys()?;
         let every = self.inner.checkpointing.as_ref().map(|c| c.every);
         let backend = self.inner.signer_backend();
         // The chain's own trust counts its checkpoints for the bound (plan PR 7).
         let chain_trust = self.inner.trust_of(tenant);
-        let mut write = |seal: &Ready| {
+        let mut write = |seal: &Ready, last: bool| {
             self.inner.store.tenant_write(tenant, |tx| {
                 tx.batch("SET LOCAL synchronous_commit = on")?;
                 let (value, record, slack) = f(tx)?;
                 // Decided on the record itself: a sealed one does not show its tool.
                 let slack = slack && slack_eligible(&record);
-                let record = seal.item(stamp(record)?)?;
+                let record = stamp(record)?;
+                let record = if last {
+                    seal.last_item(record)?
+                } else {
+                    seal.item(record)?
+                };
                 let record_id = insert_pending(self, tx, tenant, &record, slack, now)?;
                 if bounded {
                     check_bound(tx, tenant, every, backend, &chain_trust)?;
@@ -419,15 +432,15 @@ impl PostgresAudit {
                 Ok(Recorded { value, record_id })
             })
         };
-        let out = match write(&seal) {
+        let out = match write(&seal, false) {
             // The keys were dropped since they were got ready, and nothing was written: once
             // more.
             Err(AuditError::Sealing {
                 kind: SealingFault::Unavailable,
                 ..
             }) if seal.seals() => {
-                seal = self.inner.sealing.ready(&of_chain)?;
-                write(&seal)?
+                seal = keys()?;
+                write(&seal, true)?
             }
             out => out?,
         };
@@ -501,7 +514,20 @@ impl PendingRecordsIn for PostgresAudit {
                 record_id.get_or_insert(done.record_id);
                 Ok(done.value)
             },
-        )?;
+        )
+        .map_err(|e| match e {
+            // Each pass committed its record with what it revoked.
+            AuditError::RevokedInPart {
+                recorded,
+                unrecorded,
+                error,
+            } => AuditError::RevokedInPart {
+                recorded: [recorded, unrecorded].concat(),
+                unrecorded: Vec::new(),
+                error,
+            },
+            e => e,
+        })?;
         let record_id = record_id
             .ok_or_else(|| AuditError::Storage("a revocation wrote no pending record".into()))?;
         Ok(Recorded { value, record_id })

@@ -4,8 +4,8 @@
 //! keys file dropped (a key with a ceiling) counts for nothing on a tenant's chain, whatever
 //! the seq, while the rollback check still compares the sink's checkpoint with the row.
 
-use attenuo_audit::postgres::{judge_reference, DeliveryKind, Reference};
-use attenuo_audit::{AuditChainsIn, AuditLog, ChainOptions, ChainRef};
+use attenuo_audit::postgres::{judge_reference, Delivery, DeliveryKind, Reference};
+use attenuo_audit::{AuditChainsIn, AuditLog, AuditSink, ChainOptions, ChainRef};
 use attenuo_core::TenantId;
 
 use crate::audit::{issuer, keys, limits, prune_record};
@@ -285,4 +285,87 @@ fn a_tenant_prune_plan_reads_its_delivery_rows_under_the_node_key() {
         )
         .unwrap();
     assert!(!plan.guards.anchor_undelivered, "{plan:?}");
+}
+
+/// A delivery of the platform chain's checkpoint names that chain in what its row says was
+/// signed, as a tenant's does.
+#[test]
+fn a_delivery_of_the_platform_chain_is_of_that_chain() {
+    let Some(db) = Bare::new("a_delivery_of_the_platform_chain_is_of_that_chain") else {
+        return;
+    };
+    let (node, own) = (issuer(), issuer());
+    let (_lease, log) = led_log(&db, "sink-a", &node);
+    let (platform, acme) = (TenantId::platform(), t("acme"));
+    for (tenant, key) in [(&platform, &own), (&acme, &node)] {
+        log.chain_set_signer(tenant, Some(key.detached_signer()))
+            .unwrap();
+        log.chain_append(tenant, record(0), PLAIN).unwrap();
+    }
+    // The timer's pass signs both.
+    let now = time::OffsetDateTime::now_utc();
+    assert_eq!(log.chains_checkpoint_if_new(now).unwrap(), 2);
+    for tenant in [&platform, &acme] {
+        let chain = ChainRef::of(tenant);
+        let cp = log
+            .chain_checkpoints_before(tenant, u64::MAX, 1)
+            .unwrap()
+            .remove(0);
+        assert!(log
+            .record_delivery_in(&chain, DeliveryKind::Checkpoint, cp.seq, &cp.head_hash)
+            .unwrap());
+        assert_eq!(log.delivered_through_in(&chain).unwrap(), Some(cp.seq));
+        let rows = log.deliveries_in(&chain, DeliveryKind::Checkpoint).unwrap();
+        assert_eq!(rows.len(), 1, "{tenant}");
+        assert_eq!(
+            rows[0].payload(),
+            Delivery::signing_payload_in(
+                &chain,
+                DeliveryKind::Checkpoint,
+                cp.seq,
+                &cp.head_hash,
+                "sink-a"
+            ),
+            "{tenant}"
+        );
+    }
+}
+
+/// A record that waits for the platform chain reaches it, and no other chain, through the
+/// drain's own pass over the chains with records waiting.
+#[test]
+fn pending_records_reach_the_platform_chain_only() {
+    let Some(db) = Bare::new("pending_records_reach_the_platform_chain_only") else {
+        return;
+    };
+    let (_lease, log) = led_log(&db, "sink-a", &issuer());
+    let log = log.with_drain_interval(std::time::Duration::from_millis(50));
+    let (platform, acme) = (TenantId::platform(), t("acme"));
+    log.chain_append(&platform, record(0), PLAIN).unwrap();
+    log.chain_append(&acme, record(1), PLAIN).unwrap();
+    let mut waiting = record(2);
+    waiting.tenant = Some("platform".into());
+    let json = attenuo_audit::canonical_record_json(&waiting).replace('\'', "''");
+    db.sql(&format!(
+        "INSERT INTO audit_pending (tenant, record_id, record_json, slack, created_at) \
+         VALUES ('platform', '{}', '{json}', false, '2026-10-23T00:00:00Z')",
+        waiting.id
+    ))
+    .unwrap();
+    // An append to the default chain starts the drain and takes only its own chain's records.
+    log.append(record(3)).unwrap();
+    let id = waiting.id.to_string();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let found = loop {
+        let found = log.chain_entry_by_record_id(&platform, &id).unwrap();
+        if found.is_some() || std::time::Instant::now() > until {
+            break found;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert_eq!(found.expect("drained to the platform chain").seq, 2);
+    assert_eq!(db.value("SELECT count(*) FROM audit_pending"), 0);
+    assert_eq!(log.chain_head(&acme).unwrap().unwrap().seq, 1);
+    assert_eq!(log.head().unwrap().unwrap().seq, 1);
+    assert!(log.chain_verify(&platform).unwrap().ok);
 }

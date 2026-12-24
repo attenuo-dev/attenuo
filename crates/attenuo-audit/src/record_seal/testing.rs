@@ -57,6 +57,8 @@ pub struct TestRecordSealer {
     after_open: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     prepared: AtomicUsize,
     opened: AtomicUsize,
+    /// How every call that asks the key service fails, while it does.
+    down: Mutex<Option<SealingFault>>,
     /// Leave the key records out.
     pub skip_records: AtomicBool,
 }
@@ -69,8 +71,23 @@ fn refused(e: crate::seal::SealError) -> AuditError {
 }
 
 impl TestRecordSealer {
+    /// From now on no key can be had, for the reason `fault`; with `None` they can again.
+    pub fn go_down(&self, fault: Option<SealingFault>) {
+        *lock(&self.down) = fault;
+    }
+
+    fn asks(&self) -> Result<(), AuditError> {
+        lock(&self.down).map_or(Ok(()), |kind| {
+            Err(AuditError::Sealing {
+                kind,
+                detail: "the keys are down".into(),
+            })
+        })
+    }
+
     fn open_record(&self, envelope: &RecordEnvelope) -> Result<DecisionRecord, AuditError> {
         self.opened.fetch_add(1, Ordering::SeqCst);
+        self.asks()?;
         if let Some(e) = lock(&self.open_faults).pop_front() {
             return Err(e);
         }
@@ -188,6 +205,7 @@ impl RecordSealer for Handle {
     fn prepare(&self) -> Result<Arc<dyn ReadyRecordSealer>, AuditError> {
         let s = &self.0;
         s.prepared.fetch_add(1, Ordering::SeqCst);
+        s.asks()?;
         if let Some(e) = lock(&s.prepare_faults).pop_front() {
             return Err(e);
         }
@@ -215,6 +233,7 @@ impl RecordSealer for Handle {
     }
 
     fn record_tags(&self, field: TagField, value: &str) -> Result<Vec<String>, AuditError> {
+        self.0.asks()?;
         if let Some(e) = lock(&self.0.tag_faults).pop_front() {
             return Err(e);
         }
@@ -276,6 +295,7 @@ impl TestRecordSealing {
                 after_open: Mutex::default(),
                 prepared: AtomicUsize::default(),
                 opened: AtomicUsize::default(),
+                down: Mutex::default(),
                 skip_records: AtomicBool::default(),
             })
         };
