@@ -1188,6 +1188,12 @@ impl AppState {
         self.tenancy.as_ref()
     }
 
+    /// Tests: `tenancy` in place of the one the start made.
+    #[cfg(test)]
+    pub(crate) fn set_tenancy_for_tests(&mut self, tenancy: crate::tenancy::Tenancy) {
+        self.tenancy = Some(Arc::new(tenancy));
+    }
+
     /// The store's tenancy rules a takeover runs again: there on every start, with tenancy on
     /// or off, so what needs tenancy asks [`AppState::platform_records_required`].
     pub(crate) fn store_rules(&self) -> Option<&crate::tenancy::platform::StoreRules> {
@@ -1256,7 +1262,8 @@ impl AppState {
     /// The admin credentials in force for one request: the platform config's
     /// ([`AppState::admin_credentials`]) and, with tenancy on and `routed` naming a tenant
     /// other than the default (the request came by `/t/{tenant}/admin/`), the `[[operators]]`
-    /// of that tenant when it is enabled (ADR-0039 section 4), each set as one snapshot. A
+    /// of that tenant when it is enabled (ADR-0039 section 4), with the identity provider's
+    /// tokens, none of which is such an operator (ADR-0045), each set as one snapshot. A
     /// tenant's operators are never tried for another tenant, so a handler authenticates
     /// against this and never reaches the tenant registry itself.
     pub(crate) fn admin_credentials_now(
@@ -1275,7 +1282,15 @@ impl AppState {
                 .map(|spec| Arc::clone(&spec.operators)),
             _ => None,
         };
-        crate::operators::CredentialsNow { platform, tenant }
+        let provider = tenant
+            .as_ref()
+            .and_then(|_| self.console_scim())
+            .map(crate::console_scim::ConsoleScim::tokens);
+        crate::operators::CredentialsNow {
+            platform,
+            tenant,
+            provider,
+        }
     }
 
     /// Write the DPoP liveness marker now, as the heartbeat thread does (`crate::dpop`,
@@ -1808,7 +1823,8 @@ pub(crate) fn check_key_source(issuer: &crate::config::IssuerSection) -> anyhow:
 
 /// The issuer whose key `[issuer.vault]` holds: connect, trust the key's other versions, and
 /// run the self-test, so a signer that cannot sign stops the server before it serves. The
-/// signer signs for `tenant`, with a share of `limiter`.
+/// signer signs for `tenant`, with a share of `limiter`. `once`: not again in a takeover for a
+/// key that passed before ([`crate::external_signer::SelfTest::Once`]).
 ///
 /// # Errors
 ///
@@ -1819,6 +1835,7 @@ pub(crate) fn external_issuer(
     tenant: &str,
     limiter: &Arc<Limiter>,
     metrics: &Arc<Metrics>,
+    once: bool,
 ) -> anyhow::Result<Issuer> {
     let signer = crate::external_signer::vault::connect(
         vault,
@@ -1828,12 +1845,17 @@ pub(crate) fn external_issuer(
         Some(Arc::clone(metrics)),
     )?;
     let named = |label: &str, version: &u64| format!("{label} version {version}");
-    issuer_of_signer(ic, signer, "[issuer.vault]", "Vault", named)
+    let test = if once {
+        crate::external_signer::SelfTest::once_of(vault)
+    } else {
+        crate::external_signer::SelfTest::Always
+    };
+    issuer_of_signer(ic, signer, "[issuer.vault]", "Vault", &test, named)
 }
 
 /// The issuer whose key `signer` holds: trust the key's other versions, and run the self-test.
 /// `at` is the config section, `holder` who has the key, and `named` a version of the key from
-/// its label and the version, for the messages.
+/// its label and the version, for the messages; `test` says when the self-test runs.
 ///
 /// # Errors
 ///
@@ -1843,6 +1865,7 @@ pub(crate) fn issuer_of_signer<B: crate::external_signer::Backend>(
     signer: crate::external_signer::Signer<B>,
     at: &str,
     holder: &str,
+    test: &crate::external_signer::SelfTest,
     named: impl Fn(&str, &B::Version) -> String,
 ) -> anyhow::Result<Issuer> {
     let signer = Arc::new(signer);
@@ -1859,7 +1882,7 @@ pub(crate) fn issuer_of_signer<B: crate::external_signer::Backend>(
                 )
             })?;
     }
-    issuer.self_test().with_context(|| {
+    test.run(&issuer).with_context(|| {
         format!(
             "{at}: the self-test signature of {} failed",
             named(signer.label(), signing)
@@ -1870,7 +1893,7 @@ pub(crate) fn issuer_of_signer<B: crate::external_signer::Backend>(
         key = %signer.label(),
         version = signing,
         other_versions = ?signer.other_versions().iter().map(|v| &v.version).collect::<Vec<_>>(),
-        "the issuer key is held by {holder}; the self-test signature verified"
+        "the issuer key is held by {holder}, and its self-test passed"
     );
     Ok(issuer)
 }

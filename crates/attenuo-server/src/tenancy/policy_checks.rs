@@ -20,7 +20,7 @@
 //!   tenant's files in time ([`crate::tenancy::reads::NoAnswer::Late`]).
 //!   Each refusal removes it where it is decided, so also in work that nobody waits for any
 //!   more. A tenant's own policy reload forgets it whatever it answers but a success, a late
-//!   read among them, and when it is cut off.
+//!   read among them, and when it is cut off. A retire of the tenant's name forgets it too.
 //! - The state of a tenant is built from its files only when they are the ones the last tenants
 //!   reload checked ([`crate::tenancy::spec::read_checked`]), as before: a file changed since is
 //!   refused there, whatever is known here.

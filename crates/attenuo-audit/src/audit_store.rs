@@ -892,6 +892,16 @@ impl dyn AuditStore {
         self.sqlite().fail_next_commit(fault, lookup_answers);
     }
 
+    /// Tests: [`SqliteAudit::fail_commit_after`].
+    pub fn fail_commit_after(
+        &self,
+        skip: usize,
+        fault: crate::sqlite::CommitFault,
+        lookup_answers: bool,
+    ) {
+        self.sqlite().fail_commit_after(skip, fault, lookup_answers);
+    }
+
     /// Tests: [`SqliteAudit::fail_export_syncs`].
     pub fn fail_export_syncs(&self, fail: bool) {
         self.sqlite().fail_export_syncs(fail);

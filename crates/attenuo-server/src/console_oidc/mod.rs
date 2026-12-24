@@ -4,7 +4,8 @@
 //! authenticates.
 //!
 //! **Experimental.** The section is accepted at start with a warning in the log; it has been
-//! tried only against the test providers of this repository, not against a commercial one.
+//! tried against the test providers of this repository, Keycloak 26.8.2 and authentik
+//! 2026.11.1, not against a commercial one.
 //! Sign-ins and sessions are kept in the server's store ([`sessions`], schema 12), so they
 //! survive a restart and, on Postgres, a failover; only the leader serves the console's admin
 //! routes and these routes, and only the leader's store reads or changes a session.
@@ -363,9 +364,9 @@ impl ConsoleOidc {
         metrics.console_sso_on();
         tracing::warn!(
             issuer = %section.issuer,
-            "[admin_ui.oidc] console sign-in is experimental: it has been tried only against \
-             test providers, not against a commercial identity provider; keep an admin token \
-             for break-glass"
+            "[admin_ui.oidc] console sign-in is experimental: it has been tried against test \
+             providers, Keycloak and authentik, not against a commercial identity provider; keep \
+             an admin token for break-glass"
         );
         Ok(Some(Self {
             roles: std::sync::RwLock::new(Arc::new(section.roles.clone())),
