@@ -39,7 +39,6 @@ use std::collections::{BTreeSet, HashMap};
 
 use attenuo_core::capability::pattern_matches;
 use attenuo_core::{DelegationChain, ToolCall};
-use cedar_policy::PolicySet;
 use serde_json::Value;
 
 use crate::catalog::ToolAttrs;
@@ -65,24 +64,15 @@ pub(crate) struct PolicyArgNames {
 }
 
 impl PolicyArgNames {
-    /// The names `policies` read.
-    ///
-    /// # Errors
-    ///
-    /// The set cannot be rendered as JSON, so the names it reads cannot be known; the load
-    /// is refused rather than decided without them.
-    pub(crate) fn of(policies: &PolicySet) -> Result<Self, String> {
-        let v = policies
-            .clone()
-            .to_json()
-            .map_err(|e| format!("cannot read which argument names the policies use: {e}"))?;
+    /// The names `policies`, a set in Cedar's JSON form, read.
+    pub(crate) fn of(policies: &Value) -> Self {
         let mut names = BTreeSet::new();
-        collect(&v, &mut names);
+        collect(policies, &mut names);
         let mut by_fold: HashMap<String, BTreeSet<String>> = HashMap::new();
         for n in names {
             by_fold.entry(fold(&n)).or_default().insert(n);
         }
-        Ok(Self { by_fold })
+        Self { by_fold }
     }
 
     /// The names either set reads: the platform guard's with the tenant's (ADR-0039 section
@@ -110,6 +100,10 @@ impl PolicyArgNames {
 /// Collect the names read under `context.input`, and the string literals compared with
 /// `context.untrusted_args`, from Cedar's JSON (EST) form.
 fn collect(v: &Value, out: &mut BTreeSet<String>) {
+    let start = crate::usage::chain_start(v);
+    if !crate::usage::is_context(start) && !std::ptr::eq(start, v) {
+        return collect(start, out);
+    }
     if let Some(path) = crate::usage::context_path(v) {
         if let [Some(input), Some(name), ..] = path.as_slice() {
             if input == "input" {
@@ -219,12 +213,14 @@ pub(crate) fn check(
 
 #[cfg(test)]
 mod tests {
+    use cedar_policy::PolicySet;
+
     use super::*;
     use std::str::FromStr;
 
     fn collected(src: &str) -> BTreeSet<String> {
         let set = PolicySet::from_str(src).unwrap_or_else(|e| panic!("{src}: {e}"));
-        let names = PolicyArgNames::of(&set).unwrap();
+        let names = PolicyArgNames::of(&set.to_json().unwrap());
         names.by_fold.into_values().flatten().collect()
     }
 
@@ -369,7 +365,7 @@ mod tests {
             )]),
         )
         .unwrap();
-        let names = PolicyArgNames::of(&set).unwrap();
+        let names = PolicyArgNames::of(&set.to_json().unwrap());
         assert_eq!(names.with_fold("path").collect::<Vec<_>>(), ["path"]);
     }
 

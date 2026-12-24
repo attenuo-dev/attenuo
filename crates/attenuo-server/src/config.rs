@@ -49,8 +49,8 @@ pub use store::{
 pub use tenancy::{
     default_shares_fit, share_part, tenants_total, DefaultSplit, ExplicitShares, PinnedImport,
     ReuseName, TenancySection, TenancyVaultSection, TenantCaps, TenantOverride, TenantTotals,
-    TenantVaultKey, Unfit, DEFAULT_MAX_POLICY_BYTES, DEFAULT_TENANT_AUDIT_QUEUE, MAX_KEY_PREFIX,
-    MAX_POLICY_BYTES,
+    TenantVaultKey, Unfit, DEFAULT_MAX_POLICY_BYTES, DEFAULT_MAX_POLICY_CHECKS,
+    DEFAULT_TENANT_AUDIT_QUEUE, MAX_KEY_PREFIX, MAX_POLICY_BYTES, MAX_POLICY_CHECKS,
 };
 pub(crate) use token_brokers::check_exchange_keys;
 pub use token_brokers::{
