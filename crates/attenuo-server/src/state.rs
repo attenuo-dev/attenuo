@@ -38,6 +38,8 @@ pub struct AppState {
     /// every start, with tenancy on or off (`StoreRules::tenancy_on` says which). `None` only
     /// in the start the library's own tests hold a server without tenancy against.
     store_rules: Option<crate::tenancy::platform::StoreRules>,
+    /// The places of the pages of the audit list that ask for keys of sealed entries.
+    pub(crate) key_readers: crate::routes::shown_entry::KeyReaders,
     /// The platform chain as this node holds it: its key once installed and whether the store
     /// is enabled for tenancy (`crate::tenancy::platform::PlatformChain`). Empty, and never
     /// set, without tenancy.
@@ -940,6 +942,9 @@ impl AppState {
             tenants: TenantRegistry::with_default(default_tenant),
             tenancy: None,
             store_rules,
+            key_readers: crate::routes::shown_entry::KeyReaders::of_server(
+                config.tenancy.as_ref().is_some_and(|t| t.enabled),
+            ),
             platform: at_start
                 .as_ref()
                 .map(|t| Arc::clone(&t.platform))

@@ -143,7 +143,8 @@ impl Site {
         (with_user(&self.superuser.url, &name), file)
     }
 
-    /// The config file of a node: `[store]` with `store` (TOML lines) added.
+    /// The config file of a node: `[store]` with `store` (TOML lines) added. Its lease is far
+    /// longer than a busy machine stops a test for: no test here waits for one to run out.
     fn config(&self, store: &str) -> Config {
         let text = format!(
             "[issuer]\nissuer = \"https://attenuo.example\"\naudience = \"attenuo-test\"\n\
@@ -153,7 +154,7 @@ impl Site {
              [admin]\ntoken = \"{ADMIN}\"\n\n\
              [store]\nbackend = \"postgres\"\nschema = \"{schema}\"\ntls = \"disable\"\n\
              replication = \"storage\"\nrollback_reference = \"none_attested\"\n\
-             leader_ttl_seconds = 2\nleader_renew_ms = 200\nleader_margin_ms = 500\n{store}\n",
+             leader_ttl_seconds = 30\nleader_renew_ms = 200\nleader_margin_ms = 1000\n{store}\n",
             key = self.dir.path().join("issuer.pem").display().to_string(),
             policy = self.dir.path().join("policies.cedar").display().to_string(),
             schema = self.schema,

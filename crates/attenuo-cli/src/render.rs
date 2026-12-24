@@ -345,6 +345,7 @@ fn unopened(e: &Value) -> Option<&'static str> {
         Some("opened") => None,
         Some("key_unavailable") => Some("its key cannot be had now"),
         Some("key_withdrawn") => Some("its key was withdrawn"),
+        Some("not_asked") => Some("the server did not ask for its key in this answer"),
         Some("not_opened") => {
             Some("it does not open under the log's keys, or the key service refuses its key alone")
         }
@@ -2150,6 +2151,10 @@ would revoke 1 lease(s) if revoked now
         for (content, why) in [
             (json!("key_unavailable"), "its key cannot be had now"),
             (json!("key_withdrawn"), "its key was withdrawn"),
+            (
+                json!("not_asked"),
+                "the server did not ask for its key in this answer",
+            ),
             (
                 json!("not_opened"),
                 "it does not open under the log's keys, or the key service refuses its key alone",

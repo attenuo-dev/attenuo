@@ -452,8 +452,9 @@ impl TenantRetention<'_> {
             inner.check_handed_off_chain(&tx, tenant)?;
             let mut ttx = TenantTx::new(&tx, chain)
                 .ok_or_else(|| AuditError::ChainNotServed("not a tenant chain".into()))?;
-            let pruned =
-                chain_engine::prune_commit(&mut ttx, &prepared, &signed, expect, limits, &kid)?;
+            let pruned = chain_engine::prune_commit(
+                &mut ttx, chain, &prepared, &signed, expect, limits, &kid,
+            )?;
             if pruned.wrote() {
                 if let Err(e) = tx.commit() {
                     commit_failed.set(true);
@@ -592,7 +593,7 @@ impl AuditRetention for TenantRetention<'_> {
         let tx = conn.transaction()?;
         let mut ttx = TenantTx::new(&tx, &self.chain)
             .ok_or_else(|| AuditError::ChainNotServed("not a tenant chain".into()))?;
-        let plan = plan_in(&mut ttx, bound, limits, PLAN_SCAN)?;
+        let plan = plan_in(&mut ttx, &self.chain, bound, limits, PLAN_SCAN)?;
         drop(tx);
         Ok(plan)
     }
