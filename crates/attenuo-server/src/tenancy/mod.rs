@@ -788,7 +788,7 @@ pub(crate) fn judged_too_early(
             .filter_map(|name| {
                 let keys = next.get(name)?.keys().ok()?;
                 let tenant = TenantId::parse(name).ok()?;
-                (!check.judged_since_the_last_run(&tenant)).then(|| {
+                (!check.judged_since_the_last_run(&tenant, &keys.checkpoint_keys)).then(|| {
                     tracing::error!(
                         tenant = %tenant,
                         "the full rollback check ran again after a tenant's chain was judged and \

@@ -2090,3 +2090,94 @@ fn what_the_sink_showed_is_kept_when_the_database_is_not_read() {
     assert_eq!(check.run(When::Takeover), Ok(None));
     assert!(check.take_held().contains_key(&t("acme")));
 }
+
+/// An answer of the sink starts the count of silent runs again, also in a run that could not
+/// read the chain in the database beside it.
+#[test]
+fn an_answer_beside_an_unread_chain_starts_the_count_of_silent_runs_again() {
+    let test = "an_answer_beside_an_unread_chain_starts_the_count_of_silent_runs_again";
+    let Some(mut bed) = Bed::new(test) else {
+        return;
+    };
+    bed.key("acme");
+    let own = bed.write("acme", 2);
+    let away = |from: &str, to: &str| {
+        format!(
+            "ALTER TABLE {0}.tenant_audit_anchors{from} RENAME TO tenant_audit_anchors{to}",
+            bed.config.schema
+        )
+    };
+    let healed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sink = Sink {
+        holds: BTreeMap::from([("acme".to_owned(), own)]),
+        healed: Arc::clone(&healed),
+        refuses: Some("acme".into()),
+        ..Sink::default()
+    };
+    let check = bed.check(sink, false, &[]).holding(true);
+    let to_hold = Arc::new(Mutex::new(BTreeMap::new()));
+    let hold = Arc::clone(&to_hold);
+    check.hold_at_reconnect(Box::new(move |held| hold.lock().unwrap().extend(held)));
+    check.await_answer(&t("acme"), &uncapped(&issuer()), "it did not verify".into());
+    let silent = |runs: u32| {
+        for run in 0..runs {
+            let out = check.run(When::Reconnect);
+            assert!(
+                unavailable(&out).contains("tenant `acme`"),
+                "{run}: {out:?}"
+            );
+        }
+    };
+    silent(SILENT_RUNS);
+    healed.store(true, Ordering::Relaxed);
+    bed.admin.execute_batch(&away("", "_away")).unwrap();
+    let out = check.run(When::Reconnect);
+    bed.admin.execute_batch(&away("_away", "")).unwrap();
+    assert!(unavailable(&out).contains("could not be read"), "{out:?}");
+    healed.store(false, Ordering::Relaxed);
+    silent(SILENT_RUNS);
+    assert!(to_hold.lock().unwrap().is_empty());
+    silent(1);
+    assert!(to_hold.lock().unwrap().contains_key(&t("acme")));
+}
+
+/// The keys of a tenant were judged since the last run only when its chain passed under those
+/// very keys, in that run or after it began, and nothing asked for an answer of the sink since.
+#[test]
+fn a_judgement_stands_for_its_own_keys_and_until_the_next_run() {
+    let Some(mut bed) = Bed::new("a_judgement_stands_for_its_own_keys_and_until_the_next_run")
+    else {
+        return;
+    };
+    bed.key("acme");
+    let own = bed.write("acme", 2);
+    let sink = Sink {
+        holds: BTreeMap::from([("acme".to_owned(), own)]),
+        ..Sink::default()
+    };
+    let check = bed.check(sink, false, &[]).holding(true);
+    let acme = t("acme");
+    let (keys, other) = (uncapped(&bed.keys["acme"]), uncapped(&issuer()));
+    let stands = |keys: &CheckpointKeys| check.judged_since_the_last_run(&acme, keys);
+
+    assert!(!stands(&keys), "nothing was judged");
+    assert_eq!(check.run(When::Takeover), Ok(None));
+    assert!(stands(&keys) && !stands(&other));
+    assert_eq!(check.run(When::Reconnect), Ok(None));
+    assert!(stands(&keys), "the next run judged it too");
+
+    // A run that found no key on the chain passes it, and judges nothing.
+    bed.audit.chain_set_signer(&acme, None).unwrap();
+    bed.audit
+        .chain_apply_trust(&acme, attenuo_audit::CheckpointTrust::default())
+        .unwrap();
+    assert_eq!(check.run(When::Reconnect), Ok(None));
+    assert!(!stands(&keys));
+    assert_eq!(check.judge_tenant(&acme, &keys), Ok(()));
+    assert!(stands(&keys) && !stands(&other));
+
+    check.await_answer(&acme, &keys, "a hold until its chain is judged".into());
+    assert!(!stands(&keys));
+    assert_eq!(check.judge_tenant(&acme, &keys), Ok(()));
+    assert!(stands(&keys));
+}

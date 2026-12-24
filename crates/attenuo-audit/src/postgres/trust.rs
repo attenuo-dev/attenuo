@@ -97,6 +97,14 @@ pub(super) struct Trust {
 }
 
 impl Trust {
+    /// The trust of `keys` alone, each for every seq ([`CheckpointTrust::of_keys`]).
+    pub(super) fn of_keys(keys: &crate::CheckpointKeys) -> Self {
+        Self {
+            keys: Mutex::new(CheckpointTrust::of_keys(keys)),
+            ..Self::default()
+        }
+    }
+
     /// Trust `key` under `kid` from now on, for every seq (a ceiling it had goes). A row that
     /// did not verify may now: the ones remembered as not verified are forgotten. A source's
     /// key stays one ([`CheckpointTrust::with_source_keys`]): the mark wins.

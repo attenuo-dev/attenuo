@@ -2077,24 +2077,35 @@ async fn a_silent_sink_holds_one_tenant_and_not_the_node() {
     assert!(!held() && chain_signer(&a, "acme").is_some());
 }
 
-/// On `node`, once: the full check runs as at a reconnect right before the next step named
-/// `at` ([`crate::tenancy::Tenancy::before_keyring_lock`]) takes the keyring lock, after it judged the chains, and passes `acme` with no key.
-fn reconnect_before_the_keyring_lock(node: &Node, at: &'static str) {
+/// On `node`, once: the full check runs as at a reconnect in the next step named `at`
+/// ([`crate::tenancy::Tenancy::before_keyring_lock`]), after it judged the chains, and passes
+/// `acme` with no key. In a tenants reload it runs as late as it can, right before the chains
+/// get their keys.
+fn reconnect_before_the_keys_go_in(node: &Node, at: &'static str) {
     let check = Arc::clone(node.state().leadership.full_check().unwrap());
     let weak = Arc::downgrade(node.state());
     let once = std::sync::atomic::AtomicBool::new(true);
+    let run = Arc::new(move || {
+        let state = weak.upgrade().unwrap();
+        let acme = attenuo_core::TenantId::parse("acme").unwrap();
+        assert!(state
+            .unscoped_audit()
+            .chain_trust(&acme)
+            .kids()
+            .next()
+            .is_none());
+        let run = check.run(crate::rollback::When::Reconnect);
+        assert!(run.is_ok(), "{run:?}");
+    });
     let hook: crate::tenancy::TestHook = Arc::new(move |name: &str| {
-        if name == at && once.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            let state = weak.upgrade().unwrap();
-            let acme = attenuo_core::TenantId::parse("acme").unwrap();
-            assert!(state
-                .unscoped_audit()
-                .chain_trust(&acme)
-                .kids()
-                .next()
-                .is_none());
-            let run = check.run(crate::rollback::When::Reconnect);
-            assert!(run.is_ok(), "{run:?}");
+        if name != at || !once.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let run = Arc::clone(&run);
+        if at == super::admin::RELOAD_TOOL {
+            super::before_keys_in_force(Box::new(move |_| run()));
+        } else {
+            run();
         }
     });
     let tenancy = node.state().tenancy().unwrap();
@@ -2133,7 +2144,7 @@ async fn keys_judged_before_a_reconnects_run_do_not_go_in_force() {
     // b holds acme when it takes over. The first attempt fails, the next one gives acme its
     // keys.
     hold_acme();
-    reconnect_before_the_keyring_lock(&b, super::admin::RELOAD_TOOL);
+    reconnect_before_the_keys_go_in(&b, super::admin::RELOAD_TOOL);
     drop(a);
     db.run_out();
     assert!(matches!(b.tick().await, Role::Leader { .. }));
@@ -2154,7 +2165,7 @@ async fn keys_judged_before_a_reconnects_run_do_not_go_in_force() {
         } else {
             "acme"
         };
-        reconnect_before_the_keyring_lock(&b, at);
+        reconnect_before_the_keys_go_in(&b, at);
         if reload == "tenants" {
             let answer = reload_tenants_on(&b).await.unwrap();
             assert_eq!(
@@ -2466,6 +2477,83 @@ async fn a_keys_reload_keeps_a_key_that_signed_a_checkpoint_not_yet_delivered() 
             .unwrap(),
     );
     assert!(kids.contains(&ka.key_id()), "{kids:?}");
+}
+
+/// The checkpoint of a tenant's chain that the sink holds is the database's own, and the
+/// tenant's chain has no key, or an older one, on the node that judges it: a tenant turned off
+/// and on again, and a standby whose key files changed since it started. The chain is judged
+/// under the keys it is about to be given, the rows of the database too, so it is no rollback:
+/// the tenant is served again, and the node goes on leading.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chain_with_no_key_yet_is_not_taken_for_a_rolled_back_one() {
+    let Some(db) = Db::new("a_chain_with_no_key_yet_is_not_taken_for_a_rolled_back_one").await
+    else {
+        return;
+    };
+    let (reference, _sink, url) = Reference::start().await;
+    db.write_tenant("acme", "");
+    let ka = new_key();
+    db.write_key("acme", &ka);
+    let a = db.start_with("a", &url, true).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let b = db.start_with("b", &url, true).await.expect("b starts");
+    assert_eq!(b.tick().await, Role::Standby);
+    // A checkpoint of acme's chain, made by `node` and signed with `key`, reaches the sink.
+    let ship = async |node: &Node, key: &attenuo_token::Issuer| {
+        reload_in_term(node, "acme", Default::default())
+            .await
+            .unwrap();
+        let state = Arc::clone(node.state());
+        let (term, epoch) = state.leadership.serving().expect("the node serves");
+        let signed = crate::cluster::scoped(
+            Some(crate::cluster::Scope::Term { term, epoch }),
+            async move {
+                state
+                    .blocking(|s| {
+                        s.unscoped_audit().chain_checkpoint_signed(
+                            &attenuo_core::TenantId::parse("acme").unwrap(),
+                            time::OffsetDateTime::now_utc(),
+                        )
+                    })
+                    .await
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(signed.kid, key.key_id());
+        let shipped = attenuo_audit::ShippedCheckpoint::new(&signed, None);
+        reference
+            .planted
+            .lock()
+            .unwrap()
+            .insert("acme".into(), shipped.to_canonical_json());
+    };
+    ship(&a, &ka).await;
+    db.write_tenant("acme", "enabled = false\n");
+    reload_tenants_on(&a).await.unwrap();
+    assert_eq!(chain_signer(&a, "acme"), None);
+    db.write_tenant("acme", "");
+    let answer = reload_tenants_on(&a).await.unwrap();
+    assert_eq!(answer["held"], json!([]), "{answer}");
+    assert_eq!(chain_signer(&a, "acme"), Some(ka.key_id()));
+    assert_eq!(a.state().leadership.rollback_detected(), None);
+
+    // a rotates acme to k2, and b still holds ka's chain when it takes over.
+    let k2 = new_key();
+    let dir = db.keys().join("acme");
+    let prev = dir.join(super::keys::PREVIOUS_DIR);
+    std::fs::create_dir_all(&prev).unwrap();
+    std::fs::write(prev.join("1.pem"), ka.private_key_pem()).unwrap();
+    std::fs::write(dir.join(super::keys::SIGNING_FILE), k2.private_key_pem()).unwrap();
+    ship(&a, &k2).await;
+    assert_eq!(chain_signer(&b, "acme"), Some(ka.key_id()));
+    drop(a);
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert!(b.eventually_serving().await.is_some());
+    assert_eq!(b.state().leadership.rollback_detected(), None);
+    assert_eq!(chain_signer(&b, "acme"), Some(k2.key_id()));
 }
 
 /// A key that must go at once (a stolen one) while the sink is down: without
