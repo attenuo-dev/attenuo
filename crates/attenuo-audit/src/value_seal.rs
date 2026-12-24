@@ -293,6 +293,11 @@ const DISPLAY: SealedColumn = carrier("console_sessions", "display", "subject", 
 const CLAIMS: SealedColumn = value("console_sessions", "claims");
 const SESSION_SUBJECT: SealedColumn = tag_of("console_sessions", "subject");
 
+/// The platform's HMAC keys (`crate::hmac_keys`): sealed by the step that turns encryption on, and
+/// read when a store needs them. Not in [`SEALED_COLUMNS`], which are the columns of a tenant's
+/// content.
+pub(crate) const HMAC_KEY: SealedColumn = value("budget_meta", "value");
+
 /// Every column whose content is sealed or tagged when its tenant is encrypted (ADR-0040
 /// section 1).
 pub const SEALED_COLUMNS: [SealedColumn; 16] = [

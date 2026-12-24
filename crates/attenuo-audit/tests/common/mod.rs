@@ -2,6 +2,7 @@
 
 pub mod archives;
 pub mod delegated;
+pub mod enabling;
 pub mod imported;
 pub mod opening;
 pub mod pruning;

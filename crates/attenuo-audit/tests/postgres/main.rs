@@ -46,6 +46,8 @@ mod customer_keys;
 mod delegated_keys;
 mod dropped_keys;
 mod enable;
+mod enable_encryption;
+mod enable_encryption_step;
 mod fault_matrix;
 mod import;
 mod import_chains;

@@ -293,8 +293,9 @@ fn is_key_info(i: &EncryptionInfo) -> bool {
         && i.epoch < MAX_ROW_KEY_INT
 }
 
-/// Whether the clear record `r` may follow a sealed entry: it is a key record or a header-only
-/// record, member for member (the module's text). Its `tenant` is not looked at here: the walk
+/// Whether the clear record `r` may follow a sealed entry: it is a key record, one of the three
+/// records about an outage of the keys ([`KEY_STATE_TOOLS`]), which have its form, or a
+/// header-only record, member for member (the module's text). Its `tenant` is not looked at here: the walk
 /// checks it against the chain for every record.
 pub fn clear_after_sealed(r: &DecisionRecord) -> bool {
     let want = match (&r.encryption, r.kind, &r.decision) {

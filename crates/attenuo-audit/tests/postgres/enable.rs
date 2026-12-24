@@ -25,7 +25,7 @@ fn ask(dry_run: bool) -> EnableCommand {
     }
 }
 
-fn refused(e: EnableCommandError) -> &'static str {
+pub(crate) fn refused(e: EnableCommandError) -> &'static str {
     match e {
         EnableCommandError::Refused { code, .. } => code,
         other => panic!("not a refusal: {other}"),
@@ -33,13 +33,13 @@ fn refused(e: EnableCommandError) -> &'static str {
 }
 
 /// A migrated schema with `n` records, whose node stepped down: no lease is live.
-struct Stopped {
-    config: PostgresConfig,
-    dropper: PostgresLeaseStore,
+pub(crate) struct Stopped {
+    pub(crate) config: PostgresConfig,
+    pub(crate) dropper: PostgresLeaseStore,
 }
 
 impl Stopped {
-    fn new(base: &PostgresConfig, n: usize) -> Self {
+    pub(crate) fn new(base: &PostgresConfig, n: usize) -> Self {
         Self::with(base, n, false)
     }
 
@@ -72,7 +72,7 @@ impl Stopped {
         Self { config, dropper }
     }
 
-    fn text(&self, sql: &str) -> Option<String> {
+    pub(crate) fn text(&self, sql: &str) -> Option<String> {
         self.dropper
             .with_raw_tx(|tx| tx.value_text(&format!("SELECT COALESCE(({sql}), '<none>')")))
             .map(|v| (v != "<none>").then_some(v))
@@ -80,7 +80,7 @@ impl Stopped {
     }
 
     /// What the command may change: every `audit_meta` row and the audit table's digest.
-    fn state(&self) -> String {
+    pub(crate) fn state(&self) -> String {
         self.text(
             "SELECT string_agg(key || '=' || value, ',' ORDER BY key) FROM audit_meta \
              WHERE key <> 'dpop_max_iat'",

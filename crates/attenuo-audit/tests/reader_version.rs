@@ -160,8 +160,9 @@ fn the_shipped_reader_version_is_one_until_the_config_is_accepted() {
 /// platform chain (`postgres/recorded.rs`), and the server's name guard and retire read and
 /// write the platform's records (`tenancy/names.rs`); the platform chain's keys reload
 /// (`tenancy/platform_keys.rs`), the export header that names the platform chain
-/// (`export.rs`) and the CLI's `--platform`, which reads that header as the platform chain's
-/// (`attenuo-cli/src/main.rs`). `platform` is also an ordinary word in code (a field, a variable, a
+/// (`export.rs`), the CLI's `--platform`, which reads that header as the platform chain's
+/// (`attenuo-cli/src/main.rs`), and the sealer of the platform's own rows, which refuses the
+/// cells of any other tenant (`encryption/service.rs`). `platform` is also an ordinary word in code (a field, a variable, a
 /// module), so what counts is the constructor named as a path segment
 /// (`TenantId::platform()`, `Self::platform`, or the path passed as a function,
 /// `.map(TenantId::platform)`), or the test `is_platform`, called or passed.
@@ -179,6 +180,7 @@ fn the_platform_tenant_is_named_only_where_it_is_defined() {
         "attenuo-audit/src/postgres/recorded.rs",
         "attenuo-audit/src/postgres/tenant_chain.rs",
         "attenuo-server/src/cluster_status.rs",
+        "attenuo-server/src/encryption/service.rs",
         "attenuo-audit/src/sqlite/import_source.rs",
         "attenuo-audit/src/tenant_import.rs",
         "attenuo-cli/src/main.rs",
