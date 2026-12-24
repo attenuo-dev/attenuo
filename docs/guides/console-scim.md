@@ -1,10 +1,10 @@
 # End console access from your identity provider (SCIM)
 
-**Experimental.** Your identity provider (IdP) can tell attenuo when a person may no longer use the [admin console](admin-console.md). The console session of that person then ends, and they cannot sign in again. The IdP does this over SCIM 2.0, the protocol many IdPs use to create and switch off accounts in other apps. No real IdP has been tried with it. Do the [day-one test](#the-day-one-test) with yours before you rely on it.
+**Experimental.** Your identity provider (IdP) can tell attenuo when a person may no longer use the [admin console](admin-console.md). The console session of that person then ends, and they cannot sign in again. The IdP does this over SCIM 2.0, the protocol many IdPs use to create and switch off accounts in other apps. It was tried with one real IdP, [authentik](console-scim/authentik.md) 2026.11.1, and with no commercial one. Do the [day-one test](#the-day-one-test) with yours before you rely on it.
 
 This page is about the people who use the console. It is not about agents, or the users behind `POST /token`.
 
-Setup pages: [Okta](console-scim/okta.md), [Microsoft Entra ID](console-scim/entra-id.md), [another provider](console-scim/other-provider.md). Keycloak has no page. Its SCIM support is a server, with which other systems manage the users in Keycloak. Its documentation describes no client that sends Keycloak's users to an app ([Keycloak 26.8.2 documentation](https://github.com/keycloak/keycloak/blob/26.8.2/docs/documentation/server_admin/topics/scim/intro.adoc), read 2026-12-23).
+Setup pages: [Okta](console-scim/okta.md), [Microsoft Entra ID](console-scim/entra-id.md), [authentik](console-scim/authentik.md), [another provider](console-scim/other-provider.md). Keycloak has no page. Its SCIM support is a server, with which other systems manage the users in Keycloak. Its documentation describes no client that sends Keycloak's users to an app ([Keycloak 26.8.2 documentation](https://github.com/keycloak/keycloak/blob/26.8.2/docs/documentation/server_admin/topics/scim/intro.adoc), read 2026-12-23).
 
 If something is wrong now: [a person must lose access](#when-the-idp-does-not-send), [a person cannot sign in](#what-an-admin-sees), [the IdP shows failed calls](#when-a-call-fails), [turn it off](#turn-it-off).
 
@@ -45,6 +45,7 @@ attenuo keeps three things of each person: `externalId`, `userName` and `active`
 | --- | --- | --- |
 | [Okta](console-scim/okta.md) | `sub` | The Okta user id (not checked) |
 | [Microsoft Entra ID](console-scim/entra-id.md) | `oid` | `objectId` |
+| [authentik](console-scim/authentik.md) | `sub` | authentik's id of the person, the default |
 | [Keycloak as a bridge](console-saml-bridge.md#the-companys-user-id-for-scim) | A claim that you add, such as `corp_id` | The user id at your company's IdP |
 | [Another one](console-scim/other-provider.md) | `sub`, if the IdP can send the same value | The value of `sub` |
 
@@ -215,10 +216,10 @@ If something goes wrong, turn SCIM off, and console sign-in works as before. Rea
 
 Without groups, SCIM still ends the access of a person who leaves the company. Send groups too, and it also acts when a person stays but loses a role.
 
-- Send only the groups that your role mappings use. A person who is taken out of any group that you send is signed out, also when the group gives no role.
+- Send only the groups that your role mappings use, and those that the page of your IdP names. A person who is taken out of any group that you send is signed out, also when the group gives no role.
 - Send the people first. A call for a group with a member whom attenuo does not know is answered 400, and the group gets the mark [`incomplete`](#incomplete-groups). A new group (`POST`) and a whole list (`PUT`) are stored without that member. A change (`PATCH`) is then not stored at all, so the other people in the same call are not added either. A group inside a group is refused in the same way.
 - Give every group an `externalId`, if the IdP can. A group without one is known by its name alone. A second group with the same name and no `externalId` counts as a repeat of the first. It is refused with 409, and the members of the first group who are not in the second are signed out. So do not send two groups with one name.
-- Think of people who have the app only through a group. When you take such a person out of the group, the IdP may take the app away from them too. The account is then `inactive`, and they cannot sign in again until the IdP gives them the app back. Entra ID does so ([source](console-scim/entra-id.md#what-entra-id-sends)). For other IdPs this was not checked.
+- Think of people who have the app only through a group. When you take such a person out of the group, the IdP may take the app away from them too. The account is then `inactive`, and they cannot sign in again until the IdP gives them the app back. Entra ID does so ([source](console-scim/entra-id.md#what-entra-id-sends)). authentik deletes the account at its next full sync ([what it sends](console-scim/authentik.md#what-authentik-sends)). For other IdPs this was not checked.
 - A removal from before the first sync is never sent. If a person left the group before you sent it, attenuo does not hear of it. Their session goes on until its own end. Turning the section on ends all sessions, so this matters only when you add groups later.
 
 The new role comes from the ID token. If the IdP still puts the old group into the next ID token, the person gets the old role back at sign-in. Check this in the test below.
@@ -427,7 +428,7 @@ A backup is older than the last changes. After a restore, a person who was block
 
 Keep the console closed until you have done these three steps. Close it at the proxy or the tunnel, not in the config: the section needs the console.
 
-1. **Make the IdP look everything up again**, not only what changed. On some IdPs this is another button than the usual sync. See the page for [Entra ID](console-scim/entra-id.md#after-a-restore), [Okta](console-scim/okta.md#after-a-restore) or [another provider](console-scim/other-provider.md#after-a-restore). If the IdP still gets 404 for a person or a group, delete that one by hand, if it is there under another `id`, and let the IdP create it.
+1. **Make the IdP look everything up again**, not only what changed. On some IdPs this is another button than the usual sync. See the page for [Entra ID](console-scim/entra-id.md#after-a-restore), [Okta](console-scim/okta.md#after-a-restore), [authentik](console-scim/authentik.md#after-a-restore) or [another provider](console-scim/other-provider.md#after-a-restore). If the IdP still gets 404 for a person or a group, delete that one by hand, if it is there under another `id`, and let the IdP create it.
 2. **Compare.** Every account that is `active` in `GET /admin/console/accounts` must be assigned at the IdP today. If one is not, delete it by hand ([`DELETE`](#before-you-give-a-user-name-to-somebody-else)). Read [all pages](#what-an-admin-sees) of the list. The oldest accounts come first, so a comparison of the first page alone misses the newest ones. Then compare the members of the groups that you send. If a group has someone whom the IdP does not have in it, send the whole list [by hand](#incomplete-groups). Do not delete the account for that: it would block a person who only left a group.
 3. **End every session**, those that came back and those that somebody opened since:
 

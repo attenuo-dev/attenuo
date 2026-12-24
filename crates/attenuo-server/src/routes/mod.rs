@@ -6,12 +6,14 @@ pub mod authzen;
 pub mod dev_root;
 pub mod extract;
 pub mod keys;
+pub(crate) mod opened_export;
 pub mod ops;
 pub mod page;
 pub mod platform_chain;
 pub mod policies;
 pub mod renew;
 pub mod retention;
+pub(crate) mod shown_entry;
 pub mod tls_reload;
 pub mod token;
 pub mod wellknown;
@@ -1034,16 +1036,21 @@ pub(crate) fn commit_recorded(
     records: Vec<DecisionRecord>,
     opts: attenuo_audit::ChainOptions,
 ) -> Result<Vec<attenuo_audit::AuditEntry>, attenuo_audit::ChangeFailed> {
-    let mut applied = false;
+    let (mut applied, mut not_replicated) = (false, false);
     state
         .metrics
         .time_audit_append(|| {
             unit.commit_with(records, opts).map_err(|f| {
                 applied = f.applied;
+                not_replicated = f.not_replicated;
                 f.error
             })
         })
-        .map_err(|error| attenuo_audit::ChangeFailed { error, applied })
+        .map_err(|error| attenuo_audit::ChangeFailed {
+            error,
+            applied,
+            not_replicated,
+        })
 }
 
 /// The record of a server-performed event (issuance, lease renewal): an `allow` decision

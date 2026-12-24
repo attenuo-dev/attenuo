@@ -105,6 +105,11 @@ impl Bare {
         self.admin.execute_batch(sql)
     }
 
+    /// The one text `sql` answers, read outside the fence.
+    pub(crate) fn text(&self, sql: &str) -> String {
+        self.admin.with_raw_tx(|tx| tx.value_text(sql)).unwrap()
+    }
+
     /// The one `bigint` value `sql` answers, read outside the fence.
     pub(crate) fn value(&self, sql: &str) -> i64 {
         self.admin.with_raw_tx(|tx| tx.value_i64(sql)).unwrap()

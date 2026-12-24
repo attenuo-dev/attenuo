@@ -493,6 +493,7 @@ pub(crate) const POSTGRES_ONLY: &[&str] = &[
     "cluster_lease",
     "cluster_nodes",
     "cluster_in_force",
+    "cluster_in_force_entries",
     "audit_key_ceilings",
     "checkpoint_deliveries",
     "tenant_audit_heads",

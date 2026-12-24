@@ -168,6 +168,11 @@ impl Schemas {
     pub(crate) fn is_read(&self) -> bool {
         self.times == 1 && self.is_list
     }
+
+    /// Whether `schemas` is not there at all.
+    pub(crate) fn is_missing(&self) -> bool {
+        self.times == 0
+    }
 }
 
 impl Fold for &mut Schemas {

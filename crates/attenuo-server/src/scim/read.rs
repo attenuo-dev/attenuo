@@ -104,7 +104,7 @@ pub(crate) enum Problem {
     PatchNotAnObject,
     /// `schemas` does not name the user schema.
     Schemas,
-    /// `schemas` of a `PATCH` does not name the message `PatchOp`.
+    /// `schemas` of a `PATCH` is there and does not name the message `PatchOp`.
     PatchSchemas,
     /// `Operations` is not a list with at least one operation.
     Operations,
@@ -271,7 +271,10 @@ fn read_user(kind: Kind, members: &[(String, Json)], call: &mut UserCall) {
 
 /// The body of a `PATCH`: a list of operations, applied in their order.
 fn read_patch(members: &[(String, Json)], call: &mut UserCall) {
-    if !holds_schema(members, PATCH_URN) {
+    // The method says what the body is. authentik leaves `schemas` out when it renames a
+    // group, and one rule holds for both kinds of resource. Here a name that is only near `schemas`
+    // counts as not there; the operations are read the same way.
+    if all(members, "schemas").next().is_some() && !holds_schema(members, PATCH_URN) {
         call.problem(Problem::PatchSchemas);
     }
     let lists: Vec<&Json> = all(members, "operations").collect();

@@ -26,10 +26,10 @@ use attenuo_audit::postgres::{CommitFault, DeliveryKind};
 use attenuo_audit::{
     Approval, ApprovalMethod, ApprovalState, ApprovalStore, Approver, AuditError,
     AuditExportCursors, AuditLog, AuditSink, ChainOptions, ChangeUnit, ClusterStore,
-    ExportProgress, ExportSinkSpec, ExportStart, Fence, FenceScope, Holder, HopLimit, IssuedLease,
-    LeaderLease, LeaderRole, LeaseRegistry, LeaseSelector, LeaseTree, PendingRecords,
-    PostgresAudit, PostgresConfig, PostgresLeaseStore, RecordedChanges, RunLabel, RunLimits,
-    RunState,
+    ExportProgress, ExportSinkSpec, ExportStart, Fence, FenceScope, Holder, HopLimit,
+    InForceDigests, IssuedLease, LeaderLease, LeaderRole, LeaseRegistry, LeaseSelector, LeaseTree,
+    PendingRecords, PostgresAudit, PostgresConfig, PostgresLeaseStore, RecordedChanges, RunLabel,
+    RunLimits, RunState,
 };
 use attenuo_core::{Charge, LeaseId, LimitKind, Limits};
 use attenuo_token::Issuer;
@@ -557,7 +557,10 @@ fn observe(ctx: &Ctx, h: &Handles, path: Path, n: usize) -> String {
         Path::Append => String::new(),
         Path::Promotion => ctx
             .value(&format!(
-                "SELECT count(*) FROM cluster_in_force WHERE digests = '{{\"run\":{n}}}'"
+                "SELECT (SELECT count(*) FROM cluster_in_force \
+                 WHERE digests = '{{\"run\":{n}}}') \
+                 + 10 * (SELECT count(*) FROM cluster_in_force_entries \
+                 WHERE name = 'tenant:run-{n}')"
             ))
             .to_string(),
         Path::KeyCeiling => {
@@ -690,7 +693,10 @@ fn run(ctx: &Ctx, h: &Handles, path: Path, n: usize) -> (Kind, String, Option<St
                 change
                     .record_in_force(
                         epoch,
-                        &format!("{{\"run\":{n}}}"),
+                        &InForceDigests {
+                            signed: format!("{{\"run\":{n}}}"),
+                            entries: [(format!("tenant:run-{n}"), n.to_string())].into(),
+                        },
                         &ctx.signer.detached_signer(),
                     )
                     .map(drop)
