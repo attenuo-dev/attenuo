@@ -131,15 +131,12 @@ impl Fixture {
 
     /// [`Fixture::server`], reading the time from `clock`.
     fn server_on(&self, clock: Arc<dyn attenuo_core::Clock>) -> (axum::Router, Arc<AppState>) {
-        let mut base = self.config.clone();
-        base.tenancy = None;
-        let state = AppState::without_store_rules_for_tests(
-            &base,
+        let state = AppState::on_enabled_store_for_tests(
+            &self.config,
             clock,
             crate::state::Storage::Sqlite(None),
+            None,
         )
-        .unwrap()
-        .with_tenancy_for_tests(&self.config)
         .unwrap();
         let state = Arc::new(state);
         (self.router(&state), state)
@@ -200,6 +197,18 @@ fn mint_root_of(
     cnf: Option<attenuo_token::dpop::Confirmation>,
     user_issuer: &str,
 ) -> (String, LeaseId) {
+    let every_tool = CapabilitySet::from_iter([Capability::new("github", "*")]);
+    mint_root_with(state, t, cnf, user_issuer, every_tool)
+}
+
+/// [`mint_root_of`], with the capabilities `caps`.
+fn mint_root_with(
+    state: &AppState,
+    t: &TenantState,
+    cnf: Option<attenuo_token::dpop::Confirmation>,
+    user_issuer: &str,
+    caps: CapabilitySet,
+) -> (String, LeaseId) {
     let now = state.now();
     let keys = t.keys();
     let binding = crate::cert_binding::Binding::of(cnf.as_ref());
@@ -217,7 +226,7 @@ fn mint_root_of(
                 attributes: Default::default(),
             },
             AgentId::new("planner"),
-            CapabilitySet::from_iter([Capability::new("github", "*")]),
+            caps,
             None,
             now,
             &options,

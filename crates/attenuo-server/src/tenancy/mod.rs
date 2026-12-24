@@ -293,7 +293,7 @@ impl Tenancy {
     }
 
     /// Tests: `self`, with the egress rule resolving names through `resolver`.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn with_resolver_for_tests(
         mut self,
         resolver: Arc<dyn reqwest::dns::Resolve>,
