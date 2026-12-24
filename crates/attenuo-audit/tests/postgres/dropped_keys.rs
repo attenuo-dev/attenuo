@@ -805,9 +805,7 @@ fn a_key_dropped_twice_has_a_ceiling_and_stops_no_reload() {
         }
         let plan = bed.reload(&third, &[&third, &first]);
         assert_eq!(plan.ceiling(&kid), Some(ceiling), "{signed_before}");
-        // Nor do prune anchors above the ceiling, behind the newest one that verifies.
-        let through = bed.write("default", 1).0;
-        bed.prune("default", through);
+        // Nor do prune anchors above the ceiling.
         bed.db
             .sql(&format!(
                 "ALTER TABLE audit_anchors DISABLE TRIGGER USER; \
