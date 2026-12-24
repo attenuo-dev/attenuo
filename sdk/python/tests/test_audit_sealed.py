@@ -20,6 +20,7 @@ import rfc8785
 from attenuo.audit import (
     ENTRY_HASH_SEALED_VERSION,
     ENTRY_HASH_VERSION,
+    GENESIS_HASH,
     ExportError,
     ExportReport,
     entry_hash,
@@ -47,9 +48,10 @@ def lines(file: str, *replace: tuple[str, str], drop: tuple[int, ...] = ()) -> l
 
 
 def test_the_shared_files_hold_every_case() -> None:
-    assert len(CASES) > 60
-    assert len(SETS) > 6
-    assert len(RULE["cases"]) > 60
+    assert len(CASES) > 80
+    assert len(SETS) > 14
+    assert len(RULE["cases"]) > 120
+    assert sum(c["starts_the_rule"] for c in RULE["cases"]) == 12
 
 
 @pytest.mark.parametrize("case", CASES, ids=[c["name"] for c in CASES])
@@ -125,6 +127,26 @@ def test_each_clear_record_after_a_sealed_one_is_judged_as_in_rust(case: dict[st
     assert follows_a_sealed_entry(case["record"]) is case["may_follow"]
 
 
+@pytest.mark.parametrize("case", RULE["cases"], ids=[c["name"] for c in RULE["cases"]])
+def test_a_log_is_sealed_from_the_records_that_say_so_in_rust(case: dict[str, Any]) -> None:
+    """A log of the record and an ordinary clear one: the second is a break after a record of
+    encryption turned on or of a key taken into use, and after no other."""
+    plain = json.loads(lines("clear-after-sealed.jsonl")[12])["record"]
+    prev, entries = GENESIS_HASH, []
+    hashed = True
+    for seq, record in enumerate([case["record"], plain], start=1):
+        try:
+            digest = entry_hash(seq, prev, record)
+        except rfc8785.IntegerDomainError:
+            digest, hashed = "0" * 64, False
+        entries.append({"seq": seq, "prev_hash": prev, "record": record, "entry_hash": digest})
+        prev = digest
+    header = json.loads(lines("clear-after-enable.jsonl")[0]) | {"to": 2}
+    text = [json.dumps(header), *(json.dumps({"type": "entry", **e}) for e in entries)]
+    report = verify_export(text, checkpoint_public_keys=JWKS, allow_unsigned_tail=True)
+    assert report.first_bad_seq == ((2 if case["starts_the_rule"] else None) if hashed else 1)
+
+
 def test_the_entry_hash_of_a_sealed_record_is_of_version_3() -> None:
     entries = [json.loads(line) for line in lines("sealed.jsonl")[1:]]
     entries = [e for e in entries if e["type"] == "entry"]
@@ -160,6 +182,6 @@ def test_no_clear_entry_follows_a_sealed_one_of_an_earlier_file() -> None:
     report = verify_exports([archive, later], checkpoint_public_keys=JWKS, allow_unsigned_tail=True)
     assert all(f.ok for f in report.files) and not report.ok
     assert [p.reason for p in report.links] == [
-        f"an earlier file holds a sealed entry, and the later file's entry at seq {seq} is in "
-        "the clear"
+        "the log is encrypted from an earlier file on, and the later file's entry at seq "
+        f"{seq} is in the clear"
     ]

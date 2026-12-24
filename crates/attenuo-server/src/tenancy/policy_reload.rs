@@ -10,7 +10,7 @@
 //! rule; every file but the policy file must be the one the spec in force recorded
 //! (`409 tenant_files_changed` otherwise: a tenants reload puts such changes in force). Then it
 //! loads the tenant as a tenants reload does
-//! ([`crate::tenancy::Tenancy::load_for_tenant_route`]: from the `tenant.toml` it compared,
+//! ([`crate::tenancy::Tenancy::read_for_tenant_route`]: from the `tenant.toml` it compared,
 //! read once, and with a URL the egress rule refuses answered without its reason): the
 //! policy file within the tenant's `max_policy_bytes` before it is parsed, no `platform:` id
 //! in its set, the platform guard in force validated against its schema, and every section
@@ -36,7 +36,10 @@
 //! a tenants reload, a guard reload or another policy reload never crosses it. A tenant that lost
 //! its keys while the reload waited for the lock, or before its record, is answered `404
 //! tenant_unknown`: nothing goes in its chain and its policies stay. A node that no
-//! longer serves the request's term answers `503 not_leader` before anything is written. The
+//! longer serves the request's term answers `503 not_leader` before anything is written.
+//! Every read has a limit, and all of one reload's have one together
+//! ([`crate::tenancy::reads`]), so files that do not answer keep the lock from the other reloads
+//! for that long at most; the reload answers `503 tenant_files_not_read` then. The
 //! `allow` record goes in the tenant's own chain before the swap; when it cannot be written,
 //! nothing changes (`admin_action_not_audited`). On a leader on Postgres the digests in force
 //! are recorded again after the swap ([`crate::cluster_status::record_in_force_now`]).
@@ -64,8 +67,10 @@ use axum::{Extension, Json};
 use serde_json::{json, Value};
 
 use crate::error::ApiError;
+use crate::limits::TenantReload;
 use crate::operators::AdminIdentity;
 use crate::state::{AppState, PolicyBounds};
+use crate::tenancy::reads::{OneAfterAnother, TENANT_READ_LIMIT};
 use crate::tenancy::spec::RouteLoadError;
 use crate::tenancy::{Tenancy, TenantEntry};
 
@@ -155,9 +160,43 @@ pub(crate) fn relative_name(tenancy: &Tenancy, id: &TenantId, canonical: &Path) 
 /// larger than its `max_policy_bytes`; `422 policy_invalid` when the tenant does not load with
 /// it (it does not parse or validate, holds a `platform:` id, the guard in force does not
 /// validate against its schema, or another check of its files refuses it); the refusals of
-/// every reload (`503 not_leader`, `admin_action_not_audited`). Each changes nothing; the
-/// `409 tenant_files_changed` and the 422s are recorded as a `deny` in the tenant's chain.
+/// every reload (`503 not_leader`, `admin_action_not_audited`); `503 tenant_files_not_read` with
+/// `Retry-After` when the tenant's files are not read in time ([`crate::tenancy::reads`]). Each
+/// changes nothing; the `409 tenant_files_changed`, the 422s and `tenant_files_not_read` are
+/// recorded as a `deny` in the tenant's chain.
 pub(crate) async fn reload_tenant_policies(
+    state: &Arc<AppState>,
+    tenant: &str,
+    who: AdminIdentity,
+) -> Result<Value, ApiError> {
+    /// Forgets what is known of the tenant's policies unless the reload answered that it put
+    /// them in force: also when its client went away before the answer, or a read was late. A
+    /// load that still runs then forgets them itself when it refuses the tenant
+    /// ([`reload_policies`]). When it passes, they are known again: the policies did build.
+    struct Unless<'a> {
+        in_force: bool,
+        state: &'a AppState,
+        tenant: &'a str,
+    }
+    impl Drop for Unless<'_> {
+        fn drop(&mut self) {
+            if let (false, Some(t)) = (self.in_force, self.state.tenancy()) {
+                t.policy_checks.forget(self.tenant);
+            }
+        }
+    }
+    let mut forget = Unless {
+        in_force: false,
+        state,
+        tenant,
+    };
+    let answer = reload_policies(state, tenant, who).await;
+    forget.in_force = answer.is_ok();
+    answer
+}
+
+/// [`reload_tenant_policies`], which forgets what a reload checked that did not end well.
+async fn reload_policies(
     state: &Arc<AppState>,
     tenant: &str,
     who: AdminIdentity,
@@ -183,6 +222,9 @@ pub(crate) async fn reload_tenant_policies(
     // From the first read to the swap: no tenants reload, guard reload or other policy reload
     // crosses it.
     let reloading = Arc::clone(&tenancy.reload).lock_owned().await;
+    // A takeover takes this lock for its own reloads, behind those that wait for it already:
+    // the ones of the term before leave here, and do not each read files first.
+    crate::tenancy::key_reload::may_still_change(state)?;
     let now = state.now();
     let entry: TenantEntry = state
         .tenants()
@@ -217,11 +259,18 @@ pub(crate) async fn reload_tenant_policies(
             ),
         )
     };
+    // All the reads of this reload share one limit.
+    let mut reads = OneAfterAnother::start(state);
     // The bound first, before any file is read whole (`size_of`).
     let (t, i, r) = (Arc::clone(&tenancy), id.clone(), rel.clone());
-    let sized = state
-        .blocking(move |_| size_of(t.directory(), &i, &r, max))
-        .await;
+    let sized = read_in_time(state, &mut reads, &id, move || {
+        size_of(t.directory(), &i, &r, max)
+    })
+    .await;
+    let sized = match sized {
+        Ok(sized) => sized,
+        Err(late) => return Err(refused(state, &id, who, json!({ "path": rel }), late, now).await),
+    };
     let swapped = "the policy file changed while it was opened";
     match sized {
         Sized::Within => {}
@@ -238,12 +287,14 @@ pub(crate) async fn reload_tenant_policies(
     // Every file as it is now, by the path rule: all but the policy file must be the ones the
     // spec in force recorded.
     let (t, i) = (Arc::clone(&tenancy), id.clone());
-    let on_disk = state
-        .blocking(move |_| crate::tenancy::spec::file_digests(t.directory(), &i))
-        .await;
+    let on_disk = read_in_time(state, &mut reads, &id, move || {
+        crate::tenancy::spec::file_digests(t.directory(), &i)
+    })
+    .await;
     let on_disk = match on_disk {
-        Ok(files) => files,
-        Err(why) => {
+        Err(late) => return Err(refused(state, &id, who, json!({ "path": rel }), late, now).await),
+        Ok(Ok(files)) => files,
+        Ok(Err(why)) => {
             let refusal = files_changed(&tenancy, tenant, &why);
             return Err(refused(state, &id, who, json!({ "path": rel }), refusal, now).await);
         }
@@ -266,7 +317,7 @@ pub(crate) async fn reload_tenant_policies(
 
     // Load the tenant as a tenants reload does, with the guard in force, and build the engine
     // again from exactly the bytes that load digested. Its `tenant.toml` must be the one just
-    // compared with the spec in force (`load_for_tenant_route`): the load reads it once and
+    // compared with the spec in force (`read_for_tenant_route`): the load reads it once and
     // checks those bytes, so a file swapped in between is never loaded, and a URL the egress
     // rule refuses is answered without its reason.
     let tenant_file_sha256 = old
@@ -276,28 +327,41 @@ pub(crate) async fn reload_tenant_policies(
         .map(|(_, sha)| sha.clone())
         .unwrap_or_default();
     let guard = state.tenants().guard();
+    let reading_guard = guard.clone();
     let (t, i) = (Arc::clone(&tenancy), id.clone());
-    let loaded = state
-        .blocking(move |_| {
-            #[cfg(test)]
-            {
-                let hook = t
-                    .before_policy_load
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone();
-                if let Some(h) = hook {
-                    h(i.as_str());
-                }
+    let read = read_in_time(state, &mut reads, &id, move || {
+        #[cfg(test)]
+        {
+            let hook = t
+                .before_policy_load
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(h) = hook {
+                h(i.as_str());
             }
-            let spec = t
-                .load_for_tenant_route(&i, now, guard.clone(), &tenant_file_sha256)
-                .map_err(|e| match e {
-                    RouteLoadError::FilesChanged => None,
-                    RouteLoadError::Refused(why) => Some(why),
-                })?;
-            let files = crate::tenancy::spec::read_checked(t.directory(), &spec).map_err(Some)?;
-            let engine = crate::tenancy::files::with_checked(Arc::new(files), || {
+        }
+        t.read_for_tenant_route(&i, now, reading_guard, &tenant_file_sha256)
+            .map_err(|e| match e {
+                RouteLoadError::FilesChanged => None,
+                RouteLoadError::Refused(why) => Some(why),
+            })
+    })
+    .await;
+    let read = match read {
+        Ok(read) => read,
+        Err(late) => return Err(refused(state, &id, who, json!({ "path": rel }), late, now).await),
+    };
+    // From the bytes that read gave, with no limit: the time a policy set takes to validate is
+    // no file's.
+    let (t, i) = (Arc::clone(&tenancy), id.clone());
+    let loaded = crate::tenancy::reads::run_check(state, id.as_str().to_owned(), move || {
+        let load = || {
+            let loaded = read?
+                .check(&t.load_context(now, guard.clone()))
+                .map_err(Some)?;
+            let spec = loaded.spec;
+            let engine = crate::tenancy::files::with_checked(loaded.files, || {
                 let c = crate::tenancy::runtime::tenant_config(t.platform(), &spec)?;
                 let bounds = PolicyBounds {
                     max_bytes: Some(spec.caps.max_policy_bytes),
@@ -308,8 +372,11 @@ pub(crate) async fn reload_tenant_policies(
             })
             .map_err(|e| Some(format!("tenant `{i}`: {e:#}")))?;
             Ok::<_, Option<String>>((spec, engine))
-        })
-        .await;
+        };
+        // Here, where the load ends: it goes on when nobody waits for the answer any more.
+        load().inspect_err(|_| t.policy_checks.forget(i.as_str()))
+    })
+    .await;
     let (spec, engine) = match loaded {
         Ok(ok) => ok,
         // `tenant.toml` is not the one compared above: say only that.
@@ -326,9 +393,16 @@ pub(crate) async fn reload_tenant_policies(
             // read from files swapped in meanwhile is the answer to a question the reload did
             // not ask.
             let (t, i) = (Arc::clone(&tenancy), id.clone());
-            let now_on_disk = state
-                .blocking(move |_| crate::tenancy::spec::file_digests(t.directory(), &i))
-                .await;
+            let now_on_disk = read_in_time(state, &mut reads, &id, move || {
+                crate::tenancy::spec::file_digests(t.directory(), &i)
+            })
+            .await;
+            let now_on_disk = match now_on_disk {
+                Ok(read) => read,
+                Err(late) => {
+                    return Err(refused(state, &id, who, json!({ "path": rel }), late, now).await)
+                }
+            };
             if now_on_disk.map_or(true, |files| others_of(&files) != others_of(&old.files)) {
                 let refusal = files_changed(
                     &tenancy,
@@ -340,13 +414,15 @@ pub(crate) async fn reload_tenant_policies(
             // A file that grew past the bound since the check above is refused for its size,
             // not as invalid: the same bounded read says which.
             let (t, i, r) = (Arc::clone(&tenancy), id.clone(), rel.clone());
-            let sized = state
-                .blocking(move |_| size_of(t.directory(), &i, &r, max))
-                .await;
+            let sized = read_in_time(state, &mut reads, &id, move || {
+                size_of(t.directory(), &i, &r, max)
+            })
+            .await;
             let refusal = match sized {
-                Sized::Above(len) => too_large(len),
-                Sized::Changed => files_changed(&tenancy, tenant, swapped),
-                Sized::Within => ApiError::new(
+                Err(late) => late,
+                Ok(Sized::Above(len)) => too_large(len),
+                Ok(Sized::Changed) => files_changed(&tenancy, tenant, swapped),
+                Ok(Sized::Within) => ApiError::new(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "policy_invalid",
                     format!(
@@ -448,6 +524,37 @@ pub(crate) async fn reload_tenant_policies(
     }))
 }
 
+/// Run `read`, the next of `reads`, a read of the files of the tenant `id`, on the blocking pool
+/// within its limit and the one of them all ([`crate::tenancy::reads`]): the reload holds the
+/// tenants reload's lock, which every other reload of tenants waits for.
+///
+/// # Errors
+///
+/// `503 tenant_files_not_read` when it is late, with `Retry-After`: the time one read may take.
+async fn read_in_time<T: Send + 'static>(
+    state: &Arc<AppState>,
+    reads: &mut OneAfterAnother,
+    id: &TenantId,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ApiError> {
+    let what = crate::reload_reads::of_tenant(id.as_str());
+    let read = reads.one(state, &what, move |_| read()).await;
+    read.map_err(|late| {
+        tracing::warn!(
+            tenant = %id,
+            reason = %late,
+            "a tenant's policy reload did not get its files in time: what is in force stays"
+        );
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+            format!("tenant `{id}`: its files were not read: {late}; {UNCHANGED}"),
+        )
+        .with_description("tenant_files_not_read")
+        .with_retry_after(TENANT_READ_LIMIT.as_secs())
+    })
+}
+
 /// `404 tenant_unknown` for a tenant that has no keys now (held, disabled or removed), the
 /// answer its routes give then: nothing goes in its chain.
 fn held(tenant: &str) -> ApiError {
@@ -509,16 +616,20 @@ async fn refused(
 /// tenancy on; ADR-0039 sections 4 and 5): [`reload_tenant_policies`] for the tenant of the
 /// request's context, which the dispatch of the tenant routes resolved from the path. The
 /// credential's scope was checked for that tenant before this runs: the tenant's own admins,
-/// or a platform admin with a live grant of `POST /admin/tenants/{tenant}/access`.
+/// or a platform admin with a live grant of `POST /admin/tenants/{tenant}/access`. It counts
+/// against `[limits] tenant_reloads_per_minute` before the reload waits for its lock: the
+/// admin API and the console both mount this handler.
 ///
 /// # Errors
 ///
-/// As [`reload_tenant_policies`].
+/// As [`crate::limits::Limits::admit_reload`] (not recorded) and [`reload_tenant_policies`].
 pub(crate) async fn reload_own_policies(
     State(state): State<Arc<AppState>>,
     tenant: crate::tenant::TenantCtx,
     Extension(who): Extension<AdminIdentity>,
 ) -> Result<Json<Value>, ApiError> {
+    let (reload, now) = (TenantReload::Policies, std::time::Instant::now());
+    state.limits.admit_reload(tenant.id(), reload, now)?;
     reload_tenant_policies(&state, tenant.name(), who)
         .await
         .map(Json)

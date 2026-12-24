@@ -38,11 +38,12 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use super::core::{Backend, Link, Signer, Words, LOG_TARGET};
-use super::limiter::{Limiter, SystemTime};
+use super::limiter::Limiter;
 use super::limits;
 use super::pins::{self, pin, Listing, PinRefusal, Pinned, Wanted};
 use crate::config::{VaultKeyVersion, VaultSignerSection};
 use crate::metrics::Metrics;
+use crate::tenancy::key_reload::KEY_READ_DEADLINE;
 
 /// [`attenuo_token::ExternalSigner::backend`] of this signer.
 pub(super) const BACKEND: &str = "vault";
@@ -264,7 +265,15 @@ impl std::fmt::Debug for VaultSigner {
 
 /// Build the signer of `c`: check it, read the token (`env` gives the environment), build the
 /// HTTP client (with `ca_pem_path` as its only roots when set), and read the key's versions
-/// from Vault. Nothing is signed yet; [`attenuo_token::Issuer::self_test`] does that.
+/// from Vault. Nothing is signed yet; [`attenuo_token::Issuer::self_test`] does that, and
+/// [`Signer::connected`] says that it did.
+///
+/// Every request for a signature takes a slot of `limiter`, the one of the server's connection
+/// to Vault, as a share of `tenant` (`default`, `platform` or a tenant's name). The limiter's
+/// rate is the one in force for the server, whatever `c` sets. Until [`Signer::connected`] the
+/// signer waits for its slots as long as the read of a tenant's key may take
+/// ([`KEY_READ_DEADLINE`], from the beginning of this call): a reload that reads many of them
+/// under a low limit then gets to as many as the time allows.
 ///
 /// # Errors
 ///
@@ -274,10 +283,13 @@ impl std::fmt::Debug for VaultSigner {
 /// the version asked for. The messages never hold the token or the value of `token_env`.
 pub(crate) fn connect(
     c: &VaultSignerSection,
+    tenant: &str,
+    limiter: &Arc<Limiter>,
     env: &dyn Fn(&str) -> Option<OsString>,
     metrics: Option<Arc<Metrics>>,
 ) -> anyhow::Result<VaultSigner> {
     check(c)?;
+    let share = limiter.share(tenant).connecting(KEY_READ_DEADLINE);
     let (source, token) = read_token(c, env)?;
     let roots = match &c.ca_pem_path {
         Some(path) => Some(
@@ -316,13 +328,7 @@ pub(crate) fn connect(
         .read_listing(wanted(c))
         .map_err(|e| anyhow::anyhow!("[issuer.vault] reading the key {label}: {e}"))?;
     let keys = pinned_versions(c, &label, versions)?;
-    // A limiter of this connection alone. Two keys of one Vault do not share it, which is why
-    // the config refuses the limit where a server signs with more than one Vault key
-    // ([`crate::config::check_signature_limit`]).
-    let share = c
-        .max_signatures_per_second
-        .map(|rate| Limiter::new(rate, Arc::new(SystemTime)).share(&label));
-    Ok(Signer::new(link, keys, label, share))
+    Ok(Signer::new(link, keys, label, Some(share)))
 }
 
 /// The version `key_version` asks for.

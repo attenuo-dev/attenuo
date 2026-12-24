@@ -67,6 +67,8 @@ use tower::ServiceExt as _;
 
 use crate::error::ApiError;
 use crate::state::AppState;
+use crate::tenancy::keys::TenantKeys;
+use crate::tenancy::spec::TenantSpec;
 use crate::tenant::{RoutedTenant, TenantState};
 
 /// The catch-all routes of the prefix, as [`routes`] mounts them: they serve nothing
@@ -320,6 +322,52 @@ pub(crate) async fn resolve(state: &Arc<AppState>, id: &TenantId) -> Option<Arc<
     None
 }
 
+/// Build the state of the tenant of `spec`: its files read within the limit of a tenant's read
+/// ([`crate::tenancy::reads`]), then the state built from them. Files that are late
+/// fail the build, so no request waits for them longer. The outer error is a panic.
+async fn build(
+    app: &Arc<AppState>,
+    spec: &Arc<TenantSpec>,
+    keys: &Arc<TenantKeys>,
+) -> std::thread::Result<anyhow::Result<Arc<TenantState>>> {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    #[cfg(test)]
+    {
+        let tenant = spec.id.clone();
+        let hook = move |a: &AppState| {
+            a.tenants()
+                .builds
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            a.tenants().run_build_hook(tenant.as_str());
+        };
+        app.blocking(move |a| catch_unwind(AssertUnwindSafe(|| hook(a))))
+            .await?;
+    }
+    let s = Arc::clone(spec);
+    let what = crate::reload_reads::for_routes(spec.id.as_str(), app.tenants().others().scanned_at);
+    let read = crate::tenancy::reads::one(app, &what, move |a| {
+        catch_unwind(AssertUnwindSafe(|| crate::tenancy::runtime::read(a, &s)))
+    });
+    let files = match read.await {
+        Ok(read) => match read? {
+            Ok(files) => files,
+            Err(e) => return Ok(Err(e)),
+        },
+        Err(late) => return Ok(Err(anyhow::anyhow!("reading its files: {late}"))),
+    };
+    let (s, k) = (Arc::clone(spec), Arc::clone(keys));
+    let weak = Arc::downgrade(app);
+    app.blocking(move |a| {
+        catch_unwind(AssertUnwindSafe(|| {
+            let built = Arc::new(crate::tenancy::runtime::build(a, &s, &k, files)?);
+            // Its MCP proxy, before anyone can reach the state.
+            crate::tenancy::proxy::mount(weak, a, &built, &s)?;
+            Ok(built)
+        }))
+    })
+    .await
+}
+
 /// One try of [`resolve`].
 async fn resolve_once(state: &Arc<AppState>, id: &TenantId) -> Option<Arc<TenantState>> {
     let registry = state.tenants();
@@ -345,28 +393,7 @@ async fn resolve_once(state: &Arc<AppState>, id: &TenantId) -> Option<Arc<Tenant
     let task = tokio::spawn(tracing::Instrument::instrument(
         crate::cluster::scoped(scope, async move {
             let _building = building;
-            let (s, k) = (Arc::clone(&spec), Arc::clone(&keys));
-            let tenant = name.clone();
-            let weak = Arc::downgrade(&app);
-            let built = app
-                .blocking(move |a| {
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        #[cfg(test)]
-                        {
-                            a.tenants()
-                                .builds
-                                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                            a.tenants().run_build_hook(tenant.as_str());
-                        }
-                        let _ = &tenant;
-                        let built = Arc::new(crate::tenancy::runtime::build(a, &s, &k)?);
-                        // Its MCP proxy, before anyone can reach the state.
-                        crate::tenancy::proxy::mount(weak, a, &built, &s)?;
-                        Ok::<_, anyhow::Error>(built)
-                    }))
-                })
-                .await;
-            let built = match built {
+            let built = match build(&app, &spec, &keys).await {
                 Ok(Ok(t)) => Ok(t),
                 Ok(Err(e)) => {
                     app.metrics.tenant_build_failed();

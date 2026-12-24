@@ -2703,13 +2703,22 @@ impl ClientSets {
     /// ([`crate::client_spiffe_endpoint::Endpoint::set_aside_stale_state`]): called when the
     /// lists go in force, at start and by [`ClientSets::inherit_bundles`].
     pub(crate) fn set_aside_stale_states(&self) {
-        for c in self.agents.iter().chain(self.peps.iter()) {
-            if let Some(s) = &c.spiffe {
-                if let Some(ep) = &s.source.inner.endpoint {
-                    ep.set_aside_stale_state(&s.source.inner.key, &s.source.inner.trust_domain);
-                }
-            }
+        for source in self.stale_states() {
+            source.set_aside_stale_state();
         }
+    }
+
+    /// The sources of these lists whose state file was found stale at load and is not set aside
+    /// yet: what [`set_aside_stale_states`](Self::set_aside_stale_states) sets aside, for a
+    /// caller that gives it a time limit.
+    pub(crate) fn stale_states(&self) -> Vec<crate::client_spiffe::BundleSource> {
+        self.agents
+            .iter()
+            .chain(self.peps.iter())
+            .filter_map(|c| Some(&c.spiffe.as_ref()?.source))
+            .filter(|s| s.inner.endpoint.as_ref().is_some_and(|e| e.is_stale()))
+            .cloned()
+            .collect()
     }
 
     /// The CRLs of every entry of both lists.

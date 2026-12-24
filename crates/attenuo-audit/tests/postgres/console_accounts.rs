@@ -100,6 +100,7 @@ fn ann(store: &PostgresLeaseStore) -> (ConsoleAccount, String) {
         user_name: Some("ann@corp.example".into()),
         active: true,
         refused: false,
+        seen_last_change: None,
     };
     let made = store
         .console_create_account(ISSUER, &new, &BOUNDS, NOW)
@@ -457,6 +458,54 @@ fn a_rename_waits_for_a_revocation_of_everyone_and_keeps_the_mark() {
     let now = store.console_group(ISSUER, &group).unwrap().unwrap().group;
     assert_eq!(now.display_name, "operators");
     assert!(now.incomplete, "the mark is lost");
+}
+
+/// Every call for accounts and groups is planned for the values it is made with. A plan that
+/// Postgres keeps for all values compares every row with every item of a list, which takes seconds
+/// for a list as long as the largest table of accounts. The rows check the setting themselves: a
+/// trigger looks at the writes, and a view in the place of the memberships at the reads.
+#[test]
+fn a_call_with_a_list_is_planned_for_that_list() {
+    let Some(base) = base("a_call_with_a_list_is_planned_for_that_list") else {
+        return;
+    };
+    let schema = Schema::new(base);
+    let store = &schema.admin;
+    let (_, group) = ann(store);
+    store
+        .execute_batch(
+            "CREATE FUNCTION test_planned() RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$ BEGIN \
+             IF pg_catalog.current_setting('plan_cache_mode') <> 'force_custom_plan' THEN \
+             RAISE EXCEPTION 'a kept plan may be used'; END IF; RETURN true; END $$; \
+             CREATE FUNCTION test_plan() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             PERFORM test_planned(); RETURN NULL; END $$; \
+             CREATE TRIGGER test_plan AFTER UPDATE ON console_accounts \
+             FOR EACH STATEMENT EXECUTE FUNCTION test_plan(); \
+             CREATE TRIGGER test_plan AFTER DELETE ON console_group_members \
+             FOR EACH STATEMENT EXECUTE FUNCTION test_plan();",
+        )
+        .unwrap();
+    let nobody = GroupChange {
+        ops: vec![MemberOp::Set {
+            ids: Vec::new(),
+            whole: true,
+        }],
+        ..GroupChange::default()
+    };
+    let done = store
+        .console_change_group(ISSUER, &group, &nobody, &BOUNDS, NOW)
+        .unwrap()
+        .unwrap();
+    assert!(done.members_changed);
+    store
+        .execute_batch(
+            "ALTER TABLE console_group_members RENAME TO away; \
+             CREATE VIEW console_group_members AS SELECT * FROM away WHERE test_planned(); \
+             INSERT INTO away SELECT g.id, a.id FROM console_groups g, console_accounts a;",
+        )
+        .unwrap();
+    let read = store.console_group(ISSUER, &group).unwrap().unwrap();
+    assert_eq!(read.members.len(), 1);
 }
 
 /// Migration 22 from version 21: the sign-ins and sessions stay, the new columns say nothing

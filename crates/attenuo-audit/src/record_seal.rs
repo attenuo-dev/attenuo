@@ -247,9 +247,9 @@ pub(crate) fn key_record_agrees<'a>(
     others.all(|other| other.key_id != record.key_id || other == record)
 }
 
-/// Whether `record` is a key record, member for member.
+/// Whether `record` is the record of a key taken into use, member for member.
 pub(crate) fn is_key_record(record: &DecisionRecord) -> bool {
-    record.encryption.is_some() && clear_after_sealed(record)
+    KEY_RECORD_TOOLS.contains(&record.tool.as_str()) && clear_after_sealed(record)
 }
 
 /// Refuse a tool that no key record has.

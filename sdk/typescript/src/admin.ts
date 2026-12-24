@@ -266,6 +266,14 @@ export interface KeysReload {
   warnings: string[];
   /** The id of the `admin.keys.reload` audit record, undefined when it was not written. */
   auditId: string | undefined;
+  /**
+   * The `max_signatures_per_second` of `[issuer.vault]` or `[issuer.gcp_kms]` now in force, when
+   * the reload changed it; undefined for no limit. Both limits are undefined when it did not
+   * change, and from a server that does not send them.
+   */
+  maxSignaturesPerSecond?: number | undefined;
+  /** The limit in force before, when the reload changed it; undefined for no limit. */
+  previousMaxSignaturesPerSecond?: number | undefined;
 }
 
 /** Overrides of `keysReload`'s refusals; each is sent only when true. */
@@ -1496,6 +1504,8 @@ export class AdminClient {
       restartNeeded: names(b.restart_needed),
       warnings: names(b.warnings),
       auditId: optString(b.audit_id),
+      maxSignaturesPerSecond: optNumber(b.max_signatures_per_second),
+      previousMaxSignaturesPerSecond: optNumber(b.previous_max_signatures_per_second),
     };
   }
 

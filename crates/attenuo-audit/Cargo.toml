@@ -47,6 +47,8 @@ zeroize = { workspace = true }
 subtle = { workspace = true }
 # A fresh id for the record of a single-writer acknowledgement (`sqlite/latch_marker.rs`).
 uuid = { workspace = true }
+# The form in which two user names are compared (`console_accounts::name_key`).
+unicode-normalization = { workspace = true }
 # The `postgres` feature only.
 tokio-postgres = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }

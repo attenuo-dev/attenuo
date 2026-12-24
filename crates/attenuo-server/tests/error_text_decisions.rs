@@ -150,6 +150,20 @@ const ALLOWED: &[(&str, &str, &str)] = &[
      parse error itself decides nothing",
     ),
     (
+        "attenuo-server/src/config.rs",
+        "message",
+        "which table the text about a config file names as its place, no refusal and no answer's \
+     status: the error of the `toml` crate has no kind, only words, and it points at the header \
+     of the table that misses a key",
+    ),
+    (
+        "attenuo-server/src/scim/accounts.rs",
+        "e.stable_code()",
+        "the stable error code of an `ApiError` (`audit_outcome_unknown`, set where the store's \
+     typed error is mapped, never a store's or library's message): after a first record whose \
+     fate nobody knows, a second one says that the change was not made",
+    ),
+    (
         "attenuo-server/src/takeover.rs",
         "e.stable_code()",
         "the stable error code of an `ApiError` (one of `ERROR_CODES`, set by the reload route, \

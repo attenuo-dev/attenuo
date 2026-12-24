@@ -98,6 +98,7 @@ private_key_pem_path = "data/issuer.pem"
 # timeout_ms = 1000                        # timeout_ms x max_attempts + pauses <= 2500 ms
 # max_attempts = 2
 # # max_signatures_per_second = 50         # at least 5; a fifth is kept for the audit log; default none
+#                                          # one limit for the whole server, tenants included
 
 # Hold the signing key in Google Cloud KMS instead (ADR-0041). Google keeps Ed25519 keys in
 # software, not in an HSM. Remove private_key_pem_path and [issuer.vault]: one source only.
@@ -661,6 +662,10 @@ token_unauthenticated_requests_per_minute = 1200
 admin_failed_auth_per_minute = 60
 mcp_requests_per_minute = 0
 authzen_search_requests_per_minute = 0
+# The reloads a tenant's own admins send (POST /t/{tenant}/admin/keys/reload and
+# /t/{tenant}/admin/policies/reload) per minute, per tenant, this many of each; only with
+# tenancy on. Over: 429 with Retry-After. 0 turns it off.
+tenant_reloads_per_minute = 10
 # Callers each rate limit tracks; when all are inside their minute a new one is refused.
 rate_limit_max_keys = 10000
 
@@ -718,3 +723,29 @@ enabled = false
 # [admin_ui.tls]
 # cert_pem_path = "/etc/attenuo/console.crt"
 # key_pem_path = "/etc/attenuo/console.key"
+# Sign in to the console through an OpenID Connect provider (experimental).
+# [admin_ui.oidc]
+# issuer = "https://login.example.com"
+# client_id = "attenuo-console"
+# client_secret_file = "/etc/attenuo/console-client-secret"
+# redirect_uri = "https://console.example.com/admin/ui/callback"
+# scopes = ["openid", "profile", "groups"]
+# [[admin_ui.oidc.roles]]
+# claim = "groups"
+# value = "attenuo-admins"
+# role = "admin"
+# Let that provider end a person's access over SCIM 2.0 (experimental). It calls a listener of its
+# own, and it can never give a role. Off loopback the listener needs [admin_ui.scim.tls], or a
+# proxy in front of it that ends TLS (tls_proxy = true).
+# [admin_ui.scim]
+# listen = "127.0.0.1:9104"
+# name = "corp-idp"
+# join_claim = "sub"             # the ID token claim that holds the provider's externalId
+# unknown_accounts = "refuse"    # or "allow", for the time of the first sync
+# max_accounts = 5000
+# max_groups = 500
+# max_members = 20000
+# requests_per_minute = 600
+# [[admin_ui.scim.tokens]]       # one, or two while a token is changed
+# token_sha256 = "<64 hex characters>"   # printf %s "$TOKEN" | sha256sum
+# expires_at = "2027-06-30T00:00:00Z"    # may be left out

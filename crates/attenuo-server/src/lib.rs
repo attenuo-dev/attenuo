@@ -39,8 +39,10 @@
 //! | `POST /admin/operators/reload` | admin | re-read `[[admin.operators]]` from the config file and swap them in ([`routes::admin::reload_operators`]) |
 //! | `POST /admin/agents/reload` | admin | re-read `[[agents]]` and `[[peps]]` from the config file, check them as startup does and swap both in at once; tokens already issued are not revoked ([`routes::admin::reload_agents`]) |
 //! | `POST /admin/keys/reload` | admin | re-read the `[issuer]` key files named in the config file and swap in the new signing key and verifying keys at once; refuses to drop the current key or a key that signed the audit log unless asked ([`routes::keys::reload_keys`]) |
-//! | `POST /admin/tls/reload` | admin | re-read the `[server.tls]` and `[admin_ui.tls]` certificate and key files (the paths read at startup) and put them in force for new connections, all or none; open connections keep the old ones; refuses files that startup would refuse, and an expired or not yet valid certificate ([`routes::tls_reload::reload_tls`]) |
+//! | `POST /admin/tls/reload` | admin | re-read the `[server.tls]`, `[admin_ui.tls]` and `[admin_ui.scim.tls]` certificate and key files (the paths read at startup) and put them in force for new connections, all or none; open connections keep the old ones; refuses files that startup would refuse, and an expired or not yet valid certificate ([`routes::tls_reload::reload_tls`]) |
 //! | `GET /admin/cluster` | admin (role `admin`) | this node's role, the digests of its files and of what it enforces, the lease, the clock gap, the digests in force, each node's report and the stored key ceilings; read-only, served on a standby too, not on the console listener ([`cluster_status::cluster_status`]) |
+//! | `GET /admin/console/accounts` | admin (role `admin`) | the console accounts of the identity provider, deleted ones too, with their groups and the digest that finds each person's records; 404 without `[admin_ui.scim]` (`scim::admin`) |
+//! | `GET /admin/console/groups` | admin (role `admin`) | the groups of those accounts, with the number of members, the mark `incomplete` and the digest that finds each group's records; 404 without `[admin_ui.scim]` (`scim::admin`) |
 //! | `GET /admin/policies` | admin | the policy set in force: ids, text, file digest, load time ([`routes::policies`]) |
 //! | `GET /admin/policies/check` | admin | lint the policy file on disk against the running schema; swaps nothing |
 //! | `POST /admin/policies/evaluate` | admin | dry run: what the loaded policies say about one call, optionally with a stated run-limit state (`budget`); no lease check, no charge, no audit |
@@ -68,6 +70,11 @@
 //! listener, which the server accepts off loopback only with `[admin] serve_on_main_listener =
 //! true` (S-1). `/healthz`, `/readyz` and everything else stay on the main listener.
 //!
+//! **Identity provider's listener.** With `[admin_ui.scim]` a listener of its own on
+//! `[admin_ui.scim] listen` serves `/scim/v2/*` to the console's identity provider, behind the
+//! provider's own bearer token (the `scim` module, ADR-0045). It serves nothing else, and no other
+//! listener serves those paths. Experimental.
+//!
 //! **Forwarding listener.** With `[server.forwarded_client_cert]` a listener of its own serves
 //! the main router to the reverse proxies in `trusted_peers`, which forward the client's TLS
 //! certificate in the RFC 9440 `Client-Cert` headers (the `forwarded` module). The `/admin/*` routes
@@ -82,6 +89,10 @@
     clippy::cast_sign_loss,
     clippy::cast_possible_wrap
 )]
+
+// The integration tests' fakes name the crate so, and the crate's own tests use them too.
+#[cfg(test)]
+extern crate self as attenuo_server;
 
 pub(crate) mod actor;
 // Used by the integration tests.
@@ -154,6 +165,8 @@ pub mod rollback;
 pub mod routes;
 // Each tenant's share of `[proxy] max_sessions` (ADR-0039 section 8).
 pub(crate) mod session_shares;
+// The listener that the console's identity provider calls (ADR-0045).
+pub(crate) mod scim;
 // Used by the integration tests.
 pub mod sink;
 pub(crate) mod state;
@@ -173,7 +186,8 @@ pub mod user_exchange;
 /// certificate check (`client_pki`) for `client_pki_der`, the CRL file reads (`client_crl`)
 /// for `client_crl_der`, the RFC 9440 header reads (`forwarded`) for
 /// `forwarded_client_cert`, the `x5c` reads of a client's JWK Set (`client_x5c`) for
-/// `client_x5c`, and the SPIFFE bundle reads (`client_spiffe`) for `client_spiffe_bundle`.
+/// `client_x5c`, the SPIFFE bundle reads (`client_spiffe`) for `client_spiffe_bundle`, and the
+/// bodies and filters of the identity provider's listener (`scim`) for `scim_body`.
 /// **Not a public API**: behind the
 /// `fuzzing` feature, which only `fuzz/Cargo.toml` enables, hidden from the docs, and free to
 /// change or go with any release.
@@ -299,6 +313,92 @@ pub mod fuzzing {
         }
         crate::forwarded::parse(&headers, &crate::client_pki::SharedStates::new())
             .map(|c| c.is_some())
+    }
+
+    /// Which call to `/scim/v2/Users` or `/scim/v2/Groups` a body belongs to
+    /// (`scim::read::Kind`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ScimCall {
+        /// `POST`.
+        Create,
+        /// `PUT`.
+        Replace,
+        /// `PATCH`.
+        Patch,
+    }
+
+    /// What `scim::read::read` makes of a body, and what the store then gets of it.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ScimBody {
+        /// `externalId`, when the body has one that can be read.
+        pub external_id: Option<String>,
+        /// `userName`, when the body has one that can be read.
+        pub user_name: Option<String>,
+        /// Every value of `active` that can be read.
+        pub active: Vec<bool>,
+        /// Whether something in the body is refused.
+        pub refused: bool,
+        /// `NewAccount::active`, if the body makes an account.
+        pub new_active: bool,
+        /// `AccountUpdate::active`, if the body changes one.
+        pub update_active: Vec<bool>,
+    }
+
+    fn scim_kind(call: ScimCall) -> crate::scim::read::Kind {
+        use crate::scim::read::Kind;
+        match call {
+            ScimCall::Create => Kind::Create,
+            ScimCall::Replace => Kind::Replace,
+            ScimCall::Patch => Kind::Patch,
+        }
+    }
+
+    /// `scim::read::read`.
+    pub fn scim_body(call: ScimCall, body: &[u8]) -> ScimBody {
+        use crate::scim::read::{read, Kind};
+        let kind = scim_kind(call);
+        let read = read(kind, body);
+        let update = read.to_update(kind == Kind::Patch);
+        ScimBody {
+            new_active: read.to_new().active,
+            update_active: update.active,
+            refused: update.refused,
+            external_id: read.external_id,
+            user_name: read.user_name,
+            active: read.active,
+        }
+    }
+
+    /// `scim::alike::assert_alike`: panics when the reader of these bodies and `serde_json` do not
+    /// read `body` alike.
+    pub fn scim_json_is_read_alike(body: &[u8]) {
+        crate::scim::alike::assert_alike(body);
+    }
+
+    /// `scim::group_read::read` with the caps as they are without a setting: what the store gets of
+    /// the body as a change of a group, and whether the call can take someone out of it.
+    pub fn scim_group_body(call: ScimCall, body: &[u8]) -> (attenuo_audit::GroupChange, bool) {
+        let read = crate::scim::group_read::read(scim_kind(call), body, 25_000);
+        let takes_away = read.takes_away();
+        (read.into_change(call == ScimCall::Patch), takes_away)
+    }
+
+    /// `scim::filter::read_group`, as [`scim_filter`].
+    pub fn scim_group_filter(text: &str) -> Option<(&'static str, String)> {
+        use crate::scim::filter::{read_group, GroupFilter};
+        read_group(text).map(|filter| match filter {
+            GroupFilter::DisplayName(name) => ("displayName", name),
+            GroupFilter::ExternalId(id) => ("externalId", id),
+        })
+    }
+
+    /// `scim::filter::read`: the attribute and the value of a filter that is served.
+    pub fn scim_filter(text: &str) -> Option<(&'static str, String)> {
+        use crate::scim::filter::{read, Filter};
+        read(text).map(|filter| match filter {
+            Filter::UserName(name) => ("userName", name),
+            Filter::ExternalId(id) => ("externalId", id),
+        })
     }
 
     /// `clientauth::parse_client_jwks` with `tls_client_cert_from_jwks` (and so
@@ -828,6 +928,8 @@ fn admin_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
             "/admin/console/sessions/revoke",
             post(console_oidc::revoke_sessions),
         )
+        .route("/admin/console/accounts", get(scim::admin::list_accounts))
+        .route("/admin/console/groups", get(scim::admin::list_groups))
         .route("/admin/approvals", get(approvals::admin_list))
         .route(
             "/admin/approvals/{id}",
@@ -1374,7 +1476,8 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
 /// stop. This is [`serve`] without the binding of `[server] listen` and the signal handling,
 /// for an embedder that runs the server in its own process and stops it itself. With
 /// `[server.tls]`, `listener` speaks TLS with the certificate and key `state` read at
-/// startup; with `[admin_ui.tls]`, so does the console listener with its own. The other
+/// startup; with `[admin_ui.tls]`, so does the console listener with its own, and with
+/// `[admin_ui.scim.tls]` the identity provider's. The other
 /// listeners always speak plain HTTP. With
 /// `[server.forwarded_client_cert]`, `app` is served on that listener too, to its trusted
 /// peers only (the `forwarded` module); it should be the router [`build`] made over `state`, whose
@@ -1389,7 +1492,7 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
 ///
 /// # Errors
 ///
-/// When the metrics, admin, admin UI or forwarding listener cannot be bound (nothing has
+/// When the metrics, admin, admin UI, identity provider's or forwarding listener cannot be bound (nothing has
 /// started then), or when serving fails with an I/O error. A failed final WAL checkpoint is
 /// logged, not returned.
 pub async fn run(
@@ -1439,6 +1542,18 @@ pub async fn run(
             Some((l, f.peers.clone()))
         }
         None => None,
+    };
+    let scim_listener = match (&config.admin_ui.scim, state.console_scim()) {
+        (Some(section), Some(_)) => {
+            let l = tokio::net::TcpListener::bind(section.listen).await?;
+            tracing::info!(
+                addr = %l.local_addr()?,
+                tls = state.scim_tls.is_some(),
+                "identity provider's listener for the accounts of the console (/scim/v2/*)"
+            );
+            Some(l)
+        }
+        _ => None,
     };
     let console_listener = if config.admin_ui.enabled {
         let l = tokio::net::TcpListener::bind(config.admin_ui.listen).await?;
@@ -1554,6 +1669,22 @@ pub async fn run(
             header_read_timeout,
         );
         tasks.push(("admin console listener", tokio::spawn(until)));
+    }
+    if let Some(l) = scim_listener {
+        // `[admin_ui.scim.tls]`, as the console listener with its own.
+        let transport = match state.scim_tls.clone() {
+            Some(tls) => listen::Transport::Tls(tls, state.metrics.clone()),
+            None => Plain,
+        };
+        let until = serve_and_release(
+            l,
+            scim::router(state.clone()),
+            transport,
+            stopped(),
+            DRAIN_TIMEOUT,
+            header_read_timeout,
+        );
+        tasks.push(("identity provider's listener", tokio::spawn(until)));
     }
     if let Some((l, peers)) = forwarding_listener {
         // The main router itself: one set of routes, proxy sessions and limits for both
@@ -1891,7 +2022,7 @@ mod shutdown_tests {
     /// could get the port just released, and the request meant for this server would reach
     /// that one. So the port comes from below the ephemeral range, and a counter keeps two
     /// calls in this process apart.
-    fn free_port() -> std::net::SocketAddr {
+    pub(crate) fn free_port() -> std::net::SocketAddr {
         use std::sync::atomic::{AtomicU16, Ordering};
         const FIRST: u16 = 20_000;
         const COUNT: u16 = 12_000;

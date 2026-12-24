@@ -1188,7 +1188,7 @@ async fn a_proxy_mounted_after_its_tenant_was_disabled_is_refused() {
     let id = attenuo_core::TenantId::parse("alpha").unwrap();
     let (spec, keys) = state.tenants().routable(&id).expect("alpha has routes");
     let built = state
-        .blocking(move |app| crate::tenancy::runtime::build(app, &spec, &keys))
+        .blocking(move |app| crate::tenancy::runtime::read_and_build(app, &spec, &keys))
         .await
         .map(Arc::new)
         .unwrap();
@@ -1846,7 +1846,7 @@ async fn a_new_state_in_the_registry_takes_the_old_proxy_out_of_force() {
     let (s, k) = (Arc::clone(&spec), Arc::clone(&keys));
     let second = state
         .blocking(move |app| {
-            let built = Arc::new(crate::tenancy::runtime::build(app, &s, &k)?);
+            let built = Arc::new(crate::tenancy::runtime::read_and_build(app, &s, &k)?);
             crate::tenancy::proxy::mount(weak, app, &built, &s)?;
             Ok::<_, anyhow::Error>(built)
         })
@@ -2929,6 +2929,10 @@ async fn whether_the_shares_fit_depends_on_the_platform_only() {
         );
         assert_eq!(served_names(&state), served);
         assert_eq!(state.session_shares.share_size("delta"), None);
+        // Its files load, and still nothing is known of its policies.
+        let known = state.tenancy().unwrap().policy_checks.names();
+        assert!(!known.contains(&"delta".to_owned()), "{known:?}");
+        assert!(known.contains(&"gamma".to_owned()), "{known:?}");
     }
     // While it is there, a restart is refused, naming the key.
     drop((app, state));

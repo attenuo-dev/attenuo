@@ -817,7 +817,7 @@ async fn a_build_with_a_broker_not_bound_to_the_tenant_is_refused() {
         let (spec, keys) = bed.state.tenants().routable(&id).unwrap();
         let build = move |app: &AppState| {
             crate::idp::jwks::UNBOUND_FOR_TESTS.with(|u| u.set(true));
-            let r = crate::tenancy::runtime::build(app, &spec, &keys);
+            let r = crate::tenancy::runtime::read_and_build(app, &spec, &keys);
             crate::idp::jwks::UNBOUND_FOR_TESTS.with(|u| u.set(false));
             r.map(drop)
         };

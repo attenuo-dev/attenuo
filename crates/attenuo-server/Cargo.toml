@@ -111,6 +111,8 @@ attenuo-proxy = { workspace = true, features = ["testing"] }
 attenuo-token = { workspace = true, features = ["testing"] }
 rusqlite = { workspace = true }
 tempfile = { workspace = true }
+# Bodies of SCIM calls in many shapes, for the reader of `scim`.
+proptest = { workspace = true }
 # A test CA, its certificates and an HTTPS key server, for `[[idps]]` / `[[actor_trust]]`
 # `ca_pem_path` (tests/key_url_ca.rs and the unit tests of `idp::jwks`), and the server
 # certificates of the `[server.tls]` tests (tests/server_tls.rs, the unit tests of `tls`).

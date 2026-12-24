@@ -1603,6 +1603,8 @@ pub struct AuditQuery {
     pub tool: Option<String>,
     /// The record's `chain_id`.
     pub chain_id: Option<String>,
+    /// The record's `arguments_digest`: 64 hex digits in lower case.
+    pub arguments_digest: Option<String>,
     /// Records at or after this RFC 3339 time.
     pub since: Option<String>,
     /// Records strictly before this RFC 3339 time.
@@ -1662,6 +1664,7 @@ fn entry_filter(q: &AuditQuery) -> Result<EntryFilter, ApiError> {
         server: text("server", &q.server)?,
         tool: text("tool", &q.tool)?,
         chain_id: text("chain_id", &q.chain_id)?,
+        arguments_digest: text("arguments_digest", &q.arguments_digest)?,
         since: time("since", &q.since)?,
         until: time("until", &q.until)?,
     })
@@ -1677,9 +1680,9 @@ fn entry_filter(q: &AuditQuery) -> Result<EntryFilter, ApiError> {
 ///   once the range has been read (oldest first: up to the head as it was when the page was
 ///   read; a later request with `from` just above the last seq reads what was appended since).
 /// - Filters (`kind`, `decision`, `reason`, `subject`, `agent`, `lease`, `server`, `tool`,
-///   `chain_id`, `since`, `until`) keep only matching entries; all are exact matches. A
-///   filtered page reads at most [`MAX_AUDIT_SCAN`] seqs, so it can come back short, even
-///   empty, with `next_cursor` set: keep paging until it is null.
+///   `chain_id`, `arguments_digest`, `since`, `until`) keep only matching entries; all are
+///   exact matches. A filtered page reads at most [`MAX_AUDIT_SCAN`] seqs, so it can come back
+///   short, even empty, with `next_cursor` set: keep paging until it is null.
 ///
 /// The cursor's position is a seq, so entries appended while a client pages never shift the
 /// ones it has not read: each is returned once. `head` is the newest seq (0 for an empty log);
@@ -2736,8 +2739,9 @@ pub(super) async fn audited_refusal_with(
 /// # Errors
 ///
 /// Nothing changes on any error. 409 `reload_unavailable` when the server was not started
-/// from a config file; 500 `config_unreadable` when the file cannot be read (the cause is in
-/// the log); 422 `operators_invalid` when the file is not TOML or the list breaks a startup
+/// from a config file; 503 `not_leader` when the node may not change anything now, or not any
+/// more once the reload has its locks; 500 `config_unreadable` when the file cannot be read (the
+/// cause is in the log); 422 `operators_invalid` when the file is not TOML or the list breaks a startup
 /// rule, or its `[[admin_ui.oidc.roles]]` break a startup rule; 422 `operators_no_admin` for
 /// the lock-out above. The two 422s are audited as a `deny`.
 ///
@@ -2811,6 +2815,8 @@ pub(crate) async fn reload_operators_with(
     // With tenancy on, the tenants reload's lock too: the tenants' operators checked below
     // stay those in force until the swap.
     let tenants_reloading = crate::tenancy::lock_tenants_reload(&state).await;
+    // Before the file is read: a takeover may wait behind this reload.
+    crate::tenancy::key_reload::may_still_change(&state)?;
     let text = state
         .reload_reads
         .text(&path)

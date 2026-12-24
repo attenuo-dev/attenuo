@@ -10,7 +10,8 @@
 //! that came since from memory, in its transaction ([`Within`]).
 //!
 //! Every entry of that run must hash and link, name the chain's tenant, and hold a record id no
-//! other entry has; a clear one after a sealed one must be one such a chain takes
+//! other entry has; a clear one after the chain's encryption began
+//! ([`crate::sealed_log::ends_clear_records`]) must be one such a chain takes
 //! ([`crate::sealed_log::clear_after_sealed`]); and the key records of one key must agree. The
 //! run ends at the entry to sign, by its hash.
 //!
@@ -28,11 +29,12 @@ use uuid::Uuid;
 use crate::chain::ChainRef;
 use crate::chain_engine::{fault, CheckpointTx};
 use crate::checkpoint::{Checkpoint, CheckpointKeys, CheckpointTrust};
+use crate::enable_encryption::ENABLE_ENCRYPTION_TOOL;
 use crate::error::{AuditError, SealingFault};
 use crate::log::AuditEntry;
 use crate::record_seal::key_record_agrees;
 use crate::seal::RecordEnvelope;
-use crate::sealed_log::{clear_after_sealed, AfterSealed, KEY_RECORD_TOOLS};
+use crate::sealed_log::{clear_after_sealed, ends_clear_records, AfterSealed, KEY_RECORD_TOOLS};
 
 /// Entries one page holds.
 const PAGE: usize = 256;
@@ -41,7 +43,7 @@ const PAGE: usize = 256;
 pub(crate) mod refusal {
     pub(crate) const OPENS: &str = "the sealed entry does not open";
     pub(crate) const TWICE: &str = "another entry holds the same record id";
-    pub(crate) const CLEAR: &str = "a record in the clear follows a sealed one";
+    pub(crate) const CLEAR: &str = "a record in the clear stands where the log is encrypted";
     pub(crate) const KEYS: &str = "two records of one key do not agree";
 }
 
@@ -83,7 +85,8 @@ pub(crate) trait OpenTx: CheckpointTx {
     /// A store fault.
     fn seqs_of_record(&mut self, id: Uuid) -> Result<Vec<u64>, AuditError>;
 
-    /// Every entry of the chain that names `tool` ([`KEY_RECORD_TOOLS`]) in the clear.
+    /// Every entry of the chain that names `tool` ([`KEY_RECORD_TOOLS`], or another tool of the
+    /// server's own admin records) in the clear.
     ///
     /// # Errors
     ///
@@ -288,12 +291,12 @@ fn start(
     Ok(Some(Mark { seq, hash, sealed }))
 }
 
-/// Whether the entry at `seq`, whose hash is `hash`, or one before it is sealed. It looks back to
-/// the newest entry that tells: a sealed one, or a clear one that no sealed one can come before
-/// ([`clear_after_sealed`]). So it reads no more than the clear entries since, however long the
-/// chain is, and does not ask the store's reader version, which a changed file can lower. Where
-/// an entry is missing, or does not decode, hash or link, the entries tell nothing: then every
-/// row that is left is searched ([`first_sealed_row`](CheckpointTx::first_sealed_row)).
+/// Whether the chain is sealed at `seq`, where its entry has the hash `hash`: that entry or one
+/// before it is one that [`ends_clear_records`]. It looks back to the newest entry that tells: such
+/// a one, or a clear one that none can come before ([`clear_after_sealed`]). So it reads no more
+/// than the clear entries since, however long the chain is, and does not ask the store's reader
+/// version, which a changed file can lower. Where an entry is missing, or does not decode, hash or
+/// link, the entries tell nothing: then every row that is left is searched ([`sealed_row`]).
 fn sealed_by(tx: &mut dyn OpenTx, seq: u64, hash: &str) -> Result<bool, AuditError> {
     let (mut at, mut hash) = (seq, hash.to_owned());
     let mut limit = 1;
@@ -305,13 +308,13 @@ fn sealed_by(tx: &mut dyn OpenTx, seq: u64, hash: &str) -> Result<bool, AuditErr
             read => read?,
         };
         if entries.is_empty() {
-            return Ok(tx.first_sealed_row(0, at)?.is_some());
+            return sealed_row(tx, at);
         }
         for entry in entries.into_iter().rev() {
             if entry.seq != at || entry.entry_hash != hash || !entry.hash_matches() {
-                return Ok(tx.first_sealed_row(0, at)?.is_some());
+                return sealed_row(tx, at);
             }
-            if entry.is_sealed() {
+            if ends_clear_records(&entry) {
                 return Ok(true);
             }
             if !clear_after_sealed(&entry.record) {
@@ -321,6 +324,27 @@ fn sealed_by(tx: &mut dyn OpenTx, seq: u64, hash: &str) -> Result<bool, AuditErr
             hash = entry.prev_hash;
         }
         limit = PAGE as u64;
+    }
+    Ok(false)
+}
+
+/// Whether a row up to `through` is a sealed entry, or a clear one that names the tool of a record
+/// that [`ends_clear_records`] and is that record, or does not decode.
+fn sealed_row(tx: &mut dyn OpenTx, through: u64) -> Result<bool, AuditError> {
+    if tx.first_sealed_row(0, through)?.is_some() {
+        return Ok(true);
+    }
+    for tool in KEY_RECORD_TOOLS.into_iter().chain([ENABLE_ENCRYPTION_TOOL]) {
+        let found = match tx.key_entries(tool) {
+            Ok(entries) => entries
+                .iter()
+                .any(|e| e.seq <= through && ends_clear_records(e)),
+            Err(AuditError::Corrupt { .. }) => true,
+            Err(e) => return Err(e),
+        };
+        if found {
+            return Ok(true);
+        }
     }
     Ok(false)
 }
@@ -488,9 +512,76 @@ pub(crate) mod tests {
         for _ in 0..n {
             let mut r = denial(Uuid::new_v4());
             r.session_id = plain.then(|| "s".into());
-            let prev = held.entries.values().next_back().map(|(e, _)| e.clone());
-            let e = AuditEntry::next(prev.as_ref(), r);
-            held.entries.insert(e.seq, (e.clone(), e.stored_json()));
+            append(held, r);
+        }
+    }
+
+    fn append(held: &mut MemoryChain, r: DecisionRecord) {
+        let prev = held.entries.values().next_back().map(|(e, _)| e.clone());
+        let e = AuditEntry::next(prev.as_ref(), r);
+        held.entries.insert(e.seq, (e.clone(), e.stored_json()));
+    }
+
+    /// The record that encryption was turned on, and each record that has the form of a key's.
+    fn records_of_encryption() -> Vec<DecisionRecord> {
+        use crate::sealed_log::{key_record, KEY_STATE_TOOLS};
+        let (id, at) = (Uuid::new_v4, time::OffsetDateTime::now_utc());
+        let info = EncryptionInfo {
+            key_id: "k".into(),
+            commitment: "ab".repeat(32),
+            kek_backend: "file".into(),
+            kek_ref: "keys/kek".into(),
+            kek_version: 1,
+            node: format!("node-a/{}", "0".repeat(32)),
+            epoch: 1,
+            made_at: at,
+        };
+        let enabled = crate::enable_encryption_record("ops", "file", "keys/kek", id(), at);
+        let tools = KEY_RECORD_TOOLS.into_iter().chain(KEY_STATE_TOOLS);
+        let keys = tools.map(|t| key_record(t, info.clone(), "urn:attenuo:admin", id(), at));
+        std::iter::once(enabled.unwrap()).chain(keys).collect()
+    }
+
+    /// Where a run starts, the record that encryption was turned on and those of the first keys
+    /// say that the chain is sealed, however many clear entries that may follow them do, and when
+    /// one of those is gone. The records about an outage alone do not.
+    #[test]
+    fn a_start_finds_where_encryption_was_turned_on() {
+        for (i, record) in records_of_encryption().into_iter().enumerate() {
+            let starts = i <= KEY_RECORD_TOOLS.len();
+            let tool = record.tool.clone();
+            let mut held = MemoryChain::default();
+            append_clear(&mut held, 2, true);
+            assert!(!sealed_by_head(&mut held), "{tool}");
+            append(&mut held, record);
+            assert_eq!(sealed_by_head(&mut held), starts, "{tool}: at the head");
+            append_clear(&mut held, 300, false);
+            assert_eq!(sealed_by_head(&mut held), starts, "{tool}: over a page");
+            held.entries.remove(&200);
+            assert_eq!(sealed_by_head(&mut held), starts, "{tool}: one gone");
+            held.entries.remove(&3);
+            assert!(!sealed_by_head(&mut held), "{tool}: the record gone");
+        }
+    }
+
+    /// A clear record right after each of those is refused, and nothing is signed over it.
+    #[test]
+    fn a_clear_entry_after_encryption_was_turned_on_is_refused() {
+        for (i, record) in records_of_encryption().into_iter().enumerate() {
+            let starts = i <= KEY_RECORD_TOOLS.len();
+            let tool = record.tool.clone();
+            let mut held = MemoryChain::default();
+            append_clear(&mut held, 1, true);
+            append(&mut held, record);
+            append_clear(&mut held, 1, false);
+            run(&mut held, &Marks::default(), &|| false).unwrap();
+            append_clear(&mut held, 1, true);
+            let answer = run(&mut held, &Marks::default(), &|| false);
+            match answer {
+                Err(NotOpened::Refused { seq, .. }) if starts => assert_eq!(seq, 4, "{tool}"),
+                Ok(()) if !starts => {}
+                other => panic!("{tool}: {other:?}"),
+            }
         }
     }
 
