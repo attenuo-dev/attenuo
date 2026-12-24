@@ -13,6 +13,7 @@ from urllib.parse import quote
 
 import httpx
 
+from ._untrusted import b64url_decode
 from .capability import capabilities_to_json
 from .errors import (
     ApiError,
@@ -26,7 +27,7 @@ from .errors import (
     Unauthorized,
     Unavailable,
 )
-from .token import Token, _b64url_decode, check_resources, decode_token, parse_time
+from .token import Token, check_resources, decode_token, parse_time
 
 TOKEN_EXCHANGE_GRANT = "urn:ietf:params:oauth:grant-type:token-exchange"
 TYPE_JWT = "urn:ietf:params:oauth:token-type:jwt"
@@ -386,7 +387,7 @@ def json_body(resp: httpx.Response) -> Any:
         raise error_from_response(resp)
     try:
         return resp.json()
-    except ValueError as e:
+    except (ValueError, RecursionError) as e:
         raise AttenuoError(f"server sent non-JSON ({resp.status_code}): {resp.text[:200]}") from e
 
 
@@ -507,7 +508,7 @@ def assertion_expiry(body: dict[str, Any]) -> int | None:
     if len(parts) != 3:
         return None
     try:
-        claims = json.loads(_b64url_decode(parts[1]))
+        claims = json.loads(b64url_decode(parts[1]))
     except (AttenuoError, ValueError, RecursionError):
         # RecursionError: nesting deeper than the decoder recurses (SR-113).
         return None

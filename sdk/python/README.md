@@ -548,7 +548,7 @@ All SDK errors derive from `AttenuoError`, transport failures included.
 | `TransportTimeout` | A `TransportError` because a timeout ran out: the client's `timeout` (`__cause__` is the `httpx.TimeoutException`) or a streamed call's `deadline`. Also an `httpx.TimeoutException`. |
 | `RpcError` (`.code`, `.stable_code`, `.message`, `.data`) | A JSON-RPC error that is not a denial (unknown upstream, upstream down). `code` is the JSON-RPC number (`-32004`, `-32005`, ...); `stable_code` is the server's stable code (below). |
 | `RefreshError` (`.reason`) | A `TokenRefresher` gave up: `lease_revoked`, `lease_lost`, `token_expired`, `refused`, `key_mismatch`. |
-| `VerificationError` | `inspect(verify=True)` failed. |
+| `VerificationError` | `inspect(verify=True)` failed: the one error for every token it refuses. |
 
 **`Unauthorized.reason`** is the server's stable code, the same for `call_tool` and the REST routes: `missing_token`, `invalid_token`, `token_expired`, `dpop_required`, `invalid_dpop_proof`, `use_dpop_nonce` (the clients already retry this one once with the server's nonce), and from the proxy also `lease_revoked`, `lease_expired` and `lease_unknown`. A lease refusal of a request the proxy decides nothing for (`initialize`, `tools/list`, ...) is recorded in the audit log, and `decision_id` names the record. `error` keeps its old value: `"unauthorized"` for every proxy 401, and the REST body's `error` (`unauthorized`, `dpop_required`, ...) otherwise.
 

@@ -9,18 +9,15 @@ signature against the server's JWKS.
 
 from __future__ import annotations
 
-import base64
-import binascii
 import itertools
-import json
 import re
-import time
 from collections.abc import Collection
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
-from ._jws import ALGORITHMS, check_signature
+from ._jws import ALGORITHMS, check_algorithms, check_signature
+from ._untrusted import clock, json_part, refuses_with, split
 from .capability import Capability
 from .errors import AttenuoError, VerificationError
 
@@ -38,13 +35,6 @@ def parse_time(text: str) -> datetime:
     t = _FRACTION.sub(lambda m: "." + m.group(1)[:6].ljust(6, "0"), t, count=1)
     dt = datetime.fromisoformat(t)
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
-
-
-def _b64url_decode(part: str) -> bytes:
-    try:
-        return base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
-    except (binascii.Error, ValueError) as e:
-        raise AttenuoError(f"not base64url: {e}") from e
 
 
 @dataclass(frozen=True)
@@ -174,14 +164,18 @@ class Token:
 
 
 def decode_token(jwt: str, lease: str | None = None) -> Token:
-    """Decode a delegation token. **Nothing is verified**: this is whatever the sender wrote."""
+    """Decode a delegation token. **Nothing is verified**: this is whatever the sender wrote.
+    Raises :class:`AttenuoError` when it cannot be read as a delegation token."""
+    with refuses_with(AttenuoError):
+        return _decode_token(jwt, lease)
+
+
+def _decode_token(jwt: str, lease: str | None) -> Token:
     jwt = jwt.strip()
-    parts = jwt.split(".")
-    if len(parts) != 3:
-        raise AttenuoError("not a JWT: expected three dot-separated parts")
+    parts = split(jwt)
     try:
-        header = json.loads(_b64url_decode(parts[0]))
-        claims = json.loads(_b64url_decode(parts[1]))
+        header = json_part(parts[0])
+        claims = json_part(parts[1])
     except ValueError as e:
         raise AttenuoError(f"JWT is not JSON: {e}") from e
     if not isinstance(header, dict) or not isinstance(claims, dict):
@@ -276,8 +270,9 @@ def verify_token(
     ``typ``, ``exp``, ``iss``/``aud`` (see below), and
     that ``sub`` and ``act`` agree with ``chain``. ``typ`` must be exactly ``attenuo+jwt`` both in
     the header and in the claims, so another kind of JWT signed with the same key is refused.
-    Raises :class:`VerificationError` for a token that fails a check or cannot be read as a
-    delegation token.
+    Raises :class:`VerificationError` for every token it refuses: one that fails a check, and one
+    that cannot be read as a delegation token. Raises :class:`TypeError` for a ``now`` that is no
+    number.
     A token bound to MCP endpoints has a list ``aud``: the audience first, then its
     :attr:`Token.resources`; ``audience`` pins the first member.
 
@@ -299,6 +294,24 @@ def verify_token(
     each hop narrows the one before it), and the header's ``crit``. The server checks all of them
     on every request. Needs the ``verify`` extra (``cryptography``).
     """
+    current = clock(now)
+    accepted = check_algorithms(algorithms)
+    with refuses_with(VerificationError):
+        return _verify_token(
+            jwt, jwks, issuer, audience, current, resource, ignore_resources, accepted
+        )
+
+
+def _verify_token(
+    jwt: str,
+    jwks: dict[str, Any],
+    issuer: str | None,
+    audience: str | None,
+    now: float,
+    resource: str | None,
+    ignore_resources: bool,
+    algorithms: Collection[str],
+) -> Token:
     try:
         tok = decode_token(jwt)
     except AttenuoError as e:
@@ -310,7 +323,7 @@ def verify_token(
     c = tok.claims
     if c.get("typ") != TOKEN_TYPE:
         raise VerificationError(f"unexpected token type {c.get('typ')!r}")
-    if int(c["exp"]) <= (time.time() if now is None else now):
+    if int(c["exp"]) <= now:
         raise VerificationError("token expired")
     if not isinstance(c.get("iss"), str):
         raise VerificationError("missing iss claim")
