@@ -2,10 +2,10 @@
 //! short while ago (ADR-0040 section 4).
 //!
 //! A refused key opens none of the entries sealed under it, and there can be many in a row: a
-//! long log whose old key was withdrawn, or whose key row is damaged. Each question costs calls to the key service, and each
-//! refusal drops every key the tenant has in the cache, also those that requests seal with. So
-//! whoever opens entry after entry asks once, and again when [`HOLD`] has passed: a withdrawal
-//! can be undone.
+//! long log whose old key was withdrawn, or whose key row is damaged. Each question costs calls
+//! to the key service, and each refusal drops every key the tenant has in the cache, also those
+//! that requests seal with. So whoever opens entry after entry asks once, and again when
+//! [`HOLD`] has passed: a withdrawal can be undone.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -16,8 +16,8 @@ use attenuo_audit::{AuditEntry, SealingFault};
 const HOLD: Duration = Duration::from_secs(60);
 
 /// The most refusals held; one more takes the place of the one that ends first. Each process
-/// makes about a data key a day, and entries are read in order, so few keys come up in one
-/// [`HOLD`].
+/// makes about a data key a day, so a long backlog can meet many keys within one [`HOLD`]: each
+/// is asked for once, however many records are sealed under it.
 const MAX_HELD: usize = 1024;
 
 /// The refusals one reader of a chain met. Not shared between chains: a key's id is its
