@@ -1646,6 +1646,39 @@ The deliveries of every chain are signed with the store's key. A keys reload tha
 - **Cost.** A run of the check, and each judgement of tenants before they get keys, reads the stored ceilings once, and once more with their times when a delivery by a dropped key is met. The plan of a reload that drops a key reads the newest deliveries of all chains, 256 chains in a statement, once for checkpoints and once for anchors. The second read uses the index of the chain backwards: on Postgres 16, 38 to 70 ms past 100,000 rows of keys not held, and 0.4 ms past 300.
 - **What the time rests on.** The clock of the database, which the threat model describes. A key that is listed again and dropped again gets the time of its first drop, while the node knows the signer of that ceiling (listed, or itself kept as dropped).
 
+Tests: `crates/attenuo-audit/tests/postgres/dropped_keys.rs`, two tests in `crates/attenuo-server/src/rollback/tests.rs`, one in `crates/attenuo-server/tests/cluster_postgres.rs`. Each of these mutations fails a test:
+
+| Mutation | Fails |
+|---|---|
+| A key under a ceiling counts with no bound in time | `a_delivery_recorded_after_it_counts_for_nothing` |
+| At or before the drop, not before it | the same |
+| The latest time of a key, not the earliest | `the_earliest_time_of_a_dropped_key_is_the_one_that_counts` |
+| A ceiling whose signature is not checked gives a time | `a_ceiling_that_does_not_verify_gives_no_time` |
+| Ceilings that fill a read give times | the same |
+| A read that found no time is kept for the check | the same |
+| No row signed by a dropped signer counts | `a_later_reload_moves_the_time_of_no_dropped_key` |
+| The plan does not keep the signers of kept ceilings | the same |
+| The plan looks at no ceiling of the keys it drops now | `a_key_dropped_with_the_signer_of_its_ceiling_keeps_its_first_time` |
+| The plan keeps no more keys when the ceilings fill a read | `a_reload_keeps_every_dropped_key_while_the_ceilings_fill_a_read` |
+| The second read takes rows of any key | `deliveries_of_keys_not_held_are_passed_over` |
+| The second read takes rows after the drop | `a_delivery_recorded_after_it_counts_for_nothing` |
+| The second read takes rows above the ceiling (default chain) | `rows_above_the_ceiling_of_a_dropped_key_hide_none_below_it` |
+| The second read has no limit of 256 | `rows_that_name_a_held_key_and_do_not_verify_still_fail_closed` |
+| 256 rows that do not verify are no error | the same |
+| The plan keeps no key for a delivery | `a_dropped_key_that_signed_a_newest_delivery_keeps_a_ceiling` |
+| The plan forgets the platform chain | the same |
+| That ceiling is 1, not 0 | the same |
+| A key under a ceiling counts for every delivery of the default chain | the same |
+| The plan looks at checkpoints only | `a_dropped_key_that_signed_a_newest_anchor_delivery_keeps_a_ceiling` |
+| 256 rows that do not verify end the reload | `a_chain_with_planted_deliveries_stops_no_reload` |
+| A store fault on one chain does not end the reload | `a_fault_in_the_deliveries_of_a_chain_ends_the_plan_of_a_reload` |
+| The times are read again for each chain | `the_drops_are_read_once_for_a_check` |
+| A source store's key counts for a delivery of a tenant's chain | `a_source_key_vouches_for_nothing_of_a_tenants_own_section` |
+| The check at a start goes without the stored ceilings | `a_start_passes_an_idle_tenant_whose_deliveries_a_dropped_key_signed` |
+| So does the judgement of tenants before they get keys | `a_delivery_above_the_head_by_a_dropped_key_is_still_a_rollback` |
+| "No delivery known" is not counted | `deliveries_of_keys_not_held_are_passed_over` |
+| The count does not reach the metrics | `a_chain_with_no_delivery_that_counts_is_counted` |
+
 ## 5. Schema numbers and order
 
 Main is at 17. Only one schema-changing pull request is in flight at a time; a number is taken when its pull request starts and is merged in this order. If other work takes a number first, these move up by one each, in the same order.
