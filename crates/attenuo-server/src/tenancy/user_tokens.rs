@@ -23,8 +23,9 @@
 //! lock of its own tenant's builds, for which only the requests that wait for that state wait.
 //!
 //! **What cannot come back.** A [`Tokens`] that was closed stays so, and a tenant that is served
-//! again gets a new one. So a request, a fetch or a build that began before can put nothing
-//! there: it holds the closed one. A state that holds another one than its tenant has now is
+//! again gets a new one. So a request or a fetch that began before can put nothing there: it holds
+//! the closed one. A build that began before may get the new one, and gets and sends a token there
+//! only when its settings are the ones in force now. A state that holds another one than its tenant has now is
 //! built again ([`crate::tenant::TenantRegistry::built`]).
 
 use std::collections::BTreeMap;
@@ -95,6 +96,9 @@ impl UserTokens {
         {
             return closed;
         }
+        // Noted again once the set was applied. A look that a panic ends leaves none, so the next
+        // one is made in full, also when it finds the set from before.
+        locked.followed = None;
         let all = &mut locked.tenants;
         all.retain(|name, of| {
             let served = crate::tenancy::serves(&others, name);
@@ -105,6 +109,10 @@ impl UserTokens {
             }
             served
         });
+        #[cfg(test)]
+        if let Some(hook) = HALF_APPLIED.with(|h| h.borrow_mut().take()) {
+            hook();
+        }
         for (name, entry) in &others.entries {
             let Some(spec) = entry.spec.as_ref().filter(|spec| spec.enabled) else {
                 continue;
@@ -129,7 +137,6 @@ impl UserTokens {
                 all.insert(name.clone(), of);
             }
         }
-        // Last, so that a look that a panic ended is made again.
         locked.followed = Some(others);
         drop(locked);
         closed
@@ -162,6 +169,15 @@ impl UserTokens {
 thread_local! {
     static AFTER_READING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static HALF_APPLIED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `hook` in the next [`UserTokens::follow`] on this thread, once the tenants that are gone
+/// were closed and before the others are looked at.
+#[cfg(test)]
+pub(crate) fn half_applied(hook: Box<dyn FnOnce()>) {
+    HALF_APPLIED.with(|h| *h.borrow_mut() = Some(hook));
 }
 
 /// Run `hook` in the next [`UserTokens::follow`] on this thread, right after it read the tenants
