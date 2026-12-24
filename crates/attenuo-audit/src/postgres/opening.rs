@@ -71,6 +71,10 @@ fn seqs(rows: &[tokio_postgres::Row]) -> Result<Vec<u64>, AuditError> {
 }
 
 impl OpenTx for PgChainTx<'_, '_> {
+    fn stored_form(&mut self) -> Result<ChainRef, AuditError> {
+        Ok(ChainRef::default_chain())
+    }
+
     fn entries_after(
         &mut self,
         after: u64,
@@ -114,6 +118,10 @@ impl OpenTx for PgChainTx<'_, '_> {
 }
 
 impl OpenTx for PgTenantTx<'_, '_> {
+    fn stored_form(&mut self) -> Result<ChainRef, AuditError> {
+        self.stored()
+    }
+
     fn entries_after(
         &mut self,
         after: u64,

@@ -37,6 +37,8 @@ pub(crate) struct MemoryChain {
     /// The store's `min_reader_version`; `None` reads as 1, as a store migrated to schema 18
     /// writes it.
     pub(crate) min_reader_version: Option<u32>,
+    /// The chain's form, for the tests of [`crate::opening`]; `None` for the default chain.
+    pub(crate) form: Option<ChainRef>,
 }
 
 fn duplicate(what: &str, key: u64) -> AuditError {

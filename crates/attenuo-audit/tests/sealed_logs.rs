@@ -5,10 +5,16 @@
 //! `clear-after-sealed.json` the clear records that may follow a sealed entry and those that may
 //! not, and which of them no other clear record may follow; the other suites must answer the same.
 //!
+//! `sealed_logs/imported.rs` has the same for chains of the imported form: the files `imported-*`,
+//! with `imported-verdicts.json`.
+//!
 //! Every byte is fixed (keys and nonces from fixed seeds, fixed ids and times), so a test here
 //! makes the files again and compares them with the committed ones.
 
 mod common;
+/// The files of chains of the imported form.
+#[path = "sealed_logs/imported.rs"]
+mod imported;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -45,8 +51,13 @@ fn golden_dir() -> PathBuf {
 /// The key that signs the checkpoints of the files, from a fixed seed. It signs nothing outside
 /// them.
 fn issuer() -> Issuer {
+    issuer_of(31)
+}
+
+/// The key of the seed `seed`.
+fn issuer_of(seed: u8) -> Issuer {
     let mut der = hex::decode("302e020100300506032b657004220420").unwrap();
-    der.extend([31; 32]);
+    der.extend([seed; 32]);
     let pem = format!(
         "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
         STANDARD.encode(der)
@@ -64,7 +75,11 @@ fn issuer() -> Issuer {
 }
 
 fn jwks() -> Value {
-    let keys: Vec<Value> = issuer()
+    jwks_of(&issuer())
+}
+
+fn jwks_of(issuer: &Issuer) -> Value {
+    let keys: Vec<Value> = issuer
         .trusted_public_keys()
         .into_iter()
         .map(|(kid, pem)| {
@@ -1403,6 +1418,9 @@ fn write_sealed_log_files() {
         clear_after_sealed_file(),
     )
     .unwrap();
+    for (name, text) in imported::files() {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
 }
 
 /// The committed files and verdicts are the ones this crate makes now, byte for byte.

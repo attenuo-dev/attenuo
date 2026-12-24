@@ -1,0 +1,2068 @@
+{
+  "cases": [
+    {
+      "error": null,
+      "files": [
+        {
+          "drop_lines": [],
+          "file": "imported-sealed.jsonl",
+          "replace": []
+        }
+      ],
+      "imported_through": 5,
+      "links": [],
+      "name": "an imported chain of an encrypted source",
+      "reports": [
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 6,
+          "entries": 12,
+          "first_bad_seq": null,
+          "first_seq": 1,
+          "from_anchor": false,
+          "from_genesis": true,
+          "last_seq": 12,
+          "last_signed_seq": 12,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": null,
+          "sealed_entries": 5,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        }
+      ]
+    },
+    {
+      "error": null,
+      "files": [
+        {
+          "drop_lines": [
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            16,
+            17,
+            18,
+            19
+          ],
+          "file": "imported-sealed.jsonl",
+          "replace": [
+            [
+              "\"to\":12",
+              "\"to\":5"
+            ]
+          ]
+        },
+        {
+          "drop_lines": [
+            2,
+            3,
+            4,
+            5,
+            6,
+            14,
+            15
+          ],
+          "file": "imported-sealed.jsonl",
+          "replace": [
+            [
+              "\"from\":1",
+              "\"from\":6"
+            ]
+          ]
+        }
+      ],
+      "imported_through": 5,
+      "links": [],
+      "name": "its head and its tail, cut where the import is",
+      "reports": [
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 2,
+          "entries": 5,
+          "first_bad_seq": null,
+          "first_seq": 1,
+          "from_anchor": false,
+          "from_genesis": true,
+          "last_seq": 5,
+          "last_signed_seq": 5,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": null,
+          "sealed_entries": 3,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        },
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 4,
+          "entries": 7,
+          "first_bad_seq": null,
+          "first_seq": 6,
+          "from_anchor": false,
+          "from_genesis": false,
+          "last_seq": 12,
+          "last_signed_seq": 12,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": null,
+          "sealed_entries": 2,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        }
+      ]
+    },
+    {
+      "error": null,
+      "files": [
+        {
+          "drop_lines": [
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            15,
+            16,
+            17,
+            18,
+            19
+          ],
+          "file": "imported-sealed.jsonl",
+          "replace": [
+            [
+              "\"to\":12",
+              "\"to\":2"
+            ]
+          ]
+        },
+        {
+          "drop_lines": [
+            2,
+            3,
+            14
+          ],
+          "file": "imported-sealed.jsonl",
+          "replace": [
+            [
+              "\"from\":1",
+              "\"from\":3"
+            ]
+          ]
+        }
+      ],
+      "imported_through": 5,
+      "links": [],
+      "name": "cut in the source's section, before its first sealed entry",
+      "reports": [
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 1,
+          "entries": 2,
+          "first_bad_seq": null,
+          "first_seq": 1,
+          "from_anchor": false,
+          "from_genesis": true,
+          "last_seq": 2,
+          "last_signed_seq": 2,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": null,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        },
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 5,
+          "entries": 10,
+          "first_bad_seq": null,
+          "first_seq": 3,
+          "from_anchor": false,
+          "from_genesis": false,
+          "last_seq": 12,
+          "last_signed_seq": 12,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": null,
+          "sealed_entries": 5,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        }
+      ]
+    },
+    {
+      "error": null,
+      "files": [
+        {
+          "drop_lines": [
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            17,
+            18,
+            19
+          ],
+          "file": "imported-sealed.jsonl",
+          "replace": [
+            [
+              "\"to\":12",
+              "\"to\":6"
+            ]
+          ]
+        },
+        {
+          "drop_lines": [
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            14,
+            15,
+            16
+          ],
+          "file": "imported-sealed.jsonl",
+          "replace": [
+            [
+              "\"from\":1",
+              "\"from\":7"
+            ]
+          ]
+        }
+      ],
+      "imported_through": 5,
+      "links": [],
+      "name": "cut after the import record",
+      "reports": [
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 3,
+          "entries": 6,
+          "first_bad_seq": null,
+          "first_seq": 1,
+          "from_anchor": false,
+          "from_genesis": true,
+          "last_seq": 6,
+          "last_signed_seq": 6,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": null,
+          "sealed_entries": 3,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        },
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 3,
+          "entries": 6,
+          "first_bad_seq": null,
+          "first_seq": 7,
+          "from_anchor": false,
+          "from_genesis": false,
+          "last_seq": 12,
+          "last_signed_seq": 12,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": null,
+          "sealed_entries": 2,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        }
+      ]
+    },
+    {
+      "error": null,
+      "files": [
+        {
+          "drop_lines": [
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            15,
+            16,
+            17,
+            18,
+            19
+          ],
+          "file": "imported-sealed.jsonl",
+          "replace": [
+            [
+              "\"to\":12",
+              "\"to\":2"
+            ]
+          ]
+        },
+        {
+          "drop_lines": [
+            2,
+            3,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            16,
+            17,
+            18,
+            19
+          ],
+          "file": "imported-sealed.jsonl",
+          "replace": [
+            [
+              "\"from\":1",
+              "\"from\":3"
+            ],
+            [
+              "\"to\":12",
+              "\"to\":5"
+            ]
+          ]
+        },
+        {
+          "drop_lines": [
+            2,
+            3,
+            4,
+            5,
+            6,
+            11,
+            12,
+            13,
+            14,
+            15,
+            19
+          ],
+          "file": "imported-sealed.jsonl",
+          "replace": [
+            [
+              "\"from\":1",
+              "\"from\":6"
+            ],
+            [
+              "\"to\":12",
+              "\"to\":9"
+            ]
+          ]
+        },
+        {
+          "drop_lines": [
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            14,
+            15,
+            16,
+            17,
+            18
+          ],
+          "file": "imported-sealed.jsonl",
+          "replace": [
+            [
+              "\"from\":1",
+              "\"from\":10"
+            ]
+          ]
+        }
+      ],
+      "imported_through": 5,
+      "links": [],
+      "name": "cut after the tenant's keys, in four files",
+      "reports": [
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 1,
+          "entries": 2,
+          "first_bad_seq": null,
+          "first_seq": 1,
+          "from_anchor": false,
+          "from_genesis": true,
+          "last_seq": 2,
+          "last_signed_seq": 2,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": null,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        },
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 1,
+          "entries": 3,
+          "first_bad_seq": null,
+          "first_seq": 3,
+          "from_anchor": false,
+          "from_genesis": false,
+          "last_seq": 5,
+          "last_signed_seq": 5,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": null,
+          "sealed_entries": 3,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        },
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 3,
+          "entries": 4,
+          "first_bad_seq": null,
+          "first_seq": 6,
+          "from_anchor": false,
+          "from_genesis": false,
+          "last_seq": 9,
+          "last_signed_seq": 9,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": null,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        },
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 1,
+          "entries": 3,
+          "first_bad_seq": null,
+          "first_seq": 10,
+          "from_anchor": false,
+          "from_genesis": false,
+          "last_seq": 12,
+          "last_signed_seq": 12,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": null,
+          "sealed_entries": 2,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        }
+      ]
+    },
+    {
+      "error": null,
+      "files": [
+        {
+          "drop_lines": [
+            2,
+            3,
+            4,
+            14
+          ],
+          "file": "imported-sealed.jsonl",
+          "replace": [
+            [
+              "\"from\":1",
+              "\"from\":4"
+            ]
+          ]
+        }
+      ],
+      "imported_through": 5,
+      "links": [],
+      "name": "a window that starts in the source's section",
+      "reports": [
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 5,
+          "entries": 9,
+          "first_bad_seq": null,
+          "first_seq": 4,
+          "from_anchor": false,
+          "from_genesis": false,
+          "last_seq": 12,
+          "last_signed_seq": 12,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": null,
+          "sealed_entries": 4,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        }
+      ]
+    },
+    {
+      "error": null,
+      "files": [
+        {
+          "drop_lines": [
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            14,
+            15,
+            16
+          ],
+          "file": "imported-sealed.jsonl",
+          "replace": [
+            [
+              "\"from\":1",
+              "\"from\":7"
+            ]
+          ]
+        }
+      ],
+      "imported_through": 5,
+      "links": [],
+      "name": "a window that starts after the import record",
+      "reports": [
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 3,
+          "entries": 6,
+          "first_bad_seq": null,
+          "first_seq": 7,
+          "from_anchor": false,
+          "from_genesis": false,
+          "last_seq": 12,
+          "last_signed_seq": 12,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": null,
+          "sealed_entries": 2,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        }
+      ]
+    },
+    {
+      "error": null,
+      "files": [
+        {
+          "drop_lines": [],
+          "file": "imported-sealed-archive.jsonl",
+          "replace": []
+        }
+      ],
+      "imported_through": 5,
+      "links": [],
+      "name": "the archive of the tenant's own prune",
+      "reports": [
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 4,
+          "entries": 7,
+          "first_bad_seq": null,
+          "first_seq": 1,
+          "from_anchor": false,
+          "from_genesis": true,
+          "last_seq": 7,
+          "last_signed_seq": 7,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": null,
+          "sealed_entries": 3,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        }
+      ]
+    },
+    {
+      "error": null,
+      "files": [
+        {
+          "drop_lines": [],
+          "file": "imported-sealed-pruned.jsonl",
+          "replace": []
+        }
+      ],
+      "imported_through": 5,
+      "links": [],
+      "name": "the chain after the tenant's own prune",
+      "reports": [
+        {
+          "anchors": 1,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 3,
+          "entries": 6,
+          "first_bad_seq": null,
+          "first_seq": 8,
+          "from_anchor": true,
+          "from_genesis": false,
+          "last_seq": 13,
+          "last_signed_seq": 13,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": 7,
+          "sealed_entries": 3,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        }
+      ]
+    },
+    {
+      "error": null,
+      "files": [
+        {
+          "drop_lines": [],
+          "file": "imported-sealed-archive.jsonl",
+          "replace": []
+        },
+        {
+          "drop_lines": [],
+          "file": "imported-sealed-pruned.jsonl",
+          "replace": []
+        }
+      ],
+      "imported_through": 5,
+      "links": [],
+      "name": "the archive and the chain after the prune",
+      "reports": [
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 4,
+          "entries": 7,
+          "first_bad_seq": null,
+          "first_seq": 1,
+          "from_anchor": false,
+          "from_genesis": true,
+          "last_seq": 7,
+          "last_signed_seq": 7,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": null,
+          "sealed_entries": 3,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        },
+        {
+          "anchors": 1,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 3,
+          "entries": 6,
+          "first_bad_seq": null,
+          "first_seq": 8,
+          "from_anchor": true,
+          "from_genesis": false,
+          "last_seq": 13,
+          "last_signed_seq": 13,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": 7,
+          "sealed_entries": 3,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        }
+      ]
+    },
+    {
+      "error": null,
+      "files": [
+        {
+          "drop_lines": [],
+          "file": "imported-after-enable.jsonl",
+          "replace": []
+        }
+      ],
+      "imported_through": 2,
+      "links": [],
+      "name": "a source that ends as its encryption was turned on",
+      "reports": [
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 3,
+          "entries": 4,
+          "first_bad_seq": null,
+          "first_seq": 1,
+          "from_anchor": false,
+          "from_genesis": true,
+          "last_seq": 4,
+          "last_signed_seq": 4,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": null,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        }
+      ]
+    },
+    {
+      "error": null,
+      "files": [
+        {
+          "drop_lines": [
+            4,
+            5,
+            7,
+            8
+          ],
+          "file": "imported-after-enable.jsonl",
+          "replace": [
+            [
+              "\"to\":4",
+              "\"to\":2"
+            ]
+          ]
+        },
+        {
+          "drop_lines": [
+            2,
+            3,
+            6
+          ],
+          "file": "imported-after-enable.jsonl",
+          "replace": [
+            [
+              "\"from\":1",
+              "\"from\":3"
+            ]
+          ]
+        }
+      ],
+      "imported_through": 2,
+      "links": [],
+      "name": "that source and the tenant's own section in two files",
+      "reports": [
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 1,
+          "entries": 2,
+          "first_bad_seq": null,
+          "first_seq": 1,
+          "from_anchor": false,
+          "from_genesis": true,
+          "last_seq": 2,
+          "last_signed_seq": 2,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": null,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        },
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 2,
+          "entries": 2,
+          "first_bad_seq": null,
+          "first_seq": 3,
+          "from_anchor": false,
+          "from_genesis": false,
+          "last_seq": 4,
+          "last_signed_seq": 4,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": null,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        }
+      ]
+    },
+    {
+      "error": null,
+      "files": [
+        {
+          "drop_lines": [],
+          "file": "tenant-import-first.jsonl",
+          "replace": []
+        }
+      ],
+      "imported_through": null,
+      "links": [],
+      "name": "a native chain that starts with an import record",
+      "reports": [
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 1,
+          "entries": 2,
+          "first_bad_seq": null,
+          "first_seq": 1,
+          "from_anchor": false,
+          "from_genesis": true,
+          "last_seq": 2,
+          "last_signed_seq": 2,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": null,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        }
+      ]
+    },
+    {
+      "error": null,
+      "files": [
+        {
+          "drop_lines": [],
+          "file": "imported-clear-in-section.jsonl",
+          "replace": []
+        }
+      ],
+      "imported_through": 6,
+      "links": [],
+      "name": "a clear entry after the sealed ones of the section",
+      "reports": [
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [
+            {
+              "reason": "no checkpoint signed by a key of the tenant's own covers seq 7, the first of the chain of tenant `acme`'s own rows (its `tenant.import` record): where the imported section ends must be vouched for by the tenant's own key, not by the export's header",
+              "seq": 7
+            }
+          ],
+          "checkpoints": 3,
+          "entries": 6,
+          "first_bad_seq": 6,
+          "first_seq": 1,
+          "from_anchor": false,
+          "from_genesis": true,
+          "last_seq": 8,
+          "last_signed_seq": 5,
+          "ok": false,
+          "outside_range": 0,
+          "pruned_through": null,
+          "sealed_entries": 3,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        }
+      ]
+    },
+    {
+      "error": null,
+      "files": [
+        {
+          "drop_lines": [
+            7,
+            8,
+            9,
+            11,
+            12
+          ],
+          "file": "imported-clear-in-section.jsonl",
+          "replace": [
+            [
+              "\"to\":8",
+              "\"to\":5"
+            ]
+          ]
+        },
+        {
+          "drop_lines": [
+            2,
+            3,
+            4,
+            5,
+            6,
+            10
+          ],
+          "file": "imported-clear-in-section.jsonl",
+          "replace": [
+            [
+              "\"from\":1",
+              "\"from\":6"
+            ]
+          ]
+        }
+      ],
+      "imported_through": 6,
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 6 is in the clear"
+        }
+      ],
+      "name": "the same over two files",
+      "reports": [
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 1,
+          "entries": 5,
+          "first_bad_seq": null,
+          "first_seq": 1,
+          "from_anchor": false,
+          "from_genesis": true,
+          "last_seq": 5,
+          "last_signed_seq": 5,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": null,
+          "sealed_entries": 3,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        },
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 2,
+          "entries": 3,
+          "first_bad_seq": null,
+          "first_seq": 6,
+          "from_anchor": false,
+          "from_genesis": false,
+          "last_seq": 8,
+          "last_signed_seq": 8,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": null,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        }
+      ]
+    },
+    {
+      "error": null,
+      "files": [
+        {
+          "drop_lines": [],
+          "file": "imported-clear-after-enable.jsonl",
+          "replace": []
+        }
+      ],
+      "imported_through": 3,
+      "links": [],
+      "name": "a clear entry after the source's encryption was turned on",
+      "reports": [
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [
+            {
+              "reason": "no checkpoint signed by a key of the tenant's own covers seq 4, the first of the chain of tenant `acme`'s own rows (its `tenant.import` record): where the imported section ends must be vouched for by the tenant's own key, not by the export's header",
+              "seq": 4
+            }
+          ],
+          "checkpoints": 3,
+          "entries": 3,
+          "first_bad_seq": 3,
+          "first_seq": 1,
+          "from_anchor": false,
+          "from_genesis": true,
+          "last_seq": 5,
+          "last_signed_seq": 2,
+          "ok": false,
+          "outside_range": 0,
+          "pruned_through": null,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        }
+      ]
+    },
+    {
+      "error": null,
+      "files": [
+        {
+          "drop_lines": [
+            4,
+            5,
+            6,
+            8,
+            9
+          ],
+          "file": "imported-clear-after-enable.jsonl",
+          "replace": [
+            [
+              "\"to\":5",
+              "\"to\":2"
+            ]
+          ]
+        },
+        {
+          "drop_lines": [
+            2,
+            3,
+            7
+          ],
+          "file": "imported-clear-after-enable.jsonl",
+          "replace": [
+            [
+              "\"from\":1",
+              "\"from\":3"
+            ]
+          ]
+        }
+      ],
+      "imported_through": 3,
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 3 is in the clear"
+        }
+      ],
+      "name": "a clear entry after the source's encryption was turned on, over two files",
+      "reports": [
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 1,
+          "entries": 2,
+          "first_bad_seq": null,
+          "first_seq": 1,
+          "from_anchor": false,
+          "from_genesis": true,
+          "last_seq": 2,
+          "last_signed_seq": 2,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": null,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        },
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 2,
+          "entries": 3,
+          "first_bad_seq": null,
+          "first_seq": 3,
+          "from_anchor": false,
+          "from_genesis": false,
+          "last_seq": 5,
+          "last_signed_seq": 5,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": null,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        }
+      ]
+    },
+    {
+      "error": null,
+      "files": [
+        {
+          "drop_lines": [],
+          "file": "imported-clear-after-own-key.jsonl",
+          "replace": []
+        }
+      ],
+      "imported_through": 5,
+      "links": [],
+      "name": "a clear entry after the tenant's first key",
+      "reports": [
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 3,
+          "entries": 8,
+          "first_bad_seq": 8,
+          "first_seq": 1,
+          "from_anchor": false,
+          "from_genesis": true,
+          "last_seq": 8,
+          "last_signed_seq": 7,
+          "ok": false,
+          "outside_range": 0,
+          "pruned_through": null,
+          "sealed_entries": 3,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        }
+      ]
+    },
+    {
+      "error": null,
+      "files": [
+        {
+          "drop_lines": [
+            9,
+            12
+          ],
+          "file": "imported-clear-after-own-key.jsonl",
+          "replace": [
+            [
+              "\"to\":8",
+              "\"to\":7"
+            ]
+          ]
+        },
+        {
+          "drop_lines": [
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            10,
+            11
+          ],
+          "file": "imported-clear-after-own-key.jsonl",
+          "replace": [
+            [
+              "\"from\":1",
+              "\"from\":8"
+            ]
+          ]
+        }
+      ],
+      "imported_through": 5,
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 8 is in the clear"
+        }
+      ],
+      "name": "a clear entry after the tenant's first key, over two files",
+      "reports": [
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 2,
+          "entries": 7,
+          "first_bad_seq": null,
+          "first_seq": 1,
+          "from_anchor": false,
+          "from_genesis": true,
+          "last_seq": 7,
+          "last_signed_seq": 7,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": null,
+          "sealed_entries": 3,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        },
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 1,
+          "entries": 1,
+          "first_bad_seq": null,
+          "first_seq": 8,
+          "from_anchor": false,
+          "from_genesis": false,
+          "last_seq": 8,
+          "last_signed_seq": 8,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": null,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        }
+      ]
+    },
+    {
+      "error": null,
+      "files": [
+        {
+          "drop_lines": [],
+          "file": "imported-clear-after-own-sealed.jsonl",
+          "replace": []
+        }
+      ],
+      "imported_through": 5,
+      "links": [],
+      "name": "a clear entry after the tenant's sealed ones",
+      "reports": [
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 3,
+          "entries": 13,
+          "first_bad_seq": 13,
+          "first_seq": 1,
+          "from_anchor": false,
+          "from_genesis": true,
+          "last_seq": 13,
+          "last_signed_seq": 12,
+          "ok": false,
+          "outside_range": 0,
+          "pruned_through": null,
+          "sealed_entries": 5,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        }
+      ]
+    },
+    {
+      "error": null,
+      "files": [
+        {
+          "drop_lines": [
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            16,
+            17
+          ],
+          "file": "imported-clear-after-own-sealed.jsonl",
+          "replace": [
+            [
+              "\"to\":13",
+              "\"to\":5"
+            ]
+          ]
+        },
+        {
+          "drop_lines": [
+            2,
+            3,
+            4,
+            5,
+            6,
+            14,
+            15,
+            17
+          ],
+          "file": "imported-clear-after-own-sealed.jsonl",
+          "replace": [
+            [
+              "\"from\":1",
+              "\"from\":6"
+            ],
+            [
+              "\"to\":13",
+              "\"to\":12"
+            ]
+          ]
+        },
+        {
+          "drop_lines": [
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            15,
+            16
+          ],
+          "file": "imported-clear-after-own-sealed.jsonl",
+          "replace": [
+            [
+              "\"from\":1",
+              "\"from\":13"
+            ]
+          ]
+        }
+      ],
+      "imported_through": 5,
+      "links": [
+        {
+          "earlier": 1,
+          "later": 2,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 13 is in the clear"
+        }
+      ],
+      "name": "a clear entry after the tenant's sealed ones, in the third file",
+      "reports": [
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 1,
+          "entries": 5,
+          "first_bad_seq": null,
+          "first_seq": 1,
+          "from_anchor": false,
+          "from_genesis": true,
+          "last_seq": 5,
+          "last_signed_seq": 5,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": null,
+          "sealed_entries": 3,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        },
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 1,
+          "entries": 7,
+          "first_bad_seq": null,
+          "first_seq": 6,
+          "from_anchor": false,
+          "from_genesis": false,
+          "last_seq": 12,
+          "last_signed_seq": 12,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": null,
+          "sealed_entries": 2,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        },
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 1,
+          "entries": 1,
+          "first_bad_seq": null,
+          "first_seq": 13,
+          "from_anchor": false,
+          "from_genesis": false,
+          "last_seq": 13,
+          "last_signed_seq": 13,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": null,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        }
+      ]
+    },
+    {
+      "error": null,
+      "files": [
+        {
+          "drop_lines": [],
+          "file": "imported-twice.jsonl",
+          "replace": []
+        }
+      ],
+      "imported_through": 5,
+      "links": [],
+      "name": "a second import record",
+      "reports": [
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 4,
+          "entries": 13,
+          "first_bad_seq": 13,
+          "first_seq": 1,
+          "from_anchor": false,
+          "from_genesis": true,
+          "last_seq": 14,
+          "last_signed_seq": 12,
+          "ok": false,
+          "outside_range": 0,
+          "pruned_through": null,
+          "sealed_entries": 5,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        }
+      ]
+    },
+    {
+      "error": null,
+      "files": [
+        {
+          "drop_lines": [
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            17,
+            18,
+            19
+          ],
+          "file": "imported-twice.jsonl",
+          "replace": [
+            [
+              "\"to\":14",
+              "\"to\":5"
+            ]
+          ]
+        },
+        {
+          "drop_lines": [
+            2,
+            3,
+            4,
+            5,
+            6,
+            14,
+            15,
+            16,
+            18,
+            19
+          ],
+          "file": "imported-twice.jsonl",
+          "replace": [
+            [
+              "\"from\":1",
+              "\"from\":6"
+            ],
+            [
+              "\"to\":14",
+              "\"to\":12"
+            ]
+          ]
+        },
+        {
+          "drop_lines": [
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            16,
+            17
+          ],
+          "file": "imported-twice.jsonl",
+          "replace": [
+            [
+              "\"from\":1",
+              "\"from\":13"
+            ]
+          ]
+        }
+      ],
+      "imported_through": 5,
+      "links": [
+        {
+          "earlier": 1,
+          "later": 2,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 13 is in the clear"
+        }
+      ],
+      "name": "a second import record in a later file",
+      "reports": [
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 1,
+          "entries": 5,
+          "first_bad_seq": null,
+          "first_seq": 1,
+          "from_anchor": false,
+          "from_genesis": true,
+          "last_seq": 5,
+          "last_signed_seq": 5,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": null,
+          "sealed_entries": 3,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        },
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 1,
+          "entries": 7,
+          "first_bad_seq": null,
+          "first_seq": 6,
+          "from_anchor": false,
+          "from_genesis": false,
+          "last_seq": 12,
+          "last_signed_seq": 12,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": null,
+          "sealed_entries": 2,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        },
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 2,
+          "entries": 2,
+          "first_bad_seq": null,
+          "first_seq": 13,
+          "from_anchor": false,
+          "from_genesis": false,
+          "last_seq": 14,
+          "last_signed_seq": 14,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": null,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        }
+      ]
+    },
+    {
+      "error": "invalid audit export: the entry at seq 7, where the export's header says the chain of tenant `acme`'s own rows start, is not the tenant's `tenant.import` record: the header gives a form that is not the chain's",
+      "files": [
+        {
+          "drop_lines": [],
+          "file": "imported-sealed.jsonl",
+          "replace": [
+            [
+              "\"base_seq\":0,\"genesis_version\":1,\"tenant\":\"acme\",\"v2_from_seq\":6",
+              "\"base_seq\":0,\"genesis_version\":1,\"tenant\":\"acme\",\"v2_from_seq\":7"
+            ]
+          ]
+        }
+      ],
+      "imported_through": 6,
+      "links": [],
+      "name": "a header that starts the tenant's section one entry late",
+      "reports": null
+    },
+    {
+      "error": null,
+      "files": [
+        {
+          "drop_lines": [],
+          "file": "imported-twice.jsonl",
+          "replace": [
+            [
+              "\"base_seq\":0,\"genesis_version\":1,\"tenant\":\"acme\",\"v2_from_seq\":6",
+              "\"base_seq\":0,\"genesis_version\":1,\"tenant\":\"acme\",\"v2_from_seq\":13"
+            ]
+          ]
+        }
+      ],
+      "imported_through": 12,
+      "links": [],
+      "name": "a header that starts it at the second import record",
+      "reports": [
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [
+            {
+              "reason": "seq 12 is in the imported section of the chain of tenant `acme` (below seq 13), and the key `0tmTo17UIpAV81sxNm1M6A` that signed it is not given as a key of the source store: only the source's keys vouch for what the source held",
+              "seq": 12
+            },
+            {
+              "reason": "no checkpoint signed by a key of the tenant's own covers seq 13, the first of the chain of tenant `acme`'s own rows (its `tenant.import` record): where the imported section ends must be vouched for by the tenant's own key, not by the export's header",
+              "seq": 13
+            }
+          ],
+          "checkpoints": 4,
+          "entries": 6,
+          "first_bad_seq": 6,
+          "first_seq": 1,
+          "from_anchor": false,
+          "from_genesis": true,
+          "last_seq": 14,
+          "last_signed_seq": 5,
+          "ok": false,
+          "outside_range": 0,
+          "pruned_through": null,
+          "sealed_entries": 3,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        }
+      ]
+    },
+    {
+      "error": null,
+      "files": [
+        {
+          "drop_lines": [
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            16,
+            17,
+            18,
+            19
+          ],
+          "file": "imported-sealed.jsonl",
+          "replace": [
+            [
+              "\"to\":12",
+              "\"to\":5"
+            ]
+          ]
+        },
+        {
+          "drop_lines": [
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            14,
+            15,
+            16
+          ],
+          "file": "imported-sealed.jsonl",
+          "replace": [
+            [
+              "\"from\":1",
+              "\"from\":7"
+            ]
+          ]
+        }
+      ],
+      "imported_through": 5,
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 7 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the seqs are not contiguous: the earlier file ends at seq 5, the later one starts at seq 7"
+        }
+      ],
+      "name": "the tenant's part with no import record between",
+      "reports": [
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 2,
+          "entries": 5,
+          "first_bad_seq": null,
+          "first_seq": 1,
+          "from_anchor": false,
+          "from_genesis": true,
+          "last_seq": 5,
+          "last_signed_seq": 5,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": null,
+          "sealed_entries": 3,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        },
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 3,
+          "entries": 6,
+          "first_bad_seq": null,
+          "first_seq": 7,
+          "from_anchor": false,
+          "from_genesis": false,
+          "last_seq": 12,
+          "last_signed_seq": 12,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": null,
+          "sealed_entries": 2,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        }
+      ]
+    },
+    {
+      "error": "invalid audit export: the entry at seq 6, where the export's header says the chain of tenant `acme`'s own rows start, is not the tenant's `tenant.import` record: the header gives a form that is not the chain's",
+      "files": [
+        {
+          "drop_lines": [],
+          "file": "imported-other-record.jsonl",
+          "replace": []
+        }
+      ],
+      "imported_through": 5,
+      "links": [],
+      "name": "a clear record where the import record belongs",
+      "reports": null
+    },
+    {
+      "error": "invalid audit export: the entry at seq 6, where the export's header says the chain of tenant `acme`'s own rows start, is not the tenant's `tenant.import` record: the header gives a form that is not the chain's",
+      "files": [
+        {
+          "drop_lines": [],
+          "file": "imported-of-another-tenant.jsonl",
+          "replace": []
+        }
+      ],
+      "imported_through": 5,
+      "links": [],
+      "name": "the import record of another tenant",
+      "reports": null
+    },
+    {
+      "error": "invalid audit export: the entry at seq 6, where the export's header says the chain of tenant `acme`'s own rows start, is not the tenant's `tenant.import` record: the header gives a form that is not the chain's",
+      "files": [
+        {
+          "drop_lines": [],
+          "file": "imported-sealed-import.jsonl",
+          "replace": []
+        }
+      ],
+      "imported_through": 5,
+      "links": [],
+      "name": "an import record that is sealed",
+      "reports": null
+    },
+    {
+      "error": null,
+      "files": [
+        {
+          "drop_lines": [],
+          "file": "tenant-import-after-sealed.jsonl",
+          "replace": []
+        }
+      ],
+      "imported_through": null,
+      "links": [],
+      "name": "an import record after a sealed entry of a native chain",
+      "reports": [
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 2,
+          "entries": 4,
+          "first_bad_seq": 4,
+          "first_seq": 1,
+          "from_anchor": false,
+          "from_genesis": true,
+          "last_seq": 5,
+          "last_signed_seq": 3,
+          "ok": false,
+          "outside_range": 0,
+          "pruned_through": null,
+          "sealed_entries": 1,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        }
+      ]
+    },
+    {
+      "error": null,
+      "files": [
+        {
+          "drop_lines": [
+            5,
+            6,
+            8
+          ],
+          "file": "tenant-import-after-sealed.jsonl",
+          "replace": [
+            [
+              "\"to\":5",
+              "\"to\":3"
+            ]
+          ]
+        },
+        {
+          "drop_lines": [
+            2,
+            3,
+            4,
+            7
+          ],
+          "file": "tenant-import-after-sealed.jsonl",
+          "replace": [
+            [
+              "\"from\":1",
+              "\"from\":4"
+            ]
+          ]
+        }
+      ],
+      "imported_through": null,
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 4 is in the clear"
+        }
+      ],
+      "name": "an import record after a sealed file of a native chain",
+      "reports": [
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 1,
+          "entries": 3,
+          "first_bad_seq": null,
+          "first_seq": 1,
+          "from_anchor": false,
+          "from_genesis": true,
+          "last_seq": 3,
+          "last_signed_seq": 3,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": null,
+          "sealed_entries": 1,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        },
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 1,
+          "entries": 2,
+          "first_bad_seq": null,
+          "first_seq": 4,
+          "from_anchor": false,
+          "from_genesis": false,
+          "last_seq": 5,
+          "last_signed_seq": 5,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": null,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        }
+      ]
+    },
+    {
+      "error": null,
+      "files": [
+        {
+          "drop_lines": [
+            5,
+            6,
+            8
+          ],
+          "file": "tenant-import-after-sealed.jsonl",
+          "replace": [
+            [
+              "\"to\":5",
+              "\"to\":3"
+            ]
+          ]
+        },
+        {
+          "drop_lines": [],
+          "file": "tenant-import-first.jsonl",
+          "replace": []
+        }
+      ],
+      "imported_through": null,
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the log is encrypted from an earlier file on, and the later file's entry at seq 1 is in the clear"
+        },
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the seqs are not contiguous: the earlier file ends at seq 3, the later one starts at seq 1"
+        }
+      ],
+      "name": "that chain after a sealed file of another",
+      "reports": [
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 1,
+          "entries": 3,
+          "first_bad_seq": null,
+          "first_seq": 1,
+          "from_anchor": false,
+          "from_genesis": true,
+          "last_seq": 3,
+          "last_signed_seq": 3,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": null,
+          "sealed_entries": 1,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        },
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 1,
+          "entries": 2,
+          "first_bad_seq": null,
+          "first_seq": 1,
+          "from_anchor": false,
+          "from_genesis": true,
+          "last_seq": 2,
+          "last_signed_seq": 2,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": null,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        }
+      ]
+    },
+    {
+      "error": null,
+      "files": [
+        {
+          "drop_lines": [],
+          "file": "imported-sealed.jsonl",
+          "replace": [
+            [
+              "\"base_seq\":0,\"genesis_version\":1,\"tenant\":\"acme\",\"v2_from_seq\":6",
+              "\"base_seq\":0,\"genesis_version\":2,\"tenant\":\"acme\",\"v2_from_seq\":1"
+            ]
+          ]
+        }
+      ],
+      "imported_through": null,
+      "links": [],
+      "name": "an imported chain read in the native form",
+      "reports": [
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [
+            {
+              "reason": "a version 1 signature is not one of the chain of tenant `acme`",
+              "seq": 2
+            },
+            {
+              "reason": "a version 1 signature is not one of the chain of tenant `acme`",
+              "seq": 5
+            }
+          ],
+          "checkpoints": 6,
+          "entries": 1,
+          "first_bad_seq": 1,
+          "first_seq": 1,
+          "from_anchor": false,
+          "from_genesis": false,
+          "last_seq": 12,
+          "last_signed_seq": null,
+          "ok": false,
+          "outside_range": 0,
+          "pruned_through": null,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        }
+      ]
+    }
+  ],
+  "chain": "acme"
+}
