@@ -25,11 +25,13 @@
 //! nothing and keeps the old spec, and so the old engine.
 //!
 //! **Its log.** The tenant's admin may send it as often as `[limits] tenant_reloads_per_minute`
-//! allows, and the log is the platform's. So the load and the build of the engine log nothing,
-//! and the warnings of the policies, the `[[idps]]`, the `[[upstreams]]` and the
-//! `[[token_brokers]]` are logged once, with the tenant's name, when the reload has put another
-//! policy file in force ([`log_put_in_force`]). A reload that changes nothing or is refused
-//! logs none of them. The answer has the policy warnings each time.
+//! allows, and the log is the platform's. So the load and the build of the engine log nothing
+//! of what they build, and the warnings of the policies, the `[[idps]]`, the `[[upstreams]]` and
+//! the `[[token_brokers]]` are logged once, with the tenant's name, when the reload has put
+//! another policy file in force ([`log_put_in_force`]). A reload that changes nothing or is
+//! refused logs none of them: what is left for it is the line of a URL that the egress rule
+//! refuses and the line of files that were not read in time, each of which has a bound of its
+//! own. The answer has the policy warnings each time.
 //!
 //! **Its size.** The policy file is bounded by the tenant's `max_policy_bytes` before any file
 //! is read whole: found by the path rule, opened once without following a link at its last
