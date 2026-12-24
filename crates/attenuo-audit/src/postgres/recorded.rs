@@ -207,8 +207,8 @@ impl<'a> ClusterChange<'a> {
     ///
     /// # Errors
     ///
-    /// A signer that gave no signature; a row of that key and signer there already that the
-    /// signer did not make; the guard's refusal of a chain with no head; the fence's
+    /// A signer that gave no signature; a row that has its place, that the signer did not make
+    /// and that has none beside it that verifies; the guard's refusal of a chain with no head; the fence's
     /// refusals; a store fault.
     pub fn record_key_ceiling(
         &self,

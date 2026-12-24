@@ -49,8 +49,8 @@ pub use store::{
 pub use tenancy::{
     default_shares_fit, share_part, tenants_total, DefaultSplit, ExplicitShares, PinnedImport,
     ReuseName, TenancySection, TenancyVaultSection, TenantCaps, TenantOverride, TenantTotals,
-    TenantVaultKey, Unfit, DEFAULT_MAX_POLICY_BYTES, DEFAULT_TENANT_AUDIT_QUEUE, MAX_KEY_PREFIX,
-    MAX_POLICY_BYTES,
+    TenantVaultKey, Unfit, DEFAULT_MAX_POLICY_BYTES, DEFAULT_MAX_POLICY_CHECKS,
+    DEFAULT_TENANT_AUDIT_QUEUE, MAX_KEY_PREFIX, MAX_POLICY_BYTES, MAX_POLICY_CHECKS,
 };
 pub(crate) use token_brokers::check_exchange_keys;
 pub use token_brokers::{
@@ -1347,7 +1347,8 @@ pub struct AuditSection {
     /// `"normal"` (default) or `"full"`: SQLite `synchronous` for a file-backed store, which
     /// always runs in WAL mode. `normal` does not sync on commit, so a power failure (not a
     /// process crash) can lose the newest decisions, never tear one or break the chain; `full`
-    /// syncs every commit. Lease revocations always sync. Ignored for `":memory:"`.
+    /// syncs every commit. Lease revocations and the record of a key bundle always sync.
+    /// Ignored for `":memory:"`.
     #[serde(default)]
     pub durability: attenuo_audit::Durability,
     /// How often (in seconds) a background thread checkpoints SQLite's write-ahead log into

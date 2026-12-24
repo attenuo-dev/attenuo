@@ -12,7 +12,7 @@
 use std::fmt;
 use std::sync::{Arc, Weak};
 
-use attenuo_audit::record_seal::ChainKeyRecords;
+use attenuo_audit::record_seal::{agreed_key, ChainKeyRecords};
 use attenuo_audit::seal::Commitment;
 use attenuo_audit::sealed_log::{key_record, INDEX_KEY_CREATED_TOOL};
 use attenuo_audit::{AuditError, KeyRowPurpose, SealingFault};
@@ -56,24 +56,10 @@ impl ChainKeys {
         tool: &str,
         id: &str,
     ) -> Result<Option<EncryptionInfo>, AuditError> {
-        let mut found: Option<EncryptionInfo> = None;
         let records = log.key_records(tenant, tool)?;
-        for info in records.into_iter().filter_map(|r| r.encryption) {
-            if info.key_id != id {
-                continue;
-            }
-            match &found {
-                Some(first) if *first != info => {
-                    return Err(refused(
-                        id,
-                        "has two records in the audit chain that disagree",
-                    ))
-                }
-                Some(_) => {}
-                None => found = Some(info),
-            }
-        }
-        Ok(found)
+        let of_key = records.into_iter().filter_map(|r| r.encryption);
+        agreed_key(of_key.filter(|info| info.key_id == id))
+            .map_err(|_| refused(id, "has two records in the audit chain that disagree"))
     }
 }
 

@@ -40,6 +40,7 @@ use crate::checkpoint::{Checkpoint, CheckpointKeys, CheckpointTrust};
 use crate::enable_encryption::ENABLE_ENCRYPTION_TOOL;
 use crate::error::{AuditError, SealingFault};
 use crate::log::AuditEntry;
+use crate::record_seal::key_record_agrees;
 use crate::seal::RecordEnvelope;
 use crate::sealed_log::{
     clear_after_sealed, ends_clear_records, starts_own_section, AfterSealed, KEY_RECORD_TOOLS,
@@ -461,10 +462,7 @@ fn page(tx: &mut dyn OpenTx, after: u64, through: u64) -> Result<Vec<Read>, Audi
                 Some(known) => known,
                 None => keys.insert(recorded_keys(tx)?),
             };
-            let agree = known
-                .iter()
-                .all(|other| other.key_id != info.key_id || other == info);
-            (!agree).then_some(refusal::KEYS)
+            (!key_record_agrees(info, known)).then_some(refusal::KEYS)
         } else {
             None
         };

@@ -66,7 +66,7 @@ pub use cache::{CacheConfig, CacheConfigError, KeyCache, KeyHandle, UnwrappedKey
 pub use clock::{Clock, ClockReading, SystemClock};
 #[cfg(feature = "testing")]
 pub use file::BeforeRead;
-pub use file::{FileWrapper, MAX_KEY_FILE_BYTES};
+pub use file::{read_private_file, FileWrapper, MAX_KEY_FILE_BYTES};
 pub use wrapper::{
     ContextError, ErrorClass, KeyPurpose, KeyWrapper, WrapContext, WrapError, WrapErrorKind,
     Wrapped, KEY_LEN, WRAP_AAD_V1,
