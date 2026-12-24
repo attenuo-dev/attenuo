@@ -256,10 +256,10 @@ ES256 is one more choice, not a move away from Ed25519: a deployment that change
 What was known about P-256 that day:
 
 - **Neither ES256 nor Ed25519 is safe against a large quantum computer.** ES256 is no step towards that.
-- On 5 December 2026 Anthropic and OpenAI [said](https://www.anthropic.com/news/joint-statement-cryptography) that they had found weaknesses in some of the cryptography in wide use. They did not name it, said that the NIST post-quantum standards are not affected, and saw no immediate threat to the public.
+- On 5 December 2026 Anthropic and OpenAI [said](https://www.anthropic.com/news/joint-statement-cryptography) that they had found weaknesses in some of the cryptography in wide use. They did not name it, said that the NIST post-quantum standards are not affected, saw no immediate threat to the public, and supported a faster move to post-quantum cryptography.
 - Chrome [intends to stop trusting](https://blog.google/security/keeping-https-connections-safe-in-chrome/) public certificate authorities with a P-256 key on 15 March 2027, and advises website operators to move their own keys away from P-256. That is about TLS certificates, not about tokens.
 
-So choose ES256 only where a rule asks for a token key that never leaves the key service.
+So, once a server can sign with ES256, choose it only where a rule asks for a token key that never leaves the key service.
 
 ### Step 13a as built, 2026-12-23
 
