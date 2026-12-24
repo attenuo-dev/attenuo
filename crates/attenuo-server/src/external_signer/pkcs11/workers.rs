@@ -1472,6 +1472,59 @@ mod tests {
         assert_eq!(p.lost.count(), 0);
     }
 
+    /// A signature that is wrong and comes back after its call was given up speaks against its
+    /// session all the same: that one is tested before it signs again.
+    #[test]
+    fn a_late_wrong_signature_has_its_session_tested() {
+        for (went, tested) in [(Went::Wrong, true), (Went::Well, false)] {
+            let p = pool(1, &Arc::default());
+            // Its place stays free.
+            p.fake.hold(true);
+            let (ticket, _answer, go) = p.hang().unwrap();
+            drop(ticket);
+            until("another is opened", || p.fake.state().holding == 1);
+            go.send(went).unwrap();
+            until("the late thread is back", || p.lost.count() == 0);
+            if tested {
+                until("it is tested", || p.fake.state().holding == 2);
+            } else {
+                falls_asleep();
+                assert_eq!(p.fake.state().holding, 1, "nothing speaks against it");
+            }
+            p.fake.hold(false);
+        }
+    }
+
+    /// The other signers of the module hear of a lost login only when this one has no session
+    /// that signs: with one that does, the login stands.
+    #[test]
+    fn a_login_that_a_session_still_has_is_not_called_lost() {
+        let lost = Arc::default();
+        let p = pool(2, &lost);
+        let told = Arc::new(ToldOfLogin::default());
+        let this: Weak<ToldOfLogin> = Arc::downgrade(&told);
+        lost.join(this);
+        let times = || told.0.load(Ordering::SeqCst);
+        p.fake.state().bad = (0..2).collect();
+        p.fake.state().fails = Some(NotOpened {
+            login_lost: true,
+            ..no(SignerErrorKind::BadResponse)
+        });
+        let signs = p.hang().unwrap();
+        p.ask(Went::ForGood).unwrap();
+        until("no other could be opened", || {
+            let state = p.pool.0.state();
+            state.chores.is_empty() && state.sessions.to_test().is_none()
+        });
+        falls_asleep();
+        assert_eq!(times(), 0);
+        // Now that one fails too.
+        signs.2.send(Went::MayPass).unwrap();
+        given(&signs.1).unwrap();
+        let _waits = p.submit(Audit, TIMEOUT).unwrap();
+        until("the others are told", || times() > 0);
+    }
+
     /// The calls that wait go on when one is given up: another session takes its place without
     /// anybody asking for more.
     #[test]
@@ -1613,6 +1666,18 @@ mod tests {
         }
 
         fn login_may_be_gone(self: Arc<Self>) {}
+    }
+
+    /// Counts how often it is told that the login may be gone.
+    #[derive(Default)]
+    struct ToldOfLogin(AtomicUsize);
+
+    impl Recount for ToldOfLogin {
+        fn recount(self: Arc<Self>) {}
+
+        fn login_may_be_gone(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     /// The threads that are lost may be another pool's, as after a keys reload. Every pool hears

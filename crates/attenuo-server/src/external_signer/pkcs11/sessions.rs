@@ -1084,6 +1084,23 @@ mod tests {
             assert_eq!(b.0.opened(9, b.0.failures()), None);
             assert!(!b.0.is_resetting() && !b.0.told);
         }
+        // The last test hangs: that says the same as a bad one.
+        let mut b = Books::with(4, 3);
+        b.0.login_may_be_gone();
+        for asked in [0, 1] {
+            assert_eq!(b.test(|_| false), Some(asked));
+        }
+        let hangs = b.0.to_test().map(|at| b.0.take(at)).unwrap();
+        assert!(!b.0.is_resetting(), "one may still work");
+        b.0.lost(hangs.nth(), true);
+        assert!(b.0.any_to_reset());
+        // A good signature that began before this signer was told says nothing of the login.
+        let mut b = Books::with(4, 3);
+        let early = b.take(0);
+        b.0.login_may_be_gone();
+        b.0.signed(early, Went::Well);
+        while b.test(|_| false).is_some() {}
+        assert!(b.0.any_to_reset());
         // One with no session has nothing to close.
         let mut none = Sessions::<u64>::new(4);
         none.login_may_be_gone();

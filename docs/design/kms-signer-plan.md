@@ -786,9 +786,12 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
      | The line that names a replaced key has the throttle of its kind | `the_log_names_a_replaced_key_once_no_session_signs`, `the_log_says_what_is_wrong_with_the_sessions` |
      | A wrong signature counts as a good one; or doubts the other sessions | `a_wrong_signature_doubts_its_own_session_alone`, `a_failure_of_one_session_holds_up_no_other`, for each; the first also `a_session_that_signs_wrong_is_replaced_alone` |
      | A second wrong signature does not end its session; or the first does | `a_session_that_signs_only_its_test_well_is_replaced`; `a_wrong_signature_doubts_its_own_session_alone` |
+     | A wrong signature that comes back after its call was given up counts as a good one | `a_late_wrong_signature_has_its_session_tested` |
      | The length of a message with a wrong signature counts as one that can be signed | `a_session_that_signs_only_its_test_well_is_replaced` |
      | Another signer of the module is not told of a lost login, when the module says so or when all sessions are closed for it; or does not doubt its sessions; or does not close them when none works | `a_lost_login_is_found_for_every_signer`, for each |
      | It goes on looking after one of its sessions was good | `a_login_that_another_signer_lost_is_looked_for` |
+     | It stops looking for a good signature that began before it was told; or a last test that hangs closes no session | `a_login_that_another_signer_lost_is_looked_for`, for each |
+     | The other signers are told although this one has a good session | `a_login_that_a_session_still_has_is_not_called_lost` |
      | An opening from before ends the closing of all sessions when it fails | `an_opening_from_before_does_not_end_the_reset` |
      | A test that hangs is no bad one | `a_test_that_hangs_is_a_bad_one` |
      | A bad test that comes too late is a good one | `a_late_bad_test_is_no_good_one` |
