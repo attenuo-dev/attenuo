@@ -96,17 +96,29 @@ fn tenant_import_into_a_url_is_not_available() {
     assert_eq!(v["refused"]["code"], "not_available");
 }
 
-/// The flags it will take are checked as usage: a source, a name, keys, a config and one
-/// target are required.
+/// The flags it will take are checked as usage: a source, a name, keys, a config, one
+/// target and an operator are required.
 #[test]
 fn tenant_import_needs_its_source_name_keys_config_and_one_target() {
     let full = [
-        "tenant", "import", "--from", "s.sqlite", "--as", "gamma", "--jwks", "k.json", "--config",
-        "a.toml", "--db", "t.sqlite",
+        "tenant",
+        "import",
+        "--from",
+        "s.sqlite",
+        "--as",
+        "gamma",
+        "--jwks",
+        "k.json",
+        "--config",
+        "a.toml",
+        "--db",
+        "t.sqlite",
+        "--operator",
+        "ops",
     ];
     let mut cases: Vec<Vec<&str>> = Vec::new();
     // Each required flag left out, with its value.
-    for at in [2, 4, 6, 8, 10] {
+    for at in [2, 4, 6, 8, 10, 12] {
         let mut v = full.to_vec();
         v.drain(at..at + 2);
         cases.push(v);

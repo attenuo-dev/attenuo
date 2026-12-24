@@ -95,6 +95,25 @@ scope = "platform"
 tenant = "default"
 role = "admin"
 
+[admin_ui.scim]
+listen = "127.0.0.1:9104"
+name = "corp-idp"
+join_claim = "sub"
+unknown_accounts = "refuse"
+tls_proxy = false
+max_accounts = 5000
+max_groups = 500
+max_members = 20000
+
+[admin_ui.scim.tls]
+cert_pem_path = "scim.crt"
+key_pem_path = "scim.key"
+client_certificates = "off"
+
+[[admin_ui.scim.tokens]]
+token_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+expires_at = "2030-01-01T00:00:00Z"
+
 [server.forwarded_client_cert]
 listen = "127.0.0.1:8444"
 trusted_peers = ["127.0.0.1/32"]
