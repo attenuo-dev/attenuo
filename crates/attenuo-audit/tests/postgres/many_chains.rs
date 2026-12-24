@@ -70,7 +70,10 @@ fn many_chains_are_read_as_each_alone() {
     append(&log, &t("node-signed"), 0..9);
     lease.tick().unwrap();
     let node_signed = deliver(&log, &t("node-signed"));
+    // A checkpoint is signed after the append commits, and a prune is refused at an entry whose
+    // checkpoint is not signed yet: wait for it first.
     let prune = |name: &str, through: u64| {
+        log.chain_settle_checkpoints(&t(name)).unwrap();
         log.chain_retention(&t(name))
             .unwrap()
             .prune_through_expecting(through, None, &Default::default(), &limits(), &prune_record)
