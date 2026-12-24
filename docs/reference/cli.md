@@ -836,7 +836,7 @@ The import also reads each entry and value that can be sealed, without opening i
 | `key_not_unwrapped` | The target's KEK does not unwrap a key whose row names the same reference. The message has the cause: `unwrap_refused` (the row was changed, or another key is under that reference), or the KEK itself cannot be used: `key_denied`, `key_not_found`, `key_disabled`. |
 | `key_commitment_mismatch` | A key is not the one its row's commitment names, or the row has another commitment than the key's record in the chain. |
 | `kek_unavailable` | The keys could not be checked: the key service did not answer (`unavailable`, `timeout`, `bad_response`) or refused attenuo's own credential (`credential_refused`), or it is too slow for the time the check has. The message says how many keys of how many were checked. |
-| `too_many_keys` | The file holds more than 256 MiB of key rows (over 250,000 usual ones), which the check holds in memory. |
+| `too_many_keys` | The three tables of the keys hold more than 256 MiB of rows (some 200,000 usual key rows), which the check holds in memory. |
 | `key_row_missing` | A sealed record, a sealed value or a key record names a key that has no row. |
 | `key_record_missing` | Something is sealed under a key that has no record in the retained chain. |
 | `key_record_mismatch` | Two records of one key in the chain disagree. |
