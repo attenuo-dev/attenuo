@@ -98,6 +98,25 @@ fn a_sealed_record_twice_in_one_file_fails() {
 
     let out = verify(&["clear-id-twice.jsonl"], &[]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+
+    // An entry before it is the first break here, so the id is not why.
+    let whole = std::fs::read_to_string(golden("sealed-twice.jsonl")).unwrap();
+    let mut entry: Value = serde_json::from_str(whole.lines().nth(3).unwrap()).unwrap();
+    entry["entry_hash"] = "00".repeat(32).into();
+    let entry = entry.to_string();
+    let lines: Vec<&str> = whole
+        .lines()
+        .enumerate()
+        .map(|(i, l)| if i == 3 { &*entry } else { l })
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("broken.jsonl");
+    std::fs::write(&path, lines.join("\n")).unwrap();
+    let out = verify(&[path.to_str().unwrap()], &[]);
+    let stdout = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{stdout}");
+    assert!(!stdout.contains("why: "), "{stdout}");
+    assert!(stdout.contains("\nalso: the record id "), "{stdout}");
 }
 
 /// A copy of an archived sealed record in the log after the prune is found by the archive and

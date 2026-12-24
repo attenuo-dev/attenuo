@@ -1,0 +1,1332 @@
+//! The full rollback check of many tenants, on a Postgres store (tenancy design section 4.15):
+//! the sink is asked once for each chain, the statements grow by the page and not by the
+//! tenant, and the outcome is that of each chain judged alone.
+//!
+//! The database comes from `ATTENUO_TEST_POSTGRES_URL`, as for `tests/cluster_postgres.rs`:
+//! without it these tests print why and pass, unless `ATTENUO_REQUIRE_POSTGRES=1`.
+
+use std::collections::BTreeMap;
+
+use attenuo_audit::postgres::{
+    lead_for_tests, statements_of_this_thread, DeliveryKind, PostgresLeaseStore,
+};
+use attenuo_audit::{
+    AuditChainsIn, AuditLog, AuditSink, ChainOptions, Checkpoint, Fence, PasswordSource,
+    PostgresConfig, ShippedCheckpoint,
+};
+use attenuo_token::{Issuer, IssuerConfig};
+
+use super::*;
+
+/// A schema of its own whose audit log this handle leads, with a sink that is a map.
+struct Bed {
+    config: PostgresConfig,
+    admin: PostgresLeaseStore,
+    audit: Arc<PostgresAudit>,
+    platform: Issuer,
+    keys: BTreeMap<String, Issuer>,
+}
+
+const PLAIN: ChainOptions = ChainOptions {
+    slack: false,
+    synced: false,
+};
+
+fn issuer() -> Issuer {
+    Issuer::generate(IssuerConfig {
+        issuer: "https://attenuo.example".into(),
+        audience: "attenuo-test".into(),
+        max_depth: 4,
+        default_ttl: time::Duration::minutes(5),
+    })
+}
+
+fn t(name: &str) -> TenantId {
+    match name {
+        "platform" => TenantId::platform(),
+        "default" => TenantId::default_tenant(),
+        _ => TenantId::parse(name).unwrap(),
+    }
+}
+
+impl Bed {
+    fn new(test: &str) -> Option<Self> {
+        let Ok(url) = std::env::var("ATTENUO_TEST_POSTGRES_URL") else {
+            let required = std::env::var("ATTENUO_REQUIRE_POSTGRES").is_ok_and(|v| v == "1");
+            assert!(!required, "ATTENUO_TEST_POSTGRES_URL is not set");
+            eprintln!("{test}: skipped, ATTENUO_TEST_POSTGRES_URL is not set");
+            return None;
+        };
+        let mut config = PostgresConfig::new(url);
+        if std::env::var_os("PGPASSWORD").is_some() {
+            config.password = PasswordSource::Env("PGPASSWORD".into());
+        }
+        config.schema = format!("pgrollback_{}", uuid::Uuid::new_v4().simple());
+        PostgresLeaseStore::migrate(&config).expect("migrate a fresh schema");
+        let admin = PostgresLeaseStore::open(&config, &Fence::new()).expect("open it");
+        let fence = lead_for_tests(&config).expect("lead it");
+        let platform = issuer();
+        let audit = PostgresAudit::open(&config, &fence)
+            .expect("open the log")
+            .with_checkpointing(platform.detached_signer(), 4)
+            .with_delivery_sink("sink-a");
+        audit.chains_require_own_keys();
+        Some(Self {
+            config,
+            admin,
+            audit: Arc::new(audit),
+            platform,
+            keys: BTreeMap::new(),
+        })
+    }
+
+    /// Give `name` a chain key of its own.
+    fn key(&mut self, name: &str) {
+        let key = issuer();
+        self.audit
+            .chain_set_signer(&t(name), Some(key.detached_signer()))
+            .unwrap();
+        self.keys.insert(name.to_owned(), key);
+    }
+
+    /// Append `n` records to the chain of `name` and sign a checkpoint of its head: that
+    /// checkpoint, as the sink gets it.
+    fn write(&self, name: &str, n: usize) -> ShippedCheckpoint {
+        write(&self.audit, name, n)
+    }
+
+    /// Record that the sink has `cp`, a checkpoint of the chain of `name`.
+    fn delivered(&self, name: &str, cp: &ShippedCheckpoint) {
+        deliver(&self.audit, name, cp);
+    }
+
+    /// A checkpoint of the chain of `name` at `seq` that no database holds, signed by the key
+    /// of `by`.
+    fn lost(&self, name: &str, seq: u64, by: &str) -> ShippedCheckpoint {
+        let cp = Checkpoint::sign_in(
+            &self.keys[by].detached_signer(),
+            &ChainRef::of(&t(name)),
+            seq,
+            &"ab".repeat(32),
+            time::OffsetDateTime::now_utc(),
+        )
+        .unwrap();
+        ShippedCheckpoint::new(&cp, None)
+    }
+
+    fn check(&self, sink: Sink, required: bool, registered: &[&str]) -> FullCheck {
+        FullCheck::new(
+            Arc::clone(&self.audit),
+            Some(Box::new(sink)),
+            uncapped(&self.platform),
+            required,
+            SharedFacts::default(),
+            registered.iter().map(|n| t(n)).collect(),
+        )
+    }
+}
+
+impl Drop for Bed {
+    fn drop(&mut self) {
+        let _ = self
+            .admin
+            .execute_batch(&format!("DROP SCHEMA {} CASCADE", self.config.schema));
+    }
+}
+
+/// The checkpoint keys of `key` alone.
+fn uncapped(key: &Issuer) -> CheckpointKeys {
+    let own = Issuer::from_pem(key.config().clone(), &key.private_key_pem()).unwrap();
+    crate::issuer_keys::IssuerKeys::new(own)
+        .unwrap()
+        .checkpoint_keys
+}
+
+fn record() -> attenuo_core::DecisionRecord {
+    serde_json::from_value(json!({
+        "id": uuid::Uuid::new_v4().to_string(),
+        "at": "2026-12-09T10:00:00Z",
+        "kind": "decision",
+        "chain_id": "lease-root",
+        "decision": "deny",
+        "reason": "policy_deny",
+        "originating_subject": "user:alice",
+        "agents": ["agent:planner"],
+        "chain_depth": 1,
+        "chain_digest": "cd",
+        "leases": ["lease-root"],
+        "server": "github",
+        "tool": "create_issue",
+        "arguments_digest": "ad"
+    }))
+    .unwrap()
+}
+
+fn write(audit: &PostgresAudit, name: &str, n: usize) -> ShippedCheckpoint {
+    let tenant = t(name);
+    for _ in 0..n {
+        if tenant.is_default() {
+            audit.append(record()).unwrap();
+        } else {
+            audit.chain_append(&tenant, record(), PLAIN).unwrap();
+        }
+    }
+    let now = time::OffsetDateTime::now_utc();
+    if tenant.is_default() {
+        audit.checkpoint_if_new(now).unwrap();
+    } else {
+        audit.chain_checkpoint_if_new(&tenant, now).unwrap();
+    }
+    newest(audit, name)
+}
+
+/// The newest checkpoint of the chain of `name`, as the sink gets it.
+fn newest(audit: &PostgresAudit, name: &str) -> ShippedCheckpoint {
+    let tenant = t(name);
+    let cp = if tenant.is_default() {
+        audit.last_checkpoint().unwrap()
+    } else {
+        audit
+            .chain_checkpoints_between(&tenant, 1, u64::MAX)
+            .unwrap()
+            .pop()
+    };
+    ShippedCheckpoint::new(&cp.expect("a checkpoint"), None)
+}
+
+/// Record that the sink has `cp`, a checkpoint of the chain of `name`.
+fn deliver(audit: &PostgresAudit, name: &str, cp: &ShippedCheckpoint) {
+    audit
+        .record_delivery_in(
+            &ChainRef::of(&t(name)),
+            DeliveryKind::Checkpoint,
+            cp.checkpoint.seq,
+            &cp.checkpoint.head_hash,
+        )
+        .unwrap();
+}
+
+/// [`deliver`] of a checkpoint the database does not hold, as after it lost it.
+fn deliver_unchecked(
+    audit: &PostgresAudit,
+    config: &PostgresConfig,
+    name: &str,
+    cp: &ShippedCheckpoint,
+) {
+    let admin = PostgresLeaseStore::open(config, &Fence::new()).unwrap();
+    let triggers = |on: &str| {
+        admin
+            .execute_batch(&format!(
+                "ALTER TABLE checkpoint_deliveries {on} TRIGGER USER"
+            ))
+            .unwrap();
+    };
+    triggers("DISABLE");
+    deliver(audit, name, cp);
+    triggers("ENABLE");
+}
+
+/// A sink that answers from a map, and says how often each chain was asked for.
+#[derive(Default)]
+struct Sink {
+    holds: BTreeMap<String, ShippedCheckpoint>,
+    asked: Arc<Mutex<BTreeMap<String, Vec<u64>>>>,
+    /// Called with each tenant asked for, before the answer is looked up.
+    on_read: Option<OnRead>,
+    /// The chain whose answer never comes.
+    hangs: Option<String>,
+    /// While set, every answer comes, also of the chains in `hangs` and `refuses`.
+    healed: Arc<std::sync::atomic::AtomicBool>,
+    /// The chain the sink answers with an error for.
+    refuses: Option<String>,
+    /// How many answers of a call for many chains are left out at its end.
+    short: usize,
+    /// How long a call for many chains takes.
+    takes: Duration,
+    /// The chains of each such call, and how long it was given.
+    calls: Arc<Mutex<Vec<Call>>>,
+}
+
+/// The chains of a call for many, and how long it was given.
+type Call = (Vec<String>, Duration);
+
+type OnRead = Box<dyn Fn(&str) -> Option<ShippedCheckpoint> + Send + Sync>;
+
+impl ReadReference for Sink {
+    fn newest_in(
+        &self,
+        tenant: Option<&str>,
+        hint: u64,
+    ) -> Result<Option<ShippedCheckpoint>, String> {
+        let name = tenant.unwrap_or("default").to_owned();
+        self.asked
+            .lock()
+            .unwrap()
+            .entry(name.clone())
+            .or_default()
+            .push(hint);
+        let healed = self.healed.load(Ordering::Relaxed);
+        let found = self.on_read.as_ref().and_then(|f| f(&name));
+        if self.refuses.as_ref() == Some(&name) && !healed {
+            return Err("the sink said no".into());
+        }
+        if let Some(cp) = found {
+            return Ok(Some(cp));
+        }
+        Ok(self.holds.get(&name).cloned())
+    }
+
+    fn newest_of(&self, asks: &[Ask<'_>], until: Instant) -> Vec<Answer> {
+        let names = asks.iter().filter_map(|a| a.tenant).map(str::to_owned);
+        let left = until.saturating_duration_since(Instant::now());
+        self.calls.lock().unwrap().push((names.collect(), left));
+        std::thread::sleep(self.takes);
+        let over = Instant::now() >= until;
+        let healed = self.healed.load(Ordering::Relaxed);
+        asks.iter()
+            .take(asks.len() - self.short.min(asks.len()))
+            .map(|a| {
+                if over || (!healed && a.tenant == self.hangs.as_deref()) {
+                    Answer::Late
+                } else {
+                    self.newest_in(a.tenant, a.hint).into()
+                }
+            })
+            .collect()
+    }
+
+    fn kind(&self) -> &'static str {
+        "map"
+    }
+}
+
+fn unavailable(out: &Result<Option<u64>, RollbackVerdict>) -> &str {
+    match out {
+        Err(RollbackVerdict::Unavailable(why)) => why,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn rollback(out: &Result<Option<u64>, RollbackVerdict>) -> &str {
+    match out {
+        Err(RollbackVerdict::Rollback(why)) => why,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// 300 tenants, each with a chain, a delivery and a checkpoint in the sink: a run asks the sink
+/// once for each chain, from the delivery the database records, and its statements are those
+/// of a run with 20 tenants and one more page. A run that went to the database or the sink
+/// again for a tenant would grow with them.
+#[test]
+fn a_run_reads_many_tenants_a_page_at_a_time() {
+    let Some(mut bed) = Bed::new("a_run_reads_many_tenants_a_page_at_a_time") else {
+        return;
+    };
+    let run = |bed: &Bed, sink: &BTreeMap<String, ShippedCheckpoint>| {
+        let asked = Arc::default();
+        let check = bed.check(
+            Sink {
+                holds: sink.clone(),
+                asked: Arc::clone(&asked),
+                ..Sink::default()
+            },
+            true,
+            &[],
+        );
+        let before = statements_of_this_thread();
+        assert_eq!(check.run(When::Takeover), Ok(None));
+        let cost = statements_of_this_thread() - before;
+        let asked = asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), sink.len() + 1, "each chain and the default's");
+        for (name, hints) in &asked {
+            let want = sink.get(name).map_or(0, |s| s.checkpoint.seq);
+            assert_eq!(hints, &vec![want], "{name}");
+        }
+        cost
+    };
+    let mut sink = BTreeMap::new();
+    let more = |bed: &mut Bed, sink: &mut BTreeMap<_, _>, names: std::ops::Range<usize>| {
+        for i in names {
+            let name = format!("t{i:03}");
+            bed.key(&name);
+            let cp = bed.write(&name, 1 + i % 3);
+            bed.delivered(&name, &cp);
+            sink.insert(name, cp);
+        }
+    };
+    more(&mut bed, &mut sink, 0..1);
+    let one = run(&bed, &sink);
+    more(&mut bed, &mut sink, 1..20);
+    let twenty = run(&bed, &sink);
+    assert_eq!(twenty, one, "the statements of one page");
+    more(&mut bed, &mut sink, 20..300);
+    let many = run(&bed, &sink);
+    assert!(many > twenty && many < 2 * twenty, "{twenty}, {many}");
+
+    // Each tenant judged before its keys go in force, all in one call: the same.
+    let asked = Arc::default();
+    let check = bed.check(
+        Sink {
+            holds: sink.clone(),
+            asked: Arc::clone(&asked),
+            ..Sink::default()
+        },
+        true,
+        &[],
+    );
+    let due: Vec<_> = bed.keys.iter().map(|(n, k)| (t(n), uncapped(k))).collect();
+    let before = statements_of_this_thread();
+    let out = check.judge_tenants(due);
+    let cost = statements_of_this_thread() - before;
+    assert_eq!(out, vec![Ok(()); 300]);
+    assert!(cost < many, "{cost}, {many}");
+    assert!(asked.lock().unwrap().values().all(|hints| hints.len() == 1));
+
+    // What fails or is held on the second page is found as on the first, and the two pages
+    // share the time the run has for the sink.
+    sink.insert("t280".into(), sink["t001"].clone());
+    let takes = Duration::from_millis(30);
+    let run = |bed: &Bed, sink: &BTreeMap<_, _>, when: When| {
+        let calls = Arc::default();
+        let check = bed
+            .check(
+                Sink {
+                    holds: sink.clone(),
+                    takes,
+                    calls: Arc::clone(&calls),
+                    ..Sink::default()
+                },
+                true,
+                &[],
+            )
+            .holding(true);
+        let out = check.run(when);
+        let held: Vec<String> = check
+            .take_held()
+            .into_keys()
+            .map(|t| t.to_string())
+            .collect();
+        let calls: Vec<_> = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(names, left): &Call| (names.len(), *left))
+            .collect();
+        (out, held, calls)
+    };
+    for (when, secs) in [(When::Start, 300), (When::Takeover, 30)] {
+        let (out, held, calls) = run(&bed, &sink, when);
+        assert_eq!((out, held), (Ok(None), vec!["t280".to_owned()]));
+        let [(256, first), (44, second)] = calls[..] else {
+            panic!("{calls:?}");
+        };
+        let all = Duration::from_secs(secs);
+        assert!(first <= all && first > all / 2, "{first:?}");
+        assert!(second + takes <= all && second > all / 2, "{second:?}");
+    }
+    sink.insert("t290".into(), bed.lost("t290", 9, "t290"));
+    let (out, _, _) = run(&bed, &sink, When::Takeover);
+    assert!(rollback(&out).contains("tenant `t290`"), "{out:?}");
+}
+
+/// Of many tenants, one is rolled back, one cannot be judged under its keys and one has no
+/// key: the first by name that fails is the answer, whatever is behind it, and what the others
+/// hold never counts for them.
+#[test]
+fn each_chain_of_a_page_is_judged_by_its_own_answer() {
+    let Some(mut bed) = Bed::new("each_chain_of_a_page_is_judged_by_its_own_answer") else {
+        return;
+    };
+    let names = ["ant", "bee", "cat", "dog", "eel"];
+    let mut good = BTreeMap::new();
+    for (i, name) in names.iter().enumerate() {
+        bed.key(name);
+        let cp = bed.write(name, i + 1);
+        bed.delivered(name, &cp);
+        good.insert((*name).to_owned(), cp);
+    }
+    let run = |bed: &Bed, change: &[(&str, ShippedCheckpoint)], holds: bool, required: bool| {
+        let mut sink = good.clone();
+        for (name, cp) in change {
+            sink.insert((*name).to_owned(), cp.clone());
+        }
+        let check = bed
+            .check(
+                Sink {
+                    holds: sink,
+                    ..Sink::default()
+                },
+                required,
+                &["fox"],
+            )
+            .holding(holds);
+        let out = check.run(When::Takeover);
+        (out, check.take_held(), check.facts.rollback_detected())
+    };
+    for required in [true, false] {
+        let (out, held, found) = run(&bed, &[], false, required);
+        assert_eq!((out, held.len(), found), (Ok(None), 0, None));
+
+        // The sink is ahead of the database for cat and dog: cat comes first.
+        let (cat, dog) = (bed.lost("cat", 9, "cat"), bed.lost("dog", 9, "dog"));
+        let (out, _, found) = run(&bed, &[("dog", dog), ("cat", cat)], false, required);
+        let why = rollback(&out);
+        assert!(
+            why.contains("tenant `cat`") && why.contains("seq 9"),
+            "{why}"
+        );
+        assert_eq!(found.as_deref(), Some(why));
+
+        // Bee's answer is dog's checkpoint: held where the run may hold, else the run fails.
+        // It never makes dog's chain bee's reference.
+        let swapped = [("bee", good["dog"].clone())];
+        let (out, held, _) = run(&bed, &swapped, false, required);
+        let why = unavailable(&out);
+        assert!(
+            why.contains("tenant `bee`") && why.contains("does not verify"),
+            "{why}"
+        );
+        assert!(held.is_empty());
+        let (out, held, _) = run(&bed, &swapped, true, required);
+        assert_eq!(out, Ok(None));
+        assert_eq!(
+            held.keys().map(TenantId::as_str).collect::<Vec<_>>(),
+            ["bee"]
+        );
+
+        // A rollback behind a held tenant is still found.
+        let both = [swapped[0].clone(), ("eel", bed.lost("eel", 9, "eel"))];
+        let (out, _, _) = run(&bed, &both, true, required);
+        assert!(rollback(&out).contains("tenant `eel`"));
+    }
+
+    // The same, each with an outcome of its own.
+    let mut sink = good.clone();
+    sink.insert("bee".into(), good["dog"].clone());
+    sink.insert("cat".into(), bed.lost("cat", 9, "cat"));
+    sink.insert("fox".into(), bed.lost("ant", 9, "ant"));
+    let check = bed.check(
+        Sink {
+            holds: sink,
+            ..Sink::default()
+        },
+        false,
+        &[],
+    );
+    let of = |name: &str, by: &str| (t(name), uncapped(&bed.keys[by]));
+    let mut asked = vec![of("eel", "eel"), of("cat", "cat"), of("bee", "bee")];
+    asked.push((t("dog"), CheckpointKeys::default()));
+    asked.extend([of("ant", "ant"), of("fox", "ant")]);
+    let out = check.judge_tenants(asked);
+    assert_eq!(out[0], Ok(()));
+    assert!(
+        matches!(&out[1], Err(RollbackVerdict::Rollback(w)) if w.contains("`cat`")),
+        "{out:?}"
+    );
+    for (i, name) in [(2, "`bee`"), (3, "`dog`"), (5, "`fox`")] {
+        assert!(
+            matches!(&out[i], Err(RollbackVerdict::Unavailable(w)) if w.contains(name)),
+            "{out:?}"
+        );
+    }
+    assert_eq!(out[4], Ok(()));
+    assert!(check.facts.rollback_detected().unwrap().contains("`cat`"));
+}
+
+/// A tenant's chain is born on the leader after a node that starts listed the chains and before
+/// it reads the sink: the sink then holds a checkpoint of a chain the list has not. The chains
+/// are listed again, and the chain is judged by its rows. When they still do not name it, it is
+/// lost.
+#[test]
+fn a_chain_born_during_the_check_is_no_rollback() {
+    let Some(mut bed) = Bed::new("a_chain_born_during_the_check_is_no_rollback") else {
+        return;
+    };
+    bed.key("acme");
+    bed.key("beta");
+    let audit = Arc::clone(&bed.audit);
+    let sink = |on_read: OnRead| Sink {
+        on_read: Some(on_read),
+        ..Sink::default()
+    };
+    let lost = bed.lost("beta", 5, "beta");
+    let born = {
+        let audit = Arc::clone(&audit);
+        move |name: &str| (name == "acme").then(|| write(&audit, "acme", 1))
+    };
+    for required in [true, false] {
+        let check = bed.check(sink(Box::new(born.clone())), required, &["acme", "beta"]);
+        assert_eq!(check.run(When::Start), Ok(None));
+        assert_eq!(check.facts.rollback_detected(), None);
+    }
+    // Judged before its keys go in force: the same.
+    bed.key("gamma");
+    let born = move |name: &str| (name == "gamma").then(|| write(&audit, "gamma", 1));
+    let check = bed.check(sink(Box::new(born)), true, &[]);
+    let gamma = uncapped(&bed.keys["gamma"]);
+    assert_eq!(check.judge_tenant(&t("gamma"), &gamma), Ok(()));
+    // Listed again and still not there; and one that is there now, but behind the sink.
+    let check = bed.check(
+        sink(Box::new(move |name| (name == "beta").then(|| lost.clone()))),
+        true,
+        &["beta"],
+    );
+    let out = check.run(When::Start);
+    assert!(rollback(&out).contains("no such chain"), "{out:?}");
+    bed.key("delta");
+    let (audit, ahead) = (Arc::clone(&bed.audit), bed.lost("delta", 7, "delta"));
+    let check = bed.check(
+        sink(Box::new(move |name| {
+            (name == "delta").then(|| {
+                write(&audit, "delta", 1);
+                ahead.clone()
+            })
+        })),
+        true,
+        &["delta"],
+    );
+    let out = check.run(When::Start);
+    assert!(
+        rollback(&out).contains("below the checkpoint at seq 7"),
+        "{out:?}"
+    );
+}
+
+/// A chain the sink gives no answer for ends the same whether the sink said that it could not
+/// or did not answer in time: the run fails where a reference is required or the database
+/// records a delivery of the chain, and else goes by what the database holds. One late is
+/// counted, whatever the outcome.
+#[test]
+fn a_chain_the_sink_gives_no_answer_for_ends_as_one_it_could_not_read() {
+    let test = "a_chain_the_sink_gives_no_answer_for_ends_as_one_it_could_not_read";
+    for required in [true, false] {
+        for recorded in [false, true] {
+            let Some(mut bed) = Bed::new(test) else {
+                return;
+            };
+            for name in ["acme", "beta", "platform"] {
+                bed.key(name);
+            }
+            let mut holds = BTreeMap::new();
+            for name in ["acme", "default", "platform"] {
+                let cp = bed.write(name, 2);
+                if recorded {
+                    bed.delivered(name, &cp);
+                    holds.insert(name.to_owned(), cp);
+                }
+            }
+            bed.audit.chain_append(&t("bare"), record(), PLAIN).unwrap();
+            // Whether the run fails for a chain: a tenant's and the platform's in the database,
+            // a registered tenant's that is not, one the node holds no key of, the default's.
+            let fails = [
+                ("acme", required || recorded),
+                ("platform", required || recorded),
+                ("beta", required),
+                ("bare", false),
+                ("default", required || recorded),
+            ];
+            for (name, fails) in fails {
+                for late in [false, true] {
+                    // The time of a run is for the tenants' and the platform's chains.
+                    if late && name == "default" {
+                        continue;
+                    }
+                    let what = format!("{name}, {required}, {recorded}, {late}");
+                    let of = Some(name.to_owned());
+                    let sink = Sink {
+                        holds: holds.clone(),
+                        hangs: of.clone().filter(|_| late),
+                        refuses: of.filter(|_| !late),
+                        ..Sink::default()
+                    };
+                    let check = bed
+                        .check(sink, required, &["beta"])
+                        .judging_platform(true)
+                        .holding(true);
+                    let out = check.run(When::Takeover);
+                    if fails {
+                        let why = unavailable(&out);
+                        let said = if late { LATE } else { "the sink said no" };
+                        assert!(why.contains(said), "{what}: {why}");
+                        assert!(
+                            name == "default" || why.contains(&format!("tenant `{name}`")),
+                            "{what}: {why}"
+                        );
+                    } else {
+                        assert!(out.is_ok(), "{what}: {out:?}");
+                    }
+                    // It is never held for it, and never a rollback.
+                    assert!(check.take_held().is_empty(), "{what}");
+                    assert_eq!(check.facts.rollback_detected(), None, "{what}");
+                    let counted = check.facts.1.rollback_late.load(Ordering::Relaxed);
+                    assert_eq!(counted, u64::from(late), "{what}");
+                }
+            }
+        }
+    }
+}
+
+/// A run that fails for a chain the sink was late for leaves nothing behind: no row of the
+/// database is written, no tenant is held, also not one that a run judged to its end holds,
+/// and no rollback is kept. The next run of the same check has the whole time again, and ends
+/// as if the first had not been.
+#[test]
+fn a_run_that_failed_on_a_late_chain_leaves_nothing_to_the_next() {
+    let test = "a_run_that_failed_on_a_late_chain_leaves_nothing_to_the_next";
+    let Some(mut bed) = Bed::new(test) else {
+        return;
+    };
+    let mut holds = BTreeMap::new();
+    for name in ["acme", "beta"] {
+        bed.key(name);
+        let cp = bed.write(name, 2);
+        bed.delivered(name, &cp);
+        holds.insert(name.to_owned(), cp);
+    }
+    // What the sink holds of `acme` does not verify under its key: the tenant is held.
+    let seq = holds["acme"].checkpoint.seq;
+    holds.insert("acme".into(), bed.lost("acme", seq, "beta"));
+    let schema = bed.config.schema.clone();
+    let each_table = |then: &str| {
+        bed.admin.execute_batch(&format!(
+            "DO $$ DECLARE tab text; sum text; BEGIN \
+             FOR tab IN SELECT tablename FROM pg_tables \
+                 WHERE schemaname = '{schema}' AND tablename <> 'kept' LOOP \
+                 EXECUTE format('SELECT coalesce(md5(string_agg(r::text, chr(10) \
+                     ORDER BY r::text)), '''') FROM {schema}.%I r', tab) INTO sum; \
+                 {then} \
+             END LOOP; END $$"
+        ))
+    };
+    bed.admin
+        .execute_batch(&format!("CREATE TABLE {schema}.kept (t text, n text)"))
+        .unwrap();
+    each_table(&format!("INSERT INTO {schema}.kept VALUES (tab, sum);")).unwrap();
+    let same = format!(
+        "IF NOT EXISTS (SELECT 1 FROM {schema}.kept k WHERE k.t = tab AND k.n = sum) THEN \
+         RAISE EXCEPTION 'a row of % changed', tab; END IF;"
+    );
+
+    for when in [When::Start, When::Takeover, When::Reconnect] {
+        let (calls, healed) = (Arc::default(), Arc::default());
+        let sink = Sink {
+            holds: holds.clone(),
+            hangs: Some("beta".into()),
+            healed: Arc::clone(&healed),
+            takes: Duration::from_millis(200),
+            calls: Arc::clone(&calls),
+            ..Sink::default()
+        };
+        let check = bed.check(sink, true, &[]).holding(true);
+        let to_hold = Arc::new(Mutex::new(Vec::new()));
+        let hold = Arc::clone(&to_hold);
+        check.hold_at_reconnect(Box::new(move |held| {
+            hold.lock().unwrap().extend(held.into_keys());
+        }));
+
+        let out = check.run(when);
+        assert!(unavailable(&out).contains(LATE), "{when:?}: {out:?}");
+        assert!(check.take_held().is_empty(), "{when:?}");
+        assert!(to_hold.lock().unwrap().is_empty(), "{when:?}");
+        assert_eq!(check.facts.rollback_detected(), None, "{when:?}");
+        each_table(&same).unwrap();
+
+        healed.store(true, Ordering::Relaxed);
+        let out = check.run(when);
+        let held: Vec<TenantId> = if when == When::Reconnect {
+            assert!(unavailable(&out).contains("is being held"), "{out:?}");
+            to_hold.lock().unwrap().clone()
+        } else {
+            assert_eq!(out, Ok(None), "{when:?}");
+            check.take_held().into_keys().collect()
+        };
+        assert_eq!(held, [t("acme")], "{when:?}");
+        each_table(&same).unwrap();
+        let late = check.facts.1.rollback_late.load(Ordering::Relaxed);
+        assert_eq!(late, 1, "{when:?}: only the first run had a late chain");
+
+        // Each run was given the whole time: the second is not short of what the first used.
+        let calls: Vec<Call> = calls.lock().unwrap().clone();
+        let all = when.sink_time();
+        assert_eq!(calls.len(), 2);
+        for (_, given) in &calls {
+            assert!(
+                *given <= all && *given > all - Duration::from_millis(200),
+                "{when:?}: {given:?} of {all:?}"
+            );
+        }
+    }
+    // The comparison of the tables sees a change.
+    bed.write("beta", 1);
+    assert!(each_table(&same).is_err());
+}
+
+/// A chain the sink does not answer for takes nothing from the others: they are judged by their
+/// answers, and the first of a run by name that fails is the answer, late or rolled back.
+#[test]
+fn a_late_chain_leaves_the_others_their_answers() {
+    let Some(mut bed) = Bed::new("a_late_chain_leaves_the_others_their_answers") else {
+        return;
+    };
+    for name in ["acme", "beta", "cobra"] {
+        bed.key(name);
+        bed.write(name, 2);
+    }
+    let lost = |name: &str| (name.to_owned(), bed.lost(name, 9, name));
+    let late = |lost: &[(String, ShippedCheckpoint)]| Sink {
+        hangs: Some("beta".into()),
+        holds: lost.iter().cloned().collect(),
+        ..Sink::default()
+    };
+    let due = || ["acme", "beta", "cobra"].map(|n| (t(n), uncapped(&bed.keys[n])));
+    for required in [true, false] {
+        let run = |sink: Sink| bed.check(sink, required, &[]).run(When::Takeover);
+        let out = run(late(&[lost("cobra")]));
+        if required {
+            assert!(unavailable(&out).contains("tenant `beta`"), "{out:?}");
+        } else {
+            assert!(rollback(&out).contains("tenant `cobra`"), "{out:?}");
+        }
+        let out = run(late(&[lost("acme")]));
+        assert!(rollback(&out).contains("tenant `acme`"), "{out:?}");
+
+        let judge = |sink: Sink| bed.check(sink, required, &[]).judge_tenants(due().to_vec());
+        let unread = |out: &Result<(), RollbackVerdict>| match out {
+            Err(RollbackVerdict::Unavailable(why)) => required && why.contains(LATE),
+            other => !required && *other == Ok(()),
+        };
+        let out = judge(late(&[lost("cobra")]));
+        assert_eq!(out[0], Ok(()));
+        assert!(unread(&out[1]), "{out:?}");
+        assert!(
+            matches!(&out[2], Err(RollbackVerdict::Rollback(w)) if w.contains("`cobra`")),
+            "{out:?}"
+        );
+
+        // A call that answers for fewer chains than it was asked for: the last has none.
+        let out = judge(Sink {
+            short: 1,
+            holds: BTreeMap::from([lost("cobra")]),
+            ..Sink::default()
+        });
+        assert_eq!(out[..2], [Ok(()), Ok(())]);
+        assert!(unread(&out[2]), "{out:?}");
+    }
+
+    // A delivery of the late chain on record: it has no keys, required reference or not.
+    let sent = newest(&bed.audit, "beta");
+    bed.delivered("beta", &sent);
+    let out = bed.check(late(&[]), false, &[]).judge_tenants(due().into());
+    assert_eq!((&out[0], &out[2]), (&Ok(()), &Ok(())));
+    assert!(
+        matches!(&out[1], Err(RollbackVerdict::Unavailable(w)) if w.contains(LATE)),
+        "{out:?}"
+    );
+}
+
+/// The chains of a run share one time to wait for the sink, whichever page they are on; only
+/// that wait uses it up. The chains the node holds no key of have a sixth of it, of their own:
+/// a sink that is late for them alone fails nothing, and is not waited for in the others' time.
+#[test]
+fn the_chains_of_a_run_share_the_time_to_wait_for_the_sink() {
+    let test = "the_chains_of_a_run_share_the_time_to_wait_for_the_sink";
+    let Some(mut bed) = Bed::new(test) else {
+        return;
+    };
+    for name in ["acme", "beta", "zed"] {
+        bed.key(name);
+        bed.write(name, 2);
+    }
+    let calls = Arc::default();
+    let sink = |hangs: &str| Sink {
+        hangs: Some(hangs.into()),
+        takes: Duration::from_millis(300),
+        calls: Arc::clone(&calls),
+        ..Sink::default()
+    };
+    let check = bed.check(sink("none"), true, &[]);
+    let mut time = SinkTime::new(Duration::from_secs(3));
+    assert_eq!(time.logged, Duration::from_millis(500));
+    let mut held = BTreeMap::new();
+    let page = |name: &str| [Due::new(t(name), uncapped(&bed.keys[name]), true)];
+    let mut judge =
+        |time: &mut SinkTime, page: &[Due]| check.judge_page(When::Takeover, page, time, &mut held);
+    assert_eq!(judge(&mut time, &page("acme")), Ok(()));
+    let left = time.judged;
+    assert!(left <= Duration::from_millis(2700), "{left:?}");
+    assert_eq!(time.logged, Duration::from_millis(500));
+    // The reads of the database between two pages take none of it.
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(time.judged, left);
+    // Two calls for a chain with no key: the second finds the time of its kind over, and that
+    // of the others as it was.
+    let keyless = [Due::new(t("zed"), CheckpointKeys::default(), true)];
+    for _ in 0..2 {
+        assert_eq!(judge(&mut time, &keyless), Ok(()));
+    }
+    assert_eq!((time.judged, time.logged), (left, Duration::ZERO));
+    time.judged = Duration::from_millis(550);
+    assert_eq!(judge(&mut time, &page("acme")), Ok(()));
+    let out = judge(&mut time, &page("beta"));
+    assert!(
+        matches!(&out, Err(RollbackVerdict::Unavailable(w)) if w.contains(LATE)),
+        "{out:?}"
+    );
+    assert!(held.is_empty());
+
+    // In a run: the chains with keys are asked for first, and one with no key that is late is
+    // passed.
+    bed.audit.chain_append(&t("bare"), record(), PLAIN).unwrap();
+    calls.lock().unwrap().clear();
+    let check = bed.check(sink("bare"), true, &[]).holding(true);
+    assert_eq!(check.run(When::Reconnect), Ok(None));
+    let calls = calls.lock().unwrap().clone();
+    let [(judged, first), (logged, second)] = &calls[..] else {
+        panic!("{calls:?}");
+    };
+    assert_eq!(
+        (judged.join(" "), logged.join(" ")),
+        ("acme beta zed".into(), "bare".into())
+    );
+    assert!(*first > Duration::from_secs(20) && *first <= Duration::from_secs(30));
+    assert!(*second > Duration::from_secs(3) && *second <= Duration::from_secs(5));
+}
+
+/// The leader writes and ships while a node that starts checks the chains. A delivery it
+/// records after the sink answered is of a checkpoint the answer could not have: no reason to
+/// refuse the node. One recorded before the sink was asked is, and one above the chain's head
+/// is a rollback whenever it was recorded. The default chain is judged by the same rule.
+#[test]
+fn a_delivery_recorded_while_the_chains_are_read_is_no_fault() {
+    let Some(mut bed) = Bed::new("a_delivery_recorded_while_the_chains_are_read_is_no_fault")
+    else {
+        return;
+    };
+    let mut first = BTreeMap::new();
+    for name in ["acme", "default"] {
+        if name == "acme" {
+            bed.key(name);
+        }
+        let cp = bed.write(name, 2);
+        bed.delivered(name, &cp);
+        first.insert(name.to_owned(), cp);
+    }
+    for (name, required) in [
+        ("acme", true),
+        ("default", true),
+        ("acme", false),
+        ("default", false),
+    ] {
+        // The sink answers with what it had; the next checkpoint is delivered before the rows
+        // are read.
+        let old = first[name].clone();
+        let (audit, answer, of) = (Arc::clone(&bed.audit), old.clone(), name);
+        let on_read = move |asked: &str| {
+            (asked == of).then(|| {
+                let cp = write(&audit, of, 1);
+                deliver(&audit, of, &cp);
+                answer.clone()
+            })
+        };
+        let mut holds = first.clone();
+        let sink = Sink {
+            holds: holds.clone(),
+            on_read: Some(Box::new(on_read)),
+            ..Sink::default()
+        };
+        let check = bed.check(sink, required, &[]);
+        let out = check.run(When::Start);
+        assert_eq!(out, Ok(Some(first["default"].checkpoint.seq)), "{name}");
+
+        // Asked again, the sink must have it: that delivery is on record now.
+        let sink = Sink {
+            holds: holds.clone(),
+            ..Sink::default()
+        };
+        let out = bed.check(sink, required, &[]).run(When::Start);
+        assert!(
+            unavailable(&out).contains("the reference is behind"),
+            "{name}: {out:?}"
+        );
+        holds.insert(name.into(), newest(&bed.audit, name));
+        first = holds;
+    }
+
+    // The first delivery of a chain, recorded after the sink said that it holds none of it.
+    bed.key("cobra");
+    let cp = bed.write("cobra", 1);
+    for required in [true, false] {
+        let audit = Arc::clone(&bed.audit);
+        let told = Arc::new(Mutex::new(required.then(|| cp.clone())));
+        let on_read = move |asked: &str| {
+            if asked == "cobra" {
+                if let Some(cp) = told.lock().unwrap().take() {
+                    deliver(&audit, "cobra", &cp);
+                }
+            }
+            None
+        };
+        let sink = Sink {
+            holds: first.clone(),
+            on_read: Some(Box::new(on_read)),
+            ..Sink::default()
+        };
+        let out = bed.check(sink, required, &[]).run(When::Start);
+        if required {
+            assert!(out.is_ok(), "{out:?}");
+        } else {
+            // On record from the run before.
+            assert!(unavailable(&out).contains("holds no checkpoint"), "{out:?}");
+        }
+    }
+    first.insert("cobra".into(), cp);
+
+    // A chain born after the chains were listed and before they are read, with two deliveries
+    // by then: the sink must know the second.
+    bed.key("delta");
+    let (audit, old) = (Arc::clone(&bed.audit), Arc::new(Mutex::new(None)));
+    let sink = Sink {
+        holds: first.clone(),
+        on_read: Some(Box::new({
+            let old = Arc::clone(&old);
+            move |asked: &str| (asked == "delta").then(|| old.lock().unwrap().clone().unwrap())
+        })),
+        ..Sink::default()
+    };
+    let check = bed.check(sink, true, &["delta"]).judging_platform(true);
+    let born = move || {
+        for i in 0..2 {
+            let cp = write(&audit, "delta", 1);
+            deliver(&audit, "delta", &cp);
+            if i == 0 {
+                *old.lock().unwrap() = Some(cp);
+            }
+        }
+    };
+    assert!(check.after_platform_read.set(Box::new(born)).is_ok());
+    let out = check.run(When::Start);
+    let why = unavailable(&out);
+    assert!(
+        why.contains("tenant `delta`") && why.contains("the reference is behind"),
+        "{why}"
+    );
+    first.insert("delta".into(), newest(&bed.audit, "delta"));
+
+    // Deliveries of a checkpoint above the head, recorded as the sink answers.
+    let audit = Arc::clone(&bed.audit);
+    let (config, lost) = (bed.config.clone(), bed.lost("acme", 99, "acme"));
+    let on_read = move |asked: &str| {
+        if asked == "acme" {
+            deliver_unchecked(&audit, &config, "acme", &lost);
+        }
+        None
+    };
+    let sink = Sink {
+        holds: first.clone(),
+        on_read: Some(Box::new(on_read)),
+        ..Sink::default()
+    };
+    let out = bed.check(sink, true, &[]).run(When::Start);
+    assert!(rollback(&out).contains("seq 99"), "{out:?}");
+}
+
+/// A tenant's keys are reloaded after a node that starts took them and before it reads the
+/// sink, which then holds a checkpoint signed with the new key: the chain is judged under the
+/// keys it has now, and the tenant is not held. A checkpoint those do not verify either still
+/// holds it.
+#[test]
+fn a_chain_whose_keys_change_during_the_check_is_judged_under_the_new_ones() {
+    let test = "a_chain_whose_keys_change_during_the_check_is_judged_under_the_new_ones";
+    let Some(mut bed) = Bed::new(test) else {
+        return;
+    };
+    for name in ["acme", "beta"] {
+        bed.key(name);
+        bed.write(name, 2);
+    }
+    let foreign = bed.lost("acme", 2, "beta");
+    for planted in [false, true] {
+        let (audit, foreign) = (Arc::clone(&bed.audit), foreign.clone());
+        let on_read = move |asked: &str| {
+            (asked == "acme").then(|| {
+                // The first question is asked under the old keys, the second under the new.
+                let new = issuer();
+                if audit.chain_trust(&t("acme")).kids().next().is_some() && !planted {
+                    let of_now = newest(&audit, "acme");
+                    if of_now.checkpoint.seq > 2 {
+                        return of_now;
+                    }
+                }
+                audit
+                    .chain_set_signer(&t("acme"), Some(new.detached_signer()))
+                    .unwrap();
+                let cp = write(&audit, "acme", 1);
+                if planted {
+                    foreign.clone()
+                } else {
+                    cp
+                }
+            })
+        };
+        let sink = Sink {
+            on_read: Some(Box::new(on_read)),
+            ..Sink::default()
+        };
+        let asked = Arc::clone(&sink.asked);
+        let check = bed.check(sink, true, &[]).holding(true);
+        assert_eq!(check.run(When::Start), Ok(None));
+        let held = check.take_held();
+        assert_eq!(held.contains_key(&t("acme")), planted, "{held:?}");
+        assert_eq!(asked.lock().unwrap()["acme"].len(), 2, "read again once");
+    }
+}
+
+/// The sink's first answer does not verify, the keys changed since, and the chain is read
+/// again: with no answer the second time, late or refused, the first one stands and the tenant
+/// is held. It is not passed by what the database holds, also where no reference is required.
+#[test]
+fn a_second_read_with_no_answer_does_not_pass_the_tenant() {
+    let test = "a_second_read_with_no_answer_does_not_pass_the_tenant";
+    let Some(mut bed) = Bed::new(test) else {
+        return;
+    };
+    for name in ["acme", "beta"] {
+        bed.key(name);
+        bed.write(name, 2);
+    }
+    let foreign = bed.lost("acme", 2, "beta");
+    for (late, required) in [(true, true), (true, false), (false, true), (false, false)] {
+        let (audit, foreign) = (Arc::clone(&bed.audit), foreign.clone());
+        let answers = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let first = Arc::clone(&answers);
+        let on_read = move |asked: &str| {
+            (asked == "acme").then(|| {
+                first.store(false, Ordering::Relaxed);
+                audit
+                    .chain_set_signer(&t("acme"), Some(issuer().detached_signer()))
+                    .unwrap();
+                foreign.clone()
+            })
+        };
+        let acme = Some("acme".to_owned());
+        let sink = Sink {
+            on_read: Some(Box::new(on_read)),
+            healed: answers,
+            hangs: acme.clone().filter(|_| late),
+            refuses: acme.filter(|_| !late),
+            ..Sink::default()
+        };
+        let calls = Arc::clone(&sink.calls);
+        let check = bed.check(sink, required, &[]).holding(true);
+        let what = format!("late {late}, required {required}");
+        assert_eq!(check.run(When::Takeover), Ok(None), "{what}");
+        let held: Vec<_> = check.take_held().into_keys().collect();
+        assert_eq!(held, [t("acme")], "{what}");
+        assert_eq!(calls.lock().unwrap().len(), 2, "{what}: read again once");
+    }
+
+    // What the second read of the database finds still counts: a delivery above the head is a
+    // rollback. And a tenant whose keys were taken away meanwhile has none to be held with.
+    for removed in [false, true] {
+        let (audit, config, foreign) =
+            (Arc::clone(&bed.audit), bed.config.clone(), foreign.clone());
+        let above = bed.lost("acme", 9, "beta");
+        let answers = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let first = Arc::clone(&answers);
+        let on_read = move |asked: &str| {
+            (asked == "acme").then(|| {
+                if first.swap(false, Ordering::Relaxed) {
+                    if removed {
+                        crate::state::close_chain_on(&*audit, "acme");
+                    } else {
+                        let new = issuer().detached_signer();
+                        audit.chain_set_signer(&t("acme"), Some(new)).unwrap();
+                    }
+                } else if !removed {
+                    deliver_unchecked(&audit, &config, "acme", &above);
+                }
+                foreign.clone()
+            })
+        };
+        let sink = Sink {
+            on_read: Some(Box::new(on_read)),
+            healed: answers,
+            refuses: Some("acme".into()),
+            ..Sink::default()
+        };
+        let check = bed.check(sink, false, &[]).holding(true);
+        let out = check.run(When::Takeover);
+        if removed {
+            assert_eq!(out, Ok(None));
+        } else {
+            assert!(rollback(&out).contains("tenant `acme`"), "{out:?}");
+            bed.admin
+                .execute_batch(&format!(
+                    "ALTER TABLE {0}.checkpoint_deliveries DISABLE TRIGGER USER; \
+                     DELETE FROM {0}.checkpoint_deliveries; \
+                     ALTER TABLE {0}.checkpoint_deliveries ENABLE TRIGGER USER",
+                    bed.config.schema
+                ))
+                .unwrap();
+        }
+        assert!(check.take_held().is_empty(), "removed {removed}");
+    }
+}
+
+/// The platform chain that the database does not hold, on a node with its key, beside a sink
+/// that gives no answer for it: as a registered tenant's, the run fails where a reference is
+/// required and else goes on.
+#[test]
+fn a_platform_chain_not_in_the_database_ends_by_the_same_rule() {
+    let test = "a_platform_chain_not_in_the_database_ends_by_the_same_rule";
+    let Some(mut bed) = Bed::new(test) else {
+        return;
+    };
+    bed.key("platform");
+    for (late, required) in [(true, true), (true, false), (false, true), (false, false)] {
+        let platform = Some("platform".to_owned());
+        let sink = Sink {
+            hangs: platform.clone().filter(|_| late),
+            refuses: platform.filter(|_| !late),
+            ..Sink::default()
+        };
+        let check = bed.check(sink, required, &[]).judging_platform(true);
+        let out = check.run(When::Start);
+        if required {
+            assert!(unavailable(&out).contains("tenant `platform`"), "{out:?}");
+        } else {
+            assert_eq!(out, Ok(None), "late {late}");
+        }
+    }
+}
+
+/// The platform chain is judged in its place by name among the tenants' chains, a page of the
+/// tenants before it first, and what the database holds of it is checked even where the sink's
+/// answer does not verify, as for a tenant judged before its keys go in force.
+#[test]
+fn the_platform_chain_is_judged_in_its_place_by_name() {
+    let Some(mut bed) = Bed::new("the_platform_chain_is_judged_in_its_place_by_name") else {
+        return;
+    };
+    for name in ["acme", "platform", "zeta"] {
+        bed.key(name);
+        bed.write(name, 2);
+    }
+    let run = |bed: &Bed, holds: &[(&str, ShippedCheckpoint)]| {
+        let sink = Sink {
+            holds: holds
+                .iter()
+                .map(|(n, cp)| ((*n).to_owned(), cp.clone()))
+                .collect(),
+            ..Sink::default()
+        };
+        bed.check(sink, false, &[])
+            .judging_platform(true)
+            .holding(true)
+            .run(When::Takeover)
+    };
+    assert_eq!(run(&bed, &[]), Ok(None));
+    let lost = |name: &'static str| (name, bed.lost(name, 9, name));
+    let out = run(&bed, &[lost("acme"), lost("platform"), lost("zeta")]);
+    assert!(rollback(&out).contains("tenant `acme`"), "{out:?}");
+    let out = run(&bed, &[lost("platform"), lost("zeta")]);
+    assert!(rollback(&out).contains("tenant `platform`"), "{out:?}");
+    // It is never held: a checkpoint its key does not verify fails the run.
+    let planted = |name: &'static str| (name, bed.lost(name, 2, "acme"));
+    let out = run(&bed, &[planted("platform")]);
+    assert!(unavailable(&out).contains("does not verify"), "{out:?}");
+
+    // A delivery above the head, beside an answer that does not verify.
+    for name in ["platform", "zeta"] {
+        let above = bed.lost(name, 9, name);
+        deliver_unchecked(&bed.audit, &bed.config, name, &above);
+    }
+    let out = run(&bed, &[planted("platform"), planted("zeta")]);
+    assert!(rollback(&out).contains("tenant `platform`"), "{out:?}");
+    let sink = Sink {
+        holds: BTreeMap::from([("zeta".to_owned(), planted("zeta").1)]),
+        ..Sink::default()
+    };
+    let check = bed.check(sink, false, &[]);
+    let out = check.judge_tenant(&t("zeta"), &uncapped(&bed.keys["zeta"]));
+    assert!(
+        matches!(&out, Err(RollbackVerdict::Rollback(w)) if w.contains("seq 9")),
+        "{out:?}"
+    );
+
+    // The same of a chain the node holds no key of: it is not judged by the sink, but still
+    // held to what the database records.
+    let Some(mut bed) = Bed::new("the_platform_chain_is_judged_in_its_place_by_name") else {
+        return;
+    };
+    bed.key("acme");
+    bed.audit.chain_append(&t("bare"), record(), PLAIN).unwrap();
+    let run = |bed: &Bed| bed.check(Sink::default(), false, &[]).run(When::Takeover);
+    assert_eq!(run(&bed), Ok(None));
+    let above = bed.lost("bare", 9, "acme");
+    deliver_unchecked(&bed.audit, &bed.config, "bare", &above);
+    let out = run(&bed);
+    assert!(rollback(&out).contains("tenant `bare`"), "{out:?}");
+}
+
+/// A read for a whole page that fails says nothing of any chain of it: the run is unavailable,
+/// with a reference required or not, and so is each tenant asked for.
+#[test]
+fn a_page_that_cannot_be_read_passes_no_chain() {
+    let Some(mut bed) = Bed::new("a_page_that_cannot_be_read_passes_no_chain") else {
+        return;
+    };
+    for name in ["acme", "beta"] {
+        bed.key(name);
+        bed.write(name, 2);
+    }
+    for table in ["checkpoint_deliveries", "tenant_audit_anchors"] {
+        let rename = |from: &str, to: &str| {
+            bed.admin
+                .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+                .unwrap();
+        };
+        let check = bed.check(Sink::default(), false, &[]).holding(true);
+        let due = ["acme", "beta"].map(|n| (t(n), uncapped(&bed.keys[n])));
+        assert_eq!(check.run(When::Takeover), Ok(None));
+        rename(table, "away");
+        let run = check.run(When::Takeover);
+        let each = check.judge_tenants(due.to_vec());
+        rename("away", table);
+        assert!(unavailable(&run).contains("could not be read"), "{run:?}");
+        assert!(check.take_held().is_empty());
+        for out in each {
+            assert!(
+                matches!(out, Err(RollbackVerdict::Unavailable(_))),
+                "{out:?}"
+            );
+        }
+    }
+
+    // More deliveries that do not verify than a read passes over, of a tenant's chain that the
+    // database holds no record of: what is on record cannot be told, so the chain is not passed
+    // as never born.
+    let check = bed.check(Sink::default(), false, &["cobra"]);
+    assert_eq!(check.run(When::Takeover), Ok(None));
+    bed.key("cobra");
+    let sent = bed.lost("cobra", 3, "cobra");
+    deliver_unchecked(&bed.audit, &bed.config, "cobra", &sent);
+    bed.admin
+        .execute_batch(
+            "ALTER TABLE checkpoint_deliveries DISABLE TRIGGER USER; \
+             INSERT INTO checkpoint_deliveries (kind, seq, digest, sink, epoch, node_id, kid, \
+                 signature, delivered_at, chain) \
+             SELECT kind, 3 + g, digest, sink, epoch, node_id, kid, signature, delivered_at, \
+                 chain FROM checkpoint_deliveries, generate_series(1, 256) g \
+             WHERE chain = 'cobra'; \
+             ALTER TABLE checkpoint_deliveries ENABLE TRIGGER USER",
+        )
+        .unwrap();
+    let out = check.run(When::Takeover);
+    let why = unavailable(&out);
+    assert!(
+        why.contains("tenant `cobra`") && why.contains("deliveries could not be read"),
+        "{why}"
+    );
+}

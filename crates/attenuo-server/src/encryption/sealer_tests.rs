@@ -110,10 +110,25 @@ fn the_index_keys_record_is_written_before_the_data_keys_and_once() {
         sealer
             .lookup_tags(TagField::Subject, "alice", false)
             .unwrap(),
-        [tag.tag]
+        std::slice::from_ref(&tag.tag)
     );
     sealer.prepare().unwrap();
     assert_eq!(recorder.calls().len(), 1, "nothing is pending");
+
+    // Key by key: the tag, or the error of that key as every other one is told.
+    let [found] = <[_; 1]>::try_from(sealer.lookup_each(TagField::Subject, "alice").unwrap())
+        .expect("one index key");
+    assert_eq!((found.ix.as_str(), found.tag.unwrap()), (&*tag.ix, tag.tag));
+    fx.rows.gone.lock().unwrap().insert(tag.ix.clone());
+    let (_, _, other) = self::sealer(&fx, ACME);
+    let found = other.lookup_each(TagField::Subject, "alice").unwrap();
+    match &found[0].tag {
+        Err(AuditError::Sealing {
+            kind: SealingFault::Refused,
+            detail,
+        }) => assert!(detail.contains(&tag.ix), "{detail}"),
+        other => panic!("{other:?}"),
+    }
 }
 
 /// A record the chain did not take: no keys are given out, and the same records come again,

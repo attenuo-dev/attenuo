@@ -290,7 +290,6 @@ fn the_marker_of_a_tenant_is_found_by_its_key() {
 /// A refusal's detail carries the source's text escaped and cut: no control character (a
 /// line break, an escape sequence) reaches a terminal or a log, and no detail is longer than
 /// its bound, whatever the source holds.
-#[cfg(feature = "postgres")]
 #[test]
 fn a_refusal_detail_is_escaped_and_bounded() {
     let hostile = format!("kid\n\u{1b}[31mred\r{}", "x".repeat(20_000));
@@ -305,11 +304,27 @@ fn a_refusal_detail_is_escaped_and_bounded() {
     );
     assert!(shown.ends_with("[cut]"));
     // A refusal of the source's reader is bounded the same way.
-    let e = command::TenantImportError::from(crate::postgres::import::ImportError::Refused {
+    let e = command::TenantImportError::from(crate::store_copy::ImportError::Refused {
         code: "bad_value",
         detail: hostile,
     });
     assert!(!e.to_string().chars().any(char::is_control));
+    // So are the errors that are no refusal: a database's error may quote a value of the
+    // source.
+    let hostile = || format!("value\n\u{1b}[2K{}", "y".repeat(20_000));
+    let stored = || crate::error::AuditError::Storage(hostile());
+    for (e, exit) in [
+        (command::TenantImportError::Failed(stored()), 3),
+        (command::TenantImportError::NotConfirmed(hostile()), 4),
+        (command::TenantImportError::Error(stored()), 1),
+    ] {
+        let shown = e.to_string();
+        assert!(!shown.chars().any(char::is_control), "{shown:?}");
+        assert!(shown.contains("value\\n\\u{1b}[2K"), "{shown:?}");
+        assert!(shown.chars().count() < command::DETAIL_MAX + 128);
+        assert_eq!(e.exit_code(), exit);
+        assert_eq!(e.code(), None);
+    }
 }
 
 /// The digest a config pins covers every member of the marker: a change of any of them is

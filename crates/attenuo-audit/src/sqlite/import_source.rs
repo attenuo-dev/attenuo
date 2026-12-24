@@ -42,6 +42,9 @@
 //! tenants of the tenant tables (read back by the checks of their names) and in the rows the
 //! tenancy judge reads (`audit`, `tenant_audit`), by SQLite's `length` of each value.
 
+// The chains of a source that served tenants are `store import`'s, in a build with Postgres.
+#![cfg_attr(not(feature = "postgres"), allow(dead_code))]
+
 use std::path::{Path, PathBuf};
 
 use rusqlite::types::ValueRef;
@@ -63,12 +66,12 @@ use crate::enable::{
 };
 use crate::error::AuditError;
 use crate::log::{entry_from_columns, AuditEntry, EntryColumns, ENTRY_HASH_VERSION, GENESIS_HASH};
-use crate::postgres::digest::Value;
-use crate::postgres::import::{
+use crate::prune::{AnchorState, StoredAnchor};
+use crate::store_copy::digest::Value;
+use crate::store_copy::{
     ImportError, TableSpec, Ty, ANCHORS, AUDIT, CHAIN_META, CHECKPOINTS, TABLES, TENANT_ANCHORS,
     TENANT_AUDIT, TENANT_CHECKPOINTS, TENANT_EXPORT_CURSORS, TENANT_NAMES, TENANT_SPECS,
 };
-use crate::prune::{AnchorState, StoredAnchor};
 
 /// The largest single value the import reads: a value past it is refused, so a file cannot
 /// make the import hold more than this per value in memory.
@@ -584,9 +587,9 @@ impl Source {
             .chain([&AUDIT, &CHECKPOINTS, &ANCHORS])
             .map(|t| t.name)
             .chain(["audit_meta"])
-            .chain(crate::postgres::import::NOT_COPIED_TABLES.iter().copied())
+            .chain(crate::store_copy::NOT_COPIED_TABLES.iter().copied())
             .chain(super::tenant_chain::TENANT_CHAIN_TABLES.iter().copied())
-            .chain(crate::postgres::import::ENCRYPTION_TABLES.iter().copied())
+            .chain(crate::store_copy::ENCRYPTION_TABLES.iter().copied())
             .collect();
         expected.sort_unstable();
         let found: Vec<&str> = tables.iter().map(String::as_str).collect();
@@ -685,7 +688,7 @@ impl Source {
         // Customer-held encryption keys (schema 21) are not imported by this version: a file
         // that holds a key row, a sealing time or a forget marker, or an export cursor whose
         // blind key is wrapped, is refused, never imported without them.
-        for table in crate::postgres::import::ENCRYPTION_TABLES
+        for table in crate::store_copy::ENCRYPTION_TABLES
             .iter()
             .copied()
             .chain(["audit_export_cursors", "tenant_export_cursors"])
@@ -844,7 +847,7 @@ impl Source {
         }
         // `budget_meta`: the three keys, each 32 bytes in lower-case hex.
         let mut keys: Vec<String> = Vec::new();
-        self.rows(&crate::postgres::import::BUDGET_META, |row| {
+        self.rows(&crate::store_copy::BUDGET_META, |row| {
             let (Value::Text(k), Value::Text(v)) = (&row[0], &row[1]) else {
                 unreachable!("typed by the spec");
             };

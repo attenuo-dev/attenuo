@@ -138,6 +138,7 @@ pub mod operators;
 pub mod pod_label;
 #[cfg(test)]
 pub(crate) mod read_limits_tests;
+pub(crate) mod refused_keys;
 pub(crate) mod reload_reads;
 pub(crate) mod replay;
 pub(crate) mod resources;

@@ -71,6 +71,7 @@ use zeroize::Zeroizing;
 
 use crate::config::NOTIFY_SECRET_MIN_LEN;
 use crate::metrics::{ExportCounters, Metrics};
+use crate::refused_keys::RefusedKeys;
 use crate::sink::{Backoff, Jitter};
 use config::{ExportContent, ExportFormat, ExportSinkConfig, StartAt};
 use http::{Batch, Transport, TransportParts};
@@ -642,6 +643,7 @@ impl SinkHandle {
             jitter: Jitter::new(),
             gated,
             unopened_run: None,
+            refused: RefusedKeys::default(),
         };
         let thread_name = match &tenant {
             None => format!("audit-export-{name}"),
@@ -838,6 +840,9 @@ struct Worker {
     /// Why the last sealed record it tried did not open; `None` when it did. Logged when it
     /// changes, not for each record.
     unopened_run: Option<Unopened>,
+    /// The keys that were refused a short while ago: no key is asked for the other records
+    /// under them.
+    refused: RefusedKeys,
 }
 
 fn unix_now() -> u64 {
@@ -1110,6 +1115,7 @@ impl Worker {
         }
         // The read has returned: no lock of the store is held while a key is asked for.
         let (shared, run) = (&self.shared, &mut self.unopened_run);
+        let refused = &mut self.refused;
         let built = build(
             &self.sink.cfg,
             self.sink.kinds.as_ref(),
@@ -1121,7 +1127,7 @@ impl Worker {
                 if shared.left().is_some_and(|l| l.is_zero()) {
                     return Err(Wait::Stopped);
                 }
-                open(&*audit, entry)
+                open(&*audit, refused, entry)
             },
         );
         note_unopened(&self.sink.cfg.name, run, &built.opened);
@@ -1330,8 +1336,12 @@ impl Wait {
 /// lets it go out unopened.
 fn open(
     audit: &dyn TenantAuditStore,
+    refused: &mut RefusedKeys,
     entry: &AuditEntry,
 ) -> Result<Result<DecisionRecord, Unopened>, Wait> {
+    if refused.holds(entry, Instant::now()) {
+        return Ok(Err(Unopened::KeyWithdrawn));
+    }
     // Asked first: a log that gets its keys between the two answers for them, not for their
     // absence.
     let has_keys = audit.seals_records();
@@ -1341,7 +1351,10 @@ fn open(
         // which may open once the log has them.
         Err(AuditError::Sealing { detail, .. }) if !has_keys => Err(Wait::Keys(entry.seq, detail)),
         Err(AuditError::Sealing { kind, detail }) => match kind {
-            SealingFault::Withdrawn => Ok(Err(Unopened::KeyWithdrawn)),
+            SealingFault::Withdrawn => {
+                refused.note(entry, Instant::now());
+                Ok(Err(Unopened::KeyWithdrawn))
+            }
             SealingFault::Refused => Ok(Err(Unopened::NotOpened)),
             _ => Err(Wait::Keys(entry.seq, detail)),
         },

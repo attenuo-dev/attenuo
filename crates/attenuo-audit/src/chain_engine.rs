@@ -330,8 +330,9 @@ pub(crate) enum SealedLook {
     Through(u64),
 }
 
-/// One step of [`holds_sealed`], in one transaction: the newest rows of `from..=through` that
-/// the chain holds, at most [`SEALED_LOOK_ROWS`] of them.
+/// One step of [`holds_sealed`]: the newest rows of `from..=through` that the chain holds, at
+/// most [`SEALED_LOOK_ROWS`] of them. On Postgres its reads are one transaction. On SQLite they
+/// need not be: the reader version and the head only grow, and a row does not change.
 ///
 /// # Errors
 ///
@@ -359,8 +360,8 @@ pub(crate) fn look_for_sealed<T: CheckpointTx + ?Sized>(
     })
 }
 
-/// Whether `from..=through` holds a sealed entry, a step at a time from its end, each `step` in
-/// a transaction of its own ([`look_for_sealed`] with the seq the step gets): a long range in
+/// Whether `from..=through` holds a sealed entry, a step at a time from its end, each `step`
+/// apart from the others ([`look_for_sealed`] with the seq the step gets): a long range in
 /// the clear holds no connection and no snapshot for the whole look. The rows of a chain do not
 /// change, so the steps say one thing together. Past the first sealed entry of a chain nearly
 /// every entry is sealed, so the end of the range answers soonest.
