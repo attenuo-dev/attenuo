@@ -105,6 +105,19 @@ impl TestHsm {
         self.hsm.state().opened
     }
 
+    /// How often a PIN was sent, and how many sessions are open now.
+    #[cfg(feature = "postgres")]
+    pub(in crate::external_signer) fn logins_and_sessions(&self) -> (usize, usize) {
+        let state = self.hsm.state();
+        (state.logins.len(), state.sessions)
+    }
+
+    /// The HSM takes another PIN from now on than the one in the file.
+    #[cfg(feature = "postgres")]
+    pub(in crate::external_signer) fn change_the_pin(&self) {
+        self.hsm.state().pin = "another".into();
+    }
+
     /// The next signature fails as one of a device that has a fault for the moment.
     pub(in crate::external_signer) fn fail_once(&self) {
         let fails = Sign::Fails(RvError::DeviceError);

@@ -380,6 +380,57 @@ async fn the_tests_and_the_opening_of_sessions_take_no_slot() {
     assert_eq!(s.time.passed(), Duration::ZERO);
 }
 
+/// The rollback check of a takeover asks the HSM for the key with a signer of its own, beside the
+/// one in force. While that one has a session the user is logged in, so no PIN is sent. Nothing
+/// is put in force, its sessions are closed after it, and it takes from the one limit. When the
+/// login is gone, a PIN that the HSM refuses is sent once, however many takeovers there are.
+#[cfg(all(feature = "pkcs11", feature = "postgres", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_reads_the_key_in_the_hsm_again_beside_the_signer_in_force() {
+    use crate::rollback::When;
+    let bed = Bed::new();
+    let s = bed.start(&bed.hsm.section(Some(100)));
+    let again = |when| crate::issuer_keys::read_again(&s.state, when);
+    bed.hsm
+        .until("there is a spare session", |_, opened| opened == 2);
+    let (in_force, slots) = (s.keys(), s.limiter.slots());
+    for takeovers in 1..=3 {
+        let keys = again(When::Takeover).await.unwrap();
+        let kids: Vec<_> = keys.kids().map(str::to_owned).collect();
+        assert_eq!(kids, [in_force.issuer.key_id()]);
+        assert_eq!(bed.hsm.logins_and_sessions().0, 1);
+        assert_eq!(s.limiter.slots(), slots - 2 * takeovers, "the self-test");
+    }
+    assert!(Arc::ptr_eq(&in_force, &s.keys()), "nothing is put in force");
+    // A signer that is gone closes its sessions on its own threads.
+    for _ in 0..1000 {
+        if bed.hsm.logins_and_sessions().1 == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(bed.hsm.logins_and_sessions(), (1, 2));
+    in_force.issuer.self_test().unwrap();
+
+    // A reconnect asks a key service nothing.
+    let opened = bed.hsm.opened();
+    let why = again(When::Reconnect).await.err().unwrap();
+    assert!(why.contains("[issuer.pkcs11]") && why.contains("restart this node"));
+    assert_eq!(bed.hsm.opened(), opened);
+
+    bed.hsm.change_the_pin();
+    bed.hsm.restart();
+    for _ in 0..3 {
+        let why = again(When::Takeover).await.err().unwrap();
+        assert!(
+            why.contains("[issuer.pkcs11]") && why.contains("PIN"),
+            "{why}"
+        );
+        in_force.issuer.self_test().unwrap_err();
+    }
+    assert_eq!(bed.hsm.logins_and_sessions().0, 2);
+}
+
 /// With the key at Google, tokens leave the audit log its fifth of the limit, and a keys reload
 /// gets its self-test signed when nothing is left: it owes the slots, and the audit log waits
 /// for the ones after them.
