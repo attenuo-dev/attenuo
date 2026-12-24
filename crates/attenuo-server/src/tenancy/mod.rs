@@ -31,6 +31,7 @@
 pub(crate) mod access;
 pub(crate) mod admin;
 pub(crate) mod admin_routes;
+mod compared;
 pub mod egress;
 pub(crate) mod files;
 pub(crate) mod guard;
@@ -42,6 +43,7 @@ pub(crate) mod names;
 pub mod paths;
 pub(crate) mod platform;
 pub(crate) mod platform_keys;
+pub(crate) mod policy_checks;
 pub(crate) mod policy_reload;
 pub(crate) mod proxy;
 pub(crate) mod readiness;
@@ -61,6 +63,8 @@ use time::OffsetDateTime;
 
 use crate::config::{Config, TenantCaps};
 use spec::TenantSpec;
+
+pub(crate) use compared::{compare_tokens, Compared};
 
 pub use held::{held_kids, HeldKids, HeldKidsError};
 
@@ -82,6 +86,9 @@ pub struct Tenancy {
     /// Held by `POST /admin/tenants/reload` from reading the directory to the swap, so two
     /// reloads cannot cross. Taken owned, as the other reloads' locks.
     pub(crate) reload: Arc<tokio::sync::Mutex<()>>,
+    /// Which tenants' policies this process has built, by the digest of what they were built
+    /// from ([`policy_checks`]).
+    pub(crate) policy_checks: policy_checks::PolicyChecks,
     /// Held while the `tenant.import` records of one import are read and written
     /// ([`imports`]). Taken on the blocking pool with no keyring lock held.
     pub(crate) import_writes: std::sync::Mutex<()>,
@@ -250,6 +257,7 @@ impl Tenancy {
             platform: Arc::new(config.clone()),
             pins: section.import_pins()?,
             reload: Arc::new(tokio::sync::Mutex::new(())),
+            policy_checks: policy_checks::PolicyChecks::default(),
             import_writes: std::sync::Mutex::default(),
             import_faults: std::sync::Mutex::default(),
             #[cfg(test)]
@@ -411,7 +419,8 @@ impl Tenancy {
 
     /// Read every entry of the directory and load each tenant, its policies checked with
     /// `guard` (the platform guard in force). Blocking: it reads files and builds what the
-    /// checks build.
+    /// checks build, a few tenants at a time (`policy_checks::in_order`). The policies of a
+    /// tenant are not built when this process has built the same ones (`policy_checks`).
     ///
     /// # Errors
     ///
@@ -423,20 +432,25 @@ impl Tenancy {
     ) -> Result<Scan, String> {
         let cx = self.load_context(now, guard);
         let (ids, refused) = self.entries()?;
-        let mut out = Scan {
-            refused,
-            ..Scan::default()
-        };
-        for id in ids {
-            let loaded = spec::load(&self.directory, &id, &cx);
-            out.tenants.insert(id.as_str().to_owned(), loaded);
-        }
-        Ok(out)
+        let loaded = policy_checks::in_order(&ids, policy_checks::at_once(), |id| {
+            spec::load(&self.directory, id, &cx)
+        });
+        cx.policies.log("tenants");
+        let tenants: BTreeMap<_, _> = ids
+            .iter()
+            .map(|id| id.as_str().to_owned())
+            .zip(loaded)
+            .collect();
+        self.policy_checks
+            .keep_only(|name| tenants.contains_key(name));
+        Ok(Scan { tenants, refused })
     }
 
     /// [`scan`](Self::scan) for a reload of a server that serves: the list of the directory
     /// and each tenant's files read within their limits ([`reads`]), and what was read checked
-    /// outside them. A tenant whose files are late is refused, as one whose files do not load.
+    /// outside them. A tenant whose files are late is refused, as one whose files do not load,
+    /// and named in [`WithinLimits::late`] too. It goes on to its end when the caller goes away
+    /// ([`reads::to_its_end`]).
     ///
     /// # Errors
     ///
@@ -446,7 +460,18 @@ impl Tenancy {
         state: &Arc<crate::state::AppState>,
         now: OffsetDateTime,
         guard: Option<Arc<attenuo_policy::Guard>>,
-    ) -> Result<Scan, String> {
+    ) -> Result<WithinLimits, String> {
+        let (tenancy, state) = (Arc::clone(self), Arc::clone(state));
+        reads::to_its_end(async move { tenancy.read_and_check(&state, now, guard).await }).await
+    }
+
+    /// [`scan_within`](Self::scan_within), while the caller waits.
+    async fn read_and_check(
+        self: &Arc<Self>,
+        state: &Arc<crate::state::AppState>,
+        now: OffsetDateTime,
+        guard: Option<Arc<attenuo_policy::Guard>>,
+    ) -> Result<WithinLimits, String> {
         let total = reads::Total::start(state);
         let listing = Arc::clone(self);
         let (ids, refused) = reads::one(state, reads::DIRECTORY, move |_| listing.entries())
@@ -455,6 +480,8 @@ impl Tenancy {
         let names = ids.iter().map(|id| id.as_str().to_owned()).collect();
         let (reading, checking) = (Arc::clone(self), Arc::clone(self));
         let with = guard.clone();
+        let counts = Arc::new(policy_checks::Counts::default());
+        let counting = Arc::clone(&counts);
         let loaded = reads::each(
             state,
             total,
@@ -465,22 +492,31 @@ impl Tenancy {
                 spec::read(&reading.directory, &id, &cx)
             },
             move |_, read: Result<spec::ReadTenant, String>| {
-                let loaded = read?.check(&checking.load_context(now, with.clone()))?;
-                Ok(loaded.spec)
+                let cx = spec::LoadContext {
+                    policies: checking.policy_checks.pass_of(&counting),
+                    ..checking.load_context(now, with.clone())
+                };
+                Ok(read?.check(&cx)?.spec)
             },
         )
         .await;
-        Ok(Scan {
-            tenants: loaded
-                .into_iter()
-                .map(|(name, loaded)| {
-                    let late = |e| Err(format!("tenant `{name}`: reading its files: {e}"));
-                    let loaded = loaded.unwrap_or_else(late);
-                    (name, loaded)
-                })
-                .collect(),
-            refused,
-        })
+        counts.log("tenants");
+        self.policy_checks
+            .keep_only(|name| loaded.contains_key(name));
+        let mut late = BTreeMap::new();
+        let mut tenants = BTreeMap::new();
+        for (name, loaded) in loaded {
+            let loaded = loaded.unwrap_or_else(|e| {
+                let why = format!("tenant `{name}`: reading its files: {e}");
+                if matches!(e, reads::NoAnswer::Late(_)) {
+                    late.insert(name.clone(), why.clone());
+                }
+                Err(why)
+            });
+            tenants.insert(name, loaded);
+        }
+        let scan = Scan { tenants, refused };
+        Ok(WithinLimits { scan, late })
     }
 
     /// Read the tenant `id` for one of its own routes ([`spec::read_for_tenant_route`]): from
@@ -519,6 +555,7 @@ impl Tenancy {
             overrides: &self.overrides,
             now,
             guard,
+            policies: self.policy_checks.pass(),
         }
     }
 
@@ -610,6 +647,16 @@ pub struct Scan {
     pub tenants: BTreeMap<String, Result<TenantSpec, String>>,
     /// Each entry that is not a tenant directory (a malformed or reserved name), with why.
     pub refused: Vec<(String, String)>,
+}
+
+/// What [`Tenancy::scan_within`] gives.
+#[derive(Debug)]
+pub(crate) struct WithinLimits {
+    /// The reading.
+    pub(crate) scan: Scan,
+    /// The tenants refused in it because their files were not read in time, each with that
+    /// reason.
+    pub(crate) late: BTreeMap<String, String>,
 }
 
 /// What the registry holds for one tenant other than the default.
@@ -1036,7 +1083,7 @@ pub(crate) fn serves(tenants: &Tenants, name: &str) -> bool {
 /// start it is not served. The same token in two tenants is allowed: a tenant's operator is
 /// only ever tried on its own tenant's path. The reason names the operator, never the token
 /// or its digest.
-pub fn refuse_platform_tokens(scan: &mut Scan, platform: &crate::operators::AdminCredentials) {
+fn refuse_platform_tokens(scan: &mut Scan, platform: &crate::operators::AdminCredentials) {
     let platform: std::collections::BTreeSet<[u8; 32]> =
         platform.named_digests().map(|(_, d)| d).collect();
     for (name, slot) in &mut scan.tenants {
@@ -1174,8 +1221,10 @@ pub(crate) async fn lock_tenants_reload(
 
 /// The snapshot after `scan`, from `old`: a tenant that loaded is put in (added, changed,
 /// disabled or unchanged); a tenant whose files are refused keeps its old spec, with the
-/// reason; a tenant gone from the directory is removed.
-pub fn merge(old: &Tenants, scan: Scan, now: OffsetDateTime) -> (Tenants, Changes) {
+/// reason; a tenant gone from the directory is removed. The tokens of the operators were compared
+/// before ([`compare_tokens`]).
+pub(crate) fn merge(old: &Tenants, scan: Compared, now: OffsetDateTime) -> (Tenants, Changes) {
+    let scan = scan.into_scan();
     let mut next = Tenants {
         entries: BTreeMap::new(),
         refused: Vec::new(),

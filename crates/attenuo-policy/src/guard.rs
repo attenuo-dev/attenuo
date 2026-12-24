@@ -91,6 +91,8 @@ pub fn tenant_policy_id_problem(id: &str) -> Option<String> {
 pub struct Guard {
     pub(crate) policies: PolicySet,
     pub(crate) reads: Reads,
+    /// The text it was parsed from.
+    text: String,
 }
 
 impl Guard {
@@ -153,7 +155,17 @@ impl Guard {
             )));
         }
         let reads = Reads::of(&policies)?;
-        Ok(Self { policies, reads })
+        Ok(Self {
+            policies,
+            reads,
+            text: text.to_owned(),
+        })
+    }
+
+    /// The Cedar text the guard was parsed from, as it was given: all of [`Guard::parse`]'s
+    /// input, so two guards with the same text are the same guard.
+    pub fn text(&self) -> &str {
+        &self.text
     }
 
     /// The guard's policy ids, each with [`PLATFORM_POLICY_PREFIX`], sorted.

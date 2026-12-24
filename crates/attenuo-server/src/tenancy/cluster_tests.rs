@@ -10936,3 +10936,67 @@ async fn readyz_and_the_metrics_follow_the_platform_chain_on_postgres() {
     assert_eq!(shown.0, Some(2));
     assert!(b.state().platform_chain().trouble().is_none());
 }
+
+/// A start with `[store] backend = "postgres"` takes `[admin_ui.scim]`, with every check of such a
+/// start, and the node leads with the provider's token in force. A mistake in the section still
+/// refuses it, and so does `[encryption]` beside it. On SQLite it is
+/// `a_start_takes_the_section_and_says_that_it_is_experimental` in `scim_tests`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_takes_the_section_for_a_scim_provider() {
+    let Some(db) = Db::new("a_start_takes_the_section_for_a_scim_provider").await else {
+        return;
+    };
+    let mut cfg = db.config_of("a", "", false);
+    cfg.tenancy = None;
+    let secret = db.dir.path().join("console-secret");
+    std::fs::write(&secret, "not used here").unwrap();
+    std::fs::set_permissions(&secret, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    cfg.admin_ui = serde_json::from_value(json!({
+        "enabled": true,
+        "listen": "127.0.0.1:9101",
+        "oidc": {
+            "issuer": "https://idp.example",
+            "client_id": "console",
+            "client_secret_file": secret,
+            "redirect_uri": "http://localhost:9101/admin/ui/callback",
+            "roles": [{ "claim": "groups", "value": "admins", "role": "admin" }],
+        },
+        "scim": {
+            "listen": "127.0.0.1:9104",
+            "name": "idp",
+            "join_claim": "oid",
+            "unknown_accounts": "refuse",
+            "tokens": [{ "token_sha256": crate::operators::token_sha256_hex("provider") }],
+        },
+    }))
+    .unwrap();
+    let start = |cfg: Config| async move {
+        tokio::task::spawn_blocking(move || AppState::from_config(&cfg).map(Arc::new))
+            .await
+            .unwrap()
+    };
+    let refused = |state: anyhow::Result<Arc<AppState>>| format!("{:#}", state.err().unwrap());
+
+    let mut sealed = cfg.clone();
+    sealed.encryption = Some(serde_json::from_value(json!({ "backend": "file" })).unwrap());
+    let e = refused(start(sealed).await);
+    assert!(e.contains("[encryption]"), "{e}");
+    let mut wrong = cfg.clone();
+    wrong.admin_ui.scim.as_mut().unwrap().join_claim = "email".into();
+    let e = refused(start(wrong).await);
+    assert!(e.contains("join_claim = \"email\""), "{e}");
+
+    let state = start(cfg).await.expect("a start with the section");
+    crate::takeover::install(&state);
+    let node = Node { state: Some(state) };
+    assert!(node.eventually_serving().await.is_some());
+    let scim = node
+        .state()
+        .console_scim()
+        .expect("the section is in force");
+    let now = node.state().now();
+    assert_eq!(
+        scim.tokens().check("provider", now),
+        crate::console_scim::TokenCheck::Live
+    );
+}

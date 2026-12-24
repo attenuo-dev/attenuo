@@ -1461,6 +1461,7 @@ fn a_compaction_and_a_backup_carry_the_accounts_and_groups() {
                     user_name: Some(format!("{who}@corp.example")),
                     active: true,
                     refused: false,
+                    seen_last_change: None,
                 };
                 match store
                     .console_create_account(IDP, &new, &bounds, 1_000)

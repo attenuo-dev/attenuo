@@ -67,7 +67,9 @@ use crate::error::ApiError;
 use crate::operators::AdminIdentity;
 use crate::routes::extract::Body;
 use crate::state::{AppState, PolicyBounds};
-use crate::tenancy::spec::TenantSpec;
+use crate::tenancy::policy_checks::{Counts, PolicyPass};
+use crate::tenancy::reads::NoAnswer;
+use crate::tenancy::spec::{NotAsChecked, TenantSpec};
 use crate::tenancy::Tenancy;
 use crate::tenant::GuardInForce;
 
@@ -254,10 +256,39 @@ pub(crate) fn load_at_start(
     })
 }
 
+/// The files of the tenant of `spec` for [`check_tenant`], as the tenants reload checked them
+/// (`crate::tenancy::spec::read_checked`). Blocking: the read a guard reload gives a time
+/// limit.
+///
+/// What is known of the tenant's policies is dropped with every refusal but one: when the
+/// files are not the ones the tenants reload checked ([`NotAsChecked::OtherFiles`]). Their
+/// policies were not looked at, so nothing is said about them, and what is known stands for the
+/// bytes it was made from alone. In a takeover that is tried again those can be the changed
+/// files: the tenants reload of the first try built them, and that of this one, which comes
+/// after the guard, need not. It is dropped here, where the refusal is decided: a read goes on
+/// when nobody waits for it any more. A read that is late has not refused anything yet.
+///
+/// # Errors
+///
+/// Why there are none, without the tenant's name.
+fn read_tenant(
+    tenancy: &Tenancy,
+    spec: &TenantSpec,
+) -> Result<crate::tenancy::files::CheckedFiles, String> {
+    match crate::tenancy::spec::read_checked(tenancy.directory(), spec) {
+        Ok(files) => Ok(files),
+        Err(NotAsChecked::OtherFiles(why)) => Err(why),
+        Err(NotAsChecked::Refused(why)) => {
+            tenancy.policy_checks.forget(spec.id.as_str());
+            Err(why)
+        }
+    }
+}
+
 /// Whether `guard` may be put with the engine of the tenant of `spec`: its engine built from
-/// `files`, as the tenants reload checked them (`crate::tenancy::spec::read_checked`), within its
-/// `max_policy_bytes` and with the guard's ids reserved, and the guard validated against its
-/// schema. Reads no file. Blocking.
+/// `files` ([`read_tenant`]) within its `max_policy_bytes`, with the guard and its ids
+/// reserved, unless `checked` knows that it builds. What `checked` knew of the tenant is
+/// dropped when it may not. Reads no file. Blocking.
 ///
 /// # Errors
 ///
@@ -266,21 +297,23 @@ pub(crate) fn check_tenant(
     tenancy: &Tenancy,
     spec: &TenantSpec,
     files: crate::tenancy::files::CheckedFiles,
-    guard: &attenuo_policy::Guard,
+    guard: &Arc<attenuo_policy::Guard>,
+    checked: &PolicyPass<'_>,
 ) -> Result<(), String> {
     let name = spec.id.as_str();
     crate::tenancy::files::with_checked(Arc::new(files), || {
         let c = crate::tenancy::runtime::tenant_config(tenancy.platform(), spec)?;
         let bounds = PolicyBounds {
             max_bytes: Some(spec.caps.max_policy_bytes),
-            guard: None,
+            guard: Some(Arc::clone(guard)),
             reserve_platform_ids: true,
         };
-        let (engine, _) = crate::state::build_engine_for(&c, name, &bounds)?;
-        engine.check_guard(guard)?;
-        Ok::<_, anyhow::Error>(())
+        checked.check(crate::state::PolicyInputs::read(&c, name, &bounds)?)
     })
-    .map_err(|e| format!("tenant `{name}`: {e:#}"))
+    .map_err(|e| {
+        checked.forget(name);
+        format!("tenant `{name}`: {e:#}")
+    })
 }
 
 /// Why a guard reload does not answer that a tenant takes the new guard.
@@ -465,23 +498,39 @@ pub(crate) async fn reload_guard(
         .collect();
     let total = crate::tenancy::reads::Total::start(&state);
     let (reading, checking) = (Arc::clone(&tenancy), Arc::clone(&tenancy));
-    let checked = crate::tenancy::reads::each(
-        &state,
-        total,
-        enabled,
-        move |name| {
-            let spec = others.entries.get(name).and_then(|e| e.spec.clone())?;
-            let files = crate::tenancy::spec::read_checked(reading.directory(), &spec);
-            Some((spec, files))
-        },
-        move |_, read| {
-            let Some((spec, files)) = read else {
-                return Ok(());
-            };
-            let files = files.map_err(Unfit::NotChecked)?;
-            check_tenant(&checking, &spec, files, &checked_guard).map_err(Unfit::Stopped)
-        },
-    )
+    let counts = Arc::new(Counts::default());
+    let counting = Arc::clone(&counts);
+    let (all, of) = (Arc::clone(&state), Arc::clone(&tenancy));
+    // To its end, also when nobody waits for it any more: what it checked is known then.
+    let checked = crate::tenancy::reads::to_its_end(async move {
+        let checked = crate::tenancy::reads::each(
+            &all,
+            total,
+            enabled,
+            move |name| {
+                let spec = others.entries.get(name).and_then(|e| e.spec.clone())?;
+                let files = read_tenant(&reading, &spec);
+                Some((spec, files))
+            },
+            move |_, read| {
+                let Some((spec, files)) = read else {
+                    return Ok(());
+                };
+                let files = files.map_err(Unfit::NotChecked)?;
+                let pass = checking.policy_checks.pass_of(&counting);
+                check_tenant(&checking, &spec, files, &checked_guard, &pass).map_err(Unfit::Stopped)
+            },
+        )
+        .await;
+        for (name, _) in checked
+            .iter()
+            .filter(|(_, c)| matches!(c, Err(NoAnswer::Stopped)))
+        {
+            of.policy_checks.forget(name);
+        }
+        counts.log("guard");
+        checked
+    })
     .await;
     let (mut stopped, mut not_checked) = (Vec::new(), Vec::new());
     for (name, checked) in checked {

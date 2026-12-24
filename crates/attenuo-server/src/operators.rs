@@ -1300,6 +1300,18 @@ pub const ROUTE_ROLES: &[(&str, &str, AdminRole, ScopeKind)] = &[
         AdminRole::Admin,
         ScopeKind::Platform,
     ),
+    (
+        "GET",
+        "/admin/console/accounts",
+        AdminRole::Admin,
+        ScopeKind::Platform,
+    ),
+    (
+        "GET",
+        "/admin/console/groups",
+        AdminRole::Admin,
+        ScopeKind::Platform,
+    ),
     // The platform chain's audit reads and its key's reload (the tenancy design, section
     // 3.8): mounted with tenancy on only, never under a tenant's prefix.
     (
@@ -2406,6 +2418,8 @@ mod tests {
                 "/admin/tenants/{tenant}/retire",
                 "/admin/guard/reload",
                 "/admin/console/sessions/revoke",
+                "/admin/console/accounts",
+                "/admin/console/groups",
                 "/admin/platform/audit",
                 "/admin/platform/audit/verify",
                 "/admin/platform/audit/entries/{seq}",

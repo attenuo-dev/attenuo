@@ -335,6 +335,8 @@ struct InForce {
     tls: Option<Arc<crate::tls::Material>>,
     /// The `[admin_ui.tls]` certificate in force (the same TLS reload swaps it).
     console_tls: Option<Arc<crate::tls::Material>>,
+    /// The `[admin_ui.scim.tls]` certificate in force (the same TLS reload swaps it).
+    scim_tls: Option<Arc<crate::tls::Material>>,
     /// The tenants other than the default (the tenants reload, with `[tenancy]` on).
     tenants: Arc<crate::tenancy::Tenants>,
     /// Their keys, which the tenants reload reads for the tenants it adds or changes.
@@ -364,6 +366,7 @@ impl InForce {
             trust: state.unscoped_audit().checkpoint_trust(),
             tls: state.main_tls.as_ref().map(|t| t.current()),
             console_tls: state.console_tls.as_ref().map(|t| t.current()),
+            scim_tls: state.scim_tls.as_ref().map(|t| t.current()),
             tenants: state.tenants().others(),
             keyring: state.tenants().keyring(),
             guard: state.tenants().guard_in_force(),
@@ -427,8 +430,13 @@ impl InForce {
                 tls.put_back(material, c);
                 state.metrics.tls_certificate_not_after(not_after);
             }
-            if let (Some(tls), Some(material)) = (&state.console_tls, self.console_tls) {
-                tls.put_back(material, c);
+            for (tls, material) in [
+                (&state.console_tls, self.console_tls),
+                (&state.scim_tls, self.scim_tls),
+            ] {
+                if let (Some(tls), Some(material)) = (tls, material) {
+                    tls.put_back(material, c);
+                }
             }
             state.tenants().put_back_others(c, self.tenants);
             state.tenants().replace_guard(c, self.guard);
