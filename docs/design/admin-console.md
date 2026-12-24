@@ -137,7 +137,7 @@ The cost, stated plainly: a script injected into the console could read the stat
 
 ### Cookie mode: console sign-in (experimental)
 
-[ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) section 9 adds the session the paragraph above asks for once operators log in through an identity provider: `[admin_ui.oidc]`. It is built in three parts (PR 14 of the [multi-tenancy plan](multi-tenancy-plan.md)): the server half, the page's half, and the sessions in the database. With the third part the section is accepted at start, as experimental: the server logs a warning, and it has been tried only against test providers.
+[ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) section 9 adds the session the paragraph above asks for once operators log in through an identity provider: `[admin_ui.oidc]`. It is built in three parts (PR 14 of the [multi-tenancy plan](multi-tenancy-plan.md)): the server half, the page's half, and the sessions in the database. With the third part the section is accepted at start, as experimental: the server logs a warning, and it has been tried against test providers, Keycloak and authentik, and no commercial one.
 
 How it works:
 

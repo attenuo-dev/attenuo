@@ -107,6 +107,23 @@ pub const TENANT_KEYS_PREFIX: &str = "tenant-keys:";
 /// given only keys of that digest (`kept_refusal`).
 pub const TENANT_KEYS_KEPT_PREFIX: &str = "tenant-keys-kept:";
 
+/// Every prefix of an entry: a digest named after a tenant. With thousands of tenants there are
+/// thousands of these, so the record of the digests in force does not hold them in its text: they
+/// are rows of their own, and the text has one digest over all of them ([`TENANTS`],
+/// `Digests::to_record`). A tenant's name has no colon, so no two entries have one name.
+pub const ENTRY_PREFIXES: [&str; 3] = [TENANT_PREFIX, TENANT_KEYS_PREFIX, TENANT_KEYS_KEPT_PREFIX];
+
+/// The member of the signed text of a record of the digests in force that covers the entries
+/// ([`ENTRY_PREFIXES`]): the SHA-256 of their canonical JSON, one object in name order. Only
+/// there when there is an entry, so a server without `[tenancy]` signs the text it always did.
+pub const TENANTS: &str = "tenants";
+
+/// The most names a log line, a refusal and a node's row list of the sets that differ.
+const SHOWN_NAMES: usize = 16;
+
+/// The most characters of an error's text in a node's row, as JSON.
+const SHOWN_ERROR: usize = 200;
+
 /// The digest of the platform chain's key, with `[tenancy]` on: `keys_digest`'s form of the
 /// key the platform chain signs with and trusts, [`NOKEY`] without one. Compared after the
 /// guard and before the tenants.
@@ -175,6 +192,9 @@ pub const UNREADABLE: &str = "unreadable";
 /// set a report did not read within 5 s).
 pub const UNCHECKED: &str = "unchecked";
 
+/// Digests by name.
+type ByName = BTreeMap<String, String>;
+
 /// The digests of the file sets, by set.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Digests(pub BTreeMap<String, String>);
@@ -210,9 +230,100 @@ impl Digests {
             .find(|digest| names_keys(digest))
     }
 
-    /// Parse [`json`](Self::json); `None` for anything else.
-    pub fn parse(text: &str) -> Option<Self> {
-        serde_json::from_str(text).ok()
+    /// The digests a record signs in its text, and the entries ([`ENTRY_PREFIXES`]) that go in
+    /// rows of their own.
+    ///
+    /// # Errors
+    ///
+    /// A name that is neither: one with a colon and no known prefix, or [`TENANTS`] itself.
+    fn split(&self) -> Result<(ByName, ByName), String> {
+        let (entries, mut sets): (ByName, ByName) = self
+            .0
+            .iter()
+            .map(|(name, digest)| (name.clone(), digest.clone()))
+            .partition(|(name, _)| is_entry(name));
+        if let Some(name) = sets.keys().find(|n| n.contains(':') || *n == TENANTS) {
+            return Err(format!("`{name}` is not the name of a digest in force"));
+        }
+        if !entries.is_empty() {
+            sets.insert(TENANTS.to_owned(), entries_digest(&entries));
+        }
+        Ok((sets, entries))
+    }
+
+    /// What the store records for these digests: the text the record signs, and the entries.
+    ///
+    /// # Errors
+    ///
+    /// A digest with a name that is not known.
+    #[cfg(feature = "postgres")]
+    pub(crate) fn to_record(&self) -> Result<attenuo_audit::InForceDigests, String> {
+        let (sets, entries) = self.split()?;
+        let signed = serde_json::to_string(&sets).map_err(|e| e.to_string())?;
+        Ok(attenuo_audit::InForceDigests { signed, entries })
+    }
+
+    /// The digests `row` records: the sets of its text and the entries of its rows, joined. The
+    /// one way from a record to its digests. The signature is not looked at here
+    /// ([`check_in_force`]).
+    ///
+    /// # Errors
+    ///
+    /// Why the record says nothing: a text that is not one of digests or names a tenant itself
+    /// (the form of a build before the entries), too many rows, or rows that are not the ones
+    /// whose digest the text holds.
+    #[cfg(feature = "postgres")]
+    fn of_record(row: &attenuo_audit::InForceRecord) -> Result<Self, String> {
+        let mut sets: BTreeMap<String, String> = serde_json::from_str(&row.digests)
+            .map_err(|_| "the record is not one of digests".to_owned())?;
+        if let Some(name) = sets.keys().find(|n| n.contains(':')) {
+            return Err(format!(
+                "the record names `{name}` in its text, as a build between two releases did: \
+                 this build takes no such record"
+            ));
+        }
+        let entries = row.entries.as_ref().ok_or_else(|| {
+            format!(
+                "the record has more than {} entries",
+                attenuo_audit::IN_FORCE_ENTRIES_MAX
+            )
+        })?;
+        let signed = sets.remove(TENANTS);
+        let found = (!entries.is_empty()).then(|| entries_digest(entries));
+        if signed != found {
+            return Err(
+                "the entries of the tenants in `cluster_in_force_entries` are not the ones the \
+                 record signs: they were changed, or put back, outside attenuo"
+                    .to_owned(),
+            );
+        }
+        if let Some(name) = entries.keys().find(|n| !is_entry(n)) {
+            return Err(format!(
+                "the record has an entry `{name}` this build does not know"
+            ));
+        }
+        sets.extend(entries.iter().map(|(n, d)| (n.clone(), d.clone())));
+        Ok(Self(sets))
+    }
+
+    /// These digests as a node's row has them: those of the platform by name, one over every
+    /// tenant's ([`TENANTS`]; [`UNCHECKED`] when one of them was not read), and how many entries
+    /// that is of, when there are any.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    fn short_json(&self) -> Value {
+        match self.split() {
+            Ok((mut sets, entries)) => {
+                if entries.values().any(|d| d == UNCHECKED) {
+                    sets.insert(TENANTS.to_owned(), UNCHECKED.to_owned());
+                }
+                let mut v = json!({"digests": sets, "combined": self.combined()});
+                if !entries.is_empty() {
+                    v["tenant_entries"] = json!(entries.len());
+                }
+                v
+            }
+            Err(e) => json!({"error": cut(&e)}),
+        }
     }
 
     /// The sets whose digests differ between `self` and `other` (a set missing on one side
@@ -417,6 +528,47 @@ impl DigestOverride {
     }
 }
 
+/// Whether `name` is that of an entry ([`ENTRY_PREFIXES`]).
+fn is_entry(name: &str) -> bool {
+    ENTRY_PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
+/// The digest that covers `entries` ([`TENANTS`]). The JSON of a map from text to text has one
+/// reading, so no other names and digests give the same bytes.
+fn entries_digest(entries: &BTreeMap<String, String>) -> String {
+    sha_hex(&serde_json::to_vec(entries).unwrap_or_default())
+}
+
+/// `names` as a log line or a refusal shows them: the first [`SHOWN_NAMES`], and how many more
+/// there are.
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+fn shown(names: &[String]) -> String {
+    let more = names.len().saturating_sub(SHOWN_NAMES);
+    let first = names[..names.len() - more].join(", ");
+    if more == 0 {
+        first
+    } else {
+        format!("{first} and {more} more")
+    }
+}
+
+/// `text`, cut where its JSON form would pass [`SHOWN_ERROR`] characters.
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+fn cut(text: &str) -> String {
+    let mut taken = 0;
+    let mut out = String::new();
+    for c in text.chars() {
+        // Without its quotes.
+        taken += json!(c.to_string()).to_string().chars().count() - 2;
+        if taken > SHOWN_ERROR {
+            out.push('\u{2026}');
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn sha_hex(bytes: &[u8]) -> String {
     hex::encode(sha2::Sha256::digest(bytes))
 }
@@ -456,10 +608,10 @@ pub(crate) fn tenant_keys_digest(
             | KeyLoadError::Import(_, held)
             | KeyLoadError::Chain(_, held),
         ) => held.read_digest().unwrap_or(NOKEY).to_owned(),
-        Err(KeyLoadError::File(..) | KeyLoadError::Signer(_)) if !has_key(source, name) => {
+        Err(KeyLoadError::File(..) | KeyLoadError::Signer { .. }) if !has_key(source, name) => {
             NOKEY.to_owned()
         }
-        Err(KeyLoadError::File(..) | KeyLoadError::Signer(_)) => UNREADABLE.to_owned(),
+        Err(KeyLoadError::File(..) | KeyLoadError::Signer { .. }) => UNREADABLE.to_owned(),
         // Keys refused as another's: none of them is in force.
         Err(KeyLoadError::Shared(_)) => NOKEY.to_owned(),
         // Only for a tenant with a kept digest, which stands for it ([`settle_keys`]).
@@ -869,10 +1021,21 @@ pub(crate) fn kept_refusal(
 /// ([`forget_kept`]), so that enabling or adding it again with other keys is refused (a first
 /// load would take any keys its files give, and make one for a missing file). A takeover reads
 /// the kept digests from the digests in force, and an operator accepts other keys there. Called
-/// by every change that gives a tenant keys or takes its entry away, under the keyring lock:
-/// it notes the keys in force too ([`KeptKeys::enforced`]), on Postgres only: SQLite has no
-/// digests in force to hold a tenant to.
+/// by every change that gives a tenant keys or takes its entry away: it notes the keys in force
+/// too ([`KeptKeys::enforced`]), on Postgres only: SQLite has no digests in force to hold a
+/// tenant to.
+///
+/// Only under the keyring lock, which a test build checks. It reads the keyring and then
+/// writes what it found for every tenant, so the keyring must not change in between: a keys
+/// reload that holds a tenant notes its new digest and replaces its entry under that lock
+/// ([`note_enforced`]), and a call beside it would write the old one back. A retire gives no
+/// tenant keys and changes no entry, so it does not call this ([`forget_kept`] is its part).
 pub(crate) fn prune_kept(state: &AppState) {
+    #[cfg(test)]
+    assert!(
+        state.tenants().keyring_locked(),
+        "prune_kept is called without the keyring lock"
+    );
     let keyring = state.tenants().keyring();
     let mut kept = kept_digests(state);
     kept.last
@@ -888,13 +1051,13 @@ pub(crate) fn prune_kept(state: &AppState) {
 }
 
 /// Drop the digest kept for the tenant `name`, if any: called once its name is retired (both
-/// of the retire's records written), as the digests in force no longer name it: by the retire,
-/// or, when its outcome was unknown, by the next tenants reload or takeover, which reads the
-/// name as retired. A tenant served again under the name is taken only by an operator's act
+/// of the retire's records and its row written), as the digests in force no longer name it: by
+/// the retire, or, when its outcome was unknown or its row was not written, by the next tenants
+/// reload or takeover that reads the row as retired. A tenant served again under the name is taken only by an operator's act
 /// and is not held to the retired tenant's keys. A kept digest exists on Postgres only, where
 /// that act is the schema owner's step: the server checks no keys there, so the step itself has
-/// to compare the keys with the last ones in force for the name. A retire whose records may not
-/// be written keeps the digest.
+/// to compare the keys with the last ones in force for the name. A retire whose records or row
+/// may not be written keeps the digest.
 pub(crate) fn forget_kept(state: &AppState, name: &str) {
     let mut kept = kept_digests(state);
     kept.last.remove(name);
@@ -1031,6 +1194,42 @@ impl OnDisk {
             Some(in_force) if verified != Some(false) => self.drift(in_force),
             _ => self.digests.all_sets(),
         }
+    }
+
+    /// As [`json`](Self::json), for this node's row: the digests as [`Digests::short_json`]
+    /// has them, the first [`SHOWN_NAMES`] tenants with an error and how many more there are,
+    /// and every text cut ([`cut`]). So the row has room for any number of tenants.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    fn short_json(&self) -> Value {
+        let mut v = self.digests.short_json();
+        v["tls_certificate"] = json!(self.tls_certificate);
+        let errors = |of: &mut dyn Iterator<Item = (&str, &str)>| {
+            Value::Object(
+                of.take(SHOWN_NAMES)
+                    .map(|(n, e)| (n.to_owned(), json!({ "error": cut(e) })))
+                    .collect(),
+            )
+        };
+        let mut put = |name: &str, len: usize, of: Value| {
+            if len > 0 {
+                v[name] = of;
+            }
+            if len > SHOWN_NAMES {
+                v[format!("{name}_left_out")] = json!(len - SHOWN_NAMES);
+            }
+        };
+        let tenants = &self.tenant_errors;
+        let mut of = tenants.iter().map(|(n, e)| (n.as_str(), e.as_str()));
+        put("tenant_errors", tenants.len(), errors(&mut of));
+        let mut of = self.key_errors.iter().map(|(n, e)| (n.as_str(), *e));
+        put("key_errors", self.key_errors.len(), errors(&mut of));
+        // The sets, and what stands for all tenants: never one per tenant.
+        let mut of = self.unread.iter().map(|(n, e)| (*n, e.as_str()));
+        put("unread", self.unread.len(), errors(&mut of));
+        if let Some(e) = &self.guard_error {
+            v["guard_error"] = json!(cut(e));
+        }
+        v
     }
 
     fn json(&self) -> Value {
@@ -2132,15 +2331,9 @@ async fn promote_on_postgres(
     platform: Option<crate::tenancy::platform::TakeoverKey>,
 ) -> Result<(), String> {
     let found = state
-        .blocking(|s| {
-            s.leadership
-                .cluster_store()
-                .map(attenuo_audit::ClusterStore::newest_in_force)
-                .transpose()
-        })
+        .blocking(read_in_force)
         .await
-        .map_err(|e| format!("the digests in force could not be read: {e}"))?
-        .flatten();
+        .map_err(|e| format!("the digests in force could not be read: {e}"))?;
     let node = state.leadership.node_id().unwrap_or_default().to_owned();
     // The newest record of the digests in force must verify (D16 of the tenancy design): on
     // a store enabled for tenancy under the platform key, or under the `[issuer]` keys for
@@ -2158,7 +2351,7 @@ async fn promote_on_postgres(
     // (none is installed before these digests pass): the same rule as `check_in_force`.
     let checked = found
         .as_ref()
-        .map(|row| check_in_force_at_takeover(state, row, &issuer, platform.as_ref()));
+        .map(|found| check_in_force_at_takeover(state, found, &issuer, platform.as_ref()));
     // The names retired by now: a retire whose commit gave no answer may have left the last
     // keys digest of its name in the record.
     let retired = if state.tenancy().is_some() {
@@ -2176,11 +2369,9 @@ async fn promote_on_postgres(
     // other keys when it is turned on again.
     keep_in_force_keys(
         state,
-        found
+        checked
             .as_ref()
-            .filter(|_| matches!(checked, Some(Ok(()))))
-            .and_then(|row| Digests::parse(&row.digests))
-            .as_ref(),
+            .and_then(|checked| checked.as_ref().ok().copied()),
         &retired,
     );
     let mut memory = in_memory(state);
@@ -2190,20 +2381,20 @@ async fn promote_on_postgres(
         memory.set(PLATFORM_KEYS, key.digest());
     }
     let combined = memory.combined();
-    // What differs from the digests in force: every set when their record does not verify,
-    // or does not parse.
+    // What differs from the digests in force: every set when their record does not verify, or
+    // its entries are not the ones it signs.
     // And the sets passed over: the tenants' keys those digests call unreadable.
     let mut passed_over = Vec::new();
     let (old_epoch, old_digests, differs): (Option<u64>, Option<Digests>, Vec<String>) =
         match (&found, checked) {
             (None, _) | (_, None) => (None, None, Vec::new()),
-            (Some(row), Some(checked)) => match (checked, Digests::parse(&row.digests)) {
-                (Ok(()), Some(old)) => {
-                    let (d, passed) = memory.refused_over(&old);
+            (Some(Recorded { row, .. }), Some(checked)) => match checked {
+                Ok(old) => {
+                    let (d, passed) = memory.refused_over(old);
                     passed_over = passed;
-                    (Some(row.epoch), Some(old), d)
+                    (Some(row.epoch), Some(old.clone()), d)
                 }
-                (Err(InForceCheck::Signer(why)), _) => {
+                Err(InForceCheck::Signer(why)) => {
                     tracing::error!(
                         in_force_epoch = row.epoch,
                         in_force_seq = row.seq,
@@ -2217,7 +2408,7 @@ async fn promote_on_postgres(
                     );
                     (Some(row.epoch), None, memory.all_sets())
                 }
-                (Err(InForceCheck::Unverified(why)), _) => {
+                Err(InForceCheck::Unverified(why)) => {
                     tracing::error!(
                         in_force_epoch = row.epoch,
                         in_force_seq = row.seq,
@@ -2228,12 +2419,21 @@ async fn promote_on_postgres(
                     );
                     (Some(row.epoch), None, memory.all_sets())
                 }
-                (Ok(()), None) => (Some(row.epoch), None, memory.all_sets()),
+                Err(InForceCheck::Entries(why)) => {
+                    tracing::error!(
+                        in_force_epoch = row.epoch,
+                        in_force_seq = row.seq,
+                        why = %why,
+                        "the newest record of the digests in force cannot be used, though its \
+                         signature verifies"
+                    );
+                    (Some(row.epoch), None, memory.all_sets())
+                }
             },
         };
     // The value that accepts these files over the newest record: what the refusal prints,
     // and what an acceptance must be. With no record at all there is nothing to override.
-    let wanted = found.as_ref().map(|row| DigestOverride {
+    let wanted = found.as_ref().map(|Recorded { row, .. }| DigestOverride {
         combined: combined.clone(),
         epoch: row.epoch,
         seq: row.seq,
@@ -2253,7 +2453,7 @@ async fn promote_on_postgres(
     }
     if !differs.is_empty() && accepted.is_none() {
         count_refused_takeover(&state.leadership.counters(), &differs);
-        let sets = differs.join(", ");
+        let sets = shown(&differs);
         let accept_value = wanted.as_ref().map(DigestOverride::value);
         tracing::error!(
             term,
@@ -2328,15 +2528,15 @@ async fn promote_on_postgres(
     });
     name_passed_over(state, &mut args, &passed_over);
     let reloaded: Vec<String> = held.iter().map(|p| p.record.tool.clone()).collect();
-    let json = memory.json();
     if !passed_over.is_empty() {
         tracing::warn!(
-            sets = %passed_over.join(", "),
+            sets = %shown(&passed_over),
             "takeover: the last leader could not read the keys of these tenants, so the keys \
              this node read for them were compared with nothing"
         );
     }
     let default_sets = default_sets_changed(&differs, &memory, old_digests.as_ref());
+    let recorded = memory.to_record()?;
     state
         .blocking(move |s| {
             let store = s
@@ -2384,8 +2584,15 @@ async fn promote_on_postgres(
                     told = Some(changed);
                 }
             }
-            let promoted =
-                promote_unit(s, store, chain.as_ref(), promotion, epoch, &json, no_drift);
+            let promoted = promote_unit(
+                s,
+                store,
+                chain.as_ref(),
+                promotion,
+                epoch,
+                &recorded,
+                no_drift,
+            );
             if let Some(changed) = owed_deny(&promoted, told) {
                 // Best effort: a failure is logged by the write.
                 let _ = write_default_sets(
@@ -2422,7 +2629,7 @@ async fn promote_on_postgres(
     // A field with no value is left out of the line: none without tenancy.
     let passed_over = state
         .tenancy()
-        .map(|_| tracing::field::display(passed_over.join(", ")));
+        .map(|_| tracing::field::display(shown(&passed_over)));
     tracing::info!(
         term,
         epoch,
@@ -2512,7 +2719,7 @@ fn promote_unit(
     chain: Option<&attenuo_core::TenantId>,
     promotion: attenuo_core::DecisionRecord,
     epoch: u64,
-    json: &str,
+    digests: &attenuo_audit::InForceDigests,
     no_drift: bool,
 ) -> Result<(), UnitFailed> {
     crate::routes::refuse_platform_tool_in_unit(s, chain, &promotion.tool)
@@ -2528,7 +2735,7 @@ fn promote_unit(
     })?;
     let signer = in_force_signer(s, None)
         .map_err(|why| UnitFailed::not_written(format!("{why}: the node does not serve")))?;
-    if let Err(e) = change.record_in_force(epoch, json, &signer) {
+    if let Err(e) = change.record_in_force(epoch, digests, &signer) {
         let why = format!("the digests in force could not be recorded: {e}");
         let _ = change.abandon(e);
         return Err(UnitFailed::not_written(why));
@@ -2640,9 +2847,7 @@ impl Drop for InForceWrite<'_> {
         if let Some(store) = self.state.leadership.cluster_store() {
             let wanted = in_force_wanted(self.state);
             let digests = in_memory(self.state);
-            let recorded = in_force_signer(self.state, None)
-                .map_err(attenuo_audit::AuditError::Storage)
-                .and_then(|signer| store.record_in_force(self.epoch, &digests.json(), &signer));
+            let recorded = record_alone(self.state, store, self.epoch, &digests);
             note_in_force(self.state, wanted, recorded.is_ok());
             if let Err(e) = recorded {
                 tracing::error!(
@@ -2655,6 +2860,22 @@ impl Drop for InForceWrite<'_> {
         }
         let _ = self.epoch;
     }
+}
+
+/// Record `digests` as the ones in force at `epoch`, with no audit record beside them. What can
+/// never be stored is refused before the signer is asked.
+#[cfg(feature = "postgres")]
+fn record_alone(
+    state: &AppState,
+    store: &attenuo_audit::ClusterStore,
+    epoch: u64,
+    digests: &Digests,
+) -> Result<attenuo_audit::InForceRecord, attenuo_audit::AuditError> {
+    let digests = digests
+        .to_record()
+        .map_err(attenuo_audit::AuditError::Storage)?;
+    let signer = in_force_signer(state, None).map_err(attenuo_audit::AuditError::Storage)?;
+    store.record_in_force(epoch, &digests, &signer)
 }
 
 /// Record the digests of what this node enforces now as the ones in force, on a leader on
@@ -2675,9 +2896,7 @@ pub(crate) fn record_in_force_now(state: &AppState) {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let wanted = in_force_wanted(state);
         let digests = in_memory(state);
-        let written = in_force_signer(state, None)
-            .map_err(attenuo_audit::AuditError::Storage)
-            .and_then(|signer| store.record_in_force(epoch, &digests.json(), &signer));
+        let written = record_alone(state, store, epoch, &digests);
         note_in_force(state, wanted, written.is_ok());
         if let Err(e) = written {
             tracing::error!(
@@ -2855,21 +3074,24 @@ pub(crate) fn record_ahead<'a>(
             entry,
         };
         let before = keys_ahead(state).insert(tenant.to_owned(), named);
-        let digests = in_memory(state).json();
+        let digests = in_memory(state).to_record();
         let refused = |e: &attenuo_audit::AuditError| {
             let mut ahead = keys_ahead(state);
             ahead.remove(tenant);
             // The one an earlier change named stays named until that change ends.
             ahead.extend(before.clone().map(|b| (tenant.to_owned(), b)));
             let set = format!("{TENANT_KEYS_PREFIX}{tenant}");
-            NotAhead::Refused(in_force_refused(&set, &digests, e))
+            NotAhead::Refused(in_force_refused(&set, digests.as_ref().ok(), e))
         };
+        let digests = digests
+            .as_ref()
+            .map_err(|why| refused(&attenuo_audit::AuditError::Storage(why.clone())))?;
         let signer = in_force_signer(state, None)
             .map_err(|why| refused(&attenuo_audit::AuditError::Storage(why)))?;
-        if let Err(e) = store.record_in_force(epoch, &digests, &signer) {
+        if let Err(e) = store.record_in_force(epoch, digests, &signer) {
             let refused = refused(&e);
-            // A record too long is never sent.
-            if digests.chars().count() <= attenuo_audit::IN_FORCE_DIGESTS_MAX {
+            // A record too large is never sent.
+            if digests.check_size().is_ok() {
                 want_in_force_recorded(state);
             }
             return Err(refused);
@@ -3044,8 +3266,8 @@ pub(crate) struct InForceUnit<'a> {
     pub(crate) write: InForceWrite<'a>,
     /// The term's epoch.
     pub(crate) epoch: u64,
-    /// The edited digests, as JSON.
-    pub(crate) digests: String,
+    /// The edited digests, as the store records them.
+    pub(crate) digests: attenuo_audit::InForceDigests,
     /// The key the record of the digests in force is signed with ([`in_force_signer`]).
     pub(crate) signer: attenuo_token::DetachedSigner,
 }
@@ -3054,7 +3276,7 @@ pub(crate) struct InForceUnit<'a> {
 ///
 /// # Errors
 ///
-/// No key signs the record ([`in_force_signer`]).
+/// No key signs the record ([`in_force_signer`]), or a digest has a name that is not known.
 #[cfg(feature = "postgres")]
 pub(crate) fn in_force_unit<'a>(
     state: &'a AppState,
@@ -3077,21 +3299,23 @@ pub(crate) fn in_force_unit<'a>(
         done: false,
         _lock: lock,
     };
-    let signer = match in_force_signer(state, None) {
-        Ok(s) => s,
-        Err(why) => {
-            write.done();
-            return Err(why);
-        }
-    };
     let mut digests = in_memory(state);
     edit(&mut digests);
-    Ok(Some(InForceUnit {
-        write,
-        epoch,
-        digests: digests.json(),
-        signer,
-    }))
+    let made = digests
+        .to_record()
+        .and_then(|digests| Ok((digests, in_force_signer(state, None)?)));
+    match made {
+        Ok((digests, signer)) => Ok(Some(InForceUnit {
+            write,
+            epoch,
+            digests,
+            signer,
+        })),
+        Err(why) => {
+            write.done();
+            Err(why)
+        }
+    }
 }
 
 /// A reload on a leader on Postgres serving the term of `epoch` ([`record_reload`]).
@@ -3128,7 +3352,9 @@ impl<'a> Reload<'a> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut digests = in_memory(state);
         edit(&mut digests);
-        let digests = digests.json();
+        let digests = digests
+            .to_record()
+            .map_err(|why| in_force_refused(set, None, &AuditError::Storage(why)))?;
         // The key ceilings are signed by the chain's new signer (`signer`, the key in force
         // when `None`); the digests in force by the platform key once the store is enabled
         // for tenancy, whatever chain the unit is in (D16 of the tenancy design), and by the
@@ -3147,7 +3373,7 @@ impl<'a> Reload<'a> {
             }
         };
         let in_force_signer = in_force_signer(state, Some(signer))
-            .map_err(|why| in_force_refused(set, &digests, &AuditError::Storage(why)))?;
+            .map_err(|why| in_force_refused(set, Some(&digests), &AuditError::Storage(why)))?;
         let chain = match record.chain {
             crate::routes::RecordChain::Platform => promotion_chain(state)
                 .map_err(|why| crate::routes::not_audited(record.tool, &ApiError::internal(why)))?,
@@ -3189,9 +3415,9 @@ impl<'a> Reload<'a> {
             Some(t) => store.begin_change_in(t),
             None => store.begin_change(),
         }
-        .map_err(|e| in_force_refused(set, &digests, &e))?;
+        .map_err(|e| in_force_refused(set, Some(&digests), &e))?;
         if let Err(e) = change.record_in_force(epoch, &digests, &in_force_signer) {
-            let refused = in_force_refused(set, &digests, &e);
+            let refused = in_force_refused(set, Some(&digests), &e);
             let _ = change.abandon(e);
             return Err(refused);
         }
@@ -3234,7 +3460,7 @@ impl<'a> Reload<'a> {
                 if let Err(e) = store.record_in_force(epoch, &digests, &in_force_signer) {
                     // Its commit may have gone through all the same: the digests of what
                     // stays in force are recorded again as `write` drops.
-                    return Err(in_force_refused(set, &digests, &e));
+                    return Err(in_force_refused(set, Some(&digests), &e));
                 }
                 crate::routes::log_unaudited(
                     state,
@@ -3259,8 +3485,9 @@ impl<'a> Reload<'a> {
             }
         }
         if let Some((_, listed)) = ceilings {
+            let counters = state.leadership.counters();
             for (kid, ceiling, w) in written {
-                note_ceiling(state, listed, kid, ceiling, w);
+                note_ceiling(&counters, listed, kid, ceiling, w);
             }
         }
         Ok((Some(write), Some(id)))
@@ -3304,6 +3531,48 @@ pub(crate) fn in_force_signer(
     }))
 }
 
+/// The newest record of the digests in force as the store has it, and the digests it records,
+/// or why it records none ([`Digests::of_record`]).
+#[cfg(feature = "postgres")]
+#[derive(Clone)]
+pub(crate) struct Recorded {
+    pub(crate) row: attenuo_audit::InForceRecord,
+    pub(crate) digests: Result<Digests, String>,
+}
+
+#[cfg(feature = "postgres")]
+impl Recorded {
+    /// `row` with its digests.
+    pub(crate) fn of(row: attenuo_audit::InForceRecord) -> Self {
+        let digests = Digests::of_record(&row);
+        Self { row, digests }
+    }
+
+    /// The digests, for a record whose signature verifies: what [`check_in_force`] answers, and
+    /// the one way to them for what decides on them.
+    fn counted(&self) -> Result<&Digests, InForceCheck> {
+        self.digests
+            .as_ref()
+            .map_err(|why| InForceCheck::Entries(why.clone()))
+    }
+}
+
+/// The newest record of the digests in force; `None` when none was made, or on a node with no
+/// cluster store. A plain read.
+///
+/// # Errors
+///
+/// A store fault.
+#[cfg(feature = "postgres")]
+pub(crate) fn read_in_force(
+    state: &AppState,
+) -> Result<Option<Recorded>, attenuo_audit::AuditError> {
+    let Some(store) = state.leadership.cluster_store() else {
+        return Ok(None);
+    };
+    Ok(store.newest_in_force()?.map(Recorded::of))
+}
+
 /// Why a record of the digests in force does not count ([`check_in_force`]).
 #[cfg(feature = "postgres")]
 pub(crate) enum InForceCheck {
@@ -3313,21 +3582,25 @@ pub(crate) enum InForceCheck {
     Signer(String),
     /// Not signed with a key the `[issuer]` keys list (a store not enabled).
     Unverified(String),
+    /// Signed as it must be, but it records no digests: its entries are not the ones it signs,
+    /// say ([`Digests::of_record`]).
+    Entries(String),
 }
 
 /// Whether `row`, a record of the digests in force, counts (D16 of the tenancy design): on a
 /// store enabled for tenancy, signed with the platform key; or, for the one record the
 /// store's marker names (the last made before the enable, bound to the enable records by the
 /// marker's digest), signed with a key of `issuer`. Every other record on an enabled store is
-/// refused. On any other store, signed with a key of `issuer`, as before. The takeover's
-/// check and the node's report decide alike.
+/// refused. On any other store, signed with a key of `issuer`, as before. Then its entries must
+/// be the ones it signs. The digests of a record that counts. The takeover's check and the
+/// node's report decide alike.
 #[cfg(feature = "postgres")]
-pub(crate) fn check_in_force(
+pub(crate) fn check_in_force<'a>(
     state: &AppState,
-    row: &attenuo_audit::InForceRecord,
+    found: &'a Recorded,
     issuer: &attenuo_audit::CheckpointKeys,
-) -> Result<(), InForceCheck> {
-    check_in_force_with(state, row, issuer, None)
+) -> Result<&'a Digests, InForceCheck> {
+    check_in_force_with(state, found, issuer, None)
 }
 
 /// The sets of the keys [`check_in_force`] takes for `row`: on a store enabled for tenancy the
@@ -3359,19 +3632,20 @@ fn keys_on_enabled(
 /// [`check_in_force`] under `platform`, the platform key's public keys as its files hold them
 /// now, in place of the key in memory (the reports); the key in memory when `None`.
 #[cfg(feature = "postgres")]
-fn check_in_force_with(
+fn check_in_force_with<'a>(
     state: &AppState,
-    row: &attenuo_audit::InForceRecord,
+    found: &'a Recorded,
     issuer: &attenuo_audit::CheckpointKeys,
     platform: Option<&attenuo_audit::CheckpointKeys>,
-) -> Result<(), InForceCheck> {
+) -> Result<&'a Digests, InForceCheck> {
     let chain = state.platform_chain();
     if !chain.is_enabled() {
-        return row.verify(issuer).map_err(InForceCheck::Unverified);
+        found.row.verify(issuer).map_err(InForceCheck::Unverified)?;
+        return found.counted();
     }
     let memory = chain.checkpoint_keys();
     check_enabled(
-        row,
+        found,
         issuer,
         platform.or(memory.as_ref()),
         chain.pre_enable_in_force(),
@@ -3384,20 +3658,20 @@ fn check_in_force_with(
 /// store too: the takeover finishes the step if the digests pass, so the record it compares
 /// with must already be one the enabled store accepts. `None`: as [`check_in_force`].
 #[cfg(feature = "postgres")]
-fn check_in_force_at_takeover(
+fn check_in_force_at_takeover<'a>(
     state: &AppState,
-    row: &attenuo_audit::InForceRecord,
+    found: &'a Recorded,
     issuer: &attenuo_audit::CheckpointKeys,
     platform: Option<&crate::tenancy::platform::TakeoverKey>,
-) -> Result<(), InForceCheck> {
+) -> Result<&'a Digests, InForceCheck> {
     match platform {
         Some(key) => check_enabled(
-            row,
+            found,
             issuer,
             Some(key.checkpoint_keys()),
             key.pre_enable_in_force(),
         ),
-        None => check_in_force(state, row, issuer),
+        None => check_in_force(state, found, issuer),
     }
 }
 
@@ -3405,12 +3679,12 @@ fn check_in_force_at_takeover(
 /// checkpoint keys (`platform`; `None` when this node holds none) and the record the store's
 /// marker names (`marked`).
 #[cfg(feature = "postgres")]
-fn check_enabled(
-    row: &attenuo_audit::InForceRecord,
+fn check_enabled<'a>(
+    found: &'a Recorded,
     issuer: &attenuo_audit::CheckpointKeys,
     platform: Option<&attenuo_audit::CheckpointKeys>,
     marked: Option<attenuo_audit::InForceMark>,
-) -> Result<(), InForceCheck> {
+) -> Result<&'a Digests, InForceCheck> {
     let Some(platform) = platform else {
         return Err(InForceCheck::Signer(
             "platform_key_unavailable: the store is enabled for tenancy and this node holds no \
@@ -3418,13 +3692,14 @@ fn check_enabled(
                 .into(),
         ));
     };
+    let row = &found.row;
     let by_platform = match row.verify(platform) {
-        Ok(()) => return Ok(()),
+        Ok(()) => return found.counted(),
         Err(e) => e,
     };
     let marked = marked.is_some_and(|m| (m.epoch, m.seq) == (row.epoch, row.seq));
     if marked && row.verify(issuer).is_ok() {
-        return Ok(());
+        return found.counted();
     }
     Err(InForceCheck::Signer(if marked {
         by_platform
@@ -3546,19 +3821,21 @@ fn write_default_sets(
 }
 
 /// The refusal of a reload whose digests in force (`digests`, the record's text) could not be
-/// recorded. The store bounds the record's length, and each tenant takes a part of it: a record
-/// that does not fit is refused whole, never cut, and the answer says what makes room.
+/// recorded. The store bounds the record's length and the number of its entries, of which each
+/// tenant takes a few: a record that does not fit is refused whole, never cut, and the answer
+/// says what makes room.
 #[cfg(feature = "postgres")]
-fn in_force_refused(set: &str, digests: &str, e: &attenuo_audit::AuditError) -> ApiError {
+fn in_force_refused(
+    set: &str,
+    digests: Option<&attenuo_audit::InForceDigests>,
+    e: &attenuo_audit::AuditError,
+) -> ApiError {
     tracing::error!(set, error = %e, "the digests in force could not be recorded: the reload is refused");
-    let (chars, max) = (digests.chars().count(), attenuo_audit::IN_FORCE_DIGESTS_MAX);
-    let detail = if chars > max {
+    let detail = if let Some(Err(why)) = digests.map(attenuo_audit::InForceDigests::check_size) {
         format!(
-            "the reload passed its checks but the cluster's record of the digests in force would \
-             be {chars} characters long and the store takes at most {max}: this cluster has too \
-             many tenants, so the reload was not applied; what was in force stays in force. A \
-             tenant that is disabled or removed takes room until its name is retired: retire the \
-             names no longer used, or add fewer tenants"
+            "the reload passed its checks, but {why}. So the reload was not applied; what was in \
+             force stays in force. A tenant that is disabled or removed takes room until its name \
+             is retired: retire the names no longer used, or add fewer tenants"
         )
     } else {
         "the reload passed its checks but the cluster's record of the digests in force could \
@@ -3587,26 +3864,24 @@ fn ceiling_refused(kid: &str, e: &attenuo_audit::AuditError) -> ApiError {
 }
 
 /// What the store found when it stored the ceiling `ceiling` of the dropped key `kid`: a row
-/// there already for that key and signer is kept; when it is not the one wanted (a lower
-/// ceiling stored before) that is logged and counted, and the lower row wins for readers,
-/// which fails closed. A row there that the signer did not make (a planted one) never gets
-/// here: the store refuses it, naming the key and the signer, and the keys reload with it.
+/// there already for that key and signer is kept. When it is lower than the one wanted (the
+/// ceiling of an earlier drop), that is logged and counted: a node that starts or takes over
+/// goes by the rows, so it trusts the key for less than this one. A higher one takes nothing
+/// away. A row there that the signer did not make (a planted one) never gets here: the store
+/// refuses it, naming the key and the signer, and the keys reload with it.
 #[cfg(feature = "postgres")]
 fn note_ceiling(
-    state: &AppState,
+    counters: &crate::cluster::ClusterCounters,
     listed: &attenuo_audit::CheckpointKeys,
     kid: &str,
     ceiling: u64,
     written: attenuo_audit::CeilingWrite,
 ) {
+    let conflicts = &counters.key_ceiling_conflicts;
     match written {
         attenuo_audit::CeilingWrite::Inserted(at) if at == ceiling => {}
         attenuo_audit::CeilingWrite::Inserted(at) => {
-            state
-                .leadership
-                .counters()
-                .key_ceiling_conflicts
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            conflicts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             tracing::warn!(
                 kid,
                 wanted = ceiling,
@@ -3617,20 +3892,17 @@ fn note_ceiling(
         }
         attenuo_audit::CeilingWrite::Present(row) => {
             let verifies = row.verify(listed).is_ok();
-            if !verifies || row.ceiling != ceiling {
-                state
-                    .leadership
-                    .counters()
-                    .key_ceiling_conflicts
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if !verifies || row.ceiling < ceiling {
+                conflicts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 tracing::warn!(
                     kid,
                     wanted = ceiling,
                     stored = row.ceiling,
                     verifies,
-                    "a key ceiling row of this key and signer was there already, and is \
-                     not the one this leader would store: readers take the lowest \
-                     ceiling that verifies, and none from a row that does not"
+                    "a key ceiling row of this key and signer was there already, lower than the \
+                     one this leader would store: after a restart or a takeover a node trusts \
+                     the key up to the stored one, or, when that is 0, up to the lowest other \
+                     ceiling of the key that verifies"
                 );
             }
         }
@@ -3786,7 +4058,7 @@ pub const REPORT_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 /// them, and whether the record verifies on this node.
 #[cfg(feature = "postgres")]
 struct Judged {
-    in_force: Option<attenuo_audit::InForceRecord>,
+    in_force: Option<Recorded>,
     ceilings: Vec<attenuo_audit::KeyCeiling>,
     /// `None` when that is not known ([`OnDisk::verified`]), or without a record.
     verified: Option<bool>,
@@ -3852,37 +4124,34 @@ async fn judged_by(state: &Arc<AppState>) -> Result<JudgedBy, attenuo_audit::Aud
 
 #[cfg(feature = "postgres")]
 impl JudgedBy {
-    /// Whether `row` counts under the keys of `files`; `None` when that cannot be told.
-    fn check(
-        &self,
-        state: &AppState,
-        files: &OnDisk,
-        row: &attenuo_audit::InForceRecord,
-    ) -> Option<bool> {
+    /// Whether `found` counts under the keys of `files`; `None` when that cannot be told.
+    fn check(&self, state: &AppState, files: &OnDisk, found: &Recorded) -> Option<bool> {
+        if found.counted().is_err() {
+            // Whatever the keys are: no signature makes up for that.
+            return Some(false);
+        }
         let checked = match self {
             Self::Memory => {
-                check_in_force_with(state, row, &files.keys, files.platform_keys.as_ref())
+                check_in_force_with(state, found, &files.keys, files.platform_keys.as_ref())
             }
             Self::Marker(marked) => {
                 let memory = state.platform_chain().checkpoint_keys();
                 // With no platform key here yet, the marker's record still counts.
                 let platform = files.platform_keys.clone().or(memory).unwrap_or_default();
-                check_enabled(row, &files.keys, Some(&platform), *marked)
+                check_enabled(found, &files.keys, Some(&platform), *marked)
             }
             Self::Unknown => return None,
         };
         Some(checked.is_ok())
     }
 
-    /// The sets of the keys [`check`](Self::check) takes for `row`.
-    fn needs(
-        &self,
-        state: &AppState,
-        row: &attenuo_audit::InForceRecord,
-    ) -> &'static [&'static str] {
+    /// The sets of the keys [`check`](Self::check) takes for `found`: none when keys do not
+    /// matter to its answer.
+    fn needs(&self, state: &AppState, found: &Recorded) -> &'static [&'static str] {
         match self {
-            Self::Memory => keys_of(state, row),
-            Self::Marker(marked) => keys_on_enabled(row, *marked),
+            _ if found.counted().is_err() => &[],
+            Self::Memory => keys_of(state, &found.row),
+            Self::Marker(marked) => keys_on_enabled(&found.row, *marked),
             Self::Unknown => &[],
         }
     }
@@ -3896,7 +4165,7 @@ async fn judge(
     state: &Arc<AppState>,
     files: &mut OnDisk,
     by: &JudgedBy,
-    in_force: Option<attenuo_audit::InForceRecord>,
+    in_force: Option<Recorded>,
     ceilings: Vec<attenuo_audit::KeyCeiling>,
 ) -> Result<Judged, attenuo_audit::AuditError> {
     let open = in_force.as_ref().is_some_and(|row| {
@@ -3952,7 +4221,7 @@ fn as_leader(
         .in_force_lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let in_force = store.newest_in_force()?;
+    let in_force = read_in_force(state)?;
     let ceilings = store.key_ceilings()?;
     let issuer = issuer.unwrap_or_else(|| {
         let tenant = state.tenants().default_tenant();
@@ -3974,13 +4243,28 @@ fn as_leader(
     Ok(Some((judged, issuer)))
 }
 
-/// What this node says of itself in `cluster_nodes`, and the drift it found: the digests of
-/// its files and of what it holds in memory, the sets whose files differ from the digests in
-/// force (every set it has in memory when its files cannot be read or a reload would refuse
-/// them: it would not take over), and its clock gap. No drift found (`None`) when the store did
-/// not give the digests in force: it is not known.
+/// What [`own_report`] found.
 #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
-async fn own_report(state: &Arc<AppState>) -> (Value, Option<Vec<String>>) {
+struct OwnReport {
+    /// This node's row in `cluster_nodes`: short, its texts cut.
+    row: Value,
+    /// The sets whose files differ from the digests in force; `None` when not known.
+    drift: Option<Vec<String>>,
+    /// Why this node's files say nothing, in full, for the log.
+    error: Option<String>,
+    /// The files that were not read, each with the reason in full, for the log.
+    unread: Vec<String>,
+}
+
+/// What this node says of itself in `cluster_nodes`, short whatever the number of tenants
+/// ([`OnDisk::short_json`]; [`cluster_status`] shows this node's own digests in full): the
+/// digests of its files and of what it holds in memory, the sets whose files differ from the
+/// digests in force (every set it has in memory when its files cannot be read or a reload would
+/// refuse them: it would not take over), and its clock gap. And what the row leaves out: every
+/// name of the drift, and the errors in full. No drift found (`None`) when the store did not
+/// give the digests in force: it is not known.
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+async fn own_report(state: &Arc<AppState>) -> OwnReport {
     #[cfg(feature = "postgres")]
     let (mut files, by) = tokio::join!(on_disk(state), judged_by(state));
     #[cfg(not(feature = "postgres"))]
@@ -3989,15 +4273,7 @@ async fn own_report(state: &Arc<AppState>) -> (Value, Option<Vec<String>>) {
     // The last keys of a tenant that is off are the record's, not what this node enforces.
     memory.drop_kept();
     #[cfg(feature = "postgres")]
-    let in_force = state
-        .blocking(|s| {
-            s.leadership
-                .cluster_store()
-                .map(attenuo_audit::ClusterStore::newest_in_force)
-                .transpose()
-        })
-        .await
-        .map(Option::flatten);
+    let in_force = state.blocking(read_in_force).await;
     #[cfg(not(feature = "postgres"))]
     let in_force: Option<()> = None;
     #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
@@ -4020,8 +4296,14 @@ async fn own_report(state: &Arc<AppState>) -> (Value, Option<Vec<String>>) {
                 .await
                 .map(|judged| {
                     verified = judged.verified;
-                    if let Some(row) = judged.in_force {
-                        drift = Some(f.drift_from(Digests::parse(&row.digests).as_ref(), verified));
+                    if let Some(found) = judged.in_force {
+                        if let Err(why) = &found.digests {
+                            tracing::warn!(
+                                why = %why,
+                                "the newest record of the digests in force cannot be used"
+                            );
+                        }
+                        drift = Some(f.drift_from(found.digests.as_ref().ok(), verified));
                     }
                 })
         }
@@ -4038,17 +4320,15 @@ async fn own_report(state: &Arc<AppState>) -> (Value, Option<Vec<String>>) {
     }
     #[cfg(not(feature = "postgres"))]
     let _ = &in_force;
-    let report = json!({
+    let mut in_memory = memory.short_json();
+    in_memory["tls_certificate"] = json!(own_certificate(state));
+    let mut report = json!({
         "files": match &files {
-            Ok(f) => f.json(),
-            Err(e) => json!({"error": e}),
+            Ok(f) => f.short_json(),
+            Err(e) => json!({"error": cut(e)}),
         },
-        "in_memory": {
-            "digests": memory.0,
-            "combined": memory.combined(),
-            "tls_certificate": own_certificate(state),
-        },
-        "drift": drift,
+        "in_memory": in_memory,
+        "drift": drift.as_ref().map(|d| &d[..d.len().min(SHOWN_NAMES)]),
         "in_force_verified": verified,
         "in_force_unrecorded": state
             .leadership
@@ -4058,7 +4338,24 @@ async fn own_report(state: &Arc<AppState>) -> (Value, Option<Vec<String>>) {
             != 0,
         "clock_skew_seconds": clock_seconds(state),
     });
-    (report, drift)
+    if let Some(more) = drift.as_ref().map(|d| d.len().saturating_sub(SHOWN_NAMES)) {
+        if more > 0 {
+            report["drift_left_out"] = json!(more);
+        }
+    }
+    let (error, unread) = match files {
+        Ok(f) => {
+            let unread = f.unread.into_iter();
+            (None, unread.map(|(set, e)| format!("{set}: {e}")).collect())
+        }
+        Err(e) => (Some(e), Vec::new()),
+    };
+    OwnReport {
+        row: report,
+        drift,
+        error,
+        unread,
+    }
 }
 
 #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
@@ -4098,36 +4395,38 @@ async fn report_after(state: &Arc<AppState>, left_out: &mut LeftOut) -> Result<(
             return Ok(());
         }
         record_in_force_again(state).await;
-        let (mut report, drift) = own_report(state).await;
-        report_pins(state, &mut report, left_out).await;
+        let OwnReport {
+            mut row,
+            drift,
+            error,
+            unread,
+        } = own_report(state).await;
+        report_pins(state, &mut row, left_out).await;
         // Not known: the gauges stay as they were.
         if let Some(drift) = &drift {
             set_drift(&state.leadership.counters(), drift);
         }
         let drift = drift.unwrap_or_default();
-        if let (Some(error), false) = (report["files"]["error"].as_str(), drift.is_empty()) {
+        if let (Some(error), false) = (&error, drift.is_empty()) {
             tracing::warn!(
-                error,
-                differing = %drift.join(", "),
+                error = %error,
+                differing = %shown(&drift),
                 "this node's files cannot be read, or a reload would refuse them: every set \
                  counts as different from the digests in force, and it would not take over"
             );
-        } else if report["in_force_verified"] == json!(false) {
+        } else if row["in_force_verified"] == json!(false) {
             tracing::warn!(
                 "the newest record of the digests in force does not verify under this node's \
-                 keys: every set counts as different, and it would not take over"
+                 keys, or its entries are not the ones it signs: every set counts as different, \
+                 and it would not take over"
             );
         } else if !drift.is_empty() {
             tracing::warn!(
-                differing = %drift.join(", "),
+                differing = %shown(&drift),
                 "this node's files differ from the digests in force: it would not take over"
             );
         }
-        if let Some(unread) = report["files"]["unread"].as_object() {
-            let unread: Vec<String> = unread
-                .iter()
-                .map(|(set, e)| format!("{set}: {}", e["error"].as_str().unwrap_or_default()))
-                .collect();
+        if !unread.is_empty() {
             tracing::warn!(
                 unread = %unread.join(", "),
                 "this node's cluster report does not have these files: a file system may not \
@@ -4139,7 +4438,7 @@ async fn report_after(state: &Arc<AppState>, left_out: &mut LeftOut) -> Result<(
             .blocking(move |s| {
                 s.leadership
                     .cluster_store()
-                    .map_or(Ok(()), |c| c.report(role, epoch, &report))
+                    .map_or(Ok(()), |c| c.report(role, epoch, &row))
             })
             .await
             .map_err(|e| e.to_string())
@@ -4313,7 +4612,7 @@ pub async fn cluster_status(State(state): State<Arc<AppState>>) -> Result<Json<V
                 let store = s.leadership.cluster_store().expect("checked above");
                 Ok::<_, attenuo_audit::AuditError>((
                     store.lease()?,
-                    store.newest_in_force()?,
+                    read_in_force(s)?,
                     store.nodes()?,
                     store.key_ceilings()?,
                     // Without tenancy no pins are compared.
@@ -4366,22 +4665,21 @@ pub async fn cluster_status(State(state): State<Arc<AppState>>) -> Result<Json<V
             verified,
             leads,
         } = judged;
-        if let Some(row) = &in_force {
-            let old = Digests::parse(&row.digests);
+        if let Some(Recorded { row, digests }) = &in_force {
+            let old = digests.as_ref().ok();
             body["in_force"] = json!({
                 "epoch": row.epoch,
                 "seq": row.seq,
                 "node_id": row.node_id,
                 "kid": row.kid,
                 "recorded_at": row.recorded_at,
-                "digests": old.as_ref().map(|d| d.0.clone()),
+                "digests": old.map(|d| &d.0),
                 "verified": verified,
                 "accept_value": accept_value(files.as_ref().ok(), leadership, row),
             });
-            body["drift"] = json!(files.as_ref().map_or_else(
-                |_| memory.all_sets(),
-                |f| f.drift_from(old.as_ref(), verified)
-            ));
+            body["drift"] = json!(files
+                .as_ref()
+                .map_or_else(|_| memory.all_sets(), |f| f.drift_from(old, verified)));
         }
         body["nodes"] = nodes
             .into_iter()
@@ -4396,6 +4694,7 @@ pub async fn cluster_status(State(state): State<Arc<AppState>>) -> Result<Json<V
                     "files": n.report.get("files"),
                     "in_memory": n.report.get("in_memory"),
                     "drift": n.report.get("drift"),
+                    "drift_left_out": n.report.get("drift_left_out"),
                     "clock_skew_seconds": n.report.get("clock_skew_seconds"),
                 });
                 if pins.is_some() {
@@ -4472,8 +4771,273 @@ mod tests {
         let d = digests(&[("policies", "2"), ("tls", NONE), ("keys", "1")]);
         assert_eq!(a.combined(), d.combined());
         assert_ne!(a.combined(), b.combined());
-        assert_eq!(Digests::parse(&a.json()), Some(a.clone()));
-        assert_eq!(Digests::parse("[1]"), None);
+    }
+
+    /// The name of a set of the platform holds no colon and is not the one that stands for the
+    /// tenants, and a tenant's name cannot make one entry's name another's.
+    #[test]
+    fn no_two_digests_in_force_have_one_name() {
+        let sets = SETS
+            .into_iter()
+            .chain([CONSOLE_ROLES, GUARD, PLATFORM_KEYS]);
+        for set in sets {
+            assert!(!set.contains(':') && set != TENANTS, "{set}");
+        }
+        // A tenant's name has no colon, so an entry's name ends its prefix at the first one.
+        let mut prefixes = ENTRY_PREFIXES.to_vec();
+        for p in ENTRY_PREFIXES {
+            assert_eq!(p.find(':'), Some(p.len() - 1), "{p}");
+            assert!(p.len() + attenuo_core::TenantId::MAX_LEN <= 64, "{p}");
+        }
+        prefixes.sort_unstable();
+        prefixes.dedup();
+        assert_eq!(prefixes.len(), ENTRY_PREFIXES.len());
+        for name in ["a:b", "keys:acme", ":", "kept:acme"] {
+            assert!(attenuo_core::TenantId::parse(name).is_err(), "{name}");
+        }
+    }
+
+    /// The text of a record with no tenants is what it always was. With tenants it has one digest
+    /// over their entries, and is as long for one as for thousands.
+    #[test]
+    fn the_signed_text_has_one_digest_for_all_tenants() {
+        let sets = [
+            "keys",
+            "policies",
+            "operators",
+            "agents",
+            "tls",
+            CONSOLE_ROLES,
+            GUARD,
+            PLATFORM_KEYS,
+        ];
+        let sha = "ab".repeat(32);
+        let of = |tenants: usize| {
+            let mut d = Digests(sets.map(|s| (s.to_owned(), sha.clone())).into());
+            for t in 0..tenants {
+                for p in ENTRY_PREFIXES {
+                    d.set(&format!("{p}t{t}"), sha.clone());
+                }
+            }
+            d
+        };
+        let (signed, entries) = of(0).split().unwrap();
+        assert!(entries.is_empty());
+        assert_eq!(serde_json::to_string(&signed).unwrap(), of(0).json());
+        let text = |n: usize| {
+            let (signed, entries) = of(n).split().unwrap();
+            assert_eq!(entries.len(), 3 * n);
+            serde_json::to_string(&signed).unwrap()
+        };
+        assert_eq!(text(1).len(), text(2_000).len());
+        // What `attenuo-audit`'s `tests/signed_message_sizes.rs` measures as the longest text.
+        assert_eq!(text(2_000).len(), 699);
+        // The digest of the entries is that of their JSON, in name order.
+        let mut two = digests(&[("tenant:b", "2"), ("keys", "1"), ("tenant:a", "1")]);
+        let (signed, _) = two.split().unwrap();
+        let sha = sha_hex(br#"{"tenant:a":"1","tenant:b":"2"}"#);
+        assert_eq!(signed[TENANTS], sha);
+        // A name that is not known is refused, and so is the name that stands for the tenants.
+        for name in ["other:a", ":", TENANTS] {
+            two.set(name, "x".into());
+            let e = two.split().unwrap_err();
+            assert!(e.contains(&format!("`{name}`")), "{e}");
+            two.0.remove(name);
+        }
+    }
+
+    /// A record gives back the digests it was made of, and nothing when its rows are not the ones
+    /// its text has the digest of: a row changed, added, taken away or renamed, all of them
+    /// gone, too many to read. Nor when its text names a tenant itself, or is no text of digests.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn a_record_counts_only_with_the_entries_it_signs() {
+        let all = digests(&[
+            ("keys", "k"),
+            ("tenant:acme", "a"),
+            ("tenant:beta", "b"),
+            ("tenant-keys:acme", "ka"),
+            ("tenant-keys-kept:beta", "kb"),
+        ]);
+        let made = all.to_record().unwrap();
+        let row = |signed: &str, entries: Option<BTreeMap<String, String>>| {
+            Digests::of_record(&attenuo_audit::InForceRecord {
+                epoch: 1,
+                seq: 1,
+                node_id: "n".into(),
+                digests: signed.to_owned(),
+                kid: String::new(),
+                signature: String::new(),
+                recorded_at: None,
+                entries,
+            })
+        };
+        assert_eq!(row(&made.signed, Some(made.entries.clone())), Ok(all));
+        let plain = digests(&[("keys", "k")]);
+        let without = plain.to_record().unwrap();
+        assert_eq!(without.signed, r#"{"keys":"k"}"#);
+        // The text of a server without tenancy, as it was before there were entries.
+        let five = digests(&[
+            ("tls", "t"),
+            ("policies", "p"),
+            ("operators", "o"),
+            ("keys", "k"),
+            ("agents", "a"),
+        ]);
+        let five = five.to_record().unwrap();
+        assert_eq!(
+            five.signed,
+            r#"{"agents":"a","keys":"k","operators":"o","policies":"p","tls":"t"}"#
+        );
+        assert!(five.entries.is_empty());
+        assert_eq!(row(&without.signed, Some(BTreeMap::new())), Ok(plain));
+
+        type Change = fn(&mut BTreeMap<String, String>);
+        let changes: [(&str, Change); 6] = [
+            ("changed", |e| {
+                drop(e.insert("tenant:acme".into(), "x".into()))
+            }),
+            ("added", |e| drop(e.insert("tenant:new".into(), "x".into()))),
+            ("taken away", |e| drop(e.remove("tenant-keys-kept:beta"))),
+            ("renamed", |e| {
+                let d = e.remove("tenant:beta").unwrap();
+                e.insert("tenant:betb".into(), d);
+            }),
+            ("two exchanged", |e| {
+                e.insert("tenant:acme".into(), "b".into());
+                e.insert("tenant:beta".into(), "a".into());
+            }),
+            ("all gone", BTreeMap::clear),
+        ];
+        for (what, change) in changes {
+            let mut entries = made.entries.clone();
+            change(&mut entries);
+            let e = row(&made.signed, Some(entries)).unwrap_err();
+            assert!(
+                e.contains("are not the ones the record signs"),
+                "{what}: {e}"
+            );
+        }
+        // Rows beside a record that signs none.
+        let e = row(&without.signed, Some(made.entries.clone())).unwrap_err();
+        assert!(e.contains("are not the ones the record signs"), "{e}");
+        let e = row(&made.signed, None).unwrap_err();
+        assert!(e.contains("more than 65536 entries"), "{e}");
+        let e = row(r#"{"keys":"k","tenant:acme":"a"}"#, Some(BTreeMap::new())).unwrap_err();
+        assert!(e.contains("names `tenant:acme` in its text"), "{e}");
+        for text in ["[1]", "", r#"{"keys":1}"#] {
+            let e = row(text, Some(BTreeMap::new())).unwrap_err();
+            assert_eq!(e, "the record is not one of digests", "{text}");
+        }
+        // Entries with a name this build does not know, though the record signs them.
+        let other = BTreeMap::from([("other:x".to_owned(), "1".to_owned())]);
+        let text = format!(r#"{{"tenants":"{}"}}"#, entries_digest(&other));
+        let e = row(&text, Some(other)).unwrap_err();
+        assert!(e.contains("an entry `other:x`"), "{e}");
+    }
+
+    /// What a node says of itself fits its row for any number of tenants, also when each has
+    /// drifted and has an error of the greatest length.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn a_nodes_row_has_room_for_any_number_of_tenants() {
+        // The bound of `cluster_node_report`.
+        const ROW: usize = 16_384;
+        let long = "\u{1}\"<é>".repeat(2_000);
+        let sha = "ab".repeat(32);
+        let name = |t: usize| format!("{t:0>40}");
+        let mut d = Digests(
+            SETS.into_iter()
+                .chain([CONSOLE_ROLES, GUARD, PLATFORM_KEYS])
+                .map(|s| (s.to_owned(), sha.clone()))
+                .collect(),
+        );
+        for t in 0..5_000 {
+            for p in ENTRY_PREFIXES {
+                d.set(&format!("{p}{}", name(t)), sha.clone());
+            }
+        }
+        let files = OnDisk {
+            digests: d,
+            keys: attenuo_audit::CheckpointKeys::default(),
+            tls_certificate: Some(sha.clone()),
+            tenant_errors: (0..5_000).map(|t| (name(t), long.clone())).collect(),
+            guard_error: Some(long.clone()),
+            key_errors: (0..5_000)
+                .map(|t| (name(t), "key_file_unreadable"))
+                .collect(),
+            platform_keys: None,
+            unread: [
+                TENANT_FILES,
+                "keys",
+                GUARD,
+                "agents",
+                "operators",
+                CONSOLE_ROLES,
+            ]
+            .map(|s| (s, long.clone()))
+            .into(),
+        };
+        let v = files.short_json();
+        for errors in ["tenant_errors", "key_errors"] {
+            assert_eq!(v[errors].as_object().unwrap().len(), SHOWN_NAMES);
+            assert_eq!(v[format!("{errors}_left_out")], json!(4_984));
+        }
+        assert_eq!(v["tenant_entries"], json!(15_000));
+        assert_eq!(
+            v["digests"]["tenants"],
+            json!(files.digests.split().unwrap().0[TENANTS])
+        );
+        let drift: Vec<String> = (0..SHOWN_NAMES)
+            .map(|t| format!("{TENANT_KEYS_PREFIX}{}", name(t)))
+            .collect();
+        let all = json!({"files": v, "in_memory": files.digests.short_json(), "drift": drift});
+        // What is left is for the few numbers and flags of the row.
+        let chars = all.to_string().chars().count();
+        assert!(chars < ROW - 1_000, "{chars}");
+
+        // One entry that was not read makes the digest over all of them mean nothing.
+        let mut one = files.digests.clone();
+        one.set(
+            &format!("{TENANT_KEYS_PREFIX}{}", name(1)),
+            UNCHECKED.into(),
+        );
+        assert_eq!(one.short_json()["digests"][TENANTS], UNCHECKED);
+
+        // Without tenants the row is what the route shows.
+        let plain = OnDisk {
+            digests: digests(&[("keys", "1"), ("tls", NONE)]),
+            tenant_errors: BTreeMap::new(),
+            key_errors: BTreeMap::new(),
+            guard_error: None,
+            unread: BTreeMap::new(),
+            ..files
+        };
+        assert_eq!(plain.short_json(), plain.json());
+    }
+
+    /// A list of names is cut to the first ones, with the number of the others.
+    #[test]
+    fn a_list_of_names_is_cut_with_the_number_left_out() {
+        let names = |n: usize| (0..n).map(|i| format!("n{i}")).collect::<Vec<_>>();
+        assert_eq!(shown(&names(0)), "");
+        assert_eq!(shown(&names(2)), "n0, n1");
+        assert_eq!(shown(&names(16)), names(16).join(", "));
+        assert_eq!(
+            shown(&names(20)),
+            format!("{} and 4 more", names(16).join(", "))
+        );
+        assert_eq!(cut("short"), "short");
+        assert_eq!(cut(&"x".repeat(200)), "x".repeat(200));
+        assert_eq!(
+            cut(&"x".repeat(201)),
+            format!("{}\u{2026}", "x".repeat(200))
+        );
+        // A character that takes more room in JSON counts for it.
+        assert_eq!(
+            cut(&"\"".repeat(200)),
+            format!("{}\u{2026}", "\"".repeat(100))
+        );
     }
 
     /// Nodes that differ in `key_exchange` differ in the `tls` set. At the default the digest is
@@ -4584,6 +5148,7 @@ mod tests {
             kid: String::new(),
             signature: String::new(),
             recorded_at: None,
+            entries: None,
         };
         let files = |keys: &str| OnDisk {
             digests: digests(&[("keys", keys), ("policies", "2")]),
@@ -4792,6 +5357,50 @@ mod tests {
         );
     }
 
+    /// A ceiling row found in place of the one to store is a conflict when it leaves the key
+    /// less: a lower one, one that does not verify, or a new one capped at the audit head. The
+    /// same one or a higher one is none (a prune took the newest rows of the key since).
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn a_ceiling_found_in_place_is_a_conflict_when_it_leaves_the_key_less() {
+        use attenuo_audit::{CeilingWrite, KeyCeiling, KEY_CEILING_CONTEXT};
+        let (dropped, signer) = (test_issuer().detached_signer(), test_issuer());
+        let listed = crate::issuer_keys::IssuerKeys::new(signer).unwrap();
+        let other = crate::issuer_keys::IssuerKeys::new(test_issuer()).unwrap();
+        let signer = listed.issuer.detached_signer();
+        let kid = dropped.kid();
+        let row = |ceiling| {
+            let public_key = dropped.public_key();
+            let payload = KeyCeiling::signing_payload(&kid, &public_key, ceiling);
+            CeilingWrite::Present(KeyCeiling {
+                chain: None,
+                kid: kid.clone(),
+                signer_kid: signer.kid(),
+                public_key,
+                ceiling,
+                signature: signer.sign(KEY_CEILING_CONTEXT, &payload).unwrap(),
+                recorded_at: None,
+            })
+        };
+        let conflicts = |listed: &crate::issuer_keys::IssuerKeys, written| {
+            let n = crate::cluster::ClusterCounters::default();
+            note_ceiling(&n, &listed.checkpoint_keys, &kid, 9, written);
+            n.key_ceiling_conflicts.into_inner()
+        };
+        for (written, count) in [
+            (row(0), 1),
+            (row(8), 1),
+            (row(9), 0),
+            (row(12), 0),
+            (CeilingWrite::Inserted(9), 0),
+            (CeilingWrite::Inserted(8), 1),
+        ] {
+            let what = format!("{written:?}");
+            assert_eq!(conflicts(&listed, written), count, "{what}");
+        }
+        assert_eq!(conflicts(&other, row(12)), 1, "a row that does not verify");
+    }
+
     fn test_issuer() -> attenuo_token::Issuer {
         attenuo_token::Issuer::generate(attenuo_token::IssuerConfig {
             issuer: "https://attenuo.example".into(),
@@ -4836,7 +5445,7 @@ mod tests {
             },
             String::new(),
         );
-        let late = KeyLoadError::Signer("not read in time".into());
+        let late = KeyLoadError::signer("not read in time".into());
         for e in [unreadable, late] {
             assert_eq!(
                 tenant_keys_digest(&files, "acme", &TenantKeys::for_tests(Err(e))),
@@ -4906,7 +5515,7 @@ mod tests {
         };
         assert_eq!(from_vault(&k1), keys_digest(&k1));
         assert_ne!(from_vault(&k1), from_vault(&k2));
-        let failed = || KeyLoadError::Signer("Vault did not answer".into());
+        let failed = || KeyLoadError::signer("Vault did not answer".into());
         assert_eq!(
             tenant_keys_digest(&vault, "acme", &TenantKeys::for_tests(Err(failed()))),
             UNREADABLE
@@ -5345,7 +5954,7 @@ mod tests {
             ("metrics.rs", "{PREFIX}_cluster_import_pins_differing {n}"),
             (
                 "cluster_status.rs",
-                "        report_pins(state, &mut report, left_out).await;\n",
+                "        report_pins(state, &mut row, left_out).await;\n",
             ),
         ];
         // What makes them, and the route that shows them, which decides nothing.

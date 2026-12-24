@@ -344,14 +344,16 @@ fn the_migration_adds_one_table_and_rewrites_none() {
              ('a', 'i', 'e', 'n', 'n', 'inactive', 1, 1)"
         ))
         .unwrap();
-    // Each table with the name of its file, which a rewrite changes.
+    // Each table with the name of its file, which a rewrite changes. Without the tables that
+    // this step and the later ones add.
     let files = || {
         admin
             .with_raw_tx(|tx| {
                 tx.value_text(&format!(
                     "SELECT string_agg(c.relname || '=' || pg_relation_filenode(c.oid), ' ' \
                      ORDER BY c.relname) FROM pg_class c WHERE c.relkind = 'r' \
-                     AND c.relnamespace = '{s}'::regnamespace AND c.relname <> 'delegated_keys'"
+                     AND c.relnamespace = '{s}'::regnamespace \
+                     AND c.relname NOT IN ('delegated_keys', 'cluster_in_force_entries')"
                 ))
             })
             .unwrap()

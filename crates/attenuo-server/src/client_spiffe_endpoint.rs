@@ -173,12 +173,14 @@ pub(crate) struct Settings<'a> {
 
 impl Endpoint {
     /// Read the bootstrap file and the state file (when it exists) of `settings`, for the
-    /// source of `key` and `trust_domain`, at `now`. A message without the entry's name.
+    /// source of `key` and `trust_domain`, at `now`. A message without the entry's name. Logs
+    /// what is held and its warnings, unless `quiet`.
     pub(crate) fn load(
         settings: &Settings<'_>,
         key: &str,
         trust_domain: &str,
         now: i64,
+        quiet: bool,
     ) -> Result<Self, String> {
         let (bootstrap, bootstrap_sha256) =
             read_bootstrap(settings.bootstrap_path).map_err(|e| {
@@ -208,53 +210,25 @@ impl Endpoint {
                 (roots, TrustFrom::StateFile, Some(mark))
             }
             StateRead::Stale(why) => {
-                tracing::warn!(
-                    trust_domain,
-                    state_path = %settings.state_path.display(),
-                    bootstrap_path = %settings.bootstrap_path.display(),
-                    bootstrap_sha256 = %bootstrap_sha256,
-                    "SPIFFE state file not used: {why}. The bundle of the bootstrap file is \
-                     held for the https_spiffe bundle endpoint, not the state file's. The \
-                     state file is set aside (renamed to <name>.stale) when the source goes in \
-                     force, so that it cannot be used again"
-                );
+                if !quiet {
+                    tracing::warn!(
+                        trust_domain,
+                        state_path = %settings.state_path.display(),
+                        bootstrap_path = %settings.bootstrap_path.display(),
+                        bootstrap_sha256 = %bootstrap_sha256,
+                        "SPIFFE state file not used: {why}. The bundle of the bootstrap file is \
+                         held for the https_spiffe bundle endpoint, not the state file's. The \
+                         state file is set aside (renamed to <name>.stale) when the source goes in \
+                         force, so that it cannot be used again"
+                    );
+                }
                 stale = true;
                 (bootstrap, TrustFrom::Bootstrap, None)
             }
             StateRead::Missing => (bootstrap, TrustFrom::Bootstrap, None),
         };
-        #[cfg(unix)]
-        {
-            if let Ok(dir) = state_dir(settings.state_path) {
-                let euid = rustix::process::geteuid().as_raw();
-                if let Some(why) = state_dir_warning(dir.uid, euid, dir.mode) {
-                    tracing::warn!(
-                        trust_domain,
-                        state_path = %settings.state_path.display(),
-                        "the directory of tls_client_spiffe_bundle_state_path {why}. Give the \
-                         directory to the server's user alone (mode 0700)"
-                    );
-                }
-            }
-        }
-        tracing::info!(
-            trust_domain,
-            endpoint_spiffe_id = settings.id,
-            endpoint_trust = from.label(),
-            roots_sha256 = roots.sha256(),
-            roots_in_date = roots.in_date_count(now),
-            "SPIFFE bundle held for the https_spiffe bundle endpoint"
-        );
-        if roots.in_date_count(now) == 0 {
-            tracing::warn!(
-                trust_domain,
-                endpoint_trust = from.label(),
-                "no root of the SPIFFE bundle held for the https_spiffe bundle endpoint is \
-                 within its dates: no fetch can succeed. Put the trust domain's current bundle \
-                 in tls_client_spiffe_bundle_bootstrap_path, remove the state file, and reload \
-                 (a new bootstrap file wins over the state file in any case, and the server sets \
-                 the old state file aside)"
-            );
+        if !quiet {
+            log_held(settings, trust_domain, &roots, from, now);
         }
         let state_key = canonical(settings.state_path);
         Ok(Self {
@@ -367,6 +341,44 @@ fn set_aside(
             "SPIFFE state file not used, and it could not be set aside: remove it, or a later \
              config with the bootstrap file it was written with makes it the bundle held again"
         ),
+    }
+}
+
+/// Log what a source holds for its bundle endpoint, and warn of a directory of the state file
+/// that others can change and of a bundle with no root within its dates.
+fn log_held(settings: &Settings<'_>, trust_domain: &str, roots: &Roots, from: TrustFrom, now: i64) {
+    #[cfg(unix)]
+    {
+        if let Ok(dir) = state_dir(settings.state_path) {
+            let euid = rustix::process::geteuid().as_raw();
+            if let Some(why) = state_dir_warning(dir.uid, euid, dir.mode) {
+                tracing::warn!(
+                    trust_domain,
+                    state_path = %settings.state_path.display(),
+                    "the directory of tls_client_spiffe_bundle_state_path {why}. Give the \
+                     directory to the server's user alone (mode 0700)"
+                );
+            }
+        }
+    }
+    tracing::info!(
+        trust_domain,
+        endpoint_spiffe_id = settings.id,
+        endpoint_trust = from.label(),
+        roots_sha256 = roots.sha256(),
+        roots_in_date = roots.in_date_count(now),
+        "SPIFFE bundle held for the https_spiffe bundle endpoint"
+    );
+    if roots.in_date_count(now) == 0 {
+        tracing::warn!(
+            trust_domain,
+            endpoint_trust = from.label(),
+            "no root of the SPIFFE bundle held for the https_spiffe bundle endpoint is \
+             within its dates: no fetch can succeed. Put the trust domain's current bundle \
+             in tls_client_spiffe_bundle_bootstrap_path, remove the state file, and reload \
+             (a new bootstrap file wins over the state file in any case, and the server sets \
+             the old state file aside)"
+        );
     }
 }
 

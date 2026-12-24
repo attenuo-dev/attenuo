@@ -16,6 +16,7 @@
 use std::collections::BTreeMap;
 
 use crate::catalog::{ArgType, ToolCatalog};
+use crate::schema_size::{Token, Tokens};
 
 /// Name of the generic action every tool action is a member of. Policies that should apply to
 /// every tool can be written as `action in Action::"invoke"` (or simply `action`).
@@ -69,10 +70,11 @@ pub const REQUIRED_ENTITY_TYPES: [&str; 4] = ["User", "Agent", "Server", "Tool"]
 /// Policies that type-check without errors or warnings only when a schema declares what the
 /// engine relies on: the entity types of [`DEFAULT_SCHEMA`] with each of their attributes
 /// (required, of the same type), `Agent in [User, Agent]` and `Tool in [Server]`. They are
-/// validated, never loaded.
+/// validated, never loaded. They name `invoke` alone, which is generated, and not the actions in
+/// it: a base may have thousands of those, and Cedar would check each probe for each of them.
 const REQUIRED_SHAPE_PROBES: &str = r#"
 @id("User, Agent, Server and Tool attributes")
-permit(principal, action in Action::"invoke", resource) when {
+permit(principal, action == Action::"invoke", resource) when {
   principal.id like "*" && principal.chain_depth > 0 &&
   resource.server like "*" && resource.name like "*" &&
   resource.readonly && resource.sensitive && resource.destructive &&
@@ -81,59 +83,37 @@ permit(principal, action in Action::"invoke", resource) when {
   User::"u".attributes == context.originating_user.attributes
 };
 @id("Agent in User")
-permit(principal in User::"u", action in Action::"invoke", resource);
+permit(principal in User::"u", action == Action::"invoke", resource);
 @id("Agent in Agent")
-permit(principal in Agent::"a", action in Action::"invoke", resource);
+permit(principal in Agent::"a", action == Action::"invoke", resource);
 @id("Tool in Server")
-permit(principal, action in Action::"invoke", resource in Server::"s");
+permit(principal, action == Action::"invoke", resource in Server::"s");
 "#;
 
-/// The required entity types a base schema's text does not declare (`entity A, B ...`), found
-/// with a small tokenizer that skips `//` comments. Run before parsing, because the generated
-/// fragment names `Agent` and `Tool`, so a base without them fails to parse with a less
-/// helpful "failed to resolve types".
+/// The required entity types a base schema's text does not declare (`entity A, B ...`). Run
+/// before parsing, because the generated fragment names `Agent` and `Tool`, so a base without
+/// them fails to parse with a less helpful "failed to resolve types".
 pub(crate) fn missing_entity_types(base: &str) -> Vec<&'static str> {
-    let mut tokens: Vec<String> = Vec::new();
-    for line in base.lines() {
-        let code = line.split("//").next().unwrap_or("");
-        let mut ident = String::new();
-        for c in code.chars() {
-            if c.is_alphanumeric() || c == '_' {
-                ident.push(c);
-                continue;
-            }
-            if !ident.is_empty() {
-                tokens.push(std::mem::take(&mut ident));
-            }
-            if !c.is_whitespace() {
-                tokens.push(c.to_string());
-            }
+    let mut missing = REQUIRED_ENTITY_TYPES.to_vec();
+    // The next word is the name of an entity type; the last word was one.
+    let (mut next, mut last) = (false, false);
+    // The key of an annotation is neither.
+    let mut key = false;
+    for token in Tokens(base) {
+        if std::mem::replace(&mut key, token == Token::Sign('@')) {
+            continue;
         }
-        if !ident.is_empty() {
-            tokens.push(ident);
-        }
+        (next, last) = match token {
+            Token::Word(name) if next => {
+                missing.retain(|t| *t != name);
+                (false, true)
+            }
+            Token::Word(word) => (word == "entity", false),
+            Token::Sign(',') => (last, false),
+            Token::Sign(_) => (false, false),
+        };
     }
-    let mut declared = Vec::new();
-    let mut i = 0;
-    while i < tokens.len() {
-        if tokens[i] == "entity" {
-            i += 1;
-            while i < tokens.len() {
-                declared.push(tokens[i].clone());
-                if tokens.get(i + 1).map(String::as_str) == Some(",") {
-                    i += 2;
-                } else {
-                    break;
-                }
-            }
-        }
-        i += 1;
-    }
-    REQUIRED_ENTITY_TYPES
-        .iter()
-        .copied()
-        .filter(|t| !declared.iter().any(|d| d == t))
-        .collect()
+    missing
 }
 
 /// Check that a complete schema (a custom base plus the generated fragment) still declares
@@ -370,6 +350,14 @@ mod tests {
             .replace("Tool in [Server]", "")
             .to_string();
         refused(no_tool, "does not declare the entity type(s) Tool");
+        // The key of an annotation is no declaration.
+        let user = "entity User";
+        assert_eq!(DEFAULT_SCHEMA.matches(user).count(), 1);
+        build_with_base(&DEFAULT_SCHEMA.replace(user, "@entity entity User"), "").unwrap();
+        refused(
+            DEFAULT_SCHEMA.replace(user, "@entity(\"x\") type User = String; entity Person"),
+            "does not declare the entity type(s) User",
+        );
         // An attribute made optional, or retyped.
         refused(
             DEFAULT_SCHEMA.replace("readonly: Bool", "readonly?: Bool"),

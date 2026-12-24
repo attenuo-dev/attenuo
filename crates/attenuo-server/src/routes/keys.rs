@@ -543,7 +543,7 @@ pub async fn reload_keys(
             // would count rows the key's holder inserted after another node dropped it. With
             // no such row the key is not trusted at all. The leader that drops a key keeps
             // it under a ceiling from its own trust, checked against the rows it reads now
-            // and never above a stored one.
+            // and never above a stored one, unless that is 0.
             let trust = if matches!(
                 crate::cluster::Scope::current(),
                 Some(crate::cluster::Scope::Takeover { .. })

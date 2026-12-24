@@ -2848,6 +2848,8 @@ pub(crate) struct ClientRules {
     /// ([`crate::config::check_client_secrets`]). Listeners are not reloaded, so the value
     /// taken at startup is the one in force.
     off_loopback: Option<(&'static str, std::net::SocketAddr)>,
+    /// Whether [`check`](Self::check) logs nothing of the SPIFFE bundle sources it makes.
+    quiet: bool,
 }
 
 /// What [`ClientRules`] checks the agents list against for one `[[wag_issuers]]` entry.
@@ -2945,7 +2947,15 @@ impl ClientRules {
                 })
                 .collect(),
             off_loopback: config.listener_off_loopback(),
+            quiet: false,
         }
+    }
+
+    /// These rules, whose [`check`](Self::check) logs nothing when `quiet`: it still answers
+    /// its warnings.
+    pub(crate) fn quietly(mut self, quiet: bool) -> Self {
+        self.quiet = quiet;
+        self
     }
 
     /// `[[wag_issuers]]` against `agents`: no agent id starts with an entry's
@@ -3036,7 +3046,8 @@ impl ClientRules {
             self.clock.0.clone(),
             self.metrics.0.clone(),
             self.spiffe_bundles.clone(),
-        );
+        )
+        .quietly(self.quiet);
         let mut agent_list = Clients::from_config(
             ClientKind::Agent,
             agents,

@@ -43,6 +43,7 @@ mod connection;
 mod console_accounts;
 mod customer_keys;
 mod delegated_keys;
+mod dropped_keys;
 mod enable;
 mod fault_matrix;
 mod import;

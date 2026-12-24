@@ -14,7 +14,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use attenuo_audit::postgres::{import_sqlite, lead_for_tests, tenant_import_between_for_tests};
+use attenuo_audit::postgres::{
+    import_sqlite, lead_for_tests, tenant_import_between_for_tests, tenant_import_within_for_tests,
+};
 use attenuo_audit::sqlite::tenant_import_on_for_tests;
 use attenuo_audit::tenant_import::{
     self as import, codes, import_in_facts, import_record, imports_named, tenant_import,
@@ -43,7 +45,7 @@ use time::{Duration, OffsetDateTime};
 
 use crate::audit::{issuer, jwks_of, keys, keys_of, now, prune_record};
 use crate::common::{chain, record, user};
-use crate::import::{file_digest, Target};
+use crate::import::{file_digest, HeadChecks, Target, BATCH_BUDGET};
 use crate::import_chains::{enabled_store, hack, options, Keys};
 
 const PLAIN: ChainOptions = ChainOptions {
@@ -826,6 +828,36 @@ fn an_import_into_a_used_name_is_refused() {
             tenant_import(side.target(), &ask("gamma", &changed, &[&other_key])),
             codes::TENANT_EXISTS,
         );
+    }
+}
+
+/// A name whose row says `served` while its last act retired it (a stop between a retire's
+/// records and its row) is not given to an import: its chain holds rows.
+#[test]
+fn an_import_onto_a_served_name_whose_last_act_retired_it_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let key = issuer();
+    let source = single(dir.path(), "single.db", &key);
+    let test = "an_import_onto_a_served_name_whose_last_act_retired_it_is_refused";
+    for side in sides(test, dir.path(), &k) {
+        let store = side.open(&k);
+        store.tenant_names_serve(&[tenant("left")], wall()).unwrap();
+        let tool = attenuo_audit::TOOL_TENANT_RETIRED;
+        let record = crate::audit::admin_record(1, attenuo_core::RecordKind::Admin, tool);
+        for chain in [tenant("left"), TenantId::platform()] {
+            store.chain_append(&chain, record.clone(), PLAIN).unwrap();
+        }
+        let names = store.tenant_names().unwrap();
+        let row = names.iter().find(|r| r.tenant == tenant("left")).unwrap();
+        assert_eq!(row.state, attenuo_audit::NameState::Served);
+        drop(store);
+        if matches!(side, Side::Postgres(..)) {
+            side.exec("UPDATE cluster_lease SET lease_until = '-infinity'");
+        }
+        let before = side.state();
+        let r = tenant_import(side.target(), &ask("left", &source, &[&key]));
+        refused_clean(&side, &before, &source, r, codes::TENANT_EXISTS);
     }
 }
 
@@ -2591,6 +2623,152 @@ fn a_target_trigger_that_changes_a_copied_row_fails_the_read_back() {
     assert_eq!(side.state(), before, "nothing is kept");
 }
 
+/// What the target's database says in an error (a trigger's message, a constraint's name)
+/// reaches the
+/// command's answer escaped, and nothing is kept.
+#[test]
+fn a_store_errors_text_is_shown_escaped() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    let hostile = "gone\u{1b}[2J \u{202e}wrong\u{2028}way";
+    for side in sides("a_store_errors_text_is_shown_escaped", dir.path(), &k) {
+        side.exec(&match side {
+            Side::Sqlite(_) => format!(
+                "CREATE TRIGGER planted BEFORE INSERT ON notice_outbox BEGIN \
+                 SELECT RAISE(ABORT, '{hostile}'); END;"
+            ),
+            // A trigger there is refused before the copy; a constraint's name is in the error.
+            Side::Postgres(..) => format!(
+                "ALTER TABLE notice_outbox ADD CONSTRAINT \"{hostile}\" CHECK (tenant <> 'gamma')"
+            ),
+        });
+        let before = side.state();
+        let e = tenant_import(side.target(), &ask("gamma", &source, &[&src_key])).unwrap_err();
+        assert!(matches!(e, TenantImportError::Failed(_)), "{e:?}");
+        assert!(
+            e.to_string()
+                .contains("gone\\u{1b}[2J \\u{202e}wrong\\u{2028}way"),
+            "{}: {e}",
+            side.name()
+        );
+        assert_eq!(side.state(), before, "{}: nothing is kept", side.name());
+    }
+}
+
+/// Another session that holds the lease's row past the wait for it: the import answers
+/// `in_use`, whichever of the config's two timeouts is the shorter, and writes nothing. Once
+/// the row is free the same import goes through. Any other error of that statement is an error
+/// still.
+#[test]
+fn an_import_that_cannot_lock_the_lease_is_in_use() {
+    let test = "an_import_that_cannot_lock_the_lease_is_in_use";
+    let Some(base) = crate::base(test) else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    let target = postgres_target(&base, dir.path(), &k);
+    attenuo_audit::read_as_tenancy_build_for_tests(&target.config.schema);
+    // The holder's own transaction may idle for longer than the wait.
+    let long = std::time::Duration::from_secs(30);
+    let mut patient = target.config.clone();
+    patient.idle_in_transaction_timeout = long;
+    patient.transaction_timeout = long;
+    patient.io_timeout = long;
+    let holder = PostgresLeaseStore::open(&patient, &Fence::new()).unwrap();
+    for (lock_ms, statement_ms) in crate::enable::WAITS {
+        let mut config = target.config.clone();
+        config.lock_timeout = std::time::Duration::from_millis(lock_ms);
+        config.statement_timeout = std::time::Duration::from_millis(statement_ms);
+        let r = holder
+            .with_raw_tx(|tx| {
+                tx.batch("SELECT 1 FROM cluster_lease WHERE id = 1 FOR UPDATE")?;
+                Ok(tenant_import(
+                    TenantImportTarget::Postgres(&config),
+                    &ask("gamma", &source, &[&src_key]),
+                ))
+            })
+            .unwrap();
+        let why = refused(r, codes::IN_USE);
+        assert!(
+            why.contains("still holds") && why.contains("nothing was changed"),
+            "{why}"
+        );
+        assert_eq!(
+            target.int("SELECT count(*) FROM audit_meta WHERE key = 'tenant_import:gamma'"),
+            0
+        );
+    }
+    target
+        .batch("ALTER TABLE cluster_lease RENAME TO cluster_lease_away")
+        .unwrap();
+    let ask = ask("gamma", &source, &[&src_key]);
+    let e = tenant_import(TenantImportTarget::Postgres(&target.config), &ask).unwrap_err();
+    assert!(matches!(e, TenantImportError::Error(_)), "{e:?}");
+    target
+        .batch("ALTER TABLE cluster_lease_away RENAME TO cluster_lease")
+        .unwrap();
+    imported(tenant_import(
+        TenantImportTarget::Postgres(&target.config),
+        &ask,
+    ));
+}
+
+/// A session that changed the lease's row and commits while the import waits for it: a node is
+/// taking over. The import answers `in_use` as for a held lease, not an error, and writes
+/// nothing.
+#[test]
+fn an_import_whose_lease_row_changes_during_the_wait_is_in_use() {
+    let test = "an_import_whose_lease_row_changes_during_the_wait_is_in_use";
+    let Some(base) = crate::base(test) else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    let target = postgres_target(&base, dir.path(), &k);
+    attenuo_audit::read_as_tenancy_build_for_tests(&target.config.schema);
+    let holder = PostgresLeaseStore::open(&target.config, &Fence::new()).unwrap();
+    let watcher = PostgresLeaseStore::open(&target.config, &Fence::new()).unwrap();
+    let r = std::thread::scope(|scope| {
+        let command = holder
+            .with_raw_tx(|tx| {
+                tx.batch(
+                    "UPDATE cluster_lease SET node_id = 'n9', epoch = epoch + 1, \
+                     lease_until = now() + interval '30 seconds' WHERE id = 1; \
+                     UPDATE cluster_epoch SET epoch = epoch + 1, node_id = 'n9'",
+                )?;
+                let pid = tx.value_i64("SELECT pg_backend_pid()")?;
+                let command = scope.spawn(|| {
+                    tenant_import(
+                        TenantImportTarget::Postgres(&target.config),
+                        &ask("gamma", &source, &[&src_key]),
+                    )
+                });
+                let pid = i32::try_from(pid).unwrap();
+                let waits = crate::wait_blocked(&watcher, pid, 1, || command.is_finished());
+                assert!(waits, "the import waits for the row");
+                Ok(command)
+            })
+            .unwrap();
+        command.join().unwrap()
+    });
+    let why = refused(r, codes::IN_USE);
+    assert!(!why.contains("still holds"), "{why}");
+    for sql in [
+        "SELECT count(*) FROM audit_meta WHERE key = 'tenant_import:gamma'",
+        "SELECT count(*) FROM tenant_audit WHERE tenant = 'gamma'",
+        "SELECT count(*) FROM chain_meta WHERE tenant = 'gamma'",
+    ] {
+        assert_eq!(target.int(sql), 0, "{sql}");
+    }
+}
+
 /// A tenant whose `tenant.import` record was pruned with the rows after it reads as done: the
 /// record was written before them. Read as not written, the tenant would be held for good.
 #[test]
@@ -3249,4 +3427,68 @@ fn a_long_log_is_imported_whole() {
             assert_eq!(side.text(batches), "1000 1000 488 8 4");
         }
     }
+}
+
+/// A stopped server's file `<dir>/large.db` with `n` records of a mebibyte each, signed at its
+/// head: eight of them are a batch of an import into Postgres.
+fn large_records(dir: &Path, signer: &Issuer, n: usize) -> PathBuf {
+    let source = dir.join("large.db");
+    let log = SqliteAudit::open(&source)
+        .unwrap()
+        .with_checkpointing(signer.detached_signer(), 10_000);
+    for i in 0..n {
+        let mut r = record(i);
+        r.policy_ids = vec!["p".repeat(1024 * 1024)];
+        log.append(r).unwrap();
+    }
+    log.checkpoint_signed(now()).unwrap();
+    log.settle_checkpoints().unwrap();
+    drop(log);
+    drop(SqliteLeaseStore::open(&source).unwrap());
+    checkpoint_wal(&source);
+    source
+}
+
+/// On Postgres the deferred checks of the imported chain's head run after each batch of its
+/// rows, not at the commit, which would then take longer the longer the log is.
+#[test]
+fn an_import_checks_the_head_after_each_batch() {
+    let Some(config) = crate::base("an_import_checks_the_head_after_each_batch") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = large_records(dir.path(), &src_key, 18);
+    let target = postgres_target(&config, dir.path(), &k);
+    let checks = HeadChecks::watch(&target);
+    imported(tenant_import(
+        TenantImportTarget::Postgres(&target.config),
+        &ask("gamma", &source, &[&src_key]),
+    ));
+    assert_eq!(checks.batches("gamma"), "8 to 8, 8 to 16, 2 to 18");
+    assert_eq!(checks.late("gamma"), 0, "a check left to the commit");
+}
+
+/// On Postgres each batch of an import's rows has its own time: an import whose batches together
+/// last longer than one of them may goes through.
+#[test]
+fn each_batch_of_an_import_has_its_own_time() {
+    let Some(config) = crate::base("each_batch_of_an_import_has_its_own_time") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = large_records(dir.path(), &src_key, 18);
+    let target = postgres_target(&config, dir.path(), &k);
+    let checks = HeadChecks::paced(&target);
+    let started = std::time::Instant::now();
+    imported(tenant_import_within_for_tests(
+        &target.config,
+        &ask("gamma", &source, &[&src_key]),
+        BATCH_BUDGET,
+    ));
+    assert!(started.elapsed() > BATCH_BUDGET, "the import was not paced");
+    assert_eq!(checks.batches("gamma"), "8 to 8, 8 to 16, 2 to 18");
 }

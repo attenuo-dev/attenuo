@@ -159,7 +159,7 @@ for _ in $(seq 1 300); do
   sleep 0.1
 done
 curl -sf "$ATTENUO_SERVER/healthz" >/dev/null || fail "the server did not start"
-grep -q "held by Google Cloud KMS; the self-test signature verified" "$WORK/server.log" || fail "no self-test line"
+grep -q "held by Google Cloud KMS, and its self-test passed" "$WORK/server.log" || fail "no self-test line"
 ok "started; the self-test signatures verified"
 JWK="$(curl -s "$ATTENUO_SERVER/.well-known/jwks.json")"
 [ "$(jq_py '[k["kid"] for k in d["keys"]]' <<<"$JWK")" = "['$KID']" ] || fail "the JWKS does not list exactly $KID"

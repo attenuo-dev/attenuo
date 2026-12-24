@@ -140,7 +140,8 @@ pub trait AuditLog: AuditSink {
     /// - a key trusted now that `keys` leaves out stays trusted only for the rows that exist
     ///   now: when a checkpoint or an anchor it signed is in the log, its ceiling is the
     ///   highest seq of those (an anchor counts at its prune record's seq), and a row it signs
-    ///   above that counts as unsigned. A ceiling it had already is never raised. When it signed
+    ///   above that counts as unsigned. A ceiling above 0 that it had already is never raised (a 0
+    ///   says only when the key was dropped). When it signed
     ///   nothing the log holds, it is no longer trusted;
     /// - the handle's own checkpoint signer is added when the plan is put in force.
     ///
@@ -195,7 +196,7 @@ pub trait AuditLog: AuditSink {
     /// Put `plan` in force, reading nothing. A plan from
     /// [`plan_checkpoint_trust`](Self::plan_checkpoint_trust) is checked against what is
     /// trusted at this time: a key it keeps under a ceiling that is no longer trusted stays
-    /// out, a ceiling is never raised, and the handle's own checkpoint signer is trusted for
+    /// out, a ceiling above 0 is never raised, and the handle's own checkpoint signer is trusted for
     /// every seq. A plan from [`checkpoint_trust`](Self::checkpoint_trust) is put in force as
     /// it is (a put back). The default does nothing.
     fn apply_checkpoint_trust(&self, plan: crate::CheckpointTrust) {
@@ -890,6 +891,16 @@ impl dyn AuditStore {
     /// Tests: [`SqliteAudit::fail_next_commit`].
     pub fn fail_next_commit(&self, fault: crate::sqlite::CommitFault, lookup_answers: bool) {
         self.sqlite().fail_next_commit(fault, lookup_answers);
+    }
+
+    /// Tests: [`SqliteAudit::fail_commit_after`].
+    pub fn fail_commit_after(
+        &self,
+        skip: usize,
+        fault: crate::sqlite::CommitFault,
+        lookup_answers: bool,
+    ) {
+        self.sqlite().fail_commit_after(skip, fault, lookup_answers);
     }
 
     /// Tests: [`SqliteAudit::fail_export_syncs`].

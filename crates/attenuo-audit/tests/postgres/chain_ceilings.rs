@@ -1007,6 +1007,29 @@ fn a_running_node_and_a_started_one_agree_on_a_chains_ceilings() {
     assert_eq!(counted(&log, &a), []);
 }
 
+/// On a tenant's chain the lowest ceiling of a key counts, also when it is 0: the key signed no
+/// row at or below it, so it is not trusted there. Only the default chain passes a 0 over.
+#[test]
+fn a_ceiling_of_zero_holds_on_a_tenants_chain() {
+    let Some(schema) = ready("a_ceiling_of_zero_holds_on_a_tenants_chain") else {
+        return;
+    };
+    let log = signed(&schema, &issuer(), 3);
+    let a = t("chain-a");
+    let (old, k2, k3) = (issuer(), issuer(), issuer());
+    chain_moved_on(&log, &a, &old, &k3);
+    let store = cluster(&schema);
+    let pk = old.detached_signer().public_key();
+    for (signer, ceiling) in [(&k2, 0), (&k3, 6)] {
+        store
+            .record_chain_key_ceiling(&a, &old.key_id(), &pk, ceiling, &signer.detached_signer())
+            .unwrap();
+    }
+    give(&log, &a, &keys_of(&[&k2, &k3]));
+    assert_eq!(log.chain_trust(&a).ceiling(&old.key_id()), None);
+    assert_eq!(counted(&log, &a), []);
+}
+
 /// Only the chain's own keys for every row sign a ceiling that counts: not a key under a
 /// ceiling (a retired key, here `k1`, given back in a trust put back as it was read), and not a
 /// source store's key given for the imported section. A row either signed for `k0`, which

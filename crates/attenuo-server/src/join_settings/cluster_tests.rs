@@ -712,8 +712,11 @@ async fn a_leader_without_the_section_in_between_ends_the_sessions() {
     std::fs::write(db.path("b"), &text[..at]).unwrap();
     let b = a_led_and_stopped(&db).await;
     assert!(b.state().console_oidc().is_none());
+    let deadline = Instant::now() + Duration::from_secs(60);
     while b.refused() < 1 {
         assert_eq!(b.ready().await, None);
+        assert!(Instant::now() < deadline, "no takeover was refused");
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let accept = b.state().leadership.refused_override().unwrap();
     b.state()
@@ -724,31 +727,24 @@ async fn a_leader_without_the_section_in_between_ends_the_sessions() {
     db.assert_kept(0, 0, true, 2);
 }
 
-/// The tenants reload of a takeover refuses a tenant whose operator has the provider's token, on
-/// the files of the node that takes over: the tenant keeps what it had, and the node serves. So the
-/// token gives no role in the tenant, whichever node leads.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_takeover_refuses_a_tenant_operator_with_the_providers_token() {
-    let Some(db) = Db::new("a_takeover_refuses_a_tenant_operator_with_the_providers_token").await
-    else {
-        return;
-    };
+/// The `[[operators]]` entry of an admin of a tenant.
+fn operator(name: &str, token: &str) -> String {
+    format!(
+        "[[operators]]\nname = \"{name}\"\nrole = \"admin\"\ntoken_sha256 = \"{}\"\n",
+        crate::operators::token_sha256_hex(token)
+    )
+}
+
+/// The nodes `a`, which leads, and `b`, a standby, with the provider's token `one` and the tenant
+/// `acme`, whose operator `ann` has the token `acme-ops-token`; and the tenant's file.
+async fn two_nodes_with_a_tenant(db: &Db) -> (Node, Node, std::path::PathBuf) {
     let tenants = db.dir.path().join("tenants");
     std::fs::create_dir_all(tenants.join("acme")).unwrap();
     let tenants = std::fs::canonicalize(tenants).unwrap();
     let keys = db.dir.path().join("tenant-keys");
     std::fs::create_dir(&keys).unwrap();
-    let operator = |name: &str, token: &str| {
-        format!(
-            "[[operators]]\nname = \"{name}\"\nrole = \"admin\"\ntoken_sha256 = \"{}\"\n",
-            crate::operators::token_sha256_hex(token)
-        )
-    };
-    let write = |text: String| {
-        let file = tenants.join("acme").join(crate::tenancy::spec::TENANT_FILE);
-        std::fs::write(file, text).unwrap();
-    };
-    write(operator("ann", "acme-ops-token"));
+    let file = tenants.join("acme").join(crate::tenancy::spec::TENANT_FILE);
+    std::fs::write(&file, operator("ann", "acme-ops-token")).unwrap();
     let mut nodes = Vec::new();
     for node in ["a", "b"] {
         db.write(node, Some((SETTINGS, &["one"])));
@@ -767,9 +763,23 @@ async fn a_takeover_refuses_a_tenant_operator_with_the_providers_token() {
     assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
     assert_eq!(b.tick().await, Role::Standby);
     assert_eq!(a.ready().await, Some(1));
+    (a, b, file)
+}
+
+/// The tenants reload of a takeover refuses a tenant whose operator has the provider's token, on
+/// the files of the node that takes over: the tenant keeps what it had, and the node serves. So the
+/// token gives no role in the tenant, whichever node leads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_refuses_a_tenant_operator_with_the_providers_token() {
+    let Some(db) = Db::new("a_takeover_refuses_a_tenant_operator_with_the_providers_token").await
+    else {
+        return;
+    };
+    let (a, b, file) = two_nodes_with_a_tenant(&db).await;
 
     // While `a` leads, the tenant's file gets an operator with the provider's token.
-    write(operator("ann", "acme-ops-token") + &operator("thief", "one"));
+    let text = operator("ann", "acme-ops-token") + &operator("thief", "one");
+    std::fs::write(file, text).unwrap();
     drop(a);
     db.run_out();
     assert!(b.eventually_serving().await.is_some());
@@ -794,4 +804,71 @@ async fn a_takeover_refuses_a_tenant_operator_with_the_providers_token() {
         "{why}"
     );
     assert_eq!(b.check("one"), TokenCheck::Live);
+}
+
+/// A takeover, accepted by an operator, that brings the provider the token of an operator the tenant
+/// already had: its tenants reload refuses the tenant, which keeps that operator. The token is
+/// nobody's in the tenant all the same, and the provider's listener takes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_a_takeover_the_providers_token_is_no_tenant_operators_token() {
+    const TOKEN: &str = "acme-ops-token";
+    let Some(db) =
+        Db::new("after_a_takeover_the_providers_token_is_no_tenant_operators_token").await
+    else {
+        return;
+    };
+    let (a, b, _) = two_nodes_with_a_tenant(&db).await;
+    let get = |router: axum::Router, path: &'static str, token: &'static str| async move {
+        let req = axum::http::Request::get(path)
+            .header("authorization", format!("Bearer {token}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let r = tower::ServiceExt::oneshot(router, req).await.unwrap();
+        let status = r.status().as_u16();
+        let body = axum::body::to_bytes(r.into_body(), 100_000).await.unwrap();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    };
+    let whoami = |node: &Node, token| {
+        let router = crate::admin_router(Arc::clone(node.state()));
+        get(router, "/t/acme/admin/whoami", token)
+    };
+    let (status, body) = whoami(&a, TOKEN).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"ann\""), "{body}");
+
+    db.write("b", Some((SETTINGS, &["one", TOKEN])));
+    drop(a);
+    db.run_out();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while b.refused() < 1 {
+        assert_eq!(b.ready().await, None);
+        assert!(Instant::now() < deadline, "no takeover was refused");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let accept = b.state().leadership.refused_override().unwrap();
+    b.state()
+        .leadership
+        .accept_cluster_digests(&accept.value())
+        .unwrap();
+    assert!(b.eventually_serving().await.is_some());
+
+    // What the tenant had is in force, with the operator, and so is the provider's token.
+    let others = b.state().tenants().others();
+    let acme = &others.entries["acme"];
+    let why = acme.last_error.as_deref().unwrap();
+    assert!(
+        why.contains("[[operators]] `ann` has the token of the identity provider"),
+        "{why}"
+    );
+    let kept = &acme.spec.as_ref().unwrap().operators;
+    let digest = crate::operators::token_sha256(TOKEN);
+    assert!(kept.named_digests().any(|(n, d)| n == "ann" && d == digest));
+    assert_eq!(b.check(TOKEN), TokenCheck::Live);
+
+    let refused = whoami(&b, TOKEN).await;
+    assert_eq!(refused.0, 404, "{}", refused.1);
+    assert_eq!(refused, whoami(&b, "nobodys-token").await);
+    let scim = crate::scim::router(Arc::clone(b.state()));
+    let (status, body) = get(scim, "/scim/v2/Users", TOKEN).await;
+    assert_eq!(status, 200, "{body}");
 }

@@ -318,19 +318,24 @@ fn a_text_in_another_place_is_another_input() {
 }
 
 /// Inputs with no key are like no others: they are built each time, and nothing is kept.
-#[cfg(unix)]
+///
+/// Not on macOS: its file systems refuse a file name that is not UTF-8 (`EILSEQ`), so a policy
+/// file with such a path, the one way to inputs with no key, cannot be there.
+#[cfg(all(unix, not(target_vendor = "apple")))]
 #[test]
 fn inputs_with_no_key_are_built_each_time() {
     use std::os::unix::ffi::OsStringExt;
     let f = Files::new();
-    let config = f.config("");
-    // Set after the files are read: macOS makes no file with a name that is not UTF-8.
-    let path = std::ffi::OsString::from_vec(b"p\xff.cedar".to_vec());
+    let mut config = f.config("");
+    let path = f
+        .dir
+        .path()
+        .join(std::ffi::OsString::from_vec(b"p\xff.cedar".to_vec()));
+    std::fs::write(&path, POLICY).unwrap();
+    config.policy.policies_path = Some(path);
     let checks = PolicyChecks::default();
     for _ in 0..2 {
-        let mut inputs = PolicyInputs::read(&config, "acme", &bounds(GUARD)).unwrap();
-        assert!(inputs.key().is_some());
-        inputs.section.policies_path = Some(path.clone().into());
+        let inputs = PolicyInputs::read(&config, "acme", &bounds(GUARD)).unwrap();
         assert!(inputs.key().is_none());
         let pass = checks.pass();
         pass.check(inputs).unwrap();
