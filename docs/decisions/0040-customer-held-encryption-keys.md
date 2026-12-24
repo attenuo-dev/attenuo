@@ -478,7 +478,7 @@ The exports (plan PR 8) fixed these details of section 8.
 
 1. **Section 8's `max_unwraps_per_request` is not built, and an opened copy is outside it.** A copy goes over the whole range that was asked for, so a bound of 64 keys with a cursor does not fit it. It is bounded in another way: at most 2 copies of a chain, 6 of the chains of tenants other than the default tenant, and 8 in the server run at once, and one more is refused with `503` `overloaded`. A copy holds its place for as long as it may ask for a key. Its steps end after one second between two records, and a client that takes no line for 5 minutes loses its copy.
 2. **The other answers are bounded by time**, not by a number of keys: an answer that opens records spends at most 10 seconds on it. What is left is shown as not to be had now (`key_unavailable`), and the keys that came stay in memory, so the same request asked again gets further. The time is looked at between two records. The keys of one record are always asked for, and each call has the bound of the key service's timeout.
-3. **A key that was withdrawn is asked for once in an answer**, and not for each entry under it, so that one request does not fill the customer's key log with refusals.
+3. **A key that was withdrawn is asked for once a minute in an answer**, and not for each entry under it, so that one request does not fill the customer's key log with refusals. Only an opened copy takes so long that it asks again: a withdrawal can be undone while it is written.
 4. **An issuance record that does not open does not hide a lease tree.** An operator looks at the tree before a revocation. The agent of that lease is null, and `agents_unopened` says why.
 
 ### Amendment (2026-12-23): what is recorded during an outage

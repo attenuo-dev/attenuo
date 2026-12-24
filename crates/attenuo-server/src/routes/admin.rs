@@ -950,8 +950,9 @@ pub struct RefundBody {
 /// 400 `invalid_request` when the body is not the expected JSON; 404 `not_found` or 410
 /// `charge_pruned` when the charge log has nothing for the decision, as above; 409
 /// `already_refunded` when it was refunded before; 503 `encryption_key_unavailable` when nothing
-/// can be said of the decision because its record is sealed and the key cannot be had now; 500
-/// `server_error` when the lease store or the audit lookup fails, or that key was withdrawn.
+/// can be said of the decision because its record is sealed and the key cannot be had now; 410
+/// `encryption_key_withdrawn` when that key was withdrawn; 500 `server_error` when that record
+/// does not open for another reason, or the lease store or the audit lookup fails.
 pub async fn refund_budget(
     State(state): State<Arc<AppState>>,
     tenant: TenantCtx,
@@ -1081,8 +1082,8 @@ fn record_refund(
 /// # Errors
 ///
 /// A sealed decision whose key cannot be used says nothing of a charge, so the refund has no
-/// answer: 503 `encryption_key_unavailable`, or 500 when the key was withdrawn or the record does
-/// not open. 500 when the log cannot be read.
+/// answer: 503 `encryption_key_unavailable`, 410 `encryption_key_withdrawn` when the key was
+/// withdrawn, or 500 when the record does not open. 500 when the log cannot be read.
 fn refunded_record(tenant: &TenantState, id: &str) -> Result<Option<DecisionRecord>, ApiError> {
     // Records store the hyphenated lower-case form.
     let Ok(id) = uuid::Uuid::parse_str(id) else {
