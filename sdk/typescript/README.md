@@ -611,7 +611,7 @@ try {
 | `VerificationError`                | `inspect(..., { verify: true })` failed.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `AttenuoError`                     | Base class of all of these; also thrown for responses that are not what the server sends.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 
-**`UnauthorizedError.reason`** is the server's stable code, the same for `callTool` and the REST routes: `missing_token`, `invalid_token`, `token_expired`, `dpop_required`, `invalid_dpop_proof`, `use_dpop_nonce` (the client already retries this one once with the server's nonce), and from the proxy also `lease_revoked`, `lease_expired` and `lease_unknown`. A lease refusal of a request the proxy decides nothing for (`initialize`, `tools/list`, ...) is recorded in the audit log, and `decisionId` names the record. `error` keeps its old value: `"unauthorized"` for every proxy 401, and the REST body's `error` (`unauthorized`, `dpop_required`, ...) otherwise.
+**`UnauthorizedError.reason`** is the server's stable code, the same for `callTool` and the REST routes: `missing_token`, `invalid_token`, `token_expired`, `dpop_required`, `invalid_dpop_proof`, `use_dpop_nonce` (the client already retries this one once with the server's nonce), and from the proxy also `lease_revoked`, `lease_expired`, `lease_unknown` and `chain_not_issued` (the lease is live, for another chain). A lease refusal of a request the proxy decides nothing for (`initialize`, `tools/list`, ...) is recorded in the audit log, and `decisionId` names the record. `error` keeps its old value: `"unauthorized"` for every proxy 401, and the REST body's `error` (`unauthorized`, `dpop_required`, ...) otherwise.
 
 ```ts
 import { DeniedError, TransportError, UnauthorizedError } from "@attenuo/sdk";
@@ -619,8 +619,9 @@ import { DeniedError, TransportError, UnauthorizedError } from "@attenuo/sdk";
 try {
   await ob.callTool(token, "github", "read_file", { repo: "alice/docs" });
 } catch (e) {
-  if (e instanceof UnauthorizedError && ["lease_revoked", "lease_unknown"].includes(e.reason)) {
-    stop(e.decisionId); // the run was revoked: do not retry
+  const gone = ["lease_revoked", "lease_unknown", "chain_not_issued"];
+  if (e instanceof UnauthorizedError && gone.includes(e.reason)) {
+    stop(e.decisionId); // this token will not work again: do not retry
   } else if (e instanceof DeniedError && e.reason === "budget_exhausted" && e.limit) {
     console.log(`limit ${e.limit.kind} of hop ${e.limit.hop}: used ${e.limit.used}`);
   } else if (e instanceof TransportError) {
