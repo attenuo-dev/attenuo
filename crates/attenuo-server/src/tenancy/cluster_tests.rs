@@ -4020,6 +4020,47 @@ async fn changed_rows_of_the_digests_in_force_refuse_the_takeover() {
     assert_eq!(in_force_on(&db).await["tenant-keys-kept:off"], kept);
 }
 
+/// The last keys of a tenant that is off come from a record that verifies, and from no other: a
+/// takeover that an operator accepts over a record nobody signed holds the tenant to none of
+/// the keys that record names, although its rows are the ones its text has the digest of.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_nobody_signed_gives_no_last_keys() {
+    let Some(db) = Db::new("a_record_nobody_signed_gives_no_last_keys").await else {
+        return;
+    };
+    db.write_tenant("acme", "");
+    db.write_tenant("off", "");
+    let a = db.node_with_key_files("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    db.write_tenant("off", "enabled = false\n");
+    reload_tenants_on(&a).await.unwrap();
+    assert!(in_force_on(&db).await["tenant-keys-kept:off"].is_string());
+    let b = db.node_with_key_files("b").await;
+    assert_eq!(b.tick().await, Role::Standby);
+    // As the runtime role may add it: the newest record again, with another signature.
+    db.admin
+        .execute_batch(
+            "INSERT INTO cluster_in_force \
+             (epoch, seq, node_id, digests, kid, signature, recorded_at) \
+             SELECT epoch, seq + 1, node_id, digests, kid, 'AAAA', now() FROM cluster_in_force \
+             ORDER BY epoch DESC, seq DESC LIMIT 1",
+        )
+        .unwrap();
+    drop(a);
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(b.ready().await, None, "served on a record nobody signed");
+    let refused = b.state().leadership.refused_override().unwrap();
+    b.state()
+        .leadership
+        .accept_cluster_digests(&refused.value())
+        .unwrap();
+    assert!(b.eventually_serving().await.is_some());
+    assert!(kept_on(&b).is_empty(), "{:?}", kept_on(&b));
+    assert_eq!(in_force_on(&db).await["tenant-keys-kept:off"], Value::Null);
+}
+
 /// A cluster with a hundred tenants, and the last keys of two thousand that are gone, leads and
 /// hands over: no record, report or refusal grows with their number. A change of one tenant
 /// writes the row of that tenant alone. A standby on which one tenant of all differs says
