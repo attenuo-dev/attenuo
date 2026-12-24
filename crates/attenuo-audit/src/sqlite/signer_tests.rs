@@ -1461,6 +1461,10 @@ fn the_record_of_an_acknowledgement_is_handed_to_the_signer() {
             SqliteAudit::open(&path)
                 .unwrap()
                 .with_checkpointing(h.issuer.detached_signer(), 4)
+                // The passes run where the test asks for them. A pass of the signer's thread that
+                // has checked the rows before the test changes one signs the entry after it once
+                // the gate is open, and that signature is good.
+                .with_inline_signer()
                 .with_single_writer()
                 .unwrap()
         };
