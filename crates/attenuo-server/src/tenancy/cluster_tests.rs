@@ -12747,21 +12747,36 @@ async fn a_start_takes_the_section_for_a_scim_provider() {
 /// for 20 tenants as for 300, each with a chain of its own, and those of one page of chains
 /// more (a page has 256). One statement for each tenant would be 280 more.
 ///
-/// The threads of `ON_A_TIMER` are left out: what they send grows with the time a step takes,
-/// so with the load of the machine, and not with the tenants. The claim of the lease, which the
-/// lease's thread sends, is counted on its own, with the renewals paused.
+/// The threads of `ON_A_TIMER` are counted apart: what they send grows with the time a step
+/// takes, so with the load of the machine. Each may send what its rounds in that time cost, a
+/// cost that does not depend on the number of tenants. The claim of the lease, which the
+/// lease's thread sends, is counted on its own, with the renewals paused. The signer of a new
+/// leader looks at each chain once, in the background and after the node serves: on a slow
+/// machine a part of that falls into the time of the takeover, so it has a bound for each chain.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_start_and_a_takeover_send_no_statement_for_each_tenant() {
     const LEASE: &str = "attenuo-leader-lease";
-    /// The threads that send on a timer: the leader's drain of the pending records (each
-    /// second), its signer, its liveness marker (each 5 seconds) and the lease's ticks (here
-    /// each 200 ms).
-    const ON_A_TIMER: [&str; 4] = [
-        "attenuo-audit-pg-drain",
-        "attenuo-audit-pg-signer",
-        "attenuo-dpop-liveness",
-        LEASE,
+    const SIGNER: &str = "attenuo-audit-pg-signer";
+    /// The threads that send on a timer, the time between two rounds, and the most statements
+    /// of a round: the drain of the pending records, the liveness marker, and the ticks of the
+    /// lease (`Db::node_of` sets their time).
+    const ON_A_TIMER: [(&str, Duration, u64); 3] = [
+        ("attenuo-audit-pg-drain", Duration::from_secs(1), 5),
+        ("attenuo-dpop-liveness", Duration::from_secs(5), 6),
+        (LEASE, Duration::from_millis(200), 12),
     ];
+    type ByThread = std::collections::BTreeMap<String, u64>;
+    /// What each thread of `ON_A_TIMER` sent since `before`, the signer, and all others.
+    fn since(before: &ByThread, now: &ByThread) -> ([u64; 3], u64, u64) {
+        let of = |name: &str| {
+            let n = |m: &ByThread| m.get(name).copied().unwrap_or_default();
+            n(now) - n(before)
+        };
+        let timers = ON_A_TIMER.map(|(name, ..)| of(name));
+        let signer = of(SIGNER);
+        let all: u64 = now.keys().map(|name| of(name)).sum();
+        (timers, signer, all - signer - timers.iter().sum::<u64>())
+    }
     let mut sent = Vec::new();
     for tenants in [20, 300] {
         let test = "a_start_and_a_takeover_send_no_statement_for_each_tenant";
@@ -12779,28 +12794,53 @@ async fn a_start_and_a_takeover_send_no_statement_for_each_tenant() {
         for signed in three_records_in(&a, &names).await {
             signed.unwrap();
         }
-        let by_thread = || attenuo_audit::postgres::statements_of_schema(&db.config.schema);
-        let count = || -> u64 {
-            let sent = by_thread();
-            let counted = sent
-                .iter()
-                .filter(|(t, _)| !ON_A_TIMER.contains(&t.as_str()));
-            counted.map(|(_, n)| n).sum()
+        let count = || attenuo_audit::postgres::statements_of_schema(&db.config.schema);
+        // Two nodes run in a window at most, and a round may be under way at each end of it.
+        let within_their_rounds = |step: &str, timers: [u64; 3], took: Duration| {
+            for ((name, every, round), sent) in ON_A_TIMER.into_iter().zip(timers) {
+                let rounds = u64::try_from(took.as_millis() / every.as_millis()).unwrap() + 2;
+                assert!(
+                    sent <= 2 * rounds * round,
+                    "{tenants} tenants, {step}: {name} sent {sent} statements in {took:?}"
+                );
+            }
         };
-        let of_the_lease = || by_thread().get(LEASE).copied().unwrap_or_default();
-        let before = count();
+        let (before, began) = (count(), Instant::now());
         let b = db.node_with_key_files("b").await;
-        let start = count() - before;
+        let (timers, signer, start) = since(&before, &count());
+        let took = began.elapsed();
+        println!("{tenants} tenants, {took:?}: start {start}, {timers:?}, signer {signer}");
+        within_their_rounds("start", timers, took);
+        // All was signed before, and a node that does not lead signs nothing.
+        assert!(
+            signer < 40,
+            "{tenants} tenants, start: the signer sent {signer}"
+        );
         // While a leads: b's own timer would claim the lease as soon as a is gone.
         b.state().leadership.pause_ticks(true);
         drop(a);
         db.run_out();
-        let (before, lease_before) = (count(), of_the_lease());
+        let before = count();
         assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
-        let claim = of_the_lease() - lease_before;
+        let claimed = count();
+        let ([.., claim], ..) = since(&before, &claimed);
+        let began = Instant::now();
         b.state().leadership.pause_ticks(false);
         assert_eq!(b.ready().await, Some(2));
-        sent.push((start, claim, count() - before));
+        let now = count();
+        let took = began.elapsed();
+        let (timers, ..) = since(&claimed, &now);
+        let (_, signer, takeover) = since(&before, &now);
+        println!(
+            "{tenants} tenants, {took:?}: claim {claim}, takeover {takeover}, {timers:?}, \
+             signer {signer}"
+        );
+        within_their_rounds("takeover", timers, took);
+        assert!(
+            signer <= 10 * (tenants + 2),
+            "{tenants} tenants, takeover: the signer sent {signer}"
+        );
+        sent.push((start, claim, takeover));
     }
     let [few, many] = sent[..] else {
         panic!("{sent:?}");
