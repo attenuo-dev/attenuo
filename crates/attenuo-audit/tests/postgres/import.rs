@@ -454,6 +454,7 @@ fn console_rows(path: &Path) {
                 user_name: Some(format!("{name}@Example.com")),
                 active: true,
                 refused: false,
+                seen_last_change: None,
             };
             match store
                 .console_create_account(CONSOLE_IDP, &new, &CONSOLE_BOUNDS, 1_000)

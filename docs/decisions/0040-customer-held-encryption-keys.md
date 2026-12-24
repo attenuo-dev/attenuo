@@ -144,6 +144,8 @@ H2 is what ADR-0037 left room for. It loses because the log would stop being che
 
 This rule needs no stored "sealed from" position, so it survives a prune (the first draft kept that position in `audit_meta`, which the runtime role can write, and in the `encryption.enable` record, which a prune removes). Encryption cannot be turned off for a chain once it has a sealed entry.
 
+Amended on 2026-12-24: the rule starts at the record `encryption.enable`, at the record of a key taken into use (`encryption.dek_created`, `encryption.index_key_created`) or at a sealed entry, whichever a verifier meets first, and `encryption.enable` itself is not among the exceptions, so a second one is a break. `encryption.rewrap` and `encryption.forget` are a break too, until the steps that write them are built.
+
 **The configuration decides, not the store.** With `[encryption]` present the server never writes a clear entry except the two kinds above. With `[encryption]` absent, a store that has a sealed entry or a row in `encryption_keys` refuses to start, naming the tenant. So a lost config section cannot downgrade the log silently.
 
 ### 3. Key hierarchy (K1)

@@ -100,6 +100,7 @@ fn ann(store: &PostgresLeaseStore) -> (ConsoleAccount, String) {
         user_name: Some("ann@corp.example".into()),
         active: true,
         refused: false,
+        seen_last_change: None,
     };
     let made = store
         .console_create_account(ISSUER, &new, &BOUNDS, NOW)

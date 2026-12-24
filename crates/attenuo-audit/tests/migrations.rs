@@ -3667,6 +3667,7 @@ fn migration_22_keeps_sign_ins_and_sessions_and_adds_empty_account_tables() {
         user_name: Some("s@corp.example".into()),
         active: true,
         refused: false,
+        seen_last_change: None,
     };
     let made = store
         .console_create_account(&session.issuer, &new, &bounds, 1_000)
@@ -3782,6 +3783,7 @@ fn the_delegated_keys_migration_keeps_every_row_and_adds_an_empty_table() {
             user_name: Some("s@corp.example".into()),
             active: false,
             refused: false,
+            seen_last_change: None,
         };
         let made = store
             .console_create_account(idp, &blocked, &bounds, 1_000)

@@ -1609,6 +1609,7 @@ impl AuditChainsIn for SqliteAudit {
                         &since,
                         &until,
                         &batch,
+                        &filter.arguments_digest,
                     ],
                 )?
             };
@@ -1760,6 +1761,7 @@ macro_rules! matching {
              AND (?10 IS NULL OR server IN (SELECT value FROM json_each(?10))) \
              AND (?11 IS NULL OR tool IN (SELECT value FROM json_each(?11))) \
              AND (?12 IS NULL OR chain_id = ?12) \
+             AND (?16 IS NULL OR arguments_digest = ?16) \
              AND (?13 IS NULL OR julianday(at) >= julianday(?13) - 1.0 / 86400) \
              AND (?14 IS NULL OR julianday(at) <= julianday(?14) + 1.0 / 86400) \
              AND ",

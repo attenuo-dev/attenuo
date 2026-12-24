@@ -20,6 +20,7 @@ fn varied(i: usize) -> DecisionRecord {
     r.originating_subject = ["user:alice", "user:a%"][i % 2].into();
     r.server = ["crm", "c_m", "CRM"][i % 3].into();
     r.tool = ["read \"all\"", "read"][(i / 2) % 2].into();
+    r.arguments_digest = ["aa", "bb"][i % 2].repeat(32);
     r.agents = [&["planner", "x\\y"][..], &["planner"], &["plan"]][(i / 3) % 3]
         .iter()
         .map(|a| AgentId((*a).into()))
@@ -53,6 +54,13 @@ fn filters() -> Vec<EntryFilter> {
     for t in ["read \"all\"", "read"] {
         all.push(EntryFilter {
             tool: subject(t),
+            ..none()
+        });
+    }
+    // Sealed in a sealed entry, with no tag: found in the clear entries only.
+    for d in ["aa", "bb"] {
+        all.push(EntryFilter {
+            arguments_digest: Some(d.repeat(32)),
             ..none()
         });
     }
@@ -109,7 +117,8 @@ impl<L: AuditLog + AuditChainsIn + ChainKeyRecords + 'static> Sealed<L> {
 }
 
 /// A chain that begins in the clear, goes on sealed and is then sealed under a second index key
-/// is searched as one in the clear is, by every field, in both orders and with a limit. So is
+/// is searched as one in the clear is, by every field but the digest of the arguments (which
+/// finds only the entries in the clear), in both orders and with a limit. So is
 /// the chain of a tenant that is not encrypted.
 pub fn a_sealed_chain_is_searched_as_a_clear_one<L>(
     log: Arc<L>,
@@ -148,10 +157,12 @@ where
         // The records of the keys are found by no name of these.
         let named = |f: &EntryFilter| *f != EntryFilter::default();
         for f in filters().iter().filter(|f| named(f)) {
+            let clear = if *t == globex() { 3 * PART } else { PART };
             let mut ids: Vec<String> = written
                 .iter()
-                .filter(|r| f.matches(r))
-                .map(|r| r.id.to_string())
+                .enumerate()
+                .filter(|(i, r)| f.matches(r) && (f.arguments_digest.is_none() || *i < clear))
+                .map(|(_, r)| r.id.to_string())
                 .collect();
             for order in [Order::Ascending, Order::Descending] {
                 for limit in [1000, 5, 1] {

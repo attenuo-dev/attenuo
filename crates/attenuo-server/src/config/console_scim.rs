@@ -1,10 +1,10 @@
 //! `[admin_ui.scim]`: the identity provider ends console access (ADR-0045).
 //!
 //! **Not available yet.** The section is read and checked, and then refused at start
-//! ([`Config::refuse_console_scim_at_start`]) until the rest is built: there is no listener for
-//! the provider to call. The checks run first, so that a mistake is named as such. Without the
-//! section nothing changes, and it is not serialized when absent, so the section digests are as
-//! before.
+//! ([`Config::refuse_console_scim_at_start`]) until the rest is built: the provider can send
+//! accounts ([`crate::scim`]), and not yet groups. The checks run first, so that a mistake is
+//! named as such. Without the section nothing changes, and it is not serialized when absent, so
+//! the section digests are as before.
 //!
 //! **What it settles.** `join_claim` is the ID token claim whose value is the provider's id of
 //! the person (`externalId`). A sign-in and a step-up are refused when the account with that id
@@ -37,6 +37,9 @@ pub const MAX_ACCOUNTS_RANGE: (usize, usize) = (1, 100_000);
 pub const MAX_GROUPS_RANGE: (usize, usize) = (1, 10_000);
 /// The range of `max_members`.
 pub const MAX_MEMBERS_RANGE: (usize, usize) = (1, 200_000);
+
+/// The range of `requests_per_minute`.
+pub const SCIM_REQUESTS_RANGE: (u64, u64) = (1, 100_000);
 
 /// Claims with names and contact data of the person. They change, and a provider may give the
 /// value to another person later, so none can be `join_claim`. Compared without ASCII case.
@@ -84,8 +87,8 @@ const SHARED_CLAIMS: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConsoleScimSection {
-    /// The address of the listener the provider will call: one of its own, never that of
-    /// another listener of the server.
+    /// The address of the listener the provider calls (the `scim` module): one of its own, never
+    /// that of another listener of the server.
     pub listen: SocketAddr,
     /// The provider's name in the audit log: `[a-z0-9_-]{1,64}`, never `admin` (the rule of an
     /// operator's name).
@@ -110,6 +113,12 @@ pub struct ConsoleScimSection {
     /// Most memberships kept, over all groups. Default 20000, 1 to 200000.
     #[serde(default = "default_max_members")]
     pub max_members: usize,
+    /// Most calls of the provider a minute, 429 above it. Default 600, 1 to 100000. Calls that
+    /// take access away (an `active: false`, a delete) are counted apart, with as many of their
+    /// own, so that no number of other calls holds them up. Each node counts on its own; only
+    /// the leader answers.
+    #[serde(default = "default_requests_per_minute")]
+    pub requests_per_minute: u64,
     /// `[admin_ui.scim.tls]`: the listener speaks TLS with this certificate and key. The keys
     /// are those of `[server.tls]`, but the listener asks for no client certificate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -164,6 +173,9 @@ fn default_max_groups() -> usize {
 }
 fn default_max_members() -> usize {
     20_000
+}
+fn default_requests_per_minute() -> u64 {
+    600
 }
 
 /// Whether `list` holds `claim`, without regard to ASCII case.
@@ -301,6 +313,13 @@ impl ConsoleScimSection {
                 anyhow::bail!("[admin_ui.scim] {key} must be {least} to {most}, not {value}");
             }
         }
+        let (least, most) = SCIM_REQUESTS_RANGE;
+        if !(least..=most).contains(&self.requests_per_minute) {
+            anyhow::bail!(
+                "[admin_ui.scim] requests_per_minute must be {least} to {most}, not {}",
+                self.requests_per_minute
+            );
+        }
         match &self.tls {
             Some(tls) if tls.client_certificates != ClientCertificates::Off => anyhow::bail!(
                 "[admin_ui.scim.tls] client_certificates = \"optional\" is not supported: the \
@@ -371,8 +390,8 @@ impl Config {
         crate::console_scim::ScimTokens::from_entries(&scim.tokens)?.check_apart(&admin)
     }
 
-    /// `[admin_ui.scim]` is refused at start until the listener is built (ADR-0045): nothing
-    /// half built is reachable from a config. Call it after
+    /// `[admin_ui.scim]` is refused at start until all of it is built (ADR-0045): nothing half
+    /// built is reachable from a config. Call it after
     /// [`check_console_scim`](Self::check_console_scim), so that a mistake is named first.
     ///
     /// # Errors
