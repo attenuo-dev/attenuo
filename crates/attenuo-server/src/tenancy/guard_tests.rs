@@ -1976,6 +1976,21 @@ async fn a_tenant_that_did_not_change_is_not_built_again() {
     std::fs::write(&file, &text).unwrap();
     reload_tenants(&state).await;
     assert_eq!(known(&state), ["alpha"]);
+    // Its own reload has nothing to reload: refused before anything is read.
+    let none = text.replace("policies_path = \"policies.cedar\"\n", "");
+    std::fs::write(&file, none).unwrap();
+    reload_tenants(&state).await;
+    assert_eq!(known(&state), ["alpha"]);
+    reload_tenant(&state, "alpha").await.unwrap_err();
+    assert!(known(&state).is_empty());
+    // A load that refuses the tenant, in a reload that is cut off after it.
+    std::fs::write(&file, &text).unwrap();
+    reload_tenants(&state).await;
+    assert_eq!(known(&state), ["alpha"]);
+    std::fs::write(&file, "not a tenant file").unwrap();
+    let scan = state.tenancy().unwrap().scan(state.now(), None).unwrap();
+    assert!(scan.tenants["alpha"].is_err());
+    assert!(known(&state).is_empty());
     // The load refuses the file, or the reload refuses the tenant after its load.
     let operator = format!(
         "[[operators]]\nname = \"op\"\ntoken_sha256 = \"{}\"\nrole = \"admin\"\n",

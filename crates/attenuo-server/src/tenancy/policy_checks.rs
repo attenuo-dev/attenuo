@@ -94,6 +94,11 @@ impl PolicyChecks {
         self.known().passed.retain(|name, _| keep(name));
     }
 
+    /// Forget the policies of `tenant`, which was refused for any cause.
+    pub(crate) fn forget(&self, tenant: &str) {
+        self.known().passed.remove(tenant);
+    }
+
     /// Tests: the tenants whose policies are known to build.
     #[cfg(test)]
     pub(crate) fn names(&self) -> Vec<String> {
@@ -158,9 +163,9 @@ impl PolicyPass<'_> {
         Ok(())
     }
 
-    /// Forget the policies of `tenant`, which was refused for any cause.
+    /// [`PolicyChecks::forget`].
     pub(crate) fn forget(&self, tenant: &str) {
-        self.checks.known().passed.remove(tenant);
+        self.checks.forget(tenant);
     }
 
     /// How many tenants' policies were built, and how many were known to build.

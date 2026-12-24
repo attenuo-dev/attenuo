@@ -1962,6 +1962,7 @@ impl TenancyAtStart {
             crate::tenancy::merge(&crate::tenancy::Tenants::default(), scan, now);
         for r in &changes.refused {
             tracing::warn!(tenant = %r.name, reason = %r.reason, "tenant refused at start");
+            tenancy.policy_checks.forget(&r.name);
         }
         // The overrides must leave each tenant directory with a default share at least one
         // place of each pool, every directory counted at the platform's value whatever its
@@ -2101,6 +2102,7 @@ impl TenancyAtStart {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for name in verdict.refused.keys() {
             read.remove(name);
+            self.tenancy.policy_checks.forget(name);
         }
         Ok(())
     }

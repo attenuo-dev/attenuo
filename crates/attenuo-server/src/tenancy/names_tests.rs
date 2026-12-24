@@ -386,6 +386,9 @@ async fn a_retired_tenants_name_is_refused_after_a_restart() {
     assert!(!s.serves("acme"));
     assert!(s.serves("beta"));
     assert_eq!(s.chain_kid("acme"), None, "no key on the old chain");
+    // Its files load, and still nothing is known of its policies, here and after a reload.
+    let known = |s: &Server| s.state.tenancy().unwrap().policy_checks.names();
+    assert_eq!(known(&s), ["beta"]);
     let why = s.last_error("acme").expect("refused");
     assert!(why.contains("tenant_name_retired"), "{why}");
     assert!(why.contains("never to give it to another party"), "{why}");
@@ -409,8 +412,7 @@ async fn a_retired_tenants_name_is_refused_after_a_restart() {
     assert_eq!(acme["kept_previous"], false);
     assert!(!s.serves("acme"));
     assert!(s.serves("beta"));
-    // Its files load, and still nothing is known of its policies.
-    assert_eq!(s.state.tenancy().unwrap().policy_checks.names(), ["beta"]);
+    assert_eq!(known(&s), ["beta"]);
     assert_eq!(s.row("acme"), Some(NameState::Retired));
 }
 

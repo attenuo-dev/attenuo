@@ -371,7 +371,6 @@ pub(crate) fn load_for_tenant_route(
         ..LoadMode::default()
     };
     load_inner(parent, id, cx, &mode).map_err(|e| {
-        cx.policies.forget(id.as_str());
         if mode.files_changed.get() {
             RouteLoadError::FilesChanged
         } else {
