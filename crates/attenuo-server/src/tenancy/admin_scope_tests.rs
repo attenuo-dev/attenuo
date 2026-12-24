@@ -2648,6 +2648,86 @@ async fn a_chain_that_does_not_take_the_deny_it_is_owed_is_an_error_in_the_log()
     assert!(state.admin_access.is_empty());
 }
 
+/// A `deny` that is written with its header only, since the keys of its chain are out, names
+/// neither the action nor the record it follows. So it does not tell that the access was not
+/// granted: the platform's chain is tried as well, and when that one's says nothing either, the
+/// error in the server's log names the access.
+#[tokio::test]
+async fn a_follow_up_with_its_header_only_does_not_tell_of_an_access() {
+    follow_ups_without_keys(true).await;
+}
+
+/// With the platform's keys back for its `deny`, that one tells it.
+#[tokio::test]
+async fn a_whole_follow_up_in_the_platform_chain_tells_of_an_access() {
+    follow_ups_without_keys(false).await;
+}
+
+/// An access to `beta` whose record the platform's chain takes none of for want of a key, and
+/// whose tenant has no key either for the `deny` it is owed. The platform's key is out for its
+/// own `deny` as well when `platform_too`.
+async fn follow_ups_without_keys(platform_too: bool) {
+    use attenuo_audit::record_seal::{testing, ChainKeyRecords};
+    use attenuo_core::TenantId;
+    let f = Fixture::new();
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(std::sync::Weak::new()));
+    let of = seen.clone();
+    crate::state::AUDIT_FOR_TESTS.set(Some(Box::new(move |audit| {
+        *of.borrow_mut() = Arc::downgrade(audit);
+    })));
+    let (app, state) = enabled_server(&f, &f.config, None);
+    let audit: Arc<attenuo_audit::SqliteAudit> = seen.borrow().upgrade().unwrap();
+    let path = audit
+        .with_connection(|c| {
+            c.execute(
+                "UPDATE audit_meta SET value = '3' WHERE key = 'min_reader_version'",
+                [],
+            )?;
+            Ok(c.path().unwrap_or_default().to_owned())
+        })
+        .unwrap();
+    attenuo_audit::read_as_sealed_build_for_tests(&path);
+    let (platform, beta_id) = (TenantId::platform(), "beta".parse::<TenantId>().unwrap());
+    let log: Arc<dyn ChainKeyRecords> = audit.clone();
+    let sealing = testing::TestRecordSealing::new(
+        &[platform.clone(), beta_id.clone()],
+        &attenuo_audit::SqliteLeaseStore::open(&path).unwrap(),
+        Arc::downgrade(&log),
+    );
+    audit.set_record_sealing(sealing.clone()).unwrap();
+    let sealers = [&platform, &beta_id].map(|t| sealing.sealer(t).clone());
+
+    let beta = tenant(&state, "beta").await;
+    let logged = super::routes::routes_tests::proxy_tests::Logged::default();
+    let lines = logged.clone();
+    crate::tenancy::access::hooks::on_platform_append(&state, "beta", move || {
+        log_this_thread(&logged);
+        let [of_platform, of_beta] = &sealers;
+        of_beta.go_down(Some(attenuo_audit::SealingFault::Unavailable));
+        match platform_too {
+            true => of_platform.go_down(Some(attenuo_audit::SealingFault::Unavailable)),
+            // The access's own record only: the platform's `deny` is a whole one.
+            false => of_platform.fail_prepare(testing::unavailable()),
+        }
+    });
+    let (status, body) = access(&app, "beta", &platform_op("admin")).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(state.admin_access.is_empty());
+    let last = |audit: &dyn attenuo_audit::AuditLog| {
+        let all = audit.range(1, 10_000).unwrap();
+        all.last().expect("an entry").is_header_only()
+    };
+    assert!(last(&*beta.stores.audit));
+    let of_platform = state.stores_of(platform).audit;
+    assert_eq!(last(&*of_platform), platform_too);
+    let errors = access_lines(&lines, "ERROR");
+    let neither = errors.iter().filter(|l| l.contains(NEITHER)).count();
+    assert_eq!(neither, usize::from(platform_too), "{errors:?}");
+    assert!(errors
+        .iter()
+        .any(|l| l.contains(OWED) && l.contains("chain=beta")));
+}
+
 /// When neither chain takes the `deny` of an access that was not granted, one error in the
 /// server's log names the access. The tenant's chain, which may hold the first record, has an
 /// error of its own; the platform's, which surely holds none, a warning.
@@ -3036,6 +3116,7 @@ async fn a_taken_platform_record_through_a_tenants_handle_is_not_written() {
         &default.stores.audit,
         &crate::operators::AdminIdentity::legacy(),
         tool,
+        crate::routes::REASON_ADMIN_ACTION,
         Vec::new(),
         json!({}),
         state.now(),

@@ -599,11 +599,12 @@ const LOGGED_SESSIONS: usize = 20;
 /// live ones that were ended.
 ///
 /// - A session of the account is deleted, while it is stored as it was when it was opened.
-/// - A session whose `display` is refused ([`SealingFault::Refused`]) cannot be used by anyone,
-///   and cannot be told from one of the account. It is deleted too, counted with the account's,
-///   and logged. That is one session when its own text was changed, and every session of the
-///   issuer under a data key when the row of that key is damaged or gone: those would open again
-///   once the row was put back, and their people sign in again instead.
+/// - A session whose `display`, or the data key it is sealed under, is refused
+///   ([`SealingFault::Refused`], [`SealingFault::KeyRefused`]) cannot be used by anyone, and
+///   cannot be told from one of the account. It is deleted too, counted with the account's, and
+///   logged. That is one session when its own text was changed, and every session of the issuer
+///   under a data key when the row of that key is damaged or gone: those would open again once
+///   the row was put back, and their people sign in again instead.
 /// - A session that has ended needs no key: it is deleted, and not counted.
 /// - A session that cannot be opened, because the key service does not answer or the key was
 ///   withdrawn, stays, and so does one that kept changing.
@@ -720,7 +721,7 @@ fn end_unlisted_one(
                 Ok(_) => return Ok(Unlisted::Another),
                 Err(
                     e @ AuditError::Sealing {
-                        kind: SealingFault::Refused,
+                        kind: SealingFault::Refused | SealingFault::KeyRefused,
                         ..
                     },
                 ) => why = Some(e),

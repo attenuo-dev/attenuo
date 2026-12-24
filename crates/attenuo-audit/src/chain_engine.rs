@@ -115,6 +115,9 @@ pub const PROMOTE_NO_DRIFT: &str = "promote_no_config_drift";
 /// The reason of every other slack-eligible record.
 const ADMIN_ACTION: &str = "admin_action";
 
+/// The reason of the record of a lease revocation that revoked leases and then failed.
+const ADMIN_ACTION_UNFINISHED: &str = "admin_action_unfinished";
+
 /// The subject of `[admin] token` in the audit log; a named operator's is this, `:`, and its
 /// name. Under the reserved `urn:attenuo:` prefix, which no user can have.
 const ADMIN_SUBJECT: &str = "urn:attenuo:admin";
@@ -123,7 +126,7 @@ const ADMIN_SUBJECT: &str = "urn:attenuo:admin";
 /// by an operator (subject `urn:attenuo:admin` or `urn:attenuo:admin:<name>`), that is
 ///
 /// - a lease revocation: kind `lease_revoke`, tool `admin.lease.revoke`, reason
-///   `admin_action`;
+///   `admin_action`, or `admin_action_unfinished` for one that revoked leases and then failed;
 /// - a keys, operators or agents reload: kind `admin`, its tool in [`SLACK_TOOLS`], reason
 ///   `admin_action`;
 /// - a promotion: kind `admin`, tool [`PROMOTE_TOOL`], reason [`PROMOTE_NO_DRIFT`] and no
@@ -142,7 +145,10 @@ pub fn slack_eligible(record: &DecisionRecord) -> bool {
         && record.decision == Decision::Allow
         && by_operator
         && match record.kind {
-            RecordKind::LeaseRevoke => tool == SLACK_TOOLS[0] && record.reason == ADMIN_ACTION,
+            RecordKind::LeaseRevoke => {
+                tool == SLACK_TOOLS[0]
+                    && [ADMIN_ACTION, ADMIN_ACTION_UNFINISHED].contains(&record.reason.as_str())
+            }
             RecordKind::Admin if tool == PROMOTE_TOOL => record.reason == PROMOTE_NO_DRIFT,
             RecordKind::Admin => SLACK_TOOLS[1..4].contains(&tool) && record.reason == ADMIN_ACTION,
             _ => false,
@@ -1180,6 +1186,7 @@ pub(crate) fn copy_error(e: &AuditError) -> AuditError {
             detail: detail.clone(),
         },
         AuditError::NotLeader { epoch } => AuditError::NotLeader { epoch: *epoch },
+        AuditError::Overloaded(why) => AuditError::Overloaded(why),
         other => AuditError::Storage(other.to_string()),
     }
 }

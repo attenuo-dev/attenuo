@@ -379,7 +379,8 @@ async fn access_of(
             // without the `deny` that chain shows an access that was not granted.
             let follow_up = |audit: &attenuo_audit::TenantScoped<dyn attenuo_audit::AuditStore>,
                              owed: Option<uuid::Uuid>| {
-                let Err(also) = append(audit, record(Decision::Deny, NOT_AUDITED, None)) else {
+                let deny = record(Decision::Deny, NOT_AUDITED, None);
+                let Err(also) = attenuo_audit::AuditSink::append(audit, deny).and_then(told) else {
                     return true;
                 };
                 if let Some(id) = owed {
@@ -503,6 +504,18 @@ async fn access_of(
         "audit_id": audit_id,
         "platform_audit_id": platform_audit_id,
     })))
+}
+
+/// Whether `deny`, the entry of a follow-up, tells what was not done: not when it holds its
+/// header only, which names neither the action nor the record it follows.
+pub(crate) fn told(deny: attenuo_audit::AuditEntry) -> Result<(), attenuo_audit::AuditError> {
+    if deny.is_header_only() {
+        return Err(attenuo_audit::AuditError::Sealing {
+            kind: attenuo_audit::SealingFault::Unavailable,
+            detail: "the deny was written with its header only".into(),
+        });
+    }
+    Ok(())
 }
 
 /// Tests: hooks run just before each chain's append of an access to a tenant.

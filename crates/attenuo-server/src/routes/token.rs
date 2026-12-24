@@ -75,13 +75,20 @@
 //! `exchange_actor_not_permitted`, `exchange_actor_mismatch`, `exchange_duplicate_actor`,
 //! `exchange_reserved_agent`, `exchange_no_lifetime_left`, `exchange_replayed`,
 //! `exchange_invalid_capability`, `exchange_refused`, the lease reason of a parent that
-//! cannot delegate, or `tenant_quota_exceeded` for a tenant at its quota of live leases). The
-//! 400 (429 for the quota) carries the record id in `X-Attenuo-Decision-Id` and
+//! cannot delegate, `tenant_quota_exceeded` for a tenant at its quota of live leases, or
+//! `encryption_key_unavailable` when the keys of the tenant's records or stored values cannot be
+//! used; that record holds its header only while they cannot). The
+//! 400 (429 for the quota, 503 for the keys) carries the record id in `X-Attenuo-Decision-Id` and
 //! `decision_id`. An authenticated agent naming another agent as `actor` is therefore refused
 //! only after the subject token verified. Not recorded: malformed requests, failed client or
 //! actor-token authentication, and subject tokens or DPoP proofs that do not verify (a log line
 //! only, SR-18), and server faults. A refused exchange uses up nothing: not the parent's one
-//! delegation per actor, not the actor token, not run limits. It does use up its DPoP proof.
+//! delegation per actor, not the actor token, not run limits. It does use up its DPoP proof. The
+//! exception is a refusal met as the lease and its record are written, after the credentials were
+//! recorded as used: `encryption_key_unavailable`, a parent revoked at that moment, and a quota
+//! whose last place another request took. The parent's one delegation to that actor and the actor
+//! token are then used up, so the same request sent again is refused as `exchange_replayed`: the
+//! agent needs a fresh parent token.
 
 use std::sync::Arc;
 
@@ -302,9 +309,10 @@ pub const REASON_EXCHANGE_INVALID_CAPABILITY: &str = "exchange_invalid_capabilit
 pub const REASON_EXCHANGE_REFUSED: &str = "exchange_refused";
 
 /// Every reason code a refused exchange can be audited with: the `exchange_*` codes above,
-/// the lease reasons of a parent that cannot delegate, and `tenant_quota_exceeded` for a
-/// tenant at its quota of live leases.
-pub const EXCHANGE_REFUSAL_REASONS: [&str; 14] = [
+/// the lease reasons of a parent that cannot delegate, `tenant_quota_exceeded` for a
+/// tenant at its quota of live leases, and `encryption_key_unavailable` while the keys the
+/// issuance is stored and recorded with cannot be used.
+pub const EXCHANGE_REFUSAL_REASONS: [&str; 15] = [
     REASON_EXCHANGE_WIDENING,
     REASON_EXCHANGE_TOO_DEEP,
     REASON_EXCHANGE_ACTOR_NOT_PERMITTED,
@@ -319,6 +327,7 @@ pub const EXCHANGE_REFUSAL_REASONS: [&str; 14] = [
     crate::authz::REASON_LEASE_EXPIRED,
     crate::authz::REASON_LEASE_UNKNOWN,
     crate::error::REASON_TENANT_QUOTA_EXCEEDED,
+    crate::authz::REASON_KEY_UNAVAILABLE,
 ];
 
 /// `code` of a request that asks for no capability (as at hop-0 intake).
@@ -334,8 +343,9 @@ const EXCHANGE_TOOL: &str = "token.exchange";
 
 /// Why an exchange failed once its subject token verified.
 enum Failure {
-    /// Refused for a reason that is the caller's doing: audited as a `deny` record with this
-    /// reason code, whose id the response carries.
+    /// Refused for a reason that is the caller's doing, or since the keys of what an issuance
+    /// stores cannot be used: audited as a `deny` record with this reason code, whose id the
+    /// response carries.
     Refused(&'static str, ApiError),
     /// Anything else (a server fault): not audited.
     Other(ApiError),
@@ -343,6 +353,9 @@ enum Failure {
 
 impl From<ApiError> for Failure {
     fn from(e: ApiError) -> Self {
+        if e.stable_code() == crate::authz::REASON_KEY_UNAVAILABLE {
+            return Failure::Refused(crate::authz::REASON_KEY_UNAVAILABLE, e);
+        }
         Failure::Other(e)
     }
 }
@@ -354,7 +367,7 @@ fn quota_failure(e: attenuo_audit::AuditError) -> Failure {
         e @ attenuo_audit::AuditError::TenantQuotaExceeded { .. } => {
             Failure::Refused(crate::error::REASON_TENANT_QUOTA_EXCEEDED, e.into())
         }
-        e => Failure::Other(e.into()),
+        e => ApiError::of_token_request(e).into(),
     }
 }
 
@@ -837,7 +850,7 @@ fn exchange_verified(
         IssueError::QuotaExceeded(e) => {
             Failure::Refused(crate::error::REASON_TENANT_QUOTA_EXCEEDED, e)
         }
-        IssueError::Other(e) => Failure::Other(e),
+        IssueError::Other(e) => e.into(),
     })?;
 
     let mut args = json!({
@@ -1243,7 +1256,8 @@ mod tests {
             assert!(
                 r.starts_with("exchange_")
                     || r.starts_with("lease_")
-                    || r == crate::error::REASON_TENANT_QUOTA_EXCEEDED,
+                    || r == crate::error::REASON_TENANT_QUOTA_EXCEEDED
+                    || r == crate::authz::REASON_KEY_UNAVAILABLE,
                 "{r}"
             );
         }
