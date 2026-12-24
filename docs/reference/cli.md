@@ -982,6 +982,8 @@ No key is in the file in the clear, and without the use of the KEK it opens noth
 
 A tenant without encryption keys has no bundle: the command prints the server's 404 `no_encryption_keys` and exits 1. That is every tenant of a released server, since `[encryption]` is refused at start. There is no form for the platform chain yet.
 
+The server gives a tenant at most 10 bundles a minute, and one at a time ([the numbers](http-api.md#the-key-bundle)). Past that the command prints the server's 429 `rate_limited` or 503 `overloaded`, writes no file and exits 1. It does not try again by itself: run it again after a minute, or at once after a 503.
+
 ### `tenant import`
 
 Not available yet. In this release the command reads nothing and writes nothing, in every build (with or without Postgres support): it prints the refusal `not_available` and exits 2. With `--json` it prints `{"ok": false, "refused": {"code": "not_available", "detail": "..."}}`. The rest of this section says what it will do. The steps around it are in the guide [Importing a tenant](../guides/importing-a-tenant.md).
