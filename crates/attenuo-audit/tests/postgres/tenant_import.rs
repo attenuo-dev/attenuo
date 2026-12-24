@@ -831,6 +831,26 @@ fn an_import_into_a_used_name_is_refused() {
     }
 }
 
+/// An opened copy of a log is no store: it is refused by its own code, on each target, and
+/// nothing is written.
+#[test]
+fn an_opened_copy_is_no_source_of_an_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let key = issuer();
+    let source = crate::import::opened_copy(dir.path());
+    for side in sides("an_opened_copy_is_no_source_of_an_import", dir.path(), &k) {
+        let why = refused_clean(
+            &side,
+            &side.state(),
+            &source,
+            tenant_import(side.target(), &ask("gamma", &source, &[&key])),
+            "opened_copy",
+        );
+        assert!(why.contains("is an opened copy of an audit log"), "{why}");
+    }
+}
+
 /// A name whose row says `served` while its last act retired it (a stop between a retire's
 /// records and its row) is not given to an import: its chain holds rows.
 #[test]
@@ -1065,7 +1085,7 @@ fn rfc3339(t: OffsetDateTime) -> String {
 
 /// Every page of the file's write-ahead log moved into the file, so that a copy of the file
 /// alone holds every row.
-fn checkpoint_wal(path: &Path) {
+pub(crate) fn checkpoint_wal(path: &Path) {
     let c = rusqlite::Connection::open(path).unwrap();
     c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
         .unwrap();

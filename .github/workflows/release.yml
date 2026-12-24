@@ -52,6 +52,10 @@ env:
   IMAGE: ghcr.io/${{ github.repository }}
 
 jobs:
+  # The `release-build` job of ci.yml builds the same targets weekly and on manual dispatch.
+  # `scripts/check-release-build.py` fails when what decides the build (the runner, the
+  # strategy, the environment, the steps up to the build) differs between the two: change
+  # both together.
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}

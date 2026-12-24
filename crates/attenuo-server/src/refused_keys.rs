@@ -3,9 +3,8 @@
 //!
 //! A refused key opens none of the entries sealed under it, and there can be many in a row: a
 //! long log whose old key was withdrawn, or whose key row is damaged. Each question costs calls
-//! to the key service, and each refusal drops every key the tenant has in the cache, also those
-//! that requests seal with. So whoever opens entry after entry asks once, and again when
-//! [`HOLD`] has passed: a withdrawal can be undone.
+//! to the key service, those that judge the refusal included. So whoever opens entry after entry
+//! asks once, and again when [`HOLD`] has passed: a withdrawal can be undone.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};

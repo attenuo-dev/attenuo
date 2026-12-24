@@ -516,6 +516,15 @@ fn a_row_of_another_tenant_in_a_tenants_rows_is_no_answer_of_its_reads() {
         log.chain_issuance_records(&a, &chain_id, &leases)
             .map(|e| format!("{e:?}")),
     );
+    let mut act = record(3).with_kind(attenuo_core::RecordKind::Admin);
+    act.decision = attenuo_core::Decision::Allow;
+    log.chain_append(&b, act.clone(), PLAIN).unwrap();
+    exec(&log, &copy_row("chain-b", 3, "chain-a", 3, "'x'")).unwrap();
+    let newest = log.chains_newest_admin(&[b.clone(), a.clone()], &act.tool, 5);
+    assert!(
+        matches!(newest, Err(AuditError::Corrupt { seq: 3, .. })),
+        "{newest:?}"
+    );
     // B's own reads are untouched.
     assert_eq!(
         log.chain_entry_by_record_id(&b, &id)
@@ -540,10 +549,29 @@ fn the_tenant_read_statements_read_the_entry_columns() {
             "{sql}"
         );
         assert!(sql.contains("tenant = ?1"), "{sql}");
-        assert!(sql.contains("FROM tenant_audit WHERE"), "{sql}");
+        let of_table = sql.replace(" INDEXED BY tenant_audit_admin_idx", "");
+        assert!(of_table.contains("FROM tenant_audit WHERE"), "{sql}");
         assert!(sql.contains("n.tenant = ?1"), "{sql}");
     }
-    assert!(super::tenant_chain::READ_STATEMENTS[2].contains(super::schema::RECORD_ID_EXPR));
+    assert!(super::tenant_chain::READ_STATEMENTS[3].contains(super::schema::RECORD_ID_EXPR));
+}
+
+/// The newest admin records of a chain are found through their index, whose conditions the
+/// statement has.
+#[test]
+fn the_newest_admin_records_are_read_by_index() {
+    let log = SqliteAudit::open_in_memory().unwrap();
+    let plan = log.with_connection(|c| {
+        let sql = format!("EXPLAIN QUERY PLAN {}", super::tenant_chain::NEWEST_ADMIN);
+        let mut stmt = c.prepare(&sql).unwrap();
+        let args = rusqlite::params!["t", "tool", 1];
+        let rows = stmt.query_map(args, |r| r.get::<_, String>(3)).unwrap();
+        Ok(rows.map(Result::unwrap).collect::<Vec<_>>().join("; "))
+    });
+    let plan = plan.unwrap();
+    let by_index = "tenant_audit USING INDEX tenant_audit_admin_idx (tenant=? AND tool=?";
+    assert!(plan.contains(by_index), "{plan}");
+    assert!(!plan.contains("TEMP B-TREE"), "{plan}");
 }
 
 /// The heads the single-writer latch remembers hold the platform chain's head with the

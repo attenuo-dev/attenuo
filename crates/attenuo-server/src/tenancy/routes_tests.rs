@@ -19,6 +19,11 @@ use crate::config::{Config, TenancySection};
 use crate::state::AppState;
 use crate::tenant::TenantState;
 
+/// Shared with the integration tests, where its function is `pub`.
+#[path = "../../tests/common/signed_chain.rs"]
+#[allow(unreachable_pub)]
+mod signed_chain;
+
 const PUBLIC: &str = "https://attenuo.example";
 
 /// The policy of every tenant and of the default: a permit only for the tenant named in it, and
@@ -640,6 +645,112 @@ async fn renew_a_token_of_one_tenant_is_refused_at_another() {
         )
         .await;
         assert_eq!(a.status, want, "{path}: {:?}", a.json());
+    }
+}
+
+/// The tenants' routes hold a token's chain to the chain its lease was issued for, by the
+/// tenant's own store, as the default's do: a chain of another user on a live lease of the
+/// tenant, signed with the tenant's own key, is `chain_not_issued` on every route that takes a
+/// token. The tenant's own token passes.
+#[tokio::test]
+async fn a_signed_chain_its_lease_was_not_issued_for_is_refused_on_a_tenants_routes() {
+    let f = Fixture::new();
+    let (app, state) = f.server();
+    for (name, prefix) in [("alpha", "/t/alpha"), ("default", "")] {
+        let t = tenant(&state, name).await;
+        let (root, _) = mint_root(&state, &t);
+        let keys = t.keys();
+        let mut chain = keys.verifier.verify(&root, state.now()).unwrap().chain;
+        assert_eq!(
+            attenuo_audit::LeaseRegistry::binding(&*t.stores.leases, &chain.hops[0].lease).unwrap(),
+            Some(chain.digest())
+        );
+        let evaluation = format!("{prefix}/access/v1/evaluation");
+        let asked = send(
+            &app,
+            "POST",
+            &evaluation,
+            &[("authorization", &bearer(&root))],
+            Some(authzen_body("delete_repo")),
+        )
+        .await;
+        let id = asked.json()["context"]["approval_id"].clone();
+        let id = id.as_str().unwrap_or_else(|| panic!("{:?}", asked.json()));
+
+        chain.originating_user.subject = "mallory".into();
+        let token = signed_chain::sign_chain(&keys.issuer, &root, &chain);
+        assert!(keys.verifier.verify(&token, state.now()).is_ok());
+        let auth = bearer(&token);
+        let auth: &[(&str, &str)] = &[("authorization", &auth)];
+
+        let a = send(
+            &app,
+            "POST",
+            &evaluation,
+            auth,
+            Some(authzen_body("read_file")),
+        )
+        .await;
+        let v = a.json();
+        assert_eq!(v["decision"], false, "{name}: {v}");
+        assert_eq!(v["context"]["reason"], "chain_not_issued", "{name}: {v}");
+        let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+        let headers = [auth[0], ("accept", "application/json, text/event-stream")];
+        let a = send(
+            &app,
+            "POST",
+            &format!("{prefix}/mcp/github"),
+            &headers,
+            Some(list),
+        )
+        .await;
+        let v = a.json();
+        assert_eq!(
+            v["error"]["data"]["reason"], "chain_not_issued",
+            "{name}: {} {v}",
+            a.status
+        );
+        let a = send(&app, "POST", &format!("{prefix}/token/renew"), auth, None).await;
+        assert_eq!(
+            (a.status, a.code().as_str()),
+            (StatusCode::BAD_REQUEST, "chain_not_issued"),
+            "{name}: {:?}",
+            a.json()
+        );
+        let a = send(
+            &app,
+            "POST",
+            &format!("{prefix}/token"),
+            &[],
+            Some(exchange_body(&token, &secret(name, "coder"))),
+        )
+        .await;
+        assert_eq!(
+            (a.status, a.code().as_str()),
+            (StatusCode::BAD_REQUEST, "chain_not_issued"),
+            "{name}: {:?}",
+            a.json()
+        );
+        let poll = format!("{prefix}/approvals/{id}");
+        let a = send(&app, "GET", &poll, auth, None).await;
+        assert_eq!(a.status, StatusCode::NOT_FOUND, "{name}: {:?}", a.json());
+
+        // The tenant's own token, on the same lease.
+        let own = bearer(&root);
+        let own: &[(&str, &str)] = &[("authorization", &own)];
+        let a = send(&app, "GET", &poll, own, None).await;
+        assert_eq!(a.status, StatusCode::OK, "{name}: {:?}", a.json());
+        let a = send(&app, "POST", &format!("{prefix}/token/renew"), own, None).await;
+        assert_eq!(a.status, StatusCode::OK, "{name}: {:?}", a.json());
+        let a = send(
+            &app,
+            "POST",
+            &format!("{prefix}/token"),
+            &[],
+            Some(exchange_body(&root, &secret(name, "coder"))),
+        )
+        .await;
+        assert_eq!(a.status, StatusCode::OK, "{name}: {:?}", a.json());
     }
 }
 

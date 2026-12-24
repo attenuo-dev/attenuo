@@ -108,7 +108,7 @@ Map roles on a claim the account cannot set: `groups` that your identity team ma
 - `attenuo store import` does not copy sessions: after a move from SQLite to Postgres, operators sign in again.
 - At most 8 sessions per account (the least recently used one ends) and 4096 in all (past that a sign-in is refused with 503 `console_sessions_full`).
 - At most 8 sign-ins in progress per client address and 1024 in all. Past that the oldest sign-in of that address that is not yet back from the provider gives way. A sign-in that is back and being completed never gives way, so a flood of new sign-ins cannot cancel one; if all 1024 are being completed at once, a new sign-in is refused with 503 `console_sign_ins_full` until they end (at most 10 minutes). Behind a reverse proxy every browser has the proxy's address, so they share the 8.
-- A sign-in whose ID token says it happened more than a minute in the future (`auth_time` ahead of the server's clock) is refused with `console_login_id_token_invalid`. Check the clocks of the server and the provider.
+- A sign-in whose ID token says it happened more than a minute in the future (`auth_time` ahead of the server's clock) is refused with `console_login_id_token_invalid`. Check the clocks of the server and the provider. An `auth_time` that is not a number is refused with the same code.
 
 ### Change who has which role
 
@@ -243,6 +243,8 @@ Open from a seq (`#/entry/42`) or from the `decision_id` a denial returns (`#/re
 
 A seq that was pruned shows `Entry #N was pruned` instead, with the boundary (`pruned_through`), a link to the prune's record and the first retained seq; the entry is in the archive the prune wrote, if one was kept (an automatic prune keeps one only with `[audit.retention] archive_dir`), which `attenuo audit verify --file` checks. A prune's own record (`admin.audit.prune`) says it is a prune made by an admin, or, when its subject is `urn:attenuo:retention`, an automatic prune made by the server, which kept a copy only if `archive_dir` was set. For the newest prune it names the boundary and the first retained seq; for an earlier prune, or when the lookup fails, it says the boundary is in its signed anchor.
 
+When the record is stored sealed, the page says so, and whether the server opened it. If it did not (the key cannot be had, was withdrawn, or does not open the record), the page says why, and shows only what the log keeps in the clear: the time, the kind, the decision, the reason and the leases. Names read "sealed", and what is missing is not known. The audit log, the list of the same chain and the platform's records say it in the same way, with the reasons above the list. One reason is only of a list: the server asks for a bounded number of keys for one answer, so an entry can be left out; load the page again, or open the entry. A call that was denied while the key could not be used is recorded without its names, and they read "not recorded". No released server writes sealed records yet.
+
 What it cannot show: the tool arguments and the capabilities each hop held. The log stores only their digests. If you have the token, **Decode a token locally** shows its header and claims, decoded in the browser tab. The token is not sent to the server or anywhere else, and its signature is not checked there.
 
 ### Lease tree
@@ -252,6 +254,8 @@ What it cannot show: the tool arguments and the capabilities each hop held. The 
 **Run limits** lists the limits each hop of the chain was issued with, root first down to this lease: the capability, the kind (`calls`, `sum`, `calls_per`, `distinct`), the argument (`url#host` when a limit counts URL hosts), what is used now, the maximum and what is left. For `calls_per` the used figure is the most calls any one value has had, with the number of values seen. Every call is charged to every hop it passes through, so the smallest figure left along the chain is what this lease can still spend. On a run's root lease, **Run usage** shows the run's calls, amount and number of destinations per destructive tool (`context.usage`). Each node of the tree also shows its limits on one line as `kind used/max`. The figures are what the counters hold when the page loads; reload for fresh ones. A hop issued by a server older than this console has counters but no recorded maximum, shown as "not recorded".
 
 **User windows** shows the per-user windows ([run limits phase 3](../design/run-limits-phase3.md)) of the run's originating user for the tools this run used: the tool, the window kind (`hour` or `day`), the window's start in UTC, and the calls and amount that every run of that user (the same issuer and subject) was allowed in the current window, as policies read them in `context.usage.user_window`. Only kinds a loaded policy reads are listed. The panel is absent when there is nothing to show (no window policy, or no run usage yet). A run issued before the server kept the user's issuer says "Not recorded"; the server does not guess an issuer for it. The panel is read only: nothing on the console resets or changes a window, and a refund is an admin API action.
+
+When the server cannot use a key of values it keeps sealed, a note on the page says so. The leases, their state and what a revoke would change are complete then. An agent, a user, a limit or a window that is not shown is not known.
 
 ### Approvals
 

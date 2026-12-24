@@ -52,6 +52,7 @@ use crate::console::ConsoleSessionStore;
 use crate::console_accounts::ConsoleAccountStore;
 use crate::delegated_keys::DelegatedKeysIn;
 use crate::error::AuditError;
+use crate::key_rows::KeyRowsIn;
 use crate::lease::{
     IssuedLease, LeasePrune, LeaseRow, LeaseSelector, LeaseStatus, LeaseSubtree, RunLabel,
     RunStatePrune, SelectorRevocation, SessionBinding, SessionPrune,
@@ -219,10 +220,12 @@ pub trait LeaseRegistry: Send + Sync {
     /// lease again to the same value is a no-op, to a different value an error.
     ///
     /// The issuer binds every lease it registers, through
-    /// [`register_issued`](Self::register_issued). A chain presented without its signed token
-    /// (an AuthZEN body chain) is accepted only if every hop's prefix digest equals its lease's
-    /// binding, so lease ids alone, which are not secret, cannot be stitched into a forged
-    /// chain.
+    /// [`register_issued`](Self::register_issued). A chain is accepted only if every hop's
+    /// prefix digest equals its lease's binding ([`check_all`](Self::check_all) reads them,
+    /// [`LeaseStatus::first_hop_not_issued`] compares), whether it came in a signed token or
+    /// without one (an AuthZEN body chain): lease ids are not secret, and a live one vouches
+    /// only for the chain it was issued for. So a lease that was registered and never bound is
+    /// live, and no chain that names it is accepted.
     ///
     /// # Errors
     ///
@@ -402,7 +405,12 @@ pub trait LeaseRegistry: Send + Sync {
         now: OffsetDateTime,
     ) -> Result<SelectorRevocation, AuditError>;
 
-    /// Classify every lease. A lease that is both revoked and expired is reported as revoked.
+    /// Classify every lease, and read the binding of each ([`LeaseStatus::bindings`]). A lease
+    /// that is both revoked and expired is reported as revoked.
+    ///
+    /// The state and the binding of a lease are one read: one lock hold in memory, one statement
+    /// on a database. A caller that holds a chain to its leases needs both to be of one moment,
+    /// and a decision pays for one lease read, not two.
     ///
     /// # Errors
     ///
@@ -2018,7 +2026,7 @@ impl<T> TenantServerStore for T where T: TenantLeaseStore + LeaseTree + NoticeOu
 
 /// Everything the server keeps beside the audit log: [`LeaseStore`], [`ReplayStore`],
 /// [`LeaseTreeIn`], [`NoticeOutboxIn`], [`NodeMarker`], [`ConsoleSessionStore`],
-/// [`ConsoleAccountStore`] and [`DelegatedKeysIn`] together (and `Debug`, which the server's notifiers print). Implemented for every type that implements all of them, so
+/// [`ConsoleAccountStore`], [`KeyRowsIn`] and [`DelegatedKeysIn`] together (and `Debug`, which the server's notifiers print). Implemented for every type that implements all of them, so
 /// there is nothing to implement here; the server holds one `Arc<dyn ServerStore>`.
 ///
 /// # Errors
@@ -2032,6 +2040,7 @@ pub trait ServerStore:
     + NodeMarker
     + ConsoleSessionStore
     + ConsoleAccountStore
+    + KeyRowsIn
     + DelegatedKeysIn
     + Debug
 {
@@ -2052,6 +2061,7 @@ where
         + NodeMarker
         + ConsoleSessionStore
         + ConsoleAccountStore
+        + KeyRowsIn
         + DelegatedKeysIn
         + Debug
         + 'static,

@@ -17,19 +17,23 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ::ring::rand::SecureRandom as _;
-use attenuo_audit::seal::{Cell, KeyPart};
-use attenuo_audit::{AuditError, KeyRowPurpose, MemoryLeaseStore};
+use attenuo_audit::open_check::KeyUnwrap as _;
+use attenuo_audit::seal::{Cell, KeyPart, SealingDek};
+use attenuo_audit::{AuditError, KeyRefusal, KeyRow, KeyRowPurpose, KeyRowState, MemoryLeaseStore};
 use attenuo_core::{DecisionRecord, TenantId};
 use attenuo_kms::testing::ManualClock;
-use attenuo_kms::vault::{VaultConnection, VaultSettings, VaultWrapper};
+use attenuo_kms::vault::{VaultCheckError, VaultConnection, VaultSettings, VaultWrapper};
 use attenuo_kms::{
     CacheConfig, KeyCache, KeyWrapper, WrapContext, WrapError, WrapErrorKind, Wrapped, KEY_LEN,
     RETRY_PAUSE,
 };
+use attenuo_server::encryption::import_check::{key_check, KekCheck};
+use attenuo_server::encryption::offline::{open_key, opens_rows, RowsNotOpened};
 use attenuo_server::encryption::ring::{
-    ChainCommitments, ChainKey, KeyEvent, KeyRing, NodeClaim, RingConfig, RingError, RingParts,
-    SealedRecord, MAKE_BACKOFF,
+    ChainCommitments, ChainKey, CommittedKeys, KeyEvent, KeyRing, NodeClaim, RingConfig, RingError,
+    RingParts, SealedRecord, MAKE_BACKOFF,
 };
+use attenuo_server::encryption::wrapper::{build_wrapper, OpeningWrapper};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use fake_vault::wrap::{Fault, Op};
@@ -57,6 +61,33 @@ impl ChainCommitments for Chain {
     ) -> Result<Option<ChainKey>, AuditError> {
         let key = (tenant.as_str().to_owned(), purpose, id.to_owned());
         Ok(self.0.lock().unwrap().get(&key).cloned())
+    }
+
+    fn newest(
+        &self,
+        tenant: &TenantId,
+        purpose: KeyRowPurpose,
+    ) -> Result<Option<String>, AuditError> {
+        let held = self.0.lock().unwrap();
+        let of = held
+            .iter()
+            .filter(|((t, p, _), _)| t == tenant.as_str() && *p == purpose);
+        Ok(of
+            .max_by_key(|(_, k)| k.made_at)
+            .map(|((_, _, id), _)| id.clone()))
+    }
+
+    fn all_committed(
+        &self,
+        tenant: &TenantId,
+        purpose: KeyRowPurpose,
+    ) -> Result<CommittedKeys, AuditError> {
+        let held = self.0.lock().unwrap();
+        Ok(held
+            .iter()
+            .filter(|((t, p, _), _)| t == tenant.as_str() && *p == purpose)
+            .map(|((_, _, id), key)| (id.clone(), Ok(key.clone())))
+            .collect())
     }
 
     fn index_keys(&self, tenant: &TenantId) -> Result<Vec<String>, AuditError> {
@@ -147,6 +178,8 @@ impl Fx {
                 clock: self.clock.clone(),
                 chain: self.chain.clone(),
                 node: NodeClaim::for_process("node-a", 1).unwrap(),
+                may_write: Arc::new(|| Ok(())),
+                first_keys: true,
                 config,
             },
         )
@@ -415,4 +448,220 @@ fn a_slow_vault_holds_up_one_use() {
     );
     // None, when the time was over before the request got there.
     assert!(fx.vault.calls(Op::Decrypt) - before <= 1);
+}
+
+/// `[encryption]` with the fake Vault's key `kek-acme`.
+fn section(fx: &Fx) -> attenuo_server::config::EncryptionSection {
+    toml::from_str(&format!(
+        "backend = \"vault\"\n[vault]\naddress = {:?}\nkey = \"kek-{ACME}\"\ntoken_path = {:?}\n",
+        fx.vault.address(),
+        fx.token_path
+    ))
+    .unwrap()
+}
+
+/// Wrap a key and have it back.
+fn works(w: &dyn KeyWrapper) {
+    let ctx = WrapContext::new(ACME, "dek-1", attenuo_kms::KeyPurpose::Dek).unwrap();
+    let soon = || Instant::now() + Duration::from_secs(10);
+    let wrapped = w.wrap(&[7; KEY_LEN], &ctx, soon()).unwrap();
+    assert_eq!(*w.unwrap(&wrapped, &ctx, soon()).unwrap(), [7; KEY_LEN]);
+}
+
+/// The wrapper of `[encryption.vault]`: opened at once, or not at all, for a command; for a
+/// server, opened once the token file is there. Vault is not asked before the first call.
+#[test]
+fn the_section_opens_vaults_key_now_or_once_its_token_is_there() {
+    let fx = Fx::new();
+    let section = section(&fx);
+    let soon = || Instant::now() + Duration::from_secs(10);
+    let w = build_wrapper(&section).unwrap();
+    assert_eq!((w.backend(), w.key_ref()), ("vault", "transit/kek-acme"));
+    works(&*w);
+
+    std::fs::remove_file(&fx.token_path).unwrap();
+    let e = build_wrapper(&section).err().unwrap().to_string();
+    assert!(
+        e.contains("token_path") && e.contains("does not exist"),
+        "{e}"
+    );
+    let w = OpeningWrapper::start(&section).unwrap();
+    assert_eq!((w.backend(), w.key_ref()), ("vault", "transit/kek-acme"));
+    let ctx = WrapContext::new(ACME, "dek-1", attenuo_kms::KeyPurpose::Dek).unwrap();
+    let e = w.wrap(&[7; KEY_LEN], &ctx, soon()).unwrap_err();
+    // attenuo has no credential: the class that withdraws nobody's keys.
+    assert_eq!(e.kind(), WrapErrorKind::CredentialRefused, "{e}");
+    assert!(matches!(w.check(soon()), Err(VaultCheckError::Failed(_))));
+    assert!(!w.is_open());
+
+    write_token(&fx.token_path, &fx.vault.token());
+    w.check(soon()).unwrap();
+    works(&w);
+    fx.vault.set_wrap_key_exportable(&format!("kek-{ACME}"));
+    let e = w.check(soon()).unwrap_err();
+    assert!(matches!(e, VaultCheckError::Unsuitable { .. }), "{e}");
+}
+
+/// The key of a command that turns encryption on ([`open_key`]): it works now or it is an
+/// error, whatever Vault makes of it, and rows of another key are told from an outage.
+#[test]
+fn a_command_opens_vaults_key_now_or_fails() {
+    let fx = Fx::new();
+    let section = section(&fx);
+    let name = format!("kek-{ACME}");
+    let key = open_key(&section).unwrap();
+    assert_eq!(
+        (key.backend(), key.key_ref()),
+        ("vault", "transit/kek-acme")
+    );
+
+    let ctx = WrapContext::new("default", "dek-1", attenuo_kms::KeyPurpose::Dek).unwrap();
+    let soon = Instant::now() + Duration::from_secs(10);
+    let wrapped = key.wrap(&[7; KEY_LEN], &ctx, soon).unwrap();
+    let mut row = KeyRow {
+        id: "dek-1".into(),
+        purpose: KeyRowPurpose::Dek,
+        kek_backend: "vault".into(),
+        kek_ref: key.key_ref().into(),
+        kek_version: wrapped.kek_version(),
+        wrapped: wrapped.as_bytes().to_vec(),
+        commitment: "ab".repeat(32),
+        state: KeyRowState::Active,
+        claimed_by: None,
+        claimed_epoch: None,
+        created_at: time::OffsetDateTime::now_utc(),
+        retired_at: None,
+    };
+    opens_rows(&*key, std::slice::from_ref(&row)).unwrap();
+    fx.vault.set_mode(Mode::Status(503));
+    let e = opens_rows(&*key, std::slice::from_ref(&row)).unwrap_err();
+    assert!(matches!(e, RowsNotOpened::Unavailable(_)), "{e:?}");
+    assert!(open_key(&section).is_err(), "an outage is an error");
+    fx.vault.set_mode(Mode::Normal);
+    // The key can be read, and does not wrap or does not unwrap.
+    for op in [Op::Encrypt, Op::Decrypt] {
+        let denied = Fault::Errors(403, vec!["permission denied".into()]);
+        fx.vault.set_fault(op, Some(denied));
+        assert!(open_key(&section).is_err());
+        fx.vault.set_fault(op, None);
+    }
+    open_key(&section).unwrap();
+    // One of the other purpose does not open, also after one that does.
+    let good = row.clone();
+    row.purpose = KeyRowPurpose::Index;
+    let e = opens_rows(&*key, &[good, row]).unwrap_err();
+    assert!(
+        matches!(&e, RowsNotOpened::Refused { id, .. } if id == "dek-1"),
+        "{e:?}"
+    );
+
+    fx.vault.set_wrap_key_exportable(&name);
+    let e = format!("{:#}", open_key(&section).err().unwrap());
+    assert!(e.contains("exportable"), "{e}");
+    fx.vault.delete_wrap_key(&name);
+    fx.vault.let_encrypt_create();
+    assert!(open_key(&section).is_err());
+    assert!(!fx.vault.has_wrap_key(&name), "the command makes no key");
+    std::fs::remove_file(&fx.token_path).unwrap();
+    let e = format!("{:#}", open_key(&section).err().unwrap());
+    assert!(e.contains("token_path"), "{e}");
+}
+
+/// The check of stored keys, of `attenuo store import` and `attenuo audit verify --open`, with
+/// Vault's key: the row's key comes back, and an outage is told from a refusal.
+#[test]
+fn stored_keys_are_checked_with_vaults_key() {
+    let fx = Fx::new();
+    let section = section(&fx);
+    let tenant = TenantId::parse(ACME).unwrap();
+    let kek = build_wrapper(&section).unwrap();
+    let (dek, material) = SealingDek::generate(ACME, "dek-1").unwrap();
+    let ctx = WrapContext::new(ACME, "dek-1", attenuo_kms::KeyPurpose::Dek).unwrap();
+    let soon = Instant::now() + Duration::from_secs(10);
+    let wrapped = kek.wrap(material.expose(), &ctx, soon).unwrap();
+    let mut row = KeyRow {
+        id: "dek-1".into(),
+        purpose: KeyRowPurpose::Dek,
+        kek_backend: kek.backend().into(),
+        kek_ref: kek.key_ref().into(),
+        kek_version: wrapped.kek_version(),
+        wrapped: wrapped.as_bytes().to_vec(),
+        commitment: dek.commitment().to_string(),
+        state: KeyRowState::Active,
+        claimed_by: None,
+        claimed_epoch: None,
+        created_at: time::OffsetDateTime::now_utc(),
+        retired_at: None,
+    };
+
+    let import = key_check(Some(&section)).unwrap().unwrap();
+    let open = KekCheck::new(build_wrapper(&section).unwrap());
+    import.check(&tenant, &row, soon).unwrap();
+    let key = open.unwrap_key(&tenant, &row).unwrap();
+    assert_eq!(key.expose(), material.expose());
+
+    fx.vault.set_mode(Mode::Status(503));
+    let e = open.unwrap_key(&tenant, &row).err().unwrap();
+    assert!(matches!(e, KeyRefusal::Unavailable { .. }), "{e:?}");
+    fx.vault.set_mode(Mode::Normal);
+    // The key of another tenant's row does not open as this one's.
+    let other = TenantId::parse("other").unwrap();
+    let e = open.unwrap_key(&other, &row).err().unwrap();
+    assert!(matches!(e, KeyRefusal::NotUnwrapped { .. }), "{e:?}");
+    // The key of a row that names another reference is asked for all the same. The refusal
+    // names both references when the key does not unwrap.
+    row.kek_ref = "transit/other".into();
+    open.unwrap_key(&tenant, &row).unwrap();
+    import.check(&tenant, &row, soon).unwrap();
+    let e = import.check(&other, &row, soon).unwrap_err();
+    assert!(matches!(e, KeyRefusal::OtherKek { .. }), "{e:?}");
+}
+
+/// What a server does not start with: a setting that is wrong stays so, token file or not.
+#[test]
+fn a_wrong_setting_of_the_section_refuses_the_start() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fx = Fx::new();
+    let good = section(&fx);
+    let with = |change: &dyn Fn(&mut attenuo_server::config::EncryptionVaultSection)| {
+        let mut s = good.clone();
+        change(s.vault.as_mut().unwrap());
+        s
+    };
+    let refused = |s, what: &str| {
+        for e in [
+            OpeningWrapper::start(&s).expect_err(what).to_string(),
+            build_wrapper(&s).err().expect(what).to_string(),
+        ] {
+            assert!(e.contains(what), "{what}: {e}");
+            assert!(!e.contains(&fx.vault.token()), "{e}");
+        }
+    };
+    let missing = fx.token_path.with_extension("missing");
+    for token in [&fx.token_path, &missing] {
+        refused(
+            with(&|v| {
+                v.token_path = token.clone();
+                v.address = "http://vault.example:8200".into();
+            }),
+            "cleartext",
+        );
+        refused(
+            with(&|v| {
+                v.token_path = token.clone();
+                v.key = "a/b".into();
+            }),
+            "[encryption.vault] key",
+        );
+        refused(
+            with(&|v| {
+                v.token_path = token.clone();
+                v.ca_pem_path = Some(missing.clone());
+            }),
+            "ca_pem_path",
+        );
+    }
+    let open_to_all = std::fs::Permissions::from_mode(0o644);
+    std::fs::set_permissions(&fx.token_path, open_to_all).unwrap();
+    refused(good.clone(), "0644");
 }

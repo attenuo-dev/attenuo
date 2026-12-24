@@ -16,6 +16,7 @@ use crate::actor::ActorTrustRegistry;
 use crate::authz::Pipeline;
 use crate::clientauth::{ClientRules, SharedClients};
 use crate::config::{ActorAuth, Config};
+use crate::encryption::of_server::EncryptionStart;
 use crate::external_signer::limiter::Limiter;
 use crate::idp::IdpRegistry;
 use crate::issuer_keys::{IssuerKeys, SharedKeys};
@@ -38,6 +39,8 @@ pub struct AppState {
     /// every start, with tenancy on or off (`StoreRules::tenancy_on` says which). `None` only
     /// in the start the library's own tests hold a server without tenancy against.
     store_rules: Option<crate::tenancy::platform::StoreRules>,
+    /// The server's part in `[encryption]`, whose rules a takeover runs again too.
+    encryption: crate::encryption::of_server::OfServer,
     /// The platform chain as this node holds it: its key once installed and whether the store
     /// is enabled for tenancy (`crate::tenancy::platform::PlatformChain`). Empty, and never
     /// set, without tenancy.
@@ -311,6 +314,8 @@ impl TenancyStart {
 struct Seams {
     /// How the start takes `[tenancy]`.
     tenancy: TenancyStart,
+    /// How the start takes `[encryption]`.
+    encryption: EncryptionStart,
     /// Sign the default tenant's tokens with delegated keys of these times. Only the
     /// constructors for tests set it.
     delegated: Option<crate::config::DelegatedKeyTimes>,
@@ -320,6 +325,7 @@ impl From<TenancyStart> for Seams {
     fn from(tenancy: TenancyStart) -> Self {
         Self {
             tenancy,
+            encryption: EncryptionStart::Shipped,
             delegated: None,
         }
     }
@@ -478,6 +484,27 @@ impl AppState {
         Self::start(config, clock, storage, TenancyStart::Shipped.into())
     }
 
+    /// Tests: a server with `[encryption]` in its config, which is accepted here as a release
+    /// that turns sealing on will accept it: the one difference from a real start is that the
+    /// refusal of the section is skipped, and what `keys` brings of the test's own.
+    ///
+    /// # Errors
+    ///
+    /// As [`AppState::from_config`].
+    #[cfg(test)]
+    pub(crate) fn from_config_accepting_encryption_for_tests(
+        config: &Config,
+        clock: Arc<dyn attenuo_core::Clock>,
+        storage: Storage,
+        keys: crate::encryption::of_server::TestKeys,
+    ) -> anyhow::Result<Self> {
+        let seams = Seams {
+            encryption: EncryptionStart::Accepted(keys),
+            ..TenancyStart::Shipped.into()
+        };
+        Self::start(config, clock, storage, seams)
+    }
+
     /// Tests: [`AppState::from_config`] with `config`'s `[tenancy] enabled = true` accepted,
     /// as a release that turns tenancy on will accept it: the one difference from a real start
     /// is that the refusal of the section is skipped. Everything else is the real start's
@@ -583,10 +610,15 @@ impl AppState {
             }
         }
         // `[encryption]` is refused until a later release turns sealing on (ADR-0040, plan
-        // PR 7): the key ring is built and tested, but no config reaches it.
-        if let Some(e) = &config.encryption {
-            e.refuse_at_start()?;
-        }
+        // PR 7): it is built and tested, but no config reaches it.
+        let place = storage.place(&config.audit.sqlite_path);
+        let encryption = crate::encryption::of_server::OfServer::at_start(
+            config,
+            &seams.encryption,
+            place,
+            storage.database(&config.audit.sqlite_path),
+            storage.node_name(),
+        )?;
         // Who signs the tokens: refused here when the config asks for delegated keys, before
         // the key service is asked for anything.
         let delegated = match seams.delegated {
@@ -684,6 +716,7 @@ impl AppState {
         let user_window_retention = config.leases.user_window_retention()?;
         // Before the issuer: an external signer counts its requests on it.
         let metrics = Metrics::new();
+        encryption.show_in(&metrics);
         // The one limit on how often a key service is asked for signatures, for every signer
         // this server makes until it ends.
         let signature_limiter = Limiter::of(
@@ -787,6 +820,7 @@ impl AppState {
             &keys.snapshot().checkpoint_keys,
             at_start.as_ref(),
             store_rules.as_ref(),
+            &encryption,
         )?;
         check_external_audit_kids(&keys.snapshot(), &*audit)?;
         let leadership = Arc::new(leadership);
@@ -1048,6 +1082,7 @@ impl AppState {
             tenants: TenantRegistry::with_default(default_tenant),
             tenancy: None,
             store_rules,
+            encryption,
             platform: at_start
                 .as_ref()
                 .map(|t| Arc::clone(&t.platform))
@@ -1751,6 +1786,11 @@ impl AppState {
         self.tenants().undo_failed(now)
     }
 
+    /// The server's part in `[encryption]`.
+    pub(crate) fn encryption(&self) -> &crate::encryption::of_server::OfServer {
+        &self.encryption
+    }
+
     /// Run `f` on tokio's blocking pool.
     ///
     /// SQLite audit and lease I/O is synchronous and takes a lock, so handlers run it here
@@ -2160,11 +2200,7 @@ impl TenancyAtStart {
                     "{why}; give a tenant a smaller override, or remove a tenant directory"
                 )
             })?;
-        let bounds = PolicyBounds {
-            max_bytes: Some(tenancy.caps().max_policy_bytes),
-            guard: guard.guard.clone(),
-            reserve_platform_ids: true,
-        };
+        let bounds = PolicyBounds::of_caps(tenancy.caps(), guard.guard.clone());
         let (engine, policies_sha256) =
             build_engine_for(config, crate::tenant::DEFAULT_TENANT, &bounds)
                 .context("the default tenant's policies with tenancy on")?;
@@ -2713,6 +2749,10 @@ pub(crate) struct PolicyBounds {
     /// The largest policy file in bytes (`[tenancy] max_policy_bytes`, as the tenant's caps
     /// lower it), checked before the text is parsed; `None`: no bound.
     pub(crate) max_bytes: Option<u64>,
+    /// The most checks the policies, and the guard, may take against the tenant's schema
+    /// (`[tenancy] max_policy_checks`, as the tenant's caps lower it), counted before Cedar
+    /// validates them; `None`: no bound.
+    pub(crate) max_checks: Option<u64>,
     /// The platform guard in force, put with the engine (validated against its schema).
     pub(crate) guard: Option<Arc<attenuo_policy::Guard>>,
     /// Refuse a policy id only the guard may use (`platform:`) in the tenant's set.
@@ -2720,21 +2760,33 @@ pub(crate) struct PolicyBounds {
 }
 
 impl PolicyBounds {
-    /// The bounds of a tenant's engine with tenancy on: its caps' `max_policy_bytes`, the
-    /// guard of `registry` in force now, and the guard's ids reserved.
-    pub(crate) fn tenancy(max_bytes: u64, registry: &crate::tenant::TenantRegistry) -> Self {
+    /// The bounds of a tenant's engine with tenancy on: its caps' `max_policy_bytes` and
+    /// `max_policy_checks`, `guard`, and the guard's ids reserved.
+    pub(crate) fn of_caps(
+        caps: &crate::config::TenantCaps,
+        guard: Option<Arc<attenuo_policy::Guard>>,
+    ) -> Self {
         Self {
-            max_bytes: Some(max_bytes),
-            guard: registry.guard(),
+            max_bytes: Some(caps.max_policy_bytes),
+            max_checks: Some(caps.max_policy_checks),
+            guard,
             reserve_platform_ids: true,
         }
+    }
+
+    /// [`PolicyBounds::of_caps`] with the guard of `registry` in force now.
+    pub(crate) fn tenancy(
+        caps: &crate::config::TenantCaps,
+        registry: &crate::tenant::TenantRegistry,
+    ) -> Self {
+        Self::of_caps(caps, registry.guard())
     }
 
     /// The bounds of `state`'s default tenant: [`PolicyBounds::tenancy`] with the platform's
     /// caps with tenancy on, none without.
     pub(crate) fn of_default(state: &AppState) -> Self {
         match state.tenancy() {
-            Some(t) => Self::tenancy(t.caps().max_policy_bytes, state.tenants()),
+            Some(t) => Self::tenancy(t.caps(), state.tenants()),
             None => PolicyBounds::default(),
         }
     }
@@ -2901,11 +2953,13 @@ impl PolicyInputs {
         } = self;
         let PolicyBounds {
             max_bytes,
+            max_checks,
             guard,
             reserve_platform_ids,
         } = bounds;
         let section = serde_json::to_vec(section).ok()?;
         let max_bytes = max_bytes.map(u64::to_be_bytes);
+        let max_checks = max_checks.map(u64::to_be_bytes);
         let mut h = sha2::Sha256::new();
         for part in [
             Some(tenant.as_bytes()),
@@ -2915,6 +2969,7 @@ impl PolicyInputs {
             Some(attenuo_policy::DEFAULT_SCHEMA.as_bytes()),
             policies_text.as_deref().map(str::as_bytes),
             max_bytes.as_ref().map(<[u8; 8]>::as_slice),
+            max_checks.as_ref().map(<[u8; 8]>::as_slice),
             guard.as_deref().map(|g| g.text().as_bytes()),
             Some(&[u8::from(*reserve_platform_ids)]),
         ] {
@@ -2964,6 +3019,7 @@ impl PolicyInputs {
         let mut builder = PolicyEngineBuilder::new()
             .with_tenant(&tenant)
             .with_platform_ids_reserved(bounds.reserve_platform_ids)
+            .with_max_policy_checks(bounds.max_checks)
             .with_catalog(catalog)
             .with_unknown_tools(section.unknown_tools)
             .with_legacy_bare_actions(section.legacy_bare_actions)
@@ -3236,7 +3292,9 @@ fn gate_checkpoint_sink(
         let marked = attenuo_audit::BackgroundJob::Delivery
             .run(|| mark_anchor_shipped(audit.as_ref(), a, clock.now_utc()));
         if let Err(e) = marked {
-            // Read again at the next term and shipped again; a second copy is harmless.
+            // Still owed at the next run of `sink::owed`, unless its delivery row was written,
+            // which counts as well. That run records it again in this term; a later term ships
+            // it again, and a second copy is harmless.
             tracing::warn!(error = %e, through_seq = a.through_seq, "recording an anchor's delivery failed");
         }
     });
@@ -3312,8 +3370,9 @@ fn record_deliveries(
         let recorded = attenuo_audit::BackgroundJob::Delivery
             .run(|| audit.record_delivery_in(&chain, kind, seq, digest));
         if let Err(e) = recorded {
-            // Not recorded: the prune guard waits for a later delivery, and a new leader
-            // ships it again; a second copy is harmless.
+            // Not recorded: the prune guard waits until the next run of `sink::owed` records
+            // it, or for a later delivery. A new leader ships it again; a second copy is
+            // harmless.
             tracing::warn!(error = %e, seq, "recording a delivery of the checkpoint sink failed");
         }
     });
@@ -3345,7 +3404,8 @@ fn ship_unshipped_anchors(
         let marked = attenuo_audit::BackgroundJob::Delivery
             .run(|| mark_anchor_shipped(audit.as_ref(), a, clock.now_utc()));
         if let Err(e) = marked {
-            // The anchor is queued again at the next start; a second copy is harmless.
+            // Still owed at the next run of `sink::owed`, which records it again; the next start
+            // ships it again, and a second copy is harmless.
             tracing::error!(error = %e, through_seq = a.through_seq, "recording an anchor's delivery failed");
         }
     });
@@ -3420,6 +3480,21 @@ impl Storage {
             #[cfg(feature = "postgres")]
             Storage::Postgres { config, .. } => config.schema.clone(),
         }
+    }
+
+    /// The node's name in the rows of the store's keys: one node has no other.
+    fn node_name(&self) -> &str {
+        match self {
+            Storage::Sqlite(_) => "attenuo",
+            #[cfg(feature = "postgres")]
+            Storage::Postgres { leader, .. } => &leader.node_name,
+        }
+    }
+
+    /// The SQLite database's file, unless it is in memory.
+    fn database<'a>(&self, sqlite_path: &'a str) -> Option<&'a Path> {
+        let file = matches!(self, Storage::Sqlite(_)) && sqlite_path != ":memory:";
+        file.then(|| Path::new(sqlite_path))
     }
 }
 
@@ -3675,6 +3750,7 @@ fn open_storage(
     checkpoint_keys: &attenuo_audit::CheckpointKeys,
     at_start: Option<&TenancyAtStart>,
     rules: Option<&crate::tenancy::platform::StoreRules>,
+    encryption: &crate::encryption::of_server::OfServer,
 ) -> anyhow::Result<OpenedStores> {
     let (append_queue, append_timeout) = cfg.append_limits()?;
     let wal_metrics = Arc::clone(&metrics);
@@ -3713,6 +3789,7 @@ fn open_storage(
                 checkpoint_keys,
                 at_start,
                 rules,
+                encryption,
             );
         }
     };
@@ -3721,6 +3798,10 @@ fn open_storage(
     let path = cfg.sqlite_path.as_str();
     if path == ":memory:" {
         tracing::warn!("audit.sqlite_path is :memory:; the audit log is lost on exit");
+        // Encryption is turned on for a file, by a command: never for this store.
+        if encryption.keys().is_some() {
+            anyhow::bail!("[encryption] needs a store in a file: audit.sqlite_path is :memory:");
+        }
         // Private to this process: nothing to fence.
         let audit = Arc::new(
             SqliteAudit::open_in_memory()?
@@ -3797,6 +3878,16 @@ fn open_storage(
             .with_context(|| format!("reading the audit log head of {path}"))?
             .hold_until_closed(release.clone()),
     );
+    // Before anything signs, prunes or delivers.
+    check_encryption(encryption, &*audit)?;
+    // Its keys, before anything searches, signs, exports or appends.
+    give_keys_to_sqlite(
+        encryption,
+        &audit,
+        (p, cfg.durability),
+        release.clone(),
+        !wal_interval.is_zero(),
+    )?;
     // A tenant's chain is signed by its own key only (plan PR 7): never by this signer, and
     // this signer's keys count for none of it.
     attenuo_audit::AuditChainsIn::chains_require_own_keys(&*audit);
@@ -3828,9 +3919,15 @@ fn open_storage(
     wal_metrics.set_wal_source(move || weak.upgrade().and_then(|a| a.wal_stats()));
     watch_append_shedding(&wal_metrics, &audit);
     watch_db_size(&wal_metrics, &audit);
-    let mut leases = SqliteLeaseStore::open_with(p, cfg.durability)
-        .with_context(|| format!("opening lease store {path}"))?
-        .hold_until_closed(release.clone());
+    let mut leases = match encryption.keys() {
+        None => SqliteLeaseStore::open_with(p, cfg.durability),
+        Some(keys) => SqliteLeaseStore::open_sealed(p, cfg.durability, Arc::new(keys.clone())),
+    }
+    .with_context(|| format!("opening lease store {path}"))?
+    .hold_until_closed(release.clone());
+    if encryption.keys().is_some() {
+        leases.secure_delete()?;
+    }
     if !wal_interval.is_zero() {
         // Same file: the audit store's checkpointer covers it.
         leases = leases.without_wal_autocheckpoint()?;
@@ -3847,6 +3944,8 @@ fn open_storage(
         schema_version = schema.version,
         "audit store opened (WAL)"
     );
+    // Before the server serves: it says at once when they do not open.
+    encryption.watch_run_limits(vec![leases.run_limit_keys()])?;
     let leases = server_store(leases);
     #[cfg(test)]
     if let Some(see) = AUDIT_FOR_TESTS.take() {
@@ -3855,6 +3954,78 @@ fn open_storage(
     let audit: Arc<dyn AuditStore> = audit;
     let recorded = two_step(&audit, &leases);
     Ok((audit, leases, recorded, release, leadership))
+}
+
+crate::encryption::start::answers!(SqliteAudit);
+
+/// Give `audit`, the log just opened on the file `path` with `durability`, the server's keys,
+/// which are kept in a handle of their own on the same file; and hold the key to the store's
+/// ([`crate::encryption::service::Encryption::check_keys`]). Before anything of the log is
+/// searched, signed, exported or appended. `held` is kept until that handle is closed;
+/// `wal_checkpointed` says that the log checkpoints the file for every handle. Nothing without
+/// `[encryption]`.
+fn give_keys_to_sqlite(
+    encryption: &crate::encryption::of_server::OfServer,
+    audit: &Arc<SqliteAudit>,
+    (path, durability): (&Path, attenuo_audit::Durability),
+    held: Arc<dyn std::any::Any + Send + Sync>,
+    wal_checkpointed: bool,
+) -> anyhow::Result<()> {
+    let Some(keys) = encryption.keys() else {
+        return Ok(());
+    };
+    audit.secure_delete()?;
+    let rows = key_rows_handle(path, durability, held, wal_checkpointed)?;
+    let store = crate::encryption::of_server::KeyStore {
+        rows: Arc::new(rows),
+        log: Arc::downgrade(audit) as _,
+        header_only: audit.header_only_counts(),
+        epochs: crate::encryption::service::Epochs::one_node(),
+    };
+    encryption.give_keys(store, |keys| audit.set_record_sealing(keys))?;
+    keys.check_keys()
+}
+
+/// The handle a server keeps its key rows in, beside those of the log and the leases on the
+/// file `path`: see [`give_keys_to_sqlite`].
+fn key_rows_handle(
+    path: &Path,
+    durability: attenuo_audit::Durability,
+    held: Arc<dyn std::any::Any + Send + Sync>,
+    wal_checkpointed: bool,
+) -> anyhow::Result<SqliteLeaseStore> {
+    let rows = SqliteLeaseStore::open_for_key_rows(path, durability)
+        .context("opening the store's key rows")?
+        .hold_until_closed(held);
+    rows.secure_delete()?;
+    Ok(if wal_checkpointed {
+        rows.without_wal_autocheckpoint()?
+    } else {
+        rows
+    })
+}
+
+/// Hold the store to the start rules of `[encryption]` ([`crate::encryption::start`]).
+fn check_encryption(
+    encryption: &crate::encryption::of_server::OfServer,
+    store: &dyn crate::encryption::start::StoreAnswers,
+) -> anyhow::Result<()> {
+    #[cfg(test)]
+    if sealed_by_the_test() {
+        return Ok(());
+    }
+    encryption.check_store(store)
+}
+
+/// Tests: whether the next store of this thread gets keys from [`SHARE_FOR_TESTS`] or
+/// [`AUDIT_FOR_TESTS`], which stand for an accepted `[encryption]`.
+#[cfg(test)]
+fn sealed_by_the_test() -> bool {
+    let (share, see) = (SHARE_FOR_TESTS.take(), AUDIT_FOR_TESTS.take());
+    let sealed = share.is_some() || see.is_some();
+    SHARE_FOR_TESTS.set(share);
+    AUDIT_FOR_TESTS.set(see);
+    sealed
 }
 
 /// The SQLite lease store as the server shares it.
@@ -3907,6 +4078,7 @@ fn open_postgres(
     checkpoint_keys: &attenuo_audit::CheckpointKeys,
     at_start: Option<&TenancyAtStart>,
     rules: Option<&crate::tenancy::platform::StoreRules>,
+    encryption: &crate::encryption::of_server::OfServer,
 ) -> anyhow::Result<OpenedStores> {
     use attenuo_audit::postgres::privileges::{check_backend_pid, check_login, Login};
     use attenuo_audit::{ClusterStore, LeaderLease, PostgresAudit, PostgresLeaseStore};
@@ -3930,8 +4102,11 @@ fn open_postgres(
     let cluster = ClusterStore::open(pg, &fence, lease.node_id())
         .context("opening the Postgres cluster tables")?;
     // Opened before the first tick: a node that cannot open its stores never takes the lease.
-    let leases =
-        PostgresLeaseStore::open(pg, &fence).context("opening the Postgres lease store")?;
+    let leases = match encryption.keys() {
+        None => PostgresLeaseStore::open(pg, &fence),
+        Some(keys) => PostgresLeaseStore::open_sealed(pg, &fence, Arc::new(keys.clone())),
+    }
+    .context("opening the Postgres lease store")?;
     // A takeover compares `budget_meta` with the keys the stores that charge with them read
     // (this lease store and the audit log's units), not with the cluster store's own, read
     // before them: an import between the opens is seen either way.
@@ -3946,6 +4121,12 @@ fn open_postgres(
         .with_checkpointing(signer, cfg.checkpoint_every)
         .with_checkpoint_hook(count)
         .with_anchor_hook(ship_anchor);
+    if let Some(keys) = encryption.keys() {
+        audit = audit.with_value_sealing(Arc::new(keys.clone()));
+    }
+    // Before the first tick, so a node that may not serve this store never takes its lease; a
+    // node that would stand by is refused too.
+    check_encryption(encryption, &audit)?;
     // With tenancy on, the steps that decide whether a tenant has keys have a connection of
     // their own, which no tenant's load takes, the default tenant's neither.
     if at_start.is_some() {
@@ -3985,8 +4166,11 @@ fn open_postgres(
     }
     install_platform_at_start(&audit, enable.as_ref(), at_start)?;
     // The signer and the drain stay quiet while the node does not lead (ADR-0037 section 2).
-    audit.start();
     let audit = Arc::new(audit);
+    encryption.give_keys_to_postgres(&audit, pg, &fence)?;
+    encryption.ask_again(audit.clone());
+    encryption.watch_run_limits(vec![leases.run_limit_keys(), audit.run_limit_keys()])?;
+    audit.start();
     // The full rollback check, before the lease is first ticked: a database behind the
     // sink's newest checkpoint never gets a leader from this node (plan PR 8).
     let reference = match &cfg.sink {
@@ -4172,6 +4356,29 @@ mod tests {
         assert!(e.to_string().contains("[tenancy]"), "{e}");
         config.tenancy = Some(toml::from_str("enabled = false").unwrap());
         refuse_with_delegated_keys(&config).unwrap();
+    }
+
+    /// The handle of the key rows overwrites what it deletes, as those of the log and the
+    /// leases do (`store_tests/server_tests.rs`), and holds the file until it is closed.
+    #[test]
+    fn the_handle_of_the_key_rows_overwrites_what_it_deletes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.sqlite");
+        drop(SqliteLeaseStore::open(&path).unwrap());
+        for wal_checkpointed in [true, false] {
+            let held = Arc::new(());
+            let rows = key_rows_handle(
+                &path,
+                attenuo_audit::Durability::default(),
+                held.clone(),
+                wal_checkpointed,
+            )
+            .unwrap();
+            assert!(rows.secure_delete_is_on_for_tests().unwrap());
+            assert_eq!(Arc::strong_count(&held), 2);
+            drop(rows);
+            assert_eq!(Arc::strong_count(&held), 1);
+        }
     }
 
     /// A start that cannot count the tenants' replay markers fails, unless it does not lead

@@ -151,6 +151,88 @@ export function recordPill(record, big = false) {
 }
 
 /**
+ * What the `content` of an entry says, for an entry stored sealed (encrypted under a key the
+ * customer holds): the server opened it, or why it did not. An entry in the clear has none.
+ */
+const CONTENT = {
+  opened: 'This record is stored sealed. The server opened it with the log’s key to show it here. The entry hash covers the sealed form.',
+  key_unavailable: 'This record is stored sealed, and its key cannot be had right now. Try again when the key service answers.',
+  key_withdrawn: 'This record is stored sealed, and the key it is sealed under was withdrawn. It cannot be read until the key is given back.',
+  not_asked: 'This record is stored sealed, and the server did not ask for its key: one answer asks for a bounded number of keys. Load the page again, or open the entry.',
+  not_opened: 'This record is stored sealed and was not opened: it does not open under the log’s keys, or the key service refuses its key alone. Check the log on the Verify page, and the key at the key service.',
+};
+
+/**
+ * Whether `entry` is a denial that was written with its clear header only, because the keys could
+ * not be used then. It is not sealed, and its names are empty: the log holds nothing else of it.
+ */
+function notRecorded(entry) {
+  const r = entry.record;
+  return entry.content === undefined && r.sealed === undefined && r.decision === 'deny'
+    && r.reason === 'encryption_key_unavailable' && r.server === '' && r.tool === '';
+}
+
+/** Why the page has no more than the clear header of `entry`, or that it was opened. */
+function contentText(entry) {
+  if (notRecorded(entry)) return 'The encryption key could not be used when this call was denied, so the content of this record was not written.';
+  const known = Object.hasOwn(CONTENT, entry.content ?? '') ? CONTENT[entry.content] : null;
+  return known ?? 'This record is stored sealed, and the server did not open it.';
+}
+
+/**
+ * Whether `entry` holds its record, stored in the clear or opened. Of any other entry `record` is
+ * a clear header: names are tags in it, or empty, and most members are missing. Nothing may be
+ * concluded from what it lacks.
+ */
+export function holdsRecord(entry) {
+  if (notRecorded(entry)) return false;
+  if (entry.content !== undefined) return entry.content === 'opened';
+  return entry.record.sealed === undefined;
+}
+
+/** What to say of an entry that is sealed, or has its header only, as a paragraph; else null. */
+export function contentNote(entry) {
+  const held = holdsRecord(entry);
+  if (held && entry.content === undefined) return null;
+  return h('p', { class: held ? 'small muted' : 'callout warn', id: 'entry-content' }, contentText(entry),
+    held ? null : ' Below is only what the log keeps in the clear. The names, the policies, the arguments and the limits are missing here, not empty.');
+}
+
+/** Seqs as text: the first three, and how many more. */
+function seqs(entries) {
+  const some = entries.slice(0, 3).map((e) => e.seq).join(', ');
+  return entries.length > 3 ? `${some} and ${entries.length - 3} more` : some;
+}
+
+/** Above a list of entries: why some of them show no names, each reason once; else null. */
+export function notHeldNote(entries) {
+  const by = new Map();
+  for (const e of entries.filter((x) => !holdsRecord(x))) {
+    const why = contentText(e);
+    by.set(why, [...(by.get(why) ?? []), e]);
+  }
+  if (!by.size) return null;
+  return h('div', { class: 'callout warn entries-not-held' },
+    [...by].map(([why, some]) => h('p', { class: 'small' }, h('strong', null, `Seq ${seqs(some)}: `), why)));
+}
+
+/** In place of a value that is sealed and was not opened, or that `entry` was written without. */
+export function sealedValue(entry) {
+  const title = entry ? contentText(entry) : 'Sealed: this record was not opened';
+  return h('span', { class: 'muted', title }, entry && notRecorded(entry) ? 'not recorded' : 'sealed');
+}
+
+/**
+ * In place of the server and tool of a sealed entry that was not opened. An admin record can be a
+ * platform admin's access to a tenant or a prune, which only the opened record shows.
+ */
+export function sealedTool(entry) {
+  return entry.record.kind === 'admin'
+    ? [sealedValue(entry), ' ', h('span', { class: 'small muted' }, 'may be a platform access or a prune')]
+    : sealedValue(entry);
+}
+
+/**
  * Whether `record` is a platform admin's access to a tenant: the admin record the server
  * itself writes (`attenuo` / `platform.access`). A call an agent makes to a tool of that name
  * is a decision record, never this.
@@ -253,6 +335,7 @@ export const REASONS = {
   lease_revoked: 'A lease in the chain, or one of its ancestors, was revoked.',
   lease_expired: 'A lease in the chain had expired.',
   lease_unknown: 'A lease in the chain is not in the registry, so the call failed closed.',
+  chain_not_issued: 'The leases are live, but the chain is not the one this server issued for them.',
   lease_error: 'The lease registry could not be read, so the call failed closed.',
   audit_error: 'The decision could not be written to the audit log, so the call failed closed.',
   encryption_key_unavailable: 'The keys that the records of the audit log are sealed with could not be used, so the request was denied. What else it was denied for is not in the record.',

@@ -36,17 +36,39 @@ const MAX_ERRORS_CHARS: usize = 512;
 /// Why a setting of a Vault connection was refused. The text names the config section and the
 /// setting, never a token.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{0}")]
-pub struct VaultConfigError(String);
+#[error("{text}")]
+pub struct VaultConfigError {
+    text: String,
+    token_unread: bool,
+}
 
 impl VaultConfigError {
     pub(crate) fn new(text: String) -> Self {
-        Self(text)
+        Self {
+            text,
+            token_unread: false,
+        }
+    }
+
+    /// The token file could not be read, though it breaks no rule.
+    pub(crate) fn token_unread(text: String) -> Self {
+        Self {
+            text,
+            token_unread: true,
+        }
+    }
+
+    /// Whether the token file is only missing, or the system could not read it now: what a
+    /// Vault agent that has not written it yet leaves. The same settings may open later. False
+    /// for a setting that is wrong, and for a token file that breaks a rule or holds no token,
+    /// which stay so until an operator changes them.
+    pub fn is_token_unread(&self) -> bool {
+        self.token_unread
     }
 }
 
 fn refuse(text: String) -> Result<(), VaultConfigError> {
-    Err(VaultConfigError(text))
+    Err(VaultConfigError::new(text))
 }
 
 /// Check the `address` of config section `at` (`[issuer.vault]`): an `https://` URL with a host
@@ -59,7 +81,7 @@ fn refuse(text: String) -> Result<(), VaultConfigError> {
 /// A [`VaultConfigError`] that names the section.
 pub fn check_address(at: &str, carries: &str, address: &str) -> Result<(), VaultConfigError> {
     let url = reqwest::Url::parse(address)
-        .map_err(|e| VaultConfigError(format!("{at} address is not a URL: {e}")))?;
+        .map_err(|e| VaultConfigError::new(format!("{at} address is not a URL: {e}")))?;
     if !matches!(url.scheme(), "https" | "http") || url.host_str().is_none_or(str::is_empty) {
         return refuse(format!("{at} address must be an https:// URL with a host"));
     }
@@ -161,7 +183,7 @@ pub fn check_token(at: &str, raw: &str) -> Result<Zeroizing<String>, VaultConfig
         || token.len() > MAX_TOKEN_BYTES
         || !token.bytes().all(|b| b.is_ascii_graphic())
     {
-        return Err(VaultConfigError(format!(
+        return Err(VaultConfigError::new(format!(
             "{at}: the Vault token must be 1 to {MAX_TOKEN_BYTES} bytes of printable ASCII \
              with no space (one trailing newline is dropped)"
         )));
@@ -597,16 +619,16 @@ impl VaultClient {
                 });
         }
         let client = builder.build().map_err(|e| {
-            VaultConfigError(format!(
+            VaultConfigError::new(format!(
                 "{at}: the HTTP client cannot be built ({})",
                 error_chain(&e)
             ))
         })?;
         let url = |segments: &[&str]| {
             let mut url = reqwest::Url::parse(c.address)
-                .map_err(|e| VaultConfigError(format!("{at} address: {e}")))?;
+                .map_err(|e| VaultConfigError::new(format!("{at} address: {e}")))?;
             url.path_segments_mut()
-                .map_err(|()| VaultConfigError(format!("{at} address cannot hold a path")))?
+                .map_err(|()| VaultConfigError::new(format!("{at} address cannot hold a path")))?
                 .pop_if_empty()
                 .push("v1")
                 .extend(segments)
@@ -619,7 +641,7 @@ impl VaultClient {
             .namespace
             .map(|ns| {
                 HeaderValue::from_str(ns).map_err(|e| {
-                    VaultConfigError(format!("{at} namespace is not a header value: {e}"))
+                    VaultConfigError::new(format!("{at} namespace is not a header value: {e}"))
                 })
             })
             .transpose()?;

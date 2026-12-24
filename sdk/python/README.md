@@ -117,11 +117,11 @@ print(ev.decision, ev.reason, ev.policy_ids)  # no lease check, no audit record
 
 | Call | Route | Returns |
 | --- | --- | --- |
-| `audit_query(filter=None, *, order="asc", from_seq=None, to_seq=None, cursor=None, limit=100)` | `GET /admin/audit` | `AuditPage(entries, next_cursor, head)` |
+| `audit_query(filter=None, *, order="asc", from_seq=None, to_seq=None, cursor=None, limit=100)` | `GET /admin/audit` | `AuditPage(entries, next_cursor, head, not_asked_cursor)` |
 | `audit_iter(filter=None, *, order="asc", from_seq=None, to_seq=None, limit=1000)` | `GET /admin/audit`, repeated | iterator of `AuditEntry`, following `next_cursor` until null |
-| `audit_entry(seq)`, `audit_record(record_id)` | `GET /admin/audit/entries/{seq}`, `/admin/audit/records/{id}` | `AuditEntryDetail(entry, lease_states, covered_by_checkpoint, policy_reloaded_after)` |
+| `audit_entry(seq)`, `audit_record(record_id)` | `GET /admin/audit/entries/{seq}`, `/admin/audit/records/{id}` | `AuditEntryDetail(entry, lease_states, covered_by_checkpoint, policy_reloaded_after, policy_reload_known)` |
 | `audit_checkpoints(cursor=None, limit=None)`, `audit_checkpoints_iter(limit=None)` | `GET /admin/audit/checkpoints` | `CheckpointPage(checkpoints, next_cursor)`; the iterator yields every checkpoint, newest first |
-| `lease_tree(lease_id, max_nodes=None)` | `GET /admin/leases/{id}/tree` | `LeaseTree(root, ancestors, nodes, would_revoke, truncated, user_windows)`; `user_windows` is the run user's `LeaseUserWindows` (`None` for a run issued before the server kept issuers) |
+| `lease_tree(lease_id, max_nodes=None)` | `GET /admin/leases/{id}/tree` | `LeaseTree(root, ancestors, nodes, would_revoke, truncated, user_windows, keys_unavailable, agents_unopened)`; `user_windows` is the run user's `LeaseUserWindows` (`None` for a run issued before the server kept issuers) |
 | `whoami()` | `GET /admin/whoami` | `AdminIdentity(name, role)`: the operator the admin token belongs to (`admin` for the server's `[admin] token`) and its role |
 | `policies()` | `GET /admin/policies` | `PolicySet(path, sha256, loaded_at, policy_ids, warnings, policies)` |
 | `policy_check()` | `GET /admin/policies/check` | `PolicyCheck(ok, issues, differs_from_loaded, ...)` |
@@ -132,6 +132,8 @@ print(ev.decision, ev.reason, ev.policy_ids)  # no lease check, no audit record
 | `grant_approval(approval_id)`, `decline_approval(approval_id)` | `POST /admin/approvals/{id}` | `Approval` after the decision (`by = \"operator\"`); `ApiError` 409 when it is no longer pending |
 
 `AuditFilter` fields are exact matches combined with AND: `kind` (one or a list), `decision`, `reason`, `subject`, `agent`, `lease`, `server`, `tool`, `chain_id`, and `since` / `until` (RFC 3339 strings or timezone-aware datetimes). Errors map as everywhere else: a 404 for an unknown seq, record or lease is an `ApiError` with `status == 404`, a bad filter is a 400 `invalid_request`, a bad cursor a 400 `invalid_cursor`. `AsyncAdminClient` has the same methods; the `*_iter` methods are async iterators there.
+
+A server can keep audit records sealed, under a key the customer holds. No released server does yet. `AuditEntry.content` says what `record` of a sealed entry is: `opened`, or why the server did not open it (`key_unavailable`, `key_withdrawn`, `not_opened`, or `not_asked` in a page of the list, which asks for a bounded number of keys; `AuditPage.not_asked_cursor` then starts a page at the first of them). An entry that was not opened has `holds_record` false. Its `record` is only what the log keeps in the clear, with tags in place of names, so `tool` and `server` are `None`, and so is `dpop_bound`, which is not known. Do not read a member that is missing as "no". `AuditEntryDetail.policy_reload_known` is false when the server could not look for a policy reload: `policy_reloaded_after` is then `None` although there may have been one. `LeaseTree.keys_unavailable` is true when a key cannot be used now, so an `agent`, a `budget` or the `user_windows` may be `None` although there is a value. `agents_unopened` lists the leases whose `agent` cannot be read, each an `UnopenedAgent(lease_id, unopened)` that says why.
 
 Every list pages with an opaque cursor ([Paging](https://github.com/attenuo-dev/attenuo/blob/main/docs/reference/http-api.md#paging)): pass a page's `next_cursor` back as `cursor` with the same filters, or use the `*_iter` methods, which do that and raise `AttenuoError` if the server ever repeats a cursor. `audit(from_seq, limit, *, cursor=None)` returns `(entries, next_cursor)`. A `limit` above the route's maximum is the server's 400, not clamped.
 
@@ -550,7 +552,7 @@ All SDK errors derive from `AttenuoError`, transport failures included.
 | `RefreshError` (`.reason`) | A `TokenRefresher` gave up: `lease_revoked`, `lease_lost`, `token_expired`, `refused`, `key_mismatch`. |
 | `VerificationError` | `inspect(verify=True)` failed: the one error for every token it refuses. |
 
-**`Unauthorized.reason`** is the server's stable code, the same for `call_tool` and the REST routes: `missing_token`, `invalid_token`, `token_expired`, `dpop_required`, `invalid_dpop_proof`, `use_dpop_nonce` (the clients already retry this one once with the server's nonce), and from the proxy also `lease_revoked`, `lease_expired` and `lease_unknown`. A lease refusal of a request the proxy decides nothing for (`initialize`, `tools/list`, ...) is recorded in the audit log, and `decision_id` names the record. `error` keeps its old value: `"unauthorized"` for every proxy 401, and the REST body's `error` (`unauthorized`, `dpop_required`, ...) otherwise.
+**`Unauthorized.reason`** is the server's stable code, the same for `call_tool` and the REST routes: `missing_token`, `invalid_token`, `token_expired`, `dpop_required`, `invalid_dpop_proof`, `use_dpop_nonce` (the clients already retry this one once with the server's nonce), and from the proxy also `lease_revoked`, `lease_expired`, `lease_unknown` and `chain_not_issued` (the lease is live, for another chain). A lease refusal of a request the proxy decides nothing for (`initialize`, `tools/list`, ...) is recorded in the audit log, and `decision_id` names the record. `error` keeps its old value: `"unauthorized"` for every proxy 401, and the REST body's `error` (`unauthorized`, `dpop_required`, ...) otherwise.
 
 ```python
 from attenuo import Denied, TransportError, Unauthorized
@@ -558,8 +560,8 @@ from attenuo import Denied, TransportError, Unauthorized
 try:
     ob.call_tool(token, "github", "read_file", {"repo": "alice/docs"})
 except Unauthorized as e:
-    if e.reason in ("lease_revoked", "lease_unknown"):
-        stop(e.decision_id)  # the run was revoked: do not retry
+    if e.reason in ("lease_revoked", "lease_unknown", "chain_not_issued"):
+        stop(e.decision_id)  # this token will not work again: do not retry
     elif e.reason == "lease_expired":
         ob.renew(token)  # the lease stopped renewing: renew once, then retry once
     else:
@@ -885,6 +887,7 @@ Every public name of `attenuo` (its `__all__`), one line each, with the section 
 | `LeaseStatus`                                             | The answer of `lease_status`: `active`, `parent`, `expires_at`, `revoked_at`, `revoke_reason`.                                                                                                                                                                                                                                         | [What is in it](#what-is-in-it)                                         |
 | `LeaseTree`                                               | The answer of `lease_tree`: what a revoke of the lease would reach.                                                                                                                                                                                                                                                                    | [Admin](#admin-querying-the-audit-log-lease-trees-policies)             |
 | `LeaseNode`                                               | One lease of a `LeaseTree`, in its `nodes` and `ancestors`.                                                                                                                                                                                                                                                                            | [Admin](#admin-querying-the-audit-log-lease-trees-policies)             |
+| `UnopenedAgent`                                           | A lease of a `LeaseTree` whose `agent` cannot be read, in `agents_unopened`, and why.                                                                                                                                                                                                                                                  | [Admin](#admin-querying-the-audit-log-lease-trees-policies)             |
 | `LeaseUserWindows`                                        | The `user_windows` of a `LeaseTree`.                                                                                                                                                                                                                                                                                                   | [Admin](#admin-querying-the-audit-log-lease-trees-policies)             |
 | `LeaseUserWindow`                                         | One per-user window in `LeaseUserWindows.windows`: what every run of the user was allowed in this hour or day.                                                                                                                                                                                                                         | [Admin](#admin-querying-the-audit-log-lease-trees-policies)             |
 | `BudgetRefund`                                            | The answer of `refund_budget`.                                                                                                                                                                                                                                                                                                         | [Refunding](#admin-refunding-a-budget-charge)                           |

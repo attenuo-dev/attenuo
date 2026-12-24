@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use attenuo_core::fingerprint::Fingerprint;
 use attenuo_core::limits::MAX_LIMIT;
-use attenuo_core::{Charge, LeaseId, LimitKind, TenantId, WindowCharge};
+use attenuo_core::{Charge, DelegationChain, LeaseId, LimitKind, TenantId, WindowCharge};
 use time::OffsetDateTime;
 
 use crate::approval::{
@@ -46,6 +46,35 @@ pub struct LeaseStatus {
     pub expired: Vec<LeaseId>,
     /// The leases the store has no row for, which count as inactive.
     pub unknown: Vec<LeaseId>,
+    /// What [`LeaseRegistry::bind`] recorded for each lease asked about, in the order they were
+    /// asked in: the digest of the chain the lease was issued for, or `None` for a lease with
+    /// none and for an unknown one. Read with the state above, from one snapshot of the store.
+    /// Compared with a chain by [`first_hop_not_issued`](Self::first_hop_not_issued); `active`
+    /// says nothing about it.
+    pub bindings: Vec<Option<String>>,
+}
+
+impl LeaseStatus {
+    /// The first hop of `chain` whose lease was not issued for the chain up to that hop, or
+    /// `None` when `chain` is the chain its leases were issued for. `self` is what
+    /// [`LeaseRegistry::check_all`] answered for `chain.leases()`.
+    ///
+    /// A hop holds when the binding of its lease equals the digest of the chain up to it
+    /// ([`DelegationChain::prefix_digests`]). A lease with no binding does not hold, and
+    /// neither does a hop this status has no answer for (a status of other leases, or of a
+    /// store that fills in no bindings): the check fails closed.
+    ///
+    /// Every lease a token was handed out for has a binding, since the first release (0.1.0):
+    /// the server records it before it answers with the token, a renewal leaves it as it is, a
+    /// store or tenant import copies it, and it is deleted only with its lease.
+    pub fn first_hop_not_issued(&self, chain: &DelegationChain) -> Option<usize> {
+        chain
+            .prefix_digests()
+            .iter()
+            .enumerate()
+            .find(|(i, issued)| self.bindings.get(*i).and_then(Option::as_ref) != Some(issued))
+            .map(|(i, _)| i)
+    }
 }
 
 /// Which leases a selector revocation names (`POST /admin/leases/revoke`).
@@ -948,24 +977,30 @@ pub(crate) fn revoked_ancestor(
     Ok(None)
 }
 
-/// Fold per-lease lookups into a [`LeaseStatus`].
+/// Fold per-lease lookups (the row and the binding of a lease, both read in one snapshot) into
+/// a [`LeaseStatus`].
 pub(crate) fn classify(
     leases: &[&LeaseId],
     now: OffsetDateTime,
-    mut lookup: impl FnMut(&LeaseId) -> Result<Option<LeaseRow>, AuditError>,
-) -> Result<LeaseStatus, AuditError> {
+    mut lookup: impl FnMut(&LeaseId) -> Option<(LeaseRow, Option<String>)>,
+) -> LeaseStatus {
     let mut status = LeaseStatus::default();
     for &lease in leases {
-        match lookup(lease)? {
-            None => status.unknown.push(lease.clone()),
-            Some(row) if row.revoked_at.is_some() => status.revoked.push(lease.clone()),
-            Some(row) if row.expires_at <= now => status.expired.push(lease.clone()),
-            Some(_) => {}
+        let Some((row, binding)) = lookup(lease) else {
+            status.unknown.push(lease.clone());
+            status.bindings.push(None);
+            continue;
+        };
+        status.bindings.push(binding);
+        if row.revoked_at.is_some() {
+            status.revoked.push(lease.clone());
+        } else if row.expires_at <= now {
+            status.expired.push(lease.clone());
         }
     }
     status.active =
         status.revoked.is_empty() && status.expired.is_empty() && status.unknown.is_empty();
-    Ok(status)
+    status
 }
 
 /// In-memory lease store: one part per tenant, made on first use. Every method of
@@ -1793,8 +1828,14 @@ impl LeaseRegistry for MemoryTenant {
         leases: &[&LeaseId],
         now: OffsetDateTime,
     ) -> Result<LeaseStatus, AuditError> {
+        // Both under the rows lock, in the store's lock order: a lease is written and deleted
+        // under it with its binding.
         let rows = self.rows.lock()?;
-        classify(leases, now, |id| Ok(rows.get(id).cloned()))
+        let bindings = self.bindings.lock()?;
+        Ok(classify(leases, now, |id| {
+            let row = rows.get(id)?.clone();
+            Some((row, bindings.get(id).cloned()))
+        }))
     }
 }
 

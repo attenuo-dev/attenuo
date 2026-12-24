@@ -3162,23 +3162,34 @@ fn the_tenant_filter_keeps_each_hot_statement_on_its_index() {
     // A list of ids, however long (`parents` reads 200 at a time, `rows_in` 64): by the key
     // of `id`. An index that starts with the tenant and holds every lease would take a long
     // list (64 ids or more); those of schema 16 are partial, so none can.
-    for (outer, sizes) in [
-        (
-            "SELECT id, parent FROM leases WHERE tenant = ?1 AND id IN (",
-            &[1_usize, 64, 200][..],
-        ),
-        (
-            "SELECT id, parent, expires_at, revoked_at, revoke_reason FROM leases \
-             WHERE tenant = ?1 AND id IN (",
-            &[1, 64][..],
-        ),
-    ] {
+    for (outer, sizes) in [(
+        "SELECT id, parent FROM leases WHERE tenant = ?1 AND id IN (",
+        &[1_usize, 64, 200][..],
+    )] {
         assert!(source.contains(outer), "not in the store's source: {outer}");
         for &n in sizes {
             let sql = format!("{outer}{})", vec!["?"; n].join(","));
             let got = store.with_connection(|c| Ok(plan_of(c, &sql))).unwrap();
             assert_eq!(got, [by_id], "{outer} {n} ids");
         }
+    }
+    // The lease check of every request reads each lease with its binding: both by their key.
+    let check = "SELECT l.id, l.parent, l.expires_at, l.revoked_at, l.revoke_reason, \
+                 b.binding FROM leases l LEFT JOIN lease_bindings b \
+                 ON b.id = l.id AND b.tenant = l.tenant \
+                 WHERE l.tenant = ?1 AND l.id IN (";
+    assert!(source.contains(check), "not in the store's source: {check}");
+    for n in [1_usize, 64] {
+        let sql = format!("{check}{})", vec!["?"; n].join(","));
+        let got = store.with_connection(|c| Ok(plan_of(c, &sql))).unwrap();
+        assert_eq!(
+            got,
+            [
+                "SEARCH l USING INDEX sqlite_autoindex_leases_1 (id=?)",
+                "SEARCH b USING INDEX sqlite_autoindex_lease_bindings_1 (id=?) LEFT-JOIN"
+            ],
+            "{n} ids"
+        );
     }
     // The admin's page of pending approvals reads the tenant's pending rows (the partial
     // index of schema 16) and sorts them, rather than every approval of the store.
@@ -3211,4 +3222,28 @@ fn the_tenant_filter_keeps_each_hot_statement_on_its_index() {
                 .any(|l| l.contains("SCAN leases") || l.contains("SCAN l ")),
         "{got:?}"
     );
+}
+
+/// Each store of a server can have what it deletes overwritten: a connection's own setting.
+#[test]
+fn a_store_overwrites_what_it_deletes_once_told_to() {
+    let setting = |conn: &Connection| -> i64 {
+        conn.pragma_query_value(None, "secure_delete", |r| r.get(0))
+            .unwrap()
+    };
+    let off = |conn: &Connection| {
+        conn.pragma_update_and_check(None, "secure_delete", "OFF", |_| Ok(()))
+            .unwrap();
+        assert_eq!(setting(conn), 0);
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.sqlite");
+    let log = SqliteAudit::open(&path).unwrap();
+    let store = SqliteLeaseStore::open(&path).unwrap();
+    off(&log.inner.conn.lock().unwrap());
+    off(&store.conn.lock().unwrap());
+    log.secure_delete().unwrap();
+    store.secure_delete().unwrap();
+    assert_eq!(setting(&log.inner.conn.lock().unwrap()), 1);
+    assert_eq!(setting(&store.conn.lock().unwrap()), 1);
 }

@@ -22,7 +22,7 @@ use tower::ServiceExt as _;
 use crate::config::{AdminOperator, Config, ReuseName, TenancySection};
 use crate::operators::AdminRole;
 use crate::state::AppState;
-use crate::tenancy::names::hooks;
+use crate::tenancy::names::{hooks, Dir, Guard, PlatformRecords, Writes};
 
 /// A bearer made at run time for `who`.
 fn secret(who: &str) -> String {
@@ -454,8 +454,8 @@ async fn a_busy_store_is_asked_again_for_the_tenant_names() {
     let audit = &**s.state.unscoped_audit();
     crate::tenancy::names::hooks::start(audit);
     s.reload().await;
-    // The names, the last act of acme's and of beta's, and the counts of beta's.
-    assert_eq!(crate::tenancy::names::hooks::end(audit), 4);
+    // The names, the records of both names, the last act of each, and the counts of beta's.
+    assert_eq!(crate::tenancy::names::hooks::end(audit), 5);
     assert!(s.serves("acme") && !s.serves("beta"));
     let why = s.last_error("beta").expect("beta is refused");
     assert!(why.contains("tenant_name_retired"), "{why}");
@@ -1879,13 +1879,18 @@ async fn a_retire_not_found_with_no_commit_after_it_is_not_taken_as_served() {
 /// The row of `acme`'s name is gone from the file of `f`, as someone who can write the file
 /// takes it away: with the table's guards off, and on again after it.
 fn forget(f: &Fixture) {
+    let gone = "DELETE FROM tenant_names WHERE tenant = 'acme'";
+    assert_eq!(past_the_guards(f, "tenant_names", gone), 1);
+}
+
+/// The rows `change` changes in `table` of the file of `f`, with the table's guards off, and on
+/// again after it.
+fn past_the_guards(f: &Fixture, table: &str, change: &str) -> usize {
     let db = rusqlite::Connection::open(&f.config.audit.sqlite_path).unwrap();
     let guards: Vec<String> = db
-        .prepare(
-            "SELECT name FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'tenant_names'",
-        )
+        .prepare("SELECT name FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = ?1")
         .unwrap()
-        .query_map([], |r| r.get(0))
+        .query_map([table], |r| r.get(0))
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
@@ -1897,10 +1902,86 @@ fn forget(f: &Fixture) {
     for g in &guards {
         db.execute_batch(&format!("DROP TRIGGER \"{g}\"")).unwrap();
     }
-    let gone = "DELETE FROM tenant_names WHERE tenant = 'acme'";
-    assert_eq!(db.execute(gone, []).unwrap(), 1);
+    let changed = db.execute(change, []).unwrap();
     for sql in back {
         db.execute_batch(&sql).unwrap();
+    }
+    changed
+}
+
+/// The records of many names are read together, a page of them at a time. One that does not read
+/// refuses the start, which says whose it is, on the first page and past it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_that_does_not_read_is_told_with_its_tenant() {
+    for name in ["beta", "gamma"] {
+        let f = Fixture::new();
+        for name in ["acme", "beta", "gamma"] {
+            f.tenant(name, false);
+        }
+        let s = f.start();
+        assert_eq!(s.retire(name).await.0, StatusCode::OK);
+        drop(s);
+        let change = format!(
+            "UPDATE tenant_audit SET record_json = 'x' WHERE tool = 'tenant.retired' \
+             AND tenant = '{name}'"
+        );
+        assert_eq!(past_the_guards(&f, "tenant_audit", &change), 1);
+        let Err(e) = f.try_start() else {
+            panic!("the server started");
+        };
+        let e = format!("{e:#}");
+        let whose = format!("the records of tenant `{name}` cannot be read");
+        assert!(e.contains(&whose), "{e}");
+    }
+}
+
+/// A store that gives no read is an error of no tenant: not when the records of all are read, and
+/// not when the store goes away while the chain with a bad record is looked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_store_that_does_not_read_is_told_with_no_tenant() {
+    let f = Fixture::new();
+    for name in ["acme", "beta"] {
+        f.tenant(name, false);
+    }
+    let s = f.start();
+    let audit = &**s.state.unscoped_audit();
+    let guard = Guard {
+        audit,
+        records: PlatformRecords::Platform,
+        writes: Writes::Sqlite,
+        reuse: &[],
+        now: time::OffsetDateTime::now_utc(),
+        keys_of: &|_| Err("no keys".into()),
+        reuse_records: None,
+    };
+    let dirs = ["acme", "beta"].map(|name| Dir { name, spec: None });
+    // What the guard says when it gets `good` more reads.
+    let fails = |good: usize| {
+        hooks::break_reads_after(audit, good);
+        let why = guard.run(&dirs).unwrap_err();
+        hooks::mend(audit);
+        why
+    };
+    let of_all = "the records of the tenants cannot be read";
+    // Gone at each read: that of the page's records, and each name's in the platform's records.
+    for good in 1..=1 + dirs.len() {
+        let why = fails(good);
+        assert!(why.contains(of_all), "{good}: {why}");
+        assert!(why.contains("a broken store"), "{good}: {why}");
+    }
+    assert_eq!(s.retire("beta").await.0, StatusCode::OK);
+    let change = "UPDATE tenant_audit SET record_json = 'x' WHERE tool = 'tenant.retired' \
+                  AND tenant = 'beta'";
+    assert_eq!(past_the_guards(&f, "tenant_audit", change), 1);
+    // The records of both together, and then those of acme alone or of none.
+    for (good, told) in [
+        (2, of_all),
+        (3, of_all),
+        (4, "the records of tenant `beta`"),
+    ] {
+        let why = fails(good);
+        assert!(why.contains(told), "{good}: {why}");
+        assert!(!why.contains("a broken store"), "{good}: {why}");
     }
 }
 

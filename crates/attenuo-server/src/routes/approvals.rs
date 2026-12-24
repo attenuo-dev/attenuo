@@ -581,8 +581,9 @@ pub async fn user_decide(
 /// 401 `unauthorized` when no bearer token is sent or a delegation token does not verify
 /// (`invalid_token` or `token_expired`), or when an ID token does not verify; 401 with a DPoP code
 /// when a bound delegation token comes without a valid proof; 403 `wrong_user` for another user's
-/// ID token; 404 `not_found` for an unknown approval and for a delegation token of another run or
-/// with a dead lease; 500 `server_error` when the store fails.
+/// ID token; 404 `not_found` for an unknown approval and for a delegation token of another run,
+/// with a dead lease, or whose chain is not the one its leases were issued for; 500 `server_error`
+/// when the store fails.
 pub async fn user_get(
     State(state): State<Arc<AppState>>,
     tenant: TenantCtx,
@@ -647,6 +648,8 @@ pub async fn user_get(
                                 .quarantine()
                                 .lease_refusal(&chain.leases(), now)
                                 .is_none()
+                            // Nor does a chain its leases were not issued for speak for one.
+                            && crate::authz::issued_here(held.id(), &st, &chain)
                     })
             })
             .await?;
@@ -1050,6 +1053,8 @@ mod tests {
             lease,
         )
         .unwrap();
+        let store = &state.tenants().default_tenant().stores.leases;
+        let chain = crate::authz::bind_hops(&**store, chain);
         let call = ToolCall::new("github", "delete_repo", json!({"repo": "x"}));
         (dir, state, chain, call)
     }

@@ -724,7 +724,7 @@ enum Refusal {
     KeysUnavailable,
     /// The session store failed.
     Store,
-    /// A step-up's ID token has no `auth_time`.
+    /// A step-up's ID token has no `auth_time`, or one that is not a number.
     StepUpAuthTimeMissing,
     /// A step-up's ID token has an `auth_time` from before the step-up started, or ahead of
     /// the server's clock.
@@ -856,8 +856,8 @@ impl Refusal {
             Refusal::StepUpAuthTimeMissing => ApiError::new(
                 StatusCode::BAD_REQUEST,
                 "console_step_up_auth_time_missing",
-                "the identity provider sent no auth_time, so the console cannot tell how \
-                 recent the sign-in is; this action is not available to console sessions with \
+                "the identity provider sent no auth_time that is a number, so the console \
+                 cannot tell how recent the sign-in is; this action is not available to console sessions with \
                  this provider: use the CLI with an admin token",
             ),
             Refusal::StepUpNotFresh => ApiError::new(
@@ -1668,7 +1668,13 @@ async fn finish_verified(
     if let Some(session) = step_up {
         return finish_step_up(ctx, session, pending, verified, operator.clone()).await;
     }
-    let auth_time = crate::idp::numeric_date(claims, "auth_time");
+    // Absent, the session has none and no step-up action; present, it must be a number.
+    let auth_time = match crate::idp::optional_numeric_date(claims, "auth_time") {
+        Ok(t) => t,
+        Err(crate::idp::NotANumericDate) => {
+            return Err(refuse(Refusal::IdTokenInvalid("auth_time_invalid")).await);
+        }
+    };
     let now_s = now.unix_timestamp();
     // Not ahead of the clock by more than the leeway, as at a step-up: the step-up gate would
     // otherwise read a sign-in from a clock ahead as recent for longer.

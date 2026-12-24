@@ -48,8 +48,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use attenuo_audit::{
-    AuditError, AuditStore, EntryFilter, NameCounts, NameState, Order, TOOL_TENANT_NAME_REUSED,
-    TOOL_TENANT_RETIRED,
+    AuditError, AuditStore, NameCounts, NameState, TOOL_TENANT_NAME_REUSED, TOOL_TENANT_RETIRED,
 };
 use attenuo_core::{Decision, RecordKind, TenantId};
 use axum::extract::State;
@@ -297,6 +296,12 @@ enum LastAct {
     Reused(String),
 }
 
+/// Records of one tool in a tenant's chain, newest first.
+type ActsOfTool = (&'static str, Vec<attenuo_audit::AuditEntry>);
+/// The names whose last acts are read at once: one read asked again when the store is busy, and
+/// the records held in memory together, are of no more.
+const NAMES_AT_ONCE: usize = if cfg!(test) { 2 } else { 256 };
+
 impl Guard<'_> {
     /// Run the rule over `dirs` (every directory found, loaded or refused). Reads the names,
     /// and each found name's last act; writes what [`Writes`] allows.
@@ -331,20 +336,15 @@ impl Guard<'_> {
             ..Verdict::default()
         };
         let mut new = Vec::new();
+        let lasts = self.last_acts(dirs)?;
         for dir in dirs {
             let Ok(id) = TenantId::parse(dir.name) else {
                 continue;
             };
-            // A Postgres node that does not lead cannot read the chains, and needs no last
-            // act: there a retire commits its record and its row together, and the server
-            // never writes a reuse, so a row never disagrees with what the server wrote. The
-            // row alone decides; the leader's reload reads the records again.
-            let last = if self.writes == Writes::None {
-                LastAct::None
-            } else {
-                self.read(|| self.last_act(&id)).map_err(|e| {
-                    format!("the records of tenant `{}` cannot be read: {e}", dir.name)
-                })?
+            let last = match lasts.get(&id) {
+                Some(last) => last.clone(),
+                None if self.writes == Writes::None => LastAct::None,
+                None => return Err(format!("the records of tenant `{id}` were not read")),
             };
             let Some(row) = rows.get(dir.name) else {
                 if let LastAct::Retired(record) = last {
@@ -447,9 +447,51 @@ impl Guard<'_> {
         }
     }
 
-    /// [`last_act_in`] the guard's store.
-    fn last_act(&self, tenant: &TenantId) -> Result<LastAct, AuditError> {
-        last_act_in(self.audit, self.records, tenant)
+    /// The last act of the name of each of `dirs`, read for [`NAMES_AT_ONCE`] of them at once.
+    /// None is told on a Postgres node that does not lead: it cannot read the chains, and needs
+    /// no last act. There a retire commits its record and its row together, and the server never
+    /// writes a reuse, so a row never disagrees with what the server wrote. The row alone
+    /// decides; the leader's reload reads the records again.
+    fn last_acts(&self, dirs: &[Dir<'_>]) -> Result<BTreeMap<TenantId, LastAct>, String> {
+        let mut lasts = BTreeMap::new();
+        if self.writes == Writes::None {
+            return Ok(lasts);
+        }
+        let ids: Vec<TenantId> = (dirs.iter())
+            .filter_map(|d| TenantId::parse(d.name).ok())
+            .collect();
+        for ids in ids.chunks(NAMES_AT_ONCE) {
+            let acts = self
+                .read(|| acts_in(self.audit, ids))
+                .map_err(|e| self.unread(ids, &e))?;
+            for (id, acts) in ids.iter().zip(&acts) {
+                let last = self
+                    .read(|| last_of(self.audit, self.records, acts))
+                    .map_err(|e| match of_the_store(&e) {
+                        true => unread_of_all(&e),
+                        false => format!(
+                            "the platform's records of the name of tenant `{id}` cannot be read: \
+                             {e}"
+                        ),
+                    })?;
+                lasts.insert(id.clone(), last);
+            }
+        }
+        Ok(lasts)
+    }
+
+    /// What is said when the records of `tenants` cannot be read together: whose do not read, and
+    /// why, found by a read of one chain after another. An error of the store ([`of_the_store`])
+    /// is that of no tenant and ends the search.
+    fn unread(&self, tenants: &[TenantId], e: &AuditError) -> String {
+        for t in tenants.iter().take_while(|_| !of_the_store(e)) {
+            match self.read(|| acts_in(self.audit, std::slice::from_ref(t))) {
+                Ok(_) => {}
+                Err(own) if of_the_store(&own) => break,
+                Err(own) => return format!("the records of tenant `{t}` cannot be read: {own}"),
+            }
+        }
+        unread_of_all(e)
     }
 
     /// [`put_retired`] in the guard's store.
@@ -641,28 +683,69 @@ impl Guard<'_> {
     }
 }
 
+/// What is said when the records of the names cannot be read for `e`, which is of no one tenant.
+fn unread_of_all(e: &AuditError) -> String {
+    format!("the records of the tenants cannot be read: {e}")
+}
+
+/// Whether `e` is of the whole store, which is busy, gone or led by another node, and not of the
+/// records that were asked for. A column that the database itself cannot give back in its type
+/// is an error of the database, and counts as one of the store.
+fn of_the_store(e: &AuditError) -> bool {
+    matches!(
+        e,
+        AuditError::Database(_)
+            | AuditError::Storage(_)
+            | AuditError::Poisoned
+            | AuditError::NotLeader { .. }
+            | AuditError::LeaderFenced { .. }
+            | AuditError::Overloaded(_)
+    )
+}
+
 /// The last act of `tenant`'s name in `audit` ([module docs](self)).
 fn last_act_in(
     audit: &dyn AuditStore,
     records: PlatformRecords,
     tenant: &TenantId,
 ) -> Result<LastAct, AuditError> {
-    let mut best: Option<(u64, LastAct)> = None;
+    let acts = acts_in(audit, std::slice::from_ref(tenant))?;
+    last_of(audit, records, acts.first().map_or(&[], Vec::as_slice))
+}
+
+/// The newest records in the chain of each of `tenants`, in their order, that retired its name
+/// or served it again, newest first of each kind.
+fn acts_in(
+    audit: &dyn AuditStore,
+    tenants: &[TenantId],
+) -> Result<Vec<Vec<ActsOfTool>>, AuditError> {
+    let mut acts = vec![Vec::new(); tenants.len()];
     for tool in [TOOL_TENANT_RETIRED, TOOL_TENANT_NAME_REUSED] {
-        let filter = EntryFilter {
-            kinds: vec![RecordKind::Admin],
-            decision: Some(Decision::Allow),
-            tool: Some(tool.to_owned()),
-            ..EntryFilter::default()
-        };
-        let hi = u64::try_from(i64::MAX).unwrap_or(u64::MAX);
-        let found =
-            audit.chain_entries_matching(tenant, 1, hi, &filter, Order::Descending, LAST_ACTS)?;
+        let found = audit.chains_newest_admin(tenants, tool, LAST_ACTS)?;
+        if found.len() != tenants.len() {
+            let less = "the store did not answer for each tenant";
+            return Err(AuditError::Storage(less.into()));
+        }
+        for (of, entries) in acts.iter_mut().zip(found) {
+            of.push((tool, entries));
+        }
+    }
+    Ok(acts)
+}
+
+/// The last act of a tenant's name, of the records `acts` of its chain ([`acts_in`]).
+fn last_of(
+    audit: &dyn AuditStore,
+    records: PlatformRecords,
+    acts: &[ActsOfTool],
+) -> Result<LastAct, AuditError> {
+    let mut best: Option<(u64, LastAct)> = None;
+    for (tool, found) in acts {
         for e in found {
             let id = e.record.id.to_string();
             if twin_in(audit, records, &id, tool)? {
                 if best.as_ref().is_none_or(|(seq, _)| e.seq > *seq) {
-                    let act = if tool == TOOL_TENANT_RETIRED {
+                    let act = if *tool == TOOL_TENANT_RETIRED {
                         LastAct::Retired(id)
                     } else {
                         LastAct::Reused(id)

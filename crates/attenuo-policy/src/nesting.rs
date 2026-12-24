@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use cedar_policy::{PolicySet, Schema, SchemaFragment};
 use serde_json::Value;
 
+use crate::schema_size::{self, full, named_type};
 use crate::PolicyError;
 
 /// The most levels one policy may have. Policies written by hand have a few. Cedar's evaluator
@@ -27,6 +28,11 @@ pub const MAX_SCHEMA_NESTING: usize = 64;
 /// The most attributes, counted through all its records, of a type that has a name in a schema.
 const MAX_NAMED_TYPE_ATTRIBUTES: usize = 1_000;
 
+/// The most times that one `is .. in` may repeat a part of a policy. Cedar reads `x is T in y` as
+/// `x is T && x in y`, so what is in `x` is there twice, and four times when `x` has another such
+/// test around it.
+const MAX_COPIES: u32 = 16;
+
 /// The stack that reads policies: a level takes about 13 KiB in a release build and 50 KiB in a
 /// debug build. Memory that is not used is not taken.
 const STACK: usize = 32 * 1024 * 1024;
@@ -37,11 +43,116 @@ pub(crate) fn on_a_large_stack<T>(f: impl FnOnce() -> T) -> T {
     stacker::grow(STACK, f)
 }
 
+/// Why a policy text was not parsed.
+#[derive(Debug)]
+pub(crate) enum NotParsed {
+    /// What Cedar's parser says.
+    Cedar(Box<cedar_policy::ParseErrors>),
+    /// The byte of the `is` in a test that repeats its left side more than [`MAX_COPIES`]
+    /// times.
+    Copies { at: usize, line: usize },
+}
+
+impl std::fmt::Display for NotParsed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cedar(e) => e.fmt(f),
+            Self::Copies { line, .. } => write!(
+                f,
+                "line {line}: an `is .. in` has too many others inside its left side: each one \
+                 doubles what is there, and {MAX_COPIES} times is the most"
+            ),
+        }
+    }
+}
+
 /// Parse a policy set of at most [`MAX_NESTING`] levels in each policy. To be called on a large
 /// stack ([`on_a_large_stack`]).
-#[allow(clippy::result_large_err)] // Cedar's own error, as its parser returns it.
-pub(crate) fn parse(text: &str) -> Result<PolicySet, cedar_policy::ParseErrors> {
+pub(crate) fn parse(text: &str) -> Result<PolicySet, NotParsed> {
+    if let Some(at) = too_many_copies(text) {
+        let line = 1 + text[..at].matches('\n').count();
+        return Err(NotParsed::Copies { at, line });
+    }
     PolicySet::from_str_with_depth_limit(text, MAX_NESTING)
+        .map_err(|e| NotParsed::Cedar(Box::new(e)))
+}
+
+/// What is between two brackets of a policy text.
+struct Inside {
+    /// The most copies that a test in it makes of a part of it.
+    most: u32,
+    /// The same for the brackets in the operand that is read now.
+    operand: u32,
+    /// After an `is`: where it is, and the copies in its left side.
+    is: Option<(usize, u32)>,
+}
+
+/// The first `is .. in` that makes more than [`MAX_COPIES`] copies of a part of its left side.
+///
+/// The parser makes the copies, so this reads the text before it. The left side can hold
+/// another such test in brackets only, so it is enough to keep a number for each open bracket.
+/// A text that is not a policy may be refused here for another reason than the parser has.
+fn too_many_copies(text: &str) -> Option<usize> {
+    const NEW: Inside = Inside {
+        most: 1,
+        operand: 1,
+        is: None,
+    };
+    let bytes = text.as_bytes();
+    let mut open = vec![NEW];
+    let mut i = 0;
+    while i < bytes.len() {
+        let start = i;
+        i += 1;
+        let inside = open.last_mut()?;
+        match bytes[start] {
+            b'/' if bytes.get(i) == Some(&b'/') => {
+                i += bytes[i..]
+                    .iter()
+                    .take_while(|b| !b"\n\r".contains(b))
+                    .count();
+            }
+            b'"' => {
+                while bytes.get(i).is_some_and(|b| *b != b'"') {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            b'(' | b'[' | b'{' => open.push(NEW),
+            b')' | b']' | b'}' => {
+                if let [.., around, closed] = open.as_mut_slice() {
+                    around.most = around.most.max(closed.most);
+                    around.operand = around.operand.max(closed.most);
+                    open.pop();
+                }
+            }
+            // Here an operand ends.
+            b'&' | b'|' | b',' | b';' | b'=' | b'<' | b'>' => {
+                (inside.operand, inside.is) = (1, None);
+            }
+            // Not at a digit: `1is` is a number and a word.
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                let word = |b: &&u8| b.is_ascii_alphanumeric() || **b == b'_';
+                i += bytes[i..].iter().take_while(word).count();
+                match &bytes[start..i] {
+                    b"if" | b"then" | b"else" => (inside.operand, inside.is) = (1, None),
+                    b"is" => inside.is = Some((start, inside.operand)),
+                    b"in" => {
+                        if let Some((at, left)) = inside.is.take() {
+                            let copies = left.saturating_mul(2);
+                            if copies > MAX_COPIES {
+                                return Some(at);
+                            }
+                            inside.most = inside.most.max(copies);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// What to say of a text that did not parse: Cedar's message, and for a policy that is nested
@@ -75,24 +186,25 @@ pub(crate) fn load_message(e: &impl std::fmt::Display) -> String {
 }
 
 /// Parse a schema in Cedar's schema syntax, with at most [`MAX_SCHEMA_NESTING`] levels in each
-/// type. What is refused is refused before Cedar builds the types.
-pub(crate) fn parse_schema(text: &str) -> Result<Schema, String> {
+/// type and of a bounded size ([`crate::schema_size`]). What is refused is refused before Cedar
+/// builds the types. The value is the schema in Cedar's JSON form.
+pub(crate) fn parse_schema(text: &str) -> Result<(Schema, Value), String> {
     // A type may stand in the brackets of a namespace and of `appliesTo`, and an annotation has
     // its own. The levels of the types themselves are counted below.
     if text_levels(text) > MAX_SCHEMA_NESTING + 3 {
         return Err(schema_too_deep("a type"));
     }
+    schema_size::check_text(text)?;
     on_a_large_stack(|| {
         // The fragment keeps the names of types as names: nothing in it is deeper than the text.
         let (fragment, _warnings) =
             SchemaFragment::from_cedarschema_str(text).map_err(|e| e.to_string())?;
-        check_type_levels(
-            &fragment
-                .clone()
-                .to_json_value()
-                .map_err(|e| e.to_string())?,
-        )?;
-        Schema::from_schema_fragments([fragment]).map_err(|e| e.to_string())
+        let json = fragment.clone().to_json_value();
+        let json = json.map_err(|e| e.to_string())?;
+        check_type_levels(&json)?;
+        schema_size::check_groups(&json)?;
+        let schema = Schema::from_schema_fragments([fragment]).map_err(|e| e.to_string())?;
+        Ok((schema, json))
     })
 }
 
@@ -171,10 +283,6 @@ fn check_type_levels(schema: &Value) -> Result<(), String> {
     // What uses types and has no name of its own here: entity types and actions.
     let mut users: Vec<(&str, Declared)> = Vec::new();
     let namespaces = schema.as_object().unwrap_or(&empty);
-    let full = |space: &str, name: &str| match space {
-        "" => name.to_string(),
-        _ => format!("{space}::{name}"),
-    };
     for (space, of) in namespaces {
         let part = |part: &str| of.get(part).and_then(Value::as_object).unwrap_or(&empty);
         for (name, v) in part("commonTypes") {
@@ -200,15 +308,9 @@ fn check_type_levels(schema: &Value) -> Result<(), String> {
         }
         users.push((space, declared));
     }
-    // As Cedar does: a name with `::` is taken as it is written, any other is looked up in its own
-    // namespace, then in the one without a name.
     let names = |space: &str, of: &Declared| -> Vec<(usize, String)> {
         let found = |(at, name): &(usize, String)| {
-            let own = (!name.contains("::")).then(|| full(space, name));
-            own.into_iter()
-                .chain([name.clone()])
-                .find(|n| types.contains_key(n))
-                .map(|n| (*at, n))
+            named_type(&types, space, name).map(|n| (*at, n.clone()))
         };
         of.names.iter().filter_map(found).collect()
     };
@@ -347,6 +449,118 @@ mod tests {
                 assert_eq!(report.issues[0].stage, "parse", "{what}");
                 refused(report.issues[0].message.clone());
             }
+        }
+    }
+
+    /// `x is T in y` repeats `x`. Four inside each other are taken and five are not, by each way
+    /// that takes a policy text, before Cedar reads it. Beside each other any number is taken.
+    #[test]
+    fn an_is_in_may_repeat_a_part_sixteen_times() {
+        let nested = |n: usize, open: &str, close: &str| {
+            let is = " is Agent in User::\"a\"";
+            let mut test = format!("principal{is}");
+            for _ in 1..n {
+                test = format!("{open}{test}{close}{is}");
+            }
+            forbid(&test)
+        };
+        let one = "principal is Agent in User::\"a\"";
+        let branch = ("(if ", " then principal else principal)");
+        let other = (
+            "(if true then principal else if (",
+            ") then principal else principal)",
+        );
+        let comment = (
+            "( // ) is\n if \"\\\"(\" == \"\" || ",
+            " then principal else principal)",
+        );
+        // A number ends where a letter comes.
+        let number = ("(if ", " then 1 else 1)");
+        let numbers = |n: usize| nested(n, number.0, number.1).replace(") is", ")*1is");
+        assert!(numbers(2).contains("1is Agent in"));
+        for n in [5, 30, 2_000] {
+            let e = parse(&numbers(n)).unwrap_err().to_string();
+            assert!(e.contains("16 times is the most"), "{n}: {e:.300}");
+        }
+        // What is in the test and in a branch before is not in the left side of the last one.
+        let four = nested(4, branch.0, branch.1);
+        let four = four
+            .split_once("{ ")
+            .unwrap()
+            .1
+            .rsplit_once(" }")
+            .unwrap()
+            .0;
+        load(&forbid(&format!("if ({four}) then ({four}) else {one}"))).unwrap();
+        load(&forbid(&format!("if true then ({four}) else {one}"))).unwrap();
+        load(&forbid(&format!("({four}) && {one}"))).unwrap();
+        for (open, close) in [branch, other, comment] {
+            load(&nested(4, open, close)).unwrap();
+            for n in [5, 30, 2_000] {
+                let text = nested(n, open, close);
+                let engine = load("").unwrap();
+                let report = crate::lint(&text, engine.schema_text());
+                assert_eq!((report.issues.len(), report.issues[0].stage), (1, "parse"));
+                assert!(report.issues[0].line.is_some());
+                for e in [
+                    load(&text).map(|_| ()).unwrap_err().to_string(),
+                    engine
+                        .with_policies_reloaded(&text)
+                        .map(|_| ())
+                        .unwrap_err()
+                        .to_string(),
+                    Guard::parse(&text).map(|_| ()).unwrap_err().to_string(),
+                    crate::testing::policy_refs(&text, None)
+                        .unwrap_err()
+                        .to_string(),
+                    report.issues[0].message.clone(),
+                ] {
+                    assert!(e.contains("16 times is the most"), "{n}: {e:.300}");
+                }
+            }
+        }
+        let at = |text: &str| parse(text).err().map(|e| e.to_string());
+        let second = format!("{}\n{}", forbid("true"), nested(5, branch.0, branch.1));
+        assert!(at(&second).unwrap().starts_with("line 2: "));
+        // Beside each other, in any brackets.
+        for join in [" || ", " && ", ") || (", " == ", ", "] {
+            let many = vec![one; 60].join(join);
+            let text = forbid(&format!("[({many})] == []"));
+            assert_eq!(too_many_copies(&text), None, "{join}");
+        }
+        let left = format!(
+            "{}{one}{}",
+            "(".repeat(60),
+            format!(" || {one})").repeat(60)
+        );
+        load(&forbid(&left)).unwrap();
+        let chain = format!("if {one} then true else ").repeat(60) + one;
+        load(&forbid(&chain)).unwrap();
+        // To the right, in a test with `is` alone and in text nothing is repeated.
+        let right = format!(
+            "{}principal{}",
+            "principal is Agent in (".repeat(60),
+            ")".repeat(60)
+        );
+        assert_eq!(too_many_copies(&right), None);
+        let alone = forbid(&format!(
+            "{}principal{} == principal",
+            "(if ".repeat(60),
+            " is Agent then principal else principal)".repeat(60)
+        ));
+        load(&alone).unwrap();
+        for text in [
+            "",
+            "\"",
+            "\"\\",
+            "//",
+            "/",
+            "(",
+            ")]}",
+            "is in is in",
+            "\u{e4} is",
+        ] {
+            assert_eq!(too_many_copies(text), None, "{text}");
         }
     }
 

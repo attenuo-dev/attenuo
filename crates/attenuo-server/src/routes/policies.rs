@@ -100,14 +100,19 @@ pub async fn get_policies(tenant: TenantCtx) -> Result<Json<Value>, ApiError> {
 /// (each issue has `severity`, `stage`, `message` and, when known, `policy_id`, `line` and
 /// `column`). `ok` is true when there are no errors, which is when a reload would succeed.
 /// The loaded set stays in force whatever the file holds, and nothing is audited. 409 when no
-/// policy file is configured.
+/// policy file is configured. The file is read as a reload reads it, and with tenancy on the
+/// first issues of each stage are told, with how many more there are.
 ///
 /// # Errors
 ///
 /// 409 when no `policy.policies_path` is configured, and 500 `server_error` when the file cannot be
-/// read or the loaded policy info lock is poisoned. A file that does not lint is not an error
+/// read or the loaded policy info lock is poisoned. 422 `policy_too_large` with tenancy on and a
+/// file above `[tenancy] max_policy_bytes`. A file that does not lint is not an error
 /// but `ok: false`.
-pub async fn check_policies(tenant: TenantCtx) -> Result<Json<Value>, ApiError> {
+pub async fn check_policies(
+    State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
+) -> Result<Json<Value>, ApiError> {
     let path = tenant.policies_path.as_ref().ok_or_else(|| {
         ApiError::new(
             StatusCode::CONFLICT,
@@ -115,27 +120,35 @@ pub async fn check_policies(tenant: TenantCtx) -> Result<Json<Value>, ApiError> 
             "policy.policies_path is not configured; there is no file to check",
         )
     })?;
-    let text = tokio::fs::read_to_string(path)
-        .await
-        .map_err(|e| ApiError::internal(format!("reading {}: {e}", path.display())))?;
-    let digest = hex::encode(sha2::Sha256::digest(text.as_bytes()));
-    let report = {
-        let engine = tenant.pipeline.policy_snapshot();
-        attenuo_policy::lint_with_options(
-            &text,
-            engine.schema_text(),
-            attenuo_policy::LintOptions {
-                legacy_bare_actions: engine.legacy_bare_actions(),
-                // The engine's schema comes from the real `[policy] catalog`.
-                undeclared_catalog: false,
-                // The id rules a reload applies with tenancy on (plan PR 9), from the engine
-                // in force, so `ok` is what the reload would answer.
-                platform_ids_reserved: engine.platform_ids_reserved(),
-                // `User::"<sub>"` names a user at every issuer this tenant trusts.
-                many_user_issuers: user_issuer_count(&tenant) > 1,
-            },
-        )
+    let text = super::admin::read_default_policies(&state, path)
+        .await?
+        .map_err(|e| {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "policy_too_large",
+                e.to_string(),
+            )
+        })?;
+    let engine = tenant.pipeline.policy_snapshot();
+    let options = attenuo_policy::LintOptions {
+        legacy_bare_actions: engine.legacy_bare_actions(),
+        // The engine's schema comes from the real `[policy] catalog`.
+        undeclared_catalog: false,
+        // The id rules a reload applies with tenancy on (plan PR 9), from the engine in force, so
+        // `ok` is what the reload would answer.
+        platform_ids_reserved: engine.platform_ids_reserved(),
+        max_policy_checks: engine.max_policy_checks(),
+        // `User::"<sub>"` names a user at every issuer this tenant trusts.
+        many_user_issuers: user_issuer_count(&tenant) > 1,
     };
+    // On the blocking pool, as a reload builds its engine: a large set takes seconds.
+    let (digest, report) = state
+        .blocking(move |_| {
+            let digest = hex::encode(sha2::Sha256::digest(text.as_bytes()));
+            let report = attenuo_policy::lint_with_options(&text, engine.schema_text(), options);
+            (digest, report)
+        })
+        .await;
     let loaded = tenant
         .loaded_policies
         .read(|loaded| loaded.sha256.clone())

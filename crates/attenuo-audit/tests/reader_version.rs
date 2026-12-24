@@ -160,8 +160,9 @@ fn the_shipped_reader_version_is_one_until_the_config_is_accepted() {
 /// platform chain (`postgres/recorded.rs`), and the server's name guard and retire read and
 /// write the platform's records (`tenancy/names.rs`); the platform chain's keys reload
 /// (`tenancy/platform_keys.rs`), the export header that names the platform chain
-/// (`export.rs`) and the CLI's `--platform`, which reads that header as the platform chain's
-/// (`attenuo-cli/src/main.rs`). `platform` is also an ordinary word in code (a field, a variable, a
+/// (`export.rs`), the CLI's `--platform`, which reads that header as the platform chain's
+/// (`attenuo-cli/src/main.rs`), and the sealer of the platform's own rows, which refuses the
+/// cells of any other tenant (`encryption/service.rs`). `platform` is also an ordinary word in code (a field, a variable, a
 /// module), so what counts is the constructor named as a path segment
 /// (`TenantId::platform()`, `Self::platform`, or the path passed as a function,
 /// `.map(TenantId::platform)`), or the test `is_platform`, called or passed.
@@ -179,13 +180,16 @@ fn the_platform_tenant_is_named_only_where_it_is_defined() {
         "attenuo-audit/src/postgres/recorded.rs",
         "attenuo-audit/src/postgres/tenant_chain.rs",
         "attenuo-server/src/cluster_status.rs",
+        "attenuo-server/src/encryption/service.rs",
         "attenuo-audit/src/sqlite/import_source.rs",
         "attenuo-audit/src/tenant_import.rs",
         "attenuo-cli/src/main.rs",
         "attenuo-server/src/rollback.rs",
         "attenuo-server/src/routes/mod.rs",
+        "attenuo-server/src/sink/owed.rs",
         "attenuo-server/src/state.rs",
         "attenuo-server/src/tenancy/access.rs",
+        "attenuo-server/src/tenancy/cluster_tests/sink_owed_tests.rs",
         "attenuo-server/src/tenancy/held.rs",
         "attenuo-server/src/tenancy/held_tests.rs",
         "attenuo-server/src/tenancy/key_reload.rs",
@@ -213,6 +217,9 @@ fn the_platform_tenant_is_named_only_where_it_is_defined() {
 fn a_stored_chain_name_is_read_only_where_a_store_kept_it() {
     const ALLOWED: &[&str] = &[
         "attenuo-audit/src/chains.rs",
+        // The tenant of a key bundle, as the server that wrote the bundle named it. Only the CLI
+        // reads one, and holds the name against the tenant it was asked for.
+        "attenuo-audit/src/key_bundle.rs",
         "attenuo-audit/src/lib.rs",
         "attenuo-audit/src/postgres/deliveries.rs",
         "attenuo-audit/src/postgres/signer.rs",

@@ -45,6 +45,7 @@ from attenuo import (
     StatedSession,
     StatedUsage,
     Unauthorized,
+    UnopenedAgent,
 )
 
 from .helpers import Signer, token_response
@@ -159,6 +160,29 @@ async def test_audit_page_and_tail(make: Any) -> None:
     assert nxt is None and page[0].seq == 2
     assert (await call(client, "audit_checkpoint")) == {"seq": 7, "hash": "abc"}
     assert seen[-1].url.path == "/admin/audit/checkpoint"
+
+
+async def test_audit_page_with_sealed_entries(make: Any) -> None:
+    contents = [None, "opened", "key_unavailable", "key_withdrawn", "not_opened", "not_asked"]
+
+    def handler(r: httpx.Request) -> httpx.Response:
+        entries = [_entry(s) for s in range(1, 7)]
+        for e, content in zip(entries, contents, strict=True):
+            if content is not None:
+                e["content"] = content
+            if content not in (None, "opened"):
+                e["record"] = _HEADER
+        page = {"entries": entries, "next_cursor": None, "head": 6, "not_asked_cursor": "c6"}
+        return httpx.Response(200, json=page)
+
+    client, _ = make(handler)
+    page = await call(client, "audit_query")
+    assert (page.next_cursor, page.not_asked_cursor) == (None, "c6")
+    assert [e.content for e in page.entries] == contents
+    assert "content" not in page.entries[0].raw
+    assert [e.holds_record for e in page.entries] == [True, True, False, False, False, False]
+    assert [e.record for e in page.entries[:2]] == [_entry(s)["record"] for s in (1, 2)]
+    assert all(e.record == _HEADER and e.tool is None for e in page.entries[2:])
 
 
 async def test_audit_tail_follows_next_cursor(make: Any) -> None:
@@ -1027,6 +1051,58 @@ async def test_audit_entry_by_seq_and_by_record_id(make: Any) -> None:
         await call(client, "audit_record", "..")
 
 
+# What the server sends of a sealed record it did not open: the clear header, with tags for names.
+_HEADER = {
+    "sealed": "attenuo-sealed-v1", "id": "0b7c", "kind": "decision", "decision": "allow",
+    "reason": "policy", "chain_id": "root", "agents": ["t1:aa"], "subject": "t1:bb",
+    "server": "t1:cc", "tool": "t1:dd",
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("content", ["key_unavailable", "key_withdrawn", "not_opened", "a_new_one"])
+async def test_an_audit_entry_that_was_not_opened(make: Any, content: str) -> None:
+    body = _detail(7)
+    body["entry"] = {"seq": 7, "hash": "h", "content": content, "record": _HEADER}
+    del body["policy_reloaded_after"]
+    client, _ = make(lambda r: httpx.Response(200, json=body))
+    d = await call(client, "audit_entry", 7)
+    e = d.entry
+    assert e.content == content and not e.holds_record
+    # A tag is not a name, and what the header leaves out is not known: it is not "no".
+    assert e.tool is None and e.server is None and e.dpop_bound is None
+    # The header has these in the clear.
+    assert (e.id, e.kind, e.decision, e.reason, e.chain_id) == (
+        "0b7c", "decision", "allow", "policy", "root",
+    )  # fmt: skip
+    assert e.record == _HEADER
+    assert d.policy_reloaded_after is None and not d.policy_reload_known
+
+
+async def test_an_audit_entry_that_holds_its_record(make: Any) -> None:
+    record = {"id": "0b7c", "kind": "decision", "server": "gh", "tool": "read", "dpop_bound": True}
+    for content in (None, "opened"):
+        body = _detail(7)
+        body["entry"] = {"seq": 7, "hash": "h", "record": record}
+        if content is not None:
+            body["entry"]["content"] = content
+        client, _ = make(lambda r, body=body: httpx.Response(200, json=body))
+        d = await call(client, "audit_entry", 7)
+        assert d.entry.content == content and d.entry.holds_record
+        assert (d.entry.server, d.entry.tool, d.entry.dpop_bound) == ("gh", "read", True)
+        # Null is the server's word that there was no reload.
+        assert d.policy_reloaded_after is None and d.policy_reload_known
+
+
+async def test_a_sealed_entry_without_a_word_on_it_is_not_held(make: Any) -> None:
+    page = {"entries": [{"seq": 7, "record": _HEADER}, {"seq": 8, "record": {"kind": "admin"}}],
+            "next_cursor": None, "head": 8}  # fmt: skip
+    client, _ = make(lambda r: httpx.Response(200, json=page))
+    sealed, clear = (await call(client, "audit_query")).entries
+    assert sealed.content is None and not sealed.holds_record
+    assert sealed.tool is None and sealed.dpop_bound is None
+    assert clear.holds_record and clear.dpop_bound is False
+
+
 async def test_audit_entry_not_found(make: Any) -> None:
     client, _ = make(
         lambda r: httpx.Response(404, json={"error": "not_found", "detail": "no entry at seq 99"})
@@ -1085,6 +1161,20 @@ async def test_lease_tree(make: Any) -> None:
     assert dict(seen[-1].url.params) == {}
     # An older server sends no `user_windows`, and a run from before issuers were kept null.
     assert tree.user_windows is None
+    # Sent only of a tree whose values are sealed.
+    assert tree.keys_unavailable is False and tree.agents_unopened == []
+
+
+async def test_lease_tree_that_could_not_be_opened(make: Any) -> None:
+    node = {**_node("r", None), "agent": None}
+    body = {"root": "r", "ancestors": [], "nodes": [node], "would_revoke": 1, "truncated": False,
+            "user_windows": None, "keys_unavailable": True,
+            "agents_unopened": [{"lease_id": "r", "unopened": "key_withdrawn"}]}  # fmt: skip
+    client, _ = make(lambda r: httpx.Response(200, json=body))
+    tree = await call(client, "lease_tree", "r")
+    assert tree.keys_unavailable is True
+    assert tree.nodes[0].agent is None
+    assert tree.agents_unopened == [UnopenedAgent("r", "key_withdrawn")]
 
 
 async def test_lease_tree_user_windows(make: Any) -> None:

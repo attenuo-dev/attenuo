@@ -73,6 +73,7 @@ from .admin import (
     StatedBudget,
     StatedSession,
     StatedUsage,
+    UnopenedAgent,
     VerifyReport,
 )
 from .approval import (
@@ -296,6 +297,7 @@ __all__ = [
     "TransportTimeout",
     "Unauthorized",
     "Unavailable",
+    "UnopenedAgent",
     "UntrustedArg",
     "User",
     "UserWindow",

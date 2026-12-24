@@ -70,12 +70,14 @@ def _terminal(kind: str, exc: Exception) -> RefreshError | None:
             reason = "token_expired" if expired else "refused"
         elif kind == "renew" and exc.status == 400 and exc.error == "invalid_grant":
             if code in _LEASE_GONE:
-                gone = True
+                reason = "lease_revoked"
             elif code == "lease_expired":
-                gone = False
+                reason = "lease_lost"
+            elif code == "chain_not_issued":
+                reason = "refused"
             else:
                 gone = any(r in legacy for r in _LEASE_GONE)
-            reason = "lease_revoked" if gone else "lease_lost"
+                reason = "lease_revoked" if gone else "lease_lost"
         elif 400 <= exc.status < 500 and exc.status not in (408, 429):
             reason = "refused"
         else:

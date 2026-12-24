@@ -11,6 +11,7 @@ use super::leases::SqliteLeaseStore;
 use super::{fmt_time, to_i64};
 use crate::budget::{plan, ChargeOutcome, CounterKey, DISTINCT_VALUE_KIND, USAGE_KINDS};
 use crate::error::AuditError;
+use crate::hmac_keys;
 
 use crate::window::{plan_windows, WindowKey, WindowPrune};
 
@@ -414,14 +415,8 @@ impl SqliteLeaseStore {
             };
             return Ok((none, false));
         }
-        let keys = charges
-            .iter()
-            .map(|c| self.value_key.counter(c))
-            .collect::<Result<Vec<_>, _>>()?;
-        let window_keys = windows
-            .iter()
-            .map(|w| self.user_key.key_in(tenant, w))
-            .collect::<Result<Vec<_>, _>>()?;
+        let keys = hmac_keys::counters(charges, || self.hmac_keys())?;
+        let window_keys = hmac_keys::users(tenant, windows, || self.hmac_keys())?;
         let windows = (window_keys.as_slice(), windows);
         let _gate = self.gate.hold();
         let mut conn = self.conn.lock()?;
