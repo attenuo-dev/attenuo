@@ -287,6 +287,10 @@ pub(crate) async fn reload_tenants(
     // not served; the directories counted before are not changed.
     crate::tenancy::refuse_unfit_dirs(&mut scan, &old, &tenancy);
     let (mut next, mut changes) = crate::tenancy::merge(&old, scan, now);
+    // Whatever refused a tenant, its policies are built again when that is mended.
+    for r in &changes.refused {
+        tenancy.policy_checks.forget(&r.name);
+    }
     // A tenant refused for its retired name keeps nothing it had.
     let dropped = crate::tenancy::names::drop_refused(&mut next, &mut changes, &verdict);
     // Every retired name, with a directory or not: none of them holds a tenant to its last

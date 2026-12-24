@@ -108,6 +108,15 @@ impl Fixture {
             .unwrap_or_else(|| panic!("`{tenant}` was not read as a tenant"))
     }
 
+    /// [`load`](Self::load) on this thread, where a scan's tenants are loaded on others: for a
+    /// test that sets, or reads, what a load keeps for its own thread.
+    fn load_here(&self, tenant: &str) -> Result<spec::TenantSpec, String> {
+        let id = attenuo_core::TenantId::parse(tenant).unwrap();
+        let tenancy = self.tenancy();
+        let cx = tenancy.load_context(time::OffsetDateTime::now_utc(), None);
+        spec::load(&self.dir, &id, &cx)
+    }
+
     fn refused(&self, tenant: &str) -> String {
         match self.load(tenant) {
             Ok(_) => panic!("`{tenant}` loaded"),
@@ -218,7 +227,7 @@ fn a_reload_checks_the_bytes_it_digests() {
             std::fs::write(&swap, "this is not a policy").unwrap();
         }));
     });
-    let loaded = f.load("acme");
+    let loaded = f.load_here("acme");
     spec::AFTER_DIGEST.with(|h| *h.borrow_mut() = None);
     assert_eq!(
         std::fs::read_to_string(&policy).unwrap(),
@@ -246,7 +255,7 @@ fn the_load_checks_build_key_sources_under_the_tenants_rule() {
     )
     .unwrap();
     spec::CHECKED_SOURCES.with(|s| s.borrow_mut().clear());
-    f.load("acme").unwrap();
+    f.load_here("acme").unwrap();
     let seen = spec::CHECKED_SOURCES.with(|s| s.borrow().clone());
     // The IdP's key cache and the agent's.
     assert_eq!(seen.len(), 2, "{seen:?}");

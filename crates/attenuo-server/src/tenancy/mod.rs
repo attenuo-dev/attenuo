@@ -42,6 +42,7 @@ pub(crate) mod names;
 pub mod paths;
 pub(crate) mod platform;
 pub(crate) mod platform_keys;
+pub(crate) mod policy_checks;
 pub(crate) mod policy_reload;
 pub(crate) mod proxy;
 pub(crate) mod readiness;
@@ -81,6 +82,9 @@ pub struct Tenancy {
     /// Held by `POST /admin/tenants/reload` from reading the directory to the swap, so two
     /// reloads cannot cross. Taken owned, as the other reloads' locks.
     pub(crate) reload: Arc<tokio::sync::Mutex<()>>,
+    /// Which tenants' policies this process has built, by the digest of what they were built
+    /// from ([`policy_checks`]).
+    pub(crate) policy_checks: policy_checks::PolicyChecks,
     /// Held while the `tenant.import` records of one import are read and written
     /// ([`imports`]). Taken on the blocking pool with no keyring lock held.
     pub(crate) import_writes: std::sync::Mutex<()>,
@@ -237,6 +241,7 @@ impl Tenancy {
             platform: Arc::new(config.clone()),
             pins: section.import_pins()?,
             reload: Arc::new(tokio::sync::Mutex::new(())),
+            policy_checks: policy_checks::PolicyChecks::default(),
             import_writes: std::sync::Mutex::default(),
             import_faults: std::sync::Mutex::default(),
             #[cfg(test)]
@@ -376,7 +381,8 @@ impl Tenancy {
 
     /// Read every entry of the directory and load each tenant, its policies checked with
     /// `guard` (the platform guard in force). Blocking: it reads files and builds what the
-    /// checks build.
+    /// checks build, a few tenants at a time (`policy_checks::in_order`). The policies of a
+    /// tenant are not built when this process has built the same ones (`policy_checks`).
     ///
     /// # Errors
     ///
@@ -388,15 +394,18 @@ impl Tenancy {
     ) -> Result<Scan, String> {
         let cx = self.load_context(now, guard);
         let (ids, refused) = self.entries()?;
-        let mut out = Scan {
-            refused,
-            ..Scan::default()
-        };
-        for id in ids {
-            let loaded = spec::load(&self.directory, &id, &cx);
-            out.tenants.insert(id.as_str().to_owned(), loaded);
-        }
-        Ok(out)
+        let loaded = policy_checks::in_order(&ids, policy_checks::at_once(), |id| {
+            spec::load(&self.directory, id, &cx)
+        });
+        cx.policies.log("tenants");
+        let tenants: BTreeMap<_, _> = ids
+            .iter()
+            .map(|id| id.as_str().to_owned())
+            .zip(loaded)
+            .collect();
+        self.policy_checks
+            .keep_only(|name| tenants.contains_key(name));
+        Ok(Scan { tenants, refused })
     }
 
     /// Load the tenant `id` for one of its own routes ([`spec::load_for_tenant_route`]): from
@@ -435,6 +444,7 @@ impl Tenancy {
             overrides: &self.overrides,
             now,
             guard,
+            policies: self.policy_checks.pass(),
         }
     }
 

@@ -1059,7 +1059,11 @@ async fn a_tenant_operator_with_a_platform_token_is_refused_at_start() {
     let (app, state) = f.server();
     let tokens = [legacy(), platform_op("admin")];
     let others = state.tenants().others();
+    let known = state.tenancy().unwrap().policy_checks.names();
+    assert!(!known.is_empty());
     for name in ["gamma", "delta"] {
+        // Its files load, and still nothing is known of its policies.
+        assert!(!known.contains(&name.to_owned()), "{known:?}");
         let entry = &others.entries[name];
         assert!(entry.spec.is_none(), "{name}");
         refused_for(
