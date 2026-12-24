@@ -3800,8 +3800,9 @@ fn write_default_sets(
 }
 
 /// The refusal of a reload whose digests in force (`digests`, the record's text) could not be
-/// recorded. The store bounds the record's length, and each tenant takes a part of it: a record
-/// that does not fit is refused whole, never cut, and the answer says what makes room.
+/// recorded. The store bounds the record's length and the number of its entries, of which each
+/// tenant takes a few: a record that does not fit is refused whole, never cut, and the answer
+/// says what makes room.
 #[cfg(feature = "postgres")]
 fn in_force_refused(
     set: &str,
@@ -5865,7 +5866,7 @@ mod tests {
             ("metrics.rs", "{PREFIX}_cluster_import_pins_differing {n}"),
             (
                 "cluster_status.rs",
-                "        report_pins(state, &mut report, left_out).await;\n",
+                "        report_pins(state, &mut row, left_out).await;\n",
             ),
         ];
         // What makes them, and the route that shows them, which decides nothing.
