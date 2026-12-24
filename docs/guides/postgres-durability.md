@@ -65,12 +65,12 @@ Each delivery of the sink is also kept in the database (`checkpoint_deliveries`)
 
 ### A key that is dropped a second time
 
-Such a key can lose what it signed on the default chain after its first drop. Each drop stores a ceiling, the last entry that the key vouches for, once for each pair of dropped key and signing key. While the key stays dropped, each later keys reload stores its ceiling again under the key in force then. `GET /admin/cluster` lists the ceilings in `key_ceilings` (`kid` is the dropped key, `signer_kid` the key that signed the ceiling).
+Such a key can lose what it signed on the default chain after its first drop. Each drop stores a ceiling, the last entry that the key vouches for, once for each pair of dropped key and signing key. While the key stays dropped, a later keys reload stores its ceiling again under the key in force then, as long as the node still needs the dropped key. `GET /admin/cluster` lists the ceilings in `key_ceilings` (`kid` is the dropped key, `signer_kid` the key that signed the ceiling).
 
 - A first ceiling above 0 holds while a key that signed it, at the drop or at a later reload, is listed at the second drop. What the dropped key signed above it does not verify any more. The log warns: `the keys file leaves out an audit key that was dropped before`.
 - A first ceiling is 0 when the chain held no row the key had signed. It holds only when the key in force at the second drop has stored it before, and then only after a restart or a takeover. `cluster_key_ceiling_conflicts_total` counts that ([high availability](high-availability.md)).
 
-While the newest prune anchor is among what does not verify, every prune is refused. If nobody else can have the key, list it for as long as what it signed must verify. Or make the second drop under a signing key that has stored no ceiling for it, leave out every key that has, and do not list those again while what the dropped key signed must verify. Then restart the standbys: a node does not raise a ceiling above 0 that it holds in memory. **Never list a key again that someone else may have.**
+While the newest prune anchor is among what does not verify, every prune is refused. If nobody else can have the key, list it for as long as what it signed must verify. Or make the second drop under a signing key that has stored no ceiling for it, and in the same reload leave out every key that has. Do not list those again while what the dropped key signed must verify. Then put the same key files and `[issuer]` settings on the standbys and restart them: a node does not raise a ceiling above 0 that it holds in memory. **Never list a key again that someone else may have.**
 
 ### When no delivery of a chain counts
 

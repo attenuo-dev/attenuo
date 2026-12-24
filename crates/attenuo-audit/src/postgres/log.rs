@@ -2004,7 +2004,7 @@ impl AuditLog for PostgresAudit {
             .collect();
         // A key that signed no such row but the newest delivery that counts of a tenant's chain
         // or of the platform chain keeps a ceiling too, 0 unless it has one. No entry of the log
-        // has the seq 0, so with it the key vouches for no row of the default chain. Its time says
+        // has the seq 0, so with it the key vouches for no entry of the default chain. Its time says
         // up to when the key vouches for the deliveries of the other chains.
         let mut kept: BTreeSet<String> = left_out
             .iter()
