@@ -261,7 +261,7 @@ fn debug_shows_the_section() {
 
 /// A server on loopback that hands out `token` as the metadata server does, and leaves every
 /// other request without an answer.
-fn silent_google(token: &'static str) -> String {
+fn silent_google(token: &'static str, seconds: u32) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || {
@@ -272,7 +272,7 @@ fn silent_google(token: &'static str) -> String {
             let n = stream.read(&mut head).unwrap();
             if head[..n].starts_with(b"GET /computeMetadata/") {
                 let body = json!({
-                    "access_token": token, "expires_in": 3600, "token_type": "Bearer",
+                    "access_token": token, "expires_in": seconds, "token_type": "Bearer",
                 });
                 let body = body.to_string();
                 write!(
@@ -317,7 +317,7 @@ fn kms(origin: &str) -> GcpKms {
 /// is, so the message says what was waited for.
 #[test]
 fn an_attempt_ends_before_the_time_it_was_given() {
-    let kms = kms(&silent_google("a-token"));
+    let kms = kms(&silent_google("a-token", 3600));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -336,7 +336,7 @@ fn an_attempt_ends_before_the_time_it_was_given() {
 #[test]
 fn debug_of_the_signer_holds_no_access_token() {
     let token = "the-access-token";
-    let link = Link::start(kms(&silent_google(token)), 1000, 2, None).unwrap();
+    let link = Link::start(kms(&silent_google(token, 3600)), 1000, 2, None).unwrap();
     let mut c = section();
     c.verify_versions.clear();
     let version = KeyVersion {
@@ -355,4 +355,40 @@ fn debug_of_the_signer_holds_no_access_token() {
     let shown = format!("{:?}", GcpSigner::new(link, keys, c.key.clone(), None));
     assert!(shown.contains("cryptoKeys/k"), "{shown}");
     assert!(!shown.contains(token), "{shown}");
+}
+
+/// A refusal that does not name the size is one for the size only when the message is longer
+/// than those signed, and never before the first signature: then nothing sets it apart.
+#[test]
+fn only_a_message_longer_than_those_signed_is_too_long() {
+    let kms = kms(&silent_google("a-token", 3600));
+    let invalid = google_error(400, "INVALID_ARGUMENT");
+    assert!(!kms.too_large(&invalid, 5_000));
+    assert!(kms.too_large(&answer(413, ""), 1));
+    kms.longest.store(100, Ordering::Relaxed);
+    assert!(!kms.too_large(&invalid, 100));
+    assert!(kms.too_large(&invalid, 101));
+    assert!(!kms.too_large(&google_error(400, "FAILED_PRECONDITION"), 101));
+}
+
+/// While a keys reload runs there are two providers of access tokens; `/readyz` shows the state
+/// of the one that does worse, whichever came first.
+#[test]
+fn the_worse_of_two_access_tokens_is_shown() {
+    use crate::cloud::refresh::CredentialStatus;
+    // In the last 5 minutes of a token its state is `expiring`.
+    let (long, short) = (
+        kms(&silent_google("a-token", 3600)),
+        kms(&silent_google("a-token", 200)),
+    );
+    for pair in [[&long, &short], [&short, &long]] {
+        let metrics = Metrics::default();
+        for kms in pair {
+            metrics.watch_signer_credentials(&kms.tokens);
+        }
+        assert_eq!(
+            metrics.signer_credentials(),
+            Some(CredentialStatus::Expiring)
+        );
+    }
 }

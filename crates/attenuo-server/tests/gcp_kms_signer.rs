@@ -362,6 +362,21 @@ async fn tokens_and_checkpoints_are_signed_by_the_key_at_google() {
     assert_eq!(h.gcp.tokens_asked(), 1);
 }
 
+/// A kid that is pinned and that no version of the section has does not stop the start: it is
+/// left over from a rotation. The log names it.
+#[tokio::test]
+async fn a_pin_that_no_version_has_is_named_in_the_log() {
+    let gcp = FakeGcp::start();
+    let left_over = kid(gcp.public_key(gcp.add_version()));
+    let mut opts = Opts::of(&gcp);
+    opts.kids.push(left_over.clone());
+    let h = Harness::start_opts(gcp, &opts).await;
+    assert_eq!(h.kids().await, [kid(h.gcp.public_key(1))]);
+    let logs = logs();
+    let line = logs.lines().find(|l| l.contains(&left_over));
+    assert!(line.is_some_and(|l| l.contains("expected_kids lists kids that neither")));
+}
+
 #[tokio::test]
 async fn an_outage_mints_nothing_fails_fast_and_the_server_recovers() {
     let h = Harness::start().await;

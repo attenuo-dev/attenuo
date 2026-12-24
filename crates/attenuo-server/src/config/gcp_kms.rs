@@ -46,7 +46,7 @@ pub struct GcpKmsSignerSection {
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
     /// How many times one signature is asked for when Google cannot be reached, times out,
-    /// answers `5xx`, or an answer was damaged on its way (default 2: one retry).
+    /// answers `5xx`, or its answer was damaged on its way (default 2: one retry).
     #[serde(default = "default_max_attempts")]
     pub max_attempts: u32,
 }

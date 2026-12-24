@@ -696,6 +696,19 @@ impl<B: Backend> ExternalSigner for Signer<B> {
         }
         if let Err(e) = &result {
             if e.kind == SignerErrorKind::MessageTooLarge {
+                if let Some(m) = &self.link.metrics {
+                    let took = time.now().saturating_duration_since(started);
+                    m.signer_request(class, Some(e.kind), took);
+                }
+                // The service answered, so it is there: its probe closes the window. Were the
+                // window left as it is, whoever sends messages that are too long could use up
+                // the probes and keep everyone else waiting.
+                if gate == Gate::Probe {
+                    window
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .settle(true, time.now());
+                }
                 tracing::warn!(
                     target: LOG_TARGET,
                     key = %self.label,
@@ -975,6 +988,8 @@ mod tests {
 
     const DOWN: Answer = Answer::Fails(SignerErrorKind::Unavailable);
     const BUSY: Answer = Answer::Fails(SignerErrorKind::Throttled);
+    const SIZE: Answer = Answer::Fails(SignerErrorKind::MessageTooLarge);
+    const TOO_LARGE: &str = "attenuo_signer_requests_total{result=\"message_too_large\"}";
 
     /// A class whose signatures fail closes its own window only, in both directions, and each
     /// class has its own probe.
@@ -1073,24 +1088,34 @@ mod tests {
         assert!(f.signer.sign_class(Audit, &longest, None).is_ok());
     }
 
-    /// The same when it is the service that refuses the message for its size: it was asked once,
-    /// no window opens or closes, and nothing counts as a failure of the service.
+    /// When it is the service that refuses the message for its size, it was asked once and that
+    /// is counted, no window opens, and nothing counts as a failure of the service.
     #[test]
     fn a_message_the_service_refuses_for_its_size_opens_no_window() {
-        const SIZE: Answer = Answer::Fails(SignerErrorKind::MessageTooLarge);
         for class in SignatureClass::ALL {
             let f = Fixture::new(None, 5);
             f.answer(&[SIZE]);
             assert_eq!(f.sign(class), (Err(SignerErrorKind::MessageTooLarge), 1));
             assert_eq!(f.metrics.signer_failing(class), None);
-            assert_eq!(f.counted(), 0);
+            assert_eq!(f.counted(), 1);
+            assert_eq!(f.metric(TOO_LARGE), 1);
             assert_eq!(f.sign(class), (Ok(()), 1));
-            // As the probe it says nothing of the service either: the next one is the probe.
+        }
+    }
+
+    /// Messages that are too long do not use up the probes after an outage: the service answered
+    /// the probe, so the window closes for everyone.
+    #[test]
+    fn a_probe_refused_for_its_size_closes_the_window() {
+        for class in SignatureClass::ALL {
+            let f = Fixture::new(None, 5);
             f.answer(&[DOWN; 5]);
             assert_eq!(f.sign(class), (Err(SignerErrorKind::Unavailable), 5));
             f.time.advance(FAIL_FAST);
             f.answer(&[SIZE]);
             assert_eq!(f.sign(class), (Err(SignerErrorKind::MessageTooLarge), 1));
+            assert_eq!(f.signer.window(class).lock().unwrap().open_until, None);
+            // No signature was made yet, so the class still shows as failing.
             assert_eq!(f.metrics.signer_failing(class), Some(true));
             assert_eq!(f.sign(class), (Ok(()), 1));
             assert_eq!(f.metrics.signer_failing(class), Some(false));

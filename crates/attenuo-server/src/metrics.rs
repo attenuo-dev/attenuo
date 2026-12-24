@@ -1153,7 +1153,8 @@ impl Metrics {
     }
 
     /// Count one signature of `class` asked of the external signer, and its time: `None` when
-    /// it gave a signature that verified, else why not.
+    /// it gave a signature that verified, else why not. A message refused for its size says
+    /// nothing of how the signer does, so it leaves [`Metrics::signer_failing`] as it was.
     pub fn signer_request(
         &self,
         class: attenuo_token::SignatureClass,
@@ -1168,8 +1169,10 @@ impl Metrics {
         });
         self.signer_requests[i].fetch_add(1, Ordering::Relaxed);
         self.signer_duration.observe(d);
-        self.signer_last[class_index(class)]
-            .store(if failed.is_some() { 2 } else { 1 }, Ordering::Relaxed);
+        if failed != Some(attenuo_token::SignerErrorKind::MessageTooLarge) {
+            self.signer_last[class_index(class)]
+                .store(if failed.is_some() { 2 } else { 1 }, Ordering::Relaxed);
+        }
     }
 
     /// Count one operator action (a lease revocation or keys reload,
@@ -2230,7 +2233,7 @@ impl Metrics {
             "signer_requests_total",
             "Signatures asked of the external signer that holds the issuer key ([issuer.vault], \
              [issuer.gcp_kms]), by result: ok, unavailable, timeout, denied, throttled, \
-             bad_response, bad_signature. Always zero with a key file.",
+             bad_response, bad_signature, message_too_large. Always zero with a key file.",
             "counter",
         );
         let results = std::iter::once("ok").chain(
@@ -2239,10 +2242,6 @@ impl Metrics {
                 .map(|k| k.label()),
         );
         for (result, c) in results.zip(&self.signer_requests) {
-            // Refused before the signer is asked, so it is never a result.
-            if result == attenuo_token::SignerErrorKind::MessageTooLarge.label() {
-                continue;
-            }
             let _ = writeln!(
                 out,
                 "{PREFIX}_signer_requests_total{{result=\"{result}\"}} {}",
@@ -3590,7 +3589,14 @@ mod tests {
         ] {
             assert!(out.lines().any(|l| l == line), "{line}");
         }
-        assert!(!out.contains("message_too_large"));
+        // A message refused for its size is counted and says nothing of how the signer does.
+        for class in C::ALL {
+            let before = m.signer_failing(class);
+            m.signer_request(class, Some(K::MessageTooLarge), Duration::from_millis(1));
+            assert_eq!(m.signer_failing(class), before);
+        }
+        let line = "attenuo_signer_requests_total{result=\"message_too_large\"} 2";
+        assert!(m.render().lines().any(|l| l == line));
     }
 
     /// L-7: `/readyz` logs the signer's state when it changes, not on every probe.

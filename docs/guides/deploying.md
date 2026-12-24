@@ -619,9 +619,10 @@ Before you choose it:
 
 The `gcloud` commands follow Google's documentation and have not been run by this project. Run them with your own account, not with the server's.
 
-1. Make a key ring and a key. The first version is made with it:
+1. Turn on the Cloud KMS API in the project, and make a key ring and a key. The first version is made with it:
 
    ```sh
+   gcloud services enable cloudkms.googleapis.com
    gcloud kms keyrings create attenuo --location europe-west3
    gcloud kms keys create issuer --keyring attenuo --location europe-west3 \
      --purpose asymmetric-signing --default-algorithm ec-sign-ed25519 --protection-level software
@@ -664,7 +665,7 @@ The `gcloud` commands follow Google's documentation and have not been run by thi
 
 To move from a key file, follow [Moving from a key file](#moving-from-a-key-file) with this section in place of `[issuer.vault]` and `issuer-1.pub` as the new key's public file. You can go back the same way, with `issuer-1.pub` in `previous_key_paths`.
 
-In a new GKE pod the metadata server may need some seconds before it answers. attenuo tries three times within about a second and then does not start, so the pod is restarted once or twice. That is harmless.
+In a new GKE pod the metadata server may need some seconds before it answers. attenuo tries three times, within half a second when it is refused at once and within about 7 seconds when nothing answers, and then does not start, so the pod is restarted once or twice. That is harmless.
 
 ### Rotating a Google Cloud KMS key
 
@@ -679,14 +680,14 @@ The order of step 5 matters. Google gives the public key of an enabled version o
 ### Quota, cost and Google's log
 
 - **Quota.** By Google's [quota page](https://docs.cloud.google.com/kms/quotas) (21 December 2026) a project may use 6,000,000 tokens a minute for software keys, and a signature takes 100 of them: 60,000 signatures a minute, or 1,000 a second, for everything in the project that uses such keys. Short bursts can be refused below that. Set `max_signatures_per_second` so that all replicas together stay well under what you want to give attenuo. A root token takes two signatures and an exchange one. When Google refuses with `429`, `signer_requests_total{result="throttled"}` counts it, and the signature is not asked for again.
-- **Cost.** ADR-0041 estimated about 0.06 US dollars a month for each key version and 0.03 for 10,000 signatures. Look at [Google's prices](https://cloud.google.com/kms/pricing) before you plan with that.
+- **Cost.** By [Google's prices](https://cloud.google.com/kms/pricing) (a copy of 26 October 2026) a software key version costs 0.06 US dollars a month and 10,000 signatures 0.03. Look at the page before you plan with that.
 - **Log.** Google does not log signatures unless you turn it on: `AsymmetricSign` and `GetPublicKey` are in the *Data Access* audit logs (type `DATA_READ`), which are off by default. Turn them on for Cloud KMS if you want a list of signatures that is not on the attenuo host. With them you can compare the number of signatures with the tokens and checkpoints attenuo made. They can be many, and Google bills for storing them.
 
 ### When Google is down
 
 What fails and what goes on is the same as [when Vault is down](#when-vault-is-down). In short, new tokens are refused with `503` `signer_unavailable`, tokens already issued keep working, leases can be revoked, and tool calls stop once the audit log reaches its bound of unsigned entries.
 
-Watch `signer_requests_total{result}` and alert on anything but `ok`. `denied` means that Google refuses the server: a permission was taken away, or the version was disabled. `/readyz` shows `checks.signer`, `checks.signer_audit` and `checks.signer_token` as with Vault, and `checks.signer_credentials` for the access token. `expiring` there is normal for a few minutes of each token's life: the metadata server hands out the same token until shortly before its end. `failing` means that the token has expired and the metadata server gives no other.
+Watch `signer_requests_total{result}` and alert on anything but `ok` and `message_too_large` (a caller asked for a token Google refuses for its size). `denied` means that Google refuses the server: a permission was taken away, or the version was disabled. `/readyz` shows `checks.signer`, `checks.signer_audit` and `checks.signer_token` as with Vault, and `checks.signer_credentials` for the access token. `expiring` there is normal for a few minutes of each token's life: the metadata server hands out the same token until shortly before its end. `failing` means that the token has expired and the metadata server gives no other.
 
 ### What Google Cloud KMS does not protect
 
