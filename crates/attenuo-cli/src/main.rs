@@ -27,6 +27,7 @@ mod connect;
 mod dpop_key;
 mod enable_cmd;
 mod health;
+mod import_cmd;
 mod init_cmd;
 mod jwt;
 mod opened_copy;
@@ -713,8 +714,8 @@ async fn run(cli: Cli) -> Result<Outcome> {
         Command::Audit(AuditCmd::Backup { db, out }) => backup_cmd::audit_backup(&db, &out, json),
         // Offline: talks to Postgres, never to an attenuo server.
         Command::Store(cmd) => store_cmd::run(cmd, json).await,
-        // Not available yet: reads and writes nothing.
-        Command::Tenant(TenantCmd::Import { .. }) => store_cmd::tenant_import(json),
+        // Offline: works on files and a database, talks to no server.
+        Command::Tenant(TenantCmd::Import(args)) => store_cmd::run_tenant_import(args, json).await,
         // Offline: works on the file, talks to no server.
         Command::Audit(AuditCmd::Compact { db, dry_run }) => {
             compact_cmd::audit_compact(&db, dry_run, json)
@@ -2417,9 +2418,16 @@ async fn audit_verify_files(
                 outln!("{}", render::escape_quoted(&line))?;
             }
             // Of one file: a record id of a sealed entry that is on two of its entries, which
-            // the report has as its first bad entry without saying why.
+            // the report has as its first bad entry without saying why. When the chain breaks at
+            // an entry before that one, this is one more thing that is wrong.
+            let first_bad = v["first_bad_seq"].as_u64();
             for l in &links {
-                outln!("why: {}", render::escape_controls(&l.reason))?;
+                let second = first_bad.map(|s| format!(" and seq {s} of the file"));
+                let word = match second {
+                    Some(end) if l.reason.ends_with(&end) => "why",
+                    _ => "also",
+                };
+                outln!("{word}: {}", render::escape_controls(&l.reason))?;
             }
         }
         return Ok(if ok { Outcome::Ok } else { Outcome::No });

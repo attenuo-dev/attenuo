@@ -5503,6 +5503,44 @@ async fn a_reload_whose_record_fails_leaves_no_digests_in_force_and_no_key_ceili
     unrefuse(&db, "audit");
 }
 
+/// A defensive reload goes on without its record, with its digests in force alone. When the
+/// commit of those gets no answer it is refused and changes nothing, and the digests of what
+/// stays in force are recorded again at once: a node with the same files is not refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_defensive_reload_whose_digests_get_no_answer_leaves_the_old_ones_in_force() {
+    let Some(db) =
+        Db::new("a_defensive_reload_whose_digests_get_no_answer_leaves_the_old_ones_in_force")
+            .await
+    else {
+        return;
+    };
+    write_with_agents(&db, &Files::default(), &["agent-a", "agent-b"]);
+    let a = db.node("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let before = newest_in_force(&db).await.unwrap();
+    write_with_agents(&db, &Files::default(), &["agent-a"]);
+    refuse(&db, "audit", "NEW.tool = 'admin.agents.reload'");
+    let store = a.state().leadership.cluster_store().unwrap();
+    store
+        .store_for_tests()
+        .fail_next_write_commit(attenuo_audit::postgres::CommitFault::ErrorAfterCommit);
+    let (status, v) = reload(&a, "/admin/agents/reload", &json!({})).await;
+    assert_eq!(
+        (status, code_of(&v)),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("cluster_in_force_unrecorded")
+        ),
+        "{v}"
+    );
+    unrefuse(&db, "audit");
+    // The one whose answer was lost, then the one that puts the digests right.
+    let after = newest_in_force(&db).await.unwrap();
+    assert_eq!(after.seq, before.seq + 2);
+    assert_eq!(after.digests, before.digests);
+}
+
 /// The root mint's own admin record (`admin.root_token`) is not in the unit of the lease and
 /// its issuance record (`token.root`): a unit's records go in whole, and a log whose bound of
 /// unsigned entries is one (`[audit] checkpoint_every = 1`) takes one record per commit. It

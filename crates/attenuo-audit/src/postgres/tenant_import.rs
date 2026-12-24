@@ -2,26 +2,29 @@
 //! tenancy, every node stopped, logged in as the schema's owner (the imported section of a
 //! chain, and the import marker, are the owner's to write).
 //!
-//! One `REPEATABLE READ` transaction in the platform scope (it reads every tenant's rows for
-//! its checks, and writes the new tenant's under that tenant's setting): the migration's
-//! advisory lock tried for the transaction (`in_use` when held), the leader lease's row
-//! locked (`in_use` while a node's lease runs), the checks of the target, the copy at the
-//! leader epoch the database holds, then, read back in the same transaction, the digests,
-//! the chain's signed verify and the triggers; the marker; and the commit. A dry run rolls
-//! back there. A `COMMIT` that fails, or comes with the warning of a commit that was not
-//! replicated, is not confirmed (exit code 4): run the import again, the marker answers.
+//! One session holds the migration's advisory lock (`in_use` when another holds it) and runs
+//! one `REPEATABLE READ` transaction in the platform scope (it reads every tenant's rows for
+//! its checks, and writes the new tenant's under that tenant's setting), as `attenuo store
+//! enable-tenancy` does ([`super::enable::on_one_session`]): the leader lease's row locked
+//! (`in_use` while a node's lease runs, or another session keeps the row), the checks of the
+//! target, the copy at the leader epoch the database holds, then, read back in the same
+//! transaction, the digests, the chain's signed verify and the triggers; the marker; and the
+//! commit. A dry run rolls back there. A `COMMIT` that fails, or comes with the warning of a
+//! commit that was not replicated, is not confirmed (exit code 4): run the import again, the
+//! marker answers.
 
 use std::collections::BTreeSet;
 use std::sync::{Mutex, OnceLock};
 
 use tokio_postgres::types::ToSql;
 
-use super::digest::{Digester, TableDigest, Value};
-use super::import::Ty;
+use super::enable::{no_node_leads, on_one_session, session_moved, OneSession};
 use super::pool::Deadline;
-use super::{get, lock_id, Connector, PostgresConfig, Scope, Tx};
+use super::{get, pooler_sign, PostgresConfig, Tx};
 use crate::checkpoint::{verify_with_checkpoints_in, SignedVerifyReport, Start};
 use crate::error::AuditError;
+use crate::store_copy::digest::{Digester, TableDigest, Value};
+use crate::store_copy::Ty;
 use crate::tenant_import::command::{
     codes, copied, Prepared, TenantImportError, TenantImportReport,
 };
@@ -55,62 +58,86 @@ pub(crate) fn tenant_import_into(
     config: &PostgresConfig,
     prepared: Prepared,
 ) -> Result<TenantImportReport, TenantImportError> {
-    let mut conn = Connector::new(config)
-        .and_then(|c| c.connect())
-        .map_err(failed)?;
+    into_with(config, prepared, None)
+}
+
+/// [`tenant_import`](crate::tenant_import::tenant_import) into a Postgres schema, with
+/// `between` run on the command's connection once it holds the lock and before the transaction
+/// begins: what another session commits there.
+///
+/// # Errors
+///
+/// As [`tenant_import`](crate::tenant_import::tenant_import).
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn tenant_import_between_for_tests(
+    config: &PostgresConfig,
+    ask: &crate::tenant_import::TenantImport,
+    between: &str,
+) -> Result<TenantImportReport, TenantImportError> {
+    into_with(
+        config,
+        crate::tenant_import::command::prepare(ask)?,
+        Some(between),
+    )
+}
+
+fn into_with(
+    config: &PostgresConfig,
+    prepared: Prepared,
+    between: Option<&str>,
+) -> Result<TenantImportReport, TenantImportError> {
     let budget = config.io_timeout.max(std::time::Duration::from_secs(300));
-    let mut tx = Tx {
-        conn: &mut conn,
-        deadline: Deadline::after(budget),
-        schema: &config.schema,
-        open: false,
-        epoch: None,
+    let how = OneSession {
+        budget,
+        read_only: false,
+        lock: "",
+        between,
     };
-    let begin = format!(
-        "BEGIN ISOLATION LEVEL REPEATABLE READ;{}",
-        Scope::Platform.settings_sql().map_err(failed)?
-    );
-    tx.batch(&begin).map_err(failed)?;
-    tx.open = true;
-    let out = (|| -> Result<Option<TenantImportReport>, TenantImportError> {
-        if let Some(report) = check_target(&mut tx, &prepared)? {
-            return Ok(Some(report));
+    on_one_session(config, &how, |tx| import_in(tx, prepared, budget)).map_err(|e| match e {
+        // A pooler in transaction mode; nothing was committed.
+        TenantImportError::Error(e) | TenantImportError::Failed(e) if pooler_sign(&e) => {
+            session_moved().into()
         }
-        write(&mut tx, &prepared, budget).map_err(TenantImportError::Failed)?;
-        Ok(None)
-    })();
-    match out {
-        Ok(None) if !prepared.dry_run => {
-            let before = tx.conn.warnings();
-            let committed = tx.batch("COMMIT");
-            tx.open = false;
-            if let Err(e) = committed {
-                tx.conn.poison();
-                return Err(TenantImportError::NotConfirmed(e.to_string()));
-            }
-            if tx.conn.warnings() > before {
-                tx.conn.poison();
-                return Err(TenantImportError::NotConfirmed(
-                    "the commit came with a warning that it may not be on the standby".into(),
-                ));
-            }
-            Ok(TenantImportReport::Imported(Box::new(prepared.marker)))
-        }
-        Ok(found) => {
-            if tx.batch("ROLLBACK").is_err() {
-                tx.conn.poison();
-            }
-            tx.open = false;
-            Ok(found.unwrap_or(TenantImportReport::DryRun(Box::new(prepared.marker))))
-        }
-        Err(e) => {
-            if tx.batch("ROLLBACK").is_err() {
-                tx.conn.poison();
-            }
-            tx.open = false;
-            Err(e)
-        }
+        e => e,
+    })
+}
+
+/// The checks, the copy and the commit (or, for a dry run and a source imported already, no
+/// commit: the caller rolls the open transaction back).
+fn import_in(
+    tx: &mut Tx<'_>,
+    prepared: Prepared,
+    budget: std::time::Duration,
+) -> Result<TenantImportReport, TenantImportError> {
+    if let Some(report) = check_target(tx, &prepared)? {
+        return Ok(report);
     }
+    write(tx, &prepared, budget).map_err(TenantImportError::Failed)?;
+    if prepared.dry_run {
+        return Ok(TenantImportReport::DryRun(
+            Box::new(prepared.marker.clone()),
+            prepared.rows(),
+        ));
+    }
+    tx.deadline = Deadline::after(budget);
+    let before = tx.conn.warnings();
+    let committed = tx.batch("COMMIT");
+    tx.open = false;
+    if let Err(e) = committed {
+        tx.conn.poison();
+        return Err(TenantImportError::NotConfirmed(e.to_string()));
+    }
+    if tx.conn.warnings() > before {
+        tx.conn.poison();
+        return Err(TenantImportError::NotConfirmed(
+            "the commit came with a warning that it may not be on the standby".into(),
+        ));
+    }
+    Ok(TenantImportReport::Imported(
+        Box::new(prepared.marker.clone()),
+        prepared.rows(),
+    ))
 }
 
 /// The checks of the target, in the transaction: `Some` for the same source imported already.
@@ -118,16 +145,6 @@ fn check_target(
     tx: &mut Tx<'_>,
     p: &Prepared,
 ) -> Result<Option<TenantImportReport>, TenantImportError> {
-    let migrate = lock_id(tx.schema, "migrate", &[]);
-    let locked: bool = get(
-        &tx.query_one("SELECT pg_try_advisory_xact_lock($1)", &[&migrate])
-            .map_err(failed)?,
-        0,
-    )
-    .map_err(failed)?;
-    if !locked {
-        return Err(in_use());
-    }
     match super::migrations::current(tx).map_err(failed)? {
         Some((v, _)) if v == super::POSTGRES_SCHEMA_VERSION => {}
         _ => {
@@ -145,38 +162,13 @@ fn check_target(
     let meta = super::log::format_meta(tx).map_err(failed)?;
     super::log::format_verdict(&meta, p.reader)
         .map_err(|e| TenantImportError::refused(codes::SCHEMA_NOT_CURRENT, e.to_string()))?;
-    let owner = tx
-        .query_one(
-            "SELECT pg_catalog.pg_has_role(current_user, \
-             (SELECT c.relowner FROM pg_catalog.pg_class c WHERE c.oid = to_regclass('audit')), \
-             'MEMBER')",
-            &[],
-        )
-        .map_err(failed)?;
-    if !get::<bool>(&owner, 0).map_err(failed)? {
-        return Err(TenantImportError::refused(
-            "not_owner",
-            "the login is not a member of the role that owns the schema's tables: import with \
-             the migration login (`attenuo_migrate`), never with the runtime login",
-        ));
-    }
-    // A node whose lease runs leads: refused. The row stays locked to the end, so no node
-    // takes the lease meanwhile.
-    let leading: bool = get(
-        &tx.query_one(
-            "SELECT lease_until > now() FROM cluster_lease WHERE id = 1 FOR UPDATE",
-            &[],
-        )
-        .map_err(failed)?,
-        0,
-    )
-    .map_err(failed)?;
-    if leading {
-        return Err(in_use());
-    }
+    // The row stays locked to the end, so no node takes the lease meanwhile.
+    no_node_leads(tx, true)?;
     let facts = super::enable::facts_in(tx, &super::trust::Trust::default()).map_err(failed)?;
     match crate::enable::judge(&facts) {
-        Ok(crate::enable::TenancyState::Enabled(_)) => {}
+        Ok(crate::enable::TenancyState::Enabled(done)) => {
+            p.refuse_other_servers(done.platform_kid())?;
+        }
         Ok(state) => {
             return Err(TenantImportError::refused(
                 codes::TARGET_NOT_ENABLED,
@@ -269,14 +261,6 @@ fn check_target(
     Ok(None)
 }
 
-fn in_use() -> TenantImportError {
-    TenantImportError::refused(
-        codes::IN_USE,
-        "a node holds the leader lease, or another session holds the migration's lock: stop \
-         every node first",
-    )
-}
-
 /// One value as a Postgres parameter of the column type `ty`.
 fn param(v: &Value, ty: Ty) -> Box<dyn ToSql + Sync> {
     match (ty, v) {
@@ -313,7 +297,7 @@ fn write(tx: &mut Tx<'_>, p: &Prepared, budget: std::time::Duration) -> Result<(
     )?;
     tx.epoch = Some(epoch);
     tx.query("SELECT set_config('attenuo.tenant', $1, true)", &[&t])?;
-    super::tenant_chain::import_in(tx, &p.chain, &p.import)?;
+    super::tenant_chain::import_in(tx, &p.chain, &p.import, Some(budget))?;
     for c in copied() {
         let columns: Vec<&str> = c.columns().collect();
         let quoted: Vec<String> = columns.iter().map(|n| format!("\"{n}\"")).collect();
@@ -339,9 +323,9 @@ fn write(tx: &mut Tx<'_>, p: &Prepared, budget: std::time::Duration) -> Result<(
                 tx.deadline = Deadline::after(budget);
                 if let Err(e) = tx.execute(insert, &refs) {
                     fault = Some(e);
-                    return Err(crate::postgres::import::ImportError::Failed(
-                        AuditError::Storage(format!("table {}", c.target)),
-                    ));
+                    return Err(crate::store_copy::ImportError::Failed(AuditError::Storage(
+                        format!("table {}", c.target),
+                    )));
                 }
                 Ok(())
             })
@@ -350,8 +334,9 @@ fn write(tx: &mut Tx<'_>, p: &Prepared, budget: std::time::Duration) -> Result<(
                 None => AuditError::Storage(e.to_string()),
             })?;
     }
-    p.check_digests(&read_back(tx, t)?)?;
+    p.check_digests(&read_back(tx, t, budget)?)?;
     p.check_verify(&verify_back(tx, p, budget)?)?;
+    tx.deadline = Deadline::after(budget);
     super::migrations::audit_ready(tx, super::POSTGRES_SCHEMA_VERSION)?;
     let key = marker_key(&p.tenant);
     let text = p.marker.to_text();
@@ -375,7 +360,11 @@ fn write(tx: &mut Tx<'_>, p: &Prepared, budget: std::time::Duration) -> Result<(
 }
 
 /// The digest of each copied table read back, rows of `tenant` only, in the source's order.
-fn read_back(tx: &mut Tx<'_>, tenant: &str) -> Result<Vec<TableDigest>, AuditError> {
+fn read_back(
+    tx: &mut Tx<'_>,
+    tenant: &str,
+    each: std::time::Duration,
+) -> Result<Vec<TableDigest>, AuditError> {
     let mut out = Vec::new();
     for c in copied() {
         let columns: Vec<String> = c.columns().map(|n| format!("\"{n}\"")).collect();
@@ -392,6 +381,7 @@ fn read_back(tx: &mut Tx<'_>, tenant: &str) -> Result<Vec<TableDigest>, AuditErr
         ));
         let tys = types(c);
         let mut d = Digester::new(c.target);
+        tx.deadline = Deadline::after(each);
         for row in tx.query(sql, &[&tenant])? {
             let values = tys
                 .iter()
@@ -426,6 +416,7 @@ fn verify_back(
     p: &Prepared,
     budget: std::time::Duration,
 ) -> Result<SignedVerifyReport, AuditError> {
+    tx.deadline = Deadline::after(budget);
     let (checkpoints, anchors) = super::trust::tenant_rows_for_verify(tx, &p.chain)?;
     let checkpoints: Vec<_> = checkpoints.into_iter().map(|u| u.for_verify()).collect();
     let anchors: Vec<_> = anchors.into_iter().map(|u| u.for_verify()).collect();

@@ -614,16 +614,42 @@ async function linkProblems(parsed: Parsed[]): Promise<LinkProblem[]> {
 }
 
 /**
+ * The record id `id` in the spelling the server writes (lower case, with dashes), from any
+ * spelling of a UUID; `undefined` for what is none.
+ */
+function canonicalId(id: unknown): string | undefined {
+  if (typeof id !== "string") return undefined;
+  const digits = id
+    .toLowerCase()
+    .replace(/^urn:uuid:/, "")
+    .replace(/^\{+|\}+$/g, "")
+    .replaceAll("-", "");
+  if (!/^[0-9a-f]{32}$/.test(digits)) return undefined;
+  return digits.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, "$1-$2-$3-$4-$5");
+}
+
+/**
  * The record ids that are on a sealed entry, each with whether an entry with it was passed. An id
  * that is only on entries in the clear is not looked at.
  */
 class SealedIds {
-  readonly #passed = new Map<unknown, boolean>();
+  readonly #passed = new Map<string, boolean>();
 
   constructor(files: Entry[][]) {
     for (const entries of files) {
-      for (const e of entries) if (isSealed(e.record)) this.#passed.set(e.record.id, false);
+      for (const e of entries) {
+        if (isSealed(e.record)) this.#passed.set(e.record.id as string, false);
+      }
     }
+  }
+
+  /**
+   * Whether a sealed entry is among the entries and the record id of `e` is not written as the
+   * server writes one: such an id could hide that it is the sealed one's.
+   */
+  otherSpelling(e: Entry): boolean {
+    const id = e.record.id;
+    return this.#passed.size > 0 && (id === undefined || canonicalId(id) !== id);
   }
 
   /**
@@ -631,9 +657,10 @@ class SealedIds {
    * sealed. Asked of every entry once, in order.
    */
   repeats(e: Entry): boolean {
-    const passed = this.#passed.get(e.record.id);
-    if (passed === undefined) return false;
-    this.#passed.set(e.record.id, true);
+    const id = canonicalId(e.record.id);
+    const passed = id === undefined ? undefined : this.#passed.get(id);
+    if (id === undefined || passed === undefined) return false;
+    this.#passed.set(id, true);
     return passed;
   }
 }
@@ -649,8 +676,8 @@ function repeatedIds(files: Entry[][]): LinkProblem[] {
     // Every entry is asked: the later files need to know which ids were passed.
     const again = entries.filter((e) => ids.repeats(e))[0];
     if (again === undefined) continue;
-    const id = again.record.id;
-    const has = (e: Entry): boolean => e.record.id === id;
+    const id = canonicalId(again.record.id);
+    const has = (e: Entry): boolean => canonicalId(e.record.id) === id;
     const earlier = files.findIndex((f) => f.some(has));
     const seq = files[earlier]?.find(has)?.seq;
     const places =
@@ -734,6 +761,7 @@ async function verifyParsed(
       namesItsChain(chain, e) &&
       (await hashMatches(e)) &&
       (sealedCount === 0 || (await mayFollow(e))) &&
+      !sealedIds.otherSpelling(e) &&
       !sealedIds.repeats(e);
     if (!good) {
       firstBad = e.seq;

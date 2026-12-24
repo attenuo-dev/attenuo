@@ -300,7 +300,8 @@ impl ExportHeader {
 }
 
 /// The record ids that are on a sealed entry, each with whether an entry with it was passed.
-/// Only the ids of sealed entries are held, as 16 bytes, so a log in the clear costs nothing.
+/// Only the ids of sealed entries are held, about 20 to 40 bytes for each, so a log in the clear
+/// costs nothing.
 #[derive(Default)]
 struct SealedIds(HashMap<[u8; 16], bool>);
 

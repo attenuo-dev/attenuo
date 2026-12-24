@@ -608,6 +608,17 @@ def _link(
     return out
 
 
+def _canonical_id(record_id: Any) -> str | None:
+    """The record id ``record_id`` in the spelling the server writes (lower case, with dashes),
+    from any spelling of a UUID; ``None`` for what is none."""
+    if not isinstance(record_id, str):
+        return None
+    digits = record_id.lower().removeprefix("urn:uuid:").strip("{}").replace("-", "")
+    if re.fullmatch(r"[0-9a-f]{32}", digits) is None:
+        return None
+    return "-".join((digits[:8], digits[8:12], digits[12:16], digits[16:20], digits[20:]))
+
+
 class _SealedIds:
     """The record ids that are on a sealed entry, each with whether an entry with it was passed.
     An id that is only on entries in the clear is not looked at."""
@@ -617,11 +628,17 @@ class _SealedIds:
             e["record"]["id"]: False for e in entries if is_sealed(e["record"])
         }
 
+    def other_spelling(self, e: dict[str, Any]) -> bool:
+        """Whether a sealed entry is among the entries and the record id of ``e`` is not
+        written as the server writes one: such an id could hide that it is the sealed one's."""
+        record_id = e["record"].get("id")
+        return bool(self._passed) and (record_id is None or _canonical_id(record_id) != record_id)
+
     def repeats(self, e: dict[str, Any]) -> bool:
         """Whether ``e`` has the record id of an entry passed before, one of all that have the
         id being sealed. Asked of every entry once, in order."""
-        record_id = e["record"].get("id")
-        if not isinstance(record_id, str) or record_id not in self._passed:
+        record_id = _canonical_id(e["record"].get("id"))
+        if record_id is None or record_id not in self._passed:
             return False
         passed = self._passed[record_id]
         self._passed[record_id] = True
@@ -639,12 +656,12 @@ def _repeated_ids(files: list[list[dict[str, Any]]]) -> list[LinkProblem]:
         if not repeats:
             continue
         again = repeats[0]
-        record_id = again["record"]["id"]
+        record_id = _canonical_id(again["record"]["id"])
         earlier, seq = next(
             (i, e["seq"])
             for i, entries in enumerate(files)
             for e in entries
-            if e["record"].get("id") == record_id
+            if _canonical_id(e["record"].get("id")) == record_id
         )
         places = (
             f"seq {seq} and seq {again['seq']} of the file"
@@ -731,6 +748,7 @@ def _verify_parsed(
             and _names_its_chain(chain, e)
             and _hash_matches(e)
             and (sealed == 0 or _may_follow(e))
+            and not sealed_ids.other_spelling(e)
             and not sealed_ids.repeats(e)
         )
         if not good:

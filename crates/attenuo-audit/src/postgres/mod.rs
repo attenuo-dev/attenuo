@@ -145,7 +145,6 @@ mod console;
 mod console_accounts;
 mod delegated_keys;
 mod deliveries;
-pub(crate) mod digest;
 mod enable;
 mod export_cursor;
 pub(crate) mod import;
@@ -171,6 +170,8 @@ mod signer;
 mod tenant_chain;
 mod tenant_export_cursor;
 mod tenant_import;
+#[cfg(any(test, feature = "testing"))]
+pub use tenant_import::tenant_import_between_for_tests;
 pub(crate) use tenant_import::tenant_import_into;
 mod tenant_retention;
 mod tls;
@@ -194,6 +195,7 @@ use crate::chain_share::BackgroundJob;
 use crate::error::AuditError;
 use crate::sealed_rows::{with_ready, Ready, StoreSealing, TenantValues, Wanted};
 use crate::spans::SpanKey;
+pub use crate::store_copy::digest::TableDigest;
 use crate::value_seal::ValueWriter;
 use crate::window::UserKey;
 #[cfg(any(test, feature = "testing"))]
@@ -202,8 +204,9 @@ pub use cluster::{
     ClockSkew, Fence, FenceScope, LeaderConfig, LeaderLease, LeaderRole, ReconnectCheck,
     DEFAULT_MAX_CLOCK_SKEW, MAX_LEADER_TTL,
 };
-pub use deliveries::{Delivery, DeliveryKind, DELIVERY_CONTEXT, DELIVERY_SCAN_MAX};
-pub use digest::TableDigest;
+pub use deliveries::{
+    Delivery, DeliveryKind, CHAINS_PER_READ, DELIVERY_CONTEXT, DELIVERY_SCAN_MAX,
+};
 pub use enable::enable_tenancy;
 #[cfg(any(test, feature = "testing"))]
 pub use enable::{enable_tenancy_between_for_tests, migrate_lock_id_for_tests};
@@ -224,6 +227,9 @@ pub use nodes::{
 pub use plain::{MIN_SCRAM_ITERATIONS, NOT_SCRAM, WEAK_SCRAM};
 #[cfg(any(test, feature = "testing"))]
 pub use pool::helper_thread_runs;
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub use pool::statements_of_this_thread;
 use pool::{db_error, Deadline, Manage, PgConn, Pool};
 pub use pool::{on_blocking_thread, DeadlineMissed, PoolExhausted, ServerError};
 pub use recorded::ClusterChange;

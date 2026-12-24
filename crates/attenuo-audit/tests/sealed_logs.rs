@@ -348,6 +348,44 @@ fn opened_copy(log: &Log) -> String {
     out + &end.line()
 }
 
+/// A log whose first, clear record has the id of its sealed one in capitals, with every hash and
+/// the checkpoint made over that text: no store reads such a row, so no signer signs it, but a
+/// holder of the signing key can make the file.
+fn capitals_log() -> String {
+    let id = Uuid::parse_str("abcdef00-0000-4000-8000-000000000001").unwrap();
+    let keys = Keys::new("default");
+    let d1 = keys.dek(1);
+    let mut log = Log::new(ChainRef::default_chain());
+    log.clear(DecisionRecord { id, ..plain(1) })
+        .clear(index_record(&keys.index, 2))
+        .clear(dek_record(&d1, 3))
+        .seal(&d1, &keys.index, DecisionRecord { id, ..plain(4) });
+    let mut text = log.export(1, 4, None, &[]);
+    text = text.replacen(&id.to_string(), &id.to_string().to_uppercase(), 1);
+    let mut prev = log.entries[0].prev_hash.clone();
+    let mut out = String::new();
+    for line in text.lines() {
+        let mut v: Value = serde_json::from_str(line).unwrap();
+        if v["type"] == "entry" {
+            let seq = v["seq"].as_u64().unwrap();
+            let version = if v["record"].get("sealed").is_some() {
+                ENTRY_HASH_SEALED_VERSION
+            } else {
+                ENTRY_HASH_VERSION
+            };
+            let hash = spec_hash(version, seq, &prev, &v["record"]);
+            v["prev_hash"] = json!(prev);
+            v["entry_hash"] = json!(hash);
+            prev = hash;
+        }
+        out.push_str(&jcs::to_string(&v).unwrap());
+        out.push('\n');
+    }
+    let signer = issuer().detached_signer();
+    let cp = Checkpoint::sign_in(&signer, &log.chain, 4, &prev, at(200)).unwrap();
+    out + &checkpoint_line(&cp)
+}
+
 /// Every golden file but the two of verdicts, by name.
 fn files() -> BTreeMap<&'static str, String> {
     let mut out = BTreeMap::new();
@@ -409,6 +447,7 @@ fn files() -> BTreeMap<&'static str, String> {
         "clear-id-twice.jsonl",
         clear_twice.export(1, 12, None, &[5, 11, 12]),
     );
+    out.insert("clear-id-in-capitals.jsonl", capitals_log());
     let tenant = tenant_log();
     out.insert("tenant-sealed.jsonl", tenant.export(1, 5, None, &[5]));
     // The tenant's envelopes in the default chain: hashed for it, but they name the tenant.
@@ -492,6 +531,7 @@ const CASES: &[Case] = &[
     Case { name: "the log after a prune with a copy of an archived record", file: "sealed-pruned-with-a-copy.jsonl", ..SEALED },
     Case { name: "the id of a sealed record on a later clear one", file: "sealed-id-on-a-clear-entry.jsonl", ..SEALED },
     Case { name: "the id of a clear record on a later sealed one", file: "clear-id-on-a-sealed-entry.jsonl", ..SEALED },
+    Case { name: "the id of a sealed record in capitals on an earlier clear one", file: "clear-id-in-capitals.jsonl", ..SEALED },
     Case { name: "an id on two clear records", file: "clear-id-twice.jsonl", ..SEALED },
     // The chain.
     Case { name: "a clear record after a sealed one", file: "clear-after-sealed.jsonl", ..SEALED },
@@ -643,16 +683,27 @@ fn verdict(c: &Case, files: &BTreeMap<&str, String>) -> Result<Value, String> {
     let options = VerifyOptions {
         allow_unsigned_tail: c.allow_unsigned_tail,
     };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("export.jsonl");
+    std::fs::write(&path, &text).unwrap();
+    // The reader that streams the file refuses what the other refuses, with the same words but
+    // for the number of a line.
+    let streamed = |chain: &ChainRef| verify_export_file_in(chain, &path, &keys(), options);
+    if let Err(whole) = parse_export(&text) {
+        let chain = expected
+            .as_ref()
+            .map_or_else(ChainRef::default_chain, ChainRef::of);
+        let e = streamed(&chain).expect_err(c.name).to_string();
+        if e.contains("is sealed, and a file of format") {
+            assert_eq!(e, whole.to_string(), "{}", c.name);
+        }
+    }
     let run = || {
         let export = parse_export(&text)?;
         let chain = chain_of_export(&export, expected.as_ref())?;
         let report = verify_export_in(&chain, &export, &keys(), options)?;
         // The reader that streams the file answers the same.
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("export.jsonl");
-        std::fs::write(&path, &text).unwrap();
-        let streamed = verify_export_file_in(&chain, &path, &keys(), options)?;
-        assert_eq!(streamed.report, report, "{}", c.name);
+        assert_eq!(streamed(&chain)?.report, report, "{}", c.name);
         Ok::<_, attenuo_audit::AuditError>(report)
     };
     run()

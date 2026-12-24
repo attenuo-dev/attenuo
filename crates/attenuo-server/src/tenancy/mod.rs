@@ -34,6 +34,7 @@ pub(crate) mod admin_routes;
 pub mod egress;
 pub(crate) mod files;
 pub(crate) mod guard;
+mod held;
 pub(crate) mod imports;
 pub mod key_reload;
 pub mod keys;
@@ -58,6 +59,8 @@ use time::OffsetDateTime;
 
 use crate::config::{Config, TenantCaps};
 use spec::TenantSpec;
+
+pub use held::{held_kids, HeldKids, HeldKidsError};
 
 /// The tenancy settings of a server with tenancy on: the canonical directory, the egress rule,
 /// the caps, and the platform config the tenant checks start from.
@@ -107,6 +110,10 @@ pub struct Tenancy {
     /// [`key_reload::KEY_READS_TOTAL`].
     #[cfg(test)]
     pub(crate) key_reads_total: std::sync::Mutex<Option<std::time::Duration>>,
+    /// Tests: run with the tenant's name in a tenant's keys reload that found its tenant still
+    /// on, right before it names its new keys in the digests in force.
+    #[cfg(test)]
+    pub(crate) before_keys_named: std::sync::Mutex<Option<TestHook>>,
     /// Tests: run with the tenant's name right before a tenant's keys reload appends a record
     /// (its `allow` or a `deny`) to the tenant's chain.
     #[cfg(test)]
@@ -242,6 +249,8 @@ impl Tenancy {
             key_reads_total: std::sync::Mutex::new(None),
             #[cfg(test)]
             before_tenant_record: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            before_keys_named: std::sync::Mutex::new(None),
             #[cfg(test)]
             before_policy_load: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -460,43 +469,49 @@ impl Tenancy {
             .collect())
     }
 
-    /// The entries of the directory, in name order: the tenant names, and each entry that is
-    /// not a tenant directory with why. Names starting with `.` are left alone.
+    /// [`entries_of`] the tenants directory.
     fn entries(&self) -> Result<(Vec<TenantId>, RefusedEntries), String> {
-        let entries = std::fs::read_dir(&self.directory)
-            .map_err(|e| format!("the tenants directory cannot be read: {e}"))?;
-        let mut names = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(|e| format!("the tenants directory cannot be read: {e}"))?;
-            names.push(entry.file_name());
-        }
-        names.sort();
-        let (mut ids, mut refused) = (Vec::new(), Vec::new());
-        for raw in names {
-            let shown = raw.to_string_lossy().into_owned();
-            if shown.starts_with('.') {
-                continue;
-            }
-            let Some(name) = raw.to_str() else {
-                refused.push((
-                    shown,
-                    "the name is not UTF-8, so it is not a tenant name".into(),
-                ));
-                continue;
-            };
-            match TenantId::parse(name) {
-                Ok(id) => ids.push(id),
-                Err(e) => refused.push((
-                    shown,
-                    format!(
-                        "`{name}` is not a tenant name ({e}); every entry of [tenancy] \
-                         directory is a tenant directory or starts with `.`"
-                    ),
-                )),
-            }
-        }
-        Ok((ids, refused))
+        entries_of(&self.directory)
     }
+}
+
+/// The entries of `directory` (the tenants directory, or one with a directory for each tenant
+/// as it has), in name order: the tenant names, and each entry that is not a tenant's with
+/// why. Names starting with `.` are left alone.
+fn entries_of(directory: &Path) -> Result<(Vec<TenantId>, RefusedEntries), String> {
+    let entries = std::fs::read_dir(directory)
+        .map_err(|e| format!("the tenants directory cannot be read: {e}"))?;
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("the tenants directory cannot be read: {e}"))?;
+        names.push(entry.file_name());
+    }
+    names.sort();
+    let (mut ids, mut refused) = (Vec::new(), Vec::new());
+    for raw in names {
+        let shown = raw.to_string_lossy().into_owned();
+        if shown.starts_with('.') {
+            continue;
+        }
+        let Some(name) = raw.to_str() else {
+            refused.push((
+                shown,
+                "the name is not UTF-8, so it is not a tenant name".into(),
+            ));
+            continue;
+        };
+        match TenantId::parse(name) {
+            Ok(id) => ids.push(id),
+            Err(e) => refused.push((
+                shown,
+                format!(
+                    "`{name}` is not a tenant name ({e}); every entry of [tenancy] \
+                     directory is a tenant directory or starts with `.`"
+                ),
+            )),
+        }
+    }
+    Ok((ids, refused))
 }
 
 /// The entries of the tenants directory that are not tenant directories, each with why.
@@ -611,6 +626,7 @@ pub(crate) fn hold_tenants(state: &crate::state::AppState, held: BTreeMap<Tenant
             state.leadership.hold_memory(|c| {
                 state.tenants().replace_keyring(c, Arc::new(next));
             });
+            crate::cluster_status::note_held(state);
         }
         // Every held tenant's chain, with keys taken just now or none before: a chain that
         // still holds a signer or a trust its tenant's keys no longer back is cleared too, so
@@ -653,6 +669,7 @@ pub(crate) fn hold_refused(
     if !held.is_empty() {
         s.leadership
             .hold_memory(|c| s.tenants().replace_keyring(c, Arc::new(next)));
+        crate::cluster_status::note_held(s);
     }
     for name in &held {
         crate::state::close_chain(s, name);
@@ -669,6 +686,7 @@ pub(crate) fn hold_one(s: &crate::state::AppState, name: &str, why: keys::KeyLoa
     next.insert(name.to_owned(), Arc::new(held));
     s.leadership
         .hold_memory(|c| s.tenants().replace_keyring(c, Arc::new(next)));
+    crate::cluster_status::note_held(s);
     crate::state::close_chain(s, name);
 }
 
