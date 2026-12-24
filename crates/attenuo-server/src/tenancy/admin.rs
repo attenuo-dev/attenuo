@@ -241,6 +241,8 @@ fn not_in_force(
 ///
 /// # Errors
 ///
+/// `503 not_leader` when the node may not change anything now, or not any more once the reload
+/// has its lock ([`crate::tenancy::key_reload::may_still_change`]),
 /// `500 tenants_directory_unreadable` when the directory cannot be read at all, or not in time
 /// ([`crate::tenancy::reads`]; a tenant whose own files are late is refused, and named),
 /// `admin_action_not_audited` when the record cannot be written, and
