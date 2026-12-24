@@ -387,8 +387,9 @@ jobs:
   # Weekly and on manual dispatch, like the macOS tests, so a target that stopped building (a
   # dependency with C or assembly parts, a linker a runner lacks) shows before a tag is pushed
   # and not in the release run. Nothing is packed, uploaded or signed. No job needs it.
-  # `scripts/check-release-build.py` fails when the strategy or the steps differ from those of
-  # release.yml: change both together. Without a `name`, a skipped run shows as `release-build`.
+  # `scripts/check-release-build.py` fails when what decides the build (the runner, the
+  # strategy, the environment, the steps) differs from release.yml: change both together.
+  # Without a `name`, a skipped run shows as `release-build`.
   release-build:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
