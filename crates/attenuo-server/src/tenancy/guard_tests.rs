@@ -1613,14 +1613,9 @@ fn a_start_with_tenancy_installs_the_platform_policy() {
     not_test_only(code, "    fn tenancy_of(");
     // The tests' constructor is that start, on a store it marked first.
     let tests = body_of(code, "    pub(crate) fn on_enabled_store_for_tests(");
-    assert!(tests.contains(
-        "        Self::start(\n            \
-         &config,\n            \
-         clock,\n            \
-         storage,\n            \
-         TenancyStart::Accepted(resolver),\n            \
-         true,\n        )\n    }"
-    ));
+    let tests: String = tests.split_whitespace().collect();
+    assert!(tests
+        .ends_with("Self::start(&config,clock,storage,TenancyStart::Accepted(resolver),true,)"));
     // And the guard's load at start is not test-only either.
     let guard = include_str!("guard.rs");
     let at = guard.find("pub(crate) fn load_at_start(").unwrap();
