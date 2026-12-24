@@ -2874,21 +2874,41 @@ fn record_alone(
 /// own chain (a tenant's policy reload, plan PR 9), made after its swap: a failure is logged,
 /// and the digests in force then name the tenant's files before the change, so a standby with
 /// the new files is refused at a takeover until an operator accepts them (fail closed).
+///
+/// Changes of several tenants may ask at the same moment. A try that began after a change holds
+/// what it changed, so of those that wait for the lock one tries for all: each waits for two
+/// tries at most, the one under way and the next, and not for one of each tenant. When that try
+/// failed the next report tries again, for all of them too.
 pub(crate) fn record_in_force_now(state: &AppState) {
     #[cfg(feature = "postgres")]
     if let (Some(store), Some(crate::cluster::Scope::Term { epoch, .. })) = (
         state.leadership.cluster_store(),
         crate::cluster::Scope::current(),
     ) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (asked, tried) = (
+            &state.leadership.in_force_asked,
+            &state.leadership.in_force_tried,
+        );
+        let mine = asked.fetch_add(1, SeqCst) + 1;
         let _lock = state
             .leadership
             .in_force_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut tried = tried
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if tried.0 == epoch && tried.1 >= mine {
+            return;
+        }
+        // Read before the digests: whoever asked by now has made its change.
+        let all = asked.load(SeqCst);
         let wanted = in_force_wanted(state);
         let digests = in_memory(state);
         let written = record_alone(state, store, epoch, &digests);
         note_in_force(state, wanted, written.is_ok());
+        *tried = (epoch, all);
         if let Err(e) = written {
             tracing::error!(
                 error = %e,

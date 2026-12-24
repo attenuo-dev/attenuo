@@ -906,7 +906,7 @@ impl Limits {
     /// Count one `reload` that `tenant` asked for itself, at `now`, once its caller was let in as
     /// an admin of the tenant and before any lock is waited for and any file is read: the
     /// reload reads the tenant's files or keys and writes in the store every tenant shares, and
-    /// the policy reload holds a lock of all the tenants meanwhile. One count of each route for
+    /// a tenants reload waits for a policy reload that is under way. One count of each route for
     /// the tenant, whoever of its admins asks; a refused request does not count, so the tenant
     /// waits at most until the minute ends.
     ///

@@ -1,9 +1,10 @@
 //! The reads of files made under the lock of the tenants reload ([`super::Tenancy`]'s
 //! `reload`), each with a time limit ([`crate::reload_reads`]).
 //!
-//! That lock keeps the tenants reload, the guard reload (which then takes the lock of the
-//! default tenant's policy reload too), a tenant's policy reload and a retire apart, and an
-//! operators reload waits for it. A file on a network mount whose server is gone can keep a
+//! The tenants reload, the guard reload (which then takes the lock of the default tenant's
+//! policy reload too), a retire and an operators reload take that lock whole, each alone. The
+//! policy reloads of tenants share it ([`super::reload_lock`]): they do not wait for each other,
+//! and the others wait for them. A file on a network mount whose server is gone can keep a
 //! read for ever, so no read under it is waited for without a limit. Only the reads have one:
 //! what they gave is checked after them ([`super::spec`]), in the time that takes.
 //!
@@ -16,7 +17,7 @@
 //! | guard | `[tenancy] guard_policies` | [`TENANT_READ_LIMIT`] | `500 guard_unreadable`: nothing changes |
 //! | guard | each enabled tenant's files, checked with the new guard | as at a tenants reload | that tenant is named in `not_checked`, apart from those the guard does not fit: it is checked when its state is built again, before it serves |
 //! | a tenant's policies | its files, up to five times | [`TENANT_READ_LIMIT`] each time, [`POLICY_READS_LIMIT`] for all of one reload | `503 tenant_files_not_read`: nothing changes |
-//! | each of them | the files of the tenants whose notifiers or export sinks changed ([`super::workers`]) | [`TENANT_READ_LIMIT`] each, [`TENANTS_READ_LIMIT`] for all | that tenant keeps the workers it has until the next change |
+//! | tenants, retire | the files of the tenants whose notifiers or export sinks changed ([`super::workers`]) | [`TENANT_READ_LIMIT`] each, [`TENANTS_READ_LIMIT`] for all | that tenant keeps the workers it has until the next change |
 //! | operators | the config file | `reload_reads::READ_LIMIT` | `500 config_unreadable`: nothing changes |
 //!
 //! The policy reload of the default tenant, whose lock the guard reload also holds, reads its

@@ -41,14 +41,17 @@
 //! refused for its size too, not as invalid. Every file of a tenant is also capped at 16 MiB by
 //! the path rule (`crate::tenancy::paths::MAX_FILE_BYTES`), whatever `max_policy_bytes` says.
 //!
-//! **Order and locks.** It holds the tenants reload's lock from its first read to its swap, so
-//! a tenants reload, a guard reload or another policy reload never crosses it. A tenant that lost
+//! **Order and locks.** It holds the tenants reload's lock from its first read to its swap,
+//! shared with the policy reloads of other tenants, and a lock of its own tenant
+//! ([`crate::tenancy::reload_lock`]). So a tenants reload, a guard reload or another policy
+//! reload of this tenant never crosses it, and no policy reload waits for another tenant's
+//! files. A tenant that lost
 //! its keys while the reload waited for the lock, or before its record, is answered `404
 //! tenant_unknown`: nothing goes in its chain and its policies stay. A node that no
 //! longer serves the request's term answers `503 not_leader` before anything is written.
 //! Every read has a limit, and all of one reload's have one together
-//! ([`crate::tenancy::reads`]), so files that do not answer keep the lock from the other reloads
-//! for that long at most; the reload answers `503 tenant_files_not_read` then. The
+//! ([`crate::tenancy::reads`]), so files that do not answer keep the lock from a tenants reload
+//! for that long at most, however many tenants have such files; the reload answers `503 tenant_files_not_read` then. The
 //! `allow` record goes in the tenant's own chain before the swap; when it cannot be written,
 //! nothing changes (`admin_action_not_audited`). On a leader on Postgres the digests in force
 //! are recorded again after the swap ([`crate::cluster_status::record_in_force_now`]).
@@ -228,9 +231,9 @@ async fn reload_policies(
     if id.is_default() {
         return Err(unknown());
     }
-    // From the first read to the swap: no tenants reload, guard reload or other policy reload
-    // crosses it.
-    let reloading = Arc::clone(&tenancy.reload).lock_owned().await;
+    // From the first read to the swap: no tenants reload, guard reload or other policy reload of
+    // this tenant crosses it. Those of other tenants run meanwhile.
+    let reloading = tenancy.reload.of_tenant(&id).await;
     // A takeover takes this lock for its own reloads, behind those that wait for it already:
     // the ones of the term before leave here, and do not each read files first.
     crate::tenancy::key_reload::may_still_change(state)?;
@@ -494,9 +497,22 @@ async fn reload_policies(
                 .map_err(|e| crate::routes::not_audited(TOOL, &ApiError::from(e)))?;
             if changed {
                 // Only this tenant's entry changes; every other entry is the same allocation,
-                // so no other tenant's built state is dropped.
+                // so no other tenant's built state is dropped. The tenants are read here, in the
+                // step that puts them back: another tenant's policy reload may have changed its
+                // own entry since this one began.
                 s.leadership.change_memory(|c| {
                     let mut next = (*s.tenants().others()).clone();
+                    #[cfg(test)]
+                    {
+                        let hook = tenancy
+                            .before_policy_swap
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone();
+                        if let Some(h) = hook {
+                            h(&name);
+                        }
+                    }
                     next.entries.insert(
                         name.clone(),
                         TenantEntry {
@@ -510,10 +526,9 @@ async fn reload_policies(
                     // otherwise end the platform's access at will with a reload of their own.
                     s.tenants().replace_others(c, next);
                 })?;
-                // The tenant's other files, its `[limits]` among them, are the ones in force,
-                // so its caps did not change; its entry did, and the shares are put in force
-                // from every change of the entries, as at a tenants reload.
-                crate::tenancy::forget_unserved(s);
+                // No `forget_unserved`: the tenant's other files are the ones in force, so its
+                // caps, its keys, its users' token settings and its notifiers and sinks are the
+                // same, and that call may read the files of other tenants under a lock.
                 crate::cluster_status::record_in_force_now(s);
                 // Here, where it came in force: also when the client has gone away.
                 log_put_in_force(&name, &config, &engine, sha.as_deref());
@@ -552,8 +567,8 @@ fn log_put_in_force(
 }
 
 /// Run `read`, the next of `reads`, a read of the files of the tenant `id`, on the blocking pool
-/// within its limit and the one of them all ([`crate::tenancy::reads`]): the reload holds the
-/// tenants reload's lock, which every other reload of tenants waits for.
+/// within its limit and the one of them all ([`crate::tenancy::reads`]): the reload shares the
+/// tenants reload's lock, which every reload of all the tenants waits for.
 ///
 /// # Errors
 ///

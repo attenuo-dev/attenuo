@@ -1263,7 +1263,7 @@ pub(crate) async fn retire(
             ),
         ));
     }
-    let reloading = Arc::clone(&tenancy.reload).lock_owned().await;
+    let reloading = tenancy.reload.whole().await;
     let now = state.now();
     let t = tenant.clone();
     let audit_id = state

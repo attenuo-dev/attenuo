@@ -8659,11 +8659,11 @@ async fn a_reload_whose_request_is_gone_still_owns_the_lock_while_it_waits() {
         }
         // The reload's future is dropped here.
     }
-    let lock = Arc::clone(&a.state().tenancy().unwrap().reload);
-    assert!(lock.try_lock().is_err(), "the pass owns the lock");
+    let tenancy = Arc::clone(a.state().tenancy().unwrap());
+    assert!(!tenancy.reload.is_free(), "the pass owns the lock");
     assert_eq!(open_names_on(&a), ["acme"]);
     drop(release);
-    let _free = tokio::time::timeout(Duration::from_secs(60), lock.lock_owned())
+    let _free = tokio::time::timeout(Duration::from_secs(60), tenancy.reload.whole())
         .await
         .expect("the pass ends");
     assert!(open_names_on(&a).is_empty());
@@ -12634,4 +12634,168 @@ async fn a_start_takes_the_section_for_a_scim_provider() {
         scim.tokens().check("provider", now),
         crate::console_scim::TokenCheck::Live
     );
+}
+
+/// A tenant's file with a policy file beside it.
+const WITH_POLICIES: &str = "[policy]\npolicies_path = \"policies.cedar\"\n";
+
+/// Put a policy file of `tenant` on the shared disk that differs with `mark`.
+fn write_policies(db: &Db, tenant: &str, mark: &str) {
+    let text = format!("@id(\"none\")\nforbid (principal, action, resource);\n// {mark}\n");
+    std::fs::write(db.tenants().join(tenant).join("policies.cedar"), text).unwrap();
+}
+
+/// `POST /t/{tenant}/admin/policies/reload` on the leader `node`, in a task of its own, as a
+/// request of the term it serves.
+fn policies_reload_on(
+    node: &Node,
+    tenant: &'static str,
+) -> tokio::task::JoinHandle<Result<Value, crate::error::ApiError>> {
+    let state = Arc::clone(node.state());
+    let (term, epoch) = state.leadership.serving().expect("the node serves");
+    tokio::spawn(crate::cluster::scoped(
+        Some(crate::cluster::Scope::Term { term, epoch }),
+        async move {
+            super::policy_reload::reload_tenant_policies(
+                &state,
+                tenant,
+                crate::operators::AdminIdentity::legacy(),
+            )
+            .await
+        },
+    ))
+}
+
+/// Two tenants of a leader put new policies in force at the same moment, many times: each time
+/// both changes are in force on the node and in the newest record of the digests in force, and
+/// each chain has its record of each.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_digests_in_force_hold_the_policies_of_tenants_that_reload_at_the_same_moment() {
+    const ROUNDS: i64 = 25;
+    let Some(db) =
+        Db::new("the_digests_in_force_hold_the_policies_of_tenants_that_reload_at_the_same_moment")
+            .await
+    else {
+        return;
+    };
+    let names = ["alpha", "beta"];
+    for name in names {
+        db.write_tenant(name, WITH_POLICIES);
+        write_policies(&db, name, "first");
+    }
+    let a = db.node_with_key_files("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    // The one that comes first takes its time, so the other comes while it swaps.
+    *a.state()
+        .tenancy()
+        .unwrap()
+        .before_policy_swap
+        .lock()
+        .unwrap() = Some(Arc::new(|_: &str| {
+        std::thread::sleep(Duration::from_millis(20));
+    }));
+    for round in 0..ROUNDS {
+        for name in names {
+            write_policies(&db, name, &format!("round {round}"));
+        }
+        // Both at the last step before their record at the same time.
+        let together = Arc::new(std::sync::Barrier::new(2));
+        let tenancy = a.state().tenancy().unwrap();
+        *tenancy.before_files_check.lock().unwrap() = Some(Arc::new(move |_: &str| {
+            together.wait();
+        }));
+        let both = names.map(|name| policies_reload_on(&a, name));
+        let mut digests = Vec::new();
+        for one in both {
+            let answer = tokio::time::timeout(Duration::from_secs(60), one).await;
+            let answer = answer.expect("in time").unwrap().unwrap();
+            assert_eq!(answer["changed"], true, "{round}: {answer}");
+            digests.push(answer["digest"].clone());
+        }
+        let in_memory = crate::cluster_status::in_memory(a.state());
+        let recorded = in_force_on(&db).await;
+        for (name, digest) in names.into_iter().zip(digests) {
+            let set = format!("tenant:{name}");
+            assert_eq!(json!(in_memory.0.get(&set)), digest, "{round}");
+            assert_eq!(recorded[&set], digest, "{round}: {recorded}");
+        }
+    }
+    for name in names {
+        assert_eq!(
+            db.count(&format!(
+                "SELECT count(*) FROM tenant_audit WHERE tenant = '{name}' \
+                 AND tool = '{}' AND decision = 'allow'",
+                super::policy_reload::TOOL
+            )),
+            ROUNDS,
+            "{name}"
+        );
+    }
+}
+
+/// The policy reloads of many tenants that come to record the digests in force while one record
+/// is under way make one record for all of them, not one each: how long a reload of the platform
+/// waits for them does not grow with their number.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn policy_reloads_at_the_same_moment_share_one_record_of_the_digests_in_force() {
+    let Some(db) =
+        Db::new("policy_reloads_at_the_same_moment_share_one_record_of_the_digests_in_force").await
+    else {
+        return;
+    };
+    let names = ["alpha", "beta", "gamma", "delta", "epsilon"];
+    for name in names {
+        db.write_tenant(name, WITH_POLICIES);
+        write_policies(&db, name, "first");
+    }
+    let a = db.node_with_key_files("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let before = newest_in_force(&db).await.seq;
+    for name in names {
+        write_policies(&db, name, "second");
+    }
+    let asked = {
+        let state = Arc::clone(a.state());
+        move || {
+            let asked = &state.leadership.in_force_asked;
+            asked.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    };
+    let asked_before = asked();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (taken, is_taken) = tokio::sync::oneshot::channel();
+    let holder = std::thread::spawn({
+        let state = Arc::clone(a.state());
+        move || {
+            let _under_way = state.leadership.in_force_lock.lock().unwrap();
+            taken.send(()).unwrap();
+            let _ = held.recv();
+        }
+    });
+    is_taken.await.unwrap();
+    let all = names.map(|name| policies_reload_on(&a, name));
+    let from = Instant::now();
+    while asked() < asked_before + names.len() as u64 {
+        assert!(from.elapsed() < Duration::from_secs(60), "they never came");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    drop(release);
+    holder.join().unwrap();
+    let mut digests = Vec::new();
+    for one in all {
+        digests.push(one.await.unwrap().unwrap()["digest"].clone());
+    }
+    let recorded = in_force_on(&db).await;
+    for (name, digest) in names.into_iter().zip(digests) {
+        assert_eq!(recorded[format!("tenant:{name}")], digest, "{recorded}");
+    }
+    assert_eq!(newest_in_force(&db).await.seq, before + 1, "one for all");
+
+    // A change after that record has one of its own.
+    write_policies(&db, "alpha", "third");
+    let last = policies_reload_on(&a, "alpha").await.unwrap().unwrap();
+    assert_eq!(in_force_on(&db).await["tenant:alpha"], last["digest"]);
+    assert_eq!(newest_in_force(&db).await.seq, before + 2);
 }

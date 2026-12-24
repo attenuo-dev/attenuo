@@ -48,6 +48,7 @@ pub(crate) mod policy_reload;
 pub(crate) mod proxy;
 pub(crate) mod readiness;
 pub(crate) mod reads;
+pub(crate) mod reload_lock;
 pub(crate) mod routes;
 pub(crate) mod runtime;
 pub mod spec;
@@ -83,9 +84,9 @@ pub struct Tenancy {
     /// The import markers `[tenancy.imports]` pins, read once: every path that judges an
     /// import takes them.
     pins: attenuo_audit::tenant_import::ImportPins,
-    /// Held by `POST /admin/tenants/reload` from reading the directory to the swap, so two
-    /// reloads cannot cross. Taken owned, as the other reloads' locks.
-    pub(crate) reload: Arc<tokio::sync::Mutex<()>>,
+    /// Held whole by `POST /admin/tenants/reload` from reading the directory to the swap, and by
+    /// what must not cross it; shared by the policy reloads of tenants ([`reload_lock`]).
+    pub(crate) reload: reload_lock::ReloadLock,
     /// Which tenants' policies this process has built, by the digest of what they were built
     /// from ([`policy_checks`]).
     pub(crate) policy_checks: policy_checks::PolicyChecks,
@@ -139,6 +140,10 @@ pub struct Tenancy {
     /// policy file in between.
     #[cfg(test)]
     pub(crate) before_policy_load: std::sync::Mutex<Option<TestHook>>,
+    /// Tests: run by a tenant's policy reload as it puts its policies in force, once it read
+    /// the tenants in force that it puts its own among.
+    #[cfg(test)]
+    pub(crate) before_policy_swap: std::sync::Mutex<Option<TestHook>>,
     /// Tests: make the grant of `POST /admin/tenants/{tenant}/access` fail as a node that lost
     /// its term between the records and the grant does (`not_leader`).
     #[cfg(test)]
@@ -261,7 +266,7 @@ impl Tenancy {
             totals: crate::config::TenantTotals::of(config),
             platform: Arc::new(config.clone()),
             pins: section.import_pins()?,
-            reload: Arc::new(tokio::sync::Mutex::new(())),
+            reload: reload_lock::ReloadLock::default(),
             policy_checks: policy_checks::PolicyChecks::default(),
             import_writes: std::sync::Mutex::default(),
             import_faults: std::sync::Mutex::default(),
@@ -282,6 +287,8 @@ impl Tenancy {
             before_keys_named: std::sync::Mutex::new(None),
             #[cfg(test)]
             before_policy_load: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            before_policy_swap: std::sync::Mutex::new(None),
             #[cfg(test)]
             fail_access_grant: Default::default(),
             #[cfg(test)]
@@ -999,11 +1006,14 @@ pub(crate) fn before_keys_in_force(hook: StateHook) {
 /// and the cache ask [`crate::tenant::TenantRegistry::served_check`] under their own lock
 /// before they keep anything new for a tenant, and this runs after the tenants in force
 /// changed.
+///
+/// It may read files ([`workers::reconcile`]) while it holds its lock, so a tenant's policy
+/// reload, which nobody else's files may hold up, does not call it.
 pub(crate) fn forget_unserved(state: &crate::state::AppState) {
     // One call at a time, each reading the tenants in force only once it holds the lock.
-    // Every write of the tenants in force (a tenants reload, a tenant policy reload, the
-    // start, and a takeover's put-back, which puts an older set back) is followed by a call
-    // of this. So whichever call takes the lock last reads the tenants as they stand after
+    // Every write of the tenants in force (a tenants reload, the start, and a takeover's
+    // put-back, which puts an older set back) is followed by a call of this. Only a tenant's
+    // policy reload makes none: it changes nothing that this reads. So whichever call takes the lock last reads the tenants as they stand after
     // every write before it, and a write after it is followed by a call that takes the lock
     // later still: what is applied last is always the set written last, never one read before
     // a later write.
@@ -1230,13 +1240,13 @@ pub(crate) fn refuse_unfit_dirs(scan: &mut Scan, old: &Tenants, tenancy: &Tenanc
 
 /// The lock that keeps an operators reload and a tenants reload apart, so that each checks
 /// the other's credentials as they are at its swap ([`tenant_operators_in`],
-/// [`refuse_platform_tokens`]): the tenants reload's lock, `None` with tenancy off. Taken
+/// [`refuse_platform_tokens`]): the tenants reload's lock, whole, `None` with tenancy off. Taken
 /// after `AppState::operators_reload`, never before it.
 pub(crate) async fn lock_tenants_reload(
     state: &crate::state::AppState,
-) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
     match state.tenancy() {
-        Some(t) => Some(Arc::clone(&t.reload).lock_owned().await),
+        Some(t) => Some(t.reload.whole().await),
         None => None,
     }
 }

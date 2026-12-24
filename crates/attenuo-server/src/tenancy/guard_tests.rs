@@ -3650,3 +3650,237 @@ async fn reuse_and_a_build_of_everything_end_in_the_same_state() {
         "{reused} builds against {everything}"
     );
 }
+
+/// Put another policy file of `tenant` on disk, its text with `mark` in a comment.
+fn change_policy(f: &Fixture, tenant: &str, mark: &str) {
+    let text = format!("{}// {mark}\n", policy(tenant));
+    std::fs::write(f.policy_file(tenant), text).unwrap();
+}
+
+/// A policy reload of `tenant` in a task of its own.
+fn sent(
+    state: &Arc<AppState>,
+    tenant: &'static str,
+) -> tokio::task::JoinHandle<Result<Value, ApiError>> {
+    let state = Arc::clone(state);
+    tokio::spawn(async move { reload_tenant(&state, tenant).await })
+}
+
+/// Wait until `done`, for 20 seconds at most.
+async fn reached(what: &str, done: impl Fn() -> bool) {
+    let wait = async {
+        while !done() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), wait)
+        .await
+        .unwrap_or_else(|_| panic!("not reached in time: {what}"));
+}
+
+/// The digest of the files of `tenant` that are in force.
+fn digest_in_force(state: &AppState, tenant: &str) -> String {
+    let others = state.tenants().others();
+    let spec = others.entries[tenant].spec.as_ref().unwrap();
+    spec.digest.clone()
+}
+
+/// The policy reload of a tenant passes while the one of another tenant waits for a file that
+/// does not answer. That one is refused at its limit, with what is in force unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenants_policy_reload_does_not_wait_for_another_tenants() {
+    let f = Fixture::new(None);
+    let (_, state) = f.server();
+    let alpha = tenant(&state, "alpha").await;
+    let before = digest_in_force(&state, "alpha");
+    change_policy(&f, "alpha", "changed");
+    change_policy(&f, "beta", "changed");
+    let release = hold_reads(&state, "tenant `alpha`", "no read");
+    let limit = std::time::Duration::from_secs(4);
+    let of_alpha = crate::reload_reads::of_tenant("alpha");
+    state.reload_reads.set_limit(&of_alpha, limit);
+    let hangs = sent(&state, "alpha");
+    reached("alpha reads", || state.reload_reads.unended(&of_alpha) == 1).await;
+
+    let answer = in_time(reload_tenant(&state, "beta")).await.unwrap();
+    assert!(!hangs.is_finished(), "beta waited for alpha");
+    assert_eq!(answer["changed"], true, "{answer}");
+    assert_eq!(answer["digest"], digest_in_force(&state, "beta").as_str());
+
+    let err = in_time(hangs).await.unwrap().unwrap_err();
+    assert_eq!(err.stable_code(), "tenant_files_not_read", "{}", err.detail);
+    assert_eq!(digest_in_force(&state, "alpha"), before);
+    assert!(Arc::ptr_eq(&alpha, &tenant(&state, "alpha").await));
+    let recorded = records_of(&alpha, crate::tenancy::policy_reload::TOOL);
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].decision, attenuo_core::Decision::Deny);
+    assert!(state.tenancy().unwrap().reload.is_free());
+    drop(release);
+    in_time(state.reload_reads.all_ended()).await;
+}
+
+/// Two policy reloads of one tenant run one after the other: the second reads nothing until the
+/// first is done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_policy_reloads_of_one_tenant_run_one_after_the_other() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let f = Fixture::new(None);
+    let (_, state) = f.server();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = std::sync::Mutex::new(held);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&reads);
+    let hook: crate::tenancy::TestHook = Arc::new(move |_: &str| {
+        if count.fetch_add(1, Ordering::SeqCst) == 0 {
+            let _ = held.lock().unwrap().recv();
+        }
+    });
+    let tenancy = state.tenancy().unwrap();
+    *tenancy.before_files_read.lock().unwrap() = Some(hook);
+    change_policy(&f, "alpha", "changed");
+    let first = sent(&state, "alpha");
+    reached("the first reads", || reads.load(Ordering::SeqCst) == 1).await;
+    let second = sent(&state, "alpha");
+    reached("the second waits", || tenancy.reload.users_of("alpha") == 2).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(reads.load(Ordering::SeqCst), 1, "the second reads too");
+    drop(release);
+    let first = in_time(first).await.unwrap().unwrap();
+    let second = in_time(second).await.unwrap().unwrap();
+    assert_eq!(
+        (&first["changed"], &second["changed"]),
+        (&json!(true), &json!(false))
+    );
+    assert_eq!(first["digest"], second["digest"]);
+}
+
+/// A tenants reload waits for the policy reload under way, and a policy reload that comes while
+/// it waits runs after it, also one of another tenant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_policy_reload_gets_in_before_a_tenants_reload_that_waits() {
+    let f = Fixture::new(None);
+    let (_, state) = f.server();
+    let tenancy = state.tenancy().unwrap();
+    let steps = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let note = |what: &'static str| -> crate::tenancy::TestHook {
+        let steps = Arc::clone(&steps);
+        Arc::new(move |name: &str| steps.lock().unwrap().push(format!("{what} {name}")))
+    };
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = std::sync::Mutex::new(held);
+    let loads = note("load");
+    *tenancy.before_policy_load.lock().unwrap() = Some(Arc::new(move |name: &str| {
+        loads(name);
+        if name == "alpha" {
+            let _ = held.lock().unwrap().recv();
+        }
+    }));
+    let reads = note("read");
+    *tenancy.before_files_read.lock().unwrap() = Some(Arc::new(move |name: &str| {
+        if name == crate::tenancy::reads::DIRECTORY {
+            reads(name);
+        }
+    }));
+    *tenancy.before_keyring_lock.lock().unwrap() = Some(note("swap"));
+    change_policy(&f, "alpha", "changed");
+    change_policy(&f, "beta", "changed");
+    rename(&f, "beta", "Beta 2");
+
+    let alpha = sent(&state, "alpha");
+    reached("alpha loads", || !steps.lock().unwrap().is_empty()).await;
+    let tenants = tokio::spawn({
+        let state = Arc::clone(&state);
+        async move { reload_tenants(&state).await }
+    });
+    reached("the tenants reload waits", || tenancy.reload.users() == 2).await;
+    let beta = sent(&state, "beta");
+    reached("beta waits", || tenancy.reload.users() == 3).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(*steps.lock().unwrap(), ["load alpha"]);
+    drop(release);
+    let changed = in_time(alpha).await.unwrap().unwrap();
+    assert_eq!(changed["changed"], true, "{changed}");
+    let answer = in_time(tenants).await.unwrap();
+    assert!(refused(&answer).is_empty(), "{answer}");
+    // The files that the tenants reload put in force, its new name of beta among them: before
+    // it this reload answers `tenant_files_changed`.
+    let after = in_time(beta).await.unwrap().unwrap();
+    assert_eq!(after["changed"], false, "{after}");
+    let directory = format!("read {}", crate::tenancy::reads::DIRECTORY);
+    let swap = format!("swap {}", crate::tenancy::admin::RELOAD_TOOL);
+    assert_eq!(
+        *steps.lock().unwrap(),
+        ["load alpha", &directory, &swap, "load beta"]
+    );
+}
+
+/// Two tenants put new policies in force at the same moment, many times: each time both changes
+/// are in force and in the digests of what the node enforces, and each chain has its record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_tenants_that_reload_at_the_same_moment_both_change() {
+    const ROUNDS: usize = 40;
+    let f = Fixture::new(None);
+    let (_, state) = f.server();
+    // The one that comes first takes its time, so the other comes while it swaps.
+    let slow = std::time::Duration::from_millis(20);
+    *state.tenancy().unwrap().before_policy_swap.lock().unwrap() =
+        Some(Arc::new(move |_: &str| std::thread::sleep(slow)));
+    for round in 0..ROUNDS {
+        for name in ["alpha", "beta"] {
+            change_policy(&f, name, &format!("round {round}"));
+        }
+        // Both at the last step before their record at the same time.
+        let together = Arc::new(std::sync::Barrier::new(2));
+        before_checks(&state, move |_| {
+            together.wait();
+        });
+        let both = [sent(&state, "alpha"), sent(&state, "beta")];
+        for (name, answer) in ["alpha", "beta"].into_iter().zip(both) {
+            let answer = in_time(answer).await.unwrap().unwrap();
+            assert_eq!(answer["changed"], true, "{name}, {round}: {answer}");
+            assert_eq!(
+                answer["digest"],
+                digest_in_force(&state, name).as_str(),
+                "{name}, {round}: its change is lost"
+            );
+            let enforced = crate::cluster_status::in_memory(&state);
+            assert_eq!(
+                enforced.0.get(&format!("tenant:{name}")).map(|d| json!(d)),
+                Some(answer["digest"].clone()),
+                "{name}, {round}"
+            );
+        }
+    }
+    for name in ["alpha", "beta"] {
+        let t = tenant(&state, name).await;
+        let recorded = records_of(&t, crate::tenancy::policy_reload::TOOL);
+        assert_eq!(recorded.len(), ROUNDS, "{name}");
+        assert!(recorded
+            .iter()
+            .all(|r| r.decision == attenuo_core::Decision::Allow));
+    }
+}
+
+/// A policy reload does not wait for the lock of the shares, under which the files of other
+/// tenants' notifiers and sinks are read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_policy_reload_does_not_wait_for_the_lock_of_the_shares() {
+    let f = Fixture::new(None);
+    let (_, state) = f.server();
+    change_policy(&f, "alpha", "changed");
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (taken, is_taken) = tokio::sync::oneshot::channel();
+    let holder = std::thread::spawn({
+        let state = Arc::clone(&state);
+        move || {
+            let _shares = state.shares_lock.lock().unwrap();
+            taken.send(()).unwrap();
+            let _ = held.recv();
+        }
+    });
+    is_taken.await.unwrap();
+    let answer = in_time(reload_tenant(&state, "alpha")).await.unwrap();
+    assert_eq!(answer["changed"], true, "{answer}");
+    drop(release);
+    holder.join().unwrap();
+}
