@@ -12,7 +12,7 @@ informed: []
 
 attenuo signs with Ed25519 and talks over TLS with X25519 or a NIST curve. A large quantum computer would break all of these. Nobody is known to have one.
 
-The question became more pressing in December 2026, for a reason that has nothing to do with quantum computers. Anthropic and OpenAI [said together](https://www.anthropic.com/news/joint-statement-cryptography) on 5 December that they had found weaknesses in the mathematics of some cryptography in wide use. They did not say in which. They said that the NIST post-quantum standards are not affected and that there is no immediate threat to the public. [NIST](https://www.nist.gov/pqc/nist-statement-implications-recent-research-cryptographic-security) advises organisations to move to those standards sooner, and will bring forward the dates at which the older algorithms are deprecated. [Chrome](https://blog.google/security/keeping-https-connections-safe-in-chrome/) stops trusting public certificate authorities with a P-256 key on 15 March 2027. [Some authors](https://postquantum.com/security-pqc/256-bit-elliptic-curves-broken/) conclude that 256-bit elliptic curves are weaker than thought. No company or agency has confirmed that, and this ADR does not depend on it.
+The question became more pressing in December 2026, for a reason that has nothing to do with quantum computers. Anthropic and OpenAI [said together](https://www.anthropic.com/news/joint-statement-cryptography) on 5 December that they had found weaknesses "in some of the cryptography that protects the internet". The statement names no algorithm. It says that NIST's post-quantum standards are not affected and that there is no immediate threat to the public. [NIST](https://www.nist.gov/pqc/nist-statement-implications-recent-research-cryptographic-security) said on 3 December that organisations should accelerate their move to post-quantum cryptography, and that it "will soon release a revised and more aggressive deprecation timeline". It gives no dates yet. [Chrome](https://blog.google/security/keeping-https-connections-safe-in-chrome/) "intends to stop trusting" keys of certificate authorities that use ECDSA P-256 on 15 March 2027, for certificates that chain to a root in the Chrome Root Store. Private authorities are not part of that change.
 
 attenuo is self-hosted software, and its users follow different rules: some need Ed25519, some a NIST curve inside a key service, some post-quantum algorithms by a date. How does attenuo offer all of them, and in what order is the post-quantum part built?
 
@@ -50,7 +50,8 @@ Read from the code of `main` on 2026-12-24. Verifiers there also accept ES256 to
 | --- | --- | --- |
 | Sealed audit records and stored values ([ADR-0040](0040-customer-held-encryption-keys.md)) | AES-256-GCM, HKDF-SHA256, HMAC-SHA256 | A quantum computer only speeds up a search for the key, and 256 bits leave enough |
 | The wrapping of data keys: a local file, or a Vault Transit key of type `aes256-gcm96` | AES-256-GCM | The same. But the data key travels over TLS, so the first row above applies to it |
-| The audit hash chain, `kid`s, thumbprints, argument digests | SHA-256 | The same |
+| The audit hash chain, thumbprints, argument digests | SHA-256 | The same |
+| `kid`s | The first 16 bytes of a SHA-256 | A `kid` only picks a key from a list that is trusted already. To pin a key, use the full hash (section 3) |
 | DPoP nonces, webhook signatures, AWS request signing, keyed digests | HMAC-SHA256 | The same |
 | Session ids, bearer secrets | Random values | There is nothing to compute them from |
 
@@ -58,7 +59,7 @@ So stored data needs no new encryption, and no hash changes. What changes is key
 
 ## What is available today
 
-**Standards.** ML-KEM (FIPS 203), ML-DSA (FIPS 204) and SLH-DSA (FIPS 205) are final. [RFC 9964](https://datatracker.ietf.org/doc/rfc9964/) (May 2026) registers `ML-DSA-44`, `ML-DSA-65` and `ML-DSA-87` for JOSE, with the key type `AKP`. This settles the open point of ADR-0047, option D. FN-DSA, whose signatures are much smaller (about 666 bytes), [is not published](https://fips206.com/), not even as a draft. Signatures that combine ML-DSA with an elliptic curve are [a working group draft](https://datatracker.ietf.org/doc/draft-ietf-jose-pq-composite-sigs/) and not registered.
+**Standards.** ML-KEM (FIPS 203), ML-DSA (FIPS 204) and SLH-DSA (FIPS 205) are final. [RFC 9964](https://datatracker.ietf.org/doc/rfc9964/) (May 2026) registers `ML-DSA-44`, `ML-DSA-65` and `ML-DSA-87` for JOSE, with the key type `AKP`. This settles the open point of ADR-0047, option D. FN-DSA, whose signatures are smaller, is not a final standard. Signatures that combine ML-DSA with an elliptic curve are [a working group draft](https://datatracker.ietf.org/doc/draft-ietf-jose-pq-composite-sigs/) and not registered.
 
 **Sizes and speed**, measured on 2026-12-24 with `aws-lc-rs` 1.20.0 and `ring` 0.17.14, one thread of a shared 4-core cloud machine, a message of 4,923 bytes, median of 3,000:
 
@@ -138,7 +139,7 @@ The table of ADR-0047 section 1 grows. Every rule there holds for each row: the 
 - `kid` is made as for the others, over the SubjectPublicKeyInfo of [RFC 9881](https://www.rfc-editor.org/rfc/rfc9881).
 - ML-DSA is used in its pure form with an empty context, as RFC 9964 says. The pre-hashed variant is not accepted. For AWS and Google attenuo computes the external mu, which gives the same kind of signature.
 - A private ML-DSA key in a file is its 32-byte seed in PKCS#8.
-- ES384 gets the rules ADR-0047 has for ES256: a fixed-length signature, low `S`, a strict reader for DER. The owner's answer there was no ES384 until a customer's rules ask for it. This ADR proposes to add it now. Google and the [NSA's advice](https://pqc-security.org/articles/nsa-december-2026-post-quantum-advisory-elliptic-curves) name P-384 as the curve to use until post-quantum signatures are possible, and Azure's HSMs have nothing stronger.
+- ES384 gets the rules ADR-0047 has for ES256: a fixed-length signature, low `S`, a strict reader for DER. The owner's answer there was no ES384 until a customer's rules ask for it. This ADR proposes to add it now, for two reasons. Chrome's step shows that P-256 keys which must last are being retired, though it is about public certificate authorities and not about tokens. And the key services offer P-384 where they offer nothing better: [Google](https://docs.cloud.google.com/kms/docs/algorithms) does not recommend P-256 or Ed25519 and names P-384 as the stopgap where a post-quantum algorithm is not possible, and the page of Azure's Managed HSM lists P-384 but no ML-DSA.
 - RSA is not added for attenuo's own tokens. ES384 serves the same rules with a signature a quarter the size.
 
 **The guide recommends** Ed25519 for most deployments today, ML-DSA-44 for tokens that must be post-quantum (the smallest), and ML-DSA-87 for the audit chain, where size does not matter and the signature has to last. It says that ES256 and ES384 are for rules that ask for a NIST curve, and that neither is post-quantum.
@@ -165,7 +166,11 @@ This comes first because recorded traffic cannot be protected afterwards, and be
 An audit key may be a pair: the Ed25519 key as today, and an ML-DSA key *(proposed: `[issuer] audit_cosign_key_path`, or a key of the key service)*. With it, everything the audit signer signs carries both signatures over the same message, each under a context of its own.
 
 - Both, and not one in place of the other: these signatures are few, so their size costs little. The log then stays sound if either algorithm falls. Verifiers from before this step still find the signature they know.
-- **A verifier that is given an ML-DSA audit key counts only checkpoints and anchors that carry a valid ML-DSA signature.** One whose second signature was taken away is reported like entries after the last checkpoint: not covered. `attenuo audit verify --require ML-DSA-87` *(proposed)* fails then. So removing the second signature cannot pass unseen.
+- **A verifier that is given an ML-DSA audit key counts only checkpoints and anchors that carry a valid ML-DSA signature.** One whose second signature was taken away is reported like entries after the last checkpoint: not covered. `attenuo audit verify --require ML-DSA-87` *(proposed)* fails then. So removing the second signature cannot pass unseen by a verifier that knows to expect it.
+- **How a verifier knows to expect it.** The ML-DSA audit key is published in the same JWK Set as the others. Whoever can change what a verifier gets from there can leave the key out, and the log then looks like one that never had a second signature. Or they can put a key of their own in its place. The set alone therefore proves nothing against them, and the answer lies with the verifier:
+  - `--require ML-DSA-87` fails when no such key is given, and so finds a key that was left out.
+  - `--audit-key-sha256 <hash>` *(proposed)* names the key by the full SHA-256 of its SubjectPublicKeyInfo, and finds one that was replaced as well. The hash is computed from the key, never read from the set. A JWK Set that was saved off the host when the key was made does the same.
+  - Without either, the command says that it took the keys from the server, and whether a second signature was expected. The guide tells operators to keep the hash or the saved set where the server's administrators cannot change it.
 - **The past is covered at once.** A checkpoint signs the hash of the head, and the chain of SHA-256 hashes ties every earlier entry to it. The first checkpoint with a second signature therefore covers the whole log up to it, as the log stood that day. No old entry is signed again. This is the reason to turn it on early: it cannot vouch for what was changed before it.
 - An operator can keep the ML-DSA key in a key service and the Ed25519 key in a file, or the other way round.
 
@@ -178,12 +183,27 @@ An issuer whose key is ML-DSA signs tokens, approval tokens and broker statement
 - **Keep it a signature.** Nothing new to design, and about 4,200 more characters in each token. Even the smallest token would be over nginx's 8 KB.
 - **Make it an HMAC-SHA256** *(chosen)*, 43 characters, under a key derived from a secret of the server.
 
-`ou_sig` guards against a fault of attenuo itself: an exchange that changed the user or the first hop would be caught, though the outer signature is fine. Those who check it today are the Rust verifier in the server, the proxy and the CLI. The SDKs do not, and say so. A keyed digest does the same job for the server and the proxy inside it. It adds something too: whoever has only the signing key can no longer make a token that attenuo's own server accepts, because the secret is another one.
+`ou_sig` guards against a fault of attenuo itself: an exchange that changed the user or the first hop would be caught, though the outer signature is fine. A keyed digest does the same job wherever the secret is.
 
-- This is `ou_sig_v` 4, used only with an ML-DSA issuer key. Version 3 stays for the other keys, byte for byte.
-- The secret is `secret_material_path`, the file that ADR-0041 and ADR-0047 introduce for keys whose signatures differ each time. ML-DSA signatures from `aws-lc-rs` do, so the file is needed anyway. It is the same on every node. `ou_kid` names it, so that it can be changed with an overlap.
-- What is lost: someone who has only the JWKS cannot check `ou_sig`. The CLI says "not checked", as the SDKs do. The outer signature covers the same claims.
-- A server that gets version 4 with a wrong or unknown secret refuses the token.
+- This is `ou_sig_v` 4, over the same message as version 3 but under a context of its own. It is used only with an ML-DSA issuer key. Version 3 stays for the other keys, byte for byte.
+- **The key** is derived with HKDF-SHA256 from the file `secret_material_path`, with a label of its own and the issuer's name, so that it differs from the keys for DPoP nonces and subject digests and between issuers. ADR-0041 and ADR-0047 introduce that file for keys whose signatures differ each time. ML-DSA signatures from `aws-lc-rs` do, so the file is needed anyway. It is the same on every node.
+- **`ou_kid`** names the secret by a value derived with another label, which tells nothing of the key. A change of the file keeps the old secret for checking until the last token under it has expired.
+- **The version must fit the key.** Version 4 is accepted only when `ou_kid` names a secret, and version 3 only when it names an Ed25519, P-256 or P-384 key that is still trusted. Version 3 under an ML-DSA key is refused. A token that began under the old issuer key keeps its version 3 through later exchanges.
+
+Who can check version 4:
+
+| Part | Holds the secret | What it does with `ou_sig` |
+| --- | --- | --- |
+| The server, every node, with the proxy that runs inside it | Yes | Checks it. A digest that is wrong, or an `ou_kid` it does not know, refuses the token |
+| A proxy that runs as a process of its own (there is none today) | No | Reports the check as not made |
+| The CLI (`token inspect --verify`) | No | Prints "not checked" |
+| Both SDKs | No | Do not check `ou_sig` of any version, and say so, as today |
+| Any other verifier with only the JWKS, the Rust library included | No | The result says that the check was not made. The caller has to ask for that result, so it cannot be mistaken for a check that passed |
+
+No part treats a check it did not make as made. The outer signature covers the same claims, and all of them check that. The secret is not given to more parts to change this: whoever holds it can make an `ou_sig` for any user and first hop. They can never make the outer signature, so they cannot make a token.
+
+- **What is gained.** The secret and the signing key are separate. Whoever has only the ML-DSA signing key cannot make a token for a user and first hop of their choice that attenuo's own server accepts. They can still copy the `ou_sig` of a real token and put other claims after its first hop.
+- **What is lost.** Someone who has only the JWKS cannot check `ou_sig`. The RFC says today that every verifier must; the step changes it there.
 
 Then:
 
@@ -202,7 +222,7 @@ A DPoP proof carries its public key and a signature in every request. With ML-DS
 
 ### 6. What others sign
 
-ID tokens, ID-JAGs, WAGs, actor tokens and client assertions are accepted with ML-DSA when the entry's list of algorithms names it. The lists keep their defaults. For client assertions this is useful now. For identity providers it depends on them: the trade press says that Auth0 plans ML-DSA tokens for the second quarter of 2027 and Okta for the second half (not verified), and [Keycloak 26.8](https://blog.please-open.it/posts/keycloak-post-quantum/) is reported not to sign with it. attenuo cannot make a sign-in stronger than the provider's key.
+ID tokens, ID-JAGs, WAGs, actor tokens and client assertions are accepted with ML-DSA when the entry's list of algorithms names it. The lists keep their defaults. For client assertions this is useful now. For identity providers it depends on when they sign with it. attenuo cannot make a sign-in stronger than the provider's key.
 
 Release signatures depend on Sigstore and npm. attenuo follows them. Each release also has a `SHA256SUMS` file, which helps only someone who gets it from a place they trust.
 
@@ -214,17 +234,17 @@ Release signatures depend on Sigstore and npm. attenuo follows them. Each releas
 
 ## Steps
 
-Each is its own pull request or a few, with an independent security review where marked (S). A change to the token format or the audit schema also needs what [the RFC process](../spec/README.md) asks for.
+Each is its own pull request or a few. A change to the token format or the audit schema also needs what [the RFC process](../spec/README.md) asks for.
 
 | Step | What | Waits for | Who sees a change |
 | --- | --- | --- | --- |
-| Q1 (S) | TLS with `aws-lc-rs`, hybrid key exchange preferred, the metric, `key_exchange` | Nothing | Everyone, without a setting |
+| Q1 | TLS with `aws-lc-rs`, hybrid key exchange preferred, the metric, `key_exchange` | Nothing | Everyone, without a setting |
 | Q2 | The rest of `ring`'s uses move to `aws-lc-rs`, so that there is one library | Q1 | Nobody |
-| Q3 (S) | Verifiers accept ES384 and ML-DSA: Rust, CLI, both SDKs, shared test files | ADR-0047 step 13a (built), Q2 | Verifiers. No server issues them |
-| Q4 (S) | The second signature on the audit chain, `audit verify`, both SDKs' export checks | Q3 | Operators who set the key |
-| Q5 (S) | An ML-DSA issuer key from a file, `ou_sig_v` 4, `secret_material_path`, the size limits, the proxy guide | Q3 | Operators who set the key |
-| Q6 (S) | Client assertions, identity providers' tokens and DPoP proofs with ML-DSA | Q3 | Operators who allow it |
-| Q7 (S) | Key services: OpenBao and Vault Enterprise, AWS KMS (with `EXTERNAL_MU`), Google, PKCS#11. ES384 there too | Q4, Q5, ADR-0047 step 13b, each backend | Operators there |
+| Q3 | Verifiers accept ES384 and ML-DSA: Rust, CLI, both SDKs, shared test files | ADR-0047 step 13a (built), Q2 | Verifiers. No server issues them |
+| Q4 | The second signature on the audit chain, `audit verify`, both SDKs' export checks | Q3 | Operators who set the key |
+| Q5 | An ML-DSA issuer key from a file, `ou_sig_v` 4, `secret_material_path`, the size limits, the proxy guide | Q3 | Operators who set the key |
+| Q6 | Client assertions, identity providers' tokens and DPoP proofs with ML-DSA | Q3 | Operators who allow it |
+| Q7 | Key services: OpenBao and Vault Enterprise, AWS KMS (with `EXTERNAL_MU`), Google, PKCS#11. ES384 there too | Q4, Q5, ADR-0047 step 13b, each backend | Operators there |
 | Q8 | ML-DSA certificates tested and documented for the server and for clients | Q1 | Organisations with their own CA |
 | Q9 | `attenuo crypto report`, `require_post_quantum`, a migration guide | Q4 to Q6 | Everyone |
 
@@ -243,13 +263,13 @@ Q1 can start at once. Q3 is released before Q5, so that verifiers can be upgrade
 - Bad, because ML-DSA tokens are 3 KB larger or more. Some deployments have to raise a limit in front of attenuo, and some tokens will not pass a load balancer with a fixed one.
 - Bad, because there are more algorithms to test, in three languages.
 - Bad, because `aws-lc-rs` compiles C and assembly: a longer build, a larger binary, and one more dependency to watch.
-- Bad, because ML-DSA is younger than elliptic curves. [Papers of December 2026](https://blog.trailofbits.com/2026/12/01/answering-your-questions-about-anthropics-lattice-cryptography-results/) attack the mathematics it rests on, though far from the parameters in use. That is why the audit chain keeps both signatures, and why a new algorithm is one more row and not a new design.
+- Bad, because ML-DSA is younger than elliptic curves. That is why the audit chain keeps both signatures, and why a new algorithm is one more row and not a new design.
 - Neutral, because the covering rule and its [Lean proof](../design/lean-proof.md) say nothing about signatures.
 
 ### What it does not protect against
 
 - Traffic that was recorded before Q1.
-- A verifier that fetches the JWKS over a connection whose certificate was forged. The certificates of the public web are not post-quantum yet, so pin the `kid`s where that matters.
+- A verifier that fetches the JWKS over a connection whose certificate was forged. The certificates of the public web are not post-quantum yet, so give verifiers the keys, or the full hash of each key, by another way where that matters.
 - An identity provider whose own key is broken.
 - A server that is taken over. No algorithm helps there.
 
@@ -257,17 +277,15 @@ Q1 can start at once. Q3 is released before Q5, so that verifiers can be upgrade
 
 - Q1: a handshake between attenuo and itself, and with Node.js 24, uses `X25519MLKEM768`. A client without it still connects under `prefer_post_quantum` and is refused under `require_post_quantum`. Every outgoing connection is covered by a test, Postgres included.
 - Q3: the tests that ADR-0047 lists, for each new row: another algorithm's name in the header, a `kid` of another kind of key, a signature that is one byte short or long, the pre-hashed variant, a non-empty context, an `AKP` key without `alg`. Published test vectors (Wycheproof, NIST ACVP) run in all three languages.
-- Q4: a log whose second signatures were removed, or replaced by those of another key, is reported by the server, the CLI and both SDKs. A verifier of the version before still reads what it is meant to.
-- Q5: tokens of an Ed25519 issuer stay the same byte for byte. A token with a changed user and a valid outer signature is refused. The sizes in the table are measured on real tokens, and a test fails when they change.
+- Q4: a log whose second signatures were removed, or replaced by those of another key, is reported by the server, the CLI and both SDKs. A JWK Set without the ML-DSA key fails under `--require`, and one with another ML-DSA key fails under `--audit-key-sha256`, also when its `kid` is the expected one. A verifier of the version before still reads what it is meant to.
+- Q5: tokens of an Ed25519 issuer stay the same byte for byte. A token with a changed user and a valid outer signature is refused by the server. So are version 4 under an unknown secret and version 3 under an ML-DSA key. A verifier without the secret returns a result that says the check was not made, and a test fails if that result can be read as a pass. The sizes in the table are measured on real tokens, and a test fails when they change.
 - Each check is taken out once by hand, and a named test fails.
 
-## Facts not verified
+## Still to find out
 
-| Fact | What it changes |
+| What | Where it matters |
 | --- | --- |
-| The NSA's advisory itself; only an article that quotes it was read | The reason given for ES384 |
 | Latency, quota and price of ML-DSA in AWS KMS and Google Cloud KMS | The guide |
-| The dates Auth0 and Okta plan | When Q6 matters for identity providers |
 | Whether `aws-lc-rs` builds for every release target (musl on two architectures, macOS on two) | Q1 |
 | Whether SoftHSM or another free HSM supports ML-DSA, for tests | Q7 |
 | Which algorithms the Sigstore signatures of our releases use | The last row of the first table |
