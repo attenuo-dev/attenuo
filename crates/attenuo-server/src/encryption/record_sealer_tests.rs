@@ -180,6 +180,68 @@ fn encrypted() -> [TenantId; 2] {
     [TenantId::default_tenant(), tenant(ACME)]
 }
 
+/// A log that two processes sealed, each under a data key of its own, open in the second one, for
+/// the tests of what reads such a log. The key service is the fake one.
+pub(crate) struct TwoKeys {
+    fx: Fx,
+    now: Process,
+    /// The data key of the first process, of each encrypted tenant.
+    old: BTreeMap<TenantId, String>,
+    _dir: tempfile::TempDir,
+}
+
+impl TwoKeys {
+    /// `old` records in the chain of each encrypted tenant under the first key, and `new` under
+    /// the one the second process seals with.
+    pub(crate) fn new(old: usize, new: usize) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let path = store(&dir);
+        let mut fx = Fx::new();
+        let first = Process::start(&fx, &path);
+        let mut deks = BTreeMap::new();
+        for t in encrypted() {
+            for _ in 0..old {
+                let e = first.append(&t, of(&t)).unwrap();
+                deks.insert(t.clone(), e.envelope().unwrap().header().dek.clone());
+            }
+        }
+        drop(first);
+        fx.restart();
+        let now = Process::start(&fx, &path);
+        let two = Self {
+            fx,
+            now,
+            old: deks,
+            _dir: dir,
+        };
+        for t in encrypted() {
+            (0..new).for_each(|_| two.append(&t));
+        }
+        two
+    }
+
+    /// The key service refuses the old key of `t` from now on, and no other.
+    pub(crate) fn refuse_the_old_key(&self, t: &TenantId) {
+        let kind = WrapErrorKind::KeyDisabled;
+        self.fx.wrapper.refuse_key(&self.old[t], kind);
+    }
+
+    /// Append one record to the chain of `t`, under the key of the second process.
+    pub(crate) fn append(&self, t: &TenantId) {
+        let e = self.now.append(t, of(t)).unwrap();
+        assert_ne!(e.envelope().unwrap().header().dek, self.old[t]);
+    }
+
+    /// How many keys the key service was asked to unwrap for `t`.
+    pub(crate) fn unwraps(&self, t: &TenantId) -> u64 {
+        self.fx.wrapper.unwraps_for(t.as_str())
+    }
+
+    pub(crate) fn log(&self) -> &Arc<SqliteAudit> {
+        &self.now.log
+    }
+}
+
 /// The record of `t`: the default chain's records name no tenant.
 fn of(t: &TenantId) -> DecisionRecord {
     let mut r = record(ACME);

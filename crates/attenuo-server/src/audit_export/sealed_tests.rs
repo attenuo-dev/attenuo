@@ -1,7 +1,8 @@
 //! Sinks of a chain whose records are stored sealed (ADR-0040): what `content` sends, and what
 //! a sink does when a key cannot be had, was withdrawn, or opens nothing. The log is a real
 //! store file sealed through the test keys of `attenuo_audit::record_seal::testing`, for the
-//! default tenant and the tenant `acme`; no config reaches this yet.
+//! default tenant and the tenant `acme`; no config reaches this yet. What a sink sends, waits for
+//! and sends unopened is checked on a Postgres store too (`postgres_tests.rs`).
 
 use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt as _;
@@ -11,7 +12,7 @@ use std::sync::mpsc;
 use attenuo_audit::record_seal::testing::{unavailable, TestRecordSealer, TestRecordSealing};
 use attenuo_audit::record_seal::ChainKeyRecords;
 use attenuo_audit::sealed_log::header_only_denial;
-use attenuo_audit::{SqliteAudit, SqliteLeaseStore, TenantScoped};
+use attenuo_audit::{AuditStore, SqliteAudit, SqliteLeaseStore, TenantScoped};
 use attenuo_core::ToolCall;
 use attenuo_proxy::testing::{spawn_router, Spawned};
 use axum::body::Bytes;
@@ -21,7 +22,11 @@ use axum::routing::post;
 use serde_json::{json, Value};
 
 use super::*;
+use crate::encryption::record_sealer_tests::TwoKeys;
 use crate::tenancy::egress::{Egress, EgressAllow};
+
+#[cfg(feature = "postgres")]
+mod postgres_tests;
 
 const CONTENTS: [ExportContent; 3] = [
     ExportContent::Opened,
@@ -85,14 +90,36 @@ fn denial() -> DecisionRecord {
     )
 }
 
-/// A store file with the keys of the default tenant and of `acme`.
-struct Bed {
+/// Run `sinks` over `chain`, the chain of `t`, as a start of the server or of the tenant does.
+fn start_over(
+    chain: &Arc<dyn TenantAuditStore>,
+    t: &TenantId,
+    sinks: &[ExportSinkConfig],
+    metrics: &Arc<Metrics>,
+) -> AuditExport {
+    let prepared = if t.is_default() {
+        Prepared::from_config(sinks, |_| None)
+    } else {
+        let allow = EgressAllow::parse(&["127.0.0.0/8".to_owned()]).unwrap();
+        Prepared::for_tenant(sinks, t.clone(), Egress::new(allow))
+    };
+    let clock = attenuo_core::clock::system_clock();
+    let running = prepared
+        .unwrap()
+        .start(chain, metrics.clone(), clock, None, true);
+    running.unwrap().expect("a sink runs")
+}
+
+/// A store, a file unless it says otherwise, with the keys of the default tenant and of `acme`.
+struct Bed<S = SqliteAudit> {
     dir: tempfile::TempDir,
-    log: Arc<SqliteAudit>,
+    log: Arc<S>,
     sealing: Arc<TestRecordSealing>,
     metrics: Arc<Metrics>,
     /// The handles its sinks run over, which hold them weakly.
     held: Mutex<Vec<Arc<dyn TenantAuditStore>>>,
+    /// What removes the store when it goes, after the handles above.
+    _schema: Option<Box<dyn std::any::Any>>,
 }
 
 impl Bed {
@@ -116,9 +143,12 @@ impl Bed {
             sealing,
             metrics: Metrics::new(),
             held: Mutex::default(),
+            _schema: None,
         }
     }
+}
 
+impl<S: AuditStore + 'static> Bed<S> {
     /// The chain of `t`, as its sinks reach it.
     fn chain(&self, t: &TenantId) -> Arc<dyn TenantAuditStore> {
         Arc::new(TenantScoped::new(t.clone(), self.log.clone()))
@@ -148,27 +178,11 @@ impl Bed {
         cursor.map_or(0, |c| c.delivered_seq)
     }
 
-    /// Run `sinks` over the chain of `t`, as a start of the server or of the tenant does.
+    /// [`start_over`] the chain of `t`.
     fn start(&self, t: &TenantId, sinks: &[ExportSinkConfig]) -> AuditExport {
-        let prepared = if t.is_default() {
-            Prepared::from_config(sinks, |_| None)
-        } else {
-            let allow = EgressAllow::parse(&["127.0.0.0/8".to_owned()]).unwrap();
-            Prepared::for_tenant(sinks, t.clone(), Egress::new(allow))
-        };
         let chain = self.chain(t);
         self.held.lock().unwrap().push(chain.clone());
-        prepared
-            .unwrap()
-            .start(
-                &chain,
-                self.metrics.clone(),
-                attenuo_core::clock::system_clock(),
-                None,
-                true,
-            )
-            .unwrap()
-            .expect("a sink runs")
+        start_over(&chain, t, sinks, &self.metrics)
     }
 
     /// The samples of the count of records that went out unopened.
@@ -287,8 +301,11 @@ fn without_hashes(line: &Value) -> Value {
 /// and a tenant's: a record in the clear goes out as ever, and a sealed one as the sink says.
 #[tokio::test]
 async fn each_content_shows_a_sealed_record_as_it_says() {
+    each_content_is_shown(&Bed::new()).await;
+}
+
+async fn each_content_is_shown<S: AuditStore + 'static>(bed: &Bed<S>) {
     let (hook, rx) = Hook::new().await;
-    let bed = Bed::new();
     let token = bed.dir.path().join("hec-token");
     std::fs::write(&token, "t".repeat(20)).unwrap();
     std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -496,6 +513,7 @@ fn the_line_of_a_clear_record_is_as_it_was() {
         SealedAs::Opened(&other),
         SealedAs::Both(&other),
         SealedAs::Unopened(Unopened::KeyWithdrawn),
+        SealedAs::Header(Unopened::KeyWithdrawn),
     ] {
         let mut lines = String::new();
         for omit_arguments in [false, true] {
@@ -548,11 +566,15 @@ async fn a_chain_in_the_clear_is_sent_the_same_by_every_content() {
 /// writers go on. With the key back, every record arrives once, in order.
 #[tokio::test]
 async fn a_sink_waits_for_a_key_that_cannot_be_had() {
+    a_sink_waits(Bed::new).await;
+}
+
+async fn a_sink_waits<S: AuditStore + 'static>(new: impl Fn() -> Bed<S>) {
     let (hook, rx) = Hook::new().await;
     for t in [dt(), acme()] {
         for content in [ExportContent::Opened, ExportContent::Both] {
             hook.accepted.lock().unwrap().clear();
-            let bed = Bed::new();
+            let bed = new();
             bed.append(&t, (0..3).map(record));
             let sealer = bed.sealer(&t);
             for _ in 0..10_000 {
@@ -664,10 +686,23 @@ async fn a_record_waits_when_the_store_fails_its_key() {
     assert_eq!(seqs(&hook.lines("siem")), [1, 2, 3]);
 }
 
+/// The members of the envelope that are its header in the clear. A new one belongs here only if it
+/// tells nothing of what `omit_arguments` leaves out.
+const CLEAR_HEADER: [&str; 14] = [
+    "agents", "at", "chain_id", "decision", "dek", "id", "ix", "kind", "leases", "reason",
+    "sealed", "server", "subject", "tool",
+];
+
 /// A record whose key was withdrawn, or that does not open, does not hold the sink: its line
-/// has the envelope and says why, and is counted. The records after it that open are opened.
+/// has the envelope and says why, and is counted. The records after it that open are opened. A
+/// sink that omits members and sends no envelope of any record sends none of this one either:
+/// the omitted members are in it, sealed.
 #[tokio::test]
-async fn a_record_that_never_opens_goes_out_as_its_envelope() {
+async fn a_record_that_never_opens_goes_out_unopened() {
+    goes_out_unopened(Bed::new).await;
+}
+
+async fn goes_out_unopened<S: AuditStore + 'static>(new: impl Fn() -> Bed<S>) {
     let (hook, rx) = Hook::new().await;
     // A withdrawn key answers for the records after it under the same key; a record that does
     // not open says nothing of the next.
@@ -682,7 +717,7 @@ async fn a_record_that_never_opens_goes_out_as_its_envelope() {
             (acme(), ExportContent::Opened, true),
         ] {
             hook.accepted.lock().unwrap().clear();
-            let bed = Bed::new();
+            let bed = new();
             bed.append(&t, (0..4).map(record));
             for _ in 0..2 {
                 bed.sealer(&t).fail_open(AuditError::Sealing {
@@ -696,13 +731,33 @@ async fn a_record_that_never_opens_goes_out_as_its_envelope() {
             until("every record", || bed.delivered(&t, "siem") == 6).await;
             let (entries, lines) = (bed.entries(&t), hook.lines("siem"));
             assert_eq!(seqs(&lines), [1, 2, 3, 4, 5, 6]);
+            let header_alone = omit && content == ExportContent::Opened;
             for (e, l) in entries.iter().zip(&lines).skip(2).take(unopened) {
-                assert_eq!(l["stream"]["content"], "sealed", "{l}");
                 assert_eq!(l["stream"]["unopened"], why, "{l}");
-                assert_eq!(wire::canonical(&l["record"]), e.stored_json());
                 assert!(l.get("opened").is_none(), "{l}");
-                assert!(l["stream"].get("omitted").is_none(), "{l}");
+                assert!(l["stream"].get("blinded").is_none(), "{l}");
                 assert_eq!(l.get("entry_hash").is_none(), omit, "{l}");
+                if !header_alone {
+                    assert_eq!(l["stream"]["content"], "sealed", "{l}");
+                    assert_eq!(wire::canonical(&l["record"]), e.stored_json());
+                    assert!(l["stream"].get("omitted").is_none(), "{l}");
+                    continue;
+                }
+                assert_eq!(l["stream"]["content"], "header", "{l}");
+                assert_eq!(l["stream"]["omitted"], json!(["ct", "nonce"]), "{l}");
+                let mut envelope: Value = serde_json::from_str(&e.stored_json()).unwrap();
+                let sealed_text = envelope["ct"].as_str().unwrap().to_owned();
+                assert!(!l.to_string().contains(&sealed_text), "{l}");
+                let shown = l["record"].as_object().unwrap();
+                let of_a_tenant = (!t.is_default()).then_some("tenant");
+                let want: BTreeSet<_> = CLEAR_HEADER.into_iter().chain(of_a_tenant).collect();
+                assert_eq!(
+                    shown.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+                    want
+                );
+                let envelope = envelope.as_object_mut().unwrap();
+                envelope.retain(|member, _| want.contains(member.as_str()));
+                assert_eq!(shown, envelope, "{l}");
             }
             for l in &lines[2 + unopened..] {
                 assert_eq!(l["stream"]["content"], content.as_str(), "{l}");
@@ -798,6 +853,92 @@ async fn a_slow_key_service_holds_up_its_own_sink_only() {
     assert!(hook.lines("slow").is_empty());
     assert_eq!(bed.delivered(&dt(), "slow"), 0);
     assert_eq!(bed.sealer(&dt()).opened(), 1);
+}
+
+/// A sink that is stopped while it asks for the last key of its batch leaves its cursor as it is:
+/// after a reload another sink of its name may already run from it. Nor does it move the cursor
+/// past records that `kinds` leaves out when that key could not be had.
+#[tokio::test]
+async fn a_sink_stopped_during_its_last_key_call_leaves_its_cursor() {
+    let (hook, rx) = Hook::new().await;
+    for t in [dt(), acme()] {
+        for key_is_had in [true, false] {
+            let bed = Bed::new();
+            bed.append(&t, [record(1)]);
+            let mut s = sink(&rx, "siem", ExportContent::Opened);
+            if !key_is_had {
+                // The records of the keys, which come before, are of another kind.
+                s.kinds = Some(vec![RecordKind::Decision]);
+                bed.sealer(&t).fail_open(unavailable());
+            }
+            let (asked, was_asked) = mpsc::channel();
+            let (answer, answered) = mpsc::channel::<()>();
+            bed.sealer(&t).after_open(move || {
+                asked.send(()).unwrap();
+                let _ = answered.recv();
+            });
+            let running = bed.start(&t, &[s]);
+            let wait = Duration::from_secs(20);
+            tokio::task::spawn_blocking(move || was_asked.recv_timeout(wait).unwrap())
+                .await
+                .unwrap();
+            let before = bed.chain(&t).export_cursor("siem").unwrap().unwrap();
+            assert_eq!((before.delivered_seq, before.inflight_through), (0, None));
+            running.stop_now();
+            answer.send(()).unwrap();
+            until("the sink's end", || {
+                running.status()[0].state == SinkState::Stopped
+            })
+            .await;
+            let after = bed.chain(&t).export_cursor("siem").unwrap().unwrap();
+            assert_eq!(after, before, "{t}, had: {key_is_had}");
+            assert_eq!(bed.sealer(&t).opened(), 1);
+        }
+    }
+    assert_eq!(hook.attempts.load(Ordering::SeqCst), 0);
+}
+
+/// One old data key that is refused while the current one works: the key service is asked for it
+/// once, not for each of its records, over the batches of a long backlog. The records under the
+/// current key go out opened, and the log seals under it as before.
+#[tokio::test]
+async fn a_refused_key_is_asked_for_once_for_all_its_records() {
+    const OLD: usize = 50;
+    let (hook, rx) = Hook::new().await;
+    for t in [dt(), acme()] {
+        hook.accepted.lock().unwrap().clear();
+        let keys = TwoKeys::new(OLD, 3);
+        keys.refuse_the_old_key(&t);
+        let chain: Arc<dyn TenantAuditStore> =
+            Arc::new(TenantScoped::new(t.clone(), keys.log().clone()));
+        let mut s = sink(&rx, "siem", ExportContent::Opened);
+        s.max_batch_records = 10;
+        let before = keys.unwraps(&t);
+        let _running = start_over(&chain, &t, &[s], &Metrics::new());
+        // The records of two data keys and one index key are in the clear.
+        let sent = |n: usize| {
+            let head = chain.export_head().unwrap();
+            assert_eq!(head, n as u64);
+            let cursor = chain.export_cursor("siem").unwrap().unwrap();
+            cursor.delivered_seq == head
+        };
+        until("the backlog", || sent(OLD + 6)).await;
+        // The refused key, and after its refusal the two that the process seals with.
+        assert_eq!(keys.unwraps(&t) - before, 3, "{t}");
+        keys.append(&t);
+        until("one more", || sent(OLD + 7)).await;
+        assert_eq!(keys.unwraps(&t) - before, 3, "{t}");
+
+        let lines = hook.lines("siem");
+        assert_eq!(seqs(&lines), (1..=OLD as u64 + 7).collect::<Vec<_>>());
+        let of = |member: &str, value: &str| {
+            let has = |l: &&Value| l["stream"][member] == value;
+            lines.iter().filter(has).count()
+        };
+        assert_eq!(of("unopened", "key_withdrawn"), OLD);
+        assert_eq!(of("content", "sealed"), OLD);
+        assert_eq!(of("content", "opened"), 4);
+    }
 }
 
 /// A batch of sealed records ends before the one whose key cannot be had, asks for no key for

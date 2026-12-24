@@ -1741,9 +1741,11 @@ impl Metrics {
             header_lines(
                 out,
                 "audit_export_unopened_records_total",
-                "Sealed audit records an [[audit.export]] sink delivered as their envelope, by \
-                 why they could not be opened, since the server started. Written from the first \
-                 such record on.",
+                "Sealed audit records an [[audit.export]] sink delivered unopened, by why they \
+                 could not be opened, since the server started. key_withdrawn: the key was \
+                 withdrawn or destroyed, or its stored wrapped key is damaged and no longer \
+                 unwraps, so look into it when nobody withdrew a key. not_opened: the record \
+                 does not open under its keys. Written from the first such record on.",
                 "counter",
             );
             out.push_str(&samples);
@@ -2992,14 +2994,15 @@ pub struct ExportCounters {
     pub delivered_seq: AtomicU64,
     /// Prunes refused or skipped because the sink had not delivered the records.
     pub prune_holds: AtomicU64,
-    /// Sealed records delivered as their envelope because their key was withdrawn.
+    /// Sealed records delivered unopened because their key was refused: withdrawn, destroyed, or
+    /// a stored wrapped key that no longer unwraps.
     pub unopened_key_withdrawn: AtomicU64,
-    /// Sealed records delivered as their envelope because they did not open.
+    /// Sealed records delivered unopened because they did not open.
     pub unopened_not_opened: AtomicU64,
 }
 
 impl ExportCounters {
-    /// The count of the sealed records delivered as their envelope because of `why`.
+    /// The count of the sealed records delivered unopened because of `why`.
     pub fn unopened(&self, why: Unopened) -> &AtomicU64 {
         match why {
             Unopened::KeyWithdrawn => &self.unopened_key_withdrawn,

@@ -91,7 +91,7 @@ A receiver should do these things with each request.
        return hmac.compare_digest(want, parts.get("v1", ""))
    ```
 
-2. **Drop duplicates, but compare them first.** Keep the last `seq` you stored for each `stream.sink`, and the `entry_hash` of each `seq` (`blinded_entry_hash` for a sink with `omit_arguments`; compare `blinded_prev_hash` in step 3 the same way). For a line whose `seq` you already have, compare its `entry_hash` with the stored one. The same hash is a duplicate: drop the line. A different hash means the log was replaced under you, most likely restored from an older backup, and new records now reuse seq numbers you hold with other contents. Do not drop such a line quietly: raise an alarm, and keep it apart for someone to look at. A resent record has the same `seq`, `prev_hash`, `entry_hash` and `record` as before. The `stream` member, the order of lines in a batch, and the batch around it may differ, so compare members, not raw bytes.
+2. **Drop duplicates, but compare them first.** Keep the last `seq` you stored for each `stream.sink`, and the `entry_hash` of each `seq` (`blinded_entry_hash` for a sink with `omit_arguments`; compare `blinded_prev_hash` in step 3 the same way). For a line whose `seq` you already have, compare its `entry_hash` with the stored one. The same hash is a duplicate: drop the line. A different hash means the log was replaced under you, most likely restored from an older backup, and new records now reuse seq numbers you hold with other contents. Do not drop such a line quietly: raise an alarm, and keep it apart for someone to look at. A resent record has the same `seq`, `prev_hash`, `entry_hash` and `record` as before, except for a sealed record, whose `record` may come in another form (see [Duplicates](#sealed-records)): do not raise an alarm for that. The `stream` member, the order of lines in a batch, and the batch around it may differ, so compare members, not raw bytes.
 
 3. **Check the chain.** For a line whose `seq` is one more than a `seq` you hold, check that its `prev_hash` is the stored `entry_hash` of that `seq`. A mismatch is the same alarm as above. Without `kinds` and `omit_arguments`, this holds for every line.
 
@@ -171,7 +171,9 @@ In an encrypted log a record is stored as an envelope: a header in the clear (th
 | `"sealed"` | the envelope | absent | recompute each hash and check the lines against the signed checkpoints; read only the header |
 | `"both"` | the envelope | the record | do both |
 
-`stream.content` on each such line says which it is. The line of a record in the clear has no `stream.content`, and an encrypted log has a few of these: the records of its keys, what was written before encryption, and some refusals written while the key service was away.
+A `both` line holds the record twice, once as sealed text, so it is two to three times as long as the `opened` line of the same record: check the receiver's limit for one event, and expect fewer records in a batch (`max_batch_bytes` counts the whole line).
+
+`stream.content` on each such line says which it is, or `"header"` on a line that has only the clear header of the envelope ([see below](#sealed-records-and-omitarguments)). The line of a record in the clear has no `stream.content`, and an encrypted log has a few of these: the records of its keys, what was written before encryption, and some refusals written while the key service was away.
 
 ```json
 {"entry_hash":"...","opened":{...},"prev_hash":"...","record":{"at":"...","ct":"...","decision":"allow",...},"seq":42,"stream":{"content":"both","format":"attenuo-audit-stream-v1","prev_seq":41,"sink":"pipeline"},"type":"entry"}
@@ -182,9 +184,12 @@ In an encrypted log a record is stored as an envelope: a header in the clear (th
 **When a key cannot be had.** The sink opens records on its own thread, so a slow key service delays this sink and no decision.
 
 - *For now* (the key service is down or slow): the sink sends the records before that one and then waits. It skips nothing and does not send the envelope in its place. `last_error` says that the record at that `seq` cannot be opened, the sink is degraded after 5 tries, and it holds back prunes like any sink that is behind. When the key service is back, it goes on from there.
-- *Withdrawn or destroyed, or the record does not open*: waiting may never help, so the line goes out with the envelope as `record`, `stream.content = "sealed"`, and `stream.unopened`: `"key_withdrawn"` or `"not_opened"`. `audit_export_unopened_records_total` counts these and the log has one warning for each run of them. If you give the key back later, the records already sent are not sent again: read them with the admin API or an export. Look into every `not_opened`: a record this server wrote opens under its keys.
+- *Withdrawn or destroyed, or the record does not open*: waiting may never help, so the line goes out with the envelope as `record`, `stream.content = "sealed"`, and `stream.unopened`: `"key_withdrawn"` or `"not_opened"`. With `omit_arguments` and `content = "opened"` the line has only the envelope's clear header ([see below](#sealed-records-and-omitarguments)). `audit_export_unopened_records_total` counts these records and the log has one warning for each run of them.
+  - If you give the key back later, the records already sent are not sent again: read them with the admin API or an export. A sink asks for a refused key again after a minute, so records under it can go out unopened for up to a minute after the key came back.
+  - Look into every `not_opened`: a record this server wrote opens under its keys.
+  - Look into `key_withdrawn` too when nobody withdrew a key. It also covers a wrapped key that is damaged in the database and no longer unwraps: the key service refuses both.
 
-**Duplicates.** A batch that is sent again while the server runs has the same bytes. After a restart it is made again, and if the key was withdrawn or the setting changed meanwhile, `record` may then be another form of the same record. `seq`, `prev_hash` and `entry_hash` are the same in both, so go by them.
+**Duplicates.** A batch that the receiver did not accept is sent again with the same bytes. A batch is made again from the log after a restart, when another server took over, and when the receiver accepted it but the sink could not store its cursor. If a key was withdrawn or came back, or the setting changed meanwhile, `record` may then be another form of the same record: the record, the envelope, or its header. `seq`, `prev_hash` and `entry_hash` (or the blinded ones) are the same in each, so go by them.
 
 ### Sealed records and `omit_arguments`
 
@@ -196,6 +201,8 @@ The envelope in a `sealed` or `both` line is not changed, so it holds the omitte
 - Whoever gets the use of the key later can open the envelopes a receiver kept, omitted members included.
 
 If either matters, use `omit_arguments = true` with `content = "opened"`: that line holds the omitted members in no form.
+
+This holds for a record that cannot be opened too. Its line then has `stream.content = "header"` in place of `"sealed"`: `record` is the clear header of the envelope, without the sealed text (`ct`) and its `nonce`, and `stream.omitted` is `["ct","nonce"]`. `stream.unopened` says why. A `both` line sends the envelope of such a record, as it does of every other.
 
 ## Limits
 

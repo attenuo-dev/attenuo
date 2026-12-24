@@ -471,6 +471,14 @@ The exports (plan PR 8) fixed these details of section 8.
 2. **The stored rows choose the format**, not the configuration, the clock or a filter, so an archive made again is the same file.
 3. **The record id of a sealed entry is on one entry only**, over all the files that are verified together. The store can keep apart only the ids of the rows it still has. So a copy of an archived sealed record that was appended to the live chain is found when the archive and the live export are verified together, not in the live export alone.
 
+### Amendment (2026-12-24): what a SIEM sink sends of a record it cannot open
+
+The SIEM sinks (plan PR 8) fixed these details of section 7.
+
+1. **A key that cannot be had for now holds the sink; a refused one does not.** A record whose key was withdrawn, or that does not open, goes out as its envelope, marked (`stream.unopened`), so that one destroyed key does not hold a sink, and every prune behind it, for ever.
+2. **A sink with `content = "opened"` and `omit_arguments` sends only the clear header of such a record**, without the sealed text and its nonce, and says so (`stream.content = "header"`, `stream.omitted`). The sealed text holds the omitted members, and a withdrawal can be undone, so a receiver that kept it could read them later. `sealed` and `both` send the envelope with `omit_arguments` too, as the guide says.
+3. **A refused key is not asked for again for a minute** for the other records under it. Each question costs calls to the key service, and each refusal drops all of the tenant's cached keys, also those that requests seal with. So records under a key that came back can go out unopened for up to a minute more.
+
 ### 10. Out of scope
 
 - Encrypting configuration, policy or key files (the issuer key has ADR-0035).
