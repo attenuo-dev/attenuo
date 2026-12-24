@@ -932,6 +932,80 @@ async function onlyPruned410s(probe) {
   assert.deepEqual(problems.filter((p) => !/\b410\b/.test(p)), []);
 }
 
+test('a sealed entry, from stubbed answers: opened, and each reason why it is not', async () => {
+  const probe = await Console.open(E.ui);
+  try {
+    const seq = (await admin('/admin/audit?tool=read_file&decision=allow&limit=1')).entries[0].seq;
+    const real = await admin(`/admin/audit/entries/${seq}`);
+    const r = real.entry.record;
+    const tag = (n) => `t1:${String(n).repeat(32)}`;
+    // What the log keeps in the clear of a sealed record.
+    const header = {
+      sealed: 'attenuo-sealed-record-v1', dek: 'dek-1', ix: 'ix-1', id: r.id, at: r.at, kind: r.kind, decision: r.decision,
+      reason: r.reason, chain_id: r.chain_id, leases: r.leases, agents: r.agents.map((_, i) => tag(i + 1)), subject: tag(7), server: tag(8), tool: tag(9),
+    };
+    let view = real;
+    let list = [real.entry];
+    const json = (route, body) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
+    await probe.page.route('**/admin/audit/entries/*', (route) => json(route, view));
+    await probe.page.route('**/admin/audit?*', (route) => json(route, { entries: list, next_cursor: null, head: seq, first: 1 }));
+    await probe.login(E.adminToken);
+    const main = probe.page.locator('#main');
+    const show = async (next) => {
+      view = next;
+      list = [next.entry];
+      await probe.go('#/audit');
+      await probe.go(`#/entry/${seq}`);
+      await main.locator('#entry-title').waitFor();
+      await main.locator('table tbody tr').first().waitFor();
+      return main.innerText();
+    };
+
+    // In the clear: no word of a sealed record.
+    assert.equal((await show(real)).includes('sealed'), false);
+    assert.equal(await main.locator('#entry-content').count(), 0);
+
+    // Opened: the whole record, and a line that says so.
+    let text = await show({ ...real, entry: { ...real.entry, content: 'opened' } });
+    assert.match(await main.locator('#entry-content').innerText(), /stored sealed\. The server opened it/);
+    assert.ok(text.includes(r.originating_subject) && text.includes(`${r.server} / ${r.tool}`), text);
+
+    // Not opened: why, and never a tag shown as a name, or a missing member as an empty one.
+    for (const [content, why] of [
+      ['key_unavailable', /its key cannot be had right now/],
+      ['key_withdrawn', /was withdrawn/],
+      ['not_opened', /does not open under the log’s keys/],
+    ]) {
+      const { policy_reloaded_after: _, ...rest } = real;
+      text = await show({ ...(content === 'key_unavailable' ? rest : real), entry: { ...real.entry, record: header, content } });
+      const note = main.locator('#entry-content');
+      assert.match(await note.innerText(), why);
+      assert.match(await note.innerText(), /only what the log keeps in the clear/);
+      assert.equal(text.includes('t1:'), false, text);
+      for (const wrong of ['undefined', 'No policy ids are recorded', 'not in the policy set', 'NaN']) {
+        assert.equal(text.includes(wrong), false, `${content}: ${wrong} in ${text}`);
+      }
+      assert.equal(await kvValue(main, 'Server / tool'), 'sealed');
+      assert.equal(await main.locator('dl.kv dt', { hasText: 'DPoP-bound' }).count(), 0);
+      assert.ok(text.includes(r.reason) && text.includes(String(seq)), text);
+      assert.equal(await main.locator('ol.chain li a').count(), r.leases.length, 'the leases are in the clear');
+      assert.equal(await main.locator('#reload-unknown').count(), content === 'key_unavailable' ? 1 : 0);
+      await bothThemes(`entry-${content.replaceAll('_', '-')}`, probe);
+    }
+
+    // The clear header of an admin record never reads as a prune, whatever its members say.
+    const prune = { ...header, kind: 'admin', server: 'attenuo', tool: 'admin.audit.prune', reason: 'admin_action', leases: [], agents: [], chain_id: undefined };
+    await probe.go('#/audit');
+    view = { ...real, lease_states: [], entry: { ...real.entry, record: prune, content: 'key_withdrawn' } };
+    await probe.go(`#/entry/${seq}`);
+    await main.locator('#entry-content').waitFor();
+    assert.equal(await main.locator('dl.kv dt', { hasText: 'Prune' }).count(), 0);
+    assert.deepEqual(await probe.allProblems(), []);
+  } finally {
+    await probe.close();
+  }
+});
+
 test('a pruned log, from stubbed answers: the explorer line, a pruned seq, the prune record and the verify panel', async () => {
   const probe = await Console.open(E.ui);
   try {

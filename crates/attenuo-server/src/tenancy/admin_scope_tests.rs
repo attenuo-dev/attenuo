@@ -3566,6 +3566,18 @@ fn seal_records(
     state: &AppState,
     tenants: &[attenuo_core::TenantId],
 ) -> Arc<attenuo_audit::record_seal::testing::TestRecordSealing> {
+    seal_records_with(f, state, tenants, |keys| keys)
+}
+
+/// [`seal_records`] with what `sealing` makes of the test keys.
+fn seal_records_with(
+    f: &Fixture,
+    state: &AppState,
+    tenants: &[attenuo_core::TenantId],
+    sealing: impl FnOnce(
+        Arc<attenuo_audit::record_seal::testing::TestRecordSealing>,
+    ) -> Arc<dyn attenuo_audit::record_seal::RecordSealing>,
+) -> Arc<attenuo_audit::record_seal::testing::TestRecordSealing> {
     let db = std::fs::canonicalize(f._tmp.path().join("store/audit.db")).unwrap();
     attenuo_audit::read_as_sealed_build_for_tests(&db.to_string_lossy());
     let log = (**state.unscoped_audit()).as_any();
@@ -3575,13 +3587,13 @@ fn seal_records(
     let rows = (**state.unscoped_leases()).as_any();
     let rows: &attenuo_audit::SqliteLeaseStore = rows.downcast_ref().unwrap();
     let none = std::sync::Weak::<attenuo_audit::SqliteAudit>::new();
-    let sealing = attenuo_audit::record_seal::testing::TestRecordSealing::new(tenants, rows, none);
+    let keys = attenuo_audit::record_seal::testing::TestRecordSealing::new(tenants, rows, none);
     for t in tenants {
-        let skip = &sealing.sealer(t).skip_records;
+        let skip = &keys.sealer(t).skip_records;
         skip.store(true, std::sync::atomic::Ordering::SeqCst);
     }
-    log.set_record_sealing(sealing.clone()).unwrap();
-    sealing
+    log.set_record_sealing(sealing(keys.clone())).unwrap();
+    keys
 }
 
 /// The export of a chain is in format v4 when its range holds an entry stored sealed: the

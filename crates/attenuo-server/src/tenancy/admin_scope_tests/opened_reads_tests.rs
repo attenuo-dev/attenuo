@@ -374,3 +374,214 @@ async fn open_needs_a_chain_with_keys_and_a_boolean() {
         assert!(plain.contains("attenuo-audit-export-v"), "{plain}");
     }
 }
+
+// ----- `GET /admin/audit/entries/{seq}` and `/admin/audit/records/{id}` -----
+
+impl Sealed {
+    /// The view of `e`, asked for by its seq or by its id.
+    async fn entry(&self, c: &Chain, e: &AuditEntry, by_id: bool) -> (StatusCode, Value) {
+        let path = match by_id {
+            true => format!("/audit/records/{}", e.record.id),
+            false => format!("/audit/entries/{}", e.seq),
+        };
+        get(&self.app, &format!("{}{path}", c.path), &c.token).await
+    }
+}
+
+/// A successful policy reload.
+fn policy_reload() -> DecisionRecord {
+    let mut r = decision("operator");
+    r.kind = attenuo_core::RecordKind::Admin;
+    r.tool = "admin.policies.reload".into();
+    r.chain_id = None;
+    r.leases = Vec::new();
+    r
+}
+
+/// A sealed entry is shown opened, and says so; a clear one is shown as it is stored, with no
+/// member added.
+#[tokio::test]
+async fn an_entry_is_shown_opened() {
+    let s = Sealed::new().await;
+    for c in chains() {
+        let t = &c.tenant;
+        let mut record = decision("mallory");
+        let sealed = s.append(t, record.clone());
+        record.tenant = (!t.is_default()).then(|| t.to_string());
+        let reload = s.append(t, policy_reload()).seq;
+        let clear = s.state.stores_of(t.clone()).audit.range(1, 1).unwrap();
+        for by_id in [false, true] {
+            let (status, view) = s.entry(&c, &sealed, by_id).await;
+            assert_eq!(status, StatusCode::OK, "{view}");
+            assert_eq!(
+                view["entry"],
+                json!({
+                    "seq": sealed.seq,
+                    "prev_hash": sealed.prev_hash,
+                    "entry_hash": sealed.entry_hash,
+                    "record": serde_json::to_value(&record).unwrap(),
+                    "content": "opened",
+                })
+            );
+            assert_eq!(view["policy_reloaded_after"], reload, "{view}");
+            let leases = view["lease_states"].as_array().unwrap();
+            assert_eq!(leases.len(), usize::from(!t.is_platform()), "{view}");
+
+            let asked = s.sealer(t).opened();
+            let (status, view) = s.entry(&c, &clear[0], by_id).await;
+            assert_eq!(status, StatusCode::OK, "{view}");
+            assert_eq!(view["entry"], serde_json::to_value(&clear[0]).unwrap());
+            assert_eq!(s.sealer(t).opened(), asked, "a clear entry needs no key");
+        }
+        let (_, view) = s.entry(&c, &s.append(t, decision("last")), false).await;
+        assert_eq!(view["policy_reloaded_after"], Value::Null);
+        assert!(view.get("policy_reloaded_after").is_some(), "{view}");
+    }
+}
+
+/// An entry that is not opened shows its clear header and why, and never a record that looks
+/// whole. The leases are in the header, so their states are shown. Whether the policy was
+/// reloaded is left out when no key can be had to look for it.
+#[tokio::test]
+async fn an_entry_that_is_not_opened_shows_its_header() {
+    let s = Sealed::new().await;
+    for c in chains() {
+        let t = &c.tenant;
+        let e = s.append(t, decision("mallory"));
+        let reload = s.append(t, policy_reload()).seq;
+        for (fault, content) in [
+            (unavailable(), "key_unavailable"),
+            (withdrawn(), "key_withdrawn"),
+            (refused(), "not_opened"),
+        ] {
+            s.sealer(t).fail_open(fault);
+            let (status, view) = s.entry(&c, &e, false).await;
+            assert_eq!(status, StatusCode::OK, "{view}");
+            let entry = &view["entry"];
+            assert_eq!(entry["content"], content);
+            let mut header: Value = serde_json::from_str(&e.stored_json()).unwrap();
+            for hidden in ["ct", "nonce"] {
+                assert!(header.as_object_mut().unwrap().remove(hidden).is_some());
+            }
+            assert_eq!(entry["record"], header, "{content}");
+            assert!(entry["record"]["sealed"].is_string());
+            assert!(serde_json::from_value::<DecisionRecord>(header).is_err());
+            assert_eq!(entry["entry_hash"], e.entry_hash);
+            let leases = view["lease_states"].as_array().unwrap();
+            assert_eq!(leases.len(), usize::from(!t.is_platform()), "{view}");
+            let want = (content != "key_unavailable").then(|| json!(reload));
+            assert_eq!(view.get("policy_reloaded_after"), want.as_ref(), "{view}");
+        }
+        // The entry opens, and the search needs the index key.
+        for fault in [unavailable(), withdrawn()] {
+            s.sealer(t).fail_tags(fault);
+            let (status, view) = s.entry(&c, &e, false).await;
+            assert_eq!(status, StatusCode::OK, "{view}");
+            assert_eq!(view["entry"]["content"], "opened");
+            assert_eq!(view.get("policy_reloaded_after"), None, "{view}");
+        }
+    }
+}
+
+/// A log that was not given the keys of its sealed entries says so of each, and cannot say
+/// whether the policy was reloaded after. The export says that it has no keys.
+#[tokio::test]
+async fn an_entry_of_a_log_without_its_keys_is_not_opened() {
+    let f = Fixture::new();
+    let (app, state) = enabled_server(&f, &f.config, None);
+    let c = &chains()[0];
+    let off = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let tenants = std::slice::from_ref(&c.tenant);
+    seal_records_with(&f, &state, tenants, |keys| Arc::new(Off(keys, off.clone())));
+    let e = append(&state, &c.tenant, decision("mallory"));
+    append(&state, &c.tenant, policy_reload());
+    let path = format!("/admin/audit/entries/{}", e.seq);
+    let (_, view) = get(&app, &path, &c.token).await;
+    assert_eq!(view["entry"]["content"], "opened", "{view}");
+    assert_eq!(view["policy_reloaded_after"], e.seq + 1, "{view}");
+
+    off.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (status, view) = get(&app, &path, &c.token).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["entry"]["content"], "key_unavailable");
+    assert_eq!(view.get("policy_reloaded_after"), None, "{view}");
+    // A clear entry before it is shown whole, and what it asks of the sealed ones is not known.
+    let (_, view) = get(&app, "/admin/audit/entries/1", &c.token).await;
+    assert_eq!(view["entry"].get("content"), None, "{view}");
+    assert_eq!(view.get("policy_reloaded_after"), None, "{view}");
+    let (status, body) = get(&app, "/admin/audit/export?open=true", &c.token).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
+/// Keys that can be taken from the log.
+struct Off(Arc<TestRecordSealing>, Arc<std::sync::atomic::AtomicBool>);
+
+impl attenuo_audit::record_seal::RecordSealing for Off {
+    fn tenant(&self, t: &TenantId) -> Option<Arc<dyn attenuo_audit::record_seal::RecordSealer>> {
+        let off = self.1.load(std::sync::atomic::Ordering::SeqCst);
+        (!off).then(|| self.0.tenant(t)).flatten()
+    }
+}
+
+/// A fault of the store is the answer, not a member of the entry.
+#[tokio::test]
+async fn a_store_fault_is_the_answer_of_a_view() {
+    let s = Sealed::new().await;
+    let c = &chains()[0];
+    let e = s.append(&c.tenant, decision("mallory"));
+    s.sealer(&c.tenant)
+        .fail_open(AuditError::Storage("the disk went away".into()));
+    let (status, body) = s.entry(c, &e, false).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+}
+
+/// After the first key that cannot be had, no other is asked for in a page, and each entry after
+/// it says the same. A key that was withdrawn stops nothing.
+#[tokio::test]
+async fn a_page_asks_for_no_key_after_one_that_cannot_be_had() {
+    use crate::routes::shown_entry::shown_entries;
+
+    let s = Sealed::new().await;
+    for c in chains() {
+        let t = &c.tenant;
+        let audit = s.state.stores_of(t.clone()).audit;
+        let first = audit.range(1, 1000).unwrap().last().unwrap().seq;
+        for who in ["a", "b", "c", "d"] {
+            s.append(t, decision(who));
+        }
+        let entries = audit.range(first, 5).unwrap();
+        let contents = |faults: Vec<AuditError>| {
+            faults.into_iter().for_each(|e| s.sealer(t).fail_open(e));
+            let asked = s.sealer(t).opened();
+            let shown = shown_entries(&*audit, &entries).unwrap();
+            let contents: Vec<_> = shown
+                .entries
+                .iter()
+                .map(|e| e.get("content").map(|c| c.as_str().unwrap().to_owned()))
+                .collect();
+            (
+                contents,
+                shown.keys_unavailable,
+                s.sealer(t).opened() - asked,
+            )
+        };
+        let of = |names: [&str; 4]| -> Vec<Option<String>> {
+            let sealed = names.iter().map(|n| Some((*n).to_owned()));
+            std::iter::once(None).chain(sealed).collect()
+        };
+        assert_eq!(
+            contents(vec![withdrawn(), unavailable()]),
+            (
+                of([
+                    "key_withdrawn",
+                    "key_unavailable",
+                    "key_unavailable",
+                    "key_unavailable"
+                ]),
+                true,
+                2
+            )
+        );
+        assert_eq!(contents(Vec::new()), (of(["opened"; 4]), false, 4));
+    }
+}

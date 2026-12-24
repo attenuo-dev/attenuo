@@ -337,8 +337,36 @@ pub(crate) fn fmt_audit_entry(e: &Value) -> String {
     escape_quoted(&audit_entry_line(e))
 }
 
+/// Why the answer does not have the record of the entry `e`, when it does not: the entry is
+/// stored sealed and the server did not open it. `record` is then its clear header, with tags for
+/// the names and without most members. `None` for an entry in the clear and for an opened one.
+fn unopened(e: &Value) -> Option<&'static str> {
+    match e["content"].as_str() {
+        Some("opened") => None,
+        Some("key_unavailable") => Some("its key cannot be had now"),
+        Some("key_withdrawn") => Some("its key was withdrawn"),
+        Some("not_opened") => Some("it does not open under the log's keys"),
+        None if e["record"]["sealed"].is_null() => None,
+        _ => Some("the server did not open it"),
+    }
+}
+
 fn audit_entry_line(e: &Value) -> String {
     let r = &e["record"];
+    if let Some(why) = unopened(e) {
+        let kind = r["kind"].as_str().unwrap_or("decision");
+        let what = match kind {
+            "tool_result" | "approval_request" | "approval_grant" | "search" => kind.to_string(),
+            _ => format!("{:<5} {kind}", s(r, "decision").to_uppercase()),
+        };
+        return format!(
+            "#{:<4} {}  {what}  (sealed: {why})  reason={}  id={}",
+            e["seq"].as_u64().unwrap_or(0),
+            s(r, "at"),
+            s(r, "reason"),
+            s(r, "id"),
+        );
+    }
     let agents = strs(&r["agents"]);
     // Admin actions have no delegation chain, so no agents.
     let who = if agents.is_empty() {
@@ -495,11 +523,20 @@ fn fmt_record_budget(b: &Value) -> String {
 }
 
 /// `audit show`: the entry line, then the record's details and its context
-/// (`{entry, lease_states, covered_by_checkpoint, policy_reloaded_after}`).
+/// (`{entry, lease_states, covered_by_checkpoint, policy_reloaded_after}`). Of a sealed entry that
+/// the server did not open, only what its clear header says.
 pub(crate) fn render_entry_view(v: &Value) -> String {
     let e = &v["entry"];
     let r = &e["record"];
     let mut out = format!("{}\n", fmt_audit_entry(e));
+    if let Some(why) = unopened(e) {
+        out.push_str(&format!(
+            "record      sealed and not opened: {why}. Only what the log keeps in the clear is \
+             shown, and what is not shown is not known\n"
+        ));
+    } else if e["content"] == "opened" {
+        out.push_str("record      stored sealed, opened by the server with the log's key\n");
+    }
     out.push_str(&format!("kind        {}\n", s(r, "kind")));
     if let Some(chain) = r["chain_id"].as_str() {
         out.push_str(&format!("chain       {}\n", escape_controls(chain)));
@@ -551,6 +588,10 @@ pub(crate) fn render_entry_view(v: &Value) -> String {
         Some(seq) => out.push_str(&format!(
             "policy      reloaded at seq {seq}, after this entry: the policy in force now may not be the one that decided\n"
         )),
+        // The server leaves the member out when it cannot say.
+        None if v.get("policy_reloaded_after").is_none() => out.push_str(
+            "policy      not known whether it was reloaded since: the key to search the sealed records cannot be used\n",
+        ),
         None => out.push_str("policy      not reloaded since this entry\n"),
     }
     out
@@ -1965,6 +2006,96 @@ would revoke 1 lease(s) if revoked now
         assert!(
             !text.contains("\nchain "),
             "admin records have no chain: {text}"
+        );
+    }
+
+    /// A sealed entry the server did not open, as it answers one: `record` is the clear header.
+    fn header_of(content: Value) -> Value {
+        let mut e = json!({"seq": 6, "entry_hash": "h6", "prev_hash": "h5",
+            "record": {"sealed": 1, "dek": "d1", "ix": "x1", "id": "rec1",
+                       "at": "2026-10-24T10:00:00Z", "kind": "decision", "decision": "deny",
+                       "reason": "policy_deny", "chain_id": "L1", "leases": ["L1"],
+                       "agents": ["tag-agent"], "subject": "tag-subject",
+                       "server": "tag-server", "tool": "tag-tool"}});
+        if !content.is_null() {
+            e["content"] = content;
+        }
+        e
+    }
+
+    /// The line and the view of an entry that was not opened say that it is sealed and why. No
+    /// tag of a name is printed as the name.
+    #[test]
+    fn an_entry_that_was_not_opened_says_so_and_shows_no_tag() {
+        for (content, why) in [
+            (json!("key_unavailable"), "its key cannot be had now"),
+            (json!("key_withdrawn"), "its key was withdrawn"),
+            (json!("not_opened"), "it does not open under the log's keys"),
+            (json!("later"), "the server did not open it"),
+            (Value::Null, "the server did not open it"),
+        ] {
+            let e = header_of(content);
+            let line = fmt_audit_entry(&e);
+            assert_eq!(
+                line,
+                format!(
+                    "#6    2026-10-24T10:00:00Z  DENY  decision  (sealed: {why})  \
+                     reason=policy_deny  id=rec1"
+                )
+            );
+            let view = render_entry_view(&json!({"entry": e, "lease_states": [],
+                "covered_by_checkpoint": null, "policy_reloaded_after": null}));
+            assert!(view.starts_with(&format!("{line}\n")), "{view}");
+            assert!(
+                view.contains(&format!("\nrecord      sealed and not opened: {why}. ")),
+                "{view}"
+            );
+            assert!(view.contains("\nchain       L1\n"), "{view}");
+            assert!(!view.contains("tag-"), "{view}");
+        }
+        let mut result = header_of(json!("key_withdrawn"));
+        result["record"]["kind"] = json!("tool_result");
+        let line = fmt_audit_entry(&result);
+        assert!(
+            line.contains("Z  tool_result  (sealed: its key was withdrawn)"),
+            "{line}"
+        );
+    }
+
+    /// An entry the server opened reads as one in the clear, and the view says how it is stored.
+    #[test]
+    fn an_opened_entry_prints_its_record() {
+        let clear = json!({"seq": 6, "entry_hash": "h6", "prev_hash": "h5",
+            "record": {"id": "rec1", "at": "2026-10-24T10:00:00Z", "kind": "decision",
+                       "decision": "allow", "agents": ["planner"], "server": "github",
+                       "tool": "read_file", "originating_subject": "alice"}});
+        let mut opened = clear.clone();
+        opened["content"] = json!("opened");
+        assert_eq!(fmt_audit_entry(&opened), fmt_audit_entry(&clear));
+        let view = |e: &Value| {
+            render_entry_view(&json!({"entry": e, "lease_states": [],
+                "covered_by_checkpoint": null, "policy_reloaded_after": null}))
+        };
+        let how = "record      stored sealed, opened by the server with the log's key\n";
+        assert!(!view(&clear).contains("record "), "{}", view(&clear));
+        assert_eq!(view(&opened).replacen(how, "", 1), view(&clear));
+        assert!(view(&opened).contains(how));
+    }
+
+    /// `null` is the server's word that no reload was recorded. A member that is not there is
+    /// not.
+    #[test]
+    fn an_answer_without_the_reload_does_not_say_there_was_none() {
+        let mut v = json!({"entry": header_of(json!("key_unavailable")), "lease_states": [],
+                           "covered_by_checkpoint": null, "policy_reloaded_after": null});
+        let none = "policy      not reloaded since this entry\n";
+        assert!(render_entry_view(&v).contains(none));
+        v.as_object_mut().unwrap().remove("policy_reloaded_after");
+        let text = render_entry_view(&v);
+        assert!(!text.contains(none), "{text}");
+        assert!(
+            text.contains("policy      not known whether it was reloaded since: "),
+            "{text}"
         );
     }
 

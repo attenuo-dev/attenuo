@@ -94,3 +94,28 @@ async fn an_opened_export_holds_no_connection_while_it_opens() {
     }
     drop(b.db);
 }
+
+/// The view of one entry: what it reads of the store it reads before and after, not around, the
+/// question for the key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_entry_view_holds_no_connection_while_it_opens() {
+    let Some(b) = Bed::new("an_entry_view_holds_no_connection_while_it_opens").await else {
+        return;
+    };
+    let e = b.append(a_tenant_record());
+    for path in [
+        format!("/admin/audit/entries/{}", e.seq),
+        format!("/admin/audit/records/{}", e.record.id),
+    ] {
+        let while_open = b.when_opened();
+        let request = b.node.client.get(b.node.main.url(&path)).bearer_auth(ADMIN);
+        let r = request.send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let view: Value = r.json().await.unwrap();
+        assert_eq!(while_open.lock().unwrap().take(), Some(Ok(())));
+        assert_eq!(view["entry"]["content"], "opened");
+        assert_eq!(view["entry"]["record"]["originating_subject"], "alice");
+        assert_eq!(view["policy_reloaded_after"], Value::Null);
+    }
+    drop(b.db);
+}

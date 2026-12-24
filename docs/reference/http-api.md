@@ -1522,10 +1522,19 @@ An unknown `kind` or `decision`, a time that is not RFC 3339, an empty value, an
 
 The single-entry routes (`/admin/audit/entries/{seq}`, `/admin/audit/records/{id}`) answer:
 
-- `entry`: the entry, as in `GET /admin/audit`.
+- `entry`: the entry, `{seq, prev_hash, entry_hash, record}`. An entry that is stored sealed also has `content`, a word that says what `record` is. An entry in the clear never has it (no server writes sealed entries yet).
+
+  | `content` | `record` |
+  |---|---|
+  | `opened` | The whole record, opened with the log's key. |
+  | `key_unavailable` | The clear header only: the key cannot be had now. Ask again later. |
+  | `key_withdrawn` | The clear header only: the owner of the key withdrew it. |
+  | `not_opened` | The clear header only: the record does not open under the log's keys. |
+
+  The clear header is what the log keeps readable beside a sealed record: `sealed`, `dek`, `ix`, `id`, `at`, `kind`, `decision`, `reason`, `chain_id` and `leases`, and `agents`, `subject`, `server` and `tool` as tags, not as names. Every other member is left out, so a member that is missing is not known, and not absent from the record. The hashes are over the stored, sealed form.
 - `lease_states`: one object per lease in the record, root first, as the lease registry sees it now: `{lease_id, known, active, held, parent, expires_at, revoked_at, revoke_reason}`. A lease the registry does not hold has `known: false`. `held` is `true` while this server refuses the lease in memory because the store keeps a change its audit record does not show (see `undo_failed_total`); `active` is then `false` although the registry row is live. A `revoke_reason` whose key cannot be used now is the fixed text of `GET /admin/leases/{lease_id}`.
 - `covered_by_checkpoint`: the oldest stored checkpoint at or after the entry, whose signature covers it through the hash chain, or null when the entry is newer than every checkpoint. It is returned as stored; `GET /admin/audit/verify` checks signatures.
-- `policy_reloaded_after`: the seq of the first successful `POST /admin/policies/reload` recorded after the entry, or null. When set, the policy in force now may not be the one that decided.
+- `policy_reloaded_after`: the seq of the first successful `POST /admin/policies/reload` recorded after the entry, or null. When set, the policy in force now may not be the one that decided. The member is left out when the search needs a key that cannot be used now: the answer does not say then whether there was a reload.
 
 ### Audit retention
 

@@ -26,6 +26,7 @@ use time::OffsetDateTime;
 
 use super::extract::{param, Body, Path, Query};
 use super::page;
+use super::shown_entry;
 use super::{audit_admin, bearer_of, record_revocation, Slack, REASON_ADMIN_ACTION};
 use crate::error::{revocation_failed, ApiError};
 use crate::metrics::{AdminAuthFailure, RefundSource};
@@ -1921,26 +1922,49 @@ fn entry_view(state: &AppState, view: &ChainView, entry: AuditEntry) -> Result<V
         lease_states.push(state_of);
     }
     let covered = view.audit.checkpoint_covering(entry.seq)?;
-    let reloaded = view
-        .audit
-        .first_entry_after(
-            entry.seq,
-            RecordKind::Admin,
-            POLICY_RELOAD_TOOL,
-            &Decision::Allow,
-        )?
-        .map(|e| e.seq);
-    Ok(json!({
-        "entry": entry,
+    let mut shown = shown_entry::shown_entries(&*view.audit, std::slice::from_ref(&entry))?;
+    let mut answer = json!({
+        "entry": shown.entries.pop(),
         "lease_states": lease_states,
         "covered_by_checkpoint": covered,
-        "policy_reloaded_after": reloaded,
-    }))
+    });
+    // Left out, not null, when nobody can say: null says that there was no reload.
+    if let Some(reloaded) = policy_reloaded_after(view, entry.seq, shown.keys_unavailable)? {
+        answer["policy_reloaded_after"] = json!(reloaded);
+    }
+    Ok(answer)
+}
+
+/// The seq of the first successful policy reload after `seq` (`None` when there was none), or
+/// `None` when that cannot be answered for want of a key: a sealed record is found by the tag of
+/// its tool, which only the index key gives. With `keys_unavailable` no key is asked for again.
+fn policy_reloaded_after(
+    view: &ChainView,
+    seq: u64,
+    keys_unavailable: bool,
+) -> Result<Option<Option<u64>>, AuditError> {
+    if keys_unavailable {
+        return Ok(None);
+    }
+    // A log with no keys looks at its clear records only, and would miss a sealed one.
+    if !view.audit.seals_records() && view.audit.holds_sealed(seq, u64::MAX)? {
+        return Ok(None);
+    }
+    let reload =
+        view.audit
+            .first_entry_after(seq, RecordKind::Admin, POLICY_RELOAD_TOOL, &Decision::Allow);
+    match reload {
+        Ok(found) => Ok(Some(found.map(|e| e.seq))),
+        Err(AuditError::Sealing { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// `GET /admin/audit/entries/{seq}`: one entry and its context, as
 /// `{entry, lease_states, covered_by_checkpoint, policy_reloaded_after}`.
 ///
+/// - `entry`: as [`shown_entry`] shows it. A sealed entry is opened, and its member `content` says
+///   so, or why it is not; `record` is then its clear header alone.
 /// - `lease_states`: one object per lease in the record's chain, root first, as the lease
 ///   registry sees it now: `{lease_id, known, active, parent, expires_at, revoked_at,
 ///   revoke_reason}`. A lease the registry does not hold is `known: false, active: false`.
@@ -1950,7 +1974,8 @@ fn entry_view(state: &AppState, view: &ChainView, entry: AuditEntry) -> Result<V
 ///   `GET /admin/audit/verify` checks the signatures.
 /// - `policy_reloaded_after`: the seq of the first successful policy reload recorded after
 ///   the entry, or null. When set, the policy in force now may not be the one that made the
-///   decision.
+///   decision. Left out when the log holds sealed records and a key to search them cannot be
+///   used.
 ///
 /// # Errors
 ///

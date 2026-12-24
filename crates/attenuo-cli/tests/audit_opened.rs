@@ -212,6 +212,39 @@ async fn a_copy_with_an_entry_that_was_not_opened_exits_1() {
     s.no_partial_files();
 }
 
+/// `audit show` of a sealed entry: opened when its key can be used, and else what it is, with no
+/// name and no tag of one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sealed_entry_is_shown_opened_or_said_to_be_sealed() {
+    let s = Server::start(true).await;
+    let e = s.append("mallory");
+    let (seq, id) = (e.seq.to_string(), e.record.id.to_string());
+    for args in [
+        ["audit", "show", seq.as_str()].as_slice(),
+        &["audit", "show", "--id", id.as_str()],
+    ] {
+        let (text, _) = exits(&s.run(args).await, 0);
+        assert!(text.contains("bank/send"), "{text}");
+        assert!(text.contains("user:mallory"), "{text}");
+        assert!(text.contains("record      stored sealed, opened"), "{text}");
+    }
+    let (kind, why) = (SealingFault::Withdrawn, "its key was withdrawn");
+    s.sealer().fail_open(AuditError::Sealing {
+        kind,
+        detail: "the key was disabled".into(),
+    });
+    let (text, _) = exits(&s.run(&["audit", "show", &seq]).await, 0);
+    assert!(text.contains(&format!("(sealed: {why})")), "{text}");
+    assert!(text.contains(&format!("not opened: {why}.")), "{text}");
+    assert!(
+        !text.contains("mallory") && !text.contains("bank"),
+        "{text}"
+    );
+    for tag in &e.record.agents {
+        assert!(!text.contains(tag.0.as_str()), "{text}");
+    }
+}
+
 /// A copy the server could not finish is no file, and the file it was to replace stays: a key
 /// that cannot be had for now, a log with nothing sealed in it, and an answer that ends without
 /// its last line, or is no opened copy at all.
