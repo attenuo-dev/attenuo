@@ -42,13 +42,14 @@
 //! the path rule (`crate::tenancy::paths::MAX_FILE_BYTES`), whatever `max_policy_bytes` says.
 //!
 //! **Order and locks.** It holds the tenants reload's lock from its first read to its swap,
-//! shared with the policy reloads of other tenants, and a lock of its own tenant
-//! ([`crate::tenancy::reload_lock`]). So a tenants reload, a guard reload or another policy
-//! reload of this tenant never crosses it, and no policy reload waits for another tenant's
-//! files. A tenant that lost
-//! its keys while the reload waited for the lock, or before its record, is answered `404
-//! tenant_unknown`: nothing goes in its chain and its policies stay. A node that no
-//! longer serves the request's term answers `503 not_leader` before anything is written.
+//! shared with the policy reloads of other tenants, a lock of its own tenant and one of the places
+//! for the policy reloads under way ([`crate::tenancy::reload_lock`]). So a tenants reload, a
+//! guard reload or another policy reload of this tenant never crosses it, and it waits for other
+//! tenants' policy reloads only while those have every place. The check of the policies keeps the
+//! place until it ends, also when the request is gone. A tenant that lost its keys while the
+//! reload waited for the lock, or before its record, is answered `404 tenant_unknown`: nothing
+//! goes in its chain and its policies stay. A node that no longer serves the request's term
+//! answers `503 not_leader` before anything is written.
 //! Every read has a limit, and all of one reload's have one together
 //! ([`crate::tenancy::reads`]), so files that do not answer keep the lock from a tenants reload
 //! for that long at most, however many tenants have such files; the reload answers `503 tenant_files_not_read` then. The
@@ -232,7 +233,7 @@ async fn reload_policies(
         return Err(unknown());
     }
     // From the first read to the swap: no tenants reload, guard reload or other policy reload of
-    // this tenant crosses it. Those of other tenants run meanwhile.
+    // this tenant crosses it. Those of other tenants run meanwhile, a few at a time.
     let reloading = tenancy.reload.of_tenant(&id).await;
     // A takeover takes this lock for its own reloads, behind those that wait for it already:
     // the ones of the term before leave here, and do not each read files first.
@@ -364,10 +365,13 @@ async fn reload_policies(
         Ok(read) => read,
         Err(late) => return Err(refused(state, &id, who, json!({ "path": rel }), late, now).await),
     };
-    // From the bytes that read gave, with no limit: the time a policy set takes to validate is
-    // no file's.
+    // From the bytes that read gave, with no time limit: the time a policy set takes to validate
+    // is no file's, and `[tenancy] max_policy_checks` bounds its work.
     let (t, i) = (Arc::clone(&tenancy), id.clone());
+    let place = reloading.place();
     let loaded = crate::tenancy::reads::run_check(state, id.as_str().to_owned(), move || {
+        // Until the check ends, also when nobody waits for it any more.
+        let _place = place;
         let load = || {
             let loaded = read?
                 .check(&t.load_context(now, guard.clone()))

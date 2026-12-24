@@ -12686,6 +12686,7 @@ async fn the_digests_in_force_hold_the_policies_of_tenants_that_reload_at_the_sa
     let a = db.node_with_key_files("a").await;
     assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
     assert_eq!(a.ready().await, Some(1));
+    a.state().tenancy().unwrap().reload.make_room_for(2);
     // The one that comes first takes its time, so the other comes while it swaps.
     *a.state()
         .tenancy()
@@ -12752,6 +12753,11 @@ async fn policy_reloads_at_the_same_moment_share_one_record_of_the_digests_in_fo
     let a = db.node_with_key_files("a").await;
     assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
     assert_eq!(a.ready().await, Some(1));
+    a.state()
+        .tenancy()
+        .unwrap()
+        .reload
+        .make_room_for(names.len());
     let before = newest_in_force(&db).await.seq;
     for name in names {
         write_policies(&db, name, "second");

@@ -129,6 +129,14 @@ impl Fixture {
         }
     }
 
+    /// The tenant `name` too, as alpha is.
+    fn add_tenant(&self, name: &str) {
+        std::fs::create_dir(self.root.join("tenants").join(name)).unwrap();
+        std::fs::write(self.policy_file(name), policy(name)).unwrap();
+        let text = sections(name, "policies.cedar", true);
+        std::fs::write(self.tenant_file(name), text).unwrap();
+    }
+
     fn server(&self) -> (axum::Router, Arc<AppState>) {
         let state = Arc::new(AppState::from_config_with_tenancy_for_tests(&self.config).unwrap());
         let mut plain = self.config.clone();
@@ -3658,12 +3666,9 @@ fn change_policy(f: &Fixture, tenant: &str, mark: &str) {
 }
 
 /// A policy reload of `tenant` in a task of its own.
-fn sent(
-    state: &Arc<AppState>,
-    tenant: &'static str,
-) -> tokio::task::JoinHandle<Result<Value, ApiError>> {
-    let state = Arc::clone(state);
-    tokio::spawn(async move { reload_tenant(&state, tenant).await })
+fn sent(state: &Arc<AppState>, tenant: &str) -> tokio::task::JoinHandle<Result<Value, ApiError>> {
+    let (state, tenant) = (Arc::clone(state), tenant.to_owned());
+    tokio::spawn(async move { reload_tenant(&state, &tenant).await })
 }
 
 /// Wait until `done`, for 20 seconds at most.
@@ -3691,6 +3696,7 @@ fn digest_in_force(state: &AppState, tenant: &str) -> String {
 async fn a_tenants_policy_reload_does_not_wait_for_another_tenants() {
     let f = Fixture::new(None);
     let (_, state) = f.server();
+    state.tenancy().unwrap().reload.make_room_for(2);
     let alpha = tenant(&state, "alpha").await;
     let before = digest_in_force(&state, "alpha");
     change_policy(&f, "alpha", "changed");
@@ -3761,6 +3767,7 @@ async fn no_policy_reload_gets_in_before_a_tenants_reload_that_waits() {
     let f = Fixture::new(None);
     let (_, state) = f.server();
     let tenancy = state.tenancy().unwrap();
+    tenancy.reload.make_room_for(2);
     let steps = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let note = |what: &'static str| -> crate::tenancy::TestHook {
         let steps = Arc::clone(&steps);
@@ -3821,6 +3828,7 @@ async fn two_tenants_that_reload_at_the_same_moment_both_change() {
     const ROUNDS: usize = 40;
     let f = Fixture::new(None);
     let (_, state) = f.server();
+    state.tenancy().unwrap().reload.make_room_for(2);
     // The one that comes first takes its time, so the other comes while it swaps.
     let slow = std::time::Duration::from_millis(20);
     *state.tenancy().unwrap().before_policy_swap.lock().unwrap() =
@@ -3883,4 +3891,151 @@ async fn a_policy_reload_does_not_wait_for_the_lock_of_the_shares() {
     assert_eq!(answer["changed"], true, "{answer}");
     drop(release);
     holder.join().unwrap();
+}
+
+/// Count the checks of the tenants' files that begin, and hold each until the sender is dropped.
+fn hold_checks(
+    state: &AppState,
+) -> (
+    Arc<std::sync::atomic::AtomicUsize>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = std::sync::Mutex::new(held);
+    let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = Arc::clone(&checks);
+    before_checks(state, move |_| {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = held.lock().unwrap().recv();
+    });
+    (checks, release)
+}
+
+/// While as many tenants' policy reloads as there are places check their policies, the one of
+/// another tenant reads nothing and has no part of the lock: a tenants reload that comes after
+/// it runs when those under way end, and before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_policy_reload_waits_for_a_place_while_as_many_others_are_under_way() {
+    use std::sync::atomic::Ordering;
+    let places = crate::tenancy::policy_checks::at_once();
+    let f = Fixture::new(None);
+    let names: Vec<String> = (0..places).map(|i| format!("t{i}")).collect();
+    names.iter().for_each(|name| f.add_tenant(name));
+    let (_, state) = f.server();
+    let tenancy = state.tenancy().unwrap();
+    names.iter().for_each(|n| change_policy(&f, n, "changed"));
+    change_policy(&f, "beta", "changed");
+    rename(&f, "beta", "Beta 2");
+    let (checks, release) = hold_checks(&state);
+    let under_way: Vec<_> = names.iter().map(|n| sent(&state, n)).collect();
+    reached("all check", || checks.load(Ordering::SeqCst) == places).await;
+
+    let steps = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let reads = Arc::clone(&steps);
+    let beta_reads = crate::reload_reads::of_tenant("beta");
+    *tenancy.before_files_read.lock().unwrap() = Some(Arc::new(move |name: &str| {
+        if name == crate::tenancy::reads::DIRECTORY || name == beta_reads {
+            reads.lock().unwrap().push(name.to_owned());
+        }
+    }));
+    let beta = sent(&state, "beta");
+    reached("beta waits", || {
+        tenancy.reload.asked_for_places() == places + 1
+    })
+    .await;
+    let tenants = tokio::spawn({
+        let state = Arc::clone(&state);
+        async move { reload_tenants(&state).await }
+    });
+    reached("the tenants reload waits", || {
+        tenancy.reload.users() > places
+    })
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        tenancy.reload.users(),
+        places + 1,
+        "beta has a part of the lock"
+    );
+    assert_eq!(checks.load(Ordering::SeqCst), places);
+    assert!(steps.lock().unwrap().is_empty());
+    drop(release);
+    for one in under_way {
+        let answer = in_time(one).await.unwrap().unwrap();
+        assert_eq!(answer["changed"], true, "{answer}");
+    }
+    let answer = in_time(tenants).await.unwrap();
+    assert!(refused(&answer).is_empty(), "{answer}");
+    // The tenants reload put its files in force: before it, its new name refuses this reload.
+    let after = in_time(beta).await.unwrap().unwrap();
+    assert_eq!(after["changed"], false, "{after}");
+    assert_eq!(steps.lock().unwrap()[0], crate::tenancy::reads::DIRECTORY);
+    assert_eq!(tenancy.reload.free_places(), places);
+}
+
+/// A policy reload whose request goes away while its policies are checked keeps its place until
+/// that check ends, and the next one of its tenant waits for that end: a tenant that sends
+/// reloads and drops them has one check under way. A tenants reload does not wait for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_policy_reload_that_is_dropped_keeps_its_place_until_its_check_ends() {
+    use std::sync::atomic::Ordering;
+    let f = Fixture::new(None);
+    let (_, state) = f.server();
+    let reload = &state.tenancy().unwrap().reload;
+    let places = reload.free_places();
+    let before = digest_in_force(&state, "alpha");
+    change_policy(&f, "alpha", "changed");
+    let (checks, release) = hold_checks(&state);
+    for round in 0..5 {
+        let one = sent(&state, "alpha");
+        if round == 0 {
+            reached("it checks", || checks.load(Ordering::SeqCst) == 1).await;
+        } else {
+            reached("it waits", || reload.users_of("alpha") == 2).await;
+        }
+        one.abort();
+        assert!(one.await.unwrap_err().is_cancelled());
+        assert!(reload.is_free(), "a tenants reload waits for the check");
+        assert_eq!(reload.free_places(), places - 1, "round {round}");
+        assert_eq!(reload.users_of("alpha"), 1);
+    }
+    assert_eq!(checks.load(Ordering::SeqCst), 1);
+    drop(release);
+    reached("the check ends", || reload.free_places() == places).await;
+    assert_eq!(digest_in_force(&state, "alpha"), before);
+    let answer = in_time(reload_tenant(&state, "alpha")).await.unwrap();
+    assert_eq!(answer["changed"], true, "{answer}");
+}
+
+/// A read that goes on when its reload is over, since it was late or its request went away, has
+/// no place: it may never end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_left_behind_keeps_no_place() {
+    let f = Fixture::new(None);
+    let (_, state) = f.server();
+    let reload = &state.tenancy().unwrap().reload;
+    let places = reload.free_places();
+    let of_alpha = crate::reload_reads::of_tenant("alpha");
+    let release = hold_reads(&state, "tenant `alpha`", &of_alpha);
+    let err = in_time(reload_tenant(&state, "alpha")).await.unwrap_err();
+    assert_eq!(err.stable_code(), "tenant_files_not_read", "{}", err.detail);
+    assert_eq!(state.reload_reads.unended(&of_alpha), 1);
+    assert_eq!(
+        (reload.free_places(), reload.users_of("alpha")),
+        (places, 0)
+    );
+
+    let minute = std::time::Duration::from_secs(60);
+    state.reload_reads.set_limit(&of_alpha, minute);
+    let one = sent(&state, "alpha");
+    reached("it reads", || state.reload_reads.unended(&of_alpha) == 2).await;
+    one.abort();
+    assert!(one.await.unwrap_err().is_cancelled());
+    assert_eq!(state.reload_reads.unended(&of_alpha), 2);
+    assert_eq!(
+        (reload.free_places(), reload.users_of("alpha")),
+        (places, 0)
+    );
+    drop(release);
+    in_time(state.reload_reads.all_ended()).await;
 }

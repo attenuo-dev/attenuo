@@ -3,8 +3,8 @@
 //!
 //! The tenants reload, the guard reload (which then takes the lock of the default tenant's
 //! policy reload too), a retire and an operators reload take that lock whole, each alone. The
-//! policy reloads of tenants share it ([`super::reload_lock`]): they do not wait for each other,
-//! and the others wait for them. A file on a network mount whose server is gone can keep a
+//! policy reloads of tenants share it ([`super::reload_lock`]): a few of them run at once, and
+//! the others wait for them. A file on a network mount whose server is gone can keep a
 //! read for ever, so no read under it is waited for without a limit. Only the reads have one:
 //! what they gave is checked after them ([`super::spec`]), in the time that takes.
 //!
@@ -271,7 +271,8 @@ fn first_without_its_time(
 }
 
 /// Run `check`, which reads no file, on the blocking pool: what the files of the tenant `name`
-/// gave is checked there, with no limit, and waited for until it is done.
+/// gave is checked there, with no time limit, and waited for until it is done. It goes on when
+/// the caller goes away. `[tenancy] max_policy_checks` bounds the work of a check of policies.
 pub(crate) async fn run_check<T: Send + 'static>(
     state: &Arc<AppState>,
     name: String,
