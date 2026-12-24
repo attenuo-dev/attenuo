@@ -3,6 +3,7 @@
 pub mod archives;
 pub mod delegated;
 pub mod enabling;
+pub mod hang_watchdog;
 pub mod opening;
 pub mod pruning;
 pub mod sealed;

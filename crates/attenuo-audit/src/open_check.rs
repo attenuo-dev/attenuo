@@ -443,12 +443,12 @@ impl Source<'_> {
         self.asked += 1;
         match self.kek.unwrap_key(self.tenant, row) {
             Ok(material) => Ok((material, commitment)),
-            Err(KeyRefusal::Unavailable) => {
+            Err(KeyRefusal::Unavailable { .. }) => {
                 self.away = true;
                 Err(NotOpened::KeyServiceAway)
             }
             Err(KeyRefusal::OtherKey) => Err(NotOpened::DoesNotMatch),
-            Err(KeyRefusal::OtherKek { .. } | KeyRefusal::NotUnwrapped) => {
+            Err(KeyRefusal::OtherKek { .. } | KeyRefusal::NotUnwrapped { .. }) => {
                 Err(NotOpened::KekRefused)
             }
         }
