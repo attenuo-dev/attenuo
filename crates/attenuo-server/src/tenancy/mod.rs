@@ -381,8 +381,8 @@ impl Tenancy {
 
     /// Read every entry of the directory and load each tenant, its policies checked with
     /// `guard` (the platform guard in force). Blocking: it reads files and builds what the
-    /// checks build, a few tenants at a time ([`policy_checks::in_order`]). The policies of a
-    /// tenant are not built when this process has built the same ones ([`policy_checks`]).
+    /// checks build, a few tenants at a time (`policy_checks::in_order`). The policies of a
+    /// tenant are not built when this process has built the same ones (`policy_checks`).
     ///
     /// # Errors
     ///
