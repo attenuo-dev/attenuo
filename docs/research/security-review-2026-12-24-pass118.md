@@ -8,7 +8,7 @@
 
 An optional time claim that is present must be a number. `nbf`, `iat` and `auth_time` of another type are refused on every path that reads them, with the code that the path has for a missing claim. A credential without the claim is taken as before. No release has this change yet.
 
-Two independent readings. The first found SR-1935 to SR-1939 and said to merge. The second read the last commit, found SR-1940 and said to merge.
+Two independent readings. The first found SR-1935 to SR-1939 and said to merge. The second read the last commit, found SR-1940 and said to merge. The project's own review read the whole change, and wrote its last two commits: tests, and the corrections after the first reading, which the second reading read.
 
 ## Summary
 
