@@ -143,6 +143,8 @@ pub(crate) mod read_limits_tests;
 pub(crate) mod reload_reads;
 pub(crate) mod replay;
 pub(crate) mod resources;
+#[cfg(test)]
+pub(crate) mod vault_for_tests;
 // The rollback checks on Postgres (plan PR 8); used by the integration tests.
 #[cfg(feature = "postgres")]
 pub mod rollback;
@@ -553,9 +555,11 @@ pub fn build_with_clock(
 
 /// Tests only: [`build`] with `config`'s `[tenancy]` turned on, as a later release will at
 /// start. It bypasses the start refusal: a real start refuses `[tenancy] enabled = true`,
-/// and this does not. Behind the `testing` feature, which must never be enabled in a release
-/// build or any build you run; it exists for the console's browser test of the tenant views
-/// (`examples/console_tenants.rs`).
+/// and this does not. It is a real start otherwise, on a store marked as `attenuo store
+/// enable-tenancy` marks it: this function marks the store of `[audit] sqlite_path`, or a new
+/// file beside the tenants directory for a store in memory. Behind the `testing` feature,
+/// which must never be enabled in a release build or any build you run; it exists for the
+/// console's browser test of the tenant views (`examples/console_tenants.rs`).
 ///
 /// # Errors
 ///
@@ -677,20 +681,10 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
     if state.tenancy().is_some() {
         proxy_config = proxy_config.with_session_pool(state.session_shares.whole());
     }
-    // `kind = "user_exchange"` (ADR-0046): the source is given to the upstreams it has a broker
-    // for, by name and URL. The proxy mounts no other upstream of this kind.
+    // `kind = "user_exchange"` (ADR-0046).
     if let Some(source) = &tenant.user_exchange {
-        let served: Vec<String> = proxy_config
-            .upstreams
-            .iter()
-            .filter(|u| u.takes_user_credentials() && source.serves(&u.name, &u.url))
-            .map(|u| u.name.clone())
-            .collect();
-        for name in served {
-            proxy_config = proxy_config
-                .with_user_credential_source(&name, source.clone())
-                .expect("checked at start: one upstream of this name, with no other credential");
-        }
+        proxy_config = user_exchange::give_to_upstreams(source, proxy_config)
+            .expect("checked at start: one upstream of this name, with no other credential");
     }
     let proxy = attenuo_proxy::router_with_clock(
         proxy_config

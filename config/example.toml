@@ -99,6 +99,22 @@ private_key_pem_path = "data/issuer.pem"
 # max_attempts = 2
 # # max_signatures_per_second = 50         # at least 5; a fifth is kept for the audit log; default none
 
+# Hold the signing key in Google Cloud KMS instead (ADR-0041). Google keeps Ed25519 keys in
+# software, not in an HSM. Remove private_key_pem_path and [issuer.vault]: one source only.
+# Tested with a fake only, never with Google. See docs/guides/deploying.md.
+# [issuer.gcp_kms]
+# key = "projects/<project>/locations/<location>/keyRings/<ring>/cryptoKeys/<key>"
+# key_version = 1                          # a number; there is no "latest"
+# # verify_versions = [2]                  # other enabled versions to trust; they never sign
+# expected_kids = ["<kid of version 1>"]   # required; [] refuses to start and names the kids
+# token_signing = "direct"                 # required; Google signs every token
+# max_signatures_per_second = 100          # required, at least 5; a fifth is kept for the audit log
+# credentials = "metadata"                 # required; the workload's own service account
+# # protection_level = "SOFTWARE"          # the only level Google has for Ed25519
+# # endpoint = "https://cloudkms.googleapis.com"
+# timeout_ms = 1000                        # timeout_ms x max_attempts + pauses <= 2500 ms
+# max_attempts = 2
+
 [policy]
 # Cedar policies. POST /admin/policies/reload re-reads this file.
 policies_path = "config/policies/default.cedar"

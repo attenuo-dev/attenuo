@@ -9,6 +9,7 @@ on:
       - "README.md"
       - "config/example.toml"
       # The chains of tenants: files and verdicts the SDK tests share with the Rust verifier.
+      - "testdata/sealed-logs/**"
       - "testdata/tenant-chains/**"
       - "crates/attenuo-audit/tests/tenant_exports.rs"
       # Tokens, good and bad, that the SDK tests share with the Rust verifier.
@@ -23,6 +24,7 @@ on:
       - "README.md"
       - "config/example.toml"
       # The chains of tenants: files and verdicts the SDK tests share with the Rust verifier.
+      - "testdata/sealed-logs/**"
       - "testdata/tenant-chains/**"
       - "crates/attenuo-audit/tests/tenant_exports.rs"
       # Tokens, good and bad, that the SDK tests share with the Rust verifier.

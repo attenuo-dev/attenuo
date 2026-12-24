@@ -131,15 +131,12 @@ impl Fixture {
 
     /// [`Fixture::server`], reading the time from `clock`.
     fn server_on(&self, clock: Arc<dyn attenuo_core::Clock>) -> (axum::Router, Arc<AppState>) {
-        let mut base = self.config.clone();
-        base.tenancy = None;
-        let state = AppState::without_store_rules_for_tests(
-            &base,
+        let state = AppState::on_enabled_store_for_tests(
+            &self.config,
             clock,
             crate::state::Storage::Sqlite(None),
+            None,
         )
-        .unwrap()
-        .with_tenancy_for_tests(&self.config)
         .unwrap();
         let state = Arc::new(state);
         (self.router(&state), state)
@@ -200,6 +197,35 @@ fn mint_root_of(
     cnf: Option<attenuo_token::dpop::Confirmation>,
     user_issuer: &str,
 ) -> (String, LeaseId) {
+    let every_tool = CapabilitySet::from_iter([Capability::new("github", "*")]);
+    mint_root_with(state, t, cnf, user_issuer, every_tool)
+}
+
+/// [`mint_root_of`], with the capabilities `caps`.
+fn mint_root_with(
+    state: &AppState,
+    t: &TenantState,
+    cnf: Option<attenuo_token::dpop::Confirmation>,
+    user_issuer: &str,
+    caps: CapabilitySet,
+) -> (String, LeaseId) {
+    let user = OriginatingUser {
+        subject: "alice".into(),
+        issuer: user_issuer.into(),
+        authenticated_at: state.now(),
+        attributes: Default::default(),
+    };
+    mint_root_for(state, t, cnf, user, caps)
+}
+
+/// [`mint_root_with`], for `user`.
+fn mint_root_for(
+    state: &AppState,
+    t: &TenantState,
+    cnf: Option<attenuo_token::dpop::Confirmation>,
+    user: OriginatingUser,
+    caps: CapabilitySet,
+) -> (String, LeaseId) {
     let now = state.now();
     let keys = t.keys();
     let binding = crate::cert_binding::Binding::of(cnf.as_ref());
@@ -209,19 +235,7 @@ fn mint_root_of(
     };
     let issued = keys
         .issuer
-        .issue_root_with(
-            OriginatingUser {
-                subject: "alice".into(),
-                issuer: user_issuer.into(),
-                authenticated_at: now,
-                attributes: Default::default(),
-            },
-            AgentId::new("planner"),
-            CapabilitySet::from_iter([Capability::new("github", "*")]),
-            None,
-            now,
-            &options,
-        )
+        .issue_root_with(user, AgentId::new("planner"), caps, None, now, &options)
         .unwrap();
     let unit = attenuo_audit::RecordedChanges::begin_change(&*t.stores.recorded);
     crate::routes::register_issued(

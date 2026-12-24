@@ -325,7 +325,7 @@ def test_an_imported_section_ends_at_a_bounded_seq() -> None:
 
 
 def test_an_unknown_format_is_refused() -> None:
-    for unknown in ("attenuo-audit-export-v4", "attenuo-audit-export-v30", ""):
+    for unknown in ("attenuo-audit-export-v5", "attenuo-audit-export-v30", ""):
         with pytest.raises(ExportError, match="unsupported export format"):
             tenant("tenant.jsonl", (EXPORT_FORMAT_V3, unknown))
 

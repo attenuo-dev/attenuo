@@ -16,6 +16,7 @@ use super::admin::{audited_refusal, audited_refusal_with, IDENTITY_SECTIONS};
 use super::extract::Body;
 use super::Slack;
 use crate::error::ApiError;
+use crate::external_signer::ExternalKey;
 use crate::issuer_keys::{IssuerKeys, KeyFileError, KeyPaths};
 use crate::operators::AdminIdentity;
 use crate::reload_reads::{of_file, CHECK_LIMIT, READ_LIMIT};
@@ -27,7 +28,7 @@ const TOOL: &str = "admin.keys.reload";
 
 /// What the new signing key is read from, the external signer already connected.
 enum Signing {
-    /// The issuer of `[issuer.vault]`.
+    /// The issuer whose key `[issuer.vault]` or `[issuer.gcp_kms]` holds.
     External(Box<attenuo_token::Issuer>),
     /// `[issuer] private_key_pem_path`, with the settings in force.
     File(attenuo_token::IssuerConfig, std::path::PathBuf),
@@ -63,11 +64,11 @@ pub(crate) fn drop_flags_need_record(who: &AdminIdentity, drop_flag: bool) -> bo
     matches!(who.scope, crate::operators::AdminScope::Tenant(_)) && drop_flag
 }
 
-/// `POST /admin/keys/reload`: re-read `[issuer] private_key_pem_path` (or `[issuer.vault]`)
-/// and `previous_key_paths` from the config file the server was started with (the paths as the
-/// file on disk gives them now), read those key files (or connect to Vault again, read the
-/// key's versions and run the self-test), and put the new signing key and the new verifying
-/// keys in force in one step. Tokens signed by a key that is still among the
+/// `POST /admin/keys/reload`: re-read `[issuer] private_key_pem_path` (or `[issuer.vault]` or
+/// `[issuer.gcp_kms]`) and `previous_key_paths` from the config file the server was started with
+/// (the paths as the file on disk gives them now), read those key files (or connect to the
+/// external signer again, read the key's versions and run the self-test), and put the new
+/// signing key and the new verifying keys in force in one step. Tokens signed by a key that is still among the
 /// verifying keys keep verifying; new tokens, approval tokens, audit checkpoints and prune
 /// anchors are signed with the new key; the JWKS lists the new set. The other settings of
 /// `[issuer]` (`issuer`, `audience`, the lifetimes) stay as they are; a section of the file that
@@ -86,8 +87,9 @@ pub(crate) fn drop_flags_need_record(who: &AdminIdentity, drop_flag: bool) -> bo
 /// from a config file; 500 `config_unreadable` when the file cannot be read (the cause is in
 /// the log); 400 `invalid_request` for a body that is not the expected JSON; 422
 /// `keys_config_invalid` when the file does not parse as the server's config, sets no
-/// `[issuer] private_key_pem_path` and no `[issuer.vault]` (a reload never generates a key),
-/// or sets both; 422 `keys_signer_failed` when `[issuer.vault]` cannot be used; 422
+/// `[issuer] private_key_pem_path`, no `[issuer.vault]` and no `[issuer.gcp_kms]` (a reload
+/// never generates a key), or sets more than one; 422 `keys_signer_failed` when the external
+/// signer cannot be used; 422
 /// `config_file_mismatch` without `allow_mismatch`; 422 `key_file_unreadable`,
 /// `key_file_invalid` or `key_duplicate` for a key file that cannot be read (the reads have a
 /// time limit of 10 s), holds no Ed25519
@@ -148,7 +150,12 @@ pub async fn reload_keys(
         };
     let tenants_use_vault = state.tenancy().is_some_and(|t| t.key_source().is_vault());
     let limit = crate::config::check_signature_limit(tenants_use_vault, file.issuer.vault.as_ref());
-    if let Err(e) = crate::state::check_key_source(&file.issuer).and(limit) {
+    let tenancy =
+        crate::external_signer::gcp_kms::check_tenancy(&file.issuer, state.tenancy().is_some());
+    if let Err(e) = crate::state::check_key_source(&file.issuer)
+        .and(limit)
+        .and(tenancy)
+    {
         let refusal = ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "keys_config_invalid",
@@ -156,8 +163,9 @@ pub async fn reload_keys(
         );
         return Err(audited_refusal(&state, &tenant, who, TOOL, &path, refusal, now).await);
     }
-    let source = match (&file.issuer.vault, &file.issuer.private_key_pem_path) {
-        (Some(vault), _) => Source::Vault(Box::new(vault.clone())),
+    let external = ExternalKey::of(&file.issuer);
+    let source = match (external, &file.issuer.private_key_pem_path) {
+        (Some(key), _) => Source::External(key),
         (None, Some(path)) => Source::File(path.clone()),
         (None, None) => {
             let refusal = ApiError::new(
@@ -165,8 +173,8 @@ pub async fn reload_keys(
                 "keys_config_invalid",
                 format!(
                     "the file sets no [issuer] private_key_pem_path: a reload reads the signing key \
-                     from a file and never generates one (or from Vault, with [issuer.vault]); \
-                     {unchanged}"
+                     from a file and never generates one (or from Vault, with [issuer.vault], or \
+                     from Google Cloud KMS, with [issuer.gcp_kms]); {unchanged}"
                 ),
             );
             return Err(audited_refusal(&state, &tenant, who, TOOL, &path, refusal, now).await);
@@ -211,21 +219,20 @@ pub async fn reload_keys(
     // The `iss`, `aud` and lifetimes in force: only the keys change.
     let config = current.issuer.config().clone();
     let signing = match source {
-        Source::Vault(vault) => {
-            // Connecting and the self-test wait on Vault: off the async workers.
+        Source::External(key) => {
+            let section = key.section();
+            // Connecting and the self-test wait on the key service: off the async workers.
             let connecting = std::sync::Arc::clone(&state);
             let connected = state
                 .reload_reads
-                .within(&of_file("[issuer.vault]", &text), CHECK_LIMIT, async move {
+                .within(&of_file(section, &text), CHECK_LIMIT, async move {
                     connecting
-                        .blocking(move |s| {
-                            crate::state::external_issuer(config, &vault, &s.metrics)
-                        })
+                        .blocking(move |s| key.issuer(config, &s.metrics))
                         .await
                         .map_err(|e| format!("{e:#}"))
                 })
                 .await
-                .map_err(|e| format!("connecting to [issuer.vault]: {e}"))
+                .map_err(|e| format!("connecting to {section}: {e}"))
                 .and_then(|connected| connected);
             match connected {
                 Ok(issuer) => Signing::External(Box::new(issuer)),
@@ -649,8 +656,8 @@ pub(crate) fn platform_tenant_only(tenant: &attenuo_core::TenantId) -> Result<()
 
 /// Where a reload takes the signing key from.
 enum Source {
-    /// `[issuer.vault]`.
-    Vault(Box<crate::config::VaultSignerSection>),
+    /// `[issuer.vault]` or `[issuer.gcp_kms]`.
+    External(ExternalKey),
     /// `[issuer] private_key_pem_path`.
     File(std::path::PathBuf),
 }
@@ -674,7 +681,7 @@ fn backquoted(kids: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Config, TenancySection, TenancyVaultSection};
+    use crate::config::{Config, TenancySection};
     use crate::state::AppState;
     use tower::ServiceExt as _;
 
@@ -693,14 +700,14 @@ mod tests {
         let path = tmp.path().join("attenuo.toml");
         std::fs::write(&path, &base).unwrap();
         let mut config = Config::load(&path).unwrap();
+        // The platform's own keys and the platform chain's are in Vault, as the tenants' are.
+        let in_vault = crate::vault_for_tests::TestVault::start();
+        config.issuer.vault = Some(in_vault.issuer());
         config.tenancy = Some(TenancySection {
             enabled: true,
             directory: Some(tenants),
             egress_allow: vec!["10.0.0.0/8".into()],
-            vault: Some(TenancyVaultSection {
-                key_prefix: "tenant-".into(),
-                ..TenancyVaultSection::default()
-            }),
+            vault: Some(in_vault.tenancy(&[])),
             ..TenancySection::default()
         });
         let state = Arc::new(AppState::from_config_with_tenancy_for_tests(&config).unwrap());
@@ -708,14 +715,26 @@ mod tests {
         // Nothing listens there, and the token file is missing: neither is read.
         let vault = "[issuer.vault]\naddress = \"https://127.0.0.1:1\"\nkey = \"k\"\n\
                      key_version = 1\nexpected_kids = []\ntoken_path = \"missing\"\n";
-        for (limit, want) in [
+        let limited = format!("{vault}max_signatures_per_second = 50\n");
+        // Google Cloud KMS holds the key of a server with one tenant only (ADR-0041).
+        let kms = "[issuer.gcp_kms]\n\
+                   key = \"projects/p/locations/global/keyRings/r/cryptoKeys/k\"\n\
+                   key_version = 1\nexpected_kids = []\ntoken_signing = \"direct\"\n\
+                   max_signatures_per_second = 50\ncredentials = \"metadata\"\n";
+        for (section, want, in_config) in [
             (
-                "max_signatures_per_second = 50\n",
+                &*limited,
                 "max_signatures_per_second is not accepted with [tenancy.vault]",
+                true,
             ),
-            ("", "token_path"),
+            (vault, "token_path", false),
+            (
+                kms,
+                "[issuer.gcp_kms] is not supported with [tenancy] enabled",
+                true,
+            ),
         ] {
-            std::fs::write(&path, format!("{base}{vault}{limit}")).unwrap();
+            std::fs::write(&path, format!("{base}{section}")).unwrap();
             let request = axum::http::Request::post("/admin/keys/reload")
                 .header("authorization", format!("Bearer {admin}"))
                 .header("content-type", "application/json")
@@ -728,7 +747,7 @@ mod tests {
                 .unwrap();
             let body = String::from_utf8(body.to_vec()).unwrap();
             assert!(body.contains(want), "{body}");
-            assert_eq!(body.contains("keys_config_invalid"), !limit.is_empty());
+            assert_eq!(body.contains("keys_config_invalid"), in_config);
         }
     }
 

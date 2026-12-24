@@ -679,8 +679,12 @@ impl AuditRetention for TenantRetention<'_> {
             )));
         }
         let header_anchor = anchor.filter(|a| from == a.through_seq + 1);
-        // The archive of a tenant's chain names the chain and its form (format v3).
+        // The archive of a tenant's chain names the chain and its form. Its format goes by the
+        // rows of the range, so the archive made again is the same bytes.
+        let sealed =
+            crate::AuditChainsIn::chain_holds_sealed(self.audit, &self.tenant, from, through)?;
         let header = crate::ExportHeader::new_in(&stored, from, through, exported_at)
+            .with_sealed(sealed)
             .with_anchor(header_anchor);
         out.write_all(crate::header_line(&header).as_bytes())
             .map_err(io)?;
@@ -699,6 +703,7 @@ impl AuditRetention for TenantRetention<'_> {
             let Some(last) = page.last().map(|e| e.seq) else {
                 break;
             };
+            header.admits(&page)?;
             let mut text = String::new();
             for e in &page {
                 text.push_str(&crate::entry_line(e));

@@ -355,6 +355,18 @@ fn a_config_that_does_not_name_its_keys_is_refused() {
     f.config.issuer.private_key_pem_path = None;
     config_error(f.held(), "[issuer] names no signing key");
 
+    // A key at Google is refused as it is at a start, not left out.
+    let gcp = toml::from_str(
+        "key = \"projects/p-1/locations/global/keyRings/r/cryptoKeys/k\"\nkey_version = 1\n\
+         expected_kids = []\ntoken_signing = \"direct\"\nmax_signatures_per_second = 50\n\
+         credentials = \"metadata\"\n",
+    );
+    f.config.issuer.gcp_kms = Some(gcp.unwrap());
+    config_error(
+        f.held(),
+        "[issuer.gcp_kms] is not supported with [tenancy] enabled = true",
+    );
+
     let mut f = Fixture::new();
     f.section().keys_directory = None;
     config_error(f.held(), "keys");
