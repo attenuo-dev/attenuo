@@ -3342,7 +3342,7 @@ mod tests {
             ("user_exchange/memory.rs", 1, "a request to a token broker for a user's token (ADR-0046): it belongs to no request of an agent, and reads and writes no store"),
             ("user_exchange/source.rs", 1, "the signature of the statement for a token broker: it reads and writes no store, and the task of memory.rs it is made for has no scope that could go along"),
             ("tenancy/routes.rs", 1, "the build of a tenant's state for its routes: a task under the Scope of the request that started it (cluster::scoped), which that request and the ones after it await"),
-            ("routes/opened_export.rs", 1, "the lines of an opened copy: a task under the Scope the answer's body is read in, which is that of its request (cluster::scoped)"),
+            ("routes/opened_export.rs", 1, "the lines of an opened copy: a task under the Scope of its request (cluster::scoped)"),
             ("tenancy/egress.rs", 1, "the thread that reads this host's interface addresses for the egress rule's check of the server's own listeners: no store, no scope"),
             ("tenancy/readiness.rs", 1, "the read of a tenant's chain head for its readiness: a task under the Scope of the request that started it (cluster::scoped), whose result every request that asks meanwhile shares"),
             (

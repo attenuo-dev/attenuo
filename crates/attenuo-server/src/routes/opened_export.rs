@@ -16,8 +16,10 @@
 //! **How long.** A step looks at the time and at its client between two records, so it holds its
 //! thread for at most [`STEP_TIME`] and the key calls of one record, each of which the key ring
 //! bounds. The first key that cannot be had ends the stream. A client that takes no line for
-//! [`MOST_IDLE`] loses its copy, since it keeps the place of another one. The whole of a copy has
-//! no limit.
+//! [`MOST_IDLE`] loses its copy, since it keeps the place of another one. That time counts from
+//! the start, by the task and not by the body: a body that is kept and never read keeps no
+//! place either. Over HTTP/1.1, all that the listeners speak, no client brings that about; over
+//! HTTP/2 one could, with a window of 0. The whole of a copy has no limit.
 //!
 //! **Never short.** The last line counts the entries, and only a copy that got to its end has it.
 //! A key that cannot be had for now, a fault of the store and a prune that takes entries still to
@@ -74,7 +76,7 @@ struct Copying {
     /// Entries read and not opened yet.
     page: VecDeque<AuditEntry>,
     counts: OpenedEnd,
-    /// The keys that were withdrawn: each is asked for once, not again at each step.
+    /// The keys that were refused a short while ago: none is asked for again at each step.
     refused: RefusedKeys,
     /// The last line was made.
     over: bool,
@@ -93,7 +95,6 @@ pub(super) fn body(
     header: String,
     place: OpenedCopy,
 ) -> axum::body::Body {
-    use futures_util::{stream, StreamExt as _};
     let copying = Copying {
         next: range.from,
         state,
@@ -105,49 +106,47 @@ pub(super) fn body(
         over: false,
         _place: place,
     };
-    let span = tracing::Span::current();
-    // Started once the header was taken, so a body that nobody reads asks for no key.
-    let rest = stream::once(async move {
-        let (lines, taken) = mpsc::channel(1);
-        let task = scoped(Scope::current(), copying.run(lines).instrument(span));
-        tokio::spawn(task);
-        stream::unfold(Some(taken), |taken| async move {
-            let mut taken: mpsc::Receiver<Lines> = taken?;
-            // The task ends without a last line or an error only when it waited too long for
-            // this body to be read, or panicked.
-            let next = taken.recv().await;
-            let next = next.unwrap_or_else(|| Err("the copy ended early".to_owned()));
-            let more = matches!(next, Ok((_, false))).then_some(taken);
-            let next = next.map(|(lines, _)| lines);
-            Some((next.map_err(std::io::Error::other), more))
-        })
+    let (lines, taken) = mpsc::channel(1);
+    let header = Ok((Bytes::from(header), false));
+    lines.try_send(header).expect("the channel is empty");
+    let task = copying.run(lines).instrument(tracing::Span::current());
+    tokio::spawn(scoped(Scope::current(), task));
+    let lines = futures_util::stream::unfold(Some(taken), |taken| async move {
+        let mut taken: mpsc::Receiver<Lines> = taken?;
+        // The task ends without a last line or an error only when it waited too long for this
+        // body to be read, or panicked.
+        let next = taken.recv().await;
+        let next = next.unwrap_or_else(|| Err("the copy ended early".to_owned()));
+        let more = matches!(next, Ok((_, false))).then_some(taken);
+        let next = next.map(|(lines, _)| lines);
+        Some((next.map_err(std::io::Error::other), more))
     });
-    let first = stream::once(async move { Ok::<_, std::io::Error>(Bytes::from(header)) });
-    axum::body::Body::from_stream(first.chain(rest.flatten()))
+    axum::body::Body::from_stream(lines)
 }
 
 impl Copying {
     /// Make the lines and hand them to the body, until the last one, an error, or a body that is
-    /// gone.
+    /// gone or that nobody reads. The next lines are made once the ones before were taken, so a
+    /// body that nobody reads asks for no key.
     async fn run(mut self, lines: mpsc::Sender<Lines>) {
         while !self.over {
-            let made = self.step(&lines).await;
-            if lines.is_closed() {
-                tracing::info!("opened audit export ended early: its client went away");
-                return;
-            }
-            if let Err(why) = &made {
-                tracing::warn!("opened audit export ended early: {why}");
-                self.over = true;
-            }
-            let made = made.map(|made| (made, self.over));
-            match tokio::time::timeout(MOST_IDLE, lines.send(made)).await {
-                Ok(_) => {}
+            let room = match tokio::time::timeout(MOST_IDLE, lines.reserve()).await {
+                Ok(Ok(room)) => room,
+                Ok(Err(_)) => {
+                    tracing::info!("opened audit export ended early: its client went away");
+                    return;
+                }
                 Err(_) => {
                     tracing::warn!("opened audit export ended early: its client reads nothing");
                     return;
                 }
+            };
+            let made = self.step(&lines).await;
+            if let Err(why) = &made {
+                tracing::warn!("opened audit export ended early: {why}");
+                self.over = true;
             }
+            room.send(made.map(|made| (made, self.over)));
         }
     }
 

@@ -642,8 +642,10 @@ async fn an_opened_export_gives_its_place_back() {
 
     let unread = s.start(c, path).await;
     assert_eq!(s.copies(), 1);
+    let asked = s.sealer(&c.tenant).opened();
     drop(unread);
-    assert_eq!(s.copies(), 0);
+    until("the place of a copy nobody read", || s.copies() == 0).await;
+    assert_eq!(s.sealer(&c.tenant).opened(), asked);
 
     gate.set(true);
     let asked = s.sealer(&c.tenant).opened();
@@ -734,6 +736,30 @@ async fn an_opened_export_that_nobody_reads_on_ends() {
         ended = lines.is_err();
     }
     assert!(ended);
+}
+
+/// A body that is kept and never read asks for no key, and gives its place back after the same
+/// time.
+#[tokio::test]
+async fn an_opened_export_that_nobody_reads_ends() {
+    let s = Sealed::new().await;
+    let c = &chains()[1];
+    (0..3).for_each(|_| drop(s.append(&c.tenant, decision("mallory"))));
+    let asked = s.sealer(&c.tenant).opened();
+    let unread = s.start(c, "/audit/export?open=true").await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let idle = crate::routes::opened_export::MOST_IDLE;
+    let second = std::time::Duration::from_secs(1);
+    tokio::time::pause();
+    tokio::time::advance(idle - second * 5).await;
+    assert_eq!(s.copies(), 1);
+    tokio::time::advance(second * 5).await;
+    tokio::time::resume();
+    until("the place", || s.copies() == 0).await;
+    assert_eq!(s.sealer(&c.tenant).opened(), asked);
+    let (text, error) = read_to_the_end(unread).await;
+    assert_eq!(text.lines().count(), 1, "{text}");
+    assert!(error.is_some());
 }
 
 /// The records of a page are opened in steps, each sent when it is done: a slow key service
