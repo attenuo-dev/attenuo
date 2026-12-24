@@ -34,6 +34,7 @@ pub(crate) mod admin_routes;
 pub mod egress;
 pub(crate) mod files;
 pub(crate) mod guard;
+mod held;
 pub(crate) mod imports;
 pub mod key_reload;
 pub mod keys;
@@ -58,6 +59,8 @@ use time::OffsetDateTime;
 
 use crate::config::{Config, TenantCaps};
 use spec::TenantSpec;
+
+pub use held::{held_kids, HeldKids, HeldKidsError};
 
 /// The tenancy settings of a server with tenancy on: the canonical directory, the egress rule,
 /// the caps, and the platform config the tenant checks start from.
@@ -466,43 +469,49 @@ impl Tenancy {
             .collect())
     }
 
-    /// The entries of the directory, in name order: the tenant names, and each entry that is
-    /// not a tenant directory with why. Names starting with `.` are left alone.
+    /// [`entries_of`] the tenants directory.
     fn entries(&self) -> Result<(Vec<TenantId>, RefusedEntries), String> {
-        let entries = std::fs::read_dir(&self.directory)
-            .map_err(|e| format!("the tenants directory cannot be read: {e}"))?;
-        let mut names = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(|e| format!("the tenants directory cannot be read: {e}"))?;
-            names.push(entry.file_name());
-        }
-        names.sort();
-        let (mut ids, mut refused) = (Vec::new(), Vec::new());
-        for raw in names {
-            let shown = raw.to_string_lossy().into_owned();
-            if shown.starts_with('.') {
-                continue;
-            }
-            let Some(name) = raw.to_str() else {
-                refused.push((
-                    shown,
-                    "the name is not UTF-8, so it is not a tenant name".into(),
-                ));
-                continue;
-            };
-            match TenantId::parse(name) {
-                Ok(id) => ids.push(id),
-                Err(e) => refused.push((
-                    shown,
-                    format!(
-                        "`{name}` is not a tenant name ({e}); every entry of [tenancy] \
-                         directory is a tenant directory or starts with `.`"
-                    ),
-                )),
-            }
-        }
-        Ok((ids, refused))
+        entries_of(&self.directory)
     }
+}
+
+/// The entries of `directory` (the tenants directory, or one with a directory for each tenant
+/// as it has), in name order: the tenant names, and each entry that is not a tenant's with
+/// why. Names starting with `.` are left alone.
+fn entries_of(directory: &Path) -> Result<(Vec<TenantId>, RefusedEntries), String> {
+    let entries = std::fs::read_dir(directory)
+        .map_err(|e| format!("the tenants directory cannot be read: {e}"))?;
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("the tenants directory cannot be read: {e}"))?;
+        names.push(entry.file_name());
+    }
+    names.sort();
+    let (mut ids, mut refused) = (Vec::new(), Vec::new());
+    for raw in names {
+        let shown = raw.to_string_lossy().into_owned();
+        if shown.starts_with('.') {
+            continue;
+        }
+        let Some(name) = raw.to_str() else {
+            refused.push((
+                shown,
+                "the name is not UTF-8, so it is not a tenant name".into(),
+            ));
+            continue;
+        };
+        match TenantId::parse(name) {
+            Ok(id) => ids.push(id),
+            Err(e) => refused.push((
+                shown,
+                format!(
+                    "`{name}` is not a tenant name ({e}); every entry of [tenancy] \
+                     directory is a tenant directory or starts with `.`"
+                ),
+            )),
+        }
+    }
+    Ok((ids, refused))
 }
 
 /// The entries of the tenants directory that are not tenant directories, each with why.

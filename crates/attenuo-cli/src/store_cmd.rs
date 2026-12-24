@@ -11,7 +11,7 @@
 //! other error. Nothing printed holds a password:
 //! the URL is refused when it carries one, and errors keep only Postgres's code and message.
 
-use crate::cli::{EnableTenancyArgs, StoreCmd};
+use crate::cli::{EnableTenancyArgs, StoreCmd, TenantImportArgs};
 use crate::Outcome;
 
 /// The exit status of an import that failed after it marked the schema `pending`.
@@ -53,9 +53,31 @@ fn enable_tenancy_not_available(json: bool) -> anyhow::Result<Outcome> {
     Ok(Outcome::No)
 }
 
+/// Whether `tenant import` runs. `false` until a server takes `[tenancy] enabled = true`: only
+/// such a server makes a store the import can write to.
+const TENANT_IMPORT_AVAILABLE: bool = false;
+
+/// `tenant import` ([`crate::import_cmd`]), once it is available.
+fn tenant_import(args: &TenantImportArgs, json: bool) -> anyhow::Result<Outcome> {
+    if !TENANT_IMPORT_AVAILABLE {
+        return tenant_import_not_available(json);
+    }
+    crate::import_cmd::run(args, json)
+}
+
+/// `tenant import` on a blocking thread: the Postgres store runs its own runtime per connection.
+pub(crate) async fn run_tenant_import(
+    args: TenantImportArgs,
+    json: bool,
+) -> anyhow::Result<Outcome> {
+    tokio::task::spawn_blocking(move || tenant_import(&args, json))
+        .await
+        .map_err(|e| anyhow::anyhow!("the import stopped: {e}"))?
+}
+
 /// `tenant import`: not available in this release, in every build. It reads nothing (not the
-/// source, not the target) and writes nothing.
-pub(crate) fn tenant_import(json: bool) -> anyhow::Result<Outcome> {
+/// source, not the target, not the config) and writes nothing.
+fn tenant_import_not_available(json: bool) -> anyhow::Result<Outcome> {
     let detail = "importing a tenant is not available in this release: nothing was read or \
                   written";
     if json {
@@ -231,6 +253,15 @@ mod imp {
         Ok(Outcome::Ok)
     }
 
+    /// The report of an import with `--json`: its fields, `ok`, and in `config_lines` the lines
+    /// that pin the import markers copied, without the sentence before them in the text.
+    fn report_json(report: &ImportReport) -> Result<Value> {
+        let mut v = serde_json::to_value(report)?;
+        v["ok"] = Value::Bool(true);
+        v["config_lines"] = json!(report.pin_lines().get(1..).unwrap_or_default());
+        Ok(v)
+    }
+
     fn import(
         from: &std::path::Path,
         c: &PostgresConfig,
@@ -241,9 +272,7 @@ mod imp {
         match import_sqlite(from, c, keys, options) {
             Ok(report) => {
                 if json {
-                    let mut v = serde_json::to_value(&report)?;
-                    v["ok"] = Value::Bool(true);
-                    print_json(&v)?;
+                    print_json(&report_json(&report)?)?;
                 } else {
                     // The lines escape what they quote from the file; this catches anything
                     // else, and leaves the backslashes of those escapes alone.
@@ -559,8 +588,14 @@ mod imp {
             let pin = format!("marker = \"sha256:{}\"", "ab".repeat(32));
             assert_eq!(
                 lines[lines.len() - 2..],
-                ["[tenancy.imports.acme]".to_owned(), pin]
+                ["[tenancy.imports.acme]".to_owned(), pin.clone()]
             );
+            // The JSON has the same lines, and none for a store with no imported tenant.
+            let v = report_json(&r).unwrap();
+            assert_eq!(v["config_lines"], json!(["[tenancy.imports.acme]", pin]));
+            assert_eq!(v["ok"], true);
+            let v = report_json(&report(0)).unwrap();
+            assert_eq!(v["config_lines"], json!([]));
         }
 
         /// What the report quotes from outside the CLI is escaped: the source's path, a

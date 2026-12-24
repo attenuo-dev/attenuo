@@ -1236,6 +1236,48 @@ Which claim values give which role. A sign-in gets the highest role of the entri
 
 With tenancy on, a session has one role per place: on the platform (the highest entry with `scope = "platform"`), in the default tenant (the highest with `tenant = "default"`), and in each other tenant served here (the highest matching entry of that tenant's `[[console_roles]]`). An entry with neither key gives nothing with tenancy on, so no sign-in is read as a platform admin by default. A sign-in that maps to no role anywhere is refused. The claims kept at sign-in are those that the entries here and every served tenant's `[[console_roles]]` read. Each request takes the role of the tenant of its path, worked out again from the kept claims, so a tenants reload that changes a tenant's `[[console_roles]]` applies from the next request; a claim that was not kept at sign-in matches nothing until the next sign-in. With tenancy off `tenant` changes nothing.
 
+### `[admin_ui.scim]`
+
+**Not accepted at start yet.** The section will let an identity provider end a person's access to the console ([ADR-0045](../decisions/0045-saml-and-scim-for-console-operators.md), proposed). It is being built in steps ([the plan](../design/saml-scim-plan.md)). This release reads and checks the section, and then refuses to start (`[admin_ui.scim] is not available yet`), whatever the values are. There is no endpoint for a provider to call. Leave the section out: nothing changes without it. The tables below are the reference for what the section will take.
+
+It needs `[admin_ui] enabled = true` and [`[admin_ui.oidc]`](#adminuioidc), and it is refused beside `[encryption]`: the accounts and groups are stored in clear (ADR-0045 section 6). No key of it can be set from an environment override.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `listen` | required | Address of a listener for the provider alone. Refused when it is the address of `[server] listen`, `[admin] listen`, `[admin_ui] listen`, `[metrics] listen` (when enabled) or `[server.forwarded_client_cert] listen`, or shares a port with one of them on the unspecified address. Off loopback it needs `[admin_ui.scim.tls]` or `tls_proxy = true`. |
+| `name` | required | The provider's name in the audit log: `[a-z0-9_-]`, 1 to 64 characters, never `admin`. |
+| `join_claim` | required | The ID token claim that names the account. Its value must be the `externalId` that the provider will send, compared exactly. `"sub"` is allowed. Any other claim must hold a value that never changes, is never given to another person, and that people cannot edit themselves, in a profile page of the provider for example: a person whose account was switched off could write a colleague's value there and sign in. attenuo cannot notice that, so ask whoever runs the provider. The value must be a string (a list with one entry is refused), not empty, with no NUL and of at most 1024 bytes. An ID token without such a value is always refused, under `unknown_accounts = "allow"` too: `console_login_id_token_invalid` with `join_claim_missing`, `join_claim_not_a_string`, `join_claim_empty`, `join_claim_nul` or `join_claim_too_long` in the detail. Refused as the name of the claim, in any case of the letters: the claims about the provider or the token (`iss`, `aud`, `exp` and the others that `tenant_claims` refuses, but `sub`); names and contact data (`email`, `email_verified`, `preferred_username`, `upn`, `unique_name`, `name`, `given_name`, `family_name`, `middle_name`, `nickname`, `profile`, `picture`, `website`, `gender`, `birthdate`, `zoneinfo`, `locale`, `phone_number`, `phone_number_verified`, `address`, `updated_at`); and claims with one value for many people (`tid`, `ver`, `idp`, `hd`, `org_id`, `client_id`, `scope`, `scp`, `groups`, `roles`, `entitlements`). |
+| `unknown_accounts` | required | What happens to a sign-in when the provider never sent the account: `"refuse"`, or `"allow"` for the time of the first sync. A value that differs from the stored `externalId` in the case of a letter, a space or the way an accent is written is an unknown account. So under `"allow"` that person gets in, also when the stored account is switched off, and switching it off does not end their session. There is no default. |
+| `tls_proxy` | `false` | `true` says that a proxy in front of `listen` ends TLS. Refused together with `[admin_ui.scim.tls]`. |
+| `max_accounts` | `5000` | Most accounts kept, 1 to 100000. Deleted accounts stay and count. |
+| `max_groups` | `500` | Most groups kept, 1 to 10000. |
+| `max_members` | `20000` | Most memberships kept, over all groups, 1 to 200000. |
+
+**The settings that decide which account a sign-in belongs to** are `issuer` and `client_id` of `[admin_ui.oidc]`, `join_claim`, `unknown_accounts`, and whether the section is there. With the section, or when it is turned on or off, a server that starts to lead with other settings than the last one had ends every console session and every sign-in in progress, and everyone signs in again: the provider might not reach a session made under the old settings when it switches the account off. Without the section on either side nothing ends. A single node does this before it opens its ports, so a start that then fails has ended the sessions too. The server logs it, and the audit log gets one record `console.sessions.reset`, made by the server itself (`urn:attenuo:admin:server.start`, or `cluster.takeover` in a cluster), also when nobody was signed in. The change stands when the record cannot be written, when the server stops before it is, or when the database did not say whether the change was stored. The log line names the settings now in force.
+
+**On Postgres with more than one node**, all keys of the section but `listen`, `tls_proxy` and `[admin_ui.scim.tls]`, and the token entries, are part of the digest set `console_roles`, as the keys of `[admin_ui.oidc]` are. So a standby whose file still lists a token that was taken away does not take over with it.
+
+#### `[admin_ui.scim.tls]`
+
+TLS on that listener, with the keys of [`[server.tls]`](#servertls) and the same rules. The listener asks for no client certificate.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `cert_pem_path` | required | As in `[server.tls]`. |
+| `key_pem_path` | required | As in `[server.tls]`. |
+| `client_certificates` | `"off"` | Only `"off"`. `"optional"` refuses to start. |
+
+#### `[[admin_ui.scim.tokens]]`
+
+The bearer tokens of the provider: one entry, or two while a token is changed. A token must not be the `[admin] token` or that of an [`[[admin.operators]]`](#adminoperators) entry, expired or not, and the two entries must differ. `POST /admin/operators/reload` reads the entries again, in the same step as the operators; every other key of `[admin_ui.scim]` needs a restart. The digest of an empty token, or of one on the server's list of example tokens (`change-me` and the like), is refused. An operators reload also refuses a token that an operator of a tenant has. A digest does not show how long a token is, so make it with `openssl rand -hex 32`.
+
+To stop a token at once, replace it or give it an `expires_at` in the past, and reload. A file without the section leaves the token in force until a restart.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `token_sha256` | required | SHA-256 of the token, 64 lowercase hex characters, as in `[[admin.operators]]`. |
+| `expires_at` | unset | When the token stops working: an RFC 3339 time with an offset, as in `[[admin.operators]]`. |
+
 ## `[tenancy]`
 
 **Not accepted at start yet.** Multi-tenancy ([ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md), proposed) is being built in steps ([the plan](../design/multi-tenancy-plan.md)). This release reads and checks the section, but `enabled = true` refuses to start (`[tenancy] enabled = true is not accepted yet`) until the step that serves tenants lands. `enabled = false`, or no section, changes nothing: the server runs one tenant, `default`, from this file, as before, and `GET /admin/tenants` is not mounted. The keys below are what the section will take; this table is their reference.
@@ -1512,6 +1554,7 @@ The rules:
 - **Strict.** A variable that starts with `ATTENUO__` and cannot be applied stops the server: it names no key, its value is empty or does not parse as the key's type, another variable sets the same key, or the key is one of the refused kinds above. Every such variable is listed in one error, by name; the value is never printed, since it may be a secret. A typo in the name of a security setting is an error, never a silently ignored variable.
 - **`[dev]` is refused.** `ATTENUO__DEV__ALLOW_ROOT_MINT` and every other `[dev]` key refuse to start, whatever the value. The unverified root mint is switched on in the file, where a review sees it, and never by a variable that can come in from a shared environment file, an orchestrator default or a CI job.
 - **`[server.tls]` and `[admin_ui.tls]` are refused.** `ATTENUO__SERVER__TLS__CLIENT_CERTIFICATES` and every other `[server.tls]` or `[admin_ui.tls]` key refuse to start, whatever the value, also when the file has the section. The certificate, the key and whether clients are asked for certificates are set in the file, where a review sees them.
+- **`[admin_ui.scim]` is refused.** Every key of it, whatever the value, also when the file has the section: who the provider is and which token it uses are set in the file.
 - **`[tenancy]` is refused.** `ATTENUO__TENANCY__ENABLED` and every other key of `[tenancy]`, `[tenancy.overrides]` and `[tenancy.vault]` refuse to start, also when the file has the section. Whether the server serves tenants, from which directory, and where they may connect are set in the file.
 - **`[encryption]` is refused.** `ATTENUO__ENCRYPTION__KEY_PATH` and every other key of `[encryption]` and `[encryption.vault]` refuse to start, also when the file has the section. Where the key that wraps the stored data's keys is, and how long keys are used, are set in the file.
 - **`[server.forwarded_client_cert]` is refused.** `ATTENUO__SERVER__FORWARDED_CLIENT_CERT__LISTEN` and every other key of the section refuse to start, also when the file has the section. Whether a listener trusts forwarded certificate headers, and from which peers, is set in the file.
