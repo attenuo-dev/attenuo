@@ -34,7 +34,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use attenuo_core::TenantId;
 use tokio_postgres::Row;
@@ -42,7 +42,9 @@ use tokio_postgres::Row;
 use super::log::{bound, seq_of};
 use super::{big, get, Tx};
 use crate::chain::ChainRef;
-use crate::checkpoint::{Anchor, Checkpoint, CheckpointTrust, ANCHOR_CONTEXT, CHECKPOINT_CONTEXT};
+use crate::checkpoint::{
+    Anchor, Checkpoint, CheckpointKeys, CheckpointTrust, ANCHOR_CONTEXT, CHECKPOINT_CONTEXT,
+};
 use crate::error::AuditError;
 use crate::prune::{AnchorState, StoredAnchor};
 
@@ -92,9 +94,23 @@ pub(super) struct Trust {
     warned: AtomicBool,
     /// Bumped by each change of the keys, under their lock.
     generation: AtomicU64,
+    /// Reads that found delivery rows of a chain and none that counts. Shared with a trust made
+    /// for other keys on the same handle ([`Trust::counting_with`]).
+    deliveries_unknown: Arc<AtomicU64>,
     /// Signature checks made (tests).
     #[cfg(any(test, feature = "testing"))]
     pub(super) checks: std::sync::atomic::AtomicU64,
+}
+
+/// Which delivery rows of a chain a key may vouch for ([`Trust::delivery_keys`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DeliveryBound {
+    /// Every row.
+    Every,
+    /// Those at or below this seq: a key under a ceiling of the chain itself.
+    Through(u64),
+    /// Those the database recorded before it recorded the drop of the key (`nodes::drops`).
+    BeforeDrop,
 }
 
 impl Trust {
@@ -104,6 +120,22 @@ impl Trust {
             keys: Mutex::new(keys),
             ..Self::default()
         }
+    }
+
+    /// `self`, counting its reads of deliveries where `other` counts its own.
+    pub(super) fn counting_with(mut self, other: &Self) -> Self {
+        self.deliveries_unknown = Arc::clone(&other.deliveries_unknown);
+        self
+    }
+
+    /// Count a read that found delivery rows of a chain and none that counts.
+    pub(super) fn delivery_unknown(&self) {
+        self.deliveries_unknown.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The count [`delivery_unknown`](Self::delivery_unknown) adds to.
+    pub(super) fn deliveries_unknown(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.deliveries_unknown)
     }
 
     /// Trust `key` under `kid` from now on, for every seq (a ceiling it had goes). A row that
@@ -270,15 +302,6 @@ impl Trust {
             .vouches_in_tenant_chain(kid, tenant, seq)
     }
 
-    /// Whether `kid` is trusted under a ceiling.
-    fn capped(&self, kid: &str) -> bool {
-        self.keys
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .ceilings
-            .contains_key(kid)
-    }
-
     /// Whether a row `kid` signed at `seq` is above that key's ceiling.
     fn above_ceiling(&self, kid: &str, seq: u64) -> bool {
         self.keys
@@ -334,27 +357,51 @@ impl Trust {
             && self.verifies(&a.kid, ANCHOR_CONTEXT, &a.signing_payload(), &a.signature)
     }
 
+    /// What each key this handle holds may vouch for among the delivery rows of the default
+    /// chain (`of_default`) or of any other chain (schema 15), and the keys trusted for every
+    /// row, which a stored ceiling must be signed by: both as they are at one moment. A delivery
+    /// row is signed by the node that recorded it, with the store's key, and every read judges
+    /// it under the store's trust, whose ceilings are of the default chain. So for the default
+    /// chain a key under a ceiling vouches for the seqs at or below it; a ceiling of the default
+    /// chain says nothing of a tenant's seqs, so for a tenant's chain (or the platform's) such a
+    /// key vouches for what was recorded before the key was dropped. A source store's key
+    /// vouches for no row of a tenant's chain and is left out.
+    pub(super) fn delivery_keys(
+        &self,
+        of_default: bool,
+    ) -> (BTreeMap<String, DeliveryBound>, CheckpointKeys) {
+        let t = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+        let bounds = t
+            .kids()
+            .filter(|kid| of_default || !t.is_source_only(kid))
+            .map(|kid| {
+                let bound = match t.ceilings.get(kid) {
+                    None => DeliveryBound::Every,
+                    Some(&c) if of_default => DeliveryBound::Through(c),
+                    Some(_) => DeliveryBound::BeforeDrop,
+                };
+                (kid.to_owned(), bound)
+            })
+            .collect();
+        (bounds, t.own_uncapped_keys())
+    }
+
     /// Whether the delivery row `d`, read for the chain `chain`, carries a valid signature by
-    /// a trusted key over the payload of that chain (schema 15). A delivery row is signed by
-    /// the node that recorded it, with the store's key, and every read judges it under the
-    /// store's trust, whose ceilings are of the default chain. So for the default chain its
-    /// seq is at or below the key's ceiling; for a tenant's chain a key under a ceiling counts
-    /// for nothing (a ceiling of the default chain says nothing of a tenant's seqs), nor does
-    /// a source store's key.
-    pub(super) fn delivery(&self, chain: &ChainRef, d: &super::deliveries::Delivery) -> bool {
-        let ceiling_ok = match chain.tenant() {
-            None => !self.above_ceiling(&d.kid, d.seq),
-            Some(t) => !self.capped(&d.kid) && !self.source_only_for(&d.kid, Some(t.as_str())),
-        };
-        ceiling_ok
-            && self.verifies(
-                &d.kid,
-                super::deliveries::DELIVERY_CONTEXT,
-                &super::deliveries::Delivery::signing_payload_in(
-                    chain, d.kind, d.seq, &d.digest, &d.sink,
-                ),
-                &d.signature,
-            )
+    /// the key it names over the payload of that chain. Which rows that key may vouch for is
+    /// [`delivery_keys`](Self::delivery_keys)'s.
+    pub(super) fn delivery_signed(
+        &self,
+        chain: &ChainRef,
+        d: &super::deliveries::Delivery,
+    ) -> bool {
+        self.verifies(
+            &d.kid,
+            super::deliveries::DELIVERY_CONTEXT,
+            &super::deliveries::Delivery::signing_payload_in(
+                chain, d.kind, d.seq, &d.digest, &d.sink,
+            ),
+            &d.signature,
+        )
     }
 
     /// Whether `a` counts for a read: it verifies, or the prune role marked it done (only it
@@ -2798,7 +2845,7 @@ mod tests {
 #[cfg(test)]
 mod source_key_tests {
     use super::super::deliveries::{Delivery, DeliveryKind};
-    use super::Trust;
+    use super::{DeliveryBound, Trust};
     use crate::chain::{ChainMeta, ChainRef};
     use crate::checkpoint::{Anchor, Checkpoint, CheckpointTrust};
     use crate::CheckpointKeys;
@@ -2826,11 +2873,12 @@ mod source_key_tests {
     }
 
     /// A key under a ceiling of a tenant's chain vouches for that chain's anchor by its prune
-    /// record: at or below the ceiling it counts, above it not, whatever its boundary. For a
-    /// delivery row, which the store's trust judges, a key under a ceiling counts for nothing
-    /// on a tenant's chain and up to its ceiling on the default chain.
+    /// record: at or below the ceiling it counts, above it not, whatever its boundary. For the
+    /// delivery rows, which the store's trust judges, a key under a ceiling is bound by that
+    /// seq on the default chain and by the time of its drop on every other, and a key with none
+    /// is not bound.
     #[test]
-    fn a_capped_key_vouches_for_an_anchor_by_its_prune_record_and_for_no_tenant_delivery() {
+    fn a_capped_key_vouches_for_an_anchor_by_its_prune_record_and_for_older_deliveries() {
         let (own, old) = (signer(), signer());
         let acme = TenantId::parse("acme").unwrap();
         let chain = ChainRef::of(&acme);
@@ -2849,17 +2897,16 @@ mod source_key_tests {
         assert!(trust.tenant_anchor(&chain, &anchor(3, 5)));
         assert!(!trust.tenant_anchor(&chain, &anchor(3, 6)));
         assert!(!trust.tenant_anchor(&chain, &anchor(5, 9)));
-        // Deliveries: none on a tenant's chain, even below the ceiling.
-        let d = |c: &ChainRef, seq: u64| {
-            Delivery::signed_in(c, DeliveryKind::Checkpoint, seq, HASH, "sink-a", &old).unwrap()
-        };
-        assert!(!trust.delivery(&chain, &d(&chain, 2)));
-        let default = ChainRef::default_chain();
-        assert!(trust.delivery(&default, &d(&default, 5)));
-        assert!(!trust.delivery(&default, &d(&default, 6)));
-        let own_d =
-            Delivery::signed_in(&chain, DeliveryKind::Checkpoint, 9, HASH, "sink-a", &own).unwrap();
-        assert!(trust.delivery(&chain, &own_d));
+        for (of_default, bound) in [
+            (true, DeliveryBound::Through(5)),
+            (false, DeliveryBound::BeforeDrop),
+        ] {
+            let (bounds, listed) = trust.delivery_keys(of_default);
+            assert_eq!(bounds.get(&old.kid()), Some(&bound));
+            assert_eq!(bounds.get(&own.kid()), Some(&DeliveryBound::Every));
+            assert_eq!(bounds.len(), 2);
+            assert_eq!(listed.kids().collect::<Vec<_>>(), [own.kid()]);
+        }
     }
 
     /// A source store's key vouches for a tenant's imported section only, in every read of a
@@ -2882,7 +2929,7 @@ mod source_key_tests {
             [
                 t.tenant_checkpoint(&chain, &v2),
                 t.tenant_anchor(&chain, &a2),
-                t.delivery(&chain, &d2),
+                t.delivery_keys(false).0.contains_key(&d2.kid) && t.delivery_signed(&chain, &d2),
             ]
         };
         let plan = CheckpointTrust::of_keys(&keys_of(&own)).with_source_keys(&keys_of(&source));

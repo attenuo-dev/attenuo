@@ -1987,22 +1987,54 @@ impl AuditLog for PostgresAudit {
         // the file no longer lists keeps that seq as its ceiling. When they cannot be read,
         // nothing is planned (the reload fails).
         // The stored ceilings too (signed rows, see `nodes`): a ceiling only ever goes down.
-        let (retained, stored) = self.inner.store.snapshot(|tx| {
+        let (retained, stored, drops) = self.inner.store.snapshot(|tx| {
             let floor = self.inner.floor(tx)?;
             let retained = super::trust::named_kids(tx, trust, floor)?.0;
-            Ok((retained, super::nodes::verified_ceilings(tx, keys)?))
+            let drops = super::nodes::drops(tx, &now.own_uncapped_keys())?;
+            Ok((retained, super::nodes::verified_ceilings(tx, keys)?, drops))
         })?;
         let mut plan = crate::CheckpointTrust::default();
         for (kid, key) in keys.entries() {
             plan.keys.insert(kid.to_owned(), key.to_vec());
         }
+        let left_out: BTreeSet<&str> = now
+            .keys
+            .keys()
+            .map(String::as_str)
+            .filter(|kid| !plan.keys.contains_key(*kid))
+            .collect();
+        // A key that signed no such row but the newest delivery that counts of a tenant's chain
+        // or of the platform chain keeps a ceiling too, of 0: no entry of the log has that seq,
+        // so it vouches for no row of the default chain, and its time says up to when the key
+        // vouches for the deliveries of the other chains.
+        let mut kept: BTreeSet<String> = left_out
+            .iter()
+            .filter(|kid| retained.contains_key(**kid))
+            .map(|kid| (*kid).to_owned())
+            .collect();
+        if kept.len() < left_out.len() {
+            let signers = self.newest_delivery_signers()?;
+            kept.extend(
+                signers
+                    .into_iter()
+                    .filter(|k| left_out.contains(k.as_str())),
+            );
+        }
+        // So does a key that signed a ceiling of one that is kept: that row says when the other
+        // key was dropped, and it counts only while its signer is known (`nodes::drops`).
+        let mut next: Vec<String> = kept.iter().cloned().collect();
+        while let Some(kid) = next.pop() {
+            for signer in drops.signed_by.get(&kid).into_iter().flatten() {
+                if left_out.contains(signer.as_str()) && kept.insert(signer.clone()) {
+                    next.push(signer.clone());
+                }
+            }
+        }
         for (kid, key) in now.keys {
-            if plan.keys.contains_key(&kid) {
+            if !kept.contains(&kid) {
                 continue;
             }
-            let Some(&seq) = retained.get(&kid) else {
-                continue;
-            };
+            let seq = retained.get(&kid).copied().unwrap_or(0);
             let mut ceiling = now.ceilings.get(&kid).map_or(seq, |&c| c.min(seq));
             if let Some((stored_key, c)) = stored.get(&kid) {
                 if *stored_key == key {

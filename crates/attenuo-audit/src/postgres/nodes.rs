@@ -27,7 +27,7 @@
 //!   chain it names, read with the keys of that chain. So a row cannot be moved from one chain
 //!   to another, or between the default chain and another, and still verify.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use attenuo_token::DetachedSigner;
 
@@ -272,11 +272,19 @@ impl KeyCeiling {
         if keys.contains(&self.kid) {
             return Err("the keys file lists the key: it is trusted for every seq".into());
         }
-        if self.signer_kid == self.kid {
-            return Err("signed by the key it bounds".into());
-        }
         if keys.is_source(&self.signer_kid) {
             return Err("signed by a source store's key".into());
+        }
+        self.names_its_key()?;
+        let (context, payload) = self.signed_bytes();
+        keys.verify_by(&self.signer_kid, context, &payload, &self.signature)
+    }
+
+    /// `Ok` when the row's public key is the one its `kid` is the digest of (and not a weak
+    /// one), and another key signed it.
+    fn names_its_key(&self) -> Result<(), String> {
+        if self.signer_kid == self.kid {
+            return Err("signed by the key it bounds".into());
         }
         let Ok(raw) = <[u8; 32]>::try_from(self.public_key.as_slice()) else {
             return Err("the public key is not 32 bytes".into());
@@ -287,8 +295,14 @@ impl KeyCeiling {
         if attenuo_token::Issuer::public_key_id(raw) != self.kid {
             return Err("the kid is not the digest of the public key".into());
         }
+        Ok(())
+    }
+
+    /// Whether `public_key`, the signer's, verifies the row, and the row names its own key.
+    fn signed_by(&self, public_key: &[u8]) -> bool {
         let (context, payload) = self.signed_bytes();
-        keys.verify_by(&self.signer_kid, context, &payload, &self.signature)
+        self.names_its_key().is_ok()
+            && attenuo_token::verify_detached(public_key, context, &payload, &self.signature)
     }
 }
 
@@ -370,6 +384,80 @@ pub(super) fn verified_ceilings(
     )?;
     full_read(&rows, None);
     lowest_verified(&rows, None, keys)
+}
+
+/// The keys the default chain's keys dropped, by the stored ceilings of that chain ([`drops`]).
+#[derive(Debug, Default)]
+pub(super) struct Drops {
+    /// When the database recorded the drop of each key, in microseconds since 1970: the
+    /// earliest of its rows that count.
+    pub(super) at: BTreeMap<String, i64>,
+    /// The keys that signed those rows, for each key.
+    pub(super) signed_by: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// When each key that the keys of the default chain dropped was dropped, by the stored
+/// ceilings of that chain. `keys` are the ones trusted for every row; a key they hold has no
+/// time.
+///
+/// A row counts when one of `keys` signed it, or a dropped key with a row that counts. The
+/// second kind is needed for the time: a keys reload that drops the signer of a row stores the
+/// ceiling again under the new signer, with the time of that reload, and by that row alone the
+/// key would look dropped later than it was. A dropped key can only add a row, and a row can
+/// only make a time earlier, so fewer deliveries count, never more.
+///
+/// A read of [`CEILING_ROWS_MAX`] rows may lack the earliest one of a key, so it gives no time
+/// of any key.
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn drops(tx: &mut Tx<'_>, keys: &CheckpointKeys) -> Result<Drops, AuditError> {
+    let rows = tx.query(
+        concat!(
+            "SELECT ",
+            ceiling_columns!(),
+            ", (extract(epoch FROM recorded_at) * 1000000)::bigint \
+             FROM audit_key_ceilings WHERE chain IS NULL ORDER BY kid, signer_kid LIMIT $1"
+        ),
+        &[&CEILING_ROWS_MAX],
+    )?;
+    let mut out = Drops::default();
+    if i64::try_from(rows.len()).is_ok_and(|n| n >= CEILING_ROWS_MAX) {
+        full_read(&rows, None);
+        return Ok(out);
+    }
+    let mut left = rows
+        .iter()
+        .map(|r| Ok((ceiling_of(r)?, get::<i64>(r, 7)?)))
+        .collect::<Result<Vec<_>, AuditError>>()?;
+    left.retain(|(c, _)| !keys.contains(&c.kid));
+    let mut signers: BTreeMap<String, Vec<u8>> = keys
+        .entries()
+        .map(|(kid, key)| (kid.to_owned(), key.to_vec()))
+        .collect();
+    while !signers.is_empty() {
+        let mut found = BTreeMap::new();
+        left.retain(|(c, at)| {
+            let Some(key) = signers.get(&c.signer_kid) else {
+                return true;
+            };
+            if c.signed_by(key) {
+                if !out.at.contains_key(&c.kid) {
+                    found.insert(c.kid.clone(), c.public_key.clone());
+                }
+                let first = out.at.entry(c.kid.clone()).or_insert(*at);
+                *first = (*first).min(*at);
+                out.signed_by
+                    .entry(c.kid.clone())
+                    .or_default()
+                    .insert(c.signer_kid.clone());
+            }
+            false
+        });
+        signers = found;
+    }
+    Ok(out)
 }
 
 /// [`verified_ceilings`] for the chain of `chain` (a tenant's chain or the platform chain):

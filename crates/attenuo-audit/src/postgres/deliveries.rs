@@ -14,9 +14,15 @@
 //! - It is signed with the leader's issuer key under [`DELIVERY_CONTEXT`] over its kind, seq,
 //!   hash and sink, and counts only when that verifies under a key the reader trusts. So
 //!   whoever holds the runtime credential cannot make a row that unlocks a prune or that the
-//!   rollback check takes as a delivery: it can insert rows that do not verify (passed over,
-//!   at most [`DELIVERY_SCAN_MAX`] of them looked at, past which the guard fails closed), or
-//!   none at all.
+//!   rollback check takes as a delivery: it can insert rows that do not verify, or none at
+//!   all. Those that name a key the reader does not trust are passed over; of those that name
+//!   one it trusts at most [`DELIVERY_SCAN_MAX`] are, past which the read fails closed.
+//! - A row by a key that a keys reload dropped still counts for what was delivered before the
+//!   drop. For the default chain that is a row at or below the key's ceiling, which is a seq of
+//!   that chain. The seqs of a tenant's chain and of the platform chain are others, so there it
+//!   is a row whose `delivered_at` is before the `recorded_at` of the ceiling
+//!   ([`super::nodes::drops`]): the database's triggers set both by its clock. No signature
+//!   covers either time.
 //! - A row is a claim the node made after the sink answered 2xx. It is not the sink's own
 //!   word: the rollback check reads the sink back for that.
 //!
@@ -24,13 +30,14 @@
 //! destination ([`PostgresAudit::with_delivery_sink`]), so a delivery to an old sink does not
 //! count for a new one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use attenuo_core::TenantId;
 use attenuo_token::DetachedSigner;
 
 use super::log::{seq_of, Inner, PostgresAudit};
+use super::trust::{DeliveryBound, Trust};
 use super::{big, get, Tx};
 use crate::chain::ChainRef;
 use crate::error::AuditError;
@@ -39,7 +46,8 @@ use crate::error::AuditError;
 pub const DELIVERY_CONTEXT: &str = "attenuo-checkpoint-delivery-v1";
 
 /// Delivery rows of one sink and kind a reader looks at, newest first, at most: rows that do
-/// not verify (a runtime login can insert them) are passed over up to this many.
+/// not count are passed over up to this many. When none of so many counts, as many again are
+/// looked at of those that name a key which may vouch for them.
 pub const DELIVERY_SCAN_MAX: i64 = 256;
 
 /// Chains whose rows one shared read takes, at most
@@ -195,142 +203,395 @@ impl Delivery {
     }
 }
 
-fn delivery_of(row: &tokio_postgres::Row) -> Result<Delivery, AuditError> {
+/// The columns of a delivery, in the order [`stored_of`] reads them.
+macro_rules! delivery_columns {
+    () => {
+        "kind, seq, digest, sink, kid, signature, epoch, node_id, \
+         to_char(delivered_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'), chain, \
+         (extract(epoch FROM delivered_at) * 1000000)::bigint"
+    };
+}
+
+/// What [`held_rows`] asks of a row: it names a key that may vouch for it, by its seq or by
+/// when it was recorded where that key has a bound.
+macro_rules! held {
+    () => {
+        " AND EXISTS (SELECT 1 FROM unnest($5::text[], $6::bigint[], $7::bigint[]) \
+         AS k(name, through, before) WHERE k.name = kid AND (k.through IS NULL OR seq <= k.through) \
+         AND (k.before IS NULL \
+              OR (extract(epoch FROM delivered_at) * 1000000)::bigint < k.before))"
+    };
+}
+
+/// A row of the table, with the time it was recorded at in microseconds since 1970.
+struct StoredDelivery {
+    row: Delivery,
+    at: i64,
+}
+
+fn stored_of(row: &tokio_postgres::Row) -> Result<StoredDelivery, AuditError> {
     let kind: String = get(row, 0)?;
-    Ok(Delivery {
-        kind: if kind == "anchor" {
-            DeliveryKind::Anchor
-        } else {
-            DeliveryKind::Checkpoint
+    Ok(StoredDelivery {
+        row: Delivery {
+            kind: if kind == "anchor" {
+                DeliveryKind::Anchor
+            } else {
+                DeliveryKind::Checkpoint
+            },
+            seq: seq_of(get(row, 1)?)?,
+            digest: get(row, 2)?,
+            sink: get(row, 3)?,
+            kid: get(row, 4)?,
+            signature: get(row, 5)?,
+            epoch: Some(u64::try_from(get::<i64>(row, 6)?).unwrap_or(0)),
+            node_id: Some(get(row, 7)?),
+            delivered_at: get(row, 8)?,
+            chain: get(row, 9)?,
         },
-        seq: seq_of(get(row, 1)?)?,
-        digest: get(row, 2)?,
-        sink: get(row, 3)?,
-        kid: get(row, 4)?,
-        signature: get(row, 5)?,
-        epoch: Some(u64::try_from(get::<i64>(row, 6)?).unwrap_or(0)),
-        node_id: Some(get(row, 7)?),
-        delivered_at: get(row, 8)?,
-        chain: get(row, 9)?,
+        at: get(row, 10)?,
     })
 }
 
 /// The rows of `sink` and `kind` of the chain `chain`, newest seq first, at most
 /// [`DELIVERY_SCAN_MAX`]; with `seq`, only those of that seq. A row of the default chain names
 /// no chain (schema 15), a row of a tenant's names it.
-pub(super) fn rows(
+fn rows(
     tx: &mut Tx<'_>,
     chain: &ChainRef,
     sink: &str,
     kind: DeliveryKind,
     seq: Option<u64>,
-) -> Result<Vec<Delivery>, AuditError> {
+) -> Result<Vec<StoredDelivery>, AuditError> {
     let at: i64 = seq.map_or(-1, super::log::bound);
     let rows = match chain.tenant() {
         None => tx.query(
             concat!(
-                "SELECT kind, seq, digest, sink, kid, signature, epoch, node_id, ",
-                "to_char(delivered_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'), ",
-                "chain FROM checkpoint_deliveries WHERE sink = $1 AND kind = $2 AND chain IS NULL ",
-                "AND ($3::bigint < 0 OR seq = $3::bigint) ORDER BY seq DESC, id DESC LIMIT $4"
+                "SELECT ",
+                delivery_columns!(),
+                " FROM checkpoint_deliveries WHERE sink = $1 AND kind = $2 AND chain IS NULL \
+                 AND ($3::bigint < 0 OR seq = $3::bigint) ORDER BY seq DESC, id DESC LIMIT $4"
             ),
             &[&sink, &kind.as_str(), &at, &DELIVERY_SCAN_MAX],
         )?,
         Some(t) => tx.query(
             concat!(
-                "SELECT kind, seq, digest, sink, kid, signature, epoch, node_id, ",
-                "to_char(delivered_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'), ",
-                "chain FROM checkpoint_deliveries WHERE sink = $1 AND kind = $2 AND chain = $5 ",
-                "AND ($3::bigint < 0 OR seq = $3::bigint) ORDER BY seq DESC, id DESC LIMIT $4"
+                "SELECT ",
+                delivery_columns!(),
+                " FROM checkpoint_deliveries WHERE sink = $1 AND kind = $2 AND chain = $5 \
+                 AND ($3::bigint < 0 OR seq = $3::bigint) ORDER BY seq DESC, id DESC LIMIT $4"
             ),
             &[&sink, &kind.as_str(), &at, &DELIVERY_SCAN_MAX, &t.as_str()],
         )?,
     };
-    rows.iter().map(delivery_of).collect()
+    rows.iter().map(stored_of).collect()
 }
 
-/// The newest delivery row of `sink` and `kind` whose signature `trust` verifies (and, for a
-/// checkpoint, whose seq is at or below its key's ceiling), if any.
+/// [`rows`] of every seq as they are, whether or not they count.
+fn unjudged(
+    tx: &mut Tx<'_>,
+    chain: &ChainRef,
+    sink: &str,
+    kind: DeliveryKind,
+) -> Result<Vec<Delivery>, AuditError> {
+    let rows = rows(tx, chain, sink, kind, None)?;
+    Ok(rows.into_iter().map(|d| d.row).collect())
+}
+
+/// [`rows`], of those only that a key of `keys` may vouch for: rows that name another key, or
+/// that a dropped key signed after its drop, take none of the room.
+fn held_rows(
+    tx: &mut Tx<'_>,
+    keys: &DeliveryKeys<'_>,
+    chain: &ChainRef,
+    sink: &str,
+    kind: DeliveryKind,
+    seq: Option<u64>,
+) -> Result<Vec<StoredDelivery>, AuditError> {
+    let at: i64 = seq.map_or(-1, super::log::bound);
+    let (mut kids, mut through, mut before) = (Vec::new(), Vec::new(), Vec::new());
+    for (kid, bound) in &keys.bounds {
+        let (seq, time) = match bound {
+            DeliveryBound::Every => (None, None),
+            DeliveryBound::Through(c) => (Some(super::log::bound(*c)), None),
+            DeliveryBound::BeforeDrop => match keys.dropped_at(kid) {
+                None => continue,
+                at => (None, at),
+            },
+        };
+        kids.push(kid.as_str());
+        through.push(seq);
+        before.push(time);
+    }
+    let rows = match chain.tenant() {
+        None => tx.query(
+            concat!(
+                "SELECT ",
+                delivery_columns!(),
+                " FROM checkpoint_deliveries WHERE sink = $1 AND kind = $2 AND chain IS NULL \
+                 AND ($3::bigint < 0 OR seq = $3::bigint)",
+                held!(),
+                " ORDER BY seq DESC, id DESC LIMIT $4"
+            ),
+            &[
+                &sink,
+                &kind.as_str(),
+                &at,
+                &DELIVERY_SCAN_MAX,
+                &kids,
+                &through,
+                &before,
+            ],
+        )?,
+        Some(t) => tx.query(
+            concat!(
+                "SELECT ",
+                delivery_columns!(),
+                " FROM checkpoint_deliveries WHERE sink = $1 AND kind = $2 AND chain = $8 \
+                 AND ($3::bigint < 0 OR seq = $3::bigint)",
+                held!(),
+                " ORDER BY seq DESC, id DESC LIMIT $4"
+            ),
+            &[
+                &sink,
+                &kind.as_str(),
+                &at,
+                &DELIVERY_SCAN_MAX,
+                &kids,
+                &through,
+                &before,
+                &t.as_str(),
+            ],
+        )?,
+    };
+    rows.iter().map(stored_of).collect()
+}
+
+/// What decides whether a delivery row of a chain counts: the keys a [`Trust`] holds as they
+/// were when this was made, each with the rows it may vouch for, and when the dropped ones were
+/// dropped. It serves the default chain, or every other chain.
+struct DeliveryKeys<'a> {
+    trust: &'a Trust,
+    bounds: BTreeMap<String, DeliveryBound>,
+    /// The keys trusted for every row: the ones that sign ceilings.
+    listed: crate::CheckpointKeys,
+    /// When each dropped key was dropped, once it was read ([`DeliveryKeys::read_drops`]).
+    drops: Option<super::nodes::Drops>,
+}
+
+impl<'a> DeliveryKeys<'a> {
+    fn new(trust: &'a Trust, of_default: bool) -> Self {
+        let (bounds, listed) = trust.delivery_keys(of_default);
+        Self {
+            trust,
+            bounds,
+            listed,
+            drops: None,
+        }
+    }
+
+    /// Read when the dropped keys were dropped, once, in the snapshot the rows are read in.
+    /// Nothing is read when no key's rows are bound by it.
+    fn read_drops(&mut self, tx: &mut Tx<'_>) -> Result<(), AuditError> {
+        if self.drops.is_none()
+            && self
+                .bounds
+                .values()
+                .any(|b| *b == DeliveryBound::BeforeDrop)
+        {
+            self.drops = Some(super::nodes::drops(tx, &self.listed)?);
+        }
+        Ok(())
+    }
+
+    /// [`read_drops`](Self::read_drops) when one of `rows` names a dropped key.
+    fn read_drops_for<'r>(
+        &mut self,
+        tx: &mut Tx<'_>,
+        rows: impl IntoIterator<Item = &'r StoredDelivery>,
+    ) -> Result<(), AuditError> {
+        let named = rows
+            .into_iter()
+            .any(|d| self.bounds.get(&d.row.kid) == Some(&DeliveryBound::BeforeDrop));
+        if named {
+            self.read_drops(tx)?;
+        }
+        Ok(())
+    }
+
+    /// When the key `kid` was dropped, in microseconds since 1970; `None` when no ceiling that
+    /// counts says so (or it was not read).
+    fn dropped_at(&self, kid: &str) -> Option<i64> {
+        self.drops.as_ref()?.at.get(kid).copied()
+    }
+
+    /// Whether `d`, read for the chain `chain`, counts: a key held signed it over the payload
+    /// of that chain, and that key may vouch for it.
+    fn count(&self, chain: &ChainRef, d: &StoredDelivery) -> bool {
+        let may = match self.bounds.get(&d.row.kid) {
+            None => false,
+            Some(DeliveryBound::Every) => true,
+            Some(DeliveryBound::Through(c)) => d.row.seq <= *c,
+            Some(DeliveryBound::BeforeDrop) => {
+                self.dropped_at(&d.row.kid).is_some_and(|at| d.at < at)
+            }
+        };
+        may && self.trust.delivery_signed(chain, &d.row)
+    }
+}
+
+/// What a search among the delivery rows of a chain found ([`newest_that_counts`]).
+enum Search {
+    /// The newest one that counts.
+    Found(Delivery),
+    /// None counts. The keys the rows looked at name (none when there is no row).
+    None(BTreeSet<String>),
+    /// None of the newest [`DELIVERY_SCAN_MAX`] rows that name a key which may vouch for them
+    /// verifies: one behind them may.
+    Full,
+}
+
+/// The newest delivery row of `sink` and `kind` of the chain `chain` that counts, with `only`
+/// one of that seq and digest: first among the newest [`DELIVERY_SCAN_MAX`] rows, then among as
+/// many of those that name a key which may vouch for them.
+fn newest_that_counts(
+    tx: &mut Tx<'_>,
+    trust: &Trust,
+    chain: &ChainRef,
+    sink: &str,
+    kind: DeliveryKind,
+    only: Option<(u64, &str)>,
+) -> Result<Search, AuditError> {
+    let full =
+        |rows: &[StoredDelivery]| i64::try_from(rows.len()).is_ok_and(|n| n >= DELIVERY_SCAN_MAX);
+    let seq = only.map(|(seq, _)| seq);
+    let counts = |keys: &DeliveryKeys<'_>, d: &StoredDelivery| {
+        only.is_none_or(|(_, digest)| d.row.digest == digest) && keys.count(chain, d)
+    };
+    let mut keys = DeliveryKeys::new(trust, chain.tenant().is_none());
+    let mut newest = rows(tx, chain, sink, kind, seq)?;
+    keys.read_drops_for(tx, &newest)?;
+    if let Some(i) = newest.iter().position(|d| counts(&keys, d)) {
+        return Ok(Search::Found(newest.swap_remove(i).row));
+    }
+    if full(&newest) {
+        keys.read_drops(tx)?;
+        let held = held_rows(tx, &keys, chain, sink, kind, seq)?;
+        let all = full(&held);
+        if let Some(d) = held.into_iter().find(|d| counts(&keys, d)) {
+            return Ok(Search::Found(d.row));
+        }
+        if all {
+            return Ok(Search::Full);
+        }
+    }
+    Ok(Search::None(
+        newest.into_iter().map(|d| d.row.kid).collect(),
+    ))
+}
+
+/// The newest delivery row of `sink` and `kind` of the default chain that counts
+/// ([`newest_verified_in`]), if any.
 ///
 /// # Errors
 ///
-/// [`AuditError::Storage`] when [`DELIVERY_SCAN_MAX`] rows were looked at and none verifies:
-/// rows that do not verify (which the runtime login can insert) may hide one that does, so
-/// "nothing delivered" cannot be told. The prune guard and the rollback check then fail
-/// closed.
+/// As [`newest_verified_in`].
 pub(super) fn newest_verified(
     tx: &mut Tx<'_>,
-    trust: &super::trust::Trust,
+    trust: &Trust,
     sink: &str,
     kind: DeliveryKind,
 ) -> Result<Option<Delivery>, AuditError> {
     newest_verified_in(tx, trust, &ChainRef::default_chain(), sink, kind)
 }
 
-/// [`newest_verified`] among the rows of the chain `chain`.
+/// Keys of rows that do not count one log line names, at most.
+const LOGGED_KIDS_MAX: usize = 8;
+
+/// The newest delivery row of `sink` and `kind` of the chain `chain` that counts: its signature
+/// verifies under a key of `trust`, and when a keys reload dropped that key, the row is at or
+/// below its ceiling (the default chain) or was recorded before the drop (every other chain).
+/// `None` when there is none: when there are rows all the same, that is logged with the keys
+/// they name, and counted ([`PostgresAudit::deliveries_unknown`]).
 ///
 /// # Errors
 ///
-/// As [`newest_verified`].
+/// [`AuditError::Storage`] when [`DELIVERY_SCAN_MAX`] rows that name a key which may vouch for
+/// them were looked at and none verifies: the runtime login can insert such rows, and they may
+/// hide one that does, so "nothing delivered" cannot be told. The prune guard and the rollback
+/// check then fail closed.
 pub(super) fn newest_verified_in(
     tx: &mut Tx<'_>,
-    trust: &super::trust::Trust,
+    trust: &Trust,
     chain: &ChainRef,
     sink: &str,
     kind: DeliveryKind,
 ) -> Result<Option<Delivery>, AuditError> {
-    let rows = rows(tx, chain, sink, kind, None)?;
-    let full = i64::try_from(rows.len()).is_ok_and(|n| n >= DELIVERY_SCAN_MAX);
-    match rows.into_iter().find(|d| trust.delivery(chain, d)) {
-        Some(d) => Ok(Some(d)),
-        None if full => Err(AuditError::Storage(format!(
-            "the newest {DELIVERY_SCAN_MAX} {} delivery rows of the sink do not verify under a \
-             trusted key: a delivery that does verify may be behind them, so what the sink \
-             received cannot be read (rows that do not verify were inserted outside attenuo; \
-             see the Postgres durability guide)",
+    match newest_that_counts(tx, trust, chain, sink, kind, None)? {
+        Search::Found(d) => Ok(Some(d)),
+        Search::Full => Err(AuditError::Storage(format!(
+            "the newest {DELIVERY_SCAN_MAX} {} delivery rows of the sink that name a trusted key \
+             do not verify under it: a delivery that does verify may be behind them, so what \
+             the sink received cannot be read. Rows that do not verify were inserted outside \
+             attenuo; if the keys file no longer lists the key that signed the older deliveries, \
+             list it again (see the Postgres durability guide)",
             kind.as_str()
         ))),
-        None => Ok(None),
+        Search::None(kids) => {
+            if !kids.is_empty() {
+                trust.delivery_unknown();
+                let named: Vec<&String> = kids.iter().take(LOGGED_KIDS_MAX).collect();
+                tracing::warn!(
+                    chain = chain.tenant().map_or("default", TenantId::as_str),
+                    kind = kind.as_str(),
+                    keys = ?named,
+                    more_keys = kids.len() - named.len(),
+                    "the chain has delivery rows and none counts, so no delivery to the sink is \
+                     known: the keys file lists none of the keys that signed them, or they were \
+                     inserted outside attenuo. To have the rows of a dropped key count again, \
+                     list the key again (see the Postgres durability guide)"
+                );
+            }
+            Ok(None)
+        }
     }
 }
 
 /// The newest delivery row of `sink` and `kind` of each chain of `tenants`, by the tenant the
-/// row names, whether or not it verifies: one statement, one row for each chain.
+/// row names, whether or not it counts: one statement, one row for each chain.
 fn newest_of_each(
     tx: &mut Tx<'_>,
     tenants: &[&str],
     sink: &str,
     kind: DeliveryKind,
-) -> Result<BTreeMap<String, Delivery>, AuditError> {
+) -> Result<BTreeMap<String, StoredDelivery>, AuditError> {
     tx.query(
         concat!(
-            "SELECT d.* FROM unnest($3::text[]) AS c(name) CROSS JOIN LATERAL (",
-            "SELECT kind, seq, digest, sink, kid, signature, epoch, node_id, ",
-            "to_char(delivered_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'), ",
-            "chain FROM checkpoint_deliveries WHERE sink = $1 AND kind = $2 AND chain = c.name ",
-            "ORDER BY seq DESC, id DESC LIMIT 1) d"
+            "SELECT d.* FROM unnest($3::text[]) AS c(name) CROSS JOIN LATERAL (SELECT ",
+            delivery_columns!(),
+            " FROM checkpoint_deliveries WHERE sink = $1 AND kind = $2 AND chain = c.name \
+             ORDER BY seq DESC, id DESC LIMIT 1) d"
         ),
         &[&sink, &kind.as_str(), &tenants],
     )?
     .iter()
     .map(|r| {
-        let d = delivery_of(r)?;
-        Ok((d.chain.clone().unwrap_or_default(), d))
+        let d = stored_of(r)?;
+        Ok((d.row.chain.clone().unwrap_or_default(), d))
     })
     .collect()
 }
 
-/// The seq of `newest`, the newest delivery row of the chain `chain`, when that settles what
-/// was delivered: there is none, or it verifies. `None` when it does not verify: a row behind
-/// it may, so the chain's rows are read on their own ([`newest_verified_in`]).
-fn settled(
-    trust: &super::trust::Trust,
+/// `newest`, the newest delivery row of the chain `chain`, when that settles what was
+/// delivered: there is none, or it counts. `None` when it does not count: a row behind it may,
+/// so the chain's rows are read on their own ([`newest_verified_in`]).
+fn settled<'d>(
+    keys: &DeliveryKeys<'_>,
     chain: &ChainRef,
-    newest: Option<&Delivery>,
-) -> Option<Option<u64>> {
+    newest: Option<&'d StoredDelivery>,
+) -> Option<Option<&'d Delivery>> {
     match newest {
         None => Some(None),
-        Some(d) if trust.delivery(chain, d) => Some(Some(d.seq)),
+        Some(d) if keys.count(chain, d) => Some(Some(&d.row)),
         Some(_) => None,
     }
 }
@@ -340,7 +601,7 @@ fn settled(
 /// Unchanged without a sink id or without a sink in `limits`.
 pub(super) fn durable_limits(
     tx: &mut Tx<'_>,
-    trust: &super::trust::Trust,
+    trust: &Trust,
     sink: Option<&str>,
     limits: &crate::PruneLimits,
 ) -> Result<crate::PruneLimits, AuditError> {
@@ -351,7 +612,7 @@ pub(super) fn durable_limits(
 /// that tenant's checkpoints to reach the sink, not the default chain's.
 pub(super) fn durable_limits_in(
     tx: &mut Tx<'_>,
-    trust: &super::trust::Trust,
+    trust: &Trust,
     chain: &ChainRef,
     sink: Option<&str>,
     limits: &crate::PruneLimits,
@@ -368,7 +629,7 @@ pub(super) fn durable_limits_in(
 /// `shipped_at` is that row's time: it left the host, whichever node shipped it.
 pub(super) fn mark_shipped(
     tx: &mut Tx<'_>,
-    trust: &super::trust::Trust,
+    trust: &Trust,
     sink: &str,
     a: &mut crate::StoredAnchor,
 ) -> Result<(), AuditError> {
@@ -378,7 +639,7 @@ pub(super) fn mark_shipped(
 /// [`mark_shipped`] from the delivery rows of the chain `chain`.
 pub(super) fn mark_shipped_in(
     tx: &mut Tx<'_>,
-    trust: &super::trust::Trust,
+    trust: &Trust,
     chain: &ChainRef,
     sink: &str,
     a: &mut crate::StoredAnchor,
@@ -386,16 +647,9 @@ pub(super) fn mark_shipped_in(
     if a.shipped_at.is_some() {
         return Ok(());
     }
-    let found = rows(
-        tx,
-        chain,
-        sink,
-        DeliveryKind::Anchor,
-        Some(a.anchor.through_seq),
-    )?
-    .into_iter()
-    .find(|d| d.digest == a.anchor.through_hash && trust.delivery(chain, d));
-    if let Some(d) = found {
+    let only = Some((a.anchor.through_seq, a.anchor.through_hash.as_str()));
+    let found = newest_that_counts(tx, trust, chain, sink, DeliveryKind::Anchor, only)?;
+    if let Search::Found(d) = found {
         a.shipped_at = Some(d.delivered_at.unwrap_or_default());
     }
     Ok(())
@@ -417,6 +671,13 @@ impl PostgresAudit {
     /// The sink id given to [`with_delivery_sink`](Self::with_delivery_sink), if any.
     pub fn delivery_sink(&self) -> Option<&str> {
         self.inner.delivery_sink.as_deref()
+    }
+
+    /// The count of the reads of a chain's deliveries, by this handle, that found delivery rows
+    /// of the chain and none that counts: no delivery of the chain is known then, whatever the
+    /// sink holds.
+    pub fn deliveries_unknown(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        self.inner.trust.deliveries_unknown()
     }
 
     /// Record that the sink delivered `kind` at `seq` with `digest` (a checkpoint's
@@ -450,6 +711,40 @@ impl PostgresAudit {
         self.inner.store.write(|tx| insert(tx, &row))
     }
 
+    /// The keys that signed the newest delivery that counts of each chain but the default one.
+    /// A chain whose deliveries cannot be told is passed over and logged: rows that do not
+    /// verify, which the runtime login can insert, must not keep a key from being dropped.
+    ///
+    /// # Errors
+    ///
+    /// A fault of a shared read.
+    pub(super) fn newest_delivery_signers(&self) -> Result<BTreeSet<String>, AuditError> {
+        if self.inner.delivery_sink.is_none() {
+            return Ok(BTreeSet::new());
+        }
+        let chains: Vec<TenantId> = self
+            .inner
+            .store
+            .platform_snapshot(super::tenant_chain::chain_heads_in)?
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        let newest = self.rollback_reads().newest_deliveries(&chains)?;
+        let mut kids = BTreeSet::new();
+        for (t, newest) in chains.iter().zip(newest) {
+            match newest {
+                Ok(d) => kids.extend(d.map(|d| d.kid)),
+                Err(e) => tracing::warn!(
+                    chain = %t,
+                    error = %e,
+                    "which key signed the newest delivery of the chain cannot be told: a key \
+                     this reload drops is not kept for it"
+                ),
+            }
+        }
+        Ok(kids)
+    }
+
     /// The delivery rows of this handle's sink and `kind`, newest first, at most
     /// [`DELIVERY_SCAN_MAX`], whether or not they verify. A plain read.
     ///
@@ -464,7 +759,7 @@ impl PostgresAudit {
             .ok_or_else(|| AuditError::Storage("no delivery sink id was given".into()))?;
         self.inner
             .store
-            .snapshot(|tx| rows(tx, &ChainRef::default_chain(), &sink, kind, None))
+            .snapshot(|tx| unjudged(tx, &ChainRef::default_chain(), &sink, kind))
     }
 
     /// [`deliveries`](Self::deliveries) of the chain `chain`: the rows that name it (none for
@@ -485,7 +780,7 @@ impl PostgresAudit {
             .ok_or_else(|| AuditError::Storage("no delivery sink id was given".into()))?;
         self.inner
             .store
-            .snapshot(|tx| rows(tx, chain, &sink, kind, None))
+            .snapshot(|tx| unjudged(tx, chain, &sink, kind))
     }
 
     /// [`record_delivery`](Self::record_delivery) of a checkpoint or anchor of the chain
@@ -537,7 +832,7 @@ impl PostgresAudit {
     pub fn rollback_reads_under(&self, node: crate::CheckpointTrust) -> RollbackReads {
         RollbackReads {
             inner: Arc::clone(&self.inner),
-            node: Arc::new(super::trust::Trust::of(node)),
+            node: Arc::new(Trust::of(node).counting_with(&self.inner.trust)),
         }
     }
 
@@ -629,7 +924,7 @@ pub struct RollbackReads {
     inner: Arc<Inner>,
     /// The keys that vouch for the delivery rows, and for the default chain's checkpoints and
     /// anchors.
-    node: Arc<super::trust::Trust>,
+    node: Arc<Trust>,
 }
 
 impl std::fmt::Debug for RollbackReads {
@@ -671,7 +966,43 @@ impl RollbackReads {
             .inner
             .store
             .snapshot(|tx| rows(tx, &chain, &sink, DeliveryKind::Checkpoint, None))?;
-        Ok(settled(&self.node, &chain, rows.first()).is_some())
+        let keys = DeliveryKeys::new(&self.node, true);
+        Ok(settled(&keys, &chain, rows.first()).is_some())
+    }
+
+    /// These reads with the keys that a stored ceiling of the default chain names and that they
+    /// do not hold, each under its ceiling, as a node that takes over trusts them
+    /// ([`AuditLog::listed_checkpoint_trust`](crate::AuditLog::listed_checkpoint_trust)). A node
+    /// that started after a keys reload dropped a key holds none of it: with this, what the key
+    /// signed before counts for it too. What they hold already stays as it is.
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    pub fn with_stored_ceilings(self) -> Result<Self, AuditError> {
+        let mut trust = self.node.state();
+        let signers = trust.own_uncapped_keys();
+        let stored = self
+            .inner
+            .store
+            .snapshot(|tx| super::nodes::verified_ceilings(tx, &signers))?;
+        let before = trust.keys.len();
+        for (kid, (key, ceiling)) in stored {
+            if trust.kids().any(|k| k == kid) {
+                continue;
+            }
+            trust.ceilings.insert(kid.clone(), ceiling);
+            trust.stored.insert(kid.clone());
+            trust.keys.insert(kid, key);
+        }
+        if trust.keys.len() == before {
+            return Ok(self);
+        }
+        let node = Trust::of(trust).counting_with(&self.node);
+        Ok(Self {
+            node: Arc::new(node),
+            ..self
+        })
     }
 
     /// The keys that vouch for what the node's key signs, as they are now.
@@ -689,21 +1020,24 @@ impl RollbackReads {
     ///
     /// A store fault.
     pub fn delivered_through_in(&self, chain: &ChainRef) -> Result<Option<u64>, AuditError> {
-        if chain.tenant().is_none() {
-            return self.delivered_through();
-        }
+        Ok(self.newest_delivery(chain)?.map(|d| d.seq))
+    }
+
+    /// The newest delivery of a checkpoint of the chain `chain` that counts, read as
+    /// [`delivered_through_in`](Self::delivered_through_in) says.
+    fn newest_delivery(&self, chain: &ChainRef) -> Result<Option<Delivery>, AuditError> {
         let Some(sink) = self.inner.delivery_sink.clone() else {
             return Ok(None);
         };
-        let trust = &*self.node;
-        crate::chain_share::key_step(|| {
+        let read = || {
             self.inner.store.snapshot(|tx| {
-                Ok(
-                    newest_verified_in(tx, trust, chain, &sink, DeliveryKind::Checkpoint)?
-                        .map(|d| d.seq),
-                )
+                newest_verified_in(tx, &self.node, chain, &sink, DeliveryKind::Checkpoint)
             })
-        })
+        };
+        if chain.tenant().is_none() {
+            return read();
+        }
+        crate::chain_share::key_step(read)
     }
 
     /// [`delivered_through_in`](Self::delivered_through_in) of the chain of each of `tenants`,
@@ -719,6 +1053,16 @@ impl RollbackReads {
         &self,
         tenants: &[TenantId],
     ) -> Result<Vec<OfChain<Option<u64>>>, AuditError> {
+        let newest = self.newest_deliveries(tenants)?;
+        Ok(newest.into_iter().map(|d| Ok(d?.map(|d| d.seq))).collect())
+    }
+
+    /// The newest delivery of a checkpoint that counts of the chain of each of `tenants`, in
+    /// their order, read as [`delivered_through_each`](Self::delivered_through_each) says.
+    pub(super) fn newest_deliveries(
+        &self,
+        tenants: &[TenantId],
+    ) -> Result<Vec<OfChain<Option<Delivery>>>, AuditError> {
         let mut out = Vec::with_capacity(tenants.len());
         let Some(sink) = self.inner.delivery_sink.clone() else {
             out.resize_with(tenants.len(), || Ok(None));
@@ -726,20 +1070,23 @@ impl RollbackReads {
         };
         for page in tenants.chunks(CHAINS_PER_READ) {
             let names: Vec<&str> = page.iter().map(TenantId::as_str).collect();
-            let newest = crate::chain_share::key_step(|| {
+            let (keys, newest) = crate::chain_share::key_step(|| {
                 self.inner.store.platform_snapshot(|tx| {
-                    newest_of_each(tx, &names, &sink, DeliveryKind::Checkpoint)
+                    let newest = newest_of_each(tx, &names, &sink, DeliveryKind::Checkpoint)?;
+                    let mut keys = DeliveryKeys::new(&self.node, false);
+                    keys.read_drops_for(tx, newest.values())?;
+                    Ok((keys, newest))
                 })
             })?;
             for t in page {
                 let chain = ChainRef::of(t);
                 // The rows of the default chain name no tenant: the shared read has none of it.
-                let seq = (!t.is_default())
-                    .then(|| settled(&self.node, &chain, newest.get(t.as_str())))
+                let settled = (!t.is_default())
+                    .then(|| settled(&keys, &chain, newest.get(t.as_str())))
                     .flatten();
-                out.push(match seq {
-                    Some(seq) => Ok(seq),
-                    None => self.delivered_through_in(&chain),
+                out.push(match settled {
+                    Some(d) => Ok(d.cloned()),
+                    None => self.newest_delivery(&chain),
                 });
             }
         }
@@ -751,9 +1098,9 @@ impl RollbackReads {
     /// [`CHAINS_PER_READ`] chains, read under the platform scope. Each row is put with its chain
     /// by the tenant it names, and is judged under that chain's own keys. Some chains are read
     /// on their own, as [`rollback_view_in`](Self::rollback_view_in) reads them, and an error
-    /// of that read is that chain's alone: one whose newest anchor or newest delivery does not
-    /// verify, one whose row at the reference does not decode, one named twice, and the
-    /// default chain.
+    /// of that read is that chain's alone: one whose newest anchor does not verify or whose
+    /// newest delivery does not count, one whose row at the reference does not decode, one named
+    /// twice, and the default chain.
     ///
     /// # Errors
     ///
@@ -779,9 +1126,9 @@ impl RollbackReads {
         asked: &[(TenantId, Option<u64>)],
         under: &BTreeMap<TenantId, crate::CheckpointTrust>,
     ) -> Result<Vec<OfChain<super::RollbackView>>, AuditError> {
-        let given: BTreeMap<&TenantId, Arc<super::trust::Trust>> = under
+        let given: BTreeMap<&TenantId, Arc<Trust>> = under
             .iter()
-            .map(|(t, trust)| (t, Arc::new(super::trust::Trust::of(trust.clone()))))
+            .map(|(t, trust)| (t, Arc::new(Trust::of(trust.clone()))))
             .collect();
         // The keys of each chain once for a read: a reload in between judges no chain by two
         // sets of them.
@@ -813,7 +1160,7 @@ impl RollbackReads {
         &self,
         tx: &mut Tx<'_>,
         page: &[(TenantId, Option<u64>)],
-        trust_of: &dyn Fn(&TenantId) -> Arc<super::trust::Trust>,
+        trust_of: &dyn Fn(&TenantId) -> Arc<Trust>,
     ) -> Result<Vec<Option<super::RollbackView>>, AuditError> {
         let tenants: Vec<&TenantId> = page.iter().map(|(t, _)| t).collect();
         let names: Vec<&str> = tenants.iter().map(|t| t.as_str()).collect();
@@ -839,6 +1186,8 @@ impl RollbackReads {
             Some(sink) => newest_of_each(tx, &names, sink, DeliveryKind::Checkpoint)?,
             None => BTreeMap::new(),
         };
+        let mut keys = DeliveryKeys::new(&self.node, false);
+        keys.read_drops_for(tx, deliveries.values())?;
         let mut named = BTreeMap::new();
         for name in &names {
             *named.entry(*name).or_insert(0_usize) += 1;
@@ -856,7 +1205,7 @@ impl RollbackReads {
                     Some(Ok(hash)) => Some(hash.clone()),
                     Some(Err(_)) => return None,
                 };
-                let delivered_seq = settled(&self.node, &chain, deliveries.get(name))?;
+                let delivered_seq = settled(&keys, &chain, deliveries.get(name))?.map(|d| d.seq);
                 let anchor = match anchors.remove(name) {
                     None => None,
                     Some(a) if trust.tenant_anchor(&chain, &a.anchor) => {
@@ -908,7 +1257,7 @@ impl RollbackReads {
         &self,
         chain: &ChainRef,
         reference_seq: Option<u64>,
-        chain_trust: &super::trust::Trust,
+        chain_trust: &Trust,
     ) -> Result<super::RollbackView, AuditError> {
         let Some(tenant) = chain.tenant() else {
             return self.rollback_view(reference_seq);

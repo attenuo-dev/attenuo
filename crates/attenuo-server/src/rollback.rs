@@ -842,6 +842,9 @@ impl FullCheck {
     fn judge(&self, when: When, run: u64) -> Result<Option<u64>, RollbackVerdict> {
         let mut held = std::collections::BTreeMap::new();
         let (seq, rows) = self.judge_default(when)?;
+        // A node that started after a keys reload dropped a key, and has not led since, holds
+        // none of the key: the deliveries it signed before are read under its stored ceiling.
+        let rows = rows.with_stored_ceilings().map_err(|e| unread(&e))?;
         let listed = self.audit.tenant_chains().map_err(|e| {
             RollbackVerdict::Unavailable(format!("the tenant chains could not be listed: {e}"))
         })?;
@@ -1412,23 +1415,25 @@ impl FullCheck {
     ) -> Vec<Result<(), RollbackVerdict>> {
         let run = self.runs.load(Ordering::SeqCst);
         let kept = self.kept.load(Ordering::SeqCst);
-        let mut reads = Reads::new(self.audit.rollback_reads(), SINK_TIME);
+        let rows = attenuo_audit::key_step(|| self.audit.rollback_reads().with_stored_ceilings())
+            .map_err(|e| unread(&e));
         let mut page: Vec<Due> = tenants
             .into_iter()
             .map(|(t, keys)| Due::new(t, CheckpointTrust::of_keys(&keys), kept, false))
             .collect();
         // The database reads of this check are key steps: the load of the default tenant and of
         // the other tenants must not leave a tenant without keys.
-        let listed = self.held_now(&page);
-        if let Ok(listed) = &listed {
+        let mut reads = rows.and_then(|rows| {
+            let listed = self.held_now(&page)?;
             for d in &mut page {
                 d.in_database = listed.contains(&d.tenant);
             }
-        }
+            Ok(Reads::new(rows, SINK_TIME))
+        });
         let mut out = Vec::with_capacity(page.len());
         for page in page.chunks(CHAINS_PER_READ) {
-            let seen = match &listed {
-                Ok(_) => self.read(page, &mut reads),
+            let seen = match &mut reads {
+                Ok(reads) => self.read(page, reads),
                 Err(v) => Err(v.clone()),
             };
             match seen {

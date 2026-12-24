@@ -61,6 +61,16 @@ A reference is required unless `rollback_reference = "none_attested"`. With `asy
 
 Each delivery of the sink is also kept in the database (`checkpoint_deliveries`), signed with the node's audit key. Every node reads these rows: the prune guard ("the sink caught up"), the anchors already shipped, a new leader (it ships again only the newest checkpoint no node delivered), and the rollback check. If the sink holds no checkpoint, or an older one than the database says was delivered, the check fails closed: someone may have pointed the sink elsewhere, or the sink lost objects.
 
+**After an issuer key was dropped** from the keys file (`--allow-drop-audit-key`), the deliveries it signed before still count. On the default chain these are the ones up to the seq where the key was dropped. On the chain of a tenant and on the platform chain they are the ones the database recorded before it recorded the drop. A key that is listed again and dropped again keeps the time of its first drop. What it signed in between counts only while it is listed.
+
+### When no delivery of a chain counts
+
+The log says `the chain has delivery rows and none counts, so no delivery to the sink is known`, with the chain and the keys that the rows name, and `cluster_deliveries_unknown_total` rises. None of these keys is in the keys file, or known as dropped, or the rows were inserted outside attenuo. Until the next delivery of that chain, a prune that waits for the sink waits, and the rollback check compares the chain with what the sink answers and not with a recorded delivery.
+
+If you know the key, list its public half in `previous_key_paths` again on every node and reload the keys ([key rotation](deploying.md#key-rotation)). Its deliveries count again. If you do not know the key, treat the database credential as leaked.
+
+The error `the newest 256 checkpoint delivery rows of the sink that name a trusted key do not verify under it` is another case: the rows name a key the node trusts, and that key did not sign them. The prune and the rollback check then fail until a delivery that verifies is newer than those rows.
+
 ## The rollback checks
 
 **The cheap check** runs on every node at every tick of the leader lease. The node keeps the last audit head it saw. If the head moved back, or the row at that seq now has another hash (and was not pruned), the database lost commits.
@@ -99,8 +109,9 @@ Continuing from a database that is behind the sink needs a declared break in the
 ## Limits
 
 - Tested against a real streaming standby: a standby refused at connect, the `synchronous` settings judged from what the primary reports (a standby in `sync`, then dropped from `synchronous_standby_names`), and Postgres's own not-replicated warning after a cancelled wait. Not tested against a real failover with a promoted standby, against a real S3 service (only a fake), or with several hosts over TLS.
-- Who holds the runtime database login can still insert a delivery row in the leader's name, at the leader's epoch, for a checkpoint or anchor the database holds. Such a row does not verify without the node's audit key, so no reader counts it. That login can insert many such rows: past 256 rows of one sink and kind, readers stop looking and fail closed (no prune, and the rollback check cannot be made). It cannot change or delete a row.
+- Who holds the runtime database login can still insert a delivery row in the leader's name, at the leader's epoch, for a checkpoint or anchor the database holds. Such a row does not verify without the node's audit key, so no reader counts it. Rows that name a key no node trusts are passed over. Past 256 rows that name a trusted key and do not verify, for one chain, sink and kind, readers stop looking and fail closed (no prune, and the rollback check cannot be made). That login cannot change or delete a row.
+- When a delivery and the drop of a key were recorded is the database's word: its triggers set both times, and no signature covers them. Who owns the schema can change them. When the database's clock goes back, for example after a failover to a server whose clock is behind, a delivery made just before a drop can look later than the drop and then does not count, and one that a dropped key signs just after it can look earlier. Keep the clocks of the database servers in step.
 - Who holds the sink's credentials can delete or hide its newest checkpoints. The check then finds the sink behind what the database says was delivered, and fails closed.
-- `checkpoint_deliveries` is never pruned; it grows by one row for each delivery.
+- `checkpoint_deliveries` is never pruned; it grows by one row for each delivery. A read that has to look past rows of keys no node trusts took 38 to 70 ms on Postgres 16 with 100,000 such rows on the chain, and 0.4 ms with 300.
 - The signed rows (deliveries, the digests in force, key ceilings) are signed over their own fields, not bound to a deployment. Two deployments that share an issuer key can have such rows copied between their databases, where they verify. Do not share an issuer key between deployments ([ADR-0037](../decisions/0037-postgres-and-high-availability.md), review fixes, second set).
 - `session_replication_role` is checked when a connection is opened. A change to it later in a running session is not seen; the runtime login cannot make one (the start-up check refuses a login that may set it), so only a superuser could.

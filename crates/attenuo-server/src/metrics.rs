@@ -2579,6 +2579,19 @@ impl Metrics {
         );
         let n = counters.map_or(0, |c| c.rollback_late.load(Ordering::Relaxed));
         let _ = writeln!(out, "{PREFIX}_cluster_rollback_late_total {n}");
+        header_lines(
+            out,
+            "cluster_deliveries_unknown_total",
+            "Reads of the deliveries the checkpoint sink made of a chain that found rows and \
+             none that counts (Postgres): the keys file lists none of the keys that signed \
+             them, or they were inserted outside attenuo. No delivery of the chain is known \
+             then. The log names the chain and the keys. Always 0 on SQLite.",
+            "counter",
+        );
+        let n = counters
+            .and_then(|c| c.deliveries_unknown.get())
+            .map_or(0, |n| n.load(Ordering::Relaxed));
+        let _ = writeln!(out, "{PREFIX}_cluster_deliveries_unknown_total {n}");
         for (name, help, read) in [
             (
                 "cluster_replication_refused",

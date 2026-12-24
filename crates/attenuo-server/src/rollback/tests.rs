@@ -3036,3 +3036,206 @@ fn prune(audit: &PostgresAudit, name: &str, through: u64) {
         .unwrap();
     while !retention.prune_step(100).unwrap().done {}
 }
+
+/// How a run of the check comes to read the deliveries a dropped key signed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum After {
+    /// A node that starts with the new keys file.
+    Start,
+    /// A node that still holds the dropped key when it takes over, and reads the keys again.
+    Takeover,
+    /// The leader that dropped the key.
+    Reconnect,
+}
+
+/// A database whose key for the deliveries was dropped by a reload: the chains of `acme`, which
+/// the nodes have the key of, of `gone`, which they have none of (a tenant that was disabled),
+/// and of the platform, each with a head at seq 2.
+struct Dropped {
+    bed: Bed,
+    new: Issuer,
+    heads: BTreeMap<String, ShippedCheckpoint>,
+}
+
+impl Dropped {
+    const CHAINS: [&str; 3] = ["acme", "gone", "platform"];
+
+    fn new(test: &str) -> Option<Self> {
+        let mut bed = Bed::new(test)?;
+        let mut heads = BTreeMap::new();
+        for name in Self::CHAINS {
+            bed.key(name);
+            heads.insert(name.to_owned(), bed.write(name, 2));
+        }
+        heads.insert("default".to_owned(), bed.write("default", 2));
+        let new = issuer();
+        Some(Self { bed, new, heads })
+    }
+
+    /// `n` deliveries of a checkpoint of the chain of `name` at `seq`, each with a good
+    /// signature of `by`, recorded now, past the guards.
+    fn deliveries(&self, name: &str, seq: u64, n: u64, by: &Issuer) {
+        let chain = ChainRef::of(&t(name));
+        let signer = by.detached_signer();
+        let rows: Vec<String> = (0..n)
+            .map(|i| {
+                let digest = format!("{i:064x}");
+                let kind = DeliveryKind::Checkpoint;
+                let row = attenuo_audit::postgres::Delivery::signed_in(
+                    &chain, kind, seq, &digest, "sink-a", &signer,
+                )
+                .unwrap();
+                format!(
+                    "('checkpoint', {seq}, '{digest}', 'sink-a', 1, 'a', '{}', '{}', \
+                     clock_timestamp(), '{name}')",
+                    row.kid, row.signature
+                )
+            })
+            .collect();
+        self.bed
+            .admin
+            .execute_batch(&format!(
+                "ALTER TABLE checkpoint_deliveries DISABLE TRIGGER USER; \
+                 INSERT INTO checkpoint_deliveries (kind, seq, digest, sink, epoch, node_id, \
+                     kid, signature, delivered_at, chain) VALUES {}; \
+                 ALTER TABLE checkpoint_deliveries ENABLE TRIGGER USER",
+                rows.join(", ")
+            ))
+            .unwrap();
+    }
+
+    /// The reload that drops the key: its ceiling is stored when `stored`. The new key signs
+    /// the default chain's next checkpoint, which is delivered.
+    fn reload(&mut self, stored: bool) {
+        let audit = &self.bed.audit;
+        let plan = AuditLog::plan_checkpoint_trust(&**audit, &uncapped(&self.new)).unwrap();
+        let signer = self.new.detached_signer();
+        self.bed
+            .admin
+            .execute_batch("UPDATE cluster_lease SET lease_until = '-infinity'")
+            .unwrap();
+        let fence = lead_for_tests(&self.bed.config).unwrap();
+        let cluster = attenuo_audit::ClusterStore::open(&self.bed.config, &fence, "a").unwrap();
+        for (kid, key, ceiling) in plan.ceilings().filter(|_| stored) {
+            cluster
+                .record_key_ceiling(kid, key, ceiling, &signer)
+                .unwrap();
+        }
+        // The leader of the new term, as the one that dropped the key.
+        let leader = self.node(&self.bed.platform, &fence);
+        AuditLog::set_checkpoint_signer(&*leader, signer).unwrap();
+        AuditLog::apply_checkpoint_trust(&*leader, plan);
+        self.bed.audit = leader;
+        let head = self.bed.write("default", 2);
+        assert_eq!(head.checkpoint.kid, self.new.key_id());
+        self.bed.delivered("default", &head);
+        self.heads.insert("default".to_owned(), head);
+    }
+
+    /// A node whose keys file lists `key` alone, with the keys of `acme` and the platform.
+    fn node(&self, key: &Issuer, fence: &Fence) -> Arc<PostgresAudit> {
+        let node = PostgresAudit::open(&self.bed.config, fence)
+            .unwrap()
+            .with_checkpointing(key.detached_signer(), 4)
+            .with_delivery_sink("sink-a");
+        node.chains_require_own_keys();
+        for name in ["acme", "platform"] {
+            let signer = self.bed.keys[name].detached_signer();
+            node.chain_set_signer(&t(name), Some(signer)).unwrap();
+        }
+        Arc::new(node)
+    }
+
+    /// A run of the check, and the seqs the sink was asked from for each chain.
+    fn run(&self, after: After) -> (Result<Option<u64>, RollbackVerdict>, BTreeMap<String, u64>) {
+        let (node, when) = match after {
+            After::Start => (self.node(&self.new, &Fence::new()), When::Start),
+            After::Takeover => (self.node(&self.bed.platform, &Fence::new()), When::Takeover),
+            After::Reconnect => (Arc::clone(&self.bed.audit), When::Reconnect),
+        };
+        let sink = Sink {
+            holds: self.heads.clone(),
+            ..Sink::default()
+        };
+        let asked = Arc::clone(&sink.asked);
+        let facts = SharedFacts::default();
+        let check = FullCheck::new(node, Some(Box::new(sink)), true, facts, vec![t("acme")])
+            .judging_platform(true)
+            .holding(true);
+        if after != After::Start {
+            let keys = uncapped(&self.new);
+            check.read_issuer_keys_again_with(Box::new(move |_| Ok(keys.clone())));
+        }
+        let out = check.run(when);
+        let asked = asked.lock().unwrap();
+        let from = asked
+            .iter()
+            .map(|(name, hints)| (name.clone(), *hints.last().unwrap()))
+            .collect();
+        (out, from)
+    }
+}
+
+/// Chains with nothing but deliveries that a dropped key signed, as an idle or a disabled
+/// tenant's are: a node starts, takes over and reconnects, however many they are. With the
+/// key's ceiling stored the sink is asked from the newest of them; with none stored, no
+/// delivery is known and the sink is asked for all it has.
+#[test]
+fn a_start_passes_an_idle_tenant_whose_deliveries_a_dropped_key_signed() {
+    let test = "a_start_passes_an_idle_tenant_whose_deliveries_a_dropped_key_signed";
+    for stored in [true, false] {
+        for n in [255, 256, 1_000] {
+            let Some(mut db) = Dropped::new(test) else {
+                return;
+            };
+            for name in Dropped::CHAINS {
+                db.deliveries(name, 2, n, &db.bed.platform);
+            }
+            db.reload(stored);
+            for after in [After::Start, After::Takeover, After::Reconnect] {
+                let what = format!("{after:?}, {n} rows, ceiling stored: {stored}");
+                let (out, from) = db.run(after);
+                assert_eq!(out, Ok(Some(4)), "{what}");
+                for name in Dropped::CHAINS {
+                    let seq = if stored { 2 } else { 0 };
+                    assert_eq!(from[name], seq, "{what}: {name}");
+                }
+            }
+        }
+    }
+}
+
+/// A delivery above the head of its chain shows a rollback also when the key that signed it was
+/// dropped since, on every kind of chain and wherever the check runs. One recorded after the
+/// drop shows nothing.
+#[test]
+fn a_delivery_above_the_head_by_a_dropped_key_is_still_a_rollback() {
+    let test = "a_delivery_above_the_head_by_a_dropped_key_is_still_a_rollback";
+    for name in Dropped::CHAINS {
+        for before in [true, false] {
+            let Some(mut db) = Dropped::new(test) else {
+                return;
+            };
+            db.deliveries(name, 2, 1, &db.bed.platform);
+            if before {
+                db.deliveries(name, 9, 1, &db.bed.platform);
+            }
+            db.reload(true);
+            if !before {
+                db.deliveries(name, 9, 1, &db.bed.platform);
+            }
+            for after in [After::Start, After::Takeover, After::Reconnect] {
+                let (out, _) = db.run(after);
+                if before {
+                    let why = rollback(&out);
+                    assert!(
+                        why.contains(&format!("tenant `{name}`")),
+                        "{after:?}: {why}"
+                    );
+                } else {
+                    assert_eq!(out, Ok(Some(4)), "{after:?}: {name}");
+                }
+            }
+        }
+    }
+}
