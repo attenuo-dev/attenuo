@@ -323,6 +323,27 @@ pub(crate) enum Unread {
     Io(String),
 }
 
+/// The bytes of the file at `path`, held to the rules of the key file: a regular file of at
+/// most `max` bytes, owned by this process's account and open to nobody else, or owned by root
+/// and at most readable by its group. For a file that says where the KEK is and who may use
+/// it, beside the key file itself. The buffer is zeroed when it drops.
+///
+/// # Errors
+///
+/// As [`FileWrapper::open`], for the file rules. The message names the file and the rule,
+/// never what the file holds.
+pub fn read_private_file(path: &Path, max: u64) -> Result<Zeroizing<Vec<u8>>, WrapError> {
+    read_checked(path, max).map_err(|e| {
+        let (kind, why) = match e {
+            Unread::Missing(why) => (WrapErrorKind::KeyNotFound, why),
+            Unread::Refused(why) => (WrapErrorKind::KeyDenied, why),
+            Unread::Io(why) => (WrapErrorKind::Unavailable, why),
+        };
+        let shown = path.display();
+        WrapError::new(kind, format!("the file {shown} cannot be used: {why}"))
+    })
+}
+
 /// The bytes of the file at `path` after the file rules (a regular file of at most `max`
 /// bytes, opened without blocking, whose owner and mode pass [`key_mode_ok`]), in a buffer
 /// that is zeroed when it drops.
@@ -518,6 +539,32 @@ mod tests {
         assert!(key_mode_ok(0, 0o660, me).is_err());
         assert!(key_mode_ok(me, 0o4600, me).is_err());
         assert!(key_mode_ok(1001, 0o600, me).is_err());
+    }
+
+    /// Another file than the key, under the key file's rules: its bytes, or a refusal that says
+    /// which rule and nothing of what it holds.
+    #[cfg(unix)]
+    #[test]
+    fn a_private_file_is_held_to_the_rules_of_the_key_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kms.toml");
+        std::fs::write(&path, "what it holds").unwrap();
+        let mode = |m| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o600);
+        assert_eq!(&*read_private_file(&path, 13).unwrap(), b"what it holds");
+        let refused = |path: &Path, max, kind| {
+            let e = read_private_file(path, max).unwrap_err();
+            assert_eq!(e.kind(), kind, "{e}");
+            assert!(!e.to_string().contains("what it holds"), "{e}");
+        };
+        refused(&path, 12, WrapErrorKind::KeyDenied);
+        refused(dir.path(), 13, WrapErrorKind::KeyDenied);
+        refused(&dir.path().join("none"), 13, WrapErrorKind::KeyNotFound);
+        for m in [0o604, 0o606] {
+            mode(m);
+            refused(&path, 13, WrapErrorKind::KeyDenied);
+        }
     }
 
     #[test]

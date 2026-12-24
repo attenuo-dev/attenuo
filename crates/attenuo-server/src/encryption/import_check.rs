@@ -7,10 +7,13 @@
 //! **Not reachable yet.** No shipped build takes an encrypted source: it reads no sealed
 //! record, so the import refuses the file before it asks for a key. The tests import as a build
 //! that does.
+//!
+//! `attenuo audit verify --open` unwraps the keys of a key bundle with it too ([`KeyUnwrap`]).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use attenuo_audit::open_check::KeyUnwrap;
 use attenuo_audit::seal::{Commitment, IndexKey, KeyMaterial, OpenOnlyDek};
 use attenuo_audit::{KeyCheck, KeyRefusal, KeyRow, KeyRowPurpose};
 use attenuo_core::TenantId;
@@ -96,7 +99,7 @@ impl KekCheck {
             .map_err(|e| {
                 // The key service's own words go to the log only, as the ring's do.
                 tracing::debug!(tenant = tenant.as_str(), key = row.id, error = %e,
-                    "a key of the imported store does not unwrap");
+                    "a stored key does not unwrap");
                 let cause = e.kind().as_str();
                 match e.class() {
                     ErrorClass::Key => refused(cause),
@@ -105,6 +108,15 @@ impl KekCheck {
                     }
                 }
             })
+    }
+}
+
+/// For `attenuo audit verify --open`, whose KEK is the auditor's way to the same key: a copy of the
+/// key file has another path. As for the import, only the backend is compared before the KEK is
+/// asked.
+impl KeyUnwrap for KekCheck {
+    fn unwrap_key(&self, tenant: &TenantId, row: &KeyRow) -> Result<KeyMaterial, KeyRefusal> {
+        self.unwrap_row(tenant, row, Instant::now() + TIMEOUT)
     }
 }
 
@@ -352,5 +364,53 @@ mod tests {
         assert_eq!(by[0], near);
         let own = by[1] - start;
         assert!(own >= TIMEOUT && own < TIMEOUT * 6, "{own:?}");
+    }
+
+    /// For the auditor: the key comes back whatever name its KEK has here, and only for the
+    /// tenant, the id and the purpose it was wrapped for.
+    #[test]
+    #[cfg(unix)]
+    fn a_key_unwraps_for_its_own_tenant_id_and_purpose_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kek");
+        testing::write_key(&path, 7);
+        let kek = Arc::new(attenuo_kms::FileWrapper::open(&path).unwrap());
+        let check = KekCheck::new(kek.clone());
+        for purpose in [KeyRowPurpose::Dek, KeyRowPurpose::Index] {
+            let mut good = row(&*kek, "k1", purpose);
+            good.kek_ref = "/etc/attenuo/kek".into();
+            let material = check.unwrap_key(&acme(), &good).unwrap();
+            let commitment = Commitment::parse(&good.commitment).unwrap();
+            let same = match purpose {
+                KeyRowPurpose::Dek => {
+                    OpenOnlyDek::new("acme", "k1", material, &commitment).map(drop)
+                }
+                KeyRowPurpose::Index => {
+                    IndexKey::new("acme", "k1", material, &commitment).map(drop)
+                }
+            };
+            same.unwrap();
+
+            let other_purpose = match purpose {
+                KeyRowPurpose::Dek => KeyRowPurpose::Index,
+                KeyRowPurpose::Index => KeyRowPurpose::Dek,
+            };
+            let globex = TenantId::parse("globex").unwrap();
+            let (mut renamed, mut turned) = (good.clone(), good.clone());
+            renamed.id = "k2".into();
+            turned.purpose = other_purpose;
+            for (tenant, row) in [(&globex, &good), (&acme(), &renamed), (&acme(), &turned)] {
+                let e = check.unwrap_key(tenant, row).err();
+                let cause = "unwrap_refused";
+                assert!(
+                    matches!(&e, Some(KeyRefusal::OtherKek { cause: c, .. }) if *c == cause),
+                    "{row:?}"
+                );
+            }
+            // A row of another backend is not tried with this one.
+            good.kek_backend = "vault".into();
+            let e = check.unwrap_key(&acme(), &good).err().unwrap();
+            assert!(matches!(e, KeyRefusal::OtherKek { .. }), "{e}");
+        }
     }
 }

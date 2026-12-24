@@ -43,12 +43,14 @@ pub mod enable_encryption;
 pub mod error;
 pub mod export;
 pub mod fsutil;
+pub mod key_bundle;
 pub mod key_check;
 pub mod key_rows;
 pub mod lease;
 pub mod log;
 pub mod memory;
 pub mod names;
+pub mod open_check;
 mod opened_export;
 mod opening;
 pub mod pending;
@@ -93,7 +95,7 @@ pub use chain_share::{
     InKeyPass, JobConnections, KeyPass, ShareHold, CHAIN_BUSY, CONNECTIONS_FULL, KEY_STEP_TRIES,
     QUOTA_BUSY, SHARE_FULL,
 };
-pub use chains::{stored_chain_tenant, tenant_chain, AuditChainsIn, ChainImport};
+pub use chains::{stored_chain_tenant, tenant_chain, AuditChainsIn, ChainImport, ChainOwed};
 pub use checkpoint::{
     verify_with_checkpoints, verify_with_checkpoints_in, version_problem, Anchor, BadAnchor,
     BadCheckpoint, Checkpoint, CheckpointGap, CheckpointKeys, CheckpointTrust, SignedVerifyReport,
@@ -128,6 +130,7 @@ pub use export::{
     verify_export_with, Export, ExportChain, ExportFileReport, ExportHeader, ExportReport,
     LinkProblem, RecordFilter, VerifyOptions, EXPORT_FORMAT, EXPORT_FORMAT_V3, EXPORT_FORMAT_V4,
 };
+pub use key_bundle::{KeyBundle, KeyBundleError, KEY_BUNDLE_FORMAT};
 pub use key_check::{KeyCheck, KeyRefusal};
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]

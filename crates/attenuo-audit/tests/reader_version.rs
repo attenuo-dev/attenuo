@@ -184,8 +184,10 @@ fn the_platform_tenant_is_named_only_where_it_is_defined() {
         "attenuo-cli/src/main.rs",
         "attenuo-server/src/rollback.rs",
         "attenuo-server/src/routes/mod.rs",
+        "attenuo-server/src/sink/owed.rs",
         "attenuo-server/src/state.rs",
         "attenuo-server/src/tenancy/access.rs",
+        "attenuo-server/src/tenancy/cluster_tests/sink_owed_tests.rs",
         "attenuo-server/src/tenancy/held.rs",
         "attenuo-server/src/tenancy/held_tests.rs",
         "attenuo-server/src/tenancy/key_reload.rs",
@@ -213,6 +215,9 @@ fn the_platform_tenant_is_named_only_where_it_is_defined() {
 fn a_stored_chain_name_is_read_only_where_a_store_kept_it() {
     const ALLOWED: &[&str] = &[
         "attenuo-audit/src/chains.rs",
+        // The tenant of a key bundle, as the server that wrote the bundle named it. Only the CLI
+        // reads one, and holds the name against the tenant it was asked for.
+        "attenuo-audit/src/key_bundle.rs",
         "attenuo-audit/src/lib.rs",
         "attenuo-audit/src/postgres/deliveries.rs",
         "attenuo-audit/src/postgres/signer.rs",

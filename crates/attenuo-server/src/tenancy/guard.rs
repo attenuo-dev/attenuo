@@ -303,11 +303,7 @@ pub(crate) fn check_tenant(
     let name = spec.id.as_str();
     crate::tenancy::files::with_checked(Arc::new(files), || {
         let c = crate::tenancy::runtime::tenant_config(tenancy.platform(), spec)?;
-        let bounds = PolicyBounds {
-            max_bytes: Some(spec.caps.max_policy_bytes),
-            guard: Some(Arc::clone(guard)),
-            reserve_platform_ids: true,
-        };
+        let bounds = PolicyBounds::of_caps(&spec.caps, Some(Arc::clone(guard)));
         checked.check(crate::state::PolicyInputs::read(&c, name, &bounds)?)
     })
     .map_err(|e| {

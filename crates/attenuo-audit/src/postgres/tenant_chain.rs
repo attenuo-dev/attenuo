@@ -39,6 +39,7 @@ use std::collections::BTreeMap;
 use attenuo_core::{DecisionRecord, TenantId};
 use time::OffsetDateTime;
 
+use super::deliveries::CHAINS_PER_READ;
 use super::log::{entry_of, seq_of, storable, Inner, PostgresAudit};
 use super::pool::Deadline;
 use super::trust::{self, Trust};
@@ -1451,6 +1452,14 @@ impl AuditChainsIn for PostgresAudit {
         self.inner.chain_keys.require_own();
     }
 
+    fn chains_owed(
+        &self,
+        tenants: &[TenantId],
+        _store_keys: &CheckpointKeys,
+    ) -> Result<Vec<Result<crate::ChainOwed, AuditError>>, AuditError> {
+        self.owed_each(tenants)
+    }
+
     fn chain_retention<'a>(
         &'a self,
         tenant: &TenantId,
@@ -1814,6 +1823,51 @@ impl AuditChainsIn for PostgresAudit {
         Ok(meta)
     }
 
+    /// Which of the chains have such a record at all is read for [`CHAINS_PER_READ`] of them in
+    /// one statement, and only those are read on their own; both reads go through
+    /// `tenant_audit_admin_idx`.
+    fn chains_newest_admin(
+        &self,
+        tenants: &[TenantId],
+        tool: &str,
+        n: usize,
+    ) -> Result<Vec<Vec<AuditEntry>>, AuditError> {
+        let forms = |tenant| {
+            let chain = tenant_chain(tenant)?;
+            self.inner.sealing.stored_as(&chain, TagField::Tool, tool)
+        };
+        let forms: Vec<_> = tenants.iter().map(forms).collect::<Result<_, _>>()?;
+        let mut found = std::collections::BTreeSet::new();
+        let each: Vec<_> = tenants.iter().zip(&forms).collect();
+        for page in each.chunks(CHAINS_PER_READ) {
+            let (mut names, mut tools) = (Vec::new(), Vec::new());
+            for (tenant, forms) in page {
+                for form in *forms {
+                    names.push(tenant.as_str());
+                    tools.push(form.as_str());
+                }
+            }
+            let rows = self
+                .inner
+                .store
+                .platform_fenced_snapshot(|tx| tx.query(WITH_ADMIN, &[&names, &tools]))?;
+            for row in &rows {
+                found.insert(get::<String>(row, 0)?);
+            }
+        }
+        let batch = limit(n);
+        let newest = |(tenant, forms): &(&TenantId, &Vec<String>)| {
+            if !found.contains(tenant.as_str()) {
+                return Ok(Vec::new());
+            }
+            crate::chains::newest_admin(forms, n, |form| {
+                let t = tenant.as_str();
+                self.tenant_rows(tenant, NEWEST_ADMIN, &[&t, &form, &batch])
+            })
+        };
+        each.iter().map(newest).collect()
+    }
+
     /// As the default chain's (`log.rs`), on `tenant_audit` under the tenant's scope, with
     /// the tenant bound as `$1` and the floor of the tenant's trusted anchor in place of the
     /// default chain's. The seq range is the primary key `(tenant, seq)`; the columns narrow
@@ -2025,6 +2079,21 @@ macro_rules! matching {
 
 const MATCHING_ASC: &str = matching!("ASC");
 const MATCHING_DESC: &str = matching!("DESC");
+/// The allowed administrative records whose stored tool is `$2`, as `tenant_audit_admin_idx` has
+/// them: its conditions stand here word for word, so the statement can use it.
+const NEWEST_ADMIN: &str = concat!(
+    "SELECT ",
+    tenant_entry_columns!(),
+    " FROM tenant_audit WHERE tenant = $1 AND tool = $2 AND kind = 'admin' \
+     AND decision = 'allow' AND ",
+    tenant_retained!("$4"),
+    " ORDER BY seq DESC LIMIT $3"
+);
+/// The tenants of `$1` whose chain has a row [`NEWEST_ADMIN`] may read, the stored tool of each
+/// beside it in `$2`.
+const WITH_ADMIN: &str = "SELECT DISTINCT a.t FROM unnest($1::text[], $2::text[]) AS a(t, tool) \
+     WHERE EXISTS (SELECT 1 FROM tenant_audit WHERE tenant = a.t AND tool = a.tool \
+     AND kind = 'admin' AND decision = 'allow')";
 const BY_RECORD_ID: &str = concat!(
     "SELECT ",
     tenant_entry_columns!(),
@@ -2607,5 +2676,25 @@ mod chain_key_tests {
             .state();
         assert_eq!(trust.kids().collect::<Vec<_>>(), vec![free.as_str()]);
         assert_eq!(trust.ceilings().count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod statement_tests {
+    use super::{NEWEST_ADMIN, WITH_ADMIN};
+
+    /// A statement whose conditions are parameters would pass by the index of the admin records
+    /// in a general plan, which knows no value of them.
+    #[test]
+    fn the_newest_admin_reads_name_the_conditions_of_their_index() {
+        let conditions = "kind = 'admin' AND decision = 'allow'";
+        let index = super::super::migrations::V24
+            .split(';')
+            .find(|s| s.contains("tenant_audit_admin_idx"))
+            .unwrap();
+        assert!(index.ends_with(&format!("WHERE {conditions}")), "{index}");
+        for sql in [NEWEST_ADMIN, WITH_ADMIN] {
+            assert!(sql.contains(conditions), "{sql}");
+        }
     }
 }

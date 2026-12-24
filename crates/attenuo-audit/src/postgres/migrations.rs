@@ -28,7 +28,7 @@ use crate::error::AuditError;
 
 /// The schema version this build writes and reads on Postgres: the last step of
 /// `MIGRATIONS`, equal to [`SCHEMA_VERSION`](crate::SCHEMA_VERSION) of SQLite.
-pub const POSTGRES_SCHEMA_VERSION: u32 = 25;
+pub const POSTGRES_SCHEMA_VERSION: u32 = 26;
 
 /// One step of the schema.
 pub(crate) struct Migration {
@@ -1137,6 +1137,27 @@ BEGIN
 END $$;
 "#;
 
+/// Version 26 (tenancy design section 4.18): a second ceiling for a key of the default chain and
+/// the key that signed the first, when the first is 0.
+///
+/// A ceiling of 0 of the default chain says when its key was dropped and bounds nothing
+/// ([`super::nodes::verified_ceilings`]). A key that is listed again, signs that chain and is
+/// dropped again under the same signer has a ceiling above 0 then, and the unique index of
+/// version 20 had room for the 0 alone. It gets a fourth column, whether the row is a 0 of the
+/// default chain, so the two are kept side by side. Of the ceilings above 0 there is still one
+/// for a key and its signer, the first, and on the chain of a tenant and on the platform chain
+/// there is one, whatever it is: a 0 bounds the key there.
+///
+/// The new index is built before the old one goes, so a unique index is in force at every
+/// moment. It is built from the rows as they are: rows that the index of version 20 let in
+/// fit this one too. No row is written, and none can be changed: `audit_key_ceilings_no_change` stays.
+const V26: &str = r#"
+CREATE UNIQUE INDEX audit_key_ceilings_key_26 ON audit_key_ceilings
+    ((COALESCE(chain, '')), kid, signer_kid, (chain IS NULL AND ceiling = 0));
+DROP INDEX audit_key_ceilings_key;
+ALTER INDEX audit_key_ceilings_key_26 RENAME TO audit_key_ceilings_key;
+"#;
+
 /// Tests only (`testing` feature): SQL that takes a schema at version 20 back to version 19 as
 /// a migration to 19 makes it: the guard of `audit_key_ceilings` as version 5 made it, the
 /// unique index dropped, the primary key `(kid, signer_kid)` made again and the `chain`
@@ -1828,13 +1849,14 @@ CREATE TRIGGER delegated_keys_no_truncate BEFORE TRUNCATE ON delegated_keys
 ///   read of the last one that retired a tenant's name or served it again ([`crate::names`]):
 ///   most chains have none, and without the index a read finds that out only at the end of the
 ///   chain. The tool is that of the column, which in a sealed chain is a keyed tag. An append of
-///   any other record does not touch it. No statement is sure to use it yet; one that shall must
-///   name both conditions as they stand here (not as parameters), or a general plan passes it by.
+///   any other record does not touch it. A statement that shall use it names both conditions
+///   as they stand here (not as parameters), or a general plan passes it by.
 ///
 /// The index of `tenant_audit` is made first: it reads that table once, which on a large log
 /// is most of the step's time, and the other table is not locked for it. The old index goes
 /// last, since dropping it also holds up reads of the deliveries until the step commits.
-const V24: &str = "CREATE INDEX tenant_audit_admin_idx ON tenant_audit (tenant, tool, seq)
+pub(super) const V24: &str =
+    "CREATE INDEX tenant_audit_admin_idx ON tenant_audit (tenant, tool, seq)
     WHERE kind = 'admin' AND decision = 'allow';
 CREATE INDEX checkpoint_deliveries_default_idx ON checkpoint_deliveries (sink, kind, seq, id)
     WHERE chain IS NULL;
@@ -2174,6 +2196,18 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         // the step incompatible makes the refusal plain (`SchemaTooNew`).
         compatible_from: 25,
         sql: V25,
+    },
+    Migration {
+        version: 26,
+        description: "a second key ceiling of the default chain for the same key and signer when \
+                      the first is 0 (tenancy design section 4.18): the unique index \
+                      `audit_key_ceilings_key` gets a fourth column, `chain IS NULL AND ceiling \
+                      = 0`; no row is read by the server or written",
+        // A build of version 25 names the three columns of the old index in its insert of a
+        // ceiling, which Postgres refuses without an index on exactly those; marking the step
+        // incompatible makes the refusal plain (`SchemaTooNew`).
+        compatible_from: 26,
+        sql: V26,
     },
 ];
 
@@ -3451,12 +3485,12 @@ mod tests {
     }
 
     /// A build of the version before does not run on version 22, where it would let a person
-    /// sign in whose account is blocked, nor on 23, 24 or 25, which hold a table or an index it
-    /// does not know: it refuses the schema (`SchemaTooNew`), at open and at a takeover. This build
+    /// sign in whose account is blocked, nor on 23 to 26, which hold a table or an index it does
+    /// not know: it refuses the schema (`SchemaTooNew`), at open and at a takeover. This build
     /// runs on each.
     #[test]
-    fn a_build_of_the_version_before_does_not_run_on_versions_22_to_25() {
-        for version in [22, 23, 24, 25] {
+    fn a_build_of_the_version_before_does_not_run_on_versions_22_to_26() {
+        for version in [22, 23, 24, 25, 26] {
             let step = MIGRATIONS.iter().find(|m| m.version == version).unwrap();
             assert!(!runs_on(version - 1, step.version, step.compatible_from));
             assert!(runs_on(version, step.version, step.compatible_from));

@@ -2494,6 +2494,7 @@ mod tests {
             max_live_leases: None,
             max_pending_approvals: None,
             max_policy_bytes: 1 << 20,
+            max_policy_checks: 1 << 20,
             max_sessions: 10,
             explicit: crate::config::ExplicitShares {
                 max_in_flight: true,

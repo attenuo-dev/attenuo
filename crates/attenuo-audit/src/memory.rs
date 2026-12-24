@@ -376,6 +376,18 @@ impl AuditChainsIn for MemoryAudit {
         Ok(0)
     }
 
+    /// Nothing: the memory store keeps no checkpoint and no anchor.
+    fn chains_owed(
+        &self,
+        tenants: &[TenantId],
+        _store_keys: &CheckpointKeys,
+    ) -> Result<Vec<Result<crate::ChainOwed, AuditError>>, AuditError> {
+        Ok(tenants
+            .iter()
+            .map(|_| Ok(crate::ChainOwed::default()))
+            .collect())
+    }
+
     /// The memory store keeps no signed log on any chain: nothing to prune.
     fn chain_retention<'a>(
         &'a self,

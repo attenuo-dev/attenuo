@@ -24,7 +24,8 @@
 //!   through a [`sealer::KeyRecorder`].
 //! - `record_sealer`: the same sealer as the audit log uses it, for whole records.
 //! - [`wrapper::build_wrapper`]: the KEK an `[encryption]` section names.
-//! - [`import_check::key_check`]: the check of the keys of a store that is imported.
+//! - [`import_check`]: the check of a stored key with a KEK, for a store that is imported and
+//!   for an auditor who opens exports offline.
 
 pub mod chain_keys;
 pub mod import_check;
