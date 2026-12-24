@@ -87,7 +87,8 @@ pub(super) struct Trust {
     keys: Mutex<CheckpointTrust>,
     seen: Mutex<BTreeSet<[u8; 32]>>,
     failed: Mutex<BTreeSet<[u8; 32]>>,
-    /// Whether a row that does not verify was logged: once per handle.
+    /// Whether a row that does not verify was logged: once per trust (a read under a trust given
+    /// to it logs it again).
     warned: AtomicBool,
     /// Bumped by each change of the keys, under their lock.
     generation: AtomicU64,
@@ -97,6 +98,14 @@ pub(super) struct Trust {
 }
 
 impl Trust {
+    /// The trust that holds `keys` as they are, ceilings and source's keys included.
+    pub(super) fn of(keys: CheckpointTrust) -> Self {
+        Self {
+            keys: Mutex::new(keys),
+            ..Self::default()
+        }
+    }
+
     /// Trust `key` under `kid` from now on, for every seq (a ceiling it had goes). A row that
     /// did not verify may now: the ones remembered as not verified are forgotten. A source's
     /// key stays one ([`CheckpointTrust::with_source_keys`]): the mark wins.
@@ -414,7 +423,7 @@ impl Trust {
                     "a checkpoint or prune anchor row in the Postgres audit log does not verify \
                      under a key this handle trusts; it is passed over. If a retired key \
                      signed it, give that key to the handle (the JWKS); otherwise the schema \
-                     owner removes the row (ADR-0037, repairs). Logged once."
+                     owner removes the row (ADR-0037, repairs). Logged once by each reader."
                 );
             }
         }

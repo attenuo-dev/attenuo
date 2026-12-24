@@ -192,8 +192,9 @@ pub trait AuditChainsIn: Send + Sync {
     fn chain_signing_kids(&self, tenant: &TenantId) -> Result<BTreeSet<String>, AuditError>;
 
     /// The timer's checkpoints of every tenant's chain at once: a checkpoint of the head, at
-    /// `now`, of each chain whose head is past its newest checkpoint, asked of the store's
-    /// signer together and waited for at most [`SIGNING_BUDGET`](crate::SIGNING_BUDGET).
+    /// `now`, of each chain whose head is past its newest checkpoint, the platform chain's
+    /// among them, asked of the store's signer together and waited for at most
+    /// [`SIGNING_BUDGET`](crate::SIGNING_BUDGET).
     /// The signer serves them in turn, a few chains a pass, so a chain waits at most one
     /// round of passes. The number of chains whose head was checkpointed (0 when none moved).
     /// The default chain is not among them: its timer is
@@ -419,6 +420,19 @@ pub trait AuditChainsIn: Send + Sync {
         entry: &AuditEntry,
     ) -> Result<DecisionRecord, AuditError>;
 
+    /// Whether an entry of the chain of `tenant` with `from <= seq <= through` is sealed, as
+    /// [`AuditLog::holds_sealed`](crate::AuditLog::holds_sealed).
+    ///
+    /// # Errors
+    ///
+    /// A store fault; [`AuditError::ChainNotServed`] for the default tenant.
+    fn chain_holds_sealed(
+        &self,
+        tenant: &TenantId,
+        from: u64,
+        through: u64,
+    ) -> Result<bool, AuditError>;
+
     /// The entry of the chain of `tenant` whose record has id `id`, above the chain's newest
     /// anchor, as [`AuditLog::entry_by_record_id`](crate::AuditLog::entry_by_record_id). The
     /// same id in another chain is not found here.
@@ -465,14 +479,14 @@ pub trait AuditChainsIn: Send + Sync {
 
 /// The tenant a stored chain's name is kept under: `platform` (which [`TenantId::parse`]
 /// refuses as reserved), or a name `parse` takes. For readers of the chains a store holds,
-/// such as the heads a SQLite store loads at its open.
+/// such as the heads a SQLite store loads at its open, and of what a store signed for one of
+/// them. Never for a name a request carries.
 ///
 /// # Errors
 ///
-/// The name is neither.
-pub(crate) fn stored_chain_tenant(
-    name: &str,
-) -> Result<TenantId, attenuo_core::tenant::TenantIdError> {
+/// The name is neither. `default` is neither: `parse` refuses it as reserved, and the default
+/// chain is kept in tables of its own.
+pub fn stored_chain_tenant(name: &str) -> Result<TenantId, attenuo_core::tenant::TenantIdError> {
     if name == attenuo_core::tenant::PLATFORM {
         Ok(TenantId::platform())
     } else {

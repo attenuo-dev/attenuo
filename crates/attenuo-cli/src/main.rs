@@ -2218,7 +2218,7 @@ struct FileChecks {
 
 /// `audit verify --file ...`: check one export, or several as one log, with nothing but the
 /// issuer's JWKS. With one file the report is the file's; with several it is `{ok, files,
-/// links}`, where `links` lists each pair of neighbouring files that does not link.
+/// links}`, where `links` lists each pair of files that does not link.
 async fn audit_verify_files(
     client: Result<Client>,
     files: &[std::path::PathBuf],
@@ -2352,6 +2352,18 @@ async fn audit_verify_files(
             for line in file_report_lines(v) {
                 outln!("{}", render::escape_quoted(&line))?;
             }
+            // Of one file: a record id of a sealed entry that is on two of its entries, which
+            // the report has as its first bad entry without saying why. When the chain breaks at
+            // an entry before that one, this is one more thing that is wrong.
+            let first_bad = v["first_bad_seq"].as_u64();
+            for l in &links {
+                let second = first_bad.map(|s| format!(" and seq {s} of the file"));
+                let word = match second {
+                    Some(end) if l.reason.ends_with(&end) => "why",
+                    _ => "also",
+                };
+                outln!("{word}: {}", render::escape_controls(&l.reason))?;
+            }
         }
         return Ok(if ok { Outcome::Ok } else { Outcome::No });
     }
@@ -2449,12 +2461,16 @@ fn files_report_lines(
     }
     let name = |i: usize| render::escape_controls(names.get(i).map_or("?", String::as_str));
     for l in links {
-        out.push(format!(
-            "files do NOT link: {} then {}: {}",
-            name(l.earlier),
-            name(l.later),
-            render::escape_controls(&l.reason)
-        ));
+        let why = render::escape_controls(&l.reason);
+        out.push(if l.earlier == l.later {
+            format!("file is NOT one log: {}: {why}", name(l.later))
+        } else {
+            format!(
+                "files do NOT link: {} then {}: {why}",
+                name(l.earlier),
+                name(l.later)
+            )
+        });
     }
     out
 }
@@ -3193,11 +3209,18 @@ mod tests {
             "a\u{1b}]52;c;aGk=\u{7}.jsonl".to_string(),
             "b\u{9b}.jsonl".to_string(),
         ];
-        let links = [attenuo_audit::LinkProblem {
-            earlier: 0,
-            later: 1,
-            reason: "seq 3\u{1b}[1A\u{2066} then 9".into(),
-        }];
+        let links = [
+            attenuo_audit::LinkProblem {
+                earlier: 0,
+                later: 1,
+                reason: "seq 3\u{1b}[1A\u{2066} then 9".into(),
+            },
+            attenuo_audit::LinkProblem {
+                earlier: 1,
+                later: 1,
+                reason: "an id twice\u{1b}[1A".into(),
+            },
+        ];
         let lines = files_report_lines(&[report.clone(), report], &names, &links);
         for line in &lines {
             assert!(
@@ -3212,6 +3235,7 @@ mod tests {
             "a\\u{1b}]52;c;aGk=\\u{7}.jsonl:",
             "MISMATCH: x\\u{1b}[2J\\u{202e}y",
             "files do NOT link: a\\u{1b}]52;c;aGk=\\u{7}.jsonl then b\\u{9b}.jsonl: seq 3",
+            "file is NOT one log: b\\u{9b}.jsonl: an id twice\\u{1b}[1A",
         ] {
             assert!(text.contains(want), "{want} not in {text}");
         }

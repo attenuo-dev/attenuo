@@ -91,7 +91,7 @@ pub use chain_share::{
     InKeyPass, JobConnections, KeyPass, ShareHold, CHAIN_BUSY, CONNECTIONS_FULL, KEY_STEP_TRIES,
     QUOTA_BUSY, SHARE_FULL,
 };
-pub use chains::{tenant_chain, AuditChainsIn, ChainImport};
+pub use chains::{stored_chain_tenant, tenant_chain, AuditChainsIn, ChainImport};
 pub use checkpoint::{
     verify_with_checkpoints, verify_with_checkpoints_in, version_problem, Anchor, BadAnchor,
     BadCheckpoint, Checkpoint, CheckpointGap, CheckpointKeys, CheckpointTrust, SignedVerifyReport,
@@ -120,7 +120,7 @@ pub use export::{
     chain_of_export, checkpoint_line, entry_line, header_line, link_exports, parse_export,
     to_json_form, verify_export, verify_export_file, verify_export_file_in, verify_export_in,
     verify_export_with, Export, ExportChain, ExportFileReport, ExportHeader, ExportReport,
-    LinkProblem, RecordFilter, VerifyOptions, EXPORT_FORMAT, EXPORT_FORMAT_V3,
+    LinkProblem, RecordFilter, VerifyOptions, EXPORT_FORMAT, EXPORT_FORMAT_V3, EXPORT_FORMAT_V4,
 };
 pub use key_check::{KeyCheck, KeyRefusal};
 #[cfg(any(test, feature = "testing"))]

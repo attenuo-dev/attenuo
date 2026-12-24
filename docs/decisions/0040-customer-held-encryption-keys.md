@@ -463,6 +463,24 @@ The writer (plan PR 5, `crates/attenuo-audit/src/record_seal.rs`) fixed these de
 6. **The prune opens what its checkpoint covers**, as the signer does, and seals its own record.
 7. **A search uses every index key of the chain**, not only those of the range (section 6). A chain makes one a month, so the list stays short, and the chain says at once which keys there are. A key that cannot be had fails the search.
 
+### Amendment (2026-12-23): exports and archives of a sealed log
+
+The exports (plan PR 8) fixed these details of section 8.
+
+1. **The format is `attenuo-audit-export-v4`**, for the export or archive of any chain whose declared range holds a sealed entry. The plan said version 3, which became the format of a tenant's chain in 0.6.0. A verifier older than version 4 refuses such a file at its header, and one that knows version 4 refuses a sealed entry in a file of version 2 or 3. The export of a range with no sealed entry keeps its version and its bytes.
+2. **The stored rows choose the format**, not the configuration, the clock or a filter, so an archive made again is the same file.
+3. **The record id of a sealed entry is on one entry only**, over all the files that are verified together. The store can keep apart only the ids of the rows it still has. So a copy of an archived sealed record that was appended to the live chain is found when the archive and the live export are verified together, not in the live export alone.
+
+### Amendment (2026-12-23): what is recorded during an outage
+
+The first part of plan PR 7 fixed these details of section 4.
+
+1. **Which records can have their header only**: every denial but that of an approval request or of an approval decision, and an operator's lease revocation. The two records of an approval stand for something stored with them, which their header would not show. A decision on an approval is refused during an outage, and the approval stays pending.
+2. **A call the policy denies is told `encryption_key_unavailable` too**, since the record does not say what it was denied for. Its answer has one fixed diagnostic and nothing of the budget or of the arguments. The server's log has, under the decision id, which call it was, the reason it would have had, the policies and the limit, but no value of the call's arguments: the log is in the clear.
+3. **Token requests answer 503 for a withdrawn key as well.** The 410 `encryption_key_withdrawn` is for the routes of an operator that need the content.
+4. **One refused key is not a withdrawal.** The key service can refuse the wrapped key of one row, which may be damaged, and give back the tenant's others. What needs that key answers a 500, and the rest goes on.
+5. **A revocation by user that lost its keys after it revoked leases** has an audit record of what it revoked. On Postgres it is the record of each transaction that committed. Leases with no such record get one more, with the reason `admin_action_unfinished`, and it may use the slack of the log as any revocation may. When it cannot be sealed either, it has its header only, and that form is fixed: the reason is `admin_action`, the leases are the first 256, and nothing in it says that the revocation did not finish. The server's log says so. The notice and the metric count every lease that was revoked. The answer is the error, and the call has to be sent again.
+
 ### 10. Out of scope
 
 - Encrypting configuration, policy or key files (the issuer key has ADR-0035).

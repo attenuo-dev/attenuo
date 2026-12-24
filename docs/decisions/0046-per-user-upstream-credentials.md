@@ -88,7 +88,7 @@ scope = "jira.read jira.write"                   # and/or resource, audience
 
 `kind = "bearer"` and `"header"` stay as they are. The second step adds `kind = "user_connection"` with `provider`, the name of an `[[upstream_providers]]` entry. An upstream has one kind. There is no "the user's token, or else the shared one" setting: an agent that could make the first fail would get the rights of the second.
 
-The keys of one kind are refused with another. `allow_insecure_http` is refused with a user credential: the upstream is `https://` or on a loopback host. A `[[token_brokers]]` entry that no upstream uses is allowed, with a warning. A change to a broker, its secret or an upstream takes a restart, as for ADR-0030. In a tenant's files it takes a tenants reload (ADR-0039).
+The keys of one kind are refused with another. `allow_insecure_http` is refused with a user credential: the upstream is `https://` or on a loopback host. A `[[token_brokers]]` entry that no upstream uses is allowed, with a warning. A change to a broker, its secret or an upstream takes a restart, as for ADR-0030. In a tenant's files it takes a tenants reload (ADR-0039), and section 4 says what that does to the tokens in memory.
 
 ### 2. Who the user is
 
@@ -102,7 +102,7 @@ The setting exists because of `sub` at Entra ID. There, `sub` is different for e
 
 **One provider per broker.** The broker knows the user by attenuo's issuer and the `sub` attenuo states. If users of two providers came to it that way, user `1001` of one would be user `1001` of the other. So two `[[token_brokers]]` entries of one deployment or tenant with the same `token_url` or the same `assertion_audience` must have the same `idp`. URLs are compared in their normal form here and in every other start check.
 
-**Not with the development root mint.** `POST /admin/root-token` lets an admin name any user, unchecked. With a user credential that would be a way to act as anyone at the upstream. The server refuses to start with `[dev] allow_root_mint = true` and a user credential, a tenant's included.
+**Not with the development root mint.** `POST /admin/root-token` lets an admin name any user, unchecked. With a user credential that would be a way to act as anyone at the upstream. The server refuses to start with `[dev] allow_root_mint = true` and a user credential in its own file. A tenant with a user credential is not loaded with that setting, and the server and the other tenants start.
 
 **Runs from before.** A root token minted before that switch was turned off, and a workload's run from before its `[[wag_issuers]]` entry was removed, live until they expire. The server cannot tell them from a user's run. So the guide says: after either change, wait for the longest `[issuer] max_ttl_seconds` in force since then, or revoke those runs, before giving an upstream the first user credential for that provider.
 
@@ -153,7 +153,7 @@ The setting exists because of `sub` at Entra ID. There, `sub` is different for e
 
 **The answer** is read strictly: status 200, JSON of at most 64 KiB, `access_token`, `token_type` `Bearer` (any case), and for the token exchange `issued_token_type` equal to the access token type. A `DPoP` or other token type is refused. The token must have 16 to 16,384 characters, and only those of a bearer token (`b64token`, RFC 6750 section 2.1): letters, digits and `-._~+/`, with `=` only at the end. JSON has to escape none of them, so the search of section 6 finds such a token in an ordinary JSON answer. An `expires_in` below 30 seconds is refused: it would mean a request to the broker for almost every call. A `refresh_token` in the answer is dropped at once and never used.
 
-**Fetch rules.** As for the JWKS fetches: `https://`, or `http://` to a loopback host only; no redirects; `localhost` pinned; an optional `ca_pem_path` per entry. One rule is of this client alone: it takes no environment proxy for a loopback host, because the request carries the client secret. A tenant's broker goes through the tenant's egress rule, and its secret can only come from a file in the tenant's directory ([ADR-0039](0039-multi-tenancy-and-console-sso.md)).
+**Fetch rules.** As for the JWKS fetches: `https://`, or `http://` to a loopback host only; no redirects; `localhost` pinned; an optional `ca_pem_path` per entry. One rule is of this client alone: it takes no environment proxy for a loopback host, because the request carries the client secret. A tenant's broker goes through the tenant's egress rule, when the tenant loads and at each connection, and its secret can only come from a file in the tenant's directory ([ADR-0039](0039-multi-tenancy-and-console-sso.md)). The statement of a tenant is signed with the tenant's own key and has the tenant's issuer.
 
 ### 4. When the token is fetched
 
@@ -171,6 +171,16 @@ An allowed call whose token cannot be had was still decided and recorded as allo
 
 **Kept in memory only.** A token is kept until 30 seconds before it expires, or for half its life when it lives less than 60 seconds, and at most `max_cache_seconds` (default 300) whatever the broker says. With no `expires_in` it is kept for 60 seconds at most. The key of an entry is all of: tenant, upstream, issuer, user key, and the list of agents in `act`. The token is tied to the upstream's URL, as ADR-0030's credential is. The memory holds at most 10,000 tokens to send, or 64 MiB of them, for each tenant, and drops the ones nearest to expiry first; a dropped one costs one more request to the broker. Nothing is written to the store, so there is no migration, and a restart or a takeover starts empty.
 
+**A tenants reload.** Each tenant has a memory of its own, with its own places and pauses, and the memory outlives the tenant's state, which a reload builds again. What a token was fetched with is compared as a whole: the upstream's URL and credential entry, the broker's entry, the bytes of the client secret and of the CA file, and the provider's `user_key_claim`.
+
+- When all of it is the same, the tokens go on being sent.
+- When any of it changed, no token of that upstream from before is sent by a call that comes after the reload. The rests end, and the next call asks the broker. The other upstreams keep theirs. A broker that changed starts without a pause.
+- One exception, for the requests attenuo sends on its own (above): the answer to a request of the upstream, or the end of a session, that was open at the reload still goes with the token of that session, to the same URL. The upstream has that token already. The streams of the old state end at the next look, `[proxy] stream_recheck_seconds` (2 by default) after the reload.
+- A request to the broker that still waits when the change comes, for a place or for the signature of its statement, is not sent. The settings and the pause are looked at right before the connection to the broker is begun. A request whose connection has begun still goes out, for up to 5 seconds, with the settings from before.
+- A request to the broker that began before the change is not joined by a later call. Its token is not sent, and the calls that waited for it get `503`. The token is only searched for (section 6).
+- When the tenant is disabled or removed, both lists are emptied, and what arrives later is dropped. A tenant that is served again starts empty.
+- A reload that is refused changes nothing.
+
 **How long after the company blocks a user at the broker does attenuo stop?** For new requests, at most `max_cache_seconds`, even with no change in attenuo. A `GET` listen stream is closed when the token it was opened with expires (after an hour, if the broker gave no `expires_in`), and the client opens it again with a new token. It ends as it does when an upstream closes it: no error event, because the agent's attenuo token is fine, and no `stream.end` record. The metric for ended streams gets a new cause. The answer to a call that is already running is not cut. Revoking the run or the user in attenuo stops the next call at once and ends open streams, as today.
 
 **Load on the broker.** These limits hold for an agent in a loop too:
@@ -183,6 +193,8 @@ An allowed call whose token cannot be had was still decided and recorded as allo
   - **No answer within the 10 seconds a sent request has.** The pause starts only when requests of two different users got no answer since the broker last answered one. A request that was sent before that last answer does not count. So a broker that hangs for one user does not stop the others, also when nobody else calls. Until the broker answers again, each further time-out pauses it.
   - **A connection that the broker closes after the request was sent and before a status line.** No pause. The request may be what the broker closed it for, so it counts for the key that asked, as an answer does, and the agent gets the `503` of section 5. It is not an answer: it does not end the count of users above.
 - At most 64 fetches at once per broker, and at most 4 of them for one user, so one user's agents cannot take all the places. One more waits up to 5 seconds for a place, and then gets `503`. That wait is not a failure of the broker and starts no pause.
+- At most 128 upstreams with `kind = "user_exchange"` in one file. Each has metric series of its own, and a tenant's file is written by the tenant.
+- At most 32 brokers in one file, and at most 16 statements signed at once for one tenant, whatever the number of its brokers. A signature by an external signer holds a thread that all tenants share. One more waits up to 5 seconds, and is then answered as when the signer is not there (section 5).
 
 ### 5. When it fails
 
@@ -202,7 +214,17 @@ The broker's `error_description` is not shown to the agent. It goes to the log, 
 
 ADR-0030 searches every answer of an upstream for the one secret it was sent. Here the secret changes. An answer to one `POST` can come in the body of a later one or on the listen stream, and a token that attenuo no longer uses can still be valid for an hour.
 
-So there are two lists. One holds the tokens to send (section 4). The other holds the tokens to **search for**: every token attenuo got for this tenant, user and upstream, through any of the user's agents, until the token itself expires (an hour, if the broker did not say). A token leaves the first list early, after `max_cache_seconds` or a `401`, and stays in the second. Every answer of the upstream to this user is searched for all of them, in headers, bodies and each event of a stream, with the list as it is at that moment.
+So there are two lists. One holds the tokens to send (section 4). The other holds the tokens to **search for**: every token attenuo got for this tenant, user and upstream, through any of the user's agents, until the token itself expires (an hour, if the broker did not say). A token leaves the first list early, after `max_cache_seconds`, a `401` or a change in a tenants reload, and stays in the second. Every answer of the upstream to this user is searched for all of them, in headers, bodies and each event of a stream, with the list as it is at that moment.
+
+**What ends the search.** The second list goes by the upstream's name, the user's issuer and the user key, and not by the upstream's URL. So a changed URL does not end the search, but these changes do:
+
+- The tenant is disabled or removed: the lists are gone.
+- The broker's `idp` is another one, or the upstream has a broker with another `idp`: the same person has another issuer.
+- The provider's `user_key_claim` is another one: the user has another key.
+- The upstream has another `name`, also when its URL is the same.
+- The upstream's credential has another `kind`: no source of users' tokens is asked for it.
+
+The last four end the search for as long as they hold. When one is taken back, the search goes on for the tokens that have not expired. After any of the five the old tokens should be ended at the broker.
 
 The token a request carried, and every token still in the first list, are always searched for. The second list has a limit only for older ones: 64 per user and upstream, and 50,000 tokens or 64 MiB in all for each tenant. When one is reached the oldest of them goes, is no longer searched for, and a warning says so, at most once a minute. An answer is searched for all tokens in one pass, however many there are. (A list of up to four is searched for one after the other, which is as quick. A list of tokens that end with one short text over and over, as no signed or random token does, may be searched for that way too, which takes longer.) After a restart or a takeover both lists are empty, so an answer is no longer searched for the tokens from before. The limits ADR-0030 states stay too: a copy in another encoding passes.
 
@@ -210,7 +232,7 @@ An upstream that gives one user's token to another user is not caught. It is the
 
 ### 7. The audit record
 
-An allowed call to such an upstream has `"upstream_credential": "user_exchange"` (later `"user_connection"`). The member exists since ADR-0030 and holds a string, so no record changes its form and older readers still verify. The record already names the user's `sub` and the agents. It does not name the user key: with `user_key_claim = "oid"`, matching a record to the upstream's own log takes a look at the identity provider. It says nothing about the token itself, and it does not show that a token could not be had. That is in the log and in a new counter, `upstream_user_tokens_total`, labelled by upstream and by a fixed list of outcomes, never by user.
+An allowed call to such an upstream has `"upstream_credential": "user_exchange"` (later `"user_connection"`). The member exists since ADR-0030 and holds a string, so no record changes its form and older readers still verify. The record already names the user's `sub` and the agents. It does not name the user key: with `user_key_claim = "oid"`, matching a record to the upstream's own log takes a look at the identity provider. It says nothing about the token itself, and it does not show that a token could not be had. That is in the log and in a new counter, `upstream_user_tokens_total`, labelled by upstream and by a fixed list of outcomes, never by user. The series of a tenant other than the default have a `tenant` label too.
 
 ### 8. The second step: the user signs in once
 

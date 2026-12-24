@@ -226,7 +226,7 @@ const LOGGED_LEASES: usize = 100;
 /// # Errors
 ///
 /// Of the first read, with nothing changed; of anything after it, though earlier passes stand:
-/// what they revoked is then logged, and the error is [`AuditError::RevokedInPart`].
+/// what they revoked is then logged, and named in the error ([`AuditError::RevokedInPart`]).
 pub(crate) fn revoke_until_stable(
     selector: &LeaseSelector,
     values: impl FnOnce() -> Result<TenantValues, AuditError>,
@@ -266,16 +266,16 @@ pub(crate) fn revoke_until_stable(
     if out.revoked.is_empty() {
         return Err(e);
     }
-    // The caller gets the error only, so no answer or record of its own names them.
+    // The caller answers with the error, which names them for its record; here for the operator.
     let named: Vec<&str> = out.revoked.iter().map(|l| l.0.as_str()).collect();
     tracing::error!(
         error = %e,
         revoked = named.len(),
         leases = ?&named[..named.len().min(LOGGED_LEASES)],
         "a revocation by user did not finish: these leases are revoked, others of the user \
-         may be active, and the audit log may have no record of it; revoke again"
+         may be active; revoke again"
     );
-    Err(e.after_a_revocation())
+    Err(e.after_a_revocation(Vec::new(), out.revoked))
 }
 
 /// A revocation by user a change unit made and did not commit yet: the keys are read again

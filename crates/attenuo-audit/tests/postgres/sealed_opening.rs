@@ -1,13 +1,17 @@
 //! The Postgres store's signer, and its prune, open the sealed entries a checkpoint would cover
 //! (ADR-0040 section 2): the checks every store passes (`common/opening.rs`,
-//! `common/pruning.rs`).
+//! `common/pruning.rs`). So are its archives (`common/archives.rs`).
 
 use std::sync::Arc;
 
-use attenuo_audit::{AuditChainsIn, AuditError, AuditLog, AuditSink, KeyRowsIn, PostgresAudit};
+use attenuo_audit::{AuditError, KeyRowsIn, PostgresAudit};
 use attenuo_token::Issuer;
 
-use crate::audit::{issuer, log, signed};
+use crate::audit::{issuer, log, signed, sql};
+use crate::common::archives::{
+    a_copy_of_an_archived_record_is_found, a_lowered_reader_version_writes_no_archive,
+    an_archive_has_the_format_of_its_rows,
+};
 use crate::common::opening::{
     a_checkpoint_waits_for_the_keys, a_foreign_entry_latches_the_signer,
     a_sealed_chain_grows_past_its_bound, a_signer_waits_for_its_sealing,
@@ -20,8 +24,7 @@ use crate::common::pruning::{
     a_sealed_chain_is_pruned_under_load, a_signer_goes_on_after_the_prune_of_another_handle,
     prunes_on_a_chain_with_no_signer,
 };
-use crate::common::sealed::{acme, encrypted, sealing_of, Sealed, PLAIN};
-use crate::common::{record, t0};
+use crate::common::sealed::{encrypted, sealing_of, Sealed};
 
 use crate::sealed_writer::raise_gate;
 use crate::tenant_chain::ready;
@@ -94,14 +97,69 @@ fn a_sealed_chain_is_pruned_and_goes_on() {
 fn a_prune_below_the_records_of_the_keys_copies_nothing() {
     let test = "a_prune_below_the_records_of_the_keys_copies_nothing";
     check(test, 0, |schema, issuer, s| {
-        let clear = signed(schema, issuer, 0);
-        for i in 0..4 {
-            clear.append(record(i)).unwrap();
-            clear.chain_append(&acme(), record(i), PLAIN).unwrap();
-        }
-        clear.checkpoint_signed(t0()).unwrap();
-        clear.chain_checkpoint_signed(&acme(), t0()).unwrap();
+        a_clear_start(s, schema, issuer);
         a_prune_below_the_keys_copies_nothing(s);
+    });
+}
+
+/// Four clear entries of each encrypted chain, the last one signed, by a handle with no keys.
+fn a_clear_start(
+    s: &Sealed<PostgresAudit>,
+    schema: &Schema,
+    issuer: &Issuer,
+) -> Sealed<PostgresAudit> {
+    let clear = Sealed {
+        log: Arc::new(signed(schema, issuer, 0)),
+        sealing: s.sealing.clone(),
+    };
+    for t in encrypted() {
+        clear.append_all(&t, 0..4);
+        clear.checkpoint(&t).unwrap();
+    }
+    clear
+}
+
+#[test]
+fn an_archive_has_the_format_of_its_rows_and_is_made_again_the_same() {
+    let test = "an_archive_has_the_format_of_its_rows_and_is_made_again_the_same";
+    check(test, 0, |schema, issuer, s| {
+        let clear = a_clear_start(s, schema, issuer);
+        an_archive_has_the_format_of_its_rows(s, &clear, issuer);
+    });
+}
+
+#[test]
+fn a_copy_of_an_archived_record_is_found_with_the_archive() {
+    let test = "a_copy_of_an_archived_record_is_found_with_the_archive";
+    check(test, 0, |schema, issuer, s| {
+        a_copy_of_an_archived_record_is_found(s, issuer, |text| {
+            // A row at the end of a chain comes with the chain's head.
+            let head = match text.contains("INSERT INTO tenant_audit") {
+                true => {
+                    "; UPDATE tenant_audit_heads h SET (seq, entry_hash) = (SELECT seq, \
+                     entry_hash FROM tenant_audit WHERE tenant = h.tenant \
+                     ORDER BY seq DESC LIMIT 1) WHERE tenant = 'acme'"
+                }
+                false if text.contains("INSERT INTO audit") => {
+                    "; UPDATE audit_head SET (seq, entry_hash) = (SELECT seq, entry_hash \
+                     FROM audit ORDER BY seq DESC LIMIT 1)"
+                }
+                false => "",
+            };
+            sql(schema, &format!("{text}{head}")).unwrap();
+        });
+    });
+}
+
+#[test]
+fn no_archive_is_written_with_a_lowered_reader_version() {
+    let test = "no_archive_is_written_with_a_lowered_reader_version";
+    check(test, 0, |schema, _, s| {
+        a_lowered_reader_version_writes_no_archive(s, || {
+            let lowered = "ALTER TABLE audit_meta DISABLE TRIGGER USER; \
+                 UPDATE audit_meta SET value = '2' WHERE key = 'min_reader_version'";
+            sql(schema, lowered).unwrap();
+        });
     });
 }
 

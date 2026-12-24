@@ -3,11 +3,10 @@
 //! attenuo signs (ADR-0046 sections 1 to 3).
 //!
 //! **Experimental.** The entries, the credential kind and `[[idps]] user_key_claim` are parsed
-//! and checked here, and a server that has one logs a warning at start. A tenant whose file has
-//! one does not load ([`Config::refuse_user_credentials_with_tenancy`]). The checks run first,
-//! so that a mistake is named as such. Without them nothing changes, and none of them is
-//! serialized when absent, so the section digests are as before. The exchange itself is in
-//! [`crate::user_exchange`].
+//! and checked here, for the server's own file and for that of each tenant
+//! ([`Config::check_token_brokers_of`]), and a server that has one logs a warning. Without them
+//! nothing changes, and none of them is serialized when absent, so the section digests are as
+//! before. The exchange itself is in [`crate::user_exchange`].
 //!
 //! **Two spellings of one URL.** A rule that says two values must differ, or must not lead to
 //! the same place, compares their [`normal_form`]. A rule that says a value must be a known one
@@ -37,6 +36,11 @@ pub const MAX_CACHE_SECONDS_RANGE: (u64, u64) = (30, 3_600);
 /// The longest `client_id`, `assertion_audience`, `scope`, `resource`, `audience` or
 /// `subject_token_type`, in bytes.
 const MAX_VALUE_BYTES: usize = 2_048;
+/// Most `[[token_brokers]]` entries of one file: each has its own places for requests.
+const MAX_BROKERS: usize = 32;
+/// Most upstreams with `kind = "user_exchange"` in one file: each has metric series of its own,
+/// and a tenant's file is written by the tenant.
+const MAX_USER_EXCHANGE_UPSTREAMS: usize = 128;
 
 /// The OAuth grant a broker takes the statement in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -443,6 +447,12 @@ impl Config {
                 );
             }
         }
+        if self.token_brokers.len() > MAX_BROKERS {
+            anyhow::bail!(
+                "[[token_brokers]]: there are {} entries, and the most is {MAX_BROKERS}",
+                self.token_brokers.len()
+            );
+        }
         let own = OwnNames::of(self, tenant)?;
         let mut names = BTreeSet::new();
         for (i, b) in self.token_brokers.iter().enumerate() {
@@ -458,7 +468,7 @@ impl Config {
             self.check_broker(b, &own)?;
         }
         check_one_idp_per_broker(&self.token_brokers)?;
-        self.check_user_exchange_upstreams()?;
+        self.check_user_exchange_upstreams(tenant)?;
         // Last, because they read files.
         let secrets: anyhow::Result<_> =
             self.token_brokers.iter().map(check_broker_files).collect();
@@ -549,7 +559,15 @@ impl Config {
     }
 
     /// The rules of the upstreams with a user credential that need the brokers.
-    fn check_user_exchange_upstreams(&self) -> anyhow::Result<()> {
+    fn check_user_exchange_upstreams(&self, tenant: Option<&TenantId>) -> anyhow::Result<()> {
+        let of_this_kind = self.upstreams.iter().filter(|u| u.takes_user_credentials());
+        let count = of_this_kind.count();
+        if count > MAX_USER_EXCHANGE_UPSTREAMS {
+            anyhow::bail!(
+                "[[upstreams]]: {count} entries have a credential of kind = \"user_exchange\", \
+                 and the most is {MAX_USER_EXCHANGE_UPSTREAMS}"
+            );
+        }
         let mut used = BTreeSet::new();
         // The upstream of each target, by token endpoint, audience, resource and scopes.
         let mut targets = BTreeMap::new();
@@ -601,7 +619,11 @@ impl Config {
         }
         for b in self.token_brokers.iter() {
             if !used.contains(b.name.as_str()) {
-                tracing::warn!(broker = %b.name, "[[token_brokers]]: no upstream uses this entry");
+                tracing::warn!(
+                    tenant = tenant.map(TenantId::as_str),
+                    broker = %b.name,
+                    "[[token_brokers]]: no upstream uses this entry"
+                );
             }
         }
         Ok(())
@@ -632,24 +654,6 @@ impl Config {
                 "calling an upstream with the user's own token is experimental: it may change \
                  in any release (ADR-0046)"
             );
-        }
-    }
-
-    /// The refusal of the whole feature in a tenant's file, and in the server's own file with
-    /// `[tenancy]` on. Call after every check.
-    ///
-    /// # Errors
-    ///
-    /// When there is a `[[token_brokers]]` entry, an upstream with `kind = "user_exchange"`,
-    /// or an `[[idps]] user_key_claim`.
-    pub(crate) fn refuse_user_credentials_with_tenancy(&self) -> anyhow::Result<()> {
-        match self.user_credential_setting() {
-            None => Ok(()),
-            Some(setting) => anyhow::bail!(
-                "{setting} is not available yet with tenants: calling an upstream with the \
-                 user's own token works only on a server without [tenancy], and not in a \
-                 tenant's file (ADR-0046). Remove it"
-            ),
         }
     }
 }

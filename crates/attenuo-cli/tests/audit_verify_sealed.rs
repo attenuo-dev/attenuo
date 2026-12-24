@@ -75,6 +75,103 @@ fn a_clear_entry_after_a_sealed_one_fails() {
     assert_eq!((&v["ok"], &v["first_bad_seq"]), (&false.into(), &12.into()));
 }
 
+/// A sealed record that is in one file twice fails at the second entry, and the answer says why
+/// in text; the report of `--json` has the seq.
+#[test]
+fn a_sealed_record_twice_in_one_file_fails() {
+    let out = verify(&["sealed-twice.jsonl"], &[]);
+    let stdout = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{stdout}");
+    let why = stdout
+        .lines()
+        .find(|l| l.starts_with("why: "))
+        .unwrap_or_else(|| panic!("no reason in {stdout}"));
+    assert!(
+        why.starts_with("why: the record id ") && why.ends_with(" and seq 12 of the file"),
+        "{why}"
+    );
+
+    let out = verify(&["sealed-twice.jsonl"], &["--json"]);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    let v: Value = serde_json::from_str(&text(&out)).unwrap();
+    assert_eq!((&v["ok"], &v["first_bad_seq"]), (&false.into(), &12.into()));
+
+    let out = verify(&["clear-id-twice.jsonl"], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+
+    // An entry before it is the first break here, so the id is not why.
+    let whole = std::fs::read_to_string(golden("sealed-twice.jsonl")).unwrap();
+    let mut entry: Value = serde_json::from_str(whole.lines().nth(3).unwrap()).unwrap();
+    entry["entry_hash"] = "00".repeat(32).into();
+    let entry = entry.to_string();
+    let lines: Vec<&str> = whole
+        .lines()
+        .enumerate()
+        .map(|(i, l)| if i == 3 { &*entry } else { l })
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("broken.jsonl");
+    std::fs::write(&path, lines.join("\n")).unwrap();
+    let out = verify(&[path.to_str().unwrap()], &[]);
+    let stdout = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{stdout}");
+    assert!(!stdout.contains("why: "), "{stdout}");
+    assert!(stdout.contains("\nalso: the record id "), "{stdout}");
+}
+
+/// A copy of an archived sealed record in the log after the prune is found by the archive and
+/// the log together. The log's own file holds the id once.
+#[test]
+fn a_copy_of_an_archived_record_fails_the_files_together() {
+    let live = "sealed-pruned-with-a-copy.jsonl";
+    let out = verify(&[live], &["--allow-unsigned-tail"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+
+    let both = ["sealed-archive.jsonl", live];
+    let out = verify(&both, &["--allow-unsigned-tail"]);
+    let stdout = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{stdout}");
+    let line = stdout
+        .lines()
+        .find(|l| l.starts_with("files do NOT link: "))
+        .unwrap_or_else(|| panic!("no such line in {stdout}"));
+    assert!(
+        line.contains("the record id ") && line.ends_with(" and seq 12 of the later one"),
+        "{line}"
+    );
+
+    let out = verify(&both, &["--allow-unsigned-tail", "--json"]);
+    let v: Value = serde_json::from_str(&text(&out)).unwrap();
+    assert_eq!(v["ok"], false);
+    let links = v["links"].as_array().unwrap();
+    assert_eq!(links.len(), 1, "{links:?}");
+    for (side, file) in [("earlier", both[0]), ("later", both[1])] {
+        assert!(
+            links[0][side].as_str().unwrap().ends_with(file),
+            "{links:?}"
+        );
+    }
+}
+
+/// A sealed entry in a file of the format of clear logs is refused, with the seq and the format
+/// it needs.
+#[test]
+fn a_sealed_entry_in_a_file_of_version_2_is_refused() {
+    let log = std::fs::read_to_string(golden("sealed.jsonl")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("export.jsonl");
+    let old = log.replacen("attenuo-audit-export-v4", "attenuo-audit-export-v2", 1);
+    assert_ne!(old, log);
+    std::fs::write(&path, old).unwrap();
+    let out = verify(&[path.to_str().unwrap()], &[]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(
+        said.contains("the entry at seq 5 is sealed") && said.contains("attenuo-audit-export-v4"),
+        "{said}"
+    );
+}
+
 /// A list written as the text of it, in the member `serde_json` keeps for unparsed JSON, is not
 /// read as that list: the file is refused.
 #[test]

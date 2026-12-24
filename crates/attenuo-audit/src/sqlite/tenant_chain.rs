@@ -867,10 +867,10 @@ pub(super) fn tenant_heads(
     Ok(out)
 }
 
-/// Every tenant's chain with its head seq and the seq of its newest checkpoint (never below
-/// [`signed_floor`]), in tenant order: what the signer reads to find the chains that owe a
-/// checkpoint. A chain whose name
-/// is not a tenant name this version accepts is left out.
+/// Every tenant's chain and the platform chain, each with its head seq and the seq of its
+/// newest checkpoint (never below [`signed_floor`]), by name: what the signer reads to find the
+/// chains that owe a checkpoint. A name no chain is kept under
+/// ([`stored_chain_tenant`](crate::chains::stored_chain_tenant)) is left out.
 pub(super) fn chain_tails(conn: &Connection) -> Result<Vec<(TenantId, u64, u64)>, AuditError> {
     let mut stmt = conn.prepare_cached(
         "SELECT m.tenant, \
@@ -890,7 +890,8 @@ pub(super) fn chain_tails(conn: &Connection) -> Result<Vec<(TenantId, u64, u64)>
     let mut out = Vec::new();
     for row in rows {
         let (tenant, head, last) = row?;
-        if let Ok(t) = TenantId::parse(&tenant) {
+        // The platform chain too: left out, nothing would sign its head as it moves.
+        if let Ok(t) = crate::chains::stored_chain_tenant(&tenant) {
             out.push((
                 t,
                 u64::try_from(head).unwrap_or(0),
@@ -1639,6 +1640,21 @@ impl AuditChainsIn for SqliteAudit {
         entry: &AuditEntry,
     ) -> Result<DecisionRecord, AuditError> {
         self.inner.sealing.open(&tenant_chain(tenant)?, entry)
+    }
+
+    fn chain_holds_sealed(
+        &self,
+        tenant: &TenantId,
+        from: u64,
+        through: u64,
+    ) -> Result<bool, AuditError> {
+        let chain = tenant_chain(tenant)?;
+        chain_engine::holds_sealed(through, |through| {
+            let conn = self.read_conn()?;
+            let mut tx = TenantTx::new(&conn, &chain)
+                .ok_or_else(|| AuditError::ChainNotServed("not a tenant chain".into()))?;
+            chain_engine::look_for_sealed(&mut tx, from, through)
+        })
     }
 
     /// Through `tenant_audit_record_id_idx (tenant, record id)`.
