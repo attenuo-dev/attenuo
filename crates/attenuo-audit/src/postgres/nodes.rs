@@ -394,11 +394,13 @@ pub(super) struct Drops {
     pub(super) at: BTreeMap<String, i64>,
     /// The keys that signed those rows, for each key.
     pub(super) signed_by: BTreeMap<String, BTreeSet<String>>,
+    /// The read was full: there may be rows it lacks, so it says nothing of any key.
+    pub(super) full: bool,
 }
 
 /// When each key that the keys of the default chain dropped was dropped, by the stored
-/// ceilings of that chain. `keys` are the ones trusted for every row; a key they hold has no
-/// time.
+/// ceilings of that chain. `keys` are the ones trusted for every row; a key that `listed` names
+/// has no time.
 ///
 /// A row counts when one of `keys` signed it, or a dropped key with a row that counts. The
 /// second kind is needed for the time: a keys reload that drops the signer of a row stores the
@@ -407,12 +409,16 @@ pub(super) struct Drops {
 /// only make a time earlier, so fewer deliveries count, never more.
 ///
 /// A read of [`CEILING_ROWS_MAX`] rows may lack the earliest one of a key, so it gives no time
-/// of any key.
+/// of any key ([`Drops::full`]).
 ///
 /// # Errors
 ///
 /// A store fault.
-pub(super) fn drops(tx: &mut Tx<'_>, keys: &CheckpointKeys) -> Result<Drops, AuditError> {
+pub(super) fn drops(
+    tx: &mut Tx<'_>,
+    keys: &CheckpointKeys,
+    listed: impl Fn(&str) -> bool,
+) -> Result<Drops, AuditError> {
     let rows = tx.query(
         concat!(
             "SELECT ",
@@ -425,13 +431,14 @@ pub(super) fn drops(tx: &mut Tx<'_>, keys: &CheckpointKeys) -> Result<Drops, Aud
     let mut out = Drops::default();
     if i64::try_from(rows.len()).is_ok_and(|n| n >= CEILING_ROWS_MAX) {
         full_read(&rows, None);
+        out.full = true;
         return Ok(out);
     }
     let mut left = rows
         .iter()
         .map(|r| Ok((ceiling_of(r)?, get::<i64>(r, 7)?)))
         .collect::<Result<Vec<_>, AuditError>>()?;
-    left.retain(|(c, _)| !keys.contains(&c.kid));
+    left.retain(|(c, _)| !listed(&c.kid));
     let mut signers: BTreeMap<String, Vec<u8>> = keys
         .entries()
         .map(|(kid, key)| (kid.to_owned(), key.to_vec()))

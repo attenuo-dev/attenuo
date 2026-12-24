@@ -1983,6 +1983,10 @@ impl AuditLog for PostgresAudit {
         )?;
         let trust = &self.inner.trust;
         let now = trust.state();
+        let mut plan = crate::CheckpointTrust::default();
+        for (kid, key) in keys.entries() {
+            plan.keys.insert(kid.to_owned(), key.to_vec());
+        }
         // The keys that signed a row the log holds, with the highest seq each signed: a key
         // the file no longer lists keeps that seq as its ceiling. When they cannot be read,
         // nothing is planned (the reload fails).
@@ -1990,13 +1994,11 @@ impl AuditLog for PostgresAudit {
         let (retained, stored, drops) = self.inner.store.snapshot(|tx| {
             let floor = self.inner.floor(tx)?;
             let retained = super::trust::named_kids(tx, trust, floor)?.0;
-            let drops = super::nodes::drops(tx, &now.own_uncapped_keys())?;
+            let drops = super::nodes::drops(tx, &now.own_uncapped_keys(), |kid| {
+                plan.keys.contains_key(kid)
+            })?;
             Ok((retained, super::nodes::verified_ceilings(tx, keys)?, drops))
         })?;
-        let mut plan = crate::CheckpointTrust::default();
-        for (kid, key) in keys.entries() {
-            plan.keys.insert(kid.to_owned(), key.to_vec());
-        }
         let left_out: BTreeSet<&str> = now
             .keys
             .keys()
@@ -2021,7 +2023,11 @@ impl AuditLog for PostgresAudit {
             );
         }
         // So does a key that signed a ceiling of one that is kept: that row says when the other
-        // key was dropped, and it counts only while its signer is known (`nodes::drops`).
+        // key was dropped, and it counts only while its signer is known (`nodes::drops`). When
+        // the ceilings could not all be read, any key may be such a signer.
+        if drops.full {
+            kept.extend(left_out.iter().map(|kid| (*kid).to_owned()));
+        }
         let mut next: Vec<String> = kept.iter().cloned().collect();
         while let Some(kid) = next.pop() {
             for signer in drops.signed_by.get(&kid).into_iter().flatten() {

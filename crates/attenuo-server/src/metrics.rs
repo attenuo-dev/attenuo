@@ -2584,8 +2584,9 @@ impl Metrics {
             "cluster_deliveries_unknown_total",
             "Reads of the deliveries the checkpoint sink made of a chain that found rows and \
              none that counts (Postgres): the keys file lists none of the keys that signed \
-             them, or they were inserted outside attenuo. No delivery of the chain is known \
-             then. The log names the chain and the keys. Always 0 on SQLite.",
+             them, they were recorded after their key was dropped, or they were inserted \
+             outside attenuo. No delivery of the chain is known then. The log names the chain \
+             and the keys. Always 0 on SQLite.",
             "counter",
         );
         let n = counters

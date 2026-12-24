@@ -3236,6 +3236,20 @@ fn a_delivery_above_the_head_by_a_dropped_key_is_still_a_rollback() {
                     assert_eq!(out, Ok(Some(4)), "{after:?}: {name}");
                 }
             }
+            // So does the judgement of a tenant that is about to get its keys, on a node that
+            // started after the drop.
+            if name == "acme" {
+                let sink = Sink {
+                    holds: db.heads.clone(),
+                    ..Sink::default()
+                };
+                let node = db.node(&db.new, &Fence::new());
+                let facts = SharedFacts::default();
+                let check = FullCheck::new(node, Some(Box::new(sink)), true, facts, vec![]);
+                let out = check.judge_tenant(&t(name), &uncapped(&db.bed.keys[name]));
+                let found = matches!(out, Err(RollbackVerdict::Rollback(_)));
+                assert_eq!(found, before, "{out:?}");
+            }
         }
     }
 }

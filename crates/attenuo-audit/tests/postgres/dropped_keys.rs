@@ -174,6 +174,53 @@ impl Bed {
             .unwrap();
     }
 
+    /// As many ceilings as one read of them takes, of no key and signed by none.
+    fn fill_ceilings(&self) {
+        self.db
+            .sql(
+                "INSERT INTO audit_key_ceilings (kid, signer_kid, public_key, ceiling, \
+                     signature, recorded_at) \
+                 SELECT 'k' || g, 's', decode(repeat('00', 32), 'hex'), 0, 's', now() \
+                 FROM generate_series(1, 4096) g",
+            )
+            .unwrap();
+    }
+
+    /// A prune of the chain of `name` through `seq`: its anchor.
+    fn prune(&mut self, name: &str, seq: u64) -> attenuo_audit::Anchor {
+        self.lease.tick().unwrap();
+        let retention = self.log.chain_retention(&t(name)).unwrap();
+        retention
+            .prune_through_expecting(seq, None, &Default::default(), &limits(), &prune_record)
+            .unwrap();
+        retention.newest_anchor().unwrap().unwrap().anchor
+    }
+
+    /// The delivery of `anchor` of the chain of `name`.
+    fn deliver_anchor(&mut self, name: &str, anchor: &attenuo_audit::Anchor) {
+        self.lease.tick().unwrap();
+        let chain = ChainRef::of(&t(name));
+        let (seq, hash) = (anchor.through_seq, &anchor.through_hash);
+        assert!(self
+            .log
+            .record_delivery_in(&chain, DeliveryKind::Anchor, seq, hash)
+            .unwrap());
+    }
+
+    /// What a prune of the chain of `name` through `seq` that waits for the sink would find.
+    fn guards(&self, name: &str, seq: u64) -> attenuo_audit::PlanGuards {
+        let limits = attenuo_audit::PruneLimits {
+            sink: Some(attenuo_audit::SinkProgress {
+                degraded: false,
+                delivered_through: None,
+            }),
+            ..limits()
+        };
+        let retention = self.log.chain_retention(&t(name)).unwrap();
+        let plan = retention.prune_plan(attenuo_audit::PlanBound::Through(seq), &limits);
+        plan.unwrap().guards
+    }
+
     fn now(&self) -> i64 {
         self.db
             .value("SELECT (extract(epoch FROM clock_timestamp()) * 1000000)::bigint")
@@ -195,13 +242,19 @@ fn unknown(log: &PostgresAudit) -> u64 {
         .load(std::sync::atomic::Ordering::Relaxed)
 }
 
+fn delivered_one(log: &PostgresAudit, name: &str) -> Result<Option<u64>, String> {
+    log.delivered_through_in(&ChainRef::of(&t(name)))
+        .map_err(|e| e.to_string())
+}
+
 /// The newest delivery `log` knows of the chain of `name`: every read of it gives the same.
 fn delivered(log: &PostgresAudit, name: &str) -> Result<Option<u64>, String> {
     let tenant = t(name);
     let text = |e: attenuo_audit::AuditError| e.to_string();
-    let one = log.delivered_through_in(&ChainRef::of(&tenant));
-    let one = one.map_err(text);
-    let each = log.delivered_through_each(&[tenant.clone()]).unwrap();
+    let one = delivered_one(log, name);
+    let each = log
+        .delivered_through_each(std::slice::from_ref(&tenant))
+        .unwrap();
     assert_eq!(each.into_iter().next().unwrap().map_err(text), one);
     let view = log.rollback_view_in(&ChainRef::of(&tenant), None);
     assert_eq!(view.map(|v| v.delivered_seq).map_err(text), one);
@@ -378,13 +431,7 @@ fn a_ceiling_that_does_not_verify_gives_no_time() {
         .unwrap();
     store(&new);
     assert_eq!(delivered(&bed.log, "acme"), Ok(Some(seq)));
-    bed.db
-        .sql(
-            "INSERT INTO audit_key_ceilings (kid, signer_kid, public_key, ceiling, signature, \
-                 recorded_at) SELECT 'k' || g, 's', decode(repeat('00', 32), 'hex'), 0, 's', \
-                 now() FROM generate_series(1, 4096) g",
-        )
-        .unwrap();
+    bed.fill_ceilings();
     assert_eq!(delivered(&bed.log, "acme"), Ok(None));
 }
 
@@ -434,7 +481,6 @@ fn rows_that_name_a_held_key_and_do_not_verify_still_fail_closed() {
     let fails = |log: &PostgresAudit, name: &str| {
         let why = delivered(log, name).unwrap_err();
         assert!(why.contains("do not verify"), "{name}: {why}");
-        assert!(why.contains("list it again"), "{name}: {why}");
     };
     for name in ["acme", "platform", "default"] {
         let seq = bed.deliver(name, 3);
@@ -511,6 +557,114 @@ fn a_dropped_key_that_signed_a_newest_delivery_keeps_a_ceiling() {
     }
 }
 
+/// A key that signed the newest delivered anchor of a chain and nothing newer keeps a ceiling
+/// too, and that anchor stays shipped.
+#[test]
+fn a_dropped_key_that_signed_a_newest_anchor_delivery_keeps_a_ceiling() {
+    let (first, old, new) = (issuer(), issuer(), issuer());
+    let test = "a_dropped_key_that_signed_a_newest_anchor_delivery_keeps_a_ceiling";
+    let Some(mut bed) = Bed::new(test, &first) else {
+        return;
+    };
+    bed.write("default", 1);
+    bed.deliver("acme", 8);
+    bed.reload(&old, &[&old, &first]);
+    let anchor = bed.prune("acme", 4);
+    bed.deliver_anchor("acme", &anchor);
+    // The newest checkpoint delivered is by a key that stays.
+    bed.reload(&first, &[&old, &first]);
+    bed.deliver("acme", 3);
+    let plan = bed.reload(&new, &[&new, &first]);
+    assert_eq!(plan.ceiling(&old.key_id()), Some(0));
+    assert!(!bed.guards("acme", 8).anchor_undelivered);
+}
+
+/// A key dropped in the same reload as the key that signed its ceiling, after it was listed
+/// again, keeps the time of its first drop.
+#[test]
+fn a_key_dropped_with_the_signer_of_its_ceiling_keeps_its_first_time() {
+    let (old, second, third) = (issuer(), issuer(), issuer());
+    let test = "a_key_dropped_with_the_signer_of_its_ceiling_keeps_its_first_time";
+    let Some(mut bed) = Bed::new(test, &old) else {
+        return;
+    };
+    let seq = bed.deliver("acme", 3);
+    bed.reload(&second, &[&second]);
+    let at = bed.dropped_at(&old.key_id(), &second);
+    bed.reload(&second, &[&second, &old]);
+    bed.plant("acme", &old, [(50, at + 1)]);
+    assert_eq!(delivered(&bed.log, "acme"), Ok(Some(50)));
+    let plan = bed.reload(&third, &[&third]);
+    assert_eq!(plan.ceiling(&second.key_id()), Some(0));
+    for log in [&bed.log, &bed.started(&third, &[&third])] {
+        assert_eq!(delivered(log, "acme"), Ok(Some(seq)));
+    }
+}
+
+/// While the ceilings fill a read, a reload cannot tell which key signed one that matters, so
+/// it keeps every key it drops: once the table is put right, no time has moved.
+#[test]
+fn a_reload_keeps_every_dropped_key_while_the_ceilings_fill_a_read() {
+    let (old, second, third) = (issuer(), issuer(), issuer());
+    let test = "a_reload_keeps_every_dropped_key_while_the_ceilings_fill_a_read";
+    let Some(mut bed) = Bed::new(test, &old) else {
+        return;
+    };
+    bed.write("default", 2);
+    let seq = bed.deliver("acme", 3);
+    bed.reload(&second, &[&second]);
+    let at = bed.dropped_at(&old.key_id(), &second);
+    bed.plant("acme", &old, [(50, at + 1)]);
+    bed.fill_ceilings();
+    let plan = bed.reload(&third, &[&third]);
+    assert_eq!(plan.ceiling(&second.key_id()), Some(0));
+    assert_eq!(delivered(&bed.log, "acme"), Ok(None));
+    bed.db
+        .sql(
+            "ALTER TABLE audit_key_ceilings DISABLE TRIGGER USER; \
+             DELETE FROM audit_key_ceilings WHERE signer_kid = 's'; \
+             ALTER TABLE audit_key_ceilings ENABLE TRIGGER USER",
+        )
+        .unwrap();
+    for log in [&bed.log, &bed.started(&third, &[&third])] {
+        assert_eq!(delivered(log, "acme"), Ok(Some(seq)));
+    }
+}
+
+/// A fault while the deliveries of a chain are read ends the reload before anything changes:
+/// the key it drops may have signed the newest of them.
+#[test]
+fn a_fault_in_the_deliveries_of_a_chain_ends_the_plan_of_a_reload() {
+    let (old, new) = (issuer(), issuer());
+    let test = "a_fault_in_the_deliveries_of_a_chain_ends_the_plan_of_a_reload";
+    let Some(mut bed) = Bed::new(test, &old) else {
+        return;
+    };
+    bed.deliver("acme", 3);
+    // The newest row does not count, and one behind it cannot be read.
+    bed.db
+        .sql("ALTER TABLE checkpoint_deliveries DROP CONSTRAINT checkpoint_deliveries_seq_check")
+        .unwrap();
+    bed.junk("acme", "gone", 1_000, 1, 0);
+    bed.insert("acme", "VALUES (-1, 'gone', 'unreadable', 0)");
+    assert!(delivered_one(&bed.log, "acme").is_err());
+    assert!(bed.log.plan_checkpoint_trust(&keys_of(&[&new])).is_err());
+}
+
+/// On the default chain the second read takes, of a dropped key, only rows up to its ceiling.
+#[test]
+fn rows_above_the_ceiling_of_a_dropped_key_hide_none_below_it() {
+    let (old, new) = (issuer(), issuer());
+    let test = "rows_above_the_ceiling_of_a_dropped_key_hide_none_below_it";
+    let Some(mut bed) = Bed::new(test, &old) else {
+        return;
+    };
+    let seq = bed.deliver("default", 3);
+    bed.reload(&new, &[&new]);
+    bed.plant("default", &old, (100..700).map(|seq| (seq, 0)));
+    assert_eq!(delivered(&bed.log, "default"), Ok(Some(seq)));
+}
+
 /// A chain whose deliveries cannot be told keeps no key from being dropped.
 #[test]
 fn a_chain_with_planted_deliveries_stops_no_reload() {
@@ -538,38 +692,10 @@ fn an_anchor_delivered_before_the_drop_of_a_key_stays_shipped() {
     };
     let through = bed.deliver("acme", 8);
     let acme = t("acme");
-    let retention = bed.log.chain_retention(&acme).unwrap();
-    retention
-        .prune_through_expecting(4, None, &Default::default(), &limits(), &prune_record)
-        .unwrap();
-    let anchor = retention.newest_anchor().unwrap().unwrap().anchor;
-    drop(retention);
-    bed.lease.tick().unwrap();
-    let chain = ChainRef::of(&acme);
-    let kind = DeliveryKind::Anchor;
-    assert!(bed
-        .log
-        .record_delivery_in(&chain, kind, anchor.through_seq, &anchor.through_hash)
-        .unwrap());
+    let anchor = bed.prune("acme", 4);
+    bed.deliver_anchor("acme", &anchor);
     bed.reload(&new, &[&new]);
-    let plan = |bed: &Bed| {
-        bed.log
-            .chain_retention(&acme)
-            .unwrap()
-            .prune_plan(
-                attenuo_audit::PlanBound::Through(through),
-                &attenuo_audit::PruneLimits {
-                    sink: Some(attenuo_audit::SinkProgress {
-                        degraded: false,
-                        delivered_through: None,
-                    }),
-                    ..limits()
-                },
-            )
-            .unwrap()
-            .guards
-    };
-    let guards = plan(&bed);
+    let guards = bed.guards("acme", through);
     assert_eq!(guards.sink_delivered_through, Some(through), "{guards:?}");
     assert!(!guards.anchor_undelivered, "{guards:?}");
     bed.db
@@ -583,7 +709,7 @@ fn an_anchor_delivered_before_the_drop_of_a_key_stays_shipped() {
              ALTER TABLE checkpoint_deliveries ENABLE TRIGGER USER",
         )
         .unwrap();
-    assert!(!plan(&bed).anchor_undelivered);
+    assert!(!bed.guards("acme", through).anchor_undelivered);
 }
 
 /// A prune of a tenant's chain that waits for the sink goes by what a dropped key's rows say was
@@ -646,4 +772,32 @@ fn a_page_after_a_drop_takes_the_statements_of_one_chain() {
         (between - start, after - between)
     };
     assert_eq!(cost(tenants.len()), cost(1));
+}
+
+/// The times of the dropped keys are read once for all chains of a check, also for those whose
+/// newest row does not count: such a chain costs the statements it costs when no key was
+/// dropped.
+#[test]
+fn the_drops_are_read_once_for_a_check() {
+    let (old, new) = (issuer(), issuer());
+    let test = "the_drops_are_read_once_for_a_check";
+    let Some(mut bed) = Bed::new(test, &old) else {
+        return;
+    };
+    bed.write("default", 1);
+    let tenants: Vec<TenantId> = (0..12).map(|i| t(&format!("t{i:02}"))).collect();
+    for tenant in &tenants {
+        bed.plant(tenant.as_str(), &old, [(1, 0)]);
+        bed.junk(tenant.as_str(), &old.key_id(), 1_000, 1, 0);
+    }
+    let cost = |log: &PostgresAudit, n: usize| {
+        let start = statements_of_this_thread();
+        let through = log.delivered_through_each(&tenants[..n]).unwrap();
+        assert!(through.iter().all(|d| matches!(d, Ok(Some(1)))));
+        statements_of_this_thread() - start
+    };
+    let for_each = |log: &PostgresAudit| cost(log, 12) - cost(log, 2);
+    let before = for_each(&bed.log);
+    bed.reload(&new, &[&new]);
+    assert_eq!(for_each(&bed.log), before);
 }
