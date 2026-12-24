@@ -1461,6 +1461,10 @@ pub const LEADER_ONLY_ROUTES: &[(&str, &str)] = &[
     ("/admin/audit/prune", "prunes the audit log"),
     ("/admin/audit/anchors", "reads the audit log"),
     (
+        "/admin/encryption/keys",
+        "gives out the key rows, with its record",
+    ),
+    (
         "/admin/policies",
         "the policy set the leader enforces; a standby has not loaded its files into force",
     ),
@@ -1689,6 +1693,10 @@ pub const LEADER_ONLY_ROUTES: &[(&str, &str)] = &[
     (
         "/t/{tenant}/admin/audit/export/sinks",
         "as /admin/audit/export/sinks, for the tenant (and a platform admin's access lives on the leader)",
+    ),
+    (
+        "/t/{tenant}/admin/encryption/keys",
+        "as /admin/encryption/keys, for the tenant (and a platform admin's access lives on the leader)",
     ),
     (
         "/t/{tenant}/admin/policies",
@@ -3749,6 +3757,7 @@ mod tests {
         const FIELDS: &[(&str, usize, &str)] = &[
             ("approval_tokens.rs", 1, "approval tokens already signed, each tied to the keys generation and the grant it was signed from: read only after the approval's state was read from the store"),
             ("routes/authzen.rs", 1, "one request's own state"),
+            ("routes/shown_entry.rs", 1, "with tenancy on, how many reads of the audit list of each tenant may ask for keys at once: places taken and given back, which decide no call"),
             ("authz/authorizer.rs", 1, "verified chains, keyed by the keys generation they were verified under: a reload starts a new one"),
             ("authz/pipeline.rs", 4, "the run and user locks, and test hooks"),
             ("authz/quarantine.rs", 12, "holds: they only refuse; one goes only after its request's own store write or record went in, which the stores refuse outside the request's term"),
@@ -3762,7 +3771,7 @@ mod tests {
             ("cluster.rs", 51, "the leadership's own state: its role, counters and gauges (the replication and rollback ones too, the unjudged references, the chains the sink was late for, the audit store's count of the chains with no delivery that counts, the import pins that are not the leader's, the requests that wait at the gate, and whether the digests in force wait to be recorded again), the clock gap, the in-force lock, the digests a tenant keys reload recorded in force ahead of its swap, the keys digests a takeover kept for tenants it could not read, the accepted digests and the last refused override value, the records a takeover holds back and the full rollback check, set once at start (none of them a set in force)"),
             ("dpop.rs", 13, "proof jtis seen (only refuses more), the liveness beat, the restart and takeover fence (only rises, so only refuses more), whether a takeover set it (the refusal text only), and the check of the tenants served, set once at start"),
             ("early_close.rs", 1, "one response's own state"),
-            ("encryption/ring.rs", 29, "one tenant's key ring (ADR-0040): the keys it keeps, the handle each is used under and when the key service last answered for it, their key records and whether they were written, their order of use, the count of forgets, the lock that makes one key at a time (and a test's hold of it), and nine test hooks; keys, not what the node enforces, and nothing builds a ring yet"),
+            ("encryption/ring.rs", 34, "one tenant's key ring (ADR-0040): the keys it keeps, whether the key service refused them, the other rows it refused lately, the handle each is used under and when the key service last answered for it, their key records and whether they were written, their order of use, the count of forgets, the lock that makes one key at a time (and a test's hold of it), and ten test hooks; and, for one page of the audit list, on the one thread that opens it, the calls it has left, why the key service could not be used, and the chain's key records once they are read; keys, not what the node enforces, and no config reaches it yet"),
             ("encryption/sealer.rs", 1, "a tenant's value sealer (ADR-0040): the lock under which one operation at a time writes key records to the chain; it holds nothing, and nothing builds a sealer yet"),
             ("forwarded.rs", 4, "log counters"),
             ("idp/jwks.rs", 1, "the IdP's keys, fetched from it"),

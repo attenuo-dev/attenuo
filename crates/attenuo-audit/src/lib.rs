@@ -43,11 +43,14 @@ pub mod enable_encryption;
 pub mod error;
 pub mod export;
 pub mod fsutil;
+pub mod key_bundle;
+pub mod key_check;
 pub mod key_rows;
 pub mod lease;
 pub mod log;
 pub mod memory;
 pub mod names;
+pub mod open_check;
 mod opened_export;
 mod opening;
 pub mod pending;
@@ -127,8 +130,8 @@ pub use export::{
     verify_export_with, Export, ExportChain, ExportFileReport, ExportHeader, ExportReport,
     LinkProblem, RecordFilter, VerifyOptions, EXPORT_FORMAT, EXPORT_FORMAT_V3, EXPORT_FORMAT_V4,
 };
-pub use opened_export::{OpenedEnd, OpenedHeader, Unopened, OPENED_FORMAT};
-
+pub use key_bundle::{KeyBundle, KeyBundleError, KEY_BUNDLE_FORMAT};
+pub use key_check::{KeyCheck, KeyRefusal};
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub use key_rows::SetValuesSealed;
@@ -157,6 +160,7 @@ pub use names::{
     ConfirmBinding, NameCounts, NameState, TenantName, TENANT_NAMES_MAX, TOOL_TENANT_NAME_REUSED,
     TOOL_TENANT_RETIRED,
 };
+pub use opened_export::{OpenedEnd, OpenedHeader, Unopened, OPENED_FORMAT};
 pub use pending::{
     ChainOptions, ChangeFailed, ChangeUnit, PendingRecords, PendingRecordsIn, Recorded,
     RecordedChanges, RecordedChangesIn, TenantTwoStep, TwoStep,

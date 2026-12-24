@@ -2,7 +2,9 @@
 //! `postgres/deliveries/owed.rs`): the newest checkpoint of its own that verifies, while no
 //! delivery of it is recorded, and its anchors not known as shipped, for many chains at once.
 
-use attenuo_audit::postgres::{statements_of_this_thread, DeliveryKind, CHAINS_PER_READ};
+use attenuo_audit::postgres::{
+    judge_reference, statements_of_this_thread, DeliveryKind, Reference, CHAINS_PER_READ,
+};
 use attenuo_audit::{
     AuditChainsIn, AuditError, AuditLog, AuditRetention, AuditSink, ChainOptions, ChainOwed,
     ChainRef, Checkpoint, CheckpointKeys, CheckpointTrust, LeaderRole, PostgresAudit,
@@ -288,6 +290,108 @@ fn an_imported_sections_checkpoint_is_never_owed() {
         .unwrap();
     let own = read(&log, &[a]).remove(0).checkpoint.unwrap();
     assert_eq!((own.seq, own.tenant.as_deref()), (5, Some("acme")));
+}
+
+/// The first prune of an imported chain waits for the recorded delivery of a checkpoint of the
+/// tenant's own, and not for the source's last anchor, which is never shipped. The second one
+/// waits for the anchor of the first, until its recorded delivery: nothing here marks it as
+/// shipped.
+#[test]
+fn the_first_prune_of_an_imported_chain_waits_for_the_tenants_own_checkpoint() {
+    let test = "the_first_prune_of_an_imported_chain_waits_for_the_tenants_own_checkpoint";
+    let Some(schema) = crate::tenant_chain::ready(test) else {
+        return;
+    };
+    let (source, own) = (issuer(), issuer());
+    let src = attenuo_audit::SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(source.detached_signer(), 2);
+    for i in 0..4 {
+        src.append(record(i)).unwrap();
+        src.settle_checkpoints().unwrap();
+    }
+    src.prune_through_expecting(2, None, &Default::default(), &limits(), &prune_record)
+        .unwrap();
+    while !src.prune_step(100).unwrap().done {}
+    src.settle_checkpoints().unwrap();
+    let import = attenuo_audit::ChainImport {
+        entries: src.range(1, 100).unwrap(),
+        checkpoints: src.checkpoints_between(0, u64::MAX).unwrap(),
+        anchors: src.unshipped_anchors().unwrap(),
+    };
+    assert_eq!(import.anchors.len(), 1);
+
+    let log = crate::audit::signed(&schema, &own, 100).with_delivery_sink("sink-a");
+    let a = t("acme");
+    let source_keys = keys_of(&[&source]);
+    log.chain_import(&a, &import, &source_keys).unwrap();
+    // A key of its own signs the chain, and the store's the rows that record a delivery.
+    let key = keyed(&log, "acme");
+    log.chain_apply_trust(
+        &a,
+        CheckpointTrust::of_keys(&keys_of(&[&key])).with_source_keys(&source_keys),
+    )
+    .unwrap();
+    let first = crate::tenant_chain::first_own(&schema, &log, &a, &source);
+    assert_eq!(log.chain_append(&a, first, PLAIN).unwrap().seq, 6);
+    let now = time::OffsetDateTime::now_utc();
+    let cp = log.chain_checkpoint_signed(&a, now).unwrap();
+    assert_eq!(cp.seq, 6);
+
+    let chain = log.chain_retention(&a).unwrap();
+    let limits = attenuo_audit::PruneLimits {
+        sink: Some(attenuo_audit::SinkProgress {
+            degraded: false,
+            delivered_through: None,
+        }),
+        min_age: time::Duration::ZERO,
+        ..limits()
+    };
+    let plan = |through: u64| {
+        let bound = attenuo_audit::PlanBound::Through(through);
+        let plan = chain.prune_plan(bound, &limits).unwrap();
+        (plan.through, plan.guards.anchor_undelivered)
+    };
+    let prune = |through: u64| {
+        chain.prune_through_expecting(through, None, &Default::default(), &limits, &prune_record)
+    };
+    let waits_for = |through: u64, why: &str| {
+        let r = prune(through);
+        assert!(
+            matches!(&r, Err(AuditError::PruneRefused { guard: attenuo_audit::PruneGuard::SinkBehind, detail })
+                if detail.contains(why)),
+            "{r:?}"
+        );
+    };
+    assert_eq!(plan(6), (None, false));
+    waits_for(6, "a checkpoint at or after seq 6");
+    let checkpoint = DeliveryKind::Checkpoint;
+    delivered(&log, "acme", checkpoint, &(6, cp.head_hash.clone()));
+    assert_eq!(plan(6), (Some(6), false));
+    let anchor = prune(6).unwrap().anchor.anchor;
+    assert_eq!(anchor.previous_through_seq, Some(2));
+    while !chain.prune_step(100).unwrap().done {}
+    // The rollback check passes the chain by what the sink holds: the prune's anchor covers it.
+    let reference = Reference {
+        seq: 6,
+        head_hash: cp.head_hash,
+        signature: cp.signature,
+    };
+    let view = log.rollback_view_in(&ChainRef::of(&a), Some(6)).unwrap();
+    assert_eq!(
+        (view.entry_at_reference.as_ref(), view.delivered_seq),
+        (None, Some(6))
+    );
+    judge_reference(&view, Ok(Some(&reference)), true).unwrap();
+
+    let next = write(&log, "acme", 1);
+    delivered(&log, "acme", checkpoint, &next);
+    assert_eq!(plan(next.0), (None, true));
+    waits_for(next.0, "the anchor of the prune through seq 6");
+    let own_anchor = (anchor.through_seq, anchor.through_hash);
+    delivered(&log, "acme", DeliveryKind::Anchor, &own_anchor);
+    assert_eq!(plan(next.0), (Some(next.0), false));
+    prune(next.0).unwrap();
 }
 
 /// A checkpoint or an anchor that does not verify under the chain's own trust is not answered,

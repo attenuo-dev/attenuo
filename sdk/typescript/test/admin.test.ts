@@ -34,6 +34,17 @@ const entry = (seq: number) => ({
   },
 });
 
+// What the server sends of a sealed record it did not open: the clear header, with tags for names.
+const header = {
+  sealed: "attenuo-sealed-v1",
+  id: "0b7c",
+  kind: "decision",
+  decision: "allow",
+  chain_id: "root",
+  server: "t1:cc",
+  tool: "t1:dd",
+};
+
 describe("AdminClient", () => {
   it("revokes a lease with a reason and sends the admin bearer", async () => {
     const { fetch, calls } = mockFetch(() =>
@@ -81,6 +92,40 @@ describe("AdminClient", () => {
     expect(page.entries[0]!.record.id).toBe("dec-5");
     expect(calls[0]!.url.searchParams.get("from")).toBe("5");
     expect(calls[0]!.url.searchParams.get("limit")).toBe("2");
+  });
+
+  it("reads a page with sealed entries, whose content says what record is", async () => {
+    const contents = [
+      undefined,
+      "opened",
+      "key_unavailable",
+      "key_withdrawn",
+      "not_opened",
+      "not_asked",
+    ];
+    const { fetch } = mockFetch(() =>
+      jsonResponse({
+        entries: contents.map((content, i) =>
+          i < 2 ? { ...entry(i + 1), content } : { ...entry(i + 1), content, record: header },
+        ),
+        next_cursor: null,
+        head: 6,
+        not_asked_cursor: "c6",
+      }),
+    );
+    const page = await new AdminClient(URL_, "adm", { fetch }).auditQuery();
+    expect([page.nextCursor, page.notAskedCursor]).toEqual([undefined, "c6"]);
+    expect(page.entries.map((e) => e.content)).toEqual(contents);
+    expect(page.entries.map((e) => e.holdsRecord)).toEqual([
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+    ]);
+    expect(page.entries.slice(0, 2).map((e) => e.record.id)).toEqual(["dec-1", "dec-2"]);
+    for (const e of page.entries.slice(2)) expect(e.record).toEqual(header);
   });
 
   it("tails the log from the head of GET /admin/audit, following next_cursor", async () => {
@@ -938,17 +983,6 @@ describe("AdminClient console endpoints", () => {
     expect(calls[1]!.url.pathname).toBe("/admin/audit/records/0b7c%2F..%2Fx");
     expect(r.entry.record.id).toBe("0b7c");
   });
-
-  // What the server sends of a sealed record it did not open: the clear header, with tags for names.
-  const header = {
-    sealed: "attenuo-sealed-v1",
-    id: "0b7c",
-    kind: "decision",
-    decision: "allow",
-    chain_id: "root",
-    server: "t1:cc",
-    tool: "t1:dd",
-  };
 
   it.each(["key_unavailable", "key_withdrawn", "not_opened", "a_new_one"])(
     "shows an entry that was not opened (%s)",

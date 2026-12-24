@@ -8,7 +8,7 @@
 //! `prune_commit`), run over the tenant's tables ([`PgTenantTx`]). What differs:
 //!
 //! - the "before" checkpoint and the anchor are version 2, naming the tenant, and only such
-//!   an anchor is trusted for the chain (`Trust::tenant_anchor`);
+//!   an anchor is trusted for the tenant's own section (`Trust::tenant_anchor`);
 //! - every transaction is one of the tenant's own scope (row-level security), and every
 //!   statement names `tenant_audit`, `tenant_checkpoints` or `tenant_audit_anchors` and binds
 //!   the tenant: a prune of one tenant reads, writes and deletes that tenant's rows only;
@@ -237,7 +237,7 @@ impl PgTenantRetention<'_> {
                 super::deliveries::mark_shipped_in(tx, node, chain, id, a)?;
             }
             let anchor_undelivered =
-                sink.is_some() && anchor.as_ref().is_some_and(|a| a.shipped_at.is_none());
+                sink.is_some() && anchor.as_ref().is_some_and(|a| chain.waits_for_delivery(a));
             let mut guards = PlanGuards {
                 requested,
                 before: before.map(fmt_utc),
@@ -387,6 +387,7 @@ impl PgTenantRetention<'_> {
                 let mut ctx = PgTenantTx::new(tx, chain, &chain_trust, false)
                     .ok_or_else(|| AuditError::ChainNotServed("not a tenant chain".into()))?;
                 ctx.walk = inner.walk;
+                ctx.deliveries = sink.map(|id| (id, &*inner.trust));
                 let stored = ctx.stored()?;
                 crate::chains::refuse_imported_boundary(&stored, through)?;
                 inner.check_handed_off_chain_from(&mut ctx, &handed)?;
@@ -429,10 +430,12 @@ impl PgTenantRetention<'_> {
             let mut ctx = PgTenantTx::new(tx, chain, &chain_trust, true)
                 .ok_or_else(|| AuditError::ChainNotServed("not a tenant chain".into()))?;
             ctx.walk = inner.walk;
+            ctx.deliveries = sink.map(|id| (id, &*inner.trust));
             ctx.head_link()?;
             inner.check_handed_off_chain(&mut ctx)?;
-            let pruned =
-                chain_engine::prune_commit(&mut ctx, &prepared, &signed, expect, &limits, &kid)?;
+            let pruned = chain_engine::prune_commit(
+                &mut ctx, chain, &prepared, &signed, expect, &limits, &kid,
+            )?;
             ctx.flush()?;
             Ok(if pruned.wrote() {
                 super::End::Commit(pruned)
@@ -490,12 +493,14 @@ impl AuditRetention for PgTenantRetention<'_> {
         Ok(self.pruned_through()?.map_or(1, |b| b.saturating_add(1)))
     }
 
-    /// The newest anchor of the chain this handle trusts: one nobody signed, or a version 1
-    /// one, is passed over.
+    /// The newest anchor of the chain this handle trusts: one that is still deleting and that
+    /// nobody signed is passed over. The chain is read in its stored form, here and below, so
+    /// an anchor of an imported section names no tenant, as it was signed.
     fn newest_anchor(&self) -> Result<Option<StoredAnchor>, AuditError> {
         let inner = &self.audit.inner;
         inner.store.tenant_fenced_snapshot(&self.tenant, |tx| {
-            trust::tenant_trusted_anchor(tx, &inner.trust_of(&self.tenant), &self.chain)
+            let chain = super::tenant_chain::stored_in(tx, &self.tenant)?;
+            trust::tenant_trusted_anchor(tx, &inner.trust_of(&self.tenant), &chain)
         })
     }
 
@@ -506,12 +511,8 @@ impl AuditRetention for PgTenantRetention<'_> {
         let inner = &self.audit.inner;
         let chain_trust = inner.trust_of(&self.tenant);
         inner.store.tenant_fenced_snapshot(&self.tenant, |tx| {
-            trust::tenant_listed_anchors(
-                tx,
-                &chain_trust,
-                &self.chain,
-                AnchorList::Before(before, n),
-            )
+            let chain = super::tenant_chain::stored_in(tx, &self.tenant)?;
+            trust::tenant_listed_anchors(tx, &chain_trust, &chain, AnchorList::Before(before, n))
         })
     }
 
@@ -522,12 +523,13 @@ impl AuditRetention for PgTenantRetention<'_> {
         let sink = inner.delivery_sink.as_deref();
         let chain_trust = inner.trust_of(&self.tenant);
         inner.store.tenant_fenced_snapshot(&self.tenant, |tx| {
+            let chain = super::tenant_chain::stored_in(tx, &self.tenant)?;
             let mut out = Vec::new();
             for mut a in
-                trust::tenant_listed_anchors(tx, &chain_trust, &self.chain, AnchorList::Unshipped)?
+                trust::tenant_listed_anchors(tx, &chain_trust, &chain, AnchorList::Unshipped)?
             {
                 if let Some(id) = sink {
-                    super::deliveries::mark_shipped_in(tx, &inner.trust, &self.chain, id, &mut a)?;
+                    super::deliveries::mark_shipped_in(tx, &inner.trust, &chain, id, &mut a)?;
                 }
                 if a.shipped_at.is_none() {
                     out.push(a);

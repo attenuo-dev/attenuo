@@ -59,6 +59,7 @@ use crate::log::{
 };
 use crate::prune::StoredAnchor;
 use crate::query::{like_contains, EntryFilter, Order, Search};
+use crate::record_seal::PageEntry;
 use crate::seal::TagField;
 
 pub use crate::log::READER_VERSION;
@@ -2305,6 +2306,15 @@ impl AuditLog for PostgresAudit {
                 chain_engine::look_for_sealed(&mut chain, from, through)
             })
         })
+    }
+
+    fn open_page(
+        &self,
+        entries: &[AuditEntry],
+        until: Option<Instant>,
+    ) -> Result<Vec<PageEntry>, AuditError> {
+        let chain = ChainRef::default_chain();
+        self.inner.sealing.open_page(&chain, entries, until)
     }
 
     fn seals_records(&self) -> bool {
