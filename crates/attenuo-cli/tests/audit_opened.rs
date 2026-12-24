@@ -330,7 +330,7 @@ async fn half_a_copy(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let child = c.spawn().unwrap();
+    let mut child = c.spawn().unwrap();
     let partial = || {
         let mut names = std::fs::read_dir(s.dir.path()).unwrap();
         names.find_map(|e| {
@@ -347,6 +347,8 @@ async fn half_a_copy(
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
+    child.kill().unwrap();
+    child.wait().unwrap();
     panic!("the copy did not start");
 }
 
