@@ -19,7 +19,7 @@
 //! Where that is comes from the chain's `chain_meta` row, and who can write a SQLite file can change
 //! that row under a running server. So the entries have to say the same before it counts: the one
 //! before the tenant's own section hashes and names no tenant ([`source_end_problem`]), which no
-//! entry of a chain that the store started for its tenant does. And a chain keeps its form, so the
+//! entry that the store writes in a chain it started for its tenant does. And a chain keeps its form, so the
 //! form a run found stays with the place it stopped at ([`Mark`]): a run that finds another one there
 //! latches the signer.
 //!
@@ -338,10 +338,10 @@ fn start(
 }
 
 /// What is wrong with `last`, the entry before the tenant's own section of the imported chain
-/// `chain`, as a text of [`fault`]: it does not hash, or it names a tenant. Every entry of a chain
-/// that the store started for its tenant names it, so such a chain is not taken for an imported one
-/// whatever its `chain_meta` row says. It is one entry: a section rewritten whole is for the check of
-/// the import's marker and pin, when the server starts.
+/// `chain`, as a text of [`fault`]: it does not hash, or it names a tenant. Every entry that the
+/// store writes in a chain it started for its tenant names it, so none of them passes for the end of
+/// a source. It is one entry, and who can write the file can write another: the rest is for the
+/// check of the import's marker and pin when the server starts, and for `audit verify`.
 fn source_end_problem(chain: &ChainRef, last: &AuditEntry) -> Option<&'static str> {
     if !last.hash_matches() {
         Some(fault::HASH)
