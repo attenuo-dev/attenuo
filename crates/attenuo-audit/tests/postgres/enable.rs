@@ -7,9 +7,9 @@
 use attenuo_audit::postgres::privileges::check_backend_pid;
 use attenuo_audit::postgres::{enable_tenancy, enable_tenancy_between_for_tests};
 use attenuo_audit::{
-    AuditSink as _, AuditTenancy as _, EnableCommand, EnableCommandError, EnableReport, Fence,
-    LeaderConfig, LeaderLease, LeaderRole, PostgresAudit, PostgresConfig, PostgresLeaseStore,
-    TenancyMarker, TenancyState,
+    AuditError, AuditSink as _, AuditTenancy as _, EnableCommand, EnableCommandError, EnableReport,
+    Fence, LeaderConfig, LeaderLease, LeaderRole, PostgresAudit, PostgresConfig,
+    PostgresLeaseStore, TenancyMarker, TenancyState,
 };
 
 use crate::audit::{as_role, roles_ready};
@@ -817,6 +817,275 @@ fn the_command_refuses_while_the_migration_lock_is_held() {
         .text("SELECT value FROM audit_meta WHERE key = 'tenancy'")
         .unwrap();
     assert_eq!(TenancyMarker::parse(&text).unwrap().reader_before, 1);
+}
+
+/// `(lock_timeout, statement_timeout)` of a config in milliseconds for a wait of the tenant
+/// import: the lock's timeout the shorter one, then the statement's. The statements of both
+/// commands have a budget of their own, whatever the config says of the statement's, so the
+/// lock's own timeout (`55P03`) ends the wait with either.
+pub(crate) const WAITS: [(u64, u64); 2] = [(300, 5_000), (5_000, 300)];
+
+/// How a wait of the command for a lock is ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitEnds {
+    /// By the lock's own timeout (`55P03`), with a statement timeout in the config that is
+    /// shorter and that the command does not take.
+    ByTheLock,
+    /// As a statement's timeout ends it (`57014`): the statement is cancelled once it waits.
+    ByTheStatement,
+}
+
+/// What the command answers when `hold` is held by another session past its wait, which ends as
+/// `ends` says.
+fn held_past_the_wait(
+    db: &Stopped,
+    hold: &str,
+    dry_run: bool,
+    ends: WaitEnds,
+) -> EnableCommandError {
+    let long = std::time::Duration::from_secs(120);
+    let mut patient = db.config.clone();
+    patient.idle_in_transaction_timeout = long;
+    patient.transaction_timeout = long;
+    patient.io_timeout = long;
+    let holder = PostgresLeaseStore::open(&patient, &Fence::new()).unwrap();
+    let mut config = db.config.clone();
+    config.statement_timeout = std::time::Duration::from_millis(100);
+    config.lock_timeout = match ends {
+        WaitEnds::ByTheLock => std::time::Duration::from_millis(600),
+        WaitEnds::ByTheStatement => std::time::Duration::from_secs(50),
+    };
+    holder
+        .with_raw_tx(|tx| {
+            tx.batch(hold)?;
+            Ok(std::thread::scope(|s| {
+                let run = s.spawn(|| enable_tenancy(&config, &ask(dry_run)));
+                if ends == WaitEnds::ByTheStatement {
+                    cancel(
+                        db,
+                        "cardinality(pg_blocking_pids(a.pid)) > 0 \
+                         AND (a.query LIKE '%cluster_in_force IN SHARE%' \
+                         OR a.query LIKE '%FROM cluster_lease%')",
+                        || run.is_finished(),
+                    );
+                }
+                run.join().unwrap()
+            }))
+        })
+        .unwrap()
+        .expect_err("it waits for the lock")
+}
+
+/// Cancel the statement of a session that holds or awaits a lock on a table of `db`'s schema and
+/// of which `which` is true, once there is one.
+fn cancel(db: &Stopped, which: &str, done: impl Fn() -> bool) {
+    let sql = format!(
+        "SELECT count(pg_cancel_backend(a.pid))::text FROM pg_stat_activity a WHERE {which} \
+         AND a.pid <> pg_backend_pid() AND EXISTS (SELECT 1 FROM pg_locks l JOIN pg_class c \
+         ON c.oid = l.relation WHERE l.pid = a.pid AND c.relnamespace = '{}'::regnamespace)",
+        db.config.schema
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+    while db.text(&sql).as_deref() == Some("0") {
+        assert!(!done(), "the command did not wait");
+        assert!(std::time::Instant::now() < deadline, "nothing to cancel");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// Another session that holds the digests in force (`cluster_in_force`) or the lease's row past
+/// the wait: the command answers `in_use`, whichever of the two timeouts the wait ends as, and
+/// marks nothing. Once it is free the command goes through.
+#[test]
+fn a_lock_wait_that_times_out_is_in_use() {
+    let Some(base) = base("a_lock_wait_that_times_out_is_in_use") else {
+        return;
+    };
+    for hold in [
+        "LOCK TABLE cluster_in_force IN ROW EXCLUSIVE MODE",
+        "SELECT 1 FROM cluster_lease WHERE id = 1 FOR UPDATE",
+    ] {
+        let db = Stopped::new(&base, 2);
+        let before = db.state();
+        for ends in [WaitEnds::ByTheLock, WaitEnds::ByTheStatement] {
+            let e = held_past_the_wait(&db, hold, false, ends);
+            assert_eq!(e.exit_code(), 2, "{hold}, {ends:?}: {e}");
+            let text = e.to_string();
+            assert!(
+                text.contains("still holds") && text.contains("nothing was changed"),
+                "{hold}, {ends:?}: {text}"
+            );
+            assert_eq!(refused(e), "in_use");
+            assert_eq!(db.state(), before, "{hold}: nothing is marked");
+        }
+        let EnableReport::Marked(_) = enable_tenancy(&db.config, &ask(false)).unwrap() else {
+            panic!("{hold}: not marked once it is free");
+        };
+    }
+}
+
+/// A dry run asks for no lock on the lease's row. When its plain read of it is too slow, the
+/// answer is the statement's own error, not that another session holds the lease.
+#[test]
+fn a_slow_read_of_a_dry_run_is_not_a_held_lease() {
+    let Some(base) = base("a_slow_read_of_a_dry_run_is_not_a_held_lease") else {
+        return;
+    };
+    let db = Stopped::new(&base, 1);
+    lease_as_a_view(&db, "pg_sleep(50)");
+    let e = std::thread::scope(|s| {
+        let run = s.spawn(|| enable_tenancy(&db.config, &ask(true)));
+        cancel(&db, "a.wait_event = 'PgSleep'", || run.is_finished());
+        run.join().unwrap()
+    })
+    .unwrap_err();
+    assert!(matches!(e, EnableCommandError::Failed(_)), "{e:?}");
+    let text = e.to_string();
+    assert!(text.contains("canceling statement"), "{text}");
+    assert!(!text.contains("still holds"), "{text}");
+}
+
+/// The lease of `db` is a view of its table that calls `what` for its row.
+fn lease_as_a_view(db: &Stopped, what: &str) {
+    db.dropper
+        .with_raw_tx(|tx| {
+            tx.batch(&format!(
+                "ALTER TABLE cluster_lease RENAME TO cluster_lease_away; \
+                 CREATE VIEW cluster_lease AS SELECT l.* FROM cluster_lease_away l, \
+                 LATERAL (SELECT {what}) s"
+            ))
+        })
+        .unwrap();
+}
+
+/// A dry run's read of the lease waits only for a session that holds the whole table. The
+/// lock's own timeout ends that wait (`55P03`), since the statement has the command's longer
+/// budget whatever the config says: the answer is `in_use`. A statement that is cancelled
+/// (`57014`), which a slow read gives too, stays the statement's error.
+#[test]
+fn a_dry_run_that_waits_for_the_whole_lease_table_is_in_use() {
+    let Some(base) = base("a_dry_run_that_waits_for_the_whole_lease_table_is_in_use") else {
+        return;
+    };
+    let db = Stopped::new(&base, 1);
+    let hold = "LOCK TABLE cluster_lease IN ACCESS EXCLUSIVE MODE";
+    let e = held_past_the_wait(&db, hold, true, WaitEnds::ByTheLock);
+    let text = e.to_string();
+    assert!(text.contains("still holds"), "{text}");
+    assert_eq!(refused(e), "in_use");
+    let e = held_past_the_wait(&db, hold, true, WaitEnds::ByTheStatement);
+    assert!(matches!(e, EnableCommandError::Failed(_)), "{e:?}");
+    assert!(e.to_string().contains("canceling statement"), "{e}");
+}
+
+/// A pooler's sign on the read of the lease, whose errors are looked at for a lock not granted,
+/// is still a session that moved, on a dry run and on a run that writes.
+#[test]
+fn a_poolers_sign_on_the_read_of_the_lease_is_a_session_that_moved() {
+    let test = "a_poolers_sign_on_the_read_of_the_lease_is_a_session_that_moved";
+    let Some(base) = base(test) else {
+        return;
+    };
+    for sqlstate in ["26000", "42P05"] {
+        let db = Stopped::new(&base, 1);
+        db.dropper
+            .with_raw_tx(|tx| {
+                tx.batch(&format!(
+                    "CREATE FUNCTION moved() RETURNS int LANGUAGE plpgsql AS $f$ BEGIN \
+                     RAISE EXCEPTION 'the statement' USING ERRCODE = '{sqlstate}'; END $f$"
+                ))
+            })
+            .unwrap();
+        lease_as_a_view(&db, "moved()");
+        let before = db.state();
+        for dry_run in [true, false] {
+            let e = enable_tenancy(&db.config, &ask(dry_run)).unwrap_err();
+            assert_eq!(refused(e), "session_moved", "{sqlstate}, {dry_run}");
+        }
+        assert_eq!(db.state(), before);
+    }
+}
+
+/// With the default timeouts, 5 s each, which of the two ends a wait for one lock in the store's
+/// own transactions: the statement's (`57014`), whose timer starts first. In the two offline
+/// commands, whose statements have a longer budget, the lock's own does.
+#[test]
+fn with_the_default_timeouts_a_lock_wait_ends_as_the_statements() {
+    let Some(base) = base("with_the_default_timeouts_a_lock_wait_ends_as_the_statements") else {
+        return;
+    };
+    let db = Stopped::new(&base, 1);
+    assert_eq!(db.config.lock_timeout, db.config.statement_timeout);
+    // The holder's own transaction may idle for longer than the wait.
+    let long = std::time::Duration::from_secs(30);
+    let mut patient = db.config.clone();
+    patient.idle_in_transaction_timeout = long;
+    patient.transaction_timeout = long;
+    patient.io_timeout = long;
+    let holder = PostgresLeaseStore::open(&patient, &Fence::new()).unwrap();
+    let waits = |sql: &str, hold: &str| {
+        holder
+            .with_raw_tx(|tx| {
+                tx.batch(hold)?;
+                Ok(db.dropper.with_raw_tx(|other| other.batch(sql)))
+            })
+            .unwrap()
+            .unwrap_err()
+    };
+    for (sql, hold) in [
+        (
+            "LOCK TABLE cluster_in_force IN SHARE MODE",
+            "LOCK TABLE cluster_in_force IN ROW EXCLUSIVE MODE",
+        ),
+        (
+            "SELECT 1 FROM cluster_lease WHERE id = 1 FOR UPDATE",
+            "SELECT 1 FROM cluster_lease WHERE id = 1 FOR UPDATE",
+        ),
+    ] {
+        let e = waits(sql, hold);
+        let AuditError::Database(source) = &e else {
+            panic!("{sql}: {e:?}");
+        };
+        let server = source
+            .downcast_ref::<attenuo_audit::postgres::ServerError>()
+            .unwrap_or_else(|| panic!("{sql}: {e}"));
+        assert_eq!(server.code(), "57014", "{sql}: {e}");
+    }
+}
+
+/// An error of the two statements that is not a wait stays an error of the command, with the
+/// database's text in it escaped.
+#[test]
+fn another_error_of_the_command_is_not_in_use() {
+    let Some(base) = base("another_error_of_the_command_is_not_in_use") else {
+        return;
+    };
+    for table in ["cluster_in_force", "cluster_lease"] {
+        let db = Stopped::new(&base, 1);
+        // Once the command has looked for its tables and before its transaction begins.
+        let away = format!("ALTER TABLE {table} RENAME TO away");
+        let e = enable_tenancy_between_for_tests(&db.config, &ask(false), &away).unwrap_err();
+        assert!(matches!(e, EnableCommandError::Failed(_)), "{table}: {e:?}");
+        assert_eq!(e.exit_code(), 1);
+    }
+    let db = Stopped::new(&base, 1);
+    db.dropper
+        .with_raw_tx(|tx| {
+            tx.batch(
+                "CREATE FUNCTION planted() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN \
+                 RAISE EXCEPTION 'gone\u{1b}[2J \u{202e}wrong\u{2028}way'; END $f$; \
+                 CREATE TRIGGER planted BEFORE INSERT ON audit_meta FOR EACH ROW \
+                 WHEN (NEW.key = 'tenancy') EXECUTE FUNCTION planted();",
+            )
+        })
+        .unwrap();
+    let e = enable_tenancy(&db.config, &ask(false)).unwrap_err();
+    assert!(matches!(e, EnableCommandError::Failed(_)), "{e:?}");
+    assert!(
+        e.to_string()
+            .contains("gone\\u{1b}[2J \\u{202e}wrong\\u{2028}way"),
+        "{e}"
+    );
 }
 
 /// Another session keeps the leader lease's row locked past `lock_timeout` (a node taking

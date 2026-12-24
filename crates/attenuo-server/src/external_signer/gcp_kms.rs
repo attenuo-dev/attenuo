@@ -543,7 +543,10 @@ pub(crate) fn connect(
     let link = Link::start(kms, c.timeout_ms, c.max_attempts, metrics.clone())?;
     let versions = link
         .read_listing(wanted(c))
-        .map_err(|e| anyhow::anyhow!("{SECTION} reading the public keys of {}: {e}", c.key))?;
+        .map_err(|e| super::KeyNotRead {
+            shown: format!("{SECTION} reading the public keys of {}: {e}", c.key),
+            kind: e.kind,
+        })?;
     let keys = pinned_versions(c, &versions)?;
     if let Some(metrics) = metrics {
         metrics.watch_signer_credentials(&tokens);

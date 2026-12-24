@@ -442,14 +442,11 @@ fn next_steps(store: &AnyStore, report: &EnableReport) -> Vec<String> {
     }
 }
 
-/// `text` of the store, or of an error that may quote it, as it is printed: escaped and cut.
+/// `text` of the store, or of an error that may quote it, as it is printed: one line, escaped
+/// and cut as the library's own errors are ([`attenuo_core::display_text::bounded`]).
 pub(crate) fn shown(text: &str) -> String {
     const MAX: usize = 1024;
-    let escaped = render::escape_quoted(text);
-    match escaped.char_indices().nth(MAX) {
-        Some((at, _)) => format!("{}...", &escaped[..at]),
-        None => escaped,
-    }
+    attenuo_core::display_text::bounded(text, MAX)
 }
 
 #[cfg(test)]
