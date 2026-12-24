@@ -86,7 +86,7 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 - BREAKING (Rust API): `attenuo_server::AppState::from_config_on_postgres_with_chain_keys` is gone. It was for tests only and hidden from the docs. Call `AppState::from_config_on_postgres`.
 - BREAKING (Rust API): `attenuo_server::config::AdminUiSection` has a new public field, `scim` (`Option<ConsoleScimSection>`, `None` for the old behaviour). `attenuo_server::console_oidc::SessionStoreError` has the new variants `AccountUnknown`, `AccountInactive` and `SignInAgain`, and `Sessions::step_up` takes one more argument, the `external_id` of the ID token (`None` without `[admin_ui.scim]`).
 - BREAKING (Rust API): `attenuo_server::rollback::FullCheck::new` (feature `postgres`) takes no `keys` any more. The check judges under the keys its audit store trusts.
-- The log lines about a policy load have a new field, `tenant`. With tenancy, a tenants reload and a guard reload do not build the policies of a tenant that passed the last check and whose files and guard did not change since. For such a tenant they write no line of a policy load, no warning about its policies among them. They write one line for all tenants, with the number they built and the number they did not.
+- The log lines about a policy load have a new field, `tenant`. With tenancy, a tenants reload and a guard reload do not build the policies of a tenant that passed the last check and whose files and guard did not change since. For such a tenant they write no line of a policy load, no warning about its policies among them. They write one line for all tenants, with the number they built and the number that did not change.
 
 ### Fixed
 

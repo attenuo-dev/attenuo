@@ -14,9 +14,9 @@
 //!   a tenant builds its own engine from its files ([`crate::tenancy::runtime`]).
 //! - A refusal is not kept, and it removes what was known. A tenant whose policies do not build
 //!   is built, and refused with the reason, at every pass; one refused for another cause is
-//!   built again when that is mended. Only a guard reload that finds other files than the
-//!   last tenants reload checked keeps what is known: it has not looked at the policies
-//!   ([`crate::tenancy::guard`]).
+//!   built again when that is mended. Only a guard reload that finds other files than those in
+//!   force keeps what is known: it has not looked at the policies ([`crate::tenancy::guard`]).
+//!   A tenant's own policy reload that is cut off forgets it too.
 //! - The state of a tenant is built from its files only when they are the ones the last tenants
 //!   reload checked ([`crate::tenancy::spec::read_checked`]), as before: a file changed since is
 //!   refused there, whatever is known here.

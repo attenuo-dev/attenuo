@@ -162,9 +162,9 @@ pub(crate) async fn reload_tenant_policies(
     tenant: &str,
     who: AdminIdentity,
 ) -> Result<Value, ApiError> {
-    /// Forgets what is known of the tenant's policies unless the reload put them in force:
-    /// whatever refused it, also when its client went away before the answer, the next check
-    /// builds them again.
+    /// Forgets what is known of the tenant's policies unless the reload answered that it put
+    /// them in force: also when its client went away before the answer. A load that still runs
+    /// then may add them again once they built.
     struct Unless<'a> {
         in_force: bool,
         state: &'a AppState,
