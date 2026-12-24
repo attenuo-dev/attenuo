@@ -2,7 +2,7 @@
 
 - Date: 2026-12-24
 - Pull requests: [#739](https://github.com/attenuo-dev/attenuo/pull/739) (merged as `24dead7c`)
-- Related: [Postgres durability](../guides/postgres-durability.md), [key rotation](../guides/deploying.md#key-rotation), [ADR-0037](../decisions/0037-postgres-storage-backend.md), [pass 90](security-review-2026-12-24-pass90.md)
+- Related: [Postgres durability](../guides/postgres-durability.md), [key rotation](../guides/deploying.md#key-rotation), [ADR-0037](../decisions/0037-postgres-and-high-availability.md), [pass 90](security-review-2026-12-24-pass90.md)
 
 ## Scope and method
 
