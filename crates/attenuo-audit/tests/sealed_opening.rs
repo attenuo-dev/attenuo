@@ -20,16 +20,17 @@ use common::archives::{
     an_archive_has_the_format_of_its_rows,
 };
 use common::opening::{
-    a_checkpoint_waits_for_the_keys, a_foreign_entry_latches_the_signer,
-    a_sealed_chain_grows_past_its_bound, a_signer_waits_for_its_sealing, other_keys, reopened,
+    a_checkpoint_waits_for_the_keys, a_clear_entry_after_encryption_began_is_found,
+    a_foreign_entry_latches_the_signer, a_sealed_chain_grows_past_its_bound,
+    a_signer_waits_for_its_sealing, beginnings, other_keys, reopened,
     sealed_entries_are_opened_and_signed, Foreign,
 };
 use common::pruning::{
-    a_prune_below_the_keys_copies_nothing, a_prune_not_made_writes_nothing,
-    a_prune_opens_what_came_since, a_prune_over_a_foreign_entry_latches,
-    a_prune_the_guards_answer_asks_for_no_key, a_sealed_chain_is_pruned,
-    a_sealed_chain_is_pruned_under_load, a_signer_goes_on_after_the_prune_of_another_handle,
-    prunes_on_a_chain_with_no_signer,
+    a_prune_after_encryption_began_latches, a_prune_below_the_keys_copies_nothing,
+    a_prune_not_made_writes_nothing, a_prune_opens_what_came_since,
+    a_prune_over_a_foreign_entry_latches, a_prune_the_guards_answer_asks_for_no_key,
+    a_sealed_chain_is_pruned, a_sealed_chain_is_pruned_under_load,
+    a_signer_goes_on_after_the_prune_of_another_handle, prunes_on_a_chain_with_no_signer,
 };
 use common::record;
 use common::sealed::{encrypted, sealing_of, Sealed, PLAIN};
@@ -163,6 +164,35 @@ fn no_archive_is_written_with_a_lowered_reader_version() {
             conn.execute_batch(sql).unwrap();
         });
     });
+}
+
+#[test]
+fn a_clear_entry_after_encryption_began_is_a_break() {
+    for (t, begins, from_checkpoint) in beginnings() {
+        on_file(|s, path, issuer| {
+            a_clear_entry_after_encryption_began_is_found(
+                s,
+                &t,
+                begins,
+                from_checkpoint,
+                || SqliteAudit::open(path).unwrap(),
+                || signed(path, issuer),
+            );
+        });
+    }
+}
+
+#[test]
+fn a_prune_after_encryption_began_is_not_made() {
+    for (t, begins, from_checkpoint) in beginnings() {
+        if from_checkpoint {
+            on_file(|s, path, _| {
+                a_prune_after_encryption_began_latches(s, &t, begins, || {
+                    SqliteAudit::open(path).unwrap()
+                });
+            });
+        }
+    }
 }
 
 /// A sealed entry a long way back in the range is found too, and none before the range is.

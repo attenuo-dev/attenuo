@@ -39,6 +39,7 @@ pub mod console;
 pub mod console_accounts;
 pub mod delegated_keys;
 pub mod enable;
+pub mod enable_encryption;
 pub mod error;
 pub mod export;
 pub mod fsutil;
@@ -113,6 +114,9 @@ pub use enable::{
     complete_enable, AuditTenancy, EnableCommand, EnableCommandError, EnableOutcome, EnablePoint,
     EnableReport, ImportRows, InForceMark, TenancyFacts, TenancyMarker, TenancyProgress,
     TenancyState, UnverifiedAnchor,
+};
+pub use enable_encryption::{
+    enable_encryption_record, ENABLE_ENCRYPTION_SUBJECT_PREFIX, ENABLE_ENCRYPTION_TOOL,
 };
 pub use error::{AuditError, DatabaseError, SealingFault};
 pub use export::{
