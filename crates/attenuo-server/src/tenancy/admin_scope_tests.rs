@@ -802,25 +802,53 @@ async fn a_disabled_tenants_operators_reach_nothing() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
-/// A server with tenants does not start with the settings of a user credential (ADR-0046), the
-/// smallest of them included, and says which one.
+/// The server's own file may have the settings of a user credential (ADR-0046) with tenancy on,
+/// under the same checks as without tenants: they are the default tenant's.
 #[test]
-fn a_user_credential_of_the_platform_is_refused_with_tenancy_on() {
+fn a_user_credential_of_the_platform_is_accepted_with_tenancy_on() {
     let f = Fixture::new();
+    let secret = f._tmp.path().join("broker.secret");
+    std::fs::write(&secret, "s".repeat(20)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let mut config = f.config.clone();
     config.idps.push(
-        serde_json::from_value(json!({"issuer": "https://idp.test", "user_key_claim": "sub"}))
-            .unwrap(),
+        serde_json::from_value(json!({
+            "issuer": "https://idp.test", "user_key_claim": "oid", "attribute_claims": ["oid"],
+        }))
+        .unwrap(),
     );
+    config.token_brokers.push(
+        serde_json::from_value(json!({
+            "name": "corp", "token_url": "https://sso.test/token", "grant": "jwt_bearer",
+            "assertion_audience": "https://sso.test", "idp": "https://idp.test",
+            "client_id": "attenuo-proxy", "client_auth": "client_secret_basic",
+            "client_secret_path": secret,
+        }))
+        .unwrap(),
+    );
+    config.upstreams.push(
+        serde_json::from_value(json!({
+            "name": "jira", "url": "https://jira.test/mcp",
+            "credential": {"kind": "user_exchange", "broker": "corp", "scope": "read"},
+        }))
+        .unwrap(),
+    );
+    let state = AppState::from_config_with_tenancy_for_tests(&config).unwrap();
+    let source = state.tenants().default_tenant().user_exchange.clone();
+    assert!(source.is_some_and(|s| s.serves("jira", "https://jira.test/mcp")));
+    // Each check that the server without tenants makes.
+    config.token_brokers[0].idp = "https://other.test".into();
     let e = AppState::from_config_with_tenancy_for_tests(&config)
         .err()
         .expect("refused");
     assert!(
-        format!("{e:#}").contains("[[idps]] user_key_claim is not available yet with tenants"),
+        format!("{e:#}").contains("idp is not the issuer of an [[idps]] entry"),
         "{e:#}"
     );
-    config.idps[0].user_key_claim = None;
-    assert!(AppState::from_config_with_tenancy_for_tests(&config).is_ok());
 }
 
 /// With tenancy on, a `[[admin.operators]]` entry without a scope stops the start, and an
@@ -2663,6 +2691,86 @@ async fn a_chain_that_does_not_take_the_deny_it_is_owed_is_an_error_in_the_log()
     assert!(state.admin_access.is_empty());
 }
 
+/// A `deny` that is written with its header only, since the keys of its chain are out, names
+/// neither the action nor the record it follows. So it does not tell that the access was not
+/// granted: the platform's chain is tried as well, and when that one's says nothing either, the
+/// error in the server's log names the access.
+#[tokio::test]
+async fn a_follow_up_with_its_header_only_does_not_tell_of_an_access() {
+    follow_ups_without_keys(true).await;
+}
+
+/// With the platform's keys back for its `deny`, that one tells it.
+#[tokio::test]
+async fn a_whole_follow_up_in_the_platform_chain_tells_of_an_access() {
+    follow_ups_without_keys(false).await;
+}
+
+/// An access to `beta` whose record the platform's chain takes none of for want of a key, and
+/// whose tenant has no key either for the `deny` it is owed. The platform's key is out for its
+/// own `deny` as well when `platform_too`.
+async fn follow_ups_without_keys(platform_too: bool) {
+    use attenuo_audit::record_seal::{testing, ChainKeyRecords};
+    use attenuo_core::TenantId;
+    let f = Fixture::new();
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(std::sync::Weak::new()));
+    let of = seen.clone();
+    crate::state::AUDIT_FOR_TESTS.set(Some(Box::new(move |audit| {
+        *of.borrow_mut() = Arc::downgrade(audit);
+    })));
+    let (app, state) = enabled_server(&f, &f.config, None);
+    let audit: Arc<attenuo_audit::SqliteAudit> = seen.borrow().upgrade().unwrap();
+    let path = audit
+        .with_connection(|c| {
+            c.execute(
+                "UPDATE audit_meta SET value = '3' WHERE key = 'min_reader_version'",
+                [],
+            )?;
+            Ok(c.path().unwrap_or_default().to_owned())
+        })
+        .unwrap();
+    attenuo_audit::read_as_sealed_build_for_tests(&path);
+    let (platform, beta_id) = (TenantId::platform(), "beta".parse::<TenantId>().unwrap());
+    let log: Arc<dyn ChainKeyRecords> = audit.clone();
+    let sealing = testing::TestRecordSealing::new(
+        &[platform.clone(), beta_id.clone()],
+        &attenuo_audit::SqliteLeaseStore::open(&path).unwrap(),
+        Arc::downgrade(&log),
+    );
+    audit.set_record_sealing(sealing.clone()).unwrap();
+    let sealers = [&platform, &beta_id].map(|t| sealing.sealer(t).clone());
+
+    let beta = tenant(&state, "beta").await;
+    let logged = super::routes::routes_tests::proxy_tests::Logged::default();
+    let lines = logged.clone();
+    crate::tenancy::access::hooks::on_platform_append(&state, "beta", move || {
+        log_this_thread(&logged);
+        let [of_platform, of_beta] = &sealers;
+        of_beta.go_down(Some(attenuo_audit::SealingFault::Unavailable));
+        match platform_too {
+            true => of_platform.go_down(Some(attenuo_audit::SealingFault::Unavailable)),
+            // The access's own record only: the platform's `deny` is a whole one.
+            false => of_platform.fail_prepare(testing::unavailable()),
+        }
+    });
+    let (status, body) = access(&app, "beta", &platform_op("admin")).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(state.admin_access.is_empty());
+    let last = |audit: &dyn attenuo_audit::AuditLog| {
+        let all = audit.range(1, 10_000).unwrap();
+        all.last().expect("an entry").is_header_only()
+    };
+    assert!(last(&*beta.stores.audit));
+    let of_platform = state.stores_of(platform).audit;
+    assert_eq!(last(&*of_platform), platform_too);
+    let errors = access_lines(&lines, "ERROR");
+    let neither = errors.iter().filter(|l| l.contains(NEITHER)).count();
+    assert_eq!(neither, usize::from(platform_too), "{errors:?}");
+    assert!(errors
+        .iter()
+        .any(|l| l.contains(OWED) && l.contains("chain=beta")));
+}
+
 /// When neither chain takes the `deny` of an access that was not granted, one error in the
 /// server's log names the access. The tenant's chain, which may hold the first record, has an
 /// error of its own; the platform's, which surely holds none, a warning.
@@ -3052,6 +3160,7 @@ async fn a_taken_platform_record_through_a_tenants_handle_is_not_written() {
         &default.stores.audit,
         &crate::operators::AdminIdentity::legacy(),
         tool,
+        crate::routes::REASON_ADMIN_ACTION,
         Vec::new(),
         json!({}),
         state.now(),
@@ -3947,6 +4056,67 @@ async fn a_takeover_waits_for_one_reload_of_a_line_of_them() {
         }
         let reads = reads.load(Ordering::SeqCst);
         assert!(reads <= most, "{path}: {reads} slow reads");
+    }
+}
+
+/// An operators reload and a platform keys reload whose term ends while they stand in line for
+/// their lock ask for it before they read: they answer `not_leader`, and read nothing.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_platform_reload_whose_term_ended_in_line_reads_nothing() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let in_time = std::time::Duration::from_secs(20);
+    for path in ["/admin/operators/reload", "/admin/platform/keys/reload"] {
+        let f = Fixture::new();
+        let dir = tempfile::tempdir().unwrap();
+        let (app, state, config) = f.takeover_server(dir.path(), &fixture_operators());
+        state.leadership.ensure_ready().await;
+        let tenancy = state.tenancy().unwrap();
+        // A read of the key is counted, and one of the config file does not end.
+        let keys_read = Arc::new(AtomicUsize::new(0));
+        let hook: crate::tenancy::TestHook = {
+            let keys_read = Arc::clone(&keys_read);
+            Arc::new(move |_: &str| {
+                keys_read.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        *tenancy.before_key_read.lock().unwrap() = Some(hook);
+        std::fs::remove_file(&config).unwrap();
+        crate::test_mkfifo(&config);
+        let file = config.display().to_string();
+        let short = std::time::Duration::from_millis(100);
+        state.reload_reads.set_limit(&file, short);
+
+        let lock = if path.contains("operators") {
+            Arc::clone(&tenancy.reload)
+        } else {
+            Arc::clone(&state.platform_chain().reload)
+        };
+        let before = Arc::clone(&lock).lock_owned().await;
+        // The one in line holds the lock's `Arc` while it waits for it.
+        let held = Arc::strong_count(&lock);
+        let sent = tokio::spawn({
+            let app = app.clone();
+            async move { post(&app, path, &legacy(), json!({})).await }
+        });
+        tokio::time::timeout(in_time, async {
+            while Arc::strong_count(&lock) == held {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the reload stands in line");
+        state.leadership.set_serving(None);
+        drop(before);
+        let (status, body) = tokio::time::timeout(in_time, sent).await.unwrap().unwrap();
+        let files_read = state.reload_reads.unended(&file);
+        // Ends the read there may be, so that the test can end.
+        let mut both = std::fs::OpenOptions::new();
+        drop(both.read(true).write(true).open(&config).unwrap());
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {body}");
+        assert_eq!(body["code"], "not_leader", "{path}: {body}");
+        let read = (files_read, keys_read.load(Ordering::SeqCst));
+        assert_eq!(read, (0, 0), "{path}: read the config file, read the key");
     }
 }
 

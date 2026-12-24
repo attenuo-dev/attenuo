@@ -1,12 +1,15 @@
 //! Strict verification of delegation tokens.
 
 use attenuo_core::DelegationChain;
-use jsonwebtoken::{Algorithm, DecodingKey, Validation};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use time::OffsetDateTime;
 
 use crate::claims::{ou_sig_message, ActClaim, Claims, OU_SIG_VERSION, TOKEN_TYPE};
 use crate::error::TokenError;
+use crate::jose::CompactJws;
 use crate::keys::PublicKey;
+use crate::verifying_key::{KeyAlgorithm, VerifyingKey};
 
 /// A successfully verified token: the chain to authorize against and the full claim set.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,7 +36,8 @@ fn earlier(a: Option<OffsetDateTime>, b: Option<OffsetDateTime>) -> Option<Offse
 
 /// What [`Verifier::decode_signed`] read once the signature verified.
 pub(crate) struct Signed<T> {
-    pub(crate) header: jsonwebtoken::Header,
+    /// The header's `typ`.
+    pub(crate) typ: Option<String>,
     pub(crate) claims: T,
     /// The time from which the key that signed is refused, for a delegated key.
     until: Option<OffsetDateTime>,
@@ -43,12 +47,14 @@ pub(crate) struct Signed<T> {
 ///
 /// A `Verifier` holds no secret and can live in every proxy or resource server. It trusts a set
 /// of issuer keys, each named by its `kid` (normally the current key plus, during a rotation,
-/// the retired one). A token whose header names a `kid` is checked against that key only; an
-/// unknown `kid` is rejected. A token without a `kid` is tried against each key. The
+/// the retired one). Each is an Ed25519 or a P-256 key and has the one algorithm of its kind
+/// ([`VerifyingKey`]). A token whose header names a `kid` is checked against that key only, and
+/// refused when its `alg` is not that key's; an unknown `kid` is rejected. A token without a
+/// `kid` is tried against each key whose algorithm its `alg` names. The
 /// originating-user signature `ou_sig` (version 3 only) must verify under the trusted key its
 /// `ou_kid` names: it is made once at the root and copied into children, which may be signed
 /// by a newer key. Both lookups pick one key, so a miss costs the same however many keys are
-/// trusted; nearly all of it is the two Ed25519 verifications (`benches/verify.rs`).
+/// trusted; nearly all of it is the two signature checks (`benches/verify.rs`).
 ///
 /// A delegated token key ([`crate::delegation`]) is trusted until its `verify_until` only.
 /// From then on the verifier treats it as a key it does not know, by the `now` of each call.
@@ -62,19 +68,19 @@ pub struct Verifier {
 
 #[derive(Clone)]
 struct TrustedKey {
-    kid: String,
-    public_key: PublicKey,
-    decoding_key: DecodingKey,
+    /// The name a token calls the key by. `None` for a key that a JWKS lists without one: only
+    /// a token without a `kid` is checked with it.
+    kid: Option<String>,
+    key: VerifyingKey,
     /// The time from which the key is refused, for a delegated key.
     until: Option<OffsetDateTime>,
 }
 
 impl TrustedKey {
-    fn new(public_key: PublicKey, until: Option<OffsetDateTime>) -> Self {
+    fn new(key: VerifyingKey, until: Option<OffsetDateTime>) -> Self {
         Self {
-            kid: public_key.kid(),
-            decoding_key: DecodingKey::from_ed_der(public_key.raw()),
-            public_key,
+            kid: Some(key.kid()),
+            key,
             until,
         }
     }
@@ -88,8 +94,8 @@ impl std::fmt::Debug for Verifier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Verifier")
             .field(
-                "kids",
-                &self.keys.iter().map(|k| &k.kid).collect::<Vec<_>>(),
+                "keys",
+                &self.keys.iter().map(|k| &k.key).collect::<Vec<_>>(),
             )
             .field("issuer", &self.issuer)
             .field("audience", &self.audience)
@@ -99,7 +105,7 @@ impl std::fmt::Debug for Verifier {
 }
 
 impl Verifier {
-    /// A verifier that trusts `keys`, each until its time if it has one.
+    /// A verifier that trusts an issuer's `keys`, each until its time if it has one.
     pub(crate) fn new(
         keys: impl IntoIterator<Item = (PublicKey, Option<OffsetDateTime>)>,
         issuer: String,
@@ -109,7 +115,7 @@ impl Verifier {
         Self {
             keys: keys
                 .into_iter()
-                .map(|(key, until)| TrustedKey::new(key, until))
+                .map(|(key, until)| TrustedKey::new(VerifyingKey::ed25519(key), until))
                 .collect(),
             issuer,
             audience,
@@ -122,19 +128,53 @@ impl Verifier {
     /// # Errors
     ///
     /// [`TokenError::Key`] when `public_pem` has no `PUBLIC KEY` block, its body is not base64,
-    /// or it is not an Ed25519 SubjectPublicKeyInfo.
+    /// or it is not the SubjectPublicKeyInfo of an Ed25519 or a P-256 key
+    /// ([`VerifyingKey::from_public_pem`]).
     pub fn from_public_pem(
         issuer: &str,
         audience: &str,
         max_depth: usize,
         public_pem: &str,
     ) -> Result<Self, TokenError> {
-        Ok(Self::new(
-            [(PublicKey::from_pem(public_pem)?, None)],
-            issuer.to_owned(),
-            audience.to_owned(),
-            max_depth,
-        ))
+        Self::without_keys(issuer, audience, max_depth).with_public_pem(public_pem)
+    }
+
+    /// Build a verifier from the issuer's JWKS (`{"keys": [...]}`, what its
+    /// `/.well-known/jwks.json` answers). It trusts each Ed25519 and each P-256 key of the
+    /// document under the `kid` listed with it, the first one when two have the same. A key of
+    /// another kind is skipped, and so is one that cannot be used
+    /// ([`VerifyingKey::from_jwk`] says why): the others still verify. A document with no usable
+    /// key gives a verifier that refuses every token.
+    ///
+    /// # Errors
+    ///
+    /// [`TokenError::Key`] when `jwks` has no `keys` array.
+    pub fn from_jwks(
+        issuer: &str,
+        audience: &str,
+        max_depth: usize,
+        jwks: &serde_json::Value,
+    ) -> Result<Self, TokenError> {
+        let list = jwks
+            .get("keys")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| TokenError::Key("the JWKS has no `keys` array".into()))?;
+        let mut verifier = Self::without_keys(issuer, audience, max_depth);
+        for jwk in list {
+            if let Ok(Some(key)) = VerifyingKey::from_jwk(jwk) {
+                let kid = jwk.get("kid").and_then(serde_json::Value::as_str);
+                verifier.keys.push(TrustedKey {
+                    kid: kid.map(str::to_owned),
+                    key,
+                    until: None,
+                });
+            }
+        }
+        Ok(verifier)
+    }
+
+    fn without_keys(issuer: &str, audience: &str, max_depth: usize) -> Self {
+        Self::new([], issuer.to_owned(), audience.to_owned(), max_depth)
     }
 
     /// Trust one more key, given as a `PUBLIC KEY` PEM (for example a retired issuer key
@@ -143,18 +183,30 @@ impl Verifier {
     /// # Errors
     ///
     /// [`TokenError::Key`] when `public_pem` has no `PUBLIC KEY` block, its body is not base64,
-    /// or it is not an Ed25519 SubjectPublicKeyInfo.
+    /// or it is not the SubjectPublicKeyInfo of an Ed25519 or a P-256 key
+    /// ([`VerifyingKey::from_public_pem`]).
     pub fn with_public_pem(mut self, public_pem: &str) -> Result<Self, TokenError> {
-        let key = PublicKey::from_pem(public_pem)?;
-        if !self.keys.iter().any(|k| k.public_key == key) {
-            self.keys.push(TrustedKey::new(key, None));
+        let key = TrustedKey::new(VerifyingKey::from_public_pem(public_pem)?, None);
+        if !self
+            .keys
+            .iter()
+            .any(|k| k.key == key.key && k.kid == key.kid)
+        {
+            self.keys.push(key);
         }
         Ok(self)
     }
 
-    /// The `kid` of every trusted key, those past their time included.
+    /// The `kid` of every trusted key that has one, those past their time included.
     pub fn key_ids(&self) -> Vec<String> {
-        self.keys.iter().map(|k| k.kid.clone()).collect()
+        self.keys.iter().filter_map(|k| k.kid.clone()).collect()
+    }
+
+    /// The one key that `kid` names, if it is trusted at `now`.
+    fn key_named(&self, kid: &str, now: OffsetDateTime) -> Option<&TrustedKey> {
+        self.keys
+            .iter()
+            .find(|k| k.kid.as_deref() == Some(kid) && k.is_trusted_at(now))
     }
 
     /// The issuer identifier this verifier accepts.
@@ -172,52 +224,57 @@ impl Verifier {
         self.max_depth
     }
 
-    /// Check the EdDSA signature of `token` under the key trusted at `now` that its header `kid`
-    /// names (or under each of them, without a `kid`) and decode its header and claims. Nothing but
-    /// the signature, the algorithm and the absence of `crit` ([`crate::jose::check_crit`]) is
-    /// checked.
+    /// Check the signature of `token` and decode its header `typ` and its claims.
+    ///
+    /// The key is the one trusted at `now` that the header's `kid` names, and the header's `alg`
+    /// must be that key's algorithm, or the token is refused before any signature is computed.
+    /// A token without a `kid` is tried under each trusted key whose algorithm `alg` names. So
+    /// `alg` never chooses how a key is used (ADR-0047 section 1). Nothing else is checked but
+    /// the absence of `crit` ([`crate::jose::check_crit`]).
     pub(crate) fn decode_signed<T: serde::de::DeserializeOwned>(
         &self,
         token: &str,
         now: OffsetDateTime,
     ) -> Result<Signed<T>, TokenError> {
-        // Let jsonwebtoken check only the signature and algorithm; every other check is the
-        // caller's, with the caller's clock, mapped to a precise TokenError variant.
-        let mut validation = Validation::new(Algorithm::EdDSA);
-        validation.validate_exp = false;
-        validation.validate_nbf = false;
-        validation.validate_aud = false;
-        validation.required_spec_claims.clear();
-
-        let header = jsonwebtoken::decode_header(token)?;
-        // `jsonwebtoken`'s header drops the members it does not know, `crit` among them, so
-        // the header is read again as JSON for it.
-        let raw = crate::jose::header_of(token)
-            .ok_or_else(|| TokenError::Malformed("the header is not a JSON object".into()))?;
-        crate::jose::check_crit(&raw).map_err(|why| TokenError::Malformed(why.into()))?;
-        let mut trusted = self.keys.iter().filter(|k| k.is_trusted_at(now));
-        let candidates: Vec<&TrustedKey> = match header.kid.as_deref() {
-            Some(kid) => match trusted.find(|k| k.kid == kid) {
-                Some(k) => vec![k],
-                None => return Err(TokenError::UnknownKeyId(kid.to_owned())),
-            },
-            None => trusted.collect(),
-        };
-        let mut result = Err(TokenError::InvalidSignature);
-        for key in candidates {
-            match jsonwebtoken::decode::<T>(token, &key.decoding_key, &validation) {
-                Ok(d) => {
-                    result = Ok((d, key.until));
-                    break;
-                }
-                Err(e) => result = Err(e.into()),
+        let jws = CompactJws::parse(token).map_err(|why| TokenError::Malformed(why.into()))?;
+        let has_alg = |k: &&TrustedKey| k.key.algorithm().name() == jws.header.alg;
+        let candidates: Vec<&TrustedKey> = match &jws.header.kid {
+            Some(kid) => {
+                let named = self
+                    .key_named(kid, now)
+                    .ok_or_else(|| TokenError::UnknownKeyId(kid.clone()))?;
+                Some(named).into_iter().filter(has_alg).collect()
             }
+            None => self
+                .keys
+                .iter()
+                .filter(|k| k.is_trusted_at(now))
+                .filter(has_alg)
+                .collect(),
+        };
+        if candidates.is_empty() {
+            // A token without a `kid` whose algorithm is a known one lacks only the key.
+            let known = [KeyAlgorithm::EdDsa, KeyAlgorithm::Es256];
+            if jws.header.kid.is_none() && known.iter().any(|a| a.name() == jws.header.alg) {
+                return Err(TokenError::InvalidSignature);
+            }
+            return Err(TokenError::Malformed(
+                "the header's `alg` is not the algorithm of a key trusted for this token".into(),
+            ));
         }
-        let (data, until) = result?;
+        let signed_by = candidates
+            .into_iter()
+            .find(|k| k.key.verify(jws.signing_input, &jws.signature))
+            .ok_or(TokenError::InvalidSignature)?;
+        let claims = URL_SAFE_NO_PAD
+            .decode(jws.payload)
+            .map_err(|e| TokenError::Malformed(format!("Base64 error: {e}")))?;
+        let claims = serde_json::from_slice(&claims)
+            .map_err(|e| TokenError::Malformed(format!("JSON error: {e}")))?;
         Ok(Signed {
-            header: data.header,
-            claims: data.claims,
-            until,
+            typ: jws.header.typ,
+            claims,
+            until: signed_by.until,
         })
     }
 
@@ -267,7 +324,8 @@ impl Verifier {
     /// [`Self::verify_for`] unless you do.
     ///
     /// Checks, in order: no `crit` in the header (RFC 7515 section 4.1.11, [`crate::jose`]);
-    /// EdDSA signature; header and claim `typ`; `iss`; `aud` (the audience,
+    /// the signature, under a trusted key and by that key's algorithm; header and claim `typ`;
+    /// `iss`; `aud` (the audience,
     /// its first member when it is an array, see [`Claims`]); `exp` against
     /// `now`; `sub`/`act` consistency with the chain; `ou_sig_v` (only 3 is accepted) and
     /// `ou_sig` over `iss`, the originating-user block and the root hop, under the `ou_kid` key;
@@ -277,7 +335,7 @@ impl Verifier {
     /// # Errors
     ///
     /// The first failed check, in the order above: [`TokenError::Malformed`] for a header with
-    /// `crit`; [`TokenError::UnknownKeyId`] or
+    /// `crit` or an `alg` that is not the key's; [`TokenError::UnknownKeyId`] or
     /// [`TokenError::InvalidSignature`] for the signature; [`TokenError::Malformed`] for a token
     /// that is not a JWT of these claims (an `aud` array whose resources are not sorted, unique
     /// and other than the audience among them), or whose `sub`, `act` or `exp` disagree with the chain,
@@ -291,13 +349,9 @@ impl Verifier {
         token: &str,
         now: OffsetDateTime,
     ) -> Result<VerifiedToken, TokenError> {
-        let Signed {
-            header,
-            claims,
-            until,
-        } = self.decode_signed::<Claims>(token, now)?;
+        let Signed { typ, claims, until } = self.decode_signed::<Claims>(token, now)?;
 
-        if header.typ.as_deref() != Some(TOKEN_TYPE) || claims.typ != TOKEN_TYPE {
+        if typ.as_deref() != Some(TOKEN_TYPE) || claims.typ != TOKEN_TYPE {
             return Err(TokenError::WrongType);
         }
         if claims.iss != self.issuer {
@@ -344,13 +398,13 @@ impl Verifier {
         // trusted key, or an empty or missing one, fails here instead of falling back to trying
         // every key: every version-3 token carries `ou_kid` (it came with version 2), so a
         // fallback would serve no token anyone minted, and it would let the token itself
-        // choose a slow path of one Ed25519 check per trusted key. (Only a token whose outer
+        // choose a slow path of one signature check per trusted key. (Only a token whose outer
         // signature already verified gets this far, so today that would take a trusted key;
         // the check stays one key so it never depends on that ordering.)
+        // The key also says by which algorithm: after a change of the issuer key, `ou_sig` and the
+        // token's own signature may have different ones.
         let ou_key = self
-            .keys
-            .iter()
-            .find(|k| k.kid == claims.ou_kid && k.is_trusted_at(now))
+            .key_named(&claims.ou_kid, now)
             .ok_or(TokenError::InvalidSignature)?;
         let root = claims
             .chain
@@ -358,7 +412,7 @@ impl Verifier {
             .first()
             .ok_or(TokenError::Chain(attenuo_core::ChainError::NoHops))?;
         let message = ou_sig_message(&claims.iss, &claims.chain.originating_user, root);
-        if !ou_key.public_key.verify_detached(&message, &claims.ou_sig) {
+        if !ou_key.key.verify_b64(&message, &claims.ou_sig) {
             return Err(TokenError::InvalidSignature);
         }
         claims.chain.validate_at(now, self.max_depth)?;

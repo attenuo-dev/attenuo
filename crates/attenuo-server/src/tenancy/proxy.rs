@@ -15,7 +15,8 @@
 //!
 //! **What it is built from.** All the tenant's: its `[[upstreams]]` and `[[ext_authz]]` (from
 //! its `tenant.toml`, as `crate::tenancy::spec::as_config` puts them in the config), the
-//! upstream credentials its state read through the checked readers, its resource indicators
+//! upstream credentials its state read through the checked readers, the source of its users'
+//! own tokens ([`crate::user_exchange::UserExchange`]), its resource indicators
 //! and the URLs of its protected-resource metadata (so a `401`'s `resource_metadata` is
 //! `/.well-known/oauth-protected-resource/t/<name>/mcp/<server>`, the document served for it),
 //! and an authorizer ([`crate::authz::ServerAuthorizer`]) over its keys and its pipeline, so
@@ -138,6 +139,12 @@ fn mount_checked(
         .with_resource_binding(tenant.resource_indicators.binding().clone())
         .with_credentials(tenant.upstream_credentials.clone())
         .with_upstream_client(attenuo_proxy::UpstreamClient::new(client));
+    // The users' own tokens for its upstreams (ADR-0046), as on the default tenant's proxy.
+    let config = match &tenant.user_exchange {
+        Some(source) => crate::user_exchange::give_to_upstreams(source, config)
+            .map_err(|e| anyhow::anyhow!("[[upstreams]]: {e}"))?,
+        None => config,
+    };
     // A tenant that a reload disabled or removed while this state was built gets no tables
     // and no proxy: the build fails, and the tenant answers as one not served.
     let tables = state

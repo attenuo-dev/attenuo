@@ -17,6 +17,7 @@ use tokio::time::{advance, sleep, Instant};
 use zeroize::Zeroizing;
 
 use super::*;
+use crate::user_exchange::settings::Settings;
 
 const IDP: &str = "https://idp.test";
 
@@ -68,8 +69,8 @@ pub(in crate::user_exchange) fn full_key(
     CredentialKey::of(&BySubject, upstream, url, &chain).unwrap()
 }
 
-/// `user` of [`IDP`] with one agent. The upstreams `jira` and `wiki` have broker 0, `crm` has
-/// broker 1.
+/// `user` of [`IDP`] with one agent. The upstreams `jira` and `wiki` have the broker `corp`,
+/// `crm` has `second` ([`sections`]).
 fn key(upstream: &str, user: &str, agent: &str) -> CredentialKey {
     let url = format!("https://{upstream}.test/mcp");
     full_key(upstream, &url, IDP, user, &[agent])
@@ -109,33 +110,100 @@ fn token(key: &CredentialKey, n: u64, expires_in: Option<u64>) -> Result<Fetched
     })
 }
 
+fn statement_for(key: &CredentialKey) -> String {
+    format!("statement for {}", text(key, 0))
+}
+
 type Behaviour = Box<
     dyn Fn(CredentialKey, u64) -> BoxFuture<'static, Result<Fetched, FetchError>> + Send + Sync,
 >;
 
 struct Fake {
     behaviour: Behaviour,
+    /// A statement waits for a permit while there is one of these, and this says how many wait.
+    signer: Mutex<Option<Arc<Semaphore>>>,
+    signing: AtomicUsize,
     /// Every key asked for, in order, and how often each was.
     asked: Mutex<(Vec<CredentialKey>, HashMap<CredentialKey, usize>)>,
     now: AtomicUsize,
     most: AtomicUsize,
 }
 
+/// The sections of a configuration with the upstreams of [`key`]: `corp` has a
+/// `max_cache_seconds` of 300, `second` one of 3600.
+fn sections() -> serde_json::Value {
+    let broker = |name: &str, longest: u64| {
+        serde_json::json!({
+            "name": name, "token_url": format!("https://sso.test/{name}"), "grant": "jwt_bearer",
+            "assertion_audience": format!("https://sso.test/{name}"), "idp": IDP, "client_id": "c",
+            "client_auth": "client_secret_basic", "client_secret_path": "secret",
+            "max_cache_seconds": longest,
+        })
+    };
+    let upstream = |name: &str, broker: &str| {
+        serde_json::json!({
+            "name": name, "url": format!("https://{name}.test/mcp"),
+            "credential": {
+                "kind": "user_exchange", "broker": broker, "scope": format!("{name}.read"),
+            },
+        })
+    };
+    serde_json::json!({
+        "upstreams": [upstream("jira", "corp"), upstream("wiki", "corp"), upstream("crm", "second")],
+        "brokers": [broker("corp", 300), broker("second", 3600)],
+        "idps": [{ "issuer": IDP }],
+    })
+}
+
+/// The settings of `sections`, with `secret` as the digest of the client secret.
+fn settings_of(sections: serde_json::Value, secret: &str) -> Arc<Settings> {
+    let [upstreams, brokers, idps] =
+        ["upstreams", "brokers", "idps"].map(|name| sections[name].clone());
+    let settings = Settings::of(
+        &serde_json::from_value::<Vec<_>>(upstreams).unwrap(),
+        &serde_json::from_value::<Vec<_>>(brokers).unwrap(),
+        &serde_json::from_value::<Vec<_>>(idps).unwrap(),
+        |_| Some(secret.to_owned()),
+    );
+    Arc::new(settings.unwrap())
+}
+
+/// One build's: the settings it was made with, and the broker.
 #[derive(Clone)]
-struct FakeFetch(Arc<Fake>);
+struct FakeFetch(Arc<Fake>, Arc<Settings>);
+
+impl FakeFetch {
+    fn new(fake: &Arc<Fake>) -> Self {
+        Self(fake.clone(), settings_of(sections(), "one"))
+    }
+
+    /// The memory of this build in a new [`Tokens`], with its settings in force.
+    fn memory(self, outcomes: Arc<dyn CountOutcomes>, clock: Arc<dyn Clock>) -> TokenMemory<Self> {
+        let tokens = Tokens::with_clock(None, clock);
+        tokens.put_in_force(&self.1);
+        TokenMemory::new(self, tokens, outcomes)
+    }
+}
 
 #[async_trait]
 impl Fetch for FakeFetch {
-    fn broker(&self, key: &CredentialKey) -> Option<BrokerIndex> {
-        match key.user().upstream() {
-            "jira" | "wiki" => Some(BrokerIndex(0)),
-            "crm" => Some(BrokerIndex(1)),
-            "beyond" => Some(BrokerIndex(2)),
-            _ => None,
-        }
+    /// By the name alone, so that a test can use any URL.
+    fn settings(&self, key: &CredentialKey) -> Option<&Arc<RouteSettings>> {
+        self.1.routes.get(key.user().upstream())
     }
 
-    async fn fetch(&self, key: &CredentialKey) -> Result<Fetched, FetchError> {
+    async fn statement(&self, key: &CredentialKey) -> Result<Zeroizing<String>, FetchError> {
+        self.0.signing.fetch_add(1, Ordering::SeqCst);
+        let signer = self.0.signer.lock().unwrap().clone();
+        if let Some(signer) = signer {
+            signer.acquire().await.unwrap().forget();
+        }
+        self.0.signing.fetch_sub(1, Ordering::SeqCst);
+        Ok(Zeroizing::new(statement_for(key)))
+    }
+
+    async fn fetch(&self, key: &CredentialKey, statement: &str) -> Result<Fetched, FetchError> {
+        assert_eq!(statement, statement_for(key));
         let n = {
             let mut asked = self.0.asked.lock().unwrap();
             asked.0.push(key.clone());
@@ -174,6 +242,12 @@ impl CountOutcomes for Counted {
     }
 }
 
+impl State {
+    fn nobody_has_a_place(&self) -> bool {
+        self.brokers.values().all(|b| b.places_of_users.is_empty())
+    }
+}
+
 struct Bed {
     memory: Arc<TokenMemory<FakeFetch>>,
     fake: Arc<Fake>,
@@ -187,17 +261,15 @@ where
 {
     let fake = Arc::new(Fake {
         behaviour: Box::new(move |key, n| behaviour(key, n).boxed()),
+        signer: Mutex::default(),
+        signing: AtomicUsize::new(0),
         asked: Mutex::default(),
         now: AtomicUsize::new(0),
         most: AtomicUsize::new(0),
     });
     let counted = Arc::new(Counted::default());
-    let memory = Arc::new(TokenMemory::with_clock(
-        FakeFetch(fake.clone()),
-        [secs(300), secs(3600)],
-        counted.clone(),
-        Arc::new(TestClock(Instant::now())),
-    ));
+    let clock = Arc::new(TestClock(Instant::now()));
+    let memory = Arc::new(FakeFetch::new(&fake).memory(counted.clone(), clock));
     Bed {
         memory,
         fake,
@@ -261,8 +333,16 @@ impl Bed {
             .collect()
     }
 
+    /// The state of the broker of `jira`.
+    fn corp<R>(&self, f: impl FnOnce(&mut BrokerState) -> R) -> R {
+        self.state(|state| {
+            let number = state.routes["jira"].numbers.broker;
+            f(state.brokers.get_mut(&number).unwrap())
+        })
+    }
+
     fn state<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
-        self.memory.0.with(|state, _| f(state))
+        self.memory.tokens().with(|state, _| f(state))
     }
 }
 
@@ -328,12 +408,14 @@ async fn every_part_of_the_key_counts() {
         assert_eq!(bed.number(key, &bed.memory.newest(key).unwrap()), 1);
     }
     assert_eq!(bed.asked_in_all(), keys.len());
-    // The lists to search for are by user, URL and upstream, whatever the agents.
+    // The lists to search for are by user and upstream, whatever the agents and the URL.
     for key in &keys {
         for other in &keys {
             let list = bed.memory.to_search_for(key.user());
             let found = list.appears_in(text(other, 1).as_bytes());
-            assert_eq!(found, key.user() == other.user());
+            let [user, theirs] =
+                [key, other].map(|k| [k.user().upstream(), k.user().issuer(), k.user().user_key()]);
+            assert_eq!(found, user == theirs);
         }
     }
 }
@@ -398,12 +480,8 @@ async fn threads_do_not_mix_users_up() {
         tokio::task::yield_now().await;
         token(&key, n, Some(3600))
     });
-    bed.memory = Arc::new(TokenMemory::with_clock(
-        FakeFetch(bed.fake.clone()),
-        [secs(300), secs(300)],
-        bed.counted.clone(),
-        Arc::new(Still),
-    ));
+    let build = FakeFetch::new(&bed.fake);
+    bed.memory = Arc::new(build.memory(bed.counted.clone(), Arc::new(Still)));
     let bed = Arc::new(bed);
     // Four keys for each user, so there is a place for each.
     let calls = (0..8_u64).map(|task| {
@@ -437,10 +515,8 @@ async fn threads_do_not_mix_users_up() {
 #[tokio::test(start_paused = true)]
 async fn an_upstream_without_a_broker_gets_no_token() {
     let bed = good();
-    for upstream in ["none", "beyond"] {
-        let got = bed.get(&key(upstream, "alice", "planner")).await;
-        assert_eq!(got, Err(UserCredentialError::BrokerUnusable));
-    }
+    let got = bed.get(&key("none", "alice", "planner")).await;
+    assert_eq!(got, Err(UserCredentialError::BrokerUnusable));
     assert_eq!(bed.asked_in_all(), 0);
 }
 
@@ -575,9 +651,9 @@ async fn a_fetch_that_panics_leaves_nothing_locked() {
     assert_eq!(bed.get(&alice()).await, Ok((6, true)));
     assert_eq!(bed.counted()[0], Outcome::Broken);
     bed.state(|s| {
-        assert!(s.running.is_empty() && s.brokers[0].places_of_users.is_empty());
-        assert_eq!(s.brokers[0].paused_until, Duration::ZERO);
+        assert!(s.running.is_empty() && s.nobody_has_a_place());
     });
+    assert_eq!(bed.corp(|b| b.paused_until), Duration::ZERO);
 }
 
 /// One that never ends is given up.
@@ -588,7 +664,7 @@ async fn a_fetch_that_never_ends_is_given_up() {
     assert_eq!(bed.get(&alice()).await, Err(wait_for(10)));
     assert_eq!(start.elapsed(), FETCH_LIMIT);
     assert_eq!(bed.counted(), [Outcome::Broken]);
-    bed.state(|s| assert!(s.running.is_empty() && s.brokers[0].places_of_users.is_empty()));
+    bed.state(|s| assert!(s.running.is_empty() && s.nobody_has_a_place()));
 }
 
 /// One that is dropped, because its runtime ends, lets go of its key too: whether it ran or not.
@@ -621,7 +697,7 @@ fn a_fetch_that_is_dropped_leaves_nothing_locked() {
         drop(first);
         bed.state(|s| {
             assert!(s.running.is_empty());
-            assert!(s.brokers[0].places_of_users.is_empty());
+            assert!(s.nobody_has_a_place());
         });
         assert_eq!(bed.counted(), [Outcome::Broken]);
         let resting = runtime().block_on(bed.get(&alice()));
@@ -835,8 +911,7 @@ async fn a_waiting_call_does_not_get_a_token_past_its_time() {
     for (passed, expected) in [(14, Ok(true)), (15, Err(wait_for(1)))] {
         let bed = bed(|key, n| async move { token(&key, n, Some(30)) });
         let late = Arc::new(Late(AtomicU64::new(0), passed));
-        let memory =
-            TokenMemory::with_clock(FakeFetch(bed.fake.clone()), [secs(300)], late.clone(), late);
+        let memory = FakeFetch::new(&bed.fake).memory(late.clone(), late);
         let got = memory.get(&alice()).await.map(|(_, waited)| waited);
         assert_eq!(got, expected, "{passed}");
     }
@@ -859,12 +934,8 @@ async fn a_waiting_call_does_not_get_a_token_refused_meanwhile() {
     }
     let bed = good();
     let refuse = Arc::new(RefuseAtOnce::default());
-    let memory = Arc::new(TokenMemory::with_clock(
-        FakeFetch(bed.fake.clone()),
-        [secs(300)],
-        refuse.clone(),
-        Arc::new(TestClock(Instant::now())),
-    ));
+    let clock = Arc::new(TestClock(Instant::now()));
+    let memory = Arc::new(FakeFetch::new(&bed.fake).memory(refuse.clone(), clock));
     *refuse.0.lock().unwrap() = Some(memory.clone());
     assert_eq!(memory.get(&alice()).await.unwrap_err(), wait_for(10));
     refuse.0.lock().unwrap().take();
@@ -890,7 +961,7 @@ async fn a_broker_without_an_answer_is_paused_for_everyone() {
         let known = key("wiki", "carol", "planner");
         assert_eq!(bed.get(&known).await, Ok((1, true)));
         for user in users {
-            assert_eq!(bed.state(|s| s.brokers[0].paused_until), Duration::ZERO);
+            assert_eq!(bed.corp(|b| b.paused_until), Duration::ZERO);
             let hangs = key("jira", user, "planner");
             assert_eq!(bed.get(&hangs).await, Err(wait_for(10)));
         }
@@ -921,7 +992,9 @@ async fn the_pause_starts_before_the_place_is_free() {
             let carol = key("jira", "carol", "planner");
             assert_eq!(bed.get(&carol).await, Err(wait_for(10)));
         }
-        let end = bed.memory.0.ask(&alice(), BrokerIndex(0)).await;
+        let settings = bed.memory.0.fetch.settings(&alice()).unwrap();
+        let numbers = bed.state(|s| s.numbers(&alice(), settings).unwrap());
+        let end = bed.memory.0.ask(&alice(), settings, numbers).await;
         assert!(matches!(end, End::Failed(_)));
         assert_eq!(bed.get(&bob()).await, Err(wait_for(5)));
     }
@@ -1009,7 +1082,7 @@ async fn a_broker_that_hangs_for_two_users_is_paused_until_it_answers() {
     let time_out = async |user: &str| -> bool {
         let hanging = new_key(user);
         assert_eq!(bed.get(&hanging).await, Err(wait_for(10)));
-        let paused = bed.state(|s| s.brokers[0].paused_until) > bed.memory.0.clock.now().boot;
+        let paused = bed.corp(|b| b.paused_until) > bed.memory.tokens().clock.now().boot;
         advance(secs(5)).await;
         paused
     };
@@ -1037,7 +1110,7 @@ async fn a_failed_connection_does_not_end_the_count_of_users() {
         sleep(secs(10)).await;
         Err(FetchError::TimedOut)
     });
-    let paused = || bed.state(|s| s.brokers[0].paused_until) > bed.memory.0.clock.now().boot;
+    let paused = || bed.corp(|b| b.paused_until) > bed.memory.tokens().clock.now().boot;
     bed.get(&alice()).await.unwrap_err();
     assert!(!paused());
     let carol = key("jira", "carol", "planner");
@@ -1338,7 +1411,7 @@ async fn a_user_has_4_places_at_a_broker() {
     assert_eq!(bed.asked(&sixth), 1);
     open.notify_waiters();
     settle().await;
-    bed.state(|s| assert!(s.brokers.iter().all(|b| b.places_of_users.is_empty())));
+    bed.state(|s| assert!(s.nobody_has_a_place()));
 }
 
 /// A fetch that waits for a place of its own user holds none of the broker's.
@@ -1352,6 +1425,596 @@ async fn a_user_who_waits_takes_no_place_from_others() {
     drop(bed.call(&bob()));
     settle().await;
     assert_eq!((bed.asked(&bob()), bed.asked_in_all()), (1, 5));
+}
+
+// --- settings that change ---------------------------------------------------------------------
+
+/// The settings of [`sections`] with `value` at the JSON pointer `at`.
+fn changed(at: &str, value: serde_json::Value) -> Arc<Settings> {
+    let mut all = sections();
+    *all.pointer_mut(at).unwrap() = value;
+    settings_of(all, "one")
+}
+
+/// Another scope for `jira`, which leaves its broker as it is.
+fn other_scope() -> Arc<Settings> {
+    changed("/upstreams/0/credential/scope", serde_json::json!("other"))
+}
+
+/// Another client secret for each broker.
+fn other_secret() -> Arc<Settings> {
+    settings_of(sections(), "two")
+}
+
+impl Bed {
+    /// The next build of the tenant's state, made with `settings`: with the same broker behind
+    /// it and the same [`Tokens`]. They are not in force yet.
+    fn build(&self, settings: Arc<Settings>) -> Bed {
+        let fetch = FakeFetch(self.fake.clone(), settings);
+        let tokens = self.memory.tokens().clone();
+        Bed {
+            memory: Arc::new(TokenMemory::new(fetch, tokens, self.counted.clone())),
+            fake: self.fake.clone(),
+            counted: self.counted.clone(),
+        }
+    }
+
+    fn put_in_force(&self) {
+        self.memory.tokens().put_in_force(&self.memory.0.fetch.1);
+    }
+
+    /// The next build with `settings`, which are in force.
+    fn next(&self, settings: Arc<Settings>) -> Bed {
+        let next = self.build(settings);
+        next.put_in_force();
+        next
+    }
+
+    /// This build has other settings than those in force: it gets nothing and asks nobody.
+    async fn is_out_of_force(&self, key: &CredentialKey) {
+        let asked = self.asked_in_all();
+        assert_eq!(self.get(key).await, Err(wait_for(1)));
+        assert_eq!(self.counted().last(), Some(&Outcome::SettingsChanged));
+        assert_eq!(self.memory.newest(key), None);
+        assert_eq!(self.asked_in_all(), asked);
+    }
+}
+
+/// Alice's fetches take 3 seconds, Bob is refused, and Dave's request finds no connection.
+fn varied() -> Bed {
+    bed(|key: CredentialKey, n| async move {
+        match key.user().user_key() {
+            "alice" => sleep(secs(3)).await,
+            "bob" => return Err(FetchError::UserRefused),
+            "dave" => return Err(FetchError::NoConnection),
+            _ => {}
+        }
+        token(&key, n, Some(3600))
+    })
+}
+
+/// A build with the same settings goes on where the last one was: with its tokens, its rests, its
+/// pauses, its running fetches and its places.
+#[tokio::test(start_paused = true)]
+async fn the_same_settings_change_nothing() {
+    let old = varied();
+    let carol = key("jira", "carol", "planner");
+    assert_eq!(old.get(&carol).await, Ok((1, true)));
+    assert_eq!(old.get(&bob()).await, Err(UserCredentialError::UserRefused));
+    let running = old.call(&alice());
+    settle().await;
+    old.get(&key("jira", "dave", "planner")).await.unwrap_err();
+
+    // Read again from the files, and nothing in them is other.
+    for new in [
+        old.next(settings_of(sections(), "one")),
+        old.next(settings_of(sections(), "one")),
+    ] {
+        for build in [&old, &new] {
+            assert_eq!(build.get(&carol).await, Ok((1, false)));
+            assert_eq!(
+                build.number(&carol, &build.memory.newest(&carol).unwrap()),
+                1
+            );
+            assert_eq!(
+                build.get(&bob()).await,
+                Err(UserCredentialError::UserRefused)
+            );
+            // Paused by the request of Dave.
+            assert_eq!(
+                build.get(&key("wiki", "erin", "planner")).await,
+                Err(wait_for(5))
+            );
+        }
+        assert_eq!(new.corp(|b| b.places_of_users.len()), 1);
+        let joined = new.call(&alice());
+        settle().await;
+        assert_eq!(new.asked(&alice()), 1);
+        drop(joined);
+    }
+    let new = old.next(settings_of(sections(), "one"));
+    assert_eq!(new.get(&alice()).await, Ok((1, true)));
+    running.await.unwrap().unwrap();
+    assert_eq!(new.asked_in_all(), 4);
+}
+
+/// Another client secret, for one, is another broker: no token from before is sent for its
+/// upstreams, nobody rests there, and it is not paused. The tokens are still searched for. The
+/// other broker goes on with its own.
+#[tokio::test(start_paused = true)]
+async fn a_changed_broker_starts_anew_and_the_others_do_not() {
+    let only_corp = || changed("/brokers/0/client_id", serde_json::json!("other"));
+    for settings in [only_corp(), other_secret()] {
+        let both = settings.routes["crm"] != settings_of(sections(), "one").routes["crm"];
+        let old = varied();
+        let carol = |upstream| key(upstream, "carol", "planner");
+        for upstream in ["jira", "wiki", "crm"] {
+            assert_eq!(old.get(&carol(upstream)).await, Ok((1, true)));
+        }
+        old.get(&bob()).await.unwrap_err();
+        let bob_at_crm = key("crm", "bob", "planner");
+        old.get(&bob_at_crm).await.unwrap_err();
+        for upstream in ["jira", "crm"] {
+            old.get(&key(upstream, "dave", "planner"))
+                .await
+                .unwrap_err();
+        }
+
+        let new = old.build(settings);
+        // Built first, in force second: until then it gets nothing.
+        new.is_out_of_force(&carol("jira")).await;
+        assert_eq!(old.get(&carol("jira")).await, Ok((1, false)));
+        new.put_in_force();
+        old.is_out_of_force(&carol("jira")).await;
+        old.is_out_of_force(&key("wiki", "new", "planner")).await;
+        for upstream in ["jira", "wiki"] {
+            assert_eq!(new.memory.newest(&carol(upstream)), None);
+            assert_eq!(new.get(&carol(upstream)).await, Ok((2, true)));
+            assert!(new.searched(&carol(upstream), 1));
+            assert!(new.searched(&carol(upstream), 2));
+        }
+        let asked = new.asked(&bob());
+        new.get(&bob()).await.unwrap_err();
+        assert_eq!(new.asked(&bob()), asked + 1);
+
+        assert_eq!(
+            new.memory.newest(&carol("crm")).is_none(),
+            both,
+            "the other broker"
+        );
+        let erin = new.get(&key("crm", "erin", "planner")).await;
+        assert_eq!(
+            erin,
+            if both {
+                Ok((1, true))
+            } else {
+                Err(wait_for(5))
+            }
+        );
+        new.get(&bob_at_crm).await.unwrap_err();
+        assert_eq!(new.asked(&bob_at_crm), if both { 2 } else { 1 });
+        assert!(new.searched(&carol("crm"), 1));
+    }
+}
+
+/// Another scope is another upstream at the same broker: its own tokens and rests go. The other
+/// upstream of the broker keeps them, and the broker its pause and its places.
+#[tokio::test(start_paused = true)]
+async fn a_changed_upstream_leaves_its_broker_as_it_is() {
+    let old = varied();
+    let carol = |upstream| key(upstream, "carol", "planner");
+    for upstream in ["jira", "wiki"] {
+        assert_eq!(old.get(&carol(upstream)).await, Ok((1, true)));
+        old.get(&key(upstream, "bob", "planner")).await.unwrap_err();
+    }
+    let running = old.call(&alice());
+    settle().await;
+    let new = old.next(other_scope());
+    assert_eq!(new.corp(|b| b.places_of_users.len()), 1);
+    assert_eq!(new.get(&carol("wiki")).await, Ok((1, false)));
+    assert_eq!(new.get(&carol("jira")).await, Ok((2, true)));
+    assert!(new.searched(&carol("jira"), 1));
+    for (upstream, asked) in [("wiki", 1), ("jira", 2)] {
+        let bob = key(upstream, "bob", "planner");
+        assert_eq!(new.get(&bob).await, Err(UserCredentialError::UserRefused));
+        assert_eq!(new.asked(&bob), asked);
+    }
+    // The old build still serves the upstream that did not change.
+    assert_eq!(old.get(&carol("wiki")).await, Ok((1, false)));
+    old.is_out_of_force(&carol("jira")).await;
+
+    // What the broker says counts for it, whoever asked.
+    old.get(&key("wiki", "dave", "planner")).await.unwrap_err();
+    let new = new.next(settings_of(sections(), "one"));
+    assert_eq!(
+        new.get(&key("jira", "erin", "planner")).await,
+        Err(wait_for(5))
+    );
+    running.await.unwrap().unwrap_err();
+    assert!(new.state(|s| s.nobody_has_a_place()));
+}
+
+/// The token of a fetch that ends after its settings went is searched for and never sent. Those
+/// who waited for it get none, those with the new settings do not wait for it, and its end lets
+/// go of nothing that is theirs.
+#[tokio::test(start_paused = true)]
+async fn a_fetch_from_before_a_change_gives_no_token_to_send() {
+    for settings in [other_scope(), other_secret()] {
+        let old = varied();
+        let before = old.call(&alice());
+        sleep(secs(2)).await;
+        let new = old.next(settings);
+        let after = new.call(&alice());
+        settle().await;
+        assert_eq!(new.asked(&alice()), 2);
+        assert_eq!(before.await.unwrap(), Err(wait_for(1)));
+        assert_eq!(new.counted(), [Outcome::Fetched]);
+        // It is not among those that are sent, so the limits hold for it.
+        new.state(|s| assert_eq!((s.known.older.len(), s.known.users_of.len()), (1, 1)));
+        assert!(new.searched(&alice(), 1));
+        assert_eq!(new.memory.newest(&alice()), None);
+        // The new fetch still runs, and one more call joins it.
+        assert_eq!(new.get(&alice()).await, Ok((2, true)));
+        assert_eq!(new.number(&alice(), &after.await.unwrap().unwrap()), 2);
+        assert_eq!(new.asked(&alice()), 2);
+        assert!(new.searched(&alice(), 1) && new.searched(&alice(), 2));
+        assert_eq!(new.get(&alice()).await, Ok((2, false)));
+    }
+}
+
+/// A fetch from before says nothing about a broker with other settings, and nothing makes its
+/// key rest.
+#[tokio::test(start_paused = true)]
+async fn a_failure_from_before_a_change_counts_for_nothing_after_it() {
+    for error in [
+        FetchError::NoConnection,
+        FetchError::UserRefused,
+        FetchError::SignerUnavailable {
+            retry_after_seconds: 30,
+        },
+    ] {
+        let old = bed(move |key, n| async move {
+            if n == 1 {
+                sleep(secs(1)).await;
+                return Err(error);
+            }
+            token(&key, n, Some(3600))
+        });
+        let before = old.call(&alice());
+        settle().await;
+        let new = old.next(other_secret());
+        assert_eq!(before.await.unwrap(), Err(wait_for(1)), "{error:?}");
+        assert_eq!(new.corp(|b| b.paused_until), Duration::ZERO);
+        assert_eq!(new.get(&alice()).await, Ok((2, true)), "{error:?}");
+    }
+}
+
+/// A fetch that waits for a place when its settings go does not ask the broker.
+#[tokio::test(start_paused = true)]
+async fn a_fetch_that_waited_through_a_change_is_not_made() {
+    for settings in [other_scope(), other_secret()] {
+        let old = varied();
+        let agent = |i: usize| key("jira", "alice", &format!("agent-{i}"));
+        let first: Vec<_> = (0..4).map(|i| old.call(&agent(i))).collect();
+        settle().await;
+        let waiting = old.call(&agent(4));
+        settle().await;
+        let _new = old.next(settings);
+        assert_eq!(waiting.await.unwrap(), Err(wait_for(1)));
+        assert_eq!(old.asked(&agent(4)), 0);
+        assert_eq!(old.counted().last(), Some(&Outcome::SettingsChanged));
+        for call in first {
+            assert_eq!(call.await.unwrap(), Err(wait_for(1)));
+        }
+    }
+}
+
+type Happens = Box<dyn Fn(&Bed)>;
+
+/// What happens to `corp` while a fetch is not sent yet, and what its call is told and counted
+/// as.
+fn before_it_is_sent() -> Vec<(&'static str, Happens, u64, Outcome)> {
+    let changed = Outcome::SettingsChanged;
+    vec![
+        (
+            "a scope",
+            Box::new(|bed| bed.memory.tokens().put_in_force(&other_scope())),
+            1,
+            changed,
+        ),
+        (
+            "a secret",
+            Box::new(|bed| bed.memory.tokens().put_in_force(&other_secret())),
+            1,
+            changed,
+        ),
+        (
+            "closed",
+            Box::new(|bed| bed.memory.tokens().close()),
+            1,
+            changed,
+        ),
+        (
+            "paused",
+            Box::new(|bed| {
+                let now = bed.memory.tokens().clock.now().boot;
+                bed.corp(|b| b.paused_until = now + secs(4));
+            }),
+            4,
+            Outcome::BrokerPaused,
+        ),
+    ]
+}
+
+/// What a fetch may send is looked at right before it is sent, after its statement was signed. A
+/// change, an end of the tenant or a pause that came while the signer was slow counts.
+#[tokio::test(start_paused = true)]
+async fn a_fetch_whose_statement_was_signed_too_late_is_not_sent() {
+    for (what, happens, left, outcome) in before_it_is_sent() {
+        let bed = good();
+        let signer = Arc::new(Semaphore::new(0));
+        *bed.fake.signer.lock().unwrap() = Some(signer.clone());
+        let call = bed.call(&alice());
+        settle().await;
+        assert_eq!(bed.fake.signing.load(Ordering::SeqCst), 1, "{what}");
+        happens(&bed);
+        signer.add_permits(1);
+        assert_eq!(call.await.unwrap(), Err(wait_for(left)), "{what}");
+        assert_eq!(bed.asked_in_all(), 0, "{what}");
+        assert_eq!(bed.counted(), [outcome], "{what}");
+        bed.state(|s| assert!(s.running.is_empty() && s.rests.len() == 0, "{what}"));
+    }
+}
+
+/// A fetch that gets its place after such an event does not even have a statement signed.
+#[tokio::test(start_paused = true)]
+async fn a_fetch_that_waited_for_its_place_too_long_asks_no_signer() {
+    for (what, happens, left, outcome) in before_it_is_sent() {
+        let (bed, gate) = gated();
+        let agent = |i: usize| key("jira", "alice", &format!("agent-{i}"));
+        let first: Vec<_> = (0..4).map(|i| bed.call(&agent(i))).collect();
+        settle().await;
+        let call = bed.call(&alice());
+        settle().await;
+        // Whoever asks for a statement from here on would wait for ever.
+        *bed.fake.signer.lock().unwrap() = Some(Arc::new(Semaphore::new(0)));
+        happens(&bed);
+        gate.notify_waiters();
+        assert_eq!(call.await.unwrap(), Err(wait_for(left)), "{what}");
+        assert_eq!(bed.asked_in_all(), 4, "{what}");
+        assert!(bed.counted().contains(&outcome), "{what}");
+        for call in first {
+            let _ = call.await.unwrap();
+        }
+    }
+}
+
+/// The time of a token, and the answers that a time-out is held against, count from when the
+/// request is sent and not from before the statement was signed.
+#[tokio::test(start_paused = true)]
+async fn a_slow_signer_takes_nothing_from_a_tokens_time() {
+    let bed = bed(|key: CredentialKey, n| async move {
+        match key.user().user_key() {
+            "alice" => token(&key, n, Some(100)),
+            _ => {
+                sleep(secs(10)).await;
+                Err(FetchError::TimedOut)
+            }
+        }
+    });
+    let signer = Arc::new(Semaphore::new(0));
+    *bed.fake.signer.lock().unwrap() = Some(signer.clone());
+    let call = bed.call(&alice());
+    // Two users more, whose requests get no answer, while alice is answered before they are sent.
+    let hanging = ["bob", "carol"].map(|user| bed.call(&key("jira", user, "planner")));
+    settle().await;
+    assert_eq!(bed.fake.signing.load(Ordering::SeqCst), 3);
+    advance(secs(20)).await;
+    signer.add_permits(1);
+    settle().await;
+    assert!(call.is_finished());
+    assert_eq!(bed.corp(|b| b.answers), 1);
+    signer.add_permits(2);
+    settle().await;
+    assert_eq!(bed.asked_in_all(), 3);
+    advance(secs(69)).await;
+    assert_eq!(bed.get(&alice()).await, Ok((1, false)));
+    advance(secs(1)).await;
+    assert_eq!(bed.memory.newest(&alice()), None);
+    for call in hanging {
+        call.await.unwrap().unwrap_err();
+    }
+    // Both were sent after the last answer, so together they pause the broker.
+    assert_ne!(bed.corp(|b| b.paused_until), Duration::ZERO);
+}
+
+/// A signer that never answers is given up as a broker is, and the broker hears nothing.
+#[tokio::test(start_paused = true)]
+async fn a_statement_that_never_comes_is_given_up() {
+    let bed = good();
+    *bed.fake.signer.lock().unwrap() = Some(Arc::new(Semaphore::new(0)));
+    let start = Instant::now();
+    assert_eq!(bed.get(&alice()).await, Err(wait_for(10)));
+    assert_eq!(start.elapsed(), FETCH_LIMIT);
+    assert_eq!(bed.asked_in_all(), 0);
+    assert_eq!(bed.counted(), [Outcome::Broken]);
+    bed.state(|s| assert!(s.running.is_empty() && s.nobody_has_a_place()));
+}
+
+/// The signer and the broker have the 60 seconds together, and not each of them.
+#[tokio::test(start_paused = true)]
+async fn the_statement_and_the_request_share_the_limit() {
+    let bed = bed(|_, _| std::future::pending());
+    let signer = Arc::new(Semaphore::new(0));
+    *bed.fake.signer.lock().unwrap() = Some(signer.clone());
+    let start = Instant::now();
+    let call = bed.call(&alice());
+    settle().await;
+    advance(secs(40)).await;
+    assert_eq!(bed.asked_in_all(), 0);
+    signer.add_permits(1);
+    assert_eq!(call.await.unwrap(), Err(wait_for(10)));
+    assert_eq!(bed.asked_in_all(), 1);
+    assert_eq!(start.elapsed(), FETCH_LIMIT);
+}
+
+/// An upstream that went and came back while a fetch ran has nothing to do with that fetch: a
+/// call asks for itself.
+#[tokio::test(start_paused = true)]
+async fn an_upstream_that_comes_back_waits_for_no_fetch_from_before() {
+    let bed = varied();
+    let before = bed.call(&alice());
+    settle().await;
+    let mut without = sections();
+    without["upstreams"].as_array_mut().unwrap().remove(0);
+    let tokens = bed.memory.tokens();
+    tokens.put_in_force(&settings_of(without, "one"));
+    bed.put_in_force();
+    let after = bed.call(&alice());
+    assert_eq!(before.await.unwrap(), Err(wait_for(1)));
+    after.await.unwrap().unwrap();
+    assert_eq!(bed.asked(&alice()), 2);
+    assert_eq!(bed.get(&alice()).await, Ok((2, false)));
+}
+
+/// A call that waited gets no token when the settings changed after the fetch and before it went
+/// on.
+#[tokio::test(start_paused = true)]
+async fn a_change_right_after_the_fetch_counts_for_the_calls_that_waited() {
+    /// Puts other settings in force as soon as a token came, before the task ends.
+    struct ChangeAtOnce(OnceLock<Arc<Tokens>>);
+    impl CountOutcomes for ChangeAtOnce {
+        fn count(&self, _: &str, outcome: Outcome) {
+            assert_eq!(outcome, Outcome::Fetched);
+            let tokens = self.0.get().unwrap();
+            tokens.put_in_force(&other_scope());
+            // Also when the old ones are back by then.
+            tokens.put_in_force(&settings_of(sections(), "one"));
+        }
+    }
+    let bed = good();
+    let change = Arc::new(ChangeAtOnce(OnceLock::new()));
+    let clock = Arc::new(TestClock(Instant::now()));
+    let memory = FakeFetch::new(&bed.fake).memory(change.clone(), clock);
+    assert!(change.0.set(memory.tokens().clone()).is_ok());
+    assert_eq!(memory.get(&alice()).await.unwrap_err(), wait_for(1));
+    assert_eq!(memory.newest(&alice()), None);
+    let list = memory.to_search_for(alice().user());
+    assert!(list.appears_in(text(&alice(), 1).as_bytes()));
+}
+
+/// With the old settings back, as after a failed takeover, the old build works again. A token or
+/// a fetch from before the change does not come back with them.
+#[tokio::test(start_paused = true)]
+async fn settings_that_come_back_start_anew() {
+    let old = varied();
+    let carol = key("jira", "carol", "planner");
+    assert_eq!(old.get(&carol).await, Ok((1, true)));
+    let before = old.call(&alice());
+    settle().await;
+    let new = old.next(other_secret());
+    assert_eq!(new.get(&carol).await, Ok((2, true)));
+    old.put_in_force();
+    new.is_out_of_force(&carol).await;
+    assert_eq!(old.memory.newest(&carol), None);
+    assert_eq!(old.get(&carol).await, Ok((3, true)));
+    assert_eq!(before.await.unwrap(), Err(wait_for(1)));
+    assert_eq!(old.memory.newest(&alice()), None);
+    assert_eq!(old.get(&alice()).await, Ok((2, true)));
+    for n in 1..=3 {
+        assert!(old.searched(&carol, n));
+    }
+}
+
+/// An upstream that is gone has no token to send any more, also when it comes back.
+#[tokio::test(start_paused = true)]
+async fn an_upstream_that_is_gone_takes_its_tokens_to_send_with_it() {
+    let old = good();
+    let at_crm = key("crm", "alice", "planner");
+    for key in [&alice(), &at_crm] {
+        assert_eq!(old.get(key).await, Ok((1, true)));
+    }
+    let mut without = sections();
+    without["upstreams"].as_array_mut().unwrap().remove(0);
+    let new = old.next(settings_of(without, "one"));
+    assert_eq!(
+        new.get(&alice()).await,
+        Err(UserCredentialError::BrokerUnusable)
+    );
+    old.is_out_of_force(&alice()).await;
+    assert!(new.searched(&alice(), 1));
+    assert_eq!(new.get(&at_crm).await, Ok((1, false)));
+    old.put_in_force();
+    assert_eq!(old.get(&alice()).await, Ok((2, true)));
+    // With no upstream at all the list to search for still stays.
+    old.memory.tokens().put_in_force(&Settings::default());
+    old.state(|s| assert!(s.to_send.len() == 0 && s.brokers.is_empty()));
+    assert!(old.searched(&alice(), 1) && old.searched(&at_crm, 1));
+}
+
+/// A broker may give the same token before and after a change. It is sent when it was got with
+/// the settings in force, whichever came first, and it stands once in the list.
+#[tokio::test(start_paused = true)]
+async fn the_same_token_from_before_and_after_a_change_is_sent() {
+    for old_is_last in [false, true] {
+        let old = bed(move |key, n| async move {
+            sleep(secs(if old_is_last { 3 - 2 * (n - 1) } else { 2 })).await;
+            token(&key, 1, Some(3600))
+        });
+        let before = old.call(&alice());
+        settle().await;
+        let new = old.next(other_secret());
+        let after = new.call(&alice());
+        assert_eq!(before.await.unwrap(), Err(wait_for(1)));
+        after.await.unwrap().unwrap();
+        assert_eq!(new.get(&alice()).await, Ok((1, false)));
+        assert_eq!(new.memory.to_search_for(alice().user()).len(), 1);
+        // The list goes with neither limit, and the token leaves the first list as any does.
+        new.state(|s| assert_eq!((s.known.older.len(), s.known.users_of.len()), (0, 1)));
+        new.memory.refused(&new.memory.newest(&alice()).unwrap());
+        new.state(|s| assert_eq!((s.known.older.len(), s.known.users_of.len()), (1, 1)));
+        assert!(new.searched(&alice(), 1));
+    }
+}
+
+/// Once closed there is nothing, and nothing comes back: not with the settings, and not from a
+/// fetch that runs.
+#[tokio::test(start_paused = true)]
+async fn what_is_closed_stays_empty() {
+    let old = varied();
+    let carol = key("jira", "carol", "planner");
+    assert_eq!(old.get(&carol).await, Ok((1, true)));
+    old.get(&bob()).await.unwrap_err();
+    let running = old.call(&alice());
+    let waiting: Vec<_> = (0..4)
+        .map(|i| old.call(&key("jira", "alice", &format!("agent-{i}"))))
+        .collect();
+    settle().await;
+    let kept = |old: &Bed| old.memory.tokens().kept_for_tests();
+    old.memory.tokens().close();
+    // At once, also before what was kept is dropped.
+    assert_eq!(old.memory.newest(&carol), None);
+    assert!(old.memory.to_search_for(carol.user()).is_empty());
+    assert!(kept(&old) > 0);
+    old.memory.tokens().clear();
+    let empty = |s: &mut State| {
+        assert_eq!((s.to_send.len(), s.rests.len()), (0, 0));
+        assert_eq!((s.known.users.len(), s.known.users_of.len()), (0, 0));
+        assert!(s.running.is_empty() && s.routes.is_empty() && s.brokers.is_empty());
+        assert_eq!((s.to_send_bytes, s.known.older_bytes), (0, 0));
+    };
+    old.state(empty);
+    let new = old.next(settings_of(sections(), "one"));
+    for build in [&old, &new] {
+        build.is_out_of_force(&carol).await;
+        assert!(build.memory.to_search_for(carol.user()).is_empty());
+    }
+    for call in waiting.into_iter().chain([running]) {
+        assert_eq!(call.await.unwrap(), Err(wait_for(1)));
+    }
+    assert_eq!(old.asked_in_all(), 6);
+    old.state(empty);
+    assert_eq!(kept(&old), 0);
 }
 
 // --- the limits of the first list ---------------------------------------------------------------
@@ -1443,7 +2106,13 @@ async fn a_token_is_searched_for_until_it_expires() {
 #[tokio::test(start_paused = true)]
 async fn a_list_is_kept_until_it_changes() {
     let bed = good();
-    let made = |bed: &Bed| bed.state(|s| s.known.users[alice().user()].list.is_some());
+    let made = |bed: &Bed| {
+        bed.state(|s| {
+            s.known.users[&UserAtUpstream(alice().user().clone())]
+                .list
+                .is_some()
+        })
+    };
     let (credential, _) = bed.memory.get(&alice()).await.unwrap();
     assert!(!made(&bed));
     let list = bed.memory.to_search_for(alice().user());
@@ -1544,7 +2213,7 @@ async fn the_same_token_again_takes_no_room() {
 #[tokio::test(start_paused = true)]
 async fn the_limits_of_the_second_list_for_a_tenant() {
     let now = secs(1);
-    let mut state = State::new(1);
+    let mut state = State::new();
     let user = |i: usize| key("jira", &format!("user-{i}"), "planner");
     let keep = |state: &mut State, i: usize, size: usize| {
         let mut token = text(&user(i), 1);
@@ -1559,7 +2228,7 @@ async fn the_limits_of_the_second_list_for_a_tenant() {
             wall: SystemTime::UNIX_EPOCH,
         };
         let arrived = Arrived::of(&user(i), &fetched, sent, secs(300)).unwrap();
-        state.keep(arrived, now);
+        state.keep(arrived, true, now);
     };
     let listed = |state: &mut State, i: usize| state.known.list(user(i).user(), now).len();
     // User 0 has a token that can be sent, and the next 50,000 have one that cannot.
@@ -1579,7 +2248,7 @@ async fn the_limits_of_the_second_list_for_a_tenant() {
     assert_eq!(state.known.older.len(), 50_000);
     assert_eq!(state.known.users.len(), 50_001);
 
-    let mut state = State::new(1);
+    let mut state = State::new();
     for i in 0..4_096 {
         keep(&mut state, i, 16_384);
         state.stop_sending(&user(i), now);
@@ -1614,7 +2283,7 @@ async fn users_that_never_come_back_do_not_fill_the_memory() {
         assert!(s.known.users_of.len() <= 91, "{}", s.known.users_of.len());
         assert!(s.known.users.len() <= 91);
         assert_eq!(s.known.users_of.len(), s.known.users_of.order.len());
-        assert!(s.running.is_empty() && s.brokers[0].places_of_users.is_empty());
+        assert!(s.running.is_empty() && s.nobody_has_a_place());
         let bytes: usize = s.to_send.entries.values().map(|(_, _, t)| t.bytes).sum();
         assert_eq!(s.to_send_bytes, bytes);
         let older = s.known.users.values().flat_map(|u| u.older.values());
@@ -1743,4 +2412,22 @@ async fn no_log_line_holds_a_token_or_a_user() {
     for secret in ["token+", "marker-"] {
         assert!(!all.contains(secret), "{all}");
     }
+}
+
+/// Each log line of the memory of a tenant names the tenant.
+#[test]
+fn the_log_lines_of_a_tenants_memory_name_the_tenant() {
+    let (_guard, log) = capture();
+    let notes = || {
+        [
+            Note::NoLongerSearched,
+            Note::NotAToken("jira".into()),
+            Note::Broken("jira".into()),
+        ]
+    };
+    Tokens::new(Some("acme")).with(|state, _| state.notes.extend(notes()));
+    assert_eq!(log.text().matches("tenant=\"acme\"").count(), 3);
+    Tokens::new(None).with(|state, _| state.notes.extend(notes()));
+    assert_eq!(log.text().lines().count(), 6);
+    assert_eq!(log.text().matches("tenant=").count(), 3);
 }

@@ -41,10 +41,11 @@
 //! once it has it and before it reads. So a takeover, which waits for the same locks, waits for
 //! the one reload that reads and not for those in line.
 //!
-//! A takeover also reads the platform chain's key, or makes it, and the full rollback check
-//! reads the one the node lacks on the thread that keeps the lease
-//! ([`super::platform`]): `key_reload::KEY_READ_DEADLINE` for each, and a late one fails the
-//! takeover or the check with `platform_key_unavailable`.
+//! A takeover also reads the platform chain's key, or makes it. The full rollback check reads the
+//! one the node lacks, and reads it again when the one it has does not verify the sink's newest
+//! checkpoint, at a reconnect on the thread that keeps the lease ([`super::platform`]). Each has
+//! `key_reload::KEY_READ_DEADLINE`, and a late one fails the takeover or the check with
+//! `platform_key_unavailable`.
 //!
 //! Two more read the keys of many tenants, `key_reload::KEY_READS_AT_ONCE` at a time, with
 //! `key_reload::KEY_READ_DEADLINE` for each and `key_reload::KEY_READS_TOTAL` for all: a tenant's

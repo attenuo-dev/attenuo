@@ -624,6 +624,113 @@ pub async fn read_previous_key_files(
     on_blocking_pool(move || trust_key_files(issuer, Vec::new(), &p), &at).await
 }
 
+/// The verifying keys of the `[issuer]` section of `state`'s config file as it is now: the file
+/// read again, then its key files or its external signer, by the rules of
+/// `POST /admin/keys/reload` for that file (the reload may still refuse the keys for what is in
+/// force). Nothing is installed, and only what the full rollback check reads is judged by them
+/// ([`crate::rollback::FullCheck::read_issuer_keys_again_with`]).
+///
+/// A reconnect runs on the lease's thread, which waits on no key service: there only key files
+/// are read. Every read has the time limit of a reload.
+///
+/// # Errors
+///
+/// Why the keys could not be read, or are refused, as text.
+#[cfg(feature = "postgres")]
+pub(crate) async fn read_again(
+    state: &std::sync::Arc<crate::state::AppState>,
+    when: crate::rollback::When,
+) -> Result<CheckpointKeys, String> {
+    use crate::external_signer::ExternalKey;
+    use crate::reload_reads::{of_file, CHECK_LIMIT, READ_LIMIT};
+    let path = state
+        .config_path
+        .clone()
+        .ok_or("the server was not started from a config file")?;
+    let text = state.reload_reads.text(&path).await?;
+    let (file, _) = crate::config::Config::reparse_with_overrides(&text, std::env::vars_os())
+        .map_err(|e| format!("{e:#}"))?;
+    crate::state::check_key_source(&file.issuer)
+        .and_then(|()| {
+            let tenancy = state.tenancy().is_some();
+            crate::external_signer::gcp_kms::check_tenancy(&file.issuer, tenancy)
+        })
+        .map_err(|e| format!("{e:#}"))?;
+    let sections = file.section_digests().map_err(|e| format!("{e:#}"))?;
+    let differing = state.config_sections.differing(&sections);
+    if let Some(section) = crate::routes::admin::IDENTITY_SECTIONS
+        .into_iter()
+        .find(|s| differing.iter().any(|d| d == s))
+    {
+        return Err(format!(
+            "the file's {section} differs from the running config: it may be another server's file"
+        ));
+    }
+    // The key files are all that is taken of them: the settings in force stay.
+    let config = state
+        .tenants()
+        .default_tenant()
+        .keys()
+        .issuer
+        .config()
+        .clone();
+    let previous = file.issuer.previous_key_paths.clone();
+    // The reads are named after their files, as a reload's are.
+    let key_files = (file.issuer.private_key_pem_path.iter())
+        .chain(&previous)
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let issuer = match (
+        ExternalKey::of(&file.issuer),
+        file.issuer.private_key_pem_path.clone(),
+    ) {
+        (Some(key), _) => {
+            let section = key.section();
+            if when == crate::rollback::When::Reconnect {
+                return Err(format!(
+                    "a key of {section} is read again at a takeover only: restart this node"
+                ));
+            }
+            let connecting = std::sync::Arc::clone(state);
+            let issuer = state
+                .reload_reads
+                .within(&of_file(section, &text), CHECK_LIMIT, async move {
+                    connecting
+                        .blocking(move |s| {
+                            // Under the limit in force: nothing of the file is installed here.
+                            let tenant = crate::tenant::DEFAULT_TENANT;
+                            key.issuer(config, tenant, &s.signature_limiter, &s.metrics)
+                        })
+                        .await
+                        .map_err(|e| format!("{e:#}"))
+                })
+                .await
+                .and_then(|connected| connected)
+                .map_err(|e| format!("connecting to {section}: {e}"))?;
+            state
+                .reload_reads
+                .within(&key_files, READ_LIMIT, async move {
+                    read_previous_key_files(issuer, &previous).await
+                })
+                .await
+                .map_err(|e| format!("reading the key files {key_files}: {e}"))?
+        }
+        (None, Some(signing)) => state
+            .reload_reads
+            .within(&key_files, READ_LIMIT, async move {
+                read_key_files(config, &signing, &previous).await
+            })
+            .await
+            .map_err(|e| format!("reading the key files {key_files}: {e}"))?,
+        (None, None) => return Err("the file sets no [issuer] private_key_pem_path".to_owned()),
+    }
+    .map_err(|e| e.to_string())?;
+    IssuerKeys::new(issuer)
+        .map(|keys| keys.checkpoint_keys)
+        .map_err(|e| format!("{e:#}"))
+}
+
 pub(crate) fn trust_key_files(
     issuer: Issuer,
     seen: Vec<(String, PathBuf)>,

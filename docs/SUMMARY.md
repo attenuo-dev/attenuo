@@ -79,6 +79,8 @@
     - [Postgres durability](guides/postgres-durability.md)
     - [Moving from SQLite to Postgres](guides/migrate-sqlite-to-postgres.md)
   - [Upgrading](guides/upgrading.md)
+  - [Turning tenancy on (not in this release)](guides/turning-tenancy-on.md)
+    - [Importing a tenant (not in this release)](guides/importing-a-tenant.md)
   - [Kubernetes hardening](guides/kubernetes-hardening.md)
   - [Capacity](guides/capacity.md)
 
@@ -142,7 +144,8 @@
   - [ADR-0044: Usage counts per tenant (proposed, not built)](decisions/0044-usage-counts-per-tenant.md)
   - [ADR-0045: SAML and SCIM for console operators (proposed, store part built)](decisions/0045-saml-and-scim-for-console-operators.md)
   - [ADR-0046: Per-user upstream credentials (proposed, step 1 built)](decisions/0046-per-user-upstream-credentials.md)
-  - [ADR-0047: Tokens signed with ES256 (proposed, not built)](decisions/0047-tokens-signed-with-es256.md)
+  - [ADR-0047: Tokens signed with ES256](decisions/0047-tokens-signed-with-es256.md)
+  - [ADR-0048: Post-quantum cryptography (proposed, not built)](decisions/0048-post-quantum-cryptography.md)
 
 # Research
 
@@ -238,6 +241,11 @@
   - [Security review, pass 82](research/security-review-2026-12-24-pass82.md)
   - [Security review, pass 83](research/security-review-2026-12-24-pass83.md)
   - [Security review, pass 84](research/security-review-2026-12-24-pass84.md)
+  - [Security review, pass 85](research/security-review-2026-12-24-pass85.md)
+  - [Security review, pass 86](research/security-review-2026-12-24-pass86.md)
+  - [Security review, pass 87](research/security-review-2026-12-24-pass87.md)
+  - [Security review, pass 88](research/security-review-2026-12-24-pass88.md)
+  - [Security review, pass 89](research/security-review-2026-12-24-pass89.md)
 - [Open-source project practices](research/oss-project-practices.md)
 - [Secret scan of the full history, 2026-11-05](research/secret-scan-2026-11-05.md)
 - [CI minutes, 2026-11-05](research/ci-minutes-2026-11-05.md)

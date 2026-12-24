@@ -282,8 +282,10 @@ pub(crate) async fn read_head(
     outcome
 }
 
-/// Start the read of `name`'s head on a blocking thread; it publishes its result on `tx` and
-/// then leaves [`crate::tenancy::Tenancy::head_reads`], whether anyone still waits or not.
+/// Start the read of `name`'s head on a blocking thread; it leaves
+/// [`crate::tenancy::Tenancy::head_reads`] and then publishes its result on `tx`, whether
+/// anyone still waits or not. In that order, so that a probe made after an answer never joins
+/// the read that gave it.
 fn start_read(
     state: &Arc<AppState>,
     name: &str,
@@ -311,7 +313,7 @@ fn start_read(
         state
             .blocking(move |_| {
                 // Held until the read ends, also when every caller stopped waiting.
-                let _held = in_flight;
+                let held = in_flight;
                 let read = || {
                     #[cfg(test)]
                     if let Some(hook) = hook {
@@ -319,7 +321,9 @@ fn start_read(
                     }
                     audit.head().map(|_| ()).map_err(|e| e.to_string())
                 };
-                let _ = tx.send(Some(read()));
+                let found = read();
+                drop(held);
+                let _ = tx.send(Some(found));
             })
             .await;
     }));

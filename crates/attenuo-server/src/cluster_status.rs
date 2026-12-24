@@ -3001,6 +3001,7 @@ pub(crate) fn record_reload_with<'a>(
             &audit,
             &actor,
             tool,
+            crate::routes::REASON_ADMIN_ACTION,
             Vec::new(),
             arguments,
             now,
@@ -3524,7 +3525,8 @@ fn write_default_sets(
     let audit = &s.tenants().default_tenant().stores.audit;
     s.metrics
         .time_audit_append(|| attenuo_audit::AuditSink::append(audit.as_ref(), record))
-        .map(drop)
+        // The deny that takes the change back has to name it.
+        .and_then(crate::tenancy::access::told)
         .map_err(|e| {
             tracing::error!(error = %e, "the takeover's change of the default tenant's sets was not recorded in its chain");
             format!(
@@ -3649,6 +3651,123 @@ fn set_drift(counters: &crate::cluster::ClusterCounters, drift: &[String]) {
             std::sync::atomic::Ordering::Relaxed,
         );
     }
+}
+
+/// The import markers this node's config pins (`[tenancy.imports]`), by tenant, as it read them
+/// at its start; `None` with tenancy off. For the node's report and `GET /admin/cluster` only:
+/// no decision reads it, and it is no part of the digests.
+fn shown_pins(state: &AppState) -> Option<BTreeMap<String, String>> {
+    let pins = state.tenancy()?.import_pins();
+    Some(
+        pins.as_written()
+            .map(|(tenant, pin)| (tenant.to_string(), pin))
+            .collect(),
+    )
+}
+
+/// The tenants whose pin in `own`, the pins of the node `node_id`, is not the one `leader`
+/// shows, the row of the node the lease names; one that only one side pins differs. When the
+/// lease has run out, that is the last node that took it, also one whose takeover was refused.
+/// `None` when it is this node, or when its row is missing or shows no pins (an older release,
+/// or tenancy off).
+#[cfg(feature = "postgres")]
+fn pins_unlike_leaders(
+    own: &BTreeMap<String, String>,
+    node_id: Option<&str>,
+    leader: Option<&attenuo_audit::NodeRow>,
+) -> Option<Vec<String>> {
+    let leader = leader.filter(|l| Some(l.node_id.as_str()) != node_id)?;
+    let theirs: BTreeMap<String, String> =
+        serde_json::from_value(leader.report.get("import_pins")?.clone()).ok()?;
+    if theirs
+        .keys()
+        .any(|t| attenuo_core::TenantId::parse(t).is_err())
+    {
+        return None;
+    }
+    let names: std::collections::BTreeSet<&String> = own.keys().chain(theirs.keys()).collect();
+    Some(
+        names
+            .into_iter()
+            .filter(|t| own.get(*t) != theirs.get(*t))
+            .cloned()
+            .collect(),
+    )
+}
+
+/// The members of a node's report that did not fit in its last one.
+type LeftOut = std::collections::BTreeSet<&'static str>;
+
+/// The most characters the database takes for one node's report (`cluster_node_report`).
+#[cfg(feature = "postgres")]
+const REPORT_MAX: usize = 16_384;
+
+/// Put `pins` and the tenants whose pin is `differing` in `report`. A member that would make
+/// the report longer than the database takes is left out: the rest of the report matters more.
+/// `left_out` has the members the node's report before this one left out: the log says it of a
+/// member when that starts, not at each report while it lasts.
+#[cfg(feature = "postgres")]
+fn put_pins(
+    report: &mut Value,
+    pins: &BTreeMap<String, String>,
+    differing: Option<&Vec<String>>,
+    left_out: &mut LeftOut,
+) {
+    for (member, value) in [
+        ("import_pins", json!(pins)),
+        ("import_pins_differing", json!(differing)),
+    ] {
+        report[member] = value;
+        if report.to_string().chars().count() > REPORT_MAX {
+            if let Some(report) = report.as_object_mut() {
+                report.remove(member);
+            }
+            if left_out.insert(member) {
+                tracing::warn!(
+                    member,
+                    "this node's cluster report is too long with this member: it is left out of \
+                     every report until it fits, which is not logged again"
+                );
+            }
+        } else {
+            left_out.remove(member);
+        }
+    }
+}
+
+/// With tenancy on, put this node's import pins in its `report`, with the tenants whose pin is
+/// not the leader's, and set the gauge of their number. When the store does not give the
+/// leader's row, the gauge stays as it was.
+#[cfg(feature = "postgres")]
+async fn report_pins(state: &Arc<AppState>, report: &mut Value, left_out: &mut LeftOut) {
+    let Some(pins) = shown_pins(state) else {
+        return;
+    };
+    let read = state
+        .blocking(|s| {
+            let store = s.leadership.cluster_store().expect("a report has a store");
+            store.lease_holder_node()
+        })
+        .await;
+    let differing = match read {
+        Ok(leader) => {
+            let differing = pins_unlike_leaders(&pins, state.leadership.node_id(), leader.as_ref());
+            state.leadership.counters().import_pins_differing.store(
+                differing.as_ref().map_or(0, |d| d.len() as u64 + 1),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            differing
+        }
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "the leader's report could not be read: whether this node pins the same import \
+                 markers is not known"
+            );
+            None
+        }
+    };
+    put_pins(report, &pins, differing.as_ref(), left_out);
 }
 
 /// How often a node on Postgres writes its own row in `cluster_nodes`.
@@ -3950,21 +4069,28 @@ fn clock_seconds(state: &AppState) -> Option<f64> {
     }
 }
 
-/// Write this node's row in `cluster_nodes` now, and set the drift gauge. Nothing without a
-/// cluster store.
+/// Write this node's row in `cluster_nodes` now, and set the gauges of the drift and, with
+/// tenancy on, of the import pins that are not the leader's. Nothing without a cluster store.
 ///
 /// # Errors
 ///
 /// The store's refusal, as text.
 #[doc(hidden)]
 pub async fn report_now(state: &Arc<AppState>) -> Result<(), String> {
+    report_after(state, &mut LeftOut::new()).await
+}
+
+/// [`report_now`], after a report that left out the members `left_out`, which are then those
+/// this one leaves out.
+async fn report_after(state: &Arc<AppState>, left_out: &mut LeftOut) -> Result<(), String> {
     #[cfg(feature = "postgres")]
     {
         if state.leadership.cluster_store().is_none() {
             return Ok(());
         }
         record_in_force_again(state).await;
-        let (report, drift) = own_report(state).await;
+        let (mut report, drift) = own_report(state).await;
+        report_pins(state, &mut report, left_out).await;
         // Not known: the gauges stay as they were.
         if let Some(drift) = &drift {
             set_drift(&state.leadership.counters(), drift);
@@ -4011,7 +4137,7 @@ pub async fn report_now(state: &Arc<AppState>) -> Result<(), String> {
     }
     #[cfg(not(feature = "postgres"))]
     {
-        let _ = state;
+        let _ = (state, left_out);
         Ok(())
     }
 }
@@ -4025,7 +4151,8 @@ fn role_and_epoch(state: &AppState) -> (&'static str, u64) {
 }
 
 /// Write this node's row every [`REPORT_EVERY`] until `stop` resolves (Postgres; nothing
-/// otherwise). A failed report is logged once until one succeeds.
+/// otherwise). A failed report is logged once until one succeeds, and a member that does not fit
+/// in the report once until it does.
 pub(crate) async fn report_ticks(
     state: Arc<AppState>,
     stop: impl std::future::Future<Output = ()>,
@@ -4034,12 +4161,13 @@ pub(crate) async fn report_ticks(
     let mut tick = tokio::time::interval(REPORT_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut failing = false;
+    let mut left_out = LeftOut::new();
     loop {
         tokio::select! {
             () = &mut stop => return,
             _ = tick.tick() => {}
         }
-        match report_now(&state).await {
+        match report_after(&state, &mut left_out).await {
             Ok(()) => failing = false,
             Err(e) => {
                 if !failing {
@@ -4103,8 +4231,9 @@ fn accept_value(
 /// gap; the lease's holder and expiry; the digests of this node's files and of what it holds
 /// in memory; the newest record of the digests in force and whether it verifies under this
 /// node's keys (null when that is not known, `OnDisk::verified`); the sets whose files differ
-/// from it (`drift`); each node's row (last seen, digests, drift, clock gap); and the stored
-/// ceilings of dropped audit keys, each with whether it verifies here. Reads only: a standby
+/// from it (`drift`); each node's row (last seen, digests, drift, clock gap); the stored
+/// ceilings of dropped audit keys, each with whether it verifies here; and, with tenancy on,
+/// the import pins of the nodes. Reads only: a standby
 /// serves it. On SQLite, the one node: no lease, no record, no other node.
 ///
 /// # Errors
@@ -4151,6 +4280,11 @@ pub async fn cluster_status(State(state): State<Arc<AppState>>) -> Result<Json<V
         "nodes": Vec::<Value>::new(),
         "key_ceilings": Vec::<Value>::new(),
     });
+    let pins = shown_pins(&state);
+    if let Some(pins) = &pins {
+        body["import_pins"] = json!(pins);
+        body["import_pins_differing"] = Value::Null;
+    }
     #[cfg(feature = "postgres")]
     if leadership.cluster_store().is_some() {
         body["node"]["id"] = json!(leadership.node_id());
@@ -4173,10 +4307,22 @@ pub async fn cluster_status(State(state): State<Arc<AppState>>) -> Result<Json<V
                     store.newest_in_force()?,
                     store.nodes()?,
                     store.key_ceilings()?,
+                    // Without tenancy no pins are compared.
+                    s.tenancy()
+                        .map(|_| store.lease_holder_node())
+                        .transpose()?
+                        .flatten(),
                 ))
             })
             .await?;
-        let (lease, in_force, nodes, ceilings) = read;
+        let (lease, in_force, nodes, ceilings, leader) = read;
+        if let Some(pins) = &pins {
+            body["import_pins_differing"] = json!(pins_unlike_leaders(
+                pins,
+                leadership.node_id(),
+                leader.as_ref()
+            ));
+        }
         body["lease"] = json!({
             "holder": lease.holder,
             "epoch": lease.epoch,
@@ -4231,7 +4377,7 @@ pub async fn cluster_status(State(state): State<Arc<AppState>>) -> Result<Json<V
         body["nodes"] = nodes
             .into_iter()
             .map(|n| {
-                json!({
+                let mut node = json!({
                     "node_id": n.node_id,
                     "role": n.role,
                     "epoch": n.epoch,
@@ -4242,7 +4388,13 @@ pub async fn cluster_status(State(state): State<Arc<AppState>>) -> Result<Json<V
                     "in_memory": n.report.get("in_memory"),
                     "drift": n.report.get("drift"),
                     "clock_skew_seconds": n.report.get("clock_skew_seconds"),
-                })
+                });
+                if pins.is_some() {
+                    for member in ["import_pins", "import_pins_differing"] {
+                        node[member] = json!(n.report.get(member));
+                    }
+                }
+                node
             })
             .collect();
         let ceiling_verified = |c: &attenuo_audit::KeyCeiling| {
@@ -4990,5 +5142,216 @@ mod tests {
         let b = digests(&[("keys", "9"), ("policies", "2")]);
         assert!(a.drift(&b).is_empty());
         assert_eq!(a.differing(&b), ["keys"]);
+    }
+
+    #[cfg(feature = "postgres")]
+    fn node_row(node_id: &str, report: Value) -> attenuo_audit::NodeRow {
+        attenuo_audit::NodeRow {
+            node_id: node_id.into(),
+            first_seen: String::new(),
+            last_seen: String::new(),
+            seen_ms_ago: 0,
+            role: "leader".into(),
+            epoch: 1,
+            report,
+        }
+    }
+
+    /// The tenants whose import pin is not the one the leader's row shows, a pin on one side
+    /// only among them; not known on the leader itself, with no row of a leader, and with a row
+    /// that shows no pins or none this release can read.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn import_pins_are_compared_with_the_leaders_row_only() {
+        let own = BTreeMap::from([
+            ("acme".to_owned(), "sha256:1".to_owned()),
+            ("beta".to_owned(), "sha256:2".to_owned()),
+        ]);
+        let unlike = |leader: &str, report: Value| {
+            pins_unlike_leaders(&own, Some("b"), Some(&node_row(leader, report)))
+        };
+        let known = |pins: Value| unlike("a", json!({"import_pins": pins}));
+        let names = |of: &[&str]| Some(of.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>());
+        assert_eq!(
+            known(json!({"acme": "sha256:1", "beta": "sha256:2"})),
+            names(&[])
+        );
+        assert_eq!(
+            known(json!({"acme": "sha256:1", "beta": "sha256:3"})),
+            names(&["beta"])
+        );
+        assert_eq!(known(json!({"acme": "sha256:1"})), names(&["beta"]));
+        assert_eq!(
+            known(json!({"acme": "sha256:1", "beta": "sha256:2", "gamma": "sha256:4"})),
+            names(&["gamma"])
+        );
+        assert_eq!(known(json!({})), names(&["acme", "beta"]));
+        for not_known in [
+            unlike("a", json!({"drift": []})),
+            known(Value::Null),
+            known(json!(["acme"])),
+            known(json!({"acme": 1})),
+            known(json!({"not a tenant": "sha256:1"})),
+            unlike("b", json!({"import_pins": {}})),
+            pins_unlike_leaders(&own, Some("b"), None),
+        ] {
+            assert_eq!(not_known, None);
+        }
+    }
+
+    /// Pins that would make a node's report longer than the database takes are left out, so the
+    /// digests and the drift are still reported.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn a_report_too_long_with_its_import_pins_leaves_them_out() {
+        let pins = |n: usize| -> BTreeMap<String, String> {
+            (0..n)
+                .map(|i| (format!("t{i}"), format!("sha256:{}", "a".repeat(64))))
+                .collect()
+        };
+        let put = |pins: &BTreeMap<String, String>, differing: &[&str]| {
+            let mut report = json!({"drift": ["keys"]});
+            let differing = differing.iter().map(|n| (*n).to_owned()).collect();
+            put_pins(&mut report, pins, Some(&differing), &mut LeftOut::new());
+            assert!(report.to_string().len() <= REPORT_MAX);
+            assert_eq!(report["drift"], json!(["keys"]));
+            report
+        };
+        let few = put(&pins(100), &["t1"]);
+        assert_eq!(few["import_pins"], json!(pins(100)));
+        assert_eq!(few["import_pins_differing"], json!(["t1"]));
+        let many = put(&pins(300), &["t1"]);
+        assert_eq!(many.get("import_pins"), None);
+        assert_eq!(many["import_pins_differing"], json!(["t1"]));
+        // A report as long as the database takes stays as it is.
+        let mut full = json!({"drift": ""});
+        full["drift"] = json!("x".repeat(REPORT_MAX - full.to_string().len()));
+        let before = full.clone();
+        assert_eq!(before.to_string().len(), REPORT_MAX);
+        put_pins(&mut full, &pins(1), None, &mut LeftOut::new());
+        assert_eq!(full, before);
+        // The limit is the database's.
+        let sql = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../attenuo-audit/src/postgres/triggers.sql");
+        let sql = std::fs::read_to_string(sql).unwrap();
+        assert!(sql.contains(&format!("length(p_report) > {REPORT_MAX} THEN")));
+    }
+
+    /// A member that does not fit in the node's report is logged when that starts, each member
+    /// by itself, and not again while it lasts; once it fitted, it is logged the next time.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn a_member_left_out_of_the_reports_is_logged_when_that_starts() {
+        let logged = crate::tenancy::routes::routes_tests::proxy_tests::Logged::default();
+        let _log = tracing::subscriber::set_default(logged.subscriber());
+        let pins = BTreeMap::from([("t1".to_owned(), "a".repeat(1000))]);
+        let differing = vec!["t1".repeat(100)];
+        let mut left_out = LeftOut::new();
+        // How often each member was logged so far, after a report with room for `room` more.
+        let mut report = |room: usize| {
+            let mut report = json!({"drift": ""});
+            let used = report.to_string().len() + room;
+            report["drift"] = json!("x".repeat(REPORT_MAX - used));
+            put_pins(&mut report, &pins, Some(&differing), &mut left_out);
+            let of = |member: &str| logged.lines(&format!("member=\"{member}\"")).len();
+            (of("import_pins"), of("import_pins_differing"))
+        };
+        assert_eq!(report(2000), (0, 0));
+        assert_eq!(report(500), (1, 0), "it starts");
+        assert_eq!(report(500), (1, 0), "it lasts");
+        assert_eq!(report(100), (1, 1), "the other member too");
+        assert_eq!(report(100), (1, 1), "both last");
+        assert_eq!(report(500), (1, 1), "one of them fits again");
+        assert_eq!(report(100), (1, 2), "and starts again");
+        assert_eq!(report(2000), (1, 2), "both fit");
+        assert_eq!(report(100), (2, 3), "both start again");
+    }
+
+    /// No decision reads what a report says of the import pins. The members, the counter and
+    /// the functions that make them are named by the node's report, `GET /admin/cluster` and
+    /// the metrics, and nowhere else in the server or the store: not by a takeover, a reload, a
+    /// hold, an import or the digests.
+    #[test]
+    fn nothing_decides_on_the_import_pins_of_a_report() {
+        fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    files(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs" || e == "sql") {
+                    out.push(path);
+                }
+            }
+        }
+        let names = [
+            "\"import_pins",
+            "import_pins\"",
+            "/import_pins",
+            "import_pins_differing",
+            "shown_pins",
+            "pins_unlike_leaders",
+            "put_pins",
+            "report_pins",
+            // The read of the leader's row, whose report has them.
+            "lease_holder_node",
+        ];
+        // The one place each other function names them.
+        let lines = [
+            (
+                "postgres/nodes.rs",
+                "    pub fn lease_holder_node(&self) -> Result<Option<NodeRow>, AuditError> {\n",
+            ),
+            ("cluster.rs", "    pub import_pins_differing: AtomicU64,\n"),
+            (
+                "metrics.rs",
+                "let pins = counters.map_or(0, |c| c.import_pins_differing.load(Ordering::Relaxed));",
+            ),
+            ("metrics.rs", "\"cluster_import_pins_differing\","),
+            ("metrics.rs", "{PREFIX}_cluster_import_pins_differing {n}"),
+            (
+                "cluster_status.rs",
+                "        report_pins(state, &mut report, left_out).await;\n",
+            ),
+        ];
+        // What makes them, and the route that shows them, which decides nothing.
+        let shows = [
+            "\nfn shown_pins(",
+            "\nfn pins_unlike_leaders(",
+            "\nfn put_pins(",
+            "\nasync fn report_pins(",
+            "\npub async fn cluster_status(",
+        ];
+        let server = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let store = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../attenuo-audit/src");
+        for src in [&server, &store] {
+            let mut all = Vec::new();
+            files(src, &mut all);
+            assert!(all.len() > 10, "{}", src.display());
+            for path in all
+                .iter()
+                .filter(|p| !p.to_string_lossy().ends_with("tests.rs"))
+            {
+                let text = std::fs::read_to_string(path).unwrap();
+                let mut code = text
+                    .find("#[cfg(test)]\nmod tests {")
+                    .map_or(text.as_str(), |at| &text[..at])
+                    .to_owned();
+                let rel = path.strip_prefix(src).unwrap().to_string_lossy();
+                for (_, line) in lines.iter().filter(|(file, _)| *file == rel) {
+                    assert_eq!(code.matches(line).count(), 1, "{rel}: {line}");
+                    code = code.replace(line, "");
+                }
+                if rel == "cluster_status.rs" {
+                    for function in shows {
+                        let start = code.find(function).expect("a function that shows them");
+                        let len = code[start..].find("\n}\n").expect("its end");
+                        code.replace_range(start..start + len, "");
+                    }
+                }
+                for name in names {
+                    assert!(!code.contains(name), "{rel} names {name}");
+                }
+            }
+        }
     }
 }

@@ -10,7 +10,7 @@
 //! rule; every file but the policy file must be the one the spec in force recorded
 //! (`409 tenant_files_changed` otherwise: a tenants reload puts such changes in force). Then it
 //! loads the tenant as a tenants reload does
-//! ([`crate::tenancy::Tenancy::load_for_tenant_route`]: from the `tenant.toml` it compared,
+//! ([`crate::tenancy::Tenancy::read_for_tenant_route`]: from the `tenant.toml` it compared,
 //! read once, and with a URL the egress rule refuses answered without its reason): the
 //! policy file within the tenant's `max_policy_bytes` before it is parsed, no `platform:` id
 //! in its set, the platform guard in force validated against its schema, and every section

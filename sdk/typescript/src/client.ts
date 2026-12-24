@@ -28,14 +28,8 @@ import {
   type DiscoverResourceOptions,
 } from "./discovery.js";
 import { RetryPolicy, retryHooks } from "./retry.js";
-import {
-  bearer,
-  decodeToken,
-  verifyToken,
-  type Jwks,
-  type Token,
-  type VerifyOptions,
-} from "./token.js";
+import type { Jwks, TokenAlgorithm } from "./jws.js";
+import { bearer, decodeToken, verifyToken, type Token, type VerifyOptions } from "./token.js";
 import { mcpHeaders } from "./mcp.js";
 import { DEFAULT_MAX_EVENT_BYTES, callStream, type StreamEvent } from "./sse.js";
 import * as w from "./wire.js";
@@ -82,7 +76,7 @@ export interface ClientOptions extends HttpOptions {
 }
 
 export interface InspectOptions {
-  /** Check the Ed25519 signature against the server's JWKS (default false: decode only). */
+  /** Check the signature against the server's JWKS (default false: decode only). */
   verify?: boolean;
   /** Where to fetch the JWKS from; defaults to `<serverUrl>/.well-known/jwks.json`. */
   jwksUrl?: string;
@@ -94,6 +88,8 @@ export interface InspectOptions {
   resource?: string;
   /** As for `verifyToken`: accept a bound token without checking its resources. */
   ignoreResources?: boolean;
+  /** As for `verifyToken`: the signature algorithms to accept. */
+  algorithms?: readonly TokenAlgorithm[];
 }
 
 export interface McpOptions {
@@ -760,7 +756,7 @@ export class AttenuoClient {
   }
 
   /**
-   * Decode a delegation token; with `verify: true` also check its Ed25519 signature.
+   * Decode a delegation token; with `verify: true` also check its signature.
    *
    * Without `verify` nothing is checked and `Token.verified` is false. With it, the server's JWKS
    * is fetched and `VerificationError` is thrown on failure.
@@ -773,6 +769,7 @@ export class AttenuoClient {
     if (opts.audience !== undefined) verifyOpts.audience = opts.audience;
     if (opts.resource !== undefined) verifyOpts.resource = opts.resource;
     if (opts.ignoreResources !== undefined) verifyOpts.ignoreResources = opts.ignoreResources;
+    if (opts.algorithms !== undefined) verifyOpts.algorithms = opts.algorithms;
     return verifyToken(raw, await this.jwks(opts.jwksUrl), verifyOpts);
   }
 }

@@ -922,10 +922,11 @@ pub async fn reload_tenant_keys(
         opts.allow_drop_current || opts.allow_drop_audit_key || opts.allow_hold_unjudged;
     let held = hold.is_some();
     let hold_text = hold.map(|why| {
-        format!(
+        let text = format!(
             "its keys reload dropped a key the rollback reference could not be judged without \
              ({why}): it has no keys until a reload judges its chain"
-        )
+        );
+        (text, why)
     });
     let refusal_args = args.clone();
     #[cfg(test)]
@@ -1103,7 +1104,7 @@ pub async fn reload_tenant_keys(
                     }
                 });
                 let digest = crate::cluster_status::keys_digest(&new);
-                if let (Some(_), Some(text)) = (&settled, hold_text) {
+                if let (Some(_), Some((text, why))) = (&settled, hold_text) {
                     // Held: the tenant's entry has no keys and its chain neither signs nor
                     // trusts, so nothing the dropped keys signed counts, and the new keys go
                     // in force only through a reload that judges the chain. Their digest is
@@ -1125,6 +1126,15 @@ pub async fn reload_tenant_keys(
                         s.tenants().replace_keyring(c, Arc::new(next));
                     })?;
                     crate::state::close_chain(s, &name);
+                    // A reload that judges the chain while the sink is silent does not end it.
+                    // Kept once the chain has no key: a check that takes its keys later finds
+                    // none, and one that took them before does not end it either.
+                    #[cfg(feature = "postgres")]
+                    if let Some(check) = s.leadership.full_check() {
+                        check.await_answer(&id, &new.checkpoint_keys, why);
+                    }
+                    #[cfg(not(feature = "postgres"))]
+                    let _ = why;
                     holders_changed = true;
                 } else if let Some(losers) = settled {
                     // The tenants that list among their retired keys a key this one signs with
@@ -1187,9 +1197,18 @@ pub async fn reload_tenant_keys(
                     });
                     #[cfg(test)]
                     crate::tenancy::run_before_keys_in_force(s);
+                    // So for keys judged before the last run of the full check began, which
+                    // may have found the chain with no key.
+                    let given = given.map_err(|e| e.into_refused().why).and_then(|()| {
+                        let Some(fresh) = &fresh else { return Ok(()) };
+                        let one = BTreeMap::from([(name.clone(), Arc::clone(fresh))]);
+                        crate::tenancy::judged_too_early(s, &one, std::slice::from_ref(&name))
+                            .into_values()
+                            .next()
+                            .map_or(Ok(()), |early| Err(early.why))
+                    });
                     match (given, fresh) {
                         (Err(why), _) => {
-                            let why = why.into_refused().why;
                             refusal = Some(hold_refusal(&name, &why, HELD));
                             crate::tenancy::hold_one(s, &name, why);
                             holders_changed = true;
@@ -1385,8 +1404,9 @@ pub const KEY_READS_TOTAL: Duration = Duration::from_secs(20);
 /// keys of the tenants that have none ([`keyless_claims`]). Then the takeover's own reads take
 /// up to [`KEY_READS_TOTAL`]. That is 55 s. The delegated token keys come last and wait for
 /// half of what is left at most (`take_token_keys` in `crate::takeover`). (The one takeover in the life of a store that
-/// finishes turning tenancy on also makes the platform chain's key, with as long again; it is
-/// tried again when it does not fit, as every takeover.) The reloads of several tenants run beside each
+/// finishes turning tenancy on also makes the platform chain's key, with as long again, and so
+/// does one whose rollback check has to read that key before, because this node has none or the
+/// leader replaced it; it is tried again when it does not fit, as every takeover.) The reloads of several tenants run beside each
 /// other, and those that wait for a lock add nothing, however many there are and however slow
 /// the files: their term is over, which each asks before it reads ([`reload_tenant_keys`]).
 pub(crate) const RELOADED_KEYS_LIMIT: Duration = crate::reload_reads::READ_LIMIT;

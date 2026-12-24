@@ -226,6 +226,9 @@ async fn one_limiter_holds_over_a_move_to_google_and_back() {
     assert_eq!(s.limiter.rate(), Some(10));
     assert_eq!(s.use_up(&old), 8, "all but the fifth kept for the log");
     assert!(s.keys().issuer.self_test().is_err());
+    // The signer at Google holds a share of the default tenant's by itself.
+    drop(old);
+    assert_eq!(s.limiter.counted(), ["default"]);
 
     // Refused: the keys and the limit stay.
     bed.gcp.set_mode(Mode::Down);
@@ -243,6 +246,8 @@ async fn one_limiter_holds_over_a_move_to_google_and_back() {
     let named = bed.move_to(&s, &bed.google(20)).await;
     assert_eq!(named, [Some(json!(20)), Some(Value::Null)]);
     assert_eq!(s.use_up(&old), 16, "the signer that had no limit has one");
+    drop(old);
+    assert_eq!(s.limiter.counted(), ["default"]);
 
     // A key file has no limit of its own, and leaves the one there is.
     assert_eq!(bed.move_to(&s, &bed.file()).await, [None, None]);

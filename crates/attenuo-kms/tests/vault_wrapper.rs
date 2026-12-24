@@ -595,6 +595,14 @@ fn a_refusal_is_the_tokens_or_the_keys_only_when_vault_says_so() {
         let shown = format!("{fault:?}").chars().take(120).collect::<String>();
         assert_eq!(e.class(), ErrorClass::Service, "{shown}: {e}");
     }
+    // A node that cannot serve the lookup yet is not a Vault that answered it wrongly.
+    for status in [412, 472, 473] {
+        let fault = vault_says(status, "not yet");
+        fx.vault.set_fault(Op::LookupSelf, Some(fault.clone()));
+        let unwrap = |by| fx.kek.unwrap(&wrapped, &mine, by).unwrap_err();
+        let e = with_a_lookup(&fx.vault, &fault, unwrap);
+        assert_eq!(e.kind(), Kind::Unavailable, "{status}: {e}");
+    }
     fx.vault.set_fault(Op::LookupSelf, None);
 
     // The refusal was over by the time the token was looked up: it is not held against the

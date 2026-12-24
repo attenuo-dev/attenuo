@@ -318,6 +318,7 @@ cleanup() {
         echo "---- describe" >&2
         kubectl -n "$ns" describe "$deploy" >&2 || true
         kubectl -n "$ns" describe pods -l app.kubernetes.io/name=attenuo >&2 || true
+        kubectl -n "$ns" describe pods -l app=fake-mcp >&2 || true
         echo "---- logs" >&2
         kubectl -n "$ns" logs "$deploy" --tail=80 >&2 || true
     fi

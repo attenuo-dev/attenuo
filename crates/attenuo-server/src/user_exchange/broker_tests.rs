@@ -253,6 +253,14 @@ fn client(url: &str, grant: &str) -> BrokerClient {
     client_of(&entry(url, grant, "client_secret_basic"))
 }
 
+/// What `make` makes, on the server's own account and for a tenant that may connect to this
+/// machine.
+fn for_both<T>(make: impl Fn() -> T) -> [T; 2] {
+    let allow = ["127.0.0.0/8".to_owned(), "localhost".to_owned()];
+    let egress = Egress::new(EgressAllow::parse(&allow).unwrap());
+    [make(), with_egress(&egress, "acme", &make)]
+}
+
 fn target(scope: Option<&str>) -> Target {
     Target {
         upstream: "jira".to_owned(),
@@ -558,7 +566,8 @@ async fn an_answer_is_read_strictly_and_the_log_names_the_rule() {
     }
 }
 
-/// `200` and nothing else: not another success, and no redirect is followed.
+/// `200` and nothing else: not another success, and no redirect is followed, for a tenant
+/// neither.
 #[tokio::test]
 async fn any_other_status_is_no_token_and_a_redirect_is_not_followed() {
     let _clock = Clock::stopped();
@@ -579,14 +588,16 @@ async fn any_other_status_is_no_token_and_a_redirect_is_not_followed() {
             answer.headers_mut().insert(header::LOCATION, to);
             answer
         });
-        let refused = ask(&client(&endpoint.url, "token_exchange")).await;
-        assert_eq!(refused.unwrap_err(), FetchError::Unusable, "{status}");
-        assert_eq!(endpoint.one().uri, "/token");
-        let line = logs.lines().remove(0);
-        assert!(
-            line.contains("a redirect") && !line.contains("/other"),
-            "{line}"
-        );
+        for client in for_both(|| client(&endpoint.url, "token_exchange")) {
+            let refused = ask(&client).await;
+            assert_eq!(refused.unwrap_err(), FetchError::Unusable, "{status}");
+            assert_eq!(endpoint.one().uri, "/token", "{:?}", client.bound_to());
+            let line = logs.lines().remove(0);
+            assert!(
+                line.contains("a redirect") && !line.contains("/other"),
+                "{line}"
+            );
+        }
     }
 }
 
@@ -955,7 +966,7 @@ async fn no_connection_is_kept_between_two_requests() {
 }
 
 /// TLS: the CAs of the entry are trusted, and a certificate no root vouches for, or one for
-/// another name, is no connection.
+/// another name, is no connection. The same for a tenant's broker.
 #[tokio::test]
 async fn the_ca_of_the_entry_is_trusted_and_no_other_certificate_is() {
     let _clock = Clock::stopped();
@@ -1020,9 +1031,14 @@ async fn the_ca_of_the_entry_is_trusted_and_no_other_certificate_is() {
         entry.ca_pem_path = Some(ca_file.clone());
         client_of(&entry)
     };
-    ask(&with_ca(&right)).await.unwrap();
-    assert_eq!(logs.lines(), Vec::<String>::new());
-    for refused in [client(&right, "token_exchange"), with_ca(&other_name)] {
+    for trusted in for_both(|| with_ca(&right)) {
+        ask(&trusted).await.unwrap();
+        assert_eq!(logs.lines(), Vec::<String>::new());
+    }
+    for refused in for_both(|| [client(&right, "token_exchange"), with_ca(&other_name)])
+        .into_iter()
+        .flatten()
+    {
         assert_eq!(ask(&refused).await.unwrap_err(), FetchError::NoConnection);
         assert!(logs.lines()[0].contains("certificate"));
     }
@@ -1032,6 +1048,15 @@ async fn the_ca_of_the_entry_is_trusted_and_no_other_certificate_is() {
     entry.ca_pem_path = Some(ca_file.clone());
     let refused = BrokerClient::new(&entry, Zeroizing::new(secret())).unwrap_err();
     assert!(refused.starts_with("ca_pem_path "), "{refused}");
+}
+
+/// A resolver that knows no name.
+struct Elsewhere;
+
+impl reqwest::dns::Resolve for Elsewhere {
+    fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async { Err("the resolver was asked".into()) })
+    }
 }
 
 /// The URL rule of the key fetches, `localhost` on this machine whatever the resolver says, and
@@ -1050,12 +1075,6 @@ async fn a_request_goes_only_where_a_key_fetch_would() {
         assert!(refused.starts_with("token_url: "), "{refused}");
     }
 
-    struct Elsewhere;
-    impl reqwest::dns::Resolve for Elsewhere {
-        fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
-            Box::pin(async { Err("the resolver was asked".into()) })
-        }
-    }
     let endpoint = Endpoint::start().await;
     let by_name = endpoint.url.replace("127.0.0.1", "localhost");
     let mut pinned = client(&by_name, "token_exchange");
@@ -1116,9 +1135,18 @@ async fn a_loopback_broker_is_never_behind_a_proxy() {
         endpoint.url.clone(),
         endpoint.url.replace("127.0.0.1", "localhost"),
     ] {
-        ask(&client(&url, "token_exchange")).await.unwrap();
-        endpoint.one();
+        for client in for_both(|| client(&url, "token_exchange")) {
+            ask(&client).await.unwrap();
+            endpoint.one();
+        }
     }
+    // A tenant's request goes through no proxy, wherever its broker is: a proxy would connect
+    // where the tenant may not.
+    let allow = EgressAllow::parse(&["sso.test".to_owned()]).unwrap();
+    let egress = Egress::with_resolver(allow, Arc::new(Elsewhere));
+    let away = || client("https://sso.test/token", "token_exchange");
+    let of_tenant = with_egress(&egress, "acme", away);
+    assert_eq!(ask(&of_tenant).await.unwrap_err(), FetchError::NoConnection);
     assert_eq!(proxy.requests(), 1);
 }
 

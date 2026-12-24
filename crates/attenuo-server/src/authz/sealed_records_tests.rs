@@ -88,3 +88,31 @@ fn a_decision_with_a_sealed_record_names_its_policies() {
         assert_eq!(sealed.policy_source, clear.policy_source);
     }
 }
+
+/// A caller that is given diagnostics reads neither the key nor why it cannot be used. Every other
+/// error of the store is told as it was.
+#[test]
+fn a_diagnostic_does_not_say_why_a_key_cannot_be_used() {
+    use attenuo_audit::{AuditError, SealingFault};
+    let sealing = |kind| AuditError::Sealing {
+        kind,
+        detail: "key `dek-1`: the key was withdrawn".into(),
+    };
+    for kind in [
+        SealingFault::Unavailable,
+        SealingFault::Withdrawn,
+        SealingFault::KeyRefused,
+    ] {
+        let text = super::pipeline::told(&sealing(kind));
+        assert_eq!(
+            text, "a key that stored values are sealed with cannot be used",
+            "{kind:?}"
+        );
+    }
+    for e in [
+        sealing(SealingFault::Refused),
+        AuditError::Storage("the disk is full".into()),
+    ] {
+        assert_eq!(super::pipeline::told(&e), e.to_string());
+    }
+}

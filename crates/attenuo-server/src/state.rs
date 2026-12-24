@@ -2126,9 +2126,7 @@ impl TenancyAtStart {
     ///
     /// # Errors
     ///
-    /// As above; an upstream called with the user's own token
-    /// (`Config::refuse_user_credentials_with_tenancy`); a tenants directory that cannot be
-    /// read; a guard that does not validate against the default tenant's schema, or a default
+    /// As above; a tenants directory that cannot be read; a guard that does not validate against the default tenant's schema, or a default
     /// set that breaks a bound. No store is open yet, so a config refused here leaves the
     /// store as it was.
     pub(crate) fn prepare(
@@ -2139,7 +2137,6 @@ impl TenancyAtStart {
         default_keys: &IssuerKeys,
         now: OffsetDateTime,
     ) -> anyhow::Result<Self> {
-        config.refuse_user_credentials_with_tenancy()?;
         // The tenants' keys are signed with over the default tenant's connection, so under its
         // limit.
         let tenancy = tenancy.with_signature_limiter(limiter);
@@ -3091,7 +3088,7 @@ fn mark_anchor_shipped(
     match a.tenant.as_deref() {
         None => audit.mark_anchor_shipped(a.through_seq, at),
         Some(t) => {
-            let tenant = attenuo_core::TenantId::parse(t).map_err(|e| {
+            let tenant = attenuo_audit::stored_chain_tenant(t).map_err(|e| {
                 attenuo_audit::AuditError::ChainNotServed(format!("the anchor's tenant: {e}"))
             })?;
             audit
@@ -3137,12 +3134,13 @@ fn record_deliveries(
                 a.anchor.through_hash.as_str(),
             ),
         };
-        // A tenant's item is recorded on its own chain (plan PR 5, part 5c).
-        let chain = match item.tenant().map(attenuo_core::TenantId::parse) {
+        // A tenant's item is recorded on its own chain (plan PR 5, part 5c), and so is the
+        // platform chain's.
+        let chain = match item.tenant().map(attenuo_audit::stored_chain_tenant) {
             None => attenuo_audit::ChainRef::default_chain(),
             Some(Ok(t)) => attenuo_audit::ChainRef::of(&t),
             Some(Err(e)) => {
-                tracing::warn!(error = %e, seq, "a delivered item names no tenant this version accepts");
+                tracing::warn!(error = %e, seq, "a delivered item names no chain this version keeps");
                 return;
             }
         };
@@ -3835,7 +3833,6 @@ fn open_postgres(
     let start_check = crate::rollback::FullCheck::new(
         Arc::clone(&audit),
         reference,
-        checkpoint_keys.clone(),
         pg.rollback_reference == attenuo_audit::RollbackReference::Required,
         facts,
         // The tenants registered from files, with tenancy on: a chain the database lost has
@@ -3845,7 +3842,7 @@ fn open_postgres(
     // With tenancy on, a tenant whose chain cannot be judged under its keys is held, with no
     // keys, rather than failing the start (`TenancyAtStart::hold`).
     .holding(at_start.is_some())
-    // The platform chain, with the default chain's rules: never held, never unjudged.
+    // The platform chain too: never held, never passed unjudged.
     .judging_platform(rules.is_some_and(|r| r.tenancy_on));
     match start_check.run(crate::rollback::When::Start) {
         Ok(seq) => {

@@ -29,7 +29,7 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-# Local Ed25519 verification of delegation tokens (`Client.inspect(..., verify=True)`).
+# Local verification of delegation tokens (`Client.inspect(..., verify=True)`).
 verify = ["cryptography>=41"]
 # DPoP proofs for sender-constrained tokens (`Client(..., dpop_key=...)`).
 dpop = ["cryptography>=41"]

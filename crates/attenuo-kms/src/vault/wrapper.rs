@@ -849,10 +849,9 @@ impl Key {
         use WrapErrorKind as Kind;
         let kind = match (e.kind(), e.status()) {
             (ClientErrorKind::Timeout, _) => Kind::Timeout,
-            // Unreachable, redirected by a standby, sealed or failing, or too many requests.
+            // Unreachable, redirected by a standby, sealed or failing, not able to serve yet
+            // (412, 472, 473), or too many requests.
             (ClientErrorKind::Unavailable | ClientErrorKind::RateLimited, _) => Kind::Unavailable,
-            // Not up to date yet, and the two statuses of a standby that does not serve.
-            (_, Some(412 | 472 | 473)) => Kind::Unavailable,
             (_, Some(400)) => refusal(e),
             // A key that is not there; every other 404 (no such mount, another server) comes
             // with words or in another form.
@@ -909,7 +908,8 @@ fn refusal(e: &ClientError) -> WrapErrorKind {
 }
 
 /// Whether a request that failed with `e` is made again: not reached or failing for a moment.
-/// Not a redirect, which would answer the same, nor a `429`, which asks for fewer requests.
+/// Not a redirect, which would answer the same, nor a `429`, which asks for fewer requests,
+/// nor any other status below 500.
 fn worth_another_try(e: &ClientError) -> bool {
     e.kind() == ClientErrorKind::Unavailable && !e.status().is_some_and(|s| s < 500)
 }

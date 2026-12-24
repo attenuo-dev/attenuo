@@ -80,7 +80,9 @@
 //!   cache drops all the tenant's keys at such a refusal, so the ring drops its opened keys
 //!   and asks the KEK for its own keys at once: those given back stay in use, and when one is
 //!   refused, every key object goes. The index search then goes on to the next row, unless an
-//!   own key was refused or the KEK could not be reached for it.
+//!   own key was refused or the KEK could not be reached for it. What the ring's own keys say
+//!   is also what the error says: the tenant's key was withdrawn ([`RingError::Withdrawn`]),
+//!   or this row alone is refused ([`RingError::RowRefused`]).
 //! - **A key that does not stay in the cache.** When the KEK gives a key back and the cache
 //!   drops it before its use, the ring asks once more for its own key or a kept one (a key
 //!   read from its row is asked for once), then fails that use with [`RingError::NotKept`]
@@ -491,12 +493,21 @@ pub enum RingError {
     /// stand in (plan PR 7 answers 503 `encryption_key_unavailable`).
     #[error("the key service cannot be used: {0}")]
     Unavailable(WrapError),
-    /// The KEK refused a key of the tenant, or its KEK is gone or disabled. When it was one of
-    /// the ring's own keys, every key of the ring was dropped. When it was a key read from a
-    /// row, only this use failed: the row may be damaged (plan PR 7 answers 410
-    /// `encryption_key_withdrawn` for the first).
+    /// The KEK refused the tenant's keys: one of the ring's own, and every key of the ring was
+    /// dropped, or a key read from a row, while the KEK is gone or disabled or refused the
+    /// ring's own keys last (410 `encryption_key_withdrawn`).
     #[error("the tenant's key was withdrawn ({0})")]
     Withdrawn(WrapErrorKind),
+    /// The KEK refused the key `id`, read from its row, and that alone: it gives the ring's own
+    /// keys back, or did not say that the KEK itself is gone. The row may be damaged, so only
+    /// this use failed.
+    #[error("the key service refuses key `{id}` ({kind}), and not the tenant's other keys")]
+    RowRefused {
+        /// The key's id.
+        id: String,
+        /// How it was refused.
+        kind: WrapErrorKind,
+    },
     /// The KEK gave a key back, but it left the cache again before its use, in every attempt
     /// the ring makes (one for a key read from its row, else two): other keys pushed it out,
     /// or the KEK refused another key of the tenant, which drops them all from the cache. The
@@ -623,6 +634,26 @@ struct State {
     /// Sealing DEKs the ring let go of whose rows are not retired yet
     /// ([`KeyRing::retire_deferred`]).
     retire_later: Vec<String>,
+    /// Whether the KEK refused one of the ring's own keys and gave no key back since. Written
+    /// only by a use of the generation it began in: an answer that a drop of all the keys
+    /// overtook says nothing of the keys asked for after it.
+    own_refused: bool,
+}
+
+/// What the ring's own keys say of the tenant's key ([`KeyRing::judge_own_keys`]).
+enum OwnKeys {
+    /// The KEK refused one of them: the tenant's key is withdrawn.
+    Refused(RingError),
+    /// The KEK gave back every one that it was asked for, and it was asked for one at least.
+    GivenBack,
+    /// There was none to ask for, or one was not judged: the KEK cannot be reached, another key
+    /// came back, or the ring let its keys go meanwhile.
+    NotKnown {
+        /// Why the asking ended, when there was one to ask for.
+        error: Option<RingError>,
+        /// Whether the KEK gave back another of them before that.
+        given_back: bool,
+    },
 }
 
 /// What a key-class refusal by the KEK does to the key objects the ring keeps.
@@ -754,6 +785,8 @@ pub(crate) struct Hooks {
     pub(crate) before_use: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Run once between the check of the generation and the call to the cache for a key.
     pub(crate) before_unwrap: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Run once between the cache's answer for a key and the check of the generation.
+    pub(crate) after_answer: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Run once in a refresh, between the cache's answer and the check of the handle.
     pub(crate) after_unwrap: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Run once as the spare is taken into use, after it was asked for again.
@@ -933,6 +966,12 @@ impl KeyRing {
         Self::run_hook(&self.hooks.before_unwrap);
     }
 
+    /// Run the test hook between the cache's answer and the check of the generation.
+    fn after_answer(&self) {
+        #[cfg(test)]
+        Self::run_hook(&self.hooks.after_answer);
+    }
+
     /// Run the test hook between the first drop of the keys and the cache forgetting the tenant.
     fn within_forget(&self) {
         #[cfg(test)]
@@ -1035,9 +1074,13 @@ impl KeyRing {
 
     /// Move the ring to a new generation and drop every key object it keeps, in one hold of
     /// the state lock. The rows of its sealing DEKs are noted for
-    /// [`KeyRing::retire_deferred`].
-    fn let_go_all(&self) {
+    /// [`KeyRing::retire_deferred`]. `refused_in` is the generation of a use of one of the
+    /// ring's own keys that the KEK refused.
+    fn let_go_all(&self, refused_in: Option<u64>) {
         let mut st = self.state();
+        if refused_in == Some(self.generation()) {
+            st.own_refused = true;
+        }
         self.generation.fetch_add(1, Ordering::SeqCst);
         st.index = None;
         st.opened.clear();
@@ -1048,23 +1091,54 @@ impl KeyRing {
     }
 
     /// Drop every key object the ring keeps; the rows of its sealing DEKs are retired.
-    fn drop_all(&self) {
-        self.let_go_all();
+    fn drop_all(&self, refused_in: Option<u64>) {
+        self.let_go_all(refused_in);
         self.retire_deferred();
     }
 
-    /// The error for a key error of the cache or the KEK; a key-class refusal does what
-    /// `refused` says.
-    fn wrap_error(&self, e: WrapError, refused: OnRefusal) -> RingError {
+    /// The error for a key error of the cache or the KEK in a use that began in `generation`; a
+    /// key-class refusal does what `refused` says.
+    fn wrap_error(&self, e: WrapError, generation: u64, refused: OnRefusal) -> RingError {
         if !e.class().withdraws_keys() {
             return RingError::Unavailable(e);
         }
         match refused {
-            OnRefusal::DropAll => self.drop_all(),
-            OnRefusal::LetGo => self.let_go_all(),
+            OnRefusal::DropAll => self.drop_all(Some(generation)),
+            OnRefusal::LetGo => self.let_go_all(Some(generation)),
             OnRefusal::FailUse => {}
         }
         RingError::Withdrawn(e.kind())
+    }
+
+    /// The error of a use of key `id`, read from its row, that failed with `e`. When the KEK
+    /// refused it, the ring's own keys are asked for ([`KeyRing::judge_own_keys`]), and they
+    /// say what the refusal means: with one of them refused too, now or the last time, the
+    /// tenant's key was withdrawn; with one given back, the KEK refuses this row alone. With
+    /// none to ask for, or when they do not say, the refusal says it itself: whether the KEK is
+    /// gone, or the wrapped key does not open.
+    fn read_refused(&self, id: &str, e: RingError, generation: u64) -> RingError {
+        let RingError::Withdrawn(kind) = e else {
+            return e;
+        };
+        let withdrawn = match self.judge_own_keys(generation, OnRefusal::LetGo) {
+            OwnKeys::Refused(e) => return e,
+            OwnKeys::GivenBack => false,
+            // Given back in this generation, a key clears `own_refused`: it is set here only by a
+            // refusal of another own key that came after.
+            OwnKeys::NotKnown {
+                given_back: true, ..
+            } => self.state().own_refused,
+            OwnKeys::NotKnown { .. } => {
+                kind != WrapErrorKind::UnwrapRefused || self.state().own_refused
+            }
+        };
+        if withdrawn {
+            return RingError::Withdrawn(kind);
+        }
+        RingError::RowRefused {
+            id: id.to_owned(),
+            kind,
+        }
     }
 
     /// Ask the cache for a key (a hit, or a call to the KEK) unless every key was dropped
@@ -1083,12 +1157,14 @@ impl KeyRing {
         let handle = self
             .cache
             .unwrap(&*self.wrapper, wrapped, ctx, self.deadline())
-            .map_err(|e| self.wrap_error(e, refused))?;
-        if let Err(e) = self.live(generation) {
+            .map_err(|e| self.wrap_error(e, generation, refused))?;
+        self.after_answer();
+        // A refusal emptied the cache, so this key was given back after it.
+        if !self.install(generation, |st| st.own_refused = false) {
             if self.cache.is_current(&handle) {
                 self.cache.forget_tenant(self.tenant.as_str());
             }
-            return Err(e);
+            return Err(RingError::Dropped);
         }
         Ok(handle)
     }
@@ -1143,22 +1219,40 @@ impl KeyRing {
     /// real withdrawal, but one being made at that moment, which the next use or run of the
     /// timer judges. An own key the KEK gives back is kept (only the other key was
     /// refused). The first one it refuses lets every key object go, as `refused` says. Any
-    /// other failure ends the asking and is left to the key's next use. That refusal is
-    /// returned, and a KEK that cannot be reached.
-    fn judge_own_keys(&self, generation: u64, refused: OnRefusal) -> Option<RingError> {
+    /// other failure ends the asking and is left to the key's next use.
+    fn judge_own_keys(&self, generation: u64, refused: OnRefusal) -> OwnKeys {
         self.drop_stale_opened();
         let (active, spare, index) = {
             let st = self.state();
             (st.active.clone(), st.spare.clone(), st.index.clone())
         };
-        let mut failed = active.and_then(|a| self.refresh(&a.kept, generation, refused).err());
-        if let (None, Some(s)) = (&failed, spare) {
-            failed = self.refresh(&s.kept, generation, refused).err();
+        let own: [&dyn Fn() -> Option<Result<(), RingError>>; 3] = [
+            &|| Some(self.refresh(&active.as_ref()?.kept, generation, refused)),
+            &|| Some(self.refresh(&spare.as_ref()?.kept, generation, refused)),
+            &|| Some(self.refresh(&index.as_ref()?.kept, generation, refused)),
+        ];
+        let mut given_back = false;
+        for ask in own {
+            match ask() {
+                None => {}
+                Some(Ok(())) => given_back = true,
+                Some(Err(e @ RingError::Withdrawn(_))) => return OwnKeys::Refused(e),
+                Some(Err(e)) => {
+                    return OwnKeys::NotKnown {
+                        error: Some(e),
+                        given_back,
+                    }
+                }
+            }
         }
-        if let (None, Some(ix)) = (&failed, index) {
-            failed = self.refresh(&ix.kept, generation, refused).err();
+        if given_back {
+            OwnKeys::GivenBack
+        } else {
+            OwnKeys::NotKnown {
+                error: None,
+                given_back,
+            }
         }
-        failed.filter(|e| matches!(e, RingError::Withdrawn(_) | RingError::Unavailable(_)))
     }
 
     /// The error for a key the cache gave out and that is no longer in it, from the tenant's
@@ -1231,7 +1325,12 @@ impl KeyRing {
     /// cache, which a wrap does not reach otherwise. A good wrap shows that the key service
     /// answers again, so the cache need not wait out its pause: the new key is asked for back
     /// at once.
-    fn wrap(&self, material: &KeyMaterial, ctx: &WrapContext) -> Result<Wrapped, RingError> {
+    fn wrap(
+        &self,
+        material: &KeyMaterial,
+        ctx: &WrapContext,
+        generation: u64,
+    ) -> Result<Wrapped, RingError> {
         self.wrapper
             .wrap(material.expose(), ctx, self.deadline())
             .inspect(|_| self.cache.service_answered(self.tenant.as_str()))
@@ -1239,7 +1338,7 @@ impl KeyRing {
                 if e.class().withdraws_keys() {
                     self.cache.forget_tenant(self.tenant.as_str());
                 }
-                self.wrap_error(e, OnRefusal::DropAll)
+                self.wrap_error(e, generation, OnRefusal::DropAll)
             })
     }
 
@@ -1253,7 +1352,8 @@ impl KeyRing {
         generation: u64,
     ) -> Result<Wrapped, RingError> {
         self.live(generation)?;
-        self.wrap(material, ctx).map_err(|e| self.hold_back(e))
+        self.wrap(material, ctx, generation)
+            .map_err(|e| self.hold_back(e))
     }
 
     /// The row of a key this ring made.
@@ -1545,24 +1645,15 @@ impl KeyRing {
                 }
                 Err(e) => {
                     self.forget_opened(&key, &k);
-                    if matches!(e, RingError::Withdrawn(_)) {
-                        // Only this key was refused; the ring's own are asked for.
-                        self.judge_own_keys(generation, OnRefusal::LetGo);
-                    }
                     if !matches!(e, RingError::NotKept) {
-                        return Err(e);
+                        return Err(self.read_refused(id, e, generation));
                     }
                 }
             }
         }
         let k = match self.read_key(purpose, id, generation) {
             Ok(k) => Arc::new(k),
-            Err(e) => {
-                if matches!(e, RingError::Withdrawn(_)) {
-                    self.judge_own_keys(generation, OnRefusal::LetGo);
-                }
-                return Err(e);
-            }
+            Err(e) => return Err(self.read_refused(id, e, generation)),
         };
         let max = self.config.max_opened_keys;
         let installed = self.install(generation, |st| {
@@ -1884,8 +1975,15 @@ impl KeyRing {
                 }
                 Err(e) => {
                     if matches!(e, RingError::Withdrawn(_)) {
-                        if let Some(e) = self.judge_own_keys(generation, OnRefusal::DropAll) {
-                            return Err(self.hold_back(e));
+                        match self.judge_own_keys(generation, OnRefusal::DropAll) {
+                            OwnKeys::Refused(e)
+                            | OwnKeys::NotKnown {
+                                error: Some(e @ RingError::Unavailable(_)),
+                                ..
+                            } => {
+                                return Err(self.hold_back(e));
+                            }
+                            OwnKeys::GivenBack | OwnKeys::NotKnown { .. } => {}
                         }
                     }
                     tracing::warn!(
@@ -2540,7 +2638,7 @@ impl KeyRing {
     /// the cache as it is.
     #[cfg(test)]
     pub(crate) fn drop_all_for_tests(&self) {
-        self.drop_all();
+        self.drop_all(None);
     }
 
     /// Test only: hold the lock that a key is made under.
@@ -2580,11 +2678,11 @@ impl KeyRing {
         // which waits for a use already inside it, so none runs once this returns. Then both
         // once more: an operation that started between the two steps may have built an object
         // from the cache, or asked the KEK for a key again. The rows last.
-        self.let_go_all();
+        self.let_go_all(None);
         self.within_forget();
         self.cache.forget_tenant(self.tenant.as_str());
         self.mid_forget();
-        self.let_go_all();
+        self.let_go_all(None);
         self.cache.forget_tenant(self.tenant.as_str());
         self.retire_deferred();
     }
