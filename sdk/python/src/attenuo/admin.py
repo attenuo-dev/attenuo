@@ -227,6 +227,30 @@ class AgentsReload:
 
 
 @dataclass(frozen=True)
+class KeysWithdrawal:
+    """The withdrawal of the delegated token keys that came before a keys reload, by ``kid``.
+
+    ``withdrawn`` are the keys the server's store marked, ``in_force`` those that were in force
+    before; with ``read_failed`` a row could not be read, and ``in_force`` is what the server knew
+    in memory. ``audit_id`` is the withdrawal's own record, ``None`` when it could not be
+    written; the withdrawal stands then too."""
+
+    withdrawn: list[str]
+    in_force: list[str]
+    read_failed: bool
+    audit_id: str | None = None
+
+
+@dataclass(frozen=True)
+class KeysReloadRefusal:
+    """Why the keys reload after a withdrawal was refused: the ``error`` code and the ``detail``
+    an ``ApiError`` would have had."""
+
+    error: str
+    detail: str
+
+
+@dataclass(frozen=True)
 class KeysReload:
     """What ``POST /admin/keys/reload`` put in force, by key id (``kid``) only.
 
@@ -239,7 +263,12 @@ class KeysReload:
     When the reload changed ``[issuer.vault] max_signatures_per_second``,
     ``max_signatures_per_second`` is the limit now in force and
     ``previous_max_signatures_per_second`` the one before; the one that is ``None`` was or is no
-    limit. Both are ``None`` when it did not change, and from a server that does not send them."""
+    limit. Both are ``None`` when it did not change, and from a server that does not send them.
+
+    ``withdrawal`` is set when ``withdraw_delegated_keys`` was asked for. ``refused`` is set when
+    the reload after that withdrawal was refused: the withdrawal was made, and the keys named here
+    are the ones in force, unchanged. ``token_signing_kid`` is the delegated key that signs the
+    tokens now; ``None`` when none does yet, and from a server whose issuer key signs them."""
 
     signing_kid: str
     previous_signing_kid: str
@@ -254,6 +283,9 @@ class KeysReload:
     audit_id: str | None = None
     max_signatures_per_second: int | None = None
     previous_max_signatures_per_second: int | None = None
+    token_signing_kid: str | None = None
+    withdrawal: KeysWithdrawal | None = None
+    refused: KeysReloadRefusal | None = None
 
 
 @dataclass(frozen=True)
@@ -1043,6 +1075,23 @@ def _agents_reload(b: Any) -> AgentsReload:
     )
 
 
+def _keys_withdrawal(v: Any) -> KeysWithdrawal | None:
+    if not isinstance(v, dict):
+        return None
+    return KeysWithdrawal(
+        withdrawn=_strs(v.get("withdrawn")),
+        in_force=_strs(v.get("in_force")),
+        read_failed=v.get("read_failed") is True,
+        audit_id=_opt_str(v.get("audit_id")),
+    )
+
+
+def _keys_reload_refusal(v: Any) -> KeysReloadRefusal | None:
+    if not isinstance(v, dict):
+        return None
+    return KeysReloadRefusal(error=str(v.get("error", "")), detail=str(v.get("detail", "")))
+
+
 def _keys_reload(b: Any) -> KeysReload:
     return KeysReload(
         signing_kid=str(b.get("signing_kid", "")),
@@ -1058,6 +1107,9 @@ def _keys_reload(b: Any) -> KeysReload:
         audit_id=_opt_str(b.get("audit_id")),
         max_signatures_per_second=_opt_int(b.get("max_signatures_per_second")),
         previous_max_signatures_per_second=_opt_int(b.get("previous_max_signatures_per_second")),
+        token_signing_kid=_opt_str(b.get("token_signing_kid")),
+        withdrawal=_keys_withdrawal(b.get("withdrawal")),
+        refused=_keys_reload_refusal(b.get("refused")),
     )
 
 
@@ -1550,6 +1602,7 @@ class AdminClient:
         allow_drop_current: bool = False,
         allow_drop_audit_key: bool = False,
         allow_mismatch: bool = False,
+        withdraw_delegated_keys: bool = False,
     ) -> KeysReload:
         """Re-read the key files ``[issuer] private_key_pem_path`` and ``previous_key_paths``
         name in the server's config file and put the new signing key and verifying keys in force
@@ -1557,11 +1610,19 @@ class AdminClient:
         ``ApiError`` 422 ``keys_reload_drops_current`` unless ``allow_drop_current``; dropping a
         key that signed audit checkpoints or anchors, ``keys_reload_drops_audit_key`` unless
         ``allow_drop_audit_key``; another server's file, ``config_file_mismatch`` unless
-        ``allow_mismatch``. On every refusal the keys in force stay as they were."""
+        ``allow_mismatch``. On every refusal the keys in force stay as they were.
+
+        ``withdraw_delegated_keys`` first withdraws every delegated token key of the server, for
+        one whose private half somebody else may know: the tokens they signed are refused from
+        then on. The withdrawal stands when the reload after it is refused, so that refusal
+        raises nothing: look at ``refused`` of the answer. A store that does not take the
+        withdrawal raises ``ApiError`` 503 ``delegated_keys_not_withdrawn``: ask again until it
+        goes through. No setting of the server turns delegated keys on yet."""
         body = _flags(
             allow_drop_current=allow_drop_current,
             allow_drop_audit_key=allow_drop_audit_key,
             allow_mismatch=allow_mismatch,
+            withdraw_delegated_keys=withdraw_delegated_keys,
         )
         return _keys_reload(w.json_body(self._http.post("/admin/keys/reload", json=body)))
 
@@ -1961,11 +2022,13 @@ class AsyncAdminClient:
         allow_drop_current: bool = False,
         allow_drop_audit_key: bool = False,
         allow_mismatch: bool = False,
+        withdraw_delegated_keys: bool = False,
     ) -> KeysReload:
         body = _flags(
             allow_drop_current=allow_drop_current,
             allow_drop_audit_key=allow_drop_audit_key,
             allow_mismatch=allow_mismatch,
+            withdraw_delegated_keys=withdraw_delegated_keys,
         )
         b = w.json_body(await self._http.post("/admin/keys/reload", json=body))
         return _keys_reload(b)

@@ -29,6 +29,8 @@ from attenuo import (
     EvaluationLabels,
     EvaluationUsage,
     KeysReload,
+    KeysReloadRefusal,
+    KeysWithdrawal,
     LeaseUserWindow,
     LeaseUserWindows,
     Prefix,
@@ -551,6 +553,39 @@ async def test_keys_reload_names_the_limits_it_changed(
     client, _ = make(lambda r: httpx.Response(200, json=answer))
     rep = await call(client, "keys_reload")
     assert (rep.max_signatures_per_second, rep.previous_max_signatures_per_second) == limits
+
+
+async def test_keys_reload_tells_a_withdrawal_from_the_reload_after_it(make: Any) -> None:
+    """The flag is sent only when it is set, since an older server refuses it; the answer says
+    what was withdrawn, which key signs now, and why the reload was refused if it was."""
+    withdrawal = {"withdrawn": ["d1"], "in_force": ["d1", "d2"], "read_failed": True}
+    answer = {
+        **KEYS_RELOAD,
+        "token_signing_kid": "d3",
+        "withdrawal": {**withdrawal, "audit_id": "w1"},
+    }
+    client, seen = make(lambda r: httpx.Response(200, json=answer))
+    rep = await call(client, "keys_reload", withdraw_delegated_keys=True)
+    assert json.loads(seen[-1].content) == {"withdraw_delegated_keys": True}
+    assert rep.withdrawal == KeysWithdrawal(["d1"], ["d1", "d2"], True, "w1")
+    assert (rep.token_signing_kid, rep.refused) == ("d3", None)
+
+    refused = {"error": "keys_signer_failed", "detail": "away"}
+    answer = {
+        **KEYS_RELOAD,
+        "audit_id": None,
+        "token_signing_kid": None,
+        "withdrawal": {**withdrawal, "audit_id": None},
+        "refused": refused,
+    }
+    client, _ = make(lambda r: httpx.Response(200, json=answer))
+    rep = await call(client, "keys_reload", withdraw_delegated_keys=True)
+    assert rep.refused == KeysReloadRefusal("keys_signer_failed", "away")
+    assert rep.withdrawal is not None and rep.withdrawal.audit_id is None
+    assert rep.token_signing_kid is None
+    client, _ = make(lambda r: httpx.Response(200, json=KEYS_RELOAD))
+    rep = await call(client, "keys_reload")
+    assert (rep.withdrawal, rep.refused, rep.token_signing_kid) == (None, None, None)
 
 
 @pytest.mark.parametrize(

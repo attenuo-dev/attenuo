@@ -274,9 +274,36 @@ export interface KeysReload {
   maxSignaturesPerSecond?: number | undefined;
   /** The limit in force before, when the reload changed it; undefined for no limit. */
   previousMaxSignaturesPerSecond?: number | undefined;
+  /**
+   * The delegated key that signs the tokens now; undefined when none does yet, and from a server
+   * whose issuer key signs them.
+   */
+  tokenSigningKid?: string | undefined;
+  /** What `withdrawDelegatedKeys` did, when it was asked for. */
+  withdrawal?: KeysWithdrawal | undefined;
+  /**
+   * Set when the reload after a withdrawal was refused, with the code and the detail an
+   * `ApiError` would have had. The withdrawal was made, and the keys named here are the ones in
+   * force, unchanged.
+   */
+  refused?: { error: string; detail: string } | undefined;
 }
 
-/** Overrides of `keysReload`'s refusals; each is sent only when true. */
+/**
+ * The withdrawal of the delegated token keys that came before a keys reload, by `kid`.
+ * `withdrawn` are the keys the server's store marked, `inForce` those that were in force before;
+ * with `readFailed` a row could not be read, and `inForce` is what the server knew in memory.
+ * `auditId` is the withdrawal's own record, undefined when it could not be written; the
+ * withdrawal stands then too.
+ */
+export interface KeysWithdrawal {
+  withdrawn: string[];
+  inForce: string[];
+  readFailed: boolean;
+  auditId: string | undefined;
+}
+
+/** Overrides of `keysReload`'s refusals, and the withdrawal; each is sent only when true. */
 export interface KeysReloadOptions {
   /** Accept a new signing key that drops the current one (`keys_reload_drops_current`). */
   allowDropCurrent?: boolean;
@@ -284,6 +311,12 @@ export interface KeysReloadOptions {
   allowDropAuditKey?: boolean;
   /** Accept a file whose `[issuer]` or `[audit]` differs (`config_file_mismatch`). */
   allowMismatch?: boolean;
+  /**
+   * First withdraw every delegated token key of the server, for one whose private half somebody
+   * else may know: the tokens they signed are refused from then on. No setting of the server
+   * turns delegated keys on yet.
+   */
+  withdrawDelegatedKeys?: boolean;
 }
 
 /**
@@ -933,6 +966,23 @@ function clientChangesOf(v: unknown): ClientListChanges {
   };
 }
 
+function keysWithdrawalOf(v: unknown): KeysWithdrawal | undefined {
+  const b = obj(v);
+  if (b === undefined) return undefined;
+  return {
+    withdrawn: names(b.withdrawn),
+    inForce: names(b.in_force),
+    readFailed: b.read_failed === true,
+    auditId: optString(b.audit_id),
+  };
+}
+
+function keysRefusalOf(v: unknown): { error: string; detail: string } | undefined {
+  const b = obj(v);
+  if (b === undefined) return undefined;
+  return { error: String(b.error ?? ""), detail: String(b.detail ?? "") };
+}
+
 function anchorOf(v: unknown): AuditAnchor {
   return { ...w.asObject(v, "anchor") } as AuditAnchor;
 }
@@ -1483,12 +1533,18 @@ export class AdminClient {
    * checkpoints or anchors, `keys_reload_drops_audit_key` unless `allowDropAuditKey`; another
    * server's file, `config_file_mismatch` unless `allowMismatch`. On every refusal the keys in
    * force stay as they were.
+   *
+   * A withdrawal (`withdrawDelegatedKeys`) stands when the reload after it is refused, so that
+   * refusal throws nothing: look at `refused` of the answer. A store that does not take the
+   * withdrawal throws `ApiError` 503 `delegated_keys_not_withdrawn`: ask again until it goes
+   * through.
    */
   async keysReload(opts: KeysReloadOptions = {}): Promise<KeysReload> {
     const json = flags({
       allow_drop_current: opts.allowDropCurrent,
       allow_drop_audit_key: opts.allowDropAuditKey,
       allow_mismatch: opts.allowMismatch,
+      withdraw_delegated_keys: opts.withdrawDelegatedKeys,
     });
     const res = await this.http.post("/admin/keys/reload", { json });
     const b = w.asObject(await w.jsonBody(res), "keys reload");
@@ -1506,6 +1562,9 @@ export class AdminClient {
       auditId: optString(b.audit_id),
       maxSignaturesPerSecond: optNumber(b.max_signatures_per_second),
       previousMaxSignaturesPerSecond: optNumber(b.previous_max_signatures_per_second),
+      tokenSigningKid: optString(b.token_signing_kid),
+      withdrawal: keysWithdrawalOf(b.withdrawal),
+      refused: keysRefusalOf(b.refused),
     };
   }
 
