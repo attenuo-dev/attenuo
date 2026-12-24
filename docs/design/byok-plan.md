@@ -654,7 +654,7 @@ PR 1 to PR 7 give encryption at rest with a local key file for a single-tenant d
   | No line before the first call | `the_keys_of_every_tenant_go_over_with_the_chains` |
   | The KEK is asked before the file is looked at | `a_tenants_keys_are_checked_against_its_own_chain` |
   | Only the default tenant's values are looked at | `the_values_of_every_tenant_are_looked_at` |
-  | Clear arguments that look like an envelope name a key | `the_values_of_every_tenant_are_looked_at`, `a_moved_row_is_judged_as_a_reader_judges_it` |
+  | Clear arguments that look like an envelope name a key | `the_values_of_every_tenant_are_looked_at`, `while_clear_rows_are_read_the_call_hash_says_whether_the_arguments_are_clear` |
   | A clear value passes where every value is sealed | `the_values_of_every_tenant_are_looked_at`, `a_source_whose_keys_the_target_cannot_use_is_refused_before_a_write` |
   | A tag column is not held to its carrier | `a_moved_row_is_judged_as_a_reader_judges_it`, `a_source_whose_keys_the_target_cannot_use_is_refused_before_a_write` |
   | An entry that only looks like a key record is passed over | `an_entry_that_only_looks_like_a_key_record_is_refused` |
