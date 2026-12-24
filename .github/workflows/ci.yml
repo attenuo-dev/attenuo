@@ -380,7 +380,8 @@ jobs:
           sudo ifconfig lo0 alias 127.0.0.2 up
           for i in $(seq 0 99); do sudo ifconfig lo0 alias "127.0.1.$i" up; done
           for i in 1 10 11; do sudo ifconfig lo0 alias "127.0.2.$i" up; done
-      - run: cargo test --workspace --locked
+      # Every test file runs, also after one that failed: a macOS run is rare and slow to get.
+      - run: cargo test --workspace --locked --no-fail-fast
 
   # The four release targets, built as the `build` job of release.yml builds them at a tag:
   # the same runners, the toolchain of rust-toolchain.toml, the same command, no cargo cache.
