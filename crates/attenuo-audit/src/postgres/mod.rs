@@ -205,7 +205,7 @@ pub use cluster::{
     DEFAULT_MAX_CLOCK_SKEW, MAX_LEADER_TTL,
 };
 pub use deliveries::{
-    Delivery, DeliveryKind, CHAINS_PER_READ, DELIVERY_CONTEXT, DELIVERY_SCAN_MAX,
+    Delivery, DeliveryKind, RollbackReads, CHAINS_PER_READ, DELIVERY_CONTEXT, DELIVERY_SCAN_MAX,
 };
 pub use enable::enable_tenancy;
 #[cfg(any(test, feature = "testing"))]

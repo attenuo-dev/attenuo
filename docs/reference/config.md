@@ -1321,7 +1321,7 @@ To stop a token at once, replace it or give it an `expires_at` in the past, and 
 
 ## `[tenancy]`
 
-**Not accepted at start yet.** Multi-tenancy ([ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md), proposed) is being built in steps ([the plan](../design/multi-tenancy-plan.md)). This release reads and checks the section, but `enabled = true` refuses to start (`[tenancy] enabled = true is not accepted yet`) until the step that serves tenants lands. `enabled = false`, or no section, changes nothing: the server runs one tenant, `default`, from this file, as before, and `GET /admin/tenants` is not mounted. The keys below are what the section will take; this table is their reference.
+**Not accepted at start yet.** Multi-tenancy ([ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md), proposed) is being built in steps ([the plan](../design/multi-tenancy-plan.md)). This release reads and checks the section, but `enabled = true` refuses to start (`[tenancy] enabled = true is not accepted yet`) until the step that serves tenants lands. `enabled = false`, or no section, changes nothing: the server runs one tenant, `default`, from this file, as before, and `GET /admin/tenants` is not mounted. The keys below are what the section will take; this table is their reference. The steps for a store that is in use are in the guide [Turning tenancy on](../guides/turning-tenancy-on.md).
 
 With tenancy on, `directory` holds one subdirectory per tenant, named after it, each with a [`tenant.toml`](#the-tenant-file-tenanttoml) and the files it names. The tenant `default` is this file and is never in the directory. `POST /admin/tenants/reload` reads the directory again ([Tenants](http-api.md#tenants)).
 
@@ -1394,7 +1394,7 @@ confirm = "<the 64 hex characters the refusal of acme's directory gives>"
 
 ### `[tenancy.imports.<tenant>]`
 
-The import marker of each tenant brought in by `attenuo tenant import`. None by default. The import writes a marker in the store: the source's public keys, its head, a digest of what was copied, and the ids of the two records to come. The store alone cannot say that this marker is still the one the import wrote: on SQLite, whoever can write the file can put another in its place. So the platform's config names the marker by its digest, and only that marker is taken.
+The import marker of each tenant brought in by `attenuo tenant import` ([guide](../guides/importing-a-tenant.md)). None by default. The import writes a marker in the store: the source's public keys, its head, a digest of what was copied, and the ids of the two records to come. The store alone cannot say that this marker is still the one the import wrote: on SQLite, whoever can write the file can put another in its place. So the platform's config names the marker by its digest, and only that marker is taken.
 
 ```toml
 [tenancy.imports.acme]

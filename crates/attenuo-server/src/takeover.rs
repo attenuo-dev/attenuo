@@ -133,6 +133,34 @@ pub(crate) fn install(state: &Arc<AppState>) {
         }));
     install_reconnect_hold(state);
     install_platform_key_load(state);
+    install_issuer_keys_read(state);
+}
+
+/// Have the full rollback check read the `[issuer]` keys again when those this node trusts do
+/// not verify what the default chain's check read (`FullCheck::read_issuer_keys_again_with`):
+/// the leader was given a new key since. Nothing is installed: [`reload_files`] does that, once
+/// the check passed.
+fn install_issuer_keys_read(state: &Arc<AppState>) {
+    #[cfg(feature = "postgres")]
+    {
+        let (Some(check), Ok(runtime)) = (
+            state.leadership.full_check(),
+            tokio::runtime::Handle::try_current(),
+        ) else {
+            return;
+        };
+        let weak = Arc::downgrade(state);
+        check.read_issuer_keys_again_with(Box::new(move |when| {
+            let Some(state) = weak.upgrade() else {
+                return Err("the server is stopping".to_owned());
+            };
+            // The check runs on a thread that may wait: the lease's own, or the blocking pool. A
+            // stop joins the lease's thread from the blocking pool, while the runtime runs.
+            runtime.block_on(crate::issuer_keys::read_again(&state, when))
+        }));
+    }
+    #[cfg(not(feature = "postgres"))]
+    let _ = state;
 }
 
 /// With tenancy on, have the full rollback check hold a tenant whose chain it cannot judge
