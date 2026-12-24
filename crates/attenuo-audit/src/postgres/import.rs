@@ -145,7 +145,7 @@ pub enum ImportStep {
 type StepHook = Box<dyn FnMut(ImportStep, i32) -> Result<(), String> + Send>;
 
 /// What is told of a step that may take long, before it starts.
-type Notice = Box<dyn Fn(&str) + Send>;
+type Notice = Box<dyn Fn(&str) + Send + Sync>;
 
 /// How to import.
 pub struct ImportOptions {
@@ -170,6 +170,13 @@ pub struct ImportOptions {
     #[cfg(any(test, feature = "testing"))]
     reader: Option<u32>,
 }
+
+// The options can be shared between threads. The hook of the tests cannot.
+#[cfg(not(any(test, feature = "testing")))]
+const _: fn() = || {
+    fn shared<T: Send + Sync>() {}
+    shared::<ImportOptions>();
+};
 
 impl Default for ImportOptions {
     fn default() -> Self {
@@ -254,7 +261,7 @@ impl ImportOptions {
     /// Call `notice` with a line for the operator before a step that may take long: the check of
     /// a source's encryption keys, which says how many keys it asks for and how long at most.
     /// Any other import gives no line.
-    pub fn on_notice(mut self, notice: impl Fn(&str) + Send + 'static) -> Self {
+    pub fn on_notice(mut self, notice: impl Fn(&str) + Send + Sync + 'static) -> Self {
         self.notice = Some(Box::new(notice));
         self
     }

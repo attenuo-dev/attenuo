@@ -29,9 +29,14 @@
 //! target: it is not connected to yet. Of the source, its read snapshot and the single-writer
 //! fence ([`Source`]), so that what was checked is what is copied: until the import ends no
 //! server starts on the file. No statement is open: the key rows are in memory before the first
-//! call, at most [`MAX_KEY_BYTES`] of them. The calls are made one after another and have one
-//! deadline together ([`budget`]), since a service that takes seconds for each of a thousand
-//! keys answers every one in time and would keep the old server down for hours.
+//! call. The calls are made one after another and have one deadline together ([`budget`]),
+//! since a service that takes seconds for each of a thousand keys answers every one in time and
+//! would keep the old server down for hours.
+//!
+//! **What is kept in memory.** The rows of the three tables, at most [`MAX_KEY_BYTES`] of them
+//! together. The check keeps nothing else that grows with the file: what the chains and the
+//! values say of a key is kept beside its row ([`Key`]), and a name of a key without a row is
+//! refused where it is met.
 //!
 //! Point 3 and point 4 are both needed. A key row is hashed into no chain, so who can write the
 //! file and use the KEK can put another key there, with its own right commitment: only the
@@ -85,13 +90,13 @@ const KEYS: &TableSpec = &ENCRYPTION_SPECS[0];
 const STATE: &TableSpec = &ENCRYPTION_SPECS[1];
 const FORGET: &TableSpec = &ENCRYPTION_SPECS[2];
 
-/// The key rows the import takes, in bytes of memory: a row has a bounded size
-/// ([`KeyRow::check`]) and their number has none. Some 250,000 rows of the usual size, about
-/// 30 years of one tenant whose data key is replaced every hour.
+/// The rows of the three tables the import takes, in bytes of memory: a key row has a bounded
+/// size ([`KeyRow::check`]) and their number has none. Some 200,000 key rows of the usual size,
+/// more than 20 years of one tenant whose data key is replaced every hour.
 const MAX_KEY_BYTES: usize = 256 * 1024 * 1024;
 
-/// What a key row takes in memory beside its values, about.
-const ROW_BYTES: usize = 512;
+/// What a row takes in memory beside its values, about: a key row with its [`Key`].
+const ROW_BYTES: usize = 1024;
 
 /// The time that checking `keys` keys with the key service may take: 10 minutes, long enough
 /// for a service that is away for a moment or slow for a few keys, and 100 ms more for each key.
@@ -103,15 +108,23 @@ fn budget(keys: usize) -> Duration {
     Duration::from_secs(600) + each.saturating_mul(u32::try_from(keys).unwrap_or(u32::MAX))
 }
 
-/// The keys of one tenant, by id.
+/// A key that has a row, and what the chain and the values say of it.
+struct Key {
+    /// What the row says the key is for.
+    purpose: KeyRowPurpose,
+    /// The commitment of the row.
+    commitment: String,
+    /// The key's record in the retained chain.
+    record: Option<EncryptionInfo>,
+    /// The first place found that is sealed under the key.
+    used: Option<String>,
+}
+
+/// The keys of one tenant.
 #[derive(Default)]
 struct TenantKeys {
-    /// The rows: what each key is for, and its commitment.
-    rows: BTreeMap<String, (KeyRowPurpose, String)>,
-    /// The key records of the retained chain.
-    records: BTreeMap<String, (KeyRowPurpose, EncryptionInfo)>,
-    /// The keys something is sealed under, each with the first place that names it.
-    used: BTreeMap<(String, KeyRowPurpose), String>,
+    /// The rows, by id. Only [`rows_of`] adds one.
+    rows: BTreeMap<String, Key>,
     /// `values_sealed_at` is set.
     values_sealed: bool,
 }
@@ -244,7 +257,7 @@ pub(super) fn check(
     }
     values_of(source, &mut keys)?;
     for (tenant, k) in &keys {
-        agree(tenant, k)?;
+        used_keys_have_records(tenant, k)?;
     }
     // Last, the KEK: a file that is refused for what it holds costs the key service nothing.
     match kek {
@@ -269,19 +282,16 @@ fn ask(
         budget.as_millis().div_ceil(60_000)
     ));
     let deadline = Instant::now() + budget;
-    let slow = |done: usize| {
-        refuse(
-            "kek_unavailable",
-            format!(
-                "the target's key service is slow: {done} of {of} keys were checked in the {} \
-                 seconds the check has; import again when it answers faster",
-                budget.as_secs()
-            ),
-        )
-    };
     for (done, (tenant, row)) in rows.iter().enumerate() {
         if Instant::now() >= deadline {
-            return Err(slow(done));
+            return Err(refuse(
+                "kek_unavailable",
+                format!(
+                    "the target's key service is slow: {done} of {of} keys were checked in the \
+                     {} seconds the check has; import again when it answers faster",
+                    budget.as_secs()
+                ),
+            ));
         }
         let Err(e) = kek.check(tenant, row, deadline) else {
             continue;
@@ -290,14 +300,20 @@ fn ask(
             KeyRefusal::OtherKek { .. } => ("kek_mismatch", String::new()),
             KeyRefusal::NotUnwrapped { .. } => ("key_not_unwrapped", String::new()),
             KeyRefusal::OtherKey => ("key_commitment_mismatch", String::new()),
-            // The call was cut short by the end of the whole check, not by its own.
-            KeyRefusal::Unavailable { .. } if Instant::now() >= deadline => {
-                return Err(slow(done));
+            KeyRefusal::Unavailable { .. } => {
+                // The end of the whole check may have cut the call short. The cause is told all
+                // the same: the service may also have gone down just then.
+                let over = if Instant::now() >= deadline {
+                    let time = budget.as_secs();
+                    format!(", and the {time} seconds the check has for all of them are over")
+                } else {
+                    String::new()
+                };
+                (
+                    "kek_unavailable",
+                    format!("; {done} of {of} keys were checked{over}"),
+                )
             }
-            KeyRefusal::Unavailable { .. } => (
-                "kek_unavailable",
-                format!("; {done} of {of} keys were checked"),
-            ),
         };
         return Err(refuse(
             code,
@@ -311,35 +327,46 @@ fn ask(
     Ok(())
 }
 
-/// The rows of the three tables, each checked, and the key rows, `most` bytes of them at most.
+/// The rows of the three tables, each checked, and the key rows: `most` bytes of all three
+/// together at most.
 #[allow(clippy::type_complexity)]
 fn rows_of(
     source: &Source,
     most: usize,
 ) -> Result<(ByTenant, Vec<(TenantId, KeyRow)>), ImportError> {
     let mut keys = ByTenant::new();
-    let (mut rows, mut bytes) = (Vec::new(), 0);
-    source.rows(KEYS, |values| {
+    let (mut rows, mut bytes, mut seen) = (Vec::new(), 0, 0_u64);
+    let mut hold = |spec: &TableSpec, values: &[Value]| {
         bytes += ROW_BYTES + values.iter().map(Value::size).sum::<usize>();
         if bytes > most {
             return Err(refuse(
                 "too_many_keys",
                 format!(
-                    "table {} holds more than the {most} bytes of keys this import checks: more \
-                     than {} rows",
-                    KEYS.name,
-                    rows.len()
+                    "the tables of the encryption keys hold more than the {most} bytes of rows \
+                     this import checks: with table {}, more than {seen} rows",
+                    spec.name
                 ),
             ));
         }
+        seen += 1;
+        Ok(())
+    };
+    source.rows(KEYS, |values| {
+        hold(KEYS, &values)?;
         let (tenant, row) = key_row(&values)?;
         let of = keys.entry(tenant.as_str().to_owned()).or_default();
-        of.rows
-            .insert(row.id.clone(), (row.purpose, row.commitment.clone()));
+        let key = Key {
+            purpose: row.purpose,
+            commitment: row.commitment.clone(),
+            record: None,
+            used: None,
+        };
+        of.rows.insert(row.id.clone(), key);
         rows.push((tenant, row));
         Ok(())
     })?;
     source.rows(STATE, |values| {
+        hold(STATE, &values)?;
         let name = text(&values[0]);
         key_tenant(name).map_err(|e| bad(STATE.name, name, e))?;
         if let Value::Text(at) = &values[1] {
@@ -350,7 +377,9 @@ fn rows_of(
         }
         Ok(())
     })?;
+    // [`copy`] holds these, from the same snapshot.
     source.rows(FORGET, |values| {
+        hold(FORGET, &values)?;
         let name = text(&values[0]);
         key_tenant(name).map_err(|e| bad(FORGET.name, name, e))?;
         match values[1] {
@@ -361,6 +390,79 @@ fn rows_of(
     Ok((keys, rows))
 }
 
+/// Check 2 of the module docs, but for the key's record: something at `place` is sealed under the
+/// key `id` of `tenant`, which must have a row of that `purpose`.
+fn use_key(
+    keys: &mut ByTenant,
+    tenant: &str,
+    id: &str,
+    purpose: KeyRowPurpose,
+    place: impl Fn() -> String,
+) -> Result<(), ImportError> {
+    let key = keys.get_mut(tenant).and_then(|k| k.rows.get_mut(id));
+    let Some(key) = key.filter(|k| k.purpose == purpose) else {
+        return Err(refuse(
+            "key_row_missing",
+            format!(
+                "{} is under the {} `{id}` of tenant {tenant}, which has no row in \
+                 encryption_keys: nothing can open it",
+                place(),
+                name_of(purpose)
+            ),
+        ));
+    };
+    key.used.get_or_insert_with(place);
+    Ok(())
+}
+
+/// Check 3 of the module docs, for the key record `info` of `tenant`'s chain, at `seq`.
+fn take_record(
+    keys: &mut ByTenant,
+    tenant: &str,
+    purpose: KeyRowPurpose,
+    info: EncryptionInfo,
+    seq: u64,
+) -> Result<(), ImportError> {
+    let (id, what) = (&info.key_id, name_of(purpose));
+    let key = keys.get_mut(tenant).and_then(|k| k.rows.get_mut(id));
+    if let Some(Key {
+        purpose: of,
+        record: Some(first),
+        ..
+    }) = &key
+    {
+        if *of != purpose || *first != info {
+            return Err(refuse(
+                "key_record_mismatch",
+                format!(
+                    "the key `{id}` of tenant {tenant} has two records in the audit chain that \
+                     disagree (the second at seq {seq})"
+                ),
+            ));
+        }
+    }
+    let Some(key) = key.filter(|k| k.purpose == purpose) else {
+        return Err(refuse(
+            "key_row_missing",
+            format!(
+                "the audit chain of tenant {tenant} has a record of the {what} `{id}`, which has \
+                 no row in encryption_keys: what is sealed under it cannot be opened"
+            ),
+        ));
+    };
+    if key.commitment != info.commitment {
+        return Err(refuse(
+            "key_commitment_mismatch",
+            format!(
+                "the row of the {what} `{id}` of tenant {tenant} has another commitment than the \
+                 key's record in the audit chain: the row is not the key that was taken into use"
+            ),
+        ));
+    }
+    key.record = Some(info);
+    Ok(())
+}
+
 /// Whether a server that looks for the key records of a chain reads the clear record `r`: the
 /// condition of `key_entries` in `sqlite/opening.rs` and `postgres/opening.rs`.
 fn names_a_key_tool(r: &DecisionRecord) -> bool {
@@ -369,7 +471,8 @@ fn names_a_key_tool(r: &DecisionRecord) -> bool {
         && KEY_RECORD_TOOLS.contains(&r.tool.as_str())
 }
 
-/// The key records of a chain past `floor`, and the keys its sealed records name.
+/// The key records of a chain past `floor`, and the keys its sealed records name, each held to
+/// the key's row.
 fn records_of(
     source: &Source,
     chain: Option<&str>,
@@ -381,15 +484,9 @@ fn records_of(
         let entry = entry?;
         if let Some(envelope) = entry.envelope() {
             let header = envelope.header();
-            let of = keys.entry(tenant.to_owned()).or_default();
-            for (id, purpose) in [
-                (&header.dek, KeyRowPurpose::Dek),
-                (&header.ix, KeyRowPurpose::Index),
-            ] {
-                of.used
-                    .entry((id.clone(), purpose))
-                    .or_insert_with(|| format!("the sealed record at seq {}", entry.seq));
-            }
+            let place = || format!("the sealed record at seq {}", entry.seq);
+            use_key(keys, tenant, &header.dek, KeyRowPurpose::Dek, place)?;
+            use_key(keys, tenant, &header.ix, KeyRowPurpose::Index, place)?;
         } else if names_a_key_tool(&entry.record) {
             let seq = entry.seq;
             // By the code a server reads them with, which finds no key at all in a chain that
@@ -414,28 +511,14 @@ fn records_of(
             } else {
                 KeyRowPurpose::Index
             };
-            let of = keys.entry(tenant.to_owned()).or_default();
-            let id = info.key_id.clone();
-            let same = of
-                .records
-                .get(&id)
-                .is_none_or(|first| *first == (purpose, info.clone()));
-            if !same {
-                return Err(refuse(
-                    "key_record_mismatch",
-                    format!(
-                        "the key `{id}` of tenant {tenant} has two records in the audit chain \
-                         that disagree (the second at seq {seq})"
-                    ),
-                ));
-            }
-            of.records.insert(id, (purpose, info));
+            take_record(keys, tenant, purpose, info, seq)?;
         }
     }
     Ok(())
 }
 
-/// The data keys the sealed values of the copied tables name.
+/// The data keys the sealed values of the copied tables name, each held to the key's row. A test
+/// holds every table of `SEALED_COLUMNS` to having the columns read here.
 fn values_of(source: &Source, keys: &mut ByTenant) -> Result<(), ImportError> {
     for spec in TABLES {
         let sealed = crate::value_seal::SEALED_COLUMNS
@@ -461,11 +544,8 @@ fn values_of(source: &Source, keys: &mut ByTenant) -> Result<(), ImportError> {
             let named = crate::value_seal::data_keys_of_row(spec.name, cell, values_sealed)
                 .map_err(|e| bad(spec.name, tenant, e))?;
             for (column, id) in named {
-                keys.entry(tenant.to_owned())
-                    .or_default()
-                    .used
-                    .entry((id, KeyRowPurpose::Dek))
-                    .or_insert_with(|| format!("a sealed value of {column}"));
+                let place = || format!("a sealed value of {column}");
+                use_key(keys, tenant, &id, KeyRowPurpose::Dek, place)?;
             }
             Ok(())
         })?;
@@ -473,49 +553,18 @@ fn values_of(source: &Source, keys: &mut ByTenant) -> Result<(), ImportError> {
     Ok(())
 }
 
-/// Checks 2 and 3 of the module docs, for one tenant.
-fn agree(tenant: &str, k: &TenantKeys) -> Result<(), ImportError> {
-    for ((id, purpose), place) in &k.used {
-        let of_purpose = |found: Option<KeyRowPurpose>| found == Some(*purpose);
-        let what = name_of(*purpose);
-        if !of_purpose(k.rows.get(id).map(|r| r.0)) {
-            return Err(refuse(
-                "key_row_missing",
-                format!(
-                    "{place} is under the {what} `{id}` of tenant {tenant}, which has no row in \
-                     encryption_keys: nothing can open it"
-                ),
-            ));
-        }
-        if !of_purpose(k.records.get(id).map(|r| r.0)) {
+/// The rest of check 2 of the module docs, for one tenant, when its whole chain was read: a prune
+/// may have written a key's record again after what is sealed under the key.
+fn used_keys_have_records(tenant: &str, k: &TenantKeys) -> Result<(), ImportError> {
+    for (id, key) in &k.rows {
+        if let (Some(place), None) = (&key.used, &key.record) {
             return Err(refuse(
                 "key_record_missing",
                 format!(
-                    "{place} is under the {what} `{id}` of tenant {tenant}, which has no record \
-                     in the retained audit chain: a server writes the record first, and opens \
-                     nothing under a key without one"
-                ),
-            ));
-        }
-    }
-    for (id, (purpose, info)) in &k.records {
-        let what = name_of(*purpose);
-        let Some((_, commitment)) = k.rows.get(id).filter(|r| r.0 == *purpose) else {
-            return Err(refuse(
-                "key_row_missing",
-                format!(
-                    "the audit chain of tenant {tenant} has a record of the {what} `{id}`, which \
-                     has no row in encryption_keys: what is sealed under it cannot be opened"
-                ),
-            ));
-        };
-        if *commitment != info.commitment {
-            return Err(refuse(
-                "key_commitment_mismatch",
-                format!(
-                    "the row of the {what} `{id}` of tenant {tenant} has another commitment than \
-                     the key's record in the audit chain: the row is not the key that was taken \
-                     into use"
+                    "{place} is under the {} `{id}` of tenant {tenant}, which has no record in \
+                     the retained audit chain: a server writes the record first, and opens \
+                     nothing under a key without one",
+                    name_of(key.purpose)
                 ),
             ));
         }
@@ -582,6 +631,7 @@ mod tests {
 
     use super::*;
     use crate::key_rows::KeyRowsIn as _;
+    use crate::store_copy::NOT_COPIED_TABLES;
 
     fn row(id: &str) -> KeyRow {
         KeyRow {
@@ -638,8 +688,12 @@ mod tests {
         assert!((1..=9).contains(&asked), "{asked} calls");
         let text = e.to_string();
         // The last call was cut short, or it ended with the time and none came after it.
-        let far = [asked - 1, asked].map(|n| format!(" is slow: {n} of 1000 keys were checked"));
-        assert!(far.iter().any(|f| text.contains(f)), "{asked}: {text}");
+        let cut = format!(
+            "(`timeout`); {} of 1000 keys were checked, and the",
+            asked - 1
+        );
+        let slow = format!(" is slow: {asked} of 1000 keys were checked in the");
+        assert!(text.contains(&cut) || text.contains(&slow), "{text}");
 
         // A service that does not answer one key ends it there, and that is not called slow.
         struct Down;
@@ -659,6 +713,33 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("(`timeout`); 3 of 1000 keys"), "{text}");
+        assert!(!text.contains("slow") && !text.contains("over"), "{text}");
+
+        // One that goes down as the time ends is told by its cause, too.
+        struct DownAtTheEnd;
+        impl KeyCheck for DownAtTheEnd {
+            fn check(&self, _: &TenantId, _: &KeyRow, by: Instant) -> Result<(), KeyRefusal> {
+                std::thread::sleep(by.saturating_duration_since(Instant::now()));
+                Err(KeyRefusal::Unavailable {
+                    cause: "credential_refused",
+                })
+            }
+        }
+        let e = ask(&DownAtTheEnd, &rows, Duration::from_millis(20), &|_| ()).unwrap_err();
+        assert_eq!(e.code(), Some("kek_unavailable"), "{e}");
+        let text = e.to_string();
+        assert!(
+            text.contains("the data key `dek-0` of tenant default"),
+            "{text}"
+        );
+        assert!(
+            text.contains("(`credential_refused`); 0 of 1000 keys"),
+            "{text}"
+        );
+        assert!(
+            text.contains("the check has for all of them are over"),
+            "{text}"
+        );
         assert!(!text.contains("slow"), "{text}");
     }
 
@@ -681,6 +762,49 @@ mod tests {
         let e = rows_of(&source, 3 * ROW_BYTES).map(|_| ()).unwrap_err();
         assert_eq!(e.code(), Some("too_many_keys"), "{e}");
         assert!(e.to_string().contains("more than 2 rows"), "{e}");
+        drop(source);
+
+        // The rows of the two other tables count with them.
+        for (name, row) in [
+            ("encryption_state", "(tenant) VALUES ('t1'), ('t2')"),
+            (
+                "encryption_forget",
+                "(tenant, generation) VALUES ('t1', 1), ('t2', 1)",
+            ),
+        ] {
+            let path = dir.path().join(format!("{name}.sqlite"));
+            drop(crate::SqliteAudit::open(&path).unwrap());
+            let file = rusqlite::Connection::open(&path).unwrap();
+            file.execute_batch(&format!("INSERT INTO {name} {row}"))
+                .unwrap();
+            drop(file);
+            let source = Source::open_with_keys(&path, crate::SEALED_READER_VERSION).unwrap();
+            rows_of(&source, MAX_KEY_BYTES).unwrap();
+            let e = rows_of(&source, 2 * ROW_BYTES).map(|_| ()).unwrap_err();
+            assert_eq!(e.code(), Some("too_many_keys"), "{e}");
+            let text = e.to_string();
+            assert!(
+                text.contains(&format!("{name}, more than 1 rows")),
+                "{text}"
+            );
+        }
+    }
+
+    /// Every table with sealed values is read by [`values_of`], with each of its columns and its
+    /// tenant, or is never copied.
+    #[test]
+    fn no_table_with_sealed_values_is_passed_over() {
+        for sealed in crate::value_seal::SEALED_COLUMNS {
+            if NOT_COPIED_TABLES.contains(&sealed.table) {
+                continue;
+            }
+            let spec = TABLES.iter().find(|t| t.name == sealed.table);
+            let spec = spec.unwrap_or_else(|| panic!("{sealed} is not looked at"));
+            for column in ["tenant", sealed.column] {
+                let there = spec.columns.iter().any(|(c, _)| *c == column);
+                assert!(there, "{sealed}: {column} is not read");
+            }
+        }
     }
 
     /// The times both stores keep, and near ones that a parser takes and the Postgres tables

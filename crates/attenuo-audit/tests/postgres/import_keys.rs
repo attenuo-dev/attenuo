@@ -16,13 +16,14 @@ use attenuo_audit::seal::{Cell, KeyPart};
 use attenuo_audit::sealed_log::{key_record, DEK_CREATED_TOOL};
 use attenuo_audit::{
     AuditChainsIn, AuditEntry, AuditLog, AuditSink, ChainOptions, KeyCheck, KeyRefusal, KeyRow,
-    KeyRowsIn, PostgresAudit, PostgresConfig, PostgresLeaseStore, SetValuesSealed, SqliteAudit,
-    SqliteLeaseStore, SEALED_READER_VERSION,
+    KeyRowsIn, PostgresAudit, PostgresConfig, PostgresLeaseStore, SealingFault, SetValuesSealed,
+    SqliteAudit, SqliteLeaseStore, SEALED_READER_VERSION,
 };
-use attenuo_core::{Decision, EncryptionInfo, RecordKind, TenantId};
+use attenuo_core::{Decision, DecisionRecord, EncryptionInfo, RecordKind, TenantId};
 
 use crate::audit::{keys, now};
 use crate::common::record;
+use crate::common::sealed::revocation;
 use crate::import::{populated, refused, setup, Target};
 use crate::import_chains::{changed, enabled_store, unconstrained, Keys};
 use crate::tenant_import::checkpoint_wal;
@@ -97,10 +98,25 @@ fn sealed_store_after(dir: tempfile::TempDir, before: impl Fn(&SqliteAudit)) -> 
         slack: false,
         synced: false,
     };
-    for i in 0..3 {
-        assert!(log.append(record(800 + i)).unwrap().is_sealed());
-        let e = log.chain_append(&acme(), record(900 + i), plain).unwrap();
-        assert!(e.is_sealed());
+    let append = |t: &TenantId, r: DecisionRecord| {
+        if t.is_default() {
+            log.append(r).unwrap()
+        } else {
+            log.chain_append(t, r, plain).unwrap()
+        }
+    };
+    for (t, n) in tenants.iter().zip([800, 900]) {
+        assert!(append(t, record(n)).is_sealed());
+        // While no key can be had, a denial and an operator's revocation go in with their
+        // header only, in the clear after a sealed entry.
+        sealing.sealer(t).go_down(Some(SealingFault::Unavailable));
+        for r in [record(n + 1), revocation(n + 2)] {
+            assert!(append(t, r).is_header_only());
+        }
+        sealing.sealer(t).go_down(None);
+        for i in 3..5 {
+            assert!(append(t, record(n + i)).is_sealed());
+        }
     }
     rows.set_values_sealed_at_for_tests(&acme(), None).unwrap();
     log.checkpoint_signed(now()).unwrap();
@@ -242,6 +258,16 @@ fn copy_every_tenant(test: &str, role: Option<&str>) {
         let keys = source.sealing.sealer(&t).keys();
         let sealed: Vec<_> = copied.iter().filter_map(AuditEntry::envelope).collect();
         assert_eq!(sealed.len(), 3, "{t}");
+        let of_the_outage: Vec<_> = copied
+            .iter()
+            .filter(|e| e.is_header_only())
+            .map(|e| (e.record.kind, e.record.originating_subject.as_str()))
+            .collect();
+        let want = [
+            (RecordKind::Decision, ""),
+            (RecordKind::LeaseRevoke, "urn:attenuo:admin:ops"),
+        ];
+        assert_eq!(of_the_outage, want, "{t}");
         for envelope in sealed {
             keys.dek.open_record(&keys.index, envelope).unwrap();
         }
@@ -273,12 +299,13 @@ fn a_tenants_keys_are_checked_against_its_own_chain() {
         "DELETE FROM encryption_keys WHERE tenant = 'acme' AND purpose = 'dek'",
         "key_row_missing",
     );
-    assert!(why.contains("`dek-1` of tenant acme"), "{why}");
-    // The two tenants' rows changed places: each is a key of its id, and not of its chain.
+    assert!(why.contains("audit chain of tenant acme"), "{why}");
+    assert!(why.contains("a record of the data key `dek-1`"), "{why}");
+    // The default tenant's rows stand in for them: each is a key of its id, and not of its chain.
     let why = try_copy(
-        "UPDATE encryption_keys SET tenant = 'x' || tenant; \
-         UPDATE encryption_keys SET tenant = 'acme' WHERE tenant = 'xdefault'; \
-         UPDATE encryption_keys SET tenant = 'default' WHERE tenant = 'xacme'",
+        "DELETE FROM encryption_keys WHERE tenant = 'acme'; \
+         CREATE TEMP TABLE k AS SELECT * FROM encryption_keys; UPDATE k SET tenant = 'acme'; \
+         INSERT INTO encryption_keys SELECT * FROM k",
         "key_commitment_mismatch",
     );
     assert!(why.contains("of tenant acme"), "{why}");
@@ -453,6 +480,33 @@ fn an_entry_that_only_looks_like_a_key_record_is_refused() {
     assert!(why.contains("is no key record"), "{why}");
     assert_eq!((target.marker().as_str(), target.rows()), ("none", 0));
     assert!(kek.of.lock().unwrap().is_empty());
+}
+
+/// A name of a key without a row ends the import where it is met, and not after the rest was
+/// read: here before the values, one of which is broken. So nothing is gathered for keys that do
+/// not exist, however many the file names.
+#[test]
+fn a_key_without_a_row_is_refused_where_it_is_met() {
+    let test = "a_key_without_a_row_is_refused_where_it_is_met";
+    let Some((config, _, dir)) = setup(test) else {
+        return;
+    };
+    let source = sealed_store(dir);
+    let target = Target::new(&config);
+    let broken = "INSERT INTO hop_limits (lease, limits, tenant) \
+                  VALUES ('lease-a', '{\"ct\":\"AAAA', 'acme');";
+    let import = |sql: &str, code: &str| {
+        let path = changed(&source.path, "unknown.db", &format!("{broken} {sql}"));
+        let kek = Arc::new(Asked::default());
+        let r = source.import(&path, &target.config, kek, ImportOptions::default());
+        refused(r, code)
+    };
+    let why = import("", "bad_value");
+    assert!(why.contains("hop_limits"), "{why}");
+    for purpose in ["dek", "index"] {
+        let sql = format!("DELETE FROM encryption_keys WHERE purpose = '{purpose}'");
+        import(&sql, "key_row_missing");
+    }
 }
 
 /// Each table of the keys is digested on both sides: a row another connection commits into it

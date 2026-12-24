@@ -706,15 +706,17 @@ fn a_source_whose_keys_the_target_cannot_use_is_refused_before_a_write() {
     let path = changed(&source, "wrapped.sqlite", &sql);
     check(&path, &good, "key_not_unwrapped", &[&spare.id]);
 
-    // The row of a key that sealed records, and of the index key.
-    for row in [one, two, index] {
+    // The row of a key that sealed records, and of the index key. The answer is about the first
+    // entry that names the key: the prune left records before the key records it wrote again.
+    let sealed = "the sealed record at seq";
+    for (row, place) in [(one, sealed), (index, sealed), (two, "has a record of")] {
         let sql = format!("DELETE FROM encryption_keys WHERE dek_id = '{}'", row.id);
         let path = changed(&source, "row.sqlite", &sql);
         check(
             &path,
             &good,
             "key_row_missing",
-            &[&row.id, "tenant default"],
+            &[&row.id, "tenant default", place],
         );
     }
     // A value under a key without a row, and under one without a record.
