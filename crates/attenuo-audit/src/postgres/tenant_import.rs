@@ -58,7 +58,7 @@ pub(crate) fn tenant_import_into(
     config: &PostgresConfig,
     prepared: Prepared,
 ) -> Result<TenantImportReport, TenantImportError> {
-    into_with(config, prepared, None)
+    into_with(config, prepared, None, default_budget(config))
 }
 
 /// [`tenant_import`](crate::tenant_import::tenant_import) into a Postgres schema, with
@@ -79,15 +79,43 @@ pub fn tenant_import_between_for_tests(
         config,
         crate::tenant_import::command::prepare(ask)?,
         Some(between),
+        default_budget(config),
     )
+}
+
+/// [`tenant_import`](crate::tenant_import::tenant_import) into a Postgres schema, with `budget`
+/// in place of the time each step may take.
+///
+/// # Errors
+///
+/// As [`tenant_import`](crate::tenant_import::tenant_import).
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn tenant_import_within_for_tests(
+    config: &PostgresConfig,
+    ask: &crate::tenant_import::TenantImport,
+    budget: std::time::Duration,
+) -> Result<TenantImportReport, TenantImportError> {
+    into_with(
+        config,
+        crate::tenant_import::command::prepare(ask)?,
+        None,
+        budget,
+    )
+}
+
+/// How long each step of the import (a batch of rows, a checkpoint, a table read back, the
+/// commit) may take.
+fn default_budget(config: &PostgresConfig) -> std::time::Duration {
+    config.io_timeout.max(std::time::Duration::from_secs(300))
 }
 
 fn into_with(
     config: &PostgresConfig,
     prepared: Prepared,
     between: Option<&str>,
+    budget: std::time::Duration,
 ) -> Result<TenantImportReport, TenantImportError> {
-    let budget = config.io_timeout.max(std::time::Duration::from_secs(300));
     let how = OneSession {
         budget,
         read_only: false,

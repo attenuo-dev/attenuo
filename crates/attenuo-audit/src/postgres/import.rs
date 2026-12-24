@@ -154,6 +154,9 @@ pub struct ImportOptions {
     /// [`READER_VERSION`](crate::READER_VERSION).
     #[cfg(any(test, feature = "testing"))]
     reader: Option<u32>,
+    /// Tests: how long one statement of the import may take, in place of the default.
+    #[cfg(any(test, feature = "testing"))]
+    budget: Option<Duration>,
 }
 
 impl Default for ImportOptions {
@@ -172,6 +175,8 @@ impl Default for ImportOptions {
             fail_lease_read: false,
             #[cfg(any(test, feature = "testing"))]
             reader: None,
+            #[cfg(any(test, feature = "testing"))]
+            budget: None,
         }
     }
 }
@@ -203,6 +208,25 @@ impl ImportOptions {
             return r;
         }
         crate::READER_VERSION
+    }
+
+    /// Tests: give each statement, and each batch of rows, `budget`.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn budget_for_tests(mut self, budget: Duration) -> Self {
+        self.budget = Some(budget);
+        self
+    }
+
+    /// How long one statement of the import into `target` may take, and one batch of rows
+    /// with its head and its checks.
+    fn budget(&self, target: &PostgresConfig) -> Duration {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(b) = self.budget {
+            return b;
+        }
+        target.io_timeout.max(Duration::from_secs(60))
     }
 
     /// Do every step and every check, then roll the copy back: the target is not changed
@@ -772,7 +796,7 @@ pub fn import_sqlite(
     chains::prescan(&source, &plans, now)?;
     let connector = Connector::new(target)?;
     let mut conn = connector.connect()?;
-    let budget = target.io_timeout.max(Duration::from_secs(60));
+    let budget = options.budget(target);
     let pid: i32 = {
         let row = conn.query("SELECT pg_backend_pid()", &[], Deadline::after(budget))?;
         row.first()
