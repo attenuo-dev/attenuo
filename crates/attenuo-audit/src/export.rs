@@ -65,7 +65,7 @@
 //! given. Two entries in the clear that share an id are not looked at.
 //!
 //! **An opened copy is not an export.** A file of format
-//! [`OPENED_FORMAT`](crate::OPENED_FORMAT) (`attenuo audit export --open`) holds the records of
+//! [`OPENED_FORMAT`] (`attenuo audit export --open`) holds the records of
 //! sealed entries in the clear. No entry hash covers those, so every reader here refuses it at
 //! its header and says what it is.
 
@@ -370,7 +370,7 @@ fn bad(detail: impl Into<String>) -> AuditError {
 /// when the JSON form's `entries` or `checkpoints` is not an array, when there is no header, or
 /// when the header's `format` is none of [`EXPORT_FORMAT`], [`EXPORT_FORMAT_V3`] and
 /// [`EXPORT_FORMAT_V4`] (the earlier `attenuo-audit-export-v1` is refused too, and so is an opened
-/// copy, [`OPENED_FORMAT`](crate::OPENED_FORMAT), with an error that says what it is), or when a
+/// copy, [`OPENED_FORMAT`], with an error that says what it is), or when a
 /// file of the first two holds a sealed entry.
 pub fn parse_export(text: &str) -> Result<Export, AuditError> {
     let trimmed = text.trim_start();
@@ -1251,7 +1251,7 @@ pub struct LinkProblem {
 /// chain. Two entries in the clear with one id are not looked at. Of the files, only the record
 /// ids of the sealed entries are held twice.
 ///
-/// A file with the header of an opened copy ([`OPENED_FORMAT`](crate::OPENED_FORMAT)) is reported
+/// A file with the header of an opened copy ([`OPENED_FORMAT`]) is reported
 /// as itself (`later` is `earlier`). [`parse_export`] gives no such [`Export`].
 ///
 /// It checks only how the files join. Verify each one with [`verify_export_with`] as well: a

@@ -1999,7 +1999,7 @@ fn policy_reloaded_after(
 /// `GET /admin/audit/entries/{seq}`: one entry and its context, as
 /// `{entry, lease_states, covered_by_checkpoint, policy_reloaded_after}`.
 ///
-/// - `entry`: as [`shown_entry`] shows it. A sealed entry is opened, and its member `content` says
+/// - `entry`: as `routes::shown_entry` shows it. A sealed entry is opened, and its member `content` says
 ///   so, or why it is not; `record` is then its clear header alone.
 /// - `lease_states`: one object per lease in the record's chain, root first, as the lease
 ///   registry sees it now: `{lease_id, known, active, parent, expires_at, revoked_at,
