@@ -580,6 +580,7 @@ fn nonsense_limits_refuse_to_start() {
         ("max_in_flight", 1_000_001),
         ("mcp_requests_per_minute", 1_000_001),
         ("authzen_search_requests_per_minute", 1_000_001),
+        ("tenant_reloads_per_minute", 1_000_001),
         ("rate_limit_max_keys", 99),
     ] {
         let mut cfg = Config::from_toml(&format!("[limits]\n{key} = {value}\n")).unwrap();

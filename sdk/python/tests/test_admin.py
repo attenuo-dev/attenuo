@@ -530,6 +530,30 @@ async def test_keys_reload(make: Any) -> None:
 
 
 @pytest.mark.parametrize(
+    ("answered", "limits"),
+    [
+        ({}, (None, None)),
+        ({"now": 50, "before": 20}, (50, 20)),
+        ({"now": None, "before": 20}, (None, 20)),
+        ({"now": 50, "before": None}, (50, None)),
+    ],
+)
+async def test_keys_reload_names_the_limits_it_changed(
+    make: Any, answered: dict[str, int | None], limits: tuple[int | None, int | None]
+) -> None:
+    """A server sends both limits when the reload changed them, ``null`` for no limit, and
+    neither when it did not or is an older one."""
+    names = {
+        "now": "max_signatures_per_second",
+        "before": "previous_max_signatures_per_second",
+    }
+    answer = {**KEYS_RELOAD, **{names[k]: v for k, v in answered.items()}}
+    client, _ = make(lambda r: httpx.Response(200, json=answer))
+    rep = await call(client, "keys_reload")
+    assert (rep.max_signatures_per_second, rep.previous_max_signatures_per_second) == limits
+
+
+@pytest.mark.parametrize(
     "code", ["keys_reload_drops_current", "keys_reload_drops_audit_key", "key_file_invalid"]
 )
 async def test_keys_reload_refusals_carry_the_code(make: Any, code: str) -> None:

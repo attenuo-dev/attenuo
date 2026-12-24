@@ -89,6 +89,10 @@
     clippy::cast_possible_wrap
 )]
 
+// The integration tests' fakes name the crate so, and the crate's own tests use them too.
+#[cfg(test)]
+extern crate self as attenuo_server;
+
 pub(crate) mod actor;
 // Used by the integration tests.
 pub mod admin_ui;

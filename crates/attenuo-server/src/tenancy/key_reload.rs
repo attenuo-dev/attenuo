@@ -10,10 +10,11 @@
 //! (its key could not be read) gets them from a reload that reads them. A key that shares a
 //! `kid` with the platform's keys or another tenant's is refused (`tenant_key_shared`).
 //!
-//! **The order.** A reload first asks whether the node may still change anything (a node that
-//! no longer leads answers `not_leader` and writes nothing), then reads the key with no lock
-//! held, checks it, and writes its `allow` record, all outside the keyring lock. Only then
-//! does it take the lock, check again what other owners could have changed, and swap. A
+//! **The order.** A reload waits for the lock that keeps two reloads of the tenant apart, and
+//! asks first, once it holds it, whether the node may still change anything (one whose term is
+//! over answers `not_leader`, reads nothing and writes nothing). Then it reads the key without
+//! the keyring lock, checks it, and writes its `allow` record, all outside the keyring lock. Only
+//! then does it take that lock, check again what other owners could have changed, and swap. A
 //! check that fails under the lock writes a `deny` that names the `allow` record, after the
 //! lock is released. A reload whose keys are unchanged still puts a changed `[issuer]`
 //! setting of the tenant in force (`config_changed`).
@@ -34,8 +35,16 @@
 //! tenant's or the platform's keys holds from its last check to its swap: two reloads that
 //! read the same key cannot both put it in force, and a tenant removed or disabled meanwhile
 //! gets nothing.
+//!
+//! **The time the read has.** A reload reads the key while it holds the lock that keeps two
+//! reloads of the tenant apart, and a takeover takes that lock of every tenant before it reads
+//! their keys again (`reread_for_takeover`). So the read has a limit,
+//! `RELOADED_KEYS_LIMIT`, and the takeover waits for the one reload that reads when it begins:
+//! those in line behind it are of an ended term and leave at once. A read that is late is
+//! refused as a key that cannot be read, the keys in force stay (a tenant with none still has
+//! none), the lock is free again, and what the read gives later is dropped.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -48,7 +57,9 @@ use time::OffsetDateTime;
 
 use crate::error::ApiError;
 use crate::issuer_keys::IssuerKeys;
+use crate::limits::TenantReload;
 use crate::operators::AdminIdentity;
+use crate::reload_reads::NotRead;
 use crate::state::AppState;
 use crate::tenancy::imports::{Imports, NotTaken, Unwritten};
 use crate::tenancy::keys::{
@@ -93,17 +104,21 @@ pub struct TenantKeysReloadBody {
 /// `POST /t/{tenant}/admin/keys/reload` (role `admin`, a tenant route, mounted only with
 /// tenancy on; ADR-0039 sections 3 and 4): [`reload_tenant_keys`] for the tenant of the
 /// request's context, which the dispatch of the tenant routes resolved from the path. The body
-/// is empty or a [`TenantKeysReloadBody`].
+/// is empty or a [`TenantKeysReloadBody`]. The gate in front of it let the caller in as an admin
+/// of the tenant, so only such a request counts against `[limits] tenant_reloads_per_minute`,
+/// before anything else: the admin API and the console both mount this handler.
 ///
 /// # Errors
 ///
-/// 400 `invalid_request` for a body that is not the expected JSON; as [`reload_tenant_keys`].
+/// As [`crate::limits::Limits::admit_reload`] (not recorded); 400 `invalid_request` for a body that is not the expected JSON; as [`reload_tenant_keys`].
 pub(crate) async fn reload_own_keys(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
     tenant: crate::tenant::TenantCtx,
     axum::Extension(who): axum::Extension<AdminIdentity>,
     crate::routes::extract::Body(body): crate::routes::extract::Body,
 ) -> Result<axum::Json<Value>, ApiError> {
+    let (reload, now) = (TenantReload::Keys, std::time::Instant::now());
+    state.limits.admit_reload(tenant.id(), reload, now)?;
     let opts: TenantKeysReloadBody = if body.is_empty() {
         TenantKeysReloadBody::default()
     } else {
@@ -220,7 +235,7 @@ async fn keyless_claims(
     }
     let platform = platform_kids(state);
     let (read, late) =
-        read_keys_noting_late(state, tenancy, specs, Missing::Claim, &BTreeSet::new()).await;
+        read_keys_noting_late(state, tenancy, specs, KeyReads::Claims, &BTreeSet::new()).await;
     if let Some(name) = late.first() {
         // A tenants reload could read it and find a claim: no claim is left out for being
         // slow. The other tenant is not named to this tenant's admin.
@@ -462,13 +477,16 @@ fn hold_refusal(tenant: &str, why: &KeyLoadError, after: &str) -> ApiError {
 /// disabled, or the default, whose keys reload is `POST /admin/keys/reload`), also when it
 /// was removed, disabled, held or given other keys while this one ran; 422 `key_file_unreadable`,
 /// `key_file_invalid`, `key_duplicate` or `keys_signer_failed` when the key cannot be read
-/// (or a missing signing key, which a reload never makes); 422 `tenant_key_shared` for a key
+/// (or a missing signing key, which a reload never makes), or not within
+/// `RELOADED_KEYS_LIMIT` (`key_file_unreadable`, or `keys_signer_failed` for a key in
+/// Vault); 422 `tenant_key_shared` for a key
 /// of the platform or of another tenant; 422 `tenant_keys_not_in_force` for keys of another
 /// digest than the one in force, for a tenant whose keys this node could not read at its
 /// takeover; 422 `keys_reload_drops_current` and
 /// `keys_reload_drops_audit_key` without their overrides; 422 `tenant_key_imported`,
-/// `tenant_import_mismatch` or `tenant_import_unrecorded` and 503 `temporarily_unavailable`
-/// (`tenant_import_pending`) for a tenant held for its import (`crate::tenancy::imports`).
+/// `tenant_import_mismatch`, `tenant_import_unpinned` or `tenant_import_unrecorded` and 503
+/// `temporarily_unavailable` (`tenant_import_pending`) for a tenant held for its import
+/// (`crate::tenancy::imports`); 503 `not_leader`, not audited, once the request's term is over.
 /// The 422s are audited as a `deny` in the tenant's chain, or in the platform chain while the
 /// tenant is held for its import or because its chain has no key.
 /// `admin_action_not_audited`, and nothing changes, when the record cannot be written for a
@@ -514,6 +532,9 @@ pub async fn reload_tenant_keys(
     // One reload of this tenant at a time, from reading the key to the swap and its record.
     // Owned, and moved into the blocking task below, as the default tenant's.
     let reloading = Arc::clone(&entry.reload).lock_owned().await;
+    // A takeover takes this lock too, and may stand in line behind any number of reloads that
+    // came in the term before it: each of them leaves here, before it reads anything.
+    may_still_change(state)?;
     // A tenants reload may take the entry away meanwhile (a tenant removed or disabled), or
     // put a new one in force (a tenant removed and loaded again, whose new entry has a lock of
     // its own): the swap below checks, under the keyring lock, that `entry` is still the one in
@@ -537,17 +558,16 @@ pub async fn reload_tenant_keys(
     };
     let source = tenancy.key_source().clone();
     let reading = id.clone();
-    let read = state
-        .blocking(move |s| {
-            source
-                .load(&reading, config, &s.metrics, false)
-                .and_then(|issuer| {
-                    IssuerKeys::new(issuer)
-                        .map(|k| k.with_max_ttl(max_ttl))
-                        .map_err(|e| KeyLoadError::Signer(format!("{e:#}")))
-                })
-        })
-        .await;
+    let read = read_reloaded_keys(state, &tenancy, &id, move |s| {
+        source
+            .load(&reading, config, &s.metrics, false)
+            .and_then(|issuer| {
+                IssuerKeys::new(issuer)
+                    .map(|k| k.with_max_ttl(max_ttl))
+                    .map_err(|e| KeyLoadError::Signer(format!("{e:#}")))
+            })
+    })
+    .await;
     // A tenant whose keys this node could not read at its takeover gets only the keys the
     // digests in force name for it, before its chain is judged under any
     // (`crate::cluster_status::kept_refusal`, `tenant_keys_not_in_force`).
@@ -1371,18 +1391,136 @@ pub const KEY_READS_AT_ONCE: usize = 16;
 /// 60 s limit, so a slow Vault cannot make the takeover itself time out.
 pub const KEY_READS_TOTAL: Duration = Duration::from_secs(20);
 
-/// Read the keys of the tenants of `specs` (a missing key answered as `missing` says), with no lock
-/// held, at most [`KEY_READS_AT_ONCE`] at a time, each within [`KEY_READ_DEADLINE`] and all
-/// within [`KEY_READS_TOTAL`]. A tenant whose read is late gets an error (it fails closed),
-/// logged and counted (`tenant_key_reads_late_total`). A read that is late goes on on its
-/// thread; what it reads is not used.
+/// The longest a tenant's keys reload waits for the tenant's key, and the platform keys reload
+/// for the platform chain's, in files or in Vault: as long as the keys reload of the default
+/// tenant waits for its key files. What Vault is asked for (the key's versions and two test
+/// signatures) has limits of its own, 2.5 s each, so it is a file that uses this one up.
+///
+/// It is longer than the [`KEY_READ_DEADLINE`] a takeover gives one tenant, since a reload is
+/// how a key is replaced that must go at once, and it leaves a takeover room in its 60 s. The
+/// takeover reads the platform chain's key first, for [`KEY_READ_DEADLINE`] at most, and waits
+/// for the lock of a tenant whose reload is under way. That reload holds it for this limit when
+/// its read hangs, or, when its read ends just in time, up to [`KEY_READS_TOTAL`] more for the
+/// keys of the tenants that have none ([`keyless_claims`]). Then the takeover's own reads take
+/// up to [`KEY_READS_TOTAL`]. That is 55 s. (The one takeover in the life of a store that
+/// finishes turning tenancy on also makes the platform chain's key, with as long again, and so
+/// does one whose rollback check has to read that key before, because this node has none or the
+/// leader replaced it; it is tried again when it does not fit, as every takeover.) The reloads of several tenants run beside each
+/// other, and those that wait for a lock add nothing, however many there are and however slow
+/// the files: their term is over, which each asks before it reads ([`reload_tenant_keys`]).
+pub(crate) const RELOADED_KEYS_LIMIT: Duration = crate::reload_reads::READ_LIMIT;
+
+const _: () = {
+    let (limit, reads) = (RELOADED_KEYS_LIMIT.as_secs(), KEY_READS_TOTAL.as_secs());
+    let platform = KEY_READ_DEADLINE.as_secs();
+    let takeover = crate::cluster::RELOAD_TIMEOUT.as_secs();
+    assert!(platform + limit + 2 * reads < takeover);
+};
+
+/// Run `read`, the read of the keys of `whose` (a tenant, or the platform chain) that its keys
+/// reload makes while it holds its lock, on the blocking pool, and wait for it at most
+/// [`RELOADED_KEYS_LIMIT`].
+///
+/// # Errors
+///
+/// As `read`; or it was late, or not run because earlier ones have not ended
+/// ([`crate::tenancy::keys::KeySource::not_read`]), which is logged, and counted for a tenant
+/// (`tenant_key_reads_late_total`). What a late read gives is dropped.
+pub(crate) async fn read_reloaded_keys<T: Send + 'static>(
+    state: &Arc<AppState>,
+    tenancy: &crate::tenancy::Tenancy,
+    whose: &TenantId,
+    read: impl FnOnce(&AppState) -> Result<T, KeyLoadError> + Send + 'static,
+) -> Result<T, KeyLoadError> {
+    let what = if whose.is_platform() {
+        crate::reload_reads::PLATFORM_KEYS.to_owned()
+    } else {
+        crate::reload_reads::keys_of_tenant(whose.as_str())
+    };
+    #[cfg(test)]
+    let (hook, reading) = (
+        tenancy
+            .before_key_read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone(),
+        whose.clone(),
+    );
+    let reader = Arc::clone(state);
+    let done = state
+        .reload_reads
+        .within(&what, RELOADED_KEYS_LIMIT, async move {
+            reader
+                .blocking(move |s| {
+                    #[cfg(test)]
+                    if let Some(h) = hook {
+                        h(reading.as_str());
+                    }
+                    read(s)
+                })
+                .await
+        })
+        .await;
+    done.unwrap_or_else(|late| {
+        tracing::warn!(
+            whose = %whose,
+            reason = %late,
+            "a keys reload did not get the keys in time: what is in force stays"
+        );
+        if !whose.is_platform() {
+            state.metrics.tenant_key_read_late();
+        }
+        Err(tenancy.key_source().not_read(whose, &late))
+    })
+}
+
+/// What the keys of many tenants are read for ([`read_keys_noting_late`]). The reads of each
+/// that have not ended count apart ([`crate::reload_reads`]).
+#[derive(Debug, Clone, Copy)]
+enum KeyReads {
+    /// The keys reload of another tenant, for its claims ([`keyless_claims`]).
+    Claims,
+    /// A tenants reload, for the tenants that have none ([`read_first_keys`]).
+    First,
+    /// A takeover ([`reread_for_takeover`]).
+    Takeover,
+}
+
+impl KeyReads {
+    /// The name of the read of the keys of the tenant `name`.
+    fn of(self, name: &str) -> String {
+        match self {
+            Self::Claims => crate::reload_reads::claimed_keys_of(name),
+            Self::First => crate::reload_reads::first_keys_of(name),
+            Self::Takeover => crate::reload_reads::takeover_keys_of(name),
+        }
+    }
+
+    /// What a missing signing key answers.
+    fn missing(self) -> Missing {
+        match self {
+            Self::Claims => Missing::Claim,
+            Self::First => Missing::Make,
+            Self::Takeover => Missing::Fail,
+        }
+    }
+}
+
+/// Read the keys of the tenants of `specs` for a takeover (a missing key is an error), with no
+/// keyring lock held, at most [`KEY_READS_AT_ONCE`] at a time, each within
+/// [`KEY_READ_DEADLINE`] and all within [`KEY_READS_TOTAL`]. A tenant whose read is late gets an
+/// error (it fails closed), logged and counted (`tenant_key_reads_late_total`). A read that is
+/// late goes on on its thread; what it reads is not used.
+///
+/// Two late reads of one tenant's keys and 64 of all may go on; a further one is not run and
+/// counts as late. So the tenants whose earlier reads have not ended are read last: the others
+/// have their keys before those use up what is left of the reads and of the time.
 pub(crate) async fn read_keys(
     state: &Arc<AppState>,
     tenancy: &Arc<crate::tenancy::Tenancy>,
     specs: Vec<Arc<crate::tenancy::spec::TenantSpec>>,
-    missing: Missing,
 ) -> BTreeMap<String, KeyRead> {
-    read_keys_noting_late(state, tenancy, specs, missing, &BTreeSet::new())
+    read_keys_noting_late(state, tenancy, specs, KeyReads::Takeover, &BTreeSet::new())
         .await
         .0
 }
@@ -1397,18 +1535,18 @@ pub(crate) async fn read_first_keys(
     specs: Vec<Arc<crate::tenancy::spec::TenantSpec>>,
     never_make: &BTreeSet<String>,
 ) -> BTreeMap<String, KeyRead> {
-    read_keys_noting_late(state, tenancy, specs, Missing::Make, never_make)
+    read_keys_noting_late(state, tenancy, specs, KeyReads::First, never_make)
         .await
         .0
 }
 
-/// [`read_keys`], with the tenants whose read was late; the tenants of `never_make` are read
-/// with [`Missing::Fail`] whatever `missing` says.
+/// [`read_keys`] for `reads_for`, with the tenants whose read was late; the tenants of `never_make`
+/// are read with [`Missing::Fail`] whatever `reads_for` says.
 async fn read_keys_noting_late(
     state: &Arc<AppState>,
     tenancy: &Arc<crate::tenancy::Tenancy>,
-    specs: Vec<Arc<crate::tenancy::spec::TenantSpec>>,
-    missing: Missing,
+    mut specs: Vec<Arc<crate::tenancy::spec::TenantSpec>>,
+    reads_for: KeyReads,
     never_make: &BTreeSet<String>,
 ) -> (BTreeMap<String, KeyRead>, BTreeSet<String>) {
     #[cfg(not(test))]
@@ -1431,15 +1569,10 @@ async fn read_keys_noting_late(
     let mut out: BTreeMap<String, KeyRead> = BTreeMap::new();
     let mut pending: BTreeSet<String> = BTreeSet::new();
     let mut was_late: BTreeSet<String> = BTreeSet::new();
-    let permits = Arc::new(tokio::sync::Semaphore::new(KEY_READS_AT_ONCE));
-    let mut reads = tokio::task::JoinSet::new();
+    specs.sort_by_cached_key(|s| state.reload_reads.unended(&reads_for.of(s.id.as_str())));
+    let mut waiting = VecDeque::new();
     for spec in specs {
         let name = spec.id.as_str().to_owned();
-        let missing = if never_make.contains(&name) {
-            Missing::Fail
-        } else {
-            missing
-        };
         let url = crate::tenancy::keys::issuer_config(tenancy.platform(), &spec)
             .map(|c| c.issuer)
             .unwrap_or_default();
@@ -1455,61 +1588,67 @@ async fn read_keys_noting_late(
             ),
         );
         pending.insert(name.clone());
-        let (state, tenancy, permits) =
-            (Arc::clone(state), Arc::clone(tenancy), Arc::clone(&permits));
-        reads.spawn(async move {
-            let _permit = permits.acquire_owned().await;
-            #[cfg(test)]
-            let hook = tenancy
-                .before_key_read
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            let reading = name.clone();
-            let read = tokio::time::timeout(
-                deadline,
-                state.blocking(move |s| {
-                    #[cfg(test)]
-                    if let Some(h) = hook {
-                        h(&reading);
-                    }
-                    #[cfg(not(test))]
-                    let _ = &reading;
-                    crate::tenancy::keys::read_key(
-                        tenancy.key_source(),
-                        tenancy.platform(),
-                        &spec,
-                        &s.metrics,
-                        missing,
-                    )
-                }),
-            )
-            .await;
-            (name, url, read)
-        });
+        waiting.push_back((name, url, spec));
     }
+    let mut reads = tokio::task::JoinSet::new();
     let until = tokio::time::Instant::now() + total;
     loop {
+        while reads.len() < KEY_READS_AT_ONCE {
+            let Some((name, url, spec)) = waiting.pop_front() else {
+                break;
+            };
+            let missing = if never_make.contains(&name) {
+                Missing::Fail
+            } else {
+                reads_for.missing()
+            };
+            let (state, tenancy) = (Arc::clone(state), Arc::clone(tenancy));
+            reads.spawn(async move {
+                #[cfg(test)]
+                let hook = tenancy
+                    .before_key_read
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                #[cfg(test)]
+                let reading = name.clone();
+                let reader = Arc::clone(&state);
+                let read = async move {
+                    let read = move |s: &AppState| {
+                        #[cfg(test)]
+                        if let Some(h) = hook {
+                            h(&reading);
+                        }
+                        let (from, platform) = (tenancy.key_source(), tenancy.platform());
+                        crate::tenancy::keys::read_key(from, platform, &spec, &s.metrics, missing)
+                    };
+                    reader.blocking(read).await
+                };
+                let what = reads_for.of(&name);
+                let read = state.reload_reads.try_within(&what, deadline, read).await;
+                (name, url, read)
+            });
+        }
         match tokio::time::timeout_at(until, reads.join_next()).await {
             Ok(Some(Ok((name, url, read)))) => {
                 pending.remove(&name);
-                let read = read.unwrap_or_else(|_| {
+                let read = read.unwrap_or_else(|not| {
                     was_late.insert(name.clone());
                     tracing::warn!(
                         tenant = %name,
                         deadline_ms = deadline.as_millis(),
+                        reason = %not,
                         "a tenant's key was not read within its deadline: it has no keys and \
                          fails closed until its keys reload"
                     );
                     state.metrics.tenant_key_read_late();
-                    (
-                        url,
-                        late(format!(
-                            "its key was not read within {} ms; it has no keys until its keys \
-                             reload",
-                            deadline.as_millis()
-                        )),
-                    )
+                    let why = match not {
+                        NotRead::Late(_) => format!("within {} ms", deadline.as_millis()),
+                        NotRead::Refused(why) => format!("({why})"),
+                    };
+                    let why =
+                        format!("its key was not read {why}; it has no keys until its keys reload");
+                    (url, late(why))
                 });
                 out.insert(name, read);
             }
@@ -1572,6 +1711,19 @@ pub(crate) fn rollback_found(state: &AppState) -> Option<ApiError> {
     }
     let _ = state;
     None
+}
+
+/// Asked by a reload as soon as it has the lock it waited for, and before it reads a file: `Ok`
+/// while its term is served. A takeover waits for the same locks, so a reload of the term before
+/// must leave at once, and not first read for as long as its limit allows.
+///
+/// # Errors
+///
+/// `503 not_leader`, or why the node gave the lead up when it found the database rolled back
+/// ([`rollback_found`]).
+pub(crate) fn may_still_change(state: &AppState) -> Result<(), ApiError> {
+    let may = state.leadership.may_change();
+    may.map_err(|e| rollback_found(state).unwrap_or(e))
 }
 
 /// Which tenants' chains [`judge_before_keys`] judges.
@@ -1690,6 +1842,39 @@ fn unjudged(v: &attenuo_audit::RollbackVerdict) -> String {
     }
 }
 
+/// Tests: hold the first `held` reads of the keys of each of `whose` until the answer is
+/// dropped, and give every read of a keys reload `limit`. A held read blocks its thread, so the
+/// clock cannot be paused.
+#[cfg(test)]
+pub(crate) fn hold_reloaded_keys(
+    state: &AppState,
+    whose: &[&str],
+    held: usize,
+    limit: Duration,
+) -> std::sync::mpsc::Sender<()> {
+    use std::sync::{Mutex, PoisonError};
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    let left: BTreeMap<String, usize> = whose.iter().map(|w| ((*w).to_owned(), held)).collect();
+    let left = Mutex::new(left);
+    let hook: crate::tenancy::TestHook = Arc::new(move |name: &str| {
+        let mut left = left.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(more) = left.get_mut(name).filter(|n| **n > 0) else {
+            return;
+        };
+        *more -= 1;
+        drop(left);
+        let _ = wait.lock().unwrap_or_else(PoisonError::into_inner).recv();
+    });
+    if let Some(t) = state.tenancy() {
+        *t.before_key_read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
+    }
+    state.reload_reads.set_limit("the reloaded keys of", limit);
+    release
+}
+
 /// Tests: run [`crate::tenancy::Tenancy::before_tenant_record`].
 #[cfg(test)]
 fn record_hook(state: &AppState, tenant: &str) {
@@ -1734,7 +1919,8 @@ fn named_hook(state: &AppState, tenant: &str) {
 /// or not in time, is held with no keys and keeps the digest in force: the takeover goes on.
 ///
 /// The keys are read under every tenant's reload lock but with no keyring lock held; the
-/// keyring lock is taken only for the checks and the swap. Each re-read entry is a new one, so
+/// keyring lock is taken only for the checks and the swap. A tenant's lock is waited for no
+/// longer than a keys reload may hold it, whatever its files do ([`RELOADED_KEYS_LIMIT`]). Each re-read entry is a new one, so
 /// a failed takeover that puts the old keyring back puts the old keys back with it.
 ///
 /// # Errors
@@ -1760,7 +1946,7 @@ pub(crate) async fn reread_for_takeover(state: &Arc<AppState>) -> Result<(), Api
                 .and_then(|e| e.spec.clone())
         })
         .collect();
-    let read = read_keys(state, &tenancy, specs, Missing::Fail).await;
+    let read = read_keys(state, &tenancy, specs).await;
     // A tenant whose chain the takeover's full check did not judge under the keys read (it
     // had none, they changed since, or the check held it) is judged under them before they
     // go in force.

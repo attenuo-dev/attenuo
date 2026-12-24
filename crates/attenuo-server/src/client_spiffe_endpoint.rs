@@ -77,6 +77,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::client_spiffe::{Parsed, Roots, MAX_BUNDLE_BYTES};
+use crate::tenancy::files::{DirState, WrittenFile};
+use crate::tenancy::paths::ReadFile;
 
 /// The `attenuo_spiffe_bundle_state` version [`state_document`] writes, and the only one read.
 /// Version 2 added `bootstrap_sha256`; a file of version 1 (never released) is refused with
@@ -223,10 +225,9 @@ impl Endpoint {
         };
         #[cfg(unix)]
         {
-            use std::os::unix::fs::MetadataExt;
-            if let Ok(meta) = std::fs::metadata(parent_dir(settings.state_path)) {
+            if let Ok(dir) = state_dir(settings.state_path) {
                 let euid = rustix::process::geteuid().as_raw();
-                if let Some(why) = state_dir_warning(meta.uid(), euid, meta.mode()) {
+                if let Some(why) = state_dir_warning(dir.uid, euid, dir.mode) {
                     tracing::warn!(
                         trust_domain,
                         state_path = %settings.state_path.display(),
@@ -307,6 +308,11 @@ impl Endpoint {
         }
     }
 
+    /// Whether the state file was stale at load and is still to be set aside.
+    pub(crate) fn is_stale(&self) -> bool {
+        self.stale.load(Ordering::SeqCst)
+    }
+
     /// The settings that must be equal for a reload to keep a source's bundle.
     pub(crate) fn reload_key(&self) -> (&str, &str, &Path) {
         (&self.id, &self.bootstrap_sha256, &self.state_key)
@@ -331,10 +337,17 @@ fn set_aside(
     endpoint_id: &str,
     bootstrap_sha256: &str,
 ) {
-    if !matches!(
-        read_state(path, key, trust_domain, endpoint_id, bootstrap_sha256),
-        Ok(StateRead::Stale(_))
-    ) {
+    // The file on disk now, never one read before: it is about to be renamed.
+    let now = state_on_disk(path).and_then(|read| {
+        judge_state(
+            read.as_ref(),
+            key,
+            trust_domain,
+            endpoint_id,
+            bootstrap_sha256,
+        )
+    });
+    if !matches!(now, Ok(StateRead::Stale(_))) {
         return;
     }
     let mut aside = path.as_os_str().to_owned();
@@ -395,6 +408,10 @@ fn parent_dir(path: &Path) -> &Path {
 /// name kept, so that two spellings of one file compare equal even before the file exists.
 /// Absolute without resolving anything when the directory cannot be read.
 pub(crate) fn canonical(path: &Path) -> PathBuf {
+    // A tenant's files were resolved when they were read.
+    if crate::tenancy::files::holds(path) {
+        return path.to_path_buf();
+    }
     let absolute = || std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let Some(name) = path.file_name() else {
         return absolute();
@@ -589,7 +606,9 @@ const STATE_MEMBERS: [&str; 7] = [
 ];
 
 /// The state file for the source of `key`, `trust_domain` and `endpoint_id`, whose bootstrap
-/// file has the SHA-256 `bootstrap_sha256` today. See the module docs for the rules.
+/// file has the SHA-256 `bootstrap_sha256` today. See the module docs for the rules. A
+/// tenant's, while its files are checked, is the one read with them
+/// ([`crate::tenancy::files::written`]).
 pub(crate) fn read_state(
     path: &Path,
     key: &str,
@@ -597,21 +616,98 @@ pub(crate) fn read_state(
     endpoint_id: &str,
     bootstrap_sha256: &str,
 ) -> Result<StateRead, String> {
+    let judge = |read: &Result<Option<ReadFile>, String>| {
+        let read = read.as_ref().map_err(Clone::clone)?;
+        judge_state(
+            read.as_ref(),
+            key,
+            trust_domain,
+            endpoint_id,
+            bootstrap_sha256,
+        )
+    };
+    match crate::tenancy::files::written(path) {
+        Some(read) => judge(&read?.file),
+        None => judge(&state_on_disk(path)),
+    }
+}
+
+/// The state file at `path` as it is on disk now, `None` when there is none.
+fn state_on_disk(path: &Path) -> Result<Option<ReadFile>, String> {
     let Some((bytes, file)) = read_small(path, MAX_STATE_BYTES, false)? else {
-        return Ok(StateRead::Missing);
+        return Ok(None);
     };
     #[cfg(unix)]
-    {
+    let (uid, mode) = {
         use std::os::unix::fs::MetadataExt;
         let meta = file
             .metadata()
             .map_err(|e| format!("cannot read the file ({e})"))?;
-        owner_and_mode(meta.uid(), rustix::process::geteuid().as_raw(), meta.mode())?;
-    }
+        (meta.uid(), meta.mode())
+    };
     #[cfg(not(unix))]
-    drop(file);
+    let (uid, mode) = {
+        drop(file);
+        (0, 0)
+    };
+    Ok(Some(ReadFile {
+        bytes: bytes.into(),
+        uid,
+        mode,
+    }))
+}
+
+/// The state file at `path` and its directory as they are on disk now, for a tenant's checked
+/// files ([`crate::tenancy::files`]).
+pub(crate) fn read_written(path: &Path) -> WrittenFile {
+    WrittenFile {
+        file: state_on_disk(path),
+        dir: dir_on_disk(path),
+    }
+}
+
+/// The directory of the state file `path` as it is now.
+fn dir_on_disk(path: &Path) -> Result<DirState, String> {
+    let meta = std::fs::metadata(parent_dir(path))
+        .map_err(|e| format!("its directory cannot be read ({e})"))?;
+    #[cfg(unix)]
+    let (uid, mode) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.uid(), meta.mode())
+    };
+    #[cfg(not(unix))]
+    let (uid, mode) = (0, 0);
+    Ok(DirState {
+        is_dir: meta.is_dir(),
+        uid,
+        mode,
+    })
+}
+
+/// The directory of the state file `path`: [`dir_on_disk`], or as it was read with a tenant's
+/// files.
+fn state_dir(path: &Path) -> Result<DirState, String> {
+    match crate::tenancy::files::written(path) {
+        Some(read) => read?.dir.clone(),
+        None => dir_on_disk(path),
+    }
+}
+
+/// What the state file `read` gives the source ([`read_state`]).
+fn judge_state(
+    read: Option<&ReadFile>,
+    key: &str,
+    trust_domain: &str,
+    endpoint_id: &str,
+    bootstrap_sha256: &str,
+) -> Result<StateRead, String> {
+    let Some(read) = read else {
+        return Ok(StateRead::Missing);
+    };
+    #[cfg(unix)]
+    owner_and_mode(read.uid, rustix::process::geteuid().as_raw(), read.mode)?;
     let doc: Value =
-        serde_json::from_slice(&bytes).map_err(|_| "not a JSON document".to_owned())?;
+        serde_json::from_slice(&read.bytes).map_err(|_| "not a JSON document".to_owned())?;
     let Some(obj) = doc.as_object() else {
         return Err("not a JSON object".into());
     };
@@ -739,14 +835,13 @@ pub(crate) fn write_state(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// Whether the state file's directory exists: checked at start, since the file is written
 /// only after a fetch.
 pub(crate) fn check_state_dir(path: &Path) -> Result<(), String> {
-    let dir = parent_dir(path);
     if path.file_name().is_none() {
         return Err("names no file".into());
     }
-    match std::fs::metadata(dir) {
-        Ok(m) if m.is_dir() => Ok(()),
-        Ok(_) => Err("its directory is not a directory".into()),
-        Err(e) => Err(format!("its directory cannot be read ({e})")),
+    if state_dir(path)?.is_dir {
+        Ok(())
+    } else {
+        Err("its directory is not a directory".into())
     }
 }
 
