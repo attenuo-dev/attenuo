@@ -1334,7 +1334,7 @@ To stop a token at once, replace it or give it an `expires_at` in the past, and 
 
 ## `[tenancy]`
 
-**Not accepted at start yet.** Multi-tenancy ([ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md), proposed) is being built in steps ([the plan](../design/multi-tenancy-plan.md)). This release reads and checks the section, but `enabled = true` refuses to start (`[tenancy] enabled = true is not accepted yet`) until the step that serves tenants lands. `enabled = false`, or no section, changes nothing: the server runs one tenant, `default`, from this file, as before, and `GET /admin/tenants` is not mounted. The keys below are what the section will take; this table is their reference.
+**Not accepted at start yet.** Multi-tenancy ([ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md), proposed) is being built in steps ([the plan](../design/multi-tenancy-plan.md)). This release reads and checks the section, but `enabled = true` refuses to start (`[tenancy] enabled = true is not accepted yet`) until the step that serves tenants lands. `enabled = false`, or no section, changes nothing: the server runs one tenant, `default`, from this file, as before, and `GET /admin/tenants` is not mounted. The keys below are what the section will take; this table is their reference. The steps for a store that is in use are in the guide [Turning tenancy on](../guides/turning-tenancy-on.md).
 
 With tenancy on, `directory` holds one subdirectory per tenant, named after it, each with a [`tenant.toml`](#the-tenant-file-tenanttoml) and the files it names. The tenant `default` is this file and is never in the directory. `POST /admin/tenants/reload` reads the directory again ([Tenants](http-api.md#tenants)).
 
@@ -1407,7 +1407,7 @@ confirm = "<the 64 hex characters the refusal of acme's directory gives>"
 
 ### `[tenancy.imports.<tenant>]`
 
-The import marker of each tenant brought in by `attenuo tenant import`. None by default. The import writes a marker in the store: the source's public keys, its head, a digest of what was copied, and the ids of the two records to come. The store alone cannot say that this marker is still the one the import wrote: on SQLite, whoever can write the file can put another in its place. So the platform's config names the marker by its digest, and only that marker is taken.
+The import marker of each tenant brought in by `attenuo tenant import` ([guide](../guides/importing-a-tenant.md)). None by default. The import writes a marker in the store: the source's public keys, its head, a digest of what was copied, and the ids of the two records to come. The store alone cannot say that this marker is still the one the import wrote: on SQLite, whoever can write the file can put another in its place. So the platform's config names the marker by its digest, and only that marker is taken.
 
 ```toml
 [tenancy.imports.acme]
@@ -1420,7 +1420,7 @@ marker = "sha256:<the 64 hex characters the import printed>"
 
 - A tenant whose marker is not pinned is held with no keys (`tenant_import_unpinned`), and so is one whose marker is not the one pinned (`tenant_import_mismatch`). The other tenants are served.
 - A pin for a tenant the store has no import marker for stops the start, and the message names the tenant. If the marker goes while the server runs, the next tenants reload, keys reload, takeover, retire or reuse of the name finds it, and the tenant is held (`tenant_import_mismatch`): deleting a marker does not lift its pin.
-- The pins are read at start. **On a cluster, every node needs the same lines.** They are not part of the digests the nodes compare: a node without a pin holds that tenant when it leads, and the others serve it when they lead.
+- The pins are read at start. **On a cluster, every node needs the same lines.** They are not part of the digests the nodes compare: a node without a pin holds that tenant when it leads, and the others serve it when they lead. `import_pins_differing` in [`GET /admin/cluster`](http-api.md#import-pins-of-the-nodes) and the gauge `cluster_import_pins_differing` show such a node before it leads.
 - `attenuo store import` copies the marker byte for byte, so the pin stays the same on Postgres. It prints the lines too: compare them with the ones you have. If they differ, the marker in the file was changed.
 - Take the digest from the output of the import, never from the store. A dry run cannot give it: the marker holds the time of the import and new record ids.
 - A tenant's own files cannot hold a pin.

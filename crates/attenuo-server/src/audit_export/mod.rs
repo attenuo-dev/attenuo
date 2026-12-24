@@ -41,11 +41,11 @@
 //! then sent again as it is. When a key cannot be had for now, the batch ends before that
 //! record; the next step stops there, and the sink backs off as for a failed delivery. It
 //! neither skips the record nor sends its envelope instead. When the key was withdrawn or is
-//! refused alone, or the record does not open, no later try may help: the line goes out with the
-//! envelope and says so (`stream.unopened`), so that one destroyed key does not hold the sink, and a prune with
-//! it, for ever. With `omit_arguments` and `content = "opened"` the sink promises to send the
-//! omitted members in no form, so that line has only the clear header of the envelope. A refused
-//! key is not asked for again for a minute (`refused_keys.rs`).
+//! refused alone, or the record does not open, no later try may help: the line goes out with
+//! the envelope and says so (`stream.unopened`), so that one destroyed key does not hold the
+//! sink, and a prune with it, for ever. With `omit_arguments` and `content = "opened"` the sink
+//! promises to send the omitted members in no form, so that line has only the clear header of
+//! the envelope. A refused key is not asked for again for a minute (`refused_keys.rs`).
 //!
 //! **A stop during a key call.** The log stays open while a record is opened, and a key call
 //! cannot be cut: a stopped sink ends once the call under way returns, at most the time limits
@@ -847,7 +847,7 @@ struct Worker {
     gated: Gated,
     /// Why the last sealed record it tried did not open; `None` when it did. Logged when it
     /// changes, not for each record.
-    unopened_run: Option<Unopened>,
+    unopened_run: Option<Closed>,
     /// The keys that were refused a short while ago: no key is asked for the other records
     /// under them.
     refused: RefusedKeys,
@@ -1186,8 +1186,10 @@ impl Worker {
                 self.counters
                     .delivered_seq
                     .store(c.delivered_seq, Ordering::Relaxed);
-                for why in built.opened.iter().filter_map(|(_, why)| *why) {
-                    self.counters.unopened(why).fetch_add(1, Ordering::Relaxed);
+                for closed in built.opened.iter().filter_map(|(_, closed)| *closed) {
+                    self.counters
+                        .unopened(closed.why)
+                        .fetch_add(1, Ordering::Relaxed);
                 }
                 self.shared.update(|s| {
                     s.state = SinkState::Ok;
@@ -1353,9 +1355,9 @@ fn open(
     audit: &dyn TenantAuditStore,
     refused: &mut RefusedKeys,
     entry: &AuditEntry,
-) -> Result<Result<DecisionRecord, Unopened>, Wait> {
-    if let Some(why) = refused.holds(entry, Instant::now()).and_then(for_good) {
-        return Ok(Err(why));
+) -> Result<Result<DecisionRecord, Closed>, Wait> {
+    if let Some(closed) = refused.holds(entry, Instant::now()).and_then(for_good) {
+        return Ok(Err(closed));
     }
     // Asked first: a log that gets its keys between the two answers for them, not for their
     // absence.
@@ -1368,7 +1370,7 @@ fn open(
         Err(AuditError::Sealing { kind, detail }) => {
             refused.note(entry, kind, Instant::now());
             match for_good(kind) {
-                Some(why) => Ok(Err(why)),
+                Some(closed) => Ok(Err(closed)),
                 None => Err(Wait::Keys(entry.seq, detail)),
             }
         }
@@ -1376,29 +1378,40 @@ fn open(
     }
 }
 
-/// Why a record that failed to open with `fault` goes out unopened, or `None` when it waits: for
-/// keys that cannot be had for now, and for a fault this code does not know.
-fn for_good(fault: SealingFault) -> Option<Unopened> {
-    match fault {
-        SealingFault::Withdrawn => Some(Unopened::KeyWithdrawn),
-        // The key service gives the tenant's other keys back, so nobody withdrew them.
-        SealingFault::KeyRefused | SealingFault::Refused => Some(Unopened::NotOpened),
-        _ => None,
-    }
+/// Why a sealed record goes out unopened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Closed {
+    /// What the line and the metric say.
+    why: Unopened,
+    /// The log's answer, which tells more than one cause of [`Unopened::NotOpened`] apart.
+    fault: SealingFault,
 }
 
-/// Log the start of a run of sealed records that go out unopened, and its end. `run` is what
-/// the last one before `opened` ([`Built::opened`]) came to.
-fn note_unopened(sink: &str, run: &mut Option<Unopened>, opened: &[(u64, Option<Unopened>)]) {
+/// Why a record that failed to open with `fault` goes out unopened, or `None` when it waits: for
+/// keys that cannot be had for now, and for a fault this code does not know.
+fn for_good(fault: SealingFault) -> Option<Closed> {
+    let why = match fault {
+        SealingFault::Withdrawn => Unopened::KeyWithdrawn,
+        // The key service gives the tenant's other keys back, so nobody withdrew them.
+        SealingFault::KeyRefused | SealingFault::Refused => Unopened::NotOpened,
+        _ => return None,
+    };
+    Some(Closed { why, fault })
+}
+
+/// Log the start of a run of sealed records that go out unopened for one cause, and the end of
+/// the last such run. `run` is what the last one before `opened` ([`Built::opened`]) came to.
+fn note_unopened(sink: &str, run: &mut Option<Closed>, opened: &[(u64, Option<Closed>)]) {
     for (seq, now) in opened {
         if run == now {
             continue;
         }
         match now {
-            Some(why) => tracing::warn!(
+            Some(closed) => tracing::warn!(
                 sink,
                 seq,
-                why = why.as_str(),
+                why = closed.why.as_str(),
+                cause = %closed.fault,
                 "[[audit.export]]: a sealed record cannot be opened: it, and each one after it \
                  for as long as this lasts, is sent unopened, with stream.unopened"
             ),
@@ -1421,7 +1434,7 @@ struct Built {
     /// Why the batch ends before the next record; `None` when it ends for another reason.
     wait: Option<Wait>,
     /// The sealed records of the batch that were opened, by seq, and why one could not be.
-    opened: Vec<(u64, Option<Unopened>)>,
+    opened: Vec<(u64, Option<Closed>)>,
 }
 
 /// The batch of `entries` (read after `cursor`) for sink `cfg`, and the progress it makes:
@@ -1438,7 +1451,7 @@ fn build(
     blind: Option<&Blind>,
     cursor: &ExportCursor,
     entries: &[AuditEntry],
-    mut open: impl FnMut(&AuditEntry) -> Result<Result<DecisionRecord, Unopened>, Wait>,
+    mut open: impl FnMut(&AuditEntry) -> Result<Result<DecisionRecord, Closed>, Wait>,
 ) -> Built {
     let mut body: Vec<u8> = Vec::new();
     let mut records = 0usize;
@@ -1474,12 +1487,12 @@ fn build(
                     Some(Ok(r)) => SealedAs::Opened(r),
                     // Its envelope holds the omitted members, sealed: whoever gets the key later
                     // reads them.
-                    Some(Err(why))
+                    Some(Err(closed))
                         if cfg.omit_arguments && cfg.content == ExportContent::Opened =>
                     {
-                        SealedAs::Header(*why)
+                        SealedAs::Header(closed.why)
                     }
-                    Some(Err(why)) => SealedAs::Unopened(*why),
+                    Some(Err(closed)) => SealedAs::Unopened(closed.why),
                 },
             };
             let line = match cfg.format {
