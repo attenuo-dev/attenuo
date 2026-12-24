@@ -776,31 +776,40 @@ impl PostgresAudit {
         self.inner.store.write(|tx| insert(tx, &row))
     }
 
+    /// Every chain of the store but the default one.
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    pub(super) fn other_chains(&self) -> Result<Vec<TenantId>, AuditError> {
+        let heads = self
+            .inner
+            .store
+            .platform_snapshot(super::tenant_chain::chain_heads_in)?;
+        Ok(heads.into_iter().map(|(t, _)| t).collect())
+    }
+
     /// The keys that signed the newest delivery that counts, of a checkpoint and of an anchor, of
-    /// each chain but the default one. `None` when that cannot be told, which is logged: too many
+    /// each of `chains`. `None` when that cannot be told, which is logged: too many
     /// rows of a chain do not count, its read failed, or [`SIGNER_READS_MAX`] chains had to be
     /// read on their own. The search ends there: the signer of the log waits for it.
     ///
     /// # Errors
     ///
     /// A fault of a shared read.
-    pub(super) fn newest_delivery_signers(&self) -> Result<Option<BTreeSet<String>>, AuditError> {
+    pub(super) fn newest_delivery_signers(
+        &self,
+        chains: &[TenantId],
+    ) -> Result<Option<BTreeSet<String>>, AuditError> {
         let mut kids = BTreeSet::new();
         if self.inner.delivery_sink.is_none() {
             return Ok(Some(kids));
         }
-        let chains: Vec<TenantId> = self
-            .inner
-            .store
-            .platform_snapshot(super::tenant_chain::chain_heads_in)?
-            .into_iter()
-            .map(|(t, _)| t)
-            .collect();
         let reads = self.rollback_reads();
         let mut on_their_own = 0;
         for kind in [DeliveryKind::Checkpoint, DeliveryKind::Anchor] {
             let mut untold = None;
-            reads.newest_of(&chains, kind, |t, own_read, found| {
+            reads.newest_of(chains, kind, |t, own_read, found| {
                 on_their_own += usize::from(own_read);
                 match found {
                     _ if on_their_own >= SIGNER_READS_MAX => {

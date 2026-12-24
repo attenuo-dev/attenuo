@@ -227,10 +227,12 @@ impl Trust {
                         // ceiling the stored rows give now, as a node that starts reads it:
                         // the rows only ever add a lower one, and a row whose signer the keys
                         // dropped no longer counts, on a running node as after a restart.
+                        // So does the default chain when this handle had 0, which says only
+                        // when the key was dropped (`nodes::verified_ceilings`).
                         Some(&ceiling) if plan.stored.contains(&kid) => {
                             let ceiling = match (t.keys.get(&kid), t.ceilings.get(&kid)) {
                                 _ if plan.ceilings_of.is_some() => ceiling,
-                                (Some(k), Some(&c)) if *k == key => c.min(ceiling),
+                                (Some(k), Some(&c)) if *k == key && c > 0 => c.min(ceiling),
                                 _ => ceiling,
                             };
                             next.ceilings.insert(kid.clone(), ceiling);
@@ -238,12 +240,16 @@ impl Trust {
                             next.keys.insert(kid, key);
                         }
                         // Kept under a ceiling: only while it is still trusted, the same key,
-                        // and never higher than it was.
+                        // and never higher than it was (a 0 on the default chain is no such
+                        // bound, as above).
                         Some(&ceiling) => {
                             if t.keys.get(&kid) != Some(&key) {
                                 continue;
                             }
-                            let ceiling = t.ceilings.get(&kid).map_or(ceiling, |&c| c.min(ceiling));
+                            let had = t.ceilings.get(&kid).copied();
+                            let ceiling = had
+                                .filter(|&c| c > 0 || plan.ceilings_of.is_some())
+                                .map_or(ceiling, |c| c.min(ceiling));
                             next.ceilings.insert(kid.clone(), ceiling);
                             next.keys.insert(kid, key);
                         }

@@ -10,8 +10,8 @@ use attenuo_audit::postgres::{
     statements_of_this_thread, Delivery, DeliveryKind, CHAINS_PER_READ, DELIVERY_SCAN_MAX,
 };
 use attenuo_audit::{
-    AuditChainsIn, AuditLog, AuditSink, ChainOptions, ChainRef, CheckpointTrust, ClusterStore,
-    LeaderLease, PostgresAudit,
+    AuditChainsIn, AuditLog, AuditRetention, AuditSink, ChainOptions, ChainRef, CheckpointTrust,
+    ClusterStore, LeaderLease, PostgresAudit,
 };
 use attenuo_core::TenantId;
 use attenuo_token::Issuer;
@@ -788,6 +788,11 @@ fn a_key_dropped_twice_has_a_ceiling_and_stops_no_reload() {
         };
         let plan = bed.reload(&first, &[&first]);
         assert_eq!(plan.ceiling(&kid), Some(before));
+        // The node that led at the first drop waits as a standby while another one leads.
+        let next = bed.started(&first, &[&first]);
+        next.chains_require_own_keys();
+        let standby = std::mem::replace(&mut bed.log, next);
+        assert_eq!(standby.checkpoint_trust().ceiling(&kid), Some(before));
 
         bed.reload(&twice, &[&twice, &first]);
         let mut last = 0;
@@ -798,7 +803,9 @@ fn a_key_dropped_twice_has_a_ceiling_and_stops_no_reload() {
         let plan = bed.reload(&third, &[&third, &first]);
         assert_eq!(plan.ceiling(&kid), Some(ceiling), "{signed_before}");
         let started = bed.started(&third, &[&third, &first]);
-        for log in [&bed.log, &started] {
+        let trust = standby.listed_checkpoint_trust(&keys_of(&[&third, &first]));
+        standby.apply_checkpoint_trust(trust.unwrap());
+        for log in [&bed.log, &started, &standby] {
             assert_eq!(log.checkpoint_trust().ceiling(&kid), Some(ceiling));
             assert!(log.signing_kids().unwrap().contains(&kid));
             assert_eq!(delivered(log, "acme"), Ok(Some(acme)));
@@ -817,6 +824,83 @@ fn a_key_dropped_twice_has_a_ceiling_and_stops_no_reload() {
             ))
             .unwrap();
         bed.reload(&third, &[&third, &first]);
+    }
+}
+
+/// The table keeps one ceiling for a key and a signing key. So a key dropped twice under the same
+/// one, the first time with a ceiling of 0, has that 0 again after a restart, and its deliveries
+/// before the first drop still count.
+#[test]
+fn a_key_dropped_twice_under_one_signer_has_its_first_ceiling_after_a_restart() {
+    let (first, twice) = (issuer(), issuer());
+    let test = "a_key_dropped_twice_under_one_signer_has_its_first_ceiling_after_a_restart";
+    let Some(mut bed) = Bed::new(test, &first) else {
+        return;
+    };
+    let kid = twice.key_id();
+    bed.write("default", 2);
+    bed.reload(&twice, &[&twice, &first]);
+    let acme = bed.deliver("acme", 3);
+    bed.reload(&first, &[&first]);
+    bed.reload(&twice, &[&twice, &first]);
+    let last = bed.write("default", 2).0;
+    let plan = bed.reload(&first, &[&first]);
+    assert_eq!(plan.ceiling(&kid), Some(last));
+    assert_eq!(bed.log.checkpoint_trust().ceiling(&kid), Some(last));
+    let started = bed.started(&first, &[&first]);
+    assert_eq!(started.checkpoint_trust().ceiling(&kid), Some(0));
+    for log in [&bed.log, &started] {
+        assert_eq!(delivered(log, "acme"), Ok(Some(acme)));
+    }
+}
+
+/// A dropped key that is kept for a delivery keeps the ceiling it is under once a prune took its
+/// rows of the default chain: a 0 would bound nothing when the key is listed and dropped again.
+#[test]
+fn a_dropped_key_keeps_its_ceiling_once_its_rows_are_pruned() {
+    let (old, new, third) = (issuer(), issuer(), issuer());
+    let test = "a_dropped_key_keeps_its_ceiling_once_its_rows_are_pruned";
+    let Some(mut bed) = Bed::new(test, &old) else {
+        return;
+    };
+    let ceiling = bed.write("default", 2).0;
+    let acme = bed.deliver("acme", 3);
+    let plan = bed.reload(&new, &[&new]);
+    assert_eq!(plan.ceiling(&old.key_id()), Some(ceiling));
+    let through = bed.write("default", 4).0;
+    bed.lease.tick().unwrap();
+    bed.log
+        .prune_through_expecting(through, None, &Default::default(), &limits(), &prune_record)
+        .unwrap();
+    assert!(!bed.log.signing_kids().unwrap().contains(&old.key_id()));
+    let plan = bed.reload(&third, &[&third]);
+    assert_eq!(plan.ceiling(&old.key_id()), Some(ceiling));
+    for log in [&bed.log, &bed.started(&third, &[&third])] {
+        assert_eq!(log.checkpoint_trust().ceiling(&old.key_id()), Some(ceiling));
+        assert_eq!(delivered(log, "acme"), Ok(Some(acme)));
+    }
+}
+
+/// The time of a drop is asked for on the chains of tenants and on the platform chain only. In a
+/// store with none, a reload keeps the keys that signed a row the default chain holds and no
+/// other, also not one that signed the ceiling of such a key.
+#[test]
+fn a_store_with_one_chain_keeps_only_the_keys_that_signed_it() {
+    let (old, second, third) = (issuer(), issuer(), issuer());
+    let test = "a_store_with_one_chain_keeps_only_the_keys_that_signed_it";
+    for with_tenant in [false, true] {
+        let Some(mut bed) = Bed::new(test, &old) else {
+            return;
+        };
+        let ceiling = bed.write("default", 2).0;
+        if with_tenant {
+            bed.write("acme", 1);
+        }
+        bed.reload(&second, &[&second]);
+        let plan = bed.reload(&third, &[&third]);
+        assert_eq!(plan.ceiling(&old.key_id()), Some(ceiling));
+        let signer = with_tenant.then_some(0);
+        assert_eq!(plan.ceiling(&second.key_id()), signer, "{with_tenant}");
     }
 }
 

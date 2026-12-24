@@ -3589,10 +3589,10 @@ fn ceiling_refused(kid: &str, e: &attenuo_audit::AuditError) -> ApiError {
 }
 
 /// What the store found when it stored the ceiling `ceiling` of the dropped key `kid`: a row
-/// there already for that key and signer is kept; when it is not the one wanted (a lower
-/// ceiling stored before) that is logged and counted, and the lower row wins for readers,
-/// which fails closed. A row there that the signer did not make (a planted one) never gets
-/// here: the store refuses it, naming the key and the signer, and the keys reload with it.
+/// there already for that key and signer is kept; when it is not the one wanted (a ceiling of an
+/// earlier drop) that is logged and counted, and readers go by the rows, which fails closed. A
+/// row there that the signer did not make (a planted one) never gets here: the store refuses
+/// it, naming the key and the signer, and the keys reload with it.
 #[cfg(feature = "postgres")]
 fn note_ceiling(
     state: &AppState,
@@ -3630,10 +3630,10 @@ fn note_ceiling(
                     wanted = ceiling,
                     stored = row.ceiling,
                     verifies,
-                    "a key ceiling row of this key and signer was there already, and is \
-                     not the one this leader would store: readers take the lowest \
-                     ceiling that verifies (0 only when there is no other), and none from a row \
-                     that does not"
+                    "a key ceiling row of this key and signer was there already, from an \
+                     earlier drop of the key, and is not the one this leader would store: \
+                     after a restart or a takeover a node trusts the key up to the stored one \
+                     at most, so list the key for as long as what it signed must verify"
                 );
             }
         }
