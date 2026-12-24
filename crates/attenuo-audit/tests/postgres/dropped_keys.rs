@@ -700,7 +700,6 @@ fn an_anchor_delivered_before_the_drop_of_a_key_stays_shipped() {
         return;
     };
     let through = bed.deliver("acme", 8);
-    let acme = t("acme");
     let anchor = bed.prune("acme", 4);
     bed.deliver_anchor("acme", &anchor);
     bed.reload(&new, &[&new]);
