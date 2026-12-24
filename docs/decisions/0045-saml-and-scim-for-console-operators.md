@@ -16,7 +16,7 @@ This ADR is about **console operators** only: the people who log in to the admin
 
 Should the console accept SAML logins itself? Should attenuo offer a SCIM endpoint, so that the IdP can switch off a console operator? If yes, what is the smallest safe version? If no, what do we document?
 
-The build steps are in the [SAML and SCIM plan](../design/saml-scim-plan.md). The bridge guide is written. The SCIM endpoint is built too: the store part (plan PR 2), the config and the login rule (plan PR 3), and the calls for accounts (plan PR 4) and for groups (plan PR 5). A start accepts `[admin_ui.scim]`, as experimental, and says so in the log. No IdP was tried with it. The [guide](../guides/console-scim.md) is written, with setup pages that nobody has tried with a real account (plan PR 6). The owner's answers are in section 10. This ADR stays `proposed` until the maintainer accepts it. The facts about SCIM that the code relies on were checked against RFC 7643 and RFC 7644, and those about ID token claims that the login rule relies on against OpenID Connect Core 1.0. What Entra ID and Keycloak do was read on their own pages. The others, and what other IdPs do, are written from memory and **not checked**. The lists are at the end.
+The build steps are in the [SAML and SCIM plan](../design/saml-scim-plan.md). The bridge guide is written. The SCIM endpoint is built too: the store part (plan PR 2), the config and the login rule (plan PR 3), and the calls for accounts (plan PR 4) and for groups (plan PR 5). A start accepts `[admin_ui.scim]`, as experimental, and says so in the log. One IdP was tried with it, authentik 2026.11.1, and no commercial one. The [guide](../guides/console-scim.md) is written (plan PR 6). Its setup pages for Okta and Entra ID were tried with no real account. The owner's answers are in section 10. This ADR stays `proposed` until the maintainer accepts it. The facts about SCIM that the code relies on were checked against RFC 7643 and RFC 7644, and those about ID token claims that the login rule relies on against OpenID Connect Core 1.0. What Entra ID and Keycloak do was read on their own pages. What authentik does was seen in the trial. The others, and what other IdPs do, are written from memory and **not checked**. The lists are at the end.
 
 ### What the code does today
 
@@ -30,7 +30,7 @@ Read from the code at schema 21 (`SCHEMA_VERSION` in `crates/attenuo-audit/src/s
 - **An admin can end a person's sessions** with `POST /admin/console/sessions/revoke`. It needs the `admin` role, cancels every login in progress of everybody, and is limited to 6 calls a minute per caller (`revoke_sessions`). It does not block the next login.
 - **There is no back-channel logout** and no later check with the IdP. The [multi-tenancy plan](../design/multi-tenancy-plan.md) lists that check as owed under PR 14. [ADR-0039](0039-multi-tenancy-and-console-sso.md) lists SAML, SCIM and back-channel logout as out of scope (section 11).
 - **Static tokens are separate.** `[admin] token` and `[[admin.operators]]` do not come from the IdP. No SSO feature can take them away from a person who has left.
-- **Console sign-in is experimental.** It has been tried against test providers, and against Keycloak 26.8.2 as a SAML bridge ([bridge guide](../guides/console-saml-bridge.md)). No commercial IdP was tried ([admin console guide](../guides/admin-console.md#console-sign-in)).
+- **Console sign-in is experimental.** It has been tried against test providers, and against Keycloak 26.8.2 as a SAML bridge ([bridge guide](../guides/console-saml-bridge.md)) and authentik 2026.11.1 ([guide](../guides/console-scim/authentik.md)). No commercial IdP was tried ([admin console guide](../guides/admin-console.md#console-sign-in)).
 
 ### How big the gap is
 
@@ -298,6 +298,7 @@ What is left for calls that are open at the same time. A long list whose body co
 
 - **The description routes need the token.** RFC 7644 section 4 has them for a client that is not signed in, too, and RFC 7643 section 5 says that a server should show its ways to sign in to anyone. Nobody but the IdP has a reason to ask this listener anything, and it has its token when it does.
 - **A `userName` is not put through PRECIS.** RFC 7644 section 5 says that a server must prepare names with the rules of RFC 7613 before it compares them. attenuo takes the lower case and NFC, and no more. PRECIS also joins full-width letters with the usual ones, and refuses some names, such as one with a space. A name that attenuo refused would be a person whom nobody could block. Nothing about access is decided by `userName`: the account is found by its SCIM id or its `externalId`, so the difference shows only in a `409` and in a filter.
+- **A `PATCH` may leave out `schemas`.** RFC 7644 section 3.5.2 says that the body must have it, with the name of the message. authentik does not send it when it renames a group. The method and the path already say what the body is, and a refusal would keep an old name for good and end the sessions of the members at each full sync. A `schemas` that is there and names something else is still refused.
 - **`externalId` cannot be changed** (section 5). The RFC lets a client change it. The answer is `400` with `mutability`, and the `Schemas` answer says `immutable`.
 
 The builders check the RFC text for each call they write.
@@ -448,7 +449,7 @@ Checked on 2026-12-23, for the login rule. Section 5.7, about how stable claims 
 
 ### Notes from vendors' pages
 
-Not from a running tenant. No provider was tried.
+Only what is said about authentik was seen in a running system, or read in its source where the text says so.
 
 **Entra ID**, read on 2026-12-23 in Microsoft's public repository of its documentation ([MicrosoftDocs/entra-docs](https://github.com/MicrosoftDocs/entra-docs)):
 
@@ -460,6 +461,8 @@ Not from a running tenant. No provider was tried.
 6. `sub` differs per app. `oid` is the same in every app, never changes, and needs the scope `profile`. A person in more than 200 groups gets no `groups` claim in a JWT ([source](https://learn.microsoft.com/entra/identity-platform/id-token-claims-reference)).
 
 **Keycloak** 26.8.2, read on 2026-12-23: its SCIM support is a server for managing Keycloak's own users. Its documentation describes no client that sends users to other apps ([source](https://github.com/keycloak/keycloak/blob/26.8.2/docs/documentation/server_admin/topics/scim/intro.adoc)).
+
+**authentik** 2026.11.1, run on 2026-12-24 with [`scripts/live-authentik-scim-smoke.sh`](https://github.com/attenuo-dev/attenuo/blob/main/scripts/live-authentik-scim-smoke.sh). With its defaults the `sub` of the ID token and the `externalId` are the same value. It sends the first page of users and of groups without a filter, then a `POST` for each. It sends a `PUT` with `active: false` for a person who is switched off, and a `PATCH` for a change of members, both at once. A person who loses the application is sent as a `DELETE` at the next full sync, and not before. Until then it sends nothing about the person, also when they are switched off. The full sync sends every person as a `PUT` and compares the members of each group. When it renames a group, it leaves `schemas` out of the `PATCH` ([guide](../guides/console-scim/authentik.md)). From its source: the full sync runs every four hours. A call that is sent at once and fails is tried five times more. A failed call of a full sync is left to the next one, but the `DELETE` for a person who lost the application is sent only once. A `DELETE` that attenuo never got is not sent by a later sync.
 
 **Okta: not checked.** A note of 2026-12-22, without links, says: it asks for the first page of users without a filter at setup. A custom app updates and deactivates with a `PUT` of the whole user. An app of the catalog deactivates with a `PATCH` whose operation has no path. It sends no `DELETE` for a user, and expects an empty list for a lookup that finds nobody.
 

@@ -143,47 +143,40 @@ fn delivery_rows_and_key_ceilings_are_under_512_bytes() {
 }
 
 /// The record of the digests in force, which a leader on Postgres signs, holds one SHA-256 per
-/// set it enforces and two per tenant, so it has no bound of its own. The digests here are
-/// written as the server writes them (`cluster_status`, a JSON object in name order), with
-/// tenant names of 12 characters.
+/// set it enforces, and one over the digests of all tenants, which are rows of their own. So it
+/// has one size for any number of tenants. The text here is as the server writes it
+/// (`cluster_status`, a JSON object in name order) with every set there is; the server's own
+/// tests hold its text to this size.
 #[cfg(feature = "postgres")]
 #[test]
-fn the_record_of_the_digests_in_force_grows_past_4096_bytes_with_tenants() {
+fn the_record_of_the_digests_in_force_is_under_1024_bytes_for_any_number_of_tenants() {
     use std::collections::BTreeMap;
 
     use attenuo_audit::{InForceRecord, IN_FORCE_CONTEXT};
 
     let (signer, recorder) = signer();
-    let size = |tenants: usize| {
-        let mut digests: BTreeMap<String, String> =
-            ["keys", "policies", "operators", "agents", "tls"]
-                .iter()
-                .map(|set| ((*set).to_owned(), hash()))
-                .collect();
-        if tenants > 0 {
-            digests.insert("guard".to_owned(), hash());
-            digests.insert("platform-keys".to_owned(), hash());
-        }
-        for t in 0..tenants {
-            digests.insert(format!("tenant:customer-{t:03}"), hash());
-            digests.insert(format!("tenant-keys:customer-{t:03}"), hash());
-        }
+    let size = |sets: &[&str], epoch: u64| {
+        let digests: BTreeMap<&str, String> = sets.iter().map(|set| (*set, hash())).collect();
         let record = InForceRecord {
-            epoch: 12,
-            seq: 3,
-            node_id: format!("attenuo-0/{}", "0f".repeat(16)),
+            epoch,
+            seq: epoch,
+            // The longest node id there is: 64 characters of its name.
+            node_id: format!("{}/{}", "n".repeat(64), "0f".repeat(16)),
             digests: serde_json::to_string(&digests).expect("JSON"),
             kid: signer.kid(),
             signature: String::new(),
             recorded_at: None,
+            entries: Some(BTreeMap::new()),
         };
         signer
             .sign(IN_FORCE_CONTEXT, &record.signing_payload())
             .expect("a record");
         signed(&recorder)
     };
-    assert_eq!(size(0), 535);
-    assert_eq!(size(1), 876);
-    let first_over = (1..1000).find(|&n| size(n) > 4096).expect("it grows");
-    assert_eq!(first_over, 19);
+    let mut sets = vec!["keys", "policies", "operators", "agents", "tls"];
+    assert_eq!(size(&sets, 12), 591);
+    sets.extend(["console_roles", "guard", "platform-keys", "tenants"]);
+    let largest = size(&sets, MOST_SEQ);
+    assert_eq!(largest, 937);
+    assert!(largest < 1024);
 }

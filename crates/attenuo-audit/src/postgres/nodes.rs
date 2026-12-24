@@ -17,6 +17,10 @@
 //!   the signature verifies under a key its own keys file lists. Whoever holds the runtime
 //!   credential can insert a row that does not verify, which stops takeovers (fail closed),
 //!   but cannot make one that verifies.
+//! - The entries of the newest record ([`InForceDigests::entries`]) are rows of their own
+//!   (`cluster_in_force_entries`), written in the record's transaction. The runtime role may
+//!   change them, and the text the record signs holds one digest over all of them. This module
+//!   writes and reads both; whoever uses them compares that digest with the rows read.
 //! - A key ceiling ([`KeyCeiling`]) is inserted once per chain, key and signer, never changed,
 //!   and capped at the head of its chain by a trigger. It counts only when it is signed by
 //!   another key the reader's keys file lists, and names a key the file does not list whose
@@ -62,6 +66,19 @@ const CEILING_ROWS_MAX: i64 = 4096;
 /// The most characters the store takes for the digests of one record of the digests in force
 /// ([`ClusterStore::record_in_force`]): the bound of the trigger on `cluster_in_force`.
 pub const IN_FORCE_DIGESTS_MAX: usize = 4096;
+
+/// The most entries a record of the digests in force may have ([`InForceDigests::entries`]). A
+/// read stops one row past it, and the entries then count for nothing.
+pub const IN_FORCE_ENTRIES_MAX: usize = 65_536;
+
+/// The most entries one statement adds or changes, so that the time a statement may take
+/// (`statement_timeout_ms`) is not the time for all of them. The rows that go are deleted by one
+/// statement, however many they are.
+const IN_FORCE_ENTRIES_AT_ONCE: usize = 8_192;
+
+/// The most characters of an entry's name and of its digest: the checks of
+/// `cluster_in_force_entries`.
+const IN_FORCE_ENTRY_CHARS: usize = 64;
 
 /// Node rows a listing returns, newest report first.
 const NODE_ROWS_MAX: i64 = 64;
@@ -155,10 +172,65 @@ pub struct InForceRecord {
     pub signature: String,
     /// When it was recorded, by the database's clock (none before it is stored).
     pub recorded_at: Option<String>,
+    /// The rows of `cluster_in_force_entries`, name to digest, as they were in the same
+    /// snapshot; `None` when there were more than [`IN_FORCE_ENTRIES_MAX`]. The signature does
+    /// not cover them: only `digests` can say whether they are the ones recorded.
+    pub entries: Option<BTreeMap<String, String>>,
+}
+
+/// What [`ClusterStore::record_in_force`] records: the text the record signs, and the entries
+/// that go in rows of their own.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InForceDigests {
+    /// The text the record holds and signs, at most [`IN_FORCE_DIGESTS_MAX`] characters.
+    pub signed: String,
+    /// The entries, name to digest, at most [`IN_FORCE_ENTRIES_MAX`]: they take the place of
+    /// those of the record before.
+    pub entries: BTreeMap<String, String>,
+}
+
+impl InForceDigests {
+    /// Digests with no entries.
+    pub fn of_text(signed: impl Into<String>) -> Self {
+        Self {
+            signed: signed.into(),
+            entries: BTreeMap::new(),
+        }
+    }
+
+    /// Why the store takes these digests at no time, whatever its state.
+    ///
+    /// # Errors
+    ///
+    /// As text: too many characters or entries, or an entry that is too long or empty.
+    pub fn check_size(&self) -> Result<(), String> {
+        let chars = self.signed.chars().count();
+        if chars > IN_FORCE_DIGESTS_MAX {
+            return Err(format!(
+                "the record of the digests in force would be {chars} characters long, and the \
+                 store takes at most {IN_FORCE_DIGESTS_MAX}"
+            ));
+        }
+        let entries = self.entries.len();
+        if entries > IN_FORCE_ENTRIES_MAX {
+            return Err(format!(
+                "the digests in force would have {entries} entries, and the store takes at most \
+                 {IN_FORCE_ENTRIES_MAX}: there are too many tenants for it"
+            ));
+        }
+        let fits = |text: &String| (1..=IN_FORCE_ENTRY_CHARS).contains(&text.chars().count());
+        match self.entries.iter().find(|(n, d)| !fits(n) || !fits(d)) {
+            None => Ok(()),
+            Some((name, _)) => Err(format!(
+                "the name and the digest of an entry of the digests in force have 1 to \
+                 {IN_FORCE_ENTRY_CHARS} characters, and those of `{name:.64}` do not"
+            )),
+        }
+    }
 }
 
 impl InForceRecord {
-    /// The bytes the signature covers: every field but the signature and the time.
+    /// The bytes the signature covers: every field but the signature, the time and the entries.
     pub fn signing_payload(&self) -> Vec<u8> {
         format!(
             "attenuo cluster in force\nepoch {}\nseq {}\nnode {}\nkid {}\ndigests {}",
@@ -167,7 +239,9 @@ impl InForceRecord {
         .into_bytes()
     }
 
-    /// `Ok` when the signature verifies under the key of `keys` the record names.
+    /// `Ok` when the signature verifies under the key of `keys` the record names. It is the
+    /// signature of [`digests`](Self::digests), not of [`entries`](Self::entries): whoever reads
+    /// those compares them with the digest that the text has of them.
     ///
     /// # Errors
     ///
@@ -839,7 +913,8 @@ impl ClusterStore {
     }
 
     /// The newest record of the digests in force (the highest epoch, then seq), whether or
-    /// not it verifies; `None` when none was ever recorded. A plain read.
+    /// not it verifies, with the rows of its entries, both in one snapshot; `None` when none was
+    /// ever recorded. A plain read.
     ///
     /// # Errors
     ///
@@ -855,6 +930,7 @@ impl ClusterStore {
                 &[],
             )?
             .map(|r| {
+                let entries = in_force_entries(tx)?;
                 Ok(InForceRecord {
                     epoch: u64::try_from(get::<i64>(&r, 0)?).unwrap_or(0),
                     seq: u64::try_from(get::<i64>(&r, 1)?).unwrap_or(0),
@@ -863,6 +939,7 @@ impl ClusterStore {
                     kid: get(&r, 4)?,
                     signature: get(&r, 5)?,
                     recorded_at: get(&r, 6)?,
+                    entries,
                 })
             })
             .transpose()
@@ -876,12 +953,13 @@ impl ClusterStore {
     ///
     /// # Errors
     ///
-    /// [`AuditError::LeaderFenced`] when the node does not act at `epoch`; digests longer than
-    /// [`IN_FORCE_DIGESTS_MAX`]; a signer that gave no signature; a store fault.
+    /// [`AuditError::LeaderFenced`] when the node does not act at `epoch`; digests that are too
+    /// large ([`InForceDigests::check_size`], asked before the signer); a signer that gave no
+    /// signature; a store fault.
     pub fn record_in_force(
         &self,
         epoch: u64,
-        digests: &str,
+        digests: &InForceDigests,
         signer: &DetachedSigner,
     ) -> Result<InForceRecord, AuditError> {
         let e = big(epoch, "epoch")?;
@@ -1021,24 +1099,19 @@ pub(super) fn signed_in_force(
     epoch: u64,
     seq: i64,
     node_id: &str,
-    digests: &str,
+    digests: &InForceDigests,
     signer: &DetachedSigner,
 ) -> Result<InForceRecord, AuditError> {
-    let chars = digests.chars().count();
-    if chars > IN_FORCE_DIGESTS_MAX {
-        return Err(AuditError::Storage(format!(
-            "the record of the digests in force would be {chars} characters long, and the store \
-             takes at most {IN_FORCE_DIGESTS_MAX}: there are too many tenants for it"
-        )));
-    }
+    digests.check_size().map_err(AuditError::Storage)?;
     let mut record = InForceRecord {
         epoch,
         seq: u64::try_from(seq).unwrap_or(0),
         node_id: node_id.to_owned(),
-        digests: digests.to_owned(),
+        digests: digests.signed.clone(),
         kid: signer.kid(),
         signature: String::new(),
         recorded_at: None,
+        entries: Some(digests.entries.clone()),
     };
     record.signature = signer
         .sign(IN_FORCE_CONTEXT, &record.signing_payload())
@@ -1046,8 +1119,59 @@ pub(super) fn signed_in_force(
     Ok(record)
 }
 
-/// Insert `record` at `epoch` (`e`) on `tx`, a write made only at that epoch: its time, or
-/// `None` when its seq was taken.
+/// The rows of `cluster_in_force_entries` as `tx` sees them; `None` when there are more than
+/// [`IN_FORCE_ENTRIES_MAX`].
+fn in_force_entries(tx: &mut Tx<'_>) -> Result<Option<BTreeMap<String, String>>, AuditError> {
+    let past = i64::try_from(IN_FORCE_ENTRIES_MAX).unwrap_or(i64::MAX - 1) + 1;
+    let rows = tx.query(
+        "SELECT name, digest FROM cluster_in_force_entries ORDER BY name LIMIT $1",
+        &[&past],
+    )?;
+    if rows.len() > IN_FORCE_ENTRIES_MAX {
+        return Ok(None);
+    }
+    rows.iter()
+        .map(|r| Ok((get(r, 0)?, get(r, 1)?)))
+        .collect::<Result<_, AuditError>>()
+        .map(Some)
+}
+
+/// Make the rows of `cluster_in_force_entries` those of `record`, just inserted on `tx`: a row
+/// it does not name goes, and only a row that is missing or differs is written. The rows are
+/// compared as they are, so one that was changed by hand is put right.
+fn put_in_force_entries(
+    tx: &mut Tx<'_>,
+    e: i64,
+    seq: i64,
+    entries: &BTreeMap<String, String>,
+) -> Result<(), AuditError> {
+    let names: Vec<&str> = entries.keys().map(String::as_str).collect();
+    let digests: Vec<&str> = entries.values().map(String::as_str).collect();
+    tx.execute(
+        "DELETE FROM cluster_in_force_entries old WHERE NOT EXISTS \
+         (SELECT 1 FROM unnest($1::text[]) AS now (name) WHERE now.name = old.name)",
+        &[&names],
+    )?;
+    for (names, digests) in names
+        .chunks(IN_FORCE_ENTRIES_AT_ONCE)
+        .zip(digests.chunks(IN_FORCE_ENTRIES_AT_ONCE))
+    {
+        tx.execute(
+            "INSERT INTO cluster_in_force_entries AS old (name, digest, epoch, seq) \
+             SELECT now.name, now.digest, $3, $4 \
+             FROM unnest($1::text[], $2::text[]) AS now (name, digest) \
+             LEFT JOIN cluster_in_force_entries here ON here.name = now.name \
+             WHERE here.digest IS DISTINCT FROM now.digest \
+             ON CONFLICT (name) DO UPDATE \
+             SET digest = EXCLUDED.digest, epoch = EXCLUDED.epoch, seq = EXCLUDED.seq",
+            &[&names, &digests, &e, &seq],
+        )?;
+    }
+    Ok(())
+}
+
+/// Insert `record` at `epoch` (`e`) on `tx`, a write made only at that epoch, and make the rows
+/// of the entries its own: its time, or `None`, with nothing written, when its seq was taken.
 pub(super) fn insert_in_force(
     tx: &mut Tx<'_>,
     e: i64,
@@ -1059,25 +1183,33 @@ pub(super) fn insert_in_force(
         });
     }
     let seq = big(record.seq, "seq")?;
-    tx.query_opt(
-        concat!(
-            "INSERT INTO cluster_in_force \
+    let at: Option<String> = tx
+        .query_opt(
+            concat!(
+                "INSERT INTO cluster_in_force \
              (epoch, seq, node_id, digests, kid, signature, recorded_at) \
              VALUES ($1, $2, $3, $4, $5, $6, now()) \
              ON CONFLICT (epoch, seq) DO NOTHING RETURNING ",
-            utc!("recorded_at")
-        ),
-        &[
-            &e,
-            &seq,
-            &record.node_id,
-            &record.digests,
-            &record.kid,
-            &record.signature,
-        ],
-    )?
-    .map(|r| get(&r, 0))
-    .transpose()
+                utc!("recorded_at")
+            ),
+            &[
+                &e,
+                &seq,
+                &record.node_id,
+                &record.digests,
+                &record.kid,
+                &record.signature,
+            ],
+        )?
+        .map(|r| get(&r, 0))
+        .transpose()?;
+    if at.is_some() {
+        let entries = record.entries.as_ref().ok_or_else(|| {
+            AuditError::Storage("a record of the digests in force without its entries".into())
+        })?;
+        put_in_force_entries(tx, e, seq, entries)?;
+    }
+    Ok(at)
 }
 
 /// A key ceiling row of `kid` in the chain of `chain` (`None`: the default chain), signed by

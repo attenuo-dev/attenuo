@@ -170,13 +170,13 @@ impl<'a> ClusterChange<'a> {
     ///
     /// # Errors
     ///
-    /// [`AuditError::LeaderFenced`] when the unit's transaction is not at `epoch`; digests
-    /// longer than [`IN_FORCE_DIGESTS_MAX`](super::nodes::IN_FORCE_DIGESTS_MAX); a signer that
-    /// gave no signature; a seq taken five times; a store fault.
+    /// [`AuditError::LeaderFenced`] when the unit's transaction is not at `epoch`; digests that
+    /// are too large ([`InForceDigests::check_size`](super::InForceDigests::check_size)); a
+    /// signer that gave no signature; a seq taken five times; a store fault.
     pub fn record_in_force(
         &self,
         epoch: u64,
-        digests: &str,
+        digests: &super::InForceDigests,
         signer: &attenuo_token::DetachedSigner,
     ) -> Result<super::InForceRecord, AuditError> {
         let e = super::big(epoch, "epoch")?;

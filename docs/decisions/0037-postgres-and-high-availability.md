@@ -631,6 +631,10 @@ A keys reload that drops an issuer key keeps a signed ceiling for it (`audit_key
 - **At a start** the full check takes the stored ceilings into account, as a takeover does.
 - **Not chosen:** to keep every key that ever signed a delivery (the set only grows), and a signed ceiling for each chain (a reload would write one row for each tenant).
 
+### Update 2026-12-24: the tenants' digests in force
+
+- **A second table with rows that change.** From schema 25 on the record of the digests in force signs one digest for all tenants, and the tenants' own digests are rows of `cluster_in_force_entries`, for the newest record only ([tenancy design](../design/tenancy-enable-and-import.md), section 4.14). `cluster_in_force` stays insert-only. The runtime role may insert, change and delete the new rows, so the sentence above that it cannot change or remove a row of these tables does not hold for them. A set of rows that is not the one the record signs does not count: the reports say that the record does not verify, a takeover is refused, and the next record of the leader writes the rows again. The table is empty without tenancy.
+
 ### Facts used from memory, not verified
 
 Vendor documentation could not be reached. PR 5 to PR 10 must check:

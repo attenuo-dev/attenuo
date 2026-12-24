@@ -513,7 +513,11 @@ impl KeySource {
             }
             Self::Vault { limiter, .. } => {
                 let section = self.vault_section(tenant)?;
-                crate::state::external_issuer(config, &section, tenant.as_str(), limiter, metrics)
+                // The platform's key is one, and signs the records of a takeover: it is tested
+                // each time.
+                let once = !tenant.is_platform();
+                let name = tenant.as_str();
+                crate::state::external_issuer(config, &section, name, limiter, metrics, once)
                     .map_err(|e| KeyLoadError::of_signer(&e))
             }
         }
