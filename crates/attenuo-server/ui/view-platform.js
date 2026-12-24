@@ -40,7 +40,7 @@ export const TOOL_GROUPS = [
   ['access', 'Accesses to a tenant', ['platform.access']],
   ['takeover', 'Takeovers', ['cluster.promote']],
   ['reloads', 'Operators and TLS reloads', ['admin.operators.reload', 'admin.tls.reload']],
-  ['console', 'Console sign-ins', ['admin.console.login', 'admin.console.logout', 'admin.console.step_up', 'admin.console.sessions.revoke']],
+  ['console', 'Console sign-ins', ['admin.console.login', 'admin.console.logout', 'admin.console.step_up', 'admin.console.sessions.revoke', 'console.sessions.reset']],
   ['keys', 'Platform key reloads', ['admin.platform.keys.reload']],
 ];
 
