@@ -47,7 +47,7 @@
 //! `shipped_at`), and the server queues again at start-up any anchor not delivered yet.
 //!
 //! The queues are in memory only. What the log signed and no delivery is known of, of any
-//! chain, is read from the log and queued again by a job of its own ([`owed`]).
+//! chain, is read from the log and queued again by a job of its own (`sink/owed.rs`).
 //!
 //! The queue itself ([`Queue`]) is generic over what it carries, so the approval notifier
 //! (`[approvals.notify]`) and the revocation notifier (`[leases.notify]`), both in
@@ -191,7 +191,7 @@ pub trait QueueItem: Send + Sync + 'static {
     }
 
     /// What of its chain the item ships, for a queue that is asked whether it has it already
-    /// ([`QueueHandle::push_owed`]). `None` for an item that is never asked about.
+    /// (`QueueHandle::push_owed`). `None` for an item that is never asked about.
     fn mark(&self) -> Option<Mark> {
         None
     }
@@ -1291,7 +1291,7 @@ impl Lanes {
     }
 
     /// [`push`](Self::push) of an item read from the log as not delivered
-    /// ([`QueueHandle::push_owed`]).
+    /// (`QueueHandle::push_owed`).
     fn push_read(&self, tenant: &str, item: Shipped, term: Term) -> Put {
         let mut set = self.lock();
         let lane = self.lane(&mut set, tenant);

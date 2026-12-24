@@ -254,11 +254,14 @@ fn the_cross_checks_take_the_default_chain_only() {
 type Owed = (Vec<u64>, Option<(u64, Option<String>)>);
 
 /// What a SQLite log holds for the sink: the newest checkpoint of each chain that verifies,
-/// each time it is asked (no delivery of one is recorded). The default chain is judged under the keys given, a tenant's under its own.
+/// each time it is asked (no delivery of one is recorded), and each anchor that verifies. The
+/// default chain is judged under the keys given, a tenant's under its own.
 #[test]
 fn a_sqlite_log_answers_the_newest_checkpoint_of_each_chain() {
-    use attenuo_audit::{AuditChainsIn, ChainOptions, CheckpointTrust};
-    use attenuo_core::TenantId;
+    use attenuo_audit::{
+        AuditChainsIn, AuditRetention, ChainOptions, CheckpointTrust, PruneLimits, PRUNE_TOOL,
+    };
+    use attenuo_core::{RecordKind, TenantId, ToolCall};
     let (iss, own) = (issuer(), issuer());
     let default = TenantId::default_tenant();
     let [acme, beta] = ["acme", "beta"].map(|n| TenantId::parse(n).unwrap());
@@ -292,7 +295,24 @@ fn a_sqlite_log_answers_the_newest_checkpoint_of_each_chain() {
     let want = [(vec![], Some((6, None))), of_acme(70), (vec![], None)];
     assert_eq!(read(&keys(&iss)), want);
     assert_eq!(read(&keys(&iss)), want);
-    // Keys that signed none of its checkpoints: the default chain has none to ship.
+    let pruned = |arguments: &Value| {
+        let call = ToolCall::new("attenuo", PRUNE_TOOL, arguments.clone());
+        let mut record = record(0).with_kind(RecordKind::Admin);
+        record.arguments_digest = call.arguments_digest();
+        record.tool = call.tool;
+        record.server = "attenuo".into();
+        record
+    };
+    let limits = PruneLimits {
+        min_age: Duration::ZERO,
+        sink: None,
+        now,
+    };
+    a.prune_through_expecting(4, None, &Default::default(), &limits, &pruned)
+        .unwrap();
+    a.settle_checkpoints().unwrap();
+    assert_eq!(read(&keys(&iss))[0], (vec![4], Some((8, None))));
+    // Keys that signed none of its rows: the default chain has nothing to ship.
     let stranger = read(&keys(&issuer()));
     assert_eq!(stranger[0], (vec![], None));
     assert_eq!(stranger[1], want[1]);

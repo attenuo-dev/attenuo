@@ -3116,8 +3116,9 @@ fn gate_checkpoint_sink(
         let marked = attenuo_audit::BackgroundJob::Delivery
             .run(|| mark_anchor_shipped(audit.as_ref(), a, clock.now_utc()));
         if let Err(e) = marked {
-            // Still owed at the next run of `sink::owed`, which records it again in this term;
-            // a later term ships it again, and a second copy is harmless.
+            // Still owed at the next run of `sink::owed`, unless its delivery row was written,
+            // which counts as well. That run records it again in this term; a later term ships
+            // it again, and a second copy is harmless.
             tracing::warn!(error = %e, through_seq = a.through_seq, "recording an anchor's delivery failed");
         }
     });

@@ -500,8 +500,8 @@ mod tests {
         }
     }
 
-    /// A tenant turned off after its page was chosen has no lane once the page is queued: a push
-    /// that comes after its lane was stopped has started it again.
+    /// A tenant turned off after its page was chosen has no lane once the page is queued,
+    /// also when a push that came after its lane was stopped has started it again.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_tenant_turned_off_meanwhile_keeps_no_lane() {
         let tmp = tempfile::tempdir().unwrap();
