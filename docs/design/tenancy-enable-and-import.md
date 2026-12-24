@@ -1074,7 +1074,7 @@ Today an own listener is detected after the connection, and over `https://` afte
 - **The platform chain in memory** is read from the store: the `kid` the platform chain signs with and the `kid`s of its trust, in `keys_digest`'s form, so it equals the digest of the keys installed, from files or Vault. `nokey` when the chain has no signer.
 - **The platform chain's key at a takeover** is read and held to rule 7 where the rules run again (`tenancy::platform::at_takeover`, which now returns the key as a `TakeoverKey`), but judged, put on the chain and, on a pending store, given the records of the step only at the promotion, once the full digests compared equal or were accepted (`cluster_status::promote`, `finish_platform`, `platform::finish_takeover`): the store hands no signer out, and the step's records cannot be taken back, so nothing of the platform chain changes before the full comparison. The promotion compares the digests in memory with `platform-keys` set to the key read (`TakeoverKey::digest`). So a refused takeover writes nothing but the promotion's `deny`, its value accepts every differing set at once, and a record in force that does not verify is a mismatch of every set, as for the other sets. The `deny` is a platform record: on a store this node already marked enabled it goes to the platform chain; on a pending store it is written nowhere, since a platform record has no chain before the step and the takeover does not take the step when it is refused (the refusal is logged and counted). The records of the takeover's reloads are held for the promotion record, which goes to the platform chain after the step: while a takeover holds them, `AppState::platform_record_chain` gives the platform chain's handle on a pending store too, to a step of the attempt that holds them only, and nothing is appended through it before the promotion (`cluster_status::holding`). In a takeover's scope `cluster_status::hold` gives a record back to be written only to the attempt that runs now (`Leadership::runs_takeover`); a step of an attempt cut off at its time limit, still on the blocking pool, writes nothing: until the next attempt begins holding, its slot is still the one held, so `holding` still answers it (and gives the platform chain's handle on a pending store), but `hold` only puts its record in that dead list, which the next `begin_holding` discards; once a newer attempt holds or has handed its records over, it gets no handle and its record is dropped. The audit layer itself would take an ordinary record on the empty platform chain of a pending store, and only the next read of the store's state would refuse it (`tenancy_records_mismatch`), after which no node starts on the store: so this rule is the server's alone (`an_ordinary_record_on_a_pending_platform_chain_is_taken_and_then_refused` in the audit crate, `a_step_of_an_ended_takeover_attempt_gets_no_handle_and_writes_nothing`). The record in force is checked with the key read, as the enabled store checks it (`check_in_force_at_takeover`, sharing `check_enabled` with `check_in_force`): under the key read, or under the `[issuer]` keys for the record the marker names; on a pending store too, so a record made after the enable command began is refused there as on the enabled store. A consequence: a tenant's re-read at the takeover still checks claims against the platform key on the chain before, so a tenant that claims a platform key changed and accepted at this takeover makes the install fail (`platform_key_shared`) and the takeover is refused, which fails closed.
 - **The key the full check installs at a takeover** (`tenancy::platform::load_missing_key`, for a node that started while the store was pending) is put on this node's store handle before the digests are compared, and stays there when the takeover is then refused. It is not moved after the comparison: the full check runs first in the takeover, judges the platform chain at every run, and needs the key to judge it under; without it the chain could not be judged and the run would fail. It is harmless there for four reasons. It runs only when the chain trusts no key on this node, and installs only a key that passes rules 5 to 7 as a start would, which on a store whose platform chain has its first record means a key set holding the `kid` that record names (with an empty platform chain it installs nothing, since only the step makes the key); so it gives this node nothing a restart would not. It writes no record and no row: the signer and the trust are this process's own state of the store handle. The signer signs only for a node that serves, and a node serves only after the promotion, where the platform key read again by the takeover is compared with the digests in force and then installed again (`finish_takeover`), so a key set that differs from the one in force is refused there unless an operator accepts it. And the trust it sets is what the check judges the chain under: a verifying key planted beside the named one widens what a checkpoint may be signed with only on this node, and the same key set's digest differs from the one in force, so the takeover is refused at the promotion.
-- **In force.** A tenants reload records the new tenants' keys with its record, in one transaction (`Digests::set_tenant_keys` in its edit): a crash after the commit leaves the record and the digests in force in agreement. A tenant's keys reload, whose record goes to the tenant's chain and cannot commit with the digests in force, records the new keys in force before its record and its swap (`cluster_status::record_ahead`), and is refused with `cluster_in_force_unrecorded` when it cannot, with nothing changed. While it runs, `Leadership::in_force_ahead` keeps the new digest in every record of the digests in force made meanwhile (a tenants reload, another tenant's keys reload). When the reload ends, made or given up, the digests of what is in force are recorded again (`InForceAhead`'s drop): the old keys for one given up, the new keys and every tenant that lost a key to them (`nokey`) for one made. A failure there, or of any record made after a swap (`record_in_force_now`, `InForceWrite`'s drop), sets `ClusterCounters::in_force_unrecorded` (the gauge `cluster_in_force_unrecorded`, and `in_force_unrecorded` in the node's report), and the report tick on a leader serving a term records the digests in force again in that term (`record_in_force_again`) until one is written; a node not serving clears it, the next leader records its own. A crash anywhere after the first write leaves the new keys in force: a standby with the old key files is refused at its takeover, one with the new files takes over and judges the tenant's chain under them, as every takeover does. A crash before it changes nothing. The platform chain has no keys reload yet: a platform key changed on disk is drift until an operator accepts it at a takeover.
+- **In force.** A tenants reload records the new tenants' keys with its record, in one transaction (`Digests::set_tenant_keys` in its edit): a crash after the commit leaves the record and the digests in force in agreement. A tenant's keys reload, whose record goes to the tenant's chain and cannot commit with the digests in force, records the new keys in force before its record and its swap (`cluster_status::record_ahead`), and is refused with `cluster_in_force_unrecorded` when it cannot, with nothing changed. While it runs, `Leadership::in_force_ahead` keeps the new digest in every record of the digests in force made meanwhile (a tenants reload, another tenant's keys reload), as long as the reload has not been ended (4.13). When the reload ends, made or given up, the digests of what is in force are recorded again (`InForceAhead`'s drop): the old keys for one given up, the new keys and every tenant that lost a key to them (`nokey`) for one made. A failure there, of the first write (which may have been written all the same), or of any record made after a swap (`record_in_force_now`, `InForceWrite`'s drop), and a hold of the tenant meanwhile set `ClusterCounters::in_force_unrecorded` (the gauge `cluster_in_force_unrecorded`, and `in_force_unrecorded` in the node's report), and the report tick on a leader serving a term records the digests in force again in that term (`record_in_force_again`) until one is written; a node not serving clears it, the next leader records its own. A crash anywhere after the first write leaves the new keys in force: a standby with the old key files is refused at its takeover, one with the new files takes over and judges the tenant's chain under them, as every takeover does. A crash before it changes nothing. The platform chain has no keys reload yet: a platform key changed on disk is drift until an operator accepts it at a takeover.
 - **Counters.** `cluster_status::DRIFT_SETS` holds the nine `set` values (ten since `console_roles`, the console's role mappings, written only with console sign-in on); every `tenant:<name>` counts as `tenants` and every `tenant-keys:<name>` as `tenant_keys`. The four sets of `[tenancy]` are written only with tenancy on (`Metrics::show_tenancy_digest_sets`). The guard and the tenants were compared before this step but counted under no set.
 - **Tests.** In `tenancy/cluster_tests.rs`: `a_standby_with_another_tenant_key_refuses_the_takeover` (also: no `kid` and no PEM in the report or the digests in force), `a_standby_with_another_platform_key_refuses_the_takeover` (also: the refused takeover leaves the platform chain's signer as it was), `the_keys_reloads_record_the_tenant_keys_in_force`, `the_guard_and_tenants_drift_are_counted`, `a_tenant_keys_reload_is_refused_when_its_keys_cannot_be_recorded_in_force`, `a_leader_lost_after_a_keys_reload_recorded_in_force_leaves_the_new_keys_in_force`, `a_tenant_that_loses_its_keys_to_a_keys_reload_is_recorded_without_keys`, `a_reports_key_errors_are_codes_only`, `a_takeover_goes_on_without_a_tenants_unreadable_or_late_key`, `a_reports_reads_of_key_files_are_bounded`, `a_tenant_kept_at_a_takeover_gets_only_the_keys_in_force`, `a_takeover_refused_for_its_digests_writes_nothing_of_the_platform_chain`, `a_takeover_over_a_record_that_does_not_verify_puts_no_platform_key_on_the_chain`, `a_leader_records_the_digests_in_force_again_after_a_failed_record`. In `the_record_made_before_the_enable_is_checked_under_the_issuer_key_once` the first takeover after the enable command is now refused before the step (the store stays pending, no `deny` is written) and still compares the digests for real against the marked record. In `cluster_status.rs`: `tenant_and_platform_keys_are_compared_as_the_sets_are`, `each_digest_counts_under_one_bounded_set`, `a_keys_digest_holds_kids_only_in_any_order`, `a_tenants_keys_digest_is_of_the_keys_it_loaded`, `the_platform_keys_digest_is_of_the_key_on_the_chain`, `on_disk_a_vault_key_is_not_read_and_key_files_are`. `a_hold_keeps_the_keys_the_entry_had` (`tenancy/keys_tests.rs`); `the_tenancy_digest_sets_are_written_only_with_tenancy` (`metrics.rs`). `a_takeover_reads_every_tenants_keys_again` and `a_takeover_judges_the_platform_chain_under_the_key_it_reads` now accept the changed key files before the takeover serves (the second refused first for the key's digest, then by its judgement once accepted); `a_takeover_holds_a_chain_it_cannot_judge_under_the_keys_it_reads_again` and `a_keys_reload_can_drop_a_key_and_hold_the_tenant_while_the_sink_is_down` check the held tenant's digest, in memory and in force.
 
@@ -1281,7 +1281,9 @@ Behind the test seams, like the rest of part three: a start still refuses `[tena
 - A retire drops the entry with the tenant's others. When its commit gave no answer the entry may stay: the next tenants reload or takeover, which finds the name retired in `tenant_names`, takes it out.
 - The digest kept is that of the last keys in force, from the leader's own memory (`KeptKeys::enforced`): noted when a tenant gets keys, when its own keys reload puts keys in force and leaves it held (with `allow_hold_unjudged`, or because its chain did not take them), and at a takeover. The digests in force cannot tell it: they may say `unreadable` or `nokey` for a tenant that had keys, or name keys that are held, or that a keys reload under way is about to put in force. So a tenant that was served and then held, unreadable or refused a key as another's keeps its last keys when it is turned off.
 - While a leader cannot read the keys of a tenant it knows the last keys of, the digests in force name those (in `tenant-keys:<name>`), as after a takeover, so the next leader's files are compared with them.
-- A keys reload names its new keys in the digests in force before it puts them in force. A tenants reload that turns the tenant off meanwhile takes that name out again, for good: the keys reload is then refused, also when the tenant is on again by then. So a node with the same files takes over also when the leader is lost at that moment.
+- A keys reload names its new keys in the digests in force before it puts them in force (`record_ahead`). They are named only while the tenant is on, its entry in the keyring is the one the reload began with, and the node is in the same term (`KeysAhead::stands`). What replaces the entry ends the reload: a tenants reload that turns the tenant off or that reads the keys of a tenant with none, a hold, and the keys reload of another tenant that signs with a key this one lists. The keys reload is then refused, also when the tenant is on again by then, and no later record names its keys. Whether the reload can still be made is asked again under the lock of the digests in force, so one that has ended names nothing and never takes the place of a later one.
+- The digests in force are recorded again, without those keys, when the reload ends: by the tenants reload's own record; by the end of the other tenant's keys reload; after a hold, by the leader's next report (every 5 seconds); and when the keys reload is refused, before its refusal is written. A tenant that had keys and is held by that refusal for its import is named with the digest of those; one whose chain did not take the new keys is named with the digest of the new ones, which were in force by then. One that had none is named with the digest of the keys the reload read, as after a tenants reload that holds it (4.7): nodes with the same files then agree. So a node with the files that stay in force takes over also when the leader is lost at that moment. A leader lost before that record leaves the new keys named, and a node with the old files is refused its takeover, as after any crash in a keys reload.
+- When the database gives an error for the record that names the keys, it may have been written all the same (the answer to a commit was lost). The keys reload is refused, and the leader's next report records the keys that stay in force. A reload that only takes rights away and goes on without its own record does the same at once when the record of its digests fails.
 - No reload makes a key for a tenant the leader knows the last keys of. One whose key file is missing has no keys until the file is back. A start does make one, as at every first load, and that node is then refused its takeover.
 - A tenant held since a tenants reload loaded it first never had keys in force, so turning it off keeps no digest. After a takeover the leader cannot tell that from the record: a tenant held by then counts as one that had keys, and once it is turned off it gets other keys only at a takeover an operator accepts.
 
@@ -1344,7 +1346,21 @@ Mutations (each made, a test seen to fail, then put back; compiled in together b
 | A keys reload that holds the tenant does not note its keys | `a_tenant_that_had_keys_in_force_keeps_them_through_every_hold` |
 | The digests in force say `unreadable` for a tenant whose last keys the leader knows | the same test |
 | A record made after a tenant is turned off still names the new keys of its keys reload under way | `a_tenant_turned_off_during_its_keys_reload_keeps_the_keys_in_force` |
-| A tenants reload that turns a tenant off leaves the digest named ahead for it | the same test (the tenant is on again when the leader is lost) |
+| Keys named ahead stay named when the tenant is off, or is on again with another entry | the same test (the tenant is on again when the leader is lost) |
+| Keys named ahead stay named when the tenant has another entry | `a_tenants_reload_that_gives_keys_ends_the_keys_reload_of_that_tenant`, `a_hold_during_a_keys_reload_has_the_digests_in_force_recorded_again` |
+| Keys named ahead stay named in a later term of the node | `a_keys_reload_of_an_older_term_is_not_named_in_the_next_one` |
+| A keys reload of an ended term names its keys | the same test |
+| A tenants reload that turns one tenant off takes out what is named ahead for every tenant | `a_tenant_turned_off_leaves_the_named_keys_of_another` |
+| Whether a keys reload can still be made is not asked again when it names its keys | `an_ended_keys_reload_does_not_take_the_place_of_a_later_one` |
+| A hold does not have the digests in force recorded again | `a_hold_during_a_keys_reload_has_the_digests_in_force_recorded_again` |
+| A hold for an import or a chain (`hold_refused`) does not have them recorded again | the same test |
+| A hold of any tenant has them recorded again | the same test |
+| A keys reload refused for the tenant's import, after its new keys were named, holds the tenant with the digest of the new keys | `a_keys_reload_that_holds_its_tenant_for_its_import_leaves_the_old_keys_in_force` |
+| A record too long to be sent has the digests recorded again | `a_change_named_ahead_stays_named_when_another_of_the_same_name_ends` |
+| An error of the record that names the keys is not followed by another record | `a_lost_answer_of_the_named_keys_has_the_keys_in_force_recorded_again` |
+| An error of the record of a reload that only takes rights away is not followed by another record | `a_defensive_reload_whose_digests_get_no_answer_leaves_the_old_ones_in_force` |
+| A refused keys reload writes its refusal before the digests in force are recorded again | `a_refused_keys_reload_leaves_the_digests_in_force_before_its_refusal` |
+| A record clears the mark set while it was made | `a_record_does_not_clear_a_mark_set_since_it_began` |
 | The end of a change takes out the digest a later one named ahead | `a_change_named_ahead_stays_named_when_another_of_the_same_name_ends` |
 | A change that cannot be recorded takes out the digest an earlier one named ahead | the same test |
 | SQLite notes the last keys in force | `a_tenants_reload_keeps_the_keys_of_every_tenant_that_has_them` |
@@ -1355,6 +1371,245 @@ Mutations (each made, a test seen to fail, then put back; compiled in together b
 | On Postgres the refusal names the flag that no longer helps | the same test |
 | The rollback check takes a version 1 checkpoint of a source's key | `a_version_1_reference_signed_by_a_source_key_is_refused` |
 | A record longer than the store takes gets no message of its own | `a_reload_whose_digests_do_not_fit_the_record_is_refused_whole` |
+
+### 4.14 The digests in force of thousands of tenants (schema step of its own)
+
+**Status: proposed, not built.** Today the record of the digests in force has room for about 18 tenants on a Postgres cluster. This section says what limits it, and the form that carries thousands. Measured on commit `3d6204df`, with Postgres 16 on the same machine.
+
+#### What there is today
+
+- **The text.** `Digests` (`cluster_status.rs`) is a map from a name to a digest: the platform's sets (`keys`, `policies`, `operators`, `agents`, `tls`, and `console_roles`, `guard` and `platform-keys` when they apply), then `tenant:<name>` and `tenant-keys:<name>` for each tenant. `Digests::json` writes it as one JSON object in name order. `Digests::parse` reads it back.
+- **The record.** A row of `cluster_in_force`: epoch, seq, node, that text, `kid`, signature. The signature covers all of them (`InForceRecord::signing_payload`, context `attenuo-cluster-in-force-v1`). The platform key signs it on a store enabled for tenancy, the `[issuer]` key otherwise (`in_force_signer`).
+- **Writers.** All of them write the whole text again, under `Leadership::in_force_lock`:
+  - in one transaction with an audit record: a takeover's promotion (`promote_unit`), every platform reload (`record_reload`, `record_reload_with`), a retire (`in_force_unit`, used by `tenancy/names.rs`);
+  - alone: a tenant's keys reload before its swap (`record_ahead`) and again after it, a tenant's policy reload (`record_in_force_now`), a reload that failed after its record (`InForceWrite`'s drop), a defensive reload whose record could not be written, and the report's retry (`record_in_force_again`).
+- **Readers.** All read the newest row (`ClusterStore::newest_in_force`): the takeover's comparison and the digests it keeps for keys it could not read (`promote_on_postgres`, `keep_in_force_keys`), the report every 5 seconds (`own_report`), and `GET /admin/cluster`. `kept_refusal` reads the copy the takeover kept in memory. `attenuo store enable-tenancy` reads only the row's place (epoch and seq). No restore or import reads or copies the table.
+- **The database's part.** A trigger lets a row in only at the leader epoch now and in the name of the node that holds it, and refuses a text over 4,096 characters. Rows are never changed or removed. The runtime role may read and insert. So a holder of its password can insert a row that does not verify, which stops takeovers until an operator accepts the files, and cannot make one that verifies.
+
+| Length in the text, in bytes | Name of 12 characters | Name of 40 (the longest) |
+|---|---|---|
+| A tenant with keys (`tenant:` and `tenant-keys:`) | 183 | 239 |
+| A disabled tenant (`nokey`) | 124 | 180 |
+| A kept digest (`tenant-keys-kept:`) of a disabled or removed tenant, in addition | 99 | 127 |
+
+**Three limits come from this form, not one:**
+
+1. **The trigger.** With 12-character names the 4,096 characters are used up near 19 tenants. Every later change that records digests is refused (`503 cluster_in_force_unrecorded`), and so is a takeover's promotion.
+2. **The signature.** AWS KMS signs at most 4,096 bytes ([ADR-0041](../decisions/0041-cloud-kms-and-hsm-signers.md), section 2). A larger record cannot be signed there whatever the trigger allows.
+3. **A node's report.** `cluster_node_report` takes at most 16,384 characters, and the report holds the text twice (`files` and `in_memory`). With 50 tenants it was refused. The node then has no fresh row in `cluster_nodes`, and an operator sees that only in its log.
+
+#### The form proposed
+
+- **The signed text** keeps the platform's sets as they are, plus one member, `tenants`: the SHA-256 of the canonical JSON of every tenant entry (each name that holds a `:`), in name order. It is there only when there is at least one entry. So a server without tenancy writes, byte for byte, the record it writes today, under the same context. The text has at most nine members and is under 700 bytes, whatever the number of tenants. The trigger's 4,096 characters stay as they are.
+- **The entries** go in a table of their own, one row per name:
+
+  ```sql
+  CREATE TABLE cluster_in_force_entries (
+      name   TEXT   PRIMARY KEY CHECK (length(name) BETWEEN 1 AND 64),
+      digest TEXT   NOT NULL CHECK (length(digest) BETWEEN 1 AND 64),
+      epoch  BIGINT NOT NULL CHECK (epoch > 0),
+      seq    BIGINT NOT NULL CHECK (seq > 0)
+  );
+  ```
+
+  It holds the entries of the newest record only. `epoch` and `seq` name the record that last wrote the row. They help an operator; no decision reads them.
+- **A write** is one fenced transaction, in `insert_in_force`, which every writer goes through already: insert the record, read the entry rows, then add, change and delete only the rows that differ from the entries being recorded. A change of one tenant writes one record of constant size and one or two small rows. Because the rows are compared as they are in the table, a row somebody changed is put right by the next record. When the seq was taken, nothing of the attempt is kept.
+- **A read** takes the newest record and all the rows in one `REPEATABLE READ` snapshot, so it never sees half a change. One function, `read_in_force`, is the only way from a row to `Digests`. It checks the signature as today (`check_in_force`, D16 unchanged), computes the digest of the rows read, compares it with `tenants` in the signed text (no member: there must be no rows), and joins the two. The result is the same full map as today. So `refused_over`, `keep_in_force_keys`, `drift`, a retire and a kept digest work on what they work on now, and none of their rules changes.
+
+**What protects the rows.** The signed digest covers every name and every digest. A row changed, added or removed gives another digest, and the record then counts as one that does not verify: every set differs, the takeover is refused, the report says `in_force_verified: false`, and the log says that the rows are not the ones the record signs. The proof is the digest, not the snapshot and not `epoch` and `seq`: rows that give the signed digest are the rows that were signed. The canonical JSON of a map from text to text has one reading, so no other set of names and digests gives the same bytes.
+
+**What the runtime role can do.** It gets `SELECT`, `INSERT`, `UPDATE` and `DELETE` on the new table and no `TRUNCATE`. A trigger takes the epoch row's lock on every change, and refuses a row that names another epoch than the leader's now. A holder of the runtime password can change rows and so stop takeovers. It can do that today by inserting a record that does not verify, so it gains nothing. It still cannot make another node's files pass.
+
+**Retire, kept digest, removed tenant.** A retire removes the name's rows in the transaction of its record. A kept digest is a row `tenant-keys-kept:<name>` like any other, and stays until the name is retired. A removed tenant with no kept digest has no row.
+
+**Where this differs from comparing the one digest first and reading the rows only to name what differs.** The takeover needs the rows also when nothing differs: to keep the digest in force of a tenant whose keys it could not read, and to pass over a tenant the last leader could not read. With Vault keys the report needs them too, since the keys on disk are `unchecked`. Reading them always gives one path and one check in place of two, and costs about 5 ms at 5,000 tenants.
+
+**`--accept-cluster-digests`.** The combined digest is the SHA-256 of the text the record signs. It covers every tenant through `tenants`, and is unchanged without tenancy.
+
+#### The report, the route and the log
+
+- **A node's row** holds the signed form (the sets and `tenants`) for `files` and `in_memory`, the number of tenant entries, and the first 16 names of `drift`, `tenant_errors` and `key_errors`, each with the number left out. An error text is cut at 200 characters. The row then stays under 16,384 characters for any number of tenants, tested with the longest names and texts.
+- **`GET /admin/cluster`** still shows this node's own `files`, `in_memory`, `in_force` and `drift` in full. The rows of other nodes show the short form.
+- **Log lines and refusals** that join the names of differing sets give the first 16 and the number left out. The `cluster.promote` record's arguments keep every name (the log stores only their digest).
+
+#### The alternative: only a higher cap
+
+Bytes are of the text, with names of 12 and of 40 characters. "Stored" is what one record takes on disk with 12. Times are of the database, one statement each.
+
+| Tenants | Text, 12 / 40 | Stored per change, never removed | Insert, as today | Read all rows, proposed | Write one row, proposed | First write of all rows, proposed |
+|---|---|---|---|---|---|---|
+| 100 | 18 KB / 24 KB | 53 KB | 1 ms | 0.3 ms | 1 ms | 3 ms |
+| 1,000 | 183 KB / 239 KB | 221 KB | 7 ms | 1 ms | 1 ms | 20 ms |
+| 5,000 | 915 KB / 1.2 MB | 987 KB | 28 ms | 3 ms | 1 ms | 71 ms |
+| 20,000 | 3.7 MB / 4.8 MB | 3.8 MB | 110 ms | 13 ms | 1 ms | 270 ms |
+
+The time is not what rules it out. These do:
+
+- AWS KMS could not sign the record of more than about 18 tenants.
+- At 5,000 tenants each change of one tenant stores about 1 MB for good. A hundred changes a day are about 36 GB a year, in a table nobody may trim: it would need a delete that the triggers refuse today, and a rule for which rows may go.
+- The report's 16,384 characters would have to be raised as well, and every node writes a report every 5 seconds.
+
+With the proposed form `cluster_in_force` still grows, by about 1 KB for each change whatever the number of tenants. It needs no trimming for this change.
+
+#### Compatibility
+
+- **A store written before.** Records without tenancy are read as they are. No release has written a record with tenants in its text: tenancy is refused at start. Such a record, from a build between releases, is refused with a text that says so, and every set differs. Both forms are never accepted side by side.
+- **One old node and one new.** The new build refuses the schema before its own (`not migrated`) until `attenuo store migrate` runs. After it, an older build that starts or takes over is refused (`SchemaTooNew`). An older leader that is still running goes on. Without tenancy it writes the same bytes as the new build, so the takeover from it to the new build compares as today.
+- **`compatible_from`** of the new step is its own number, as for every step so far. The start-up check of an older build refuses a table, grant or trigger it does not know, so a lower number would promise what that build does not do. The `compatible_from` of earlier steps, `READER_VERSION` and `min_reader_version` do not change.
+- **SQLite** has no such table. Its step only moves the version.
+- The Postgres store stays experimental, and tenancy stays refused at start.
+
+#### Bounds that remain
+
+- **65,536 entries**, counted before anything is written. It is there so that a holder of the runtime password cannot make every node read an unbounded table every 5 seconds: a read stops at one row past the limit and the record then does not count. At three entries for a tenant at most, it is more than 21,000 tenants. A change past it is refused as today (`cluster_in_force_unrecorded`, nothing changed), and the log names the number and the limit. Tested at the limit and one past it.
+- **64 characters** for a name and for a digest. The longest name is `tenant-keys-kept:` and a tenant name of 40: 57.
+
+#### What else limits the number of tenants
+
+Measured with the trigger's cap lifted, an optimized build, and the database on the same machine. None of it is changed by the form above.
+
+- **The takeover's own work.** `state::install_chain_keys_on` gives each tenant's chain its keys one after another. Each tenant takes about ten small transactions. For each tenant the store also goes through the keys of every other chain (`check_kids_against`, `capped_elsewhere`), so that part of the work grows with the square of the number of tenants. On a store without the marker a takeover took about 4 seconds with 500 tenants, 12 to 14 with 1,000 and 31 to 34 with 2,000. The limit of a takeover is 60 seconds (`cluster::RELOAD_TIMEOUT`). A start does the same work. With a database one network hop away the limit is reached near 400 tenants. This needs a change of its own before a cluster is said to carry thousands of tenants: section 4.15.
+- **The shares.** With the default `[limits] max_in_flight = 1024` a start with more than 896 tenants is refused, since each tenant needs a place. This is a setting. The operator guide must say which ones to raise.
+
+#### Tests and mutations
+
+- On a real Postgres, as the runtime role: a row changed, added, deleted, renamed, and the rows of an earlier record put back. After each, a standby with the leader's files is refused and its report says the record does not verify. The next record of the leader puts the rows right.
+- A record and its rows commit together or not at all: a fault at each statement, and a commit with no answer.
+- A tenant on one side only, a retired name, a kept digest, a tenant the last leader could not read, and one this node cannot read: as the tests of section 4.7 have them, on the new form.
+- Without tenancy: the record's text and signed bytes are compared with fixed ones made before the change, and the table stays empty.
+- A record with tenants in its text is refused. So is one with rows and no `tenants` member.
+- 2,000 tenants: record, change one tenant (the rows written are counted), compare, report, name one difference among them. A takeover inside its time limit with as many tenants as the takeover's own work allows, and with 2,000 once that has its change.
+- The signed message is under 1,024 bytes at any number of tenants (`tests/signed_message_sizes.rs`, which pins 19 tenants today).
+- Mutations, each failing a test: the rows' digest is not compared; it is computed from the text and not from the rows; a missing `tenants` member is taken as equal; a tenant missing on one side compares equal; the old form is accepted; the rows are written in another transaction than the record; deleted entries stay; the entry limit is not checked on a read; an older record's rows pass.
+
+### 4.15 A start and a takeover with thousands of tenants (schema step of its own)
+
+**Status: approved on 23 December 2026. The rollback check and the indexes are built, the rest is not** ("As built" and "The pull requests" below). With section 4.14 the record no longer limits the number of tenants. The time of a takeover does. This section says where the time goes and how the work stops growing with a wait for each tenant. Measured on commit `3d6204df`, an optimized build, Postgres 16.
+
+#### What it takes today
+
+A takeover may run for 60 seconds (`cluster::RELOAD_TIMEOUT`). Past that it fails, the node steps down, and the next node has the same work. A start has no such limit, but does most of the same work.
+
+| Tenants | Setting | Start | Takeover |
+|---|---|---|---|
+| 500 | database on the same machine, no sink, chains empty | 3 to 3.5 s | 3.2 to 4.2 s |
+| 1,000 | same | 7 to 8.4 s | 9 to 14 s |
+| 2,000 | same | 18 to 19 s | 31 to 34 s |
+| 100 | database 1.3 ms away, a sink that answers in 10 ms, every tenant has a chain | 10 s | 15 s |
+| 200 | same | 20 s | 31 s |
+
+**With a database one network hop away, a takeover takes about 0.15 seconds for each tenant, so the 60 seconds are used up near 400 tenants.** The database itself works for less than half a second of the 31. The rest is waiting: 13 transactions and about 80 round trips for each tenant, one after another.
+
+Where the 31 seconds with 200 tenants go:
+
+| Step | Time | Why |
+|---|---|---|
+| Keys on the chains (`state::install_chain_keys_on`), twice: the tenants reload, then the re-read of the keys | 15.4 s | For each tenant and each time: the store's tenancy facts read whole (11 statements), its chain's form and imported keys, its stored ceilings |
+| The full rollback check (`rollback::FullCheck::judge`) | 9.4 s | For each tenant: two reads of the sink (`unverified`, then `judge_chain`), each with a new client and so a new TLS connection, and three transactions. An S3 sink needs two requests for each read |
+| The name guard of the tenants reload (`names::Guard::last_act`) | about 4 s | For each tenant two reads of its own chain, for the record that last retired its name or served it again |
+| Replay shares (`seed_from_store`) | 1.3 s | One transaction for each tenant |
+
+**The policies are not in this table, because the tenants measured had one short policy each.** The tenants reload builds every tenant's policy engine to check its files, one after another on one thread, whether or not a file changed (`Tenancy::scan`, `spec::load`). With a platform guard the guard reload before it does so once more for each tenant (`guard::check_tenant`). An optimized build, one thread, for one tenant:
+
+| Tools in the catalog | Policies | Time for one tenant |
+|---|---|---|
+| none | 1 | 1.5 ms |
+| 20 | 11 | 8 ms |
+| 100 | 11 | 13 ms |
+| 100 | 51 | 39 ms |
+| 100 | 201 | 155 ms |
+| 300 | 201 | 231 ms |
+
+So 1,500 tenants with 100 tools and 51 policies each use up the 60 seconds with that alone, and with a guard about 750. Reading and hashing the files of a tenant takes 0.04 ms.
+
+Some of it grows faster than the number of tenants:
+
+- **In memory.** Each change of one chain's keys goes through the keys of every other chain, four times (`check_kids_against` twice, `capped_elsewhere`, `capped_by_another`), and copies them. With 1,000 tenants it is about half of a takeover on a local database.
+- **The deliveries.** `checkpoint_deliveries` has no index that begins with the chain, and its rows are never deleted. With 700,000 rows (2,000 tenants, 350 deliveries each) one tenant's newest delivery takes 58 to 68 ms to read, three times in a takeover: 2,000 tenants would need more than 5 minutes for that alone. With an index it takes 0.15 ms.
+- **The chains themselves.** The name guard looks for two kinds of record that most chains do not have, and no index helps it. So it reads every row a chain keeps, twice. With 1,000,000 rows in memory one read takes 125 to 250 ms; from disk it takes longer. A statement may take 5 seconds. A tenant whose chain is too long for that makes the tenants reload fail, and with it every takeover, whatever the number of tenants. With an index it takes under 1 ms.
+
+#### The form proposed
+
+What is checked does not change, and neither does the order of the takeover's steps. What changes is how the rows are fetched: for many tenants in one statement.
+
+1. **The rollback check.**
+   - The sink's newest checkpoint of a chain is read once and used for both questions. The client is made once for a run and keeps its connections. Up to 16 chains are read from the sink at once, as the tenants' keys are (`KEY_READS_AT_ONCE`).
+   - The rows are read for 256 chains at a time: the newest deliveries before the sink is read, the heads, the rows at the reference and the anchors after it, as today. The functions that judge them (`judge_reference`, `judge_within`, `CheckpointKeys::verify_in`) stay as they are and see one chain at a time.
+   - The outcome does not depend on which answer came first: results are taken in name order.
+   - A tenant with no chain in the database and a checkpoint in the sink is looked up again before the check calls it a rollback, as the platform chain is today (`judge_platform`). The list of chains is read before the sink, and on a node that starts beside a leader a tenant's first record can come in between.
+2. **Keys on the chains.** A new store call gives many chains their keys: `chains_give_keys`, under one hold of `changing`.
+   - The tenancy facts are read once for a pass, as `Imports::read` does already. Only a tenant with an import marker needs reads of its own (`import_rows`).
+   - The chains' forms, imported key names and stored ceilings are read for 256 chains in one snapshot. Whether a key signed a kept row of its chain is asked for all keys under a ceiling together, one newest row each.
+   - Who holds which key is found through one map from key to chains, made once at the beginning of the call from the trust in force and changed with each chain that takes or loses a key. It lives for one call only, under the lock that every change of a chain's keys takes. So no second copy of that state is kept that could become stale. The call for one tenant makes the map too: one pass over the keys in place of four.
+   - The rules of the single call stay: the order of the steps, what is refused, what is taken from another chain, and that a store fault leaves the chain with its signer alone. A fault of a shared read counts for every chain of that read.
+3. **The name guard.** The last such records of all tenants of a page in one statement. The twin in the platform's records is looked up only for a record that is found, as today.
+4. **Replay shares.** One statement, grouped by tenant.
+5. **Two indexes.**
+   - `checkpoint_deliveries (chain, sink, kind, seq, id)`: 95 MB for 700,000 rows, made in about a second.
+   - `tenant_audit (tenant, tool, seq)` for the rows with `kind = 'admin'` and `decision = 'allow'` only. A chain has few of them beside its other rows, and an append of any other record does not touch it. Making it reads the table once. The two tool names are not in its condition: in a sealed chain the column holds a keyed tag of the tool, and such a chain would be left out.
+6. **The policies.** What is checked, and against what, stays as it is.
+   - An engine that was built from the same bytes is not built again. The outcome depends on the tenant's files, which its digest covers, on the tenant's name, on its `max_policy_bytes`, on the platform guard and on the platform's own config, which does not change while the process runs. When a tenant in force was loaded with all of these the same, the engine step of its load is known to pass. Every other check of the load runs as today, those that look at the clock too. A tenant that was refused is always checked again.
+   - The tenants that are left are checked on all the cores the process may use, and the results taken in name order.
+   - A standby loaded every tenant when it started, so its takeover builds engines only for the tenants whose files changed since, or for all of them when the guard changed. The guard reload hands what it found on to the tenants reload that follows, so a changed guard costs one pass and not two.
+   - The worst case stays: a new guard, or new files for every tenant, that a standby sees for the first time in its takeover. With four cores and 39 ms for each tenant, 2,000 tenants take about 20 seconds then; with 201 policies each it is about 80, which is over the limit. So the engines that a pass built are kept when the pass ran out of time, at most one for each tenant's name, and the next attempt builds only the rest.
+
+**A row that does not verify.** Today a read goes on past rows that do not verify under the chain's keys. The shared read takes the newest row (for stored ceilings, up to 64 rows) of each chain. When that does not settle the chain, that chain alone is read as today. So a plant never changes the answer, only the time. A holder of the runtime password who plants a row for every tenant makes a takeover as slow as it is now. It can stop takeovers more simply already (section 4.14).
+
+**Row-level security.** The shared reads run in the platform scope, read only, as the list of chains and the import facts do today. Each row is put with its chain by its `tenant` (or `chain`) column, and its signature names the chain, so a row of one tenant never counts for another. Tested with two tenants whose rows are swapped.
+
+**Memory.** A page has 256 chains and at most 64 ceilings for each, so a read stays under 16,384 rows.
+
+#### Why a schema step
+
+Only for the indexes. Everything else works on the tables as they are. Without the indexes, a cluster that has run for a year would again wait for each tenant, whatever the code does.
+
+It should have a number of its own and not be part of the step of section 4.14. The two have nothing in common, the rollback check does not depend on that work, and a merged step is never changed again: in one step the later pull request would hold up the earlier. Its `compatible_from` is its own number, as for every step so far.
+
+#### Bounds and what is tested
+
+- **Target:** with the database 1 ms away and a sink that answers in 10 ms, a takeover with 2,000 tenants under 10 seconds, and with 5,000 under 25. Both are to be measured before the pull requests say so.
+- **In CI, by count and not by time.** The statements of a start and of a takeover, and the reads of the sink, are counted with 20 and with 300 tenants. Statements may grow by one page's worth only; the sink is read once for each chain. A clock on a shared machine proves little.
+- **In CI, on a long chain:** the name guard and the newest delivery use their index (`EXPLAIN` on a table with rows).
+- **In CI, once:** a start and a takeover with 2,000 tenants, each with a chain, inside the takeover's limit. An unoptimized build is about three times slower than the numbers above.
+- **By hand:** 5,000 tenants with the delay, and the numbers go in this section.
+- **The policies, by count:** the engines built in a takeover with no changed file are zero, with one changed file one, and with a changed guard one for each tenant.
+- **One rule, two ways:** for made-up sets of tenants (shared keys, keys that move between tenants, imported chains, ceilings, faults), giving the keys one by one and all at once ends in the same trust, the same signers and the same refusals.
+- Mutations, each failing a test: the second look before a rollback is left out; a sink answer is used for another chain; the map of keys is not changed after a key is taken; a row that does not verify settles its chain; a fault of a page counts for none of its chains; a chain past 64 ceilings is not read again; the name guard misses a retire in a long chain; an engine is taken as built although the file, the guard or `max_policy_bytes` changed.
+
+The limit of 60 seconds stays. The supported number of tenants in the operator guide is the one the test runs at: 2,000.
+
+#### Not part of this
+
+- **Background work.** The timer that finds the chains to sign (`chains_checkpoint_if_new`) reads each tenant's newest checkpoint in turn, in one transaction that may last 10 seconds. With the database 1 ms away that is reached at several thousand tenants, and then no tenant's checkpoint is signed by the timer. Read from the code, not measured. The same page read fixes it, so it goes with the second pull request.
+- **Keys in Vault.** They are read 16 at a time and within 20 seconds in all, as today. A tenant whose key is late is held.
+- **SQLite.** A start does the same steps with no network. It gets the facts read once and the map of keys, through the same call. Its name guard reads a long chain in the same way as on Postgres, so it gets the same index.
+
+#### As built: the rollback check and the indexes
+
+The schema step is number 24.
+
+- **Three indexes, not two.** An index that begins with `chain` does not serve the default chain, whose rows have no chain: Postgres takes no order from it under `chain IS NULL`, and reads and sorts all of its rows. So there are two partial indexes, `checkpoint_deliveries_chain_idx` for the tenants' rows and `checkpoint_deliveries_default_idx` for the default chain's. They replace `checkpoint_deliveries_newest_idx`.
+- **The step on a large store.** Measured on Postgres 16 with 10,000,000 rows of `tenant_audit` (13 GB) and 1,000,000 of `checkpoint_deliveries`: 11 seconds with nothing cached on a fast disk, 5 with the tables in memory, 9 without parallel workers. Writes to a table wait from the start of its index to the commit. The index of `tenant_audit` is made first, so the deliveries are locked for the last 2 to 3 seconds only.
+- **One client for each page of 256 chains,** not one for a run. Its connections are used again within the page.
+- **Bounds of the sink.** All tenants together have 30 seconds at a takeover, at a reconnect and when tenants are judged before they get keys, and 300 at a start. Only the wait for the sink counts, not the reads of the database. One chain may take a third of the time that is left when its page is asked for, so one that never answers does not use up the time of the others. A chain that is late is one the sink could not be read for, and ends as such a chain did before: the run fails where a reference is required or a delivery of the chain is recorded, else the database alone is checked. It is logged and counted (`cluster_rollback_late_total`), and never taken as compared with the sink. The others are judged by their answers. The chains the node holds no key of have a sixth of the time, of their own: what the sink holds of them is only logged and counted. The default chain is read first, outside this time, with the time limit of each request as before, and so is the platform chain on a node that holds no key of it. A checkpoint read back may have 64 KiB.
+- **The second look** lists the chains once more, only when a chain that the database did not list has a verified checkpoint in the sink.
+- **What changes while the check runs.** The leader goes on when another node starts. A delivery recorded after the sink was asked is of a checkpoint the answer could not have: the answer is held only to the deliveries recorded before, and the later one to the head of the chain. A tenant whose newest checkpoint does not verify is read once more when its keys have changed since the run took them. With no answer of the sink the second time, the first one stands and the tenant is held.
+- **A checkpoint in the sink that does not verify.** What the database alone records is looked at first, so a delivery above the head of that chain is a rollback and not only a reason to hold it. A run did this for the tenants before; now it is done for the platform chain too, and for a tenant that is judged before its keys go in force.
+- **`judge_tenants`** judges the tenants that are about to get keys in the same pages. A reload that adds many tenants makes the same few statements.
+- **Read alone.** Beside a chain whose newest row does not verify, these are read as before, each on its own: the default chain, a tenant asked for twice, and a chain whose row at the reference does not decode. An error of such a read counts for that chain alone.
+- **No statement is sure to use the admin index yet.** That of today gives the conditions as parameters. The name guard comes with its own pull request. Its statement must name `kind = 'admin'` and `decision = 'allow'` as they stand in the index and not as parameters, or a general plan does not take the index.
+- **Tests:** `crates/attenuo-server/src/rollback/tests.rs` counts the statements and the reads of the sink with 20 and with 300 tenants. `crates/attenuo-audit/tests/postgres/many_chains.rs` compares the shared reads with the single ones, as the superuser and as the runtime role under row-level security, on chains with rows that do not verify, rows swapped between tenants, a damaged row, an imported chain and the platform chain.
+
+#### The pull requests
+
+| Pull request | Scope | Schema | Needs |
+|---|---|---|---|
+| Rollback check | Points 1 and 5 | one step | nothing |
+| Name guard | Point 3 | none | the open change of the tenant names (`tenancy/names.rs`) |
+| Policies | Point 6 | none | nothing; `tenancy/mod.rs`, `tenancy/spec.rs`, `tenancy/guard.rs` |
+| Keys on the chains | Points 2 and 4, the timer, the 2,000-tenant test | none | the import and key checks, and section 4.14 |
+
+Each changes what the security checks read. All must be in before a cluster is said to carry thousands of tenants.
 
 ## 5. Schema numbers and order
 

@@ -2408,12 +2408,13 @@ impl Metrics {
         header_lines(
             out,
             "cluster_in_force_unrecorded",
-            "1 while the leader could not record the digests of what it enforces in force after \
-             a change (Postgres): its report tries again every 5 s, and it is 0 once one is \
-             written. Always 0 on SQLite.",
+            "1 while the digests of what the leader enforces wait to be recorded in force again \
+             after a change (Postgres), because a record failed or a tenant was held during \
+             its keys reload: its report tries every 5 s, and it is 0 once one is written. \
+             Always 0 on SQLite.",
             "gauge",
         );
-        let n = counters.map_or(0, |c| c.in_force_unrecorded.load(Ordering::Relaxed));
+        let n = counters.map_or(0, |c| c.in_force_unrecorded.load(Ordering::Relaxed).min(1));
         let _ = writeln!(out, "{PREFIX}_cluster_in_force_unrecorded {n}");
         header_lines(
             out,
@@ -2463,6 +2464,16 @@ impl Metrics {
         );
         let n = counters.map_or(0, |c| c.rollback_unjudged.load(Ordering::Relaxed));
         let _ = writeln!(out, "{PREFIX}_cluster_rollback_unjudged_total {n}");
+        header_lines(
+            out,
+            "cluster_rollback_late_total",
+            "Chains of tenants and of the platform that the sink did not answer for in the time \
+             a full rollback check has for it (Postgres), counted once per chain and read: they \
+             were not compared with what the sink holds. Always 0 on SQLite.",
+            "counter",
+        );
+        let n = counters.map_or(0, |c| c.rollback_late.load(Ordering::Relaxed));
+        let _ = writeln!(out, "{PREFIX}_cluster_rollback_late_total {n}");
         for (name, help, read) in [
             (
                 "cluster_replication_refused",
