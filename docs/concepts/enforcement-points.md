@@ -35,8 +35,8 @@ There is a discovery document at `/.well-known/authzen-configuration`.
 
 The chain can arrive two ways:
 
-- **With a bearer token.** The chain comes from the verified token. This is the safe way.
-- **Without a bearer.** Off by default: a request with no bearer gets 401. With `[authzen] allow_unsigned_chain = true`, a PEP listed under `[[peps]]` that authenticates (HTTP Basic, `pep_id` and `pep_secret` in the body, or a `private_key_jwt` client assertion) may send the chain in `subject.properties.chain`. The chain carries no signatures, so every hop must match what this server issued for its lease (leases are bound to a digest of the chain at issuance), or the request gets 403 `chain_not_issued`. The chain of a bearer token is held to the same records, and one that does not match is a denied decision with the reason `chain_not_issued`. It then has to pass the lease check like any other chain.
+- **With a bearer token.** The chain comes from the verified token. It is held to what this server issued for its leases, and one that does not match is a denied decision with the reason `chain_not_issued`. This is the safe way.
+- **Without a bearer.** Off by default: a request with no bearer gets 401. With `[authzen] allow_unsigned_chain = true`, a PEP listed under `[[peps]]` that authenticates (HTTP Basic, `pep_id` and `pep_secret` in the body, or a `private_key_jwt` client assertion) may send the chain in `subject.properties.chain`. The chain carries no signatures, so every hop must match what this server issued for its lease (leases are bound to a digest of the chain at issuance), or the request gets 403 `chain_not_issued`. It then has to pass the lease check like any other chain.
 
 The call arguments go in `context.input`. The response includes a decision id.
 

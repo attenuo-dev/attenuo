@@ -629,13 +629,13 @@ pub async fn user_get(
                     .check_all(&chain.leases(), now)
                     .map(|st| {
                         st.active
-                            // Nor does a chain its leases were not issued for speak for one.
-                            && crate::authz::issued_here(&st, &chain)
                             && held
                                 .pipeline
                                 .quarantine()
                                 .lease_refusal(&chain.leases(), now)
                                 .is_none()
+                            // Nor does a chain its leases were not issued for speak for one.
+                            && crate::authz::issued_here(held.id(), &st, &chain)
                     })
             })
             .await?;

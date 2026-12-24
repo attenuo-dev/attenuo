@@ -1276,6 +1276,76 @@ async fn unsigned_authzen_chains_need_a_pep_and_an_issued_chain() {
     assert_eq!(resp.status(), StatusCode::OK);
 }
 
+/// A PEP's chain that this server issued is judged by the state of its leases: with a revoked
+/// one the answer is a decision, `lease_revoked`, on the record, and no 403. A lease store that
+/// cannot be read is a server fault, 500 `server_error`, and says nothing about the chain.
+#[tokio::test]
+async fn an_issued_chain_of_a_pep_with_a_dead_lease_is_a_decision_and_a_store_fault_a_500() {
+    let h = Harness::start_tweaked(false, |cfg| {
+        cfg.authzen.allow_unsigned_chain = true;
+        cfg.peps = vec![attenuo_server::config::PepConfig::with_secret_sha256(
+            "gateway",
+            sha256_hex(PEP_SECRET),
+        )];
+    })
+    .await;
+    let root = h.mint_root("alice", "planner", &["github:*"]).await;
+    let child = h
+        .exchange(&root.token, "coder", &["github:read_file"])
+        .await;
+    let chain = h
+        .state
+        .tenants()
+        .default_tenant()
+        .keys()
+        .verifier
+        .verify(&child.token, time::OffsetDateTime::now_utc())
+        .unwrap()
+        .chain;
+    let read =
+        attenuo_core::ToolCall::new("github", "read_file", json!({"repo": "alice/public-site"}));
+    let mut body = serde_json::to_value(authzen::to_request(&chain, &read)).unwrap();
+    body["pep_id"] = json!("gateway");
+    body["pep_secret"] = json!(PEP_SECRET);
+
+    let resp = h.authzen(None, body.clone()).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.json::<Value>().await.unwrap()["decision"], true);
+
+    // The child's lease alone, then its parent's.
+    for lease in [&child.lease, &root.lease] {
+        let resp = h
+            .admin_post(
+                &format!("/admin/leases/{lease}/revoke"),
+                json!({"reason": "test"}),
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let before = h.audit_entries().await.len();
+        let resp = h.authzen(None, body.clone()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: Value = resp.json().await.unwrap();
+        assert_eq!(v["decision"], false, "{v}");
+        assert_eq!(v["context"]["reason"], "lease_revoked", "{v}");
+        let entries = h.audit_entries().await;
+        assert_eq!(entries.len(), before + 1);
+        let last = &entries.last().unwrap()["record"];
+        assert_eq!(last["reason"], "lease_revoked", "{last}");
+    }
+
+    h.state
+        .unscoped_leases()
+        .with_connection(|c| {
+            Ok(c.execute_batch("ALTER TABLE lease_bindings RENAME TO lease_bindings_away")?)
+        })
+        .unwrap();
+    let resp = h.authzen(None, body).await;
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!(v["error"], "server_error", "{v}");
+    assert!(!v.to_string().contains("chain_not_issued"), "{v}");
+}
+
 /// Action search takes the same unsigned-chain path as evaluation: with `allow_unsigned_chain`,
 /// a `[[peps]]` entry may search for a chain this server issued, and answers come from that
 /// chain's capabilities. A PEP without its credentials, or a chain the server did not issue, is

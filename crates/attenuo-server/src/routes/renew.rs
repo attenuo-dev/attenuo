@@ -263,15 +263,6 @@ fn renew_verified(
     if !status.unknown.is_empty() {
         return Err(own_lease_refused(REASON_LEASE_UNKNOWN));
     }
-    // The second condition of `Pipeline::check_leases`, after the state of the leases as there.
-    if !issued_here(&status, chain) {
-        return Err(Failure::Refused {
-            reason: REASON_CHAIN_NOT_ISSUED,
-            ancestor: false,
-            error: ApiError::bad_request("invalid_grant", CHAIN_NOT_ISSUED_DETAIL)
-                .with_code(REASON_CHAIN_NOT_ISSUED),
-        });
-    }
 
     // Held in memory after an undo that failed (`authz::quarantine`): an ancestor held for
     // any reason refuses as the store would; the token's own lease only when it is held as
@@ -304,6 +295,16 @@ fn renew_verified(
     }
     if let Some((REASON_LEASE_REVOKED, _)) = quarantine.lease_refusal(&[&hop.lease], now) {
         return Err(own_lease_refused(REASON_LEASE_REVOKED));
+    }
+    // The second condition of `Pipeline::check_leases`, after the state of the leases and what
+    // is held, as there.
+    if !issued_here(tenant.id(), &status, chain) {
+        return Err(Failure::Refused {
+            reason: REASON_CHAIN_NOT_ISSUED,
+            ancestor: false,
+            error: ApiError::bad_request("invalid_grant", CHAIN_NOT_ISSUED_DETAIL)
+                .with_code(REASON_CHAIN_NOT_ISSUED),
+        });
     }
 
     // The expiries only: the reason of a revoked lease is not read, so a renewal of one is
@@ -830,6 +831,58 @@ mod tests {
             Some((Ok(()), Err(REASON_LEASE_EXPIRED)))
         );
         assert_eq!(run.live_at(300.5), Ok(()));
+    }
+
+    /// The reason of a refused renewal of `chain` at `t0 + 1 s`, and whether an ancestor refused.
+    fn refusal(run: &Run, chain: &DelegationChain) -> (&'static str, bool) {
+        let tenant = run.state.tenants().default_tenant();
+        match renew_verified(
+            &run.state,
+            tenant,
+            chain,
+            crate::cert_binding::Binding::None,
+            run.at(1.0),
+        ) {
+            Err(Failure::Refused {
+                reason, ancestor, ..
+            }) => (reason, ancestor),
+            Err(Failure::Other(_)) => panic!("a server fault"),
+            Ok(_) => panic!("the renewal went through"),
+        }
+    }
+
+    /// The order of [`crate::authz::Pipeline::check_leases`]: a lease that is held, the token's
+    /// own or an ancestor's, is told before the chain is compared.
+    #[test]
+    fn a_held_lease_is_told_before_the_chain_is_compared() {
+        let run = Run::new("held-own");
+        let q = run.state.tenants().default_tenant().pipeline.quarantine();
+        let mut other = run.chain.clone();
+        other.hops[0].agent = AgentId::new("tester");
+        assert_eq!(refusal(&run, &other), (REASON_CHAIN_NOT_ISSUED, false));
+        q.hold_unrevoked(&run.lease, run.at(3600.0), run.t0);
+        assert_eq!(refusal(&run, &other), (REASON_LEASE_REVOKED, false));
+
+        let run = Run::new("held-parent");
+        let tenant = run.state.tenants().default_tenant();
+        let child = LeaseId::new("held-child");
+        let store = &tenant.stores.leases;
+        store
+            .register(&child, Some(&run.lease), run.at(300.0))
+            .unwrap();
+        let mut chain = run.chain.clone();
+        let mut hop = chain.hops[0].clone();
+        hop.lease = child;
+        hop.agent = AgentId::new("coder");
+        chain.hops.push(hop);
+        let mut other = crate::authz::bind_hops(&**store, chain);
+        other.hops[1].agent = AgentId::new("tester");
+        assert_eq!(refusal(&run, &other), (REASON_CHAIN_NOT_ISSUED, false));
+        tenant
+            .pipeline
+            .quarantine()
+            .hold_unrevoked(&run.lease, run.at(3600.0), run.t0);
+        assert_eq!(refusal(&run, &other), (REASON_LEASE_REVOKED, true));
     }
 
     /// A renewal under a held ancestor is refused as the store would refuse it, and so is a

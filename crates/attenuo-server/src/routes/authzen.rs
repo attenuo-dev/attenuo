@@ -1405,7 +1405,7 @@ fn admit(
         // Whatever the state of its leases, which the pipeline judges: one that is unknown has no
         // binding. A store that cannot be read is a server fault, as in the other routes.
         let status = tenant.stores.leases.check_all(&chain_value.leases(), now)?;
-        if !crate::authz::issued_here(&status, &chain_value) {
+        if !crate::authz::issued_here(tenant.id(), &status, &chain_value) {
             tracing::warn!(pep = ?pep, "AuthZEN body chain was not issued here");
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,

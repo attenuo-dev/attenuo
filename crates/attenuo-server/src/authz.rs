@@ -140,6 +140,9 @@ mod arg_taint_tests;
 /// be made to fail.
 #[cfg(test)]
 mod budget_tests;
+/// The place of the comparison with the issued chain, and its log line.
+#[cfg(test)]
+mod issued_tests;
 #[cfg(test)]
 mod outbound_tests;
 #[cfg(test)]

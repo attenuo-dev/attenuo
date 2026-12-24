@@ -2399,7 +2399,7 @@ impl Pipeline {
             if let Some(refusal) = self.quarantine.lease_refusal(&chain.leases(), now) {
                 return Err(refusal);
             }
-            return if issued_here(&status, chain) {
+            return if issued_here(&self.tenant, &status, chain) {
                 Ok(())
             } else {
                 Err((
@@ -2430,16 +2430,24 @@ impl Pipeline {
     }
 }
 
-/// Whether `chain` is the chain its leases were issued for, by `status`, what the lease store
-/// answered for `chain.leases()`. When it is not, the server's log says which hop differs
-/// first; what the caller is told does not.
-pub(crate) fn issued_here(status: &attenuo_audit::LeaseStatus, chain: &DelegationChain) -> bool {
+/// Whether `chain` is the chain its leases were issued for, by `status`, what the lease store of
+/// `tenant` answered for `chain.leases()`. When it is not, the server's log says which hop
+/// differs first, with the tenant and the run, since not every refusal has a record (an action
+/// search, `GET /approvals/{id}`); what the caller is told does not. The line names no user: the
+/// one in `chain` is what the chain claims.
+pub(crate) fn issued_here(
+    tenant: &TenantId,
+    status: &attenuo_audit::LeaseStatus,
+    chain: &DelegationChain,
+) -> bool {
     let Some(hop) = status.first_hop_not_issued(chain) else {
         return true;
     };
     tracing::warn!(
+        tenant = %tenant,
+        chain_id = ?chain_id_of(chain).unwrap_or_default(),
         hop,
-        lease = ?chain.hops.get(hop).map(|h| &h.lease.0),
+        lease = ?chain.hops.get(hop).map_or("", |h| h.lease.0.as_str()),
         "a chain is not the one this server issued for its leases"
     );
     false

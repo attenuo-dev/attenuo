@@ -523,6 +523,14 @@ async fn a_signed_chain_its_leases_were_not_issued_for_is_refused_on_every_route
             [("token.exchange", REASON), ("lease.renew", REASON)],
             "{what}"
         );
+        // The record of the renewal says that no ancestor lease refused.
+        let last = &chain.hops.last().unwrap().lease;
+        let args = json!({"lease": last, "ancestor": false, "dpop_bound": false});
+        assert_eq!(
+            refused[1].arguments_digest,
+            ToolCall::new("attenuo", "lease.renew", args).arguments_digest(),
+            "{what}"
+        );
 
         // An approval of the run whose lease the chain names is not shown to it.
         let a = h.send(Method::GET, &poll, &token, &[], None).await;
