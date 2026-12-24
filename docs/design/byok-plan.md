@@ -1212,8 +1212,9 @@ PR 1 to PR 7 give encryption at rest with a local key file for a single-tenant d
   | The end of the step is looked at only after the KEK was asked | `a_store_that_was_not_enabled_to_the_end_is_refused` |
   | The end of the step is looked at before the checks that name a key | `a_key_without_a_row_is_refused_where_it_is_met`, `a_source_whose_keys_the_target_cannot_use_is_refused_before_a_write` |
   | A store that encryption was never turned on for is refused | `a_clear_store_stays_clear_beside_an_encryption_section` |
-  | Only the first of the three is held to its data key | `a_source_whose_keys_the_target_cannot_use_is_refused_before_a_write` |
+  | Only the first of the three run-limit keys is held to its data key | `a_source_whose_keys_the_target_cannot_use_is_refused_before_a_write` |
   | The data key of the sealed run-limit keys is not looked at | `a_store_that_was_not_enabled_to_the_end_is_refused`, `a_source_whose_keys_the_target_cannot_use_is_refused_before_a_write` |
+  | A clear run-limit key that is none is taken in a file with rows of the encryption | `a_store_that_was_not_enabled_to_the_end_is_refused` |
   | Sealed run-limit keys are taken in a file without key rows | `a_store_that_was_not_enabled_to_the_end_is_refused` |
   | Run-limit keys that are a mix, or a broken envelope, count as clear | `a_source_whose_keys_the_target_cannot_use_is_refused_before_a_write` |
   | The form of the run-limit keys is not looked at | `a_store_that_was_not_enabled_to_the_end_is_refused` |
