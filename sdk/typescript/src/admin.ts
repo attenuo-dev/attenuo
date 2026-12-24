@@ -117,16 +117,30 @@ export interface LeaseStatus {
  * the call was decided, not that it was forwarded: a call whose leases were revoked after its
  * allow was recorded is stopped, and a later `decision` record (`deny`, the lease reason) names
  * the allow in `record.decision_id` (ADR-0037 section 11).
+ *
+ * An entry can be stored sealed, under a key the customer holds (ADR-0040); no released server
+ * writes one yet. When the server did not open it (`holdsRecord` is false), `record` is only what
+ * the log keeps in the clear: `agents`, `subject`, `server` and `tool` are tags in it, not names,
+ * and a member that is missing is not known, not absent.
  */
 export interface AuditEntry {
   seq: number;
   record: Json;
   raw: Json;
   /**
-   * The request proved possession of the key its token is bound to (DPoP); for an issuance, the
-   * new token is bound.
+   * What `record` is, for an entry that is stored sealed: `opened`, the whole record;
+   * `key_unavailable`, `key_withdrawn` or `not_opened`, only what the log keeps in the clear, and
+   * why. Undefined for an entry that is stored in the clear.
    */
-  dpopBound: boolean;
+  content: string | undefined;
+  /** `record` is the whole record: it is stored in the clear, or the server opened it. */
+  holdsRecord: boolean;
+  /**
+   * The request proved possession of the key its token is bound to (DPoP); for an issuance, the
+   * new token is bound. Undefined when that is not known, because the record is sealed and was not
+   * opened (`holdsRecord`).
+   */
+  dpopBound: boolean | undefined;
   /**
    * What sort of event the record is: `decision`, `tool_result`, `approval_request`,
    * `approval_grant`, `exchange`, `root_token`, `lease_renew`, `lease_revoke`, `admin` or
@@ -483,7 +497,10 @@ export interface StoredCheckpoint {
   [key: string]: unknown;
 }
 
-/** One audit entry with its context (`GET /admin/audit/entries/{seq}` or `/records/{id}`). */
+/**
+ * One audit entry with its context (`GET /admin/audit/entries/{seq}` or `/records/{id}`).
+ * `entry.content` says whether a sealed entry was opened.
+ */
 export interface AuditEntryDetail {
   entry: AuditEntry;
   /** One per lease in the record, root first. */
@@ -492,9 +509,15 @@ export interface AuditEntryDetail {
   coveredByCheckpoint: StoredCheckpoint | undefined;
   /**
    * The seq of the first policy reload after the entry. When set, the policy in force now may
-   * not be the one that decided.
+   * not be the one that decided. Undefined when there was none, and when that is not known
+   * (`policyReloadKnown`).
    */
   policyReloadedAfter: number | undefined;
+  /**
+   * False when the server could not look for a reload, because a key that the search needs cannot
+   * be used now: there may have been one.
+   */
+  policyReloadKnown: boolean;
 }
 
 export interface CheckpointPage {
@@ -511,7 +534,10 @@ export interface ApprovalPage {
   nextCursor: string | undefined;
 }
 
-/** One lease of a `LeaseTree`; `agent`, `issuedAt`, `issuedSeq` come from its issuance record. */
+/**
+ * One lease of a `LeaseTree`; `agent`, `issuedAt`, `issuedSeq` come from its issuance record.
+ * `agent` is also undefined when that record is sealed and was not opened (see `LeaseTree`).
+ */
 export interface LeaseNode {
   leaseId: string;
   parent: string | undefined;
@@ -582,6 +608,16 @@ export interface LeaseUserWindows {
   truncated: boolean;
 }
 
+/**
+ * A lease of a `LeaseTree` whose `agent` is not known although there is one: the audit record
+ * that issued it is sealed and cannot be opened. `unopened` says why: `key_withdrawn` or
+ * `not_opened`.
+ */
+export interface UnopenedAgent {
+  leaseId: string;
+  unopened: string;
+}
+
 /** What a revoke of the lease would reach, changing nothing. */
 export interface LeaseTree {
   /** The chain's first hop (also the `chain_id` of its audit records). */
@@ -598,6 +634,17 @@ export interface LeaseTree {
    * lease was issued before the server kept the user's issuer, or the server is older.
    */
   userWindows: LeaseUserWindows | undefined;
+  /**
+   * A key of the sealed values in the tree cannot be used now: `agent`, `budget` and
+   * `userWindows` may be undefined although there is a value. Ask again later. No released server
+   * seals values yet.
+   */
+  keysUnavailable: boolean;
+  /**
+   * The leases whose `agent` is undefined because the audit record that issued them does not
+   * open, or its key was withdrawn.
+   */
+  agentsUnopened: UnopenedAgent[];
 }
 
 /** The policy set in force. `sha256` and `loadedAt` describe the text the engine loaded. */
@@ -831,14 +878,21 @@ function strOrUndef(v: unknown): string | undefined {
 
 function entriesOf(page: Json): AuditEntry[] {
   const list = Array.isArray(page.entries) ? (page.entries as Json[]) : [];
-  return list.map((e) => ({
-    seq: Number(e.seq),
-    record: { ...((e.record as Json | undefined) ?? {}) },
-    raw: e,
-    dpopBound: (e.record as Json | undefined)?.dpop_bound === true,
-    kind: strOrUndef((e.record as Json | undefined)?.kind),
-    chainId: strOrUndef((e.record as Json | undefined)?.chain_id),
-  }));
+  return list.map((e) => {
+    const record = (e.record as Json | undefined) ?? {};
+    const holdsRecord =
+      e.content !== undefined ? e.content === "opened" : record.sealed === undefined;
+    return {
+      seq: Number(e.seq),
+      record: { ...record },
+      raw: e,
+      content: strOrUndef(e.content),
+      holdsRecord,
+      dpopBound: holdsRecord ? record.dpop_bound === true : undefined,
+      kind: strOrUndef(record.kind),
+      chainId: strOrUndef(record.chain_id),
+    };
+  });
 }
 
 const AUDIT_FILTERS = [
@@ -1028,7 +1082,13 @@ function entryDetailOf(b: Json): AuditEntryDetail {
     })),
     coveredByCheckpoint: opt<StoredCheckpoint>(b.covered_by_checkpoint),
     policyReloadedAfter: opt<number>(b.policy_reloaded_after),
+    // Null says there was no reload. Left out says the server could not look for one.
+    policyReloadKnown: b.policy_reloaded_after !== undefined,
   };
+}
+
+function jsonList(v: unknown): Json[] {
+  return Array.isArray(v) ? (v as Json[]) : [];
 }
 
 function leaseNodeOf(n: Json): LeaseNode {
@@ -1049,10 +1109,9 @@ function leaseNodeOf(n: Json): LeaseNode {
 function budgetOf(v: unknown): LeaseBudget | undefined {
   if (typeof v !== "object" || v === null) return undefined;
   const b = v as Json;
-  const list = (x: unknown): Json[] => (Array.isArray(x) ? (x as Json[]) : []);
   return {
     recorded: b.recorded === true,
-    limits: list(b.limits).map((l) => ({
+    limits: jsonList(b.limits).map((l) => ({
       cap: Number(l.cap),
       server: opt<string>(l.server),
       tool: opt<string>(l.tool),
@@ -1063,7 +1122,7 @@ function budgetOf(v: unknown): LeaseBudget | undefined {
       remaining: opt<number>(l.remaining),
       values: opt<number>(l.values),
     })),
-    usage: list(b.usage).map((u) => ({
+    usage: jsonList(b.usage).map((u) => ({
       tool: String(u.tool),
       calls: Number(u.calls),
       amount: Number(u.amount),
@@ -1578,6 +1637,11 @@ export class AdminClient {
       wouldRevoke: Number(b.would_revoke ?? 0),
       truncated: b.truncated === true,
       userWindows: userWindowsOf(b.user_windows),
+      keysUnavailable: b.keys_unavailable === true,
+      agentsUnopened: jsonList(b.agents_unopened).map((a) => ({
+        leaseId: String(a.lease_id),
+        unopened: String(a.unopened),
+      })),
     };
   }
 
