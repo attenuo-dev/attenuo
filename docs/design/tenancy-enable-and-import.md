@@ -1559,7 +1559,7 @@ There were two ways out: a longer wait after a refusal that trying again cannot 
 
 ### 4.15 A start and a takeover with thousands of tenants (schema step of its own)
 
-**Status: approved on 23 December 2026. The rollback check, the indexes and the check of the policies are built, the rest is not** ("As built" and "The pull requests" below). With section 4.14 the record no longer limits the number of tenants. The time of a takeover does. This section says where the time goes and how the work stops growing with a wait for each tenant. Measured on commit `3d6204df`, an optimized build, Postgres 16.
+**Status: approved on 23 December 2026. The rollback check, the indexes, the name guard and the check of the policies are built, the rest is not** ("As built" and "The pull requests" below). With section 4.14 the record no longer limits the number of tenants. The time of a takeover does. This section says where the time goes and how the work stops growing with a wait for each tenant. Measured on commit `3d6204df`, an optimized build, Postgres 16.
 
 #### What it takes today
 
@@ -1659,7 +1659,7 @@ The limit of 60 seconds stays. The supported number of tenants in the operator g
 - **Keys in Vault.** They are read 16 at a time and within 20 seconds in all, as today. A tenant whose key is late is held.
 - **SQLite.** A start does the same steps with no network. It gets the facts read once and the map of keys, through the same call. Its name guard reads a long chain in the same way as on Postgres, so it gets the same index.
 
-#### As built: the rollback check and the indexes
+#### As built: the rollback check, the indexes and the name guard
 
 The schema step is number 24.
 
@@ -1675,7 +1675,7 @@ The schema step is number 24.
 - **A checkpoint in the sink that does not verify.** What the database alone records is looked at first, so a delivery above the head of that chain is a rollback and not only a reason to hold it. A run did this for the tenants before; now it is done for the platform chain too, and for a tenant that is judged before its keys go in force.
 - **`judge_tenants`** judges the tenants that are about to get keys in the same pages, each under those keys: the sink's checkpoint and the checkpoint and anchor rows of the database (`rollback_view_each_under`). The chain has no key then, or an older one, and would vouch for no row its next keys signed. A run does the same with the keys it took before it asked the sink, so a tenant turned off meanwhile is no rollback. When the run finds a rollback and the chain has other keys by then, its rows are read once more under those, against the same answer of the sink: a prune under a new key is no rollback. The sink is not asked again, since a later checkpoint could be of the history after a loss, and when that read fails the rollback stands. Known limit: a prune anchor over the sink's newest checkpoint counts only under a key among those given. When the key that signed it was dropped, and no later checkpoint reached the sink, the judgement finds a rollback. A keys reload drops such a key only with `allow_drop_audit_key` and `allow_hold_unjudged`. The same comes of a tenant whose keys change, that is pruned through that checkpoint and is turned off or held, all while a run waits for the sink. A reload that adds many tenants makes the same few statements.
 - **Read alone.** Beside a chain whose newest row does not verify, these are read as before, each on its own: the default chain, a tenant asked for twice, and a chain whose row at the reference does not decode. An error of such a read counts for that chain alone.
-- **No statement is sure to use the admin index yet.** That of today gives the conditions as parameters. The name guard comes with its own pull request. Its statement must name `kind = 'admin'` and `decision = 'allow'` as they stand in the index and not as parameters, or a general plan does not take the index.
+- **The name guard uses the admin index.** `AuditChainsIn::chains_newest_admin` answers for many chains the newest allowed administrative records of one tool. The guard asks it for 256 names at a time, once for each of the two kinds of record, so a store that is too busy is asked again for these alone. On Postgres one statement for each page of 256 chains finds the chains that have such a record at all, and only those are read, each under its tenant's scope. On SQLite each chain is one read for each form its tool is stored in. The statements name `kind = 'admin'` and `decision = 'allow'` as they stand in the index and not as parameters, or a general plan on Postgres does not take it. On SQLite the statement names the index too, since without statistics of the table SQLite takes the primary key. A record that does not read refuses the pass: the chains of its page are then read one after another, and the message names the first that fails and says why. A store that is gone, too busy or led by another node fails for every chain, so there none is read again and no tenant is named. A column that the database cannot give back in its type looks the same.
 - **Tests:** `crates/attenuo-server/src/rollback/tests.rs` counts the statements and the reads of the sink with 20 and with 300 tenants. `crates/attenuo-audit/tests/postgres/many_chains.rs` compares the shared reads with the single ones, as the superuser and as the runtime role under row-level security, on chains with rows that do not verify, rows swapped between tenants, a damaged row, an imported chain and the platform chain.
 
 #### As built: the policies
@@ -1719,7 +1719,7 @@ So where nothing changed, a tenant costs 0.05 to 0.3 ms. The worst case stays as
 | Pull request | Scope | Schema | Needs |
 |---|---|---|---|
 | Rollback check | Points 1 and 5 | one step | nothing |
-| Name guard | Point 3 | none | the open change of the tenant names (`tenancy/names.rs`) |
+| Name guard (built) | Point 3 | none | the open change of the tenant names (`tenancy/names.rs`) |
 | Policies (built) | Point 6 | none | nothing |
 | Keys on the chains | Points 2 and 4, the timer, the 2,000-tenant test | none | the import and key checks, and section 4.14 |
 
