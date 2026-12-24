@@ -284,8 +284,13 @@ impl ActorTrustRegistry {
         self.entries.iter().map(|e| e.jwks.bound_to()).collect()
     }
 
-    /// Validate the entries and build their key caches.
+    /// Validate the entries and build their key caches. Logs each entry.
     pub fn from_config(entries: &[ActorTrustConfig]) -> anyhow::Result<Self> {
+        Self::load(entries, false)
+    }
+
+    /// [`from_config`](Self::from_config), which logs nothing when `quiet`.
+    pub(crate) fn load(entries: &[ActorTrustConfig], quiet: bool) -> anyhow::Result<Self> {
         // One client for every entry without `ca_pem_path`; an entry with one gets its own
         // (`build_entry`), so its extra roots are trusted for its fetches and no other.
         let client = crate::idp::jwks::fetch_client(FETCH_TIMEOUT, &[])?;
@@ -297,7 +302,9 @@ impl ActorTrustRegistry {
             }) {
                 anyhow::bail!("[[actor_trust]] `{}` is listed twice", entry.label);
             }
-            tracing::info!(trust = %entry.label, algs = ?cfg.allowed_algs, "trusted actor token issuer");
+            if !quiet {
+                tracing::info!(trust = %entry.label, algs = ?cfg.allowed_algs, "trusted actor token issuer");
+            }
             out.push(entry);
         }
         Ok(Self {
