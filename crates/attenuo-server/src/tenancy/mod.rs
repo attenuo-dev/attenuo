@@ -107,6 +107,10 @@ pub struct Tenancy {
     /// [`key_reload::KEY_READS_TOTAL`].
     #[cfg(test)]
     pub(crate) key_reads_total: std::sync::Mutex<Option<std::time::Duration>>,
+    /// Tests: run with the tenant's name in a tenant's keys reload that found its tenant still
+    /// on, right before it names its new keys in the digests in force.
+    #[cfg(test)]
+    pub(crate) before_keys_named: std::sync::Mutex<Option<TestHook>>,
     /// Tests: run with the tenant's name right before a tenant's keys reload appends a record
     /// (its `allow` or a `deny`) to the tenant's chain.
     #[cfg(test)]
@@ -242,6 +246,8 @@ impl Tenancy {
             key_reads_total: std::sync::Mutex::new(None),
             #[cfg(test)]
             before_tenant_record: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            before_keys_named: std::sync::Mutex::new(None),
             #[cfg(test)]
             before_policy_load: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -611,6 +617,7 @@ pub(crate) fn hold_tenants(state: &crate::state::AppState, held: BTreeMap<Tenant
             state.leadership.hold_memory(|c| {
                 state.tenants().replace_keyring(c, Arc::new(next));
             });
+            crate::cluster_status::note_held(state);
         }
         // Every held tenant's chain, with keys taken just now or none before: a chain that
         // still holds a signer or a trust its tenant's keys no longer back is cleared too, so
@@ -653,6 +660,7 @@ pub(crate) fn hold_refused(
     if !held.is_empty() {
         s.leadership
             .hold_memory(|c| s.tenants().replace_keyring(c, Arc::new(next)));
+        crate::cluster_status::note_held(s);
     }
     for name in &held {
         crate::state::close_chain(s, name);
@@ -669,6 +677,7 @@ pub(crate) fn hold_one(s: &crate::state::AppState, name: &str, why: keys::KeyLoa
     next.insert(name.to_owned(), Arc::new(held));
     s.leadership
         .hold_memory(|c| s.tenants().replace_keyring(c, Arc::new(next)));
+    crate::cluster_status::note_held(s);
     crate::state::close_chain(s, name);
 }
 
