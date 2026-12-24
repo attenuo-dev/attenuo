@@ -70,6 +70,13 @@ impl ChainTx for MemoryChain {
         Ok(self.checkpoints.last_key_value().map_or(0, |(s, _)| *s))
     }
 
+    fn first_signed_seq(&mut self) -> Result<u64, AuditError> {
+        let own = self.form.as_ref().map(ChainRef::meta);
+        Ok(own
+            .filter(|m| m.is_imported())
+            .map_or(0, |m| m.v2_from_seq()))
+    }
+
     fn insert_entry(&mut self, entry: &AuditEntry, record_json: &str) -> Result<(), AuditError> {
         if self.entries.contains_key(&entry.seq)
             || self
