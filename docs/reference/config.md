@@ -51,10 +51,10 @@ The names reserved for the server's own audit records are refused at start: `att
 | `default_ttl_seconds` | `900` | Token lifetime when the exchange does not ask for one. Must be positive. A token never outlives its parent, the credential or actor token it was minted from, or, when it is bound to a TLS client certificate, that certificate's `notAfter`. |
 | `max_ttl_seconds` | `default_ttl_seconds` | The longest lifetime a root token (hop 0) can have, whatever the request asks for. A longer request is cut down to it, not refused, and `expires_in` in the answer gives the lifetime granted. It applies to every first mint: an ID token or an ID-JAG at `POST /token`, a Workload Authorization Grant (whose `max_token_ttl_seconds` and `default_ttl_seconds` also apply: the lowest wins) and `POST /admin/root-token`. Unset, it is `default_ttl_seconds`, so a request for more gets the default. A value below `default_ttl_seconds` is refused at start. An exchanged token never outlives its parent, so no token of a chain lives longer than this. |
 | `lease_interval_seconds` | `300` | How long a lease lives after issuance or renewal. Must be positive. |
-| `private_key_pem_path` | ephemeral key | Ed25519 PKCS#8 key. Created with mode 0600 on first start if missing. Not with `[issuer.vault]`. |
+| `private_key_pem_path` | ephemeral key | Ed25519 PKCS#8 key. Created with mode 0600 on first start if missing. Not with `[issuer.vault]` or `[issuer.gcp_kms]`. |
 | `previous_key_paths` | none | Retired keys (PEM) that stay trusted for verification and in the JWKS. They never sign. |
 
-`POST /admin/keys/reload` (`attenuo admin key reload`) re-reads these two keys (or `[issuer.vault]`) from the config file and the key files they name, and swaps in the new signing key and verifying keys without a restart. The other keys of `[issuer]` take a restart. A reload is stricter than startup: it never generates a key, so `private_key_pem_path` must be set and the file must exist, and each key may be listed once. It refuses to drop the current signing key, or a key that signed the audit log, unless asked. See [Keys reload](http-api.md#keys-reload) and [Key rotation](../guides/deploying.md#key-rotation).
+`POST /admin/keys/reload` (`attenuo admin key reload`) re-reads these two keys (or `[issuer.vault]` or `[issuer.gcp_kms]`) from the config file and the key files they name, and swaps in the new signing key and verifying keys without a restart. The other keys of `[issuer]` take a restart. A reload is stricter than startup: it never generates a key, so `private_key_pem_path` must be set and the file must exist, and each key may be listed once. It refuses to drop the current signing key, or a key that signed the audit log, unless asked. See [Keys reload](http-api.md#keys-reload) and [Key rotation](../guides/deploying.md#key-rotation).
 
 ### `[issuer.vault]`
 
@@ -96,6 +96,45 @@ key_version = 1
 expected_kids = ["<kid of version 1>"]
 token_path = "/vault/secrets/token"
 ca_pem_path = "/etc/attenuo/vault-ca.pem"
+```
+
+### `[issuer.gcp_kms]`
+
+The signing key is an Ed25519 key of Google Cloud KMS, so the private key never exists on attenuo's host ([ADR-0041](../decisions/0041-cloud-kms-and-hsm-signers.md)). Google signs every token, originating-user signature, approval token, audit checkpoint and prune anchor, and every signature is checked against the public key of the pinned version before it is used. **Google keeps Ed25519 keys in software, not in a hardware security module.** Tokens and the JWKS are the same as with a key file. Set it in place of `private_key_pem_path` and `[issuer.vault]`: more than one refuses to start. It is refused with `[tenancy] enabled = true`. It has been tested with a fake of Google's API only, never with Google. See [Holding the signing key in Google Cloud KMS](../guides/deploying.md#holding-the-signing-key-in-google-cloud-kms).
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `key` | required | The key: `projects/<project>/locations/<location>/keyRings/<ring>/cryptoKeys/<key>`, without a version. Name the project as Google does in its answers (its id, not its number), or the answers are refused as being about another key. The key's algorithm must be `EC_SIGN_ED25519`. |
+| `key_version` | required | The number of the version that signs. There is no `"latest"`. |
+| `verify_versions` | none | Other versions of the key whose signatures are trusted: older ones, and the next one before it signs. They are in the JWKS and never sign. At most 16. Google gives the public key of an *enabled* version only, so for one that is disabled or destroyed use `[issuer] previous_key_paths`; with a version here that cannot be read, the start and the reload are refused. |
+| `expected_kids` | required | The `kid` of `key_version` and of every one of `verify_versions` (22 characters each). A version whose `kid` is not listed refuses the start and the reload. A listed `kid` that none of them has is a warning. With `expected_kids = []` the start is refused and the message names the `kid`s Google answered with, so that you can check them and copy them here. |
+| `token_signing` | required | `"direct"`: Google signs every token. `"delegated"` (Google certifies short-lived keys that sign the tokens) is refused: it comes in a later version. There is no default, so that one can be added without changing what your file means. |
+| `max_signatures_per_second` | required | The most signatures this server asks Google for in a second, at least 5, retries included. It works as [`[issuer.vault] max_signatures_per_second`](#issuervault) does: a fifth of it, at least 2 a second, is kept for the audit log, and a token that finds only that left is refused at once (`503` `signer_unavailable`). Google's quota is the project's, shared by everything in it: divide what you want to give attenuo by the number of replicas. |
+| `credentials` | required | `"metadata"`: the access token of the service account the workload runs as, from the metadata server of a Compute Engine host, a GKE pod or a Cloud Run instance, at the address `169.254.169.254`. It is kept in memory and renewed before it expires. Service account key files are not supported. |
+| `protection_level` | unset | The protection level the versions must have, as Google names it: `"SOFTWARE"`, `"HSM"`, `"EXTERNAL"`, `"EXTERNAL_VPC"` or `"HSM_SINGLE_TENANT"`. Unset, the level is logged and accepted. For Ed25519 Google has `"SOFTWARE"` only, so any other value refuses to start. |
+| `endpoint` | `https://cloudkms.googleapis.com` | The API's address: `https://` and a host under `googleapis.com`, such as a regional endpoint, with no path. The access token is sent there, so anything else is refused, but for a loopback address written as an address (for tests). Redirects are never followed. |
+| `timeout_ms` | `1000` | How long one request for a signature or a public key may take, connection included. |
+| `max_attempts` | `2` | How many times one signature is asked for, 1 to 5, when Google cannot be reached, times out or answers `5xx`, or when a checksum shows that its answer was damaged on its way, or the answer says that Google did not check the request's. Other refusals are not retried, `429` included, and neither is a signature that does not verify. `timeout_ms` x `max_attempts` plus the pauses may be at most 2500 ms, or the server refuses to start. |
+
+None of these keys can be set from the environment, also when the file has the section: which key signs, and where the access token is sent, are set in the file. A keys reload reads the section again.
+
+The service account needs two permissions on the key, `cloudkms.cryptoKeyVersions.useToSign` and `cloudkms.cryptoKeyVersions.viewPublicKey`, and nothing else. attenuo does not list versions.
+
+At start the server gets an access token, reads the public key of each version the section names, checks its name, algorithm, form and checksum, holds it to `expected_kids`, signs a fixed self-test message twice, checks both signatures and that they are equal, and refuses to start if any of that fails. If two signatures of one message differ, the start fails: the secret behind the DPoP nonces and the subject digests is made from a signature. RFC 8032 says that Ed25519 signatures do not differ. Google's documentation does not say it, and nobody has tried.
+
+When Google answers `401` the server gets one new access token and asks once more. What a failed signature means for requests and for the audit log is the same as [with Vault](#issuervault), the 2 s windows of the two classes of signatures included. When Google refuses a message for its size, the request is refused with `signer_message_too_large` and no other signature is held up for it. Google names no limit for Ed25519, so attenuo takes HTTP `413`, and an `INVALID_ARGUMENT` for a message longer than every one signed since the start or the last keys reload, as such a refusal. (A request damaged on its way, which TLS all but rules out, may be answered with `INVALID_ARGUMENT` too, and is not asked for again.) `/readyz` shows `checks.signer`, `checks.signer_audit`, `checks.signer_token` and `checks.signer_credentials` without changing `ready`.
+
+```toml
+[issuer]
+issuer = "https://attenuo.example.com"
+
+[issuer.gcp_kms]
+key = "projects/<project>/locations/<location>/keyRings/<ring>/cryptoKeys/<key>"
+key_version = 1
+expected_kids = ["<kid of version 1>"]
+token_signing = "direct"
+max_signatures_per_second = 100
+credentials = "metadata"
 ```
 
 ## `[policy]`

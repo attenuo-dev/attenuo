@@ -113,6 +113,7 @@ The CHANGELOG's Unreleased section is the full record. The list below has one li
 - Rust API: each variant of `attenuo_audit::tenant_import::TenantImportReport` holds a second value, an `ImportedRows`: a `match` that names the marker needs one more binding, such as `Imported(marker, _)`. `TenantImport` has a new public field, `platform_kids`: build it with `TenantImport::new`, or set the field (`None` compares nothing). Config files, policies and the HTTP API need no change for this.
 - Rust API: `attenuo_audit::EnableReport::Already` holds a `Box<attenuo_audit::TenancyState>`: call `as_str()` on it where you used the name it held before (`pending` or `enabled`). Config files, policies and the HTTP API need no change for this.
 - Rust API: `attenuo_server::AppState::from_config_on_postgres_with_chain_keys`, a function for tests, is gone. Call `AppState::from_config_on_postgres`. Config files, policies and the HTTP API need no change for this.
+- Rust API: set `gcp_kms` to `None` where `attenuo_server::config::IssuerSection` or `attenuo_server::issuer_keys::KeyPaths` is built with a struct literal, or keep `..Default::default()` for the first. Config files need no change for this.
 - Rust API: set `scim` to `None` where you build `attenuo_server::config::AdminUiSection` with a struct literal. Add an arm for `AccountUnknown`, `AccountInactive` and `SignInAgain` to a `match` on `attenuo_server::console_oidc::SessionStoreError`, and pass `None` as the new `external_id` of `Sessions::step_up`.
 
 ## Upgrading from 0.5.0 to 0.6.0

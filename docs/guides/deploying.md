@@ -601,7 +601,101 @@ Either way, a bad row means someone or something wrote to the database file: kee
 
 Whoever controls the attenuo host, or holds its Vault token, can still ask Vault to sign anything while the token works: tokens for any user, approval tokens, checkpoints over a rewritten log. What changes is that this stops when you revoke the token or its policy, and that every such signature is in Vault's audit log. The Vault token, and the DPoP nonce and subject digest secrets, are still on the host. Whoever can rotate, replace, import or restore the Transit key in Vault can make Vault answer with a key of their choosing; with `expected_kids` that key is not trusted until someone pins its `kid`, so check a new `kid` from a session you trust before you pin it, and give write access to `transit/keys/attenuo-issuer` to as few people as you can. Vault also becomes part of what must be up for attenuo to issue tokens.
 
-Only Vault Transit with an Ed25519 key is supported in this release. Vault login methods other than a token, cloud KMS services, PKCS#11 and ES256 are not; see the follow-ups in [ADR-0035](../decisions/0035-external-signer.md#not-done-here-follow-ups).
+Of Vault, only the Transit engine with an Ed25519 key is supported. Vault login methods other than a token are not; see the follow-ups in [ADR-0035](../decisions/0035-external-signer.md#not-done-here-follow-ups).
+
+## Holding the signing key in Google Cloud KMS
+
+With `[issuer.gcp_kms]` the issuer key is an Ed25519 key in Google Cloud KMS, and attenuo asks Google for every signature: each token, the originating-user block, each approval token, each audit checkpoint and each prune anchor ([ADR-0041](../decisions/0041-cloud-kms-and-hsm-signers.md), [config](../reference/config.md#issuergcp_kms)). The private key never reaches the attenuo host. Tokens and checkpoints look as they do with a key file, so SDKs, verifiers and `attenuo audit verify` need no change.
+
+Before you choose it:
+
+- **The key is in Google's software keystore, not in a hardware security module.** Google has the protection level `SOFTWARE` only for Ed25519. If you need an HSM at Google, this section is not it: that takes keys of another algorithm (ES256), which attenuo does not have yet.
+- **Google marks the algorithm `EC_SIGN_ED25519` as not recommended** in its [list of algorithms](https://docs.cloud.google.com/kms/docs/algorithms) (page of 17 December 2026), along with P-256 and others. The reason it gives is that they are not safe against a future quantum computer. That is true of every signature attenuo makes, with any key source.
+- **Google signs every token** (`token_signing = "direct"`), so each token costs one or two round trips to Google, counts against the project's quota and is billed.
+- **It has never been run against Google.** The tests use a fake written from Google's API reference. `scripts/live-gcp-kms-smoke.sh` checks it against a key of your own; nobody has run that script either. Run it before you rely on this.
+- It is for a server without `[tenancy]`.
+
+### Set up the key
+
+The `gcloud` commands follow Google's documentation and have not been run by this project. Run them with your own account, not with the server's.
+
+1. Turn on the Cloud KMS API in the project, and make a key ring and a key. The first version is made with it:
+
+   ```sh
+   gcloud services enable cloudkms.googleapis.com
+   gcloud kms keyrings create attenuo --location europe-west3
+   gcloud kms keys create issuer --keyring attenuo --location europe-west3 \
+     --purpose asymmetric-signing --default-algorithm ec-sign-ed25519 --protection-level software
+   ```
+
+2. Give the server's service account two permissions, on this key only. A role of your own has just these:
+
+   ```sh
+   gcloud iam roles create attenuoSigner --project "$PROJECT" --title "attenuo signer" \
+     --permissions cloudkms.cryptoKeyVersions.useToSign,cloudkms.cryptoKeyVersions.viewPublicKey
+   gcloud kms keys add-iam-policy-binding issuer --keyring attenuo --location europe-west3 \
+     --member "serviceAccount:$SERVICE_ACCOUNT" --role "projects/$PROJECT/roles/attenuoSigner"
+   ```
+
+   Google's own roles `roles/cloudkms.signer` and `roles/cloudkms.publicKeyViewer` together do as well. Do not grant a role on the project or the key ring, where it covers other keys too, and give nobody who runs the server the right to change the key.
+3. Run the server as that service account: attach it to the Compute Engine host or the Cloud Run service, or use Workload Identity Federation in GKE. On Compute Engine the host's access scopes must include `https://www.googleapis.com/auth/cloudkms` or `https://www.googleapis.com/auth/cloud-platform`. There is no key file to copy: attenuo gets a short-lived access token from the metadata server at `169.254.169.254`. The server must be able to reach that address over HTTP and `cloudkms.googleapis.com` over HTTPS.
+4. Find the `kid` of version 1, from a session you trust (your own login, not the attenuo host):
+
+   ```sh
+   gcloud kms keys versions get-public-key 1 --key issuer --keyring attenuo \
+     --location europe-west3 --output-file issuer-1.pub
+   openssl pkey -pubin -in issuer-1.pub -outform DER \
+     | openssl dgst -sha256 -binary | head -c 16 | base64 | tr '+/' '-_' | tr -d '='
+   ```
+
+   Keep `issuer-1.pub`: you need it when the version is retired. You can also start the server once with `expected_kids = []`; it refuses and names the `kid`s Google answered with. Compare them with yours before you trust them.
+5. Configure the server, and remove `private_key_pem_path`:
+
+   ```toml
+   [issuer.gcp_kms]
+   key = "projects/<project>/locations/europe-west3/keyRings/attenuo/cryptoKeys/issuer"
+   key_version = 1
+   expected_kids = ["<kid of version 1>"]
+   token_signing = "direct"
+   max_signatures_per_second = 100
+   credentials = "metadata"
+   ```
+
+6. Start the server. It reads the key, holds it to the pin, and signs a self-test message twice. Anything wrong stops it with a message that says what. A `403` from Google can mean a missing permission or a key that does not exist: Google does not say which.
+
+To move from a key file, follow [Moving from a key file](#moving-from-a-key-file) with this section in place of `[issuer.vault]` and `issuer-1.pub` as the new key's public file. You can go back the same way, with `issuer-1.pub` in `previous_key_paths`.
+
+In a new GKE pod the metadata server may need some seconds before it answers. attenuo tries three times, within half a second when it is refused at once and within about 7 seconds when nothing answers, and then does not start, so the pod is restarted once or twice. That is harmless.
+
+### Rotating a Google Cloud KMS key
+
+With two nodes on Postgres, "every replica" is each server process, the standby too. A standby cannot reload its keys: put the new config file on it and restart it, before you go on to the next step.
+
+1. Make a new version: `gcloud kms keys versions create --key issuer --keyring attenuo --location europe-west3`. Nothing changes in attenuo: it uses the versions its config names.
+2. Compute the new version's `kid` as in step 4 above, and keep its public file. Add the version to `verify_versions` and its `kid` to `expected_kids`, and run `attenuo admin key reload` on every replica. The new version is published and does not sign yet.
+3. Wait for every JWKS cache (the cache time of your verifiers).
+4. Set `key_version` to the new version, put the old one in `verify_versions`, and reload every replica. Tokens of both versions verify.
+5. To retire the old version, **first** put its public file in `[issuer] previous_key_paths`, take the version out of `verify_versions` and its `kid` out of `expected_kids`, and reload every replica. **Only then**, when no node's config names the version any more, disable it at Google, and later destroy it. Keep the file in `previous_key_paths` for as long as the audit log holds a checkpoint or anchor the version signed.
+
+The order of step 5 matters. Google gives the public key of an enabled version only. With a disabled version still in `verify_versions`, the next start is refused, and so is the next reload. After it was destroyed, Google does not give its public key any more at all, and the file is the only copy.
+
+### Quota, cost and Google's log
+
+- **Quota.** By Google's [quota page](https://docs.cloud.google.com/kms/quotas) (21 December 2026) a project may use 6,000,000 tokens a minute for software keys, and a signature takes 100 of them: 60,000 signatures a minute, or 1,000 a second, for everything in the project that uses such keys. Short bursts can be refused below that. Set `max_signatures_per_second` so that all replicas together stay well under what you want to give attenuo. A root token takes two signatures and an exchange one. When Google refuses with `429`, `signer_requests_total{result="throttled"}` counts it, and the signature is not asked for again.
+- **Cost.** By [Google's prices](https://cloud.google.com/kms/pricing) (a copy of 26 October 2026) a software key version costs 0.06 US dollars a month and 10,000 signatures 0.03. Look at the page before you plan with that.
+- **Log.** Google does not log signatures unless you turn it on: `AsymmetricSign` and `GetPublicKey` are in the *Data Access* audit logs (type `DATA_READ`), which are off by default. Turn them on for Cloud KMS if you want a list of signatures that is not on the attenuo host. With them you can compare the number of signatures with the tokens and checkpoints attenuo made. They can be many, and Google bills for storing them.
+
+### When Google is down
+
+What fails and what goes on is the same as [when Vault is down](#when-vault-is-down). In short, new tokens are refused with `503` `signer_unavailable`, tokens already issued keep working, leases can be revoked, and tool calls stop once the audit log reaches its bound of unsigned entries.
+
+Watch `signer_requests_total{result}` and alert on anything but `ok` and `message_too_large`. The latter counts tokens that Google refused for their size, which their callers can make smaller. But when it rises while `tokens_issued_total` does not, Google's limit is below what your ordinary tokens need, and you cannot use this backend: alert on that. (`ok` rises all the same: the first of a root token's two signatures is over a shorter message.) `/readyz` does not show it. `denied` means that Google refuses the server: a permission was taken away, or the version was disabled. `/readyz` shows `checks.signer`, `checks.signer_audit` and `checks.signer_token` as with Vault, and `checks.signer_credentials` for the access token. `expiring` there is normal for a few minutes of each token's life: the metadata server hands out the same token until shortly before its end. `failing` means that the token has expired and the metadata server gives no other.
+
+### What Google Cloud KMS does not protect
+
+Whoever controls the attenuo host can ask Google to sign anything for as long as the service account may: tokens for any user, approval tokens, checkpoints over a rewritten log. An access token taken from the host works from anywhere until it expires, usually within an hour. To stop it, take the role away from the service account or disable the key version; expect some minutes until a changed role is in force everywhere. So give the service account no other rights, and use it for attenuo only.
+
+Whoever may administer the key can make new versions, but not have them trusted: a version's `kid` must be in `expected_kids`. They can stop attenuo, by disabling or destroying the version. Google itself is trusted with the key.
 
 ## SQLite file: placement and backup
 

@@ -1715,12 +1715,16 @@ pub(crate) fn max_ttl(config: &Config) -> anyhow::Result<Duration> {
 }
 
 /// Read the issuer key, or generate it (and write it if a path is configured), or connect to
-/// the external signer that holds it (`[issuer.vault]`, ADR-0035) and check that it signs.
+/// the external signer that holds it (`[issuer.vault]`, ADR-0035, or `[issuer.gcp_kms]`,
+/// ADR-0041) and check that it signs.
 fn load_issuer(config: &Config, metrics: &Arc<Metrics>) -> anyhow::Result<Issuer> {
     let ic = issuer_config(config)?;
     check_key_source(&config.issuer)?;
-    let mut issuer = match (&config.issuer.vault, &config.issuer.private_key_pem_path) {
-        (Some(vault), _) => external_issuer(ic, vault, metrics)?,
+    let tenancy = config.tenancy.as_ref().is_some_and(|t| t.enabled);
+    crate::external_signer::gcp_kms::check_tenancy(&config.issuer, tenancy)?;
+    let external = crate::external_signer::ExternalKey::of(&config.issuer);
+    let mut issuer = match (external, &config.issuer.private_key_pem_path) {
+        (Some(key), _) => key.issuer(ic, metrics)?,
         (None, Some(path)) if path.exists() => {
             let pem = std::fs::read_to_string(path)
                 .with_context(|| format!("reading issuer key {}", path.display()))?;
@@ -1761,8 +1765,9 @@ fn load_issuer(config: &Config, metrics: &Arc<Metrics>) -> anyhow::Result<Issuer
 ///
 /// # Errors
 ///
-/// When both `private_key_pem_path` and `[issuer.vault]` are set.
+/// When more than one of `private_key_pem_path`, `[issuer.vault]` and `[issuer.gcp_kms]` is set.
 pub(crate) fn check_key_source(issuer: &crate::config::IssuerSection) -> anyhow::Result<()> {
+    crate::external_signer::gcp_kms::check_only_source(issuer)?;
     if issuer.vault.is_some() && issuer.private_key_pem_path.is_some() {
         anyhow::bail!(
             "[issuer] sets both private_key_pem_path and [issuer.vault]: the signing key is either in a file or held by Vault. To move from the file to Vault, remove private_key_pem_path and list the file in previous_key_paths so that tokens it signed keep verifying"
@@ -1782,41 +1787,54 @@ pub(crate) fn external_issuer(
     vault: &crate::config::VaultSignerSection,
     metrics: &Arc<Metrics>,
 ) -> anyhow::Result<Issuer> {
-    let signer = Arc::new(crate::external_signer::vault::connect(
+    let signer = crate::external_signer::vault::connect(
         vault,
         &|var| std::env::var_os(var),
         Some(Arc::clone(metrics)),
-    )?);
-    let mut issuer = Issuer::with_external_signer(ic, signer.clone()).with_context(|| {
-        format!(
-            "[issuer.vault]: the public key of {} version {}",
-            signer.label(),
-            signer.signing_version().version
-        )
-    })?;
+    )?;
+    let named = |label: &str, version: &u64| format!("{label} version {version}");
+    issuer_of_signer(ic, signer, "[issuer.vault]", "Vault", named)
+}
+
+/// The issuer whose key `signer` holds: trust the key's other versions, and run the self-test.
+/// `at` is the config section, `holder` who has the key, and `named` a version of the key from
+/// its label and the version, for the messages.
+///
+/// # Errors
+///
+/// When a public key is refused, and when the self-test fails.
+pub(crate) fn issuer_of_signer<B: crate::external_signer::Backend>(
+    ic: IssuerConfig,
+    signer: crate::external_signer::Signer<B>,
+    at: &str,
+    holder: &str,
+    named: impl Fn(&str, &B::Version) -> String,
+) -> anyhow::Result<Issuer> {
+    let signer = Arc::new(signer);
+    let signing = &signer.signing_version().version;
+    let mut issuer = Issuer::with_external_signer(ic, signer.clone())
+        .with_context(|| format!("{at}: the public key of {}", named(signer.label(), signing)))?;
     for v in signer.other_versions() {
         issuer
             .trust_previous_public_key(v.public_key)
             .with_context(|| {
                 format!(
-                    "[issuer.vault]: the public key of {} version {}",
-                    signer.label(),
-                    v.version
+                    "{at}: the public key of {}",
+                    named(signer.label(), &v.version)
                 )
             })?;
     }
     issuer.self_test().with_context(|| {
         format!(
-            "[issuer.vault]: the self-test signature of {} version {} failed",
-            signer.label(),
-            signer.signing_version().version
+            "{at}: the self-test signature of {} failed",
+            named(signer.label(), signing)
         )
     })?;
     tracing::info!(
         key = %signer.label(),
-        version = signer.signing_version().version,
-        other_versions = ?signer.other_versions().iter().map(|v| v.version).collect::<Vec<_>>(),
-        "the issuer key is held by Vault; the self-test signature verified"
+        version = signing,
+        other_versions = ?signer.other_versions().iter().map(|v| &v.version).collect::<Vec<_>>(),
+        "the issuer key is held by {holder}; the self-test signature verified"
     );
     Ok(issuer)
 }
@@ -1826,17 +1844,33 @@ pub(crate) fn external_issuer(
 /// would then report them as signed by an unknown key. The keys come from Vault and
 /// `expected_kids`, so a version trimmed in Vault, or left out of `expected_kids`, would drop
 /// one without anyone asking; a keys reload refuses the same (`keys_reload_drops_audit_key`).
+/// With Google Cloud KMS they come from the versions the config names, so there it is a version
+/// left out of `verify_versions`.
 /// A key file is not checked here, as before external signers.
 fn check_external_audit_kids(keys: &IssuerKeys, audit: &dyn AuditLog) -> anyhow::Result<()> {
-    if keys.issuer.signer_backend().is_none() {
+    let Some(backend) = keys.issuer.signer_backend() else {
         return Ok(());
-    }
+    };
     let trusted = keys.kids();
     let missing: Vec<String> = audit
         .signing_kids()?
         .into_iter()
         .filter(|k| !trusted.contains(k))
         .collect();
+    if !missing.is_empty() && backend == crate::external_signer::gcp_kms::BACKEND {
+        anyhow::bail!(
+            "[issuer.gcp_kms]: the audit log holds checkpoints or anchors signed by kid {}, \
+             which is not among the verifying keys (key_version, verify_versions and \
+             previous_key_paths), so `audit verify` would fail. Name the version in \
+             verify_versions and its kid in expected_kids, or put the key's public file in \
+             previous_key_paths",
+            missing
+                .iter()
+                .map(|k| format!("`{k}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
     if !missing.is_empty() {
         anyhow::bail!(
             "[issuer.vault]: the audit log holds checkpoints or anchors signed by kid {}, which \
