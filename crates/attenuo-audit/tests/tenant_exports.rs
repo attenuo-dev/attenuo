@@ -504,7 +504,7 @@ const CASES: &[Case] = &[
     Case { name: "tenant is default", replace: &[(r#""tenant":"acme""#, r#""tenant":"default""#)], chain: None, ..TENANT },
     Case { name: "tenant is no tenant name", replace: &[(r#""tenant":"acme""#, r#""tenant":"Acme""#)], ..TENANT },
     Case { name: "tenant is a reserved name", replace: &[(r#""tenant":"acme""#, r#""tenant":"attenuo-x""#)], ..TENANT },
-    Case { name: "an unknown format", replace: &[(V3, "attenuo-audit-export-v4")], ..TENANT },
+    Case { name: "an unknown format", replace: &[(V3, "attenuo-audit-export-v5")], ..TENANT },
     Case { name: "a v2 header with a chain", replace: &[(V3, V2)], ..TENANT },
     Case { name: "a v3 header without a chain", replace: &[(MEMBER, "")], ..TENANT },
     Case { name: "no header", drop: &[1], ..TENANT },

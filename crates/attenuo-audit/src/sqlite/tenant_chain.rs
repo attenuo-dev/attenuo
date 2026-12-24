@@ -1641,6 +1641,21 @@ impl AuditChainsIn for SqliteAudit {
         self.inner.sealing.open(&tenant_chain(tenant)?, entry)
     }
 
+    fn chain_holds_sealed(
+        &self,
+        tenant: &TenantId,
+        from: u64,
+        through: u64,
+    ) -> Result<bool, AuditError> {
+        let chain = tenant_chain(tenant)?;
+        chain_engine::holds_sealed(through, |through| {
+            let conn = self.read_conn()?;
+            let mut tx = TenantTx::new(&conn, &chain)
+                .ok_or_else(|| AuditError::ChainNotServed("not a tenant chain".into()))?;
+            chain_engine::look_for_sealed(&mut tx, from, through)
+        })
+    }
+
     /// Through `tenant_audit_record_id_idx (tenant, record id)`.
     fn chain_entry_by_record_id(
         &self,
