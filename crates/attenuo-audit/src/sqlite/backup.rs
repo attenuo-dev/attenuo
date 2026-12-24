@@ -563,7 +563,7 @@ fn checkpoint_problems(conn: &Connection) -> Result<Vec<String>, BackupError> {
 
 /// Whether `e` says that a stored value does not read as its column's type, rather than that
 /// the file could not be read.
-fn wrong_type(e: &rusqlite::Error) -> bool {
+pub(super) fn wrong_type(e: &rusqlite::Error) -> bool {
     use rusqlite::Error::{
         FromSqlConversionFailure, IntegralValueOutOfRange, InvalidColumnType, Utf8Error,
     };

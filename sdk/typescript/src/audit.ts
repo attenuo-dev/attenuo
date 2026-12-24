@@ -38,8 +38,10 @@
  * ciphertext. Its hash, its link, its clear header and the checkpoints over it are checked
  * without the key, and `sealedEntries` counts such entries. What is sealed in them is not
  * checked. After a sealed entry only the few clear records that say nothing of a call may
- * follow; any other clear entry there fails the chain walk. So does the second entry with the
- * record id of a sealed one: a sealed record is in a log once. `verifyExports` looks for that in
+ * follow; any other clear entry there fails the chain walk. The same holds after the record that
+ * the log's encryption was turned on, and after the record of a key taken into use, which come
+ * before the first sealed entry. So does the second entry with the record id of a sealed one: a
+ * sealed record is in a log once. `verifyExports` looks for that in
  * all its files together, since a server cannot see that an entry is the copy of one it has pruned.
  *
  * A file that fails verification gives a report with `ok: false`; a file that cannot be read as
@@ -60,7 +62,13 @@ import {
   type FractionMarks,
   type JsonValue,
 } from "./jcs.js";
-import { ENTRY_HASH_SEALED_VERSION, envelopeProblem, isSealed, mayFollowSealed } from "./sealed.js";
+import {
+  endsClearRecords,
+  ENTRY_HASH_SEALED_VERSION,
+  envelopeProblem,
+  isSealed,
+  mayFollowSealed,
+} from "./sealed.js";
 import { b64urlStrict } from "./token.js";
 
 export { ENTRY_HASH_SEALED_VERSION };
@@ -466,8 +474,9 @@ export async function verifyExport(
  * only), then each file and the next must link: both hold entries, the seqs are contiguous, the
  * later file's first `prev_hash` is the earlier file's last entry hash, the earlier file has a
  * checkpoint at its last seq naming that hash, and an anchor in the later file's header, if
- * present, names the earlier file's end, and no entry is in the clear after a sealed entry of an
- * earlier file, but the few records that may be. Over all the files, the record id of a sealed
+ * present, names the earlier file's end, and no entry is in the clear after `encryption.enable`,
+ * the record of a key taken into use or a sealed entry of an earlier file, but the few records
+ * that may be. Over all the files, the record id of a sealed
  * entry is on no other entry; the first entry of each file that repeats one is reported.
  * `fromGenesis` and `fromAnchor` say where the set starts: neither is set when the first file
  * starts at a later seq without an anchor, so entries before it are not covered. The options apply
@@ -556,12 +565,12 @@ async function linkProblems(parsed: Parsed[]): Promise<LinkProblem[]> {
           bName,
       );
     }
-    sealed ||= a.entries.some((e) => isSealed(e.record));
+    for (const e of a.entries) sealed ||= await endsClear(e);
     if (sealed) {
       for (const e of b.entries) {
         if (await mayFollow(e)) continue;
         fail(
-          "an earlier file holds a sealed entry, and the later file's entry at seq " +
+          "the log is encrypted from an earlier file on, and the later file's entry at seq " +
             `${e.seq} is in the clear`,
         );
         break;
@@ -742,6 +751,7 @@ async function verifyParsed(
   let lastOk: number | undefined;
   let firstBad: number | undefined;
   let sealedCount = 0;
+  let clearEnded = false;
   const sealedIds = new SealedIds([entries]);
   let expectedSeq = startAnchor === undefined ? 1 : startAnchor.through_seq + 1;
   let expectedPrev = startAnchor === undefined ? genesisHash : startAnchor.through_hash;
@@ -756,7 +766,7 @@ async function verifyParsed(
       e.prev_hash === expectedPrev &&
       namesItsChain(chain, e) &&
       (await hashMatches(e)) &&
-      (sealedCount === 0 || (await mayFollow(e))) &&
+      (!clearEnded || (await mayFollow(e))) &&
       !sealedIds.otherSpelling(e) &&
       !sealedIds.repeats(e);
     if (!good) {
@@ -766,6 +776,7 @@ async function verifyParsed(
     lastOk = e.seq;
     okCount++;
     if (isSealed(e.record)) sealedCount++;
+    clearEnded ||= await endsClear(e);
     if (wanted.has(e.seq)) okHashes.set(e.seq, e.entry_hash);
     expectedSeq = e.seq + 1;
     expectedPrev = e.entry_hash;
@@ -1315,10 +1326,13 @@ async function checkAnchors(
   };
 }
 
-/** Whether `e` may stand after a sealed entry: it is sealed too, or one of the clear records. */
+/** Whether `e` may stand in a sealed log: it is sealed, or one of the clear records that may. */
 async function mayFollow(e: Entry): Promise<boolean> {
   return isSealed(e.record) || (await mayFollowSealed(e.record, sha256Hex, uintAt));
 }
+
+/** Whether the log is sealed from `e` on. */
+const endsClear = (e: Entry): Promise<boolean> => endsClearRecords(e.record, sha256Hex, uintAt);
 
 async function hashMatches(e: Entry): Promise<boolean> {
   try {

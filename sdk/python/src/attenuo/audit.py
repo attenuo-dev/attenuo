@@ -66,7 +66,9 @@ An entry may be sealed: its ``record`` is an envelope that holds what the record
 ciphertext. Its hash, its link, its clear header and the checkpoints over it are checked without
 the key, and ``sealed_entries`` counts such entries. What is sealed in them is not checked. After
 a sealed entry only the few clear records that say nothing of a call may follow; any other clear
-entry there fails the chain walk. So does the second entry with the record id of a sealed one: a
+entry there fails the chain walk. The same holds after the record that the log's encryption was
+turned on, and after the record of a key taken into use, which come before the first sealed entry.
+So does the second entry with the record id of a sealed one: a
 sealed record is in a log once. ``verify_exports`` looks for that in all its files together, since
 a server cannot see that an entry is the copy of one it has pruned.
 
@@ -97,6 +99,7 @@ import rfc8785
 from ._sealed import (
     ENTRY_HASH_SEALED_VERSION,
     b64url_decode,
+    ends_clear_records,
     envelope_problem,
     is_sealed,
     may_follow_sealed,
@@ -481,8 +484,8 @@ def verify_exports(
     link: both hold entries, the seqs are contiguous, the later file's first ``prev_hash`` is
     the earlier file's last entry hash, the earlier file has a checkpoint at its last seq naming
     that hash, and an anchor in the later file's header, if present, names the earlier file's
-    end, and no entry is in the clear after a sealed entry of an earlier file, but the few
-    records that may be. Over all the files, the record id of a sealed entry is on no other
+    end, and no entry is in the clear after ``encryption.enable``, the record of a key taken
+    into use or a sealed entry of an earlier file, but the few records that may be. Over all the files, the record id of a sealed entry is on no other
     entry; the first entry of each file that repeats one is reported. ``from_genesis`` and
     ``from_anchor`` say where the set starts: neither is set when the first file starts at a
     later seq without an anchor, so entries before it are not covered.
@@ -557,11 +560,11 @@ def _link(
                 f"the files are of different chains or forms: the earlier names {a_name}, the "
                 f"later {b_name}"
             )
-        sealed = sealed or any(is_sealed(e["record"]) for e in a_entries)
+        sealed = sealed or any(ends_clear_records(e["record"]) for e in a_entries)
         clear = next((e for e in b_entries if not _may_follow(e)), None) if sealed else None
         if clear is not None:
             fail(
-                "an earlier file holds a sealed entry, and the later file's entry at seq "
+                "the log is encrypted from an earlier file on, and the later file's entry at seq "
                 f"{clear['seq']} is in the clear"
             )
         if not a_entries or not b_entries:
@@ -728,6 +731,7 @@ def _verify_parsed(
     last_ok: int | None = None
     first_bad: int | None = None
     sealed = 0
+    clear_ended = False
     sealed_ids = _SealedIds(entries)
     expected_seq, expected_prev = 1, genesis_hash
     if start_anchor is not None:
@@ -743,7 +747,7 @@ def _verify_parsed(
             and e["prev_hash"] == expected_prev
             and _names_its_chain(chain, e)
             and _hash_matches(e)
-            and (sealed == 0 or _may_follow(e))
+            and (not clear_ended or _may_follow(e))
             and not sealed_ids.other_spelling(e)
             and not sealed_ids.repeats(e)
         )
@@ -753,6 +757,7 @@ def _verify_parsed(
         last_ok = e["seq"]
         ok_count += 1
         sealed += is_sealed(e["record"])
+        clear_ended = clear_ended or ends_clear_records(e["record"])
         if e["seq"] in wanted:
             ok_hashes[e["seq"]] = e["entry_hash"]
         expected_seq, expected_prev = e["seq"] + 1, e["entry_hash"]
@@ -1540,8 +1545,8 @@ def _imported_by_own_key(chain: _Chain, keys: _Keys, seq: int, kid: str) -> str 
 
 
 def _may_follow(e: dict[str, Any]) -> bool:
-    """Whether ``e`` may stand after a sealed entry: it is sealed too, or one of the clear
-    records that may."""
+    """Whether ``e`` may stand in a sealed log: it is sealed, or one of the clear records that
+    may."""
     return is_sealed(e["record"]) or may_follow_sealed(e["record"])
 
 
