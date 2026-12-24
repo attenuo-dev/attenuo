@@ -312,6 +312,67 @@ fn the_first_start_finishes_turning_tenancy_on() {
     assert_eq!(f.written().3, 1);
 }
 
+/// A store the first start finished is a whole one to the commands that read it offline: a
+/// backup of it is consistent and it compacts, with the platform chain walked in both.
+#[test]
+fn an_enabled_store_is_backed_up_and_compacted() {
+    let (f, _) = Fixture::new().pending();
+    drop(f.start().unwrap());
+    let copy = attenuo_audit::backup(&f.db(), &f.root.join("copy.sqlite")).unwrap();
+    assert!(copy.consistent(), "{copy:?}");
+    let chains = |s: &attenuo_audit::CompactState| -> Vec<(String, bool)> {
+        s.tenant_chains
+            .iter()
+            .map(|c| (c.tenant.clone(), c.chain.ok))
+            .collect()
+    };
+    let platform = [("platform".to_owned(), true)];
+    assert_eq!(chains(&copy.state), platform);
+    let options = attenuo_audit::CompactOptions::default();
+    let report = attenuo_audit::compact(&f.db(), options).unwrap();
+    assert_eq!(chains(&report.before), platform);
+    assert_eq!(
+        Some(&report.before.tenant_chains),
+        report.after.as_ref().map(|a| &a.tenant_chains)
+    );
+    // And a start goes on from it.
+    drop(f.start().unwrap());
+}
+
+/// The checkpoint timer signs the platform chain's head when it moved, with the platform's
+/// key, and leaves it when it did not.
+#[test]
+fn the_checkpoint_timer_signs_the_platform_chain() {
+    let (f, _) = Fixture::new().pending();
+    let state = f.start().unwrap();
+    let platform = TenantId::platform();
+    let log = state.unscoped_audit();
+    let newest = || {
+        let of_chain = log.chain_checkpoints_before(&platform, u64::MAX, 1);
+        of_chain.unwrap().into_iter().next().map(|c| (c.seq, c.kid))
+    };
+    let tick = || {
+        let (default, chains) = crate::checkpoint_tick(&state);
+        default.unwrap();
+        chains.unwrap()
+    };
+    tick();
+    let head = log.chain_head(&platform).unwrap().unwrap();
+    let kid = log.chain_signer_kid(&platform).unwrap();
+    assert_eq!(newest(), Some((head.seq, kid.clone())));
+    // A second record of the platform, as a later step of an operator leaves one.
+    let mut record = head.record;
+    record.id = uuid::Uuid::new_v4();
+    let opts = attenuo_audit::ChainOptions {
+        slack: false,
+        synced: false,
+    };
+    let next = log.chain_append(&platform, record, opts).unwrap();
+    assert_eq!(tick(), 1, "the platform chain alone moved");
+    assert_eq!(newest(), Some((next.seq, kid)));
+    assert_eq!(tick(), 0);
+}
+
 /// A stop between the steps (made by a test hook, as a crash would stop it): the start
 /// refuses, and the next start finishes with the key the first made and each record once.
 #[test]
@@ -510,6 +571,16 @@ fn a_vault_platform_key_is_pinned_and_never_made() {
     );
     let e = source(None).vault_section(&platform).unwrap_err();
     assert!(e.to_string().contains("[tenancy.vault.platform]"), "{e}");
+    // A reconnect runs on the lease's thread: it reads key files again, and asks Vault nothing.
+    #[cfg(feature = "postgres")]
+    {
+        use crate::rollback::When;
+        let files = KeySource::Directory("/tenant-keys".into());
+        assert!(may_read_again(&files, When::Reconnect).is_ok());
+        assert!(may_read_again(&source(None), When::Takeover).is_ok());
+        let e = may_read_again(&source(None), When::Reconnect).unwrap_err();
+        assert!(e.to_string().contains("[tenancy.vault.platform]"), "{e}");
+    }
     let f = Fixture::new();
     let metrics = crate::metrics::Metrics::new();
     let e = make_key(&source(None), &f.config, &metrics).unwrap_err();
@@ -910,8 +981,8 @@ fn tenancy_on_needs_the_store_rules_on_too() {
         format!("{e:#}").contains("tenancy rules run with tenancy off"),
         "{e:#}"
     );
-    // The tests' older seam: no store rules at all.
-    assert!(crate::state::same_tenancy_predicate(None).is_ok());
+    // Nor over a store whose rules did not run.
+    assert!(crate::state::same_tenancy_predicate(None).is_err());
 }
 
 /// A tenant `gamma` brought into the store of `f` as `attenuo tenant import` leaves it, with
@@ -3692,12 +3763,12 @@ fn a_config_fault_leaves_a_pending_store_as_it_was() {
     type Fault = fn(&mut Config, &std::path::Path);
     let faults: [(&str, &str, Fault); 6] = [
         (
-            "an upstream credential of the user's own",
-            "[[idps]] user_key_claim is not available yet with tenants",
+            "a user key claim that no token carries",
+            "[[idps]] `https://idp.test`: user_key_claim = \"oid\" needs \"oid\"",
             |c, _| {
                 c.idps.push(
                     serde_json::from_value(serde_json::json!({
-                        "issuer": "https://idp.test", "user_key_claim": "sub"
+                        "issuer": "https://idp.test", "user_key_claim": "oid"
                     }))
                     .unwrap(),
                 );

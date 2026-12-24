@@ -13,6 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub use attenuo_core::OutputLabel;
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::MAX_SCHEMA_NESTING;
+
 /// Cedar type of a tool argument or user attribute: used for schema generation and policy
 /// validation, and checked against the call's value before Cedar runs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +38,10 @@ pub enum ArgType {
     Set(Box<ArgType>),
 }
 
+/// The most `set<..>` inside each other in the type of a user attribute: the attribute is in three
+/// records of the schema, and all levels together are at most [`MAX_SCHEMA_NESTING`].
+pub(crate) const MAX_SETS: usize = MAX_SCHEMA_NESTING - 3;
+
 impl std::str::FromStr for ArgType {
     type Err = String;
 
@@ -43,6 +49,11 @@ impl std::str::FromStr for ArgType {
     /// ignored), the notation used by `[policy] user_attributes` in the server config, which
     /// then refuses `decimal` ([`parse_user_attributes`]).
     fn from_str(s: &str) -> Result<Self, String> {
+        if s.matches('<').count() > MAX_SETS {
+            return Err(format!(
+                "a type has more than {MAX_SETS} levels of set<...>"
+            ));
+        }
         let t = s.trim().to_ascii_lowercase();
         match t.as_str() {
             "string" => Ok(ArgType::String),

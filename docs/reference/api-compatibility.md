@@ -61,7 +61,7 @@ These constructions carry a version, and a verifier refuses any other value:
 | Key bundle | `format: attenuo-key-bundle-v1`: a tenant's wrapped encryption keys (`GET /admin/encryption/keys`); its reader refuses an unknown member, and `null` where a member has no value and is left out, so a new member means a new version. No released server has keys to put in it | `crates/attenuo-audit/src/key_bundle.rs` (`KEY_BUNDLE_FORMAT`) |
 | Shipped checkpoint | `format: attenuo-shipped-checkpoint-v1` | `crates/attenuo-audit/src/shipped.rs` |
 | Certificate of a delegated token key | domain string `attenuo-delegation-v1`; no server makes one yet | `crates/attenuo-token/src/delegation.rs` (`DELEGATION_CONTEXT`) |
-| Token type | `typ: attenuo+jwt`, `typ: attenuo-approval+jwt`, `typ: attenuo-user+jwt` (the statement for a [token broker](config.md#tokenbrokers); no server signs one yet) | `crates/attenuo-token` |
+| Token type | `typ: attenuo+jwt`, `typ: attenuo-approval+jwt`, `typ: attenuo-user+jwt` (the statement for a [token broker](config.md#tokenbrokers)) | `crates/attenuo-token` |
 | AuthZEN routes | `/access/v1/evaluation(s)`, `/access/v1/search/action` | prefix from AuthZEN 1.0 |
 
 ## Not versioned yet

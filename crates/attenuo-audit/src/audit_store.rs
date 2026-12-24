@@ -331,10 +331,12 @@ pub trait AuditLog: AuditSink {
     ///
     /// [`AuditError::Sealing`] for a sealed entry: of kind
     /// [`Unavailable`](crate::SealingFault::Unavailable) when its keys cannot be had now, of
-    /// kind [`Withdrawn`](crate::SealingFault::Withdrawn) when the tenant's key was refused, of
-    /// kind [`Refused`](crate::SealingFault::Refused) when the log has no keys for the chain or
-    /// the entry does not open under them. A store fault or [`AuditError::Corrupt`], when a key's
-    /// row, or its record in the chain, is read.
+    /// kind [`Withdrawn`](crate::SealingFault::Withdrawn) when the tenant's key was withdrawn, of
+    /// kind [`KeyRefused`](crate::SealingFault::KeyRefused) when the key service refuses the one
+    /// key of this entry, whose row may be damaged, and of kind
+    /// [`Refused`](crate::SealingFault::Refused) when the log has no keys for the chain or the
+    /// entry does not open under them. Only the first can pass by itself. A store fault or
+    /// [`AuditError::Corrupt`], when a key's row, or its record in the chain, is read.
     fn open_entry(&self, entry: &AuditEntry) -> Result<DecisionRecord, AuditError>;
 
     /// Whether an entry with `from <= seq <= through` is sealed ([`AuditEntry::is_sealed`]). It

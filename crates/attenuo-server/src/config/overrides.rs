@@ -20,10 +20,13 @@
 //!   review sees it, or not at all.
 //! - `[server.tls]` keys are refused, also when the file has the section: the certificate, the
 //!   key and whether clients are asked for certificates are set in the file, where a review
-//!   sees them; `[admin_ui.tls]` and `[admin_ui.oidc]` keys too. So are `[server.forwarded_client_cert]` keys: turning on trust in forwarded
+//!   sees them; `[admin_ui.tls]`, `[admin_ui.oidc]` and `[admin_ui.scim]` keys too. So are `[server.forwarded_client_cert]` keys: turning on trust in forwarded
 //!   certificate headers is always in the reviewed file.
 //! - `[tenancy]` keys are refused, also when the file has the section: which tenants exist,
 //!   where their keys are and which hosts their URLs may reach are set in the file, where a
+//!   review sees them.
+//! - `[issuer.gcp_kms]` keys are refused, also when the file has the section: which key signs,
+//!   which keys are trusted and where the access token is sent are set in the file, where a
 //!   review sees them.
 //! - `[encryption]` keys are refused, also when the file has the section: where the key that
 //!   wraps the stored data's keys is, and how long its keys are used, are set in the file.
@@ -206,6 +209,17 @@ fn resolve(schema: &Json, variable: &str) -> Result<Target, String> {
                 .into(),
         );
     }
+    if segments.len() >= 2
+        && segments[0].eq_ignore_ascii_case("issuer")
+        && segments[1].eq_ignore_ascii_case("gcp_kms")
+    {
+        return Err(
+            "[issuer.gcp_kms] keys cannot be set from the environment: which key signs, which \
+             keys are trusted and where the access token is sent are set in the config file, \
+             where a review sees them"
+                .into(),
+        );
+    }
     if segments[0].eq_ignore_ascii_case("tenancy") {
         return Err(
             "[tenancy] keys cannot be set from the environment: whether tenancy is on, where \
@@ -240,6 +254,17 @@ fn resolve(schema: &Json, variable: &str) -> Result<Target, String> {
             "[admin_ui.oidc] keys cannot be set from the environment: the provider, the \
              client, its secret file and the role mappings are set in the config file, where \
              a review sees them"
+                .into(),
+        );
+    }
+    if segments.len() >= 2
+        && segments[0].eq_ignore_ascii_case("admin_ui")
+        && segments[1].eq_ignore_ascii_case("scim")
+    {
+        return Err(
+            "[admin_ui.scim] keys cannot be set from the environment: the listener, the \
+             tokens and the rule for accounts are set in the config file, where a review sees \
+             them"
                 .into(),
         );
     }
@@ -928,6 +953,27 @@ mod tests {
     }
 
     #[test]
+    fn keys_of_google_cloud_kms_are_refused_even_when_the_file_has_the_section() {
+        const KMS: &str =
+            "[issuer.gcp_kms]\nkey = \"projects/p/locations/global/keyRings/r/cryptoKeys/k\"\n\
+            key_version = 1\nexpected_kids = []\ntoken_signing = \"direct\"\n\
+            max_signatures_per_second = 50\ncredentials = \"metadata\"\n";
+        for (toml, var) in [
+            (KMS, "ATTENUO__ISSUER__GCP_KMS__KEY"),
+            (KMS, "attenuo__issuer__gcp_kms__endpoint"),
+            ("", "ATTENUO__ISSUER__GCP_KMS__KEY_VERSION"),
+        ] {
+            let e = load(toml, &[(var, "2")]).unwrap_err().to_string();
+            assert!(
+                e.contains("[issuer.gcp_kms] keys cannot be set from the environment"),
+                "{e}"
+            );
+        }
+        let (cfg, applied) = load(KMS, &[]).unwrap();
+        assert!(cfg.issuer.gcp_kms.is_some() && applied.is_empty());
+    }
+
+    #[test]
     fn server_tls_keys_are_refused_even_when_the_file_has_the_section() {
         const TLS: &str = "[server.tls]\ncert_pem_path = \"a.crt\"\nkey_pem_path = \"a.key\"\n";
         for (file, var, value) in [
@@ -979,6 +1025,25 @@ mod tests {
             assert!(
                 e.contains(&format!(
                     "{var}: [admin_ui.oidc] keys cannot be set from the environment"
+                )),
+                "{e}"
+            );
+            assert!(!e.contains("/tmp/b.pem"), "{e}");
+        }
+        // `[admin_ui.scim]` the same, its `tls` table included.
+        const SCIM: &str = "[admin_ui.scim]\nlisten = \"127.0.0.1:9104\"\nname = \"idp\"\n\
+                            join_claim = \"sub\"\nunknown_accounts = \"refuse\"\n";
+        for (file, var) in [
+            (SCIM, "ATTENUO__ADMIN_UI__SCIM__UNKNOWN_ACCOUNTS"),
+            (SCIM, "attenuo__admin_ui__scim__join_claim"),
+            (SCIM, "ATTENUO__ADMIN_UI__SCIM__TLS_PROXY"),
+            (SCIM, "ATTENUO__ADMIN_UI__SCIM__TLS__CERT_PEM_PATH"),
+            ("", "ATTENUO__ADMIN_UI__SCIM__LISTEN"),
+        ] {
+            let e = refused(file, &[(var, "/tmp/b.pem")]);
+            assert!(
+                e.contains(&format!(
+                    "{var}: [admin_ui.scim] keys cannot be set from the environment"
                 )),
                 "{e}"
             );

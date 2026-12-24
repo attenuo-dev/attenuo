@@ -452,6 +452,9 @@ pub struct Metrics {
     /// Requests for a user's own token (ADR-0046), set once at start
     /// ([`Metrics::user_tokens`]).
     user_tokens: OnceLock<Arc<UserTokenCounters>>,
+    /// The same for each tenant other than the default that has such an upstream, by its name
+    /// ([`Metrics::tenant_user_tokens`]).
+    tenant_user_tokens: Mutex<BTreeMap<String, Arc<TenantUserTokenCounters>>>,
     /// Upstream responses dropped because they answer no awaited request, by
     /// [`DroppedResponsesOn::ALL`] index.
     responses_dropped: [AtomicU64; DroppedResponsesOn::ALL.len()],
@@ -494,8 +497,8 @@ pub struct Metrics {
     spiffe_bundle_fetches: [AtomicU64; 3],
     /// The bundle sources of the lists, read at a render for the age and unusable gauges.
     spiffe_bundle_sources: crate::client_spiffe::StatusList,
-    /// An external signer (`[issuer.vault]`, ADR-0035): signatures asked for, by result (`ok`
-    /// then [`attenuo_token::SignerErrorKind::ALL`]), and the time each took, retries
+    /// An external signer (`[issuer.vault]`, `[issuer.gcp_kms]`): signatures asked for, by result
+    /// (`ok` then [`attenuo_token::SignerErrorKind::ALL`]), and the time each took, retries
     /// included.
     signer_requests: [AtomicU64; 1 + attenuo_token::SignerErrorKind::ALL.len()],
     signer_duration: Histogram,
@@ -522,6 +525,9 @@ pub struct Metrics {
     /// What `/readyz` last showed for the signer (0 nothing, 1 ok, 2 failing), so that it
     /// logs a change and not every probe.
     signer_shown: std::sync::atomic::AtomicU8,
+    /// The access tokens of the external signers in use, for `/readyz`: one, or two while a keys
+    /// reload puts another in its place. A signer that is dropped takes its own along.
+    signer_credentials: Mutex<Vec<std::sync::Weak<crate::cloud::gcp::token::TokenProvider>>>,
 }
 
 /// The `kind` labels of `undo_failed_total`: what the undo that failed was for
@@ -628,6 +634,7 @@ impl Default for Metrics {
             upstream_credential_echoes: AtomicU64::default(),
             upstream_messages_withheld: AtomicU64::default(),
             user_tokens: OnceLock::new(),
+            tenant_user_tokens: Mutex::new(BTreeMap::new()),
             responses_dropped: Default::default(),
             upstream_requests_refused: Default::default(),
             malformed_messages: AtomicU64::default(),
@@ -656,6 +663,7 @@ impl Default for Metrics {
             console_tenant_share_refusals: AtomicU64::new(0),
             signer_last: Default::default(),
             signer_shown: std::sync::atomic::AtomicU8::new(0),
+            signer_credentials: Mutex::default(),
         }
     }
 }
@@ -1150,7 +1158,8 @@ impl Metrics {
     }
 
     /// Count one signature of `class` asked of the external signer, and its time: `None` when
-    /// it gave a signature that verified, else why not.
+    /// it gave a signature that verified, else why not. A message refused for its size says
+    /// nothing of how the signer does, so it leaves [`Metrics::signer_failing`] as it was.
     pub fn signer_request(
         &self,
         class: attenuo_token::SignatureClass,
@@ -1165,8 +1174,10 @@ impl Metrics {
         });
         self.signer_requests[i].fetch_add(1, Ordering::Relaxed);
         self.signer_duration.observe(d);
-        self.signer_last[class_index(class)]
-            .store(if failed.is_some() { 2 } else { 1 }, Ordering::Relaxed);
+        if failed != Some(attenuo_token::SignerErrorKind::MessageTooLarge) {
+            self.signer_last[class_index(class)]
+                .store(if failed.is_some() { 2 } else { 1 }, Ordering::Relaxed);
+        }
     }
 
     /// Count one operator action (a lease revocation or keys reload,
@@ -1226,6 +1237,36 @@ impl Metrics {
             1 => Some(false),
             _ => Some(true),
         }
+    }
+
+    /// Show the state of `tokens` in `/readyz` for as long as its signer lives.
+    pub(crate) fn watch_signer_credentials(
+        &self,
+        tokens: &Arc<crate::cloud::gcp::token::TokenProvider>,
+    ) {
+        let mut watched = self
+            .signer_credentials
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        watched.retain(|t| t.strong_count() > 0);
+        watched.push(Arc::downgrade(tokens));
+    }
+
+    /// The state of the access token the external signer signs in with, `None` when no signer
+    /// has one. With two (while a keys reload runs), the worse one.
+    pub(crate) fn signer_credentials(&self) -> Option<crate::cloud::refresh::CredentialStatus> {
+        use crate::cloud::refresh::CredentialStatus as S;
+        self.signer_credentials
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .map(|tokens| tokens.status())
+            .max_by_key(|status| match status {
+                S::Ok => 0,
+                S::Expiring => 1,
+                S::Failing => 2,
+            })
     }
 
     /// Read the leadership counters of this node at every render.
@@ -1741,9 +1782,11 @@ impl Metrics {
             header_lines(
                 out,
                 "audit_export_unopened_records_total",
-                "Sealed audit records an [[audit.export]] sink delivered as their envelope, by \
-                 why they could not be opened, since the server started. Written from the first \
-                 such record on.",
+                "Sealed audit records an [[audit.export]] sink delivered unopened, by why they \
+                 could not be opened, since the server started. key_withdrawn: the key was \
+                 withdrawn or destroyed. not_opened: the record does not open under its keys, or \
+                 the key service refuses its key alone, such as one that is damaged in the \
+                 store: look into it. Written from the first such record on.",
                 "counter",
             );
             out.push_str(&samples);
@@ -2226,9 +2269,9 @@ impl Metrics {
         header_lines(
             &mut out,
             "signer_requests_total",
-            "Signatures asked of the external signer that holds the issuer key ([issuer.vault]), \
-             by result: ok, unavailable, timeout, denied, throttled, bad_response, \
-             bad_signature. Always zero with a key file.",
+            "Signatures asked of the external signer that holds the issuer key ([issuer.vault], \
+             [issuer.gcp_kms]), by result: ok, unavailable, timeout, denied, throttled, \
+             bad_response, bad_signature, message_too_large. Always zero with a key file.",
             "counter",
         );
         let results = std::iter::once("ok").chain(
@@ -2237,10 +2280,6 @@ impl Metrics {
                 .map(|k| k.label()),
         );
         for (result, c) in results.zip(&self.signer_requests) {
-            // Refused before the signer is asked, so it is never a result.
-            if result == attenuo_token::SignerErrorKind::MessageTooLarge.label() {
-                continue;
-            }
             let _ = writeln!(
                 out,
                 "{PREFIX}_signer_requests_total{{result=\"{result}\"}} {}",
@@ -2263,9 +2302,10 @@ impl Metrics {
         header_lines(
             &mut out,
             "signer_rate_limited_total",
-            "Signatures the external signer's limit ([issuer.vault] max_signatures_per_second) \
-             held back, by class: token (refused at once) and audit (no slot came before the \
-             signature's deadline, or too late for the answer). Always zero without the limit.",
+            "Signatures the external signer's limit ([issuer.vault] or [issuer.gcp_kms] \
+             max_signatures_per_second) held back, by class: token (refused at once) and audit \
+             (no slot came before the signature's deadline, or too late for the answer). Always \
+             zero without the limit.",
             "counter",
         );
         for class in attenuo_token::SignatureClass::ALL {
@@ -2969,8 +3009,46 @@ impl UserTokenCounters {
 
 impl CountOutcomes for UserTokenCounters {
     fn count(&self, upstream: &str, outcome: Outcome) {
-        if let Some(counts) = self.0.get(upstream) {
-            counts[outcome.index()].fetch_add(1, Ordering::Relaxed);
+        let counts = self.0.get(upstream);
+        if let Some(count) = counts.and_then(|c| c.get(outcome.index())) {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The counts of one tenant other than the default, whose upstreams a tenants reload can change.
+/// The names are those of its file ([`of`](Self::of)), so no request adds a label value.
+#[derive(Debug, Default)]
+pub(crate) struct TenantUserTokenCounters {
+    by_upstream: Mutex<CountsByUpstream>,
+}
+
+/// By [`Outcome::index`].
+type CountsByUpstream = BTreeMap<String, [u64; Outcome::OF_A_TENANT.len()]>;
+
+impl TenantUserTokenCounters {
+    fn lock(&self) -> std::sync::MutexGuard<'_, CountsByUpstream> {
+        self.by_upstream
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Count for `upstreams` and no others. One that was there before goes on from its counts.
+    pub(crate) fn of<'a>(&self, upstreams: impl IntoIterator<Item = &'a str>) {
+        let mut counts = self.lock();
+        let kept = upstreams.into_iter().map(|name| {
+            let old = counts.get(name).copied().unwrap_or_default();
+            (name.to_owned(), old)
+        });
+        let kept = kept.collect();
+        *counts = kept;
+    }
+}
+
+impl CountOutcomes for TenantUserTokenCounters {
+    fn count(&self, upstream: &str, outcome: Outcome) {
+        if let Some(counts) = self.lock().get_mut(upstream) {
+            counts[outcome.index()] += 1;
         }
     }
 }
@@ -2992,14 +3070,15 @@ pub struct ExportCounters {
     pub delivered_seq: AtomicU64,
     /// Prunes refused or skipped because the sink had not delivered the records.
     pub prune_holds: AtomicU64,
-    /// Sealed records delivered as their envelope because their key was withdrawn.
+    /// Sealed records delivered unopened because their key was withdrawn or destroyed.
     pub unopened_key_withdrawn: AtomicU64,
-    /// Sealed records delivered as their envelope because they did not open.
+    /// Sealed records delivered unopened because they did not open, or because the key service
+    /// refuses their key alone.
     pub unopened_not_opened: AtomicU64,
 }
 
 impl ExportCounters {
-    /// The count of the sealed records delivered as their envelope because of `why`.
+    /// The count of the sealed records delivered unopened because of `why`.
     pub fn unopened(&self, why: Unopened) -> &AtomicU64 {
         match why {
             Unopened::KeyWithdrawn => &self.unopened_key_withdrawn,
@@ -3440,6 +3519,26 @@ impl Metrics {
         self.user_tokens.get_or_init(new).clone()
     }
 
+    /// The same counters of the tenant `tenant` (not the default), registered on first use and
+    /// kept over the builds of its state. Tenant names are operator configuration (the tenants
+    /// directory), so the `tenant` label has a fixed set of values.
+    pub(crate) fn tenant_user_tokens(&self, tenant: &str) -> Arc<TenantUserTokenCounters> {
+        self.tenant_user_tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(tenant.to_owned())
+            .or_default()
+            .clone()
+    }
+
+    /// Drop those of the tenant `tenant`, which is not served any more.
+    pub(crate) fn forget_tenant_user_tokens(&self, tenant: &str) {
+        self.tenant_user_tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(tenant);
+    }
+
     fn render_user_tokens(&self, out: &mut String) {
         header_lines(
             out,
@@ -3447,8 +3546,9 @@ impl Metrics {
             "What came of the requests for a user's own token for an upstream with \
              [upstreams.credential] kind = \"user_exchange\" (experimental, ADR-0046), by \
              upstream: one for each request to the token broker, and one for each call that was \
-             refused without one. A call that found its token in memory is not counted. Only \
-             the header lines without such an upstream.",
+             refused without one. A call that found its token in memory is not counted. The \
+             upstreams of a tenant other than the default have its name in the tenant label. \
+             Only the header lines without such an upstream.",
             "counter",
         );
         for (upstream, counts) in self.user_tokens.get().iter().flat_map(|c| &c.0) {
@@ -3460,6 +3560,27 @@ impl Metrics {
                     outcome.label(),
                     counts[outcome.index()].load(Ordering::Relaxed)
                 );
+            }
+        }
+        let tenants = self
+            .tenant_user_tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        for (tenant, counters) in &tenants {
+            let counts = counters.lock().clone();
+            for (upstream, counts) in &counts {
+                for outcome in Outcome::OF_A_TENANT {
+                    let _ = writeln!(
+                        out,
+                        "{PREFIX}_upstream_user_tokens_total{{upstream=\"{}\",outcome=\"{}\",{}}} \
+                         {}",
+                        escape(upstream),
+                        outcome.label(),
+                        tenant_label(tenant),
+                        counts[outcome.index()]
+                    );
+                }
             }
         }
     }
@@ -3586,6 +3707,64 @@ mod tests {
         check_text_format(&text).unwrap();
     }
 
+    /// The counts of the other tenants stand beside the default's in the same family, each with
+    /// its tenant's name and the upstreams of its file. They go on when the upstreams change, and
+    /// go with the upstream or the tenant.
+    #[test]
+    fn users_tokens_of_the_tenants_are_counted_apart() {
+        let m = Metrics::new();
+        m.user_tokens(["jira"]).count("jira", Outcome::Fetched);
+        // Never on the default tenant, whose settings do not change.
+        m.user_tokens([]).count("jira", Outcome::SettingsChanged);
+        let (acme, beta) = (m.tenant_user_tokens("acme"), m.tenant_user_tokens("beta"));
+        acme.of(["jira", "wiki"]);
+        beta.of(["jira"]);
+        for counts in [&acme, &m.tenant_user_tokens("acme")] {
+            counts.count("jira", Outcome::Fetched);
+            counts.count("wiki", Outcome::SettingsChanged);
+            counts.count("made-up", Outcome::Fetched);
+        }
+        beta.count("jira", Outcome::Busy);
+        let lines = |m: &Metrics| -> Vec<String> {
+            let text = m.render();
+            check_text_format(&text).unwrap();
+            let family = "attenuo_upstream_user_tokens_total";
+            assert_eq!(text.matches(&format!("# TYPE {family} ")).count(), 1);
+            text.lines()
+                .filter_map(|l| l.strip_prefix(&format!("{family}{{")))
+                .map(str::to_owned)
+                .collect()
+        };
+        let counted = |lines: &[String]| -> Vec<String> {
+            let not_0 = lines.iter().filter(|l| !l.ends_with("} 0"));
+            not_0.cloned().collect()
+        };
+        let all = lines(&m);
+        assert_eq!(all.len(), 11 + 3 * 12);
+        assert_eq!(
+            counted(&all),
+            [
+                "upstream=\"jira\",outcome=\"fetched\"} 1",
+                "upstream=\"jira\",outcome=\"fetched\",tenant=\"acme\"} 2",
+                "upstream=\"wiki\",outcome=\"settings_changed\",tenant=\"acme\"} 2",
+                "upstream=\"jira\",outcome=\"busy\",tenant=\"beta\"} 1",
+            ]
+        );
+        assert!(!all.concat().contains("made-up"));
+
+        acme.of(["jira", "crm"]);
+        m.forget_tenant_user_tokens("beta");
+        beta.count("jira", Outcome::Busy);
+        let left = lines(&m);
+        assert_eq!(left.len(), 11 + 2 * 12);
+        assert_eq!(counted(&left), counted(&all)[..2]);
+        // Each outcome of the default is one of a tenant, at the same place.
+        assert_eq!(Outcome::ALL[..], Outcome::OF_A_TENANT[..Outcome::ALL.len()]);
+        for (i, outcome) in Outcome::OF_A_TENANT.into_iter().enumerate() {
+            assert_eq!(outcome.index(), i);
+        }
+    }
+
     /// Each class of signature has its own last result and its own count of signatures held
     /// back; every kind the signer can answer with is a `result`, and the one it is never
     /// asked for is not.
@@ -3612,7 +3791,14 @@ mod tests {
         ] {
             assert!(out.lines().any(|l| l == line), "{line}");
         }
-        assert!(!out.contains("message_too_large"));
+        // A message refused for its size is counted and says nothing of how the signer does.
+        for class in C::ALL {
+            let before = m.signer_failing(class);
+            m.signer_request(class, Some(K::MessageTooLarge), Duration::from_millis(1));
+            assert_eq!(m.signer_failing(class), before);
+        }
+        let line = "attenuo_signer_requests_total{result=\"message_too_large\"} 2";
+        assert!(m.render().lines().any(|l| l == line));
     }
 
     /// L-7: `/readyz` logs the signer's state when it changes, not on every probe.

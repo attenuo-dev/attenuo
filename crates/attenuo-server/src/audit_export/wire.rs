@@ -20,7 +20,10 @@
 //! An entry sealed under a customer-held key (ADR-0040) is shown as [`SealedAs`] says: its
 //! record opened, its envelope as it is stored, or both. `stream.content` says which, and is
 //! on such a line only. The hashes of the line cover the envelope, so a receiver can check
-//! them against the envelope and not against an opened record.
+//! them against the envelope and not against an opened record. A record that a sink with
+//! `omit_arguments` wanted opened and could not have is shown as the envelope's header in the
+//! clear alone, without the sealed text, which holds the omitted members
+//! ([`SealedAs::Header`]).
 
 use attenuo_audit::AuditEntry;
 use attenuo_core::{
@@ -57,18 +60,22 @@ impl std::fmt::Debug for Blind {
     }
 }
 
+/// What a [`SealedAs::Header`] line leaves out of the envelope: the sealed text and its nonce.
+const SEALED_TEXT: [&str; 2] = ["ct", "nonce"];
+
 /// HEC `source` when `splunk_source` is unset.
 pub const DEFAULT_SPLUNK_SOURCE: &str = "attenuo";
 /// HEC `sourcetype` when `splunk_sourcetype` is unset.
 pub const DEFAULT_SPLUNK_SOURCETYPE: &str = "attenuo:audit";
 
-/// Why the line of a sealed entry holds its envelope where its opened record should be
+/// Why the line of a sealed entry does not hold the opened record that the sink sends
 /// (`stream.unopened`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unopened {
-    /// The key was refused, disabled or destroyed.
+    /// The key service refuses the tenant's keys: they were withdrawn, disabled or destroyed.
     KeyWithdrawn,
-    /// The entry does not open under the keys of its chain.
+    /// The entry does not open under the keys of its chain, or the key service refuses its key
+    /// alone and gives the tenant's others back: the stored wrapped key may be damaged.
     NotOpened,
 }
 
@@ -93,6 +100,9 @@ pub enum SealedAs<'a> {
     Both(&'a DecisionRecord),
     /// The envelope as `record`, where the opened record was wanted and could not be had.
     Unopened(Unopened),
+    /// The same for a sink that must send the omitted members in no form: the clear header of
+    /// the envelope as `record`, without the sealed text.
+    Header(Unopened),
 }
 
 impl std::fmt::Debug for SealedAs<'_> {
@@ -103,6 +113,7 @@ impl std::fmt::Debug for SealedAs<'_> {
             Self::Envelope => f.write_str("Envelope"),
             Self::Both(_) => f.write_str("Both(..)"),
             Self::Unopened(why) => f.debug_tuple("Unopened").field(why).finish(),
+            Self::Header(why) => f.debug_tuple("Header").field(why).finish(),
         }
     }
 }
@@ -380,7 +391,8 @@ pub fn omit_arguments(record: &DecisionRecord, blind: Option<&Blind>) -> (Value,
 /// With `omit_arguments` a `both` line leaves the members out of `opened`, and `stream.omitted`
 /// and `stream.blinded` name its members. The envelope beside it still holds them, sealed: a
 /// receiver without the key reads none, but the length of the ciphertext tells how long the
-/// omitted members are together.
+/// omitted members are together. A [`SealedAs::Header`] line holds neither, and `stream.omitted`
+/// names the members of the envelope it leaves out.
 pub fn line_value(entry: &AuditEntry, info: &StreamInfo<'_>) -> Value {
     let shown = |record: &DecisionRecord| {
         if info.omit_arguments {
@@ -411,6 +423,18 @@ pub fn line_value(entry: &AuditEntry, info: &StreamInfo<'_>) -> Value {
             SealedAs::Unopened(why) => {
                 unopened = Some(why.as_str());
                 (envelope(), Omitted::default(), Some("sealed"))
+            }
+            SealedAs::Header(why) => {
+                unopened = Some(why.as_str());
+                let mut header = envelope();
+                for member in SEALED_TEXT {
+                    remove_path(&mut header, member);
+                }
+                let omitted = Omitted {
+                    removed: SEALED_TEXT.to_vec(),
+                    blinded: Vec::new(),
+                };
+                (header, omitted, Some("header"))
             }
         }
     } else {

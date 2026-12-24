@@ -12,7 +12,8 @@ use attenuo_kms::{CacheConfig, KeyPurpose, KeyWrapper, WrapContext, WrapErrorKin
 
 use super::ring::{KeyEvent, KeyRing, ReadyKeys, RingConfig, RingError, MAX_INDEX_CANDIDATES};
 use super::ring_tests::{
-    cell, node, past_cache, planted_row, record, swap_wrapped, tenant, Fx, ACME, GLOBEX,
+    cell, is_row_refused, node, past_cache, planted_row, record, swap_wrapped, tenant, Fx, ACME,
+    GLOBEX,
 };
 
 /// Keys got ready, with their records written as a recorder writes them.
@@ -408,7 +409,7 @@ fn a_lookup_fails_when_one_vouched_index_key_cannot_be_used() {
         );
     }
     for e in lookups_after(swap_wrapped) {
-        assert!(matches!(e, RingError::Withdrawn(_)), "refused: {e:?}");
+        assert!(matches!(e, RingError::RowRefused { .. }), "refused: {e:?}");
     }
     for e in lookups_after(|fx, _, _| fx.wrapper.fail_all(Some(WrapErrorKind::Unavailable))) {
         assert!(matches!(e, RingError::Unavailable(_)), "outage: {e:?}");
@@ -466,7 +467,7 @@ fn a_lookup_key_by_key_goes_on_past_a_key_that_cannot_be_used() {
     fx.restart();
     swap_wrapped(&fx, &first, &second);
     let [a, b] = each(&fx.ring(ACME));
-    assert!(matches!(a, Err(RingError::Withdrawn(_))), "{a:?}");
+    is_row_refused(a, &first);
     assert_eq!(b.unwrap(), two);
 
     fx.restart();

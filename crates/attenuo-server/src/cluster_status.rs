@@ -35,7 +35,9 @@
 //!
 //! **The console's role mappings** (finding C of an outside audit): with console sign-in on
 //! (`[admin_ui.oidc]`), one more digest, `console_roles` ([`CONSOLE_ROLES`]): the SHA-256 of
-//! `[[admin_ui.oidc.roles]]` in force, as a set, and `tenant_claims`. The operators reload
+//! `[[admin_ui.oidc.roles]]` in force, as a set, and `tenant_claims`, and with
+//! `[admin_ui.scim]` its settings and its tokens, so that a standby whose file still lists a
+//! token that was taken away does not take over and accept it again. The operators reload
 //! re-reads the mappings, so it records this digest with its own, and a takeover compares it
 //! as the other sets: a standby whose file maps claims to other roles does not take over with
 //! them. A tenant's own `[[console_roles]]` are in its `tenant.toml`, so in `tenant:<name>`.
@@ -113,9 +115,10 @@ pub const PLATFORM_KEYS: &str = "platform-keys";
 /// The keys digest of a tenant, or of the platform chain, with no keys.
 pub const NOKEY: &str = "nokey";
 
-/// The digest of the console's role mappings, with console sign-in on (`[admin_ui.oidc]`):
-/// `console_roles_digest` of `[[admin_ui.oidc.roles]]` in force and `tenant_claims`. The
-/// operators reload updates it. Compared after the [`SETS`] and before the guard.
+/// The digest of what decides who signs in to the console, with console sign-in on
+/// (`[admin_ui.oidc]`): `[[admin_ui.oidc.roles]]` in force and `tenant_claims`, and with
+/// `[admin_ui.scim]` the settings that join a sign-in to an account and the provider's tokens in
+/// force (`ConsoleOidc::console_digest`). The operators reload updates it. Compared after the [`SETS`] and before the guard.
 pub const CONSOLE_ROLES: &str = "console_roles";
 
 /// The `set` labels of the drift and mismatch series, in their order: the [`SETS`], then the
@@ -167,9 +170,9 @@ pub const NONE: &str = "none";
 /// drift.
 pub const UNREADABLE: &str = "unreadable";
 
-/// The digest of a set this node did not read (the keys of `[issuer.vault]` and of
-/// `[tenancy.vault]`, between takeovers: reading them connects to Vault; and any set a report
-/// did not read within 5 s).
+/// The digest of a set this node did not read (the keys of `[issuer.vault]`, `[issuer.gcp_kms]`
+/// and `[tenancy.vault]`, between takeovers: reading them connects to the key service; and any
+/// set a report did not read within 5 s).
 pub const UNCHECKED: &str = "unchecked";
 
 /// The digests of the file sets, by set.
@@ -533,6 +536,21 @@ pub(crate) fn console_settings(
     settings
 }
 
+/// The settings of `[admin_ui.scim]` in the [`CONSOLE_ROLES`] digest: those that decide who may
+/// sign in and what a node keeps of the provider's accounts. Not the listener and its
+/// certificate, which are each node's own. The tokens are given apart, since a reload reads
+/// them again ([`crate::console_oidc::ConsoleOidc::console_digest`]).
+pub(crate) fn scim_settings(section: &crate::config::ConsoleScimSection) -> Value {
+    json!({
+        "join_claim": section.join_claim,
+        "max_accounts": section.max_accounts,
+        "max_groups": section.max_groups,
+        "max_members": section.max_members,
+        "name": section.name,
+        "unknown_accounts": section.unknown_accounts,
+    })
+}
+
 /// The [`CONSOLE_ROLES`] digest of the role mappings `roles` and the sign-in `settings`
 /// ([`console_settings`]). A console role is the highest one any matching mapping gives, so
 /// neither the order of the mappings nor a mapping given twice decides anything: the digest is
@@ -582,7 +600,7 @@ pub fn in_memory(state: &AppState) -> Digests {
     if let Some(oidc) = state.console_oidc() {
         d.set(
             CONSOLE_ROLES,
-            console_roles_digest(&oidc.roles(), &oidc.digest_settings()),
+            oidc.console_digest(&oidc.roles(), oidc.scim().map(|s| s.tokens()).as_deref()),
         );
     }
     if state.tenancy().is_some() {
@@ -919,7 +937,7 @@ pub(crate) fn own_certificate(state: &AppState) -> Option<String> {
 pub(crate) struct OnDisk {
     pub(crate) digests: Digests,
     /// The checkpoint keys the `[issuer]` key files list; the keys in memory when the `keys`
-    /// digest is [`UNCHECKED`] (the keys of `[issuer.vault]`, key files not read in time) or
+    /// digest is [`UNCHECKED`] (the keys of an external signer, key files not read in time) or
     /// there is no config file.
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub(crate) keys: attenuo_audit::CheckpointKeys,
@@ -980,8 +998,8 @@ impl OnDisk {
         if !ok && !leads && needs.iter().any(|set| self.unchecked(set)) {
             tracing::warn!(
                 "the digests in force do not verify with the keys in memory, and this node did \
-                 not read its keys again (Vault holds them, or their files did not answer in \
-                 time): whether they verify is not known"
+                 not read its keys again (a key service holds them, or their files did not answer \
+                 in time): whether they verify is not known"
             );
             return None;
         }
@@ -1103,8 +1121,8 @@ impl Found {
 
 /// Read this node's files as the reloads do, and put nothing in force. A set the server
 /// cannot reload (no config file, no `policy.policies_path`, no `[server.tls]`) has its
-/// digest in memory: nothing can change it. The keys of an `[issuer.vault]` are
-/// [`UNCHECKED`] (reading them connects to Vault), and so is a set whose files were not read
+/// digest in memory: nothing can change it. The keys of an external signer are
+/// [`UNCHECKED`] (reading them connects to it), and so is a set whose files were not read
 /// within [`REPORT_READ_LIMIT`]: it holds up no other set, and [`OnDisk::unread`] names it.
 ///
 /// # Errors
@@ -1178,7 +1196,7 @@ async fn policies_on_disk(state: &Arc<AppState>) -> Result<Found, String> {
 /// The sets of [`on_disk`] that the config file gives (the keys, the operators, the console's
 /// role mappings, the agents and PEPs), nothing without one; and the checkpoint keys its key
 /// files list, those in memory when they were not read (as the platform chain's:
-/// [`check_in_force_with`]): the keys of `[issuer.vault]`, and key files that are late.
+/// [`check_in_force_with`]): the keys of an external signer, and key files that are late.
 async fn config_on_disk(
     state: &Arc<AppState>,
 ) -> Result<(Found, attenuo_audit::CheckpointKeys), String> {
@@ -1209,8 +1227,9 @@ async fn config_on_disk(
     let (file, _) = crate::config::Config::reparse_with_overrides(&text, std::env::vars_os())
         .map_err(|e| format!("keys: {e:#}"))?;
     // Keys: as the keys reload reads them.
-    let key_files = match (&file.issuer.vault, &file.issuer.private_key_pem_path) {
-        // Reading the keys of a Vault issuer connects to Vault: not between takeovers.
+    let external = crate::external_signer::ExternalKey::of(&file.issuer);
+    let key_files = match (external, &file.issuer.private_key_pem_path) {
+        // Reading the keys of an external signer connects to it: not between takeovers.
         (Some(_), _) => None,
         (None, Some(signing)) => Some((signing.clone(), file.issuer.previous_key_paths.clone())),
         (None, None) => {
@@ -1263,14 +1282,13 @@ async fn config_on_disk(
     found.set("operators", operators.fingerprint());
     // The console's role mappings: as the operators reload reads them. A file without
     // `[admin_ui.oidc]` keeps the mappings in force (turning sign-in off takes a restart).
+    // The provider's tokens the same, with `[admin_ui.scim]` on.
     if let Some(oidc) = state.console_oidc() {
-        let roles =
-            crate::config::roles_from_toml(&text).map_err(|e| format!("operators: {e:#}"))?;
-        if let Some(roles) = roles {
-            found.set(
-                CONSOLE_ROLES,
-                console_roles_digest(&roles, &oidc.digest_settings()),
-            );
+        let read = crate::console_oidc::reload::ReadAgain::from_toml(oidc, &text)
+            .and_then(|r| r.check_apart(oidc, &operators).map(|()| r))
+            .map_err(|e| format!("operators: {e:#}"))?;
+        if let Some(digest) = read.digest(oidc) {
+            found.set(CONSOLE_ROLES, digest);
         }
     }
     match clients {
@@ -2009,7 +2027,20 @@ pub(crate) async fn promote(
     finish_platform(state, platform).await?;
     state.leadership.keys_in_force();
     write_held(state, held, true).await?;
+    apply_join_settings(state).await?;
     finish_imports(state).await
+}
+
+/// The console's join settings of this node, told to the store
+/// ([`crate::join_settings::apply`]). Only here, after the digests of the node's
+/// files passed and the promotion is recorded: when they differ from those of the last leader,
+/// every console session ends, so a standby with an old file that is refused again and again
+/// must not get this far. Before the node serves: a failure fails the takeover, and the next
+/// one does it again.
+async fn apply_join_settings(state: &Arc<AppState>) -> Result<(), String> {
+    state
+        .blocking(|s| crate::join_settings::apply(s, crate::takeover::TAKEOVER_OPERATOR))
+        .await
 }
 
 /// The last step of a takeover ([`crate::tenancy::imports::finish_takeover`]): nothing of a
@@ -2393,6 +2424,7 @@ async fn promote_on_postgres(
         reloads = ?reloaded,
         "promotion recorded (cluster.promote); the digests in force are this node's"
     );
+    apply_join_settings(state).await?;
     finish_imports(state).await
 }
 
@@ -2969,6 +3001,7 @@ pub(crate) fn record_reload_with<'a>(
             &audit,
             &actor,
             tool,
+            crate::routes::REASON_ADMIN_ACTION,
             Vec::new(),
             arguments,
             now,
@@ -3492,7 +3525,8 @@ fn write_default_sets(
     let audit = &s.tenants().default_tenant().stores.audit;
     s.metrics
         .time_audit_append(|| attenuo_audit::AuditSink::append(audit.as_ref(), record))
-        .map(drop)
+        // The deny that takes the change back has to name it.
+        .and_then(crate::tenancy::access::told)
         .map_err(|e| {
             tracing::error!(error = %e, "the takeover's change of the default tenant's sets was not recorded in its chain");
             format!(
@@ -4718,6 +4752,39 @@ mod tests {
         crate::tenancy::platform::install(&audit, &other).unwrap();
         assert_eq!(platform_keys_in_memory(&audit), keys_digest(&other));
         assert_ne!(keys_digest(&other), keys_digest(&keys));
+    }
+
+    /// The file's key is held by a key service: the report of the files does not ask for it, as
+    /// that opens a connection. It is `unchecked`, not the digest in force, so a
+    /// node whose file names another source does not pass for one that agrees.
+    #[tokio::test]
+    async fn on_disk_a_key_of_an_external_signer_is_unchecked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("attenuo.toml");
+        let file = |issuer: &str| {
+            let policies = dir.path().join("policies.cedar");
+            std::fs::write(&policies, "").unwrap();
+            let policies = policies.display();
+            let text = format!("[policy]\npolicies_path = \"{policies}\"\n[issuer]\n{issuer}");
+            std::fs::write(&path, text).unwrap();
+        };
+        let key = dir.path().join("k.pem");
+        file(&format!("private_key_pem_path = \"{}\"\n", key.display()));
+        let config = crate::config::Config::load(&path).unwrap();
+        let state = Arc::new(AppState::from_config(&config).unwrap());
+        let read = on_disk(&state).await.unwrap().digests;
+        assert_eq!(read.0.get("keys"), in_memory(&state).0.get("keys"));
+        for section in [
+            "[issuer.gcp_kms]\nkey = \"projects/p/locations/global/keyRings/r/cryptoKeys/k\"\n\
+             key_version = 1\nexpected_kids = []\ntoken_signing = \"direct\"\n\
+             max_signatures_per_second = 50\ncredentials = \"metadata\"\n",
+            "[issuer.vault]\naddress = \"https://127.0.0.1:1\"\nkey = \"k\"\nkey_version = 1\n\
+             expected_kids = []\n",
+        ] {
+            file(section);
+            let read = on_disk(&state).await.unwrap().digests;
+            assert_eq!(read.0["keys"], UNCHECKED, "{section}");
+        }
     }
 
     /// On disk, a Vault key is not read: `unchecked` with a pin (reading it connects to Vault),

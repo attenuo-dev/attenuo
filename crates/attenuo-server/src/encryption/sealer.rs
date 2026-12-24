@@ -18,6 +18,8 @@
 //! become [`AuditError::Sealing`]. Its kind is `Unavailable` for a key service out of reach,
 //! and also for keys that were dropped, or left the cache, while they were in use and for a
 //! data key that makes no more encryptions: for all of them the operation is to be run again.
+//! It is `Withdrawn` when the tenant's key was, and `KeyRefused` when the key service refuses
+//! the key of one row and nothing says that it refuses the tenant's others.
 //! A use of ready keys never answers `Withdrawn`: the next [`RingSealer::prepare`] asks the
 //! key service, and says so if that is what happened. The text names the
 //! column, the key's id and the kind of failure, never a value, a tag, an envelope or the
@@ -143,6 +145,7 @@ pub(super) fn fault(tenant: &TenantId, what: impl fmt::Display, e: RingError) ->
             (SealingFault::Unavailable, e.to_string())
         }
         e @ RingError::Withdrawn(_) => (SealingFault::Withdrawn, e.to_string()),
+        e @ RingError::RowRefused { .. } => (SealingFault::KeyRefused, e.to_string()),
         e => (SealingFault::Refused, e.to_string()),
     };
     AuditError::Sealing {
@@ -262,6 +265,13 @@ mod tests {
             (
                 RingError::Withdrawn(WrapErrorKind::KeyDisabled),
                 SealingFault::Withdrawn,
+            ),
+            (
+                RingError::RowRefused {
+                    id: id(),
+                    kind: WrapErrorKind::UnwrapRefused,
+                },
+                SealingFault::KeyRefused,
             ),
             (RingError::UnknownKey(id()), refused),
             (RingError::WrongPurpose(id()), refused),

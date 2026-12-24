@@ -1,5 +1,6 @@
 //! The error type shared by the audit log, the lease store and the export verifier.
 
+use attenuo_core::LeaseId;
 use thiserror::Error;
 
 /// Why a sealed value could not be written, read or looked up ([`AuditError::Sealing`]).
@@ -12,10 +13,24 @@ pub enum SealingFault {
     /// The tenant's key was refused, is gone or is disabled: nothing of the tenant opens until
     /// the customer gives access back.
     Withdrawn,
+    /// The key service refuses this one key of the tenant, as its row holds it, and nothing says
+    /// that it refuses the tenant's others: the row may be damaged. What is sealed under the key
+    /// is not known to be at fault.
+    KeyRefused,
     /// The value, or its key, is not one that may be used: a broken envelope, a value of
     /// another cell, a tag that does not match, a clear value where only sealed ones may be, a
     /// sealed value with no key to open it, or a key that does not match its commitment.
     Refused,
+}
+
+impl SealingFault {
+    /// Whether a key cannot be used, whatever it is for ([`AuditError::is_key_unusable`]).
+    pub(crate) fn is_unusable(self) -> bool {
+        match self {
+            Self::Unavailable | Self::Withdrawn | Self::KeyRefused => true,
+            Self::Refused => false,
+        }
+    }
 }
 
 impl std::fmt::Display for SealingFault {
@@ -23,6 +38,7 @@ impl std::fmt::Display for SealingFault {
         f.write_str(match self {
             Self::Unavailable => "the keys are not available",
             Self::Withdrawn => "the key was withdrawn",
+            Self::KeyRefused => "the key service refuses the key",
             Self::Refused => "refused",
         })
     }
@@ -371,8 +387,18 @@ pub enum AuditError {
     /// to be made again. A store answers this for a revocation by user of an encrypted tenant,
     /// whose keys can go away between two passes (ADR-0040 section 6); the server, for any
     /// revocation whose every try failed when one of them may have committed.
-    #[error("a revocation did not finish, and what it revoked stays revoked: {0}")]
-    RevokedInPart(#[source] Box<AuditError>),
+    #[error("a revocation did not finish, and what it revoked stays revoked: {error}")]
+    RevokedInPart {
+        /// The leases it is known to have revoked and that a record in the log, or one that waits
+        /// to be chained, stands for.
+        recorded: Vec<LeaseId>,
+        /// The other leases it is known to have revoked, for the caller to record. Both are empty
+        /// when it only may have revoked some.
+        unrecorded: Vec<LeaseId>,
+        /// What it failed with.
+        #[source]
+        error: Box<AuditError>,
+    },
     /// The end of an account's console sessions
     /// ([`console_revoke_subject`](crate::ConsoleSessionStore::console_revoke_subject)) ended
     /// `ended`, and perhaps more, and then failed with `error`: what it ended stays ended, and
@@ -403,26 +429,39 @@ impl AuditError {
         matches!(self, AuditError::OutcomeUnknown { .. })
     }
 
-    /// Whether a key of a sealed value cannot be used now ([`SealingFault::Unavailable`]) or was
-    /// withdrawn ([`SealingFault::Withdrawn`]), whatever the value is. A value that is itself
-    /// refused is not that.
+    /// Whether a key of a sealed value cannot be used now ([`SealingFault::Unavailable`]), was
+    /// withdrawn ([`SealingFault::Withdrawn`]) or is refused by the key service
+    /// ([`SealingFault::KeyRefused`]), whatever the value is. A value that is itself refused is
+    /// not that.
     pub fn is_key_unusable(&self) -> bool {
-        matches!(
-            self,
-            AuditError::Sealing {
-                kind: SealingFault::Unavailable | SealingFault::Withdrawn,
-                ..
-            }
-        )
+        matches!(self, AuditError::Sealing { kind, .. } if kind.is_unusable())
     }
 
-    /// This error, of a revocation that had revoked leases or may have
-    /// ([`AuditError::RevokedInPart`]).
+    /// This error, of a revocation that had revoked `recorded`, which have their record, and
+    /// `unrecorded`, which have none, or that may have revoked leases
+    /// ([`AuditError::RevokedInPart`]). The leases this error names already come after them.
     #[must_use]
-    pub fn after_a_revocation(self) -> Self {
-        match self {
-            e @ AuditError::RevokedInPart(_) => e,
-            e => AuditError::RevokedInPart(Box::new(e)),
+    pub fn after_a_revocation(
+        self,
+        mut recorded: Vec<LeaseId>,
+        mut unrecorded: Vec<LeaseId>,
+    ) -> Self {
+        let error = match self {
+            AuditError::RevokedInPart {
+                recorded: r,
+                unrecorded: u,
+                error,
+            } => {
+                recorded.extend(r);
+                unrecorded.extend(u);
+                error
+            }
+            e => Box::new(e),
+        };
+        AuditError::RevokedInPart {
+            recorded,
+            unrecorded,
+            error,
         }
     }
 
