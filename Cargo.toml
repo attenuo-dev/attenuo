@@ -29,7 +29,6 @@ attenuo-token = { version = "0.6.0", path = "crates/attenuo-token" }
 attenuo-policy = { version = "0.6.0", path = "crates/attenuo-policy" }
 attenuo-audit = { version = "0.6.0", path = "crates/attenuo-audit" }
 attenuo-kms = { version = "0.6.0", path = "crates/attenuo-kms" }
-attenuo-server = { version = "0.6.0", path = "crates/attenuo-server", default-features = false }
 attenuo-proxy = { version = "0.6.0", path = "crates/attenuo-proxy" }
 # Without its default feature (`otel`): attenuo-cli reads a server's config with it and runs no
 # server.
