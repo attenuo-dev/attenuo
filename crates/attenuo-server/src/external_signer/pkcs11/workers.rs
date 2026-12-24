@@ -60,6 +60,10 @@ const RECENT: usize = 16;
 /// so an HSM that needs more could not have started this server.
 pub(super) const OPEN_LIMIT: Duration = Duration::from_secs(5);
 
+/// The failure to open a session that has a line of its own in the log, and so a throttle of its
+/// own: the lines of the kind come before it, while other sessions still sign.
+const KEY_REPLACED: &str = "key_replaced";
+
 /// How much of its time a call that waited must have left to be made: twice what the slowest of
 /// the last calls took, so that an HSM that signs in 2 ms and one that needs 200 ms are both
 /// asked as late as is safe. At least a tenth of `timeout`, since a thread may be woken late, and
@@ -206,7 +210,8 @@ struct State<S> {
     sessions: Sessions<S>,
     /// How long the last signatures took.
     recent: VecDeque<Duration>,
-    /// Which failures to open a session were logged of late, by their kind.
+    /// Which failures to open a session were logged of late: by their kind, and apart from those
+    /// [`KEY_REPLACED`].
     said: BTreeMap<&'static str, Throttle>,
     /// Threads that wait for something to do or look for it next: one that was just started, or
     /// that hands over an answer, is there for the next call, and no other is started for it.
@@ -730,7 +735,13 @@ impl<S: Send + 'static> Shared<S> {
         if state.sessions.could_not_open(why, now) {
             state.refuse_all(&Refused::NotOpened(why.error.clone()));
         }
-        let said = state.said.entry(why.error.kind.label());
+        let replaced =
+            why.error.kind == SignerErrorKind::BadSignature && !state.sessions.any_good();
+        let said = state.said.entry(if replaced {
+            KEY_REPLACED
+        } else {
+            why.error.kind.label()
+        });
         let Some(suppressed) = said.or_insert(Throttle::new()).warn() else {
             tracing::debug!(
                 target: LOG_TARGET,
@@ -739,7 +750,7 @@ impl<S: Send + 'static> Shared<S> {
             );
             return;
         };
-        if why.error.kind == SignerErrorKind::BadSignature && !state.sessions.any_good() {
+        if replaced {
             tracing::warn!(
                 target: LOG_TARGET,
                 suppressed,
@@ -2278,10 +2289,42 @@ mod tests {
         let out = fails(SignerErrorKind::BadSignature, 1);
         assert!(out.contains("no new session with the HSM"), "{out}");
         drop(p.pool.without_sessions());
-        shared.state().said.clear();
         let out = fails(SignerErrorKind::BadSignature, 1_000);
         assert!((1..5).contains(&lines(&out)), "{out}");
         assert!(out.contains("no session with the HSM signs with the issuer's key"));
+    }
+
+    /// The key in the token is replaced, and the sessions are found out one after the other. The
+    /// lines about the first ones do not hold back the one that names the key: it comes with the
+    /// last session, at once.
+    #[test]
+    fn the_log_names_a_replaced_key_once_no_session_signs() {
+        for n in [1, 2, 4, 16] {
+            // No thread is started, so that nothing else happens to the sessions.
+            let p = empty_pool(n, TIMEOUT, &Arc::default());
+            let shared = &p.pool.0;
+            let mut state = shared.state();
+            state.sessions.first(p.fake.new_session());
+            for _ in 1..n {
+                state.sessions.begins_opening();
+                assert!(state.sessions.opened(p.fake.new_session(), 0).is_none());
+            }
+            for left in (0..n).rev() {
+                let out = logged(|| {
+                    let at = state.sessions.pick(false).unwrap();
+                    let kept = state.sessions.take(at);
+                    state.sessions.signed(kept, Went::Wrong);
+                    let at = state.sessions.to_test().unwrap();
+                    let kept = state.sessions.take(at);
+                    state.sessions.tested(kept, false);
+                    state.sessions.begins_opening();
+                    let why = no(SignerErrorKind::BadSignature);
+                    shared.not_opened(&mut state, &why, Instant::now());
+                });
+                let named = out.contains("the key in the token was probably replaced");
+                assert_eq!(named, left == 0, "{left} of {n} left: {out}");
+            }
+        }
     }
 
     /// A thread that sleeps wakes when what another one does has taken too long, though nobody
