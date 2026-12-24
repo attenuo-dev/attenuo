@@ -272,9 +272,10 @@ impl Db {
             ..keys
         });
         let mut leader = LeaderConfig::new(name);
-        leader.ttl = Duration::from_millis(2_000);
+        // Far longer than a busy machine stops a test for: see `join_settings::cluster_tests`.
+        leader.ttl = Duration::from_secs(30);
         leader.renew_every = Duration::from_millis(200);
-        leader.margin = Duration::from_millis(500);
+        leader.margin = Duration::from_secs(1);
         let pg = self.config.clone();
         let state = tokio::task::spawn_blocking(move || {
             AppState::on_enabled_store_for_tests(

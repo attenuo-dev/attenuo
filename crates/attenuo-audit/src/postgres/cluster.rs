@@ -1476,6 +1476,16 @@ impl LeaderLease {
         self.clock_offset = if ahead { m } else { -m };
     }
 
+    /// Tests: from the next renewal or takeover on, hold the lease for `ttl`, with the
+    /// self-fence `margin` before its end.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn set_ttl_for_tests(&mut self, ttl: Duration, margin: Duration) {
+        self.config.ttl = ttl;
+        self.config.margin = margin;
+        self.config.check().expect("a lease the config allows");
+    }
+
     /// Tests: run `f` once in the next takeover attempt, right after its first read of the
     /// lease, with its transaction open.
     #[cfg(any(test, feature = "testing"))]
