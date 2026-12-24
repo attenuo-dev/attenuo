@@ -577,12 +577,18 @@ fn migration_24_changes_indexes_only() {
             "{name}"
         );
     }
-    assert_eq!(
-        int(&format!(
-            "SELECT count(*) FROM pg_indexes WHERE schemaname = '{s}' AND indexname = \
-             'tenant_audit_admin_idx' AND indexdef LIKE '%USING btree (tenant, tool, seq) WHERE%'"
-        )),
-        1
+    // By its oid: a filter on `pg_indexes.indexdef` also reads the index of this name in the
+    // schemas of other tests, and fails when one of them is dropped meanwhile.
+    let def = admin
+        .with_raw_tx(|tx| {
+            tx.value_text(&format!(
+                "SELECT pg_get_indexdef('{s}.tenant_audit_admin_idx'::regclass)"
+            ))
+        })
+        .unwrap();
+    assert!(
+        def.contains("USING btree (tenant, tool, seq) WHERE"),
+        "{def}"
     );
     crate::drop_schema(&admin, &config);
     crate::drop_schema(&admin, &admin_config);
