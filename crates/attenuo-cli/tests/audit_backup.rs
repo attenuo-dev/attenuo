@@ -343,6 +343,103 @@ async fn a_checkpoint_past_the_head_exits_2_and_keeps_the_copy() {
         tables.iter().any(|t| t["name"] == "audit_export_cursors"),
         "{report}"
     );
+
+    // The newest checkpoint is there and does not read: not the answer of a log without one.
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "UPDATE checkpoints SET head_hash = x'00ff' WHERE seq = 10",
+            [],
+        )
+        .unwrap();
+    let copy3 = dir.path().join("copy3.sqlite");
+    let t = assert_exit(&backup(&db, &copy3, false).await, 2);
+    assert!(t.contains("newest checkpoint: none that reads"), "{t}");
+    assert!(
+        t.contains(
+            "CHECKPOINT DOES NOT FIT: the hash of the stored checkpoint at seq 10 is no text"
+        ),
+        "{t}"
+    );
+    assert!(copy3.is_file());
+}
+
+/// A chain other than the default one that does not verify: exit 2, the text and the JSON name
+/// the chain, and the advice is not that of a copy that can be used. The platform chain is
+/// one of the chains, and a file whose chains all verify exits 0.
+#[tokio::test]
+async fn a_broken_chain_of_a_tenant_or_the_platform_is_named() {
+    use attenuo_audit::{AuditChainsIn as _, ChainOptions, SqliteAudit};
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("audit.sqlite");
+    let log = SqliteAudit::open(&db).unwrap();
+    for tenant in [
+        attenuo_core::TenantId::platform(),
+        attenuo_core::TenantId::parse("acme").unwrap(),
+    ] {
+        for i in 0..3 {
+            let plain = ChainOptions {
+                slack: false,
+                synced: false,
+            };
+            log.chain_append(&tenant, audit_common::record(i), plain)
+                .unwrap();
+        }
+    }
+    drop(log);
+    let out = backup(&db, &dir.path().join("whole.sqlite"), false).await;
+    let t = assert_exit(&out, 0);
+    assert!(
+        t.contains("other chains:      2 (the platform's and the tenants'): each verifies"),
+        "{t}"
+    );
+
+    for (tenant, named) in [("acme", "TENANT `acme`"), ("platform", "THE PLATFORM")] {
+        let bad = dir.path().join(format!("{tenant}.sqlite"));
+        std::fs::copy(dir.path().join("whole.sqlite"), &bad).unwrap();
+        rusqlite::Connection::open(&bad)
+            .unwrap()
+            .execute_batch(&format!(
+                "DROP TRIGGER tenant_audit_no_update; \
+                 UPDATE tenant_audit SET record_json = replace(record_json, 'policy_', 'policy-') \
+                 WHERE tenant = '{tenant}' AND seq = 2"
+            ))
+            .unwrap();
+        let out = backup(&bad, &dir.path().join(format!("{tenant}-1.sqlite")), false).await;
+        let t = assert_exit(&out, 2);
+        assert!(
+            t.contains(&format!(
+                "THE HASH CHAIN OF {named} IN THIS SNAPSHOT DOES NOT VERIFY (first bad seq 2)."
+            )),
+            "{t}"
+        );
+        assert!(t.contains("1 DO NOT VERIFY"), "{t}");
+        assert!(t.contains("kept as evidence"), "{t}");
+        assert!(!t.contains("the copy is usable"), "{t}");
+        let out = backup(&bad, &dir.path().join(format!("{tenant}-2.sqlite")), true).await;
+        assert_exit(&out, 2);
+        let report = json_of(&out);
+        assert_eq!(report["ok"], false, "{report}");
+        assert_eq!(report["chain"]["ok"], true, "{report}");
+        let chains: Vec<(&str, bool)> = report["tenant_chains"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                (
+                    c["tenant"].as_str().unwrap(),
+                    c["chain"]["ok"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            chains,
+            [
+                ("acme", tenant != "acme"),
+                ("platform", tenant != "platform")
+            ]
+        );
+    }
 }
 
 /// Only a span count differs in the file: exit 2 and the report names the run, as documented,

@@ -211,8 +211,8 @@ pub struct CompactState {
     /// The hash chain walked from where the newest anchor says the log starts (or from
     /// genesis), without keys: the anchor's signature is not checked here.
     pub chain: VerifyReport,
-    /// The chain of each tenant but the default, walked the same way from its genesis or its
-    /// own newest anchor, by tenant name.
+    /// The chain of each tenant but the default, and the platform chain (`platform`), walked
+    /// the same way from its genesis or its own newest anchor, by name.
     pub tenant_chains: Vec<TenantChainWalk>,
     /// Every table but `sqlite_master`, by name.
     pub tables: Vec<TableDigest>,
@@ -220,10 +220,11 @@ pub struct CompactState {
     pub schema_sha256: String,
 }
 
-/// The walk of one tenant's chain, in [`CompactState::tenant_chains`].
+/// The walk of one tenant's chain, or of the platform chain, in
+/// [`CompactState::tenant_chains`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TenantChainWalk {
-    /// The tenant.
+    /// The tenant, or `platform`.
     pub tenant: String,
     /// As [`CompactState::chain`], for this tenant's chain.
     pub chain: VerifyReport,
@@ -438,7 +439,7 @@ pub fn compact(path: &Path, options: CompactOptions) -> Result<CompactReport, Co
         ));
     }
     check_entry_hash(&conn, false).map_err(|e| refuse("not_attenuo", e.to_string()))?;
-    check_reader_version(&conn, crate::READER_VERSION)
+    check_reader_version(&conn, crate::log::reader_for(&path.to_string_lossy()))
         .map_err(|e| refuse("schema_version", e.to_string()))?;
     let unsafe_tables = rowid_unsafe_tables(&conn)?;
     if !unsafe_tables.is_empty() {
@@ -470,9 +471,9 @@ pub fn compact(path: &Path, options: CompactOptions) -> Result<CompactReport, Co
         return Err(refuse(
             "chain_broken",
             format!(
-                "the hash chain of tenant `{}` does not verify (first bad seq {}); compacting \
-                 would erase freed pages that may matter to an investigation. Look into it first",
-                bad.tenant,
+                "the hash chain of {} does not verify (first bad seq {}); compacting would erase \
+                 freed pages that may matter to an investigation. Look into it first",
+                chain_name(&bad.tenant),
                 bad.chain
                     .first_bad_seq
                     .map_or_else(|| "unknown".into(), |s| s.to_string())
@@ -803,8 +804,17 @@ fn walk_chain(
     Ok(report)
 }
 
-/// Every tenant's chain, walked as [`walk_chain`] walks the default chain: from its genesis
-/// (version 2), or from right after its newest anchor's boundary with that anchor's hash.
+/// The chain kept under `name`, for a message: the platform chain, or a tenant's.
+pub(super) fn chain_name(name: &str) -> String {
+    if name == attenuo_core::tenant::PLATFORM {
+        "the platform".to_owned()
+    } else {
+        format!("tenant `{name}`")
+    }
+}
+
+/// The platform chain and every tenant's, walked as [`walk_chain`] walks the default chain: from
+/// its genesis, or from right after its newest anchor's boundary with that anchor's hash.
 fn walk_tenant_chains(conn: &Connection) -> Result<Vec<TenantChainWalk>, CompactError> {
     let has_chains: bool = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'chain_meta')",
@@ -823,11 +833,12 @@ fn walk_tenant_chains(conn: &Connection) -> Result<Vec<TenantChainWalk>, Compact
         .collect::<Result<_, _>>()?;
     let mut out = Vec::with_capacity(names.len());
     for name in names {
-        let chain = match attenuo_core::TenantId::parse(&name) {
-            Ok(tenant) if !tenant.is_default() => walk_tenant_chain(conn, &tenant)?,
+        // `platform` is the platform's own chain, kept beside the tenants'.
+        let chain = match crate::chains::stored_chain_tenant(&name) {
+            Ok(tenant) => walk_tenant_chain(conn, &tenant)?,
             // A name that is no tenant's, or the default's, has no chain of its own here: the
             // guards refuse it, so it is a break at seq 1.
-            _ => VerifyReport {
+            Err(_) => VerifyReport {
                 entries: 0,
                 ok: false,
                 first_bad_seq: Some(1),
