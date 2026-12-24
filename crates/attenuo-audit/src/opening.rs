@@ -13,7 +13,15 @@
 //! other entry has; a clear one after the chain's encryption began
 //! ([`crate::sealed_log::ends_clear_records`]) must be one such a chain takes
 //! ([`crate::sealed_log::clear_after_sealed`]); and the key records of one key must agree. The
-//! run ends at the entry to sign, by its hash.
+//! run ends at the entry to sign, by its hash. In an imported chain the rule on clear entries starts
+//! again where the tenant's own section does ([`crate::sealed_log::starts_own_section`]).
+//!
+//! Where that is comes from the chain's `chain_meta` row, and who can write a SQLite file can change
+//! that row under a running server. So the entries have to say the same before it counts: the one
+//! before the tenant's own section hashes and names no tenant ([`source_end_problem`]), which no
+//! entry that the store writes in a chain it started for its tenant does. And a chain keeps its form, so the
+//! form a run found stays with the place it stopped at ([`Mark`]): a run that finds another one there
+//! latches the signer.
 //!
 //! An entry that this server cannot have written there ([`NotOpened::Refused`]) latches the
 //! signer. A key that cannot be had, or an entry that does not hash or link, fails the pass, and
@@ -26,7 +34,7 @@ use attenuo_core::{DecisionRecord, EncryptionInfo};
 use attenuo_token::DetachedSigner;
 use uuid::Uuid;
 
-use crate::chain::ChainRef;
+use crate::chain::{ChainMeta, ChainRef};
 use crate::chain_engine::{fault, CheckpointTx};
 use crate::checkpoint::{Checkpoint, CheckpointKeys, CheckpointTrust};
 use crate::enable_encryption::ENABLE_ENCRYPTION_TOOL;
@@ -34,7 +42,9 @@ use crate::error::{AuditError, SealingFault};
 use crate::log::AuditEntry;
 use crate::record_seal::key_record_agrees;
 use crate::seal::RecordEnvelope;
-use crate::sealed_log::{clear_after_sealed, ends_clear_records, AfterSealed, KEY_RECORD_TOOLS};
+use crate::sealed_log::{
+    clear_after_sealed, ends_clear_records, starts_own_section, AfterSealed, KEY_RECORD_TOOLS,
+};
 
 /// Entries one page holds.
 const PAGE: usize = 256;
@@ -45,6 +55,7 @@ pub(crate) mod refusal {
     pub(crate) const TWICE: &str = "another entry holds the same record id";
     pub(crate) const CLEAR: &str = "a record in the clear stands where the log is encrypted";
     pub(crate) const KEYS: &str = "two records of one key do not agree";
+    pub(crate) const FORM: &str = "the chain is not in the form it was opened in";
 }
 
 /// Why a run was not opened to its end.
@@ -65,6 +76,14 @@ impl From<AuditError> for NotOpened {
 
 /// What the opening reads of one chain, in one transaction.
 pub(crate) trait OpenTx: CheckpointTx {
+    /// The chain in the form the store keeps it in ([`ChainRef::with_meta`]). A caller names a
+    /// tenant's chain without its form.
+    ///
+    /// # Errors
+    ///
+    /// A `chain_meta` row that is no form of a chain; a store fault.
+    fn stored_form(&mut self) -> Result<ChainRef, AuditError>;
+
     /// The entries with `after < seq <= through`, by seq, at most `limit`.
     ///
     /// # Errors
@@ -130,9 +149,10 @@ impl Reads for Within<'_> {
     }
 }
 
-/// How far a chain was opened: through the entry at `seq`, whose hash is `hash`.
+/// How far a chain of the form `form` was opened: through the entry at `seq`, whose hash is `hash`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Mark {
+    form: ChainMeta,
     seq: u64,
     hash: String,
     sealed: AfterSealed,
@@ -144,19 +164,24 @@ struct Mark {
 pub(crate) struct Marks(Mutex<BTreeMap<ChainRef, Mark>>);
 
 impl Marks {
-    /// The mark of `chain`, when it is not past `through`.
-    fn at_or_below(&self, chain: &ChainRef, through: u64) -> Option<Mark> {
+    fn get(&self, chain: &ChainRef) -> Option<Mark> {
         let marks = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        marks.get(chain).filter(|m| m.seq <= through).cloned()
+        marks.get(chain).cloned()
     }
 
     /// Whether `chain` was opened to within a page of `through`.
     pub(crate) fn near(&self, chain: &ChainRef, through: u64) -> bool {
-        self.at_or_below(chain, through)
-            .is_some_and(|m| through - m.seq <= PAGE as u64)
+        self.get(chain)
+            .and_then(|m| through.checked_sub(m.seq))
+            .is_some_and(|left| left <= PAGE as u64)
     }
 
+    /// Keep `mark`, but for one at the start of a chain with no entry under it: an empty chain can
+    /// still be given the rows, and with them the form, of an import.
     fn set(&self, chain: &ChainRef, mark: Mark) {
+        if mark.seq == 0 {
+            return;
+        }
         let mut marks = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         marks.insert(chain.clone(), mark);
     }
@@ -185,8 +210,19 @@ pub(crate) fn open_through<S: Reads>(
     let own = CheckpointTrust::default()
         .with_key(signer.kid(), signer.public_key())
         .uncapped_keys();
-    let mark = marks.at_or_below(chain, through);
-    let Some(mut at) = reads.read(|tx| resume(tx, chain, &own, through, mark))? else {
+    let mark = marks.get(chain);
+    let from = reads.read(|tx| {
+        let form = tx.stored_form()?;
+        if let Some(mark) = mark.as_ref().filter(|m| m.form != form.meta()) {
+            // The first entry that no run in the form it had has passed.
+            return Ok(Err(mark.seq + 1));
+        }
+        let at = resume(tx, &form, &own, through, mark.filter(|m| m.seq <= through))?;
+        Ok(Ok((form, at)))
+    })?;
+    let why = refusal::FORM;
+    let (form, at) = from.map_err(|seq| NotOpened::Refused { seq, why })?;
+    let Some(mut at) = at else {
         return Ok(());
     };
     marks.set(chain, at.clone());
@@ -203,7 +239,7 @@ pub(crate) fn open_through<S: Reads>(
                 }
                 .into());
             }
-            at = opened(open, chain, &at, &entry, refused)?;
+            at = opened(open, &form, &at, &entry, refused)?;
         }
         marks.set(chain, at.clone());
     }
@@ -246,7 +282,8 @@ fn resume(
 
 /// Where the run to `through` starts, with no mark: at the newest checkpoint that verifies, else
 /// where what the store keeps starts, past what a prune took and past an imported section, which
-/// is the source's to have signed. `None` when a checkpoint that verifies is past `through`.
+/// is the source's to have signed and has to end as one does ([`source_end_problem`]). `None` when a
+/// checkpoint that verifies is past `through`.
 fn start(
     tx: &mut dyn OpenTx,
     chain: &ChainRef,
@@ -265,7 +302,8 @@ fn start(
     } else {
         let pruned = tx.newest_anchor()?.map(|a| a.anchor);
         let imported = own.saturating_sub(1);
-        match pruned.filter(|a| a.through_seq >= imported) {
+        // No prune ends in an imported section, so an anchor there says nothing.
+        match pruned.filter(|a| a.through_seq >= own) {
             Some(a) => {
                 anchor = true;
                 (a.through_seq, a.through_hash)
@@ -274,6 +312,9 @@ fn start(
             None => {
                 let last = tx.entry(imported)?;
                 let last = last.ok_or_else(|| corrupt(own, fault::PREDECESSOR_MISSING))?;
+                if let Some(problem) = source_end_problem(chain, &last) {
+                    return Err(corrupt(imported, problem));
+                }
                 (imported, last.entry_hash)
             }
         }
@@ -281,22 +322,73 @@ fn start(
     let mut sealed = AfterSealed::default();
     let before = if anchor {
         // A sound store holds nothing there, or what a prune is still deleting.
-        tx.first_sealed_row(0, seq)?.is_some()
+        let source = source_section(tx, chain, seq)?;
+        tx.first_sealed_row(source, seq)?.is_some()
     } else {
         sealed_by(tx, seq, &hash)?
     };
     if before {
         sealed.seen();
     }
-    Ok(Some(Mark { seq, hash, sealed }))
+    Ok(Some(Mark {
+        form: chain.meta(),
+        seq,
+        hash,
+        sealed,
+    }))
 }
 
-/// Whether the chain is sealed at `seq`, where its entry has the hash `hash`: that entry or one
-/// before it is one that [`ends_clear_records`]. It looks back to the newest entry that tells: such
-/// a one, or a clear one that none can come before ([`clear_after_sealed`]). So it reads no more
+/// What is wrong with `last`, the entry before the tenant's own section of the imported chain
+/// `chain`, as a text of [`fault`]: it does not hash, or it names a tenant. Every entry that the
+/// store writes in a chain it started for its tenant names it, so none of them passes for the end of
+/// a source. It is one entry, and who can write the file can write another: the rest is for the
+/// check of the import's marker and pin when the server starts, and for `audit verify`.
+fn source_end_problem(chain: &ChainRef, last: &AuditEntry) -> Option<&'static str> {
+    if !last.hash_matches() {
+        Some(fault::HASH)
+    } else if chain.check_record_at(last.seq, &last.record).is_err() {
+        Some(fault::TENANT)
+    } else {
+        None
+    }
+}
+
+/// The last seq of the source's section of `chain`, when the tenant's own section starts at or below
+/// `through` with the entry it has to start with ([`starts_own_section`]), right after an entry of
+/// the source ([`source_end_problem`]): what is sealed up to there says nothing of the entries past
+/// it. 0 in every other chain, and where one of the two is missing or damaged. A prune deletes from
+/// the oldest entry on, so when it took the source's last one, none of the section is left.
+fn source_section(tx: &mut dyn OpenTx, chain: &ChainRef, through: u64) -> Result<u64, AuditError> {
+    let first = chain.meta().v2_from_seq();
+    if !chain.meta().is_imported() || first > through {
+        return Ok(0);
+    }
+    // Read as the look back reads entries: a damaged row tells nothing.
+    let entries = match tx.entries_after(first - 2, first, 2) {
+        Err(AuditError::Corrupt { .. } | AuditError::Database(_)) => Vec::new(),
+        read => read?,
+    };
+    Ok(match &entries[..] {
+        [last, import]
+            if starts_own_section(chain, import)
+                && import.hash_matches()
+                && import.prev_hash == last.entry_hash
+                && source_end_problem(chain, last).is_none() =>
+        {
+            first - 1
+        }
+        _ => 0,
+    })
+}
+
+/// Whether the chain of `tx` is sealed at `seq`, where its entry has the hash `hash`: that entry or
+/// one before it is one that [`ends_clear_records`]. It looks back to the newest entry that tells:
+/// such a one, or a clear one that none can come before ([`clear_after_sealed`]). So it reads no more
 /// than the clear entries since, however long the chain is, and does not ask the store's reader
 /// version, which a changed file can lower. Where an entry is missing, or does not decode, hash or
 /// link, the entries tell nothing: then every row that is left is searched ([`sealed_row`]).
+/// The `tenant.import` record that starts the tenant's own section of an imported chain is such a
+/// clear one, so from there the look back never reaches the source's section.
 fn sealed_by(tx: &mut dyn OpenTx, seq: u64, hash: &str) -> Result<bool, AuditError> {
     let (mut at, mut hash) = (seq, hash.to_owned());
     let mut limit = 1;
@@ -329,7 +421,9 @@ fn sealed_by(tx: &mut dyn OpenTx, seq: u64, hash: &str) -> Result<bool, AuditErr
 }
 
 /// Whether a row up to `through` is a sealed entry, or a clear one that names the tool of a record
-/// that [`ends_clear_records`] and is that record, or does not decode.
+/// that [`ends_clear_records`] and is that record, or does not decode. The rows of an imported
+/// section count too: where the entries do not link down to it, nothing that was signed says where
+/// it ends.
 fn sealed_row(tx: &mut dyn OpenTx, through: u64) -> Result<bool, AuditError> {
     if tx.first_sealed_row(0, through)?.is_some() {
         return Ok(true);
@@ -411,7 +505,7 @@ fn opened(
     if let Some(why) = refused {
         return Err(NotOpened::Refused { seq, why });
     }
-    if !at.sealed.allows(entry) {
+    if !at.sealed.allows(chain, entry) {
         let why = refusal::CLEAR;
         return Err(NotOpened::Refused { seq, why });
     }
@@ -429,8 +523,9 @@ fn opened(
         }
     }
     let mut sealed = at.sealed;
-    sealed.passed(entry);
+    sealed.passed(chain, entry);
     Ok(Mark {
+        form: at.form,
         seq,
         hash: entry.entry_hash.clone(),
         sealed,
@@ -445,6 +540,10 @@ pub(crate) mod tests {
     use crate::chain_engine::memory::MemoryChain;
 
     impl OpenTx for MemoryChain {
+        fn stored_form(&mut self) -> Result<ChainRef, AuditError> {
+            Ok(self.form.clone().unwrap_or_else(ChainRef::default_chain))
+        }
+
         fn entries_after(
             &mut self,
             after: u64,
@@ -585,6 +684,322 @@ pub(crate) mod tests {
         }
     }
 
+    /// The last seq of the source's section of `imported-sealed.jsonl`.
+    const SOURCE: u64 = 5;
+
+    /// The first `n` entries of the golden log of an encrypted source that was imported: five of
+    /// the source, two in the clear and three sealed, then the `tenant.import` record.
+    fn imported(n: usize) -> MemoryChain {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let file = dir.join("../../testdata/sealed-logs/imported-sealed.jsonl");
+        let export = crate::parse_export(&std::fs::read_to_string(file).unwrap()).unwrap();
+        let form = export.header.unwrap().chain.unwrap().chain_ref().unwrap();
+        assert_eq!(form.meta().v2_from_seq(), SOURCE + 1);
+        let rows = export.entries.into_iter().take(n);
+        MemoryChain {
+            entries: rows
+                .map(|e| (e.seq, (e.clone(), e.stored_json())))
+                .collect(),
+            form: Some(form),
+            ..MemoryChain::default()
+        }
+    }
+
+    fn acme() -> TenantId {
+        TenantId::parse("acme").unwrap()
+    }
+
+    /// The chain of `acme` with `first` as the first entry of its own after a source.
+    fn imported_form(first: u64) -> ChainRef {
+        ChainRef::with_meta(&acme(), ChainMeta::imported(0, first).unwrap()).unwrap()
+    }
+
+    /// Open the chain of `acme`, which holds no sealed entry past its start, through `through`.
+    fn run_acme(held: &mut MemoryChain, marks: &Marks, through: u64) -> Result<(), NotOpened> {
+        let hash = held
+            .entries
+            .get(&through)
+            .map(|(e, _)| e.entry_hash.clone());
+        let hash = hash.unwrap_or_else(|| held.form.as_ref().unwrap().genesis_hash());
+        let open: Open<'_> = &|_| panic!("no sealed entry");
+        let (chain, reads) = (ChainRef::of(&acme()), &mut Within(held));
+        open_through(
+            open,
+            &signer(),
+            &chain,
+            marks,
+            (through, &hash),
+            reads,
+            &|| false,
+        )
+    }
+
+    /// Append `r` to a chain of `acme`.
+    fn append_own(held: &mut MemoryChain, mut r: DecisionRecord) {
+        r.tenant = Some("acme".into());
+        let form = held.form.clone().unwrap();
+        let prev = held.entries.values().next_back().map(|(e, _)| e.clone());
+        let e = AuditEntry::next_in(&form, prev.as_ref(), r);
+        held.entries.insert(e.seq, (e.clone(), e.stored_json()));
+    }
+
+    /// An anchor that names `last` as the last entry a prune took, whose rows are not all gone.
+    fn anchor_at(last: &AuditEntry) -> crate::prune::StoredAnchor {
+        crate::prune::StoredAnchor {
+            anchor: crate::checkpoint::Anchor {
+                through_seq: last.seq,
+                through_hash: last.entry_hash.clone(),
+                prune_seq: last.seq + 1,
+                prune_entry_hash: "ab".repeat(32),
+                previous_through_seq: None,
+                archive_sha256: None,
+                at: "2026-12-10T09:00:00Z".into(),
+                kid: "k".into(),
+                signature: "s".into(),
+                tenant: Some("acme".into()),
+            },
+            state: crate::prune::AnchorState::Deleting,
+            shipped_at: None,
+        }
+    }
+
+    fn key_made() -> DecisionRecord {
+        let made = records_of_encryption();
+        made.into_iter()
+            .find(|r| r.tool == KEY_RECORD_TOOLS[0])
+            .unwrap()
+    }
+
+    /// The source's encryption says nothing of the tenant's own section of an imported chain, and
+    /// that of the tenant does. Where an entry between is gone, the source's counts too.
+    #[test]
+    fn a_start_in_an_own_section_is_not_sealed_by_the_source() {
+        let sealed_at = |n: usize| sealed_by_head(&mut imported(n));
+        assert!(sealed_at(5), "in the source's section");
+        assert!(!sealed_at(6), "at the import record");
+        assert!(!sealed_at(7), "in the clear past it");
+        assert!(sealed_at(9), "past the tenant's first key");
+
+        for own_key in [false, true] {
+            let mut held = imported(6);
+            if own_key {
+                append_own(&mut held, key_made());
+            }
+            for _ in 0..4 {
+                append_own(&mut held, denial(Uuid::new_v4()));
+            }
+            assert_eq!(sealed_by_head(&mut held), own_key, "denials only");
+            held.entries.remove(&9);
+            // The sealed rows of the source tell it, and so do the records of its keys.
+            let mut sealed = held.clone();
+            sealed.entries.retain(|seq, _| *seq > 2);
+            assert!(sealed_by_head(&mut sealed), "no record of a key");
+            let import = held.entries[&(SOURCE + 1)].0.record.clone();
+            replaced(&mut held, SOURCE, denial(Uuid::new_v4()));
+            replaced(&mut held, SOURCE + 1, import);
+            held.entries.retain(|seq, _| !(3..SOURCE).contains(seq));
+            assert!(held
+                .entries
+                .range(..=SOURCE)
+                .all(|(_, (e, _))| !e.is_sealed()));
+            assert!(sealed_by_head(&mut held), "no sealed row");
+        }
+    }
+
+    /// Whether a run that starts at an anchor of the newest entry of `held` takes the chain as sealed.
+    fn sealed_at_an_anchor(held: &mut MemoryChain) -> bool {
+        let last = held.entries.values().next_back().unwrap().0.clone();
+        held.anchors.insert(last.seq, anchor_at(&last));
+        let form = held.stored_form().unwrap();
+        let own = CheckpointKeys::default();
+        let mark = start(held, &form, &own, last.seq).unwrap().unwrap();
+        assert_eq!((mark.seq, mark.form), (last.seq, form.meta()));
+        mark.sealed != AfterSealed::default()
+    }
+
+    /// The entry at `seq` changed, with its hash as it was.
+    fn changed(held: &mut MemoryChain, seq: u64) {
+        held.entries.get_mut(&seq).unwrap().0.record.at += time::Duration::SECOND;
+    }
+
+    /// A chain of [`imported`] with `r` in place of the record at `seq`, which hashes and links to
+    /// the entry before it.
+    fn replaced(held: &mut MemoryChain, seq: u64, r: DecisionRecord) {
+        let form = held.form.clone().unwrap();
+        let before = held.entries[&(seq - 1)].0.clone();
+        held.entries.get_mut(&seq).unwrap().0 = AuditEntry::next_in(&form, Some(&before), r);
+    }
+
+    type Change<'a> = &'a dyn Fn(&mut MemoryChain);
+
+    fn of_acme(r: DecisionRecord) -> DecisionRecord {
+        DecisionRecord {
+            tenant: Some("acme".into()),
+            ..r
+        }
+    }
+
+    /// The source's sealed rows count for the tenant's own section, unless the import record is
+    /// there, hashes, and comes right after an entry that hashes and names no tenant, in a chain of
+    /// the imported form.
+    #[test]
+    fn a_source_is_told_apart_by_the_two_entries_where_it_ends() {
+        let sealed_with = |change: Change<'_>| {
+            let mut held = imported(7);
+            change(&mut held);
+            sealed_at_an_anchor(&mut held)
+        };
+        let import = imported(6).entries[&6].0.record.clone();
+        let other = || denial(Uuid::new_v4());
+        assert!(!sealed_with(&|_| {}));
+        // Another last entry of the source, and the import record made again after it.
+        assert!(!sealed_with(&|held| {
+            replaced(held, 5, other());
+            replaced(held, 6, import.clone());
+        }));
+        let broken: [(&str, Change<'_>); 8] = [
+            ("no import record", &|held| drop(held.entries.remove(&6))),
+            ("no last entry", &|held| drop(held.entries.remove(&5))),
+            ("the import record changed", &|held| changed(held, 6)),
+            ("the last entry changed", &|held| changed(held, 5)),
+            ("another record there", &|held| {
+                replaced(held, 6, of_acme(other()));
+            }),
+            ("no link between the two", &|held| {
+                replaced(held, 5, other());
+            }),
+            ("a last entry that names a tenant", &|held| {
+                replaced(held, 5, of_acme(other()));
+                replaced(held, 6, import.clone());
+            }),
+            ("a chain the store started", &|held| {
+                held.form = Some(ChainRef::of(&acme()));
+            }),
+        ];
+        for (what, change) in broken {
+            assert!(sealed_with(change), "{what}");
+        }
+    }
+
+    /// The form of a chain that the store started for its tenant, called an imported one by its
+    /// row, is not taken: the entry before the first own one names the tenant. Nor with an anchor
+    /// there, nor where that entry does not hash.
+    #[test]
+    fn a_run_starts_in_the_imported_form_after_a_source_only() {
+        let native = |n: usize| {
+            let mut held = MemoryChain {
+                form: Some(ChainRef::of(&acme())),
+                ..MemoryChain::default()
+            };
+            for _ in 0..n {
+                append_own(&mut held, denial(Uuid::new_v4()));
+            }
+            held
+        };
+        let problem = |held: &mut MemoryChain| match run_acme(held, &Marks::default(), 5) {
+            Err(NotOpened::Failed(AuditError::Corrupt { seq: 4, detail })) => detail,
+            other => panic!("{other:?}"),
+        };
+        for anchored in [false, true] {
+            let mut held = native(4);
+            held.form = Some(imported_form(5));
+            append_own(&mut held, imported(6).entries[&6].0.record.clone());
+            if anchored {
+                let last = held.entries[&4].0.clone();
+                held.anchors.insert(4, anchor_at(&last));
+            }
+            assert_eq!(problem(&mut held), fault::TENANT, "anchored: {anchored}");
+            changed(&mut held, 4);
+            assert_eq!(problem(&mut held), fault::HASH, "anchored: {anchored}");
+        }
+        run_acme(&mut native(5), &Marks::default(), 5).unwrap();
+    }
+
+    /// A chain that was opened in one form is not opened in another one, whichever of the row's
+    /// members differs and wherever the run is to end.
+    #[test]
+    fn a_run_latches_on_another_form_than_the_one_it_went_on_from() {
+        let marks = Marks::default();
+        let mut held = imported(7);
+        let form = held.form.clone();
+        run_acme(&mut held, &marks, 7).unwrap();
+        let based = ChainMeta::imported(1, SOURCE + 1).unwrap();
+        for other in [
+            ChainRef::of(&acme()),
+            imported_form(SOURCE + 3),
+            ChainRef::with_meta(&acme(), based).unwrap(),
+        ] {
+            held.form = Some(other);
+            for through in [6, 7] {
+                let found = run_acme(&mut held, &marks, through);
+                assert!(
+                    matches!(found, Err(NotOpened::Refused { seq: 8, why }) if why == refusal::FORM),
+                    "{through}: {found:?}"
+                );
+            }
+        }
+        held.form = form;
+        run_acme(&mut held, &marks, 7).unwrap();
+    }
+
+    /// A chain with no entry has no form yet: the rows of an import can still come.
+    #[test]
+    fn an_empty_chain_can_still_be_imported() {
+        let marks = Marks::default();
+        let mut held = MemoryChain {
+            form: Some(ChainRef::of(&acme())),
+            ..MemoryChain::default()
+        };
+        run_acme(&mut held, &marks, 0).unwrap();
+        run_acme(&mut imported(7), &marks, 7).unwrap();
+    }
+
+    /// The rows a prune left of the source's section say nothing past the import record either;
+    /// those of the tenant's own section do, and so does the source's once that record is gone.
+    #[test]
+    fn a_start_at_an_anchor_leaves_out_the_source() {
+        let started = |n: usize, gone: u64| {
+            let mut held = imported(n);
+            held.entries = held.entries.split_off(&gone);
+            sealed_at_an_anchor(&mut held)
+        };
+        for gone in 1..=7 {
+            assert!(!started(7, gone), "the rows from {gone} on are left");
+        }
+        assert!(started(5, 1), "in the source's section");
+        assert!(started(10, 1), "a sealed entry of the tenant");
+        let mut held = imported(7);
+        held.entries.remove(&6);
+        let form = held.stored_form().unwrap();
+        assert_eq!(source_section(&mut held, &form, 7).unwrap(), 0);
+        assert_eq!(source_section(&mut imported(7), &form, 5).unwrap(), 0);
+        assert_eq!(source_section(&mut imported(7), &form, 6).unwrap(), SOURCE);
+    }
+
+    /// The run reads the form of the chain from the store. The caller names the chain without it,
+    /// and then the source's rows that a prune left would count for the tenant's own.
+    #[test]
+    fn a_run_starts_in_the_form_the_store_keeps() {
+        let mut held = imported(7);
+        let last = held.entries[&7].0.clone();
+        held.anchors.insert(7, anchor_at(&last));
+        append_own(&mut held, {
+            let mut r = denial(Uuid::new_v4());
+            r.session_id = Some("s".into());
+            r
+        });
+        let (seq, hash) = crate::chain_engine::ChainTx::head_link(&mut held).unwrap();
+        assert_eq!(seq, 8);
+        let named = ChainRef::of(&TenantId::parse("acme").unwrap());
+        let open: Open<'_> = &|_| panic!("no sealed entry");
+        let (marks, stop) = (Marks::default(), &|| false);
+        let to_head = |held: &mut MemoryChain| {
+            let reads = &mut Within(held);
+            open_through(open, &signer(), &named, &marks, (seq, &hash), reads, stop)
+        };
+        to_head(&mut held).unwrap();
+    }
+
     pub(crate) fn sealed_by_head(held: &mut MemoryChain) -> bool {
         let (seq, hash) = crate::chain_engine::ChainTx::head_link(held).unwrap();
         sealed_by(held, seq, &hash).unwrap()
@@ -695,6 +1110,7 @@ pub(crate) mod tests {
         let first = next(None, "acme");
         let second = next(Some(&first), "acme");
         let at = |e: &AuditEntry| Mark {
+            form: ChainMeta::NATIVE,
             seq: e.seq,
             hash: e.entry_hash.clone(),
             sealed: AfterSealed::default(),

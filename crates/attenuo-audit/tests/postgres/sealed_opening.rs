@@ -4,13 +4,18 @@
 
 use std::sync::Arc;
 
-use attenuo_audit::{AuditError, KeyRowsIn, PostgresAudit};
+use attenuo_audit::{AuditError, ChainRef, KeyRowsIn, PostgresAudit};
 use attenuo_token::Issuer;
 
 use crate::audit::{issuer, log, signed, sql};
 use crate::common::archives::{
     a_copy_of_an_archived_record_is_found, a_lowered_reader_version_writes_no_archive,
     an_archive_has_the_format_of_its_rows,
+};
+use crate::common::imported::{
+    a_changed_form_is_not_followed, a_store_judges_the_golden_file, an_imported_chain_is_pruned,
+    an_imported_chain_starts_its_own_encryption, another_record_after_the_source_latches, Rows,
+    WHOLE,
 };
 use crate::common::opening::{
     a_checkpoint_waits_for_the_keys, a_clear_entry_after_encryption_began_is_found,
@@ -26,6 +31,7 @@ use crate::common::pruning::{
 };
 use crate::common::sealed::{encrypted, sealing_of, Sealed};
 
+use crate::customer_keys::{entry_row, lit, EPOCH};
 use crate::sealed_writer::raise_gate;
 use crate::tenant_chain::ready;
 use crate::Schema;
@@ -258,4 +264,147 @@ fn a_prune_opens_what_came_since_its_last_look() {
 fn a_sealed_chain_is_pruned_while_it_grows() {
     let test = "a_sealed_chain_is_pruned_while_it_grows";
     check(test, 0, |_, _, s| a_sealed_chain_is_pruned_under_load(s));
+}
+
+/// Put the rows of an imported chain into the schema, past its triggers, which refuse a sealed
+/// row whose key it does not hold.
+fn plant(schema: &Schema, rows: &Rows) {
+    let meta = rows.chain.meta();
+    let head = rows.entries.last().unwrap();
+    let mut stmts = vec![
+        "SET LOCAL session_replication_role = replica".to_owned(),
+        format!(
+            "INSERT INTO chain_meta (tenant, genesis_version, v2_from_seq, base_seq) \
+             VALUES ('acme', {}, {}, {})",
+            meta.genesis_version(),
+            meta.v2_from_seq(),
+            meta.base_seq()
+        ),
+        format!(
+            "INSERT INTO tenant_audit_heads (tenant, seq, entry_hash, epoch) \
+             VALUES ('acme', {}, {}, {EPOCH})",
+            head.seq,
+            lit(&head.entry_hash)
+        ),
+        format!(
+            "INSERT INTO audit_meta (key, value) VALUES ('tenant_import:acme', {})",
+            lit(&rows.marker)
+        ),
+    ];
+    stmts.extend(rows.entries.iter().map(|e| entry_row(Some("acme"), e)));
+    stmts.extend(rows.anchor.iter().map(|a| {
+        format!(
+            "INSERT INTO tenant_audit_anchors (tenant, through_seq, through_hash, prune_seq, \
+             prune_entry_hash, archive_sha256, at, kid, signature, state) \
+             VALUES ('acme', {}, {}, {}, {}, {}, {}, {}, {}, 'done')",
+            a.through_seq,
+            lit(&a.through_hash),
+            a.prune_seq,
+            lit(&a.prune_entry_hash),
+            lit(a.archive_sha256.as_ref().unwrap()),
+            lit(&a.at),
+            lit(&a.kid),
+            lit(&a.signature)
+        )
+    }));
+    stmts.extend(rows.checkpoints.iter().map(|cp| {
+        format!(
+            "INSERT INTO tenant_checkpoints (tenant, seq, head_hash, at, kid, signature) \
+             VALUES ('acme', {}, {}, {}, {}, {})",
+            cp.seq,
+            lit(&cp.head_hash),
+            lit(&cp.at),
+            lit(&cp.kid),
+            lit(&cp.signature)
+        )
+    }));
+    stmts.push("SET LOCAL session_replication_role = origin".into());
+    sql(schema, &stmts.join("; ")).unwrap();
+}
+
+/// Write the `chain_meta` row of `acme` for `chain`, and the marker of an import, over what the
+/// schema has, past its triggers, as only its owner can.
+fn write_form(schema: &Schema, chain: &ChainRef, marker: &str) {
+    let meta = chain.meta();
+    let stmts = [
+        "SET LOCAL session_replication_role = replica".to_owned(),
+        format!(
+            "UPDATE chain_meta SET genesis_version = {}, v2_from_seq = {}, base_seq = {} \
+             WHERE tenant = 'acme'",
+            meta.genesis_version(),
+            meta.v2_from_seq(),
+            meta.base_seq()
+        ),
+        "DELETE FROM audit_meta WHERE key = 'tenant_import:acme'".into(),
+        format!(
+            "INSERT INTO audit_meta (key, value) VALUES ('tenant_import:acme', {})",
+            lit(marker)
+        ),
+        "SET LOCAL session_replication_role = origin".into(),
+    ];
+    sql(schema, &stmts.join("; ")).unwrap();
+}
+
+#[test]
+fn a_chain_whose_stored_form_was_changed_is_not_signed() {
+    let test = "a_chain_whose_stored_form_was_changed_is_not_signed";
+    check(test, 0, |schema, issuer, s| {
+        a_changed_form_is_not_followed(
+            s,
+            |chain, marker| write_form(schema, chain, marker),
+            || log(schema),
+            || signed(schema, issuer, 0),
+        );
+    });
+}
+
+/// Every whole golden file of an imported chain, walked in a store as it is in a file.
+#[test]
+fn the_golden_imported_chains_are_judged_in_a_store() {
+    let test = "the_golden_imported_chains_are_judged_in_a_store";
+    for case in WHOLE {
+        check(test, 0, |schema, _, s| {
+            a_store_judges_the_golden_file(s, case, |rows| plant(schema, rows));
+        });
+    }
+}
+
+#[test]
+fn an_imported_chain_of_an_encrypted_source_goes_on() {
+    let test = "an_imported_chain_of_an_encrypted_source_goes_on";
+    for source in ["imported-sealed.jsonl", "imported-pruned-source.jsonl"] {
+        for from_checkpoint in [false, true] {
+            check(test, 0, |schema, issuer, s| {
+                an_imported_chain_starts_its_own_encryption(
+                    s,
+                    source,
+                    from_checkpoint,
+                    |rows| plant(schema, rows),
+                    || log(schema),
+                    || signed(schema, issuer, 0),
+                );
+            });
+        }
+    }
+}
+
+#[test]
+fn another_record_after_an_encrypted_source_latches_the_signer() {
+    let test = "another_record_after_an_encrypted_source_latches_the_signer";
+    check(test, 0, |schema, _, s| {
+        another_record_after_the_source_latches(s, |rows| plant(schema, rows));
+    });
+}
+
+#[test]
+fn an_imported_chain_of_an_encrypted_source_is_pruned() {
+    let test = "an_imported_chain_of_an_encrypted_source_is_pruned";
+    check(test, 0, |schema, issuer, s| {
+        an_imported_chain_is_pruned(
+            s,
+            |rows| plant(schema, rows),
+            || log(schema),
+            || signed(schema, issuer, 0),
+        );
+    });
 }

@@ -214,7 +214,8 @@ pub enum AuditError {
     /// every record of that batch fails with this error. Later appends go on to the bound of
     /// unsigned entries, and one refused there fails with this error too. A restart trusts a
     /// changed row as it is, so compare the store with a copy kept off the host and restore it
-    /// first.
+    /// first. When the stored form of the chain was what changed, `seq` is the next one after
+    /// the last row that passed, and the log line names the reason.
     #[error(
         "the audit row at seq {seq} was changed, or not written by this server; no checkpoint or \
          prune at or past it is made until the server restarts"

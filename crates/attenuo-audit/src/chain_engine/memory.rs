@@ -37,6 +37,8 @@ pub(crate) struct MemoryChain {
     /// The store's `min_reader_version`; `None` reads as 1, as a store migrated to schema 18
     /// writes it.
     pub(crate) min_reader_version: Option<u32>,
+    /// The chain's form, for the tests of [`crate::opening`]; `None` for the default chain.
+    pub(crate) form: Option<ChainRef>,
 }
 
 fn duplicate(what: &str, key: u64) -> AuditError {
@@ -66,6 +68,13 @@ impl ChainTx for MemoryChain {
 
     fn newest_checkpoint_seq(&mut self) -> Result<u64, AuditError> {
         Ok(self.checkpoints.last_key_value().map_or(0, |(s, _)| *s))
+    }
+
+    fn first_signed_seq(&mut self) -> Result<u64, AuditError> {
+        let own = self.form.as_ref().map(ChainRef::meta);
+        Ok(own
+            .filter(|m| m.is_imported())
+            .map_or(0, |m| m.v2_from_seq()))
     }
 
     fn insert_entry(&mut self, entry: &AuditEntry, record_json: &str) -> Result<(), AuditError> {

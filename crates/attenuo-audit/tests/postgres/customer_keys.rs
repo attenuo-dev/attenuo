@@ -19,7 +19,7 @@ use crate::tenant_chain::ready;
 use crate::{base, Schema};
 
 /// The leader epoch now.
-const EPOCH: &str = "(SELECT epoch FROM cluster_epoch WHERE id = 1)";
+pub(crate) const EPOCH: &str = "(SELECT epoch FROM cluster_epoch WHERE id = 1)";
 
 /// One sealed record of the vectors: its seq, the hash before it, its envelope, its entry
 /// hash, its record id and its tenant (none for the default chain).
@@ -91,7 +91,7 @@ fn with_dek(envelope: &str, dek: Value) -> String {
 }
 
 /// `text` as an SQL string literal.
-fn lit(text: &str) -> String {
+pub(crate) fn lit(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 
@@ -1522,9 +1522,8 @@ fn a_shred_and_a_sealed_insert_of_its_key_wait_for_each_other() {
     assert_eq!(count("audit_pending"), "0");
 }
 
-/// Append `e` to `chain` as the runtime role, each column as the store writes it, and move the
-/// head over it.
-fn append_entry(schema: &Schema, chain: Option<&str>, e: &attenuo_audit::AuditEntry) {
+/// The insert of `e` into `chain`, each column as the store writes it.
+pub(crate) fn entry_row(chain: Option<&str>, e: &attenuo_audit::AuditEntry) -> String {
     let r = &e.record;
     let json = e.stored_json();
     let (table, tenant_col, tenant_val) = match chain {
@@ -1561,13 +1560,18 @@ fn append_entry(schema: &Schema, chain: Option<&str>, e: &attenuo_audit::AuditEn
         opt(&r.chain_id),
         EPOCH.to_string(),
     ];
-    let insert = format!(
+    format!(
         "INSERT INTO {table} ({tenant_col}seq, prev_hash, entry_hash, record_id, at, decision, \
          reason, originating_subject, agents, chain_depth, chain_digest, leases, server, tool, \
          arguments_digest, session_id, policy_ids, record_json, kind, chain_id, epoch) \
          VALUES ({tenant_val}{})",
         values.join(", ")
-    );
+    )
+}
+
+/// Append `e` to `chain` as the runtime role, and move the head over it.
+fn append_entry(schema: &Schema, chain: Option<&str>, e: &attenuo_audit::AuditEntry) {
+    let insert = entry_row(chain, e);
     runtime(
         schema,
         chain,
