@@ -40,9 +40,11 @@
  * checked. After a sealed entry only the few clear records that say nothing of a call may
  * follow; any other clear entry there fails the chain walk. The same holds after the record that
  * the log's encryption was turned on, and after the record of a key taken into use, which come
- * before the first sealed entry. So does the second entry with the record id of a sealed one: a
- * sealed record is in a log once. `verifyExports` looks for that in
- * all its files together, since a server cannot see that an entry is the copy of one it has pruned.
+ * before the first sealed entry. In an imported chain this starts again at the tenant's
+ * `tenant.import` record, where the header's `v2_from_seq` says that the tenant's own entries start:
+ * what is before it is the source's. The second entry with the record id of a sealed one fails the
+ * walk too, in every chain: a sealed record is in a log once. `verifyExports` looks for that in all
+ * its files together, since a server cannot see that an entry is the copy of one it has pruned.
  *
  * A file that fails verification gives a report with `ok: false`; a file that cannot be read as
  * an export at all (no header, the wrong format, a filtered export, a line that is not JSON)
@@ -477,8 +479,9 @@ export async function verifyExport(
  * checkpoint at its last seq naming that hash, and an anchor in the later file's header, if
  * present, names the earlier file's end, and no entry is in the clear after `encryption.enable`,
  * the record of a key taken into use or a sealed entry of an earlier file, but the few records
- * that may be. Over all the files, the record id of a sealed
- * entry is on no other entry; the first entry of each file that repeats one is reported.
+ * that may be (in an imported chain this starts again at its `tenant.import` record). Over all the
+ * files, the record id of a sealed entry is on no other entry; the first entry of each file that
+ * repeats one is reported.
  * `fromGenesis` and `fromAnchor` say where the set starts: neither is set when the first file
  * starts at a later seq without an anchor, so entries before it are not covered. The options apply
  * to every file, and the files must name one chain in one form.
@@ -518,7 +521,7 @@ export async function verifyExports(
       ),
     );
   }
-  const links = await linkProblems(parsed);
+  const links = await linkProblems(parsed, chains);
   // Files that link are one log of one form, so what one of them proves holds for all.
   if (links.length === 0 && formSigned(chains[0] as Chain, files)) {
     for (const f of files) if (f.chain !== undefined) f.chain.formSigned = true;
@@ -549,7 +552,7 @@ function formSigned(chain: Chain, files: readonly ExportReport[]): boolean {
   return base && signed >= chain.v2FromSeq;
 }
 
-async function linkProblems(parsed: Parsed[]): Promise<LinkProblem[]> {
+async function linkProblems(parsed: Parsed[], chains: Chain[]): Promise<LinkProblem[]> {
   const out: LinkProblem[] = [];
   let sealed = false;
   for (let i = 0; i + 1 < parsed.length; i++) {
@@ -566,16 +569,13 @@ async function linkProblems(parsed: Parsed[]): Promise<LinkProblem[]> {
           bName,
       );
     }
-    for (const e of a.entries) sealed ||= await endsClear(e);
-    if (sealed) {
-      for (const e of b.entries) {
-        if (await mayFollow(e)) continue;
-        fail(
-          "the log is encrypted from an earlier file on, and the later file's entry at seq " +
-            `${e.seq} is in the clear`,
-        );
-        break;
-      }
+    for (const e of a.entries) sealed = await sealedAfter(chains[i] as Chain, sealed, e);
+    const clear = sealed ? await clearAfter(chains[i + 1] as Chain, b.entries) : undefined;
+    if (clear !== undefined) {
+      fail(
+        "the log is encrypted from an earlier file on, and the later file's entry at seq " +
+          `${clear.seq} is in the clear`,
+      );
     }
     const last = a.entries[a.entries.length - 1];
     const first = b.entries[0];
@@ -767,7 +767,7 @@ async function verifyParsed(
       e.prev_hash === expectedPrev &&
       namesItsChain(chain, e) &&
       (await hashMatches(e)) &&
-      (!clearEnded || (await mayFollow(e))) &&
+      (!clearEnded || (await mayFollow(e)) || startsOwnSection(chain, e)) &&
       !sealedIds.otherSpelling(e) &&
       !sealedIds.repeats(e);
     if (!good) {
@@ -777,7 +777,7 @@ async function verifyParsed(
     lastOk = e.seq;
     okCount++;
     if (isSealed(e.record)) sealedCount++;
-    clearEnded ||= await endsClear(e);
+    clearEnded = await sealedAfter(chain, clearEnded, e);
     if (wanted.has(e.seq)) okHashes.set(e.seq, e.entry_hash);
     expectedSeq = e.seq + 1;
     expectedPrev = e.entry_hash;
@@ -1332,8 +1332,46 @@ async function mayFollow(e: Entry): Promise<boolean> {
   return isSealed(e.record) || (await mayFollowSealed(e.record, sha256Hex, uintAt));
 }
 
-/** Whether the log is sealed from `e` on. */
-const endsClear = (e: Entry): Promise<boolean> => endsClearRecords(e.record, sha256Hex, uintAt);
+/**
+ * Whether `e` is the entry that the tenant's own section of an imported chain starts with: at the
+ * chain's `v2FromSeq`, in the clear, and that tenant's `tenant.import` record. No entry of any other
+ * chain is. The entries before it are the source's.
+ */
+function startsOwnSection(chain: Chain, e: Entry): boolean {
+  const r = e.record;
+  return (
+    isImported(chain) &&
+    e.seq === chain.v2FromSeq &&
+    !isSealed(r) &&
+    r.kind === "admin" &&
+    r.server === "attenuo" &&
+    r.tool === TENANT_IMPORT_TOOL &&
+    r.reason === "admin_action" &&
+    r.tenant === chain.tenant
+  );
+}
+
+/**
+ * Whether `chain` is sealed past its entry `e`, when it is `sealed` before it: from the first entry
+ * that `endsClearRecords`, in an imported chain since the tenant's own section started.
+ */
+async function sealedAfter(chain: Chain, sealed: boolean, e: Entry): Promise<boolean> {
+  if (startsOwnSection(chain, e)) return false;
+  return sealed || (await endsClearRecords(e.record, sha256Hex, uintAt));
+}
+
+/**
+ * The first of `entries`, a file of `chain` that follows a sealed one, that may not be in the clear.
+ * Not past where the tenant's own section starts: from there the walk of the file itself says what
+ * may be.
+ */
+async function clearAfter(chain: Chain, entries: Entry[]): Promise<Entry | undefined> {
+  for (const e of entries) {
+    if (startsOwnSection(chain, e)) return undefined;
+    if (!(await mayFollow(e))) return e;
+  }
+  return undefined;
+}
 
 async function hashMatches(e: Entry): Promise<boolean> {
   try {
@@ -1497,14 +1535,7 @@ function checkBoundary(chain: Chain, entries: Entry[]): void {
   if (!isImported(chain)) return;
   const e = entries.find((x) => x.seq === chain.v2FromSeq);
   if (e === undefined) return;
-  const r = e.record;
-  if (
-    r.kind !== "admin" ||
-    r.server !== "attenuo" ||
-    r.tool !== TENANT_IMPORT_TOOL ||
-    r.reason !== "admin_action" ||
-    r.tenant !== chain.tenant
-  ) {
+  if (!startsOwnSection(chain, e)) {
     throw new ExportError(
       `the entry at seq ${e.seq}, where the export's header says ${describeChain(chain)}'s own ` +
         `rows start, is not the tenant's \`${TENANT_IMPORT_TOOL}\` record: the header gives a ` +

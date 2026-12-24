@@ -3,6 +3,7 @@
 The files are in ``testdata/sealed-logs``. The Rust test ``sealed_logs`` of ``attenuo-audit``
 writes them, with ``verdicts.json`` (what the Rust verifier answers for each file and edit) and
 ``clear-after-sealed.json`` (which clear records may follow a sealed entry).
+``imported-verdicts.json`` has the same for chains brought in from an encrypted store.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from attenuo.audit import (
     GENESIS_HASH,
     ExportError,
     ExportReport,
+    ExportsReport,
     entry_hash,
     verify_export,
     verify_exports,
@@ -35,6 +37,8 @@ CASES: list[dict[str, Any]] = VERDICTS["cases"]
 SETS: list[dict[str, Any]] = VERDICTS["sets"]
 RULE: dict[str, Any] = json.loads((GOLDEN / "clear-after-sealed.json").read_text())
 JWKS: dict[str, Any] = json.loads((GOLDEN / "jwks.json").read_text())
+IMPORTED: dict[str, Any] = json.loads((GOLDEN / "imported-verdicts.json").read_text())
+IMPORTED_JWKS: dict[str, Any] = json.loads((GOLDEN / "imported-jwks.json").read_text())
 
 
 def lines(file: str, *replace: tuple[str, str], drop: tuple[int, ...] = ()) -> list[str]:
@@ -101,6 +105,45 @@ def test_each_shared_set_of_files_is_judged_as_in_rust(files: dict[str, Any]) ->
     assert reports == files["reports"]
     assert [asdict(p) for p in got.links] == files["links"]
     assert got.ok is (all(f["ok"] for f in files["reports"]) and not files["links"])
+
+
+@pytest.mark.parametrize("case", IMPORTED["cases"], ids=[c["name"] for c in IMPORTED["cases"]])
+def test_each_imported_chain_is_judged_as_in_rust(case: dict[str, Any]) -> None:
+    texts = [
+        lines(f["file"], *map(tuple, f["replace"]), drop=tuple(f["drop_lines"]))
+        for f in case["files"]
+    ]
+    through = case["imported_through"]
+
+    def run() -> ExportsReport:
+        return verify_exports(
+            texts,
+            checkpoint_public_keys=IMPORTED_JWKS,
+            tenant=IMPORTED["chain"],
+            source_public_keys=None if through is None else JWKS,
+            imported_through=through,
+        )
+
+    if case["error"] is not None:
+        with pytest.raises(ExportError) as e:
+            run()
+        assert str(e.value) == case["error"].removeprefix("invalid audit export: ")
+        return
+    got = run()
+    for file, report in zip(got.files, case["reports"], strict=True):
+        found = json.loads(json.dumps(asdict(file)))
+        assert found.pop("chain")["tenant"] == IMPORTED["chain"]
+        assert found == {"sealed_entries": 0, **report}
+    assert [asdict(p) for p in got.links] == case["links"]
+    assert got.ok is (all(r["ok"] for r in case["reports"]) and not case["links"])
+
+
+def test_the_shared_imported_cases_are_all_there() -> None:
+    ok = [
+        c["error"] is None and not c["links"] and all(r["ok"] for r in c["reports"])
+        for c in IMPORTED["cases"]
+    ]
+    assert (ok.count(True), ok.count(False)) == (13, 20)
 
 
 def follows_a_sealed_entry(record: dict[str, Any]) -> bool:
