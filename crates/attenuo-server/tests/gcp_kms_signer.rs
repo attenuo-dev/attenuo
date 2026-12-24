@@ -554,6 +554,10 @@ async fn a_slow_answer_ends_within_the_bound() {
 #[tokio::test]
 async fn an_answer_that_is_not_what_was_asked_for_is_never_used() {
     let h = Harness::start().await;
+    // One refused as invalid counts as too long when none as long was signed yet, and what is
+    // signed first for a token varies by a few bytes with the digits of its time. A whole
+    // token is longer than that by far.
+    h.token().await;
     for (mode, result, asked) in [
         (Mode::OtherKey, "bad_signature", 1),
         (Mode::Flipped, "bad_signature", 1),
