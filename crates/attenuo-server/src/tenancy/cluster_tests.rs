@@ -4065,6 +4065,20 @@ async fn a_cluster_with_many_tenants_leads_and_hands_over() {
     let differs = format!("tenant:{}", name(42));
     let report = db.report_of(&b).await;
     assert_eq!(report["drift"], json!([differs]), "{report}");
+    assert_eq!(report.get("drift_left_out"), None, "{report}");
+    // With more of them the row has the first names and the number of the others, and the
+    // route all of them.
+    for n in 50..70 {
+        db.write_tenant(&name(n), "display_name = \"Other\"\n");
+    }
+    let report = db.report_of(&b).await;
+    let shown = report["drift"].as_array().unwrap().len();
+    assert_eq!((shown, &report["drift_left_out"]), (16, &json!(5)));
+    let body = ends(route_of(&b)).await;
+    assert_eq!(body["drift"].as_array().unwrap().len(), 21, "{body}");
+    for n in 50..70 {
+        db.write_tenant(&name(n), "");
+    }
 
     drop(a);
     db.run_out();
@@ -10423,6 +10437,14 @@ async fn a_standby_that_cannot_read_the_tenancy_state_claims_nothing_of_the_reco
     };
     set("no marker");
     unknown("refused").await;
+    // Rows that are not the ones the record signs: no key makes up for that, so the answer is
+    // known without the store's state.
+    let turn = "UPDATE cluster_in_force_entries SET digest = reverse(digest)";
+    db.admin.execute_batch(turn).unwrap();
+    let report = db.report_of(&b).await;
+    assert_eq!(report["in_force_verified"], json!(false), "{report}");
+    db.admin.execute_batch(turn).unwrap();
+    unknown("refused, and the rows as they were").await;
     set(&good);
 
     // The store does not answer: the gauges stay, at 1 and at 0.

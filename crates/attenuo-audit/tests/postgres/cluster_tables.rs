@@ -16,7 +16,7 @@ use serde_json::json;
 use crate::audit::{issuer, keys, keys_of, roles_ready, signed, switched_issuer};
 use crate::cluster::{leader, refused, Bare};
 use crate::common::record;
-use crate::{base, Schema};
+use crate::{base, hold, wait_blocked, Schema};
 
 /// A leader of a fresh schema at epoch 1 (lease of 30 s), with its cluster store.
 pub(crate) fn led(db: &Bare, name: &str) -> (attenuo_audit::LeaderLease, ClusterStore) {
@@ -390,6 +390,36 @@ fn the_entries_in_force_are_those_of_the_newest_record() {
         .record_in_force(2, &entries("x", [(1, 1)]), &signer)
         .expect_err("fenced");
     assert_eq!(seqs(), "");
+}
+
+/// A record and its entries are read as of one time: a change of the entries that commits
+/// between the two reads is not seen, so a reader never takes the rows of the next record for
+/// those of the one it read.
+#[test]
+fn a_record_is_read_with_the_entries_of_its_time() {
+    let Some(db) = Bare::new("a_record_is_read_with_the_entries_of_its_time") else {
+        return;
+    };
+    let (_lease, store) = led(&db, "a");
+    let of = entries("{}", [(1, 1)]);
+    let signer = issuer().detached_signer();
+    store.record_in_force(1, &of, &signer).unwrap();
+    let gate = db.store(&Bare::pinned(1));
+    let read = std::thread::scope(|scope| {
+        let change = "LOCK TABLE cluster_in_force_entries IN ACCESS EXCLUSIVE MODE; \
+                      UPDATE cluster_in_force_entries SET digest = 'x'";
+        let held = hold(scope, &gate, change.to_owned(), true);
+        let r = scope.spawn(|| store.newest_in_force().unwrap().unwrap());
+        assert!(
+            wait_blocked(&db.admin, held.pid, 1, || r.is_finished()),
+            "the read did not wait for the entries"
+        );
+        held.finish();
+        r.join().unwrap()
+    });
+    assert_eq!(read.entries.as_ref(), Some(&of.entries));
+    let now = store.newest_in_force().unwrap().unwrap();
+    assert_ne!(now.entries.as_ref(), Some(&of.entries));
 }
 
 /// More entries than the store takes are refused before the signer is asked, as a text that is
