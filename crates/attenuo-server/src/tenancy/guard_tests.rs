@@ -3975,7 +3975,8 @@ async fn a_policy_reload_waits_for_a_place_while_as_many_others_are_under_way() 
 
 /// A policy reload whose request goes away while its policies are checked keeps its place until
 /// that check ends, and the next one of its tenant waits for that end: a tenant that sends
-/// reloads and drops them has one check under way. A tenants reload does not wait for it.
+/// reloads and drops them has one check under way. A tenants reload takes the lock without
+/// waiting for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_policy_reload_that_is_dropped_keeps_its_place_until_its_check_ends() {
     use std::sync::atomic::Ordering;

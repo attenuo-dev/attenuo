@@ -24,10 +24,11 @@
 //! The global cap and the tenants' total are the main listener's. The admin share is the
 //! tenant's on every listener that serves its admin routes: on `[admin] listen` and on the
 //! console a call takes a place of that same share and of nothing else ([`admin_place`], on the
-//! tenants' routes alone), so what runs on the main listener refuses no operator there, and a
-//! platform route there has no cap. A main listener that does not serve the admin routes
-//! (`[admin] listen` is set) counts such a path in the tenant's main share ([`Shed`]): a
-//! request there takes no place from the operators.
+//! tenants' routes alone), so a tenant's other calls on the main listener, and other tenants',
+//! refuse no operator there, and a platform route there has no cap. Admin calls sent to a main
+//! listener that serves these routes count in the same share. A main listener that does not
+//! serve the admin routes (`[admin] listen` is set) counts such a path in the tenant's main
+//! share ([`Shed`]): a request there takes no place from the operators.
 //!
 //! **Deadlines** ([`deadlines`]). Every request body must arrive within
 //! `request_body_timeout_seconds` of its headers. Every route except the proxy

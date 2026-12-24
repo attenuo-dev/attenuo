@@ -396,8 +396,9 @@ pub struct TenantRegistry {
     ///
     /// 1. the reload's own lock (a tenant's keys reload lock, `TenantKeys::reload`, or the
     ///    tenants reload's, or the default tenant's keys reload's; a takeover's re-read holds
-    ///    every tenant's). A tenant's policy reload takes the policy lock of its tenant and then
-    ///    shares the tenants reload's ([`crate::tenancy::reload_lock`]);
+    ///    every tenant's). A tenant's policy reload takes the policy lock of its tenant, then a
+    ///    place among the policy reloads under way, and then shares the tenants reload's
+    ///    ([`crate::tenancy::reload_lock`]);
     /// 2. this keyring lock;
     /// 3. the audit store's signer write lock (the default tenant's keys reload prepares its
     ///    signer swap under the keyring lock and holds it to the swap);

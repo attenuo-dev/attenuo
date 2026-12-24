@@ -1013,10 +1013,10 @@ pub(crate) fn forget_unserved(state: &crate::state::AppState) {
     // One call at a time, each reading the tenants in force only once it holds the lock.
     // Every write of the tenants in force (a tenants reload, the start, and a takeover's
     // put-back, which puts an older set back) is followed by a call of this. Only a tenant's
-    // policy reload makes none: it changes nothing that this reads. So whichever call takes the lock last reads the tenants as they stand after
-    // every write before it, and a write after it is followed by a call that takes the lock
-    // later still: what is applied last is always the set written last, never one read before
-    // a later write.
+    // policy reload makes none: it changes nothing that this reads. So whichever call takes
+    // the lock last reads the tenants as they stand after every write before it, and a write
+    // after it is followed by a call that takes the lock later still: what is applied last is
+    // always the set written last, never one read before a later write.
     let mut last_oversubscribed = state
         .shares_lock
         .lock()

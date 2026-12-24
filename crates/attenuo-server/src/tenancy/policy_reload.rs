@@ -52,10 +52,11 @@
 //! answers `503 not_leader` before anything is written.
 //! Every read has a limit, and all of one reload's have one together
 //! ([`crate::tenancy::reads`]), so files that do not answer keep the lock from a tenants reload
-//! for that long at most, however many tenants have such files; the reload answers `503 tenant_files_not_read` then. The
-//! `allow` record goes in the tenant's own chain before the swap; when it cannot be written,
-//! nothing changes (`admin_action_not_audited`). On a leader on Postgres the digests in force
-//! are recorded again after the swap ([`crate::cluster_status::record_in_force_now`]).
+//! for that long at most, however many tenants have such files; the reload answers
+//! `503 tenant_files_not_read` then. The `allow` record goes in the tenant's own chain before
+//! the swap; when it cannot be written, nothing changes (`admin_action_not_audited`). On a
+//! leader on Postgres the digests in force are recorded again after the swap
+//! ([`crate::cluster_status::record_in_force_now`]).
 //!
 //! **Why not one transaction with the digests in force.** The other reloads write their record
 //! and the digests in force in one transaction
