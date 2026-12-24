@@ -1119,8 +1119,13 @@ test('a platform record that was not opened shows no tag as a name, and an opene
     }
     assert.equal((await p.page.locator('#platform-records-list').innerText()).includes('t1:'), false);
     assert.deepEqual(await problemsBut(p, [/401.*\/admin\/whoami/]), []);
+    await signOut(p);
   } finally {
     await served.unroute();
+    await p.close();
+    await setGroups(BASE_GROUPS);
+  }
+});
 
 test('the platform page of a node without the platform chain says so as text', async () => {
   await setGroups([...BASE_GROUPS, 'console-admins']);
