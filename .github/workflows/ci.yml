@@ -578,6 +578,19 @@ jobs:
           kubectl version --client
       - name: Create the cluster
         run: kind create cluster --wait 180s
+      # The fake MCP server runs in the stock Python image. The runner pulls it, with up to
+      # three tries, and hands it to the cluster, so the test does not depend on one pull from
+      # inside the cluster going through.
+      - name: Load the fake MCP server's image
+        run: |
+          image=$(sed -n 's/^ *image: \(python:[^ ]*\)$/\1/p' scripts/helm-smoke.sh)
+          [ -n "$image" ] || { echo "no python image named in scripts/helm-smoke.sh" >&2; exit 1; }
+          for try in 1 2 3; do
+            docker pull "$image" && break
+            [ "$try" = 3 ] && { echo "could not pull $image" >&2; exit 1; }
+            sleep $((try * 20))
+          done
+          kind load docker-image "$image"
       # Installs the chart's default image (its appVersion, a published release). When a
       # release is being prepared, the appVersion names an image that exists only once the tag
       # is pushed: set ATTENUO_IMAGE_TAG here to the newest published one until then.
