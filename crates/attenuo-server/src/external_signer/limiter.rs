@@ -1110,9 +1110,11 @@ mod tests {
     }
 
     /// The part kept for the audit log is that of the higher limit from the change on, and it
-    /// fills first: tokens wait for a fifth of a second for it, however far the limit was raised.
+    /// fills first: tokens wait a fifth of a second for it, however far the limit was raised.
+    /// At the lowest limits that part is more than a fifth of the rate, and what the reload's
+    /// own self-test owes comes before it: a root token waits a second at most.
     #[test]
-    fn a_raised_limit_gives_tokens_after_a_fifth_of_a_second() {
+    fn a_raised_limit_gives_tokens_within_a_second() {
         for to in [10, 50, 1_000, 100_000] {
             let (l, time) = limiter(5);
             let s = l.share("a");
@@ -1123,6 +1125,23 @@ mod tests {
             time.advance(Duration::from_millis(100));
             assert_eq!(drain(&s, Token), usize::try_from(to / 10).unwrap());
         }
+        // The slots there are for tokens so long after the smallest raise there is.
+        let after = |owes: bool, millis| {
+            let (l, time) = limiter(MIN_RATE);
+            let s = l.share("default");
+            drain(&s, Audit);
+            if owes {
+                let new = l.share("default").connecting(Duration::ZERO);
+                assert_eq!(drain(&new, Token), 2, "the self-test");
+            }
+            l.set_rate(Some(MIN_RATE + 1));
+            time.advance(Duration::from_millis(millis));
+            drain(&s, Token)
+        };
+        assert_eq!([499, 500].map(|t| after(false, t)), [0, 1]);
+        assert_eq!([833, 834].map(|t| after(true, t)), [0, 1]);
+        // The two of a root token.
+        assert_eq!([999, 1_000].map(|t| after(true, t)), [1, 2]);
     }
 
     /// Whatever the limit is changed to and when, no span of time gets more than the higher of
