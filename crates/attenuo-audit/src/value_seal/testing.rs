@@ -173,6 +173,17 @@ impl TestSealer {
         };
     }
 
+    /// The row `name` of `budget_meta` (a run-limit key, `text` in hex) as the step that turns
+    /// encryption on stores it. No call is counted and no hook runs.
+    pub fn hmac_key(&self, name: &str, text: &str) -> String {
+        let row_key = [crate::seal::KeyPart::Text(name)];
+        self.0
+            .dek
+            .seal_value(&crate::hmac_keys::cell(&row_key), text.as_bytes())
+            .expect("a run-limit key is sealed")
+            .to_json()
+    }
+
     /// The id of the index key in use.
     pub fn index_id(&self) -> String {
         self.0.index().id().to_owned()

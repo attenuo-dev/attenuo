@@ -78,15 +78,15 @@ impl Login {
     }
 }
 
-struct Db {
+pub(crate) struct Db {
     /// The schema as the test cluster's superuser, for what its owner does.
-    config: PostgresConfig,
+    pub(crate) config: PostgresConfig,
     /// The server's logins of a start from the config.
     runtime: Login,
     prune: Login,
-    admin: PostgresLeaseStore,
+    pub(crate) admin: PostgresLeaseStore,
     reader: Arc<attenuo_audit::ClusterStore>,
-    dir: tempfile::TempDir,
+    pub(crate) dir: tempfile::TempDir,
     /// Whether the schema was enabled for tenancy, which a start with tenancy on needs.
     enabled: std::sync::atomic::AtomicBool,
     /// `[tenancy] reuse_names` of the next [`Db::start`].
@@ -99,7 +99,7 @@ struct Db {
 }
 
 impl Db {
-    async fn new(test: &str) -> Option<Self> {
+    pub(crate) async fn new(test: &str) -> Option<Self> {
         let Ok(url) = std::env::var(URL_ENV) else {
             let required = std::env::var(REQUIRE_ENV).is_ok_and(|v| v == "1");
             assert!(!required, "{REQUIRE_ENV}=1 but {URL_ENV} is not set");
@@ -299,7 +299,7 @@ impl Db {
         Node { state: Some(state) }
     }
 
-    fn run_out(&self) {
+    pub(crate) fn run_out(&self) {
         self.admin
             .execute_batch("UPDATE cluster_lease SET lease_until = '-infinity'")
             .unwrap();
@@ -339,16 +339,16 @@ impl Drop for Db {
     }
 }
 
-struct Node {
-    state: Option<Arc<AppState>>,
+pub(crate) struct Node {
+    pub(crate) state: Option<Arc<AppState>>,
 }
 
 impl Node {
-    fn state(&self) -> &Arc<AppState> {
+    pub(crate) fn state(&self) -> &Arc<AppState> {
         self.state.as_ref().unwrap()
     }
 
-    async fn tick(&self) -> Role {
+    pub(crate) async fn tick(&self) -> Role {
         self.try_tick().await.unwrap()
     }
 
@@ -360,7 +360,7 @@ impl Node {
             .map_err(|e| e.to_string())
     }
 
-    async fn ready(&self) -> Option<u64> {
+    pub(crate) async fn ready(&self) -> Option<u64> {
         self.state().leadership.ensure_ready().await;
         self.state().leadership.serving_epoch()
     }
@@ -381,7 +381,7 @@ impl Node {
 
     /// The takeover just tried failed, and only for a reason that names `why`.
     #[track_caller]
-    fn refused_to_lead_for(&self, why: &str) {
+    pub(crate) fn refused_to_lead_for(&self, why: &str) {
         let failed = self.state().leadership.takeover_failures();
         assert!(
             !failed.is_empty() && failed.iter().all(|e| e.contains(why)),
@@ -7919,12 +7919,32 @@ fn unit_log(node: &Node) -> Arc<attenuo_audit::PostgresAudit> {
     Arc::clone(store.audit().unwrap())
 }
 
+/// A transaction of a session of its own that holds the row of a tenant's name. Dropped, it ends
+/// the transaction and waits until it has ended: only then is the row free, and a node whose lock
+/// timeout is short reads it at once.
+struct HeldName {
+    release: Option<std::sync::mpsc::Sender<()>>,
+    /// The session's thread, once the row is held.
+    session: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>>,
+}
+
+impl Drop for HeldName {
+    fn drop(&mut self) {
+        drop(self.release.take());
+        let session = self.session.lock().unwrap().take();
+        let ended = session.map(|s| tokio::task::block_in_place(|| s.join()));
+        if !std::thread::panicking() {
+            assert!(
+                !matches!(ended, Some(Err(_))),
+                "the session that held the name failed"
+            );
+        }
+    }
+}
+
 /// A session of its own that takes the row of `tenant`'s name when the function is run, and holds
-/// it until the sender is dropped.
-fn holder_of_the_name(
-    db: &Db,
-    tenant: &str,
-) -> (std::sync::mpsc::Sender<()>, impl FnOnce() + Send + 'static) {
+/// it until the [`HeldName`] is dropped.
+fn holder_of_the_name(db: &Db, tenant: &str) -> (HeldName, impl FnOnce() + Send + 'static) {
     let long = Duration::from_secs(120);
     let mut patient = db.config.clone();
     patient.idle_in_transaction_timeout = long;
@@ -7934,8 +7954,13 @@ fn holder_of_the_name(
     let sql = format!("SELECT state FROM tenant_names WHERE tenant = '{tenant}' FOR UPDATE");
     let (release, released) = std::sync::mpsc::channel::<()>();
     let (holds, held) = std::sync::mpsc::channel();
+    let session = Arc::new(std::sync::Mutex::new(None));
+    let name = HeldName {
+        release: Some(release),
+        session: Arc::clone(&session),
+    };
     let hold = move || {
-        std::thread::spawn(move || {
+        let thread = std::thread::spawn(move || {
             holder
                 .with_raw_tx(|tx| {
                     tx.value_text(&sql)?;
@@ -7945,25 +7970,22 @@ fn holder_of_the_name(
                 })
                 .unwrap();
         });
+        *session.lock().unwrap() = Some(thread);
         held.recv().unwrap();
     };
-    (release, hold)
+    (name, hold)
 }
 
 /// Another session holds the row of `tenant`'s name from the moment the next commit of
 /// `node` fails until the answer is dropped.
-fn hold_the_name_after_the_commit(
-    db: &Db,
-    node: &Node,
-    tenant: &str,
-) -> std::sync::mpsc::Sender<()> {
+fn hold_the_name_after_the_commit(db: &Db, node: &Node, tenant: &str) -> HeldName {
     let (release, hold) = holder_of_the_name(db, tenant);
     unit_log(node).before_next_lookup(hold);
     release
 }
 
 /// Another session holds the row of `tenant`'s name from now until the answer is dropped.
-fn hold_the_name(db: &Db, tenant: &str) -> std::sync::mpsc::Sender<()> {
+fn hold_the_name(db: &Db, tenant: &str) -> HeldName {
     let (release, hold) = holder_of_the_name(db, tenant);
     tokio::task::block_in_place(hold);
     release

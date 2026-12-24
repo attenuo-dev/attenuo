@@ -7649,6 +7649,61 @@ async fn a_registered_tenant_whose_chain_the_database_lost_is_a_rollback() {
     );
 }
 
+/// A node without `[encryption]` does not start over a database that holds sealed content,
+/// whether it would lead or stand by, and never takes the lease. Before that row, it starts;
+/// and a standby that started before it does not lead: its takeover fails before it writes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_without_encryption_refuses_a_sealed_database() {
+    let Some(db) = Db::new("a_node_without_encryption_refuses_a_sealed_database").await else {
+        return;
+    };
+    let leader = db
+        .node_with("node-a", Duration::from_secs(60), MARGIN)
+        .await;
+    assert_eq!(leader.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(leader.ready().await, Some(1));
+    let standby = db.node("node-c").await;
+    for n in [&leader, &standby] {
+        n.state().leadership.pause_ticks(true);
+    }
+    assert_eq!(standby.tick().await, Role::Standby);
+    db.admin
+        .execute_batch(
+            "BEGIN; SET LOCAL attenuo.tenant = 'acme'; \
+             INSERT INTO encryption_state (tenant, values_sealed_at) \
+             VALUES ('acme', '2026-12-10T00:00:00Z'); COMMIT",
+        )
+        .unwrap();
+    let refused = |e: String| {
+        assert!(
+            e.contains("tenant `acme`") && e.contains("[encryption] section back"),
+            "{e}"
+        );
+    };
+    refused(db.try_node("node-b").await.err().expect("as a standby"));
+    drop(leader);
+    let head = || -> i64 {
+        db.admin
+            .with_raw_tx(|tx| tx.value_i64("SELECT seq FROM audit_head WHERE id = 1"))
+            .unwrap()
+    };
+    let (failed, at) = (takeover_count(&standby, false), head());
+    db.run_out();
+    assert_eq!(standby.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(standby.ready().await, None, "it led over a sealed store");
+    assert_eq!(takeover_count(&standby, false), failed + 1);
+    assert_eq!(head(), at, "the refused takeover wrote a record");
+    drop(standby);
+    db.run_out();
+    refused(db.try_node("node-a").await.err().expect("as the leader"));
+    db.admin
+        .execute_batch(
+            "DO $$ BEGIN IF (SELECT lease_until FROM cluster_lease) <> '-infinity' THEN \
+             RAISE EXCEPTION 'the refused node took the lease'; END IF; END $$",
+        )
+        .unwrap();
+}
+
 /// A decision record to append to a chain.
 fn a_record() -> attenuo_core::DecisionRecord {
     use attenuo_core::{

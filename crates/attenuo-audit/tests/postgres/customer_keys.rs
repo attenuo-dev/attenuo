@@ -1747,3 +1747,47 @@ fn a_chain_with_sealed_rows_is_not_signed_above_them_or_pruned() {
         }
     }
 }
+
+/// A row in any of the three key tables says that a store is, or was, encrypted, and whose
+/// row it is. The server's own login reads it, under row-level security, for every tenant and
+/// without the leader lease; so does it read whether the console's accounts have a row.
+#[test]
+fn a_store_says_whether_anything_in_it_was_sealed() {
+    for (table, insert) in [
+        ("encryption_keys", key_row("zeta", "d1", "active")),
+        (
+            "encryption_state",
+            "INSERT INTO encryption_state VALUES ('zeta', NULL)".into(),
+        ),
+        (
+            "encryption_forget",
+            "INSERT INTO encryption_forget VALUES ('zeta', 1)".into(),
+        ),
+    ] {
+        let Some(schema) = ready("a_store_says_whether_anything_in_it_was_sealed") else {
+            return;
+        };
+        let mut config = schema.config.clone();
+        config.session_role = Some("attenuo_runtime".into());
+        // Nobody leads: a fence whose epoch no node holds.
+        let log =
+            attenuo_audit::PostgresAudit::open(&config, &attenuo_audit::Fence::new()).unwrap();
+        assert_eq!(log.encryption_row().unwrap(), None);
+        sql(&schema, &insert).unwrap();
+        let found = log.encryption_row().unwrap().expect(table);
+        assert_eq!((found.table, &*found.tenant), (table, "zeta"));
+        sql(&schema, &insert.replace("zeta", "default")).unwrap();
+        assert_eq!(log.encryption_row().unwrap().unwrap().tenant, "default");
+
+        assert_eq!(log.console_account_rows().unwrap(), None);
+        sql(
+            &schema,
+            "INSERT INTO console_group_members (group_id, account_id) VALUES ('g', 'a')",
+        )
+        .unwrap();
+        assert_eq!(
+            log.console_account_rows().unwrap(),
+            Some("console_group_members")
+        );
+    }
+}

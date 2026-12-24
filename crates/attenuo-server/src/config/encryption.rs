@@ -38,6 +38,11 @@ pub const DEFAULT_MAX_UNWRAPS_PER_REQUEST: usize = 64;
 /// page has more than a thousand entries.
 pub const MAX_UNWRAPS_PER_REQUEST_RANGE: (usize, usize) = (5, 1000);
 
+/// The section of the Vault connection, for messages.
+pub(crate) const VAULT_SECTION: &str = "[encryption.vault]";
+/// What crosses that connection beside the token, for messages.
+const VAULT_CARRIES: &str = "every key it wraps";
+
 /// Where the key encryption key (KEK) is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -97,7 +102,8 @@ pub struct EncryptionSection {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EncryptionVaultSection {
-    /// The Vault address (`https://...`).
+    /// The Vault server: scheme, host and port. `https://`, or `http://` to a loopback address
+    /// written as one (`127.0.0.1`), as in `[issuer.vault]`.
     pub address: String,
     /// The Transit mount. Default `transit`.
     #[serde(default = "default_mount")]
@@ -215,21 +221,11 @@ impl EncryptionSection {
                 let Some(v) = &self.vault else {
                     anyhow::bail!("[encryption.vault] is required with backend = \"vault\"");
                 };
-                if !v.address.starts_with("https://") {
-                    anyhow::bail!("[encryption.vault] address must be an https:// URL");
-                }
-                let name_ok = |s: &str| {
-                    !s.is_empty()
-                        && s.len() <= 128
-                        && s.bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-                };
-                if !name_ok(&v.mount) {
-                    anyhow::bail!("[encryption.vault] mount is not a Transit mount name");
-                }
-                if !name_ok(&v.key) {
-                    anyhow::bail!("[encryption.vault] key is not a Transit key name");
-                }
+                // The rules of `[issuer.vault]`, which is reached the same way.
+                let at = VAULT_SECTION;
+                attenuo_kms::vault::check_address(at, VAULT_CARRIES, &v.address)?;
+                attenuo_kms::vault::check_mount(at, &v.mount)?;
+                attenuo_kms::vault::check_key(at, &v.key)?;
             }
         }
         Ok(())

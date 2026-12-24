@@ -1664,6 +1664,8 @@ The metrics of the notifiers and the sinks carry a `tenant` label for a tenant o
 
 **Not accepted at start yet.** Sealing the stored content under a key you hold ([ADR-0040](../decisions/0040-customer-held-encryption-keys.md), proposed) is being built in steps ([the plan](../design/byok-plan.md)). This release reads the section, but a server whose config has it refuses to start (`[encryption] is not accepted yet`), whatever it holds. Without the section nothing changes. The keys below are what the section will take; this table is their reference.
 
+Two present limits of what is built. `[encryption]` beside `[tenancy] enabled = true` is refused with an error of its own, since only the default tenant can have keys and with tenancy on either every tenant is encrypted or none is. `[encryption]` beside [`[admin_ui.scim]`](#adminuiscim) is refused with an error of its own too, since the console's accounts and groups are not stored sealed.
+
 The key encryption key (KEK) wraps the data keys (DEKs) that seal records and values, and the index keys that make the search tags. It never leaves its backend: the server asks the backend to wrap and unwrap. An unwrapped key is kept in memory for `cache_seconds`, then the backend is asked again, which is how a withdrawn key is found. While the backend cannot be reached, a key is kept up to `max_unavailable_seconds` after the last good answer, and the backend is asked again at most every 5 seconds for each tenant: a use in between takes the kept key, or fails at once when there is none. A key the backend refuses (disabled, deleted, access taken away) is dropped at once. A key that no use asked for within `max_unavailable_seconds` is dropped from memory too, and asked for again at its next use: when the backend gives it back, the same key is used again. When the backend cannot be reached past `max_unavailable_seconds` after its last good answer for a key, every object built from the key is dropped as well, at the next use or the next run of the key timer, and a data key dropped so is never used to seal again (the next seal makes a new one). Within that time a failed call fails only the use that made it, even for a key that was already dropped from memory: the key is kept for the next call.
 
 | Key | Default | Meaning |
@@ -1677,16 +1679,28 @@ The key encryption key (KEK) wraps the data keys (DEKs) that seal records and va
 | `index_key_max_age_seconds` | `2592000` | How long one index key makes tags before a new one is made: 86400 to 31536000. |
 | `max_unwraps_per_request` | `64` | The most calls to the backend that one page of `GET /admin/audit` makes for the keys of its sealed entries: 5 to 1000. An entry can need two keys. A call is also made for each of the server's own keys when the backend refuses a key, to find out whether all of the tenant's keys are refused. Keys in memory cost no call. An entry whose key was not asked for is shown as `not_asked`, and the answer says where to go on ([Querying the audit log](http-api.md#querying-the-audit-log)). The calls are made one after the other, so a higher number makes a page slower; a page's calls take 20 seconds at most whatever the number. At most `max_cached_keys` less three, so that the keys of one page fit in memory beside the server's own three, which stay there while pages are read. The calls that a search by `subject`, `agent`, `server` or `tool` makes for the index keys of the log are not counted here and have no bound in all; each may take 10 seconds. |
 
+**What a start checks**, once the section is accepted. All of this must hold, or the server refuses to start:
+
+- Encryption was turned on for the store, and that step has finished. The server never turns it on by itself: a command that is not there yet will. The other way round, a store that is encrypted, or on which that step began, does not start without the section.
+- `[audit] sqlite_path` is a file, not `":memory:"`.
+- With SQLite, `key_path` is not in the directory of the database or below it, so that a copy of the directory does not hold the key too. Symbolic links are followed. Hard links and mounts are not noticed.
+- `[tenancy] enabled` is not `true`, and the store holds no accounts or groups of console operators.
+- The key is the one that wrapped the newest index key and data key of the store.
+- The key file holds a key and keeps the rule of `key_path`. With Vault, the CA file can be used, the key is of type `aes256-gcm96`, not `derived`, not exportable and not open to a plaintext backup, and Vault is 1.13 or newer.
+- The process can be marked so that no core dump of it is written, since a dump would hold keys. On a system without such a mark there is a warning instead.
+
+A key that cannot be used at that moment does not stop the start of a server on SQLite: when the key file or the token file is missing or cannot be read, or Vault does not answer or refuses the token, or the key was withdrawn, the server starts, logs a warning, denies calls, and works once the key is there. On Postgres a node in that state starts too, but does not lead until the key works. The rules about the store are checked again each time a node takes over.
+
 ### `[encryption.vault]`
 
 With `backend = "vault"`, required; refused with `file`. A Transit key of type `aes256-gcm96`.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `address` | required | The Vault server (`https://...`). |
+| `address` | required | The Vault server: `https://...`, with no path. `http://` is taken only to a loopback address written as one (`http://127.0.0.1:8200`), for a Vault agent on this host. |
 | `mount` | `transit` | The Transit mount. |
 | `key` | required | The Transit key's name. |
-| `token_path` | required | A file that holds the Vault token. |
+| `token_path` | required | A file that holds the Vault token, with the rule for owner and mode of `[encryption] key_path`. It is read again when Vault refuses the token. The token needs `read` on `<mount>/keys/<key>`, `update` on `<mount>/encrypt/<key>` and `<mount>/decrypt/<key>`, and `read` on `auth/token/lookup-self`. |
 | `ca_pem_path` | unset | The CA certificate (PEM) Vault's certificate is checked against, when it is not a public one. |
 
 No key of `[encryption]` or `[encryption.vault]` can be set from an environment override, also when the file has the section ([Environment overrides](#environment-overrides)).

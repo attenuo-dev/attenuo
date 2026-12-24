@@ -38,7 +38,7 @@ pub const STAGE_BUCKETS: [f64; 31] = [
     2e-3, 3e-3, 5e-3, 7e-3, 1e-2, 2e-2, 3e-2, 5e-2, 7e-2, 0.1, 0.2, 0.3, 0.5, 0.7, 1.0,
 ];
 
-const PREFIX: &str = "attenuo";
+pub(crate) const PREFIX: &str = "attenuo";
 
 /// The `kind` label values of the run-limit series, in index order (see [`kind_index`]).
 const LIMIT_KINDS: [LimitKind; 4] = [
@@ -486,6 +486,9 @@ pub struct Metrics {
     cluster: std::sync::OnceLock<Arc<crate::cluster::ClusterCounters>>,
     /// The tenants' egress counters, once [`Metrics::watch_egress`] set them (tenancy on).
     egress: std::sync::OnceLock<Arc<crate::tenancy::egress::EgressCounters>>,
+    /// The keys of `[encryption]`, once [`Metrics::watch_encryption`] set them (with the
+    /// section).
+    encryption: std::sync::OnceLock<crate::encryption::measure::KeyMetrics>,
     /// The series of the identity provider's listener, once [`Metrics::watch_scim`] set them
     /// (`[admin_ui.scim]` on).
     scim: std::sync::OnceLock<Arc<crate::scim::metrics::ScimMetrics>>,
@@ -663,6 +666,7 @@ impl Default for Metrics {
             cluster: std::sync::OnceLock::new(),
             tenancy_digest_sets: std::sync::atomic::AtomicBool::new(false),
             egress: std::sync::OnceLock::new(),
+            encryption: std::sync::OnceLock::new(),
             scim: std::sync::OnceLock::new(),
             tenancy_store_state: std::sync::OnceLock::new(),
             client_certificate_crl_unchecked: Default::default(),
@@ -685,7 +689,7 @@ impl Default for Metrics {
 
 /// A fixed-bucket histogram.
 #[derive(Debug)]
-struct Histogram {
+pub(crate) struct Histogram {
     /// Upper bounds, ascending.
     bounds: &'static [f64],
     /// Non-cumulative per-bucket counts; the last slot is `+Inf`.
@@ -695,7 +699,7 @@ struct Histogram {
 }
 
 impl Histogram {
-    fn new(bounds: &'static [f64]) -> Self {
+    pub(crate) fn new(bounds: &'static [f64]) -> Self {
         Self {
             bounds,
             buckets: (0..=bounds.len()).map(|_| AtomicU64::new(0)).collect(),
@@ -704,7 +708,7 @@ impl Histogram {
         }
     }
 
-    fn observe(&self, d: Duration) {
+    pub(crate) fn observe(&self, d: Duration) {
         let secs = d.as_secs_f64();
         let i = self
             .bounds
@@ -724,7 +728,7 @@ impl Histogram {
 
     /// The `_bucket`, `_sum` and `_count` lines. `labels` is empty or `key="value",` pairs,
     /// each followed by a comma, placed before `le`.
-    fn render_samples(&self, out: &mut String, name: &str, labels: &str) {
+    pub(crate) fn render_samples(&self, out: &mut String, name: &str, labels: &str) {
         let mut cumulative = 0;
         for (i, bound) in self.bounds.iter().enumerate() {
             cumulative += self.buckets[i].load(Ordering::Relaxed);
@@ -1301,6 +1305,12 @@ impl Metrics {
     /// when tenancy is on; without it the series is not written.
     pub fn watch_egress(&self, counters: Arc<crate::tenancy::egress::EgressCounters>) {
         let _ = self.egress.set(counters);
+    }
+
+    /// Show the keys of `[encryption]` (`encryption_*`): set once, with the section; without it
+    /// the series are not written.
+    pub(crate) fn watch_encryption(&self, keys: crate::encryption::measure::KeyMetrics) {
+        let _ = self.encryption.set(keys);
     }
 
     /// Write the series of the identity provider's listener from now on. Set once, when the
@@ -2895,6 +2905,9 @@ impl Metrics {
                     "{PREFIX}_egress_own_listener_refused_total{{stage=\"{stage}\"}} {n}"
                 );
             }
+        }
+        if let Some(keys) = self.encryption.get() {
+            keys.render(out);
         }
         if let Some(n) = self.tenancy_store_state.get().and_then(|s| s.number()) {
             header_lines(
