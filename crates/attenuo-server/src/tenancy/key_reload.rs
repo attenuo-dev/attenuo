@@ -902,10 +902,11 @@ pub async fn reload_tenant_keys(
         opts.allow_drop_current || opts.allow_drop_audit_key || opts.allow_hold_unjudged;
     let held = hold.is_some();
     let hold_text = hold.map(|why| {
-        format!(
+        let text = format!(
             "its keys reload dropped a key the rollback reference could not be judged without \
              ({why}): it has no keys until a reload judges its chain"
-        )
+        );
+        (text, why)
     });
     let refusal_args = args.clone();
     #[cfg(test)]
@@ -1083,7 +1084,7 @@ pub async fn reload_tenant_keys(
                     }
                 });
                 let digest = crate::cluster_status::keys_digest(&new);
-                if let (Some(_), Some(text)) = (&settled, hold_text) {
+                if let (Some(_), Some((text, why))) = (&settled, hold_text) {
                     // Held: the tenant's entry has no keys and its chain neither signs nor
                     // trusts, so nothing the dropped keys signed counts, and the new keys go
                     // in force only through a reload that judges the chain. Their digest is
@@ -1104,6 +1105,13 @@ pub async fn reload_tenant_keys(
                         );
                         s.tenants().replace_keyring(c, Arc::new(next));
                     })?;
+                    // A reload that judges the chain while the sink is silent does not end it.
+                    #[cfg(feature = "postgres")]
+                    if let Some(check) = s.leadership.full_check() {
+                        check.await_answer(&id, &new.checkpoint_keys, why);
+                    }
+                    #[cfg(not(feature = "postgres"))]
+                    let _ = why;
                     crate::state::close_chain(s, &name);
                     holders_changed = true;
                 } else if let Some(losers) = settled {

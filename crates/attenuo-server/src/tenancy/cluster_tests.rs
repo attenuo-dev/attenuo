@@ -2294,6 +2294,12 @@ async fn a_keys_reload_keeps_a_key_that_signed_a_checkpoint_not_yet_delivered() 
 /// tenants reload that judges its chain, once the sink can be read again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_keys_reload_can_drop_a_key_and_hold_the_tenant_while_the_sink_is_down() {
+    for required in [true, false] {
+        drop_a_key_while_the_sink_is_down(required).await;
+    }
+}
+
+async fn drop_a_key_while_the_sink_is_down(required: bool) {
     let Some(db) =
         Db::new("a_keys_reload_can_drop_a_key_and_hold_the_tenant_while_the_sink_is_down").await
     else {
@@ -2303,7 +2309,7 @@ async fn a_keys_reload_can_drop_a_key_and_hold_the_tenant_while_the_sink_is_down
     db.write_tenant("acme", "display_name = \"Same\"\n");
     let ka = new_key();
     db.write_key("acme", &ka);
-    let a = db.start_with("a", &url, true).await.expect("a starts");
+    let a = db.start_with("a", &url, required).await.expect("a starts");
     assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
     assert_eq!(a.ready().await, Some(1));
     // k2 signs, ka retired.
@@ -2357,6 +2363,13 @@ async fn a_keys_reload_can_drop_a_key_and_hold_the_tenant_while_the_sink_is_down
     let acme = attenuo_core::TenantId::parse("acme").unwrap();
     let trust = a.state().unscoped_audit().chain_trust(&acme);
     assert_eq!(trust.kids().count(), 0);
+
+    // A tenants reload while the sink is still down judges nothing: acme stays held, also where
+    // no reference is required.
+    reload_tenants_on(&a).await.unwrap();
+    let entry = a.state().tenants().tenant_keys("acme").unwrap();
+    assert_eq!(entry.keys().unwrap_err().code(), "tenant_chain_unjudged");
+    assert_eq!(chain_signer(&a, "acme"), None);
 
     // The sink is back with a checkpoint k2 signed: a tenants reload judges the chain under k2
     // and gives acme its keys, ka not among them.

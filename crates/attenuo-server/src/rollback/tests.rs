@@ -1449,8 +1449,9 @@ fn a_second_answer_stands_only_at_or_above_the_first() {
 
 /// At a reconnect the run fails either way, so a tenant whose keys changed during the check is
 /// not held for a second read that does not give its newest checkpoint again. The check stays
-/// owed: a run in which the sink still gives no answer fails too, required reference or not,
-/// and one in which it answers judges the chain under its new keys.
+/// owed, and a run in which the sink answers judges the chain under its new keys. A run in
+/// which it still gives no answer fails too, without a hold once. The run after that one holds
+/// the tenant, where no reference is required: the node does not wait for the sink for good.
 #[test]
 fn a_reconnect_does_not_hold_a_tenant_for_a_second_read_with_no_answer() {
     let test = "a_reconnect_does_not_hold_a_tenant_for_a_second_read_with_no_answer";
@@ -1511,9 +1512,121 @@ fn a_reconnect_does_not_hold_a_tenant_for_a_second_read_with_no_answer() {
                     "{what}: {out:?}"
                 );
             }
+            assert!(to_hold.lock().unwrap().is_empty(), "{what}");
+            let mut held = Vec::new();
+            if !nothing {
+                let out = check.run(When::Reconnect);
+                assert!(
+                    unavailable(&out).contains("tenant `acme`"),
+                    "{what}: {out:?}"
+                );
+                if !required {
+                    held.push(t("acme"));
+                }
+            }
             healed.store(true, Ordering::Relaxed);
             assert_eq!(check.run(When::Reconnect), Ok(None), "{what}");
-            assert!(to_hold.lock().unwrap().is_empty(), "{what}");
+            assert_eq!(*to_hold.lock().unwrap(), held, "{what}");
+        }
+    }
+}
+
+/// A reconnect's run that failed before it could hold the tenant whose checkpoint did not
+/// verify: with a silent sink the next run holds it, under the same keys, and the run after
+/// that finds the chain with no keys and passes. The node is not kept from renewing.
+#[test]
+fn a_reconnect_holds_a_tenant_for_what_the_sink_showed_before() {
+    let Some(mut bed) = Bed::new("a_reconnect_holds_a_tenant_for_what_the_sink_showed_before")
+    else {
+        return;
+    };
+    for name in ["acme", "beta"] {
+        bed.key(name);
+        bed.write(name, 2);
+    }
+    let healed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let sink = Sink {
+        holds: BTreeMap::from([("acme".to_owned(), bed.lost("acme", 2, "beta"))]),
+        healed: Arc::clone(&healed),
+        refuses: Some("acme".into()),
+        ..Sink::default()
+    };
+    let check = bed.check(sink, false, &["acme", "beta"]).holding(true);
+    let to_hold = Arc::new(Mutex::new(Vec::new()));
+    let (hold, audit) = (Arc::clone(&to_hold), Arc::clone(&bed.audit));
+    check.hold_at_reconnect(Box::new(move |held| {
+        for t in held.keys() {
+            crate::state::close_chain_on(&*audit, t.as_str());
+        }
+        hold.lock().unwrap().extend(held.into_keys());
+    }));
+    let away = |from: &str, to: &str| {
+        let sql = format!(
+            "ALTER TABLE {0}.tenant_audit_anchors{from} RENAME TO tenant_audit_anchors{to}",
+            bed.config.schema
+        );
+        bed.admin.execute_batch(&sql).unwrap();
+    };
+    away("", "_away");
+    let out = check.run(When::Reconnect);
+    away("_away", "");
+    assert!(unavailable(&out).contains("could not be read"), "{out:?}");
+    assert!(to_hold.lock().unwrap().is_empty());
+
+    healed.store(false, Ordering::Relaxed);
+    let out = check.run(When::Reconnect);
+    assert!(unavailable(&out).contains("does not verify"), "{out:?}");
+    assert_eq!(*to_hold.lock().unwrap(), [t("acme")]);
+    assert_eq!(check.run(When::Reconnect), Ok(None));
+}
+
+/// The second read of a tenant whose keys changed gives a checkpoint that does not verify
+/// under the new keys either. At or above the first one it is what the sink holds of the
+/// chain, and a reconnect holds the tenant for it. Below it, it says nothing of the first, so
+/// the run fails and holds nothing.
+#[test]
+fn a_second_checkpoint_that_does_not_verify_counts_only_at_or_above_the_first() {
+    let test = "a_second_checkpoint_that_does_not_verify_counts_only_at_or_above_the_first";
+    let Some(mut bed) = Bed::new(test) else {
+        return;
+    };
+    for name in ["acme", "beta"] {
+        bed.key(name);
+        bed.write(name, 4);
+    }
+    for (second, holds) in [(2, false), (3, true), (4, true)] {
+        // The last one first.
+        let answers = Mutex::new(vec![
+            bed.lost("acme", second, "beta"),
+            bed.lost("acme", 3, "beta"),
+        ]);
+        let audit = Arc::clone(&bed.audit);
+        let sink = Sink {
+            on_read: Some(Box::new(move |asked: &str| {
+                if asked != "acme" {
+                    return None;
+                }
+                audit
+                    .chain_set_signer(&t("acme"), Some(issuer().detached_signer()))
+                    .unwrap();
+                answers.lock().unwrap().pop()
+            })),
+            ..Sink::default()
+        };
+        let check = bed.check(sink, false, &[]).holding(true);
+        let to_hold = Arc::new(Mutex::new(Vec::new()));
+        let hold = Arc::clone(&to_hold);
+        check.hold_at_reconnect(Box::new(move |held| {
+            hold.lock().unwrap().extend(held.into_keys());
+        }));
+        let out = check.run(When::Reconnect);
+        let why = unavailable(&out);
+        if holds {
+            assert!(why.contains("does not verify"), "{second}: {why}");
+            assert_eq!(*to_hold.lock().unwrap(), [t("acme")], "{second}");
+        } else {
+            assert!(why.contains("its keys changed"), "{second}: {why}");
+            assert!(to_hold.lock().unwrap().is_empty(), "{second}");
         }
     }
 }
