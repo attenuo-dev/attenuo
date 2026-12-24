@@ -2852,14 +2852,15 @@ async fn a_takeover_reload_that_never_ends_lets_another_node_lead() {
     let l = Arc::clone(&b.state.as_ref().unwrap().leadership);
     let caller = tokio::spawn(async move {
         l.ensure_ready().await;
-        l.serving_epoch()
+        (l.serving_epoch(), started.elapsed())
     });
     // It renews for longer than the TTL, then ticks no more: it does not take the lease back
     // after the wait that follows a failed reload, before `a` ticks.
     tokio::time::sleep(RENEWED_TTL + RENEW_EVERY).await;
     b.state().leadership.pause_ticks(true);
-    assert_eq!(caller.await.unwrap(), None);
-    assert!(started.elapsed() >= RENEWED_TTL, "{:?}", started.elapsed());
+    let (served, took) = caller.await.unwrap();
+    assert_eq!(served, None);
+    assert!(took >= RENEWED_TTL, "{took:?}");
     assert_eq!(
         b.counters()
             .takeover_timeouts
@@ -3112,7 +3113,8 @@ async fn no_takeover_starts_before_the_last_one_stepped_down() {
             .expect("the head is held until the test lets it go");
     });
     has.recv_timeout(Duration::from_secs(30)).unwrap();
-    // The policies step reads its file, then waits for the head on the blocking pool.
+    // The policies step reads its file; the promotion then waits for the head on the blocking
+    // pool.
     let policy = b
         .state()
         .tenants()

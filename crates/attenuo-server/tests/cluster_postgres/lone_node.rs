@@ -107,7 +107,8 @@ async fn a_lone_node_that_cannot_renew_stops_serving_until_the_database_answers(
     let relay = Relay::new(&db.config.url).await;
     // The node's connections go through the relay; those of the test do not.
     db.config.url = relay.route(&db.config.url);
-    // How long the node waits for a check it makes on a new connection while the relay is held.
+    // How long the node waits for the check it makes before it uses a new connection for its
+    // lease, while the relay is held.
     db.config.io_timeout = Duration::from_secs(5);
     let a = db.node("a").await;
     assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
