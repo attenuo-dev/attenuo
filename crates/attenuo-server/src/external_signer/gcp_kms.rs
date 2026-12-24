@@ -342,8 +342,8 @@ impl Backend for GcpKms {
                 return Err(error(
                     SignerErrorKind::MessageTooLarge,
                     format!(
-                        "Google Cloud KMS refused a message of {} bytes{}, longer than any it \
-                         has signed for this server",
+                        "Google Cloud KMS refused a message of {} bytes{}, taken as a refusal for \
+                         its size",
                         message.len(),
                         shown(&answer)
                     ),

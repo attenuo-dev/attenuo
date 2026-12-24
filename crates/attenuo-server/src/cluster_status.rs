@@ -927,8 +927,8 @@ impl OnDisk {
         if !ok && !leads && needs.iter().any(|set| self.unchecked(set)) {
             tracing::warn!(
                 "the digests in force do not verify with the keys in memory, and this node did \
-                 not read its keys again (Vault holds them, or their files did not answer in \
-                 time): whether they verify is not known"
+                 not read its keys again (a key service holds them, or their files did not answer \
+                 in time): whether they verify is not known"
             );
             return None;
         }
