@@ -1011,12 +1011,35 @@ fn import_counts(tx: &mut Tx<'_>, t: &str) -> Result<(i64, i64), AuditError> {
     Ok((get(&r, 0)?, get(&r, 1)?))
 }
 
+/// The deferred head checks of the tenant tables, run at once and deferred again. They run
+/// once for each row, so an import that left them all to its commit would have a commit that
+/// grows with the log.
+pub(super) const HEAD_CHECKS_NOW: &str =
+    "SET CONSTRAINTS tenant_audit_head_covers, tenant_audit_heads_name_the_top IMMEDIATE; \
+     SET CONSTRAINTS tenant_audit_head_covers, tenant_audit_heads_name_the_top DEFERRED";
+
+/// The most rows of an imported chain in one `INSERT`.
+const IMPORT_BATCH_ROWS: usize = 1000;
+
+/// The bytes of records past which such an `INSERT` takes no further row.
+const IMPORT_BATCH_BYTES: usize = 8 * 1024 * 1024;
+
+/// Give what comes next in `tx` the time `each`; `None` keeps the transaction's own limit.
+fn renew(tx: &mut Tx<'_>, each: Option<std::time::Duration>) {
+    if let Some(each) = each {
+        tx.deadline = Deadline::after(each);
+    }
+}
+
 /// Write `import` as the imported chain `chain` (named with the form [`check_import`] gave it)
 /// in `tx`, a fenced write transaction of its tenant, and read it back: the `chain_meta` row,
 /// the anchors oldest first (as the source stored them), the head at `base_seq` (the genesis,
 /// or the newest anchor's boundary hash), the rows with the head moved over them, then the
 /// checkpoints. The triggers of version 19 hold each to the imported form and to the owner's
-/// role. Nothing is committed here.
+/// role. The rows go in a batch at a time ([`IMPORT_BATCH_ROWS`], [`IMPORT_BATCH_BYTES`]), with
+/// the head's checks, so that neither an insert nor the commit grows with the log; with `each`,
+/// every batch and every checkpoint may take that long, whatever the transaction has left.
+/// Nothing is committed here.
 ///
 /// # Errors
 ///
@@ -1026,6 +1049,7 @@ pub(super) fn import_in(
     tx: &mut Tx<'_>,
     chain: &ChainRef,
     import: &ChainImport,
+    each: Option<std::time::Duration>,
 ) -> Result<(), AuditError> {
     let tenant = chain
         .tenant()
@@ -1070,14 +1094,25 @@ pub(super) fn import_in(
     let trust = Trust::default();
     let mut ctx = PgTenantTx::new(tx, chain, &trust, true)
         .ok_or_else(|| AuditError::ChainNotServed("not a tenant chain".into()))?;
+    let mut bytes = 0;
     for entry in &import.entries {
         let json = entry.stored_json();
+        bytes += json.len();
         ctx.insert_entry(entry, &json)?;
+        if ctx.rows.len() >= IMPORT_BATCH_ROWS || bytes >= IMPORT_BATCH_BYTES {
+            renew(ctx.tx, each);
+            ctx.flush()?;
+            ctx.tx.batch(HEAD_CHECKS_NOW)?;
+            bytes = 0;
+        }
     }
+    renew(ctx.tx, each);
     ctx.flush()?;
+    ctx.tx.batch(HEAD_CHECKS_NOW)?;
     let found_head = ctx.head_link()?;
     let found_chain = ctx.stored()?;
     for cp in &import.checkpoints {
+        renew(tx, each);
         if !trust::tenant_insert_checkpoint(tx, chain, cp)? {
             return Err(crate::chains::import_refused(
                 tenant,
@@ -1086,6 +1121,7 @@ pub(super) fn import_in(
         }
     }
     // Read back in the same transaction: the form, the head and the counts.
+    renew(tx, each);
     let r = tx.query_one(
         "SELECT (SELECT count(*) FROM tenant_audit WHERE tenant = $1), \
                 (SELECT seq FROM tenant_audit_heads WHERE tenant = $1), \
@@ -1769,7 +1805,7 @@ impl AuditChainsIn for PostgresAudit {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         inner
             .store
-            .tenant_write(tenant, |tx| import_in(tx, &chain, import))?;
+            .tenant_write(tenant, |tx| import_in(tx, &chain, import, None))?;
         Ok(meta)
     }
 

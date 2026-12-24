@@ -435,7 +435,6 @@ END;
 
 /// The names of migration 14's tables, of the tenants' export cursors (migration 17) and of
 /// the names of tenants (migration 18), which `attenuo store import` reads.
-#[cfg(feature = "postgres")]
 pub(crate) const TENANT_CHAIN_TABLES: &[&str] = &[
     "chain_meta",
     "tenant_audit",

@@ -27,6 +27,7 @@ mod connect;
 mod dpop_key;
 mod enable_cmd;
 mod health;
+mod import_cmd;
 mod init_cmd;
 mod jwt;
 mod operator_cmd;
@@ -712,8 +713,8 @@ async fn run(cli: Cli) -> Result<Outcome> {
         Command::Audit(AuditCmd::Backup { db, out }) => backup_cmd::audit_backup(&db, &out, json),
         // Offline: talks to Postgres, never to an attenuo server.
         Command::Store(cmd) => store_cmd::run(cmd, json).await,
-        // Not available yet: reads and writes nothing.
-        Command::Tenant(TenantCmd::Import { .. }) => store_cmd::tenant_import(json),
+        // Offline: works on files and a database, talks to no server.
+        Command::Tenant(TenantCmd::Import(args)) => store_cmd::run_tenant_import(args, json).await,
         // Offline: works on the file, talks to no server.
         Command::Audit(AuditCmd::Compact { db, dry_run }) => {
             compact_cmd::audit_compact(&db, dry_run, json)
