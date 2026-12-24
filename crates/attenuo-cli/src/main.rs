@@ -1968,7 +1968,8 @@ async fn audit_export(
 
 /// Write the export to a temporary file next to `out`, and rename it to `out` once it is whole.
 /// With `mode` it gets those permissions; with `open`, only its owner may read it, from its
-/// first byte on. After an error `out` is as it was, and the temporary file is gone.
+/// first byte on. After an error `out` is as it was, and the temporary file is gone; a line on
+/// stderr names one that could not be removed.
 async fn write_then_rename(
     resp: reqwest::Response,
     format: ExportFormat,
@@ -1976,8 +1977,9 @@ async fn write_then_rename(
     mode: Option<std::fs::Permissions>,
     open: bool,
 ) -> Result<Outcome> {
-    // A command that is stopped leaves no part of an opened copy behind either.
-    let mut stop = open.then(stdio_bridge::StopSignals::new);
+    // A command that is stopped leaves no part of an opened copy behind either. One that was
+    // started to go on without its terminal (`nohup`) does, as the clear export does.
+    let mut stop = open.then(stdio_bridge::StopSignals::unless_ignored);
     let tmp = partial_path(out);
     let file = create_partial(&tmp, open)?;
     let written = async {
@@ -2001,7 +2003,14 @@ async fn write_then_rename(
         None => written.await,
     };
     written.map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
+        match std::fs::remove_file(&tmp) {
+            Err(left) if left.kind() != std::io::ErrorKind::NotFound => errln!(
+                "attenuo: {} could not be removed ({left}). It holds part of the export: \
+                 remove it",
+                tmp.display()
+            ),
+            _ => {}
+        }
         e.context(format!("the export was not written to {}", out.display()))
     })
 }

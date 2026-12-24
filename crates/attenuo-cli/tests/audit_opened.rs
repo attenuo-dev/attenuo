@@ -285,56 +285,135 @@ async fn an_opened_copy_is_private_wherever_its_file_is() {
     s.no_partial_files();
 }
 
-/// A command that is stopped before the copy is whole leaves nothing of it, and the file it was
-/// to replace.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_copy_that_is_stopped_is_no_file() {
-    let s = Server::start(true).await;
-    let out = s.path("copy.jsonl");
-    std::fs::write(&out, "old").unwrap();
-    // An answer whose body never ends.
+/// A command, started by `wrapper` if there is one, that writes an opened copy to `copy.jsonl` of
+/// `s` and waits for the rest of it. A message to the sender sends the rest; dropping it closes
+/// the connection.
+async fn half_a_copy(
+    s: &Server,
+    wrapper: &[&str],
+) -> (std::process::Child, PathBuf, std::sync::mpsc::Sender<()>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
+    let (go_on, rest) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         read_head(&mut stream);
         let header = json!({"type": "header", "format": OPENED_FORMAT, "from": 1, "to": 1, "exported_at": "x"});
+        let end = json!({"type": "end", "entries": 0, "opened": 0, "unopened": 0});
+        let (header, end) = (format!("{header}\n"), format!("{end}\n"));
+        let length = header.len() + end.len();
         write!(
             stream,
-            "HTTP/1.1 200 OK\r\ncontent-length: 100000\r\n\r\n{header}\n"
+            "HTTP/1.1 200 OK\r\ncontent-length: {length}\r\n\r\n{header}"
         )
         .unwrap();
-        let _ = stream.read_to_end(&mut Vec::new());
+        if rest.recv().is_ok() {
+            stream.write_all(end.as_bytes()).unwrap();
+        }
     });
-    let mut c: Command = attenuo();
+    let attenuo = attenuo();
+    let mut words = wrapper.iter().map(std::ffi::OsStr::new);
+    let mut c = match words.next() {
+        Some(first) => {
+            let mut c = Command::new(first);
+            c.args(words).arg(attenuo.get_program());
+            for (name, _) in attenuo.get_envs() {
+                c.env_remove(name);
+            }
+            c
+        }
+        None => attenuo,
+    };
     c.env("ATTENUO_ADMIN_TOKEN", ADMIN)
         .args(["--server", &url, "audit", "export", "--open", "--out"])
-        .arg(&out)
+        .arg(s.path("copy.jsonl"))
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let child = c.spawn().unwrap();
     let partial = || {
         let mut names = std::fs::read_dir(s.dir.path()).unwrap();
-        names.any(|e| {
-            let name = e.unwrap().file_name();
-            name.to_string_lossy().contains(".partial-")
+        names.find_map(|e| {
+            let e = e.unwrap();
+            let name = e.file_name();
+            name.to_string_lossy()
+                .contains(".partial-")
+                .then(|| e.path())
         })
     };
     for _ in 0..500 {
-        if partial() {
-            break;
+        if let Some(partial) = partial() {
+            return (child, partial, go_on);
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    assert!(partial(), "the copy did not start");
+    panic!("the copy did not start");
+}
+
+fn signal(child: &std::process::Child, name: &str) {
     let pid = child.id().to_string();
-    let kill = Command::new("kill").args(["-TERM", &pid]).status().unwrap();
+    let kill = Command::new("kill").args([name, &pid]).status().unwrap();
     assert!(kill.success());
+}
+
+async fn ended(child: std::process::Child) -> Output {
     let done = tokio::task::spawn_blocking(move || child.wait_with_output().unwrap());
-    let (_, stderr) = exits(&done.await.unwrap(), 1);
+    done.await.unwrap()
+}
+
+/// A command that is stopped before the copy is whole leaves nothing of it, and the file it was
+/// to replace. When the part cannot be removed, a line names it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_that_is_stopped_is_no_file() {
+    let s = Server::start(true).await;
+    let out = s.path("copy.jsonl");
+    std::fs::write(&out, "old").unwrap();
+    let (child, _, _rest) = half_a_copy(&s, &[]).await;
+    signal(&child, "-TERM");
+    let (_, stderr) = exits(&ended(child).await, 1);
     assert!(stderr.contains("stopped by a signal"), "{stderr}");
+    assert!(!stderr.contains(".partial-"), "{stderr}");
     s.no_partial_files();
     assert_eq!(std::fs::read_to_string(&out).unwrap(), "old");
+
+    let (child, partial, _rest) = half_a_copy(&s, &[]).await;
+    // A directory in its place cannot be removed as a file, by root neither.
+    std::fs::remove_file(&partial).unwrap();
+    std::fs::create_dir(&partial).unwrap();
+    signal(&child, "-TERM");
+    let (_, stderr) = exits(&ended(child).await, 1);
+    let line = format!("{} could not be removed", partial.display());
+    assert!(stderr.contains(&line), "{stderr}");
+    assert!(stderr.contains("stopped by a signal"), "{stderr}");
+}
+
+/// A signal that the command was started to ignore stays ignored: a copy started with `nohup`
+/// goes on when its terminal is gone, and one a script starts with `&` does at a Ctrl-C. The
+/// other signals still stop it.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_that_was_ignored_at_the_start_does_not_stop_a_copy() {
+    let s = Server::start(true).await;
+    let out = s.path("copy.jsonl");
+    let ignoring_int = ["sh", "-c", "trap '' INT; exec \"$0\" \"$@\""];
+    for (wrapper, ignored) in [(["nohup"].as_slice(), "-HUP"), (&ignoring_int, "-INT")] {
+        std::fs::write(&out, "old").unwrap();
+        let (mut child, _, rest) = half_a_copy(&s, wrapper).await;
+        signal(&child, ignored);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(child.try_wait().unwrap().is_none(), "stopped by {ignored}");
+        rest.send(()).unwrap();
+        exits(&ended(child).await, 0);
+        let copy = std::fs::read_to_string(&out).unwrap();
+        assert!(OpenedEnd::parse(copy.lines().last().unwrap()).is_some());
+        s.no_partial_files();
+
+        let (child, _, _rest) = half_a_copy(&s, wrapper).await;
+        signal(&child, "-TERM");
+        let (_, stderr) = exits(&ended(child).await, 1);
+        assert!(stderr.contains("stopped by a signal"), "{stderr}");
+        s.no_partial_files();
+    }
 }
 
 /// An entry that could not be opened makes the exit status 1, and a line says how many there
