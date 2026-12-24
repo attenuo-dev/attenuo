@@ -496,6 +496,7 @@ async fn reload_policies(
                             spec: Some(Arc::new(spec)),
                             loaded_at: Some(now),
                             last_error: None,
+                            retire_unknown: None,
                         },
                     );
                     // A platform admin's grant of access stays: the tenant's operators would

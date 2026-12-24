@@ -456,10 +456,10 @@ pub(crate) fn tenant_keys_digest(
             | KeyLoadError::Import(_, held)
             | KeyLoadError::Chain(_, held),
         ) => held.read_digest().unwrap_or(NOKEY).to_owned(),
-        Err(KeyLoadError::File(..) | KeyLoadError::Signer(_)) if !has_key(source, name) => {
+        Err(KeyLoadError::File(..) | KeyLoadError::Signer { .. }) if !has_key(source, name) => {
             NOKEY.to_owned()
         }
-        Err(KeyLoadError::File(..) | KeyLoadError::Signer(_)) => UNREADABLE.to_owned(),
+        Err(KeyLoadError::File(..) | KeyLoadError::Signer { .. }) => UNREADABLE.to_owned(),
         // Keys refused as another's: none of them is in force.
         Err(KeyLoadError::Shared(_)) => NOKEY.to_owned(),
         // Only for a tenant with a kept digest, which stands for it ([`settle_keys`]).
@@ -869,10 +869,21 @@ pub(crate) fn kept_refusal(
 /// ([`forget_kept`]), so that enabling or adding it again with other keys is refused (a first
 /// load would take any keys its files give, and make one for a missing file). A takeover reads
 /// the kept digests from the digests in force, and an operator accepts other keys there. Called
-/// by every change that gives a tenant keys or takes its entry away, under the keyring lock:
-/// it notes the keys in force too ([`KeptKeys::enforced`]), on Postgres only: SQLite has no
-/// digests in force to hold a tenant to.
+/// by every change that gives a tenant keys or takes its entry away: it notes the keys in force
+/// too ([`KeptKeys::enforced`]), on Postgres only: SQLite has no digests in force to hold a
+/// tenant to.
+///
+/// Only under the keyring lock, which a test build checks. It reads the keyring and then
+/// writes what it found for every tenant, so the keyring must not change in between: a keys
+/// reload that holds a tenant notes its new digest and replaces its entry under that lock
+/// ([`note_enforced`]), and a call beside it would write the old one back. A retire gives no
+/// tenant keys and changes no entry, so it does not call this ([`forget_kept`] is its part).
 pub(crate) fn prune_kept(state: &AppState) {
+    #[cfg(test)]
+    assert!(
+        state.tenants().keyring_locked(),
+        "prune_kept is called without the keyring lock"
+    );
     let keyring = state.tenants().keyring();
     let mut kept = kept_digests(state);
     kept.last
@@ -888,13 +899,13 @@ pub(crate) fn prune_kept(state: &AppState) {
 }
 
 /// Drop the digest kept for the tenant `name`, if any: called once its name is retired (both
-/// of the retire's records written), as the digests in force no longer name it: by the retire,
-/// or, when its outcome was unknown, by the next tenants reload or takeover, which reads the
-/// name as retired. A tenant served again under the name is taken only by an operator's act
+/// of the retire's records and its row written), as the digests in force no longer name it: by
+/// the retire, or, when its outcome was unknown or its row was not written, by the next tenants
+/// reload or takeover that reads the row as retired. A tenant served again under the name is taken only by an operator's act
 /// and is not held to the retired tenant's keys. A kept digest exists on Postgres only, where
 /// that act is the schema owner's step: the server checks no keys there, so the step itself has
-/// to compare the keys with the last ones in force for the name. A retire whose records may not
-/// be written keeps the digest.
+/// to compare the keys with the last ones in force for the name. A retire whose records or row
+/// may not be written keeps the digest.
 pub(crate) fn forget_kept(state: &AppState, name: &str) {
     let mut kept = kept_digests(state);
     kept.last.remove(name);
@@ -4801,7 +4812,7 @@ mod tests {
             },
             String::new(),
         );
-        let late = KeyLoadError::Signer("not read in time".into());
+        let late = KeyLoadError::signer("not read in time".into());
         for e in [unreadable, late] {
             assert_eq!(
                 tenant_keys_digest(&files, "acme", &TenantKeys::for_tests(Err(e))),
@@ -4871,7 +4882,7 @@ mod tests {
         };
         assert_eq!(from_vault(&k1), keys_digest(&k1));
         assert_ne!(from_vault(&k1), from_vault(&k2));
-        let failed = || KeyLoadError::Signer("Vault did not answer".into());
+        let failed = || KeyLoadError::signer("Vault did not answer".into());
         assert_eq!(
             tenant_keys_digest(&vault, "acme", &TenantKeys::for_tests(Err(failed()))),
             UNREADABLE

@@ -575,6 +575,22 @@ impl ClusterStore {
         Ok(ClusterChange::new_in(audit, &self.node_id, tenant))
     }
 
+    /// The row of the name `tenant` after a retire whose commit gave no answer
+    /// ([`ClusterChange::retire_name`]): its state and the id of the record that retired it,
+    /// `None` with no row. The read locks the row, so it waits for the transaction of the
+    /// retire to end when that one is still open.
+    ///
+    /// # Errors
+    ///
+    /// The wait for the row reached the lock timeout: the outcome is still open. The fence's
+    /// refusals; a store fault.
+    pub fn name_settled(
+        &self,
+        tenant: &attenuo_core::TenantId,
+    ) -> Result<Option<(crate::NameState, Option<String>)>, AuditError> {
+        super::names::settled(&self.store, tenant)
+    }
+
     /// The takeover's schema and record-format gates (ADR-0037 sections 2 and 9; plan PR
     /// 7b-2b): a fenced read, at the node's epoch, of the schema's version and the newest
     /// step's `compatible_from`, the entry hash construction and `min_reader_version`. A node

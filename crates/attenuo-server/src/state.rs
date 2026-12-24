@@ -1188,6 +1188,12 @@ impl AppState {
         self.tenancy.as_ref()
     }
 
+    /// Tests: `tenancy` in place of the one the start made.
+    #[cfg(test)]
+    pub(crate) fn set_tenancy_for_tests(&mut self, tenancy: crate::tenancy::Tenancy) {
+        self.tenancy = Some(Arc::new(tenancy));
+    }
+
     /// The store's tenancy rules a takeover runs again: there on every start, with tenancy on
     /// or off, so what needs tenancy asks [`AppState::platform_records_required`].
     pub(crate) fn store_rules(&self) -> Option<&crate::tenancy::platform::StoreRules> {
