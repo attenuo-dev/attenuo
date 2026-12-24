@@ -3719,12 +3719,12 @@ fn a_config_fault_leaves_a_pending_store_as_it_was() {
     type Fault = fn(&mut Config, &std::path::Path);
     let faults: [(&str, &str, Fault); 6] = [
         (
-            "an upstream credential of the user's own",
-            "[[idps]] user_key_claim is not available yet with tenants",
+            "a user key claim that no token carries",
+            "[[idps]] `https://idp.test`: user_key_claim = \"oid\" needs \"oid\"",
             |c, _| {
                 c.idps.push(
                     serde_json::from_value(serde_json::json!({
-                        "issuer": "https://idp.test", "user_key_claim": "sub"
+                        "issuer": "https://idp.test", "user_key_claim": "oid"
                     }))
                     .unwrap(),
                 );

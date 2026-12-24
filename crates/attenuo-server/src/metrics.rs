@@ -451,6 +451,9 @@ pub struct Metrics {
     /// Requests for a user's own token (ADR-0046), set once at start
     /// ([`Metrics::user_tokens`]).
     user_tokens: OnceLock<Arc<UserTokenCounters>>,
+    /// The same for each tenant other than the default that has such an upstream, by its name
+    /// ([`Metrics::tenant_user_tokens`]).
+    tenant_user_tokens: Mutex<BTreeMap<String, Arc<TenantUserTokenCounters>>>,
     /// Upstream responses dropped because they answer no awaited request, by
     /// [`DroppedResponsesOn::ALL`] index.
     responses_dropped: [AtomicU64; DroppedResponsesOn::ALL.len()],
@@ -630,6 +633,7 @@ impl Default for Metrics {
             upstream_credential_echoes: AtomicU64::default(),
             upstream_messages_withheld: AtomicU64::default(),
             user_tokens: OnceLock::new(),
+            tenant_user_tokens: Mutex::new(BTreeMap::new()),
             responses_dropped: Default::default(),
             upstream_requests_refused: Default::default(),
             malformed_messages: AtomicU64::default(),
@@ -2971,8 +2975,46 @@ impl UserTokenCounters {
 
 impl CountOutcomes for UserTokenCounters {
     fn count(&self, upstream: &str, outcome: Outcome) {
-        if let Some(counts) = self.0.get(upstream) {
-            counts[outcome.index()].fetch_add(1, Ordering::Relaxed);
+        let counts = self.0.get(upstream);
+        if let Some(count) = counts.and_then(|c| c.get(outcome.index())) {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The counts of one tenant other than the default, whose upstreams a tenants reload can change.
+/// The names are those of its file ([`of`](Self::of)), so no request adds a label value.
+#[derive(Debug, Default)]
+pub(crate) struct TenantUserTokenCounters {
+    by_upstream: Mutex<CountsByUpstream>,
+}
+
+/// By [`Outcome::index`].
+type CountsByUpstream = BTreeMap<String, [u64; Outcome::OF_A_TENANT.len()]>;
+
+impl TenantUserTokenCounters {
+    fn lock(&self) -> std::sync::MutexGuard<'_, CountsByUpstream> {
+        self.by_upstream
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Count for `upstreams` and no others. One that was there before goes on from its counts.
+    pub(crate) fn of<'a>(&self, upstreams: impl IntoIterator<Item = &'a str>) {
+        let mut counts = self.lock();
+        let kept = upstreams.into_iter().map(|name| {
+            let old = counts.get(name).copied().unwrap_or_default();
+            (name.to_owned(), old)
+        });
+        let kept = kept.collect();
+        *counts = kept;
+    }
+}
+
+impl CountOutcomes for TenantUserTokenCounters {
+    fn count(&self, upstream: &str, outcome: Outcome) {
+        if let Some(counts) = self.lock().get_mut(upstream) {
+            counts[outcome.index()] += 1;
         }
     }
 }
@@ -3428,6 +3470,26 @@ impl Metrics {
         self.user_tokens.get_or_init(new).clone()
     }
 
+    /// The same counters of the tenant `tenant` (not the default), registered on first use and
+    /// kept over the builds of its state. Tenant names are operator configuration (the tenants
+    /// directory), so the `tenant` label has a fixed set of values.
+    pub(crate) fn tenant_user_tokens(&self, tenant: &str) -> Arc<TenantUserTokenCounters> {
+        self.tenant_user_tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(tenant.to_owned())
+            .or_default()
+            .clone()
+    }
+
+    /// Drop those of the tenant `tenant`, which is not served any more.
+    pub(crate) fn forget_tenant_user_tokens(&self, tenant: &str) {
+        self.tenant_user_tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(tenant);
+    }
+
     fn render_user_tokens(&self, out: &mut String) {
         header_lines(
             out,
@@ -3435,8 +3497,9 @@ impl Metrics {
             "What came of the requests for a user's own token for an upstream with \
              [upstreams.credential] kind = \"user_exchange\" (experimental, ADR-0046), by \
              upstream: one for each request to the token broker, and one for each call that was \
-             refused without one. A call that found its token in memory is not counted. Only \
-             the header lines without such an upstream.",
+             refused without one. A call that found its token in memory is not counted. The \
+             upstreams of a tenant other than the default have its name in the tenant label. \
+             Only the header lines without such an upstream.",
             "counter",
         );
         for (upstream, counts) in self.user_tokens.get().iter().flat_map(|c| &c.0) {
@@ -3448,6 +3511,27 @@ impl Metrics {
                     outcome.label(),
                     counts[outcome.index()].load(Ordering::Relaxed)
                 );
+            }
+        }
+        let tenants = self
+            .tenant_user_tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        for (tenant, counters) in &tenants {
+            let counts = counters.lock().clone();
+            for (upstream, counts) in &counts {
+                for outcome in Outcome::OF_A_TENANT {
+                    let _ = writeln!(
+                        out,
+                        "{PREFIX}_upstream_user_tokens_total{{upstream=\"{}\",outcome=\"{}\",{}}} \
+                         {}",
+                        escape(upstream),
+                        outcome.label(),
+                        tenant_label(tenant),
+                        counts[outcome.index()]
+                    );
+                }
             }
         }
     }
@@ -3572,6 +3656,64 @@ mod tests {
         assert_eq!(of("wiki"), counted(Outcome::Broken, 1));
         assert!(!text.contains("made-up"));
         check_text_format(&text).unwrap();
+    }
+
+    /// The counts of the other tenants stand beside the default's in the same family, each with
+    /// its tenant's name and the upstreams of its file. They go on when the upstreams change, and
+    /// go with the upstream or the tenant.
+    #[test]
+    fn users_tokens_of_the_tenants_are_counted_apart() {
+        let m = Metrics::new();
+        m.user_tokens(["jira"]).count("jira", Outcome::Fetched);
+        // Never on the default tenant, whose settings do not change.
+        m.user_tokens([]).count("jira", Outcome::SettingsChanged);
+        let (acme, beta) = (m.tenant_user_tokens("acme"), m.tenant_user_tokens("beta"));
+        acme.of(["jira", "wiki"]);
+        beta.of(["jira"]);
+        for counts in [&acme, &m.tenant_user_tokens("acme")] {
+            counts.count("jira", Outcome::Fetched);
+            counts.count("wiki", Outcome::SettingsChanged);
+            counts.count("made-up", Outcome::Fetched);
+        }
+        beta.count("jira", Outcome::Busy);
+        let lines = |m: &Metrics| -> Vec<String> {
+            let text = m.render();
+            check_text_format(&text).unwrap();
+            let family = "attenuo_upstream_user_tokens_total";
+            assert_eq!(text.matches(&format!("# TYPE {family} ")).count(), 1);
+            text.lines()
+                .filter_map(|l| l.strip_prefix(&format!("{family}{{")))
+                .map(str::to_owned)
+                .collect()
+        };
+        let counted = |lines: &[String]| -> Vec<String> {
+            let not_0 = lines.iter().filter(|l| !l.ends_with("} 0"));
+            not_0.cloned().collect()
+        };
+        let all = lines(&m);
+        assert_eq!(all.len(), 11 + 3 * 12);
+        assert_eq!(
+            counted(&all),
+            [
+                "upstream=\"jira\",outcome=\"fetched\"} 1",
+                "upstream=\"jira\",outcome=\"fetched\",tenant=\"acme\"} 2",
+                "upstream=\"wiki\",outcome=\"settings_changed\",tenant=\"acme\"} 2",
+                "upstream=\"jira\",outcome=\"busy\",tenant=\"beta\"} 1",
+            ]
+        );
+        assert!(!all.concat().contains("made-up"));
+
+        acme.of(["jira", "crm"]);
+        m.forget_tenant_user_tokens("beta");
+        beta.count("jira", Outcome::Busy);
+        let left = lines(&m);
+        assert_eq!(left.len(), 11 + 2 * 12);
+        assert_eq!(counted(&left), counted(&all)[..2]);
+        // Each outcome of the default is one of a tenant, at the same place.
+        assert_eq!(Outcome::ALL[..], Outcome::OF_A_TENANT[..Outcome::ALL.len()]);
+        for (i, outcome) in Outcome::OF_A_TENANT.into_iter().enumerate() {
+            assert_eq!(outcome.index(), i);
+        }
     }
 
     /// Each class of signature has its own last result and its own count of signatures held
