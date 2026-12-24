@@ -88,6 +88,7 @@ fn live_lease_reaches_policy_and_revocation_denies() {
     leases
         .register(&LeaseId::new("l1"), None, now + Duration::hours(1))
         .unwrap();
+    let chain = super::bind_hops(&*leases, chain);
     let ok = ToolCall::new("github", "read_file", json!({}));
     assert!(p.decide(&chain, &ok, now).is_allow());
     let no = ToolCall::new("github", "delete_repo", json!({}));
@@ -123,6 +124,7 @@ fn any_hop_with_an_unrenewed_lease_denies() {
             now + Duration::minutes(5),
         )
         .unwrap();
+    let child = super::bind_hops(&*leases, child);
     let call = ToolCall::new("github", "read_file", json!({}));
     assert!(p.decide(&child, &call, now).is_allow());
 
@@ -156,6 +158,7 @@ fn decide_returns_the_record_it_appended() {
     leases
         .register(&LeaseId::new("l1"), None, now + Duration::hours(1))
         .unwrap();
+    let chain = super::bind_hops(&*leases, chain);
     let d = p.decide(
         &chain,
         &ToolCall::new("github", "read_file", json!({})),
@@ -382,6 +385,7 @@ fn an_allowed_call_without_an_approval_writes_only_its_record() {
     leases
         .register(&LeaseId::new("l1"), None, now + Duration::hours(1))
         .unwrap();
+    let chain = super::bind_hops(&*leases, chain);
     let engine = PolicyEngineBuilder::new()
         .with_policies_str("permit(principal, action, resource);")
         .with_unknown_tools(attenuo_policy::UnknownTools::Allow)

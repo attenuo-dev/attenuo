@@ -383,6 +383,43 @@ impl DelegationChain {
         };
         Some(prefix.digest())
     }
+
+    /// [`prefix_digest`](Self::prefix_digest) of every hop, root first: what the store holds
+    /// as the binding of each hop's lease when this is the chain that was issued.
+    ///
+    /// Each hop is encoded and hashed once, whatever the depth, so the cost grows with the size
+    /// of the chain and not with its square. The canonical form of a chain is
+    /// `{"hops":[...],"originating_user":{...}}`: the hash of the hops so far is kept, and
+    /// each prefix ends a copy of it with the user block.
+    pub fn prefix_digests(&self) -> Vec<String> {
+        use sha2::{Digest, Sha256};
+        // By name, so that a member added to the chain cannot be left out here.
+        let DelegationChain {
+            originating_user,
+            hops,
+        } = self;
+        let mut end = b"],\"originating_user\":".to_vec();
+        end.extend(canonical(originating_user));
+        end.push(b'}');
+        let mut so_far = Sha256::new();
+        so_far.update(b"{\"hops\":[");
+        hops.iter()
+            .enumerate()
+            .map(|(i, hop)| {
+                if i > 0 {
+                    so_far.update(b",");
+                }
+                so_far.update(canonical(hop));
+                hex::encode(so_far.clone().chain_update(&end).finalize())
+            })
+            .collect()
+    }
+}
+
+/// The canonical JSON of a part of a chain, whose types always have one (as [`sha256_json`]
+/// says).
+fn canonical<T: Serialize>(part: &T) -> Vec<u8> {
+    crate::jcs::to_vec(part).expect("a chain has a canonical JSON form")
 }
 
 #[cfg(test)]
@@ -776,6 +813,13 @@ mod tests {
         assert_eq!(child.prefix_digest(1), Some(child.digest()));
         assert_eq!(child.prefix_digest(2), None);
         assert_ne!(child.prefix_digest(0), child.prefix_digest(1));
+        // All of them in one pass, and none for a chain with no hops.
+        assert_eq!(child.prefix_digests(), [root.digest(), child.digest()]);
+        let none = DelegationChain {
+            hops: Vec::new(),
+            ..child
+        };
+        assert!(none.prefix_digests().is_empty());
     }
 
     #[test]

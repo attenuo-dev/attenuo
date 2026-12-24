@@ -229,6 +229,7 @@ def test_lease_revoked_is_terminal_and_does_not_loop() -> None:
         # A server that sends the lease reason as `code`: read it, whatever `detail` says.
         (error(400, "invalid_grant", "lease_revoked", "lease_revoked"), "lease_revoked"),
         (error(400, "invalid_grant", "gone", "lease_unknown"), "lease_revoked"),
+        (error(400, "invalid_grant", "the chain is not ...", "chain_not_issued"), "refused"),
         (
             error(400, "invalid_grant", "an ancestor lease is not live: x", "lease_expired"),
             "lease_lost",
