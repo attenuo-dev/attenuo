@@ -187,6 +187,16 @@ export function sealedValue() {
 }
 
 /**
+ * In place of the server and tool of a sealed entry that was not opened. An admin record can be a
+ * platform admin's access to a tenant or a prune, which only the opened record shows.
+ */
+export function sealedTool(record) {
+  return record.kind === 'admin'
+    ? [sealedValue(), ' ', h('span', { class: 'small muted' }, 'may be a platform access or a prune')]
+    : sealedValue();
+}
+
+/**
  * Whether `record` is a platform admin's access to a tenant: the admin record the server
  * itself writes (`attenuo` / `platform.access`). A call an agent makes to a tool of that name
  * is a decision record, never this.

@@ -1074,7 +1074,7 @@ mod tests {
     #[test]
     fn the_audit_page_marks_the_servers_access_records() {
         let audit = asset_text("view-audit.js");
-        assert!(audit.contains("const access = isPlatformAccess(r);"));
+        assert!(audit.contains("const access = held && isPlatformAccess(r);"));
         assert!(audit.contains(
             "access ? [' ', pill('platform access', 'warn'), accessDetails(r.access)] : null"
         ));

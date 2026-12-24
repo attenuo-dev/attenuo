@@ -68,6 +68,8 @@ function render(root, leaseId, tree) {
         h('div', { class: 'row lease-actions' }, revokeBtn, chainBtn, userBtn, sessionBtn)),
       tree.keys_unavailable ? h('p', { class: 'callout warn', id: 'keys-unavailable' },
         'A key of the sealed values on this page cannot be used right now. The leases, their state and what a revoke would change are complete. An agent, a user, a limit or a window that is not shown is not known.') : null,
+      agentsUnopened(tree).length ? h('p', { class: 'callout warn', id: 'agents-unopened' },
+        'The records that issued ', h('strong', null, `${agentsUnopened(tree).length}`), ' of these leases are stored sealed and were not opened: their key was withdrawn, or they are not what the key sealed. Their agents are not known. The entry of each says why.') : null,
       h('div', { class: 'row' }, leaseStatePill(self),
         self.agent || agentSealed(self, tree) ? h('span', null, 'issued to ', agentOf(self, tree)) : null),
       ancestorsPath(tree),
@@ -94,7 +96,13 @@ function render(root, leaseId, tree) {
 
 /** Whether the agent of `n` is missing because the record that issued the lease is sealed. */
 function agentSealed(n, tree) {
-  return Boolean(tree.keys_unavailable) && !n.agent && n.issued_seq !== null;
+  if (n.agent || n.issued_seq === null) return false;
+  return Boolean(tree.keys_unavailable) || agentsUnopened(tree).some((e) => e.lease_id === n.lease_id);
+}
+
+/** The leases of the tree whose issuance record does not open; none on a server that does not say. */
+function agentsUnopened(tree) {
+  return Array.isArray(tree.agents_unopened) ? tree.agents_unopened : [];
 }
 
 function agentOf(n, tree) {
