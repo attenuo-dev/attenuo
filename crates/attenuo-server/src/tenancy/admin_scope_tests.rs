@@ -21,6 +21,8 @@ use crate::tenant::TenantState;
 // Said again here, for the source scans, which read each file by itself.
 #[cfg(test)]
 mod opened_reads_tests;
+#[cfg(test)]
+pub(crate) mod revoke_place_tests;
 
 const PUBLIC: &str = "https://attenuo.example";
 
@@ -5371,7 +5373,7 @@ async fn in_use(state: &AppState, n: usize) {
 
 /// A tenant's admin calls on `[admin] listen` and on the console take places of one share, the
 /// one of the main listener where that serves them. Over it each listener answers `503
-/// overloaded`. The platform's routes on those listeners, another tenant and the same tenant's
+/// overloaded`, but to a revoke, which has places of its own. The platform's routes on those listeners, another tenant and the same tenant's
 /// other routes go on.
 #[tokio::test]
 async fn a_tenants_admin_calls_have_one_share_on_every_listener() {
@@ -5412,7 +5414,7 @@ async fn a_tenants_admin_calls_have_one_share_on_every_listener() {
         for (at, listener) in &serving {
             for (method, path) in [
                 ("GET", "/t/alpha/admin/whoami"),
-                ("POST", "/t/alpha/admin/leases/revoke"),
+                ("POST", "/t/alpha/admin/keys/reload"),
             ] {
                 let request = Request::builder()
                     .method(method)
@@ -5432,6 +5434,15 @@ async fn a_tenants_admin_calls_have_one_share_on_every_listener() {
                 let body: Value = serde_json::from_slice(&body.unwrap()).unwrap();
                 assert_eq!(body["code"], "overloaded", "{at} {path}: {body}");
             }
+            // A revoke has places of its own, and the gate answers one it does not let in.
+            let revoke = "/t/alpha/admin/leases/revoke";
+            let selector = json!({ "session": "one", "reason": "test" });
+            let (status, body) = post(listener, revoke, &legacy(), selector.clone()).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{at} {revoke}: {body}");
+            assert_eq!(body["code"], "tenant_unknown", "{at} {revoke}: {body}");
+            let token = tenant_op("alpha", "operator");
+            let (status, body) = post(listener, revoke, &token, selector).await;
+            assert_eq!(status, StatusCode::OK, "{at} {revoke}: {body}");
             let token = tenant_op("beta", "viewer");
             let (status, body) = get(listener, "/t/beta/admin/whoami", &token).await;
             assert_eq!(status, StatusCode::OK, "{at}: another tenant: {body}");

@@ -1341,7 +1341,7 @@ mod names_tests;
 mod signature_limit_tests;
 
 #[cfg(test)]
-mod admin_scope_tests;
+pub(crate) mod admin_scope_tests;
 
 // Runs in a process of its own: it sets the proxy variables (see the file).
 #[cfg(test)]
