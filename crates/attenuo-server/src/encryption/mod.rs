@@ -55,6 +55,8 @@ pub mod wrapper;
 #[cfg(test)]
 mod cluster_tests;
 #[cfg(test)]
+mod import_tests;
+#[cfg(test)]
 mod read_page_tests;
 #[cfg(test)]
 pub(crate) mod record_sealer_tests;
