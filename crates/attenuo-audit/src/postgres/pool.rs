@@ -496,7 +496,7 @@ pub(crate) struct PgConn {
     warnings: Arc<AtomicU64>,
     /// The statements sent to its schema ([`statements_of_schema`]).
     #[cfg(any(test, feature = "testing"))]
-    pub(crate) sent: Arc<AtomicU64>,
+    pub(crate) sent: Arc<SentByThread>,
 }
 
 impl std::fmt::Debug for PgConn {
@@ -529,18 +529,27 @@ pub fn statements_of_this_thread() -> u64 {
     STATEMENTS.with(std::cell::Cell::get)
 }
 
-/// Tests: how many statements the connections of this process sent to `schema` so far, on any
-/// thread, counted as [`statements_of_this_thread`] counts them.
+/// The statements sent to one schema, by the name of the thread that sent them.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) type SentByThread = Mutex<std::collections::BTreeMap<String, u64>>;
+
+/// Tests: how many statements the connections of this process sent to `schema` so far, by the
+/// name of the thread that sent them (empty for a thread with no name), counted as
+/// [`statements_of_this_thread`] counts them. By name, so that a test can leave out the threads
+/// that send on a timer: how much those send says how long a step took, not what it costs.
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
-pub fn statements_of_schema(schema: &str) -> u64 {
-    sent_to(schema).load(Ordering::Relaxed)
+pub fn statements_of_schema(schema: &str) -> std::collections::BTreeMap<String, u64> {
+    sent_to(schema)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 /// The count of the statements sent to `schema`, which each connection to it adds to.
 #[cfg(any(test, feature = "testing"))]
-pub(crate) fn sent_to(schema: &str) -> Arc<AtomicU64> {
-    static SENT: Mutex<Option<HashMap<String, Arc<AtomicU64>>>> = Mutex::new(None);
+pub(crate) fn sent_to(schema: &str) -> Arc<SentByThread> {
+    static SENT: Mutex<Option<HashMap<String, Arc<SentByThread>>>> = Mutex::new(None);
     let mut sent = SENT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -552,7 +561,14 @@ impl PgConn {
     #[cfg(any(test, feature = "testing"))]
     fn count_statement(&self) {
         STATEMENTS.with(|n| n.set(n.get() + 1));
-        self.sent.fetch_add(1, Ordering::Relaxed);
+        let thread = std::thread::current();
+        let mut sent = self
+            .sent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *sent
+            .entry(thread.name().unwrap_or_default().to_owned())
+            .or_default() += 1;
     }
 
     fn client(&self) -> &tokio_postgres::Client {

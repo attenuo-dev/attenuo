@@ -12746,8 +12746,22 @@ async fn a_start_takes_the_section_for_a_scim_provider() {
 /// The start of a node beside a leader, and a takeover, send the database the same statements
 /// for 20 tenants as for 300, each with a chain of its own, and those of one page of chains
 /// more (a page has 256). One statement for each tenant would be 280 more.
+///
+/// The threads of `ON_A_TIMER` are left out: what they send grows with the time a step takes,
+/// so with the load of the machine, and not with the tenants. The claim of the lease, which the
+/// lease's thread sends, is counted on its own, with the renewals paused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_start_and_a_takeover_send_no_statement_for_each_tenant() {
+    const LEASE: &str = "attenuo-leader-lease";
+    /// The threads that send on a timer: the leader's drain of the pending records (each
+    /// second), its signer, its liveness marker (each 5 seconds) and the lease's ticks (here
+    /// each 200 ms).
+    const ON_A_TIMER: [&str; 4] = [
+        "attenuo-audit-pg-drain",
+        "attenuo-audit-pg-signer",
+        "attenuo-dpop-liveness",
+        LEASE,
+    ];
     let mut sent = Vec::new();
     for tenants in [20, 300] {
         let test = "a_start_and_a_takeover_send_no_statement_for_each_tenant";
@@ -12765,26 +12779,41 @@ async fn a_start_and_a_takeover_send_no_statement_for_each_tenant() {
         for signed in three_records_in(&a, &names).await {
             signed.unwrap();
         }
-        let count = || attenuo_audit::postgres::statements_of_schema(&db.config.schema);
-        a.state().leadership.pause_ticks(true);
+        let by_thread = || attenuo_audit::postgres::statements_of_schema(&db.config.schema);
+        let count = || -> u64 {
+            let sent = by_thread();
+            let counted = sent
+                .iter()
+                .filter(|(t, _)| !ON_A_TIMER.contains(&t.as_str()));
+            counted.map(|(_, n)| n).sum()
+        };
+        let of_the_lease = || by_thread().get(LEASE).copied().unwrap_or_default();
         let before = count();
         let b = db.node_with_key_files("b").await;
         let start = count() - before;
+        // While a leads: b's own timer would claim the lease as soon as a is gone.
+        b.state().leadership.pause_ticks(true);
         drop(a);
         db.run_out();
-        let before = count();
+        let (before, lease_before) = (count(), of_the_lease());
         assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+        let claim = of_the_lease() - lease_before;
+        b.state().leadership.pause_ticks(false);
         assert_eq!(b.ready().await, Some(2));
-        sent.push((start, count() - before));
+        sent.push((start, claim, count() - before));
     }
     let [few, many] = sent[..] else {
         panic!("{sent:?}");
     };
-    assert!(few.0 > 0 && few.1 > 0, "nothing was counted: {sent:?}");
-    println!("statements of a start and of a takeover: {sent:?}");
-    // The page more is 9 to 14 at the start and 34 to 50 at the takeover, whose time also counts
-    // renewals of the lease.
-    assert!(many.0 < few.0 + 30 && many.1 < few.1 + 70, "{sent:?}");
+    println!("statements of a start, of a claim of the lease and of a takeover: {sent:?}");
+    assert!(
+        few.0 > 0 && few.1 > 0 && few.2 > 0,
+        "nothing was counted: {sent:?}"
+    );
+    assert_eq!(few.1, many.1, "the claim of the lease: {sent:?}");
+    // The page more is 10 at the start and 22 at the takeover; a connection opened meanwhile
+    // is 2 more.
+    assert!(many.0 < few.0 + 20 && many.2 < few.2 + 40, "{sent:?}");
 }
 
 /// The number of tenants the operator guide names: a leader starts with 2,000 tenants, each
