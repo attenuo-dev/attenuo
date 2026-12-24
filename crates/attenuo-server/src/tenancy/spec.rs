@@ -356,6 +356,9 @@ pub(crate) struct ReadTenant {
     bytes: std::sync::Arc<crate::tenancy::files::CheckedFiles>,
     /// Where they are: how `files` names them.
     dir: TenantDir,
+    /// Whether the read was a quiet one (for one of the tenant's own routes): then
+    /// [`check`](Self::check) logs no warning of the client lists either.
+    quiet_warnings: bool,
 }
 
 /// A tenant that loaded, with the bytes it was checked from: what is built from them needs no
@@ -385,10 +388,11 @@ impl ReadTenant {
             console_roles_refused,
             bytes,
             dir,
+            quiet_warnings,
         } = self;
         let check = || -> Result<_, String> {
             crate::tenancy::files::with_checked(std::sync::Arc::clone(&bytes), || {
-                check_sections(cx, &id, &caps, &file)
+                check_sections(cx, &id, &caps, &file, quiet_warnings)
             })?;
             let operators = crate::operators::AdminCredentials::of_tenant(&id, &file.operators)
                 .map_err(|e| format!("{e:#}"))?;
@@ -449,11 +453,17 @@ struct LoadMode {
     files_changed: std::cell::Cell<bool>,
     /// A URL the egress rule refuses reads as the fixed text, its reason logged.
     redact_egress: bool,
+    /// The warnings of the client lists and of the console roles are not logged. The tenant's
+    /// own admin can ask for such a load at any time, so its route would write them to the
+    /// platform's log without a bound.
+    quiet_warnings: bool,
 }
 
 /// Read the tenant `id` for one of its own routes (a policy reload): as [`read`], from the
 /// `tenant.toml` whose SHA-256 is `tenant_file_sha256` (the one the route compared with the
-/// files in force), and with no reason of the egress rule in the answer. The tenant writes
+/// files in force), and with no reason of the egress rule in the answer. The warnings of its
+/// client lists and of its console roles are not logged: a start and a tenants reload log
+/// them, and `GET /admin/tenants` shows `console_roles_refused`. The tenant writes
 /// its files and may change them at any time; this way what it reads back cannot tell it
 /// which of its URLs reach the server's own addresses or the list's ranges.
 ///
@@ -470,6 +480,7 @@ pub(crate) fn read_for_tenant_route(
     let mode = LoadMode {
         tenant_file_sha256: Some(tenant_file_sha256.to_owned()),
         redact_egress: true,
+        quiet_warnings: true,
         ..LoadMode::default()
     };
     read_inner(parent, id, cx, &mode).map_err(|e| {
@@ -640,7 +651,9 @@ fn read_inner(
     check_console_roles(&file.console_roles)?;
     let console_roles_refused = console_roles_refusal(&file.console_roles, cx.platform);
     if let Some(why) = &console_roles_refused {
-        tracing::warn!(tenant = %id, "{why}");
+        if !mode.quiet_warnings {
+            tracing::warn!(tenant = %id, "{why}");
+        }
         file.console_roles.clear();
     }
     // The platform's caps for this tenant: its override when the platform config has one.
@@ -695,6 +708,7 @@ fn read_inner(
         console_roles_refused,
         bytes: std::sync::Arc::new(checked),
         dir,
+        quiet_warnings: mode.quiet_warnings,
     })
 }
 
@@ -1232,6 +1246,7 @@ fn check_sections(
     id: &TenantId,
     caps: &TenantCaps,
     file: &TenantFile,
+    quiet_warnings: bool,
 ) -> Result<(), String> {
     let c = as_config(cx.platform, file);
     // What the checks build is built as the tenant's state builds it: every key source under
@@ -1288,8 +1303,13 @@ fn check_sections(
                  [[actor_trust]] entry"
             );
         }
-        let (_clients, _) =
+        let (_clients, warnings) =
             crate::clientauth::ClientRules::from_config(&c).check(&c.agents, &c.peps, cx.now)?;
+        if !quiet_warnings {
+            for warning in warnings {
+                tracing::warn!(tenant = %id, "{warning}");
+            }
+        }
         #[cfg(test)]
         CHECKED_SOURCES.with(|s| {
             s.borrow_mut().extend(

@@ -620,6 +620,10 @@ A review of the stack up to PR 11 found the points below; each is fixed as said.
 
 Related: [multi-replica readiness](../design/multi-replica.md), [ADR-0006](0006-lease-based-in-flight-revocation.md), [ADR-0010](0010-run-limits.md), [ADR-0014](0014-request-limits.md), [ADR-0015](0015-audit-retention.md), [ADR-0035](0035-external-signer.md) (amended by section 6 and section 2, step 4), [Postgres and HA plan](../design/postgres-ha-plan.md).
 
+### Update 2026-12-24: the tenants' digests in force
+
+- **A second table with rows that change.** From schema 25 on the record of the digests in force signs one digest for all tenants, and the tenants' own digests are rows of `cluster_in_force_entries`, for the newest record only ([tenancy design](../design/tenancy-enable-and-import.md), section 4.14). `cluster_in_force` stays insert-only. The runtime role may insert, change and delete the new rows, so the sentence above that it cannot change or remove a row of these tables does not hold for them. A set of rows that is not the one the record signs does not count: the reports say that the record does not verify, a takeover is refused, and the next record of the leader writes the rows again. The table is empty without tenancy.
+
 ### Facts used from memory, not verified
 
 Vendor documentation could not be reached. PR 5 to PR 10 must check:

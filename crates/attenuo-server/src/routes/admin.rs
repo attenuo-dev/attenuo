@@ -222,7 +222,10 @@ pub(crate) fn check_scope(
 /// an expired platform credential) answers the fixed `404 tenant_unknown` of a tenant that
 /// does not exist, so a caller with a token cannot tell from the answer whether the tenant
 /// exists (the response time is not made equal). A request with no token there answers 401,
-/// as anywhere; the tenant's own expired operator answers 401 with the expiry reason.
+/// as anywhere; the tenant's own expired operator answers 401 with the expiry reason. An
+/// operator of the tenant whose token is the identity provider's too is no credential here
+/// ([`crate::operators::CredentialsNow::authenticate`]): it answers as an unknown token does, and
+/// the log names the tenant and the operator.
 ///
 /// Failed sign-ins are counted, logged and limited per peer address (`extensions` holds the
 /// request's peer, [`crate::failed_auth::request_peer`]): a peer over `[limits]
@@ -263,6 +266,10 @@ pub(crate) fn authenticate_bearer(
         Ok(Some(token)) => creds.authenticate(token, now),
         _ => Err(AuthFailure::Unknown),
     };
+    let providers_operator = match (&identity, bearer_of(headers)) {
+        (Err(_), Ok(Some(token))) => creds.providers_operator(token).map(str::to_owned),
+        _ => None,
+    };
     let own_expired = match (&identity, bearer_of(headers)) {
         (Err(AuthFailure::Expired { .. }), Ok(Some(token))) => creds.is_tenants_expired(token, now),
         _ => false,
@@ -276,6 +283,14 @@ pub(crate) fn authenticate_bearer(
         };
         if let Some(refusal) = state.limits.admin_failed(&gate, counted, &peer, clock) {
             return Box::new(refusal.into_response());
+        }
+        if let (Some(operator), Some(tenant)) = (&providers_operator, routed) {
+            tracing::info!(
+                %tenant,
+                %operator,
+                "the token of a tenant's operator was refused: it is the identity provider's too \
+                 ([[admin_ui.scim.tokens]]); give the operator a token of its own"
+            );
         }
         if hide && !own_expired {
             return Box::new(crate::tenancy::routes::tenant_unknown().into_response());
