@@ -165,6 +165,33 @@ fn an_imported_chain_is_held_to_its_form_by_the_file() {
     assert!(log.chain_verify_signed(&a, &keys).unwrap().ok);
 }
 
+/// A backup of a store that holds an imported chain checks the imported anchors and
+/// checkpoints against the imported entries, and finds each in its place: of a source that
+/// was pruned, and of one that was not.
+#[test]
+fn a_backup_holds_an_imported_chain_to_its_own_rows() {
+    for pruned in [true, false] {
+        let (source_issuer, import) = source(pruned);
+        let target = issuer();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.sqlite");
+        let a = t("chain-a");
+        let log = SqliteAudit::open(&path)
+            .unwrap()
+            .with_checkpointing(target.detached_signer(), 2);
+        let keys = checkpoint_keys(&[&source_issuer, &target]);
+        log.chain_import(&a, &import, &keys).unwrap();
+        log.chain_append(&a, the_import_record(&log, &a, &source_issuer), PLAIN)
+            .unwrap();
+        log.chain_checkpoint_signed(&a, time::OffsetDateTime::now_utc())
+            .unwrap();
+        drop(log);
+        let report = super::backup(&path, &dir.path().join("copy.sqlite")).unwrap();
+        assert!(report.consistent(), "{pruned}: {report:?}");
+        assert_eq!(report.state.tenant_chains.len(), 1);
+    }
+}
+
 /// Rows of a version 1 chain, written by hand: below `v2_from_seq` they name no tenant, at
 /// or past it they name theirs; the first row links to the genesis, or to the anchor at
 /// `base_seq`, and to nothing else.

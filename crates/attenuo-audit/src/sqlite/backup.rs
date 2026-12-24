@@ -44,7 +44,7 @@ use super::span_counts::SpanCountMismatch;
 use std::time::Duration;
 
 use rusqlite::backup::{Backup, StepResult};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -74,8 +74,8 @@ pub struct BackupReport {
     pub newest_checkpoint: Option<(u64, String)>,
     /// The state of the copy: the snapshot of the source taken in one read transaction.
     pub state: CompactState,
-    /// Stored checkpoints and anchors that do not fit the entries, checked without keys (see
-    /// the module documentation). Empty when they all fit.
+    /// Stored checkpoints and anchors, of every chain, that do not fit the entries, checked
+    /// without keys (see the module documentation). Empty when they all fit.
     pub checkpoint_problems: Vec<String>,
     /// The runs whose span count (`run_span_counts`) differs from the rows of their span index
     /// in the copy. Empty when they all agree. A server that opens the copy recounts them.
@@ -86,8 +86,8 @@ pub struct BackupReport {
 }
 
 impl BackupReport {
-    /// The copy's hash chain verifies, its checkpoints and anchors fit its entries, and every
-    /// run's span count fits its span index. This says nothing about the signatures: run
+    /// Every hash chain of the copy verifies, their checkpoints and anchors fit their entries,
+    /// and every run's span count fits its span index. This says nothing about the signatures: run
     /// `audit verify` for those.
     #[must_use]
     pub fn consistent(&self) -> bool {
@@ -250,7 +250,7 @@ pub fn backup_with_timeout(
         ));
     }
     check_entry_hash(&src, false).map_err(|e| refuse("not_attenuo", e.to_string()))?;
-    check_reader_version(&src, crate::READER_VERSION)
+    check_reader_version(&src, crate::log::reader_for(&source.to_string_lossy()))
         .map_err(|e| refuse("schema_version", e.to_string()))?;
 
     let name = out
@@ -472,51 +472,125 @@ fn runs(pid: u32) -> bool {
     }
 }
 
-/// The checkpoints and anchors of `conn` against its entries, without keys: what `audit
-/// verify` would report about them, other than the signatures. One line per problem.
+/// The tables one chain's entries, checkpoints and anchors are in, and the rows of it in them.
+struct ChainRows<'a> {
+    conn: &'a Connection,
+    audit: &'static str,
+    checkpoints: &'static str,
+    anchors: &'static str,
+    /// The name the chain is kept under; `None` for the default chain, whose tables hold no
+    /// other.
+    tenant: Option<&'a str>,
+    /// The hash a checkpoint of the empty chain (seq 0) names.
+    genesis: String,
+}
+
+impl ChainRows<'_> {
+    /// The condition that keeps a statement to this chain: `?1` is the tenant.
+    fn own(&self) -> &'static str {
+        if self.tenant.is_some() {
+            "tenant = ?1"
+        } else {
+            // The default chain's tables have no such column; `?1` is bound to NULL.
+            "?1 IS NULL"
+        }
+    }
+
+    fn text_at(&self, column: &str, table: &str, seq: i64) -> Result<Option<String>, BackupError> {
+        Ok(self
+            .conn
+            .prepare_cached(&format!(
+                "SELECT {column} FROM {table} WHERE {} AND seq = ?2",
+                self.own()
+            ))?
+            .query_row(rusqlite::params![self.tenant, seq], |r| r.get(0))
+            .optional()?)
+    }
+
+    fn entry_hash(&self, seq: i64) -> Result<Option<String>, BackupError> {
+        self.text_at("entry_hash", self.audit, seq)
+    }
+
+    fn head(&self) -> Result<i64, BackupError> {
+        Ok(self
+            .conn
+            .prepare_cached(&format!(
+                "SELECT COALESCE(MAX(seq), 0) FROM {} WHERE {}",
+                self.audit,
+                self.own()
+            ))?
+            .query_row([self.tenant], |r| r.get(0))?)
+    }
+}
+
+/// The checkpoints and anchors of every chain of `conn` against its entries, without keys: what
+/// `audit verify` would report about them, other than the signatures. One line per problem,
+/// which names the chain when it is not the default one.
 fn checkpoint_problems(conn: &Connection) -> Result<Vec<String>, BackupError> {
+    let mut problems = chain_problems(&ChainRows {
+        conn,
+        audit: "audit",
+        checkpoints: "checkpoints",
+        anchors: "audit_anchors",
+        tenant: None,
+        genesis: crate::log::GENESIS_HASH.to_string(),
+    })?;
+    let names: Vec<String> = conn
+        .prepare(
+            "SELECT tenant FROM tenant_checkpoints UNION SELECT tenant FROM tenant_audit_anchors \
+             ORDER BY 1",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for name in names {
+        let whose = super::compact::chain_name(&name);
+        let Ok(tenant) = crate::chains::stored_chain_tenant(&name) else {
+            problems.push(format!("{whose}: no chain is kept under this name"));
+            continue;
+        };
+        let found = chain_problems(&ChainRows {
+            conn,
+            audit: "tenant_audit",
+            checkpoints: "tenant_checkpoints",
+            anchors: "tenant_audit_anchors",
+            tenant: Some(&name),
+            genesis: super::tenant_chain::stored_chain(conn, &tenant)?.genesis_hash(),
+        })?;
+        problems.extend(found.into_iter().map(|p| format!("{whose}: {p}")));
+    }
+    Ok(problems)
+}
+
+/// [`checkpoint_problems`] of one chain.
+fn chain_problems(rows: &ChainRows<'_>) -> Result<Vec<String>, BackupError> {
     let mut problems = Vec::new();
-    let head: i64 = conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM audit", [], |r| r.get(0))?;
-    let entry_hash = |seq: i64| -> Result<Option<String>, rusqlite::Error> {
-        conn.query_row("SELECT entry_hash FROM audit WHERE seq = ?1", [seq], |r| {
-            r.get(0)
-        })
-        .map(Some)
-        .or_else(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => Ok(None),
-            e => Err(e),
-        })
-    };
-    let checkpoint_hash = |seq: i64| -> Result<Option<String>, rusqlite::Error> {
-        conn.query_row(
-            "SELECT head_hash FROM checkpoints WHERE seq = ?1",
-            [seq],
-            |r| r.get(0),
-        )
-        .map(Some)
-        .or_else(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => Ok(None),
-            e => Err(e),
-        })
-    };
+    let head = rows.head()?;
 
     type AnchorRow = (i64, String, i64, String, Option<i64>);
-    let anchors: Vec<AnchorRow> = conn
-        .prepare(
-            "SELECT through_seq, through_hash, prune_seq, prune_entry_hash, previous_through_seq              FROM audit_anchors ORDER BY through_seq",
-        )?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+    let anchors: Vec<AnchorRow> = rows
+        .conn
+        .prepare(&format!(
+            "SELECT through_seq, through_hash, prune_seq, prune_entry_hash, previous_through_seq \
+             FROM {} WHERE {} ORDER BY through_seq",
+            rows.anchors,
+            rows.own()
+        ))?
+        .query_map([rows.tenant], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
         .collect::<Result<_, _>>()?;
     let mut previous = None;
     for (through, _, prune_seq, _, prev) in &anchors {
         if *prev != previous {
             problems.push(format!(
-                "the anchor through seq {through} names previous_through_seq {prev:?}, but the                  anchor before it is through {previous:?}"
+                "the anchor through seq {through} names previous_through_seq {prev:?}, but the \
+                 anchor before it is through {previous:?}"
             ));
         }
         if prune_seq <= through {
             problems.push(format!(
-                "the anchor through seq {through} has its prune record at seq {prune_seq}, not                  after it"
+                "the anchor through seq {through} has its prune record at seq {prune_seq}, not \
+                 after it"
             ));
         }
         previous = Some(*through);
@@ -527,12 +601,13 @@ fn checkpoint_problems(conn: &Connection) -> Result<Vec<String>, BackupError> {
             problems.push(format!(
                 "the newest anchor's prune record is at seq {prune_seq}, past the head {head}"
             ));
-        } else if entry_hash(*prune_seq)?.as_ref() != Some(prune_hash) {
+        } else if rows.entry_hash(*prune_seq)?.as_ref() != Some(prune_hash) {
             problems.push(format!(
-                "the newest anchor's prune record at seq {prune_seq} is not the entry the                  anchor names"
+                "the newest anchor's prune record at seq {prune_seq} is not the entry the \
+                 anchor names"
             ));
         }
-        match checkpoint_hash(*through)? {
+        match rows.text_at("head_hash", rows.checkpoints, *through)? {
             None => problems.push(format!(
                 "no stored checkpoint at the newest anchor's through_seq {through}"
             )),
@@ -543,9 +618,16 @@ fn checkpoint_problems(conn: &Connection) -> Result<Vec<String>, BackupError> {
         }
     }
 
-    let checkpoints: Vec<(i64, String)> = conn
-        .prepare("SELECT seq, head_hash FROM checkpoints WHERE seq >= ?1 ORDER BY seq")?
-        .query_map([floor], |r| Ok((r.get(0)?, r.get(1)?)))?
+    let checkpoints: Vec<(i64, String)> = rows
+        .conn
+        .prepare(&format!(
+            "SELECT seq, head_hash FROM {} WHERE {} AND seq >= ?2 ORDER BY seq",
+            rows.checkpoints,
+            rows.own()
+        ))?
+        .query_map(rusqlite::params![rows.tenant, floor], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
         .collect::<Result<_, _>>()?;
     for (seq, hash) in checkpoints {
         if !anchors.is_empty() && seq == floor {
@@ -553,14 +635,15 @@ fn checkpoint_problems(conn: &Connection) -> Result<Vec<String>, BackupError> {
         }
         if seq > head {
             problems.push(format!(
-                "a stored checkpoint at seq {seq} is past the head {head} (the log is shorter                  than what was signed)"
+                "a stored checkpoint at seq {seq} is past the head {head} (the log is shorter \
+                 than what was signed)"
             ));
             continue;
         }
         let actual = if seq == 0 {
-            Some(crate::log::GENESIS_HASH.to_string())
+            Some(rows.genesis.clone())
         } else {
-            entry_hash(seq)?
+            rows.entry_hash(seq)?
         };
         match actual {
             Some(h) if h == hash => {}

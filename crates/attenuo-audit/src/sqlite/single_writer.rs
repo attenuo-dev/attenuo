@@ -678,13 +678,13 @@ impl super::log::Inner {
     }
 }
 
-/// The chain an acknowledgement names.
+/// The chain an acknowledgement names: the default chain, a tenant's or the platform chain.
 fn chain_of(info: &attenuo_core::SingleWriterInfo) -> Result<crate::ChainRef, AuditError> {
     Ok(match &info.chain {
         None => crate::ChainRef::default_chain(),
-        Some(t) => crate::ChainRef::of(&TenantId::parse(t).map_err(|e| {
+        Some(t) => crate::ChainRef::of(&crate::chains::stored_chain_tenant(t).map_err(|e| {
             AuditError::Storage(format!(
-                "an acknowledgement names the chain `{t}`, which is not a tenant's name ({e}); \
+                "an acknowledgement names the chain `{t}`, which no chain is kept under ({e}); \
                  the file was changed outside attenuo"
             ))
         })?),
