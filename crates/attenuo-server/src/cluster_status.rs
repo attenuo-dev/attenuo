@@ -4978,6 +4978,14 @@ mod tests {
         let chars = all.to_string().chars().count();
         assert!(chars < ROW - 1_000, "{chars}");
 
+        // One entry that was not read makes the digest over all of them mean nothing.
+        let mut one = files.digests.clone();
+        one.set(
+            &format!("{TENANT_KEYS_PREFIX}{}", name(1)),
+            UNCHECKED.into(),
+        );
+        assert_eq!(one.short_json()["digests"][TENANTS], UNCHECKED);
+
         // Without tenants the row is what the route shows.
         let plain = OnDisk {
             digests: digests(&[("keys", "1"), ("tls", NONE)]),

@@ -10384,6 +10384,37 @@ async fn on_a_pending_store_a_report_counts_only_the_record_the_marker_names() {
     b.refused_to_lead_for("cluster_digest");
 }
 
+/// The record that the marker names was made without tenancy, so it has no entries. With a row
+/// that someone added it does not count: the takeover that would finish turning tenancy on is
+/// refused, and goes through once the row is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_a_pending_store_an_added_row_refuses_the_record_the_marker_names() {
+    let test = "on_a_pending_store_an_added_row_refuses_the_record_the_marker_names";
+    let Some(db) = Db::new(test).await else {
+        return;
+    };
+    db.write_tenant("acme", "display_name = \"Acme\"\n");
+    let older = db.start_as("older", "", false, false).await.unwrap();
+    assert_eq!(older.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(older.ready().await, Some(1));
+    drop(older);
+    db.run_out();
+    db.enable_now().await;
+    let sql = |sql: &str| db.admin.execute_batch(sql).unwrap();
+    let b = db.start_with("b", "", false).await.expect("b starts");
+    sql("INSERT INTO cluster_in_force_entries \
+         SELECT 'tenant:acme', 'x', epoch, 1 FROM cluster_epoch");
+    let report = db.report_of(&b).await;
+    assert_eq!(report["in_force_verified"], json!(false), "{report}");
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(b.ready().await, None);
+    b.refused_to_lead_for("cluster_digest");
+    assert!(!b.state().platform_chain().is_enabled());
+    sql("DELETE FROM cluster_in_force_entries");
+    let report = db.report_of(&b).await;
+    assert_eq!(report["in_force_verified"], json!(true), "{report}");
+}
+
 /// The same standby when the store's tenancy state cannot be told. Not read in time, or the
 /// store refuses its own marker: whether the record verifies is not known, and only the sets
 /// that differ are drift. The store cannot be read: the node's row says nothing, the gauges
