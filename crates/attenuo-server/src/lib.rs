@@ -1585,6 +1585,16 @@ pub async fn run(
             }),
         ));
     }
+    if state.checkpoint_sink.is_some() {
+        let ticks = sink::owed::owed_ticks(state.clone(), sink::owed::Pace::default(), stopped());
+        tasks.push((
+            "checkpoint sink",
+            tokio::spawn(async move {
+                ticks.await;
+                Ok(())
+            }),
+        ));
+    }
     if cluster_status::reports(&state) {
         let ticks = cluster_status::report_ticks(state.clone(), stopped());
         tasks.push((
@@ -2157,7 +2167,8 @@ mod maintenance_tests {
     use attenuo_audit::LeaseRegistry;
     use attenuo_core::LeaseId;
 
-    /// The leader-only jobs (checkpoint timer, lease maintenance, automatic prune) run nothing
+    /// The leader-only jobs (checkpoint timer, lease maintenance, automatic prune, what the
+    /// checkpoint sink is owed) run nothing
     /// on a node that does not serve, however many periods pass, and each runs at once when it
     /// takes over, then stops again when it steps down.
     #[tokio::test(start_paused = true)]
@@ -2188,13 +2199,23 @@ mod maintenance_tests {
                 state.clone(),
                 std::future::pending(),
             )),
+            tokio::spawn(sink::owed::owed_ticks(
+                state.clone(),
+                sink::owed::Pace::default(),
+                std::future::pending(),
+            )),
         ];
-        let jobs = [Job::Checkpoint, Job::LeaseMaintenance, Job::AutoPrune];
+        let jobs = [
+            Job::Checkpoint,
+            Job::LeaseMaintenance,
+            Job::AutoPrune,
+            Job::SinkOwed,
+        ];
         let counters = state.leadership.counters();
         let runs = || jobs.map(|j| counters.job_runs(j));
         // Ten of the longest periods on a standby: nothing ran.
         tokio::time::sleep(longest * 10).await;
-        assert_eq!(runs(), [0, 0, 0]);
+        assert_eq!(runs(), [0, 0, 0, 0]);
         // A takeover: each job runs at once, without waiting a period.
         let at = tokio::time::Instant::now();
         state.leadership.set_serving(Some(1));

@@ -727,6 +727,46 @@ pub fn a_source_key_never_vouches_for_the_tenants_own_rows(f: &dyn Factory) {
     assert_eq!(log.chain_signer_kid(&i), Some(issuer.key_id()), "{name}");
 }
 
+/// What an imported section holds is not the tenant's to ship: its checkpoints and its anchor
+/// name no tenant, and the sink is owed none of them, though the chain trusts the source's key.
+/// The tenant's own checkpoint is owed. A chain asked for twice has the same answer twice.
+pub fn an_imported_section_is_not_owed_to_the_sink(f: &dyn Factory) {
+    let name = f.name();
+    let (source, import) = pruned_source(f);
+    assert!(import.anchors[0].shipped_at.is_none(), "{name}");
+    let (_switch, issuer, db) = signed(f, 3);
+    let log = db.raw_audit();
+    let a = tenant("chain-a");
+    log.chain_import(&a, &import, &keys(&source)).unwrap();
+    log.chain_apply_trust(&a, scoped(&issuer, &source)).unwrap();
+    let owed = || {
+        let once = std::slice::from_ref(&a);
+        let mut all = log.chains_owed(once, &keys(&issuer)).unwrap();
+        all.extend(
+            log.chains_owed(&[a.clone(), a.clone()], &keys(&issuer))
+                .unwrap(),
+        );
+        let mut all: Vec<_> = all
+            .into_iter()
+            .map(|o| {
+                let o = o.unwrap();
+                assert!(o.anchors.is_empty(), "{name}: {o:?}");
+                o.checkpoint.map(|cp| (cp.seq, cp.tenant))
+            })
+            .collect();
+        assert_eq!(all.len(), 3, "{name}");
+        all.dedup();
+        assert_eq!(all.len(), 1, "{name}: {all:?}");
+        all.remove(0)
+    };
+    assert_eq!(owed(), None, "{name}");
+    log.chain_append(&a, first_own(f, &db, &a, &source), PLAIN)
+        .unwrap();
+    let own = log.chain_checkpoint_signed(&a, now()).unwrap();
+    assert_eq!(own.seq, 12, "{name}");
+    assert_eq!(owed(), Some((12, Some("chain-a".into()))), "{name}");
+}
+
 /// While the imported section is there, its head's checkpoint is what vouches for it: with no
 /// checkpoint at `v2_from_seq - 1` to judge, a prune and an export that reaches into the
 /// section are refused, as for one that does not verify. An export from `v2_from_seq` on holds

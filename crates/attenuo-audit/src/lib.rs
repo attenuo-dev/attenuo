@@ -92,7 +92,7 @@ pub use chain_share::{
     InKeyPass, JobConnections, KeyPass, ShareHold, CHAIN_BUSY, CONNECTIONS_FULL, KEY_STEP_TRIES,
     QUOTA_BUSY, SHARE_FULL,
 };
-pub use chains::{stored_chain_tenant, tenant_chain, AuditChainsIn, ChainImport};
+pub use chains::{stored_chain_tenant, tenant_chain, AuditChainsIn, ChainImport, ChainOwed};
 pub use checkpoint::{
     verify_with_checkpoints, verify_with_checkpoints_in, version_problem, Anchor, BadAnchor,
     BadCheckpoint, Checkpoint, CheckpointGap, CheckpointKeys, CheckpointTrust, SignedVerifyReport,

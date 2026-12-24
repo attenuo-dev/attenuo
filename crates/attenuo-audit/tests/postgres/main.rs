@@ -54,6 +54,7 @@ mod many_chains;
 mod migrate_tenant;
 mod names;
 mod notify_tenant;
+mod owed_to_sink;
 mod privileges;
 mod proxy_faults;
 mod quotas;

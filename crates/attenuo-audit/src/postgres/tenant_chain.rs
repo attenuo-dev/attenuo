@@ -1451,6 +1451,14 @@ impl AuditChainsIn for PostgresAudit {
         self.inner.chain_keys.require_own();
     }
 
+    fn chains_owed(
+        &self,
+        tenants: &[TenantId],
+        _store_keys: &CheckpointKeys,
+    ) -> Result<Vec<Result<crate::ChainOwed, AuditError>>, AuditError> {
+        self.owed_each(tenants)
+    }
+
     fn chain_retention<'a>(
         &'a self,
         tenant: &TenantId,
