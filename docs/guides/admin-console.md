@@ -58,7 +58,7 @@ Each of these brings back the login screen.
 
 ## Console sign-in
 
-**Experimental.** Operators can sign in to the console through an OpenID Connect provider instead of pasting a token. It has been tried only against test providers, not against Okta, Entra ID, Auth0, Google or any other real provider. Try it with yours before you rely on it, and keep an admin token for break-glass.
+**Experimental.** Operators can sign in to the console through an OpenID Connect provider instead of pasting a token. It has been tried against test providers and two open-source ones, Keycloak 26.8.2 ([bridge guide](console-saml-bridge.md)) and [authentik](console-scim/authentik.md) 2026.11.1, and not against Okta, Entra ID, Auth0, Google or any other commercial one. Try it with yours before you rely on it, and keep an admin token for break-glass.
 
 ### What you need
 
@@ -135,7 +135,7 @@ Reloading a mapping that no longer matches them ends their sessions too. Between
 
 ### Let the identity provider end access
 
-**Experimental**, off by default. No real provider has been tried with it. Without it, attenuo is not told when a person leaves. With `[admin_ui.scim]` your identity provider tells it over SCIM 2.0: a person who is switched off or deleted there loses their open sessions and cannot sign in again, and a person who is taken out of a group loses their sessions and signs in again. No call gives a role.
+**Experimental**, off by default. One real provider has been tried with it, [authentik](console-scim/authentik.md) 2026.11.1, and no commercial one. Without it, attenuo is not told when a person leaves. With `[admin_ui.scim]` your identity provider tells it over SCIM 2.0: a person who is switched off or deleted there loses their open sessions and cannot sign in again, and a person who is taken out of a group loses their sessions and signs in again. No call gives a role.
 
 [End console access from your identity provider](console-scim.md) has the rest: the setup, a test for the first day, what the person sees at a refused sign-in, and what an admin sees. Two things to know before you start:
 

@@ -980,7 +980,7 @@ The console listener (`[admin_ui] enabled = true`, [config](config.md#adminui)) 
 
 ### Console sign-in
 
-**Experimental** ([config](config.md#adminuioidc)): tried only against test providers. Without `[admin_ui.oidc]` the console listener answers each of the four (method, path) pairs 404 `not_found` (a standby, `503 not_leader`), sets no cookie and reads none. With it, they are on the console listener only, and only the leader serves them (a standby answers `503 not_leader`):
+**Experimental** ([config](config.md#adminuioidc)): tried against test providers, Keycloak 26.8.2 and authentik 2026.11.1, and no commercial provider. Without `[admin_ui.oidc]` the console listener answers each of the four (method, path) pairs 404 `not_found` (a standby, `503 not_leader`), sets no cookie and reads none. With it, they are on the console listener only, and only the leader serves them (a standby answers `503 not_leader`):
 
 | Method and path | Purpose |
 | --- | --- |
@@ -1020,7 +1020,7 @@ A sign-in or a step-up stands only with its `allow` record, unless the server st
 
 ### Accounts from the identity provider
 
-**Experimental** ([config](config.md#adminuiscim)): tried with no real identity provider yet. The identity provider's calls that create, switch off and delete the accounts of console operators ([ADR-0045](../decisions/0045-saml-and-scim-for-console-operators.md)), over SCIM 2.0 ([RFC 7643](https://www.rfc-editor.org/rfc/rfc7643), [RFC 7644](https://www.rfc-editor.org/rfc/rfc7644)). They need `[admin_ui.scim]`. Its calls for groups are [below](#groups-from-the-identity-provider). How to set it up is in the [guide](../guides/console-scim.md).
+**Experimental** ([config](config.md#adminuiscim)): tried with one real identity provider, authentik 2026.11.1, and with no commercial one yet. The identity provider's calls that create, switch off and delete the accounts of console operators ([ADR-0045](../decisions/0045-saml-and-scim-for-console-operators.md)), over SCIM 2.0 ([RFC 7643](https://www.rfc-editor.org/rfc/rfc7643), [RFC 7644](https://www.rfc-editor.org/rfc/rfc7644)). They need `[admin_ui.scim]`. Its calls for groups are [below](#groups-from-the-identity-provider). How to set it up is in the [guide](../guides/console-scim.md).
 
 A call takes access away or lifts a block that a call has set. It never gives a role: a role comes only from the claims of an ID token under [`[[admin_ui.oidc.roles]]`](config.md#adminuioidcroles).
 
@@ -1068,6 +1068,8 @@ The provider switches the person off with a `PATCH`, or with a `PUT` of the whol
 {"schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
  "Operations": [{"op": "replace", "path": "active", "value": false}]}
 ```
+
+**`schemas`.** A `POST` and a `PUT` must have it. A `PATCH`, for a user or a group, may leave it out; one that is there and does not name `PatchOp` is refused with 400.
 
 **`active`.** `true` or `false`, or one of these words as a string in any case. Any other value is refused with 400 and is never read as `true`. Attribute names are read in any case. A user in a form that is not read (the schema's URN with a list as its value, or the name `User`, for example) is refused with 400 as well, and a `false` that can be read in it blocks. The same holds for a value of `active` that is a list or an object (`[false]`, `{"value": false}`, `{"active": false}`; in an object only `value` and `active` are looked at, and at most 8 lists and objects inside each other), and for a name or a path of `active` in another form (`User.active`, `active.value`): always a 400, and a `false` in it blocks. So it is, too, for `active`, `userName`, `externalId` or a user beside the `value` of an operation (`{"op": "replace", "active": false}`): always a 400, a `false` for `active` there blocks, and a `true` there gives nothing. When `active` becomes `false`, the account's console sessions and its sign-ins in progress end with that call, and the person cannot sign in until the provider sends `active: true` or a new account.
 
