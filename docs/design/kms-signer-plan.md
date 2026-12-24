@@ -236,6 +236,7 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
   | A start takes no limit from `[issuer.gcp_kms]` | `the_audit_log_keeps_its_part_with_the_key_at_google` |
   | A failed takeover keeps the new rate | `a_failed_takeover_puts_the_signature_limit_back` |
   | A changed rate fills the bucket | `a_changed_rate_hands_out_no_slots`, `no_change_of_the_rate_gives_a_burst_above_the_higher_one` and three more |
+  | The default tenant's signer at Google Cloud KMS takes the share of another name | `one_limiter_holds_over_a_move_to_google_and_back` |
   | A raised limit gives tokens the slots of the larger reserve | `a_raised_limit_gives_tokens_within_a_second` and two more |
   | What a self-test owes is paid with half of what comes in | `a_raised_limit_gives_tokens_within_a_second` |
   | A bucket keeps more than a second of the limit in force | `a_changed_rate_hands_out_no_slots` and seven more |
