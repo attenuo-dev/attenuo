@@ -33,7 +33,7 @@ use serde::Deserialize;
 
 use super::core::{Backend, Link, Signer, Words, LOG_TARGET};
 use super::crc32c::crc32c;
-use super::limiter::{Limiter, SystemTime};
+use super::limiter::Limiter;
 use super::limits;
 use super::pins::{self, pin, KeyVersion, Listing, PinRefusal, Pinned, Wanted};
 use crate::cloud::gcp::token::{
@@ -43,6 +43,7 @@ use crate::cloud::http::{secret_header, Answer, Client, Endpoint, HttpError};
 use crate::cloud::refresh::object;
 use crate::config::{GcpKmsSignerSection, GcpProtectionLevel, IssuerSection, TokenSigning};
 use crate::metrics::Metrics;
+use crate::tenancy::key_reload::KEY_READ_DEADLINE;
 
 /// [`attenuo_token::ExternalSigner::backend`] of this signer.
 pub(crate) const BACKEND: &str = "gcp_kms";
@@ -118,20 +119,19 @@ pub(crate) fn check_only_source(issuer: &IssuerSection) -> anyhow::Result<()> {
 ///
 /// # Errors
 ///
-/// When it is set and tenancy is on: the tenants' keys cannot be in Google Cloud KMS yet, and
-/// the rate limit is not shared between tenants.
+/// When it is set and tenancy is on: the tenants' keys cannot be in Google Cloud KMS yet.
 pub(crate) fn check_tenancy(issuer: &IssuerSection, tenancy: bool) -> anyhow::Result<()> {
     if tenancy && issuer.gcp_kms.is_some() {
         anyhow::bail!(
             "{SECTION} is not supported with [tenancy] enabled = true yet: there is no \
-             [tenancy.gcp_kms] for the tenants' keys, and the rate limit is not shared between \
-             tenants. Turn tenancy off, or use another source for the signing key"
+             [tenancy.gcp_kms] for the tenants' keys. Turn tenancy off, or use another source \
+             for the signing key"
         );
     }
     Ok(())
 }
 
-/// The issuer whose key Google holds. Blocking.
+/// The issuer whose key Google holds. It signs for `tenant`, with a share of `limiter`. Blocking.
 ///
 /// # Errors
 ///
@@ -140,9 +140,11 @@ pub(crate) fn check_tenancy(issuer: &IssuerSection, tenancy: bool) -> anyhow::Re
 pub(super) fn issuer(
     config: IssuerConfig,
     c: &GcpKmsSignerSection,
+    tenant: &str,
+    limiter: &Arc<Limiter>,
     metrics: &Arc<Metrics>,
 ) -> anyhow::Result<Issuer> {
-    let signer = connect(c, Some(Arc::clone(metrics)))?;
+    let signer = connect(c, tenant, limiter, Some(Arc::clone(metrics)))?;
     let named = |label: &str, version: &u64| format!("{label} version {version}");
     let test = super::SelfTest::Always;
     crate::state::issuer_of_signer(config, signer, SECTION, "Google Cloud KMS", &test, named)
@@ -502,7 +504,12 @@ impl GcpKms {
 }
 
 /// Build the signer of `c`: check it, get an access token, and read the public keys of the
-/// versions it names. Nothing is signed yet; [`Issuer::self_test`] does that.
+/// versions it names. Nothing is signed yet; [`Issuer::self_test`] does that, and
+/// [`Signer::connected`] says that it did.
+///
+/// Every request for a signature takes a slot of `limiter`, the server's one limiter, as a share
+/// of `tenant`, as [`super::vault::connect`] says. The limiter's rate is the one in force for the
+/// server, whatever `c` sets.
 ///
 /// # Errors
 ///
@@ -512,9 +519,12 @@ impl GcpKms {
 /// messages never hold the token.
 pub(crate) fn connect(
     c: &GcpKmsSignerSection,
+    tenant: &str,
+    limiter: &Arc<Limiter>,
     metrics: Option<Arc<Metrics>>,
 ) -> anyhow::Result<GcpSigner> {
     check(c)?;
+    let share = limiter.share(tenant).connecting(KEY_READ_DEADLINE);
     let endpoint = endpoint(&c.endpoint)?;
     let settings = TokenSettings {
         section: SECTION,
@@ -536,8 +546,6 @@ pub(crate) fn connect(
         .read_listing(wanted(c))
         .map_err(|e| anyhow::anyhow!("{SECTION} reading the public keys of {}: {e}", c.key))?;
     let keys = pinned_versions(c, &versions)?;
-    let share =
-        Limiter::new(c.max_signatures_per_second, Arc::new(SystemTime)).share(c.key.as_str());
     if let Some(metrics) = metrics {
         metrics.watch_signer_credentials(&tokens);
     }

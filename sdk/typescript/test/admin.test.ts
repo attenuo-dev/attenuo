@@ -512,6 +512,19 @@ describe("AdminClient", () => {
     expect(ok.calls[2]!.body).toEqual({ allow_mismatch: true });
   });
 
+  // A server sends both limits when the reload changed them, null for no limit, and neither when
+  // it did not or is an older one.
+  it.each([
+    [{}, [undefined, undefined]],
+    [{ max_signatures_per_second: 50, previous_max_signatures_per_second: 20 }, [50, 20]],
+    [{ max_signatures_per_second: null, previous_max_signatures_per_second: 20 }, [undefined, 20]],
+    [{ max_signatures_per_second: 50, previous_max_signatures_per_second: null }, [50, undefined]],
+  ])("names the signature limits a keys reload changed: %j", async (limits, expected) => {
+    const ok = mockFetch(() => jsonResponse({ ...keysReloadAnswer, ...limits }));
+    const rep = await new AdminClient(URL_, "adm", { fetch: ok.fetch }).keysReload();
+    expect([rep.maxSignaturesPerSecond, rep.previousMaxSignaturesPerSecond]).toEqual(expected);
+  });
+
   it.each(["keys_reload_drops_current", "keys_reload_drops_audit_key", "key_file_invalid"])(
     "surfaces the keys reload refusal %s with its code",
     async (code) => {
