@@ -1,11 +1,11 @@
 # SAML and SCIM for console operators: plan
 
-- Status: proposed, with [ADR-0045](../decisions/0045-saml-and-scim-for-console-operators.md). The owner's answers are recorded there (2026-12-22). PR 1, the bridge guide, is merged. PR 2, the store part of the SCIM endpoint, is built. PR 3, the config and the login rule, is built; every start still refuses the config, so only tests turn it on. PR 4 to PR 6 are to be built next.
+- Status: proposed, with [ADR-0045](../decisions/0045-saml-and-scim-for-console-operators.md). The owner's answers are recorded there (2026-12-22). PR 1, the bridge guide, is merged. PR 2, the store part of the SCIM endpoint, is built. PR 3, the config and the login rule, and PR 4, the calls for accounts, are built; every start still refuses the config, so only tests turn them on. PR 5 and PR 6 are to be built next.
 - Date: 2026-12-22. Base: schema 21.
 - Shape: no SAML in attenuo, a tested bridge guide instead; a small SCIM endpoint that can block a console account and end its sessions, lift that block, or end the sessions of a person who leaves a group, and can never give a role; off by default.
 - Builds on: [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) section 9 and PR 14 to PR 16 of the [multi-tenancy plan](multi-tenancy-plan.md) (console sign-in, sessions, step-up, revocation).
 
-The plan follows the owner's answers. The facts about SCIM that PR 2 relies on were checked against RFC 7643 and RFC 7644, and the ADR lists them with their sections. What it says about each IdP, and the rest about SCIM, is from memory: each PR checks the facts it relies on. PR 4 and PR 5 first read RFC 7644 sections 3.12, 3.14 and 4, and the part about groups in RFC 7643 section 8.7.1. New names (config keys, tables, codes, routes) are proposals.
+The plan follows the owner's answers. The facts about SCIM that PR 2 and PR 4 rely on were checked against RFC 7643 and RFC 7644, and the ADR lists them with their sections. It also lists what it says about IdPs from notes of their pages, and what is from memory, both not checked: each PR checks the facts it relies on. New names (config keys, tables, codes, routes) are proposals.
 
 ## 1. What each step touches
 
@@ -148,7 +148,7 @@ None of these needs tenancy step 13c-8 of the [tenancy design](tenancy-enable-an
   9. **The reload** checks each token against the operators of the same file. When the file has no `[admin_ui.scim]`, the tokens in force stay, and a new operator with one of them is refused. A reload that only takes a token away, or ends it earlier, counts as one that takes access away. The answer and the record have `console_scim_tokens`. The digests of an empty token and of the tokens that examples use are refused, at start and in a reload.
   10. **A tenant's operators.** The operators reload also refuses a provider's token that a loaded tenant's operator has. A tenants reload, the one in a takeover too, and a start with tenancy on do not look at the provider's tokens yet: that code is under `src/tenancy`, which this step left alone. PR 5 closes it before it accepts the section.
   11. **Beside `[encryption]`** the section is refused by `Config::check_console_scim`, which names both. Until `[encryption]` is accepted, its own refusal comes first at a real start. Accounts and groups that are left in the store after the section was removed are not seen by this check: the start rule for them is PR 7 of the [plan for customer-held keys](byok-plan.md).
-  12. **The files of `[admin_ui.scim.tls]`** are not read at start yet. PR 4 reads them when it builds the listener.
+  12. **The files of `[admin_ui.scim.tls]`** were not read at start in this step. PR 4 reads them, with the listener.
   13. **PR 2 and PR 3 go into one release.** A build with PR 2 alone signs people in without an `external_id` and does not tell the store that accounts are off, so a session of such a build could stay when the section is turned on again.
 
   Mutations, each applied by hand, seen to fail, and taken back. All tests are in the library of `attenuo-server`: those of `flow_tests/scim_tests.rs` have no note, "cluster" is `join_settings/cluster_tests.rs` (Postgres), "config" is `config/console_scim.rs`:
@@ -196,6 +196,164 @@ None of these needs tenancy step 13c-8 of the [tenancy design](tenancy-enable-an
   Also: `active: false` beside a changed `externalId` answers an error and blocks: a `PUT` with `inactive`, a `PATCH` with `held`, after which a `GET` shows the account as before the call; `active` twice in one object with different values blocks and answers success with `active: false`; `active: false` and then `active: true` as two operations of one `PATCH` leave the account active with no session, and a sign-in started before makes none; a create for a blocked account answers `409` and does not lift the block, and a create with `active: false` for an active one answers `409` and sets `held`, but not when only the `userName` is that of another account; `active: true` for a held account clears the mark and writes a record, and without the record it does neither; a `PATCH` with `active: false` and then `active: true` whose record cannot be written is refused and sets `held`; a mark does not change `meta.lastModified`; a `PUT` and a `PATCH` without `active` leave a blocked account blocked; `Active`, `ACTIVE` and the name with the schema's URN, as a field and as a path, block; a path with `active` in a form we do not read, and a `remove` of `active`, are errors; `active: true` in a refused call lifts nothing; a full table opens with a higher cap, warns from 80 percent on, and still lets a deleted account be created again; a create without `externalId`, or with a `userName` in use, is refused; two different values of `active` in one create make a blocked account; a `PUT` with a `userName` in use and `active: false` blocks and answers `409`; the old SCIM id of a deleted account answers `404`; a deactivate stands without its record, a create does not; a repeated call writes no record; a wrong token writes no record; deactivates get through while lookups are at their limit; `503 not_leader` on a standby. A fuzz target for the filter and the `PATCH` body.
 - **Mutations.** Read an unknown `active` value as true. Mount an admin route on the listener. Check the token after the body. Answer success on a store fault. Let lookups use the share kept for deactivates. Drop the actor's `scim:` part.
 - **Must not break.** The admin API, the console and `ROUTE_ROLES`. `POST /admin/console/sessions/revoke` works as before.
+- **As built.** `crates/attenuo-server/src/scim/`. `mod.rs` has the router, the token check and the form of the errors. `read.rs`, `names.rs`, `filter.rs`, `project.rs` and `query.rs` read a call and know neither a store nor HTTP. `accounts.rs` makes each store call with its record, `users.rs` and `describe.rs` have the routes, `limits.rs` and `metrics.rs` the counts, and `admin.rs` the list for an admin. What is not in the scope above, or differs from it:
+  1. **How an admin finds one person's records.** The arguments of every record are the issuer and the `externalId` and nothing else, so their digest is the same in all of them. The list of accounts shows it, and the audit list and `attenuo audit tail` have the filter `arguments_digest`. It finds entries in the clear only (ADR section 8).
+  2. **New in the store:** the row of an `externalId` whatever its state, the count of accounts by what they may do, and the check of a text by itself. Conformance cases `console_accounts_a_row_is_found_whatever_its_state` and `console_accounts_accounts_are_counted_by_what_they_may_do`, on all three stores. Names are compared as lower case and then NFC.
+  3. **The list without a filter** is served, a page at a time, because one large IdP is said to ask for it at setup (ADR section 7). `/Me` and `/Bulk` are `501`.
+  4. **`requests_per_minute`** is a new key, 600 by default, and counts twice: the calls that take access away, and the others. Whether a body takes access away is known only once it was read, so the body limit is 64 KiB. The listener has its own bound of 64 requests at once, outside `[limits] max_in_flight`, and at most 48 of them only read. Calls whose bodies come slowly are bounded only by the body timeout.
+  5. **A create with `active: false`** makes the account and has two records, a create and a deactivate, so that the last record of a person says whether they may sign in.
+  6. **A create and an `active: true` look at the account first**, so that a repeated call writes no record. When the look says that nothing changes, the store call is made without the word `active: true`. A block that another call sets between the look and the write is then not lifted without a record. When the look says that access is to be given, the store gets the `last_change` that it saw (`AccountUpdate::seen_last_change`, `NewAccount::seen_last_change`) and gives nothing when the person was signed out since: the answer is `409` and the provider sends the call again. A deactivate has no condition and waits for no other call. A create that saw no row passes 0, so that an account that was made and deleted since is not created again either. A record of a change that was then not made is followed by a `deny` with `change_not_applied`, or with `change_outcome_unknown` when the store cannot say: `AuditError::says_nothing_was_written` is true only for an answer of the database that it took the transaction back, and for a call that the store refused before it began.
+  7. **A full table** is `507`, a status that SCIM does not name; its text names `max_accounts`.
+  8. **The records of a block and of a delete** may use the slack of the audit log during an outage of the signer ([ADR-0035](../decisions/0035-external-signer.md)), as an operator's defensive actions do, but only when the person could sign in before the call, or a session ended. When a record cannot be written all the same, the IdP gets its usual answer, and the metric `admin_actions_unaudited_total` counts it. An error would make it send the call again for a change that is made.
+  9. **A wrong token never holds the IdP up**, also from the IdP's own address. The token is checked first, and the count of wrong ones changes only the answer to a wrong one. So nothing slows down whoever guesses, and the references say that the token must be random (ADR section 8).
+  10. **What is refused although it could be read:** two different values of `externalId` in one `PATCH`; a user in the place of the operations of a `PATCH`, as SCIM 1.1 had it (an `active: false` in it blocks); and a body without the right `schemas`. A body that is not JSON at all blocks nobody, whatever its text holds. The same is so when a name, or a text that is kept or decides something, holds half of a surrogate pair.
+  11. **The certificate** of the listener is read at the start, at `POST /admin/tls/reload` and at a takeover, with the two others, all or none.
+  12. **The warning at start** counts deleted accounts too, since they are blocked as well, and it comes each time a node starts to lead.
+  13. **What is not kept is skipped, not read** (`json.rs`): a number that is too large, half of a surrogate pair and deep nesting there lose nothing beside them. serde_json does not check the encoding of a text that it skips, so such a text may also be no UTF-8. A `PATCH` is read twice, because the `path` that says whether a `value` is looked at may stand behind it.
+  14. **Not in this step:** the console's page and the SDKs have no field for `arguments_digest`, and the console has no page for the accounts.
+
+  Tests, all in the library of `attenuo-server` under `console_oidc/flow_tests/scim_tests/provider_tests/` unless a note says otherwise. The seven points above:
+
+  | Point | Test |
+  |---|---|
+  | 1 | `a_call_gives_no_role_and_keeps_nothing_else` |
+  | 2 | `each_credential_works_on_its_own_listener_only`, `the_listener_serves_nothing_but_scim`; `scim/listener_tests.rs` `the_listener_has_the_scim_routes_and_no_other`, `no_other_router_has_a_scim_route` |
+  | 3 | `an_account_of_another_issuer_is_not_there` |
+  | 4 | `a_person_who_is_switched_off_is_signed_out`, `off_and_on_in_one_call_signs_the_person_out`; on Postgres `the_providers_calls_work_on_the_leader_of_a_cluster` in `scim_tests/cluster_tests.rs` |
+  | 5 | `active_is_read_in_every_form_the_providers_send`, `a_refused_call_blocks_when_it_says_so_and_lifts_nothing`; the unit tests of `scim/read.rs` |
+  | 6 | `the_admins_credentials_are_the_same_after_every_call` |
+  | 7 | `a_store_that_fails_is_never_a_success` |
+
+  The rest: `an_account_from_its_create_to_its_delete`, `the_mark_of_a_refused_call_goes_with_the_next_word_of_the_provider`, `a_create_that_makes_no_account_still_blocks`, `of_many_creates_at_once_one_makes_the_account`, `a_repeated_call_changes_nothing_and_writes_no_record`, `the_list_is_paged_with_and_without_a_filter`, `a_full_table_opens_with_a_higher_number`, `a_change_that_was_recorded_and_not_made_has_a_second_record`, `a_call_between_the_look_and_the_write_is_not_undone`, `a_block_after_the_look_is_not_lifted`, `only_access_that_was_there_uses_the_slack_when_it_is_taken_away`, `a_session_that_a_refused_create_ends_uses_the_slack`, `access_is_taken_away_without_a_record_and_never_given_without_one`, `deactivates_get_through_while_lookups_are_at_their_limit`, `a_wrong_token_is_refused_before_the_body_and_bounded`, `an_expired_token_is_refused_as_an_unknown_one`, `a_body_has_a_type_and_a_size`, `a_value_that_is_not_kept_never_loses_a_block`, `the_listener_has_a_number_of_places_and_a_body_has_a_time`, `a_request_comes_over_tls_and_names_no_client_certificate`, `no_log_line_holds_a_name_a_token_or_a_query`, `every_answer_with_a_user_holds_the_parts_that_were_asked_for`, `the_listener_says_what_it_serves`, `an_admin_reads_the_accounts_and_nobody_else_does`, `a_start_without_the_section_warns_of_people_who_were_blocked`, `a_server_runs_the_listener_beside_the_others`, `a_certificate_that_cannot_be_read_refuses_the_start`, `the_calls_of_two_providers_in_their_own_shapes` (the shapes are from notes of the IdPs' pages, which were not checked again, and not from a running tenant). On Postgres: `the_providers_refused_calls_work_on_the_leader_of_a_cluster`, `a_node_that_does_not_lead_sends_the_provider_away`, `a_block_after_the_look_is_not_lifted_on_the_leader`, and what is recorded after a store fault: `a_change_whose_answer_was_lost_has_its_records`, `a_change_that_may_not_have_been_made_says_what_is_known`, `a_block_that_may_have_been_made_has_a_line_in_the_log`. In the store, on all three: the conformance case `console_accounts_a_change_after_the_look_gives_no_access`. The fuzz target is `scim_body`.
+
+  Mutations, each written by hand, seen to fail, and taken back. Most were built into one test program behind a switch and run one at a time. Three were built in together and run once: the admin route, the leader's gate and the viewer. The tests ran on SQLite and on Postgres:
+
+  | Mutation | What failed |
+  |---|---|
+  | Read an unknown `active` as true | `scim/read.rs` `active_is_a_boolean_or_its_word_and_nothing_else` and 2 more; `a_refused_call_blocks_when_it_says_so_and_lifts_nothing` and 4 more |
+  | Mount an admin route on the listener | `the_listener_has_the_scim_routes_and_no_other`, `the_listener_serves_nothing_but_scim` |
+  | Check the token after the body | `a_wrong_token_is_refused_before_the_body_and_bounded` |
+  | Answer success on a store fault, at a delete | `a_store_that_fails_is_never_a_success`, `a_change_that_was_recorded_and_not_made_has_a_second_record` |
+  | The same at an update | `a_change_that_was_recorded_and_not_made_has_a_second_record` |
+  | Let lookups use the share kept for deactivates | `deactivates_get_through_while_lookups_are_at_their_limit` |
+  | Count a delete with the lookups | the same |
+  | Drop the actor's `scim:` part | `scim/accounts.rs` `no_operator_can_have_the_providers_subject` and 10 more |
+  | Accept an expired token | `an_expired_token_is_refused_as_an_unknown_one` |
+  | Do not count wrong tokens | `a_wrong_token_is_refused_before_the_body_and_bounded`; 2 unit tests of `scim/limits.rs` |
+  | Leave one description path open without a token | `each_credential_works_on_its_own_listener_only` |
+  | Leave out the gate of the leader | cluster `a_node_that_does_not_lead_sends_the_provider_away` and 2 more |
+  | Give access though its record cannot be written | `access_is_taken_away_without_a_record_and_never_given_without_one` |
+  | Take access away only with its record | the same, `a_store_that_fails_is_never_a_success` and 3 more |
+  | Lose an `active: false` of a refused call | `a_refused_call_blocks_when_it_says_so_and_lifts_nothing` and 9 more |
+  | Of `active` twice in one object, take the last | `active_is_read_in_every_form_the_providers_send` and 3 more |
+  | Make the account of a create that is refused or not recorded | `a_create_that_makes_no_account_still_blocks` and 2 more |
+  | Show a held account as not active | `a_refused_call_blocks_when_it_says_so_and_lifts_nothing`; cluster `the_providers_refused_calls_work_on_the_leader_of_a_cluster` |
+  | Ignore `attributes` | `every_answer_with_a_user_holds_the_parts_that_were_asked_for` |
+  | Refuse a wrong `attributes` before the body is read | the same |
+  | Write no second record of a change that was not made | `a_change_that_was_recorded_and_not_made_has_a_second_record`, `a_call_between_the_look_and_the_write_is_not_undone` |
+  | Send `active: true` to the store for an account that is active already | `a_call_between_the_look_and_the_write_is_not_undone` |
+  | Write a record of a repeated call | `a_repeated_call_changes_nothing_and_writes_no_record` and 6 more |
+  | Add something to the arguments of a record | `scim/accounts.rs` `the_digest_is_one_for_each_person` and 10 more |
+  | Read any filter as one on `userName` | `scim/filter.rs` `every_other_filter_is_refused` |
+  | Let a viewer read the list of accounts | `an_admin_reads_the_accounts_and_nobody_else_does` |
+  | Leave the listener's certificate out of the TLS reload | `a_server_runs_the_listener_beside_the_others` |
+  | Leave out the warning at start | `a_start_without_the_section_warns_of_people_who_were_blocked` |
+
+  Mutations of the second round, for what is in points 4, 6, 8, 9 and 13 above. All but the last were built behind a switch into the test programs of the server and of the store, and run one at a time, on SQLite and on Postgres:
+
+  | Mutation | What failed |
+  |---|---|
+  | Refuse a live token from an address with too many wrong ones | `a_wrong_token_is_refused_before_the_body_and_bounded` and 2 more |
+  | Answer every wrong token 401, past the limit too | the same; 2 unit tests of `scim/limits.rs` |
+  | Count a call without a token as a wrong token | the same; `wrong_tokens_are_bounded_for_each_address` |
+  | Let reads take all 64 places | `scim/limits.rs` `reads_leave_places_for_the_other_calls` |
+  | Leave out the bound of 64 | the same, `the_listener_has_a_number_of_places_and_a_body_has_a_time` |
+  | Leave out the deadlines | `the_listener_has_a_number_of_places_and_a_body_has_a_time` |
+  | Leave out the check of TLS, or that of the `Client-Cert` header (one each) | `a_request_comes_over_tls_and_names_no_client_certificate` |
+  | Log a `userName`, the URI, or the wrong token (one each) | `no_log_line_holds_a_name_a_token_or_a_query` |
+  | Read every value, also what is not kept | `a_value_that_is_not_kept_is_skipped_whatever_it_is`, `a_value_that_is_not_kept_never_loses_a_block`, both property tests of a readable `false` and 1 more |
+  | Look at the value of an operation whatever its path is | the first two |
+  | Do not skip the byte order mark | `one_byte_order_mark_in_front_is_skipped`, `a_value_that_is_not_kept_never_loses_a_block` |
+  | Ignore the URN of the user schema with a list, or with a colon behind it (one each) | `the_user_in_a_form_that_is_not_read_is_refused_and_its_false_is_kept` |
+  | Refuse it and lose its `false` | the same |
+  | Lose the `false` of an operation whose path is no text | `a_path_that_cannot_be_read_keeps_the_false` |
+  | Refuse a `$` in a path | `scim/names.rs` `paths_have_the_form_of_the_rfc` |
+  | Store: ignore the `last_change` of the look, in an update or in a create (one each) | `console_accounts_a_change_after_the_look_gives_no_access`; `a_block_after_the_look_is_not_lifted` |
+  | Store: take it as a condition of a call that gives no access, in an update or in a create (one each) | `console_accounts_a_change_after_the_look_gives_no_access` |
+  | Do not give it to the store, in an update or in a create (one each) | `a_block_after_the_look_is_not_lifted` |
+  | Give none when a create found no row | the same |
+  | Answer such a call with `uniqueness` | the same; `scim/accounts.rs` `a_refusal_of_the_store_says_what_to_do` |
+  | Use the slack for every block | `only_access_that_was_there_uses_the_slack_when_it_is_taken_away` |
+  | Use it for none | the same |
+  | Take every store error for one that says that nothing was written | `a_change_whose_answer_was_lost_has_its_records` and 2 more |
+  | Take none for one | `a_change_that_was_recorded_and_not_made_has_a_second_record` and 2 more |
+  | The same for a lost connection to Postgres, or for an I/O error of SQLite (one each) | `error.rs` `only_a_certain_answer_says_that_nothing_was_written`, `a_postgres_error_says_it_only_with_the_code_of_a_rollback` |
+  | Write no `change_outcome_unknown`, for a create or an activate (one each) | `a_change_that_may_not_have_been_made_says_what_is_known` |
+  | Take an activate for made when another call changed the account | the same |
+  | Write no record of a block, or of a delete, whose answer was lost (one each) | `a_change_whose_answer_was_lost_has_its_records` |
+  | Give a refused call's block the reason of an accepted one | the same |
+  | Leave out the second record of a create with `active: false` whose answer was lost | the same |
+  | Write a record of a repeated block whose answer was lost | the same |
+  | Write the record of a block for a person who may sign in again | `a_block_that_may_have_been_made_has_a_line_in_the_log` |
+  | Say nothing in the log when a block or a delete may have been made | the same |
+  | Say nothing when the look before a delete failed too | the same |
+  | Do not use the slack for a session that a refused create ends (built and run by itself) | `a_session_that_a_refused_create_ends_uses_the_slack` |
+
+  The third round. What it changed:
+
+  1. **A first record that may be in the log.** When the audit log cannot say whether it took the record of a create or an activate, the change is not made and a `deny` with `change_not_applied` is tried. Only `record_first` in `scim/accounts.rs` writes a record before its change. The records of a block and of a delete come after it and stand.
+  2. **`active` in a form that is refused.** A `false` inside a list or an object under `active`, or under a name like `User.active` or `active.value`, was lost. Now it blocks as in any refused call, and the call is always a 400 (a repeated create is its 409). In an object only `value` and `active` are looked at, and 8 levels are kept (`json.rs`, `Place::Active`): with no bound a very deep value would make the whole body one that is not read. A path `User.active` with `false` was a success before, as an attribute that is not kept. `User` alone, or with another attribute behind it, is still such an attribute.
+  3. **Tests of the TLS reload and of a refused takeover** with the third listener.
+  4. **Texts** about the 503s after which a call may have been done, `last_change`, a create that finds no row, and what holds the 64 places.
+
+  Tests: on Postgres `a_first_record_that_may_be_in_the_log_has_a_second_one` in `scim_tests/cluster_tests.rs` and `a_refused_takeover_puts_every_certificate_back` in `join_settings/cluster_tests.rs`; in `read_limits_tests.rs` `the_files_of_three_listeners_have_one_limit`, `a_bad_file_of_the_providers_listener_changes_no_certificate` and `a_second_reload_waits_for_the_lock_of_the_providers_listener`; in `scim/read.rs` `a_false_inside_the_value_of_active_is_kept_and_refused` and `a_false_under_a_name_of_active_that_is_not_read_is_kept_and_refused`. The property tests of a readable `false`, the fuzz target `scim_body` and `active_is_read_in_every_form_the_providers_send` (SQLite, and Postgres in `the_providers_calls_work_on_the_leader_of_a_cluster`) make the new forms too.
+
+  Mutations of the third round, built behind a switch into the test program of the server and run one at a time, with the tests of these parts:
+
+  | Mutation | What failed |
+  |---|---|
+  | Try no second record when the log cannot say whether it took the first | `a_first_record_that_may_be_in_the_log_has_a_second_one` |
+  | Write it after every failed record, also one that is not in the log for certain | the same |
+  | Do not put the certificate of the provider's listener back after a refused takeover | `a_refused_takeover_puts_every_certificate_back` |
+  | Take no lock for `[admin_ui.scim.tls]` in a TLS reload | `a_second_reload_waits_for_the_lock_of_the_providers_listener` |
+  | Give its files a limit of their own | `the_files_of_three_listeners_have_one_limit` |
+  | Put the other certificates in force when its files are refused | `a_bad_file_of_the_providers_listener_changes_no_certificate`, `the_files_of_three_listeners_have_one_limit` |
+  | Lose a `false` inside a list or an object: under a path, in an object, in an operation that is not read, or where only what takes away is looked for (one each) | `a_false_inside_the_value_of_active_is_kept_and_refused`; all but the third also a property test |
+  | Take such a value for a good one | the same, `an_active_that_is_not_read_is_never_a_success` and 2 more |
+  | Count a `false` under any name in the object | the same, `active_is_a_boolean_or_its_word_and_nothing_else` |
+  | Do not look at `value` in the object | the same, both property tests of a readable `false` and 1 more |
+  | Keep any number of levels | `a_false_inside_the_value_of_active_is_kept_and_refused` |
+  | Ignore `User.active` as an attribute that is not kept | `scim/names.rs` `a_kept_name_in_another_form_is_never_taken_for_an_unknown_one` and 7 more |
+  | Lose a `false` under a name of `active` that is not read, as a path or as a field (one each) | `a_false_under_a_name_of_active_that_is_not_read_is_kept_and_refused`, `active_is_read_in_every_form_the_providers_send` and more |
+
+  The fourth round. What it changed:
+
+  1. **What cannot be read under `active`** (half of a surrogate pair, a number that no float holds, a member name that is not readable) made the whole body one that is not read, so an `active: false` beside it blocked nobody. Now it is skipped by itself, the call is refused, and the `false` counts. `serde_json` checks the body, and then `Rest` in `json.rs` finds each value and reads each text by itself. The feature `raw_value` of `serde_json` would do it with less code, but it also changes how a `Value` is read: `{"$serde_json::private::RawValue": "..."}` becomes the JSON inside that text. It is on for the whole program or not at all, and the proxy decides about arguments that are read into a `Value`. A user in a form that is refused is read in the same way.
+  2. **`User` alone,** as a path or a field, is the user in a form that is not read: a 400, and a `false` in it blocks. `User.roles` is still an attribute that is not kept.
+  3. **An attribute beside `op`, `path` and `value`** is refused (`Problem::Beside`, as for groups in PR 5), also in an operation that is right without it. A `false` for `active` there blocks, in a `remove` too, and a `true` is not applied.
+  4. **A test lists the starts that accept `[admin_ui.scim]`,** on SQLite and on Postgres, and asks that each is built for tests only. It goes away with `accept_scim` in PR 5.
+  5. **Texts:** the lengths of the two lists in the CHANGELOG, the comment on `UNAUDITED_TOOLS`, and the log line after a second record that failed.
+
+  Tests: in `scim/read.rs` `an_active_that_cannot_be_read_loses_no_false_beside_it`, `attributes_beside_the_value_are_refused_and_their_false_is_kept`, `a_text_that_cannot_be_read_as_the_value_of_an_operation` and `a_value_ends_where_it_ends`, and more rows in the tables of the third round; `only_the_tests_constructors_accept_the_scim_section` in `tenancy/guard_tests.rs`. The property tests of a readable `false`, the fuzz target and `active_is_read_in_every_form_the_providers_send` make the new forms too.
+
+  Mutations of the fourth round, built behind a switch into one test program of the server and run one at a time. Without a mutation all 43 tests of these parts passed:
+
+  | Mutation | What failed |
+  |---|---|
+  | Refuse the whole body for a text that cannot be read under `active` | `an_active_that_cannot_be_read_loses_no_false_beside_it`, both property tests of a readable `false` and 3 more |
+  | The same for a member name | the first three and 2 more |
+  | The same for a number out of range, anywhere | the first three and 5 more |
+  | The same for a text where only an object is read, or do not do it under the path `userName` (one each) | `a_text_that_cannot_be_read_as_the_value_of_an_operation` |
+  | Count the levels of `active` with those around it | `the_deepest_bodies_do_not_use_up_the_stack` |
+  | End a text at a quote behind a backslash | `a_value_ends_where_it_ends` and 3 more |
+  | Take `User` for an attribute that is not kept | `a_user_in_another_form_is_never_taken_for_an_unknown_name`, both property tests of a readable `false` and 4 more |
+  | Ask that all of a refused user is readable, as a field or under a path (one each) | `the_user_in_a_form_that_is_not_read_is_refused_and_its_false_is_kept` |
+  | Keep more levels of `active` in such a user | `a_false_inside_the_value_of_active_is_kept_and_refused` |
+  | Drop what stands beside the value; refuse it and lose its `false`; do not read `active` there (one each) | `attributes_beside_the_value_are_refused_and_their_false_is_kept`, `a_readable_false_of_an_operation_is_never_lost`, `active_is_read_in_every_form_the_providers_send` |
+  | Do not look beside the value of a `remove` | the first two of these |
+  | Apply a `true` there, or ask that a `userName` there is readable (one each) | the first of these |
+  | Accept the section in the real start on SQLite, in the one on Postgres, in `from_config_with`, or in the start with the keys of chains (one each) | `only_the_tests_constructors_accept_the_scim_section` |
+  | Build a constructor of the tests that accepts it into every server | the same |
 
 ### PR 5. Groups that only take away. Security-marked.
 
@@ -206,7 +364,7 @@ None of these needs tenancy step 13c-8 of the [tenancy design](tenancy-enable-an
 
 ### PR 6. Docs, and real IdPs when there are test accounts
 
-- **Scope.** The threat model (a stolen SCIM token, an open port, a wrong `join_claim`, a restore or a lossy failover and the steps after it), the upgrading guide, and a setup page per IdP with the day-one test. The admin console guide says that no person may be able to set the value of `join_claim` for themselves.
+- **Scope.** The threat model (a stolen SCIM token, an open port, a wrong `join_claim`, a restore or a lossy failover and the steps after it), the upgrading guide, and a setup page per IdP with the day-one test. The admin console guide says that no person may be able to set the value of `join_claim` for themselves. The notes from the vendors' pages in the ADR are read again at the pages and get their links.
 - **Tests.** The docs' config shapes are parsed by the real server. Then, by hand, each IdP the owner has a test tenant for: create, look up, deactivate, activate, delete, wrong token, a person taken out of a group (does the next ID token have the new groups?), and how long a change takes.
 - **Must not break.** An IdP that was not tried is marked **untested**. The experimental mark stays until at least one commercial IdP was tried for sign-in and for SCIM.
 

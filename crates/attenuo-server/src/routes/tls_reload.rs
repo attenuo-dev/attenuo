@@ -1,5 +1,6 @@
-//! `POST /admin/tls/reload`: put a renewed certificate of `[server.tls]` (the main listener)
-//! and of `[admin_ui.tls]` (the console listener) in force without a restart. What a reload
+//! `POST /admin/tls/reload`: put a renewed certificate of `[server.tls]` (the main listener), of
+//! `[admin_ui.tls]` (the console listener) and of `[admin_ui.scim.tls]` (the identity
+//! provider's listener) in force without a restart. What a reload
 //! reads, checks and changes is in the private `tls` module.
 
 use std::sync::Arc;
@@ -16,7 +17,7 @@ use crate::operators::AdminIdentity;
 use crate::reload_reads::READ_LIMIT;
 use crate::state::AppState;
 use crate::tenant::TenantCtx;
-use crate::tls::{LoadError, Material, Problem, ServerTls, Setting, ADMIN_UI_TLS, SERVER_TLS};
+use crate::tls::{LoadError, Material, Problem, ServerTls, Setting};
 
 /// The audit record's tool.
 const TOOL: &str = "admin.tls.reload";
@@ -25,14 +26,17 @@ const TOOL: &str = "admin.tls.reload";
 /// listener's certificate (`[admin_ui.tls]`).
 const CONSOLE: &str = "admin_ui";
 
-/// `POST /admin/tls/reload`: read `cert_pem_path` and `key_pem_path` of `[server.tls]` and of
-/// `[admin_ui.tls]` again (each section that is in force; the paths read at startup, a reload
-/// never re-reads the config file), check them as startup does and also check each chain's
-/// size, that its first certificate is not a CA, and its dates, append one audit record, then
-/// put every new certificate chain and key in force for every connection accepted from then
-/// on. All or nothing: when any file is refused, no listener's certificate changes.
-/// Connections that are already open keep the certificate they were made with. TLS 1.3 only,
-/// ALPN `http/1.1`, no session resumption and `client_certificates` stay as they were: they
+/// The same for the identity provider's listener (`[admin_ui.scim.tls]`).
+const SCIM: &str = "admin_ui_scim";
+
+/// `POST /admin/tls/reload`: read `cert_pem_path` and `key_pem_path` of `[server.tls]`, of
+/// `[admin_ui.tls]` and of `[admin_ui.scim.tls]` again (each section that is in force; the paths
+/// read at startup, a reload never re-reads the config file), check them as startup does and also
+/// check each chain's size, that its first certificate is not a CA, and its dates, append one
+/// audit record, then put every new certificate chain and key in force for every connection
+/// accepted from then on. All or nothing: when any file is refused, no listener's certificate
+/// changes. Connections that are already open keep the certificate they were made with. TLS 1.3
+/// only, ALPN `http/1.1`, no session resumption and `client_certificates` stay as they were: they
 /// come from the code and the startup settings, never from the files.
 ///
 /// The request takes no body (one is ignored). With `[server.tls]` the answer has, for the
@@ -40,14 +44,15 @@ const CONSOLE: &str = "admin_ui";
 /// `certificate_sha256` and `previous_certificate_sha256` (SHA-256 of each first
 /// certificate's DER, hex), `not_before` and `not_after` of the new one (RFC 3339) and
 /// `chain_length`. With `[admin_ui.tls]` it also has `admin_ui`, an object with the same
-/// members for the console listener. Always the id of the audit record (`audit_id`). Never a
+/// members for the console listener, and with `[admin_ui.scim.tls]` `admin_ui_scim`, the same
+/// for the identity provider's listener. Always the id of the audit record (`audit_id`). Never a
 /// key, a file's content or a path. The audit record's arguments hold the same, with each
 /// section's paths.
 ///
 /// # Errors
 ///
 /// Nothing changes on any error: every certificate in force keeps serving. 409
-/// `reload_unavailable` with neither section; 422 `tls_file_unreadable` (a file cannot be
+/// `reload_unavailable` with none of the sections; 422 `tls_file_unreadable` (a file cannot be
 /// read, is not a regular file, is too large, or the key file's owner or mode is refused; or
 /// the files of all sections were not read within 10 s), 422
 /// `tls_file_invalid` (empty, no certificate or key, not PEM, a key in the certificate file,
@@ -71,27 +76,31 @@ pub async fn reload_tls(
 ) -> Result<Json<Value>, ApiError> {
     let _ = tenant;
     let main = state.main_tls.clone();
-    let console = state.console_tls.clone();
-    if main.is_none() && console.is_none() {
+    let others: Vec<(&'static str, Arc<ServerTls>)> =
+        [(CONSOLE, &state.console_tls), (SCIM, &state.scim_tls)]
+            .into_iter()
+            .filter_map(|(member, tls)| Some((member, Arc::clone(tls.as_ref()?))))
+            .collect();
+    if main.is_none() && others.is_empty() {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "reload_unavailable",
-            "neither [server.tls] nor [admin_ui.tls] is configured: the listeners speak plain \
-             HTTP, so there is no certificate to reload",
+            "none of [server.tls], [admin_ui.tls] and [admin_ui.scim.tls] is configured: the \
+             listeners speak plain HTTP, so there is no certificate to reload",
         ));
     }
-    // One reload at a time: the main listener's lock, then the console's, always in that
-    // order. A request that waits here holds no thread, and is dropped with its connection
-    // when the client goes away.
+    // One reload at a time: the main listener's lock, then the console's, then the identity
+    // provider's, always in that order. A request that waits here holds no thread, and is
+    // dropped with its connection when the client goes away.
     let mut guards = Vec::new();
-    for tls in main.iter().chain(console.iter()) {
+    for tls in main.iter().chain(others.iter().map(|(_, tls)| tls)) {
         guards.push(Arc::clone(&tls.reloading).lock_owned().await);
     }
     // Taken under the locks, so a reload that waited checks the dates at the time it reads.
     let now = state.now();
     // The locks stay with this handler while the files are read: when it is dropped here (the
     // client went away, a takeover ran out of time), the reload ends and nothing has changed.
-    let read = read_files(&state, main.clone(), console.clone(), now).await;
+    let read = read_files(&state, main.as_ref(), &others, now).await;
     // From here the record and the swap are one task on the blocking pool that owns the locks.
     // Nothing is awaited between the end of the read and its start, and once started it runs
     // to its end even when this handler is dropped: a certificate is never put in force
@@ -100,30 +109,28 @@ pub async fn reload_tls(
     state
         .blocking(move |state| {
             let _reloading = guards;
-            record_and_swap(state, main.as_deref(), console.as_deref(), read, &who, now)
+            record_and_swap(state, main.as_deref(), &others, read, &who, now)
         })
         .await
 }
 
-/// The new certificates of the main and of the console listener, each when it speaks TLS.
-type NewMaterial = (Option<Material>, Option<Material>);
+/// The new certificate of the main listener, when it speaks TLS, and of each other one that does.
+type NewMaterial = (Option<Material>, Vec<Material>);
 
-/// Read and check the files of `main`, then those of `console`, all within [`READ_LIMIT`]. A
-/// read that is late goes on by itself, counted under the name of its section
+/// Read and check the files of `main`, then those of each of `others`, all within
+/// [`READ_LIMIT`]. A read that is late goes on by itself, counted under the name of its section
 /// ([`crate::reload_reads::MAX_UNENDED`]), and what it gives is dropped.
 async fn read_files(
     state: &Arc<AppState>,
-    main: Option<Arc<ServerTls>>,
-    console: Option<Arc<ServerTls>>,
+    main: Option<&Arc<ServerTls>>,
+    others: &[(&'static str, Arc<ServerTls>)],
     now: time::OffsetDateTime,
 ) -> Result<NewMaterial, LoadError> {
     let until = tokio::time::Instant::now() + READ_LIMIT;
-    let read = async |section: &'static str, tls: Option<Arc<ServerTls>>| {
-        let Some(tls) = tls else {
-            return Ok(None);
-        };
+    let read = async |tls: &Arc<ServerTls>| {
+        let section = tls.name();
         let what = format!("the files of {section}");
-        let reader = Arc::clone(state);
+        let (reader, tls) = (Arc::clone(state), Arc::clone(tls));
         #[cfg(test)]
         let held = crate::read_limits_tests::held(state, &what);
         let read = state.reload_reads.within(&what, READ_LIMIT, async move {
@@ -131,23 +138,28 @@ async fn read_files(
             held.await;
             reader.blocking(move |_| tls.read_new(now)).await
         });
-        // The second section has what the first one left of the limit.
+        // Each section has what the ones before it left of the limit.
         let read = tokio::time::timeout_at(until, read)
             .await
             .unwrap_or_else(|_| Err(format!("not done within {} s", READ_LIMIT.as_secs())));
-        match read {
-            Ok(read) => read.map(Some),
-            Err(why) => Err(LoadError {
+        read.unwrap_or_else(|why| {
+            Err(LoadError {
                 problem: Problem::Unreadable,
                 setting: Setting::Both,
                 why: format!("reading the files: {why}"),
                 section,
-            }),
-        }
+            })
+        })
     };
-    let main = read(SERVER_TLS, main).await?;
-    let console = read(ADMIN_UI_TLS, console).await?;
-    Ok((main, console))
+    let new_main = match main {
+        Some(tls) => Some(read(tls).await?),
+        None => None,
+    };
+    let mut new_others = Vec::with_capacity(others.len());
+    for (_, tls) in others {
+        new_others.push(read(tls).await?);
+    }
+    Ok((new_main, new_others))
 }
 
 /// What a reload answers and records of one listener's new certificate.
@@ -174,7 +186,7 @@ fn summary(new: &Material, previous_certificate_sha256: &str) -> Value {
 fn record_and_swap(
     state: &AppState,
     main: Option<&ServerTls>,
-    console: Option<&ServerTls>,
+    others: &[(&'static str, Arc<ServerTls>)],
     read: Result<NewMaterial, LoadError>,
     who: &AdminIdentity,
     now: time::OffsetDateTime,
@@ -186,17 +198,20 @@ fn record_and_swap(
             "key_pem_path": section.key_pem_path,
         })
     };
-    // The main listener's members at the top, as before the console could speak TLS; the
-    // console's under `admin_ui`.
+    // The main listener's members at the top, as before another one could speak TLS; those of
+    // the console and of the identity provider's listener under a member of their own.
     let mut args = main.map_or_else(|| json!({}), paths);
-    if let Some(tls) = console {
-        args[CONSOLE] = paths(tls);
+    for (member, tls) in others {
+        args[*member] = paths(tls);
     }
     // Only a reload swaps, and reloads hold the locks: these stay the material in force until
     // the swap below.
     let previous_main = main.map(|t| t.current().leaf_sha256_hex());
-    let previous_console = console.map(|t| t.current().leaf_sha256_hex());
-    let (new_main, new_console) = match read {
+    let previous_others: Vec<String> = others
+        .iter()
+        .map(|(_, t)| t.current().leaf_sha256_hex())
+        .collect();
+    let (new_main, new_others) = match read {
         Ok(new) => new,
         Err(e) => {
             state.metrics.tls_reload(false);
@@ -206,8 +221,8 @@ fn record_and_swap(
             if let Some(previous) = &previous_main {
                 args["previous_certificate_sha256"] = json!(previous);
             }
-            if let Some(previous) = &previous_console {
-                args[CONSOLE]["previous_certificate_sha256"] = json!(previous);
+            for ((member, _), previous) in others.iter().zip(&previous_others) {
+                args[*member]["previous_certificate_sha256"] = json!(previous);
             }
             args["refused_section"] = json!(e.section);
             let _ = audit_platform(
@@ -230,19 +245,21 @@ fn record_and_swap(
         .as_ref()
         .zip(previous_main.as_deref())
         .map(|(new, previous)| summary(new, previous));
-    let console_summary = new_console
-        .as_ref()
-        .zip(previous_console.as_deref())
-        .map(|(new, previous)| summary(new, previous));
     let mut body = main_summary.clone().unwrap_or_else(|| json!({}));
-    if let Some(c) = &console_summary {
-        body[CONSOLE] = c.clone();
-    }
     for (k, v) in main_summary.iter().flat_map(|s| s.as_object()).flatten() {
         args[k] = v.clone();
     }
-    for (k, v) in console_summary.iter().flat_map(|s| s.as_object()).flatten() {
-        args[CONSOLE][k] = v.clone();
+    let mut summaries: Vec<(&'static str, Value)> = main_summary
+        .into_iter()
+        .map(|s| (crate::tls::SERVER_TLS, s))
+        .collect();
+    for (((member, tls), new), previous) in others.iter().zip(&new_others).zip(&previous_others) {
+        let summary = summary(new, previous);
+        for (k, v) in summary.as_object().into_iter().flatten() {
+            args[*member][k] = v.clone();
+        }
+        body[*member] = summary.clone();
+        summaries.push((tls.name(), summary));
     }
     // No record for work whose term is not the one served (see `Leadership::may_change`);
     // checked again at the swap.
@@ -269,34 +286,28 @@ fn record_and_swap(
         not_audited(TOOL, &e)
     })?;
     let not_after_unix = new_main.as_ref().map(Material::not_after_unix);
-    // Only while the request's term is the one served (see `change_memory`). Both listeners
-    // change in the one step.
+    // Only while the request's term is the one served (see `change_memory`). Every listener
+    // changes in the one step.
     state.leadership.change_memory(|c| {
-        for (tls, new) in [(main, new_main), (console, new_console)] {
-            if let (Some(tls), Some(new)) = (tls, new) {
-                tls.swap(new, c);
-            }
+        let others = others.iter().map(|(_, tls)| &**tls).zip(new_others);
+        for (tls, new) in main.zip(new_main).into_iter().chain(others) {
+            tls.swap(new, c);
         }
     })?;
     if let Some(not_after_unix) = not_after_unix {
         state.metrics.tls_certificate_not_after(not_after_unix);
     }
     state.metrics.tls_reload(true);
-    for (section, s) in [
-        (SERVER_TLS, &main_summary),
-        (ADMIN_UI_TLS, &console_summary),
-    ] {
-        if let Some(s) = s {
-            tracing::info!(
-                section,
-                changed = s["changed"].as_bool(),
-                certificate_sha256 = s["certificate_sha256"].as_str(),
-                previous_certificate_sha256 = s["previous_certificate_sha256"].as_str(),
-                not_after = s["not_after"].as_str(),
-                chain_length = s["chain_length"].as_u64(),
-                "TLS certificate reloaded; new connections use it"
-            );
-        }
+    for (section, s) in &summaries {
+        tracing::info!(
+            section,
+            changed = s["changed"].as_bool(),
+            certificate_sha256 = s["certificate_sha256"].as_str(),
+            previous_certificate_sha256 = s["previous_certificate_sha256"].as_str(),
+            not_after = s["not_after"].as_str(),
+            chain_length = s["chain_length"].as_u64(),
+            "TLS certificate reloaded; new connections use it"
+        );
     }
     body["audit_id"] = json!(audit_id);
     Ok(Json(body))
@@ -337,6 +348,7 @@ fn refusal(e: &LoadError) -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tls::SERVER_TLS;
 
     /// Every problem has its own code, registered as a 422.
     #[test]

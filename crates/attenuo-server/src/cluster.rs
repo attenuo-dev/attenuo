@@ -1307,6 +1307,8 @@ pub enum Listener {
     Admin,
     /// The console listener ([`crate::admin_ui::router`]).
     Console,
+    /// The identity provider's listener (the `scim` module). Every route there is leader-only.
+    Scim,
 }
 
 const MAIN: &[Listener] = &[Listener::Main];
@@ -1370,6 +1372,31 @@ pub const LEADER_ONLY_ROUTES: &[(&str, &str)] = &[
         "/admin/console/sessions/revoke",
         "deletes console sessions from the store, with its record",
     ),
+    (
+        "/admin/console/accounts",
+        "reads the console accounts from the store",
+    ),
+    (
+        "/scim/v2/Users",
+        "reads the console accounts, or creates one, with its record",
+    ),
+    (
+        "/scim/v2/Users/{id}",
+        "reads, changes or deletes a console account, with its record",
+    ),
+    (
+        "/scim/v2/ServiceProviderConfig",
+        "checks the provider's token against the ones the leader has in force",
+    ),
+    ("/scim/v2/ResourceTypes", "as /scim/v2/ServiceProviderConfig"),
+    (
+        "/scim/v2/ResourceTypes/{id}",
+        "as /scim/v2/ServiceProviderConfig",
+    ),
+    ("/scim/v2/Schemas", "as /scim/v2/ServiceProviderConfig"),
+    ("/scim/v2/Schemas/{id}", "as /scim/v2/ServiceProviderConfig"),
+    ("/scim/v2/Me", "as /scim/v2/ServiceProviderConfig"),
+    ("/scim/v2/Bulk", "as /scim/v2/ServiceProviderConfig"),
     (
         "/token",
         "issues a token: replay markers and a lease are written",
@@ -3324,7 +3351,7 @@ mod tests {
             ("state.rs", 1, "AppState::blocking: Carry takes the caller's scope along"),
             ("authz/pipeline.rs", 1, "on_blocking_pool: Carry takes the caller's scope along"),
             ("cluster.rs", 4, "the lease thread: it reaches the stores through LeaderLease only, which is not fenced; the takeover's own task (its reload runs under Scope::Takeover); the end of a takeover and the put back of a failed one (no store)"),
-            ("lib.rs", 21, "listeners and their shutdown, the job timers (each run under Scope::Term of its JobTimer), the timer that tries again a tenant's notifier that could not start (a reconcile, under the lock of forget_unserved, as at a tenants reload; a notifier it starts is gated as any other), sink shutdown waits (the tenants' notifiers and export sinks among them), the leader lease stop at the end of run (it reaches only the lease thread); no store access of their own; the cluster report task, which reaches only the ClusterStore, whose report and reads take no admission (advisory rows, written on every node); the pod label task, which reads the leadership and the DPoP fence in memory and calls the Kubernetes API, no store"),
+            ("lib.rs", 22, "listeners and their shutdown, the job timers (each run under Scope::Term of its JobTimer), the timer that tries again a tenant's notifier that could not start (a reconcile, under the lock of forget_unserved, as at a tenants reload; a notifier it starts is gated as any other), sink shutdown waits (the tenants' notifiers and export sinks among them), the leader lease stop at the end of run (it reaches only the lease thread); no store access of their own; the cluster report task, which reaches only the ClusterStore, whose report and reads take no admission (advisory rows, written on every node); the pod label task, which reads the leadership and the DPoP fence in memory and calls the Kubernetes API, no store"),
             ("auto_prune.rs", 2, "its JobTimer; each run is a task under Scope::Term of the pair it was started in"),
             ("notify.rs", 2, "the approval expiry and outbox prune threads: with a gate (Workers), each step under Scope::Term of the term it began in, nothing while the node does not serve"),
             ("sink.rs", 1, "the delivery thread: with a gate (Workers), each delivery and its settling under Scope::Term of the item's term, nothing while the node does not serve"),
@@ -3726,11 +3753,14 @@ mod tests {
                 1,
                 "tests only (cfg(test)): the store fault a test asks for, enforced nowhere",
             ),
+            ("scim/json.rs", 1, "the place in the list of operations of one body, while it is read on one thread: gone with the call, enforced nowhere"),
+            ("scim/limits.rs", 1, "test hooks called between the look at an account and the write of the call, and before the look after a fault (cfg(test))"),
+            ("scim/metrics.rs", 4, "metrics, read by no decision: refused tokens, refused calls, sessions ended, and the accounts by their state"),
             ("console_scim.rs", 1, "the identity provider's tokens in force: changed through change_memory, by the operators reload"),
             ("in_force.rs", 1, "the cell of a set in force: written only with the Changing proof that change_memory and put_back_memory make"),
             ("issuer_keys.rs", 3, "the keys in force (changed through change_memory) and their generation counter"),
             ("limits.rs", 17, "the size of the share a tenant served before its own is set gets (set from the tenants in force after each change of them); the two fields a share made for a tenant served before its caps were set starts with (its table size and that it is served); rate windows and in-flight counts, each tenant's rate tables (made at its first request, kept while the tenant is served), each served tenant's share of the in-flight cap, admin share and table size (set from the tenants in force after each change of them, kept while a request still holds a place), the size of each in-flight count and the places it still owes after a shrink, and the check of the tenants served, set once at start: a count made late refuses more, never less"),
-            ("metrics.rs", 153, "metrics, read by no decision (the access tokens of the external signers in use, for /readyz, the counters of users' tokens, set once at start, and those of each tenant with the upstreams they count, which follow the tenants in force, the tenants' notifier, export and egress series, each tenant's session share gauges, whether the tenancy digest sets are written, the store's tenancy state as last read (set once at a start with tenancy on), the count of directories refused for a retired name, the failed sign-in counters, the count of malformed client messages and the counts of sealed records a sink sent unopened among them)"),
+            ("metrics.rs", 154, "metrics, read by no decision (the access tokens of the external signers in use, for /readyz, the metrics of the identity provider's listener and the counters of users' tokens, each set once at start, and those of each tenant with the upstreams they count, which follow the tenants in force, the tenants' notifier, export and egress series, each tenant's session share gauges, whether the tenancy digest sets are written, the store's tenancy state as last read (set once at a start with tenancy on), the count of directories refused for a retired name, the failed sign-in counters, the count of malformed client messages and the counts of sealed records a sink sent unopened among them)"),
             ("reload_reads.rs", 2, "the reads of the reloads that have not ended, which only refuse one more read; and the limit its tests set"),
             ("replay.rs", 4, "the cap of the share a tenant served before its own is set gets (set from the tenants in force after each change of them); the check of the tenants served, set once at start (a tenant served before its share is set gets a default one, never none); each served tenant's count of live replay markers and its generation (set from the tenants in force after each change of them, read again from the store at each seeding): a count made late refuses more, never less"),
             ("notify.rs", 12, "the notifier threads' state: the outbox cursor names its term (Workers), and a new term drops what an earlier one queued and reads the outbox again; the count of backlog reads refused for now, which only sets when the outbox is read again; the rows queued now, which a read of the outbox skips, and when the next sweep reads it again; a held notifier's backlog, set to drain for good, so it only stores; and the tests' shorter sweep and lower cap of open notices (cfg(test))"),

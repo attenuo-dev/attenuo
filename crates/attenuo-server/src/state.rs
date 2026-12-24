@@ -167,6 +167,13 @@ pub struct AppState {
     /// read at startup and swapped by `POST /admin/tls/reload` together with
     /// [`main_tls`](Self::main_tls); `None` for plain HTTP.
     pub(crate) console_tls: Option<Arc<crate::tls::ServerTls>>,
+    /// `[admin_ui.scim.tls]`: the TLS configuration of the identity provider's listener
+    /// ([`crate::scim`]), read at startup and swapped as [`console_tls`](Self::console_tls);
+    /// `None` for plain HTTP and without the section.
+    pub(crate) scim_tls: Option<Arc<crate::tls::ServerTls>>,
+    /// The calls of the identity provider: their limits ([`crate::scim`]); `None` without
+    /// `[admin_ui.scim]`.
+    pub(crate) scim_limits: Option<Arc<crate::scim::limits::ScimLimits>>,
     /// `[server.forwarded_client_cert]`, checked at startup ([`crate::forwarded`]); `None`
     /// when the section is absent. [`crate::run`] serves its listener, and every router
     /// refuses the `Client-Cert` headers anywhere else.
@@ -596,11 +603,20 @@ impl AppState {
         // stop the server; it is named in a warning.
         admin_credentials.warn_expired(clock.now_utc(), "at startup");
         // `[admin_ui.scim]` (ADR-0045): checked, so that a mistake is named, and then refused
-        // until its listener is built.
+        // until a release turns it on.
         config.check_console_scim()?;
         if !accept_scim {
             config.refuse_console_scim_at_start()?;
         }
+        // Its certificate too is read here: a file that cannot be used stops the server.
+        let scim_tls = config
+            .admin_ui
+            .scim
+            .as_ref()
+            .and_then(|scim| scim.tls.as_ref())
+            .map(|t| crate::tls::ServerTls::load(t, crate::tls::ADMIN_UI_SCIM_TLS))
+            .transpose()?
+            .map(Arc::new);
         config.metrics.check_listen()?;
         config.admin_ui.check_listen()?;
         if config.authzen.max_batch == 0 {
@@ -921,6 +937,15 @@ impl AppState {
         if let Some(scim) = console_oidc.as_ref().and_then(|o| o.scim()) {
             scim.tokens().warn_expired(clock.now_utc(), "at startup");
         }
+        let scim_limits = config.admin_ui.scim.as_ref().map(|section| {
+            Arc::new(crate::scim::limits::ScimLimits::new(
+                section,
+                &config.limits,
+            ))
+        });
+        if let Some(limits) = &scim_limits {
+            metrics.watch_scim(Arc::clone(&limits.metrics));
+        }
 
         let user_exchange = crate::user_exchange::UserExchange::from_config(
             config,
@@ -1022,6 +1047,8 @@ impl AppState {
             )),
             main_tls,
             console_tls,
+            scim_tls,
+            scim_limits,
             forwarded,
             worker_gate: workers.clone(),
             leadership,

@@ -20,6 +20,21 @@ use crate::opening::{OpenTx, Reads};
 /// Most checkpoints of this server's key that one search looks at.
 const SCAN: i64 = 256;
 
+/// The entry in `row`. A row with a value of another type than its column's is a damaged one, and
+/// not a fault of the database: who looks for the records of keys must see that it is there.
+fn key_entry(row: &rusqlite::Row<'_>) -> Result<AuditEntry, AuditError> {
+    entry_from_row(row).map_err(|e| match e {
+        AuditError::Database(e) if e.downcast_ref().is_some_and(super::backup::wrong_type) => {
+            let seq = row.get(0).ok().and_then(|seq: i64| seq.try_into().ok());
+            AuditError::Corrupt {
+                seq: seq.unwrap_or_default(),
+                detail: e.to_string(),
+            }
+        }
+        e => e,
+    })
+}
+
 /// The entries of `tenant`'s chain (`None`: the default chain) that name `tool` in the clear
 /// and no chain id, oldest first, above the newest anchor. No key record names a chain id,
 /// which narrows the read by an index in both tables.
@@ -34,7 +49,7 @@ pub(super) fn key_entries(
             .prepare_cached(&format!(
                 "SELECT {ENTRY_COLUMNS} FROM audit WHERE {own} AND {RETAINED} ORDER BY seq"
             ))?
-            .query_map(params![tool], |row| Ok(entry_from_row(row)))?
+            .query_map(params![tool], |row| Ok(key_entry(row)))?
             .map(|r| r?)
             .collect(),
         Some(t) => conn
@@ -43,7 +58,7 @@ pub(super) fn key_entries(
                  AND seq > COALESCE((SELECT MAX(n.through_seq) FROM tenant_audit_anchors n \
                  WHERE n.tenant = ?2), 0) ORDER BY seq"
             ))?
-            .query_map(params![tool, t.as_str()], |row| Ok(entry_from_row(row)))?
+            .query_map(params![tool, t.as_str()], |row| Ok(key_entry(row)))?
             .map(|r| r?)
             .collect(),
     }
@@ -176,5 +191,36 @@ impl Reads for ChainReads<'_, '_> {
             let tx = conn.transaction()?;
             f(&mut AnyTx::new(&tx, chain))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::AuditSink;
+
+    #[test]
+    fn the_record_of_a_key_with_a_damaged_column_is_a_damaged_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.sqlite");
+        let at = time::OffsetDateTime::now_utc();
+        let id = uuid::Uuid::new_v4();
+        let enabled = crate::enable_encryption_record("ops", "file", "keys/kek", id, at).unwrap();
+        let tool = enabled.tool.clone();
+        let log = crate::SqliteAudit::open(&path).unwrap();
+        log.append(enabled).unwrap();
+        drop(log);
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(key_entries(&conn, None, &tool).unwrap().len(), 1);
+        conn.execute("UPDATE audit SET chain_depth = 'x'", [])
+            .unwrap();
+        let read = key_entries(&conn, None, &tool);
+        assert!(
+            matches!(read, Err(AuditError::Corrupt { seq: 1, .. })),
+            "{read:?}"
+        );
+        conn.execute("DROP TABLE audit", []).unwrap();
+        let read = key_entries(&conn, None, &tool);
+        assert!(matches!(read, Err(AuditError::Database(_))), "{read:?}");
     }
 }

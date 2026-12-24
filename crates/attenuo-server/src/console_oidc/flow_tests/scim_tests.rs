@@ -5,8 +5,8 @@
 //! yet, so these servers come from the tests' seam
 //! ([`AppState::from_config_accepting_scim_for_tests`]).
 //!
-//! The provider's calls do not exist yet either: the accounts are written to the store as those
-//! calls will write them.
+//! Here the accounts are written to the store as the provider's calls write them; the calls
+//! themselves are in [`provider_tests`].
 
 use attenuo_audit::{
     AccountBounds, AccountCreate, AccountState, AccountUpdate, ConsoleAccount, GroupChange,
@@ -20,6 +20,7 @@ use crate::console_scim::TokenCheck;
 
 #[cfg(feature = "postgres")]
 mod cluster_tests;
+mod provider_tests;
 
 /// The claim that names the account in these tests: not `sub`, whose own checks would refuse
 /// some of the values before the join claim is read.
@@ -198,6 +199,7 @@ fn create(h: &H, external_id: &str, active: bool) -> ConsoleAccount {
                 user_name: Some(format!("user-of-{}", external_id.len())),
                 active,
                 refused: false,
+                seen_last_change: None,
             },
             &bounds(h),
             now(h),
@@ -222,6 +224,7 @@ fn set_active(h: &H, id: &str, active: &[bool]) {
                 active: active.to_vec(),
                 refused: false,
                 atomic: false,
+                seen_last_change: None,
             },
             &bounds(h),
             now(h),
@@ -253,6 +256,7 @@ fn hold(h: &H, id: &str) {
                 active: vec![false],
                 refused: true,
                 atomic: true,
+                seen_last_change: None,
             },
             &bounds(h),
             now(h),

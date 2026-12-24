@@ -14,7 +14,7 @@ use attenuo_audit::{
 use attenuo_core::{EncryptionInfo, RecordKind, TenantId, ToolCall};
 use serde_json::Value;
 
-use super::opening::{other_keys, reopened, Foreign, TakesSealing};
+use super::opening::{began, other_keys, reopened, Begins, Foreign, TakesSealing};
 use super::record;
 use super::sealed::{acme, encrypted, globex, revocation, Sealed, PLAIN};
 
@@ -253,6 +253,28 @@ pub fn a_prune_over_a_foreign_entry_latches<L>(
             "{t} {foreign:?}: {e}"
         );
     }
+}
+
+/// So does a clear entry after encryption was turned on, with no sealed entry before it.
+pub fn a_prune_after_encryption_began_latches<L>(
+    s: &Sealed<L>,
+    t: &TenantId,
+    begins: Begins,
+    open: impl Fn() -> L,
+) where
+    L: AuditLog + AuditRetention + AuditChainsIn + ChainKeyRecords + TakesSealing + 'static,
+{
+    let clear = began(s, t, begins, open());
+    let through = s.checkpoint(t).unwrap().seq;
+    let planted = clear.append(t, record(10), PLAIN).unwrap().seq;
+    let signed = s.checkpoints(t);
+    let e = s.prune(t, through).unwrap_err();
+    assert!(
+        matches!(e, AuditError::SignerLatched { seq } if seq == planted),
+        "{t} {begins:?}: {e}"
+    );
+    assert_eq!(s.checkpoints(t), signed, "{t} {begins:?}");
+    assert_eq!(s.entries(t).first().unwrap().seq, 1, "{t} {begins:?}");
 }
 
 /// What comes between the last look of a prune with no lock held and its lock is opened too: a
