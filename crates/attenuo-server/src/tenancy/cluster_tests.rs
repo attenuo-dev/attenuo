@@ -4117,6 +4117,19 @@ async fn a_cluster_with_many_tenants_leads_and_hands_over() {
     assert_eq!((shown, &report["drift_left_out"]), (16, &json!(5)));
     let body = ends(route_of(&b)).await;
     assert_eq!(body["drift"].as_array().unwrap().len(), 21, "{body}");
+    // The gauges take all the names too, those the row leaves out among them.
+    assert_eq!(drift_gauges(&b), ["tenants"]);
+    let key = db.keys().join(name(99)).join(super::keys::SIGNING_FILE);
+    let old = std::fs::read(&key).unwrap();
+    db.write_key(&name(99), &new_key());
+    let report = db.report_of(&b).await;
+    assert_eq!(report["drift_left_out"], json!(6), "{report}");
+    let shown = report["drift"].to_string();
+    assert!(!shown.contains(&name(99)), "{shown}");
+    let mut gauges = drift_gauges(&b);
+    gauges.sort_unstable();
+    assert_eq!(gauges, ["tenant_keys", "tenants"]);
+    std::fs::write(&key, old).unwrap();
     for n in 50..70 {
         db.write_tenant(&name(n), "");
     }
@@ -10427,7 +10440,8 @@ async fn on_a_pending_store_a_report_counts_only_the_record_the_marker_names() {
 
 /// The record that the marker names was made without tenancy, so it has no entries. With a row
 /// that someone added it does not count: the takeover that would finish turning tenancy on is
-/// refused, and goes through once the row is gone.
+/// refused for every set. Once the row is gone it is refused only for those that tenancy brings,
+/// which an operator accepts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn on_a_pending_store_an_added_row_refuses_the_record_the_marker_names() {
     let test = "on_a_pending_store_an_added_row_refuses_the_record_the_marker_names";
@@ -10449,11 +10463,29 @@ async fn on_a_pending_store_an_added_row_refuses_the_record_the_marker_names() {
     assert_eq!(report["in_force_verified"], json!(false), "{report}");
     assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
     assert_eq!(b.ready().await, None);
-    b.refused_to_lead_for("cluster_digest");
+    b.refused_to_lead_for("policies");
     assert!(!b.state().platform_chain().is_enabled());
     sql("DELETE FROM cluster_in_force_entries");
     let report = db.report_of(&b).await;
     assert_eq!(report["in_force_verified"], json!(true), "{report}");
+    let leadership = &b.state().leadership;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let last = loop {
+        assert_eq!(b.ready().await, None);
+        let last = leadership.takeover_failures().pop().unwrap();
+        if !last.contains("policies") || Instant::now() > deadline {
+            break last;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(last.contains("cluster_digest_mismatch"), "{last}");
+    assert!(
+        last.contains("guard") && !last.contains("policies"),
+        "{last}"
+    );
+    let refused = leadership.refused_override().unwrap();
+    leadership.accept_cluster_digests(&refused.value()).unwrap();
+    assert!(b.eventually_serving().await.is_some());
 }
 
 /// Without tenancy no record has entries. A row that someone added makes the newest record not
