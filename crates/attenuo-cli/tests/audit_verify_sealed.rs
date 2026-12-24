@@ -75,6 +75,42 @@ fn a_clear_entry_after_a_sealed_one_fails() {
     assert_eq!((&v["ok"], &v["first_bad_seq"]), (&false.into(), &12.into()));
 }
 
+/// The same after the record that encryption was turned on or the one of a key, before any entry
+/// is sealed: in one file, in the log after a prune, and in a later file.
+#[test]
+fn a_clear_entry_after_encryption_was_turned_on_fails() {
+    for (file, seq) in [
+        ("clear-after-enable.jsonl", 3),
+        ("clear-after-data-key-record.jsonl", 4),
+        ("clear-after-index-key-record.jsonl", 3),
+        ("enabled-pruned-then-clear-after-a-key.jsonl", 4),
+    ] {
+        let out = verify(&[file], &["--json"]);
+        assert_eq!(out.status.code(), Some(2), "{file}: {}", text(&out));
+        let v: Value = serde_json::from_str(&text(&out)).unwrap();
+        assert_eq!(
+            (&v["ok"], &v["first_bad_seq"]),
+            (&false.into(), &seq.into())
+        );
+    }
+    let archive = "enabled-archive.jsonl";
+    for good in [vec!["enabled.jsonl"], vec![archive, "enabled-pruned.jsonl"]] {
+        let out = verify(&good, &[]);
+        assert_eq!(out.status.code(), Some(0), "{good:?}: {}", text(&out));
+    }
+    let out = verify(&[archive, "enabled-pruned-then-clear.jsonl"], &[]);
+    let stdout = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{stdout}");
+    let line = stdout
+        .lines()
+        .find(|l| l.starts_with("files do NOT link: "))
+        .unwrap_or_else(|| panic!("no such line in {stdout}"));
+    assert!(
+        line.ends_with("the later file's entry at seq 3 is in the clear"),
+        "{line}"
+    );
+}
+
 /// A sealed record that is in one file twice fails at the second entry, and the answer says why
 /// in text; the report of `--json` has the seq.
 #[test]

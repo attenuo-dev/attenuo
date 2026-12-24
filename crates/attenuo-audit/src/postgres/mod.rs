@@ -1094,6 +1094,13 @@ pub(crate) fn retryable(e: &AuditError) -> bool {
     })
 }
 
+/// Whether the server's error `e` means that it took the transaction back: an `ERROR` with one of
+/// the codes of [`log::rolled_back`].
+pub(crate) fn rolled_back(e: &crate::error::DatabaseError) -> bool {
+    e.downcast_ref::<ServerError>()
+        .is_some_and(|s| s.severity() == "ERROR" && log::rolled_back(s.code()))
+}
+
 /// `e`, or [`AuditError::Overloaded`] ([`crate::chain_share::CHAIN_BUSY`]) when it is a lock
 /// that was not granted within `lock_timeout` (`55P03`): a busy row, not a fault of the store.
 pub(crate) fn busy_if_lock_timeout(e: AuditError) -> AuditError {

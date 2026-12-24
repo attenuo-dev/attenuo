@@ -626,7 +626,7 @@ fn read_in_time(
         if let Some(h) = hook {
             h(&reading);
         }
-        crate::tenancy::spec::read_checked(t.directory(), &s)
+        crate::tenancy::spec::read_checked(t.directory(), &s).map_err(|e| e.to_string())
     })?
 }
 

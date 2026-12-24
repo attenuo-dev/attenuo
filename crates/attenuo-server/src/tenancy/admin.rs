@@ -262,7 +262,7 @@ pub(crate) async fn reload_tenants(
     // between this check and the swap.
     let guard = state.tenants().guard();
     let scan = tenancy.scan_within(&state, now, guard).await;
-    let scan = scan.map_err(|why| {
+    let crate::tenancy::WithinLimits { scan, late } = scan.map_err(|why| {
         tracing::error!(why = %why, "tenants reload: the tenants directory cannot be read");
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -288,11 +288,20 @@ pub(crate) async fn reload_tenants(
     // A tenant's operator that has the token of a platform credential refuses the tenant,
     // which keeps what it had (ADR-0039 section 4). An operators reload holds this reload's
     // lock from its check to its swap, so the platform's set does not change meanwhile.
-    crate::tenancy::refuse_platform_tokens(&mut scan, &state.admin_credentials.snapshot());
+    // So does one that has a token of the identity provider (ADR-0045).
+    let platform = state.admin_credentials.snapshot();
+    let mut scan = crate::tenancy::compare_tokens(scan, &platform, state.console_scim());
     // A new tenant directory that would leave a default share no place is refused, and is
     // not served; the directories counted before are not changed.
-    crate::tenancy::refuse_unfit_dirs(&mut scan, &old, &tenancy);
+    crate::tenancy::refuse_unfit_dirs(scan.scan_mut(), &old, &tenancy);
     let (mut next, mut changes) = crate::tenancy::merge(&old, scan, now);
+    // Whatever refused a tenant, its policies are built again when that is mended. Only a read
+    // that was late refuses nothing in the files: none was looked at, so what is known stands,
+    // for the bytes it was made from alone.
+    let of_a_late_read = |r: &&crate::tenancy::Refused| late.get(&r.name) == Some(&r.reason);
+    for r in changes.refused.iter().filter(|r| !of_a_late_read(r)) {
+        tenancy.policy_checks.forget(&r.name);
+    }
     // A tenant refused for its retired name keeps nothing it had.
     let dropped = crate::tenancy::names::drop_refused(&mut next, &mut changes, &verdict);
     // Every retired name, with a directory or not: none of them holds a tenant to its last

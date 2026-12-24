@@ -11,7 +11,7 @@ It gives:
 - **attenuo keeps serving when one server stops.** A planned stop (`SIGTERM`, a rolling update, a drained node) hands over in about a second: the new leader serves from then on. But while `[token] dpop` is on (`"optional"` by default), `GET /leaderz` and the Kubernetes leader label follow only after the new leader's DPoP fence, about 20 seconds later, so a load balancer that routes on them sends it no traffic until then. A crash hands over once the lease runs out (`[store] leader_ttl_seconds`, 5 seconds by default), and `/leaderz` follows after the same fence. See [Failover times](#failover-times).
 - **One leader at a time.** Every write checks the leader's epoch in the database, so a server that lost the lead (a pause, a network cut) cannot write after another took over. It stops serving on its own before its lease runs out (the self-fence), and answers `503 not_leader` ([leader fencing](../reference/http-api.md#leader-fencing)).
 - **Nothing is lost between nodes.** Leases, revocations, approvals, run limits, single-use markers and the audit log are in the database. A token issued by one node is renewed or revoked on the next.
-- **The new leader enforces its own files.** At each takeover it reads its keys, policies, operators and agents again (with console sign-in on, the operators reload reads the console's role mappings too, which count as their own set, `console_roles`, with the sign-in settings the node started with), and refuses to lead if they differ from what the last leader enforced, unless you accept the change ([digest check](../reference/http-api.md#leader-fencing)).
+- **The new leader enforces its own files.** At each takeover it reads its keys, policies, operators and agents again (with console sign-in on, the operators reload reads the console's role mappings too, and with `[admin_ui.scim]` the tokens of the identity provider; they count as a set of their own, `console_roles`, with the sign-in settings the node started with), and refuses to lead if they differ from what the last leader enforced, unless you accept the change ([digest check](../reference/http-api.md#leader-fencing)).
 
 It does not give:
 
@@ -27,7 +27,7 @@ It does not give:
 - **Three logins, made by `roles.sql`** (below): `attenuo_migrate` owns the schema and is used only by the store commands (`attenuo store migrate`, `store import`, `store activate-format`, `store enable-tenancy`) and `attenuo tenant import`; `attenuo_runtime_a` and `attenuo_runtime_b` are the servers' logins (two, so a password can be rotated without a stop); a prune login, a member of `attenuo_prune` only, if you prune the log or ship checkpoints.
 - **TLS to the database** with `tls = "verify-full"` and the CA, unless the database is on a Unix socket or on the same host.
 - **Direct connections, or a pooler in session mode.** A pooler in transaction mode (PgBouncer's default) is refused at start.
-- **The same files on every node:** the issuer key, the policies, the operators and the agents, and with console sign-in the same `[admin_ui.oidc]` (its role mappings and the keys listed under [changing console sign-in](#changing-console-sign-in)). Different files stop a standby from taking over.
+- **The same files on every node:** the issuer key, the policies, the operators and the agents, and with console sign-in the same `[admin_ui.oidc]` (its role mappings and the keys listed under [changing console sign-in](#changing-console-sign-in)) and the same `[admin_ui.scim]` and its tokens, when it is on. Different files stop a standby from taking over.
 - **Clocks in step** with the database's, within `[store] max_clock_skew_ms` (2 seconds by default).
 - **A replication mode you can stand behind** (`synchronous`, `storage` or `async_accepted`) and, unless you attest you run without one, an `[audit.sink]` that can be read back, so a database that lost commits is found ([Postgres durability](postgres-durability.md)).
 
@@ -203,10 +203,34 @@ To roll back before step 6: stop the new nodes and start the old version, if the
 
 ## Changing console sign-in
 
-With `[admin_ui.oidc]` on, the cluster's digest set `console_roles` holds the role mappings and these keys: `issuer`, `client_id`, `scopes`, `tenant_claims`, `step_up_acr`, `step_up_max_age_seconds`, `allow_token_login`, `session_idle_minutes`, `session_max_hours`, `allow_unverified_email` (only when `true`), and `[admin_ui] allow_write`. Not `redirect_uri` or the client secret, which each node may have its own of.
+With `[admin_ui.oidc]` on, the cluster's digest set `console_roles` holds the role mappings and these keys: `issuer`, `client_id`, `scopes`, `tenant_claims`, `step_up_acr`, `step_up_max_age_seconds`, `allow_token_login`, `session_idle_minutes`, `session_max_hours`, `allow_unverified_email` (only when `true`), and `[admin_ui] allow_write`. Not `redirect_uri` or the client secret, which each node may have its own of. With [`[admin_ui.scim]`](../reference/config.md#adminuiscim) on, the set also holds `name`, `join_claim`, `unknown_accounts`, `max_accounts`, `max_groups` and `max_members` of that section, and each `[[admin_ui.scim.tokens]]` entry with its `token_sha256` and `expires_at`. Not `listen`, `tls_proxy`, `requests_per_minute` or `[admin_ui.scim.tls]`, which each node may have its own of.
 
 - **Role mappings.** Edit `[[admin_ui.oidc.roles]]` on every node, then run the operators reload on the leader. It records the new mappings in force. A standby whose file still has the old ones does not take over.
-- **The other keys, and turning the section on or off.** These are read only at start, and a reload does not change them. A rolling restart does not work on its own: the first restarted standby has values the leader did not enforce, so its takeover is refused (`cluster_digest_mismatch`, `differing` names `console_roles`). Turning sign-in on adds the set and turning it off removes it, and either one counts as a difference. Put the new file on every node and restart the standbys. Then stop the leader, and start the standby that should lead with `--accept-cluster-digests <value>`, the value being `in_force.accept_value` from its `GET /admin/cluster`, or `accept_value` from the refusal's log line. Until then no node serves. A node keeps the values it started with: `GET /admin/cluster` shows no drift for a file changed after the start, until that node restarts.
+- **The identity provider's token** (`[[admin_ui.scim.tokens]]`). It is reloaded too: see [below](#changing-the-identity-providers-token).
+- **The other keys, and turning `[admin_ui.oidc]` or `[admin_ui.scim]` on or off.** These are read only at start, and a reload does not change them. A rolling restart does not work on its own: the first restarted standby has values the leader did not enforce, so its takeover is refused (`cluster_digest_mismatch`, `differing` names `console_roles`). Turning sign-in on adds the set and turning it off removes it, and either one counts as a difference. So does turning the identity provider's calls on or off. Put the new file on every node and restart the standbys. Then stop the leader, and start the standby that should lead with `--accept-cluster-digests <value>`, the value being `in_force.accept_value` from its `GET /admin/cluster`, or `accept_value` from the refusal's log line. Until then no node serves. With one server on Postgres the check is the same. Stop it and start it with the new file. It refuses to take the lead, and the log line of the refusal has `accept_value`. Stop it again and start it with `--accept-cluster-digests <value>`. Take the flag out of the start command afterwards: it holds for that one change. A node keeps the values it started with: `GET /admin/cluster` shows no drift for a file changed after the start, until that node restarts.
+
+After a failover that lost commits, an account that the identity provider had blocked can be active again. Do the [three steps](console-scim.md#after-a-restore-or-a-failover-that-lost-data) for it.
+
+### Changing the identity provider's token
+
+The section takes two tokens at a time, so the provider can go on calling. No node has to restart.
+
+1. Look at `GET /admin/cluster`. `drift` must be empty for every node in `nodes`. If it is not, put that right first.
+2. [Make a new token](console-scim.md#make-the-token). In the config file of **every** node, the leader too, add an entry with its digest. Leave the old entry in.
+3. Run `attenuo admin operator reload` against the leader at once. The last line must be `console_scim_tokens: changed`.
+4. Wait 10 seconds and look at `GET /admin/cluster` again. `drift` must be empty for every node.
+5. Give the provider the new token. Wait until its own log shows a call that worked after that.
+6. Take the old entry out of the file of every node, reload the leader at once, and look again, as in steps 2 to 4.
+
+What you see on the way:
+
+| When | `GET /admin/cluster` | If the leader stops now |
+| --- | --- | --- |
+| The files are changed, the leader is not reloaded | Each node whose file is changed has `console_roles` in `drift`, the leader too, and logs `this node's files differ from the digests in force`. Its `cluster_digest_drift{set="console_roles"}` is 1. The old tokens are in force | No node with a changed file takes over. Put the old file back on one node. It takes over by itself, and you begin again at step 2 |
+| The leader is reloaded, one file was forgotten | Only that node has `console_roles` in `drift` | The others can take over. That node cannot, until its file is right |
+| The leader is reloaded and all files are changed | `drift` is empty. `in_memory` of a standby still has the old digest of `console_roles`, because a standby reads the tokens again only when it takes the lead. That is as it should be, and nothing compares it | Any node takes over, with the new tokens |
+
+A token that was stolen has to go at once. Then begin with the leader: put the new entry in the place of the old one in its file, and reload. The old token is dead from then on. Then change the files of the other nodes. Until that is done they do not take over, so none of them can bring the old token back.
 
 ## Rotating the database password
 

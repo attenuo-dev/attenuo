@@ -81,6 +81,10 @@ pub(crate) const SERVER_TLS: &str = "[server.tls]";
 /// The name of the console listener's section, as messages give it.
 pub(crate) const ADMIN_UI_TLS: &str = "[admin_ui.tls]";
 
+/// The name of the section of the identity provider's listener ([`crate::scim`]), as messages
+/// give it.
+pub(crate) const ADMIN_UI_SCIM_TLS: &str = "[admin_ui.scim.tls]";
+
 /// The ALPN protocols the listener offers: HTTP/1.1 only.
 pub(crate) const ALPN: &[&[u8]] = &[b"http/1.1"];
 
@@ -201,11 +205,12 @@ impl Material {
     }
 }
 
-/// `[server.tls]` or `[admin_ui.tls]` in force: the settings read at startup, and the
+/// `[server.tls]`, `[admin_ui.tls]` or `[admin_ui.scim.tls]` in force: the settings read at startup, and the
 /// certificate chain and key in force now, which `POST /admin/tls/reload` swaps.
 #[derive(Debug)]
 pub(crate) struct ServerTls {
-    /// The section's name in messages: [`SERVER_TLS`] or [`ADMIN_UI_TLS`].
+    /// The section's name in messages: [`SERVER_TLS`], [`ADMIN_UI_TLS`] or
+    /// [`ADMIN_UI_SCIM_TLS`].
     name: &'static str,
     /// The paths and `client_certificates`, as read at startup; never changed.
     section: ServerTlsSection,
@@ -220,8 +225,8 @@ pub(crate) struct ServerTls {
 }
 
 impl ServerTls {
-    /// Read the files of `tls`, the section `name` ([`SERVER_TLS`] or [`ADMIN_UI_TLS`]), at
-    /// startup, with the checks of the module documentation (the dates are not checked).
+    /// Read the files of `tls`, the section `name` ([`SERVER_TLS`], [`ADMIN_UI_TLS`] or
+    /// [`ADMIN_UI_SCIM_TLS`]), at startup, with the checks of the module documentation (the dates are not checked).
     ///
     /// # Errors
     ///
@@ -256,6 +261,11 @@ impl ServerTls {
             current: crate::in_force::InForce::new(Arc::new(material)),
             reloading: Arc::new(tokio::sync::Mutex::new(())),
         })
+    }
+
+    /// The section's name, as messages give it.
+    pub(crate) fn name(&self) -> &'static str {
+        self.name
     }
 
     /// The settings read at startup.

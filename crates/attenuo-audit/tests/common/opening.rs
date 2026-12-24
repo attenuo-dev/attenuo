@@ -6,12 +6,13 @@ use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
 use attenuo_audit::record_seal::testing::{unavailable, TestRecordSealing};
-use attenuo_audit::record_seal::ChainKeyRecords;
+use attenuo_audit::record_seal::{ChainKeyRecords, RecordSealing};
+use attenuo_audit::sealed_log::header_only_denial;
 use attenuo_audit::{
-    ordinary_tail_limit, AuditChainsIn, AuditEntry, AuditError, AuditLog, Checkpoint, KeyRowsIn,
-    SealingFault, SqliteLeaseStore,
+    enable_encryption_record, ordinary_tail_limit, AuditChainsIn, AuditEntry, AuditError, AuditLog,
+    Checkpoint, KeyRowsIn, SealingFault, SqliteLeaseStore,
 };
-use attenuo_core::TenantId;
+use attenuo_core::{RecordKind, TenantId};
 
 use super::sealed::{encrypted, globex, sealing_of, Sealed, PLAIN};
 use super::{record, t0, wait_for};
@@ -274,6 +275,93 @@ pub fn a_foreign_entry_latches_the_signer<L>(
     s.append_all(t, 20..21);
     latched(s, "under the head");
     latched(&reopened(signed(), &s.sealing), "in the next handle");
+}
+
+/// What says that a chain is sealed before it has a sealed entry.
+#[derive(Debug, Clone, Copy)]
+pub enum Begins {
+    /// The record that encryption was turned on. Only the default chain has it.
+    Enabled,
+    /// The records of the first keys.
+    Keys,
+}
+
+/// Two clear entries, what `begins` names, and a header-only denial: a chain with no sealed entry
+/// that takes no other clear one. It gives the handle that wrote the clear entries.
+pub fn began<L>(s: &Sealed<L>, t: &TenantId, begins: Begins, log: L) -> Sealed<L>
+where
+    L: AuditLog + AuditChainsIn + ChainKeyRecords + 'static,
+{
+    let clear = Sealed {
+        log: Arc::new(log),
+        sealing: s.sealing.clone(),
+    };
+    clear.append(t, record(0), PLAIN).unwrap();
+    clear.append(t, record(1), PLAIN).unwrap();
+    match begins {
+        Begins::Enabled => {
+            let at = record(2).at;
+            let r = enable_encryption_record("ops", "file", "keys/kek", record(2).id, at).unwrap();
+            clear.append(t, r, PLAIN).unwrap();
+        }
+        // Nothing is sealed with them yet.
+        Begins::Keys => drop(s.sealing.tenant(t).unwrap().prepare().unwrap()),
+    }
+    let id = record(3).id;
+    let denied = header_only_denial(RecordKind::Decision, None, Vec::new(), id, t0());
+    clear.append(t, denied, PLAIN).unwrap();
+    clear
+}
+
+/// Before any entry of a chain is sealed, a clear one of another writer after the record that
+/// encryption was turned on, or after those of the first keys, is a break where the chain is
+/// walked, and latches the signer: from the start of the chain, and from a checkpoint before it.
+pub fn a_clear_entry_after_encryption_began_is_found<L>(
+    s: &Sealed<L>,
+    t: &TenantId,
+    begins: Begins,
+    from_checkpoint: bool,
+    open: impl Fn() -> L,
+    signed: impl Fn() -> L,
+) where
+    L: AuditLog + AuditChainsIn + ChainKeyRecords + TakesSealing + 'static,
+{
+    let what = format!("{t} {begins:?} {from_checkpoint}");
+    let clear = began(s, t, begins, open());
+    s.verifies(t);
+    if from_checkpoint {
+        s.checkpoint(t).unwrap();
+    }
+    let held = s.checkpoints(t);
+    let planted = clear.append(t, record(10), PLAIN).unwrap().seq;
+    assert_eq!(s.sealed_entries(t), 0, "{what}");
+    let report = if t.is_default() {
+        s.log.verify_chain().unwrap()
+    } else {
+        s.log.chain_verify(t).unwrap()
+    };
+    assert_eq!(report.first_bad_seq, Some(planted), "{what}: {report:?}");
+    for s in [s, &reopened(signed(), &s.sealing)] {
+        let e = s.checkpoint(t).unwrap_err();
+        assert!(
+            matches!(e, AuditError::SignerLatched { seq } if seq == planted),
+            "{what}: {e}"
+        );
+        assert_eq!(s.checkpoints(t), held, "{what}");
+    }
+}
+
+/// The chains and starts of [`a_clear_entry_after_encryption_began_is_found`].
+pub fn beginnings() -> [(TenantId, Begins, bool); 6] {
+    let [dt, acme] = encrypted();
+    [
+        (dt.clone(), Begins::Enabled, false),
+        (dt.clone(), Begins::Enabled, true),
+        (dt.clone(), Begins::Keys, false),
+        (dt, Begins::Keys, true),
+        (acme.clone(), Begins::Keys, false),
+        (acme, Begins::Keys, true),
+    ]
 }
 
 /// The same keys over another handle of the same store.

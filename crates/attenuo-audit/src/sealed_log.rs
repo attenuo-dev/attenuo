@@ -2,10 +2,14 @@
 //! clear header of an envelope gives as a [`DecisionRecord`], and the rule on clear entries
 //! after a sealed one.
 //!
-//! A chain that holds a sealed entry has no clear entry after it but two kinds, each of one
-//! fixed form:
+//! A chain is sealed from the record that its encryption was turned on
+//! ([`crate::enable_encryption`]), and at the latest from the record of its first key or from its
+//! first sealed entry (`ends_clear_records`). After that it has no clear entry but two kinds, each
+//! of one fixed form:
 //!
-//! 1. a **key record** ([`key_record`]): a data key or an index key taken into use;
+//! 1. a **key record** ([`key_record`]): a data key or an index key taken into use, which vouches
+//!    for that key; or that the tenant's keys could not be used, or can again
+//!    ([`KEY_STATE_TOOLS`]), which vouches for none;
 //! 2. a **header-only record**: a denial while the tenant's key is unavailable
 //!    ([`header_only_denial`]), or an operator's lease revocation at such a time
 //!    ([`header_only_revocation`]). It holds the id, the time, the kind, the decision, a fixed
@@ -23,10 +27,12 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::enable_encryption::is_enable_record;
 use crate::key_rows::{
     valid_commitment, valid_kek_backend, valid_kek_ref, valid_key_id, valid_node_id,
 };
 use crate::log::AuditEntry;
+use crate::record_seal::is_key_record;
 use crate::seal::{RecordHeader, SealError, MAX_ROW_KEY_INT};
 
 /// The tool of the record of a data key taken into use.
@@ -37,6 +43,19 @@ pub const INDEX_KEY_CREATED_TOOL: &str = "encryption.index_key_created";
 /// gets its form with the code that writes it, and until then a clear record of that tool after
 /// a sealed entry is a break like any other.
 pub const KEY_RECORD_TOOLS: [&str; 2] = [DEK_CREATED_TOOL, INDEX_KEY_CREATED_TOOL];
+
+/// The tool of the record that the key service could not be used and the keys were dropped.
+pub const KEY_UNREACHABLE_TOOL: &str = "encryption.key_unreachable";
+/// The tool of the record that the key service refused the tenant's keys.
+pub const KEY_WITHDRAWN_TOOL: &str = "encryption.key_withdrawn";
+/// The tool of the record that the keys can be used again.
+pub const KEY_RESTORED_TOOL: &str = "encryption.key_restored";
+/// The tools of the records about an outage of a tenant's keys. They have the form of a key
+/// record, so they can be written while the keys are out, and name in `encryption` a key that the
+/// chain vouches for already, by its own record. They vouch for none: whoever reads commitments,
+/// or looks for the record of a key, looks at [`KEY_RECORD_TOOLS`] only.
+pub const KEY_STATE_TOOLS: [&str; 3] =
+    [KEY_UNREACHABLE_TOOL, KEY_WITHDRAWN_TOOL, KEY_RESTORED_TOOL];
 
 /// The reason of a denial recorded while the tenant's key is unavailable.
 pub const KEY_UNAVAILABLE_REASON: &str = "encryption_key_unavailable";
@@ -134,7 +153,9 @@ pub fn header_record(header: &RecordHeader) -> Result<DecisionRecord, SealError>
 }
 
 /// The record of a key taken into use: an allowed admin record of the server, `tool` one of
-/// [`KEY_RECORD_TOOLS`], made by `subject` (`urn:attenuo:admin`, or that, `:` and a name).
+/// [`KEY_RECORD_TOOLS`], made by `subject` (`urn:attenuo:admin`, or that, `:` and a name). With
+/// one of [`KEY_STATE_TOOLS`], the record about an outage; `info` is then that of the newest data
+/// key the chain vouches for.
 /// `at` is when the record is written; `info` says when the key went into use. The store sets its
 /// tenant.
 pub fn key_record(
@@ -144,13 +165,28 @@ pub fn key_record(
     id: Uuid,
     at: OffsetDateTime,
 ) -> DecisionRecord {
+    let arguments_digest = sha256_json(&info);
+    DecisionRecord {
+        encryption: Some(info),
+        ..admin_record(tool, subject, arguments_digest, id, at)
+    }
+}
+
+/// An allowed admin record of the server in the default chain: `tool` with arguments of the
+/// digest `arguments_digest`, by `subject`.
+pub(crate) fn admin_record(
+    tool: &str,
+    subject: &str,
+    arguments_digest: String,
+    id: Uuid,
+    at: OffsetDateTime,
+) -> DecisionRecord {
     DecisionRecord {
         originating_subject: subject.to_owned(),
         chain_digest: sha256_json(&Value::Null),
         server: SERVER.to_owned(),
         tool: tool.to_owned(),
-        arguments_digest: sha256_json(&info),
-        encryption: Some(info),
+        arguments_digest,
         ..empty_record(id, at, RecordKind::Admin, Decision::Allow, ADMIN_ACTION)
     }
 }
@@ -249,7 +285,8 @@ fn is_key_info(i: &EncryptionInfo) -> bool {
 pub fn clear_after_sealed(r: &DecisionRecord) -> bool {
     let want = match (&r.encryption, r.kind, &r.decision) {
         (Some(info), ..) => {
-            if !KEY_RECORD_TOOLS.contains(&r.tool.as_str())
+            let tool = r.tool.as_str();
+            if !(KEY_RECORD_TOOLS.contains(&tool) || KEY_STATE_TOOLS.contains(&tool))
                 || !is_key_info(info)
                 || !is_admin_subject(&r.originating_subject)
             {
@@ -274,8 +311,18 @@ pub fn clear_after_sealed(r: &DecisionRecord) -> bool {
     }
 }
 
-/// The rule on clear entries after a sealed one, as a walk applies it, entry by entry. Kept
-/// across the pages of one walk and across the files of one log.
+/// Whether nothing clear may follow `e` but what [`clear_after_sealed`] allows: `e` is sealed, or
+/// is a clear record that a chain has only since its encryption was turned on. Those are the
+/// record of that step ([`crate::enable_encryption`]), and the record of a key taken into use
+/// ([`KEY_RECORD_TOOLS`]), which is the first such record of a chain that lost the other to a
+/// prune, and of a tenant's chain, which has none.
+pub(crate) fn ends_clear_records(e: &AuditEntry) -> bool {
+    e.is_sealed() || is_enable_record(&e.record) || is_key_record(&e.record)
+}
+
+/// The rule on clear entries in a sealed chain, as a walk applies it, entry by entry: whether one
+/// that [`ends_clear_records`] was passed. Kept across the pages of one walk and across the files
+/// of one log.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct AfterSealed(bool);
 
@@ -285,13 +332,13 @@ impl AfterSealed {
         !self.0 || e.is_sealed() || clear_after_sealed(&e.record)
     }
 
-    /// A sealed entry was seen before the walk.
+    /// The chain is sealed before the walk begins.
     pub(crate) fn seen(&mut self) {
         self.0 = true;
     }
 
     /// `e` was walked.
     pub(crate) fn passed(&mut self, e: &AuditEntry) {
-        self.0 |= e.is_sealed();
+        self.0 |= ends_clear_records(e);
     }
 }

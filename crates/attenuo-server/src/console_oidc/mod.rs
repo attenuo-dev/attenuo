@@ -97,8 +97,8 @@
 //!
 //! # The accounts of the provider (`[admin_ui.scim]`, ADR-0045)
 //!
-//! Refused at start in this release. With it, the ID token of a sign-in and of a step-up must
-//! name an account in `join_claim` (`ConsoleOidc::account_of`): a token that names none is
+//! With this section, the ID token of a sign-in and of a step-up must name an account in
+//! `join_claim` (`ConsoleOidc::account_of`): a token that names none is
 //! refused, whatever `unknown_accounts` says, because its session could never be ended by the
 //! provider. The store checks the account in the transaction that makes the session or raises
 //! it ([`Sessions`]): an account that is switched off gets none, one the provider never sent
@@ -258,6 +258,8 @@ pub const STEP_UP_EXEMPT: &[(&str, &str, &str)] = &[
     ),
     ("GET", "/admin/cluster", "a read"),
     ("GET", "/admin/tenants", "a read"),
+    ("GET", "/admin/console/accounts", "a read"),
+    ("GET", "/admin/console/groups", "a read"),
     (
         "GET",
         "/admin/audit/prune/plan",
@@ -304,7 +306,7 @@ pub struct ConsoleOidc {
     /// digest ([`Self::digest_settings`]).
     allow_write: bool,
     /// `[admin_ui.scim]`, when it is set: every sign-in and step-up is checked against the
-    /// accounts the provider sent. `None` in this release, whose start refuses the section.
+    /// accounts the provider sent.
     scim: Option<ConsoleScim>,
 }
 

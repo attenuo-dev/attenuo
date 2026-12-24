@@ -41,6 +41,9 @@ pub struct EntryFilter {
     pub tool: Option<String>,
     /// The record's `chain_id`.
     pub chain_id: Option<String>,
+    /// The record's `arguments_digest`. A sealed entry shows none, so this finds only entries in
+    /// the clear (ADR-0040 section 2).
+    pub arguments_digest: Option<String>,
     /// The record's `at` is at or after this instant.
     pub since: Option<OffsetDateTime>,
     /// The record's `at` is strictly before this instant, so `since` and `until` describe a
@@ -80,6 +83,10 @@ impl EntryFilter {
                 .chain_id
                 .as_ref()
                 .is_none_or(|c| record.chain_id.as_ref() == Some(c))
+            && self
+                .arguments_digest
+                .as_ref()
+                .is_none_or(|d| *d == record.arguments_digest)
             && self.since.is_none_or(|t| record.at >= t)
             && self.until.is_none_or(|t| record.at < t)
     }

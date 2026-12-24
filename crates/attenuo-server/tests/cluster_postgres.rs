@@ -22,6 +22,7 @@ use attenuo_server::cluster::{ClusterCounters, Role, LEADER_ONLY_ROUTES};
 use attenuo_server::console_oidc::{CSRF_HEADER, LOGIN_COOKIE, SESSION_COOKIE, STEP_UP_PATH};
 use attenuo_server::operators::token_sha256_hex;
 use attenuo_server::{AppState, Config};
+use common::console_idp::{cookie_set, Provider};
 use reqwest::StatusCode;
 use serde_json::{json, Value};
 
@@ -3432,74 +3433,6 @@ fn console_section_with(db: &Db, roles: &[(&str, &str)], more: &str) -> String {
     t
 }
 
-/// A provider on loopback for one operator, `carol` of the group `ops`: discovery, its JWKS and
-/// a token endpoint, whose ID token has the nonce the test read from the sign-in it started.
-struct Provider {
-    served: Spawned,
-    nonce: Arc<std::sync::Mutex<String>>,
-}
-
-impl Provider {
-    async fn start() -> Self {
-        use axum::routing::{get, post};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let issuer = format!("http://{}", listener.local_addr().unwrap());
-        let key = Arc::new(common::second_issuer::SecondIssuer::new());
-        let nonce = Arc::new(std::sync::Mutex::new(String::new()));
-        let discovery = json!({
-            "issuer": issuer,
-            "authorization_endpoint": format!("{issuer}/authorize"),
-            "token_endpoint": format!("{issuer}/token"),
-            "jwks_uri": format!("{issuer}/jwks"),
-        });
-        let jwks = json!({ "keys": [key.jwk()] });
-        let token = {
-            let nonce = nonce.clone();
-            move || {
-                let now = time::OffsetDateTime::now_utc().unix_timestamp();
-                let id_token = key.sign(
-                    None,
-                    &json!({
-                        "iss": issuer, "aud": "console", "sub": "carol-0001",
-                        "iat": now, "exp": now + 300, "auth_time": now,
-                        "nonce": *nonce.lock().unwrap(), "groups": ["ops"],
-                    }),
-                );
-                let answer = json!({
-                    "access_token": "opaque", "token_type": "Bearer", "id_token": id_token,
-                });
-                async move { axum::Json(answer) }
-            }
-        };
-        let app = axum::Router::new()
-            .route(
-                "/.well-known/openid-configuration",
-                get(move || async move { axum::Json(discovery) }),
-            )
-            .route("/jwks", get(move || async move { axum::Json(jwks) }))
-            .route("/token", post(token));
-        Self {
-            served: attenuo_proxy::testing::spawn_router_on(listener, app)
-                .await
-                .unwrap(),
-            nonce,
-        }
-    }
-}
-
-/// The value a `Set-Cookie` of `answer` gives the cookie `name`.
-fn cookie_set(answer: &reqwest::Response, name: &str) -> String {
-    answer
-        .headers()
-        .get_all("set-cookie")
-        .iter()
-        .find_map(|c| {
-            let (k, rest) = c.to_str().unwrap().split_once('=')?;
-            (k == name).then(|| rest.split(';').next().unwrap().to_owned())
-        })
-        .unwrap_or_else(|| panic!("no cookie {name}"))
-}
-
 /// Console sign-in on the leader of a cluster: the sign-in, the session it makes, the use of
 /// the session, a step-up, the logout and the maintenance pass each reach the store and the
 /// audit log inside the scope they were admitted in, which the fence asks for.
@@ -3626,6 +3559,113 @@ async fn a_leader_signs_an_operator_in_to_the_console() {
         assert_eq!(of(tool), 1, "{tool}: {records:?}");
     }
     drop(state);
+}
+
+/// A node with every listener that `attenuo-server` opens: the console and the identity
+/// provider's, each at an address of its own.
+struct Served {
+    node: Node,
+    console: String,
+    scim: common::console_idp::Scim,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    run: Option<tokio::task::JoinHandle<()>>,
+}
+
+const SCIM_TOKEN: &str = "cluster-provider-credential";
+
+impl Served {
+    async fn start(db: &Db, name: &str) -> Self {
+        let node = db.node(name).await;
+        let mut cfg = Config::load(&db.path("attenuo.toml")).unwrap();
+        let (console, scim) = (common::free_port(), common::free_port());
+        cfg.admin_ui.listen = console;
+        cfg.admin_ui.scim.as_mut().unwrap().listen = scim;
+        let state = node.state.clone().unwrap();
+        let app = attenuo_server::router(state.clone(), cfg.upstreams.clone(), &cfg);
+        let main = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let run = tokio::spawn(async move {
+            let stopped = async move {
+                let _ = stopped.await;
+            };
+            attenuo_server::run(&cfg, state, app, main, stopped)
+                .await
+                .unwrap();
+        });
+        let served = Self {
+            node,
+            console: format!("http://{console}"),
+            scim: common::console_idp::Scim {
+                at: format!("http://{scim}"),
+                token: SCIM_TOKEN.to_owned(),
+            },
+            stop: Some(stop),
+            run: Some(run),
+        };
+        for addr in [console, scim] {
+            let begun = Instant::now();
+            while tokio::net::TcpStream::connect(addr).await.is_err() {
+                assert!(begun.elapsed() < Duration::from_secs(10), "it listens");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        served
+    }
+
+    /// Stop the node, as a shutdown does.
+    async fn stop(mut self) {
+        let _ = self.stop.take().unwrap().send(());
+        self.run.take().unwrap().await.unwrap();
+    }
+}
+
+/// `[admin_ui.scim]` on two nodes (ADR-0045): the provider's accounts and groups are in the
+/// database, so a session that one node made ends on the other when the person leaves a group
+/// there. A node that does not lead answers the provider with a 503.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_person_who_leaves_a_group_is_signed_out_on_the_next_leader() {
+    use common::console_idp::{whoami, CAROL};
+    let test = "a_person_who_leaves_a_group_is_signed_out_on_the_next_leader";
+    let Some(db) = Db::new(test).await else {
+        return;
+    };
+    let provider = Provider::start().await;
+    let section = console_section(&db, &[("ops", "admin")]).replace(
+        "issuer = \"http://127.0.0.1:9\"",
+        &format!("issuer = \"{}\"", provider.served.url("")),
+    );
+    let scim = format!(
+        "[admin_ui.scim]\nlisten = \"127.0.0.1:0\"\nname = \"test-idp\"\njoin_claim = \"sub\"\n\
+         unknown_accounts = \"refuse\"\n\n\
+         [[admin_ui.scim.tokens]]\ntoken_sha256 = \"{}\"\n",
+        token_sha256_hex(SCIM_TOKEN)
+    );
+    db.write_config(&Files {
+        extra: &format!("{section}{scim}"),
+        ..Files::default()
+    });
+    let a = Served::start(&db, "a").await;
+    assert!(eventually_serving(&a.node).await.is_some());
+    let b = Served::start(&db, "b").await;
+
+    let person = a.scim.person(CAROL).await;
+    let group = a.scim.group("ops", &person).await;
+    let session = provider.sign_in(&a.console).await.unwrap();
+    let admin = (StatusCode::OK, Value::from("admin"));
+    assert_eq!(whoami(&a.console, &session).await, admin);
+    assert_eq!(b.scim.take_out(&group, &person).await, 503);
+    assert_eq!(whoami(&a.console, &session).await, admin);
+
+    a.stop().await;
+    db.run_out();
+    assert!(eventually_serving(&b.node).await.is_some());
+    assert_eq!(whoami(&b.console, &session).await, admin);
+    assert_eq!(b.scim.take_out(&group, &person).await, 204);
+    let (status, _) = whoami(&b.console, &session).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let session = provider.sign_in(&b.console).await.unwrap();
+    assert_eq!(whoami(&b.console, &session).await, admin);
+    b.stop().await;
 }
 
 /// The sets whose drift gauge of `node` is 1, counted.

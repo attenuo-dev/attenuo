@@ -532,6 +532,9 @@ pub struct Metrics {
     cluster: std::sync::OnceLock<Arc<crate::cluster::ClusterCounters>>,
     /// The tenants' egress counters, once [`Metrics::watch_egress`] set them (tenancy on).
     egress: std::sync::OnceLock<Arc<crate::tenancy::egress::EgressCounters>>,
+    /// The series of the identity provider's listener, once [`Metrics::watch_scim`] set them
+    /// (`[admin_ui.scim]` on).
+    scim: std::sync::OnceLock<Arc<crate::scim::metrics::ScimMetrics>>,
     /// The store's tenancy state as this node last read it, once
     /// [`Metrics::watch_tenancy_store_state`] set it (tenancy on).
     tenancy_store_state: std::sync::OnceLock<Arc<crate::tenancy::platform::StoreStateSeen>>,
@@ -589,16 +592,22 @@ pub const UNDO_KINDS: [&str; 4] = [
     "lease_renew",
 ];
 
-/// The tools of `admin_actions_unaudited_total`: the operator actions that stand without
-/// their audit record when it cannot be written ([`attenuo_audit::SLACK_TOOLS`] and a budget
-/// refund), and [`UNAUDITED_FOR_A_KEY`].
-pub const UNAUDITED_TOOLS: [&str; 8] = [
+/// The tools of `admin_actions_unaudited_total`: the actions that stand without
+/// their audit record when it cannot be written ([`attenuo_audit::SLACK_TOOLS`] without the
+/// promotion, a budget refund, and a new group of console accounts), and
+/// [`UNAUDITED_FOR_A_KEY`].
+pub const UNAUDITED_TOOLS: [&str; 13] = [
     attenuo_audit::SLACK_TOOLS[0],
     attenuo_audit::SLACK_TOOLS[1],
     attenuo_audit::SLACK_TOOLS[2],
     attenuo_audit::SLACK_TOOLS[3],
     attenuo_audit::SLACK_TOOLS[4],
     "admin.budget.refund",
+    attenuo_audit::ACCOUNT_DEACTIVATE_TOOL,
+    attenuo_audit::ACCOUNT_DELETE_TOOL,
+    crate::scim::group_calls::CREATE_TOOL,
+    attenuo_audit::GROUP_CHANGE_TOOL,
+    attenuo_audit::GROUP_DELETE_TOOL,
     UNAUDITED_FOR_A_KEY[0],
     UNAUDITED_FOR_A_KEY[1],
 ];
@@ -703,6 +712,7 @@ impl Default for Metrics {
             cluster: std::sync::OnceLock::new(),
             tenancy_digest_sets: std::sync::atomic::AtomicBool::new(false),
             egress: std::sync::OnceLock::new(),
+            scim: std::sync::OnceLock::new(),
             tenancy_store_state: std::sync::OnceLock::new(),
             client_certificate_crl_unchecked: Default::default(),
             spiffe_bundle_fetches: Default::default(),
@@ -1249,7 +1259,7 @@ impl Metrics {
         }
     }
 
-    /// Count one operator action (a lease revocation or keys reload,
+    /// Count one action (a lease revocation, a keys reload, a console account that was blocked,
     /// [`attenuo_audit::SLACK_TOOLS`]) that took effect without its audit record. Another tool
     /// is not counted.
     pub fn admin_action_unaudited(&self, tool: &str) {
@@ -1354,6 +1364,12 @@ impl Metrics {
     /// when tenancy is on; without it the series is not written.
     pub fn watch_egress(&self, counters: Arc<crate::tenancy::egress::EgressCounters>) {
         let _ = self.egress.set(counters);
+    }
+
+    /// Write the series of the identity provider's listener from now on. Set once, when the
+    /// server's state is made; without it they are not written.
+    pub(crate) fn watch_scim(&self, counters: Arc<crate::scim::metrics::ScimMetrics>) {
+        let _ = self.scim.set(counters);
     }
 
     /// Show the store's tenancy state (`tenancy_store_state`): set once, when tenancy is on;
@@ -2324,6 +2340,9 @@ impl Metrics {
             );
         }
         self.render_tenants(&mut out);
+        if let Some(scim) = self.scim.get() {
+            scim.render_into(&mut out);
+        }
         self.render_tls(&mut out);
         self.render_cluster(&mut out);
         self.authorize.render(
@@ -2711,9 +2730,10 @@ impl Metrics {
         header_lines(
             out,
             "tls_handshake_failures_total",
-            "Failed TLS handshakes of the main listener ([server.tls]) and of the console \
-             listener ([admin_ui.tls]), by reason (bad_client_certificate, protocol, \
-             peer_alert, timeout, other). Always 0 without either section.",
+            "Failed TLS handshakes of the main listener ([server.tls]), of the console \
+             listener ([admin_ui.tls]) and of the identity provider's ([admin_ui.scim.tls]), by \
+             reason (bad_client_certificate, protocol, peer_alert, timeout, other). Always 0 \
+             without these sections.",
             "counter",
         );
         for reason in HandshakeFailure::ALL {
@@ -2734,11 +2754,14 @@ impl Metrics {
         header_lines(
             out,
             "admin_actions_unaudited_total",
-            "Operator actions that took effect without an audit record, by tool \
-             (admin.lease.revoke, admin.keys.reload, admin.operators.reload, \
-             admin.agents.reload, admin.keys.withdraw, admin.budget.refund): the audit log \
-             failed, or it was at its bound of unsigned entries while the external signer could \
-             not sign and the checkpoint slack was used up. The record each would have had is in the error log.",
+            "Actions of an operator or of the console's identity provider that took effect \
+             without an audit record, by tool (admin.lease.revoke, admin.keys.reload, \
+             admin.operators.reload, admin.agents.reload, admin.keys.withdraw, \
+             admin.console.accounts.deactivate, admin.console.accounts.delete, \
+             admin.console.groups.create, admin.console.groups.change, \
+             admin.console.groups.delete, admin.budget.refund): the audit log failed, or it was \
+             at its bound of unsigned entries while the external signer could not sign and the \
+             checkpoint slack was used up. The record each would have had is in the error log.",
             "counter",
         );
         for (tool, c) in UNAUDITED_TOOLS.iter().zip(&self.admin_actions_unaudited) {
@@ -3110,7 +3133,7 @@ pub(crate) struct TenantShares {
     pub(crate) sessions: Option<Arc<attenuo_proxy::SessionPool>>,
 }
 
-fn header_lines(out: &mut String, name: &str, help: &str, kind: &str) {
+pub(crate) fn header_lines(out: &mut String, name: &str, help: &str, kind: &str) {
     let _ = writeln!(out, "# HELP {PREFIX}_{name} {help}");
     let _ = writeln!(out, "# TYPE {PREFIX}_{name} {kind}");
 }

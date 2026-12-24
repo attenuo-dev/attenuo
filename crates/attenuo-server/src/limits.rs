@@ -417,6 +417,16 @@ impl std::fmt::Debug for Limits {
 }
 
 impl Limits {
+    /// `[limits] request_body_timeout_seconds`.
+    pub(crate) fn body_timeout(&self) -> Duration {
+        self.body_timeout
+    }
+
+    /// `[limits] request_timeout_seconds`.
+    pub(crate) fn request_timeout(&self) -> Duration {
+        self.request_timeout
+    }
+
     /// The limits of a checked section ([`LimitsSection::check`]).
     pub(crate) fn new(section: &LimitsSection, metrics: Arc<Metrics>) -> Self {
         let max_keys = to_usize(section.rate_limit_max_keys);
@@ -1081,7 +1091,7 @@ fn admin_refusal(retry: u64) -> ApiError {
 }
 
 /// Whole seconds to wait, rounded up, at least 1.
-fn retry_seconds(d: Duration) -> u64 {
+pub(crate) fn retry_seconds(d: Duration) -> u64 {
     let secs = d.as_secs() + u64::from(d.subsec_nanos() > 0);
     secs.max(1)
 }
@@ -1413,16 +1423,13 @@ pub(crate) async fn deadlines(
     next: Next,
 ) -> Response {
     let bounded = !is_mcp_route(&req) && !is_admin_route(&req);
-    let (parts, body) = req.into_parts();
+    let (mut parts, body) = req.into_parts();
     let body = if body.is_end_stream() {
         body
     } else {
-        Body::new(Deadlined {
-            inner: body,
-            timer: Box::pin(tokio::time::sleep(limits.body_timeout)),
-            metrics: limits.metrics.clone(),
-            fired: false,
-        })
+        let body = Deadlined::new(body, limits.body_timeout, limits.metrics.clone());
+        parts.extensions.insert(body.deadline.clone());
+        Body::new(body)
     };
     let req = Request::from_parts(parts, body);
     if !bounded {
@@ -1481,12 +1488,50 @@ pub(crate) fn is_body_timeout(err: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
-/// A request body that fails with [`BodyTimedOut`] once its timer has fired.
+/// Until when the body of a request must have arrived. It is among the extensions of the request, for
+/// a handler that makes the body wait: that time is not the body's.
+#[derive(Clone)]
+pub(crate) struct BodyDeadline(Arc<Mutex<tokio::time::Instant>>);
+
+impl BodyDeadline {
+    fn now(&self) -> tokio::time::Instant {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The body has all of `time` again from now on. The request timeout still bounds the whole.
+    pub(crate) fn begin_again(&self, time: Duration) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            tokio::time::Instant::now() + time;
+    }
+}
+
+/// A request body that fails with [`BodyTimedOut`] once its deadline is over.
 struct Deadlined {
     inner: Body,
+    /// It is set again when it fires before the deadline, which can have moved.
     timer: Pin<Box<tokio::time::Sleep>>,
+    deadline: BodyDeadline,
     metrics: Arc<Metrics>,
     fired: bool,
+}
+
+impl Deadlined {
+    fn new(inner: Body, time: Duration, metrics: Arc<Metrics>) -> Self {
+        let deadline = tokio::time::Instant::now() + time;
+        Self {
+            inner,
+            timer: Box::pin(tokio::time::sleep_until(deadline)),
+            deadline: BodyDeadline(Arc::new(Mutex::new(deadline))),
+            metrics,
+            fired: false,
+        }
+    }
 }
 
 impl http_body::Body for Deadlined {
@@ -1497,12 +1542,17 @@ impl http_body::Body for Deadlined {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
-        if self.fired || self.timer.as_mut().poll(cx).is_ready() {
-            if !self.fired {
+        while !self.fired && self.timer.as_mut().poll(cx).is_ready() {
+            let deadline = self.deadline.now();
+            if deadline > self.timer.deadline() {
+                self.timer.as_mut().reset(deadline);
+            } else {
                 self.fired = true;
                 self.metrics.request_timed_out(TimeoutKind::Body);
                 tracing::debug!("request body not read in time");
             }
+        }
+        if self.fired {
             return Poll::Ready(Some(Err(axum::Error::new(BodyTimedOut))));
         }
         Pin::new(&mut self.inner).poll_frame(cx)
@@ -2871,12 +2921,8 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1);
         tx.send(Ok(Bytes::from_static(b"{"))).await.unwrap();
         let slow = Body::from_stream(tokio_stream_from(rx));
-        let body = Body::new(Deadlined {
-            inner: slow,
-            timer: Box::pin(tokio::time::sleep(Duration::from_millis(50))),
-            metrics: metrics.clone(),
-            fired: false,
-        });
+        let time = Duration::from_millis(50);
+        let body = Body::new(Deadlined::new(slow, time, metrics.clone()));
         let req = Request::builder().body(body).unwrap();
         let err = Bytes::from_request(req, &()).await.unwrap_err();
         assert!(is_body_timeout(&err));

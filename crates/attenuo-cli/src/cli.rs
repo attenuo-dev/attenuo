@@ -662,19 +662,20 @@ pub(crate) enum AdminCmd {
     /// The server's token signing key and the retired keys that still verify (`[issuer]`).
     #[command(subcommand)]
     Key(AdminKeyCmd),
-    /// The TLS certificates of the main listener (`[server.tls]`) and of the console
-    /// (`[admin_ui.tls]`).
+    /// The TLS certificates of the main listener (`[server.tls]`), of the console
+    /// (`[admin_ui.tls]`) and of the identity provider's listener (`[admin_ui.scim.tls]`).
     #[command(subcommand)]
     Tls(AdminTlsCmd),
 }
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum AdminTlsCmd {
-    /// Ask the server to re-read the certificate and key files of `[server.tls]` and of
-    /// `[admin_ui.tls]` (the paths it was started with) and use them for new connections
+    /// Ask the server to re-read the certificate and key files of `[server.tls]`, of
+    /// `[admin_ui.tls]` and of `[admin_ui.scim.tls]` (the paths it was started with) and use them for new connections
     /// without a restart (`POST /admin/tls/reload`, role `admin`). Open connections keep the
     /// old certificate. Prints the SHA-256 of each certificate before and after, and its
-    /// validity dates (the console's lines start with `console`). On a refusal (a file that
+    /// validity dates (the console's lines start with `console`, those of
+    /// the identity provider's listener with `scim`). On a refusal (a file that
     /// cannot be read or used, a key that does not match, a certificate that has expired or is
     /// not valid yet) no certificate in force changes.
     Reload,
@@ -1826,6 +1827,10 @@ pub(crate) struct AuditFilter {
     /// The delegation chain (`chain_id`: the lease id of its first hop).
     #[arg(long, value_parser = NonEmptyStringValueParser::new())]
     pub chain_id: Option<String>,
+    /// The digest of the call's arguments (the record's `arguments_digest`), such as the
+    /// `records_digest` that `GET /admin/console/accounts` shows for an account.
+    #[arg(long, value_name = "HEX", value_parser = NonEmptyStringValueParser::new())]
+    pub arguments_digest: Option<String>,
     /// Records at or after this RFC 3339 time.
     #[arg(long, value_parser = parse_rfc3339)]
     pub since: Option<String>,
@@ -1858,6 +1863,7 @@ impl AuditFilter {
             ("server", &self.upstream),
             ("tool", &self.tool),
             ("chain_id", &self.chain_id),
+            ("arguments_digest", &self.arguments_digest),
             ("since", &self.since),
             ("until", &self.until),
         ];
@@ -2982,6 +2988,8 @@ mod tests {
             "read_file",
             "--chain-id",
             "c&x",
+            "--arguments-digest",
+            "ab12",
             "--since",
             "2026-10-23T09:00:00Z",
             "--until",
@@ -2993,8 +3001,8 @@ mod tests {
             f.query(),
             "&kind=decision%2Cexchange%2Cadmin&decision=deny&reason=policy_deny\
              &subject=alice%40example.com&agent=coder&lease=L%201&server=github\
-             &tool=read_file&chain_id=c%26x&since=2026-10-23T09%3A00%3A00Z\
-             &until=2026-10-23T10%3A00%3A00%2B02%3A00"
+             &tool=read_file&chain_id=c%26x&arguments_digest=ab12\
+             &since=2026-10-23T09%3A00%3A00Z&until=2026-10-23T10%3A00%3A00%2B02%3A00"
         );
     }
 

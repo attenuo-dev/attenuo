@@ -22,8 +22,8 @@ use tokio_postgres::Row;
 use super::{get, limit, PostgresLeaseStore, Tx};
 use crate::console::ConsoleLimits;
 use crate::console_accounts::{
-    impl_console_account_store, name_key, AccountRows, AccountState, By, ConsoleAccount,
-    ConsoleGroup, Text, Whom,
+    impl_console_account_store, name_key, AccountCounts, AccountRows, AccountState, By,
+    ConsoleAccount, ConsoleGroup, Text, Whom, ACCOUNTS_BUSY,
 };
 use crate::error::AuditError;
 
@@ -98,6 +98,17 @@ pub(super) fn lock_accounts(tx: &mut Tx<'_>) -> Result<(), AuditError> {
     tx.lock_keys([("console_sessions", Vec::new())])
 }
 
+/// Plan every statement of this transaction for the values it is called with.
+///
+/// A connection keeps its prepared statements, and after a few calls Postgres may keep one plan
+/// for all values. For `= ANY` on a list that plan compares every row with every item, while a
+/// plan for the list at hand looks each row up in a hash table. The lists of a group can be as
+/// long as the table of the accounts, so the kept plan can take seconds where the other takes
+/// milliseconds.
+fn plan_for_the_values(tx: &mut Tx<'_>) -> Result<(), AuditError> {
+    tx.batch("SET LOCAL plan_cache_mode = force_custom_plan")
+}
+
 /// [`AccountRows`] on one transaction.
 pub(super) struct PgRows<'a, 't>(pub(super) &'a mut Tx<'t>);
 
@@ -154,6 +165,24 @@ impl AccountRows for PgRows<'_, '_> {
              AND ($2 OR state <> 'deleted')",
             &[&issuer, &with_deleted],
         )?)
+    }
+
+    fn count_by_state(&mut self, issuer: &str) -> Result<AccountCounts, AuditError> {
+        let mut counts = AccountCounts::default();
+        for r in &self.0.query(
+            "SELECT state, held, count(*) FROM console_accounts WHERE issuer = $1 \
+             GROUP BY state, held",
+            &[&issuer],
+        )? {
+            let state: String = get(r, 0)?;
+            let n: i64 = get(r, 2)?;
+            counts.add(
+                AccountState::from_text(&state)?,
+                get(r, 1)?,
+                usize::try_from(n).unwrap_or(0),
+            );
+        }
+        Ok(counts)
     }
 
     fn list_accounts(
@@ -279,20 +308,40 @@ impl AccountRows for PgRows<'_, '_> {
     fn groups_of(
         &mut self,
         issuer: &str,
-        account: &Text<'_>,
-    ) -> Result<Vec<ConsoleGroup>, AuditError> {
+        accounts: &[&str],
+    ) -> Result<BTreeMap<String, Vec<ConsoleGroup>>, AuditError> {
+        let mut found: BTreeMap<String, Vec<ConsoleGroup>> = BTreeMap::new();
+        // The columns of a group, in the order that `group_row` reads, then the account.
+        for r in &self.0.query(
+            "SELECT g.id, g.issuer, g.display_name, g.external_id, g.incomplete, g.created_at, \
+             g.updated_at, a.id FROM console_group_members m \
+             JOIN console_accounts a ON a.id = m.account_id \
+             JOIN console_groups g ON g.id = m.group_id \
+             WHERE m.account_id = ANY($2) AND a.issuer = $1 AND a.state <> 'deleted' \
+             AND g.issuer = $1 ORDER BY g.created_at, g.id COLLATE \"C\"",
+            &[&issuer, &accounts],
+        )? {
+            found.entry(get(r, 7)?).or_default().push(group_row(r)?);
+        }
+        Ok(found)
+    }
+
+    fn count_shown_members(
+        &mut self,
+        issuer: &str,
+        groups: &[&str],
+    ) -> Result<BTreeMap<String, usize>, AuditError> {
         self.0
             .query(
-                groups!(
-                    "WHERE issuer = $1 AND id IN (SELECT m.group_id FROM console_group_members m \
-                     JOIN console_accounts a ON a.id = m.account_id WHERE a.id = $2 \
-                     AND a.issuer = $1 AND a.state <> 'deleted') \
-                     ORDER BY created_at, id COLLATE \"C\""
-                ),
-                &[&issuer, &account.text()],
+                "SELECT count(*), g.id FROM console_group_members m \
+                 JOIN console_accounts a ON a.id = m.account_id \
+                 JOIN console_groups g ON g.id = m.group_id \
+                 WHERE m.group_id = ANY($2) AND g.issuer = $1 AND a.issuer = $1 \
+                 AND a.state <> 'deleted' GROUP BY g.id",
+                &[&issuer, &groups],
             )?
             .iter()
-            .map(group_row)
+            .map(|r| Ok((get(r, 1)?, count(r)?)))
             .collect()
     }
 
@@ -473,13 +522,17 @@ impl AccountRows for PgRows<'_, '_> {
 
 impl PostgresLeaseStore {
     /// Run `f` on the account rows in one write transaction, under the lock every account
-    /// write takes, and commit it.
+    /// write takes, and commit it. When the wait for the lock passes `lock_timeout`, or
+    /// `statement_timeout` where that ends it first, nothing is written and the answer is
+    /// [`AuditError::Overloaded`] ([`ACCOUNTS_BUSY`]).
     fn account_write<R>(
         &self,
         f: impl Fn(&mut dyn AccountRows) -> Result<R, AuditError>,
     ) -> Result<R, AuditError> {
         self.write(|tx| {
-            lock_accounts(tx)?;
+            plan_for_the_values(tx)?;
+            // The statement does nothing but wait, so a timeout says that others are at work.
+            lock_accounts(tx).map_err(|e| super::busy_on_wait(e, ACCOUNTS_BUSY))?;
             f(&mut PgRows(tx))
         })
     }
@@ -489,7 +542,10 @@ impl PostgresLeaseStore {
         &self,
         f: impl Fn(&mut dyn AccountRows) -> Result<R, AuditError>,
     ) -> Result<R, AuditError> {
-        self.fenced_snapshot(|tx| f(&mut PgRows(tx)))
+        self.fenced_snapshot(|tx| {
+            plan_for_the_values(tx)?;
+            f(&mut PgRows(tx))
+        })
     }
 }
 

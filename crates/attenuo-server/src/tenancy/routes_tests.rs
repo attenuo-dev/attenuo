@@ -2078,15 +2078,15 @@ async fn a_step_back_of_the_clock_does_not_stretch_the_wait() {
 }
 
 /// A self-signed CA (valid since yesterday) for the per-site test: its params, key, PEM and DER.
-struct SiteCa {
+pub(crate) struct SiteCa {
     params: rcgen::CertificateParams,
     key: rcgen::KeyPair,
-    pem: String,
+    pub(crate) pem: String,
     der: Vec<u8>,
 }
 
 impl SiteCa {
-    fn new(name: &str, issuer: Option<&SiteCa>) -> Self {
+    pub(crate) fn new(name: &str, issuer: Option<&SiteCa>) -> Self {
         let key = rcgen::KeyPair::generate().unwrap();
         let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
@@ -2111,7 +2111,7 @@ impl SiteCa {
     }
 
     /// An empty CRL of this CA, current now, as PEM.
-    fn crl(&self) -> String {
+    pub(crate) fn crl(&self) -> String {
         let now = time::OffsetDateTime::now_utc();
         let der = rcgen::CertificateRevocationListParams {
             this_update: now - time::Duration::hours(1),
@@ -2146,7 +2146,7 @@ async fn every_file_a_build_reads_is_the_checked_one() {
     let dir = f.tenant_dir("alpha");
     let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
 
-    listener_with_client_certificates(&mut f);
+    listener_with_client_certificates(&mut f.config, f._tmp.path());
     if let Some(t) = f.config.tenancy.as_mut() {
         t.egress_allow.push("spire.example.org".into());
     }
@@ -2326,7 +2326,7 @@ async fn every_file_a_build_reads_is_the_checked_one() {
 
 /// A listener of the platform that takes client certificates, as client CA and SPIFFE entries
 /// need.
-fn listener_with_client_certificates(f: &mut Fixture) {
+pub(crate) fn listener_with_client_certificates(config: &mut Config, dir: &std::path::Path) {
     let server_ca = SiteCa::new("server", None);
     let server_key = rcgen::KeyPair::generate().unwrap();
     let server_cert = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
@@ -2336,7 +2336,7 @@ fn listener_with_client_certificates(f: &mut Fixture) {
             &rcgen::Issuer::from_params(&server_ca.params, &server_ca.key),
         )
         .unwrap();
-    let tls_dir = f._tmp.path().join("tls");
+    let tls_dir = dir.join("tls");
     std::fs::create_dir(&tls_dir).unwrap();
     std::fs::write(tls_dir.join("cert.pem"), server_cert.pem()).unwrap();
     std::fs::write(tls_dir.join("key.pem"), server_key.serialize_pem()).unwrap();
@@ -2349,7 +2349,7 @@ fn listener_with_client_certificates(f: &mut Fixture) {
         )
         .unwrap();
     }
-    f.config.server.tls = Some(crate::config::ServerTlsSection {
+    config.server.tls = Some(crate::config::ServerTlsSection {
         cert_pem_path: tls_dir.join("cert.pem"),
         key_pem_path: tls_dir.join("key.pem"),
         client_certificates: crate::config::ClientCertificates::Optional,
@@ -2366,7 +2366,7 @@ async fn a_stale_state_file_that_hangs_holds_no_build() {
     if let Some(t) = f.config.tenancy.as_mut() {
         t.egress_allow.push("spire.example.org".into());
     }
-    listener_with_client_certificates(&mut f);
+    listener_with_client_certificates(&mut f.config, f._tmp.path());
     let root = SiteCa::new("example.org root", None);
     let x5c = base64::engine::general_purpose::STANDARD.encode(&root.der);
     let bundle = json!({
