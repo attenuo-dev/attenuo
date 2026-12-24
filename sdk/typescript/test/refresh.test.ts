@@ -209,6 +209,7 @@ describe("TokenRefresher", () => {
     // A server that sends the lease reason as `code`: read it, whatever `detail` says.
     [apiError(400, "invalid_grant", "lease_revoked", "lease_revoked"), "lease_revoked"],
     [apiError(400, "invalid_grant", "gone", "lease_unknown"), "lease_revoked"],
+    [apiError(400, "invalid_grant", "the chain is not ...", "chain_not_issued"), "refused"],
     [
       apiError(400, "invalid_grant", "an ancestor lease is not live: x", "lease_expired"),
       "lease_lost",

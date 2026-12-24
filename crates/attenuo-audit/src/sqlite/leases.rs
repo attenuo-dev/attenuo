@@ -1487,17 +1487,20 @@ const LEASES_PER_QUERY: usize = 64;
 /// limit; the statement cache holds the few chunk lengths a call uses.
 const PARENTS_PER_QUERY: usize = 200;
 
-/// `SELECT ... WHERE tenant = ?1 AND id IN (?,...,?)` with `n` id placeholders, built once per
-/// `n`. No index of the tenant can take it: those of schema 16 are partial, and this has
-/// none of their conditions (the plan test pins it on the key of `id` for 64 ids).
+/// `SELECT ... WHERE l.tenant = ?1 AND l.id IN (?,...,?)` with `n` id placeholders, built once
+/// per `n`: each lease with its binding, one statement and so one snapshot. No index of the
+/// tenant can take it: those of schema 16 are partial, and this has none of their conditions
+/// (the plan test pins both tables on the key of `id` for 64 ids).
 fn leases_in_sql(n: usize) -> &'static str {
     static SQL: OnceLock<Vec<String>> = OnceLock::new();
     &SQL.get_or_init(|| {
         (0..=LEASES_PER_QUERY)
             .map(|n| {
                 format!(
-                    "SELECT id, parent, expires_at, revoked_at, revoke_reason FROM leases \
-                     WHERE tenant = ?1 AND id IN ({})",
+                    "SELECT l.id, l.parent, l.expires_at, l.revoked_at, l.revoke_reason, \
+                     b.binding FROM leases l LEFT JOIN lease_bindings b \
+                     ON b.id = l.id AND b.tenant = l.tenant \
+                     WHERE l.tenant = ?1 AND l.id IN ({})",
                     vec!["?"; n].join(",")
                 )
             })
@@ -1505,13 +1508,13 @@ fn leases_in_sql(n: usize) -> &'static str {
     })[n]
 }
 
-/// The rows of every lease in `leases`, with one query (`WHERE id IN (...)`) instead of one
-/// per hop. Unknown ids are absent from the result; order is unspecified.
+/// The row and the binding of every lease in `leases`, with one query (`WHERE id IN (...)`)
+/// instead of one per hop. Unknown ids are absent from the result; order is unspecified.
 fn rows_in(
     conn: &Connection,
     t: &str,
     leases: &[&LeaseId],
-) -> Result<Vec<(String, LeaseRow)>, AuditError> {
+) -> Result<Vec<(String, LeaseRow, Option<String>)>, AuditError> {
     let mut out = Vec::with_capacity(leases.len());
     for chunk in leases.chunks(LEASES_PER_QUERY) {
         // One cached statement per chain length.
@@ -1521,7 +1524,7 @@ fn rows_in(
         ))?;
         while let Some(row) = rows.next()? {
             let (id, stored) = lease_row_from(row)?;
-            out.push((id, stored.row));
+            out.push((id, stored.row, row.get(5)?));
         }
     }
     Ok(out)
@@ -1924,12 +1927,11 @@ impl LeaseRegistryIn for SqliteLeaseStore {
             rows_in(&conn, t, leases)?
         };
         // A chain has a handful of leases: a linear scan beats hashing them.
-        classify(leases, now, |id| {
-            Ok(rows
-                .iter()
-                .find(|(r, _)| *r == id.0)
-                .map(|(_, row)| row.clone()))
-        })
+        Ok(classify(leases, now, |id| {
+            rows.iter()
+                .find(|(r, ..)| *r == id.0)
+                .map(|(_, row, binding)| (row.clone(), binding.clone()))
+        }))
     }
 
     fn tenant_quotas(&self) -> &crate::TenantQuotas {

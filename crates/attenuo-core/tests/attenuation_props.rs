@@ -505,6 +505,23 @@ proptest! {
         }
     }
 
+    /// The digests of all prefixes, made in one pass, are the digests of the prefixes: whatever
+    /// the capabilities, the user's attributes and the depth.
+    #[test]
+    fn prefix_digests_are_the_digests_of_the_prefixes(
+        chain in chain(),
+        role in any::<String>(),
+        level in any::<i64>(),
+    ) {
+        let mut chain = chain;
+        let attributes = &mut chain.originating_user.attributes;
+        attributes.insert(role.clone(), serde_json::json!({ "b": level, "a": [role, 1.5] }));
+        let one_by_one: Vec<String> = (0..chain.hops.len())
+            .map(|i| chain.prefix_digest(i).unwrap())
+            .collect();
+        prop_assert_eq!(chain.prefix_digests(), one_by_one);
+    }
+
     /// 5a. Every chain produced by root/extend validates at any time before the last expiry.
     #[test]
     fn built_chains_validate(chain in chain(), frac in 0.0f64..1.0) {

@@ -72,7 +72,7 @@ fn chain(leases: &dyn TenantLeaseStore, now: OffsetDateTime) -> DelegationChain 
         .unwrap();
     // A bearer token issued by this build (ADR-0033): gated calls open approvals.
     leases.record_cnf(&LeaseId::new("run"), None).unwrap();
-    DelegationChain::root(
+    let chain = DelegationChain::root(
         OriginatingUser {
             subject: "alice".into(),
             issuer: "idp".into(),
@@ -85,7 +85,8 @@ fn chain(leases: &dyn TenantLeaseStore, now: OffsetDateTime) -> DelegationChain 
         Duration::hours(1),
         LeaseId::new("run"),
     )
-    .unwrap()
+    .unwrap();
+    super::bind_hops(leases, chain)
 }
 
 fn fetch(tool: &str, url: &str) -> ToolCall {
