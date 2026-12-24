@@ -3195,3 +3195,6 @@ async fn a_quiet_tenants_expired_sessions_are_swept_within_one_run() {
     crate::sweep_session_shares(&state);
     assert_eq!(shares.held(), (0, 16));
 }
+
+#[path = "user_exchange_tests.rs"]
+mod user_exchange_tests;
