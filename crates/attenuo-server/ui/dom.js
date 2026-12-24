@@ -255,6 +255,7 @@ export const REASONS = {
   lease_unknown: 'A lease in the chain is not in the registry, so the call failed closed.',
   lease_error: 'The lease registry could not be read, so the call failed closed.',
   audit_error: 'The decision could not be written to the audit log, so the call failed closed.',
+  encryption_key_unavailable: 'The keys that the records of the audit log are sealed with could not be used, so the request was denied. What else it was denied for is not in the record.',
   // Issuance and admin records.
   token_issued: 'A token was issued (root mint or exchange).',
   lease_renewed: 'A lease was renewed.',

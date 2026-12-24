@@ -370,7 +370,7 @@ fn is_refused<T>(r: &Result<T, AuditError>) -> bool {
 /// other answer.
 fn in_part<T>(r: Result<T, AuditError>) -> Option<AuditError> {
     match r {
-        Err(AuditError::RevokedInPart(e)) => Some(*e),
+        Err(AuditError::RevokedInPart { error, .. }) => Some(*error),
         _ => None,
     }
 }

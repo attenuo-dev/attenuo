@@ -6,9 +6,33 @@
 //! until the token itself expires. Both change under one lock, so a token that can be sent is
 //! always searched for too.
 //!
-//! Every map from a user to a token has a whole [`CredentialKey`] or a whole [`CredentialUser`]
-//! as its key, and a [`UserCredential`] keeps the key it was made for. The key does not name a
-//! tenant, so two tenants must not share a [`TokenMemory`].
+//! The first list has a whole [`CredentialKey`] as its key, and a [`UserCredential`] keeps the key
+//! it was made for. The second has the user and the name of the upstream ([`UserAtUpstream`]).
+//! Neither names a tenant, so two tenants must not share a [`Tokens`].
+//!
+//! # When the settings change
+//!
+//! The state of a tenant other than the default is built again while the server runs, by a
+//! tenants reload for one. Its [`Tokens`] is not: every build of the state asks its own brokers
+//! ([`TokenMemory`]) and keeps what it gets in the same [`Tokens`]. What the settings are is said
+//! by [`Tokens::put_in_force`], and each upstream and each broker has a **number** there for as
+//! long as its settings ([`super::settings`]) stay the same.
+//!
+//! - One whose settings are the same keeps its number and everything else.
+//! - One whose settings changed gets a new number. The tokens to send that were got with the old
+//!   one move to the second list, its rests and running fetches are dropped, and a broker's
+//!   pause and places too. An upstream's settings hold those of its broker, so a change to a
+//!   broker is one to each of its upstreams, and one to an upstream leaves its broker as it is.
+//! - A [`TokenMemory`] whose settings are not those in force gets no token to send and starts no
+//!   fetch. A fetch that waits for a place or for its statement when its number goes does not
+//!   ask the broker: the number is looked at once more right before the connection to the broker
+//!   is begun. The request of one whose connection has begun still goes out, for up to 5 seconds.
+//!   A fetch that has asked puts its token in the second list only, and the calls that wait for
+//!   it get [`UserCredentialError::Unavailable`]. No call with other settings waits for it.
+//! - [`Tokens::close`], for a tenant that is no longer served, ends everything at once, and
+//!   nothing can be put there again. It costs nothing, so it may be called under a lock that
+//!   others wait for. What was kept is dropped by [`Tokens::clear`], which may take a while. A
+//!   tenant that is served again gets a new [`Tokens`].
 //!
 //! # When the broker is asked
 //!
@@ -32,6 +56,9 @@
 //!   key whose fetch waits for a place waits with it and gets the same answer, so it can wait
 //!   for less than 5 seconds. A fetch that got no place was not made: its key does not rest and
 //!   nothing is paused.
+//! - Then it has its statement signed, for which it may wait too. A pause that began during either
+//!   wait counts: the broker is not asked. The time a token lives, and whether the broker answered
+//!   anyone meanwhile, count from right before the connection is begun.
 //!
 //! # Time
 //!
@@ -43,8 +70,9 @@
 //! # The lock
 //!
 //! Nothing is awaited and nothing is logged under the lock. The work under it does not grow with
-//! the tokens of the tenant, but for the logarithm of the ordered maps and for a hash map that
-//! doubles its size now and then. What has ended is dropped by the calls and the fetches that
+//! the tokens of the tenant, but for the logarithm of the ordered maps, for a hash map that
+//! doubles its size now and then, and for one pass over the tokens to send when the settings of
+//! an upstream changed. What has ended is dropped by the calls and the fetches that
 //! come later, at most [`SWEEP`] entries of each kind at a time. A fetch adds one entry of each
 //! kind, so what has ended goes faster than new entries come. A new [`SearchList`] costs one
 //! step for each token of that one user at that one upstream, and is made only after a change.
@@ -52,6 +80,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -60,9 +89,10 @@ use attenuo_proxy::{
     CredentialKey, CredentialUser, Obtained, SearchList, UserCredential, UserCredentialError,
 };
 use time::OffsetDateTime;
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
-use super::fetch::{BrokerIndex, Fetch, FetchError, Fetched};
+use super::fetch::{Fetch, FetchError, Fetched};
+use super::settings::{BrokerSettings, RouteSettings, Settings};
 
 /// How long a key rests after a fetch.
 const REST: Duration = Duration::from_secs(10);
@@ -74,9 +104,13 @@ const PAUSE: Duration = Duration::from_secs(5);
 const PLACES: usize = 64;
 /// Fetches at once at one broker for one user.
 const PLACES_PER_USER: usize = 4;
+/// Statements signed at once for one tenant, whatever the number of its brokers. A signature with
+/// an external signer holds a thread that all tenants share.
+const SIGNATURES: usize = 16;
 /// How long a fetch waits for its places.
 const PLACE_WAIT: Duration = Duration::from_secs(5);
-/// A fetch that is not over by then is given up. [`Fetch::fetch`] ends long before.
+/// A fetch that is not over by then, its statement included, is given up. [`Fetch::fetch`] ends
+/// long before.
 const FETCH_LIMIT: Duration = Duration::from_secs(60);
 
 /// How long before its expiry a token is not sent any more.
@@ -132,10 +166,14 @@ pub(crate) enum Outcome {
     FromMemoryRefusal,
     /// The fetch ended without a result: a fault in attenuo.
     Broken,
+    /// The settings of the upstream or of its broker are not the ones in force any more, so the
+    /// broker was not asked. Only for a tenant other than the default, whose settings can change
+    /// while the server runs.
+    SettingsChanged,
 }
 
 impl Outcome {
-    /// Every outcome, each at its [`index`](Self::index).
+    /// Every outcome of the default tenant, each at its [`index`](Self::index).
     pub(crate) const ALL: [Self; 11] = [
         Self::Fetched,
         Self::UserRefused,
@@ -150,7 +188,23 @@ impl Outcome {
         Self::Broken,
     ];
 
-    /// Its place in [`ALL`](Self::ALL).
+    /// Every outcome of another tenant, each at its [`index`](Self::index).
+    pub(crate) const OF_A_TENANT: [Self; 12] = [
+        Self::Fetched,
+        Self::UserRefused,
+        Self::Unusable,
+        Self::Busy,
+        Self::NoAnswer,
+        Self::SignerUnavailable,
+        Self::NoStatement,
+        Self::NoPlace,
+        Self::BrokerPaused,
+        Self::FromMemoryRefusal,
+        Self::Broken,
+        Self::SettingsChanged,
+    ];
+
+    /// Its place in [`ALL`](Self::ALL) and [`OF_A_TENANT`](Self::OF_A_TENANT).
     pub(crate) fn index(self) -> usize {
         self as usize
     }
@@ -169,6 +223,7 @@ impl Outcome {
             Self::BrokerPaused => "broker_paused",
             Self::FromMemoryRefusal => "from_memory_refusal",
             Self::Broken => "broken",
+            Self::SettingsChanged => "settings_changed",
         }
     }
 }
@@ -180,23 +235,145 @@ pub(crate) trait CountOutcomes: Send + Sync + 'static {
     fn count(&self, upstream: &str, outcome: Outcome);
 }
 
-/// The tokens of one tenant's users (see the module). Dropping it does not stop the fetches
-/// that run.
+/// The tokens of one tenant's users and the limits on its requests to its brokers (see the
+/// module): what outlives a build of the tenant's state.
+pub(crate) struct Tokens {
+    /// The tenant, for log lines. `None` for the default.
+    tenant: Option<String>,
+    clock: Arc<dyn Clock>,
+    /// The places of the signatures ([`SIGNATURES`]).
+    signatures: Arc<Semaphore>,
+    /// After [`close`](Self::close). Read without the lock by [`is_closed`](Self::is_closed), and
+    /// under it by everything that reads or changes the state.
+    closed: AtomicBool,
+    state: Mutex<State>,
+}
+
+impl Tokens {
+    /// Of `tenant`, or of the default. Empty, and with no settings in force, so there is no token
+    /// before [`put_in_force`](Self::put_in_force).
+    pub(crate) fn new(tenant: Option<&str>) -> Arc<Self> {
+        Self::with_clock(tenant, Arc::new(SystemClock))
+    }
+
+    pub(super) fn with_clock(tenant: Option<&str>, clock: Arc<dyn Clock>) -> Arc<Self> {
+        Arc::new(Self {
+            tenant: tenant.map(str::to_owned),
+            clock,
+            signatures: Arc::new(Semaphore::new(SIGNATURES)),
+            closed: AtomicBool::new(false),
+            state: Mutex::new(State::new()),
+        })
+    }
+
+    /// The tenant, `None` for the default.
+    pub(super) fn tenant(&self) -> Option<&str> {
+        self.tenant.as_deref()
+    }
+
+    /// A place to sign a statement in, held until the signature is there. `None` when none is free
+    /// within 5 seconds.
+    pub(crate) async fn place_to_sign(&self) -> Option<OwnedSemaphorePermit> {
+        let place = self.signatures.clone().acquire_owned();
+        tokio::time::timeout(PLACE_WAIT, place).await.ok()?.ok()
+    }
+
+    /// From now on tokens are got and sent with `settings` (see the module). The same ones again
+    /// change nothing. After [`close`](Self::close) this does nothing.
+    pub(crate) fn put_in_force(&self, settings: &Settings) {
+        self.with(|state, now| state.put_in_force(settings, now.boot));
+    }
+
+    /// The tenant is no longer served: from now on there is nothing here, for good. It waits for
+    /// no lock. Call [`clear`](Self::clear) after it, once no lock is held that others need.
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+
+    /// Was this closed? It waits for no lock, so a request may ask.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// Drop what was kept, after [`close`](Self::close). The time it takes grows with the tokens.
+    pub(crate) fn clear(&self) {
+        debug_assert!(self.is_closed());
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let old = std::mem::replace(&mut *state, State::new());
+        drop(state);
+        drop(old);
+    }
+
+    /// Pause the broker of `upstream`, as after a failed connection.
+    #[cfg(test)]
+    pub(crate) fn pause_for_tests(&self, upstream: &str) {
+        self.with(|state, now| {
+            let broker = state.routes[upstream].numbers.broker;
+            let broker = state.brokers.get_mut(&broker);
+            broker.expect("a broker in force").paused_until = now.boot + PAUSE;
+        });
+    }
+
+    /// How many tokens are kept in memory, also when they can no longer be used.
+    #[cfg(test)]
+    pub(crate) fn kept_for_tests(&self) -> usize {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.known.users_of.len() + state.to_send.len()
+    }
+
+    /// How many fetches run or wait for a place, for calls that wait for them.
+    #[cfg(test)]
+    pub(crate) fn calls_running_for_tests(&self) -> usize {
+        self.with(|state, _| state.running.len())
+    }
+
+    /// Run `f` with the lock held, so that everything that needs it waits.
+    #[cfg(test)]
+    pub(crate) fn while_locked_for_tests<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        f()
+    }
+
+    /// Run `f` on the state and the time, which goes on from one call to the next. What there is
+    /// to log is logged after the lock was let go. Once closed, `f` sees an empty state and what
+    /// it puts there is dropped.
+    fn with<R>(&self, f: impl FnOnce(&mut State, ClockReading) -> R) -> R {
+        // A panic under the lock cannot give a token another key: a token carries its key.
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = self.clock.now();
+        let (result, notes) = if self.is_closed() {
+            drop(state);
+            let mut empty = State::new();
+            (f(&mut empty, now), empty.notes)
+        } else {
+            let result = f(&mut state, now);
+            let notes = std::mem::take(&mut state.notes);
+            drop(state);
+            (result, notes)
+        };
+        for note in notes {
+            note.log(self.tenant.as_deref());
+        }
+        result
+    }
+}
+
+/// The tokens of one tenant's users as one build of its state gets them: from its own brokers,
+/// with its own settings ([`Fetch::settings`]), kept in the [`Tokens`] of the tenant. Dropping it
+/// does not stop the fetches that run.
 pub(crate) struct TokenMemory<F: Fetch>(Arc<Inner<F>>);
 
 struct Inner<F> {
     fetch: F,
-    /// By [`BrokerIndex`].
-    brokers: Vec<Broker>,
     outcomes: Arc<dyn CountOutcomes>,
-    clock: Arc<dyn Clock>,
-    state: Mutex<State>,
+    tokens: Arc<Tokens>,
 }
 
-/// What does not change about a broker, and its places, which have their own order.
-struct Broker {
-    max_cache: Duration,
-    places: Semaphore,
+/// The numbers of an upstream and of its broker, both in force when they were read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Numbers {
+    route: u64,
+    broker: u64,
 }
 
 /// A token to send, and until when on the clock's `boot` reading.
@@ -212,48 +389,24 @@ type Answer = Result<ToSend, UserCredentialError>;
 type AnswerReceiver = watch::Receiver<Option<Answer>>;
 
 impl<F: Fetch> TokenMemory<F> {
-    /// An empty memory. `max_cache` is `max_cache_seconds` of each `[[token_brokers]]` entry, in
-    /// the order of [`BrokerIndex`].
-    pub(crate) fn new(
-        fetch: F,
-        max_cache: impl IntoIterator<Item = Duration>,
-        outcomes: Arc<dyn CountOutcomes>,
-    ) -> Self {
-        Self::with_clock(fetch, max_cache, outcomes, Arc::new(SystemClock))
-    }
-
-    fn with_clock(
-        fetch: F,
-        max_cache: impl IntoIterator<Item = Duration>,
-        outcomes: Arc<dyn CountOutcomes>,
-        clock: Arc<dyn Clock>,
-    ) -> Self {
-        let brokers: Vec<Broker> = max_cache
-            .into_iter()
-            .map(|max_cache| Broker {
-                max_cache,
-                places: Semaphore::new(PLACES),
-            })
-            .collect();
-        let state = State::new(brokers.len());
+    /// Kept in `tokens`, got with `fetch`.
+    pub(crate) fn new(fetch: F, tokens: Arc<Tokens>, outcomes: Arc<dyn CountOutcomes>) -> Self {
         Self(Arc::new(Inner {
             fetch,
-            brokers,
             outcomes,
-            clock,
-            state: Mutex::new(state),
+            tokens,
         }))
     }
 
-    /// The longest time that a token of each broker is sent.
-    #[cfg(test)]
-    pub(super) fn longest(&self) -> Vec<Duration> {
-        self.0.brokers.iter().map(|b| b.max_cache).collect()
+    /// Where the tokens are kept.
+    pub(crate) fn tokens(&self) -> &Arc<Tokens> {
+        &self.0.tokens
     }
 
     /// The token to send for `key`, from memory or fetched now
     /// ([`attenuo_proxy::UserCredentialSource::credential`]). It takes at most the wait for a
-    /// place and one fetch. Must be called inside a tokio runtime.
+    /// place at the broker, then the wait for a place to sign, the signer's time and one request,
+    /// and these three at most [`FETCH_LIMIT`]. Must be called inside a tokio runtime.
     ///
     /// # Errors
     ///
@@ -277,30 +430,31 @@ impl<F: Fetch> TokenMemory<F> {
         key: &CredentialKey,
     ) -> Result<(UserCredential, bool), UserCredentialError> {
         let inner = &self.0;
-        let broker = inner
+        let settings = inner
             .fetch
-            .broker(key)
-            .filter(|b| b.0 < inner.brokers.len())
+            .settings(key)
             .ok_or(UserCredentialError::BrokerUnusable)?;
-        let mut answer = match inner.with(|state, now| state.look(key, broker, now.boot)) {
+        let look = |state: &mut State, now: ClockReading| state.look(key, settings, now.boot);
+        let (mut answer, numbers) = match inner.tokens.with(look) {
             Look::Found(credential) => return Ok((credential, false)),
             Look::Refused(error, outcome) => {
                 inner.outcomes.count(key.user().upstream(), outcome);
                 return Err(error);
             }
-            Look::Wait(answer) => answer,
-            Look::Ask(to, answer) => {
+            Look::Wait(answer, numbers) => (answer, numbers),
+            Look::Ask(to, answer, numbers) => {
                 // Made before the task, so that it is dropped, and lets go of the key, also when
                 // the task is never run.
                 let running = Running {
                     memory: inner.clone(),
                     key: key.clone(),
-                    broker,
+                    settings: settings.clone(),
+                    numbers,
                     to,
                     over: false,
                 };
                 tokio::spawn(running.run());
-                answer
+                (answer, numbers)
             }
         };
         let told = answer
@@ -311,7 +465,11 @@ impl<F: Fetch> TokenMemory<F> {
         // The memory goes before what the task said: by now the upstream may have refused that
         // token to another call. The task's answer counts when the memory says nothing: the
         // broker was not asked, or the token was dropped to make room.
-        inner.with(|state, now| {
+        inner.tokens.with(|state, now| {
+            if state.numbers(key, settings) != Some(numbers) {
+                // The settings changed during the wait.
+                return Err(unavailable(Duration::ZERO));
+            }
             let error = match (state.in_memory(key, now.boot), told) {
                 (Some(Ok(credential)), _) => return Ok((credential, true)),
                 (None, Some(Ok(token))) if now.boot < token.until => {
@@ -328,13 +486,19 @@ impl<F: Fetch> TokenMemory<F> {
     /// ([`attenuo_proxy::UserCredentialSource::newest`]). Only from the first list: a token that
     /// was refused or that was kept for as long as it may be is not given out again.
     pub(crate) fn newest(&self, key: &CredentialKey) -> Option<UserCredential> {
-        self.0.with(|state, now| state.found(key, now.boot))
+        let settings = self.0.fetch.settings(key)?;
+        self.0.tokens.with(|state, now| {
+            state.numbers(key, settings)?;
+            state.found(key, now.boot)
+        })
     }
 
     /// Every token of `user`, through any agents, that may still be valid
     /// ([`attenuo_proxy::UserCredentialSource::to_search_for`]).
     pub(crate) fn to_search_for(&self, user: &CredentialUser) -> SearchList {
-        self.0.with(|state, now| state.known.list(user, now.boot))
+        self.0
+            .tokens
+            .with(|state, now| state.known.list(user, now.boot))
     }
 
     /// The upstream refused `credential`
@@ -342,58 +506,68 @@ impl<F: Fetch> TokenMemory<F> {
     /// the same key stays, and the refused one is still searched for.
     pub(crate) fn refused(&self, credential: &UserCredential) {
         self.0
+            .tokens
             .with(|state, now| state.refused(credential, now.boot));
     }
 }
 
-impl<F> Inner<F> {
-    /// Run `f` on the state and the time, which goes on from one call to the next. What there is
-    /// to log is logged after the lock was let go.
-    fn with<R>(&self, f: impl FnOnce(&mut State, ClockReading) -> R) -> R {
-        // A panic under the lock cannot give a token another key: a token carries its key.
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let now = self.clock.now();
-        let result = f(&mut state, now);
-        let notes = std::mem::take(&mut state.notes);
-        drop(state);
-        for note in notes {
-            note.log();
-        }
-        result
-    }
-}
-
 impl<F: Fetch> Inner<F> {
-    /// Wait for the places and ask the broker once.
-    async fn ask(&self, key: &CredentialKey, broker: BrokerIndex) -> End {
-        let own = PlacesOfUser::of(self, key, broker);
-        let of_broker = &self.brokers[broker.0];
-        let both = async { (own.places.acquire().await, of_broker.places.acquire().await) };
+    /// May the broker be asked for `key` now? The time, and how many requests the broker answered
+    /// so far.
+    fn may_send(&self, key: &CredentialKey, numbers: Numbers) -> Result<(ClockReading, u64), End> {
+        self.tokens.with(|state, now| {
+            if !state.in_force(key, numbers) {
+                return Err(End::SettingsChanged);
+            }
+            let answers = state
+                .may_ask(numbers.broker, now.boot)
+                .map_err(End::Paused)?;
+            Ok((now, answers))
+        })
+    }
+
+    /// Wait for the places, have the statement signed and ask the broker once.
+    async fn ask(&self, key: &CredentialKey, settings: &RouteSettings, numbers: Numbers) -> End {
+        let Some(own) = PlacesOfUser::of(&self.tokens, key, numbers.broker) else {
+            return End::SettingsChanged;
+        };
+        let both = async { (own.places.acquire().await, own.of_broker.acquire().await) };
         let Ok((Ok(_place_of_user), Ok(_place))) = tokio::time::timeout(PLACE_WAIT, both).await
         else {
             return End::NoPlace;
         };
-        // The broker may have been paused during the wait.
-        let (sent, answers) = match self.with(|state, now| {
-            let answers = state.may_ask(broker, now.boot)?;
-            Ok((now, answers))
-        }) {
-            Ok(sent) => sent,
-            Err(left) => return End::Paused(left),
+        // The settings may have changed during the wait, or the broker may have been paused. Then
+        // no signature is asked for.
+        if let Err(end) = self.may_send(key, numbers) {
+            return end;
+        }
+        let limit = tokio::time::Instant::now() + FETCH_LIMIT;
+        let statement = match tokio::time::timeout_at(limit, self.fetch.statement(key)).await {
+            Ok(Ok(statement)) => statement,
+            // Nothing was sent, so this says nothing about the broker.
+            Ok(Err(error)) => return End::Failed(error),
+            Err(_) => return End::Broken,
         };
-        let fetched = tokio::time::timeout(FETCH_LIMIT, self.fetch.fetch(key)).await;
+        // The same may have happened while the statement was made. Nothing is waited for between
+        // this and the start of the connection. What happens while that is made is not seen.
+        let (sent, answers) = match self.may_send(key, numbers) {
+            Ok(sent) => sent,
+            Err(end) => return end,
+        };
+        let fetched = tokio::time::timeout_at(limit, self.fetch.fetch(key, &statement)).await;
         if let Ok(result) = &fetched {
             // While the places are still held, so that the fetch that gets them next sees the
             // pause.
             let error = result.as_ref().err();
-            self.with(|state, now| {
-                state.heard(broker, &own.user, error, answers, now.boot);
+            self.tokens.with(|state, now| {
+                state.heard(numbers.broker, &own.user, error, answers, now.boot);
             });
         }
+        let max_cache = Duration::from_secs(settings.broker.entry.max_cache_seconds);
         match fetched {
             Err(_) => End::Broken,
             Ok(Err(error)) => End::Failed(error),
-            Ok(Ok(fetched)) => match Arrived::of(key, &fetched, sent, of_broker.max_cache) {
+            Ok(Ok(fetched)) => match Arrived::of(key, &fetched, sent, max_cache) {
                 Some(arrived) => End::Arrived(arrived),
                 None => End::NotAToken,
             },
@@ -405,21 +579,28 @@ impl<F: Fetch> Inner<F> {
 struct Running<F: Fetch> {
     memory: Arc<Inner<F>>,
     key: CredentialKey,
-    broker: BrokerIndex,
+    settings: Arc<RouteSettings>,
+    numbers: Numbers,
     to: watch::Sender<Option<Answer>>,
     over: bool,
 }
 
 impl<F: Fetch> Running<F> {
     async fn run(mut self) {
-        let end = self.memory.ask(&self.key, self.broker).await;
+        let end = self
+            .memory
+            .ask(&self.key, &self.settings, self.numbers)
+            .await;
         self.end(end);
     }
 
     fn end(&mut self, end: End) {
         self.over = true;
-        let key = &self.key;
-        let (answer, outcome) = self.memory.with(|state, now| state.end(key, end, now.boot));
+        let (key, numbers) = (&self.key, self.numbers);
+        let (answer, outcome) = self
+            .memory
+            .tokens
+            .with(|state, now| state.end(key, numbers, end, now.boot));
         self.to.send_replace(Some(answer));
         self.memory.outcomes.count(key.user().upstream(), outcome);
     }
@@ -434,47 +615,55 @@ impl<F: Fetch> Drop for Running<F> {
 }
 
 /// The places of one user at one broker, for as long as someone uses them or waits for them.
-struct PlacesOfUser<'m, F> {
-    memory: &'m Inner<F>,
-    broker: BrokerIndex,
+struct PlacesOfUser<'m> {
+    tokens: &'m Tokens,
+    /// The number of the broker.
+    broker: u64,
     user: UserAtBroker,
     places: Arc<Semaphore>,
+    /// The places of the broker, for all users.
+    of_broker: Arc<Semaphore>,
 }
 
 /// The issuer and the user key. Without the upstream: the places are those of the broker.
 type UserAtBroker = (String, String);
 
-impl<'m, F> PlacesOfUser<'m, F> {
-    fn of(memory: &'m Inner<F>, key: &CredentialKey, broker: BrokerIndex) -> Self {
+impl<'m> PlacesOfUser<'m> {
+    /// `None` when the number `broker` is not in force any more.
+    fn of(tokens: &'m Tokens, key: &CredentialKey, broker: u64) -> Option<Self> {
         let user = (
             key.user().issuer().to_owned(),
             key.user().user_key().to_owned(),
         );
-        let places = memory.with(|state, _| {
-            let places = &mut state.brokers[broker.0].places_of_users;
-            let (places, fetches) = places
+        let (places, of_broker) = tokens.with(|state, _| {
+            let broker = state.brokers.get_mut(&broker)?;
+            let (places, fetches) = broker
+                .places_of_users
                 .entry(user.clone())
                 .or_insert_with(|| (Arc::new(Semaphore::new(PLACES_PER_USER)), 0));
             *fetches += 1;
-            places.clone()
-        });
-        Self {
-            memory,
+            Some((places.clone(), broker.places.clone()))
+        })?;
+        Some(Self {
+            tokens,
             broker,
             user,
             places,
-        }
+            of_broker,
+        })
     }
 }
 
-impl<F> Drop for PlacesOfUser<'_, F> {
+impl Drop for PlacesOfUser<'_> {
     fn drop(&mut self) {
-        self.memory.with(|state, _| {
-            let places = &mut state.brokers[self.broker.0].places_of_users;
-            if let Some((_, fetches)) = places.get_mut(&self.user) {
+        self.tokens.with(|state, _| {
+            let Some(broker) = state.brokers.get_mut(&self.broker) else {
+                return;
+            };
+            if let Some((_, fetches)) = broker.places_of_users.get_mut(&self.user) {
                 *fetches -= 1;
                 if *fetches == 0 {
-                    places.remove(&self.user);
+                    broker.places_of_users.remove(&self.user);
                 }
             }
         });
@@ -484,6 +673,8 @@ impl<F> Drop for PlacesOfUser<'_, F> {
 /// How a fetch ended.
 enum End {
     NoPlace,
+    /// Before the broker was asked.
+    SettingsChanged,
     /// For so long yet.
     Paused(Duration),
     Arrived(Arrived),
@@ -554,9 +745,9 @@ enum Look {
     Found(UserCredential),
     Refused(UserCredentialError, Outcome),
     /// Another call's fetch.
-    Wait(AnswerReceiver),
+    Wait(AnswerReceiver, Numbers),
     /// Nobody asks yet: the caller starts the fetch.
-    Ask(watch::Sender<Option<Answer>>, AnswerReceiver),
+    Ask(watch::Sender<Option<Answer>>, AnswerReceiver, Numbers),
 }
 
 /// All that changes, under one lock.
@@ -567,9 +758,13 @@ struct State {
     /// The keys that rest, and the error a call gets until then when there is no token. Its
     /// `Retry-After` is filled in when it is given out.
     rests: ByEnd<CredentialKey, UserCredentialError>,
+    /// The fetches made with the settings in force.
     running: HashMap<CredentialKey, AnswerReceiver>,
-    /// By [`BrokerIndex`].
-    brokers: Vec<BrokerState>,
+    /// The upstreams in force, by name.
+    routes: HashMap<String, Route>,
+    /// Their brokers, by number.
+    brokers: HashMap<u64, BrokerState>,
+    next_number: u64,
     /// The second list.
     known: Known,
     next_id: u64,
@@ -585,14 +780,35 @@ struct Sending {
     bytes: usize,
 }
 
-#[derive(Default)]
+/// An upstream in force, with its number and that of its broker.
+struct Route {
+    settings: Arc<RouteSettings>,
+    numbers: Numbers,
+}
+
+/// A broker in force.
 struct BrokerState {
+    settings: Arc<BrokerSettings>,
+    places: Arc<Semaphore>,
     paused_until: Duration,
     /// How many requests this broker answered.
     answers: u64,
     unanswered: Unanswered,
     /// With the number of [`PlacesOfUser`] of each. The last one takes the entry away.
     places_of_users: HashMap<UserAtBroker, (Arc<Semaphore>, usize)>,
+}
+
+impl BrokerState {
+    fn new(settings: Arc<BrokerSettings>) -> Self {
+        Self {
+            settings,
+            places: Arc::new(Semaphore::new(PLACES)),
+            paused_until: Duration::ZERO,
+            answers: 0,
+            unanswered: Unanswered::NoUser,
+            places_of_users: HashMap::new(),
+        }
+    }
 }
 
 /// Whose requests to a broker timed out since it last answered one. The first user is enough to
@@ -617,18 +833,105 @@ impl Unanswered {
 }
 
 impl State {
-    fn new(brokers: usize) -> Self {
+    fn new() -> Self {
         Self {
             to_send: ByEnd::new(),
             to_send_bytes: 0,
             rests: ByEnd::new(),
             running: HashMap::new(),
-            brokers: (0..brokers).map(|_| BrokerState::default()).collect(),
+            routes: HashMap::new(),
+            brokers: HashMap::new(),
+            next_number: 0,
             known: Known::new(),
             next_id: 0,
             notes: Vec::new(),
             noted: [None; 3],
         }
+    }
+
+    fn number(&mut self) -> u64 {
+        self.next_number += 1;
+        self.next_number
+    }
+
+    /// See [`Tokens::put_in_force`].
+    fn put_in_force(&mut self, settings: &Settings, now: Duration) {
+        let mut brokers: HashMap<u64, BrokerState> = HashMap::new();
+        let mut routes = HashMap::new();
+        for (name, settings) in &settings.routes {
+            let wanted = &settings.broker;
+            let of = |brokers: &HashMap<u64, BrokerState>| {
+                let same = brokers.iter().find(|(_, b)| b.settings == *wanted);
+                same.map(|(number, _)| *number)
+            };
+            let broker = match (of(&brokers), of(&self.brokers)) {
+                (Some(number), _) => number,
+                (None, Some(number)) => {
+                    brokers.extend(self.brokers.remove_entry(&number));
+                    number
+                }
+                (None, None) => {
+                    let number = self.number();
+                    brokers.insert(number, BrokerState::new(wanted.clone()));
+                    number
+                }
+            };
+            let route = match self.routes.get(name).filter(|r| r.settings == *settings) {
+                Some(same) => same.numbers.route,
+                None => self.number(),
+            };
+            let route = Route {
+                // The newest of what is equal: a build made with it finds it at once.
+                settings: settings.clone(),
+                numbers: Numbers { route, broker },
+            };
+            routes.insert(name.clone(), route);
+        }
+        self.drop_what_is_gone(&routes, now);
+        // After it, so that a panic there leaves no old token to send with the new settings.
+        self.routes = routes;
+        self.brokers = brokers;
+    }
+
+    /// Stop sending the tokens of each upstream whose numbers are others in `routes`, and end its
+    /// rests and its running fetches.
+    fn drop_what_is_gone(&mut self, routes: &HashMap<String, Route>, now: Duration) {
+        let gone = |upstream: &str| {
+            let number = |routes: &HashMap<String, Route>| routes.get(upstream).map(|r| r.numbers);
+            number(&self.routes) != number(routes)
+        };
+        if !self.routes.keys().any(|name| gone(name)) {
+            return;
+        }
+        let of_gone = |keys: Vec<&CredentialKey>| -> Vec<CredentialKey> {
+            let keys = keys.into_iter().filter(|k| gone(k.user().upstream()));
+            keys.cloned().collect()
+        };
+        let tokens = of_gone(self.to_send.keys().collect());
+        let rests = of_gone(self.rests.keys().collect());
+        let running = of_gone(self.running.keys().collect());
+        for key in tokens {
+            self.stop_sending(&key, now);
+        }
+        for key in rests {
+            self.rests.remove(&key);
+        }
+        for key in running {
+            self.running.remove(&key);
+        }
+    }
+
+    /// The numbers of the upstream of `key` and of its broker, when `settings` are the ones in
+    /// force.
+    fn numbers(&self, key: &CredentialKey, settings: &Arc<RouteSettings>) -> Option<Numbers> {
+        let route = self.routes.get(key.user().upstream())?;
+        (route.settings == *settings).then_some(route.numbers)
+    }
+
+    /// Are these the numbers of the upstream of `key` and of its broker now?
+    fn in_force(&self, key: &CredentialKey, numbers: Numbers) -> bool {
+        let route = self.routes.get(key.user().upstream());
+        route.is_some_and(|route| route.numbers == numbers)
     }
 
     /// The token to send for `key`.
@@ -652,22 +955,25 @@ impl State {
 
     /// What a call for `key` gets or does. After [`Look::Ask`] the key is taken: the caller has
     /// to start the fetch, and [`end`](Self::end) lets go of it.
-    fn look(&mut self, key: &CredentialKey, broker: BrokerIndex, now: Duration) -> Look {
+    fn look(&mut self, key: &CredentialKey, settings: &Arc<RouteSettings>, now: Duration) -> Look {
         self.sweep(now);
+        let Some(numbers) = self.numbers(key, settings) else {
+            return Look::Refused(unavailable(Duration::ZERO), Outcome::SettingsChanged);
+        };
         match self.in_memory(key, now) {
             Some(Ok(credential)) => return Look::Found(credential),
             Some(Err(error)) => return Look::Refused(error, Outcome::FromMemoryRefusal),
             None => {}
         }
         if let Some(answer) = self.running.get(key) {
-            return Look::Wait(answer.clone());
+            return Look::Wait(answer.clone(), numbers);
         }
-        if let Err(left) = self.may_ask(broker, now) {
+        if let Err(left) = self.may_ask(numbers.broker, now) {
             return Look::Refused(unavailable(left), Outcome::BrokerPaused);
         }
         let (to, answer) = watch::channel(None);
         self.running.insert(key.clone(), answer.clone());
-        Look::Ask(to, answer)
+        Look::Ask(to, answer, numbers)
     }
 
     /// How many requests `broker` answered so far.
@@ -675,8 +981,10 @@ impl State {
     /// # Errors
     ///
     /// The time that is left when it is paused.
-    fn may_ask(&self, broker: BrokerIndex, now: Duration) -> Result<u64, Duration> {
-        let broker = &self.brokers[broker.0];
+    fn may_ask(&self, broker: u64, now: Duration) -> Result<u64, Duration> {
+        let Some(broker) = self.brokers.get(&broker) else {
+            return Err(Duration::ZERO);
+        };
         if now < broker.paused_until {
             return Err(broker.paused_until - now);
         }
@@ -684,16 +992,19 @@ impl State {
     }
 
     /// What a request of `user` to `broker` says about the broker: it ended with `error` or with
-    /// a token, and the broker had answered `answers` requests when it was made.
+    /// a token, and the broker had answered `answers` requests when it was made. Nothing about
+    /// one that is not in force any more.
     fn heard(
         &mut self,
-        broker: BrokerIndex,
+        broker: u64,
         user: &UserAtBroker,
         error: Option<&FetchError>,
         answers: u64,
         now: Duration,
     ) {
-        let broker = &mut self.brokers[broker.0];
+        let Some(broker) = self.brokers.get_mut(&broker) else {
+            return;
+        };
         match error {
             None
             | Some(FetchError::UserRefused | FetchError::Unusable | FetchError::Busy { .. }) => {
@@ -719,8 +1030,18 @@ impl State {
     }
 
     /// The fetch for `key` is over: what the calls that waited for it get.
-    fn end(&mut self, key: &CredentialKey, end: End, now: Duration) -> (Answer, Outcome) {
-        self.running.remove(key);
+    fn end(
+        &mut self,
+        key: &CredentialKey,
+        numbers: Numbers,
+        end: End,
+        now: Duration,
+    ) -> (Answer, Outcome) {
+        // With other settings the key may be another fetch's by now.
+        let in_force = self.in_force(key, numbers);
+        if in_force {
+            self.running.remove(key);
+        }
         self.sweep(now);
         let mut rest = REST;
         let mut at_least = |seconds: Option<u64>| {
@@ -732,9 +1053,12 @@ impl State {
             // The broker was not asked, so the key does not rest.
             End::NoPlace => return (Err(unavailable(Duration::ZERO)), Outcome::NoPlace),
             End::Paused(left) => return (Err(unavailable(left)), Outcome::BrokerPaused),
+            End::SettingsChanged => {
+                return (Err(unavailable(Duration::ZERO)), Outcome::SettingsChanged)
+            }
             End::Arrived(arrived) => {
                 token = Some(arrived.to_send.clone());
-                self.keep(arrived, now);
+                self.keep(arrived, in_force, now);
                 (unavailable(REST), Outcome::Fetched)
             }
             End::NotAToken => {
@@ -771,14 +1095,17 @@ impl State {
                 }
             },
         };
+        if !in_force {
+            return (Err(unavailable(Duration::ZERO)), outcome);
+        }
         self.rests.insert(key.clone(), now + rest, error);
         (token.ok_or(error), outcome)
     }
 
-    /// Put a token in both lists, or in the second only when it is used up already. The tokens
-    /// that go to make room are the ones that would be sent for the shortest time, and never the
-    /// new one.
-    fn keep(&mut self, arrived: Arrived, now: Duration) {
+    /// Put a token in both lists, or in the second only when it is used up already or when the
+    /// settings it was got with are not `in_force`. The tokens that go to make room are the ones
+    /// that would be sent for the shortest time, and never the new one.
+    fn keep(&mut self, arrived: Arrived, in_force: bool, now: Duration) {
         let ToSend { credential, until } = arrived.to_send;
         let key = credential.key().clone();
         let id = self.next_id;
@@ -789,6 +1116,15 @@ impl State {
             until: now + arrived.life,
         };
         self.known.add(id, token);
+        if !in_force {
+            match self.to_send.get_mut(&key) {
+                // A broker may give the same token with the settings in force too. Then it is
+                // still sent, and only its entry in the second list is a new one.
+                Some(sending) if sending.credential == credential => sending.id = id,
+                _ => self.older(id, now),
+            }
+            return;
+        }
         // One that is used up and was not swept yet.
         self.stop_sending(&key, now);
         if until <= now {
@@ -899,9 +1235,10 @@ impl Note {
         }
     }
 
-    fn log(self) {
+    fn log(self, tenant: Option<&str>) {
         match self {
             Self::NoLongerSearched => tracing::warn!(
+                tenant,
                 max_per_user_and_upstream = MAX_OLDER_PER_USER,
                 max_tokens = MAX_OLDER,
                 max_bytes = MAX_OLDER_BYTES,
@@ -909,10 +1246,12 @@ impl Note {
                  answers are no longer searched for the oldest of them"
             ),
             Self::NotAToken(upstream) => tracing::error!(
+                tenant,
                 %upstream,
                 "the token broker gave a token that cannot be sent to the upstream"
             ),
             Self::Broken(upstream) => tracing::error!(
+                tenant,
                 %upstream,
                 "a request for a user's token ended without a result"
             ),
@@ -922,12 +1261,38 @@ impl Note {
 
 /// The second list: every token that may still be valid.
 struct Known {
-    users: HashMap<CredentialUser, OfUser>,
+    users: HashMap<UserAtUpstream, OfUser>,
     /// The user of each token, by the time the token expires.
-    users_of: ByEnd<u64, CredentialUser>,
+    users_of: ByEnd<u64, UserAtUpstream>,
     /// The tokens that are not in the first list. A lower number was fetched earlier.
-    older: BTreeMap<u64, CredentialUser>,
+    older: BTreeMap<u64, UserAtUpstream>,
     older_bytes: usize,
+}
+
+/// A user at the upstream of this name, at whatever URL. A token is sent to the URL it was got
+/// for and to no other. But an upstream that moved to another URL may be the same server, so its
+/// answers are searched for the tokens from before too.
+#[derive(Clone)]
+struct UserAtUpstream(CredentialUser);
+
+impl UserAtUpstream {
+    fn parts(&self) -> [&str; 3] {
+        [self.0.upstream(), self.0.issuer(), self.0.user_key()]
+    }
+}
+
+impl PartialEq for UserAtUpstream {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for UserAtUpstream {}
+
+impl Hash for UserAtUpstream {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
 }
 
 /// The tokens of one user at one upstream, through all agents.
@@ -959,7 +1324,7 @@ impl Known {
     /// Add a token that is in the first list. A broker may give the same token again: then the
     /// entry it has goes, so that one token does not take the room of others.
     fn add(&mut self, id: u64, mut token: KnownToken) {
-        let user = token.credential.key().user().clone();
+        let user = UserAtUpstream(token.credential.key().user().clone());
         let same: Vec<(u64, Duration)> = self
             .users
             .get(&user)
@@ -1032,6 +1397,7 @@ impl Known {
 
     /// The tokens of `user` to search for.
     fn list(&mut self, user: &CredentialUser, now: Duration) -> SearchList {
+        let user = &UserAtUpstream(user.clone());
         let Some(of) = self.users.get(user) else {
             return SearchList::default();
         };
@@ -1096,6 +1462,10 @@ impl<K: Clone + Eq + Hash, V> ByEnd<K, V> {
         self.entries.get(key).map(|(end, _, value)| (*end, value))
     }
 
+    fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        self.entries.get_mut(key).map(|(_, _, value)| value)
+    }
+
     fn remove(&mut self, key: &K) -> Option<V> {
         let (end, number, value) = self.entries.remove(key)?;
         self.order.remove(&(end, number));
@@ -1111,6 +1481,10 @@ impl<K: Clone + Eq + Hash, V> ByEnd<K, V> {
     fn first_ended(&self, now: Duration) -> Option<&K> {
         let ((end, _), key) = self.order.iter().next()?;
         (*end <= now).then_some(key)
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &K> {
+        self.entries.keys()
     }
 
     fn len(&self) -> usize {

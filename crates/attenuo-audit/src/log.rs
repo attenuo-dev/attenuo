@@ -12,7 +12,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::chain::ChainRef;
 use crate::error::AuditError;
 use crate::seal::{entry_hash_sealed, RecordEnvelope, SealError};
-use crate::sealed_log::{header_record, AfterSealed};
+use crate::sealed_log::{clear_after_sealed, header_record, AfterSealed};
 
 /// `prev_hash` of the first entry: 64 hex zeros.
 pub const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -377,6 +377,13 @@ impl AuditEntry {
         self.envelope().is_some()
     }
 
+    /// Whether the entry's record holds its header only: a denial or an operator's lease
+    /// revocation written while the keys of its tenant could not be used
+    /// ([`crate::record_seal`]). It is not what the caller of the append gave.
+    pub fn is_header_only(&self) -> bool {
+        self.record.encryption.is_none() && !self.is_sealed() && clear_after_sealed(&self.record)
+    }
+
     /// The canonical JSON the store keeps for the record: what the chain hashes.
     pub fn stored_json(&self) -> String {
         match self.envelope() {
@@ -597,8 +604,8 @@ pub struct VerifyReport {
 /// Verify an ordered stream of entries. An entry is bad when its seq is not the previous seq + 1
 /// (starting at 1), its `prev_hash` does not equal the previous `entry_hash`, its own hash
 /// does not recompute, its seq is `u64::MAX` (no entry could follow it), or it is in the clear
-/// after a sealed entry and not one of the records that may be
-/// ([`clear_after_sealed`](crate::sealed_log::clear_after_sealed)). A sealed entry is checked
+/// after a sealed entry and not one of the records that may be ([`clear_after_sealed`]). A
+/// sealed entry is checked
 /// without its key: its hash covers the envelope. An item carrying
 /// [`AuditError::Corrupt`] (a row that could not be decoded) is reported as a break at that seq.
 ///

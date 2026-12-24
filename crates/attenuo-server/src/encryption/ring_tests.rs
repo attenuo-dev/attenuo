@@ -2453,6 +2453,17 @@ fn a_key_dropped_from_the_cache_as_it_is_made_does_not_hold_back_the_next() {
     fx.seal_and_write(&ring, ACME);
 }
 
+/// `r` is the refusal of the row of key `id` alone, which says nothing of the tenant's KEK.
+pub(super) fn is_row_refused<T>(r: Result<T, RingError>, id: &str) {
+    match r {
+        Err(RingError::RowRefused { id: of, kind }) => {
+            assert_eq!((&*of, kind), (id, WrapErrorKind::UnwrapRefused));
+        }
+        Err(e) => panic!("{e:?}"),
+        Ok(_) => panic!("the key {id} was used"),
+    }
+}
+
 /// Give the row of key `id` the wrapped bytes of key `from`: its commitment is unchanged,
 /// so it passes the check against the chain, and the KEK refuses to unwrap it.
 pub(super) fn swap_wrapped(fx: &Fx, id: &str, from: &str) {
@@ -2474,10 +2485,7 @@ fn an_open_of_a_key_whose_row_the_kek_refuses_keeps_the_rings_own_keys() {
     assert!(ring.maintain().unwrap().spare_made);
     let held = ring.held_for_tests();
     swap_wrapped(&fx, &dek_of(&theirs), &dek_of(&ours));
-    assert!(matches!(
-        ring.open_record(theirs.envelope()),
-        Err(RingError::Withdrawn(WrapErrorKind::UnwrapRefused))
-    ));
+    is_row_refused(ring.open_record(theirs.envelope()), &dek_of(&theirs));
     assert_eq!(ring.held_for_tests(), held);
     let state = |id: &Option<String>| fx.rows.row(ACME, id.as_deref().unwrap()).state;
     assert_eq!(state(&held.active), KeyRowState::Active);
@@ -2961,10 +2969,7 @@ fn a_refusal_at_the_refresh_of_a_kept_opened_key_keeps_the_rings_own_keys() {
         .refuse_key(&dek_of(&theirs), WrapErrorKind::UnwrapRefused);
     past_cache(&fx);
     let unwraps = fx.wrapper.unwraps();
-    assert!(matches!(
-        ring.open_record(theirs.envelope()),
-        Err(RingError::Withdrawn(WrapErrorKind::UnwrapRefused))
-    ));
+    is_row_refused(ring.open_record(theirs.envelope()), &dek_of(&theirs));
     assert_eq!(
         fx.wrapper.unwraps(),
         unwraps + 4,
@@ -3060,6 +3065,199 @@ fn a_refused_read_of_a_key_from_its_row_drops_the_rings_own_keys_when_the_kek_re
     assert_eq!(
         fx.rows.row(ACME, &dek_of(&ours)).state,
         KeyRowState::Retired
+    );
+}
+
+/// What the refusal of a key read from its row says depends on the ring's own keys: given back,
+/// it is that row alone, whatever the KEK says; refused the last time they were asked for, or
+/// none there while the KEK says that it is gone, the tenant's key is withdrawn.
+#[test]
+fn a_refused_row_is_a_withdrawal_only_when_the_kek_or_the_rings_own_keys_say_so() {
+    let refused = WrapErrorKind::UnwrapRefused;
+    let gone = WrapErrorKind::KeyDisabled;
+    let mut fx = Fx::new();
+    let other = fx.ring(ACME);
+    let theirs = fx.seal_and_write(&other, ACME);
+    drop(other);
+    fx.restart();
+    let id = dek_of(&theirs);
+    let is_withdrawn =
+        |ring: &KeyRing, kind: WrapErrorKind| match ring.open_record(theirs.envelope()) {
+            Err(RingError::Withdrawn(k)) => assert_eq!(k, kind),
+            other => panic!("{:?}", other.err()),
+        };
+
+    // A ring with no key of its own yet.
+    let ring = fx.ring(ACME);
+    fx.wrapper.refuse_key(&id, refused);
+    is_row_refused(ring.open_record(theirs.envelope()), &id);
+    fx.wrapper.refuse_key(&id, gone);
+    is_withdrawn(&ring, gone);
+
+    // With its own keys given back.
+    fx.seal_and_write(&ring, ACME);
+    let e = ring.open_record(theirs.envelope()).err();
+    assert!(
+        matches!(&e, Some(RingError::RowRefused { id: of, kind }) if *of == id && *kind == gone),
+        "{e:?}"
+    );
+
+    // Its own keys refused: it lets them go, and goes by that answer until a key is given back.
+    fx.wrapper.fail_tenant(ACME, Some(gone));
+    is_withdrawn(&ring, gone);
+    assert_eq!(ring.held_for_tests(), HeldView::default());
+    fx.wrapper.fail_tenant(ACME, None);
+    fx.wrapper.refuse_key(&id, refused);
+    is_withdrawn(&ring, refused);
+    fx.clock.advance(Duration::from_secs(120));
+    fx.seal_and_write(&ring, ACME);
+    is_row_refused(ring.open_record(theirs.envelope()), &id);
+}
+
+/// A refusal of the ring's own key that a forget overtook says nothing of the keys asked for
+/// after it: a row's key refused then is that row's alone.
+#[test]
+fn a_refusal_a_forget_overtook_is_not_kept() {
+    let mut fx = Fx::new();
+    let theirs = fx.seal_and_write(&fx.ring(ACME), ACME);
+    fx.restart();
+    let ring = Arc::new(fx.ring(ACME));
+    fx.seal_and_write(&ring, ACME);
+    past_cache(&fx);
+    fx.wrapper.refuse_unwrap(Some(WrapErrorKind::KeyDisabled));
+    forget_on_call(&fx, &ring, 1);
+    assert!(ring.seal_record(&record(ACME)).is_err());
+    fx.wrapper.on_unwrap(None);
+    fx.wrapper.refuse_unwrap(None);
+    fx.wrapper
+        .refuse_key(&dek_of(&theirs), WrapErrorKind::UnwrapRefused);
+    fx.clock.advance(Duration::from_secs(120));
+    assert_eq!(ring.held_for_tests(), HeldView::default());
+    is_row_refused(ring.open_record(theirs.envelope()), &dek_of(&theirs));
+}
+
+/// A key the KEK gives back undoes the last refusal of the ring's own keys, also while the ring
+/// has none of its own again.
+#[test]
+fn a_key_given_back_after_a_refusal_undoes_it() {
+    let refused = WrapErrorKind::UnwrapRefused;
+    let mut fx = Fx::new();
+    let theirs = fx.seal_and_write(&fx.ring(ACME), ACME);
+    let good = fx.seal_and_write(&fx.ring(ACME), ACME);
+    fx.restart();
+    let ring = fx.ring(ACME);
+    fx.seal_and_write(&ring, ACME);
+    past_cache(&fx);
+    let withdrawn = |ring: &KeyRing| {
+        let e = ring.open_record(theirs.envelope()).err();
+        assert!(matches!(e, Some(RingError::Withdrawn(_))), "{e:?}");
+    };
+    fx.wrapper
+        .fail_tenant(ACME, Some(WrapErrorKind::KeyDisabled));
+    withdrawn(&ring);
+    fx.wrapper.fail_tenant(ACME, None);
+    fx.wrapper.refuse_key(&dek_of(&theirs), refused);
+    withdrawn(&ring);
+    fx.clock.advance(Duration::from_secs(120));
+    ring.open_record(good.envelope()).unwrap();
+    let held = ring.held_for_tests();
+    assert_eq!((held.active, held.spare, held.index), (None, None, None));
+    is_row_refused(ring.open_record(theirs.envelope()), &dek_of(&theirs));
+}
+
+/// The ring's own keys say what the refusal of a row's key means only when the KEK gave one of
+/// them back. When the ring is told to forget its keys as it asks, or the KEK gives back another
+/// key, that is not known, and the refusal says it itself.
+#[test]
+fn own_keys_that_were_not_judged_do_not_make_a_refusal_one_of_the_row() {
+    let gone = WrapErrorKind::KeyDisabled;
+    for forget in [true, false] {
+        let mut fx = Fx::new();
+        let theirs = fx.seal_and_write(&fx.ring(ACME), ACME);
+        fx.restart();
+        let ring = Arc::new(fx.ring(ACME));
+        let own = fx.seal_and_write(&ring, ACME);
+        fx.wrapper.refuse_key(&dek_of(&theirs), gone);
+        // The call for the row's key, then the one for the ring's own.
+        if forget {
+            forget_on_call(&fx, &ring, 2);
+        } else {
+            fx.wrapper.give_other_key_for(Some(&dek_of(&own)));
+        }
+        let e = ring.open_record(theirs.envelope()).err();
+        assert!(
+            matches!(e, Some(RingError::Withdrawn(k)) if k == gone),
+            "forget: {forget}: {e:?}"
+        );
+        fx.wrapper.on_unwrap(None);
+        fx.wrapper.give_other_key_for(None);
+        past_cache(&fx);
+        fx.seal_and_write(&ring, ACME);
+        let e = ring.open_record(theirs.envelope()).err();
+        assert!(
+            matches!(&e, Some(RingError::RowRefused { id, .. }) if *id == dek_of(&theirs)),
+            "forget: {forget}: {e:?}"
+        );
+    }
+}
+
+/// One own key the KEK gives back is enough, also when the next one is not judged: the key service
+/// works for the tenant, so what it refuses is the row, whatever it says of it.
+#[test]
+fn one_own_key_given_back_makes_a_refusal_one_of_the_row() {
+    let gone = WrapErrorKind::KeyDisabled;
+    let mut fx = Fx::new();
+    let theirs = fx.seal_and_write(&fx.ring(ACME), ACME);
+    fx.restart();
+    let ring = fx.ring(ACME);
+    let own = fx.seal_and_write(&ring, ACME);
+    fx.wrapper.refuse_key(&dek_of(&theirs), gone);
+    fx.wrapper.give_other_key_for(Some(&index_of(&own)));
+    let e = ring.open_record(theirs.envelope()).err();
+    assert!(
+        matches!(&e, Some(RingError::RowRefused { id, .. }) if *id == dek_of(&theirs)),
+        "{e:?}"
+    );
+}
+
+/// A key the KEK gave back to a use that a refusal of the ring's own key overtook says nothing of
+/// the answers after it: the ring still goes by the refusal.
+#[test]
+fn a_key_given_back_before_a_refusal_does_not_undo_it() {
+    let refused = WrapErrorKind::UnwrapRefused;
+    let mut fx = Fx::new();
+    let theirs = fx.seal_and_write(&fx.ring(ACME), ACME);
+    let late = fx.seal_and_write(&fx.ring(ACME), ACME);
+    fx.restart();
+    let ring = Arc::new(fx.ring(ACME));
+    fx.seal_and_write(&ring, ACME);
+    past_cache(&fx);
+    // The KEK has answered the use of `late`, and before that use goes on another one finds the
+    // ring's own keys refused.
+    let weak = Arc::downgrade(&ring);
+    let kek = fx.wrapper.clone();
+    let id = dek_of(&theirs);
+    let row = id.clone();
+    let their_envelope = theirs.envelope().clone();
+    *ring.hooks.after_answer.lock().unwrap() = Some(Box::new(move || {
+        kek.fail_tenant(ACME, Some(WrapErrorKind::KeyDisabled));
+        let ring = weak.upgrade().unwrap();
+        assert!(matches!(
+            ring.open_record(&their_envelope),
+            Err(RingError::Withdrawn(_))
+        ));
+        kek.fail_tenant(ACME, None);
+        kek.refuse_key(&row, refused);
+    }));
+    assert!(matches!(
+        ring.open_record(late.envelope()),
+        Err(RingError::Dropped)
+    ));
+    assert!(ring.hooks.after_answer.lock().unwrap().is_none());
+    let e = ring.open_record(theirs.envelope()).err();
+    assert!(
+        matches!(e, Some(RingError::Withdrawn(k)) if k == refused),
+        "{e:?}"
     );
 }
 

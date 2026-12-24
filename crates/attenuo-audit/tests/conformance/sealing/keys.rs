@@ -436,9 +436,27 @@ fn a_revocation_by_user_looks_the_user_up_before_it_seals(f: &dyn Factory) {
     assert!(is_unavailable(&out), "{out:?}");
 }
 
+/// The leases an unfinished revocation says it revoked: those with a record, and those with
+/// none, each in order.
+fn revoked_in_part(r: &Result<impl std::fmt::Debug, AuditError>) -> [Vec<String>; 2] {
+    let Err(AuditError::RevokedInPart {
+        recorded,
+        unrecorded,
+        ..
+    }) = r
+    else {
+        panic!("not a revocation in part: {r:?}");
+    };
+    [recorded, unrecorded].map(|leases| {
+        let mut ids: Vec<String> = leases.iter().map(|l| l.0.clone()).collect();
+        ids.sort();
+        ids
+    })
+}
+
 /// When the read after the first pass fails, the call fails, though what it revoked stays
-/// revoked: it never answers that the user has no active lease left. The log names what was
-/// revoked, since the answer and the caller's record do not.
+/// revoked: it never answers that the user has no active lease left. The error names what was
+/// revoked and is in no record yet, for the caller's; the log names it too.
 fn a_revocation_that_cannot_finish_is_an_error(f: &dyn Factory) {
     let failing = |bed: &Bed<'_>| {
         let reads = AtomicUsize::new(0);
@@ -454,6 +472,12 @@ fn a_revocation_that_cannot_finish_is_an_error(f: &dyn Factory) {
     failing(&bed);
     let revoke = || bed.db.leases.revoke_selected(&by_user(A), "left", t0());
     let (out, log) = logged(revoke);
+    let both = || Vec::from([A.hop(), A.root()].map(|l| l.0));
+    assert_eq!(
+        revoked_in_part(&out),
+        [vec![], both()],
+        "they have no record"
+    );
     let cause = in_part(out).expect("it says that leases were revoked");
     assert!(is_unavailable(&Err::<(), _>(cause)));
     assert_eq!(bed.revoked(A), "2");
@@ -476,6 +500,11 @@ fn a_revocation_that_cannot_finish_is_an_error(f: &dyn Factory) {
         failing(&bed);
         let out =
             pending_of.revoke_selected_recorded(&by_user(A), "left", t0(), &|_| revocation(1));
+        assert_eq!(
+            revoked_in_part(&out),
+            [both(), vec![]],
+            "the first pass has its record"
+        );
         let cause = in_part(out).expect("it says that leases were revoked");
         assert!(is_unavailable(&Err::<(), _>(cause)));
         assert_eq!(bed.revoked(A), "2");

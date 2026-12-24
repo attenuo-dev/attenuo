@@ -25,6 +25,7 @@
 //! count for a new one.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use attenuo_core::TenantId;
 use attenuo_token::DetachedSigner;
@@ -614,17 +615,45 @@ impl PostgresAudit {
         &self,
         asked: &[(TenantId, Option<u64>)],
     ) -> Result<Vec<OfChain<super::RollbackView>>, AuditError> {
+        self.rollback_view_each_under(asked, &BTreeMap::new())
+    }
+
+    /// [`rollback_view_each`](Self::rollback_view_each), with the chain of each tenant of
+    /// `under` judged under the trust beside it and not under the one it has here now: the keys
+    /// it is about to be given, or those it had when its checkpoint in the sink was verified. A
+    /// chain with no key, or with other ones, vouches for none of the checkpoints and anchors
+    /// that those keys signed.
+    ///
+    /// # Errors
+    ///
+    /// As [`rollback_view_each`](Self::rollback_view_each).
+    pub fn rollback_view_each_under(
+        &self,
+        asked: &[(TenantId, Option<u64>)],
+        under: &BTreeMap<TenantId, crate::CheckpointTrust>,
+    ) -> Result<Vec<OfChain<super::RollbackView>>, AuditError> {
+        let given: BTreeMap<&TenantId, Arc<super::trust::Trust>> = under
+            .iter()
+            .map(|(t, trust)| (t, Arc::new(super::trust::Trust::of(trust.clone()))))
+            .collect();
+        // The keys of each chain once for a read: a reload in between judges no chain by two
+        // sets of them.
+        let trust_of = |t: &TenantId| {
+            given
+                .get(t)
+                .map_or_else(|| self.inner.trust_of(t), Arc::clone)
+        };
         let mut out = Vec::with_capacity(asked.len());
         for page in asked.chunks(CHAINS_PER_READ) {
             let views = crate::chain_share::key_step(|| {
                 self.inner
                     .store
-                    .platform_snapshot(|tx| self.views_of_page(tx, page))
+                    .platform_snapshot(|tx| self.views_of_page(tx, page, &trust_of))
             })?;
             for ((t, seq), view) in page.iter().zip(views) {
                 out.push(match view {
                     Some(v) => Ok(v),
-                    None => self.rollback_view_in(&ChainRef::of(t), *seq),
+                    None => self.view_under(&ChainRef::of(t), *seq, &trust_of(t)),
                 });
             }
         }
@@ -637,6 +666,7 @@ impl PostgresAudit {
         &self,
         tx: &mut Tx<'_>,
         page: &[(TenantId, Option<u64>)],
+        trust_of: &dyn Fn(&TenantId) -> Arc<super::trust::Trust>,
     ) -> Result<Vec<Option<super::RollbackView>>, AuditError> {
         let tenants: Vec<&TenantId> = page.iter().map(|(t, _)| t).collect();
         let names: Vec<&str> = tenants.iter().map(|t| t.as_str()).collect();
@@ -654,8 +684,7 @@ impl PostgresAudit {
             .filter_map(|(t, seq)| Some((t, i64::try_from((*seq)?).ok()?)))
             .collect();
         let entries = super::tenant_chain::tenant_entries_at(tx, &at)?;
-        // The keys of each chain once: a reload in between judges no chain by two sets of them.
-        let trusts: Vec<_> = tenants.iter().map(|t| self.inner.trust_of(t)).collect();
+        let trusts: Vec<_> = tenants.iter().map(|t| trust_of(t)).collect();
         let trust_of: BTreeMap<&str, _> = names.iter().copied().zip(&trusts).collect();
         let mut checkpoints = super::trust::tenant_checkpoint_rows_at(tx, &at, &trust_of)?;
         let mut anchors = super::trust::tenant_newest_anchors(tx, &tenants)?;
@@ -722,10 +751,22 @@ impl PostgresAudit {
         let Some(tenant) = chain.tenant() else {
             return self.rollback_view(reference_seq);
         };
+        self.view_under(chain, reference_seq, &self.inner.trust_of(tenant))
+    }
+
+    /// [`rollback_view_in`](Self::rollback_view_in), the chain's checkpoints and anchor under
+    /// `chain_trust` (its own keys, plan PR 7); the delivery rows, which the node signs, under
+    /// the store's.
+    fn view_under(
+        &self,
+        chain: &ChainRef,
+        reference_seq: Option<u64>,
+        chain_trust: &super::trust::Trust,
+    ) -> Result<super::RollbackView, AuditError> {
+        let Some(tenant) = chain.tenant() else {
+            return self.rollback_view(reference_seq);
+        };
         let trust = &self.inner.trust;
-        // The chain's checkpoints and anchor under its own trust (plan PR 7); the delivery
-        // rows, which the node signs, under the store's.
-        let chain_trust = self.inner.trust_of(tenant);
         let sink = self.inner.delivery_sink.clone();
         let t = tenant.as_str();
         // The platform's check of the chain, which decides whether its tenant has keys: not on
@@ -752,9 +793,9 @@ impl PostgresAudit {
                     view.entry_at_reference =
                         super::tenant_chain::tenant_entry_at(tx, chain, seq)?.map(|e| e.entry_hash);
                     view.checkpoint_at_reference =
-                        super::trust::tenant_checkpoint_row_at(tx, &chain_trust, chain, seq)?;
+                        super::trust::tenant_checkpoint_row_at(tx, chain_trust, chain, seq)?;
                 }
-                view.anchor = super::trust::tenant_signed_anchor(tx, &chain_trust, chain)?
+                view.anchor = super::trust::tenant_signed_anchor(tx, chain_trust, chain)?
                     .map(|a| (a.anchor.through_seq, a.anchor.through_hash));
                 if let Some(sink) = &sink {
                     view.delivered_seq =

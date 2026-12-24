@@ -366,7 +366,6 @@ impl BrokerClient {
     }
 
     /// The tenant whose egress rule the client keeps to. `None` for one of the platform's.
-    #[cfg(test)]
     pub(crate) fn bound_to(&self) -> Option<&str> {
         self.egress.as_ref().map(ClientEgress::tenant)
     }
@@ -524,6 +523,7 @@ impl BrokerClient {
             return;
         };
         tracing::warn!(
+            tenant = self.bound_to(),
             broker = %self.name,
             upstream = %target.upstream,
             left_out,
@@ -576,12 +576,14 @@ impl BrokerClient {
         let Some(left_out) = self.may_log(failure.kind()) else {
             return;
         };
+        // `None`, and then left out, for one of the platform's.
+        let tenant = self.bound_to();
         let (broker, upstream) = (self.name.as_str(), target.upstream.as_str());
         match failure {
             Failure::UserRefused(said) => {
                 let (error, description) = self.what_was_said(said, statement);
                 tracing::warn!(
-                    broker, upstream, status = said.status, %error, %description, left_out,
+                    tenant, broker, upstream, status = said.status, %error, %description, left_out,
                     "the token broker refused a user. When it refuses every user, it does not \
                      accept attenuo's key, audience or clock"
                 );
@@ -592,7 +594,7 @@ impl BrokerClient {
             } => {
                 let (error, description) = self.what_was_said(said, statement);
                 tracing::error!(
-                    broker, upstream, status = said.status, %error, %description, left_out,
+                    tenant, broker, upstream, status = said.status, %error, %description, left_out,
                     "the token broker refused attenuo's request: its entry or the broker has to \
                      be changed"
                 );
@@ -601,6 +603,7 @@ impl BrokerClient {
                 status,
                 why: Why::Rule(rule),
             } => tracing::error!(
+                tenant,
                 broker,
                 upstream,
                 status,
@@ -612,6 +615,7 @@ impl BrokerClient {
                 status,
                 retry_after_seconds,
             } => tracing::warn!(
+                tenant,
                 broker,
                 upstream,
                 status,
@@ -620,15 +624,15 @@ impl BrokerClient {
                 "the token broker cannot answer now"
             ),
             Failure::NoConnection(cause) => tracing::warn!(
-                broker, upstream, cause = %quoted(cause, MAX_CAUSE), left_out,
+                tenant, broker, upstream, cause = %quoted(cause, MAX_CAUSE), left_out,
                 "no connection to the token broker"
             ),
             Failure::TimedOut(cause) => tracing::warn!(
-                broker, upstream, cause = %quoted(cause, MAX_CAUSE), left_out,
+                tenant, broker, upstream, cause = %quoted(cause, MAX_CAUSE), left_out,
                 "the token broker gave no answer in time"
             ),
             Failure::Closed(cause) => tracing::warn!(
-                broker, upstream, cause = %quoted(cause, MAX_CAUSE), left_out,
+                tenant, broker, upstream, cause = %quoted(cause, MAX_CAUSE), left_out,
                 "the token broker closed the connection without an answer"
             ),
         }

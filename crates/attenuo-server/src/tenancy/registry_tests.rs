@@ -8,7 +8,7 @@ use axum::http::{Request, StatusCode};
 use serde_json::Value;
 
 use super::*;
-use crate::config::{Config, TenancySection, TenancyVaultSection};
+use crate::config::{Config, TenancySection};
 
 /// A tenants directory, a platform config with tenancy on over it, and helpers.
 struct Fixture {
@@ -32,6 +32,8 @@ impl Fixture {
         let tmp = tempfile::tempdir().unwrap();
         let dir = std::fs::canonicalize(tmp.path()).unwrap().join("tenants");
         std::fs::create_dir(&dir).unwrap();
+        let keys = dir.with_file_name("keys");
+        std::fs::create_dir(&keys).unwrap();
         let mut config = Config::from_toml(&format!(
             "[server]\nlisten = \"127.0.0.1:0\"\npublic_url = \"https://attenuo.example\"\n\
              [admin]\ntoken = \"{}\"\n",
@@ -47,10 +49,7 @@ impl Fixture {
                 "hooks.example.com".into(),
                 "10.0.0.0/8".into(),
             ],
-            vault: Some(TenancyVaultSection {
-                key_prefix: "tenant-".into(),
-                ..TenancyVaultSection::default()
-            }),
+            keys_directory: Some(keys),
             max_live_leases: Some(1000),
             ..TenancySection::default()
         });
@@ -1121,6 +1120,8 @@ async fn the_reload_route_keeps_the_others_and_names_the_failed_tenant() {
     full_tenant(&f, "acme");
     f.write("beta", "");
     f.write("Bad", "");
+    // beta's key cannot be read: its place in the keys directory is a file.
+    std::fs::write(f.dir.with_file_name("keys").join("beta"), "").unwrap();
     let (app, state) = server(&f);
     let token = admin_token();
 
@@ -1167,12 +1168,12 @@ async fn the_reload_route_keeps_the_others_and_names_the_failed_tenant() {
         .unwrap()
         .contains("platform-only"));
     assert_ne!(tenant(&body, "acme")["digest"], acme_digest.as_str());
-    // The record was written, in the default tenant's chain.
+    // The record was written, in the platform chain.
     let audit_id = body["audit_id"].as_str().unwrap().to_owned();
     let (status, record) = send(
         &app,
         "GET",
-        &format!("/admin/audit/records/{audit_id}"),
+        &format!("/admin/platform/audit/records/{audit_id}"),
         &token,
     )
     .await;
@@ -1196,8 +1197,8 @@ async fn the_reload_route_keeps_the_others_and_names_the_failed_tenant() {
     let (status, body) = send(&app, "POST", "/admin/tenants/reload", &token).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["changes"]["refused"], serde_json::json!([]), "{body}");
-    // No tenant of this fixture has a key: beta, the one enabled, is named for it.
-    let beta = serde_json::json!([{"name": "beta", "code": "keys_signer_failed"}]);
+    // beta, the one enabled, is named for the key it does not have.
+    let beta = serde_json::json!([{"name": "beta", "code": "key_file_unreadable"}]);
     assert_eq!(body["without_keys"], beta, "{body}");
     assert_eq!(body["complete"], false, "{body}");
     assert_eq!(body["changes"]["disabled"], serde_json::json!(["acme"]));
@@ -1587,10 +1588,9 @@ scope = "jira.read"
 "#;
 
 /// `[[token_brokers]]` in a tenant's file: every check of the platform's start is made, with
-/// the tenant's own names beside the platform's, and a file that passes them all is refused
-/// as not available yet.
+/// the tenant's own names beside the platform's, and a file that passes them all loads.
 #[test]
-fn a_tenants_token_broker_is_checked_and_then_refused() {
+fn a_tenants_token_broker_loads_when_it_passes_every_check() {
     let mut f = Fixture::new();
     f.config.issuer.issuer = "https://issuer.example".into();
     f.config.issuer.audience = "platform-audience".into();
@@ -1603,12 +1603,11 @@ fn a_tenants_token_broker_is_checked_and_then_refused() {
         assert!(!e.contains(&secret), "{e}");
         e
     };
-    let not_yet = "[[token_brokers]] is not available yet";
-    let e = refused(&f, "corp", "corp");
-    assert!(
-        e.starts_with("tenant `acme`: ") && e.contains(not_yet),
-        "{e}"
-    );
+    f.write("acme", EXCHANGE_TENANT);
+    let spec = f.load("acme").unwrap();
+    assert_eq!(spec.file.token_brokers[0].name, "corp");
+    let shown = format!("{spec:?}");
+    assert!(!shown.contains(&secret), "{shown}");
 
     let audience = "assertion_audience = \"https://idp.example.com/realms/corp\"";
     let client = "client_id = \"attenuo-proxy\"";
@@ -1713,7 +1712,8 @@ fn a_tenants_token_broker_is_checked_and_then_refused() {
         assert!(e.contains(want), "{want}: {e}");
     }
 
-    // The development root mint is the platform's switch and mints for every tenant.
+    // The development root mint is the platform's switch and mints for the default tenant only. A
+    // tenant with a user credential is refused with it all the same.
     f.config.dev.allow_root_mint = true;
     let e = refused(&f, "corp", "corp");
     assert!(e.contains("is refused with [dev] allow_root_mint"), "{e}");
@@ -1763,7 +1763,6 @@ fn a_tenants_token_broker_stays_within_the_tenants_bounds() {
         f.write("acme", &EXCHANGE_TENANT.replace(from, &to));
         let e = f.refused("acme");
         assert!(e.contains(want), "{want}: {e}");
-        assert!(!e.contains("is not available yet"), "{e}");
     }
 }
 
@@ -1786,7 +1785,7 @@ fn a_brokers_provider_is_compared_within_one_tenant() {
         f.write(tenant, text);
     }
     for tenant in ["acme", "beta"] {
-        assert!(f.refused(tenant).contains("is not available yet"));
+        f.load(tenant).unwrap();
     }
     let second = EXCHANGE_TENANT
         .replace("name = \"corp\"", "name = \"two\"")
@@ -1805,4 +1804,39 @@ fn a_brokers_provider_is_compared_within_one_tenant() {
     );
     let e = f.refused("acme");
     assert!(e.contains("and another idp"), "{e}");
+}
+
+/// How many signatures of a key service a start and a tenants reload ask for: two for each
+/// tenant whose keys go in force, and none for a tenant whose keys are in force already.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_asks_for_signatures_for_the_new_tenants_only() {
+    let mut started_with = Vec::new();
+    for n in [1, 3] {
+        let vault = crate::vault_for_tests::TestVault::start();
+        let names: Vec<String> = (0..2 * n).map(|i| format!("t{i}")).collect();
+        let mut f = Fixture::new();
+        f.config.issuer.vault = Some(vault.issuer());
+        let tenancy = f.config.tenancy.as_mut().unwrap();
+        tenancy.keys_directory = None;
+        let pinned: Vec<&str> = names.iter().map(String::as_str).collect();
+        tenancy.vault = Some(vault.tenancy(&pinned));
+        for name in &names[..n] {
+            f.write(name, "");
+        }
+        let (app, state) = server(&f);
+        started_with.push(vault.signs());
+        for (add, signs) in [(0, 0), (n, 2 * n)] {
+            for name in &names[n..n + add] {
+                f.write(name, "");
+            }
+            let before = vault.signs();
+            let (status, body) = send(&app, "POST", "/admin/tenants/reload", &admin_token()).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["complete"], true, "{body}");
+            assert_eq!(state.tenants().others().entries.len(), n + add);
+            assert_eq!(vault.signs() - before, signs, "{n} tenants and {add} more");
+        }
+    }
+    // Two tenants more at a start: four signatures more.
+    assert_eq!(started_with[1] - started_with[0], 4, "{started_with:?}");
 }
