@@ -17,7 +17,15 @@
 //! 4. Every row's key unwraps with the KEK of the target's `[encryption]` section and is the
 //!    key the row's commitment names, by the [`KeyCheck`] the caller gives (`kek_mismatch`,
 //!    `key_not_unwrapped`, `key_commitment_mismatch`, `kek_unavailable`). With no `[encryption]`
-//!    in the target's config the source is refused (`encryption_not_configured`).
+//!    in the target's config the source is refused (`encryption_not_configured`). It runs last.
+//! 5. Turning encryption on was finished for the source (`encryption_unfinished`), by the rule a
+//!    server goes by at its start (`enable_encryption::judge`). In a store where it was not,
+//!    only `attenuo store enable-encryption` can say what is left to do, and it runs on the
+//!    source. This check runs before check 4 and after the ones that name a key.
+//!
+//! The three run-limit keys of `budget_meta` are values too, sealed for the platform under a
+//! data key of the default tenant: check 2 holds them to that key, and they are copied as
+//! stored. All three are sealed or none is (`Source::sealed_run_limit_keys`).
 //!
 //! Check 2 reads every stored value, and refuses (`bad_value`) one that a server would refuse
 //! whatever its keys are, by the reader's own code (`value_seal::data_keys_of_row`): a broken
@@ -25,7 +33,7 @@
 //! clear entry of the chain that names a key record's tool and is no key record is refused too:
 //! a server finds no key of that purpose in such a chain.
 //!
-//! **What is held while the key service is asked** (check 4, the last one). Nothing of the
+//! **What is held while the key service is asked** (check 4, which runs last). Nothing of the
 //! target: it is not connected to yet. Of the source, its read snapshot and the single-writer
 //! fence ([`Source`]), so that what was checked is what is copied: until the import ends no
 //! server starts on the file. No statement is open: the key rows are in memory before the first
@@ -78,6 +86,7 @@ use time::OffsetDateTime;
 use super::super::pool::Deadline;
 use super::super::Tx;
 use super::{copy_table, insert_sql, with_trigger_off, Batch, GuardOff};
+use crate::enable_encryption::EncryptionState;
 use crate::error::AuditError;
 use crate::key_check::{KeyCheck, KeyRefusal};
 use crate::key_rows::{KeyRow, KeyRowPurpose, KeyRowState};
@@ -259,10 +268,29 @@ pub(super) fn check(
     for (tenant, k) in &keys {
         used_keys_have_records(tenant, k)?;
     }
+    finished(source)?;
     // Last, the KEK: a file that is refused for what it holds costs the key service nothing.
     match kek {
         Some(kek) if !rows.is_empty() => ask(kek, &rows, budget(rows.len()), notice),
         _ => Ok(()),
+    }
+}
+
+/// Check 5 of the module docs.
+fn finished(source: &Source) -> Result<(), ImportError> {
+    match source.encryption_state() {
+        Ok(EncryptionState::Enabled | EncryptionState::NotEnabled) => Ok(()),
+        Ok(EncryptionState::Unfinished) => Err(refuse(
+            "encryption_unfinished",
+            "turning encryption on for this file began and did not end. Run \
+             `attenuo store enable-encryption` on it again, which finishes the step, then import \
+             it",
+        )),
+        Err(e @ (AuditError::Storage(_) | AuditError::Sealing { .. })) => Err(refuse(
+            "bad_value",
+            format!("{e}; it cannot be imported as it is"),
+        )),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -549,6 +577,11 @@ fn values_of(source: &Source, keys: &mut ByTenant) -> Result<(), ImportError> {
             }
             Ok(())
         })?;
+    }
+    let platform = attenuo_core::tenant::DEFAULT_TENANT;
+    for (name, id) in &source.sealed_run_limit_keys {
+        let place = || format!("the sealed run-limit key {name} of budget_meta");
+        use_key(keys, platform, id, KeyRowPurpose::Dek, place)?;
     }
     Ok(())
 }
