@@ -9,11 +9,11 @@
 //! failed append was written after all, the chain can hold the record of one key twice. That
 //! is harmless: the two say the same, and a key whose records disagree is refused here.
 
-use std::collections::hash_map::{Entry, HashMap};
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Weak};
 
-use attenuo_audit::record_seal::ChainKeyRecords;
+use attenuo_audit::record_seal::{agreed_key, ChainKeyRecords};
 use attenuo_audit::seal::Commitment;
 use attenuo_audit::sealed_log::{key_record, INDEX_KEY_CREATED_TOOL};
 use attenuo_audit::{AuditError, KeyRowPurpose, SealingFault};
@@ -57,21 +57,13 @@ impl ChainKeys {
         tenant: &TenantId,
         tool: &str,
     ) -> Result<HashMap<String, Option<EncryptionInfo>>, AuditError> {
-        let mut found = HashMap::new();
+        let mut found: HashMap<String, Vec<EncryptionInfo>> = HashMap::new();
         let records = log.key_records(tenant, tool)?;
         for info in records.into_iter().filter_map(|r| r.encryption) {
-            match found.entry(info.key_id.clone()) {
-                Entry::Vacant(e) => {
-                    e.insert(Some(info));
-                }
-                Entry::Occupied(mut e) => {
-                    if e.get().as_ref() != Some(&info) {
-                        e.insert(None);
-                    }
-                }
-            }
+            found.entry(info.key_id.clone()).or_default().push(info);
         }
-        Ok(found)
+        let agreed = |(id, records)| (id, agreed_key(records).ok().flatten());
+        Ok(found.into_iter().map(agreed).collect())
     }
 
     /// The key `id` as the records of `tool` in the chain of `tenant` have it.

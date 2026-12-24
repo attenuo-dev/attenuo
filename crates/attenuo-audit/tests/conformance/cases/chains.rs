@@ -6,8 +6,8 @@
 
 use attenuo_audit::record_seal::PageEntry;
 use attenuo_audit::{
-    genesis_v2, AuditEntry, AuditError, ChainOptions, ChainRef, CheckpointKeys, EntryFilter, Order,
-    GENESIS_HASH,
+    genesis_v2, AuditEntry, AuditError, AuditRetention, ChainOptions, ChainRef, CheckpointKeys,
+    EntryFilter, Order, GENESIS_HASH,
 };
 use attenuo_core::{Decision, DecisionRecord, DelegationChain, LeaseId, RecordKind, TenantId};
 
@@ -657,6 +657,72 @@ const RUN: &[(RecordKind, Decision)] = &[
     (RecordKind::Decision, Decision::Allow),
 ];
 
+/// The newest allowed admin records of a tool, read for many chains at once: for each chain
+/// what its own read with that filter answers, at the place of its tenant, with a limit, for a
+/// chain that has none or no row at all, and never another tenant's.
+pub fn the_newest_admin_records_of_many_chains_are_those_of_each(f: &dyn Factory) {
+    let db = f.open();
+    let log = &*db.raw_log;
+    let name = f.name();
+    let admin = |tool: &str, kind, decision| {
+        let mut r = record(1).with_kind(kind);
+        (r.tool, r.decision) = (tool.to_owned(), decision);
+        r
+    };
+    let (yes, no) = (Decision::Allow, Decision::Deny);
+    let act = || admin("tenant.retired", RecordKind::Admin, yes.clone());
+    let (acts, other, none) = (tenant("acts"), tenant("other"), tenant("none"));
+    for r in [
+        act(),
+        admin("tenant.retired", RecordKind::Admin, no.clone()),
+        act(),
+        admin("tenant.name_reused", RecordKind::Admin, yes.clone()),
+        admin("tenant.retired", RecordKind::Decision, yes.clone()),
+        act(),
+        admin("t1", RecordKind::Decision, yes.clone()),
+    ] {
+        log.chain_append(&acts, r, PLAIN).unwrap();
+    }
+    for r in [admin("t1", RecordKind::Decision, yes.clone()), act()] {
+        log.chain_append(&other, r, PLAIN).unwrap();
+    }
+    for tool in ["t1", "tenant.name_reused"] {
+        let r = admin(tool, RecordKind::Decision, yes.clone());
+        log.chain_append(&none, r, PLAIN).unwrap();
+    }
+    log.append(act()).unwrap();
+    let asked = [none, acts.clone(), tenant("absent"), other, acts];
+    for tool in ["tenant.retired", "tenant.name_reused", "t1", "absent"] {
+        let filter = EntryFilter {
+            kinds: vec![RecordKind::Admin],
+            decision: Some(Decision::Allow),
+            tool: Some(tool.into()),
+            ..EntryFilter::default()
+        };
+        for limit in [0, 1, 2, 64] {
+            let found = log.chains_newest_admin(&asked, tool, limit).unwrap();
+            assert_eq!(found.len(), asked.len(), "{name}");
+            for (t, found) in asked.iter().zip(&found) {
+                let alone =
+                    log.chain_entries_matching(t, 1, 100, &filter, Order::Descending, limit);
+                assert_eq!(*found, alone.unwrap(), "{name}: {t}, {tool}, {limit}");
+            }
+            if (tool, limit) == ("tenant.retired", 64) {
+                let seqs: Vec<_> = found.iter().map(|e| seqs(e)).collect();
+                let want: [&[u64]; 5] = [&[], &[6, 3, 1], &[], &[2], &[6, 3, 1]];
+                assert_eq!(seqs, want, "{name}");
+            }
+        }
+    }
+    assert!(log.chains_newest_admin(&[], "t1", 1).unwrap().is_empty());
+    let default = [TenantId::default_tenant()];
+    let refused = log.chains_newest_admin(&default, "t1", 1);
+    assert!(
+        matches!(refused, Err(AuditError::ChainNotServed(_))),
+        "{name}: {refused:?}"
+    );
+}
+
 /// The filtered and indexed reads of a tenant's chain (multi-tenancy plan PR 5, the reads of
 /// part 5c) never yield a row of another chain. Tenant B, the default chain and tenant A hold
 /// the same records, ids included, written in turns with B and the default chain first, and B
@@ -967,6 +1033,40 @@ pub fn a_tenants_reads_never_yield_a_platform_row(f: &dyn Factory) {
     assert!(log.chain_verify(&p).unwrap().ok, "{name}");
 }
 
+/// The newest admin records read for many chains at once start after the anchor of each chain,
+/// from the commit of its prune on, before and after the prune's deletes.
+pub fn the_newest_admin_records_start_at_the_anchor(f: &dyn Factory) {
+    let (_switch, _issuer, db) = signed(f, 2);
+    let log = db.raw_audit();
+    let name = f.name();
+    let asked = [tenant("chain-a"), tenant("chain-b")];
+    for i in 1..=6 {
+        let mut r = record(i).with_kind(RecordKind::Admin);
+        (r.tool, r.decision) = ("tenant.retired".into(), Decision::Allow);
+        for t in &asked {
+            log.chain_append(t, r.clone(), PLAIN).unwrap();
+        }
+    }
+    for t in &asked {
+        log.chain_settle_checkpoints(t).unwrap();
+    }
+    let ra = log.chain_retention(&asked[0]).unwrap();
+    ra.prune_through_expecting(4, None, &Default::default(), &limits(), &prune_record)
+        .unwrap();
+    for done in [false, true] {
+        if done {
+            while !ra.prune_step(100).unwrap().done {}
+        }
+        for limit in [1, 64] {
+            let found = log.chains_newest_admin(&asked, "tenant.retired", limit);
+            let found: Vec<_> = found.unwrap().iter().map(|e| seqs(e)).collect();
+            let cut = |all: &[u64]| all[..limit.min(all.len())].to_vec();
+            let want = [cut(&[6, 5]), cut(&[6, 5, 4, 3, 2, 1])];
+            assert_eq!(found, want, "{name} done {done}");
+        }
+    }
+}
+
 /// A tenant's filtered and indexed reads start after its own anchor from the commit of its
 /// prune on, before and after the prune's deletes, as the default chain's do; another
 /// tenant's chain, which holds the same records, is read whole.
@@ -1274,4 +1374,58 @@ pub fn a_tenants_export_cursors_are_its_own(f: &dyn Factory) {
     );
     // A sink one tenant never registered is not another's.
     assert_eq!(ca.export_cursor("other").unwrap(), None, "{name}");
+}
+
+/// The sink is owed the anchor of each prune of a chain, the oldest first, until it is marked as
+/// shipped, on the default chain as on a tenant's.
+pub fn each_prune_anchor_is_owed_until_it_is_shipped(f: &dyn Factory) {
+    let (_switch, issuer, db) = signed(f, 2);
+    let log = db.raw_audit();
+    let name = f.name();
+    let a = tenant("chain-a");
+    let (_own_switch, own) = switched_issuer();
+    log.chain_set_signer(&a, Some(own.detached_signer()))
+        .unwrap();
+    for i in 0..6 {
+        log.chain_append(&a, record(i), PLAIN).unwrap();
+        log.append(record(20 + i)).unwrap();
+        // Settled each time: a signer that runs behind the appends signs the newest boundary only.
+        log.chain_settle_checkpoints(&a).unwrap();
+        log.settle_checkpoints().unwrap();
+    }
+    let both = [TenantId::default_tenant(), a.clone()];
+    let owed = || -> Vec<Vec<u64>> {
+        let read = log.chains_owed(&both, &keys(&issuer)).unwrap();
+        read.into_iter()
+            .map(|o| {
+                let anchors = o.unwrap().anchors;
+                anchors.iter().map(|a| a.anchor.through_seq).collect()
+            })
+            .collect()
+    };
+    assert_eq!(owed(), vec![Vec::<u64>::new(); 2], "{name}");
+    let of_a = log.chain_retention(&a).unwrap();
+    let chains: [&dyn AuditRetention; 2] = [log, &*of_a];
+    for through in [2, 4] {
+        for chain in chains {
+            chain
+                .prune_through_expecting(
+                    through,
+                    None,
+                    &Default::default(),
+                    &limits(),
+                    &prune_record,
+                )
+                .unwrap();
+            while !chain.prune_step(100).unwrap().done {}
+        }
+    }
+    assert_eq!(owed(), [vec![2, 4], vec![2, 4]], "{name}");
+    of_a.mark_anchor_shipped(2, now()).unwrap();
+    assert_eq!(owed(), [vec![2, 4], vec![4]], "{name}");
+    log.mark_anchor_shipped(2, now()).unwrap();
+    of_a.mark_anchor_shipped(4, now()).unwrap();
+    assert_eq!(owed(), [vec![4], vec![]], "{name}");
+    log.mark_anchor_shipped(4, now()).unwrap();
+    assert_eq!(owed(), vec![Vec::<u64>::new(); 2], "{name}");
 }

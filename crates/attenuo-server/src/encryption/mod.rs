@@ -23,11 +23,16 @@
 //!   the tenant's ring. It has the records of the ring's keys written to the chain first,
 //!   through a [`sealer::KeyRecorder`].
 //! - `record_sealer`: the same sealer as the audit log uses it, for whole records.
+//! - [`wrapper::build_wrapper`]: the KEK an `[encryption]` section names.
+//! - [`import_check`]: the check of a stored key with a KEK, for a store that is imported and
+//!   for an auditor who opens exports offline.
 
 pub mod chain_keys;
+pub mod import_check;
 mod record_sealer;
 pub mod ring;
 pub mod sealer;
+pub mod wrapper;
 
 #[cfg(test)]
 mod read_page_tests;

@@ -31,8 +31,18 @@ use crate::prune::{AnchorState, StoredAnchor};
 use crate::query::{EntryFilter, Order};
 use crate::record_seal::PageEntry;
 
-/// The chains of the tenants other than the default (see the module docs). Every method
-/// refuses the default tenant ([`tenant_chain`]): its chain is the store's log itself.
+/// What one chain may still owe the checkpoint sink ([`AuditChainsIn::chains_owed`]).
+#[derive(Debug, Clone, Default)]
+pub struct ChainOwed {
+    /// Its prune anchors not known as shipped, oldest first.
+    pub anchors: Vec<StoredAnchor>,
+    /// Its newest checkpoint, unless a delivery of it or of a later one is recorded.
+    pub checkpoint: Option<Checkpoint>,
+}
+
+/// The chains of the tenants other than the default (see the module docs). Every method but
+/// [`chains_owed`](Self::chains_owed) refuses the default tenant ([`tenant_chain`]): its chain
+/// is the store's log itself.
 pub trait AuditChainsIn: Send + Sync {
     /// Append `record` to the chain of `tenant`, as an append to the log does: chained onto
     /// the chain's head in one transaction, under the chain's own bound of unsigned entries,
@@ -208,6 +218,28 @@ pub trait AuditChainsIn: Send + Sync {
     /// error of the first chain (in tenant order) whose pass failed, a timeout, or a store
     /// fault. The chains served before the error keep their checkpoints.
     fn chains_checkpoint_if_new(&self, now: OffsetDateTime) -> Result<usize, AuditError>;
+
+    /// What the log holds of each chain of `tenants` that the checkpoint sink may not have, in
+    /// their order, the default tenant's chain among them when it is named. On Postgres a
+    /// checkpoint or anchor recorded as delivered to the store's sink is left out, and one
+    /// whose delivery cannot be told is not. SQLite records the deliveries of anchors only, so
+    /// there the newest checkpoint is always answered, and the caller knows what its own
+    /// process delivered.
+    ///
+    /// Only what verifies under the chain's own trust is answered, and of a tenant's chain only
+    /// what names the tenant: never a checkpoint or an anchor of an imported section, whose
+    /// source shipped it. `store_keys` is what the default chain is judged under on a store
+    /// that is given no trust for it (SQLite); Postgres goes by the trust put in force.
+    ///
+    /// # Errors
+    ///
+    /// A fault of a shared read, and the fence's refusal: it says nothing of any chain. The
+    /// error of one chain's own read is in that chain's place.
+    fn chains_owed(
+        &self,
+        tenants: &[TenantId],
+        store_keys: &CheckpointKeys,
+    ) -> Result<Vec<Result<ChainOwed, AuditError>>, AuditError>;
 
     /// Audit retention of the chain of `tenant` (plan PR 5, part 5c): a view of that chain
     /// that answers every method of [`AuditRetention`] for it alone, as the store answers them
@@ -408,6 +440,32 @@ pub trait AuditChainsIn: Send + Sync {
         order: Order,
         limit: usize,
     ) -> Result<Vec<AuditEntry>, AuditError>;
+
+    /// For each of `tenants`, in their order, up to `limit` entries of its chain that are allowed
+    /// administrative records of `tool`, newest first: those
+    /// [`chain_entries_matching`](Self::chain_entries_matching) reads with that filter. Most
+    /// chains have none, which a store finds out for many of them at once. By default, read
+    /// one chain after another.
+    ///
+    /// # Errors
+    ///
+    /// As [`chain_entries_matching`](Self::chain_entries_matching), for any of the chains.
+    fn chains_newest_admin(
+        &self,
+        tenants: &[TenantId],
+        tool: &str,
+        limit: usize,
+    ) -> Result<Vec<Vec<AuditEntry>>, AuditError> {
+        let filter = EntryFilter {
+            kinds: vec![attenuo_core::RecordKind::Admin],
+            decision: Some(attenuo_core::Decision::Allow),
+            tool: Some(tool.to_owned()),
+            ..EntryFilter::default()
+        };
+        let newest =
+            |t| self.chain_entries_matching(t, 1, SEQ_MAX, &filter, Order::Descending, limit);
+        tenants.iter().map(newest).collect()
+    }
 
     /// The record of `entry`, an entry of the chain of `tenant`, opened when it is sealed, as
     /// [`AuditLog::open_entry`](crate::AuditLog::open_entry).
@@ -940,6 +998,29 @@ pub(crate) fn issuance_of(entries: Vec<AuditEntry>, wanted: &[&LeaseId]) -> Vec<
         }
     }
     found.into_values().collect()
+}
+
+/// The last seq a store can hold.
+const SEQ_MAX: u64 = i64::MAX.unsigned_abs();
+
+/// The newest `limit` allowed administrative records of a chain whose stored tool is one of
+/// `forms`, newest first. `read` answers those of one form, newest first and at most `limit`: a
+/// tool may be stored in more than one form
+/// ([`SealingSlot::stored_as`](crate::record_seal::SealingSlot::stored_as)), and an index finds
+/// the rows of one. A read checks the kind, the decision and the tool of a row against its
+/// record, so the entries need no second look at what the statement asked for.
+pub(crate) fn newest_admin(
+    forms: &[String],
+    limit: usize,
+    read: impl Fn(&str) -> Result<Vec<AuditEntry>, AuditError>,
+) -> Result<Vec<AuditEntry>, AuditError> {
+    let mut out = Vec::new();
+    for form in forms {
+        out.extend(read(form)?);
+    }
+    out.sort_by_key(|e| std::cmp::Reverse(e.seq));
+    out.truncate(limit);
+    Ok(out)
 }
 
 /// The chain of `tenant`, a tenant other than the default.

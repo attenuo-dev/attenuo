@@ -2622,13 +2622,56 @@ fn ndjson(body: axum::body::Body) -> Response {
     resp
 }
 
+/// Read the default tenant's policy file at `path`: its text, or why it is not read whole.
+///
+/// With tenancy on it has the bound of every tenant's policy file (plan PR 9): one open handle,
+/// its size checked before anything is read, and a read that stops one byte past the bound, so
+/// the file is never read whole when it is too large. Without tenancy there is no bound.
+///
+/// # Errors
+///
+/// 500 `server_error` when the file cannot be read, or not in time.
+pub(super) async fn read_default_policies(
+    state: &Arc<AppState>,
+    path: &std::path::Path,
+) -> Result<Result<String, anyhow::Error>, ApiError> {
+    let bounds = crate::state::PolicyBounds::of_default(state);
+    let reading = path.to_owned();
+    let what = path.display().to_string();
+    let reader = Arc::clone(state);
+    let read = state
+        .reload_reads
+        .within(&what, crate::reload_reads::READ_LIMIT, async move {
+            reader
+                .blocking(move |_| match bounds.max_bytes {
+                    None => std::fs::read_to_string(&reading).map(crate::state::BoundedRead::Text),
+                    Some(max) => crate::state::read_policy_bounded(&reading, max),
+                })
+                .await
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .and_then(|read| read)
+        .map_err(|e| ApiError::internal(format!("reading {what}: {e}")))?;
+    let len = match read {
+        crate::state::BoundedRead::Text(text) => return Ok(Ok(text)),
+        crate::state::BoundedRead::TooLarge(len) => len,
+    };
+    let bounds = crate::state::PolicyBounds::of_default(state);
+    let why = bounds.check_size("[policy] policies_path", len).err();
+    Ok(Err(why.unwrap_or_else(|| {
+        anyhow::anyhow!("[policy] policies_path is above max_policy_bytes")
+    })))
+}
+
 /// `POST /admin/policies/reload`: re-read `policy.policies_path` and swap the policy set if it
 /// parses and validates.
 ///
 /// With tenancy on (plan PR 9) the default tenant is bounded as every tenant is: a file larger
 /// than `[tenancy] max_policy_bytes` is refused before it is read whole, from one open handle
 /// whose read stops one byte past the bound (`422 policy_too_large`),
-/// a `platform:` policy id is refused, and the platform guard stays with the new set
+/// a `platform:` policy id is refused, and so is a set that takes more checks than `[tenancy]
+/// max_policy_checks`, and the platform guard stays with the new set
 /// (`PolicyEngine::with_policies_reloaded` keeps it). Without tenancy nothing of this applies.
 ///
 /// # Errors
@@ -2654,38 +2697,9 @@ pub async fn reload_policies(
     // before the next one starts.
     let reloading = Arc::clone(&tenant.policy_reload).lock_owned().await;
     let now = state.now();
-    // With tenancy on, the bound of every tenant's policy file (plan PR 9): one open handle,
-    // its size checked before anything is read, and a read that stops one byte past the
-    // bound, so the file is never read whole when it is too large. Without tenancy, as before.
-    let bounds = crate::state::PolicyBounds::of_default(&state);
-    let reading = path.clone();
-    let what = path.display().to_string();
-    let reader = Arc::clone(&state);
-    let read = state
-        .reload_reads
-        .within(&what, crate::reload_reads::READ_LIMIT, async move {
-            reader
-                .blocking(move |_| match bounds.max_bytes {
-                    None => std::fs::read_to_string(&reading).map(crate::state::BoundedRead::Text),
-                    Some(max) => crate::state::read_policy_bounded(&reading, max),
-                })
-                .await
-                .map_err(|e| e.to_string())
-        })
-        .await
-        .and_then(|read| read)
-        .map_err(|e| ApiError::internal(format!("reading {what}: {e}")))?;
-    let text = match read {
-        crate::state::BoundedRead::Text(text) => text,
-        crate::state::BoundedRead::TooLarge(len) => {
-            let e = bounds
-                .check_size("[policy] policies_path", len)
-                .err()
-                .unwrap_or_else(|| {
-                    anyhow::anyhow!("[policy] policies_path is above max_policy_bytes")
-                });
-            return Err(policy_too_large(&state, &tenant, who, path, e, now).await);
-        }
+    let text = match read_default_policies(&state, path).await? {
+        Ok(text) => text,
+        Err(e) => return Err(policy_too_large(&state, &tenant, who, path, e, now).await),
     };
     let digest = hex::encode(sha2::Sha256::digest(text.as_bytes()));
     // Compile the new set on the blocking pool from a snapshot of the engine in force, with no

@@ -1076,6 +1076,61 @@ impl SqliteAudit {
     }
 }
 
+/// Checkpoints that a read of the newest one that verifies takes at a time.
+const OWED_PAGE: usize = 64;
+
+impl SqliteAudit {
+    /// [`AuditChainsIn::chains_owed`] of one chain.
+    fn owed_of(
+        &self,
+        tenant: &TenantId,
+        store_keys: &CheckpointKeys,
+    ) -> Result<crate::ChainOwed, AuditError> {
+        let own;
+        let (keys, chain) = if tenant.is_default() {
+            (store_keys, ChainRef::default_chain())
+        } else {
+            own = self.chain_trust(tenant).uncapped_keys();
+            (&own, stored_chain(&*self.read_conn()?, tenant)?)
+        };
+        // The row of an imported section names no tenant: it is not the tenant's to ship.
+        let names = |of: &Option<String>| of.is_some() != chain.is_default();
+        let mut before = u64::MAX;
+        let checkpoint = loop {
+            let page = if chain.is_default() {
+                crate::AuditLog::checkpoints_before(self, before, OWED_PAGE)?
+            } else {
+                self.chain_checkpoints_before(tenant, before, OWED_PAGE)?
+            };
+            let last = page.last().map(|cp| cp.seq);
+            // Below a row of the imported section lie only others.
+            let more = page.len() == OWED_PAGE && page.iter().all(|cp| names(&cp.tenant));
+            if let Some(cp) = page
+                .into_iter()
+                .find(|cp| names(&cp.tenant) && keys.verify_in(&chain, cp).is_ok())
+            {
+                break Some(cp);
+            }
+            match last {
+                Some(seq) if more => before = seq,
+                _ => break None,
+            }
+        };
+        let mut anchors = if chain.is_default() {
+            crate::AuditRetention::unshipped_anchors(self)?
+        } else {
+            self.chain_retention(tenant)?.unshipped_anchors()?
+        };
+        anchors.retain(|a| {
+            names(&a.anchor.tenant) && keys.verify_anchor_in(&chain, &a.anchor).is_ok()
+        });
+        Ok(crate::ChainOwed {
+            anchors,
+            checkpoint,
+        })
+    }
+}
+
 impl AuditChainsIn for SqliteAudit {
     /// Through the writer, as an append to the log: on the caller's thread when nothing is
     /// queued and the connection is free, else in the writer's next batch, which takes the
@@ -1368,6 +1423,19 @@ impl AuditChainsIn for SqliteAudit {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Each chain read on its own: its form, its newest checkpoints a page at a time until one
+    /// verifies, and its anchors.
+    fn chains_owed(
+        &self,
+        tenants: &[TenantId],
+        store_keys: &CheckpointKeys,
+    ) -> Result<Vec<Result<crate::ChainOwed, AuditError>>, AuditError> {
+        Ok(tenants
+            .iter()
+            .map(|t| self.owed_of(t, store_keys))
+            .collect())
+    }
+
     fn chain_retention<'a>(
         &'a self,
         tenant: &TenantId,
@@ -1542,6 +1610,29 @@ impl AuditChainsIn for SqliteAudit {
             Ok::<_, AuditError>(())
         })??;
         Ok(meta)
+    }
+
+    /// Each through `tenant_audit_admin_idx`.
+    fn chains_newest_admin(
+        &self,
+        tenants: &[TenantId],
+        tool: &str,
+        limit: usize,
+    ) -> Result<Vec<Vec<AuditEntry>>, AuditError> {
+        let batch = i64::try_from(limit).unwrap_or(i64::MAX);
+        let newest = |tenant: &TenantId| {
+            let chain = tenant_chain(tenant)?;
+            let forms = self.inner.sealing.stored_as(&chain, TagField::Tool, tool)?;
+            crate::chains::newest_admin(&forms, limit, |form| {
+                let conn = self.read_conn()?;
+                let rows = query_entries(&conn, NEWEST_ADMIN, &[&tenant.as_str(), &form, &batch])?;
+                match rows.is_empty() {
+                    true => Ok(rows),
+                    false => own_entries(&stored_chain(&conn, tenant)?, rows),
+                }
+            })
+        };
+        tenants.iter().map(newest).collect()
     }
 
     /// As the default chain's (`log.rs`), on `tenant_audit` with the tenant bound as `?1` and
@@ -1803,9 +1894,22 @@ const FIRST_AFTER: &str = concat!(
     tenant_retained!(),
     " ORDER BY seq LIMIT 1"
 );
+/// The allowed administrative records whose stored tool is `?2`, read by `tenant_audit_admin_idx`:
+/// its conditions stand here word for word, so the statement can use it. The index is named
+/// because SQLite, with no statistics of the table, takes the primary key for the bound on
+/// `seq`, which reads every record of the chain.
+pub(super) const NEWEST_ADMIN: &str = concat!(
+    "SELECT ",
+    tenant_columns!(),
+    " FROM tenant_audit INDEXED BY tenant_audit_admin_idx WHERE tenant = ?1 AND tool = ?2 \
+     AND kind = 'admin' AND decision = 'allow' AND ",
+    tenant_retained!(),
+    " ORDER BY seq DESC LIMIT ?3"
+);
 /// Every read statement of a tenant's chain above, for the tests.
 #[cfg(test)]
-pub(super) const READ_STATEMENTS: [&str; 5] = [
+pub(super) const READ_STATEMENTS: [&str; 6] = [
+    NEWEST_ADMIN,
     MATCHING_ASC,
     MATCHING_DESC,
     BY_RECORD_ID,

@@ -48,7 +48,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use attenuo_core::tenant::{DEFAULT_TENANT, PLATFORM};
-use attenuo_core::{DecisionRecord, RecordKind, TenantId, RECORD_FORMAT_SEALED};
+use attenuo_core::{DecisionRecord, EncryptionInfo, RecordKind, TenantId, RECORD_FORMAT_SEALED};
 use attenuo_token::DetachedSigner;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -224,26 +224,68 @@ pub(crate) fn key_records_of(
     let chain = ChainRef::of(tenant);
     entries
         .into_iter()
-        .map(|e| {
-            let of_chain = e.record.tenant.as_deref() == chain.tenant().map(TenantId::as_str);
-            if e.is_sealed() || !of_chain || !is_key_record(&e.record) {
-                return Err(AuditError::Corrupt {
-                    seq: e.seq,
-                    detail: format!(
-                        "the entry names the tool `{}` and is no key record",
-                        e.record.tool
-                    ),
-                });
-            }
-            if !e.hash_matches() {
-                return Err(AuditError::Corrupt {
-                    seq: e.seq,
-                    detail: "the key record does not match its entry hash".into(),
-                });
-            }
-            Ok(e.record)
-        })
+        .map(|e| key_record_of(&chain, &e).map(drop).map(|()| e.record))
         .collect()
+}
+
+/// The key that `e` records as taken into use in `chain`: `e` is in the clear, names the
+/// chain's tenant, is a key record member for member, and matches its own hash. Every reader
+/// that takes a key's commitment from a chain asks this.
+pub(crate) fn key_record_of<'e>(
+    chain: &ChainRef,
+    e: &'e AuditEntry,
+) -> Result<&'e EncryptionInfo, AuditError> {
+    let corrupt = |detail| AuditError::Corrupt { seq: e.seq, detail };
+    let of_chain = e.record.tenant.as_deref() == chain.tenant().map(TenantId::as_str);
+    let info = e.record.encryption.as_ref();
+    let Some(info) = info.filter(|_| !e.is_sealed() && of_chain && is_key_record(&e.record)) else {
+        return Err(corrupt(format!(
+            "the entry names the tool `{}` and is no key record",
+            e.record.tool
+        )));
+    };
+    if !e.hash_matches() {
+        return Err(corrupt(
+            "the key record does not match its entry hash".into(),
+        ));
+    }
+    Ok(info)
+}
+
+/// The records of one key in a chain do not say the same of it ([`agreed_key`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyRecordsDisagree;
+
+/// What `records`, all the records a chain has of one key, say of it; `None` for none. A chain
+/// can hold the record of a key more than once, and then they are the same: a key whose
+/// records differ in anything is used by nobody.
+///
+/// # Errors
+///
+/// [`KeyRecordsDisagree`].
+pub fn agreed_key<T: std::borrow::Borrow<EncryptionInfo>>(
+    records: impl IntoIterator<Item = T>,
+) -> Result<Option<T>, KeyRecordsDisagree> {
+    let mut records = records.into_iter();
+    let Some(first) = records.next() else {
+        return Ok(None);
+    };
+    match records.all(|r| r.borrow() == first.borrow()) {
+        true => Ok(Some(first)),
+        false => Err(KeyRecordsDisagree),
+    }
+}
+
+/// Whether `record` says the same of its key as each of `others` that is of the same key: the
+/// rule for the key records of one chain, by the key's id, whichever tools the records name.
+/// The signer signs over no record that breaks it, the records about an outage included. An
+/// offline verify that opens a log asks the same of the records of keys taken into use only.
+pub(crate) fn key_record_agrees<'a>(
+    record: &EncryptionInfo,
+    others: impl IntoIterator<Item = &'a EncryptionInfo>,
+) -> bool {
+    let mut others = others.into_iter();
+    others.all(|other| other.key_id != record.key_id || other == record)
 }
 
 /// Whether `record` is the record of a key taken into use, member for member.

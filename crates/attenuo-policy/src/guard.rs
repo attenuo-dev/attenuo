@@ -27,8 +27,9 @@
 //! with, so a guard that names an attribute or entity type a tenant's schema lacks is found at
 //! load, not as an evaluation error at every call.
 
-use cedar_policy::{Effect, PolicyId, PolicySet, Schema, ValidationMode, Validator};
+use cedar_policy::{Effect, PolicyId, PolicySet, Schema};
 
+use crate::check_count::{self, Bound};
 use crate::{nesting, PolicyError, Reads, OBLIGATION_ANNOTATION};
 
 /// The prefix of every policy id of the platform guard, in decisions and audit records.
@@ -110,7 +111,8 @@ impl Guard {
 
     fn parse_on_this_stack(text: &str) -> Result<Self, PolicyError> {
         let parsed = nesting::parse(text).map_err(|e| {
-            PolicyError::Parse(format!("platform guard: {}", nesting::load_message(&e)))
+            let said = check_count::short(&nesting::load_message(&e));
+            PolicyError::Parse(format!("platform guard: {said}"))
         })?;
         let mut shape = Vec::new();
         let mut obligations = Vec::new();
@@ -125,33 +127,34 @@ impl Guard {
             let name = p.annotation("id").unwrap_or(p.id().as_ref()).to_owned();
             if p.effect() == Effect::Permit {
                 shape.push(format!(
-                    "[{name}] a permit is refused: the guard can only take away (forbid)"
+                    "[{name:.200}] a permit is refused: the guard can only take away (forbid)"
                 ));
                 continue;
             }
             if p.annotation(OBLIGATION_ANNOTATION).is_some() {
                 obligations.push(format!(
-                    "[{name}] `@obligation` is refused: a guard forbid is always a hard deny"
+                    "[{name:.200}] `@obligation` is refused: a guard forbid is always a hard deny"
                 ));
                 continue;
             }
             let id = PolicyId::new(format!("{PLATFORM_POLICY_PREFIX}{name}"));
             policies.add(p.new_id(id)).map_err(|e| {
                 PolicyError::Parse(format!(
-                    "platform guard: duplicate or invalid policy id: {e}"
+                    "platform guard: duplicate or invalid policy id: {}",
+                    check_count::short(&e)
                 ))
             })?;
         }
         if !obligations.is_empty() {
             return Err(PolicyError::Obligation(format!(
                 "platform guard: {}",
-                obligations.join("; ")
+                check_count::short_list(obligations.into_iter())
             )));
         }
         if !shape.is_empty() {
             return Err(PolicyError::Validation(format!(
                 "platform guard: {}",
-                shape.join("; ")
+                check_count::short_list(shape.into_iter())
             )));
         }
         let reads = Reads::of(&policies)?;
@@ -201,25 +204,22 @@ impl Guard {
         self.len() == 0
     }
 
-    /// Validate the guard against `schema` (strict mode); its warnings on success.
-    pub(crate) fn validate(&self, schema: &Schema) -> Result<Vec<String>, PolicyError> {
+    /// Validate the guard against `schema` (strict mode); its warnings on success. One that
+    /// is above `bound` is refused first.
+    pub(crate) fn validate(
+        &self,
+        schema: &Schema,
+        bound: Option<&Bound>,
+    ) -> Result<Vec<String>, PolicyError> {
         // Cedar's validator does not say that its stack ran out.
-        let result = nesting::on_a_large_stack(|| {
-            Validator::new(schema.clone()).validate(&self.policies, ValidationMode::Strict)
-        });
-        if !result.validation_passed() {
-            let msgs: Vec<String> = result
-                .validation_errors()
-                .map(|e| format!("[{}] {e}", e.policy_id()))
-                .collect();
-            return Err(PolicyError::Validation(format!(
-                "platform guard does not validate against this schema: {}",
-                msgs.join("; ")
-            )));
+        let results =
+            nesting::on_a_large_stack(|| check_count::validate(&self.policies, schema, bound))
+                .map_err(|e| PolicyError::Validation(format!("platform guard: {e}")))?;
+        match check_count::mistakes(&results, bound) {
+            Some(mistakes) => Err(PolicyError::Validation(format!(
+                "platform guard does not validate against this schema: {mistakes}"
+            ))),
+            None => Ok(check_count::warnings(&results, bound)),
         }
-        Ok(result
-            .validation_warnings()
-            .map(|w| format!("[{}] {w}", w.policy_id()))
-            .collect())
     }
 }

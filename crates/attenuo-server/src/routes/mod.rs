@@ -4,6 +4,7 @@ pub mod admin;
 pub mod approvals;
 pub mod authzen;
 pub mod dev_root;
+pub mod encryption_keys;
 pub mod extract;
 pub mod keys;
 pub(crate) mod opened_export;
@@ -482,6 +483,37 @@ pub(crate) fn audit_platform(
     )
 }
 
+/// [`audit_admin`] for an action that cannot be taken back once it is answered (a key bundle):
+/// on `Ok` the record is on disk, whatever `[audit] durability` says
+/// ([`attenuo_audit::AuditSink::append_synced`]). What else can lose a commit the store has
+/// confirmed, a failover of Postgres with `replication = "async_accepted"`, can lose this one.
+/// Only for work of a request: a takeover's record is held back and not yet written on `Ok`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn audit_admin_synced(
+    state: &AppState,
+    tenant: &TenantState,
+    actor: &AdminIdentity,
+    tool: &str,
+    decision: Decision,
+    reason: &str,
+    leases: Vec<LeaseId>,
+    arguments: Value,
+    now: OffsetDateTime,
+) -> Result<uuid::Uuid, ApiError> {
+    append_admin(
+        state,
+        &tenant.stores.audit,
+        actor,
+        tool,
+        decision,
+        reason,
+        leases,
+        arguments,
+        now,
+        Commit::Synced,
+    )
+}
+
 /// [`audit_admin`] through the chain handle `audit`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn audit_admin_in(
@@ -494,6 +526,43 @@ pub(crate) fn audit_admin_in(
     leases: Vec<LeaseId>,
     arguments: Value,
     now: OffsetDateTime,
+) -> Result<uuid::Uuid, ApiError> {
+    append_admin(
+        state,
+        audit,
+        actor,
+        tool,
+        decision,
+        reason,
+        leases,
+        arguments,
+        now,
+        Commit::AsSet,
+    )
+}
+
+/// How the commit of an admin record is made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Commit {
+    /// As `[audit] durability` says, like the record of any decision.
+    AsSet,
+    /// Synced to disk before the call returns, always.
+    Synced,
+}
+
+/// The one way of an admin record to the chain handle `audit`.
+#[allow(clippy::too_many_arguments)]
+fn append_admin(
+    state: &AppState,
+    audit: &attenuo_audit::TenantScoped<dyn attenuo_audit::AuditStore>,
+    actor: &AdminIdentity,
+    tool: &str,
+    decision: Decision,
+    reason: &str,
+    leases: Vec<LeaseId>,
+    arguments: Value,
+    now: OffsetDateTime,
+    commit: Commit,
 ) -> Result<uuid::Uuid, ApiError> {
     refuse_platform_tool_elsewhere(state, audit, tool)?;
     let record = admin_record(
@@ -514,9 +583,10 @@ pub(crate) fn audit_admin_in(
     ) else {
         return Ok(id);
     };
-    state
-        .metrics
-        .time_audit_append(|| attenuo_audit::AuditSink::append(audit, record))?;
+    state.metrics.time_audit_append(|| match commit {
+        Commit::AsSet => attenuo_audit::AuditSink::append(audit, record),
+        Commit::Synced => attenuo_audit::AuditSink::append_synced(audit, record),
+    })?;
     Ok(id)
 }
 
@@ -887,13 +957,33 @@ pub(crate) fn record_revocation<T: Revoked>(
 /// cannot sign) or the keys its records are sealed with cannot be used, and `500
 /// server_error` otherwise; the cause is logged, not answered.
 pub(crate) fn not_audited(tool: &str, audit: &ApiError) -> ApiError {
-    use axum::http::StatusCode;
     tracing::error!(
         tool,
         code = audit.stable_code(),
         error = ?audit.detail,
         "admin change not applied: its audit record could not be written"
     );
+    // The record may be in the log (ADR-0037 section 10): it then names a change that was not
+    // applied, which the operator reconciles from the server log.
+    unrecorded(
+        audit,
+        "the change passed its checks but its audit record could not be written, so it was \
+         not applied; what was in force stays in force",
+        "the change passed its checks but the audit store could not say whether its record \
+         was written, so it was not applied; what was in force stays in force, and the log \
+         may hold a record of the change (see the server log)",
+    )
+}
+
+/// The answer `admin_action_not_audited` to an operator's call that is carried out only once its
+/// record is written, when that failed (`audit`). `not_known` is its text when the store could
+/// not say whether the record was written, `not_written` for any other cause.
+pub(crate) fn unrecorded(
+    audit: &ApiError,
+    not_written: &'static str,
+    not_known: &'static str,
+) -> ApiError {
+    use axum::http::StatusCode;
     // Keys that were withdrawn (410) are for the change what keys out of reach are: the record
     // cannot be sealed until they can be used again.
     let withdrawn = audit.stable_code() == "encryption_key_withdrawn";
@@ -902,15 +992,10 @@ pub(crate) fn not_audited(tool: &str, audit: &ApiError) -> ApiError {
     } else {
         (StatusCode::INTERNAL_SERVER_ERROR, "server_error")
     };
-    // The record may be in the log (ADR-0037 section 10): it then names a change that was not
-    // applied, which the operator reconciles from the server log.
     let detail = if audit.stable_code() == "audit_outcome_unknown" {
-        "the change passed its checks but the audit store could not say whether its record \
-         was written, so it was not applied; what was in force stays in force, and the log \
-         may hold a record of the change (see the server log)"
+        not_known
     } else {
-        "the change passed its checks but its audit record could not be written, so it was \
-         not applied; what was in force stays in force"
+        not_written
     };
     ApiError::new(status, error, detail).with_code("admin_action_not_audited")
 }

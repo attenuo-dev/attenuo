@@ -62,6 +62,7 @@ use crate::chains::AuditChainsIn;
 use crate::checkpoint::{Checkpoint, CheckpointKeys, SignedVerifyReport};
 use crate::error::AuditError;
 use crate::export::RecordFilter;
+use crate::key_rows::{KeyRow, KeyRowsIn};
 use crate::lease::{
     IssuedLease, LeaseRow, LeaseSelector, LeaseStatus, LeaseSubtree, RunLabel, SelectorRevocation,
     SessionBinding,
@@ -177,6 +178,19 @@ impl<S: LeaseRegistryIn + ?Sized> TenantScoped<S> {
         now: OffsetDateTime,
     ) -> Result<(), AuditError> {
         self.inner.check_quota(&self.tenant, kind, now)
+    }
+}
+
+impl<S: KeyRowsIn + ?Sized> TenantScoped<S> {
+    /// [`KeyRowsIn::key_rows`] for this handle's tenant: every key it has, each wrapped under
+    /// its KEK, by `created_at` and then id. A read: the writes of key rows are the key ring's,
+    /// which names its tenant on each call.
+    ///
+    /// # Errors
+    ///
+    /// As [`KeyRowsIn::key_rows`].
+    pub fn key_rows(&self) -> Result<Vec<KeyRow>, AuditError> {
+        self.inner.key_rows(&self.tenant)
     }
 }
 
