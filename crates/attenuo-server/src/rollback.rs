@@ -464,7 +464,17 @@ struct Shown {
     why: String,
     /// The keys it was judged under, or would have been.
     kids: Vec<String>,
+    /// How many reconnect runs in a row failed since then, because the tenant has other keys
+    /// now and the sink gives no answer ([`SILENT_RUNS`]).
+    silent: u32,
 }
+
+/// How many runs of a reconnect fail for a tenant whose keys changed since the sink showed a
+/// checkpoint that does not verify, while the sink gives no answer for its chain. The sink may
+/// only be slow after a keys reload, and a hold lasts until a reload. The run after them holds
+/// the tenant, so that one chain does not keep the node from renewing. An answer of the sink
+/// starts the count again.
+pub const SILENT_RUNS: u32 = 2;
 
 /// The full rollback check: the sink's newest checkpoint against the database.
 pub struct FullCheck {
@@ -490,6 +500,11 @@ pub struct FullCheck {
     /// they pass a judgement in which the sink answered ([`FullCheck::remember`]). One entry at
     /// most for each tenant, and gone with the process.
     unverified: Mutex<std::collections::BTreeMap<TenantId, Shown>>,
+    /// How many runs began ([`FullCheck::run`]).
+    runs: std::sync::atomic::AtomicU64,
+    /// The newest judgement each tenant's chain passed under keys, as the number of the last
+    /// run that had begun when it began ([`FullCheck::judged_since_the_last_run`]).
+    judged: Mutex<std::collections::BTreeMap<TenantId, u64>>,
     /// Whether a tenant this check cannot judge under its keys is held rather than failing
     /// the run ([`FullCheck::holding`]): only where the caller takes its keys away.
     holds: bool,
@@ -568,6 +583,8 @@ impl FullCheck {
             reconnect_hold: std::sync::OnceLock::new(),
             held: Mutex::new(std::collections::BTreeMap::new()),
             unverified: Mutex::new(std::collections::BTreeMap::new()),
+            runs: std::sync::atomic::AtomicU64::new(0),
+            judged: Mutex::new(std::collections::BTreeMap::new()),
             holds: false,
             platform: false,
             platform_key: std::sync::OnceLock::new(),
@@ -685,7 +702,9 @@ impl FullCheck {
     /// [`RollbackVerdict::Unavailable`] when the check could not be made and the node may not
     /// go on without it.
     pub fn run(&self, when: When) -> Result<Option<u64>, RollbackVerdict> {
-        let out = self.judge(when);
+        // Before any key is read (`judged_since_the_last_run`).
+        let run = self.runs.fetch_add(1, Ordering::SeqCst) + 1;
+        let out = self.judge(when, run);
         if let Err(RollbackVerdict::Rollback(why)) = &out {
             self.facts.rollback(why);
         }
@@ -709,7 +728,7 @@ impl FullCheck {
     /// (`chain_meta`) together with the registered ones ([`FullCheck::new`]), judged in the
     /// order of their names, a page at a time ([`FullCheck::judge_page`]). Answers the default
     /// chain's reference seq.
-    fn judge(&self, when: When) -> Result<Option<u64>, RollbackVerdict> {
+    fn judge(&self, when: When, run: u64) -> Result<Option<u64>, RollbackVerdict> {
         let mut held = std::collections::BTreeMap::new();
         let seq = self.judge_default()?;
         let listed = self.audit.tenant_chains().map_err(|e| {
@@ -734,7 +753,7 @@ impl FullCheck {
             let mut keys = self.keys_for(&t);
             if t.is_platform() {
                 // The chains before it by name first: the first that fails is the answer.
-                self.judge_page(when, &std::mem::take(&mut page), &mut time, &mut held)?;
+                self.judge_page(when, run, &std::mem::take(&mut page), &mut time, &mut held)?;
                 if keys.is_empty() {
                     if let Some(load) = self.platform_key.get() {
                         load().map_err(|why| named(&t, RollbackVerdict::Unavailable(why)))?;
@@ -760,10 +779,10 @@ impl FullCheck {
             }
             page.push(Due::new(t, keys, in_database));
             if page.len() == CHAINS_PER_READ {
-                self.judge_page(when, &std::mem::take(&mut page), &mut time, &mut held)?;
+                self.judge_page(when, run, &std::mem::take(&mut page), &mut time, &mut held)?;
             }
         }
-        self.judge_page(when, &page, &mut time, &mut held)?;
+        self.judge_page(when, run, &page, &mut time, &mut held)?;
         if when == When::Reconnect {
             // The hold runs on a task of its own, so this run cannot tell when it is done: the
             // run starts it and fails, the check stays owed, and the node renews nothing until
@@ -795,6 +814,7 @@ impl FullCheck {
     fn judge_page(
         &self,
         when: When,
+        run: u64,
         page: &[Due],
         time: &mut SinkTime,
         held: &mut std::collections::BTreeMap<TenantId, String>,
@@ -834,6 +854,7 @@ impl FullCheck {
                                 other => other,
                             };
                         } else if when == When::Reconnect {
+                            self.waits(again);
                             // This run fails either way, and the next one judges the chain
                             // under its new keys. A hold would last until a reload.
                             return Err(named(
@@ -849,7 +870,7 @@ impl FullCheck {
                 }
             }
             match judged.map_err(|v| named(t, v))? {
-                Judged::Passed => {}
+                Judged::Passed => self.note_judged(t, run),
                 Judged::NoKey(seq) => self.pass_unjudged(t, seq),
                 // A checkpoint of the chain in the sink that its keys do not verify: whether the
                 // chain was lost cannot be told, required reference or not (optional means only
@@ -858,13 +879,11 @@ impl FullCheck {
                 // start or a takeover, by [`FullCheck::hold_at_reconnect`] at a reconnect.
                 // Otherwise (tenancy off: nothing would take the keys away) the run fails.
                 Judged::Unverified(why) => {
-                    // A reconnect's run with no answer now fails first when the tenant has
-                    // other keys than the ones the sink's checkpoint did not verify under: the
-                    // sink may only be slow after a keys reload. The next run holds the tenant,
-                    // so that one chain never keeps the node from renewing for good.
+                    // A reconnect with no answer now waits a few runs for one when the tenant's
+                    // keys changed ([`SILENT_RUNS`]); then the tenant is held.
                     let silent = matches!(seen.newest, Newest::NotRead(_));
                     if !self.may_hold(when)
-                        || (when == When::Reconnect && silent && self.has_other_keys(due))
+                        || (when == When::Reconnect && silent && self.waits(due))
                     {
                         return Err(named(t, RollbackVerdict::Unavailable(why)));
                     }
@@ -921,13 +940,20 @@ impl FullCheck {
         self.unverified
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(tenant.clone(), Shown { why, kids });
+            .insert(
+                tenant.clone(),
+                Shown {
+                    why,
+                    kids,
+                    silent: 0,
+                },
+            );
     }
 
-    /// Whether `due` has other keys than those its chain waits for an answer under
-    /// ([`FullCheck::await_answer`]). It waits under the ones it has now from then on, so the
-    /// answer is yes once for each change of the keys.
-    fn has_other_keys(&self, due: &Due) -> bool {
+    /// Whether a reconnect's run that got no answer for the chain of `due` fails rather than
+    /// hold the tenant, counted: the tenant has other keys than those the sink's checkpoint did
+    /// not verify under, and fewer than [`SILENT_RUNS`] runs failed for it since.
+    fn waits(&self, due: &Due) -> bool {
         let mut unverified = self
             .unverified
             .lock()
@@ -935,11 +961,12 @@ impl FullCheck {
         let Some(shown) = unverified.get_mut(&due.tenant) else {
             return false;
         };
-        let other = !due.keys.kids().eq(shown.kids.iter().map(String::as_str));
-        if other {
-            shown.kids = due.keys.kids().map(str::to_owned).collect();
+        if due.keys.kids().eq(shown.kids.iter().map(String::as_str)) || shown.silent >= SILENT_RUNS
+        {
+            return false;
         }
-        other
+        shown.silent += 1;
+        true
     }
 
     /// Read what the check needs of each chain of `page` (none the default): the newest
@@ -1197,6 +1224,7 @@ impl FullCheck {
         &self,
         tenants: Vec<(TenantId, CheckpointKeys)>,
     ) -> Vec<Result<(), RollbackVerdict>> {
+        let run = self.runs.load(Ordering::SeqCst);
         let mut time = SinkTime::new(SINK_TIME);
         let mut page: Vec<Due> = tenants
             .into_iter()
@@ -1241,10 +1269,30 @@ impl FullCheck {
                     "a tenant's chain could not be judged before its keys go in force: the \
                      tenant has no keys and fails closed"
                 ),
-                Ok(()) => {}
+                Ok(()) => self.note_judged(&due.tenant, run),
             }
         }
         out
+    }
+
+    /// The chain of `tenant` passed a judgement under keys that began after run `run` did.
+    fn note_judged(&self, tenant: &TenantId, run: u64) {
+        let mut judged = self.judged.lock().unwrap_or_else(PoisonError::into_inner);
+        let last = judged.entry(tenant.clone()).or_default();
+        *last = run.max(*last);
+    }
+
+    /// Whether the chain of `tenant` passed a judgement under keys that began after the last
+    /// run did. Asked once the tenant's keys are on its chain and before it is served with
+    /// them. A run passes a chain that has no key at that moment without a judgement
+    /// ([`FullCheck::pass_unjudged`]), and a run at a reconnect is there because the database
+    /// may be another one now. So keys judged before such a run began do not go in force. A
+    /// run that begins after this answer reads the keys on the chain and judges it under them.
+    pub(crate) fn judged_since_the_last_run(&self, tenant: &TenantId) -> bool {
+        let judged = self.judged.lock().unwrap_or_else(PoisonError::into_inner);
+        judged
+            .get(tenant)
+            .is_some_and(|run| *run >= self.runs.load(Ordering::SeqCst))
     }
 
     /// The keys a checkpoint of the chain of `tenant` in the sink must verify under: the keys

@@ -1175,9 +1175,18 @@ pub async fn reload_tenant_keys(
                     });
                     #[cfg(test)]
                     crate::tenancy::run_before_keys_in_force(s);
+                    // So for keys judged before the last run of the full check began, which
+                    // may have found the chain with no key.
+                    let given = given.map_err(|e| e.into_refused().why).and_then(|()| {
+                        let Some(fresh) = &fresh else { return Ok(()) };
+                        let one = BTreeMap::from([(name.clone(), Arc::clone(fresh))]);
+                        crate::tenancy::judged_too_early(s, &one, std::slice::from_ref(&name))
+                            .into_values()
+                            .next()
+                            .map_or(Ok(()), |early| Err(early.why))
+                    });
                     match (given, fresh) {
                         (Err(why), _) => {
-                            let why = why.into_refused().why;
                             refusal = Some(hold_refusal(&name, &why, HELD));
                             crate::tenancy::hold_one(s, &name, why);
                             holders_changed = true;
