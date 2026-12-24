@@ -42,7 +42,6 @@ impl fmt::Debug for StoreSealing {
 }
 
 impl StoreSealing {
-    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn new(sealing: Arc<dyn ValueSealing>) -> Self {
         Self(Some(sealing))
     }

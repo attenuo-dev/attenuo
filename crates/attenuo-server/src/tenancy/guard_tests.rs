@@ -2010,7 +2010,10 @@ fn a_start_with_tenancy_installs_the_platform_policy() {
     // The tests' constructor is that start, on a store it marked first.
     let tests = body_of(code, "    pub(crate) fn on_enabled_store_for_tests(");
     let tests: String = tests.split_whitespace().collect();
-    assert!(tests.ends_with("Self::start(&config,clock,storage,TenancyStart::Accepted(resolver))"));
+    // It gives no `[encryption]` start of its own: the default is that of a shipped server.
+    assert!(tests.ends_with(
+        "Self::start(&config,clock,storage,TenancyStart::Accepted(resolver),&Default::default(),)"
+    ));
     // And the guard's load at start is not test-only either.
     let guard = include_str!("guard.rs");
     let at = guard.find("pub(crate) fn load_at_start(").unwrap();
@@ -2053,7 +2056,11 @@ fn only_the_tests_constructors_start_without_the_store_rules() {
         ),
         (
             "Shipped",
-            vec!["from_config_with", "from_config_with_clock"],
+            vec![
+                "from_config_accepting_encryption_for_tests",
+                "from_config_with",
+                "from_config_with_clock",
+            ],
         ),
         (
             "WithoutStoreRules",
