@@ -3058,7 +3058,7 @@ pub struct AgentsReloadBody {
 }
 
 /// The two sections whose difference makes a file look like another server's.
-pub(super) const IDENTITY_SECTIONS: [&str; 2] = ["[audit]", "[issuer]"];
+pub(crate) const IDENTITY_SECTIONS: [&str; 2] = ["[audit]", "[issuer]"];
 
 /// `POST /admin/agents/reload`: re-read `[[agents]]` and `[[peps]]` from the config file the
 /// server was started with, check them as startup does (the same function, against the other
