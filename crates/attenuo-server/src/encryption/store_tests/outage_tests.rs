@@ -709,3 +709,137 @@ async fn an_approval_taken_while_the_keys_are_out_is_given_back() {
     t.verifies();
     t.s.stop().await;
 }
+
+impl Sealed {
+    /// The page `GET /admin/audit?{query}`, and how often a key was asked for to open an entry
+    /// for it.
+    async fn page(&self, query: &str) -> (Value, usize) {
+        let before = self.sealer.opened();
+        let (status, v) = self.s.admin(&format!("/admin/audit?{query}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        (v, self.sealer.opened() - before)
+    }
+}
+
+/// `GET /admin/audit` shows a sealed entry with the record it holds. While the keys are out it
+/// answers all the same: the sealed entries have their clear header and say why, the clear ones
+/// are as before, a denial written during the outage among them, and an unreachable key service
+/// is asked once for the page.
+#[tokio::test]
+async fn the_audit_list_shows_sealed_entries_opened_or_says_why_not() {
+    for (fault, content) in [
+        (SealingFault::Unavailable, "key_unavailable"),
+        (SealingFault::Withdrawn, "key_withdrawn"),
+    ] {
+        let t = Sealed::start().await;
+        let (token, lease) = t.s.root("alice").await;
+        for _ in 0..2 {
+            let v = t.s.call(&token, read_web()).await;
+            assert!(v.get("result").is_some(), "{v}");
+        }
+        let sealed = |all: &[AuditEntry]| all.iter().filter(|e| e.is_sealed()).count();
+        let entries = t.entries(0);
+        let (page, asked) = t.page("limit=1000").await;
+        let shown = page["entries"].as_array().unwrap();
+        assert_eq!((shown.len(), asked), (entries.len(), sealed(&entries)));
+        assert!(asked >= 3 && asked < entries.len(), "{asked}");
+        for (v, e) in shown.iter().zip(&entries) {
+            if e.is_sealed() {
+                assert_eq!(v["content"], "opened", "{v}");
+                assert_eq!(v["record"], json!(t.opened(e)));
+                let of = v["record"]["originating_subject"].as_str().unwrap();
+                assert!(["alice", "urn:attenuo:admin"].contains(&of), "{v}");
+            } else {
+                assert_eq!(*v, json!(e));
+            }
+        }
+        // The entry read to see that more follow is not opened.
+        let last = entries.len();
+        let (two, asked) = t.page(&format!("order=desc&limit=2&to={last}")).await;
+        assert_eq!(asked, 2);
+        assert!(two["next_cursor"].is_string(), "{two}");
+        assert_eq!(two["entries"], json!([shown[last - 1], shown[last - 2]]));
+
+        t.lose_the_keys(fault);
+        t.s.call(&token, read_web()).await;
+        let denial = t.denied(last, &[&lease]);
+        let (out, asked) = t.page("limit=1000").await;
+        assert_eq!(asked, 1, "{fault:?}: all are sealed under the same keys");
+        let without = out["entries"].as_array().unwrap();
+        assert_eq!(without.len(), last + 1);
+        assert_eq!(without[last], json!(denial));
+        for ((v, e), before) in without.iter().zip(&entries).zip(shown) {
+            if e.is_sealed() {
+                assert_eq!(v["content"], content, "{v}");
+                assert!(v["record"]["sealed"].is_string(), "{v}");
+                assert!(v["record"].get("originating_subject").is_none(), "{v}");
+                let subject = v["record"]["subject"].as_str().unwrap();
+                assert!(subject.starts_with("t1:"), "{v}");
+                assert_eq!(v["entry_hash"], before["entry_hash"]);
+            } else {
+                assert_eq!(v, before);
+            }
+        }
+        let text = out.to_string();
+        for content in ["alice", "read_web", "planner"] {
+            assert!(!text.contains(content), "{content}: {text}");
+        }
+        // A page of clear entries only asks for no key.
+        let (_, asked) = t.page("to=2").await;
+        assert_eq!(asked, 0);
+
+        t.find_the_keys();
+        let (again, _) = t.page(&format!("limit=1000&to={last}")).await;
+        assert_eq!(again["entries"], page["entries"]);
+        t.s.stop().await;
+    }
+}
+
+/// No lock of the store is held while an entry of the page is opened: the store is read and
+/// written then.
+#[tokio::test]
+async fn the_store_is_free_while_an_entry_of_a_page_is_opened() {
+    let t = Sealed::start().await;
+    let (token, _) = t.s.root("alice").await;
+    t.s.call(&token, read_web()).await;
+    let (log, before) = (t.s.state.unscoped_audit().clone(), t.count());
+    let (tell, told) = std::sync::mpsc::channel();
+    t.sealer.after_open(move || {
+        // From another thread, which a held lock or connection would keep out.
+        let writer = std::thread::spawn(move || {
+            let mut r = log.range(1, 1000).unwrap().pop().unwrap().record;
+            r.id = uuid::Uuid::new_v4();
+            log.append(r).unwrap();
+            tell.send(()).unwrap();
+        });
+        told.recv_timeout(Duration::from_secs(20))
+            .expect("the store is free");
+        writer.join().unwrap();
+    });
+    let (page, _) = t.page("limit=1000").await;
+    assert_eq!(page["entries"].as_array().unwrap().len(), before);
+    assert_eq!(t.count(), before + 1);
+    t.s.stop().await;
+}
+
+/// With no sealed entry the whole answer is what it was: the entries as the log has them, and no
+/// member more.
+#[tokio::test]
+async fn the_audit_list_of_a_clear_log_is_as_before() {
+    let s = Server::start(&Deployment::default(), tempfile::tempdir().unwrap(), None).await;
+    let (token, _) = s.root("alice").await;
+    s.call(&token, read_web()).await;
+    let entries = s.state.unscoped_audit().range(1, 1000).unwrap();
+    assert!(entries.len() >= 2 && entries.iter().all(|e| !e.is_sealed()));
+    let url = s.http.url("/admin/audit?limit=1000");
+    let request = s.client.get(url).bearer_auth(&s.admin);
+    let body = request.send().await.unwrap().text().await.unwrap();
+    let want = json!({
+        "entries": entries,
+        "next_cursor": null,
+        "head": entries.len(),
+        "first": 1,
+    });
+    assert_eq!(body, want.to_string());
+    s.stop().await;
+}

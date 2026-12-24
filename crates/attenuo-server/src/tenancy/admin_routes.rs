@@ -17,7 +17,8 @@
 //!
 //! **What is mounted.** The routes that act only through the tenant's own context:
 //! `whoami`, the tenant's readiness (`readyz`, [`crate::tenancy::readiness`], which has no
-//! unprefixed form: `/readyz` is the platform's and the default tenant's), leases, budget refunds, the audit log and its export, the policies and their dry
+//! unprefixed form: `/readyz` is the platform's and the default tenant's), leases, budget refunds, the audit log and its export, the wrapped
+//! encryption keys, the policies and their dry
 //! run, approvals; and the tenant's own policy reload and keys reload, which take the tenant
 //! from the context and run the tenant's reloads
 //! ([`crate::tenancy::policy_reload::reload_tenant_policies`],
@@ -84,6 +85,7 @@ pub(crate) fn routes_to(handlers: Router, caps: Option<&Arc<Limits>>) -> Router<
         .route("/t/{tenant}/admin/audit/checkpoint", get(to(&inner)))
         .route("/t/{tenant}/admin/audit/export", get(to(&inner)))
         .route("/t/{tenant}/admin/audit/export/sinks", get(to(&inner)))
+        .route("/t/{tenant}/admin/encryption/keys", get(to(&inner)))
         .route("/t/{tenant}/admin/policies", get(to(&inner)))
         .route("/t/{tenant}/admin/policies/evaluate", post(to(&inner)))
         .route("/t/{tenant}/admin/policies/reload", post(to(&inner)))
@@ -112,7 +114,7 @@ pub(crate) fn routes_to(handlers: Router, caps: Option<&Arc<Limits>>) -> Router<
 /// The router of the tenants' admin handlers at their unprefixed paths, which [`dispatch`]
 /// calls with the tenant in the request. Any other path is `404` with an empty body.
 fn handlers(state: &Arc<AppState>) -> Router {
-    use crate::routes::{admin, approvals, policies};
+    use crate::routes::{admin, approvals, encryption_keys, policies};
     use crate::tenancy::{key_reload, policy_reload, readiness};
 
     Router::new()
@@ -131,6 +133,7 @@ fn handlers(state: &Arc<AppState>) -> Router {
         .route("/admin/audit/checkpoint", get(admin::audit_checkpoint))
         .route("/admin/audit/export", get(admin::audit_export))
         .route("/admin/audit/export/sinks", get(admin::audit_export_sinks))
+        .route("/admin/encryption/keys", get(encryption_keys::export_keys))
         .route("/admin/policies", get(policies::get_policies))
         .route(
             "/admin/policies/evaluate",

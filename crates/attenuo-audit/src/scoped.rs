@@ -44,7 +44,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use attenuo_core::fingerprint::Fingerprint;
 use attenuo_core::{Charge, DecisionRecord, LeaseId, TenantId, WindowCharge};
@@ -62,6 +62,7 @@ use crate::chains::AuditChainsIn;
 use crate::checkpoint::{Checkpoint, CheckpointKeys, SignedVerifyReport};
 use crate::error::AuditError;
 use crate::export::RecordFilter;
+use crate::key_rows::{KeyRow, KeyRowsIn};
 use crate::lease::{
     IssuedLease, LeaseRow, LeaseSelector, LeaseStatus, LeaseSubtree, RunLabel, SelectorRevocation,
     SessionBinding,
@@ -75,6 +76,7 @@ use crate::prune::{
     PlanBound, PruneExpect, PruneLimits, PruneOutcome, PrunePlan, PruneStep, StoredAnchor,
 };
 use crate::query::{EntryFilter, Order};
+use crate::record_seal::PageEntry;
 use crate::spans::SpanHit;
 use crate::sqlite::{
     ExportCursor, ExportProgress, ExportSinkSpec, NewNotice, OutboxNotice, SpanCountMismatch,
@@ -176,6 +178,19 @@ impl<S: LeaseRegistryIn + ?Sized> TenantScoped<S> {
         now: OffsetDateTime,
     ) -> Result<(), AuditError> {
         self.inner.check_quota(&self.tenant, kind, now)
+    }
+}
+
+impl<S: KeyRowsIn + ?Sized> TenantScoped<S> {
+    /// [`KeyRowsIn::key_rows`] for this handle's tenant: every key it has, each wrapped under
+    /// its KEK, by `created_at` and then id. A read: the writes of key rows are the key ring's,
+    /// which names its tenant on each call.
+    ///
+    /// # Errors
+    ///
+    /// As [`KeyRowsIn::key_rows`].
+    pub fn key_rows(&self) -> Result<Vec<KeyRow>, AuditError> {
+        self.inner.key_rows(&self.tenant)
     }
 }
 
@@ -868,6 +883,17 @@ impl<S: AuditLog + AuditChainsIn + ?Sized> AuditLog for TenantScoped<S> {
         match self.other_chain() {
             None => self.inner.holds_sealed(from, through),
             Some(t) => self.inner.chain_holds_sealed(t, from, through),
+        }
+    }
+
+    fn open_page(
+        &self,
+        entries: &[AuditEntry],
+        until: Option<Instant>,
+    ) -> Result<Vec<PageEntry>, AuditError> {
+        match self.other_chain() {
+            None => self.inner.open_page(entries, until),
+            Some(t) => self.inner.chain_open_page(t, entries, until),
         }
     }
 

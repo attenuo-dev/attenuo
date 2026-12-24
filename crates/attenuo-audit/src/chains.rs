@@ -14,6 +14,7 @@
 //! ([`ChainMeta`]), which [`AuditChainsIn::chain_import`] writes.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
 
 use attenuo_core::{Decision, DecisionRecord, LeaseId, RecordKind, TenantId};
 use time::OffsetDateTime;
@@ -28,6 +29,7 @@ use crate::log::{AuditEntry, VerifyReport};
 use crate::pending::ChainOptions;
 use crate::prune::{AnchorState, StoredAnchor};
 use crate::query::{EntryFilter, Order};
+use crate::record_seal::PageEntry;
 
 /// What one chain may still owe the checkpoint sink ([`AuditChainsIn::chains_owed`]).
 #[derive(Debug, Clone, Default)]
@@ -490,6 +492,20 @@ pub trait AuditChainsIn: Send + Sync {
         from: u64,
         through: u64,
     ) -> Result<bool, AuditError>;
+
+    /// The records of `entries`, entries of the chain of `tenant`, for one answer, as
+    /// [`AuditLog::open_page`](crate::AuditLog::open_page).
+    ///
+    /// # Errors
+    ///
+    /// As [`AuditLog::open_page`](crate::AuditLog::open_page); [`AuditError::ChainNotServed`]
+    /// for the default tenant.
+    fn chain_open_page(
+        &self,
+        tenant: &TenantId,
+        entries: &[AuditEntry],
+        until: Option<Instant>,
+    ) -> Result<Vec<PageEntry>, AuditError>;
 
     /// Whether this log seals the records it writes to the chain of `tenant`, as
     /// [`AuditLog::seals_records`](crate::AuditLog::seals_records).

@@ -289,7 +289,15 @@ impl MemoryChain {
         };
         let signed = prune_sign(&prepared, signer, limits.now)?;
         let mut tx = self.clone();
-        let pruned = prune_commit(&mut tx, &prepared, &signed, &expect, limits, &signer.kid())?;
+        let pruned = prune_commit(
+            &mut tx,
+            &ChainRef::default_chain(),
+            &prepared,
+            &signed,
+            &expect,
+            limits,
+            &signer.kid(),
+        )?;
         if !pruned.wrote() {
             return Ok(pruned.outcome);
         }

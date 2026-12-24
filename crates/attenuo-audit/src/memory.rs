@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
+use std::time::Instant;
 
 use attenuo_core::{Decision, DecisionRecord, LeaseId, RecordKind, TenantId};
 use time::OffsetDateTime;
@@ -17,6 +18,7 @@ use crate::log::{
 };
 use crate::pending::ChainOptions;
 use crate::query::{EntryFilter, Order};
+use crate::record_seal::PageEntry;
 
 /// The `min_reader_version` of every memory log: it is never raised, so tenancy is never on
 /// for one and a record of a later format is never taken.
@@ -555,6 +557,16 @@ impl AuditChainsIn for MemoryAudit {
         _through: u64,
     ) -> Result<bool, AuditError> {
         tenant_chain(tenant).map(|_| false)
+    }
+
+    fn chain_open_page(
+        &self,
+        tenant: &TenantId,
+        entries: &[AuditEntry],
+        until: Option<Instant>,
+    ) -> Result<Vec<PageEntry>, AuditError> {
+        tenant_chain(tenant)?;
+        crate::record_seal::open_page(None, entries, until)
     }
 
     fn chain_seals_records(&self, tenant: &TenantId) -> Result<bool, AuditError> {
