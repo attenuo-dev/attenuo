@@ -1,5 +1,6 @@
 //! The HSM as a [`Backend`] of the external signer's core.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -56,6 +57,8 @@ struct Access<T: Token> {
     pin: Mutex<Arc<Pin>>,
     /// The key as the first session found it, which every session must sign with.
     public: OnceLock<[u8; 32]>,
+    /// The longest message signed yet, in bytes ([`super::fault::Fault::of_message`]).
+    longest: AtomicUsize,
 }
 
 /// A session that is logged in.
@@ -369,16 +372,26 @@ impl<T: Token> Backend for Hsm<T> {
         let deadline = started + time;
         let pin = self.access.pin();
         let message = message.to_vec();
+        let access = Arc::clone(&self.access);
         let (send, mut answer) = tokio::sync::oneshot::channel();
         // Dropped at the end, also when the core stops waiting for this: that gives the call up.
         let job = move |open: Result<&mut Open<T::Session>, Refused>| -> (Went, Deliver) {
             let signature = open.map_err(|why| not_made(&why)).and_then(|open| {
-                let signed = open.session.sign(open.key, &message);
-                signed.map_err(|fault| fault.signer_error())
+                let (signed, len) = (open.session.sign(open.key, &message), message.len());
+                match signed {
+                    Ok(signature) => {
+                        access.longest.fetch_max(len, Ordering::Relaxed);
+                        Ok(signature)
+                    }
+                    Err(fault) => {
+                        Err(fault.of_message(len, access.longest.load(Ordering::Relaxed)))
+                    }
+                }
             });
             let went = match &signature {
                 Ok(_) => Went::Well,
                 Err(e) if e.kind == SignerErrorKind::Unavailable => Went::MayPass,
+                Err(e) if e.kind == SignerErrorKind::MessageTooLarge => Went::TooLong,
                 Err(_) => Went::ForGood,
             };
             (went, Box::new(move || drop(send.send(signature))))
@@ -467,6 +480,7 @@ fn open<T: Token>(
         },
         pin: Mutex::new(Arc::new(pin)),
         public: OnceLock::new(),
+        longest: AtomicUsize::new(0),
     });
     let most = usize::try_from(c.max_sessions).unwrap_or(1);
     let timeout = Duration::from_millis(c.timeout_ms);
@@ -893,7 +907,8 @@ mod tests {
 
     /// A signature that fails costs no login, for good or not, also with one session: that one
     /// is asked for a test, and used again. One that is stuck in the middle of an operation is
-    /// closed only when the next is open.
+    /// closed only when the next is open. That a module sticks after a message was refused for
+    /// its size is not known before the first time, which costs one attempt.
     #[test]
     fn a_failed_signature_costs_no_login() {
         let mut setup = Setup::new();
@@ -905,8 +920,15 @@ mod tests {
             RvError::DeviceError,
             RvError::MechanismInvalid,
         ];
-        for (sticks, opened) in [(false, 1), (true, 5)] {
+        for (sticks, opened) in [(false, 1), (true, 6)] {
             setup.hsm.state().sticks = sticks;
+            if sticks {
+                let fails = Sign::Fails(RvError::DataLenRange);
+                setup.hsm.state().signs.push_back(fails);
+                ask(&hsm, SignatureClass::Audit).unwrap_err();
+                let e = ask(&hsm, SignatureClass::Audit).unwrap_err();
+                assert_eq!(e.kind, SignerErrorKind::Unavailable);
+            }
             for rv in fails {
                 setup.hsm.state().signs.push_back(Sign::Fails(rv));
                 ask(&hsm, SignatureClass::Audit).unwrap_err();
@@ -917,7 +939,7 @@ mod tests {
         setup
             .hsm
             .until("the others are closed", |s| s.sessions == 1);
-        assert_eq!(setup.hsm.state().tests, 4 + 4 * 2);
+        assert_eq!(setup.hsm.state().tests, 3 + 5 * 2);
     }
 
     /// An HSM that gives no more sessions than there are has no room for a new one beside the
@@ -1025,21 +1047,24 @@ mod tests {
     /// A token request that the HSM answers with "try again" each time, again and again, with an
     /// HSM so far away that opening a session takes longer than a signature may. No signature
     /// of the audit log fails or waits for a session: none is opened. Each failure costs one
-    /// test signature. A module that leaves the session of a failure in the middle of an
-    /// operation, against the standard, costs a new one for each, and no more.
+    /// test signature, and one for the size of the message none. A module that leaves the
+    /// session of a failure in the middle of an operation, against the standard, costs a new one
+    /// for each, and no more.
     #[test]
     fn a_token_that_always_fails_leaves_the_audit_log_alone() {
         std::thread::scope(|all| {
-            for (call, open, sticks) in [
-                (10, 0, false),
-                (40, 0, false),
-                (50, 0, false),
-                (40, 1_500, false),
-                (40, 0, true),
+            for (call, open, sticks, rv) in [
+                (10, 0, false, RvError::DeviceMemory),
+                (40, 0, false, RvError::DeviceMemory),
+                (50, 0, false, RvError::DeviceMemory),
+                (40, 1_500, false, RvError::DeviceMemory),
+                (40, 0, true, RvError::DeviceMemory),
+                (40, 0, false, RvError::DataLenRange),
+                (40, 0, true, RvError::DataLenRange),
             ] {
                 all.spawn(move || {
                     let (setup, signer) = far_away(4, call, open);
-                    setup.hsm.state().poison = Some(RvError::DeviceMemory);
+                    setup.hsm.state().poison = Some(rv);
                     setup.hsm.state().sticks = sticks;
                     let (signed, opened) = setup.hsm.counted();
                     let time = Duration::from_secs(6);
@@ -1070,7 +1095,11 @@ mod tests {
                     assert!(state.opened <= opened + most, "{}", state.opened - opened);
                     // Those of the first sessions, and of new ones, apart.
                     let tests = state.tests - 3 - (state.opened - opened);
-                    assert!(tests <= failures * if sticks { 2 } else { 1 }, "{tests}");
+                    let each = match (rv, sticks) {
+                        (RvError::DataLenRange, false) => 0,
+                        (_, sticks) => 1 + usize::from(sticks),
+                    };
+                    assert!(tests <= failures * each, "{tests}");
                 });
             }
         });
@@ -1831,6 +1860,46 @@ mod tests {
         let e = signer.sign(&[0; 1025]).unwrap_err();
         assert_eq!(e.kind, SignerErrorKind::MessageTooLarge);
         assert_eq!(setup.hsm.state().signed, 1);
+    }
+
+    /// A message that the HSM itself refuses for its size is about that message: it opens no
+    /// fail-fast window, closes the one it was the probe of, and its session goes on without a
+    /// test. So one caller's long token holds up nobody. A module that calls a message bad data
+    /// says the same when no message as long was ever signed.
+    #[test]
+    fn a_message_the_hsm_refuses_for_its_size_holds_up_nobody() {
+        for rv in [
+            RvError::DataLenRange,
+            RvError::DataInvalid,
+            RvError::ArgumentsBad,
+        ] {
+            let mut setup = Setup::new();
+            setup.section.max_sessions = 1;
+            let signer = setup.connect().unwrap();
+            let ask = |len: usize| signer.sign_class(SignatureClass::Token, &vec![0; len], None);
+            ask(100).unwrap();
+            for _ in 0..3 {
+                setup.hsm.state().signs.push_back(Sign::Fails(rv));
+                let e = ask(101).unwrap_err();
+                assert_eq!(e.kind, SignerErrorKind::MessageTooLarge, "{e}");
+                assert!(e.detail.contains("set max_message_bytes"), "{e}");
+                ask(100).unwrap();
+            }
+            assert_eq!(setup.metric("attenuo_signer_fail_fast_total"), "0");
+            let counted = "attenuo_signer_requests_total{result=\"message_too_large\"}";
+            assert_eq!(setup.metric(counted), "3");
+            {
+                let state = setup.hsm.state();
+                assert_eq!((state.opened, state.tests, state.signed), (1, 0, 7));
+            }
+
+            // The same word for a message as long as one that was signed is a failure.
+            setup.hsm.state().signs.push_back(Sign::Fails(rv));
+            let e = ask(100).unwrap_err();
+            let long = rv == RvError::DataLenRange;
+            assert_eq!(e.kind == SignerErrorKind::MessageTooLarge, long, "{e}");
+            assert_eq!(ask(100).is_ok(), long);
+        }
     }
 
     /// `max_sessions` signatures run at the same time, and no more; of tokens one less, since

@@ -147,6 +147,31 @@ impl Fault {
         let (kind, hint) = self.means();
         error(kind, format!("{self}{hint}"))
     }
+
+    /// The signer's error when a message of `len` bytes was not signed, and the longest one
+    /// that was has `longest`.
+    ///
+    /// The standard's word for a message that is too long is `CKR_DATA_LEN_RANGE`. Every
+    /// message is good data for Ed25519, so a module that calls the data or an argument bad,
+    /// of a message longer than every one signed since the start, counts as saying the same:
+    /// the size is all that sets it apart from those.
+    pub(super) fn of_message(&self, len: usize, longest: usize) -> SignerError {
+        let refused = matches!(
+            self.rv(),
+            Some(RvError::DataInvalid | RvError::ArgumentsBad)
+        );
+        if refused && longest > 0 && len > longest {
+            return error(
+                SignerErrorKind::MessageTooLarge,
+                format!(
+                    "{self} for a message of {len} bytes, longer than every one signed since the \
+                     start, so this is taken as a refusal for its size: set max_message_bytes to \
+                     the HSM's limit"
+                ),
+            );
+        }
+        self.signer_error()
+    }
 }
 
 /// A [`SignerError`] of this backend.
@@ -225,6 +250,25 @@ mod tests {
             code(RvError::UserPinNotInitialized),
             "CKR_USER_PIN_NOT_INITIALIZED"
         );
+    }
+
+    /// Bad data is a refusal for the size only of a message longer than those that were signed.
+    #[test]
+    fn a_long_message_called_bad_data_is_too_long() {
+        use SignerErrorKind::{BadResponse, MessageTooLarge, Unavailable};
+        for (rv, len, longest, kind) in [
+            (RvError::DataInvalid, 101, 100, MessageTooLarge),
+            (RvError::ArgumentsBad, 101, 100, MessageTooLarge),
+            (RvError::DataInvalid, 100, 100, BadResponse),
+            (RvError::ArgumentsBad, 100, 100, BadResponse),
+            (RvError::DataInvalid, 1, 0, BadResponse),
+            (RvError::DataLenRange, 1, 100, MessageTooLarge),
+            (RvError::MechanismInvalid, 101, 100, BadResponse),
+            (RvError::DeviceError, 101, 100, Unavailable),
+        ] {
+            let e = Fault::new(rv, Function::Sign).of_message(len, longest);
+            assert_eq!(e.kind, kind, "{rv:?} {len} {longest}: {}", e.detail);
+        }
     }
 
     /// What the module or the token gives as text can neither break a log line nor fill it.

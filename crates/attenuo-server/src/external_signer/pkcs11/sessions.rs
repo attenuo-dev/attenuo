@@ -13,7 +13,10 @@
 //!   is tested: first the oldest, since its good answer speaks for the younger ones too, and
 //!   then the youngest, since its bad one speaks for the older ones.
 //!
-//! A good signature that somebody asked for says the same as a good test.
+//! A good signature that somebody asked for says the same as a good test. A message that was
+//! refused for its size says nothing: each session is what it was, and none is tested for it.
+//! Only a module that was seen to leave the operation open after that, against the standard,
+//! costs a test and a new session each time.
 //!
 //! Nothing here calls the module or waits. [`super::workers`] does what this decides.
 
@@ -64,6 +67,9 @@ pub(super) enum Went {
     MayPass,
     /// It failed for good. That says nothing of the other sessions.
     ForGood,
+    /// The message was refused for its size. That says nothing of any session, this one
+    /// included: it is about the message, which the standard says ends the operation.
+    TooLong,
 }
 
 /// What is known of a session. The best comes first.
@@ -89,6 +95,8 @@ struct Record {
     good: u64,
     failed: bool,
     dead: bool,
+    /// Its last message was refused for its size.
+    refused: bool,
 }
 
 /// A session with what is known of it.
@@ -132,6 +140,9 @@ pub(super) struct Sessions<S> {
     resetting: bool,
     /// One hangs, and no other came for it yet.
     one_hangs: bool,
+    /// One failed right after a message was refused for its size. So this module may leave the
+    /// operation open then, against the standard, and such a session is tested from now on.
+    sticks: bool,
 }
 
 impl<S> Sessions<S> {
@@ -151,6 +162,7 @@ impl<S> Sessions<S> {
             not_opened: None,
             resetting: false,
             one_hangs: false,
+            sticks: false,
         }
     }
 
@@ -253,6 +265,10 @@ impl<S> Sessions<S> {
     /// A signature that somebody asked for is over, and its session is there for the next one.
     pub(super) fn signed(&mut self, kept: Kept<S>, went: Went) {
         let mut record = self.end(kept.nth()).unwrap_or(kept.record);
+        let refused = std::mem::take(&mut record.refused);
+        if refused && went == Went::MayPass {
+            self.is_seen_to_stick();
+        }
         match went {
             Went::Well => self.is_good(&mut record),
             Went::MayPass => {
@@ -263,14 +279,28 @@ impl<S> Sessions<S> {
                 record.failed = true;
             }
             Went::ForGood => record.failed = true,
+            Went::TooLong if self.sticks => record.failed = true,
+            Went::TooLong => record.refused = true,
         }
         let session = kept.session;
         self.idle.push(Kept { session, record });
     }
 
+    /// One failed right after a message was refused for its size. The others with such a message
+    /// are taken to be stuck too.
+    fn is_seen_to_stick(&mut self) {
+        self.sticks = true;
+        for other in self.records_mut() {
+            other.failed |= std::mem::take(&mut other.refused);
+        }
+    }
+
     /// A test signature is over.
     pub(super) fn tested(&mut self, kept: Kept<S>, good: bool) {
         let mut record = self.end(kept.nth()).unwrap_or(kept.record);
+        if std::mem::take(&mut record.refused) && !good {
+            self.is_seen_to_stick();
+        }
         if good {
             self.is_good(&mut record);
         } else {
@@ -384,6 +414,7 @@ impl<S> Sessions<S> {
                 good: failures,
                 failed: false,
                 dead: false,
+                refused: false,
             },
         });
     }
@@ -487,14 +518,17 @@ impl<S> Sessions<S> {
     /// How many signatures for tokens there may be at a time: one fewer than there are
     /// sessions, so that one is there for the audit log. When a single one is left tokens use it
     /// too, since the audit log's signature is the next one on it. Not so after another one hung
-    /// and while one comes for it (`another_comes`): what hung that one may hang this one.
+    /// and while one comes for it (`another_comes`): what hung that one may hang this one. Nor
+    /// with a module that sticks: each token that is too long takes a session there, and no
+    /// window holds the next one back.
     pub(super) fn for_tokens(&self, another_comes: bool) -> usize {
         if self.most == 1 {
             return 1;
         }
-        match self.usable() {
+        let works = |r: &&Record| !r.dead && !(self.sticks && r.failed);
+        match self.records().filter(works).count() {
             0 => self.kept().saturating_sub(1).max(1),
-            1 => usize::from(!self.one_hangs || !another_comes),
+            1 => usize::from(!(self.one_hangs || self.sticks) || !another_comes),
             n => n - 1,
         }
     }
@@ -673,6 +707,57 @@ mod tests {
         assert_eq!(b.test(|_| true), None);
         assert!(b.wants(0, 0));
         assert_eq!(b.open(), Some(1));
+    }
+
+    /// A message refused for its size changes nothing of what is known: a good session is good
+    /// and is not tested, and one that was doubted or failed is so still.
+    #[test]
+    fn a_message_that_is_too_long_says_nothing_of_a_session() {
+        let mut b = Books::with(4, 3);
+        b.sign(1, Went::TooLong);
+        assert_eq!(b.standings(), [Good; 3]);
+        assert_eq!(b.test(|_| false), None);
+        b.sign(2, Went::MayPass);
+        b.sign(0, Went::TooLong);
+        b.sign(2, Went::TooLong);
+        assert_eq!(b.standings(), [Doubted, Doubted, Failed]);
+    }
+
+    /// A module that leaves the operation open after it refused a message for its size: that is
+    /// seen once, by a signature or by a test, and then such a session is tested.
+    #[test]
+    fn a_module_that_sticks_on_a_long_message_is_known_after_the_first() {
+        for by_test in [false, true] {
+            let mut b = Books::with(4, 3);
+            b.sign(1, Went::TooLong);
+            if by_test {
+                b.sign(0, Went::MayPass);
+                assert_eq!(b.test(|n| n != 1), Some(0));
+                assert!(!b.0.sticks);
+                b.sign(1, Went::TooLong);
+                b.sign(0, Went::MayPass);
+                assert_eq!(b.test(|_| false), Some(0));
+                assert_eq!(b.test(|_| false), Some(1));
+            } else {
+                b.sign(1, Went::MayPass);
+            }
+            assert!(b.0.sticks);
+            let mut b = Books::with(4, 4);
+            b.sign(1, Went::TooLong);
+            b.sign(2, Went::TooLong);
+            b.sign(1, Went::MayPass);
+            assert_eq!(b.standings(), [Doubted, Failed, Failed, Doubted]);
+            let mut after = Books::with(4, 3);
+            after.0.sticks = b.0.sticks;
+            after.sign(1, Went::TooLong);
+            assert_eq!(after.standings(), [Good, Failed, Good]);
+        }
+        // Another failure in between, or a good signature: nothing is known to stick.
+        let mut b = Books::with(4, 3);
+        b.sign(1, Went::TooLong);
+        b.sign(1, Went::Well);
+        b.sign(1, Went::MayPass);
+        assert!(!b.0.sticks);
     }
 
     /// A module that leaves an operation open after a failure: that session is replaced, and
@@ -887,6 +972,16 @@ mod tests {
         let hangs = b.take(3);
         b.0.lost(hangs.nth(), false);
         assert_eq!(b.0.for_tokens(true), 0, "each time");
+
+        // A module that sticks: the session of a token that was too long is as good as gone.
+        let mut b = Books::with(4, 3);
+        b.0.sticks = true;
+        assert_eq!(b.0.for_tokens(true), 2);
+        b.sign(0, Went::TooLong);
+        assert_eq!(b.0.for_tokens(true), 1);
+        b.sign(1, Went::TooLong);
+        assert_eq!(b.0.for_tokens(true), 0, "the last is for the audit log");
+        assert_eq!(b.0.for_tokens(false), 1);
     }
 
     /// What comes back after it was given up is kept only when there is room.

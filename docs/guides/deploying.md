@@ -809,6 +809,8 @@ A signature that fails means what it means [with Vault](#when-vault-is-down): to
 
 The code a module answers with does not say whether the HSM was restarted. So after a failure that may pass the server makes a test signature on that session, of the message of its own self-test, which is good for nothing else. When it is good, only that one message or moment was bad, and all sessions go on. When it fails, that session is replaced, and at most two more tests tell whether the others are gone too. Meanwhile a signature waits for a session that is known to work, for at most about four fifths of its `timeout_ms`, less when the last signatures were slow, and then takes any there is. The HSM's own log or count shows the tests; attenuo's metrics do not count them.
 
+A message that the HSM refuses for its size is no such failure. The request fails with `signer_message_too_large`, nothing is tested and no other signature waits, however often such a token is asked for. Set `max_message_bytes` all the same when you know the limit. A module that stays in the middle of the operation after such a refusal, against the standard, costs a new session for each, once attenuo has seen it do that.
+
 What a restart of the HSM costs, once it answers again and with the default `max_attempts = 2`:
 
 - When a new session is open well within `timeout_ms`, no signature fails for it, however many sessions there were.
