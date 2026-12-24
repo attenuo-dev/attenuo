@@ -44,6 +44,10 @@ pub const AUDIT_APPEND_FAILURE_HOLD: std::time::Duration = std::time::Duration::
 /// either is. A degraded notifier never fails readiness: notifications are best effort. With
 /// `[leases.notify]` configured, `checks.lease_notifier` follows the same rule.
 ///
+/// With `[issuer.gcp_kms]`, `checks.signer_credentials` is the state of the access token the
+/// server signs in with at the key service: `"ok"`, `"expiring"` (within 5 minutes of its end) or
+/// `"failing"` (it has expired and there is no other). It never fails readiness.
+///
 /// When the audit checkpoint signer is latched (it found an audit row this server wrote
 /// changed on disk; see `audit_signer_latched`), `"degraded"` is true and
 /// `checks.audit_checkpoint_signer` is `"latched"`; the member is absent otherwise. It never
@@ -178,6 +182,7 @@ pub async fn readyz(
             );
         }
     }
+    show_signer_credentials(&state, &mut body);
     if single_writer_latched {
         body["checks"]["audit_single_writer"] = json!("latched");
     }
@@ -334,12 +339,23 @@ fn standby_readyz(
     if let Some(chain) = platform_chain {
         body["checks"]["platform_chain"] = json!(chain.as_str());
     }
+    show_signer_credentials(state, &mut body);
     let code = if ready {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
     (code, Json(body))
+}
+
+/// `checks.signer_credentials`, for an external signer that signs in with a temporary access
+/// token (`[issuer.gcp_kms]`): `"ok"`, `"expiring"` or `"failing"`. Never counted against
+/// readiness, as the signer's other checks: `"expiring"` is normal for some minutes of each
+/// token's life, and every replica shares the one key service. The log says why a refresh failed.
+fn show_signer_credentials(state: &AppState, body: &mut Value) {
+    if let Some(status) = state.metrics.signer_credentials() {
+        body["checks"]["signer_credentials"] = json!(status.as_str());
+    }
 }
 
 /// `GET /leaderz`: 200 `{"leader":true}` while this node leads and serves (its lease is
