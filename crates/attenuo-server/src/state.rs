@@ -2040,11 +2040,7 @@ impl TenancyAtStart {
                     "{why}; give a tenant a smaller override, or remove a tenant directory"
                 )
             })?;
-        let bounds = PolicyBounds {
-            max_bytes: Some(tenancy.caps().max_policy_bytes),
-            guard: guard.guard.clone(),
-            reserve_platform_ids: true,
-        };
+        let bounds = PolicyBounds::of_caps(tenancy.caps(), guard.guard.clone());
         let (engine, policies_sha256) =
             build_engine_for(config, crate::tenant::DEFAULT_TENANT, &bounds)
                 .context("the default tenant's policies with tenancy on")?;
@@ -2593,6 +2589,10 @@ pub(crate) struct PolicyBounds {
     /// The largest policy file in bytes (`[tenancy] max_policy_bytes`, as the tenant's caps
     /// lower it), checked before the text is parsed; `None`: no bound.
     pub(crate) max_bytes: Option<u64>,
+    /// The most checks the policies, and the guard, may take against the tenant's schema
+    /// (`[tenancy] max_policy_checks`, as the tenant's caps lower it), counted before Cedar
+    /// validates them; `None`: no bound.
+    pub(crate) max_checks: Option<u64>,
     /// The platform guard in force, put with the engine (validated against its schema).
     pub(crate) guard: Option<Arc<attenuo_policy::Guard>>,
     /// Refuse a policy id only the guard may use (`platform:`) in the tenant's set.
@@ -2600,21 +2600,33 @@ pub(crate) struct PolicyBounds {
 }
 
 impl PolicyBounds {
-    /// The bounds of a tenant's engine with tenancy on: its caps' `max_policy_bytes`, the
-    /// guard of `registry` in force now, and the guard's ids reserved.
-    pub(crate) fn tenancy(max_bytes: u64, registry: &crate::tenant::TenantRegistry) -> Self {
+    /// The bounds of a tenant's engine with tenancy on: its caps' `max_policy_bytes` and
+    /// `max_policy_checks`, `guard`, and the guard's ids reserved.
+    pub(crate) fn of_caps(
+        caps: &crate::config::TenantCaps,
+        guard: Option<Arc<attenuo_policy::Guard>>,
+    ) -> Self {
         Self {
-            max_bytes: Some(max_bytes),
-            guard: registry.guard(),
+            max_bytes: Some(caps.max_policy_bytes),
+            max_checks: Some(caps.max_policy_checks),
+            guard,
             reserve_platform_ids: true,
         }
+    }
+
+    /// [`PolicyBounds::of_caps`] with the guard of `registry` in force now.
+    pub(crate) fn tenancy(
+        caps: &crate::config::TenantCaps,
+        registry: &crate::tenant::TenantRegistry,
+    ) -> Self {
+        Self::of_caps(caps, registry.guard())
     }
 
     /// The bounds of `state`'s default tenant: [`PolicyBounds::tenancy`] with the platform's
     /// caps with tenancy on, none without.
     pub(crate) fn of_default(state: &AppState) -> Self {
         match state.tenancy() {
-            Some(t) => Self::tenancy(t.caps().max_policy_bytes, state.tenants()),
+            Some(t) => Self::tenancy(t.caps(), state.tenants()),
             None => PolicyBounds::default(),
         }
     }
@@ -2781,11 +2793,13 @@ impl PolicyInputs {
         } = self;
         let PolicyBounds {
             max_bytes,
+            max_checks,
             guard,
             reserve_platform_ids,
         } = bounds;
         let section = serde_json::to_vec(section).ok()?;
         let max_bytes = max_bytes.map(u64::to_be_bytes);
+        let max_checks = max_checks.map(u64::to_be_bytes);
         let mut h = sha2::Sha256::new();
         for part in [
             Some(tenant.as_bytes()),
@@ -2795,6 +2809,7 @@ impl PolicyInputs {
             Some(attenuo_policy::DEFAULT_SCHEMA.as_bytes()),
             policies_text.as_deref().map(str::as_bytes),
             max_bytes.as_ref().map(<[u8; 8]>::as_slice),
+            max_checks.as_ref().map(<[u8; 8]>::as_slice),
             guard.as_deref().map(|g| g.text().as_bytes()),
             Some(&[u8::from(*reserve_platform_ids)]),
         ] {
@@ -2844,6 +2859,7 @@ impl PolicyInputs {
         let mut builder = PolicyEngineBuilder::new()
             .with_tenant(&tenant)
             .with_platform_ids_reserved(bounds.reserve_platform_ids)
+            .with_max_policy_checks(bounds.max_checks)
             .with_catalog(catalog)
             .with_unknown_tools(section.unknown_tools)
             .with_legacy_bare_actions(section.legacy_bare_actions)

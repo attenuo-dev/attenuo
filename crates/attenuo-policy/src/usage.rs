@@ -76,15 +76,8 @@ impl<'de> Deserialize<'de> for TrackUsage {
 /// Whether any policy or template in `policies` may read `context.usage` (see the module
 /// docs for what counts). `true` when the set cannot be rendered as JSON.
 pub fn policies_read_usage(policies: &PolicySet) -> bool {
-    policies_read_context_attr(policies, "usage")
-}
-
-/// Whether any policy or template in `policies` may read the context member `attr`, by the
-/// same conservative walk as [`policies_read_usage`]. `true` when the set cannot be rendered
-/// as JSON.
-pub(crate) fn policies_read_context_attr(policies: &PolicySet, attr: &str) -> bool {
     nesting::on_a_large_stack(|| match policies.clone().to_json() {
-        Ok(v) => reads_attr(&v, attr),
+        Ok(v) => reads_attr(&v, "usage"),
         Err(_) => true,
     })
 }
@@ -96,11 +89,16 @@ pub(crate) fn policies_read_context_attr(policies: &PolicySet, attr: &str) -> bo
 /// so does a set that cannot be rendered as JSON. A kind no loaded policy reads is not kept:
 /// the server charges and reads nothing for it, and Cedar sees it as zero.
 pub fn policies_read_user_window(policies: &PolicySet) -> Vec<WindowKind> {
-    let mut kinds = [false; 2];
     nesting::on_a_large_stack(|| match policies.clone().to_json() {
-        Ok(v) => window_reads(&v, &mut kinds),
-        Err(_) => kinds = [true; 2],
-    });
+        Ok(v) => user_window(&v),
+        Err(_) => WindowKind::ALL.to_vec(),
+    })
+}
+
+/// [`policies_read_user_window`] of a set in Cedar's JSON form.
+pub(crate) fn user_window(policies: &Value) -> Vec<WindowKind> {
+    let mut kinds = [false; 2];
+    window_reads(policies, &mut kinds);
     WindowKind::ALL
         .into_iter()
         .zip(kinds)
@@ -128,7 +126,24 @@ pub(crate) fn context_path(v: &Value) -> Option<Vec<Option<String>>> {
     Some(path)
 }
 
+/// What an access chain (`a.b.c`, or a `has` test) starts from: `v` itself when it is none. A
+/// chain that does not start from `context` has no path, and neither has a part of it.
+pub(crate) fn chain_start(mut v: &Value) -> &Value {
+    while let Some(map) = v.as_object().filter(|m| m.len() == 1) {
+        let inner = [".", "has"].into_iter().find_map(|op| map.get(op));
+        let Some(left) = inner.and_then(|inner| inner.get("left")) else {
+            break;
+        };
+        v = left;
+    }
+    v
+}
+
 fn window_reads(v: &Value, kinds: &mut [bool; 2]) {
+    let start = chain_start(v);
+    if !is_context(start) && !std::ptr::eq(start, v) {
+        return window_reads(start, kinds);
+    }
     if let Some(path) = context_path(v) {
         let at = |i: usize| path.get(i).map(Option::as_deref);
         let all = match (at(0), at(1), at(2)) {
@@ -161,13 +176,13 @@ fn window_reads(v: &Value, kinds: &mut [bool; 2]) {
     }
 }
 
-fn is_context(v: &Value) -> bool {
+pub(crate) fn is_context(v: &Value) -> bool {
     v.get("Var").and_then(Value::as_str) == Some("context")
 }
 
 /// Walk Cedar's JSON (EST) form: an attribute access or `has` test on `context` reads `name`
 /// when it names it; any other appearance of the `context` variable counts too.
-fn reads_attr(v: &Value, name: &str) -> bool {
+pub(crate) fn reads_attr(v: &Value, name: &str) -> bool {
     match v {
         Value::Object(map) => {
             for op in [".", "has"] {
