@@ -1989,10 +1989,10 @@ fn a_default_chain_that_does_not_verify_in_the_sink_is_logged() {
         let out = tracing::subscriber::with_default(log, || {
             bed.check(sink, required, &[]).run(When::Start)
         });
-        let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        let logged = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
         (
             out,
-            text.contains("checked by what the database holds alone"),
+            logged.contains("checked by what the database holds alone"),
         )
     };
     assert_eq!(run(Some(foreign.clone()), false), (Ok(None), true));
