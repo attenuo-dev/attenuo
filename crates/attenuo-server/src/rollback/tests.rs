@@ -1821,6 +1821,138 @@ fn a_platform_chain_not_in_the_database_ends_by_the_same_rule() {
     }
 }
 
+/// The sink's newest checkpoint of the platform chain does not verify under the keys the node
+/// holds, and the platform key is read again. Only a checkpoint that verifies under the keys
+/// read then, and that the database holds, passes, also where no reference is required: no
+/// answer, or a sink that holds nothing or only an older checkpoint now, is no pass. A rollback
+/// the second read finds is one. Nothing is put in force, and the sink is not asked again
+/// without other keys.
+#[test]
+fn the_platform_chain_is_judged_again_under_the_keys_read_again() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Then {
+        Late,
+        Refused,
+        Nothing,
+        Older,
+        Held,
+        Above,
+        DeliveredAbove,
+        SameKeys,
+        Unreadable,
+        KeysOfAnother,
+    }
+    let test = "the_platform_chain_is_judged_again_under_the_keys_read_again";
+    for required in [true, false] {
+        // A database for each: a delivery recorded above the head stays.
+        for then in [
+            Then::Late,
+            Then::Refused,
+            Then::Nothing,
+            Then::Older,
+            Then::Held,
+            Then::Above,
+            Then::DeliveredAbove,
+            Then::SameKeys,
+            Then::Unreadable,
+            Then::KeysOfAnother,
+        ] {
+            let what = format!("{then:?}, required {required}");
+            let Some(mut bed) = Bed::new(test) else {
+                return;
+            };
+            // The chain is signed by `platform`, then this handle is given an older key: the
+            // node that waited while another rotated it. `new` is the key of the files.
+            bed.key("platform");
+            let older = bed.write("platform", 2);
+            let held_by_db = bed.write("platform", 2);
+            bed.key("other");
+            let above = bed.lost("platform", 9, "platform");
+            let new = uncapped(&bed.keys["platform"]);
+            let another = uncapped(&bed.keys["other"]);
+            let old = issuer();
+            let platform = TenantId::platform();
+            bed.audit
+                .chain_set_signer(&platform, Some(old.detached_signer()))
+                .unwrap();
+            bed.audit
+                .chain_apply_trust(
+                    &platform,
+                    attenuo_audit::CheckpointTrust::of_keys(&uncapped(&old)),
+                )
+                .unwrap();
+
+            let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let healed = Arc::clone(&first);
+            let (audit, config) = (Arc::clone(&bed.audit), bed.config.clone());
+            let (now, high) = (held_by_db.clone(), above.clone());
+            let on_read = move |asked: &str| {
+                if asked != "platform" {
+                    return None;
+                }
+                if first.swap(false, Ordering::Relaxed) {
+                    return Some(now.clone());
+                }
+                match then {
+                    Then::Nothing => None,
+                    Then::Older => Some(older.clone()),
+                    Then::Above => Some(high.clone()),
+                    Then::DeliveredAbove => {
+                        deliver_unchecked(&audit, &config, "platform", &high);
+                        Some(now.clone())
+                    }
+                    _ => Some(now.clone()),
+                }
+            };
+            let name = Some("platform".to_owned());
+            let sink = Sink {
+                on_read: Some(Box::new(on_read)),
+                healed,
+                hangs: name.clone().filter(|_| then == Then::Late),
+                refuses: name.filter(|_| then == Then::Refused),
+                ..Sink::default()
+            };
+            let calls = Arc::clone(&sink.calls);
+            let check = bed.check(sink, required, &[]).judging_platform(true);
+            let read = uncapped(&old);
+            check.read_platform_key_again_with(Box::new(move |when| {
+                assert_eq!(when, When::Takeover);
+                match then {
+                    Then::SameKeys => Ok(read.clone()),
+                    Then::Unreadable => Err("the file is gone".to_owned()),
+                    Then::KeysOfAnother => Ok(another.clone()),
+                    _ => Ok(new.clone()),
+                }
+            }));
+            let out = check.run(When::Takeover);
+            match then {
+                Then::Held => assert_eq!(out, Ok(None), "{what}"),
+                Then::Above | Then::DeliveredAbove => {
+                    assert!(rollback(&out).contains("`platform`"), "{what}: {out:?}");
+                }
+                Then::SameKeys => assert!(unavailable(&out).contains("is the same"), "{out:?}"),
+                Then::Unreadable => {
+                    assert!(unavailable(&out).contains("the file is gone"), "{out:?}");
+                }
+                Then::Older | Then::KeysOfAnother => {
+                    let why = unavailable(&out);
+                    assert!(why.contains("was read again"), "{what}: {why}");
+                }
+                Then::Late | Then::Refused | Then::Nothing => {
+                    unavailable(&out);
+                }
+            }
+            let times = match then {
+                Then::SameKeys | Then::Unreadable => 1,
+                _ => 2,
+            };
+            assert_eq!(calls.lock().unwrap().len(), times, "{what}");
+            let trust = bed.audit.chain_trust(&platform);
+            assert_eq!(trust.kids().collect::<Vec<_>>(), [old.key_id()], "{what}");
+        }
+    }
+}
+
 /// The platform chain is judged in its place by name among the tenants' chains, a page of the
 /// tenants before it first, and what the database holds of it is checked even where the sink's
 /// answer does not verify, as for a tenant judged before its keys go in force.
