@@ -117,7 +117,7 @@ The older the switch, the more is lost going back. Decide soon after the import.
 
 ## What is not carried over
 
-- **The delivery record** (`checkpoint_deliveries`). SQLite kept what the sink took in memory. The first leader ships the newest checkpoint again, and a prune waits until a delivery is recorded.
+- **The delivery record** (`checkpoint_deliveries`). The SQLite file has an unsigned note of what the sink took, and the import leaves it out. The first leader ships the newest checkpoint again, and a prune waits until a delivery is recorded.
 - **Leadership.** The leader rows start at epoch 0; the first node to start becomes the first leader.
 - **Rows below the newest prune anchor** that the prune had not deleted yet. They are not part of the retained log, and their archive holds them.
 - **The SQLite file's own lock and schema history.** Postgres keeps its own.

@@ -39,9 +39,9 @@
 //! queue, between the checkpoint before the prune record and the one after it, as a
 //! [`ShippedAnchor`] envelope ([`Shipped::Anchor`]): one more webhook `POST`, file line or S3
 //! object (`<prefix>anchor-<through_seq, 20 digits>-<first 16 hex of anchor_sha256>.json`).
-//! [`SinkHandle::delivered_through`] is the highest checkpoint seq delivered since start,
-//! which the prune's "sink caught up" guard reads. An anchor is never dropped from a full
-//! queue ([`QueueItem::keep`]) and, like a checkpoint, never given up: a receiver that refuses
+//! [`SinkHandle::delivered_through`] is the highest checkpoint seq known to be delivered (since
+//! start, or noted before it), which the prune's "sink caught up" guard reads. An anchor is
+//! never dropped from a full queue ([`QueueItem::keep`]) and, like a checkpoint, never given up: a receiver that refuses
 //! it holds every later checkpoint behind it, and the sink goes degraded. Each delivery is
 //! told to [`CheckpointSink::on_anchor_delivered`] (the server records the anchor's
 //! `shipped_at`), and the server queues again at start-up any anchor not delivered yet.
@@ -1248,10 +1248,9 @@ struct LaneSet {
 /// never by a status read.
 ///
 /// A prune's anchor is never dropped from a lane (ADR-0015), so a lane can hold more than its
-/// capacity only in anchors. What bounds them: a lane that has not delivered since the start
-/// has delivered no checkpoint of its chain, and a prune of that chain needs one at or past
-/// its boundary delivered since the start and the anchor of the last prune delivered, so no
-/// prune of the chain passes and no new anchor is made while its lane cannot deliver.
+/// capacity only in anchors. What bounds them: a prune of the chain needs a checkpoint at or
+/// past its boundary known to be delivered, and the anchor of the last prune delivered. So while
+/// its lane cannot deliver, at most one more prune of the chain passes, and one anchor is made.
 struct Lanes {
     make: MakeDeliver,
     limits: SinkLimits,
@@ -1571,8 +1570,9 @@ impl Lanes {
     }
 }
 
-/// The highest checkpoint seq delivered since start of each tenant chain other than the
-/// default (plan PR 5, part 5c): a tenant's prune waits for its own chain's checkpoints.
+/// The highest checkpoint seq known to be delivered ([`SinkHandle::delivered_through`]) of each
+/// tenant chain other than the default (plan PR 5, part 5c): a tenant's prune waits for its own
+/// chain's checkpoints.
 #[derive(Debug, Default)]
 struct TenantsDelivered(Mutex<std::collections::BTreeMap<String, u64>>);
 
@@ -1716,9 +1716,7 @@ impl SinkHandle {
         if let Shipped::Anchor(a) = item {
             self.anchors.delivered(&a.anchor);
         }
-        if let Some(f) = self.lanes.on_delivered.0.get() {
-            f(item);
-        }
+        self.lanes.on_delivered.run(item);
     }
 
     /// Whether the item `mark` of the chain of `tenant` (`None`: the default chain), queued in
@@ -1750,12 +1748,23 @@ impl SinkHandle {
             .contains(&(tenant.map(str::to_string), through_seq))
     }
 
-    /// The highest checkpoint seq delivered since start; `None` before the first. The prune's
-    /// "sink caught up" guard reads it (ADR-0015).
+    /// The highest checkpoint seq delivered since start, or noted as delivered before it
+    /// (`noted_through`); `None` before the first. The prune's "sink
+    /// caught up" guard reads it (ADR-0015).
     pub fn delivered_through(&self) -> Option<u64> {
         match self.delivered_through.load(Ordering::Acquire) {
             0 => None,
             n => Some(n),
+        }
+    }
+
+    /// The store has a note that this sink took the checkpoint at `seq` of the chain of `tenant`
+    /// ([`attenuo_audit::ChainOwed::delivered`]): the count goes on from there.
+    pub(crate) fn noted_through(&self, tenant: &attenuo_core::TenantId, seq: u64) {
+        if tenant.is_default() {
+            self.delivered_through.fetch_max(seq, Ordering::AcqRel);
+        } else {
+            self.tenants_delivered.note(tenant.as_str(), seq);
         }
     }
 
@@ -1808,12 +1817,29 @@ type ItemDelivered = Box<dyn Fn(&Shipped) + Send + Sync>;
 
 /// The hook [`CheckpointSink::on_delivered`] sets, once.
 #[derive(Default)]
-struct DeliveredHook(std::sync::OnceLock<ItemDelivered>);
+struct DeliveredHook {
+    set: std::sync::OnceLock<ItemDelivered>,
+    /// Runs in the place of `set`, for a test of a server that set its own.
+    #[cfg(test)]
+    instead: std::sync::OnceLock<ItemDelivered>,
+}
+
+impl DeliveredHook {
+    fn run(&self, item: &Shipped) {
+        #[cfg(test)]
+        if let Some(f) = self.instead.get() {
+            return f(item);
+        }
+        if let Some(f) = self.set.get() {
+            f(item);
+        }
+    }
+}
 
 impl std::fmt::Debug for DeliveredHook {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DeliveredHook")
-            .field("set", &self.0.get().is_some())
+            .field("set", &self.set.get().is_some())
             .finish()
     }
 }
@@ -1914,9 +1940,7 @@ impl Deliver for Tracked {
             },
             Shipped::Anchor(a) => self.anchors.delivered(&a.anchor),
         }
-        if let Some(f) = self.on_delivered.0.get() {
-            f(item);
-        }
+        self.on_delivered.run(item);
         Ok(())
     }
 }
@@ -2088,7 +2112,13 @@ impl CheckpointSink {
     /// Postgres the server records the delivery in `checkpoint_deliveries`, ADR-0037 section
     /// 7). Set once; a second call is ignored. `f` blocks the delivery thread while it runs.
     pub fn on_delivered(&self, f: impl Fn(&Shipped) + Send + Sync + 'static) {
-        let _ = self.on_delivered.0.set(Box::new(f));
+        let _ = self.on_delivered.set.set(Box::new(f));
+    }
+
+    /// Run `f` in the place of the hook that [`on_delivered`](Self::on_delivered) set.
+    #[cfg(test)]
+    pub(crate) fn on_delivered_instead(&self, f: impl Fn(&Shipped) + Send + Sync + 'static) {
+        let _ = self.on_delivered.instead.set(Box::new(f));
     }
 
     /// The anchor through `through_seq` is queued and not yet delivered.
@@ -2096,7 +2126,7 @@ impl CheckpointSink {
         self.handle().anchor_pending(through_seq)
     }
 
-    /// The highest checkpoint seq delivered since start ([`SinkHandle::delivered_through`]).
+    /// The highest checkpoint seq known to be delivered ([`SinkHandle::delivered_through`]).
     pub fn delivered_through(&self) -> Option<u64> {
         match self.delivered_through.load(Ordering::Acquire) {
             0 => None,

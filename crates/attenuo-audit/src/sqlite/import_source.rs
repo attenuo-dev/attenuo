@@ -597,6 +597,7 @@ impl Source {
             .chain(crate::store_copy::NOT_COPIED_TABLES.iter().copied())
             .chain(super::tenant_chain::TENANT_CHAIN_TABLES.iter().copied())
             .chain(crate::store_copy::ENCRYPTION_TABLES.iter().copied())
+            .chain([super::sink_notes::SINK_NOTES])
             .collect();
         expected.sort_unstable();
         let found: Vec<&str> = tables.iter().map(String::as_str).collect();

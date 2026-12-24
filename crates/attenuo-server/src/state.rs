@@ -711,7 +711,10 @@ impl AppState {
                     let durable = None;
                     gate_checkpoint_sink(sink, &audit, gate, clock.clone(), durable);
                 }
-                None => ship_unshipped_anchors(sink, &audit, clock.clone())?,
+                None => {
+                    note_deliveries(sink, &audit, clock.clone());
+                    ship_unshipped_anchors(sink, &audit, clock.clone())?;
+                }
             }
         }
         // The default tenant's handles on the stores: its requests, its pipeline, its notifiers
@@ -3233,6 +3236,39 @@ fn record_deliveries(
     }))
 }
 
+/// Note each checkpoint the sink delivers in the log's file (SQLite,
+/// [`attenuo_audit::AuditChainsIn::chain_note_delivered`]), so that the next start does not send
+/// it once more. Weak, so the sink's thread does not keep the store alive.
+fn note_deliveries(
+    sink: &crate::sink::CheckpointSink,
+    audit: &Arc<dyn AuditStore>,
+    clock: Arc<dyn attenuo_core::Clock>,
+) {
+    let weak = Arc::downgrade(audit);
+    sink.on_delivered(move |item| {
+        // An anchor has its `shipped_at` (`ship_unshipped_anchors`).
+        let crate::sink::Shipped::Checkpoint(c) = item else {
+            return;
+        };
+        let Some(audit) = weak.upgrade() else { return };
+        let cp = &c.checkpoint;
+        let tenant = match cp.tenant.as_deref().map(attenuo_audit::stored_chain_tenant) {
+            None => attenuo_core::TenantId::default_tenant(),
+            Some(Ok(tenant)) => tenant,
+            Some(Err(e)) => {
+                tracing::warn!(error = %e, seq = cp.seq, "a delivered item names no chain this version keeps");
+                return;
+            }
+        };
+        let noted = audit.chain_note_delivered(&tenant, cp.seq, &cp.head_hash, clock.now_utc());
+        if let Err(e) = noted {
+            // Noted at the next run of `sink::owed` in this process. Without a note the next start
+            // sends the checkpoint once more, which is harmless.
+            tracing::warn!(error = %e, seq = cp.seq, "noting a delivery of the checkpoint sink failed");
+        }
+    });
+}
+
 /// Record each anchor `[audit.sink]` delivers (`shipped_at`, ADR-0015), and queue again every
 /// anchor not delivered yet: one queued before a restart, or before the sink was set. Weak, so
 /// the sink's thread does not keep the store alive.
@@ -3687,9 +3723,14 @@ fn open_storage(
     // Each store keeps the fence until it is closed, whoever drops it last.
     let release = StoreRelease::new(Some(fence));
     let wal_interval = std::time::Duration::from_secs(cfg.wal_checkpoint_seconds);
+    let mut audit = SqliteAudit::open_with(p, cfg.durability)
+        .with_context(|| format!("opening audit log {path}"))?;
+    // What the sink takes is noted in the file, under the sink's id.
+    if let Some(sink) = &cfg.sink {
+        audit = audit.with_delivery_sink(crate::sink::reference::sink_id(sink));
+    }
     let audit = Arc::new(
-        SqliteAudit::open_with(p, cfg.durability)
-            .with_context(|| format!("opening audit log {path}"))?
+        audit
             .with_append_limits(append_queue, append_timeout)
             .with_checkpointing(signer, cfg.checkpoint_every)
             .with_checkpoint_hook(count)

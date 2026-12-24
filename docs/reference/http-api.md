@@ -1910,7 +1910,7 @@ With `[audit.retention] prune = "manual"` or `"auto"` ([config](config.md#auditr
  "already": false}
 ```
 
-`shipped` is null without `[audit.sink]`. `queued` says whether this call queued the anchor (and, for a new prune, the two checkpoints); `delivered_through` is the highest checkpoint seq the sink has delivered since the server started; `anchor_shipped_at` is when the sink delivered the anchor (null until then), and `anchor_pending` whether it is queued and not yet delivered. The anchor is never dropped from a full queue, and it is queued again at start-up while `anchor_shipped_at` is null. A repeated request for a prune whose anchor is neither delivered nor queued queues it again. If the running server delivered the anchor but the delivery is not recorded, the repeat records it and does not ship the anchor a second time.
+`shipped` is null without `[audit.sink]`. `queued` says whether this call queued the anchor (and, for a new prune, the two checkpoints); `delivered_through` is the highest checkpoint seq the sink is known to have: delivered since the server started, or on SQLite noted before that; `anchor_shipped_at` is when the sink delivered the anchor (null until then), and `anchor_pending` whether it is queued and not yet delivered. The anchor is never dropped from a full queue, and it is queued again at start-up while `anchor_shipped_at` is null. A repeated request for a prune whose anchor is neither delivered nor queued queues it again. If the running server delivered the anchor but the delivery is not recorded, the repeat records it and does not ship the anchor a second time.
 
 From then on every read starts at B + 1. The rows at or below B are deleted afterwards, in transactions of `[audit.retention] batch_rows`, by the maintenance task; a restart resumes them, and the anchor's `state` goes from `deleting` to `done`. Repeating a request that succeeded (the same `archive_sha256`, and `from` and `through_hash` that match the stored anchor when given) answers 200 with the stored anchor and `"already": true`. The guards, each a 409 with nothing written:
 
@@ -1920,7 +1920,7 @@ From then on every read starts at B + 1. The rows at or below B are deleted afte
 | `prune_too_recent` | the entry at B is younger than `min_age_seconds` |
 | `prune_too_large` | Postgres only: B is more than 250,000 entries past the log's first retained entry; one prune deletes at most that many, and the plan then names the largest boundary within them (`limited_by: "prune_too_large"`) |
 | `prune_live_run` | a run whose root lease is still in the lease registry has an entry at or below B |
-| `sink_behind` | `[audit.sink]` is degraded, has not delivered the checkpoint at B or a later one since the server started, or has not delivered the anchor of the previous prune |
+| `sink_behind` | `[audit.sink]` is degraded, has no known delivery of the checkpoint at B or a later one, or has not delivered the anchor of the previous prune |
 | `export_behind` | an active `[[audit.export]]` sink has not delivered the records through B, and B is above `head - max_lag_records` for it (or it has no `max_lag_records`); see [ADR-0036](../decisions/0036-audit-export-to-siem.md) |
 | `prune_in_progress` | the rows of an earlier prune are still being deleted |
 | `prune_conflict` | B was already pruned with another `archive_sha256` |

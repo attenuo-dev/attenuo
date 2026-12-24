@@ -494,6 +494,10 @@ pub(super) struct Inner {
     append_timeout: Duration,
     /// Appends shed so far.
     shed: ShedCounters,
+    /// The id of the checkpoint sink whose deliveries are noted, and the notes that were said to
+    /// count for nothing (`sink_notes.rs`).
+    pub(super) delivery_sink: Option<String>,
+    pub(super) unfit_notes: Mutex<std::collections::BTreeMap<String, super::sink_notes::NoteBytes>>,
     /// Each tenant's share of the writer (`crate::chain_share`).
     pub(super) shares: crate::chain_share::ChainShares,
     /// The single-writer latch ([`SqliteAudit::with_single_writer`], `single_writer.rs`).
@@ -2131,6 +2135,8 @@ impl SqliteAudit {
                 queued: std::sync::atomic::AtomicUsize::new(0),
                 append_timeout: DEFAULT_APPEND_TIMEOUT,
                 shed: ShedCounters::default(),
+                delivery_sink: None,
+                unfit_notes: Mutex::default(),
                 shares: crate::chain_share::ChainShares::default(),
                 single: super::single_writer::SingleWriter::default(),
                 sealing: crate::record_seal::SealingSlot::default(),
@@ -2849,7 +2855,7 @@ impl SqliteAudit {
 
     /// The shared state, for the builders. They run before the first append starts the writer
     /// thread (which holds the other reference), so the `Arc` is still unique.
-    fn inner_mut(&mut self) -> &mut Inner {
+    pub(super) fn inner_mut(&mut self) -> &mut Inner {
         Arc::get_mut(&mut self.inner).expect("SqliteAudit builders must run before any append")
     }
 

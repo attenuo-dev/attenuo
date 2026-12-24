@@ -38,7 +38,15 @@ pub struct ChainOwed {
     pub anchors: Vec<StoredAnchor>,
     /// Its newest checkpoint, unless a delivery of it or of a later one is recorded.
     pub checkpoint: Option<Checkpoint>,
+    /// How far the sink is noted to have the chain (SQLite): the seq of a checkpoint that the
+    /// chain holds and that verifies. The server's own count of what it delivered goes on from
+    /// there. `None` on Postgres, where a prune reads the recorded deliveries itself.
+    pub delivered: Option<u64>,
 }
+
+/// The schema step that adds the notes of what the checkpoint sink delivered on SQLite
+/// (`sink_notes`); on Postgres it does nothing.
+pub(crate) const SINK_NOTES_STEP: u32 = 27;
 
 /// The chains of the tenants other than the default (see the module docs). Every method but
 /// [`chains_owed`](Self::chains_owed) refuses the default tenant ([`tenant_chain`]): its chain
@@ -220,11 +228,11 @@ pub trait AuditChainsIn: Send + Sync {
     fn chains_checkpoint_if_new(&self, now: OffsetDateTime) -> Result<usize, AuditError>;
 
     /// What the log holds of each chain of `tenants` that the checkpoint sink may not have, in
-    /// their order, the default tenant's chain among them when it is named. On Postgres a
-    /// checkpoint or anchor recorded as delivered to the store's sink is left out, and one
-    /// whose delivery cannot be told is not. SQLite records the deliveries of anchors only, so
-    /// there the newest checkpoint is always answered, and the caller knows what its own
-    /// process delivered.
+    /// their order, the default tenant's chain among them when it is named. A checkpoint or
+    /// anchor recorded as delivered to the store's sink is left out, and one whose delivery
+    /// cannot be told is not. On Postgres a signed row says so. On SQLite it is a note
+    /// ([`chain_note_delivered`](Self::chain_note_delivered)), which proves nothing and counts
+    /// only when it names a checkpoint the chain holds.
     ///
     /// Only what verifies under the chain's own trust is answered, and of a tenant's chain only
     /// what names the tenant: never a checkpoint or an anchor of an imported section, whose
@@ -240,6 +248,26 @@ pub trait AuditChainsIn: Send + Sync {
         tenants: &[TenantId],
         store_keys: &CheckpointKeys,
     ) -> Result<Vec<Result<ChainOwed, AuditError>>, AuditError>;
+
+    /// Note that the store's checkpoint sink delivered the checkpoint at `seq`, which signs
+    /// `head_hash`, of the chain of `tenant`, the default tenant's chain among them. On SQLite
+    /// one row for each chain and sink keeps the newest. A store that records deliveries in
+    /// another way, as Postgres does, or that has no sink, does nothing.
+    ///
+    /// # Errors
+    ///
+    /// A store fault: the delivery is then not known after a restart, and the checkpoint is
+    /// sent once more.
+    fn chain_note_delivered(
+        &self,
+        tenant: &TenantId,
+        seq: u64,
+        head_hash: &str,
+        at: OffsetDateTime,
+    ) -> Result<(), AuditError> {
+        let _ = (tenant, seq, head_hash, at);
+        Ok(())
+    }
 
     /// Audit retention of the chain of `tenant` (plan PR 5, part 5c): a view of that chain
     /// that answers every method of [`AuditRetention`] for it alone, as the store answers them
