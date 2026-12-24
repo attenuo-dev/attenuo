@@ -483,6 +483,8 @@ test('the platform\'s admin lists the tenants as text and opens an access to gam
     await p.page.locator('#access-reason').fill('smoke test: look at gamma');
     await p.page.locator('#access-open').click();
     await p.page.locator('#access-result .callout.ok').waitFor();
+    // The page says so first, and then reads the caller's tenants again.
+    await p.page.locator('#tenant-select option[value="gamma"]').waitFor({ state: 'attached' });
     const options = await pickerOptions(p);
     assert.deepEqual(options.map(([v]) => v), ['alpha', 'beta', 'default', 'gamma']);
     assert.match(options[3][1], /^gamma \(access until \d{4}-\d\d-\d\dT/);
