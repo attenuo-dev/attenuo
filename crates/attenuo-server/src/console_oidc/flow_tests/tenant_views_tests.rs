@@ -8,6 +8,7 @@
 //! which `whoami` shows with its end. Every tenant has the same agent id, upstream name and
 //! provider, and the user is one account, so a key collision between tenants would show.
 
+use super::scim_tests::{digest, file};
 use super::*;
 
 /// The tenants' policy, with an id of the tenant's own.
@@ -30,6 +31,11 @@ fn tenant_files(name: &str, console_roles: &str) -> String {
 /// token. `off` (disabled) and `nokey` (no signing key) map `groups` = `staff` to `admin`, which
 /// gives nobody a role: they serve no route.
 async fn start(alpha_token: &str) -> H {
+    start_with(alpha_token, None).await
+}
+
+/// [`start`], with `[admin_ui.scim]` accepted when it is given.
+async fn start_with(alpha_token: &str, scim: Option<crate::config::ConsoleScimSection>) -> H {
     let dir = tempfile::tempdir().unwrap();
     let clock = ManualClock::new();
     let secret = format!("s{}", hex::encode(super::super::random32()));
@@ -49,6 +55,13 @@ async fn start(alpha_token: &str) -> H {
         }))
         .unwrap(),
     );
+    if scim.is_some() {
+        // The file that an operators reload reads.
+        let path = dir.path().join("attenuo.toml");
+        std::fs::write(&path, "").unwrap();
+        cfg.source_path = Some(path);
+    }
+    cfg.admin_ui.scim = scim;
     let root = std::fs::canonicalize(dir.path()).unwrap();
     let (tenants, keys) = (root.join("tenants"), root.join("keys"));
     std::fs::create_dir(&keys).unwrap();
@@ -99,13 +112,12 @@ async fn start(alpha_token: &str) -> H {
         ..crate::config::TenancySection::default()
     });
     let state = Arc::new(
-        AppState::without_store_rules_for_tests(
-            &cfg,
+        AppState::on_enabled_store_for_tests(
+            &with,
             clock.clone(),
             crate::state::Storage::Sqlite(None),
+            None,
         )
-        .unwrap()
-        .with_tenancy_for_tests(&with)
         .unwrap(),
     );
     let oidc = state.console_oidc().expect("sign-in is on").clone();
@@ -1099,4 +1111,32 @@ async fn only_a_served_tenants_mappings_give_a_role_and_a_reload_can_end_a_sessi
     assert_eq!(st, StatusCode::UNAUTHORIZED, "{who}");
     assert_eq!(who["code"], "console_session_invalid");
     assert!(h.oidc.sessions.peek(key, now).await.unwrap().is_none());
+}
+
+/// An operators reload that would give the identity provider the token of a tenant's operator
+/// is refused, and names the operator and not the token: a token is never both.
+#[tokio::test]
+async fn an_operators_reload_that_takes_a_tenant_operators_token_for_the_provider_is_refused() {
+    let taken = "alpha-ops-token";
+    let section = super::scim_tests::section(crate::config::UnknownAccountsRule::Refuse);
+    let h = start_with(taken, Some(section)).await;
+    let before = digest(&h);
+    let (st, v) = h.reload(&file(&h, &[(taken, None)], "")).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert_eq!(v["code"], "operators_invalid", "{v}");
+    let said = v["detail"].as_str().unwrap();
+    assert!(
+        said.contains("the identity provider the token of a tenant's operator")
+            && said.contains("tenant `alpha` operator `ann`"),
+        "{said}"
+    );
+    assert!(!v.to_string().contains(taken), "{v}");
+    assert!(
+        !v.to_string()
+            .contains(&crate::operators::token_sha256_hex(taken)),
+        "{v}"
+    );
+    assert_eq!(digest(&h), before);
+    let (st, v) = h.reload(&file(&h, &[("scim-two", None)], "")).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
 }

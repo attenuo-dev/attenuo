@@ -162,6 +162,20 @@ fn record() -> attenuo_core::DecisionRecord {
     .unwrap()
 }
 
+/// The record of a prune with `arguments`.
+fn prune_record(arguments: &serde_json::Value) -> attenuo_core::DecisionRecord {
+    let call = attenuo_core::ToolCall::new("attenuo", attenuo_audit::PRUNE_TOOL, arguments.clone());
+    let mut r = record();
+    r.kind = attenuo_core::RecordKind::Admin;
+    r.chain_id = None;
+    r.decision = attenuo_core::Decision::Allow;
+    r.reason = "admin_action".into();
+    r.server = "attenuo".into();
+    r.tool = call.tool.clone();
+    r.arguments_digest = call.arguments_digest();
+    r
+}
+
 fn write(audit: &PostgresAudit, name: &str, n: usize) -> ShippedCheckpoint {
     let tenant = t(name);
     for _ in 0..n {
@@ -224,6 +238,14 @@ fn deliver_unchecked(
     triggers("DISABLE");
     deliver(audit, name, cp);
     triggers("ENABLE");
+}
+
+/// Take the platform chain's key and its trust away: a node that holds no platform key.
+fn without_platform_key(audit: &PostgresAudit) {
+    let platform = TenantId::platform();
+    let none = attenuo_audit::CheckpointTrust::default();
+    audit.chain_set_signer(&platform, None).unwrap();
+    audit.chain_apply_trust(&platform, none).unwrap();
 }
 
 /// A sink that answers from a map, and says how often each chain was asked for.
@@ -849,9 +871,17 @@ fn the_chains_of_a_run_share_the_time_to_wait_for_the_sink() {
     let mut time = SinkTime::new(Duration::from_secs(3));
     assert_eq!(time.logged, Duration::from_millis(500));
     let mut held = BTreeMap::new();
-    let page = |name: &str| [Due::new(t(name), uncapped(&bed.keys[name]), true)];
-    let mut judge =
-        |time: &mut SinkTime, page: &[Due]| check.judge_page(When::Takeover, page, time, &mut held);
+    let page = |name: &str| {
+        [Due::new(
+            t(name),
+            attenuo_audit::CheckpointTrust::of_keys(&uncapped(&bed.keys[name])),
+            0,
+            true,
+        )]
+    };
+    let mut judge = |time: &mut SinkTime, page: &[Due]| {
+        check.judge_page(When::Takeover, 1, page, time, &mut held)
+    };
     assert_eq!(judge(&mut time, &page("acme")), Ok(()));
     let left = time.judged;
     assert!(left <= Duration::from_millis(2700), "{left:?}");
@@ -861,7 +891,12 @@ fn the_chains_of_a_run_share_the_time_to_wait_for_the_sink() {
     assert_eq!(time.judged, left);
     // Two calls for a chain with no key: the second finds the time of its kind over, and that
     // of the others as it was.
-    let keyless = [Due::new(t("zed"), CheckpointKeys::default(), true)];
+    let keyless = [Due::new(
+        t("zed"),
+        attenuo_audit::CheckpointTrust::default(),
+        0,
+        true,
+    )];
     for _ in 0..2 {
         assert_eq!(judge(&mut time, &keyless), Ok(()));
     }
@@ -1079,6 +1114,9 @@ fn a_chain_whose_keys_change_during_the_check_is_judged_under_the_new_ones() {
         let held = check.take_held();
         assert_eq!(held.contains_key(&t("acme")), planted, "{held:?}");
         assert_eq!(asked.lock().unwrap()["acme"].len(), 2, "read again once");
+        // The judgement stands for the keys of the second read, which are the chain's now.
+        let now = check.trust_for(&t("acme")).uncapped_keys();
+        assert_eq!(check.judged_since_the_last_run(&t("acme"), &now), !planted);
     }
 }
 
@@ -1157,8 +1195,10 @@ fn a_second_read_with_no_answer_does_not_pass_the_tenant() {
         };
         let check = bed.check(sink, false, &[]).holding(true);
         let out = check.run(When::Takeover);
+        let unjudged = check.facts.1.rollback_unjudged.load(Ordering::Relaxed);
         if removed {
             assert_eq!(out, Ok(None));
+            assert_eq!(unjudged, 1, "the first answer had a checkpoint");
         } else {
             assert!(rollback(&out).contains("tenant `acme`"), "{out:?}");
             bed.admin
@@ -1172,6 +1212,586 @@ fn a_second_read_with_no_answer_does_not_pass_the_tenant() {
         }
         assert!(check.take_held().is_empty(), "removed {removed}");
     }
+}
+
+/// A sink that showed a checkpoint its chain's keys do not verify, and then gives no answer:
+/// the chain is not passed by what the database holds, in a run or before keys go in force,
+/// also where no reference is required. The next answer that passes ends that, and silence
+/// after it counts as before.
+#[test]
+fn silence_does_not_lift_a_hold() {
+    let Some(mut bed) = Bed::new("silence_does_not_lift_a_hold") else {
+        return;
+    };
+    let mut holds = BTreeMap::new();
+    for name in ["acme", "beta"] {
+        bed.key(name);
+        holds.insert(name.to_owned(), bed.write(name, 2));
+    }
+    bed.key("platform");
+    let foreign = bed.lost("acme", 2, "beta");
+    // The sink then holds the chain's own checkpoint, or nothing.
+    for (when, mended, late) in [
+        (When::Start, true, true),
+        (When::Takeover, true, false),
+        (When::Reconnect, false, false),
+    ] {
+        let what = format!("{when:?}, mended {mended}, late {late}");
+        let planted = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let healed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut holds = holds.clone();
+        if !mended {
+            holds.remove("acme");
+        }
+        let (now, foreign) = (Arc::clone(&planted), foreign.clone());
+        let acme = Some("acme".to_owned());
+        let sink = Sink {
+            holds,
+            on_read: Some(Box::new(move |asked: &str| {
+                (asked == "acme" && now.load(Ordering::Relaxed)).then(|| foreign.clone())
+            })),
+            healed: Arc::clone(&healed),
+            hangs: acme.clone().filter(|_| late),
+            refuses: acme.filter(|_| !late),
+            ..Sink::default()
+        };
+        let check = bed.check(sink, false, &[]).holding(true);
+        let judge = |name: &str| check.judge_tenant(&t(name), &uncapped(&bed.keys[name]));
+        let run = || {
+            assert_eq!(check.run(When::Takeover), Ok(None), "{what}");
+            check.take_held().into_keys().collect::<Vec<_>>()
+        };
+        let to_hold = Arc::new(Mutex::new(Vec::new()));
+        let hold = Arc::clone(&to_hold);
+        check.hold_at_reconnect(Box::new(move |held| {
+            hold.lock().unwrap().extend(held.into_keys());
+        }));
+        // Silent from the start: checked by the database alone.
+        healed.store(false, Ordering::Relaxed);
+        assert!(run().is_empty(), "{what}");
+        assert_eq!(judge("acme"), Ok(()), "{what}");
+
+        healed.store(true, Ordering::Relaxed);
+        // Held by a run of each kind; what comes next is judged by a silent sink.
+        match when {
+            When::Reconnect => {
+                assert!(
+                    unavailable(&check.run(when)).contains("does not verify"),
+                    "{what}"
+                );
+                assert_eq!(*to_hold.lock().unwrap(), [t("acme")], "{what}");
+            }
+            _ => {
+                assert_eq!(check.run(when), Ok(None), "{what}");
+                assert!(check.take_held().contains_key(&t("acme")), "{what}");
+            }
+        }
+        healed.store(false, Ordering::Relaxed);
+        for _ in 0..2 {
+            let out = judge("acme").map(|()| None);
+            assert!(
+                unavailable(&out).contains("does not verify"),
+                "{what}: {out:?}"
+            );
+            assert_eq!(judge("beta"), Ok(()), "{what}");
+            assert_eq!(run(), [t("acme")], "{what}");
+        }
+
+        planted.store(false, Ordering::Relaxed);
+        healed.store(true, Ordering::Relaxed);
+        assert_eq!(judge("acme"), Ok(()), "{what}");
+        healed.store(false, Ordering::Relaxed);
+        assert_eq!(judge("acme"), Ok(()), "{what}");
+        assert!(run().is_empty(), "{what}");
+    }
+}
+
+/// The same for the platform chain, which is never held: the run fails.
+#[test]
+fn silence_does_not_pass_a_platform_chain_that_did_not_verify() {
+    let Some(mut bed) = Bed::new("silence_does_not_pass_a_platform_chain_that_did_not_verify")
+    else {
+        return;
+    };
+    let platform = TenantId::platform();
+    let name = platform.as_str();
+    bed.key(name);
+    bed.key("beta");
+    bed.write(name, 2);
+    let healed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sink = Sink {
+        holds: BTreeMap::from([(name.to_owned(), bed.lost(name, 2, "beta"))]),
+        healed: Arc::clone(&healed),
+        refuses: Some(name.to_owned()),
+        ..Sink::default()
+    };
+    let check = bed.check(sink, false, &[]).judging_platform(true);
+    assert_eq!(check.run(When::Takeover), Ok(None));
+    healed.store(true, Ordering::Relaxed);
+    assert!(unavailable(&check.run(When::Takeover)).contains("does not verify"));
+    healed.store(false, Ordering::Relaxed);
+    assert!(unavailable(&check.run(When::Takeover)).contains("does not verify"));
+}
+
+/// The second read of a tenant whose keys changed during the check, by what it answers. Nothing
+/// or an older checkpoint does not take back the first answer: the tenant is held, required
+/// reference or not. One at or above the first is judged, also when it shows a rollback. A read
+/// of the database that fails then fails the run.
+#[test]
+fn a_second_answer_stands_only_at_or_above_the_first() {
+    let test = "a_second_answer_stands_only_at_or_above_the_first";
+    let Some(mut bed) = Bed::new(test) else {
+        return;
+    };
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Second {
+        Nothing,
+        Older,
+        Same,
+        Newer,
+        AboveTheHead,
+        DamagedRow,
+        NoDatabase,
+    }
+    let away = |from: &str, to: &str| {
+        format!(
+            "ALTER TABLE {0}.checkpoint_deliveries{from} RENAME TO checkpoint_deliveries{to}",
+            bed.config.schema
+        )
+    };
+    // The chain's newest row, whose hash then does not fit it.
+    let schema = bed.config.schema.clone();
+    let damage = move |from: &str, to: &str| {
+        format!(
+            "ALTER TABLE {schema}.tenant_audit DISABLE TRIGGER USER; \
+             UPDATE {schema}.tenant_audit SET decision = '{to}' \
+                 WHERE tenant = 'acme' AND decision = '{from}' \
+                 AND seq = (SELECT max(seq) FROM {schema}.tenant_audit WHERE tenant = 'acme'); \
+             ALTER TABLE {schema}.tenant_audit ENABLE TRIGGER USER"
+        )
+    };
+    let (hide, show) = (away("", "_away"), away("_away", ""));
+    for name in ["acme", "beta"] {
+        bed.key(name);
+        bed.write(name, 2);
+    }
+    for second in [
+        Second::Nothing,
+        Second::Older,
+        Second::Same,
+        Second::Newer,
+        Second::AboveTheHead,
+        Second::DamagedRow,
+        Second::NoDatabase,
+    ] {
+        for required in [true, false] {
+            let head = newest(&bed.audit, "acme").checkpoint.seq;
+            // The next checkpoint of the chain is at `head + 1`.
+            let first = match second {
+                Second::Older => head + 2,
+                Second::Newer => head,
+                _ => head + 1,
+            };
+            let foreign = bed.lost("acme", first, "beta");
+            let damage_now = damage.clone();
+            let (audit, config, hide) = (Arc::clone(&bed.audit), bed.config.clone(), hide.clone());
+            let asked = std::sync::atomic::AtomicUsize::new(0);
+            let own = Mutex::new(None);
+            let on_read = move |name: &str| {
+                if name != "acme" {
+                    return None;
+                }
+                if asked.fetch_add(1, Ordering::Relaxed) == 0 {
+                    let new = issuer();
+                    audit
+                        .chain_set_signer(&t("acme"), Some(new.detached_signer()))
+                        .unwrap();
+                    let cp = write(&audit, "acme", 1);
+                    *own.lock().unwrap() = match second {
+                        Second::Nothing | Second::NoDatabase => None,
+                        Second::Older | Second::Same | Second::Newer | Second::DamagedRow => {
+                            Some(cp)
+                        }
+                        Second::AboveTheHead => {
+                            let cp = Checkpoint::sign_in(
+                                &new.detached_signer(),
+                                &ChainRef::of(&t("acme")),
+                                99,
+                                &"ab".repeat(32),
+                                time::OffsetDateTime::now_utc(),
+                            );
+                            Some(ShippedCheckpoint::new(&cp.unwrap(), None))
+                        }
+                    };
+                    return Some(foreign.clone());
+                }
+                // The database, once the sink has answered the second time.
+                let sql = match second {
+                    Second::NoDatabase => Some(hide.clone()),
+                    Second::DamagedRow => Some(damage_now("deny", "allow")),
+                    _ => None,
+                };
+                if let Some(sql) = sql {
+                    PostgresLeaseStore::open(&config, &Fence::new())
+                        .unwrap()
+                        .execute_batch(&sql)
+                        .unwrap();
+                }
+                own.lock().unwrap().clone()
+            };
+            let sink = Sink {
+                on_read: Some(Box::new(on_read)),
+                ..Sink::default()
+            };
+            let check = bed.check(sink, required, &[]).holding(true);
+            let what = format!("{second:?}, required {required}");
+            let out = check.run(When::Takeover);
+            match second {
+                Second::NoDatabase => bed.admin.execute_batch(&show).unwrap(),
+                Second::DamagedRow => {
+                    bed.admin.execute_batch(&damage("allow", "deny")).unwrap();
+                }
+                _ => {}
+            }
+            let held: Vec<_> = check.take_held().into_keys().collect();
+            match second {
+                Second::Nothing | Second::Older => {
+                    assert_eq!(out, Ok(None), "{what}");
+                    assert_eq!(held, [t("acme")], "{what}");
+                }
+                Second::Same | Second::Newer => {
+                    assert_eq!(out, Ok(None), "{what}");
+                    assert!(held.is_empty(), "{what}");
+                }
+                Second::AboveTheHead => {
+                    assert!(rollback(&out).contains("tenant `acme`"), "{what}: {out:?}");
+                }
+                Second::DamagedRow | Second::NoDatabase => {
+                    assert!(
+                        unavailable(&out).contains("could not be read"),
+                        "{what}: {out:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// At a reconnect the run fails either way, so a tenant whose keys changed during the check is
+/// not held for a second read that does not give its newest checkpoint again. The check stays
+/// owed, and a run in which the sink answers judges the chain under its new keys. Of the runs
+/// in which it still gives no answer, that one counted, [`SILENT_RUNS`] fail without a hold.
+/// The next one holds the tenant, where no reference is required. An answer in between starts
+/// the count again.
+#[test]
+fn a_reconnect_does_not_hold_a_tenant_for_a_second_read_with_no_answer() {
+    let test = "a_reconnect_does_not_hold_a_tenant_for_a_second_read_with_no_answer";
+    let Some(mut bed) = Bed::new(test) else {
+        return;
+    };
+    for name in ["acme", "beta"] {
+        bed.key(name);
+        bed.write(name, 2);
+    }
+    for (late, nothing) in [(true, false), (false, false), (false, true)] {
+        for required in [true, false] {
+            let what = format!("late {late}, nothing {nothing}, required {required}");
+            let healed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            // A checkpoint that does not verify, answered once; the keys change as it is.
+            let foreign = Arc::new(Mutex::new(None));
+            let own = Arc::new(Mutex::new(None));
+            let (audit, answers) = (Arc::clone(&bed.audit), Arc::clone(&healed));
+            let (first, now) = (Arc::clone(&foreign), Arc::clone(&own));
+            let on_read = move |asked: &str| {
+                if asked != "acme" {
+                    return None;
+                }
+                let planted = first.lock().unwrap().take();
+                if planted.is_some() {
+                    audit
+                        .chain_set_signer(&t("acme"), Some(issuer().detached_signer()))
+                        .unwrap();
+                    *now.lock().unwrap() = Some(write(&audit, "acme", 1));
+                    answers.store(false, Ordering::Relaxed);
+                    return planted;
+                }
+                let silent = nothing && !answers.load(Ordering::Relaxed);
+                now.lock().unwrap().clone().filter(|_| !silent)
+            };
+            let acme = Some("acme".to_owned());
+            let sink = Sink {
+                on_read: Some(Box::new(on_read)),
+                healed: Arc::clone(&healed),
+                hangs: acme.clone().filter(|_| late),
+                refuses: acme.filter(|_| !late && !nothing),
+                ..Sink::default()
+            };
+            let check = bed.check(sink, required, &[]).holding(true);
+            let to_hold = Arc::new(Mutex::new(BTreeMap::new()));
+            let hold = Arc::clone(&to_hold);
+            check.hold_at_reconnect(Box::new(move |held| hold.lock().unwrap().extend(held)));
+            for held in [false, true] {
+                let head = newest(&bed.audit, "acme").checkpoint.seq;
+                *foreign.lock().unwrap() = Some(bed.lost("acme", head, "beta"));
+                healed.store(true, Ordering::Relaxed);
+                // The first ask of a sink that then refuses still answers.
+                let out = check.run(When::Reconnect);
+                let why = unavailable(&out);
+                assert!(
+                    why.contains("tenant `acme`: its keys changed"),
+                    "{what}: {why}"
+                );
+                let silent_runs = if nothing { 0 } else { SILENT_RUNS - 1 };
+                for _ in 0..silent_runs {
+                    let out = check.run(When::Reconnect);
+                    assert!(
+                        unavailable(&out).contains("tenant `acme`"),
+                        "{what}: {out:?}"
+                    );
+                }
+                assert!(to_hold.lock().unwrap().is_empty(), "{what}");
+                if held && !nothing {
+                    let before = check.facts.1.rollback_unjudged.load(Ordering::Relaxed);
+                    let out = check.run(When::Reconnect);
+                    assert!(
+                        unavailable(&out).contains("tenant `acme`"),
+                        "{what}: {out:?}"
+                    );
+                    let counted = check.facts.1.rollback_unjudged.load(Ordering::Relaxed) - before;
+                    assert_eq!(counted, u64::from(!required), "{what}");
+                    let why = to_hold.lock().unwrap().get(&t("acme")).cloned();
+                    assert_eq!(why.is_some(), !required, "{what}");
+                    assert!(why.is_none_or(|w: String| w.contains("gives no answer for it now")));
+                    continue;
+                }
+                healed.store(true, Ordering::Relaxed);
+                assert_eq!(check.run(When::Reconnect), Ok(None), "{what}");
+                assert!(to_hold.lock().unwrap().is_empty(), "{what}");
+            }
+        }
+    }
+}
+
+/// A silent sink never holds the platform chain or the default chain, however many runs of a
+/// reconnect it lasts. The run fails for the platform chain once its newest checkpoint did not
+/// verify. The default chain is judged as before: the run fails where a reference is
+/// required, and else goes by what the database holds.
+#[test]
+fn a_silent_sink_never_holds_the_platform_chain_or_the_default_chain() {
+    let test = "a_silent_sink_never_holds_the_platform_chain_or_the_default_chain";
+    let Some(mut bed) = Bed::new(test) else {
+        return;
+    };
+    let platform = TenantId::platform();
+    let name = platform.as_str();
+    bed.key(name);
+    bed.key("beta");
+    bed.write(name, 2);
+    let healed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let watch = |check: &FullCheck| {
+        check.hold_at_reconnect(Box::new(|held| panic!("held {held:?}")));
+    };
+    let sink = Sink {
+        holds: BTreeMap::from([(name.to_owned(), bed.lost(name, 2, "beta"))]),
+        healed: Arc::clone(&healed),
+        refuses: Some(name.to_owned()),
+        ..Sink::default()
+    };
+    let check = bed
+        .check(sink, false, &[])
+        .holding(true)
+        .judging_platform(true);
+    watch(&check);
+    for run in 0..SILENT_RUNS + 3 {
+        let out = check.run(When::Reconnect);
+        assert!(
+            unavailable(&out).contains("does not verify"),
+            "{run}: {out:?}"
+        );
+        // Other keys do not start a wait either.
+        bed.audit
+            .chain_set_signer(&platform, Some(issuer().detached_signer()))
+            .unwrap();
+        healed.store(false, Ordering::Relaxed);
+    }
+    for required in [true, false] {
+        let sink = Sink {
+            refuses: Some("default".into()),
+            healed: Arc::clone(&healed),
+            ..Sink::default()
+        };
+        let check = bed.check(sink, required, &[]).holding(true);
+        watch(&check);
+        for _ in 0..SILENT_RUNS + 3 {
+            let out = check.run(When::Reconnect);
+            assert_eq!(out.is_err(), required, "{out:?}");
+        }
+    }
+}
+
+/// A reconnect's run that failed before it could hold the tenant whose checkpoint did not
+/// verify: with a silent sink the next run holds it, under the same keys, and the run after
+/// that finds the chain with no keys and passes. The node is not kept from renewing.
+#[test]
+fn a_reconnect_holds_a_tenant_for_what_the_sink_showed_before() {
+    let Some(mut bed) = Bed::new("a_reconnect_holds_a_tenant_for_what_the_sink_showed_before")
+    else {
+        return;
+    };
+    for name in ["acme", "beta"] {
+        bed.key(name);
+        bed.write(name, 2);
+    }
+    let healed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let sink = Sink {
+        holds: BTreeMap::from([("acme".to_owned(), bed.lost("acme", 2, "beta"))]),
+        healed: Arc::clone(&healed),
+        refuses: Some("acme".into()),
+        ..Sink::default()
+    };
+    let check = bed.check(sink, false, &["acme", "beta"]).holding(true);
+    let to_hold = Arc::new(Mutex::new(Vec::new()));
+    let (hold, audit) = (Arc::clone(&to_hold), Arc::clone(&bed.audit));
+    check.hold_at_reconnect(Box::new(move |held| {
+        for t in held.keys() {
+            crate::state::close_chain_on(&*audit, t.as_str());
+        }
+        hold.lock().unwrap().extend(held.into_keys());
+    }));
+    let away = |from: &str, to: &str| {
+        let sql = format!(
+            "ALTER TABLE {0}.tenant_audit_anchors{from} RENAME TO tenant_audit_anchors{to}",
+            bed.config.schema
+        );
+        bed.admin.execute_batch(&sql).unwrap();
+    };
+    away("", "_away");
+    let out = check.run(When::Reconnect);
+    away("_away", "");
+    assert!(unavailable(&out).contains("could not be read"), "{out:?}");
+    assert!(to_hold.lock().unwrap().is_empty());
+
+    healed.store(false, Ordering::Relaxed);
+    let out = check.run(When::Reconnect);
+    assert!(unavailable(&out).contains("does not verify"), "{out:?}");
+    assert_eq!(*to_hold.lock().unwrap(), [t("acme")]);
+    assert_eq!(check.run(When::Reconnect), Ok(None));
+}
+
+/// The second read of a tenant whose keys changed gives a checkpoint that does not verify
+/// under the new keys either. At or above the first one it is what the sink holds of the
+/// chain, and a reconnect holds the tenant for it. Below it, it says nothing of the first, so
+/// the run fails and holds nothing.
+#[test]
+fn a_second_checkpoint_that_does_not_verify_counts_only_at_or_above_the_first() {
+    let test = "a_second_checkpoint_that_does_not_verify_counts_only_at_or_above_the_first";
+    let Some(mut bed) = Bed::new(test) else {
+        return;
+    };
+    for name in ["acme", "beta"] {
+        bed.key(name);
+        bed.write(name, 4);
+    }
+    for (second, holds) in [(2, false), (3, true), (4, true)] {
+        // The last one first.
+        let answers = Mutex::new(vec![
+            bed.lost("acme", second, "beta"),
+            bed.lost("acme", 3, "beta"),
+        ]);
+        let audit = Arc::clone(&bed.audit);
+        let sink = Sink {
+            on_read: Some(Box::new(move |asked: &str| {
+                if asked != "acme" {
+                    return None;
+                }
+                audit
+                    .chain_set_signer(&t("acme"), Some(issuer().detached_signer()))
+                    .unwrap();
+                answers.lock().unwrap().pop()
+            })),
+            ..Sink::default()
+        };
+        let check = bed.check(sink, false, &[]).holding(true);
+        let to_hold = Arc::new(Mutex::new(Vec::new()));
+        let hold = Arc::clone(&to_hold);
+        check.hold_at_reconnect(Box::new(move |held| {
+            hold.lock().unwrap().extend(held.into_keys());
+        }));
+        let out = check.run(When::Reconnect);
+        let why = unavailable(&out);
+        if holds {
+            assert!(why.contains("does not verify"), "{second}: {why}");
+            assert_eq!(*to_hold.lock().unwrap(), [t("acme")], "{second}");
+        } else {
+            assert!(why.contains("its keys changed"), "{second}: {why}");
+            assert!(to_hold.lock().unwrap().is_empty(), "{second}");
+        }
+    }
+}
+
+/// A chain that the database does not hold, though it records a delivery of its checkpoint: the
+/// database lost it, whatever the sink says, with a key of the chain or none. A chain born with
+/// a delivery after the chains were listed is there, and is judged.
+#[test]
+fn a_delivery_of_a_chain_that_is_not_there_is_a_rollback() {
+    let test = "a_delivery_of_a_chain_that_is_not_there_is_a_rollback";
+    let Some(mut bed) = Bed::new(test) else {
+        return;
+    };
+    bed.key("cobra");
+    let sent = bed.lost("cobra", 3, "cobra");
+    deliver_unchecked(&bed.audit, &bed.config, "cobra", &sent);
+    for required in [true, false] {
+        for (silent, key) in [(false, true), (true, true), (false, false)] {
+            if !key {
+                crate::state::close_chain_on(&*bed.audit, "cobra");
+            }
+            let sink = Sink {
+                refuses: silent.then(|| "cobra".into()),
+                ..Sink::default()
+            };
+            let check = bed.check(sink, required, &["cobra"]).holding(true);
+            let out = check.run(When::Takeover);
+            let why = rollback(&out);
+            assert!(
+                why.contains("tenant `cobra`") && why.contains("records a delivery"),
+                "{why}"
+            );
+            if key {
+                let out = check.judge_tenant(&t("cobra"), &uncapped(&bed.keys["cobra"]));
+                assert!(rollback(&out.map(|()| None)).contains("records a delivery"));
+            }
+            bed.key("cobra");
+        }
+        let sent = bed.lost("cobra", 4, "cobra");
+        deliver_unchecked(&bed.audit, &bed.config, "cobra", &sent);
+    }
+
+    bed.key("delta");
+    let sink = Sink {
+        refuses: Some("delta".into()),
+        ..Sink::default()
+    };
+    let check = bed.check(sink, true, &["delta"]).judging_platform(true);
+    let audit = Arc::clone(&bed.audit);
+    let born = move || {
+        let cp = write(&audit, "delta", 1);
+        deliver(&audit, "delta", &cp);
+    };
+    bed.admin
+        .execute_batch(
+            "ALTER TABLE checkpoint_deliveries DISABLE TRIGGER USER; \
+             DELETE FROM checkpoint_deliveries; \
+             ALTER TABLE checkpoint_deliveries ENABLE TRIGGER USER",
+        )
+        .unwrap();
+    assert!(check.after_platform_read.set(Box::new(born)).is_ok());
+    let out = check.run(When::Start);
+    let why = unavailable(&out);
+    assert!(
+        why.contains("tenant `delta`") && why.contains("could not be read"),
+        "{why}"
+    );
 }
 
 /// The platform chain that the database does not hold, on a node with its key, beside a sink
@@ -1197,6 +1817,138 @@ fn a_platform_chain_not_in_the_database_ends_by_the_same_rule() {
             assert!(unavailable(&out).contains("tenant `platform`"), "{out:?}");
         } else {
             assert_eq!(out, Ok(None), "late {late}");
+        }
+    }
+}
+
+/// The sink's newest checkpoint of the platform chain does not verify under the keys the node
+/// holds, and the platform key is read again. Only a checkpoint that verifies under the keys
+/// read then, and that the database holds, passes, also where no reference is required: no
+/// answer, or a sink that holds nothing or only an older checkpoint now, is no pass. A rollback
+/// the second read finds is one. Nothing is put in force, and the sink is not asked again
+/// without other keys.
+#[test]
+fn the_platform_chain_is_judged_again_under_the_keys_read_again() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Then {
+        Late,
+        Refused,
+        Nothing,
+        Older,
+        Held,
+        Above,
+        DeliveredAbove,
+        SameKeys,
+        Unreadable,
+        KeysOfAnother,
+    }
+    let test = "the_platform_chain_is_judged_again_under_the_keys_read_again";
+    for required in [true, false] {
+        // A database for each: a delivery recorded above the head stays.
+        for then in [
+            Then::Late,
+            Then::Refused,
+            Then::Nothing,
+            Then::Older,
+            Then::Held,
+            Then::Above,
+            Then::DeliveredAbove,
+            Then::SameKeys,
+            Then::Unreadable,
+            Then::KeysOfAnother,
+        ] {
+            let what = format!("{then:?}, required {required}");
+            let Some(mut bed) = Bed::new(test) else {
+                return;
+            };
+            // The chain is signed by `platform`, then this handle is given an older key: the
+            // node that waited while another rotated it. `new` is the key of the files.
+            bed.key("platform");
+            let older = bed.write("platform", 2);
+            let held_by_db = bed.write("platform", 2);
+            bed.key("other");
+            let above = bed.lost("platform", 9, "platform");
+            let new = uncapped(&bed.keys["platform"]);
+            let another = uncapped(&bed.keys["other"]);
+            let old = issuer();
+            let platform = TenantId::platform();
+            bed.audit
+                .chain_set_signer(&platform, Some(old.detached_signer()))
+                .unwrap();
+            bed.audit
+                .chain_apply_trust(
+                    &platform,
+                    attenuo_audit::CheckpointTrust::of_keys(&uncapped(&old)),
+                )
+                .unwrap();
+
+            let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let healed = Arc::clone(&first);
+            let (audit, config) = (Arc::clone(&bed.audit), bed.config.clone());
+            let (now, high) = (held_by_db.clone(), above.clone());
+            let on_read = move |asked: &str| {
+                if asked != "platform" {
+                    return None;
+                }
+                if first.swap(false, Ordering::Relaxed) {
+                    return Some(now.clone());
+                }
+                match then {
+                    Then::Nothing => None,
+                    Then::Older => Some(older.clone()),
+                    Then::Above => Some(high.clone()),
+                    Then::DeliveredAbove => {
+                        deliver_unchecked(&audit, &config, "platform", &high);
+                        Some(now.clone())
+                    }
+                    _ => Some(now.clone()),
+                }
+            };
+            let name = Some("platform".to_owned());
+            let sink = Sink {
+                on_read: Some(Box::new(on_read)),
+                healed,
+                hangs: name.clone().filter(|_| then == Then::Late),
+                refuses: name.filter(|_| then == Then::Refused),
+                ..Sink::default()
+            };
+            let calls = Arc::clone(&sink.calls);
+            let check = bed.check(sink, required, &[]).judging_platform(true);
+            let read = uncapped(&old);
+            check.read_platform_key_again_with(Box::new(move |when| {
+                assert_eq!(when, When::Takeover);
+                match then {
+                    Then::SameKeys => Ok(read.clone()),
+                    Then::Unreadable => Err("the file is gone".to_owned()),
+                    Then::KeysOfAnother => Ok(another.clone()),
+                    _ => Ok(new.clone()),
+                }
+            }));
+            let out = check.run(When::Takeover);
+            match then {
+                Then::Held => assert_eq!(out, Ok(None), "{what}"),
+                Then::Above | Then::DeliveredAbove => {
+                    assert!(rollback(&out).contains("`platform`"), "{what}: {out:?}");
+                }
+                Then::SameKeys => assert!(unavailable(&out).contains("is the same"), "{out:?}"),
+                Then::Unreadable => {
+                    assert!(unavailable(&out).contains("the file is gone"), "{out:?}");
+                }
+                Then::Older | Then::KeysOfAnother => {
+                    let why = unavailable(&out);
+                    assert!(why.contains("was read again"), "{what}: {why}");
+                }
+                Then::Late | Then::Refused | Then::Nothing => {
+                    unavailable(&out);
+                }
+            }
+            let times = match then {
+                Then::SameKeys | Then::Unreadable => 1,
+                _ => 2,
+            };
+            assert_eq!(calls.lock().unwrap().len(), times, "{what}");
+            let trust = bed.audit.chain_trust(&platform);
+            assert_eq!(trust.kids().collect::<Vec<_>>(), [old.key_id()], "{what}");
         }
     }
 }
@@ -1329,4 +2081,502 @@ fn a_page_that_cannot_be_read_passes_no_chain() {
         why.contains("tenant `cobra`") && why.contains("deliveries could not be read"),
         "{why}"
     );
+}
+
+/// Where no reference is required, a default chain whose newest checkpoint in the sink does not
+/// verify is checked by the database alone, and the log says so; where one is, the run fails.
+#[test]
+fn a_default_chain_that_does_not_verify_in_the_sink_is_logged() {
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Lines {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let test = "a_default_chain_that_does_not_verify_in_the_sink_is_logged";
+    let Some(mut bed) = Bed::new(test) else {
+        return;
+    };
+    bed.key("beta");
+    bed.write("default", 2);
+    let foreign = bed.lost("default", 2, "beta");
+    let run = |holds: Option<ShippedCheckpoint>, required: bool| {
+        let sink = Sink {
+            holds: holds
+                .map(|cp| ("default".to_owned(), cp))
+                .into_iter()
+                .collect(),
+            ..Sink::default()
+        };
+        let lines = Lines::default();
+        let to = lines.clone();
+        let log = tracing_subscriber::fmt()
+            .with_writer(move || to.clone())
+            .finish();
+        let out = tracing::subscriber::with_default(log, || {
+            bed.check(sink, required, &[]).run(When::Start)
+        });
+        let logged = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        (
+            out,
+            logged.contains("checked by what the database holds alone"),
+        )
+    };
+    assert_eq!(run(Some(foreign.clone()), false), (Ok(None), true));
+    assert_eq!(run(None, false), (Ok(None), false));
+    let (out, _) = run(Some(foreign), true);
+    assert!(unavailable(&out).contains("does not verify"), "{out:?}");
+}
+
+/// The same for the platform chain, on a node with its key and on one with none.
+#[test]
+fn a_delivery_of_a_platform_chain_that_is_not_there_is_a_rollback() {
+    let test = "a_delivery_of_a_platform_chain_that_is_not_there_is_a_rollback";
+    let Some(mut bed) = Bed::new(test) else {
+        return;
+    };
+    let platform = TenantId::platform();
+    bed.key(platform.as_str());
+    let sent = bed.lost(platform.as_str(), 3, platform.as_str());
+    deliver_unchecked(&bed.audit, &bed.config, platform.as_str(), &sent);
+    for key in [true, false] {
+        if !key {
+            without_platform_key(&bed.audit);
+        }
+        for required in [true, false] {
+            let check = bed.check(Sink::default(), required, &[]);
+            assert_eq!(check.trust_for(&platform).uncapped_keys().is_empty(), !key);
+            let out = check.judging_platform(true).run(When::Takeover);
+            assert!(
+                rollback(&out).contains("records a delivery"),
+                "key {key}: {out:?}"
+            );
+        }
+    }
+}
+
+/// The same on a node with no platform key, when another node starts the chain and records a
+/// delivery of it during the check: no rollback, but the run fails, for want of a key.
+#[test]
+fn a_platform_chain_born_during_the_check_is_no_rollback() {
+    let Some(mut bed) = Bed::new("a_platform_chain_born_during_the_check_is_no_rollback") else {
+        return;
+    };
+    let platform = TenantId::platform();
+    bed.key(platform.as_str());
+    let signer = bed.keys[platform.as_str()].detached_signer();
+    without_platform_key(&bed.audit);
+    let check = bed.check(Sink::default(), true, &[]).judging_platform(true);
+    let audit = Arc::clone(&bed.audit);
+    let hook = check.after_platform_read.set(Box::new(move || {
+        let platform = TenantId::platform();
+        audit
+            .chain_set_signer(&platform, Some(signer.clone()))
+            .unwrap();
+        let sent = write(&audit, platform.as_str(), 1);
+        deliver(&audit, platform.as_str(), &sent);
+        without_platform_key(&audit);
+    }));
+    assert!(hook.is_ok());
+    let out = check.run(When::Takeover);
+    assert!(
+        unavailable(&out).contains("was started during the check"),
+        "{out:?}"
+    );
+    assert_eq!(check.facts.rollback_detected(), None);
+}
+
+/// A checkpoint the sink showed of a chain with no key says nothing of the chain: once the
+/// tenant has its key, a silent sink passes it by the database alone, as any other.
+#[test]
+fn what_the_sink_showed_of_a_chain_with_no_key_does_not_count() {
+    let Some(mut bed) = Bed::new("what_the_sink_showed_of_a_chain_with_no_key_does_not_count")
+    else {
+        return;
+    };
+    bed.key("acme");
+    let sent = bed.write("acme", 2);
+    crate::state::close_chain_on(&*bed.audit, "acme");
+    let healed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let sink = Sink {
+        holds: BTreeMap::from([("acme".to_owned(), sent)]),
+        healed: Arc::clone(&healed),
+        refuses: Some("acme".into()),
+        ..Sink::default()
+    };
+    let check = bed.check(sink, false, &["acme"]).holding(true);
+    assert!(check.trust_for(&t("acme")).uncapped_keys().is_empty());
+    assert_eq!(check.run(When::Takeover), Ok(None));
+    healed.store(false, Ordering::Relaxed);
+    let keys = uncapped(&bed.keys["acme"]);
+    assert_eq!(check.judge_tenant(&t("acme"), &keys), Ok(()));
+}
+
+/// A database that could not be read beside a sink that showed a checkpoint that does not
+/// verify: what the sink showed is kept, and silence after it passes nothing.
+#[test]
+fn what_the_sink_showed_is_kept_when_the_database_is_not_read() {
+    let test = "what_the_sink_showed_is_kept_when_the_database_is_not_read";
+    let Some(mut bed) = Bed::new(test) else {
+        return;
+    };
+    for name in ["acme", "beta"] {
+        bed.key(name);
+        bed.write(name, 2);
+    }
+    let away = |from: &str, to: &str| {
+        format!(
+            "ALTER TABLE {0}.tenant_audit_anchors{from} RENAME TO tenant_audit_anchors{to}",
+            bed.config.schema
+        )
+    };
+    let healed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let sink = Sink {
+        holds: BTreeMap::from([("acme".to_owned(), bed.lost("acme", 2, "beta"))]),
+        healed: Arc::clone(&healed),
+        refuses: Some("acme".into()),
+        ..Sink::default()
+    };
+    let check = bed.check(sink, false, &[]).holding(true);
+    bed.admin.execute_batch(&away("", "_away")).unwrap();
+    let out = check.run(When::Takeover);
+    bed.admin.execute_batch(&away("_away", "")).unwrap();
+    assert!(unavailable(&out).contains("could not be read"), "{out:?}");
+    healed.store(false, Ordering::Relaxed);
+    assert_eq!(check.run(When::Takeover), Ok(None));
+    assert!(check.take_held().contains_key(&t("acme")));
+}
+
+/// An answer of the sink starts the count of silent runs again, also in a run that could not
+/// read the chain in the database beside it.
+#[test]
+fn an_answer_beside_an_unread_chain_starts_the_count_of_silent_runs_again() {
+    let test = "an_answer_beside_an_unread_chain_starts_the_count_of_silent_runs_again";
+    let Some(mut bed) = Bed::new(test) else {
+        return;
+    };
+    bed.key("acme");
+    let own = bed.write("acme", 2);
+    let away = |from: &str, to: &str| {
+        format!(
+            "ALTER TABLE {0}.tenant_audit_anchors{from} RENAME TO tenant_audit_anchors{to}",
+            bed.config.schema
+        )
+    };
+    let healed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sink = Sink {
+        holds: BTreeMap::from([("acme".to_owned(), own)]),
+        healed: Arc::clone(&healed),
+        refuses: Some("acme".into()),
+        ..Sink::default()
+    };
+    let check = bed.check(sink, false, &[]).holding(true);
+    let to_hold = Arc::new(Mutex::new(BTreeMap::new()));
+    let hold = Arc::clone(&to_hold);
+    check.hold_at_reconnect(Box::new(move |held| hold.lock().unwrap().extend(held)));
+    check.await_answer(&t("acme"), &uncapped(&issuer()), "it did not verify".into());
+    let silent = |runs: u32| {
+        for run in 0..runs {
+            let out = check.run(When::Reconnect);
+            assert!(
+                unavailable(&out).contains("tenant `acme`"),
+                "{run}: {out:?}"
+            );
+        }
+    };
+    silent(SILENT_RUNS);
+    healed.store(true, Ordering::Relaxed);
+    bed.admin.execute_batch(&away("", "_away")).unwrap();
+    let out = check.run(When::Reconnect);
+    bed.admin.execute_batch(&away("_away", "")).unwrap();
+    assert!(unavailable(&out).contains("could not be read"), "{out:?}");
+    healed.store(false, Ordering::Relaxed);
+    silent(SILENT_RUNS);
+    assert!(to_hold.lock().unwrap().is_empty());
+    silent(1);
+    assert!(to_hold.lock().unwrap().contains_key(&t("acme")));
+}
+
+/// The keys of a tenant were judged since the last run only when its chain passed under those
+/// very keys, in that run or after it began, and nothing asked for an answer of the sink since.
+#[test]
+fn a_judgement_stands_for_its_own_keys_and_until_the_next_run() {
+    let Some(mut bed) = Bed::new("a_judgement_stands_for_its_own_keys_and_until_the_next_run")
+    else {
+        return;
+    };
+    bed.key("acme");
+    let own = bed.write("acme", 2);
+    let sink = Sink {
+        holds: BTreeMap::from([("acme".to_owned(), own)]),
+        ..Sink::default()
+    };
+    let check = bed.check(sink, false, &[]).holding(true);
+    let acme = t("acme");
+    let (keys, other) = (uncapped(&bed.keys["acme"]), uncapped(&issuer()));
+    let stands = |keys: &CheckpointKeys| check.judged_since_the_last_run(&acme, keys);
+
+    assert!(!stands(&keys), "nothing was judged");
+    assert_eq!(check.run(When::Takeover), Ok(None));
+    assert!(stands(&keys) && !stands(&other));
+    assert_eq!(check.run(When::Reconnect), Ok(None));
+    assert!(stands(&keys), "the next run judged it too");
+
+    // A run that found no key on the chain passes it, and judges nothing.
+    bed.audit.chain_set_signer(&acme, None).unwrap();
+    bed.audit
+        .chain_apply_trust(&acme, attenuo_audit::CheckpointTrust::default())
+        .unwrap();
+    assert_eq!(check.run(When::Reconnect), Ok(None));
+    assert!(!stands(&keys));
+    assert_eq!(check.judge_tenant(&acme, &keys), Ok(()));
+    assert!(stands(&keys) && !stands(&other));
+
+    check.await_answer(&acme, &keys, "a hold until its chain is judged".into());
+    assert!(!stands(&keys));
+    assert_eq!(check.judge_tenant(&acme, &keys), Ok(()));
+    assert!(stands(&keys));
+}
+
+/// A chain that loses its key while a run waits for the sink, as when its tenant is turned off,
+/// is judged under the keys the run took: its own checkpoint row is still the one the sink
+/// holds, and the run finds no rollback. Before it gets keys, a chain that has none is judged
+/// under those it is about to get.
+#[test]
+fn a_chain_closed_while_the_sink_is_asked_is_no_rollback() {
+    let Some(mut bed) = Bed::new("a_chain_closed_while_the_sink_is_asked_is_no_rollback") else {
+        return;
+    };
+    bed.key("acme");
+    let own = bed.write("acme", 2);
+    let audit = Arc::clone(&bed.audit);
+    let sink = Sink {
+        holds: BTreeMap::from([("acme".to_owned(), own)]),
+        on_read: Some(Box::new(move |asked: &str| {
+            if asked == "acme" {
+                close(&audit, "acme");
+            }
+            None
+        })),
+        ..Sink::default()
+    };
+    let check = bed.check(sink, true, &[]).holding(true);
+    let keys = uncapped(&bed.keys["acme"]);
+    for when in [When::Reconnect, When::Takeover] {
+        bed.audit
+            .chain_set_signer(&t("acme"), Some(bed.keys["acme"].detached_signer()))
+            .unwrap();
+        assert_eq!(check.run(when), Ok(None), "{when:?}");
+        assert!(check.trust_for(&t("acme")).uncapped_keys().is_empty());
+        assert!(check.judged_since_the_last_run(&t("acme"), &keys));
+        assert!(check.take_held().is_empty());
+    }
+    assert_eq!(check.judge_tenant(&t("acme"), &keys), Ok(()));
+}
+
+/// A hold that waits for an answer of the sink is not ended by an answer that the sink was
+/// asked for before the hold: the operator had the tenant held while the check ran.
+#[test]
+fn an_answer_asked_for_before_a_hold_does_not_end_it() {
+    let Some(mut bed) = Bed::new("an_answer_asked_for_before_a_hold_does_not_end_it") else {
+        return;
+    };
+    bed.key("acme");
+    let own = bed.write("acme", 2);
+    let healed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let during = Arc::new(Mutex::new(None::<Arc<FullCheck>>));
+    let (hold, keys) = (Arc::clone(&during), uncapped(&bed.keys["acme"]));
+    let of_hold = keys.clone();
+    let sink = Sink {
+        holds: BTreeMap::from([("acme".to_owned(), own)]),
+        on_read: Some(Box::new(move |asked: &str| {
+            let check = (asked == "acme").then(|| hold.lock().unwrap().take());
+            if let Some(Some(check)) = check {
+                check.await_answer(&t("acme"), &of_hold, "an operator had it held".into());
+            }
+            None
+        })),
+        healed: Arc::clone(&healed),
+        refuses: Some("acme".into()),
+        ..Sink::default()
+    };
+    let check = Arc::new(bed.check(sink, false, &[]).holding(true));
+    for run in [false, true] {
+        healed.store(true, Ordering::Relaxed);
+        *during.lock().unwrap() = Some(Arc::clone(&check));
+        if run {
+            assert_eq!(check.run(When::Takeover), Ok(None));
+        } else {
+            assert_eq!(check.judge_tenant(&t("acme"), &keys), Ok(()));
+        }
+        assert!(during.lock().unwrap().is_none(), "run {run}");
+        // Nor does it stand for the keys.
+        assert!(!check.judged_since_the_last_run(&t("acme"), &keys));
+        healed.store(false, Ordering::Relaxed);
+        assert!(check.judge_tenant(&t("acme"), &keys).is_err(), "run {run}");
+    }
+    // An answer asked for since ends it.
+    healed.store(true, Ordering::Relaxed);
+    assert_eq!(check.judge_tenant(&t("acme"), &keys), Ok(()));
+    healed.store(false, Ordering::Relaxed);
+    assert_eq!(check.judge_tenant(&t("acme"), &keys), Ok(()));
+}
+
+/// A chain whose keys change and that is pruned through the sink's checkpoint while a run waits
+/// for the sink is no rollback: the anchor counts under the keys the chain has now. A chain the
+/// database lost stays one whatever its keys are by then: when the sink has a later checkpoint
+/// of the new history by now, when it is silent, and when the chain has no key any more. The
+/// sink is asked once.
+#[test]
+fn a_rollback_found_while_the_keys_change_is_looked_at_once_more_in_the_rows_only() {
+    let test = "a_rollback_found_while_the_keys_change_is_looked_at_once_more_in_the_rows_only";
+    let Some(mut bed) = Bed::new(test) else {
+        return;
+    };
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Meanwhile {
+        Pruned,
+        WrittenOn,
+        Silent,
+        Closed,
+    }
+    for (name, then) in [
+        ("acme", Meanwhile::Pruned),
+        ("beta", Meanwhile::WrittenOn),
+        ("gamma", Meanwhile::Silent),
+        ("delta", Meanwhile::Closed),
+    ] {
+        bed.key(name);
+        let own = bed.write(name, 4);
+        let shown = if then == Meanwhile::Pruned {
+            own
+        } else {
+            bed.lost(name, 5, name)
+        };
+        let (audit, next) = (Arc::clone(&bed.audit), issuer());
+        let through = shown.checkpoint.seq;
+        let first = Mutex::new(Some(shown));
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        let sink = Sink {
+            on_read: Some(Box::new(move |read: &str| {
+                if read != name {
+                    return None;
+                }
+                count.fetch_add(1, Ordering::Relaxed);
+                let Some(shown) = first.lock().unwrap().take() else {
+                    return (then == Meanwhile::WrittenOn).then(|| newest(&audit, name));
+                };
+                let tenant = t(name);
+                audit
+                    .chain_set_signer(&tenant, Some(next.detached_signer()))
+                    .unwrap();
+                // Past the checkpoint the sink shows.
+                write(&audit, name, 2);
+                match then {
+                    Meanwhile::Pruned => prune(&audit, name, through),
+                    Meanwhile::Closed => close(&audit, name),
+                    Meanwhile::WrittenOn | Meanwhile::Silent => {}
+                }
+                Some(shown)
+            })),
+            ..Sink::default()
+        };
+        let check = bed.check(sink, false, &[]).holding(true);
+        let out = check.run(When::Reconnect);
+        assert_eq!(asked.load(Ordering::Relaxed), 1, "{then:?}");
+        if then == Meanwhile::Pruned {
+            assert_eq!(out, Ok(None), "{then:?}");
+        } else {
+            let why = rollback(&out);
+            assert!(why.contains(&format!("tenant `{name}`")), "{then:?}: {why}");
+        }
+        // The next case judges its own chain only.
+        close(&bed.audit, name);
+    }
+}
+
+/// A rollback stands when the rows cannot be read once more under the chain's new keys, and
+/// when the chain has the keys it was judged under.
+#[test]
+fn a_rollback_stands_when_the_rows_cannot_be_read_again() {
+    let Some(mut bed) = Bed::new("a_rollback_stands_when_the_rows_cannot_be_read_again") else {
+        return;
+    };
+    bed.key("acme");
+    let own = bed.write("acme", 4);
+    let through = own.checkpoint.seq;
+    let sink = Sink {
+        holds: BTreeMap::from([("acme".to_owned(), own)]),
+        ..Sink::default()
+    };
+    let check = bed.check(sink, false, &[]).holding(true);
+    let due = check.due(t("acme"), true);
+    let mut time = SinkTime::new(SINK_TIME);
+    let mut seen = check.read(std::slice::from_ref(&due), &mut time).unwrap();
+    let seen = &mut seen[0];
+    assert!(!check.passes_under_new_keys(&due, seen));
+    bed.key("acme");
+    bed.write("acme", 2);
+    prune(&bed.audit, "acme", through);
+    let away = |from: &str, to: &str| {
+        format!(
+            "ALTER TABLE {0}.checkpoint_deliveries{from} RENAME TO checkpoint_deliveries{to}",
+            bed.config.schema
+        )
+    };
+    bed.admin.execute_batch(&away("", "_away")).unwrap();
+    let passes = check.passes_under_new_keys(&due, seen);
+    bed.admin.execute_batch(&away("_away", "")).unwrap();
+    assert!(!passes);
+    // No key changes these.
+    let first = seen.view.clone();
+    for of in ["a delivery above the head", "a head below", "another row"] {
+        let mut view = first.clone().unwrap().unwrap();
+        match of {
+            "a delivery above the head" => view.delivered_seq = Some(99),
+            "a head below" => view.head_seq = through - 1,
+            _ => view.entry_at_reference = Some("ab".repeat(32)),
+        }
+        seen.view = Some(Ok(view));
+        assert!(!check.passes_under_new_keys(&due, seen), "{of}");
+    }
+    seen.view = first.clone();
+    assert!(check.passes_under_new_keys(&due, seen));
+    // With no key any more, no anchor counts for the rows that are gone.
+    close(&bed.audit, "acme");
+    seen.view = first;
+    assert!(!check.passes_under_new_keys(&due, seen));
+}
+
+/// The chain of `name` with no key, as after its tenant is turned off.
+fn close(audit: &PostgresAudit, name: &str) {
+    audit.chain_set_signer(&t(name), None).unwrap();
+    audit
+        .chain_apply_trust(&t(name), attenuo_audit::CheckpointTrust::default())
+        .unwrap();
+}
+
+/// Prune the chain of `name` through `through`, all of its rows removed.
+fn prune(audit: &PostgresAudit, name: &str, through: u64) {
+    let retention = audit.chain_retention(&t(name)).unwrap();
+    retention
+        .prune_through_expecting(
+            through,
+            None,
+            &attenuo_audit::PruneExpect::default(),
+            &attenuo_audit::PruneLimits {
+                min_age: time::Duration::ZERO,
+                sink: None,
+                now: time::OffsetDateTime::now_utc(),
+            },
+            &prune_record,
+        )
+        .unwrap();
+    while !retention.prune_step(100).unwrap().done {}
 }

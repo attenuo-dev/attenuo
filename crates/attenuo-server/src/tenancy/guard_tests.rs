@@ -19,6 +19,7 @@ use crate::config::{Config, TenancySection};
 use crate::error::ApiError;
 use crate::operators::AdminIdentity;
 use crate::state::AppState;
+use crate::tenancy::admin_scope_tests::platform_records_of;
 use crate::tenant::{TenantCtx, TenantState};
 
 const PUBLIC: &str = "https://attenuo.example";
@@ -509,8 +510,17 @@ async fn a_guard_that_does_not_fit_a_tenant_stops_only_that_tenant() {
     assert!(allows(&decide(&app, "default", &token, "push").await));
 }
 
+/// A policy file with a policy that is nested deeper than the bound.
+fn too_deep() -> String {
+    format!(
+        "forbid (principal, action, resource) when {{ {}true{} }};\n",
+        "(".repeat(900),
+        ")".repeat(900)
+    )
+}
+
 /// A guard reload refuses a `permit`, an `@obligation`, a template, a file above
-/// `max_policy_bytes`, a file that does not parse and a guard that does not validate against
+/// `max_policy_bytes`, a policy nested too deeply, a file that does not parse and a guard that does not validate against
 /// the default tenant's schema: each answers its code, is recorded as a `deny` in the default
 /// chain, and leaves the guard in force (the same allocation) and every decision as it was. A
 /// guard that loads is recorded with its digest and ids.
@@ -524,7 +534,8 @@ async fn a_guard_reload_refuses_what_the_guard_may_not_hold() {
     let alpha = tenant(&state, "alpha").await;
 
     let padded = format!("{}{GUARD}", "// padding\n".repeat(400));
-    let cases: [(&str, String, &str); 6] = [
+    let cases: [(&str, String, &str); 7] = [
+        ("nested too deeply", too_deep(), "guard_invalid"),
         (
             "permit",
             format!("{GUARD}@id(\"allow-all\")\npermit (principal, action, resource);\n"),
@@ -565,7 +576,7 @@ async fn a_guard_reload_refuses_what_the_guard_may_not_hold() {
             &default.pipeline.policy_snapshot(),
             &before.guard
         ));
-        let denied = records_of(&default, crate::tenancy::guard::RELOAD_TOOL);
+        let denied = platform_records_of(&state, crate::tenancy::guard::RELOAD_TOOL);
         let last = denied.last().unwrap();
         assert_eq!(last.decision, attenuo_core::Decision::Deny, "{what}");
         assert_eq!(last.reason, code, "{what}");
@@ -589,7 +600,7 @@ async fn a_guard_reload_refuses_what_the_guard_may_not_hold() {
     let answer = reload_guard(&state).await.unwrap();
     assert_eq!(answer["sha256"], sha256_hex(text), "{answer}");
     assert_eq!(answer["policy_ids"], json!(["platform:no-read"]));
-    let allowed = records_of(&default, crate::tenancy::guard::RELOAD_TOOL);
+    let allowed = platform_records_of(&state, crate::tenancy::guard::RELOAD_TOOL);
     let last = allowed.last().unwrap();
     assert_eq!(last.decision, attenuo_core::Decision::Allow);
     assert_eq!(answer["audit_id"], json!(last.id));
@@ -785,7 +796,7 @@ async fn a_tenants_policy_reload_changes_no_other_tenant() {
 }
 
 /// A tenant's policy reload that is refused keeps the engine in force, and its state: a file
-/// that does not parse, a set that names a `platform:` id (in any case, as a template too),
+/// that does not parse, a policy nested too deeply, a set that names a `platform:` id (in any case, as a template too),
 /// a file above the tenant's `max_policy_bytes`, and a change of another file of the tenant.
 /// Each is recorded as a `deny` in the tenant's chain. The default and unknown names are
 /// `tenant_unknown`.
@@ -800,8 +811,9 @@ async fn a_refused_tenant_policy_reload_keeps_the_engine_in_force() {
         .clone()
         .unwrap();
     let good = policy("alpha");
-    let cases: [(&str, String, &str); 5] = [
+    let cases: [(&str, String, &str); 6] = [
         ("not cedar", "permit (".to_owned(), "policy_invalid"),
+        ("nested too deeply", too_deep(), "policy_invalid"),
         (
             "a guard id",
             format!("{good}@id(\"platform:no-push\")\npermit (principal, action, resource);\n"),
@@ -878,8 +890,8 @@ async fn a_refused_tenant_policy_reload_keeps_the_engine_in_force() {
 }
 
 /// The default tenant's policy reload with tenancy on is bounded too: a file above
-/// `max_policy_bytes` is refused before it is parsed, and a `platform:` id is refused; the
-/// engine in force stays.
+/// `max_policy_bytes` is refused before it is parsed, and so are a policy nested too deeply and
+/// a `platform:` id; the engine in force stays.
 #[tokio::test]
 async fn the_default_tenants_policy_reload_is_bounded_with_tenancy_on() {
     let f = Fixture::new(Some(GUARD)).with_max_policy_bytes(2048);
@@ -892,6 +904,7 @@ async fn the_default_tenants_policy_reload_is_bounded_with_tenancy_on() {
             format!("{}{good}", "// padding\n".repeat(300)),
             "policy_too_large",
         ),
+        (too_deep(), "policy_invalid"),
         (
             format!("{good}@id(\"PLATFORM:x\")\nforbid (principal, action, resource);\n"),
             "policy_invalid",
@@ -1203,7 +1216,7 @@ async fn an_empty_guard_is_refused_unless_asked_for() {
         );
         assert!(err.detail.contains("allow_empty"), "{}", err.detail);
         assert!(Arc::ptr_eq(&state.tenants().guard_in_force(), &before));
-        let last = records_of(&default, crate::tenancy::guard::RELOAD_TOOL)
+        let last = platform_records_of(&state, crate::tenancy::guard::RELOAD_TOOL)
             .pop()
             .unwrap();
         assert_eq!(last.decision, attenuo_core::Decision::Deny);
@@ -1577,7 +1590,7 @@ fn a_start_with_tenancy_installs_the_platform_policy() {
     // only when, `Tenancy::from_config` says it is on, and then installs it.
     let start = body_of(code, "    fn start(");
     for step in [
-        "let at_start = match crate::tenancy::Tenancy::from_config(config)? {\n            \
+        "let at_start = match tenancy.tenancy_of(config)? {\n            \
          Some(tenancy) => Some(TenancyAtStart::prepare(",
         "match at_start {\n            \
          Some(at_start) => state.install_tenancy(at_start),\n            \
@@ -1606,10 +1619,15 @@ fn a_start_with_tenancy_installs_the_platform_policy() {
     ] {
         assert!(install.contains(step), "install_tenancy: {step}");
     }
-    // The test constructor goes through the same functions.
-    let tests = body_of(code, "    pub(crate) fn with_tenancy_for_tests(");
-    assert!(tests.contains("TenancyAtStart::prepare("));
-    assert!(tests.contains("self.install_tenancy(at_start)"));
+    // What the start reads is the config's `[tenancy]`; only a test's own resolver is added.
+    let of = body_of(code, "    fn tenancy_of(");
+    assert!(of.contains("crate::tenancy::Tenancy::from_config(config)?"));
+    not_test_only(code, "    fn tenancy_of(");
+    // The tests' constructor is that start, on a store it marked first.
+    let tests = body_of(code, "    pub(crate) fn on_enabled_store_for_tests(");
+    let tests: String = tests.split_whitespace().collect();
+    assert!(tests
+        .ends_with("Self::start(&config,clock,storage,TenancyStart::Accepted(resolver),true,)"));
     // And the guard's load at start is not test-only either.
     let guard = include_str!("guard.rs");
     let at = guard.find("pub(crate) fn load_at_start(").unwrap();
@@ -1617,8 +1635,9 @@ fn a_start_with_tenancy_installs_the_platform_policy() {
     assert!(!attrs.contains("cfg"), "{attrs}");
 }
 
-/// Only the tests' own constructors build a state without the store's tenancy rules, or accept
-/// `[tenancy] enabled = true`: every other start is the shipped one.
+/// Only the tests' own constructors accept `[tenancy] enabled = true`, and only the start that
+/// tests hold a server without tenancy against runs without the store's tenancy rules (it is in
+/// no build but the library's own tests): every other start is the shipped one.
 #[test]
 fn only_the_tests_constructors_start_without_the_store_rules() {
     let src = include_str!("../state.rs");
@@ -1642,22 +1661,25 @@ fn only_the_tests_constructors_start_without_the_store_rules() {
         }
     }
     let expected = [
-        ("Accepted", vec!["from_config_accepting_tenancy_for_tests"]),
+        (
+            "Accepted",
+            vec![
+                "from_config_accepting_tenancy_for_tests",
+                "on_enabled_store_for_tests",
+            ],
+        ),
         (
             "Shipped",
             vec![
-                "from_config_on_postgres_with_chain_keys",
+                "from_config_accepting_scim_for_tests",
+                "from_config_on_postgres_accepting_scim_for_tests",
                 "from_config_with",
                 "from_config_with_clock",
             ],
         ),
         (
             "WithoutStoreRules",
-            vec![
-                "from_config_on_postgres_with_chain_keys",
-                "from_config_without_store_rules_for_tests",
-                "without_store_rules_for_tests",
-            ],
+            vec!["from_config_without_store_rules_for_tests"],
         ),
     ]
     .map(|(kind, fns)| (kind, fns.into_iter().collect()));

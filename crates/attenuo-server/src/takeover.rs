@@ -171,7 +171,9 @@ fn install_reconnect_hold(state: &Arc<AppState>) {
 /// takeover and at a reconnect alike: a node that started while the store was pending holds
 /// no platform key, and another node may have made it since. The key is held to the rules of
 /// a start (`crate::tenancy::platform::load_missing_key`); the check still judges the chain
-/// under it, and fails when it cannot be installed.
+/// under it, and fails when it cannot be installed. And have it read the keys again, and
+/// install nothing, when those the node holds do not verify the sink's newest checkpoint of
+/// that chain (`FullCheck::read_platform_key_again_with`): the leader rotated the key since.
 fn install_platform_key_load(state: &Arc<AppState>) {
     #[cfg(feature = "postgres")]
     {
@@ -190,6 +192,13 @@ fn install_platform_key_load(state: &Arc<AppState>) {
                 return Err("the server is stopping".to_owned());
             };
             crate::tenancy::platform::load_missing_key(&state)
+        }));
+        let weak = Arc::downgrade(state);
+        check.read_platform_key_again_with(Box::new(move |when| {
+            let Some(state) = weak.upgrade() else {
+                return Err("the server is stopping".to_owned());
+            };
+            crate::tenancy::platform::read_keys_again(&state, when)
         }));
     }
     #[cfg(not(feature = "postgres"))]
@@ -304,6 +313,9 @@ struct InForce {
     /// The console's role mappings (`[[admin_ui.oidc.roles]]`, which the operators reload
     /// swaps), with console sign-in on.
     console_roles: Option<Arc<Vec<crate::config::ConsoleRoleMapping>>>,
+    /// The provider's tokens (`[[admin_ui.scim.tokens]]`, which the operators reload swaps),
+    /// with `[admin_ui.scim]` on.
+    scim_tokens: Option<Arc<crate::console_scim::ScimTokens>>,
 }
 
 impl InForce {
@@ -324,6 +336,7 @@ impl InForce {
             keyring: state.tenants().keyring(),
             guard: state.tenants().guard_in_force(),
             console_roles: state.console_oidc().map(|o| o.roles()),
+            scim_tokens: state.console_scim().map(|s| s.tokens()),
         }
     }
 
@@ -388,6 +401,9 @@ impl InForce {
             state.tenants().replace_guard(c, self.guard);
             if let (Some(oidc), Some(roles)) = (state.console_oidc(), self.console_roles) {
                 oidc.set_roles(roles.as_ref().clone());
+            }
+            if let (Some(scim), Some(tokens)) = (state.console_scim(), self.scim_tokens) {
+                scim.swap(tokens, c);
             }
             replaced = Some(
                 state

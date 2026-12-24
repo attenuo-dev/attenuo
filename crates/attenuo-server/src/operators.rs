@@ -1083,7 +1083,7 @@ impl SharedAdminCredentials {
 }
 
 /// Constant-time equality of two digests.
-fn ct_eq32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+pub(crate) fn ct_eq32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 

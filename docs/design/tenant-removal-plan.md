@@ -11,7 +11,7 @@ The plan follows the owner's answers. All names marked *(proposed)* are new.
 
 | Part | Needs 13c-8 (tenancy accepted) | Needs byok-plan PR 12 (shred) |
 |---|---|---|
-| PR 1 to PR 5 | No. Built and tested through the same test seams as the rest of tenancy (`AppState::with_tenancy_for_tests`), and not reachable by a config | No |
+| PR 1 to PR 5 | No. Built and tested through the same test seams as the rest of tenancy (`AppState::on_enabled_store_for_tests`), and not reachable by a config | No |
 | PR 6, the routes and the command | It can merge before, but it answers `not_available` until 13c-8 | No |
 | PR 7, removal with encryption on | Yes | Yes, and PR 11 (one key per tenant) |
 | PR 8, the guide | Yes | Only for its encryption part |

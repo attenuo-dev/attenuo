@@ -383,7 +383,8 @@ fn decide(
         if let Some(d) = deciding.as_mut() {
             d.undone();
         }
-        if e.may_be_in_log() {
+        // A key that cannot be used has its own answer, as at the decision itself.
+        if e.may_be_in_log() || e.is_key_unusable() {
             return Err(e.into());
         }
         return Err(ApiError::internal(format!(
@@ -777,6 +778,9 @@ pub async fn admin_list(
 }
 
 #[cfg(test)]
+pub(crate) use tests::on_decided;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use attenuo_core::{AgentId, CapabilitySet, DelegationChain, Hop, OriginatingUser};
@@ -946,6 +950,12 @@ mod tests {
     type Hook = Box<dyn FnOnce() + Send>;
 
     static AFTER_DECIDE: std::sync::Mutex<Vec<(String, Hook)>> = std::sync::Mutex::new(Vec::new());
+
+    /// Run `f` once, between the next decision of the approval `id` and its record.
+    pub(crate) fn on_decided(id: &str, f: impl FnOnce() + Send + 'static) {
+        let hook: Hook = Box::new(f);
+        AFTER_DECIDE.lock().unwrap().push((id.to_owned(), hook));
+    }
 
     pub(super) fn after_decide(id: &str) {
         let hook = {

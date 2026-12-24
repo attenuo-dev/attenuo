@@ -26,7 +26,10 @@ use time::OffsetDateTime;
 
 use super::extract::{param, Body, Path, Query};
 use super::page;
-use super::{audit_admin, bearer_of, record_revocation, Slack, REASON_ADMIN_ACTION};
+use super::{
+    audit_admin, bearer_of, record_revocation, Slack, REASON_ADMIN_ACTION,
+    REASON_ADMIN_ACTION_UNFINISHED,
+};
 use crate::error::{revocation_failed, ApiError};
 use crate::metrics::{AdminAuthFailure, RefundSource};
 use crate::notify::LeaseRevocation;
@@ -483,7 +486,6 @@ pub async fn revoke_lease(
                 revoked,
                 &shown,
                 &|pending, record| pending.revoke_recorded(&lease, &reason, now, &|n| record(&n)),
-                |first, _| first,
                 &|| tenant.stores.leases.revoke(&lease, &reason, now),
                 now,
             )?;
@@ -724,17 +726,16 @@ fn selector_response(
 /// `user`, `chain_id` and `session`, or gives an empty one, and 500 `server_error` when the lease
 /// store fails (nothing is revoked then). Where the users of leases are sealed (ADR-0040), a
 /// revocation by `user` that needs a key it cannot have is a 503 `encryption_key_unavailable`,
-/// or a 500 for a key that was withdrawn or is refused. When that is found first, nothing is
-/// revoked ([`REVOKED_NOTHING_DETAIL`](crate::error::REVOKED_NOTHING_DETAIL)). When it is found
+/// a 410 `encryption_key_withdrawn` for one that was withdrawn, or a 500 for one that is refused
+/// for what it is. When that is found first, nothing is revoked
+/// ([`REVOKED_NOTHING_DETAIL`](crate::error::REVOKED_NOTHING_DETAIL)). When it is found
 /// at the read of the keys that follows a revocation, what was revoked stays revoked
 /// ([`REVOKED_IN_PART_DETAIL`](crate::error::REVOKED_IN_PART_DETAIL)), and the answer names no
-/// lease. They are named:
-///
-/// - on SQLite, in the server's log (the `error` line "a revocation by user did not finish"):
-///   there is no audit record;
-/// - on Postgres, in the audit record that each try committed with its revocation: in the chain
-///   for the first try, pending until the log takes it for the second. Only the last try, made
-///   when no record can be written, has none: its leases are in that line of the server's log.
+/// lease. The audit record of the revocation names them, and the server's log (the `error` line
+/// "a revocation by user did not finish"). On Postgres each try commits its record with its
+/// revocation; on SQLite, and for a last try made when no such record could be written, a record
+/// with the reason `admin_action_unfinished` follows. The leases are counted and are in a
+/// `lease.revoked` notice either way.
 ///
 /// Matching nothing and a failed audit append are not errors.
 pub async fn revoke_by_selector(
@@ -758,17 +759,6 @@ pub async fn revoke_by_selector(
         .blocking(&state, move |state, tenant| {
             resolve_shown(tenant, &selector, &mut shown)?;
             let failed = |e| revocation_failed(&selector, e);
-            if q.preview {
-                let leases = &tenant.stores.leases;
-                let out = leases.preview_selected(&selector).map_err(failed)?;
-                return Ok(selector_response(shown, &out, None, None, false));
-            }
-            // The revocation and its record commit together (one transaction on Postgres).
-            // It stands even if it cannot be recorded (see `revoke_lease`).
-            let unit = tenant.stores.recorded.begin_change();
-            let out = unit
-                .revoke_selected(&selector, &reason, now)
-                .map_err(failed)?;
             let describe = |out: &SelectorRevocation| {
                 let revoked = out.revoked.len() as u64;
                 let audited: Vec<LeaseId> = out
@@ -787,6 +777,25 @@ pub async fn revoke_by_selector(
                 });
                 (audited, arguments, revoked)
             };
+            let failed_revoking = |e: AuditError| {
+                record_in_part(state, tenant, &who, &e, &describe, &shown, &reason, now);
+                failed(e)
+            };
+            if q.preview {
+                let leases = &tenant.stores.leases;
+                let out = leases.preview_selected(&selector).map_err(failed)?;
+                return Ok(selector_response(shown, &out, None, None, false));
+            }
+            // The revocation and its record commit together (one transaction on Postgres).
+            // It stands even if it cannot be recorded (see `revoke_lease`).
+            let unit = tenant.stores.recorded.begin_change();
+            let out = match unit.revoke_selected(&selector, &reason, now) {
+                Ok(out) => out,
+                Err(e) => {
+                    drop(unit);
+                    return Err(failed_revoking(e));
+                }
+            };
             let (out, audit_id, audit_pending) = record_revocation(
                 state,
                 tenant.stores.recorded.as_pending(),
@@ -797,7 +806,6 @@ pub async fn revoke_by_selector(
                 &|pending, record| {
                     pending.revoke_selected_recorded(&selector, &reason, now, record)
                 },
-                attenuo_audit::SelectorRevocation::joined,
                 &|| {
                     tenant
                         .stores
@@ -806,7 +814,7 @@ pub async fn revoke_by_selector(
                 },
                 now,
             )
-            .map_err(failed)?;
+            .map_err(failed_revoking)?;
             let revoked = out.revoked.len() as u64;
             state.metrics.leases_revoked(revoked);
             tracing::warn!(
@@ -836,6 +844,66 @@ pub async fn revoke_by_selector(
             ))
         })
         .await
+}
+
+/// The leases, arguments and count of a revocation by selector, for its record.
+type Describe<'a> = &'a dyn Fn(&SelectorRevocation) -> (Vec<LeaseId>, Value, u64);
+
+/// What a revocation by selector leaves to do when it fails with `e` after it revoked leases
+/// ([`AuditError::RevokedInPart`]): every lease it revoked is counted and is in one
+/// `lease.revoked` notice, since the same call made again finds them revoked. Those with no
+/// record get one, with the reason [`REASON_ADMIN_ACTION_UNFINISHED`] and `"finished": false`
+/// among its arguments; while the keys of the audit log cannot be used it holds its header only,
+/// which is that of any revocation. Nothing is done for any other error.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_in_part(
+    state: &AppState,
+    tenant: &TenantState,
+    who: &AdminIdentity,
+    e: &AuditError,
+    describe: Describe<'_>,
+    shown: &Value,
+    reason: &str,
+    now: OffsetDateTime,
+) {
+    let AuditError::RevokedInPart {
+        recorded,
+        unrecorded,
+        ..
+    } = e
+    else {
+        return;
+    };
+    let all = [recorded.as_slice(), unrecorded].concat();
+    if all.is_empty() {
+        return;
+    }
+    let audit_id = (!unrecorded.is_empty())
+        .then(|| {
+            let (leases, mut arguments, _) = describe(&SelectorRevocation {
+                matched: unrecorded.clone(),
+                revoked: unrecorded.clone(),
+            });
+            arguments["finished"] = false.into();
+            super::audit_taken_action(
+                state,
+                &tenant.stores.audit,
+                who,
+                "admin.lease.revoke",
+                REASON_ADMIN_ACTION_UNFINISHED,
+                leases,
+                arguments,
+                now,
+                Slack::Use,
+            )
+        })
+        .flatten();
+    let revoked = all.len() as u64;
+    state.metrics.leases_revoked(revoked);
+    let selector = Some(shown.clone());
+    notify_revoked(
+        tenant, who, &all, &all, selector, revoked, reason, now, audit_id,
+    );
 }
 
 /// Body of `POST /admin/budgets/refund`.
@@ -2650,6 +2718,10 @@ pub(super) async fn audited_refusal_with(
 /// `unchanged`, or `restart_needed` when the file has no `[admin_ui.oidc]` (turning sign-in on
 /// or off takes a restart; the mappings in force stay). Absent without sign-in.
 ///
+/// With `[admin_ui.scim]` on, `[[admin_ui.scim.tokens]]` is read again in the same step, and
+/// `console_scim_tokens` in the answer and the record says the same of it. No entry may be the
+/// token of an operator, in either direction.
+///
 /// A reload may remove or demote the operator who sent it; that request still completes, and
 /// the next one is checked against the new set. Requests admitted before the swap complete as
 /// they were admitted. A reload that would leave no unexpired credential with role `admin`
@@ -2688,6 +2760,32 @@ pub(crate) enum TenantClash {
     Ignore,
 }
 
+/// What an operators reload changes, as far as it decides whether it only takes access away.
+#[derive(Debug, Clone, Copy)]
+struct OperatorsReload {
+    /// An operator was added, removed or changed.
+    operators_changed: bool,
+    /// No operator gets more than before ([`crate::operators::AdminCredentials::only_narrows`]).
+    operators_narrow: bool,
+    /// The console's role mappings changed.
+    roles_changed: bool,
+    /// The identity provider's tokens changed.
+    tokens_changed: bool,
+    /// No token of the provider is new or lives longer than before.
+    tokens_narrow: bool,
+}
+
+impl OperatorsReload {
+    /// Whether the reload changes something and only takes away. Other role mappings never
+    /// count as that; a provider's token that was removed, or ends earlier, does.
+    fn only_takes_away(self) -> bool {
+        (self.operators_changed || self.tokens_changed)
+            && self.operators_narrow
+            && self.tokens_narrow
+            && !self.roles_changed
+    }
+}
+
 /// [`reload_operators`], checking the tenants' operators or not (`clash`).
 pub(crate) async fn reload_operators_with(
     state: Arc<AppState>,
@@ -2715,38 +2813,49 @@ pub(crate) async fn reload_operators_with(
         .map_err(|e| ApiError::internal(e).with_code("config_unreadable"))?;
     let now = state.now();
     let current = state.admin_credentials.snapshot();
-    // With console sign-in on: the role mappings of the file, checked as at start.
-    let console_roles = match state.console_oidc() {
+    // With console sign-in on: the role mappings of the file and, with `[admin_ui.scim]` on,
+    // the provider's tokens, checked as at start.
+    let console = match state.console_oidc() {
         None => Ok(None),
-        Some(oidc) => crate::config::roles_from_toml(&text).map(|r| Some((oidc.clone(), r))),
+        Some(oidc) => crate::console_oidc::reload::ReadAgain::from_toml(oidc, &text)
+            .map(|read| Some((oidc.clone(), read))),
     };
-    let checked = console_roles.and_then(|roles| {
+    let checked = console.and_then(|console| {
         crate::operators::operators_from_toml(&text)
             .and_then(|ops| current.with_operators(&ops))
             .and_then(|new| {
                 // A token is never both a platform credential and a tenant's operator.
-                let taken = match clash {
-                    TenantClash::Refuse => crate::tenancy::tenant_operators_in(&state, &new),
-                    TenantClash::Ignore => Vec::new(),
-                };
-                if taken.is_empty() {
-                    Ok(new)
-                } else {
+                let apart = |creds: &crate::operators::AdminCredentials, what: &str| {
+                    let taken = match clash {
+                        TenantClash::Refuse => crate::tenancy::tenant_operators_in(&state, creds),
+                        TenantClash::Ignore => Vec::new(),
+                    };
+                    if taken.is_empty() {
+                        return Ok(());
+                    }
                     let names: Vec<String> = taken
                         .iter()
                         .map(|(t, op)| format!("tenant `{t}` operator `{op}`"))
                         .collect();
                     Err(anyhow::anyhow!(
-                        "the list gives a platform credential the token of a tenant's \
-                         operator ({}); a platform credential may not share a token with a \
-                         tenant's operator",
+                        "the list gives {what} the token of a tenant's operator ({}); {what} may \
+                         not share a token with a tenant's operator",
                         names.join(", ")
                     ))
+                };
+                apart(&new, "a platform credential")?;
+                // Nor is the identity provider's token an operator's of either kind.
+                if let Some((oidc, read)) = &console {
+                    read.check_apart(oidc, &new)?;
+                    if let Some(tokens) = read.tokens(oidc) {
+                        apart(&tokens.as_credentials()?, "the identity provider")?;
+                    }
                 }
+                Ok(new)
             })
-            .map(|new| (new, roles))
+            .map(|new| (new, console))
     });
-    let (new, console_roles) = match checked {
+    let (new, console) = match checked {
         Ok(new) => new,
         Err(e) => {
             let refusal = ApiError::new(
@@ -2766,25 +2875,26 @@ pub(crate) async fn reload_operators_with(
             .await);
         }
     };
-    // `(sign-in, the file's mappings when it has the section, whether they differ)`.
-    let console_roles = console_roles.map(|(oidc, roles)| {
-        let changed = roles.as_ref().is_some_and(|r| *oidc.roles() != *r);
-        (oidc, roles, changed)
-    });
-    let roles_note = console_roles
-        .as_ref()
-        .map(|(_, roles, changed)| match (roles, changed) {
-            (None, _) => "restart_needed",
-            (Some(_), true) => "changed",
-            (Some(_), false) => "unchanged",
-        });
-    if roles_note == Some("restart_needed") {
+    use crate::console_oidc::reload::Note;
+    let roles_note = console.as_ref().map(|(oidc, r)| r.roles_note(oidc));
+    let tokens_note = console.as_ref().and_then(|(oidc, r)| r.tokens_note(oidc));
+    if roles_note == Some(Note::RestartNeeded) {
         tracing::warn!(
             "operators reload: the config file has no [admin_ui.oidc] while console sign-in is \
              on; the role mappings in force stay, and turning sign-in off takes a restart"
         );
     }
-    let roles_changed = console_roles.as_ref().is_some_and(|(_, _, c)| *c);
+    if tokens_note == Some(Note::RestartNeeded) {
+        tracing::warn!(
+            "operators reload: the config file has no [admin_ui.scim] while it is on; the \
+             tokens in force stay, and turning it off takes a restart"
+        );
+    }
+    let roles_changed = roles_note == Some(Note::Changed);
+    let tokens_changed = tokens_note == Some(Note::Changed);
+    let tokens_narrow = console
+        .as_ref()
+        .is_none_or(|(oidc, read)| read.tokens_narrow(oidc));
     if !new.has_live_admin(now) {
         let refusal = ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -2811,27 +2921,32 @@ pub(crate) async fn reload_operators_with(
         "changed": changes.changed,
     });
     if let Some(note) = roles_note {
-        args["console_roles"] = json!(note);
+        args["console_roles"] = json!(note.as_str());
+    }
+    if let Some(note) = tokens_note {
+        args["console_scim_tokens"] = json!(note.as_str());
     }
     // A reload that only takes away (removes operators, lowers a role, brings an expiry
     // forward) is a defensive action, as a revocation is: it is applied, and its record uses
     // the checkpoint slack, so a leaked credential can be removed while the external signer
     // is down. Any other reload is applied only once its record is written (fail closed).
     // A reload that changes nothing is not one: it is not applied without its record.
-    // A change of the console's role mappings is not counted as one that only takes away.
-    let narrows = current.only_narrows(&new)
-        && !roles_changed
-        && !(changes.added.is_empty() && changes.removed.is_empty() && changes.changed.is_empty());
+    let narrows = OperatorsReload {
+        operators_changed: !(changes.added.is_empty()
+            && changes.removed.is_empty()
+            && changes.changed.is_empty()),
+        operators_narrow: current.only_narrows(&new),
+        roles_changed,
+        tokens_changed,
+        tokens_narrow,
+    }
+    .only_takes_away();
     let new = Arc::new(new);
     let digest = new.fingerprint();
-    // The console's role mappings are a set of the cluster's digests: the reload that puts
-    // new ones in force records their digest in force with its own (none for a file without
-    // the section: the mappings in force stay).
-    let roles_digest = console_roles.as_ref().and_then(|(oidc, roles, _)| {
-        roles
-            .as_ref()
-            .map(|r| crate::cluster_status::console_roles_digest(r, &oidc.digest_settings()))
-    });
+    // The console's role mappings and the provider's tokens are a set of the cluster's digests:
+    // the reload that puts new ones in force records their digest in force with its own (none
+    // for a file without the sections: those in force stay).
+    let console_digest = console.as_ref().and_then(|(oidc, r)| r.digest(oidc));
     // The record and the swap are one task on the blocking pool that owns the reload lock:
     // once started it runs to its end even when this handler is dropped (the client went
     // away), so a recorded reload is always applied. Under the lock the operators in force
@@ -2849,7 +2964,7 @@ pub(crate) async fn reload_operators_with(
                 "operators",
                 move |d| {
                     d.0.insert("operators".to_owned(), digest);
-                    if let Some(r) = roles_digest {
+                    if let Some(r) = console_digest {
                         d.0.insert(crate::cluster_status::CONSOLE_ROLES.to_owned(), r);
                     }
                 },
@@ -2875,8 +2990,15 @@ pub(crate) async fn reload_operators_with(
                 state
                     .admin_access
                     .retain(|c, subject| in_force_now.holds_platform_admin(c, subject));
-                if let Some((oidc, Some(roles), _)) = console_roles {
-                    oidc.set_roles(roles);
+                if let Some((oidc, read)) = console {
+                    let (roles, tokens) = read.into_parts();
+                    if let Some(roles) = roles {
+                        oidc.set_roles(roles);
+                    }
+                    if let (Some(tokens), Some(scim)) = (tokens, oidc.scim()) {
+                        tokens.warn_expired(now, "by the reload");
+                        scim.swap(tokens, c);
+                    }
                 }
             })?;
             if let Some(w) = in_force {
@@ -2898,7 +3020,10 @@ pub(crate) async fn reload_operators_with(
         "audit_id": audit_id,
     });
     if let Some(note) = roles_note {
-        answer["console_roles"] = json!(note);
+        answer["console_roles"] = json!(note.as_str());
+    }
+    if let Some(note) = tokens_note {
+        answer["console_scim_tokens"] = json!(note.as_str());
     }
     Ok(Json(answer))
 }
@@ -3156,6 +3281,13 @@ pub async fn reload_agents(
                 .to_string(),
         );
     }
+    if in_file.gcp_kms != in_force.gcp_kms {
+        warnings.push(
+            "the file's [issuer.gcp_kms] differs from the one in force: run a keys reload \
+             (POST /admin/keys/reload, attenuo admin key reload) to apply it"
+                .to_string(),
+        );
+    }
     for w in warnings.iter().chain(&restart_warnings) {
         tracing::warn!(warning = ?w, "agents reload");
     }
@@ -3300,11 +3432,52 @@ pub async fn audit_export_sinks(
 
 #[cfg(test)]
 mod tests {
-    use super::{constant_time_eq, run_user_windows};
+    use super::{constant_time_eq, run_user_windows, OperatorsReload};
     use attenuo_audit::{LeaseRegistry, MemoryLeaseStore, RunLimits};
     use attenuo_core::{LeaseId, WindowCharge, WindowKind, WindowMeasure};
     use serde_json::json;
     use time::macros::datetime;
+
+    /// An operators reload may use the checkpoint slack only when it changes something and gives
+    /// nobody more: a new token of the identity provider is more, one taken away is less.
+    #[test]
+    fn an_operators_reload_that_gives_anything_does_not_only_take_away() {
+        let less = OperatorsReload {
+            operators_changed: true,
+            operators_narrow: true,
+            roles_changed: false,
+            tokens_changed: false,
+            tokens_narrow: true,
+        };
+        assert!(less.only_takes_away());
+        let token_removed = OperatorsReload {
+            operators_changed: false,
+            tokens_changed: true,
+            ..less
+        };
+        assert!(token_removed.only_takes_away());
+        for not in [
+            OperatorsReload {
+                operators_changed: false,
+                ..less
+            },
+            OperatorsReload {
+                operators_narrow: false,
+                ..less
+            },
+            OperatorsReload {
+                roles_changed: true,
+                ..less
+            },
+            OperatorsReload {
+                tokens_changed: true,
+                tokens_narrow: false,
+                ..less
+            },
+        ] {
+            assert!(!not.only_takes_away(), "{not:?}");
+        }
+    }
 
     /// Tools by name, then hour before day; the cap cuts the list and says so; the window
     /// figures are the user's, read at the window holding `now`.

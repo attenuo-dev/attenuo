@@ -72,10 +72,10 @@ pub const DEFAULT_SPLUNK_SOURCETYPE: &str = "attenuo:audit";
 /// (`stream.unopened`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unopened {
-    /// The key service refused the key, or the key is disabled or destroyed. A wrapped key that
-    /// was damaged where it is stored, and so does not unwrap any more, is refused too.
+    /// The key service refuses the tenant's keys: they were withdrawn, disabled or destroyed.
     KeyWithdrawn,
-    /// The entry does not open under the keys of its chain.
+    /// The entry does not open under the keys of its chain, or the key service refuses its key
+    /// alone and gives the tenant's others back: the stored wrapped key may be damaged.
     NotOpened,
 }
 

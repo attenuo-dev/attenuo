@@ -704,10 +704,11 @@ async fn a_record_that_never_opens_goes_out_unopened() {
 
 async fn goes_out_unopened<S: AuditStore + 'static>(new: impl Fn() -> Bed<S>) {
     let (hook, rx) = Hook::new().await;
-    // A withdrawn key answers for the records after it under the same key; a record that does
-    // not open says nothing of the next.
+    // A refused key answers for the records after it under the same key; a record that does not
+    // open says nothing of the next.
     for (kind, why, unopened) in [
         (SealingFault::Withdrawn, "key_withdrawn", 4),
+        (SealingFault::KeyRefused, "not_opened", 4),
         (SealingFault::Refused, "not_opened", 2),
     ] {
         for (t, content, omit) in [
@@ -935,7 +936,8 @@ async fn a_refused_key_is_asked_for_once_for_all_its_records() {
             let has = |l: &&Value| l["stream"][member] == value;
             lines.iter().filter(has).count()
         };
-        assert_eq!(of("unopened", "key_withdrawn"), OLD);
+        // The process's own keys are given back, so nobody withdrew the tenant's.
+        assert_eq!(of("unopened", "not_opened"), OLD);
         assert_eq!(of("content", "sealed"), OLD);
         assert_eq!(of("content", "opened"), 4);
     }

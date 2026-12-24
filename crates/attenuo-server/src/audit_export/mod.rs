@@ -40,9 +40,9 @@
 //! slow holds up this sink and nothing else. A record is opened once for its batch, which is
 //! then sent again as it is. When a key cannot be had for now, the batch ends before that
 //! record; the next step stops there, and the sink backs off as for a failed delivery. It
-//! neither skips the record nor sends its envelope instead. When the key was withdrawn, or the
-//! record does not open, no later try may help: the line goes out with the envelope and says
-//! so (`stream.unopened`), so that one destroyed key does not hold the sink, and a prune with
+//! neither skips the record nor sends its envelope instead. When the key was withdrawn or is
+//! refused alone, or the record does not open, no later try may help: the line goes out with the
+//! envelope and says so (`stream.unopened`), so that one destroyed key does not hold the sink, and a prune with
 //! it, for ever. With `omit_arguments` and `content = "opened"` the sink promises to send the
 //! omitted members in no form, so that line has only the clear header of the envelope. A refused
 //! key is not asked for again for a minute (`refused_keys.rs`).
@@ -1354,8 +1354,8 @@ fn open(
     refused: &mut RefusedKeys,
     entry: &AuditEntry,
 ) -> Result<Result<DecisionRecord, Unopened>, Wait> {
-    if refused.holds(entry, Instant::now()) {
-        return Ok(Err(Unopened::KeyWithdrawn));
+    if let Some(why) = refused.holds(entry, Instant::now()).and_then(for_good) {
+        return Ok(Err(why));
     }
     // Asked first: a log that gets its keys between the two answers for them, not for their
     // absence.
@@ -1365,15 +1365,25 @@ fn open(
         // A log refuses every sealed entry while it has no keys. That says nothing of the entry,
         // which may open once the log has them.
         Err(AuditError::Sealing { detail, .. }) if !has_keys => Err(Wait::Keys(entry.seq, detail)),
-        Err(AuditError::Sealing { kind, detail }) => match kind {
-            SealingFault::Withdrawn => {
-                refused.note(entry, Instant::now());
-                Ok(Err(Unopened::KeyWithdrawn))
+        Err(AuditError::Sealing { kind, detail }) => {
+            refused.note(entry, kind, Instant::now());
+            match for_good(kind) {
+                Some(why) => Ok(Err(why)),
+                None => Err(Wait::Keys(entry.seq, detail)),
             }
-            SealingFault::Refused => Ok(Err(Unopened::NotOpened)),
-            _ => Err(Wait::Keys(entry.seq, detail)),
-        },
+        }
         Err(e) => Err(Wait::Store(e.to_string())),
+    }
+}
+
+/// Why a record that failed to open with `fault` goes out unopened, or `None` when it waits: for
+/// keys that cannot be had for now, and for a fault this code does not know.
+fn for_good(fault: SealingFault) -> Option<Unopened> {
+    match fault {
+        SealingFault::Withdrawn => Some(Unopened::KeyWithdrawn),
+        // The key service gives the tenant's other keys back, so nobody withdrew them.
+        SealingFault::KeyRefused | SealingFault::Refused => Some(Unopened::NotOpened),
+        _ => None,
     }
 }
 

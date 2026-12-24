@@ -875,3 +875,63 @@ fn a_restart_remembers_the_platform_chains_head() {
     let r = a.chain_append(&platform, record(5), opts);
     assert!(is_latched(&r, 2, 3), "{r:?}");
 }
+
+/// A latch on the platform chain is acknowledged as any other: the next store writes the
+/// acknowledgement into the platform chain, names that chain in it, and then appends to every
+/// chain again.
+#[test]
+fn an_acknowledgement_on_the_platform_chain_goes_into_it() {
+    use crate::chains::AuditChainsIn as _;
+    let opts = crate::pending::ChainOptions {
+        slack: false,
+        synced: false,
+    };
+    let platform = attenuo_core::TenantId::platform();
+    let acme = attenuo_core::TenantId::parse("acme").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("q.sqlite");
+    {
+        let a = ours(&path);
+        a.append(record(0)).unwrap();
+        a.chain_append(&platform, record(1), opts).unwrap();
+        theirs(&path)
+            .chain_append(&platform, record(2), opts)
+            .unwrap();
+        let r = a.chain_append(&platform, record(3), opts);
+        assert!(is_latched(&r, 1, 2), "{r:?}");
+    }
+    let r = super::single_writer_latch(&path, SingleWriterAck::Head(2)).unwrap();
+    assert_eq!(r.outcome, super::Acknowledged::Acknowledged);
+    assert_eq!(r.marker.unwrap().chain.as_deref(), Some("platform"));
+
+    // An acknowledgement that names a chain no store keeps was not written by the command:
+    // nothing is appended after it.
+    for name in ["default", "attenuo-x", "Acme"] {
+        let other = dir.path().join(format!("{name}.sqlite"));
+        std::fs::copy(&path, &other).unwrap();
+        rusqlite::Connection::open(&other)
+            .unwrap()
+            .execute(
+                "UPDATE audit_meta SET value = replace(value, '\"platform\"', ?1) \
+                 WHERE key = 'single_writer_acknowledged'",
+                [format!("\"{name}\"")],
+            )
+            .unwrap();
+        let e = ours(&other).append(record(3)).unwrap_err().to_string();
+        assert!(e.contains(&format!("names the chain `{name}`")), "{e}");
+    }
+
+    let a = ours(&path);
+    assert_eq!(a.append_stats().single_writer_latched, None);
+    assert_eq!(latch_rows(&path), (None, None));
+    let written = a.chain_range(&platform, 3, 10).unwrap();
+    assert_eq!(written.len(), 1, "{written:?}");
+    assert_eq!(written[0].record.tool, super::ACKNOWLEDGE_TOOL);
+    assert_eq!(written[0].record.tenant.as_deref(), Some("platform"));
+    let info = written[0].record.single_writer.clone().unwrap();
+    assert_eq!(info.chain.as_deref(), Some("platform"));
+    assert_eq!(info.head_seq, 2);
+    assert_eq!(a.append(record(4)).unwrap().seq, 2);
+    assert_eq!(a.chain_append(&platform, record(5), opts).unwrap().seq, 4);
+    assert_eq!(a.chain_append(&acme, record(6), opts).unwrap().seq, 1);
+}
