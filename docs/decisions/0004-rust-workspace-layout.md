@@ -1,5 +1,5 @@
 ---
-status: accepted (amended 2026-11-05, 2026-11-06, 2026-12-09, 2026-12-13 and 2026-12-22, see [More Information](#more-information))
+status: accepted (amended 2026-11-05, 2026-11-06, 2026-12-09, 2026-12-13, 2026-12-22 and 2026-12-23, see [More Information](#more-information))
 date: 2026-10-22
 decision-makers: [7Mudit]
 consulted: []
@@ -167,3 +167,14 @@ top      attenuo-server  ──► core, token, policy, audit, proxy, kms
 The decision still stands. With plan PR 9 of ADR-0040, the HTTP client for Vault's Transit engine moved from `attenuo-server/src/external_signer/vault.rs` into `attenuo-kms`, beside the `vault` key wrapper that also uses it. The external signer (ADR-0035) stays in the server and uses the client. Two small helpers it needs, whether a URL's host is loopback and the text of an error with its causes, moved with it (`attenuo_kms::net`); the server re-exports them, so there is one copy of each. No edge between the crates changes.
 
 `attenuo-kms` now also depends on `reqwest`, `tokio`, `bytes`, `serde` and `serde_json`, at the versions and with the features the workspace already uses, so no new external crate enters the workspace. A program that wants only the key file and the cache builds the HTTP client too; a feature to leave it out can come when such a program exists.
+
+### Amendment 2026-12-23: the CLI depends on `attenuo-server`
+
+The decision still stands. `attenuo tenant import` must know the id of every key the target's servers hold, and `attenuo-cli` now depends on `attenuo-server`, without its optional features, for one read-only function: `attenuo_server::tenancy::held_kids`. The config and the key files are then read by the server's own code, and not by a second reader that could miss a key the server trusts. The server never depends on the CLI.
+
+```text
+top      attenuo-cli     ──► core, token, policy, audit, server
+         attenuo-server  ──► core, token, policy, audit, proxy, kms
+```
+
+No new external crate enters the workspace: the CLI had the server as a dev-dependency already. The two are released together, for the same targets and in one image. ADR-0040 names the missing edge as a reason why the CLI cannot reach the Vault client; the edge is there now, and the function opens no connection.

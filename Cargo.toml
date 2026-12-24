@@ -30,6 +30,9 @@ attenuo-policy = { version = "0.6.0", path = "crates/attenuo-policy" }
 attenuo-audit = { version = "0.6.0", path = "crates/attenuo-audit" }
 attenuo-kms = { version = "0.6.0", path = "crates/attenuo-kms" }
 attenuo-proxy = { version = "0.6.0", path = "crates/attenuo-proxy" }
+# Without its default feature (`otel`): attenuo-cli reads a server's config with it and runs no
+# server.
+attenuo-server = { version = "0.6.0", path = "crates/attenuo-server", default-features = false }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }

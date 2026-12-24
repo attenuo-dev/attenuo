@@ -537,14 +537,16 @@ pub trait ConsoleSessionStore: Send + Sync {
     /// Delete every sign-in in progress, pending or taken, then every session of the account
     /// `issuer` and `subject`, ended or not, in one transaction; how many sign-ins and how
     /// many of the account's live sessions (at `now`) were deleted. On an encrypted platform a
-    /// further such transaction follows for each index key made meanwhile, and the counts are of
-    /// them all.
+    /// further such transaction follows for each index key made meanwhile, and while an index key
+    /// cannot be used the account's sessions under it are found by opening those of `issuer`, and
+    /// deleted one by one. The counts are of them all, with the live sessions of `issuer` that
+    /// were met there and that nobody could use, since what is stored of them is refused.
     ///
     /// # Errors
     ///
     /// A store fault (see [`ConsoleSessionStore`]). On an encrypted platform a fault after the
-    /// first transaction leaves what it deleted deleted; it is logged with how many, and other
-    /// sessions of the account may be live, so the caller has to try again.
+    /// first transaction is [`AuditError::SessionsEndedInPart`]: what was deleted stays deleted,
+    /// other sessions of the account may be live, and the caller has to try again.
     fn console_revoke_subject(
         &self,
         issuer: &str,

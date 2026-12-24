@@ -48,7 +48,7 @@ use crate::log::ENTRY_HASH_VERSION;
 
 /// The schema version this build writes and reads: the number of the last migration in the
 /// crate's list. A file above it is refused ([`AuditError::SchemaTooNew`]).
-pub const SCHEMA_VERSION: u32 = crate::delegated_keys::DELEGATED_KEYS_SCHEMA;
+pub const SCHEMA_VERSION: u32 = 24;
 
 /// One step of the schema: from version `version - 1` to `version`.
 pub(crate) struct Migration {
@@ -271,6 +271,13 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                       written but for `withdrawn_at`, which is set once, and refuse a \
                       delete; no other table is read or written",
         apply: v23_delegated_keys,
+    },
+    Migration {
+        version: 24,
+        description: "an index of the allowed admin records of a tenant's chain by tool \
+                      (`tenant_audit_admin_idx`), as on Postgres, whose step also indexes the \
+                      deliveries of a chain (SQLite keeps no such table); no row is written",
+        apply: v24_admin_index,
     },
 ];
 
@@ -1376,6 +1383,20 @@ fn v23_delegated_keys(conn: &Connection) -> Result<(), AuditError> {
     Ok(())
 }
 
+/// Migration 24: `tenant_audit_admin_idx`, the allowed admin records of each tenant's chain by
+/// tool, for the read of the last one that retired a tenant's name or served it again
+/// ([`crate::names`]): most chains have none, and without the index a read finds that out only
+/// at the end of the chain. The tool is that of the column, which in a sealed chain is a keyed
+/// tag. An append of any other record does not touch the index. No statement
+/// is sure to use it yet; one that shall must name both conditions as they stand here.
+fn v24_admin_index(conn: &Connection) -> Result<(), AuditError> {
+    conn.execute_batch(
+        "CREATE INDEX tenant_audit_admin_idx ON tenant_audit(tenant, tool, seq)
+             WHERE kind = 'admin' AND decision = 'allow';",
+    )?;
+    Ok(())
+}
+
 /// The file's `min_reader_version` (`audit_meta`), read on `conn`: the record format gate of
 /// an append.
 ///
@@ -1422,11 +1443,11 @@ pub(super) fn check_reader_version(conn: &Connection, reader: u32) -> Result<(),
     crate::log::check_reader_version(read_reader_version(conn)?.as_deref(), reader)
 }
 
-/// The SQL of [`undo_delegated_keys_sql`].
+/// The SQL of [`undo_delegated_keys_sql`]; the index of migration 24 goes first.
 #[cfg(any(test, feature = "testing"))]
 macro_rules! undo_delegated_keys {
     () => {
-        "DROP TABLE delegated_keys; "
+        "DROP INDEX tenant_audit_admin_idx; DROP TABLE delegated_keys; "
     };
 }
 

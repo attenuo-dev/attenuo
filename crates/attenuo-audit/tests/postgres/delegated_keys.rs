@@ -331,7 +331,7 @@ fn the_migration_adds_one_table_and_rewrites_none() {
     let schema = Schema::new(base.clone());
     let mut config = base.clone();
     config.schema = crate::fresh("pgdelegated");
-    let before = POSTGRES_SCHEMA_VERSION - 1;
+    let before = 22;
     let at = PostgresLeaseStore::migrate_to_for_tests(&config, before).unwrap();
     assert_eq!(at.version, before);
     let s = &config.schema;
@@ -379,9 +379,9 @@ fn the_migration_adds_one_table_and_rewrites_none() {
     assert_eq!(
         text(&format!(
             "SELECT compatible_from::text FROM {s}.schema_migrations \
-             WHERE version = {POSTGRES_SCHEMA_VERSION}"
+             WHERE version = 23"
         )),
-        POSTGRES_SCHEMA_VERSION.to_string(),
+        "23",
         "a build of the version before is refused"
     );
     let fence = attenuo_audit::postgres::lead_for_tests(&config).unwrap();

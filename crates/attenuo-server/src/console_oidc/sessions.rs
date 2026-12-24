@@ -42,15 +42,27 @@ pub enum SessionStoreError {
     /// [`ConsoleLimits::max_sessions`] ([`tenant_share`]).
     #[error("too many console sessions of tenant roles are live")]
     TenantShareFull,
-    /// The keys of the stored sessions cannot be used for now, on an encrypted platform. A
-    /// sign-in, a step-up or a use of a session changed nothing. The end of an account's
-    /// sessions can have ended some of them, and has to be tried again.
+    /// The keys of the stored sessions cannot be used for now, on an encrypted platform. The
+    /// call changed nothing.
     #[error("the keys of the console sessions cannot be used: {0}")]
     KeysUnavailable(String),
+    /// A key of the stored sessions was withdrawn, on an encrypted platform: waiting does not
+    /// help. Answered as [`Self::Store`].
+    #[error("a key of the console sessions was withdrawn: {0}")]
+    KeysWithdrawn(String),
     /// The stored session does not open, or a value cannot be sealed, and waiting does not help:
-    /// a key was withdrawn, or what is stored is refused. Answered as [`Self::Store`].
+    /// what is stored is refused. Answered as [`Self::Store`].
     #[error("a console session cannot be opened or sealed: {0}")]
     Unreadable(String),
+    /// The end of an account's sessions ended `ended` and then failed with `error`: others of
+    /// the account may be live, and it has to be tried again. Only on an encrypted platform.
+    #[error("the end of an account's console sessions did not finish: {error}")]
+    EndedInPart {
+        /// What it is known to have ended, which stays ended.
+        ended: ConsoleRevoke,
+        /// Why it did not finish.
+        error: Box<SessionStoreError>,
+    },
     /// The store failed, or this node does not lead (Postgres).
     #[error("the session store failed: {0}")]
     Store(String),
@@ -58,11 +70,24 @@ pub enum SessionStoreError {
 
 impl From<AuditError> for SessionStoreError {
     fn from(e: AuditError) -> Self {
+        let e = match e {
+            AuditError::SessionsEndedInPart { ended, error } => {
+                return SessionStoreError::EndedInPart {
+                    ended,
+                    error: Box::new((*error).into()),
+                }
+            }
+            e => e,
+        };
         match &e {
             AuditError::Sealing {
                 kind: SealingFault::Unavailable,
                 ..
             } => SessionStoreError::KeysUnavailable(e.to_string()),
+            AuditError::Sealing {
+                kind: SealingFault::Withdrawn,
+                ..
+            } => SessionStoreError::KeysWithdrawn(e.to_string()),
             AuditError::Sealing { .. } => SessionStoreError::Unreadable(e.to_string()),
             _ => SessionStoreError::Store(e.to_string()),
         }
@@ -341,7 +366,8 @@ impl Sessions {
     ///
     /// # Errors
     ///
-    /// [`SessionStoreError::Store`].
+    /// [`SessionStoreError::EndedInPart`] when it ended some and does not know that it ended
+    /// all; [`SessionStoreError::Store`].
     pub async fn revoke_subject(
         &self,
         issuer: String,

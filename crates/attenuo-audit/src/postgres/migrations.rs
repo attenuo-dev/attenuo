@@ -28,7 +28,7 @@ use crate::error::AuditError;
 
 /// The schema version this build writes and reads on Postgres: the last step of
 /// `MIGRATIONS`, equal to [`SCHEMA_VERSION`](crate::SCHEMA_VERSION) of SQLite.
-pub const POSTGRES_SCHEMA_VERSION: u32 = crate::delegated_keys::DELEGATED_KEYS_SCHEMA;
+pub const POSTGRES_SCHEMA_VERSION: u32 = 24;
 
 /// One step of the schema.
 pub(crate) struct Migration {
@@ -1816,6 +1816,32 @@ CREATE TRIGGER delegated_keys_no_truncate BEFORE TRUNCATE ON delegated_keys
     delegation_tenant_tables!(row_security)
 );
 
+/// Version 24: indexes for a cluster with many tenants. Nothing else changes and no row is
+/// written.
+///
+/// - `checkpoint_deliveries_newest_idx` (sink, kind, seq) named no chain, so a read of one
+///   chain's newest deliveries went through every chain's rows. Two partial indexes take its
+///   place, and each row is in one of them: the default chain's rows, which name no chain (an
+///   index that begins with `chain` gives no order under `chain IS NULL`), and the tenants',
+///   by chain.
+/// - `tenant_audit_admin_idx`: the allowed admin records of each tenant's chain by tool, for the
+///   read of the last one that retired a tenant's name or served it again ([`crate::names`]):
+///   most chains have none, and without the index a read finds that out only at the end of the
+///   chain. The tool is that of the column, which in a sealed chain is a keyed tag. An append of
+///   any other record does not touch it. No statement is sure to use it yet; one that shall must
+///   name both conditions as they stand here (not as parameters), or a general plan passes it by.
+///
+/// The index of `tenant_audit` is made first: it reads that table once, which on a large log
+/// is most of the step's time, and the other table is not locked for it. The old index goes
+/// last, since dropping it also holds up reads of the deliveries until the step commits.
+const V24: &str = "CREATE INDEX tenant_audit_admin_idx ON tenant_audit (tenant, tool, seq)
+    WHERE kind = 'admin' AND decision = 'allow';
+CREATE INDEX checkpoint_deliveries_default_idx ON checkpoint_deliveries (sink, kind, seq, id)
+    WHERE chain IS NULL;
+CREATE INDEX checkpoint_deliveries_chain_idx ON checkpoint_deliveries (chain, sink, kind, seq, id)
+    WHERE chain IS NOT NULL;
+DROP INDEX checkpoint_deliveries_newest_idx;";
+
 /// Every step, oldest first. Append only.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -2085,6 +2111,19 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         // incompatible makes the refusal plain (`SchemaTooNew`).
         compatible_from: crate::delegated_keys::DELEGATED_KEYS_SCHEMA,
         sql: V23,
+    },
+    Migration {
+        version: 24,
+        description: "indexes for many tenants: the newest deliveries of a chain \
+                      (`checkpoint_deliveries_default_idx` and \
+                      `checkpoint_deliveries_chain_idx`, in place of \
+                      `checkpoint_deliveries_newest_idx`) and the allowed admin records of a \
+                      tenant's chain by tool (`tenant_audit_admin_idx`); no row is \
+                      written",
+        // A build of version 23 would run on this schema as it is. The step has a number of
+        // its own as every step does, so the two builds never write one schema side by side.
+        compatible_from: 24,
+        sql: V24,
     },
 ];
 
@@ -3340,14 +3379,17 @@ mod tests {
         }
     }
 
-    /// A build of version 21 does not run on version 22, where it would let a person sign in
-    /// whose account is blocked: it refuses the schema (`SchemaTooNew`), at open and at a
-    /// takeover. This build runs on it.
+    /// A build of the version before does not run on version 22, where it would let a person
+    /// sign in whose account is blocked, nor on 23 or 24, which hold a table or an index it does
+    /// not know: it refuses the schema (`SchemaTooNew`), at open and at a takeover. This build
+    /// runs on each.
     #[test]
-    fn a_build_of_version_21_does_not_run_on_version_22() {
-        let step = MIGRATIONS.iter().find(|m| m.version == 22).unwrap();
-        assert!(!runs_on(21, step.version, step.compatible_from));
-        assert!(runs_on(22, step.version, step.compatible_from));
+    fn a_build_of_the_version_before_does_not_run_on_versions_22_to_24() {
+        for version in [22, 23, 24] {
+            let step = MIGRATIONS.iter().find(|m| m.version == version).unwrap();
+            assert!(!runs_on(version - 1, step.version, step.compatible_from));
+            assert!(runs_on(version, step.version, step.compatible_from));
+        }
     }
 
     /// Version 11 adds the column to the tables SQLite's migration 11 adds it to, and to
