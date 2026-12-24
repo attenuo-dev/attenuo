@@ -93,12 +93,17 @@ impl ChainView {
     /// The keys the chain's checkpoints and anchors are verified with, and their generation
     /// (a keys reload swaps them): the tenant's checkpoint keys, or the platform key this node
     /// installed on the platform chain (none while it holds none: every checkpoint is then
-    /// reported signed by an unknown key).
+    /// reported signed by an unknown key). For a tenant brought in from another store also the
+    /// source's keys its chain trusts, which count for the imported section alone.
     pub(crate) fn checkpoint_keys(&self, state: &AppState) -> (attenuo_audit::CheckpointKeys, u64) {
         match &self.tenant {
             Some(t) => {
                 let keys = t.keys();
-                (keys.checkpoint_keys.clone(), keys.generation())
+                let source = self.audit.checkpoint_trust().source_keys();
+                let trusted = attenuo_audit::CheckpointTrust::of_keys(&keys.checkpoint_keys)
+                    .with_source_keys(&source)
+                    .uncapped_keys();
+                (trusted, keys.generation())
             }
             None => state.platform_chain().checkpoint_keys_now(),
         }
@@ -3061,7 +3066,7 @@ pub struct AgentsReloadBody {
 }
 
 /// The two sections whose difference makes a file look like another server's.
-pub(super) const IDENTITY_SECTIONS: [&str; 2] = ["[audit]", "[issuer]"];
+pub(crate) const IDENTITY_SECTIONS: [&str; 2] = ["[audit]", "[issuer]"];
 
 /// `POST /admin/agents/reload`: re-read `[[agents]]` and `[[peps]]` from the config file the
 /// server was started with, check them as startup does (the same function, against the other

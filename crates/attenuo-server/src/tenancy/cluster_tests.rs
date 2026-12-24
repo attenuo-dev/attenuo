@@ -3187,9 +3187,12 @@ async fn timer_run(node: &Node) -> (attenuo_audit::AuditEntry, Vec<attenuo_audit
 }
 
 /// Wait until the database records the delivery of the checkpoint at `seq` of `tenant`'s chain
-/// (or the platform's).
+/// (or the platform's, or the default one).
 async fn delivered_on(node: &Node, tenant: &str, seq: u64) {
-    let chain = attenuo_audit::ChainRef::of(&attenuo_audit::stored_chain_tenant(tenant).unwrap());
+    let chain = match tenant {
+        "default" => attenuo_audit::ChainRef::default_chain(),
+        _ => attenuo_audit::ChainRef::of(&attenuo_audit::stored_chain_tenant(tenant).unwrap()),
+    };
     let audit = Arc::clone(
         node.state()
             .leadership
@@ -4695,6 +4698,148 @@ async fn record_in_force_on(node: &Node) {
         },
     )
     .await;
+}
+
+/// The `[issuer]` key is rotated on the leader of a cluster without tenancy, and the leader
+/// ships a checkpoint of the log signed with the new key. When its lease's connection is opened
+/// again, its check judges that checkpoint under the keys in force and it goes on. A standby
+/// that started before the rotation reads the key files again, at a reconnect and at its
+/// takeover, and judges the log under them: no restart is needed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cluster_goes_on_after_an_issuer_key_rotation_with_a_reference() {
+    for required in [true, false] {
+        let test = "a_cluster_goes_on_after_an_issuer_key_rotation_with_a_reference";
+        let Some(db) = Db::new(test).await else {
+            return;
+        };
+        let (_reference, _sink, url) = Reference::start().await;
+        let a = db.start_as("a", &url, required, false).await.unwrap();
+        assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+        assert!(a.eventually_serving().await.is_some());
+        let b = db.start_as("b", &url, required, false).await.unwrap();
+        assert_eq!(b.tick().await, Role::Standby);
+        b.state().leadership.pause_ticks(true);
+
+        let (key, _) = rotate_issuer_key(&db, &["attenuo-a.toml", "attenuo-b.toml"]);
+        platform_reload_in_term(&a).await.unwrap();
+        let state = Arc::clone(a.state());
+        let (term, epoch) = state.leadership.serving().expect("a serves");
+        let newest = crate::cluster::scoped(
+            Some(crate::cluster::Scope::Term { term, epoch }),
+            state.blocking(|s| {
+                crate::checkpoint_tick(s).0.unwrap();
+                s.unscoped_audit()
+                    .checkpoints_before(u64::MAX, 1)
+                    .unwrap()
+                    .remove(0)
+            }),
+        )
+        .await;
+        assert_eq!(newest.kid, key.key_id());
+        delivered_on(&a, "default", newest.seq).await;
+
+        a.reopen_lease().await;
+        assert_eq!(a.try_tick().await, Ok(Role::Leader { epoch: 1 }));
+        b.reopen_lease().await;
+        assert_eq!(b.try_tick().await, Ok(Role::Standby));
+        let kid = |node: &Node| node.state().unscoped_audit().checkpoint_trust();
+        assert!(
+            !kid(&b).kids().any(|k| k == key.key_id()),
+            "the check puts nothing in force"
+        );
+
+        drop(a);
+        db.run_out();
+        assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+        b.state().leadership.pause_ticks(false);
+        assert!(b.eventually_serving().await.is_some(), "b does not serve");
+        assert!(kid(&b).kids().any(|k| k == key.key_id()));
+        assert!(b.state().leadership.rollback_detected().is_none());
+    }
+}
+
+/// What the rollback check reads again of the `[issuer]` keys follows the rules of a keys
+/// reload: another server's file, a key in two files, a file that is not read in time, and a
+/// config with no key are refused with why, and an external signer is asked nothing at a
+/// reconnect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_issuer_keys_are_read_again_by_the_rules_of_a_reload() {
+    use crate::rollback::When;
+    let test = "the_issuer_keys_are_read_again_by_the_rules_of_a_reload";
+    let Some(db) = Db::new(test).await else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    let node = db.start_as("a", &url, true, false).await.unwrap();
+    let state = node.state();
+    let config = state.config_path.clone().unwrap();
+    let started_with = std::fs::read_to_string(&config).unwrap();
+    let again = async |when| crate::issuer_keys::read_again(state, when).await;
+    let kids = |keys: attenuo_audit::CheckpointKeys| {
+        let mut kids: Vec<String> = keys.kids().map(str::to_owned).collect();
+        kids.sort();
+        kids
+    };
+    let held = kids(state.unscoped_audit().checkpoint_trust().uncapped_keys());
+    assert_eq!(kids(again(When::Reconnect).await.unwrap()), held);
+
+    let (key, _) = rotate_issuer_key(&db, &["attenuo-a.toml"]);
+    let rotated = std::fs::read_to_string(&config).unwrap();
+    let mut both = held.clone();
+    both.push(key.key_id());
+    both.sort();
+    for when in [When::Reconnect, When::Takeover] {
+        assert_eq!(kids(again(when).await.unwrap()), both);
+    }
+    let trusted = kids(state.unscoped_audit().checkpoint_trust().uncapped_keys());
+    assert_eq!(trusted, held, "nothing is put in force");
+
+    let refused = async |text: &str, why: &str| {
+        std::fs::write(&config, text).unwrap();
+        let e = again(When::Reconnect).await.err().unwrap();
+        assert!(e.contains(why), "{why}: {e}");
+        std::fs::write(&config, &rotated).unwrap();
+    };
+    let line = |text: &str, start: &str| {
+        let line = text.lines().find(|l| l.starts_with(start));
+        line.unwrap_or_else(|| panic!("no {start}")).to_owned()
+    };
+    let issuer = line(&rotated, "issuer = ");
+    refused(
+        &rotated.replace(&issuer, "issuer = \"https://another.example\""),
+        "another server's file",
+    )
+    .await;
+    let signing = line(&rotated, "private_key_pem_path");
+    let first = line(&started_with, "private_key_pem_path");
+    refused(&rotated.replace(&signing, &first), "same key").await;
+    refused(&rotated.replace(&signing, ""), "sets no [issuer]").await;
+    refused("[issuer", "TOML").await;
+    let vault = "\n[issuer.vault]\naddress = \"https://127.0.0.1:1\"\nkey = \"k\"\n\
+                 token_path = \"/nowhere\"\nkey_version = 1\nexpected_kids = []\n";
+    refused(&started_with.replace(&first, vault), "restart this node").await;
+
+    #[cfg(unix)]
+    {
+        let second = db.dir.path().join("k2.pem");
+        let held = std::fs::read(&second).unwrap();
+        std::fs::remove_file(&second).unwrap();
+        crate::test_mkfifo(&second);
+        state
+            .reload_reads
+            .set_limit("k2.pem", Duration::from_millis(100));
+        refused(&rotated, "k2.pem").await;
+        // The read waits for a writer: one that says nothing ends it.
+        drop(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&second)
+                .unwrap(),
+        );
+        std::fs::remove_file(&second).unwrap();
+        std::fs::write(&second, held).unwrap();
+        assert_eq!(kids(again(When::Reconnect).await.unwrap()), both);
+    }
 }
 
 /// On a cluster without tenancy, where the `[issuer]` key signs the record of the digests in
@@ -8005,6 +8150,156 @@ async fn a_node_with_no_pin_holds_an_import_and_one_with_it_serves_it() {
     assert!(matches!(c.tick().await, Role::Leader { .. }));
     assert!(c.eventually_serving().await.is_some(), "no digest differs");
     served_on(&c, &marker).await;
+}
+
+/// Each node's report and `GET /admin/cluster` show the import markers its config pins and the
+/// tenants whose pin is not the leader's: a pin on one side only and another marker count, the
+/// same pins do not. It is not known on the leader, nor while the leader's row shows no pins,
+/// as one of an older release; then the gauge is not written. A report that cannot read the
+/// leader's row leaves the gauge as it was. It is no drift, and it refuses no takeover: the
+/// node without the pin leads next, and holds the tenant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_shows_the_import_pins_that_are_not_the_leaders() {
+    use std::sync::atomic::Ordering;
+    let Some(db) = Db::new("a_node_shows_the_import_pins_that_are_not_the_leaders").await else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    let (a, marker, _) = leader_with_gamma(&db, &url, &["acme"]).await;
+    let pinned = format!("sha256:{}", marker.digest());
+    let gauge = |node: &Node| {
+        let metrics = node.state().metrics.render();
+        let line = metrics
+            .lines()
+            .find_map(|l| l.strip_prefix("attenuo_cluster_import_pins_differing "));
+        line.map(|n| n.parse::<u64>().unwrap())
+    };
+    // What the node's row says, and that the route says the same, for it and of its row.
+    let shows = async |node: &Node, pins: Value, differing: Value| {
+        let report = db.report_of(node).await;
+        assert_eq!(report["import_pins"], pins, "{report}");
+        assert_eq!(report["import_pins_differing"], differing, "{report}");
+        let body = route_of(node).await;
+        let id = node.state().leadership.node_id().unwrap();
+        let rows = body["nodes"].as_array().unwrap();
+        let row = rows.iter().find(|n| n["node_id"] == json!(id)).unwrap();
+        for shown in [&body, row] {
+            assert_eq!(shown["import_pins"], pins, "{body}");
+            assert_eq!(shown["import_pins_differing"], differing, "{body}");
+        }
+        assert_eq!(gauge(node), differing.as_array().map(|d| d.len() as u64));
+        assert_eq!(report["drift"], json!([]), "no drift: {report}");
+    };
+    let same = json!({ "gamma": pinned });
+    let b = db.start_with("b", &url, false).await.expect("b starts");
+    // The leader has not reported yet.
+    shows(&b, same.clone(), Value::Null).await;
+    shows(&a, same.clone(), Value::Null).await;
+    shows(&b, same.clone(), json!([])).await;
+
+    db.pins_as_stored.store(false, Ordering::SeqCst);
+    let c = db.start_with("c", &url, false).await.expect("c starts");
+    shows(&c, json!({}), json!(["gamma"])).await;
+    let other = format!("sha256:{}", "0".repeat(64));
+    let pin = crate::config::PinnedImport {
+        marker: other.clone(),
+    };
+    db.imports.lock().unwrap().insert("gamma".into(), pin);
+    let d = db.start_with("d", &url, false).await.expect("d starts");
+    shows(&d, json!({ "gamma": other }), json!(["gamma"])).await;
+
+    // The leader's row cannot be read: not known, and the gauge stays.
+    let rights = |sql: &str| db.admin.execute_batch(sql).unwrap();
+    rights("REVOKE SELECT ON cluster_nodes FROM attenuo_runtime");
+    crate::cluster_status::report_now(c.state()).await.unwrap();
+    assert_eq!(gauge(&c), Some(1));
+    rights("GRANT SELECT ON cluster_nodes TO attenuo_runtime");
+    let row = route_of(&a).await["nodes"][0].clone();
+    assert_eq!(row["import_pins"], json!({}), "{row}");
+    assert_eq!(row["import_pins_differing"], Value::Null, "{row}");
+
+    // The leader's row as an older release writes it.
+    let id = a.state().leadership.node_id().unwrap();
+    rights(&format!(
+        "BEGIN; SET LOCAL session_replication_role = replica; \
+         UPDATE cluster_nodes SET report = (report::jsonb - 'import_pins')::text \
+         WHERE node_id = '{id}'; COMMIT"
+    ));
+    shows(&c, json!({}), Value::Null).await;
+
+    // c takes over while its pins are known to differ from the last leader's.
+    db.report_of(&a).await;
+    shows(&c, json!({}), json!(["gamma"])).await;
+    let in_force = in_force_on(&db).await;
+    assert!(!in_force.to_string().contains(&marker.digest()));
+    drop((a, b, d));
+    db.run_out();
+    assert!(matches!(c.tick().await, Role::Leader { .. }));
+    assert!(
+        c.eventually_serving().await.is_some(),
+        "pins refuse nothing"
+    );
+    assert_eq!(
+        held_on(&c).map(|h| h.0),
+        Some("tenant_import_unpinned"),
+        "the tenant the report named"
+    );
+    shows(&c, json!({}), Value::Null).await;
+}
+
+/// A node whose pins do not fit in its report leaves them out of every report, and its log says
+/// so once, not at each of them.
+#[tokio::test]
+async fn pins_that_never_fit_in_a_nodes_reports_are_logged_once() {
+    use std::sync::atomic::Ordering;
+    let Some(db) = Db::new("pins_that_never_fit_in_a_nodes_reports_are_logged_once").await else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    let (a, marker, _) = leader_with_gamma(&db, &url, &["acme"]).await;
+    // A start asks for a marker of each name it pins.
+    db.admin
+        .execute_batch(&format!(
+            "BEGIN; SET LOCAL session_replication_role = replica; \
+             INSERT INTO audit_meta (key, value) SELECT 'tenant_import:t' || n, '{}' \
+             FROM generate_series(1, 250) n; COMMIT",
+            marker.to_text()
+        ))
+        .unwrap();
+    db.pins_as_stored.store(false, Ordering::SeqCst);
+    for (name, digest) in (1..=250)
+        .map(|n| (format!("t{n}"), "0".repeat(64)))
+        .chain([("gamma".to_owned(), marker.digest())])
+    {
+        let marker = format!("sha256:{digest}");
+        let pin = crate::config::PinnedImport { marker };
+        db.imports.lock().unwrap().insert(name, pin);
+    }
+    let b = db.start_with("b", &url, false).await.expect("b starts");
+    let logged = super::routes::routes_tests::proxy_tests::Logged::default();
+    let _log = tracing::subscriber::set_default(logged.subscriber());
+    // Until the node wrote its second report.
+    let id = b.state().leadership.node_id().unwrap().to_owned();
+    let twice = async {
+        let mut seen = std::collections::BTreeSet::new();
+        while seen.len() < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let store = Arc::clone(&db.reader);
+            let nodes = tokio::task::spawn_blocking(move || store.nodes().unwrap());
+            let mut nodes = nodes.await.unwrap().into_iter();
+            let Some(row) = nodes.find(|n| n.node_id == id) else {
+                continue;
+            };
+            assert_eq!(row.report.get("import_pins"), None, "{}", row.report);
+            assert_eq!(row.report["drift"], json!([]), "{}", row.report);
+            seen.insert(row.last_seen);
+        }
+    };
+    crate::cluster_status::report_ticks(Arc::clone(b.state()), twice).await;
+    let lines = logged.lines("too long with this member");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("member=\"import_pins\""), "{lines:?}");
+    drop((a, b));
 }
 
 /// On Postgres the marker is the schema owner's to write, and it is judged under its pin all

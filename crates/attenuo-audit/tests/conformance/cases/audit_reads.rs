@@ -91,6 +91,7 @@ pub fn filtered_and_indexed_reads(f: &dyn Factory) {
         // An entry in the clear gives its record as it is, and needs no key.
         assert_eq!(log.open_entry(&e).unwrap(), e.record, "{name}");
     }
+    assert!(!log.seals_records(), "{name}: the log was given no keys");
     assert_eq!(
         log.entry_by_record_id("00000000-0000-4000-8000-000000000000")
             .unwrap(),

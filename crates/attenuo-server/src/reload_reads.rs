@@ -39,7 +39,10 @@ use std::time::Duration;
 
 use tokio::task::AbortHandle;
 
-/// The longest a reload waits for its config file, its policy file or its key files.
+/// The longest a reload waits for its config file, its policy file or its key files. With
+/// [`CHECK_LIMIT`], the waits of one keys reload stay inside the 60 s of a takeover. The rollback
+/// check of a takeover may read the same keys once more before it: a takeover that then runs out
+/// of its time fails, and is tried again.
 pub(crate) const READ_LIMIT: Duration = Duration::from_secs(10);
 
 /// The longest a keys reload waits for `[issuer.vault]` (its CA and token files, the key's

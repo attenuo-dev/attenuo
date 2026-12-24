@@ -1165,6 +1165,50 @@ fn a_start_writes_an_imported_tenants_import_records_and_serves_it() {
     }
 }
 
+/// The verify route of an imported tenant checks the imported section too: the source's keys
+/// that the import marker holds verify its checkpoints, and the tenant's own key the rest. An
+/// imported checkpoint that none of them signed fails it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_verify_route_of_an_imported_tenant_knows_the_sources_keys() {
+    let (f, _) = Fixture::new().pending();
+    drop(tokio::task::block_in_place(|| f.start()).unwrap());
+    let source = attenuo_token::Issuer::generate(crate::state::issuer_config(&f.config).unwrap());
+    imported_by_hand(&f, &source, |_| {});
+    gamma_with_key(&f, &f.new_key_pem());
+    let state = std::sync::Arc::new(tokio::task::block_in_place(|| f.start()).unwrap());
+    let tenant = crate::tenancy::routes::resolve(&state, &gamma()).await;
+    let ctx = crate::tenant::TenantCtx::of(tenant.expect("gamma is served"));
+    let verify = || async {
+        let view = crate::routes::admin::ChainView::of_tenant(&ctx);
+        let answer = crate::routes::admin::audit_verify_in(&state, view).await;
+        serde_json::to_value(answer.expect("an answer").0).unwrap()
+    };
+    // The tenant's own key signs the head, above the four imported records.
+    let audit = std::sync::Arc::clone(&ctx.stores.audit);
+    let now = time::OffsetDateTime::now_utc();
+    let own = tokio::task::spawn_blocking(move || {
+        attenuo_audit::AuditLog::checkpoint_signed(&*audit, now)
+    });
+    let own = own.await.unwrap().unwrap();
+    assert!(own.seq > 4 && own.kid != source.key_id(), "{own:?}");
+    let r = verify().await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["last_signed_seq"], own.seq, "{r}");
+    assert!(r["checkpoints"].as_u64().unwrap() >= 2, "{r}");
+    let c = rusqlite::Connection::open(f.db()).unwrap();
+    c.execute_batch("DROP TRIGGER IF EXISTS tenant_checkpoints_no_update")
+        .unwrap();
+    let changed = c
+        .execute(
+            "UPDATE tenant_checkpoints SET signature = 'x' WHERE tenant = 'gamma' AND seq = 2",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    let r = verify().await;
+    assert_eq!(r["ok"], false, "{r}");
+}
+
 /// An imported tenant whose signing key is the source's key is held with no keys
 /// (`tenant_key_imported`), its chain is given no key, and nothing is written for it.
 #[test]
@@ -1801,7 +1845,8 @@ async fn held_on_every_path(f: &Fixture, state: &std::sync::Arc<AppState>, code:
 
 /// An imported tenant whose marker the platform's config does not pin is held
 /// (`tenant_import_unpinned`), on every path, and the other tenants are served; with the lines
-/// the import printed, the next start serves it.
+/// the import printed, the next start serves it. `GET /admin/cluster` shows the pins, and no
+/// leader to compare them with: this node is the only one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_import_with_no_pin_is_held_and_its_printed_lines_serve_it() {
     let (mut f, _) = Fixture::new().pending();
@@ -1813,11 +1858,24 @@ async fn an_import_with_no_pin_is_held_and_its_printed_lines_serve_it() {
     tenant_with_key(&f, "beta", &f.new_key_pem());
     let state = std::sync::Arc::new(tokio::task::block_in_place(|| f.start()).unwrap());
     held_on_every_path(&f, &state, "tenant_import_unpinned").await;
+    let shows = async |state: &std::sync::Arc<AppState>, pins: serde_json::Value| {
+        let state = axum::extract::State(std::sync::Arc::clone(state));
+        let body = crate::cluster_status::cluster_status(state)
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(body["import_pins"], pins, "{body}");
+        let differing = body.get("import_pins_differing");
+        assert_eq!(differing, Some(&serde_json::Value::Null), "{body}");
+    };
+    shows(&state, serde_json::json!({})).await;
     drop(state);
     pin(&mut f, "gamma", &marker);
     gamma_with_key(&f, &f.new_key_pem());
-    let state = tokio::task::block_in_place(|| f.start()).unwrap();
+    let state = std::sync::Arc::new(tokio::task::block_in_place(|| f.start()).unwrap());
     served_with_its_records(&state, &marker);
+    let pinned = format!("sha256:{}", marker.digest());
+    shows(&state, serde_json::json!({ "gamma": pinned })).await;
 }
 
 /// Whoever can write a SQLite file can put another import in the place of the one the command

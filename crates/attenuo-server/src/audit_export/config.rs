@@ -61,6 +61,36 @@ pub enum StartAt {
     Now,
 }
 
+/// What a sink sends of a record that is stored sealed under a customer-held key (`content`,
+/// ADR-0040 section 7). A record in the clear is sent the same way whatever it says.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportContent {
+    /// The record, opened. The receiver's copy is in the clear. One that cannot be opened goes
+    /// out as its envelope, or with `omit_arguments` as the envelope's clear header alone.
+    #[default]
+    Opened,
+    /// The envelope as it is stored. The sink asks for no key.
+    Sealed,
+    /// The envelope, and the opened record beside it.
+    Both,
+}
+
+impl ExportContent {
+    /// The value as the file writes it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Opened => "opened",
+            Self::Sealed => "sealed",
+            Self::Both => "both",
+        }
+    }
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// One `[[audit.export]]` table.
 ///
 /// `token_env` and `hmac_secret_env` should hold a variable's name, but an operator may write
@@ -116,6 +146,11 @@ pub struct ExportSinkConfig {
     /// see [`super::wire::omit_arguments`].
     #[serde(default)]
     pub omit_arguments: bool,
+    /// What is sent of a record stored sealed under a customer-held key. Without effect while
+    /// nothing is sealed. Not serialized at its default, so the section digests of a config
+    /// without it, and the key a tenant's running sinks are compared by, are as before.
+    #[serde(default, skip_serializing_if = "ExportContent::is_default")]
+    pub content: ExportContent,
     /// Where a new sink's cursor starts.
     #[serde(default)]
     pub start: StartAt,
@@ -234,6 +269,7 @@ impl std::fmt::Debug for ExportSinkConfig {
             .field("client_key_pem_path", &self.client_key_pem_path)
             .field("kinds", &self.kinds)
             .field("omit_arguments", &self.omit_arguments)
+            .field("content", &self.content)
             .field("start", &self.start)
             .field("max_lag_records", &self.max_lag_records)
             .finish_non_exhaustive()
@@ -265,6 +301,7 @@ impl ExportSinkConfig {
             client_key_pem_path: None,
             kinds: None,
             omit_arguments: false,
+            content: ExportContent::default(),
             start: StartAt::default(),
             max_lag_records: None,
             max_batch_records: default_batch_records(),
@@ -610,6 +647,38 @@ mod tests {
         let mut b = ok;
         b.max_batch_bytes = 10;
         assert!(format!("{:#}", check(&[b]).unwrap_err()).contains("max_batch_bytes"));
+    }
+
+    /// `content` takes its three values and no other. A sink that leaves it out, or writes the
+    /// default, serializes as it did before the key existed; another value shows.
+    #[test]
+    fn content_is_opened_unless_the_file_says_otherwise() {
+        let parse = |line: &str| {
+            toml::from_str::<ExportSinkConfig>(&format!(
+                "name = \"s\"\nformat = \"webhook\"\nurl = \"https://siem.example/\"\n{line}"
+            ))
+        };
+        let without = parse("").unwrap();
+        assert_eq!(without.content, ExportContent::Opened);
+        let text = serde_json::to_string(&without).unwrap();
+        assert!(!text.contains("content"), "{text}");
+        for (value, want) in [
+            ("opened", ExportContent::Opened),
+            ("sealed", ExportContent::Sealed),
+            ("both", ExportContent::Both),
+        ] {
+            let sink = parse(&format!("content = \"{value}\"")).unwrap();
+            assert_eq!(sink.content, want);
+            assert_eq!(want.as_str(), value);
+            check(std::slice::from_ref(&sink)).unwrap();
+            let same = serde_json::to_string(&sink).unwrap() == text;
+            assert_eq!(same, value == "opened", "{value}");
+            assert!(format!("{sink:?}").contains(&format!("content: {want:?}")));
+        }
+        for bad in ["clear", "Opened", ""] {
+            let e = parse(&format!("content = \"{bad}\"")).unwrap_err();
+            assert!(e.to_string().contains("unknown variant"), "{e}");
+        }
     }
 
     #[test]
