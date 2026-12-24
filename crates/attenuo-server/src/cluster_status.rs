@@ -3001,6 +3001,7 @@ pub(crate) fn record_reload_with<'a>(
             &audit,
             &actor,
             tool,
+            crate::routes::REASON_ADMIN_ACTION,
             Vec::new(),
             arguments,
             now,
@@ -3524,7 +3525,8 @@ fn write_default_sets(
     let audit = &s.tenants().default_tenant().stores.audit;
     s.metrics
         .time_audit_append(|| attenuo_audit::AuditSink::append(audit.as_ref(), record))
-        .map(drop)
+        // The deny that takes the change back has to name it.
+        .and_then(crate::tenancy::access::told)
         .map_err(|e| {
             tracing::error!(error = %e, "the takeover's change of the default tenant's sets was not recorded in its chain");
             format!(
