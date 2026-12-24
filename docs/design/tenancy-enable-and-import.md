@@ -1742,7 +1742,7 @@ Measured with an optimized build on four cores, a database about 1 ms away (a pr
 Before these changes, 200 tenants took 20 seconds for a start and 31 for a takeover, with a database 1.3 ms away. The targets above were 10 seconds for 2,000 tenants and 25 for 5,000.
 
 - **What is left grows with the tenants:** the work of this process for each one, the pages of 256 chains, and the reads of the sink, 16 at a time.
-- **The run with 5,000** was made once, with one more change that this section does not describe: the deliveries of all chains to the sink share their connections. Without it each chain that ships to a webhook holds about five open files, so 5,000 tenants need about 25,000, and that machine allowed 20,000.
+- **The run with 5,000** was made once. The process had 66 files open while it held a lane for each of the 5,000 chains: the lanes of the sink share their connections ([tenancy plan](multi-tenancy-plan.md), "Checkpoint sink lanes"). Before, a lane held about five open files.
 - **In CI** `two_thousand_tenants_start_and_change_the_leader` runs with a build that is not optimized. Its nodes have no sink. The second node must lead at its first try, inside the 60 seconds of a takeover.
 
 #### The pull requests
