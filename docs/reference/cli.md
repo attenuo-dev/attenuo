@@ -982,7 +982,7 @@ No key is in the file in the clear, and without the use of the KEK it opens noth
 
 A tenant without encryption keys has no bundle: the command prints the server's 404 `no_encryption_keys` and exits 1. That is every tenant of a released server, since `[encryption]` is refused at start. There is no form for the platform chain yet.
 
-The server gives a tenant at most 10 bundles a minute, and one at a time ([the numbers](http-api.md#the-key-bundle)). Past that the command prints the server's 429 `rate_limited` or 503 `overloaded`, writes no file and exits 1. It does not try again by itself: run it again after a minute, or at once after a 503.
+The server gives a tenant at most 10 bundles a minute, and one at a time ([the numbers](http-api.md#the-key-bundle)). Past that the command prints the server's 429 `rate_limited` or 503 `overloaded`, writes no file and exits 1. It does not try again by itself: run it again after a minute, or a moment after a 503. A place is taken for as long as another bundle is being given out, which can be minutes when its client reads slowly.
 
 ### `tenant import`
 

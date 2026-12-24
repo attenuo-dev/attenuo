@@ -200,8 +200,8 @@ impl http_body::Body for BundleBody {
             let late = std::io::Error::other("the key bundle was not taken in time");
             return Poll::Ready(Some(Err(late)));
         };
-        let part = text.split_to(text.len().min(PART_BYTES));
-        let part = Bytes::copy_from_slice(&part);
+        let part = text.len().min(PART_BYTES);
+        let part = Bytes::copy_from_slice(&text.split_to(part));
         if text.is_empty() {
             *rest = None;
         }
@@ -340,7 +340,7 @@ mod tests {
                 axum::routing::get({
                     let limits = Arc::clone(&limits);
                     || async move {
-                        Body::new(body(&limits, "k".repeat(LENGTH), Duration::from_secs(1)))
+                        Body::new(body(&limits, "k".repeat(LENGTH), Duration::from_secs(5)))
                     }
                 }),
             );
