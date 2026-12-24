@@ -29,9 +29,9 @@ impl PostgresAudit {
     /// one snapshot for [`CHAINS_PER_READ`] chains, under the platform scope and behind the
     /// fence, so a node that no longer leads is told nothing. A chain those rows do not settle
     /// is read on its own, and an error of that read is that chain's alone: one whose form
-    /// cannot be read, one whose newest
-    /// checkpoint or anchor does not verify, whose newest delivery does not count or whose
-    /// newest anchor is not marked as shipped, one named twice, and the default chain.
+    /// cannot be read, whose newest checkpoint does not verify, whose newest delivery does not
+    /// count or whose newest anchor is not marked as shipped, one named twice, and the default
+    /// chain.
     pub(in crate::postgres) fn owed_each(
         &self,
         tenants: &[TenantId],
@@ -101,7 +101,10 @@ impl PostgresAudit {
                     // Nothing was ever written to it.
                     return Some(ChainOwed::default());
                 };
-                if anchors.get(name).is_some_and(|a| a.shipped_at.is_none()) {
+                // An anchor of the imported section is not the tenant's to ship.
+                if anchors.get(name).is_some_and(|a| {
+                    a.shipped_at.is_none() && chain.tenant_at(a.anchor.through_seq).is_some()
+                }) {
                     return None;
                 }
                 let checkpoint = match checkpoints.remove(name) {

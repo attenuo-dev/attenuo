@@ -758,6 +758,14 @@ impl<T: QueueItem> QueueHandle<T> {
                 .any(|q| q.term == term && q.item.mark().as_ref() == Some(mark))
     }
 
+    /// Whether the items of `term` can still be delivered. A queue that is not gated has one term.
+    fn serves(&self, term: Term) -> bool {
+        self.shared
+            .gate
+            .get()
+            .is_none_or(|g| g.term() == Some(term))
+    }
+
     /// The term the items of this queue are marked with when `term` is served.
     fn of_term(&self, term: Term) -> Option<Term> {
         self.shared.gate.get().map(|_| term)
@@ -1681,30 +1689,40 @@ impl SinkHandle {
 
     /// Ship `item`, which the log read in `term` does not know as delivered. It is queued
     /// behind what its chain's queue holds, unless that queue has it in this term already. One
-    /// that was delivered in this term is not sent again: it is recorded again, on this thread,
-    /// under the caller's scope.
+    /// that was delivered in this term is not sent again: the caller has it recorded
+    /// ([`record_again`](Self::record_again)).
     pub(crate) fn push_owed(&self, item: Shipped, term: Term) -> Put {
-        if let Shipped::Anchor(a) = &item {
-            // So the prune's own hook does not queue it a second time.
+        // Marked as pending first, so the prune's own hook does not queue it a second time.
+        let key = match &item {
+            Shipped::Anchor(a) => Some(anchor_key(&a.anchor)),
+            Shipped::Checkpoint(_) => None,
+        };
+        if let Some(key) = &key {
             let mut sets = self.anchors.lock();
-            let key = anchor_key(&a.anchor);
-            if !sets.delivered.contains(&key) {
-                sets.pending.insert(key);
+            if !sets.delivered.contains(key) {
+                sets.pending.insert(key.clone());
             }
         }
-        let put = match item.tenant() {
-            Some(t) => self.lanes.push_read(t, item.clone(), term),
-            None => self.queue.push_owed(item.clone(), term),
+        let put = match item.tenant().map(str::to_owned) {
+            Some(t) => self.lanes.push_read(&t, item, term),
+            None => self.queue.push_owed(item, term),
         };
-        if put == Put::Delivered {
-            if let Shipped::Anchor(a) = &item {
-                self.anchors.delivered(&a.anchor);
-            }
-            if let Some(f) = self.lanes.on_delivered.0.get() {
-                f(&item);
-            }
+        if let Some(key) = key.filter(|_| !self.queue.serves(term)) {
+            // The term ended: the queue drops the item, or did.
+            self.anchors.lock().pending.remove(&key);
         }
         put
+    }
+
+    /// Run the hooks that record the delivery of `item` once more, on this thread and under the
+    /// caller's scope: this term delivered it, and the log does not know.
+    pub(crate) fn record_again(&self, item: &Shipped) {
+        if let Shipped::Anchor(a) = item {
+            self.anchors.delivered(&a.anchor);
+        }
+        if let Some(f) = self.lanes.on_delivered.0.get() {
+            f(item);
+        }
     }
 
     /// Whether the item `mark` of the chain of `tenant` (`None`: the default chain), queued in
@@ -3493,7 +3511,11 @@ mod tests {
             (prune(3), Put::Delivered, 7),
             (prune(4), Put::Delivered, 8),
         ] {
-            assert_eq!(h.push_owed(item.clone(), term), put, "{item:?}");
+            let found = h.push_owed(item.clone(), term);
+            assert_eq!(found, put, "{item:?}");
+            if found == Put::Delivered {
+                h.record_again(&item);
+            }
             assert_eq!(recorded.load(Ordering::SeqCst), records, "{item:?}");
         }
         assert_eq!(anchors.load(Ordering::SeqCst), 4);
@@ -3541,6 +3563,12 @@ mod tests {
         for t in [None, Some("acme")] {
             // Read before the term ended, handed over after.
             h.push_owed(owed(t, 7), first);
+            let late = Anchor {
+                tenant: t.map(str::to_owned),
+                ..anchor(3)
+            };
+            h.push_owed(Shipped::Anchor(ShippedAnchor::new(&late, None)), first);
+            assert!(h.anchors.lock().pending.is_empty(), "it is in no queue");
             assert_eq!(h.push_owed(owed(t, 5), next), Put::Queued, "{t:?}");
             let mark = owed(t, 7).mark().unwrap();
             wait_until(|| !h.holds(t, &mark, first));
@@ -3614,49 +3642,50 @@ mod tests {
 
     /// What a new term owes on a tenant's chain goes before everything the lane holds, oldest
     /// first, as the default queue puts its own; the default chain's owed items stay with
-    /// the default queue.
+    /// the default queue. What the lane has in that term already, or a later checkpoint of it
+    /// covers, is not put there a second time, and an item of another term counts for nothing.
     #[test]
     fn a_new_terms_owed_items_go_before_what_a_lane_holds() {
-        let fake = Arc::new(Fake::default());
-        let sink = CheckpointSink::with_deliver(
-            Box::new(FakeRef(fake.clone())),
-            limits(16, Duration::from_secs(60)),
-            None,
-            Metrics::new(),
-        )
-        .unwrap();
-        let of = |t: &str, seq: u64| {
-            Shipped::Checkpoint(ShippedCheckpoint::new(
-                &Checkpoint {
-                    tenant: Some(t.into()),
-                    ..cp(seq)
-                },
+        let (term, other) = ((2, 1), (1, 0));
+        for (held, of_term, want) in [
+            (302, other, vec![300, 301, 302]),
+            (302, term, vec![302]),
+            (301, term, vec![301]),
+            (300, term, vec![301, 300]),
+        ] {
+            let fake = Arc::new(Fake::default());
+            let sink = CheckpointSink::with_deliver(
+                Box::new(FakeRef(fake.clone())),
+                limits(16, Duration::from_secs(60)),
                 None,
-            ))
-        };
-        sink.on_new_term(move || {
-            vec![
-                of("acme", 300),
-                Shipped::Checkpoint(ShippedCheckpoint::new(&cp(100), None)),
-                of("acme", 301),
-            ]
-        });
-        // A lane that holds a later item of the new term, and is not started meanwhile.
-        sink.lanes
-            .idle_lane("acme", Instant::now() + Duration::from_secs(3600));
-        sink.lanes.push("acme", of("acme", 302));
-        let default = sink.term.begin_term((2, 1), &|| {});
-        assert_eq!(default.len(), 1);
-        assert_eq!(default[0].tenant(), None);
-        assert_eq!(
-            sink.lanes.queued("acme"),
-            [
-                "checkpoint seq 300 of tenant acme",
-                "checkpoint seq 301 of tenant acme",
-                "checkpoint seq 302 of tenant acme"
-            ]
-        );
-        sink.shutdown(Duration::from_secs(1));
+                Metrics::new(),
+            )
+            .unwrap();
+            sink.on_new_term(move || {
+                vec![
+                    owed(Some("acme"), 300),
+                    owed(None, 100),
+                    owed(Some("acme"), 301),
+                ]
+            });
+            // A lane that holds an item, and is not started meanwhile.
+            sink.lanes
+                .idle_lane("acme", Instant::now() + Duration::from_secs(3600));
+            {
+                let set = sink.lanes.lock();
+                let lane = &set.lanes["acme"].queue.handle;
+                lane.push_in(owed(Some("acme"), held), Some(of_term));
+            }
+            let default = sink.term.begin_term(term, &|| {});
+            assert_eq!(default.len(), 1);
+            assert_eq!(default[0].tenant(), None);
+            let want: Vec<String> = want
+                .iter()
+                .map(|n| format!("checkpoint seq {n} of tenant acme"))
+                .collect();
+            assert_eq!(sink.lanes.queued("acme"), want, "{held} of {of_term:?}");
+            sink.shutdown(Duration::from_secs(1));
+        }
     }
 
     /// The lane of a tenant no longer served leaves the set and its thread ends; a served

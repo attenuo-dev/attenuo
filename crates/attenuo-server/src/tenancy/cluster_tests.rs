@@ -29,7 +29,7 @@ use crate::config::{Config, TenancySection};
 use crate::read_limits_tests::{ends, hold};
 use crate::AppState;
 
-mod sink_owed;
+mod sink_owed_tests;
 
 const URL_ENV: &str = "ATTENUO_TEST_POSTGRES_URL";
 const REQUIRE_ENV: &str = "ATTENUO_REQUIRE_POSTGRES";

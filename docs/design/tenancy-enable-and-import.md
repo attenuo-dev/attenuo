@@ -1802,21 +1802,26 @@ A chain is owed its newest checkpoint, when no delivery of it or of a later one 
 
 - **When.** A job of its own (`[audit.sink]` set) runs as soon as the node serves, at a start or after a takeover, and then every 60 seconds in that term, behind the term's fence. A read that failed, a checkpoint signed inside a takeover and a tenant that is served again wait for the next run and have no path of their own.
 - **Which chains.** The default chain, the platform chain, and the chain of each tenant that is served with keys now. A tenant that is off, or held with no keys, is shipped nothing.
-- **What is read.** On Postgres, one snapshot for a page of up to 256 tenants, as platform work on the delivery job's connection. A chain whose newest delivery does not tell (256 rows that do not count) is read once more on its own. One chain that cannot be read stops no other: its name is logged, 8 names a page at most.
+- **What is read.** On Postgres, one snapshot for a page of up to 256 tenants, on a connection of the pool. A chain that those rows do not settle is read once more on its own, a tenant's on the delivery job's connection: its form cannot be read, its newest checkpoint does not verify, its newest delivery does not count, or its newest anchor is not marked as shipped. The default chain is always read so. An error of that read is that chain's alone: its name is logged, 8 names a page at most.
 - **What is shipped.** Only what verifies under the keys the chain trusts and names the chain's tenant. A row that does not verify is passed over for the newest one before it that does. Nothing of an imported section is shipped: its checkpoints and anchors name no tenant.
-- **A delivery that cannot be told** counts as none: the checkpoint is sent once more. A second copy of a checkpoint is harmless: the cross-check takes it, an S3 object gets the same name, and a file gets one more line.
+- **A delivery that cannot be told** (256 rows of the chain, none of which counts) counts as none: the checkpoint is sent once more. A second copy proves nothing wrong: the cross-check takes it, an S3 object gets the same name, and a file gets one more line. A webhook must answer it with a 2xx, or nothing newer of that chain is delivered.
 - **Pages.** The next page waits until the last one's items were delivered, 10 seconds at most. After an outage of the sink the lanes do not all start at once, and a receiver that refuses one chain holds up the others for that time only.
-- **Once in a term.** An item that the chain's queue holds in this term, waiting or being sent, is not queued again, nor a checkpoint that a later one there covers. An item that this term delivered, but whose record could not be written, is recorded again and not sent again.
+- **Once in a term.** An item that the chain's queue holds in this term, waiting or being sent, is not queued again, nor a checkpoint that a later one there covers. An item that this term delivered, but whose record could not be written, is recorded again and not sent again. A page does that for 5 seconds at most, since each record is signed; the rest waits for the next run.
+- **A tenant turned off while its page is read** may be given its lane again by the push. The job looks at the tenants in force after it, and stops that lane.
+- **A panic** ends one page and not the job.
 - **The default chain** still gets what it is owed first thing in a new term, from its own queue. The job covers a failure of that.
 - **SQLite** keeps no record of the checkpoints delivered. The job knows what this process delivered, so each start sends the newest checkpoint of each chain once more.
 
 Limits:
 
 - On SQLite the first run after a start gives a lane, and so a thread, to each tenant chain that has a checkpoint, also an idle one.
+- A tenant that is turned off, or held with no keys, with a checkpoint that was not delivered: the sink does not get it until the tenant is served with keys again. Until then the rollback check has no proof from the sink for the end of that chain.
+- A checkpoint signed by a key of the tenant that has a ceiling is shipped, while the rollback check judges what the sink holds under keys with no ceiling. No server stores a ceiling for a tenant's key today; one that does must settle this first.
+- Someone with the runtime login can add rows to a chain that do not verify. Many of them make the read of that chain long, up to its deadline of 10 seconds, and a very large one can fail the read of a page. Both are logged at each run.
 - Between two runs a tenant that is served again waits up to 60 seconds, and longer when many pages do not settle: 10 seconds for each page of 256 tenants with a chain that the receiver refuses.
 - An earlier checkpoint that was not delivered is not sent: the newest covers its entries. The sink then lacks that checkpoint, as when a full queue drops one.
 
-Tests: `crates/attenuo-audit/tests/postgres/owed_to_sink.rs`, one in `crates/attenuo-audit/tests/shipped.rs`, one conformance case, `crates/attenuo-server/src/tenancy/cluster_tests/sink_owed.rs`, and tests in `sink.rs`, `sink/owed.rs` and `tests/checkpoint_sink.rs` of the server.
+Tests: `crates/attenuo-audit/tests/postgres/owed_to_sink.rs`, one in `crates/attenuo-audit/tests/shipped.rs`, one conformance case, `crates/attenuo-server/src/tenancy/cluster_tests/sink_owed_tests.rs`, and tests in `sink.rs`, `sink/owed.rs` and `tests/checkpoint_sink.rs` of the server.
 
 ## 5. Schema numbers and order
 

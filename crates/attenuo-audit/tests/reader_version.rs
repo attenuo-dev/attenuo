@@ -187,7 +187,7 @@ fn the_platform_tenant_is_named_only_where_it_is_defined() {
         "attenuo-server/src/sink/owed.rs",
         "attenuo-server/src/state.rs",
         "attenuo-server/src/tenancy/access.rs",
-        "attenuo-server/src/tenancy/cluster_tests/sink_owed.rs",
+        "attenuo-server/src/tenancy/cluster_tests/sink_owed_tests.rs",
         "attenuo-server/src/tenancy/held.rs",
         "attenuo-server/src/tenancy/held_tests.rs",
         "attenuo-server/src/tenancy/key_reload.rs",

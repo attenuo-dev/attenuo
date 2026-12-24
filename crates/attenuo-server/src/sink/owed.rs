@@ -43,6 +43,9 @@ const SETTLE: Duration = Duration::from_secs(10);
 /// How often that wait looks at the queues.
 const SETTLE_POLL: Duration = Duration::from_millis(50);
 
+/// How long one page writes the records of deliveries again, at most.
+const RECORD_MAX: Duration = Duration::from_secs(5);
+
 /// Tenants' chains of one page.
 const PAGE: usize = 256;
 
@@ -55,6 +58,8 @@ pub(crate) struct Pace {
     pub(crate) every: Duration,
     pub(crate) settle: Duration,
     pub(crate) page: usize,
+    /// How long one page writes the records of deliveries again, at most.
+    pub(crate) record: Duration,
 }
 
 impl Default for Pace {
@@ -63,6 +68,7 @@ impl Default for Pace {
             every: EVERY,
             settle: SETTLE,
             page: PAGE,
+            record: RECORD_MAX,
         }
     }
 }
@@ -79,8 +85,13 @@ pub(crate) async fn owed_ticks(
 ) {
     tokio::pin!(stop);
     let mut timer = JobTimer::new(pace.every, &state.leadership);
-    // A node that serves already, as the only node of a store does, waits for no tick.
-    state.leadership.ensure_ready().await;
+    // A node that serves already, as the only node of a store does, waits for no tick. A
+    // takeover's reload can take long, and goes on without this wait.
+    tokio::select! {
+        biased;
+        () = &mut stop => return,
+        () = state.leadership.ensure_ready() => {}
+    }
     let mut now = state.leadership.serving();
     loop {
         let term = match now.take() {
@@ -98,7 +109,12 @@ pub(crate) async fn owed_ticks(
             if state.leadership.serving() != Some(term) {
                 break;
             }
-            let queued = queue_page(&state, page, term).await;
+            // A task of its own: a panic ends one page, not the job.
+            let page = tokio::spawn(queue_page(state.clone(), page, term, pace.record));
+            let queued = page.await.unwrap_or_else(|e| {
+                tracing::error!(error = %e, "[audit.sink] a run ended early: tried again within a minute");
+                Vec::new()
+            });
             tokio::select! {
                 () = &mut stop => return,
                 () = settled(&state, &queued, term) => {}
@@ -130,17 +146,27 @@ fn pages(state: &AppState, size: usize) -> Vec<Vec<TenantId>> {
 
 /// Read what the chains of `page` owe in `term`, and queue it. A chain whose read failed is
 /// read again at the next run.
-async fn queue_page(state: &Arc<AppState>, page: Vec<TenantId>, term: Term) -> Vec<Queued> {
+async fn queue_page(
+    state: Arc<AppState>,
+    page: Vec<TenantId>,
+    term: Term,
+    record: Duration,
+) -> Vec<Queued> {
     let scope = Some(Scope::Term {
         term: term.0,
         epoch: term.1,
     });
-    let work =
-        state.blocking(move |s| BackgroundJob::Delivery.run(|| read_and_queue(s, &page, term)));
+    let work = state
+        .blocking(move |s| BackgroundJob::Delivery.run(|| read_and_queue(s, &page, term, record)));
     crate::cluster::scoped(scope, work).await
 }
 
-fn read_and_queue(state: &AppState, page: &[TenantId], term: Term) -> Vec<Queued> {
+fn read_and_queue(
+    state: &AppState,
+    page: &[TenantId],
+    term: Term,
+    record: Duration,
+) -> Vec<Queued> {
     let Some(sink) = &state.checkpoint_sink else {
         return Vec::new();
     };
@@ -163,13 +189,34 @@ fn read_and_queue(state: &AppState, page: &[TenantId], term: Term) -> Vec<Queued
             return Vec::new();
         }
     };
-    let mut queued = Vec::new();
+    let (mut queued, mut again) = (Vec::new(), Vec::new());
     let mut failed = Vec::new();
     for (tenant, owed) in page.iter().zip(chains) {
         match owed {
-            Ok(owed) => queue_chain(sink, owed, term, &mut queued),
+            Ok(owed) => {
+                queue_chain(sink, owed, term, &mut queued, &mut again);
+                // Turned off since the page was read: its lane was stopped, and a push starts
+                // one again. The tenants in force change before their lanes are stopped, so
+                // either side sees the other.
+                if !(tenant.is_default() || tenant.is_platform() || served(state, tenant)) {
+                    sink.retire_lane(tenant.as_str());
+                }
+            }
             Err(e) => failed.push((tenant, e)),
         }
+    }
+    // Last, and for a bounded time: a record is signed, and a signer may be slow or gone. What
+    // is left is still owed at the next run.
+    let until = std::time::Instant::now() + record;
+    for item in again {
+        if std::time::Instant::now() >= until || state.leadership.serving() != Some(term) {
+            break;
+        }
+        sink.handle().record_again(&item);
+    }
+    // A term that ended meanwhile fails the reads of its chains.
+    if state.leadership.serving() != Some(term) {
+        failed.clear();
     }
     if let Some((_, first)) = failed.first() {
         let named: Vec<&str> = failed
@@ -194,12 +241,19 @@ fn read_and_queue(state: &AppState, page: &[TenantId], term: Term) -> Vec<Queued
     queued
 }
 
-/// Queue what one chain owes: its anchors, oldest first, then its newest checkpoint.
+/// Whether the chain of `tenant`, which is neither the default nor the platform's, is shipped.
+fn served(state: &AppState, tenant: &TenantId) -> bool {
+    crate::tenancy::workers::runs(state, &state.tenants().others(), tenant.as_str())
+}
+
+/// Queue what one chain owes: its anchors, oldest first, then its newest checkpoint. What this
+/// term delivered already goes to `again`, to be recorded.
 fn queue_chain(
     sink: &CheckpointSink,
     owed: attenuo_audit::ChainOwed,
     term: Term,
     queued: &mut Vec<Queued>,
+    again: &mut Vec<Shipped>,
 ) {
     let handle = sink.handle();
     let url = sink.public_url();
@@ -213,10 +267,10 @@ fn queue_chain(
         .map(|cp| Shipped::Checkpoint(ShippedCheckpoint::new(cp, url.clone())));
     for item in anchors.chain(checkpoint) {
         let of = (item.tenant().map(str::to_owned), item.mark());
-        if handle.push_owed(item, term) == Put::Queued {
-            if let (tenant, Some(mark)) = of {
-                queued.push((tenant, mark));
-            }
+        match (handle.push_owed(item.clone(), term), of) {
+            (Put::Queued, (tenant, Some(mark))) => queued.push((tenant, mark)),
+            (Put::Delivered, _) => again.push(item),
+            _ => {}
         }
     }
 }
@@ -311,18 +365,9 @@ mod tests {
         out
     }
 
-    /// A start on SQLite, which keeps no record of the checkpoints delivered, ships the newest
-    /// checkpoint of each chain once: the default chain's, the platform chain's and those of
-    /// the tenants served, though nothing new is signed. The runs after it send nothing more.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_start_ships_the_newest_checkpoint_of_each_chain_again() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(tmp.path()).unwrap();
-        let config = config(&root);
+    /// Two records on the default chain and on `alpha`'s, a checkpoint after each.
+    fn write_two(state: &AppState) {
         let alpha = TenantId::parse("alpha").unwrap();
-        let platform = TenantId::platform();
-
-        let state = start(&config, &root.join("first.jsonl"));
         let log = state.unscoped_audit();
         let record = || {
             crate::routes::admin_record(
@@ -345,6 +390,20 @@ mod tests {
             log.chain_append(&alpha, record(), opts).unwrap();
             log.chain_checkpoint_signed(&alpha, state.now()).unwrap();
         }
+    }
+
+    /// A start on SQLite, which keeps no record of the checkpoints delivered, ships the newest
+    /// checkpoint of each chain once: the default chain's, the platform chain's and those of
+    /// the tenants served, though nothing new is signed. The runs after it send nothing more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_ships_the_newest_checkpoint_of_each_chain_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let config = config(&root);
+        let platform = TenantId::platform();
+
+        let state = start(&config, &root.join("first.jsonl"));
+        write_two(&state);
         drop(state);
 
         let lines = root.join("second.jsonl");
@@ -385,5 +444,109 @@ mod tests {
             assert_eq!(of.get(n), Some(&1), "{n:?}: {of:?}");
         }
         assert!(!of.contains_key(&("alpha".to_owned(), 1)), "{of:?}");
+    }
+    /// Wait for the run after the next `n`.
+    async fn runs(state: &AppState, n: u64) {
+        let runs = || state.leadership.counters().job_runs(Job::SinkOwed);
+        let (until, end) = (
+            runs() + n,
+            std::time::Instant::now() + Duration::from_secs(20),
+        );
+        while runs() <= until {
+            assert!(std::time::Instant::now() < end, "{} of {until}", runs());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// What was delivered in the term and is still read as owed is recorded again at each run,
+    /// for a bounded time, and a panic on the way ends that page only.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_panic_ends_one_page_and_not_the_job() {
+        for (record, again) in [(RECORD_MAX, true), (Duration::ZERO, false)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = std::fs::canonicalize(tmp.path()).unwrap();
+            let state = start(&config(&root), &root.join("lines.jsonl"));
+            let recorded = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let of_job = recorded.clone();
+            let sink = state.checkpoint_sink.as_ref().unwrap();
+            sink.on_delivered(move |_| {
+                let on = std::thread::current();
+                if !on.name().unwrap_or_default().contains("sink") {
+                    of_job.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    panic!("a record made to panic by a test");
+                }
+            });
+            write_two(&state);
+            let pace = Pace {
+                every: Duration::from_millis(20),
+                record,
+                ..Pace::default()
+            };
+            let job = tokio::spawn(owed_ticks(state.clone(), pace, std::future::pending()));
+            runs(&state, 5).await;
+            let times = recorded.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(times > 1, again, "{times}");
+            assert!(!job.is_finished());
+            job.abort();
+        }
+    }
+
+    /// A tenant turned off after its page was chosen has no lane once the page is queued: a push
+    /// that comes after its lane was stopped has started it again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tenant_turned_off_meanwhile_keeps_no_lane() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let state = start(&config(&root), &root.join("lines.jsonl"));
+        let sink = state.checkpoint_sink.as_ref().unwrap();
+        for tenant in ["alpha", "off"] {
+            sink.handle().push(&attenuo_audit::Checkpoint {
+                seq: 1,
+                head_hash: "ab".repeat(32),
+                at: "2026-10-23T00:00:00Z".into(),
+                kid: "k1".into(),
+                signature: "sig".into(),
+                tenant: Some(tenant.into()),
+            });
+        }
+        let page: Vec<TenantId> = [
+            TenantId::default_tenant(),
+            TenantId::platform(),
+            TenantId::parse("alpha").unwrap(),
+            TenantId::parse("off").unwrap(),
+        ]
+        .into();
+        let term = state.leadership.serving().unwrap();
+        queue_page(state.clone(), page, term, RECORD_MAX).await;
+        assert_eq!(sink.lane_tenants(), ["alpha", "platform"]);
+    }
+
+    /// A stop ends the job while a takeover's reload still runs.
+    #[tokio::test]
+    async fn a_stop_does_not_wait_for_a_takeover() {
+        let mut cfg = Config::default();
+        cfg.audit.sqlite_path = ":memory:".into();
+        let state = AppState::from_config_with_leadership(
+            &cfg,
+            attenuo_core::clock::system_clock(),
+            crate::cluster::Leadership::manual(Some(1)),
+        )
+        .unwrap();
+        let state = Arc::new(state);
+        state
+            .leadership
+            .install_takeover(Box::new(|_| Box::pin(std::future::pending())));
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let job = owed_ticks(state.clone(), Pace::default(), async move {
+            let _ = stopped.await;
+        });
+        tokio::pin!(job);
+        let early = tokio::time::timeout(Duration::from_millis(200), &mut job).await;
+        assert!(early.is_err(), "it waits for the takeover");
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), job)
+            .await
+            .expect("it waits no longer after the stop");
+        assert_eq!(state.leadership.counters().job_runs(Job::SinkOwed), 0);
     }
 }

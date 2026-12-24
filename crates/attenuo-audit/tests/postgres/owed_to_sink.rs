@@ -173,6 +173,9 @@ fn owed_checkpoints_are_read_a_page_at_a_time() {
     for i in written {
         write(&log, tenants[i].as_str(), 1);
     }
+    // One whose checkpoint was delivered: the rows of the page tell it too.
+    let sent = write(&log, tenants[3].as_str(), 1);
+    delivered(&log, tenants[3].as_str(), DeliveryKind::Checkpoint, &sent);
     let cost = |n: usize| {
         let before = statements_of_this_thread();
         let owed = read(&log, &tenants[..n]);
@@ -370,6 +373,71 @@ fn a_chain_that_cannot_be_read_stops_no_other() {
         read[1]
     );
     assert_eq!(seqs(read[2].as_ref().unwrap()).1, Some(4));
+}
+
+/// The anchor of an imported section, which nobody marks as shipped, does not cost its chain a
+/// read of its own each time.
+#[test]
+fn an_imported_anchor_costs_no_read_of_its_own() {
+    let Some(db) = Bare::new("an_imported_anchor_costs_no_read_of_its_own") else {
+        return;
+    };
+    let (_lease, log) = led_log(&db, "sink-a", &issuer());
+    write(&log, "acme", 8);
+    prune(&log, "acme", 8);
+    let cost = |name: &str, want: (Vec<u64>, Option<u64>)| {
+        let before = statements_of_this_thread();
+        assert_eq!(owed(&log, name), want);
+        statements_of_this_thread() - before
+    };
+    let of_none = cost("beta", (vec![], None));
+    assert!(cost("acme", (vec![8], Some(9))) > of_none);
+    // The same rows, read as an imported section that ends at the anchor.
+    db.sql(
+        "ALTER TABLE chain_meta DISABLE TRIGGER USER; \
+         UPDATE chain_meta SET genesis_version = 1, base_seq = 7, v2_from_seq = 9 \
+             WHERE tenant = 'acme'; \
+         ALTER TABLE chain_meta ENABLE TRIGGER USER;",
+    )
+    .unwrap();
+    assert_eq!(cost("acme", (vec![], Some(9))), of_none);
+}
+
+/// A delivery counts for a checkpoint when it is one of that checkpoint, by its hash too, or of
+/// a later one.
+#[test]
+fn a_delivery_counts_for_its_checkpoint_and_those_before_it() {
+    let Some(db) = Bare::new("a_delivery_counts_for_its_checkpoint_and_those_before_it") else {
+        return;
+    };
+    let (_lease, log) = led_log(&db, "sink-a", &issuer());
+    for name in ["acme", "default"] {
+        write(&log, name, 4);
+        let second = write(&log, name, 4);
+        // Past the trigger that wants the hash of the chain's checkpoint.
+        db.sql("ALTER TABLE checkpoint_deliveries DISABLE TRIGGER USER")
+            .unwrap();
+        let other = (second.0, "ab".repeat(32));
+        delivered(&log, name, DeliveryKind::Checkpoint, &other);
+        db.sql("ALTER TABLE checkpoint_deliveries ENABLE TRIGGER USER")
+            .unwrap();
+        assert_eq!(owed(&log, name).1, Some(8), "{name}");
+        delivered(&log, name, DeliveryKind::Checkpoint, &second);
+        assert_eq!(owed(&log, name).1, None, "{name}");
+        // The newest one that verifies is now the first, which that delivery covers.
+        let table = if name == "default" {
+            "checkpoints"
+        } else {
+            "tenant_checkpoints"
+        };
+        db.sql(&format!(
+            "ALTER TABLE {table} DISABLE TRIGGER USER; \
+             UPDATE {table} SET signature = 'not-a-signature' WHERE seq = 8; \
+             ALTER TABLE {table} ENABLE TRIGGER USER;"
+        ))
+        .unwrap();
+        assert_eq!(owed(&log, name).1, None, "{name}");
+    }
 }
 
 /// Delivery rows that do not tell what was delivered do not keep a checkpoint from the sink:
