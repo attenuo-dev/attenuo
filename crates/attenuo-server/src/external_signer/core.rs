@@ -714,6 +714,7 @@ impl<B: Backend> ExternalSigner for Signer<B> {
                     key = %self.label,
                     class = class.label(),
                     error = %e.detail,
+                    closes_the_window = gate == Gate::Probe,
                     "the key service refused a message for its size"
                 );
                 return result;

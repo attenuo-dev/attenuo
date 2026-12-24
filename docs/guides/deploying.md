@@ -669,11 +669,13 @@ In a new GKE pod the metadata server may need some seconds before it answers. at
 
 ### Rotating a Google Cloud KMS key
 
+With two nodes on Postgres, "every replica" is each server process, the standby too. A standby cannot reload its keys: put the new config file on it and restart it, before you go on to the next step.
+
 1. Make a new version: `gcloud kms keys versions create --key issuer --keyring attenuo --location europe-west3`. Nothing changes in attenuo: it uses the versions its config names.
 2. Compute the new version's `kid` as in step 4 above, and keep its public file. Add the version to `verify_versions` and its `kid` to `expected_kids`, and run `attenuo admin key reload` on every replica. The new version is published and does not sign yet.
 3. Wait for every JWKS cache (the cache time of your verifiers).
 4. Set `key_version` to the new version, put the old one in `verify_versions`, and reload every replica. Tokens of both versions verify.
-5. To retire the old version, **first** put its public file in `[issuer] previous_key_paths`, take the version out of `verify_versions` and its `kid` out of `expected_kids`, and reload every replica. **Only then** disable the version at Google, and later destroy it. Keep the file in `previous_key_paths` for as long as the audit log holds a checkpoint or anchor the version signed.
+5. To retire the old version, **first** put its public file in `[issuer] previous_key_paths`, take the version out of `verify_versions` and its `kid` out of `expected_kids`, and reload every replica. **Only then**, when no node's config names the version any more, disable it at Google, and later destroy it. Keep the file in `previous_key_paths` for as long as the audit log holds a checkpoint or anchor the version signed.
 
 The order of step 5 matters. Google gives the public key of an enabled version only. With a disabled version still in `verify_versions`, the next start is refused, and so is the next reload. After it was destroyed, Google does not give its public key any more at all, and the file is the only copy.
 
@@ -687,7 +689,7 @@ The order of step 5 matters. Google gives the public key of an enabled version o
 
 What fails and what goes on is the same as [when Vault is down](#when-vault-is-down). In short, new tokens are refused with `503` `signer_unavailable`, tokens already issued keep working, leases can be revoked, and tool calls stop once the audit log reaches its bound of unsigned entries.
 
-Watch `signer_requests_total{result}` and alert on anything but `ok` and `message_too_large` (a caller asked for a token Google refuses for its size). `denied` means that Google refuses the server: a permission was taken away, or the version was disabled. `/readyz` shows `checks.signer`, `checks.signer_audit` and `checks.signer_token` as with Vault, and `checks.signer_credentials` for the access token. `expiring` there is normal for a few minutes of each token's life: the metadata server hands out the same token until shortly before its end. `failing` means that the token has expired and the metadata server gives no other.
+Watch `signer_requests_total{result}` and alert on anything but `ok` and `message_too_large`. The latter counts tokens that Google refused for their size, which their callers can make smaller. But when it rises while `ok` does not, Google's limit is below what your ordinary tokens need, and you cannot use this backend: alert on that. `/readyz` does not show it. `denied` means that Google refuses the server: a permission was taken away, or the version was disabled. `/readyz` shows `checks.signer`, `checks.signer_audit` and `checks.signer_token` as with Vault, and `checks.signer_credentials` for the access token. `expiring` there is normal for a few minutes of each token's life: the metadata server hands out the same token until shortly before its end. `failing` means that the token has expired and the metadata server gives no other.
 
 ### What Google Cloud KMS does not protect
 

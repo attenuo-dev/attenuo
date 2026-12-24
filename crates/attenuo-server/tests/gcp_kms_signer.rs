@@ -963,7 +963,11 @@ fn a_section_that_cannot_work_is_refused_before_anything_is_sent() {
             with(&|o| o.verify_versions = (2..19).collect()),
             "more than 16",
         ),
-        (with(&|o| o.rate = 4), "max_signatures_per_second"),
+        // The key is required, so nothing about leaving it out.
+        (
+            with(&|o| o.rate = 4),
+            "max_signatures_per_second is 4; it must be at least 5. Two a second",
+        ),
         (
             with(&|o| (o.timeout_ms, o.max_attempts) = (1000, 3)),
             "more than 2500 ms",

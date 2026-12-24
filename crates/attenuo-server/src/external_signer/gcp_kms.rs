@@ -188,7 +188,7 @@ pub(crate) fn check(c: &GcpKmsSignerSection) -> anyhow::Result<()> {
     }
     limits::check_expected_kids(at, &c.expected_kids)?;
     limits::check_wait(at, c.timeout_ms, c.max_attempts)?;
-    limits::check_rate(at, Some(c.max_signatures_per_second))?;
+    limits::check_rate(at, Some(c.max_signatures_per_second), "")?;
     endpoint(&c.endpoint).map(drop)
 }
 
