@@ -5373,8 +5373,8 @@ async fn in_use(state: &AppState, n: usize) {
 
 /// A tenant's admin calls on `[admin] listen` and on the console take places of one share, the
 /// one of the main listener where that serves them. Over it each listener answers `503
-/// overloaded`, but to a revoke, which has places of its own. The platform's routes on those listeners, another tenant and the same tenant's
-/// other routes go on.
+/// overloaded`, but to a revoke, which has places of its own. The platform's routes on those
+/// listeners, another tenant and the same tenant's other routes go on.
 #[tokio::test]
 async fn a_tenants_admin_calls_have_one_share_on_every_listener() {
     for private in [true, false] {
