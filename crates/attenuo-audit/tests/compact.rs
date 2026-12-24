@@ -1185,6 +1185,76 @@ fn a_backup_checks_the_checkpoints_and_anchors_of_every_chain() {
     );
 }
 
+/// The default chain is kept in tables of its own, so a chain named `default` among the
+/// tenants' is none of attenuo's: no reader takes it for the default chain or for a tenant's.
+/// A compact is refused by name and leaves the file, and a backup keeps the copy and names it.
+#[test]
+fn a_chain_named_default_among_the_tenants_is_no_chain() {
+    use attenuo_audit::{AuditChainsIn, ChainOptions};
+    let plain = ChainOptions {
+        slack: false,
+        synced: false,
+    };
+    let issuer = issuer();
+    let dir = tempfile::tempdir().unwrap();
+    let path = small_file(dir.path(), &issuer);
+    let acme = attenuo_core::TenantId::parse("acme").unwrap();
+    {
+        let log = SqliteAudit::open(&path)
+            .unwrap()
+            .with_checkpointing(issuer.detached_signer(), 2);
+        log.start_checkpoint_signer();
+        for i in 0..4 {
+            log.chain_append(&acme, record(i), plain).unwrap();
+        }
+        log.chain_settle_checkpoints(&acme).unwrap();
+    }
+    // The file's own guards refuse the name, so whoever wrote it dropped the guards.
+    let c = Connection::open(&path).unwrap();
+    for table in ["chain_meta", "tenant_audit", "tenant_checkpoints"] {
+        let guards: Vec<String> = c
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ?1")
+            .unwrap()
+            .query_map([table], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for g in guards {
+            c.execute_batch(&format!("DROP TRIGGER {g}")).unwrap();
+        }
+        // The table of the chains' forms refuses the name by a check of its own, which the
+        // integrity check of the file would name first.
+        let change = match table {
+            "chain_meta" => "DELETE FROM chain_meta".to_owned(),
+            _ => format!("UPDATE {table} SET tenant = 'default'"),
+        };
+        assert!(c.execute(&change, []).unwrap() > 0, "{table} has no row");
+    }
+    drop(c);
+
+    let before = bytes(&path);
+    let (code, detail) = refused(compact(&path, options()));
+    assert_eq!(code, "chain_broken");
+    assert!(
+        detail.contains("tenant `default` does not verify (first bad seq 1)"),
+        "{detail}"
+    );
+    assert_eq!(bytes(&path), before, "a refusal leaves the file as it was");
+
+    let copy = dir.path().join("copy.sqlite");
+    let r = attenuo_audit::backup(&path, &copy).unwrap();
+    assert!(copy.exists() && !r.consistent());
+    assert!(r.state.chain.ok);
+    let walks = &r.state.tenant_chains;
+    assert_eq!(walks.len(), 1, "{walks:?}");
+    assert_eq!(walks[0].tenant, "default");
+    assert_eq!(walks[0].chain.first_bad_seq, Some(1));
+    assert_eq!(
+        r.checkpoint_problems,
+        ["tenant `default`: no chain is kept under this name"]
+    );
+}
+
 /// A table `VACUUM` may give new rowids (no `INTEGER PRIMARY KEY`, no index) is refused by
 /// name. None of attenuo's own tables is one; this one was added by hand.
 #[test]

@@ -482,7 +482,8 @@ pub trait AuditChainsIn: Send + Sync {
 ///
 /// # Errors
 ///
-/// The name is neither.
+/// The name is neither. `default` is neither: `parse` refuses it as reserved, and the default
+/// chain is kept in tables of its own.
 pub(crate) fn stored_chain_tenant(
     name: &str,
 ) -> Result<TenantId, attenuo_core::tenant::TenantIdError> {
