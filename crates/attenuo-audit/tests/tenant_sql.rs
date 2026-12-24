@@ -494,14 +494,25 @@ fn no_postgres_upsert_on_a_tenant_table_updates_on_conflict() {
 /// [`platform_scope_is_named_only_where_listed`].
 const PLATFORM_SCOPE: &[(&str, &str, usize, &str)] = &[
     (
+        "attenuo-audit/src/postgres/deliveries/owed.rs",
+        "platform_fenced_snapshot",
+        1,
+        "what up to 256 tenant chains at once may still owe the checkpoint sink: the form, the \
+         newest checkpoint, the newest anchor and the newest delivery of each. Each row is put \
+         with its chain by the tenant it names, a signature is checked for that chain, and no \
+         row is written",
+    ),
+    (
         "attenuo-audit/src/postgres/deliveries.rs",
         "platform_snapshot",
-        2,
+        3,
         "what the full rollback check reads of up to 256 tenant chains at once, with no fence \
          because a standby and a node taking over run it: the newest delivery of each, and in \
          one snapshot each chain's head, row and checkpoint at its reference, newest anchor \
          and newest delivery. Each row is put with its chain by the tenant it names, a \
-         signature is checked for that chain, and no row is written",
+         signature is checked for that chain, and no row is written. And the names of the \
+         chains whose newest deliveries the plan of a keys reload reads, to find the keys that \
+         signed them",
     ),
     (
         "attenuo-audit/src/postgres/enable.rs",
@@ -589,9 +600,10 @@ const PLATFORM_SCOPE: &[(&str, &str, usize, &str)] = &[
     (
         "attenuo-audit/src/postgres/names.rs",
         "platform_write_with",
-        2,
-        "the insert of a served name (`tenant_names` only) and the retire of a name, whose \
-         update of the tenant's export cursors runs in that tenant's own scope (`retire_in`)",
+        3,
+        "the insert of a served name (`tenant_names` only); the retire of a name, whose \
+         update of the tenant's export cursors runs in that tenant's own scope (`retire_in`); \
+         and the locked read of one name's row (`tenant_names` only), which is rolled back",
     ),
     (
         "attenuo-audit/src/postgres/retention.rs",
@@ -617,10 +629,12 @@ const PLATFORM_SCOPE: &[(&str, &str, usize, &str)] = &[
     (
         "attenuo-audit/src/postgres/tenant_chain.rs",
         "platform_fenced_snapshot",
-        1,
+        2,
         "the list of every tenant's chain and its head (`chain_meta`, `tenant_audit_heads`), \
          read by the one signer that serves every chain and by the timer that checkpoints \
-         every chain whose head moved; checkpoint rows are read there through `trust.rs` only",
+         every chain whose head moved; checkpoint rows are read there through `trust.rs` only. \
+         And which of up to 256 tenants have an administrative record of a tool: their names \
+         only, each tenant's records are then read in a snapshot of that tenant",
     ),
     (
         "attenuo-audit/src/postgres/tenant_chain.rs",

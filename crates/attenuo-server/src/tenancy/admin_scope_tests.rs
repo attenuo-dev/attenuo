@@ -18,6 +18,10 @@ use crate::operators::AdminRole;
 use crate::state::AppState;
 use crate::tenant::TenantState;
 
+// Said again here, for the source scans, which read each file by itself.
+#[cfg(test)]
+mod opened_reads_tests;
+
 const PUBLIC: &str = "https://attenuo.example";
 
 const ROLES: [&str; 3] = ["viewer", "operator", "admin"];
@@ -422,6 +426,7 @@ pub(super) const TENANT_ROUTES: &[(&str, &str)] = &[
     ("GET", "/admin/audit/checkpoint"),
     ("GET", "/admin/audit/export"),
     ("GET", "/admin/audit/export/sinks"),
+    ("GET", "/admin/encryption/keys"),
     ("GET", "/admin/policies"),
     ("POST", "/admin/policies/evaluate"),
     ("POST", "/admin/policies/reload"),
@@ -3687,12 +3692,238 @@ async fn a_tenants_export_names_its_chain_and_the_defaults_does_not() {
     assert!(!first_line.contains("\"chain\""), "{first_line}");
 }
 
+/// A key row of id `id`, in the form a store takes.
+pub(super) fn key_row(id: &str) -> attenuo_audit::KeyRow {
+    attenuo_audit::KeyRow {
+        id: id.into(),
+        purpose: attenuo_audit::KeyRowPurpose::Dek,
+        kek_backend: "file".into(),
+        kek_ref: "/etc/attenuo/kek".into(),
+        kek_version: 1,
+        wrapped: vec![7; 60],
+        commitment: "ab".repeat(32),
+        state: attenuo_audit::KeyRowState::Active,
+        claimed_by: None,
+        claimed_epoch: None,
+        created_at: time::OffsetDateTime::UNIX_EPOCH,
+        retired_at: None,
+    }
+}
+
+/// The key bundle of a tenant is its own rows under its own name, on its own path only: a
+/// tenant with none is told so, and no operator of one tenant gets another's.
+#[tokio::test]
+async fn a_key_bundle_is_its_own_tenants() {
+    let f = Fixture::new();
+    let (app, state) = enabled_server(&f, &f.config, None);
+    tenant(&state, "alpha").await;
+    tenant(&state, "beta").await;
+    let alpha = attenuo_core::TenantId::parse("alpha").unwrap();
+    let platform = attenuo_core::TenantId::platform();
+    let default = attenuo_core::TenantId::default_tenant();
+    for (tenant, id) in [(&alpha, "of-alpha"), (&platform, "of-platform")] {
+        let rows = state.unscoped_leases();
+        assert!(rows.insert_key_row(tenant, &key_row(id)).unwrap());
+    }
+
+    let of_alpha = "/t/alpha/admin/encryption/keys";
+    let of_beta = "/t/beta/admin/encryption/keys";
+    let (status, body) = get(&app, of_alpha, &tenant_op("alpha", "viewer")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["tenant"], "alpha");
+    assert_eq!(body["keys"].as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(body["keys"][0]["key_id"], "of-alpha");
+
+    for (path, token) in [
+        (of_beta, tenant_op("beta", "viewer")),
+        ("/admin/encryption/keys", legacy()),
+    ] {
+        let (status, body) = get(&app, path, &token).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(body["code"], "no_encryption_keys", "{path}: {body}");
+    }
+    let platform_admin = platform_op("admin");
+    for token in [
+        tenant_op("beta", "admin"),
+        platform_admin.clone(),
+        platform_op("viewer"),
+        legacy(),
+    ] {
+        let (status, body) = get(&app, of_alpha, &token).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"], "tenant_unknown", "{body}");
+    }
+
+    // One record, in the chain of the tenant whose keys they are, by the operator who took
+    // them. The calls that gave nothing left none, in any chain.
+    let tool = crate::routes::encryption_keys::TOOL;
+    let subjects = |t: &TenantState| -> Vec<String> {
+        let records = records_of(t, tool).into_iter();
+        records.map(|r| r.originating_subject).collect()
+    };
+    let (in_alpha, in_beta, in_default) = (
+        self::tenant(&state, "alpha").await,
+        self::tenant(&state, "beta").await,
+        self::tenant(&state, "default").await,
+    );
+    let viewer = subjects(&in_alpha);
+    assert_eq!(viewer.len(), 1, "{viewer:?}");
+    // A platform admin after an access: in the tenant's chain too, under its own name.
+    let (status, body) = access(&app, "alpha", &platform_admin).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = get(&app, of_alpha, &platform_admin).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let both = subjects(&in_alpha);
+    assert_eq!(both.len(), 2, "{both:?}");
+    assert_eq!(both[0], viewer[0]);
+    assert_ne!(both[1], viewer[0]);
+    let entered = records_of(&in_alpha, crate::tenancy::access::TOOL);
+    assert_eq!(both[1], entered[0].originating_subject);
+    assert!(subjects(&in_beta).is_empty() && subjects(&in_default).is_empty());
+    assert!(platform_records_of(&state, tool).is_empty());
+
+    // The default tenant's own, once it has one.
+    let rows = state.unscoped_leases();
+    assert!(rows
+        .insert_key_row(&default, &key_row("of-default"))
+        .unwrap());
+    let (_, body) = get(&app, "/admin/encryption/keys", &legacy()).await;
+    assert_eq!(body["tenant"], "default");
+    assert_eq!(body["keys"].as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(body["keys"][0]["key_id"], "of-default");
+    assert_eq!(
+        (subjects(&in_alpha).len(), subjects(&in_default).len()),
+        (2, 1)
+    );
+}
+
+/// In a tenant's chain the record of a bundle is on disk before the bundle leaves, on a store at
+/// `durability = "normal"`; the record of another admin action commits as the store is set. A
+/// trigger of the log's own connection notes the level inside each transaction.
+#[tokio::test]
+async fn the_record_of_a_tenants_key_bundle_is_synced() {
+    let f = Fixture::new();
+    let (app, state) = enabled_server(&f, &f.config, None);
+    tenant(&state, "alpha").await;
+    let alpha = attenuo_core::TenantId::parse("alpha").unwrap();
+    let rows = state.unscoped_leases();
+    assert!(rows.insert_key_row(&alpha, &key_row("of-alpha")).unwrap());
+    let log = (**state.unscoped_audit()).as_any();
+    let log: &attenuo_audit::SqliteAudit = log.downcast_ref().unwrap();
+    log.with_connection(|c| {
+        Ok(c.execute_batch(
+            "CREATE TEMP TABLE seen (tool TEXT, level INTEGER);
+             CREATE TEMP TRIGGER on_insert AFTER INSERT ON main.tenant_audit
+             WHEN NEW.tenant = 'alpha' BEGIN
+                 INSERT INTO seen SELECT NEW.tool, synchronous FROM pragma_synchronous;
+             END;",
+        )?)
+    })
+    .unwrap();
+    let admin = tenant_op("alpha", "admin");
+    let reload = "/t/alpha/admin/policies/reload";
+    let (status, body) = post(&app, reload, &admin, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = get(&app, "/t/alpha/admin/encryption/keys", &admin).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let seen: Vec<(String, i64)> = log
+        .with_connection(|c| {
+            let mut read = c.prepare("SELECT tool, level FROM seen ORDER BY rowid")?;
+            let rows = read.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .unwrap();
+    let (normal, full) = (1, 2);
+    let want = [
+        ("admin.policies.reload".to_owned(), normal),
+        (crate::routes::encryption_keys::TOOL.to_owned(), full),
+    ];
+    assert_eq!(seen, want);
+}
+
+/// In a sealed chain the record of a bundle is sealed as every other. While its keys cannot be
+/// had it cannot be written, so there is no bundle; the default chain and its keys play no part.
+#[tokio::test]
+async fn a_key_bundle_of_a_sealed_chain_needs_the_keys_for_its_record() {
+    let f = Fixture::new();
+    let (app, state) = enabled_server(&f, &f.config, None);
+    let in_alpha = tenant(&state, "alpha").await;
+    let alpha = attenuo_core::TenantId::parse("alpha").unwrap();
+    let sealing = seal_records(&f, &state, std::slice::from_ref(&alpha));
+    let (path, viewer) = (
+        "/t/alpha/admin/encryption/keys",
+        tenant_op("alpha", "viewer"),
+    );
+
+    let away = attenuo_audit::record_seal::testing::unavailable;
+    let sealer = sealing.sealer(&alpha);
+    sealer.fail_prepare(away());
+    let before = in_alpha.stores.audit.head().unwrap().map(|e| e.seq);
+    let (status, body) = get(&app, path, &viewer).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], "admin_action_not_audited", "{body}");
+    assert!(body.get("keys").is_none(), "{body}");
+    let head = in_alpha.stores.audit.head().unwrap();
+    assert_eq!(head.map(|e| e.seq), before);
+
+    let (status, body) = get(&app, path, &viewer).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["keys"].as_array().unwrap().len(), 2, "{body}");
+    let entry = in_alpha.stores.audit.head().unwrap().unwrap();
+    assert!(entry.is_sealed(), "{entry:?}");
+    let record = in_alpha.stores.audit.open_entry(&entry).unwrap();
+    assert_eq!(record.tool, crate::routes::encryption_keys::TOOL);
+}
+
+/// From here on the records of `tenants` are sealed on the server of [`enabled_server`], under
+/// test keys, with no record of the keys themselves.
+fn seal_records(
+    f: &Fixture,
+    state: &AppState,
+    tenants: &[attenuo_core::TenantId],
+) -> Arc<attenuo_audit::record_seal::testing::TestRecordSealing> {
+    seal_records_with(f, state, tenants, |keys| keys)
+}
+
+/// [`seal_records`] with what `sealing` makes of the test keys.
+fn seal_records_with(
+    f: &Fixture,
+    state: &AppState,
+    tenants: &[attenuo_core::TenantId],
+    sealing: impl FnOnce(
+        Arc<attenuo_audit::record_seal::testing::TestRecordSealing>,
+    ) -> Arc<dyn attenuo_audit::record_seal::RecordSealing>,
+) -> Arc<attenuo_audit::record_seal::testing::TestRecordSealing> {
+    let log = raise_gate(f, state);
+    let rows = (**state.unscoped_leases()).as_any();
+    let rows: &attenuo_audit::SqliteLeaseStore = rows.downcast_ref().unwrap();
+    let none = std::sync::Weak::<attenuo_audit::SqliteAudit>::new();
+    let keys = attenuo_audit::record_seal::testing::TestRecordSealing::new(tenants, rows, none);
+    for t in tenants {
+        let skip = &keys.sealer(t).skip_records;
+        skip.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    log.set_record_sealing(sealing(keys.clone())).unwrap();
+    keys
+}
+
+/// Let the store of the server of [`enabled_server`] hold sealed entries. Its audit log.
+fn raise_gate<'a>(f: &Fixture, state: &'a AppState) -> &'a attenuo_audit::SqliteAudit {
+    let db = std::fs::canonicalize(f._tmp.path().join("store/audit.db")).unwrap();
+    attenuo_audit::read_as_sealed_build_for_tests(&db.to_string_lossy());
+    let log = (**state.unscoped_audit()).as_any();
+    let log: &attenuo_audit::SqliteAudit = log.downcast_ref().unwrap();
+    let gate = "UPDATE audit_meta SET value = '3' WHERE key = 'min_reader_version'";
+    log.with_connection(|c| Ok(c.execute_batch(gate)?)).unwrap();
+    log
+}
+
 /// The export of a chain is in format v4 when its range holds an entry stored sealed: the
 /// default tenant's with no `chain` member still, another tenant's with it. The range decides,
 /// not the filter, and a range with none stays as it was.
 #[tokio::test]
 async fn an_exports_format_says_whether_its_range_is_sealed() {
-    use attenuo_audit::record_seal::testing::TestRecordSealing;
     use attenuo_audit::{EXPORT_FORMAT, EXPORT_FORMAT_V3, EXPORT_FORMAT_V4};
 
     let f = Fixture::new();
@@ -3723,21 +3954,7 @@ async fn an_exports_format_says_whether_its_range_is_sealed() {
     let heads = [false, true].map(|alphas| append(alphas).seq);
 
     // From here on the records of both are sealed.
-    let db = std::fs::canonicalize(f._tmp.path().join("store/audit.db")).unwrap();
-    attenuo_audit::read_as_sealed_build_for_tests(&db.to_string_lossy());
-    let own: &attenuo_audit::SqliteAudit = (**log).as_any().downcast_ref().unwrap();
-    let gate = "UPDATE audit_meta SET value = '3' WHERE key = 'min_reader_version'";
-    own.with_connection(|c| Ok(c.execute_batch(gate)?)).unwrap();
-    let rows = (**state.unscoped_leases()).as_any();
-    let rows: &attenuo_audit::SqliteLeaseStore = rows.downcast_ref().unwrap();
-    let tenants = [default, alpha.clone()];
-    let none = std::sync::Weak::<attenuo_audit::SqliteAudit>::new();
-    let sealing = TestRecordSealing::new(&tenants, rows, none);
-    for t in &tenants {
-        let skip = &sealing.sealer(t).skip_records;
-        skip.store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-    own.set_record_sealing(sealing).unwrap();
+    seal_records(&f, &state, &[default, alpha.clone()]);
     for (alphas, head) in [false, true].into_iter().zip(heads) {
         let e = append(alphas);
         assert!(e.is_sealed() && e.seq == head + 1);

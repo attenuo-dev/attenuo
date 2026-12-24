@@ -38,12 +38,45 @@ impl Config {
     /// The broker itself is checked by [`Config::check_token_brokers`]. The message names the
     /// upstream, never a secret.
     pub fn check_upstream_credentials(&self) -> anyhow::Result<()> {
+        self.check_upstream_credentials_of(false)
+    }
+
+    /// [`check_upstream_credentials`](Self::check_upstream_credentials), which logs nothing
+    /// when `quiet`: the caller then logs the warnings itself where it needs them
+    /// ([`Config::log_upstream_warnings`]).
+    pub(crate) fn check_upstream_credentials_of(&self, quiet: bool) -> anyhow::Result<()> {
         for u in &self.upstreams {
             if let Some(c) = &u.credential {
                 check_one(&u.name, &u.url, c)?;
+                if !quiet {
+                    warn_of_cleartext(None, &u.name, c);
+                }
             }
         }
         Ok(())
+    }
+
+    /// Log the warnings of the `[[upstreams]]` of the tenant `tenant`, whose sections are in
+    /// place, that a quiet check did not log.
+    pub(crate) fn log_upstream_warnings(&self, tenant: &str) {
+        for u in &self.upstreams {
+            if let Some(c) = &u.credential {
+                warn_of_cleartext(Some(tenant), &u.name, c);
+            }
+        }
+    }
+}
+
+/// Warn of a credential that [`check_one`] accepted for a plain `http://` upstream off
+/// loopback: it accepts `allow_insecure_http` for no other.
+fn warn_of_cleartext(tenant: Option<&str>, name: &str, c: &CredentialConfig) {
+    if c.allow_insecure_http {
+        tracing::warn!(
+            tenant,
+            upstream = ?name,
+            "[upstreams.credential] allow_insecure_http = true: the upstream credential is \
+             sent over plain http:// off loopback, in cleartext"
+        );
     }
 }
 
@@ -108,19 +141,12 @@ fn check_one(name: &str, url: &str, c: &CredentialConfig) -> anyhow::Result<()> 
              loopback; remove it"
         );
     }
-    if http && !loopback {
-        if !c.allow_insecure_http {
-            anyhow::bail!(
-                "{at}: the upstream url is plain http:// on a host that is not loopback, so the \
-                 secret would cross the network in cleartext. Use an https:// URL, or set \
-                 allow_insecure_http = true in [upstreams.credential] if this network is one \
-                 you trust"
-            );
-        }
-        tracing::warn!(
-            upstream = ?name,
-            "[upstreams.credential] allow_insecure_http = true: the upstream credential is \
-             sent over plain http:// off loopback, in cleartext"
+    if http && !loopback && !c.allow_insecure_http {
+        anyhow::bail!(
+            "{at}: the upstream url is plain http:// on a host that is not loopback, so the \
+             secret would cross the network in cleartext. Use an https:// URL, or set \
+             allow_insecure_http = true in [upstreams.credential] if this network is one \
+             you trust"
         );
     }
     Ok(())

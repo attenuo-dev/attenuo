@@ -105,6 +105,11 @@ impl Bare {
         self.admin.execute_batch(sql)
     }
 
+    /// The one text `sql` answers, read outside the fence.
+    pub(crate) fn text(&self, sql: &str) -> String {
+        self.admin.with_raw_tx(|tx| tx.value_text(sql)).unwrap()
+    }
+
     /// The one `bigint` value `sql` answers, read outside the fence.
     pub(crate) fn value(&self, sql: &str) -> i64 {
         self.admin.with_raw_tx(|tx| tx.value_i64(sql)).unwrap()
@@ -927,6 +932,11 @@ const CLASSES: &[(&str, &str, Fenced)] =
             Plain("opens an entry the caller has read; it reads no row of the log"),
         ),
         ("AuditLog", "holds_sealed", Read),
+        (
+            "AuditLog",
+            "open_page",
+            Plain("opens entries the caller has read; it reads no row of the log"),
+        ),
         ("AuditLog", "seals_records", Plain(NO_DATABASE)),
         ("AuditLog", "range_filtered", Read),
         ("AuditLog", "entries_matching", Read),
@@ -1548,6 +1558,9 @@ fn call(
         ("AuditLog", "verify_chain_signed") => unit(log.verify_chain_signed(keys)),
         ("AuditLog", "open_entry") => unit(log.open_entry(&AuditEntry::next(None, record(1)))),
         ("AuditLog", "holds_sealed") => unit(log.holds_sealed(1, 10)),
+        ("AuditLog", "open_page") => {
+            unit(log.open_page(&[AuditEntry::next(None, record(1))], None))
+        }
         ("AuditLog", "seals_records") => unit(Ok(log.seals_records())),
         ("AuditLog", "range_filtered") => unit(log.range_filtered(1, 10, &rf, 10)),
         ("AuditLog", "entries_matching") => {

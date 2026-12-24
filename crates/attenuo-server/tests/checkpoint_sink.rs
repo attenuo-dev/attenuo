@@ -452,3 +452,42 @@ queue_capacity = 8
     let err = AppState::from_config(&bad).err().unwrap().to_string();
     assert!(err.contains("needs `path`"), "{err}");
 }
+
+/// A server that starts on a log whose last checkpoint may never have reached the sink sends it,
+/// though nothing new is signed.
+#[tokio::test]
+async fn a_start_sends_the_newest_checkpoint_of_the_log() {
+    let (rx, rx_server) = receiver(0).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut sink = fast(SinkSection::new(SinkKind::Webhook));
+    sink.url = Some(rx_server.url("/hook"));
+    let mut with_sink = config(&dir, sink);
+    // The same key at both starts: only a checkpoint that verifies is sent.
+    with_sink.issuer.private_key_pem_path = Some(dir.path().join("issuer.pem"));
+    let mut cfg = with_sink.clone();
+    cfg.audit.sink = None;
+    let h = start(dir, cfg).await;
+    h.mint().await;
+    let newest = h.state.unscoped_audit().checkpoints_before(u64::MAX, 1);
+    let newest = newest.unwrap().remove(0);
+    let released = h.state.released();
+    let Harness {
+        server,
+        state,
+        _dir,
+    } = h;
+    drop((server, state));
+    released.await;
+
+    let (router, state) = attenuo_server::build(&with_sink).unwrap();
+    let server = common::Running::start(with_sink, state.clone(), router).await;
+    wait_for(|| {
+        let got = rx.got.lock().unwrap();
+        got.iter().any(|(_, _, body)| {
+            let v: Value = serde_json::from_slice(body).unwrap();
+            v["checkpoint"]["head_hash"] == newest.head_hash.as_str()
+        })
+    })
+    .await;
+    server.stop(state).await;
+}

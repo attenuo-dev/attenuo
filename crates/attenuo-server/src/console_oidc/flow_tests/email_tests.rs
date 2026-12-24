@@ -121,7 +121,7 @@ async fn allow_unverified_email_lifts_the_rule() {
 }
 
 /// What the test logs while `f` runs, as text.
-async fn logged<F: std::future::Future>(f: F) -> (F::Output, String) {
+pub(super) async fn logged<F: std::future::Future>(f: F) -> (F::Output, String) {
     #[derive(Clone, Default)]
     struct Buf(Arc<Mutex<Vec<u8>>>);
     impl std::io::Write for Buf {

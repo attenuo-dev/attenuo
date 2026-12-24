@@ -43,11 +43,15 @@ pub mod enable_encryption;
 pub mod error;
 pub mod export;
 pub mod fsutil;
+pub mod key_bundle;
+pub mod key_check;
 pub mod key_rows;
 pub mod lease;
 pub mod log;
 pub mod memory;
 pub mod names;
+pub mod open_check;
+mod opened_export;
 mod opening;
 pub mod pending;
 #[cfg(feature = "postgres")]
@@ -91,7 +95,7 @@ pub use chain_share::{
     InKeyPass, JobConnections, KeyPass, ShareHold, CHAIN_BUSY, CONNECTIONS_FULL, KEY_STEP_TRIES,
     QUOTA_BUSY, SHARE_FULL,
 };
-pub use chains::{stored_chain_tenant, tenant_chain, AuditChainsIn, ChainImport};
+pub use chains::{stored_chain_tenant, tenant_chain, AuditChainsIn, ChainImport, ChainOwed};
 pub use checkpoint::{
     verify_with_checkpoints, verify_with_checkpoints_in, version_problem, Anchor, BadAnchor,
     BadCheckpoint, Checkpoint, CheckpointGap, CheckpointKeys, CheckpointTrust, SignedVerifyReport,
@@ -126,6 +130,8 @@ pub use export::{
     verify_export_with, Export, ExportChain, ExportFileReport, ExportHeader, ExportReport,
     LinkProblem, RecordFilter, VerifyOptions, EXPORT_FORMAT, EXPORT_FORMAT_V3, EXPORT_FORMAT_V4,
 };
+pub use key_bundle::{KeyBundle, KeyBundleError, KEY_BUNDLE_FORMAT};
+pub use key_check::{KeyCheck, KeyRefusal};
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub use key_rows::SetValuesSealed;
@@ -154,17 +160,19 @@ pub use names::{
     ConfirmBinding, NameCounts, NameState, TenantName, TENANT_NAMES_MAX, TOOL_TENANT_NAME_REUSED,
     TOOL_TENANT_RETIRED,
 };
+pub use opened_export::{OpenedEnd, OpenedHeader, Unopened, OPENED_FORMAT};
 pub use pending::{
     ChainOptions, ChangeFailed, ChangeUnit, PendingRecords, PendingRecordsIn, Recorded,
     RecordedChanges, RecordedChangesIn, TenantTwoStep, TwoStep,
 };
 #[cfg(feature = "postgres")]
 pub use postgres::{
-    CeilingWrite, ClockSkew, ClusterChange, ClusterStore, Fence, FenceScope, InForceRecord,
-    KeyCeiling, LeaderConfig, LeaderLease, LeaderRole, LeaseView, NodeRow, PasswordSource,
-    PostgresAudit, PostgresConfig, PostgresLeaseStore, ReplicationMode, ReplicationReport,
-    RollbackReference, RollbackVerdict, StandbyState, TlsSetting, DEFAULT_MAX_CLOCK_SKEW,
-    IN_FORCE_CONTEXT, IN_FORCE_DIGESTS_MAX, KEY_CEILING_CONTEXT, KEY_CEILING_V2_CONTEXT,
+    CeilingWrite, ClockSkew, ClusterChange, ClusterStore, Fence, FenceScope, InForceDigests,
+    InForceRecord, KeyCeiling, LeaderConfig, LeaderLease, LeaderRole, LeaseView, NodeRow,
+    PasswordSource, PostgresAudit, PostgresConfig, PostgresLeaseStore, ReplicationMode,
+    ReplicationReport, RollbackReference, RollbackVerdict, StandbyState, TlsSetting,
+    DEFAULT_MAX_CLOCK_SKEW, IN_FORCE_CONTEXT, IN_FORCE_DIGESTS_MAX, IN_FORCE_ENTRIES_MAX,
+    KEY_CEILING_CONTEXT, KEY_CEILING_V2_CONTEXT,
 };
 pub use prune::{
     AnchorState, PlanBound, PlanGuards, PruneExpect, PruneGuard, PruneLimits, PruneOutcome,

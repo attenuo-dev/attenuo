@@ -17,12 +17,15 @@
 //! And it checks `@obligation` annotations (stage `obligations`, ADR-0009): the only value is
 //! `"approval"`, and only on a `forbid`. The engine refuses to load anything else.
 
-use cedar_policy::{PolicySet, ValidationMode, Validator};
+use std::collections::{BTreeMap, BTreeSet};
+
+use cedar_policy::{PolicyId, PolicySet, ValidationResult};
 use miette::Diagnostic;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::nesting;
+use crate::check_count::{self, Bound};
+use crate::nesting::{self, NotParsed};
 
 /// Whether an issue fails the lint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -86,33 +89,87 @@ impl LintReport {
 
 type Loc = Option<(usize, usize)>;
 
-/// Convert a byte offset into a 1-based (line, column).
-fn line_col(text: &str, offset: usize) -> (usize, usize) {
-    let offset = offset.min(text.len());
-    let before = text.get(..offset).unwrap_or("");
-    let line = before.matches('\n').count() + 1;
-    let col = before
-        .rsplit('\n')
-        .next()
-        .map(|l| l.chars().count())
-        .unwrap_or(0)
-        + 1;
-    (line, col)
+/// Where the lines of a text start, so that a place in it is found without reading the text from
+/// its start each time.
+struct Lines<'a> {
+    text: &'a str,
+    starts: Vec<usize>,
 }
 
-/// Flatten a (possibly multi-error) diagnostic into leaf messages with locations.
-fn leaves(d: &dyn Diagnostic, text: &str, out: &mut Vec<(String, Loc)>) {
+impl<'a> Lines<'a> {
+    fn of(text: &'a str) -> Self {
+        let next = text.match_indices('\n').map(|(at, _)| at + 1);
+        let starts = std::iter::once(0).chain(next).collect();
+        Self { text, starts }
+    }
+
+    /// The 1-based line of a byte.
+    fn line(&self, offset: usize) -> usize {
+        self.starts.partition_point(|start| *start <= offset)
+    }
+
+    /// The 1-based line and column of a byte.
+    fn line_col(&self, offset: usize) -> (usize, usize) {
+        let offset = offset.min(self.text.len());
+        let line = self.line(offset);
+        let before = self.text.get(self.starts[line - 1]..offset);
+        (line, before.map_or(0, |before| before.chars().count()) + 1)
+    }
+}
+
+/// The parts of a (possibly multi-error) diagnostic that have none themselves.
+fn leaves<'a>(d: &'a dyn Diagnostic, out: &mut Vec<&'a dyn Diagnostic>) {
     let related: Vec<&dyn Diagnostic> = d.related().map(|r| r.collect()).unwrap_or_default();
     if related.is_empty() {
-        let loc = d
-            .labels()
-            .and_then(|mut l| l.next())
-            .map(|l| line_col(text, l.offset()));
-        out.push((d.to_string(), loc));
-    } else {
-        for r in related {
-            leaves(r, text, out);
-        }
+        out.push(d);
+    }
+    for r in related {
+        leaves(r, out);
+    }
+}
+
+/// The place that `d` is about.
+fn place(d: &dyn Diagnostic, lines: &Lines<'_>) -> Loc {
+    let label = d.labels().and_then(|mut labels| labels.next());
+    label.map(|label| lines.line_col(label.offset()))
+}
+
+/// What Cedar says of each policy, to be told by [`tell`].
+fn validation_issues<'a>(
+    severity: LintSeverity,
+    all: impl Iterator<Item = (&'a PolicyId, &'a dyn Diagnostic)> + 'a,
+    lines: &'a Lines<'a>,
+    bound: Option<&'a Bound>,
+) -> impl Iterator<Item = impl FnOnce() -> LintIssue + 'a> + 'a {
+    all.flat_map(move |(id, d)| {
+        let mut found = Vec::new();
+        leaves(d, &mut found);
+        found.into_iter().map(move |d| {
+            move || {
+                let message = check_count::message(&d, bound);
+                let id = Some(id.to_string());
+                issue(severity, "validate", id, message, place(d, lines))
+            }
+        })
+    })
+}
+
+/// Add the first of `issues` to `report`, as many as are told with this bound, and how many
+/// more there are. The rest is not made.
+fn tell(
+    report: &mut LintReport,
+    bound: Option<&Bound>,
+    (severity, stage): (LintSeverity, &'static str),
+    mut issues: impl Iterator<Item = impl FnOnce() -> LintIssue>,
+) {
+    let first = issues.by_ref().take(check_count::told(bound));
+    report.issues.extend(first.map(|make| make()));
+    let more = issues.count();
+    if more > 0 {
+        let message = format!("and {more} more");
+        report
+            .issues
+            .push(issue(severity, stage, None, message, None));
     }
 }
 
@@ -156,6 +213,10 @@ pub struct LintOptions {
     /// each `User::"<sub>"` reference is then a warning, stage `users`, except in a policy
     /// statement that reads the issuer.
     pub many_user_issuers: bool,
+    /// The most checks the policies may take against the schema
+    /// ([`with_max_policy_checks`](crate::PolicyEngineBuilder::with_max_policy_checks)): a set
+    /// that takes more is an error, stage `validate`, and is not validated. `None`: no bound.
+    pub max_policy_checks: Option<u64>,
 }
 
 /// Whether the policy reads `context.input` or `...attributes`, whose attributes come from the
@@ -168,23 +229,24 @@ fn reads_catalog_attributes(policies: &PolicySet, id: &cedar_policy::PolicyId) -
 }
 
 /// An `<Type>::"<id>"` entity reference in policy text, outside comments and string literals,
-/// with the policy it is in (its `@id`, else Cedar's default `policy<N>`) and its location.
-struct EntityRef {
-    id: String,
+/// with the policy it is in (its `@id`, else Cedar's default `policy<N>`) and its first byte.
+struct EntityRef<'a> {
+    /// The id as written between the quotes ([`unescape_id`]).
+    raw: &'a str,
     policy_id: String,
-    loc: (usize, usize),
+    at: usize,
 }
 
 /// Read a string literal whose opening quote is at `start`; returns its raw contents and the
 /// index just past the closing quote.
-fn read_string(text: &str, start: usize) -> (String, usize) {
+fn read_string(text: &str, start: usize) -> (&str, usize) {
     let bytes = text.as_bytes();
     let mut j = start + 1;
     while j < bytes.len() && bytes[j] != b'"' {
         j += if bytes[j] == b'\\' { 2 } else { 1 };
     }
     let end = j.min(bytes.len());
-    (text[start + 1..end].to_string(), (j + 1).min(bytes.len()))
+    (&text[start + 1..end], (j + 1).min(bytes.len()))
 }
 
 fn skip_ws(bytes: &[u8], mut j: usize) -> usize {
@@ -219,7 +281,7 @@ fn is_ident(b: u8) -> bool {
 /// that is part of a longer identifier (`AdminUser`) or of a namespaced path (`NS::User`, also
 /// with a comment before `User`) is not a match. The id is the string's value, with Cedar's
 /// escapes decoded. Only run on text that already parsed.
-fn entity_refs(text: &str, ty: &str) -> Vec<EntityRef> {
+fn entity_refs<'a>(text: &'a str, ty: &str) -> Vec<EntityRef<'a>> {
     let bytes = text.as_bytes();
     let name = ty.as_bytes();
     let mut out = Vec::new();
@@ -254,7 +316,7 @@ fn entity_refs(text: &str, ty: &str) -> Vec<EntityRef> {
                     let k = skip_ws(bytes, j + 1);
                     if bytes.get(k) == Some(&b'"') {
                         let (id, next) = read_string(text, k);
-                        current_id = Some(id);
+                        current_id = Some(id.to_owned());
                         last = [last[1], b'"'];
                         i = next;
                         continue;
@@ -274,11 +336,11 @@ fn entity_refs(text: &str, ty: &str) -> Vec<EntityRef> {
                     if bytes.get(k) == Some(&b'"') {
                         let (raw, next) = read_string(text, k);
                         out.push(EntityRef {
-                            id: unescape_id(&raw),
+                            raw,
                             policy_id: current_id
                                 .clone()
                                 .unwrap_or_else(|| format!("policy{index}")),
-                            loc: line_col(text, start),
+                            at: start,
                         });
                         last = [last[1], b'"'];
                         i = next;
@@ -304,6 +366,9 @@ fn entity_refs(text: &str, ty: &str) -> Vec<EntityRef> {
 /// decode to a plain character, such as `\u{2f}`, so the string is read as an expression).
 /// Falls back to `raw` if Cedar does not read it, which cannot happen for text that parsed.
 fn unescape_id(raw: &str) -> String {
+    if !raw.contains('\\') {
+        return raw.to_owned();
+    }
     cedar_policy::Policy::parse(
         None,
         format!("permit(principal, action, resource) when {{ \"{raw}\" }};"),
@@ -326,7 +391,7 @@ fn escape_id(id: &str) -> String {
 }
 
 /// Every `Action::"..."` in `text` ([`entity_refs`]).
-fn action_refs(text: &str) -> Vec<EntityRef> {
+fn action_refs(text: &str) -> Vec<EntityRef<'_>> {
     entity_refs(text, "Action")
 }
 
@@ -339,6 +404,7 @@ pub(crate) fn statement_lines(text: &str) -> Vec<usize> {
     let mut out = Vec::new();
     let mut i = 0;
     let mut in_statement = false;
+    let lines = Lines::of(text);
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
@@ -358,7 +424,7 @@ pub(crate) fn statement_lines(text: &str) -> Vec<usize> {
         }
         if !in_statement {
             in_statement = true;
-            out.push(line_col(text, i).0);
+            out.push(lines.line(i));
         }
         i = if b == b'"' {
             read_string(text, i).1
@@ -372,70 +438,89 @@ pub(crate) fn statement_lines(text: &str) -> Vec<usize> {
 /// Distinct action ids named as `Action::"<id>"` in `policy_text`, sorted. Used by the CLI to
 /// declare the policy's own server-scoped tools when no catalog is available.
 pub fn policy_action_names(policy_text: &str) -> Vec<String> {
-    let mut ids: Vec<String> = action_refs(policy_text).into_iter().map(|r| r.id).collect();
-    ids.sort();
-    ids.dedup();
-    ids
+    let raw: BTreeSet<&str> = action_refs(policy_text).iter().map(|r| r.raw).collect();
+    let ids: BTreeSet<String> = raw.into_iter().map(unescape_id).collect();
+    ids.into_iter().collect()
 }
 
 /// Issues for bare (not server-scoped) actions, SR-13.
-fn bare_action_issues(text: &str, options: LintOptions) -> Vec<LintIssue> {
-    action_refs(text)
-        .into_iter()
-        .filter(|r| r.id != crate::GENERIC_ACTION && !r.id.contains('/'))
-        .map(|r| {
-            let (severity, message) = if options.legacy_bare_actions {
-                (
-                    LintSeverity::Warning,
-                    format!(
-                        "bare action `Action::\"{id}\"` matches `{id}` on every server; \
-                         [policy] legacy_bare_actions is deprecated: write \
-                         `Action::\"<server>/{id}\"` and turn it off",
-                        id = escape_id(&r.id)
-                    ),
+fn bare_action_issues(
+    report: &mut LintReport,
+    lines: &Lines<'_>,
+    options: LintOptions,
+    bound: Option<&Bound>,
+) {
+    let severity = if options.legacy_bare_actions {
+        LintSeverity::Warning
+    } else {
+        LintSeverity::Error
+    };
+    // Each name is read once, however often it is there.
+    let mut ids: BTreeMap<&str, String> = BTreeMap::new();
+    let refs = action_refs(lines.text);
+    let bare = refs.into_iter().filter_map(|r| {
+        let id = ids.entry(r.raw).or_insert_with(|| unescape_id(r.raw));
+        let bare = id != crate::GENERIC_ACTION && !id.contains('/');
+        bare.then_some(move || {
+            let id = escape_id(&unescape_id(r.raw));
+            let message = if options.legacy_bare_actions {
+                format!(
+                    "bare action `Action::\"{id}\"` matches `{id}` on every server; [policy] \
+                     legacy_bare_actions is deprecated: write `Action::\"<server>/{id}\"` and \
+                     turn it off"
                 )
             } else {
-                (
-                    LintSeverity::Error,
-                    format!(
-                        "bare action `Action::\"{id}\"`: actions are server-scoped, write \
-                         `Action::\"<server>/{id}\"` (SR-13); bare actions load only with the \
-                         deprecated [policy] legacy_bare_actions = true",
-                        id = escape_id(&r.id)
-                    ),
+                format!(
+                    "bare action `Action::\"{id}\"`: actions are server-scoped, write \
+                     `Action::\"<server>/{id}\"` (SR-13); bare actions load only with the \
+                     deprecated [policy] legacy_bare_actions = true"
                 )
             };
-            issue(severity, "actions", Some(r.policy_id), message, Some(r.loc))
+            let message = check_count::message(&message, bound);
+            let loc = lines.line_col(r.at);
+            issue(severity, "actions", Some(r.policy_id), message, Some(loc))
         })
-        .collect()
+    });
+    tell(report, bound, (severity, "actions"), bare);
 }
 
 /// Warnings for `User::"<sub>"` references when more than one issuer is trusted
 /// ([`LintOptions::many_user_issuers`]), except in a policy statement that reads the issuer
 /// ([`reads_user_issuer`]).
-fn user_id_issues(text: &str, policies: &PolicySet, options: LintOptions) -> Vec<LintIssue> {
+fn user_id_issues(
+    report: &mut LintReport,
+    lines: &Lines<'_>,
+    policies: &PolicySet,
+    options: LintOptions,
+    bound: Option<&Bound>,
+) {
     if !options.many_user_issuers {
-        return Vec::new();
+        return;
     }
-    entity_refs(text, "User")
-        .into_iter()
-        .filter(|r| !statement_reads_user_issuer(policies, &r.policy_id))
-        .map(|r| {
+    let mut reads: BTreeMap<String, bool> = BTreeMap::new();
+    let refs = entity_refs(lines.text, "User");
+    let users = refs.into_iter().filter_map(|r| {
+        let reads = reads.entry(r.policy_id.clone());
+        let reads = *reads.or_insert_with_key(|id| statement_reads_user_issuer(policies, id));
+        (!reads).then_some(move || {
             let message = format!(
                 "`User::\"{id}\"` is the user whose `sub` is `{id}` at any trusted issuer, and \
                  this server trusts more than one; to mean one issuer's user, also check \
                  `context.originating_user.issuer`",
-                id = escape_id(&r.id)
+                id = escape_id(&unescape_id(r.raw))
             );
+            let message = check_count::message(&message, bound);
+            let loc = lines.line_col(r.at);
             issue(
                 LintSeverity::Warning,
                 "users",
                 Some(r.policy_id),
                 message,
-                Some(r.loc),
+                Some(loc),
             )
         })
-        .collect()
+    });
+    tell(report, bound, (LintSeverity::Warning, "users"), users);
 }
 
 /// Whether the policy or template `id` in `policies` reads the originating user's issuer
@@ -494,8 +579,13 @@ pub fn lint_with_options(policy_text: &str, schema_text: &str, options: LintOpti
 fn lint_on_this_stack(policy_text: &str, schema_text: &str, options: LintOptions) -> LintReport {
     let mut report = LintReport::default();
 
-    let schema = match nesting::parse_schema(schema_text) {
-        Ok(s) => s,
+    let max_checks = options.max_policy_checks;
+    let parsed = nesting::parse_schema(schema_text).and_then(|(schema, json)| {
+        let bound = max_checks.map(|max| Bound::new(max, &schema, &json));
+        Ok((schema, bound.transpose()?))
+    });
+    let (schema, bound) = match parsed {
+        Ok(of) => of,
         Err(e) => {
             report
                 .issues
@@ -504,17 +594,31 @@ fn lint_on_this_stack(policy_text: &str, schema_text: &str, options: LintOptions
         }
     };
 
+    let bound = bound.as_ref();
+    let lines = Lines::of(policy_text);
     let parsed = match nesting::parse(policy_text) {
         Ok(p) => p,
         Err(e) => {
-            let mut found = Vec::new();
-            leaves(&e, policy_text, &mut found);
-            for (message, loc) in found {
-                let message = nesting::parse_message(&message);
-                report
-                    .issues
-                    .push(issue(LintSeverity::Error, "parse", None, message, loc));
+            let mut found: Vec<&dyn Diagnostic> = Vec::new();
+            let stage = (LintSeverity::Error, "parse");
+            match &e {
+                // The errors as a whole are the first one, with the others as its parts.
+                NotParsed::Cedar(e) => e.iter().for_each(|e| leaves(e, &mut found)),
+                NotParsed::Copies { at, .. } => {
+                    let loc = Some(lines.line_col(*at));
+                    let issue = issue(stage.0, stage.1, None, e.to_string(), loc);
+                    report.issues.push(issue);
+                }
             }
+            let found = found.into_iter().map(|d| {
+                let lines = &lines;
+                move || {
+                    let message = nesting::parse_message(&d);
+                    let message = check_count::message(&message, bound);
+                    issue(stage.0, stage.1, None, message, place(d, lines))
+                }
+            });
+            tell(&mut report, bound, stage, found);
             return report;
         }
     };
@@ -524,73 +628,58 @@ fn lint_on_this_stack(policy_text: &str, schema_text: &str, options: LintOptions
     let policies = match crate::apply_id_annotations(&parsed) {
         Ok(p) => p,
         Err(e) => {
-            report.issues.push(issue(
-                LintSeverity::Error,
-                "parse",
-                None,
-                e.to_string(),
-                None,
-            ));
+            let message = check_count::message(&e, bound);
+            let issue = issue(LintSeverity::Error, "parse", None, message, None);
+            report.issues.push(issue);
+            return report;
+        }
+    };
+    // What a bound refuses is not looked at further.
+    let results = match check_count::validate(&policies, &schema, bound) {
+        Ok(results) => results,
+        Err(e) => {
+            report
+                .issues
+                .push(issue(LintSeverity::Error, "validate", None, e, None));
             return report;
         }
     };
     report.policy_ids = policies.policies().map(|p| p.id().to_string()).collect();
     report.policy_ids.sort();
+    let of_policy = |stage: &'static str| {
+        move |(id, message): (String, String)| {
+            move || {
+                let message = check_count::message(&message, bound);
+                issue(LintSeverity::Error, stage, Some(id), message, None)
+            }
+        }
+    };
     if options.platform_ids_reserved {
-        for (id, message) in crate::tenant_id_problems(&policies) {
-            report
-                .issues
-                .push(issue(LintSeverity::Error, "ids", Some(id), message, None));
-        }
+        let problems = crate::tenant_id_problems(&policies).into_iter();
+        let stage = (LintSeverity::Error, "ids");
+        tell(&mut report, bound, stage, problems.map(of_policy("ids")));
     }
-    report
-        .issues
-        .extend(bare_action_issues(policy_text, options));
-    report
-        .issues
-        .extend(user_id_issues(policy_text, &policies, options));
+    bare_action_issues(&mut report, &lines, options, bound);
+    user_id_issues(&mut report, &lines, &policies, options, bound);
     if let Err(errors) = crate::approval_obligations(&policies) {
-        for (id, message) in errors {
-            report.issues.push(issue(
-                LintSeverity::Error,
-                "obligations",
-                Some(id),
-                message,
-                None,
-            ));
-        }
+        let errors = errors.into_iter().map(of_policy("obligations"));
+        let stage = (LintSeverity::Error, "obligations");
+        tell(&mut report, bound, stage, errors);
     }
 
-    let result = Validator::new(schema).validate(&policies, ValidationMode::Strict);
-    for e in result.validation_errors() {
-        let mut found = Vec::new();
-        leaves(e, policy_text, &mut found);
-        for (message, loc) in found {
-            report.issues.push(issue(
-                LintSeverity::Error,
-                "validate",
-                Some(e.policy_id().to_string()),
-                message,
-                loc,
-            ));
-        }
-    }
-    for w in result.validation_warnings() {
-        if options.undeclared_catalog && reads_catalog_attributes(&policies, w.policy_id()) {
-            continue;
-        }
-        let mut found = Vec::new();
-        leaves(w, policy_text, &mut found);
-        for (message, loc) in found {
-            report.issues.push(issue(
-                LintSeverity::Warning,
-                "validate",
-                Some(w.policy_id().to_string()),
-                message,
-                loc,
-            ));
-        }
-    }
+    let mistakes = results.iter().flat_map(ValidationResult::validation_errors);
+    let mistakes = mistakes.map(|e| (e.policy_id(), e as &dyn Diagnostic));
+    let severity = LintSeverity::Error;
+    let found = validation_issues(severity, mistakes, &lines, bound);
+    tell(&mut report, bound, (severity, "validate"), found);
+    let warnings = results
+        .iter()
+        .flat_map(ValidationResult::validation_warnings)
+        .map(|w| (w.policy_id(), w as &dyn Diagnostic))
+        .filter(|(id, _)| !options.undeclared_catalog || !reads_catalog_attributes(&policies, id));
+    let severity = LintSeverity::Warning;
+    let found = validation_issues(severity, warnings, &lines, bound);
+    tell(&mut report, bound, (severity, "validate"), found);
     report
 }
 
@@ -643,6 +732,75 @@ mod tests {
             .expect("validation issue");
         assert_eq!(i.policy_id.as_deref(), Some("bad"));
         assert!(i.line.is_some(), "{i:?}");
+    }
+
+    /// With a bound each stage tells 20 issues and how many more there are; without one all.
+    #[test]
+    fn with_a_bound_each_stage_tells_twenty() {
+        let schema = schema();
+        let lint = |text: &str, bound: bool| {
+            let options = LintOptions {
+                max_policy_checks: bound.then_some(5_000_000),
+                many_user_issuers: true,
+                platform_ids_reserved: true,
+                ..LintOptions::default()
+            };
+            lint_with_options(text, &schema, options)
+        };
+        let policy = |id: usize, of: &str, end: &str| {
+            format!("@id(\"{of}{id}\")\n{end}\npermit(principal, action, resource) ")
+        };
+        let many = |of: &str, end: &str, condition: &str| -> String {
+            let one = |i| policy(i, of, end) + condition + ";\n";
+            (0..50).map(one).collect()
+        };
+        let user = "when { principal in User::\"a\" }";
+        for (stage, text, severity) in [
+            ("parse", many("p", "", "when { f() }"), LintSeverity::Error),
+            ("ids", many("platform:", "", ""), LintSeverity::Error),
+            (
+                "obligations",
+                many("p", "@obligation(\"x\")", ""),
+                LintSeverity::Error,
+            ),
+            ("users", many("p", "", user), LintSeverity::Warning),
+        ] {
+            let all = lint(&text, false);
+            let of = |report: &LintReport| -> Vec<LintIssue> {
+                let of = report.issues.iter().filter(|i| i.stage == stage);
+                of.cloned().collect()
+            };
+            let (all, told) = (of(&all), of(&lint(&text, true)));
+            assert_eq!((all.len(), told.len()), (50, 21), "{stage}");
+            assert_eq!(told[20].message, "and 30 more", "{stage}");
+            assert_eq!(told[20].severity, severity, "{stage}");
+            for (one, same) in told[..20].iter().zip(&all) {
+                assert_eq!(one.message, same.message);
+                assert_eq!((one.line, one.column), (same.line, same.column));
+            }
+        }
+        // A long name is cut.
+        let text = format!(
+            "permit(principal in User::\"{}\", action, resource);",
+            "a".repeat(3_000)
+        );
+        let longest = |bound| lint(&text, bound).issues[0].message.len();
+        assert_eq!((longest(true), longest(false) > 6_000), (2_003, true));
+        // So is the id that two policies have, here and in a load.
+        let text = format!(
+            "@id(\"{}\") permit(principal, action, resource);",
+            "a".repeat(9_000)
+        )
+        .repeat(2);
+        let longest = |bound| lint(&text, bound).issues[0].message.len();
+        assert_eq!((longest(true), longest(false) > 9_000), (2_003, true));
+        let load = |bound: Option<u64>| {
+            let engine = PolicyEngineBuilder::new()
+                .with_policies_str(&text)
+                .with_max_policy_checks(bound);
+            engine.build().map(drop).unwrap_err().to_string().len()
+        };
+        assert!(load(Some(5_000_000)) < 2_100 && load(None) > 9_000);
     }
 
     #[test]
@@ -771,7 +929,7 @@ mod tests {
             "permit(principal, action, resource) when { NS :: // c\n User::\"x\" == User::\"y\" };",
             "User",
         );
-        let ids: Vec<&str> = refs.iter().map(|r| r.id.as_str()).collect();
+        let ids: Vec<&str> = refs.iter().map(|r| r.raw).collect();
         assert_eq!(ids, ["y"]);
     }
 
@@ -870,10 +1028,7 @@ mod tests {
             "permit(principal, action, resource) when { User::\"g\".subject == \"x\" };",
         );
         let refs = entity_refs(text, "User");
-        let found: Vec<(&str, &str)> = refs
-            .iter()
-            .map(|r| (r.id.as_str(), r.policy_id.as_str()))
-            .collect();
+        let found: Vec<(&str, &str)> = refs.iter().map(|r| (r.raw, r.policy_id.as_str())).collect();
         assert_eq!(found, [("e", "policy0"), ("g", "policy1")]);
     }
 
@@ -962,8 +1117,10 @@ mod tests {
 
     #[test]
     fn line_col_counts_chars() {
-        assert_eq!(line_col("ab\ncd", 4), (2, 2));
-        assert_eq!(line_col("é\nx", 3), (2, 1));
-        assert_eq!(line_col("abc", 99), (1, 4));
+        let at = |text: &str, offset| Lines::of(text).line_col(offset);
+        assert_eq!(at("ab\ncd", 4), (2, 2));
+        assert_eq!(at("ab\n", 3), (2, 1));
+        assert_eq!(at("é\nx", 3), (2, 1));
+        assert_eq!(at("abc", 99), (1, 4));
     }
 }

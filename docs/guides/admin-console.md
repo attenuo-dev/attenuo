@@ -58,7 +58,7 @@ Each of these brings back the login screen.
 
 ## Console sign-in
 
-**Experimental.** Operators can sign in to the console through an OpenID Connect provider instead of pasting a token. It has been tried only against test providers, not against Okta, Entra ID, Auth0, Google or any other real provider. Try it with yours before you rely on it, and keep an admin token for break-glass.
+**Experimental.** Operators can sign in to the console through an OpenID Connect provider instead of pasting a token. It has been tried against test providers and two open-source ones, Keycloak 26.8.2 ([bridge guide](console-saml-bridge.md)) and [authentik](console-scim/authentik.md) 2026.11.1, and not against Okta, Entra ID, Auth0, Google or any other commercial one. Try it with yours before you rely on it, and keep an admin token for break-glass.
 
 ### What you need
 
@@ -135,7 +135,7 @@ Reloading a mapping that no longer matches them ends their sessions too. Between
 
 ### Let the identity provider end access
 
-**Experimental**, off by default. No real provider has been tried with it. Without it, attenuo is not told when a person leaves. With `[admin_ui.scim]` your identity provider tells it over SCIM 2.0: a person who is switched off or deleted there loses their open sessions and cannot sign in again, and a person who is taken out of a group loses their sessions and signs in again. No call gives a role.
+**Experimental**, off by default. One real provider has been tried with it, [authentik](console-scim/authentik.md) 2026.11.1, and no commercial one. Without it, attenuo is not told when a person leaves. With `[admin_ui.scim]` your identity provider tells it over SCIM 2.0: a person who is switched off or deleted there loses their open sessions and cannot sign in again, and a person who is taken out of a group loses their sessions and signs in again. No call gives a role.
 
 [End console access from your identity provider](console-scim.md) has the rest: the setup, a test for the first day, what the person sees at a refused sign-in, and what an admin sees. Two things to know before you start:
 
@@ -243,6 +243,8 @@ Open from a seq (`#/entry/42`) or from the `decision_id` a denial returns (`#/re
 
 A seq that was pruned shows `Entry #N was pruned` instead, with the boundary (`pruned_through`), a link to the prune's record and the first retained seq; the entry is in the archive the prune wrote, if one was kept (an automatic prune keeps one only with `[audit.retention] archive_dir`), which `attenuo audit verify --file` checks. A prune's own record (`admin.audit.prune`) says it is a prune made by an admin, or, when its subject is `urn:attenuo:retention`, an automatic prune made by the server, which kept a copy only if `archive_dir` was set. For the newest prune it names the boundary and the first retained seq; for an earlier prune, or when the lookup fails, it says the boundary is in its signed anchor.
 
+When the record is stored sealed, the page says so, and whether the server opened it. If it did not (the key cannot be had, was withdrawn, or does not open the record), the page says why, and shows only what the log keeps in the clear: the time, the kind, the decision, the reason and the leases. Names read "sealed", and what is missing is not known. The audit log, the list of the same chain and the platform's records say it in the same way, with the reasons above the list. One reason is only of a list: the server asks for a bounded number of keys for one answer, so an entry can be left out; load the page again, or open the entry. A call that was denied while the key could not be used is recorded without its names, and they read "not recorded". No released server writes sealed records yet.
+
 What it cannot show: the tool arguments and the capabilities each hop held. The log stores only their digests. If you have the token, **Decode a token locally** shows its header and claims, decoded in the browser tab. The token is not sent to the server or anywhere else, and its signature is not checked there.
 
 ### Lease tree
@@ -252,6 +254,8 @@ What it cannot show: the tool arguments and the capabilities each hop held. The 
 **Run limits** lists the limits each hop of the chain was issued with, root first down to this lease: the capability, the kind (`calls`, `sum`, `calls_per`, `distinct`), the argument (`url#host` when a limit counts URL hosts), what is used now, the maximum and what is left. For `calls_per` the used figure is the most calls any one value has had, with the number of values seen. Every call is charged to every hop it passes through, so the smallest figure left along the chain is what this lease can still spend. On a run's root lease, **Run usage** shows the run's calls, amount and number of destinations per destructive tool (`context.usage`). Each node of the tree also shows its limits on one line as `kind used/max`. The figures are what the counters hold when the page loads; reload for fresh ones. A hop issued by a server older than this console has counters but no recorded maximum, shown as "not recorded".
 
 **User windows** shows the per-user windows ([run limits phase 3](../design/run-limits-phase3.md)) of the run's originating user for the tools this run used: the tool, the window kind (`hour` or `day`), the window's start in UTC, and the calls and amount that every run of that user (the same issuer and subject) was allowed in the current window, as policies read them in `context.usage.user_window`. Only kinds a loaded policy reads are listed. The panel is absent when there is nothing to show (no window policy, or no run usage yet). A run issued before the server kept the user's issuer says "Not recorded"; the server does not guess an issuer for it. The panel is read only: nothing on the console resets or changes a window, and a refund is an admin API action.
+
+When the server cannot use a key of values it keeps sealed, a note on the page says so. The leases, their state and what a revoke would change are complete then. An agent, a user, a limit or a window that is not shown is not known.
 
 ### Approvals
 

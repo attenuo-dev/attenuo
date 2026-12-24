@@ -337,8 +337,39 @@ pub(crate) fn fmt_audit_entry(e: &Value) -> String {
     escape_quoted(&audit_entry_line(e))
 }
 
+/// Why the answer does not have the record of the entry `e`, when it does not: the entry is
+/// stored sealed and the server did not open it. `record` is then its clear header, with tags for
+/// the names and without most members. `None` for an entry in the clear and for an opened one.
+fn unopened(e: &Value) -> Option<&'static str> {
+    match e["content"].as_str() {
+        Some("opened") => None,
+        Some("key_unavailable") => Some("its key cannot be had now"),
+        Some("key_withdrawn") => Some("its key was withdrawn"),
+        Some("not_asked") => Some("the server did not ask for its key in this answer"),
+        Some("not_opened") => {
+            Some("it does not open under the log's keys, or the key service refuses its key alone")
+        }
+        None if e["record"]["sealed"].is_null() => None,
+        _ => Some("the server did not open it"),
+    }
+}
+
 fn audit_entry_line(e: &Value) -> String {
     let r = &e["record"];
+    if let Some(why) = unopened(e) {
+        let kind = r["kind"].as_str().unwrap_or("decision");
+        let what = match kind {
+            "tool_result" | "approval_request" | "approval_grant" | "search" => kind.to_string(),
+            _ => format!("{:<5} {kind}", s(r, "decision").to_uppercase()),
+        };
+        return format!(
+            "#{:<4} {}  {what}  (sealed: {why})  reason={}  id={}",
+            e["seq"].as_u64().unwrap_or(0),
+            s(r, "at"),
+            s(r, "reason"),
+            s(r, "id"),
+        );
+    }
     let agents = strs(&r["agents"]);
     // Admin actions have no delegation chain, so no agents.
     let who = if agents.is_empty() {
@@ -495,11 +526,20 @@ fn fmt_record_budget(b: &Value) -> String {
 }
 
 /// `audit show`: the entry line, then the record's details and its context
-/// (`{entry, lease_states, covered_by_checkpoint, policy_reloaded_after}`).
+/// (`{entry, lease_states, covered_by_checkpoint, policy_reloaded_after}`). Of a sealed entry that
+/// the server did not open, only what its clear header says.
 pub(crate) fn render_entry_view(v: &Value) -> String {
     let e = &v["entry"];
     let r = &e["record"];
     let mut out = format!("{}\n", fmt_audit_entry(e));
+    if let Some(why) = unopened(e) {
+        out.push_str(&format!(
+            "record      sealed and not opened: {why}. Only what the log keeps in the clear is \
+             shown, and what is not shown is not known\n"
+        ));
+    } else if e["content"] == "opened" {
+        out.push_str("record      stored sealed, opened by the server with the log's key\n");
+    }
     out.push_str(&format!("kind        {}\n", s(r, "kind")));
     if let Some(chain) = r["chain_id"].as_str() {
         out.push_str(&format!("chain       {}\n", escape_controls(chain)));
@@ -551,6 +591,10 @@ pub(crate) fn render_entry_view(v: &Value) -> String {
         Some(seq) => out.push_str(&format!(
             "policy      reloaded at seq {seq}, after this entry: the policy in force now may not be the one that decided\n"
         )),
+        // The server leaves the member out when it cannot say.
+        None if v.get("policy_reloaded_after").is_none() => out.push_str(
+            "policy      not known whether it was reloaded since: the key to search the sealed records cannot be used\n",
+        ),
         None => out.push_str("policy      not reloaded since this entry\n"),
     }
     out
@@ -606,8 +650,21 @@ pub(crate) fn render_checkpoints(v: &Value, flags: &str) -> String {
     out
 }
 
-/// One lease of a tree: id, agent, state and the audit seq that issued it.
-fn fmt_tree_node(n: &Value) -> String {
+/// The leases of `tree` whose issuance record does not open, and why (`agents_unopened`).
+fn agents_unopened(tree: &Value) -> impl Iterator<Item = (&str, &str)> {
+    let listed = tree["agents_unopened"].as_array().into_iter().flatten();
+    listed.map(|e| (raw(e, "lease_id"), raw(e, "unopened")))
+}
+
+/// One lease of `tree`: id, agent, state and the audit seq that issued it.
+fn fmt_tree_node(n: &Value, tree: &Value) -> String {
+    // The record that issued the lease is there, and is sealed.
+    let unopened = tree["keys_unavailable"] == true
+        || agents_unopened(tree).any(|(lease, _)| lease == raw(n, "lease_id"));
+    let unknown = match unopened && !n["issued_seq"].is_null() {
+        true => "(agent sealed)",
+        false => "(agent unknown)",
+    };
     let issued = n["issued_seq"]
         .as_u64()
         .map(|seq| format!("  issued #{seq}"))
@@ -615,7 +672,7 @@ fn fmt_tree_node(n: &Value) -> String {
     format!(
         "{}  {}  {}{issued}",
         s(n, "lease_id"),
-        escape_controls(n["agent"].as_str().unwrap_or("(agent unknown)")),
+        escape_controls(n["agent"].as_str().unwrap_or(unknown)),
         fmt_lease_state(n)
     )
 }
@@ -739,11 +796,18 @@ fn tree_budget(
 /// `lease tree`: the ancestors nearest first, then the lease and its descendants drawn as a
 /// tree, then what a revoke would change. Each lease with a `budget` has its limit and usage
 /// lines under it, indented to stay inside its branch, and the run's root lease (the last
-/// ancestor, or the first node when there is none) has the user's window lines after them.
+/// ancestor, or the first node when there is none) has the user's window lines after them. When
+/// the server could not read what it keeps sealed (`keys_unavailable`, `agents_unopened`), a line
+/// says so.
 pub(crate) fn render_lease_tree(v: &Value) -> String {
     let root = raw(v, "root");
+    // Some of what the server keeps sealed is missing here: nothing may be said of why.
+    let keys_unavailable = v["keys_unavailable"] == true;
     // A server older than `user_windows` sends no member: no lines, not "not recorded".
-    let windows = |n: &Value| v.get("user_windows").filter(|_| raw(n, "lease_id") == root);
+    let windows = |n: &Value| {
+        v.get("user_windows")
+            .filter(|w| raw(n, "lease_id") == root && !(keys_unavailable && w.is_null()))
+    };
     let nodes = v["nodes"].as_array().cloned().unwrap_or_default();
     let mut out = String::new();
     let ancestors = v["ancestors"].as_array().cloned().unwrap_or_default();
@@ -755,7 +819,7 @@ pub(crate) fn render_lease_tree(v: &Value) -> String {
             s(v, "root")
         ));
         for a in &ancestors {
-            out.push_str(&format!("  {}\n", fmt_tree_node(a)));
+            out.push_str(&format!("  {}\n", fmt_tree_node(a, v)));
             let mut lines = fmt_budget(&a["budget"]);
             lines.extend(windows(a).map(fmt_user_windows).unwrap_or_default());
             for line in lines {
@@ -769,7 +833,7 @@ pub(crate) fn render_lease_tree(v: &Value) -> String {
     for n in nodes.iter().skip(1) {
         children.entry(raw(n, "parent")).or_default().push(n);
     }
-    fn draw(out: &mut String, n: &Value, prefix: &str, children: &Children) {
+    fn draw(out: &mut String, n: &Value, prefix: &str, children: &Children, tree: &Value) {
         let kids = children
             .get(raw(n, "lease_id"))
             .cloned()
@@ -779,17 +843,36 @@ pub(crate) fn render_lease_tree(v: &Value) -> String {
             out.push_str(&format!(
                 "{prefix}{}{}\n",
                 if last { "└─ " } else { "├─ " },
-                fmt_tree_node(k)
+                fmt_tree_node(k, tree)
             ));
             let deeper = format!("{prefix}{}", if last { "   " } else { "│  " });
             tree_budget(out, k, &deeper, children, None);
-            draw(out, k, &deeper, children);
+            draw(out, k, &deeper, children, tree);
         }
     }
     if let Some(first) = nodes.first() {
-        out.push_str(&format!("{}\n", fmt_tree_node(first)));
+        out.push_str(&format!("{}\n", fmt_tree_node(first, v)));
         tree_budget(&mut out, first, "", &children, windows(first));
-        draw(&mut out, first, "", &children);
+        draw(&mut out, first, "", &children, v);
+    }
+    if keys_unavailable {
+        out.push_str(
+            "sealed: a key cannot be used now, so an agent, a limit or a window that is not shown is not known\n",
+        );
+    }
+    for (why, says) in [
+        ("key_withdrawn", "their key was withdrawn"),
+        (
+            "not_opened",
+            "they do not open under the log's keys, or the key service refuses their key alone",
+        ),
+    ] {
+        let leases = agents_unopened(v).filter(|(_, w)| *w == why).count();
+        if leases > 0 {
+            out.push_str(&format!(
+                "sealed: the agents of {leases} lease(s) are not known: the records that issued them were not opened: {says}\n"
+            ));
+        }
     }
     out.push_str(&format!(
         "would revoke {} lease(s) if revoked now\n",
@@ -1523,6 +1606,16 @@ mod tests {
     }
 
     use super::*;
+
+    /// The list the tenant import's and the enable command's errors are escaped with
+    /// (`attenuo_core::display_text`) holds every character of this one, so no text of theirs
+    /// shows what the CLI hides elsewhere.
+    #[test]
+    fn the_shared_list_of_invisible_characters_holds_this_one() {
+        for c in ('\0'..=char::MAX).filter(|c| is_hidden_format(*c)) {
+            assert!(attenuo_core::display_text::is_invisible(c), "{c:?}");
+        }
+    }
     use attenuo_core::{AgentId, LeaseId, OriginatingUser};
     use serde_json::json;
     use time::macros::datetime;
@@ -1948,6 +2041,55 @@ would revoke 1 lease(s) if revoked now
         );
     }
 
+    /// A tree without its sealed values says that they are not known, not that there are none.
+    #[test]
+    fn a_lease_tree_without_its_keys_says_what_is_not_known() {
+        let node = |lease: &str, parent: Value, agent: Value, seq: Value| {
+            json!({"lease_id": lease, "parent": parent, "agent": agent, "issued_seq": seq,
+                   "active": true, "expires_at": "2026-10-24T11:00:00Z", "budget": null})
+        };
+        let v = json!({"root": "L0", "ancestors": [], "would_revoke": 3, "truncated": false,
+            "nodes": [node("L0", Value::Null, json!("planner"), json!(1)),
+                      node("L1", json!("L0"), Value::Null, json!(2)),
+                      node("L2", json!("L0"), Value::Null, Value::Null)],
+            "user_windows": null, "keys_unavailable": true});
+        let text = render_lease_tree(&v);
+        assert!(text.contains("L0  planner  "), "{text}");
+        assert!(text.contains("L1  (agent sealed)  "), "{text}");
+        assert!(text.contains("L2  (agent unknown)  "), "{text}");
+        assert!(
+            text.contains("\nsealed: a key cannot be used now, "),
+            "{text}"
+        );
+        assert!(!text.contains("not recorded"), "{text}");
+        assert!(text.contains("\nwould revoke 3 lease(s)"), "{text}");
+        let mut keyed = v.clone();
+        keyed.as_object_mut().unwrap().remove("keys_unavailable");
+        let text = render_lease_tree(&keyed);
+        assert!(text.contains("L1  (agent unknown)  "), "{text}");
+        assert!(text.contains("user windows not recorded"), "{text}");
+        assert!(!text.contains("sealed"), "{text}");
+        // One hop's record does not open: that is said of its lease only, and not of another
+        // whose record names no agent.
+        keyed["nodes"][2]["issued_seq"] = json!(3);
+        keyed["agents_unopened"] = json!([{"lease_id": "L1", "unopened": "not_opened"}]);
+        let text = render_lease_tree(&keyed);
+        assert!(text.contains("L1  (agent sealed)  "), "{text}");
+        assert!(text.contains("L2  (agent unknown)  "), "{text}");
+        assert!(
+            text.contains("\nsealed: the agents of 1 lease(s) are not known"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "were not opened: they do not open under the log's keys, or the key service \
+                 refuses their key alone\n"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("withdrawn"), "{text}");
+    }
+
     #[test]
     fn refund_answer_names_decision_count_and_audit_record() {
         let v = json!({"decision_id": "D1", "refunded": 2, "reason": "upstream timed out",
@@ -1985,6 +2127,103 @@ would revoke 1 lease(s) if revoked now
         assert!(
             !text.contains("\nchain "),
             "admin records have no chain: {text}"
+        );
+    }
+
+    /// A sealed entry the server did not open, as it answers one: `record` is the clear header.
+    fn header_of(content: Value) -> Value {
+        let mut e = json!({"seq": 6, "entry_hash": "h6", "prev_hash": "h5",
+            "record": {"sealed": 1, "dek": "d1", "ix": "x1", "id": "rec1",
+                       "at": "2026-10-24T10:00:00Z", "kind": "decision", "decision": "deny",
+                       "reason": "policy_deny", "chain_id": "L1", "leases": ["L1"],
+                       "agents": ["tag-agent"], "subject": "tag-subject",
+                       "server": "tag-server", "tool": "tag-tool"}});
+        if !content.is_null() {
+            e["content"] = content;
+        }
+        e
+    }
+
+    /// The line and the view of an entry that was not opened say that it is sealed and why. No
+    /// tag of a name is printed as the name.
+    #[test]
+    fn an_entry_that_was_not_opened_says_so_and_shows_no_tag() {
+        for (content, why) in [
+            (json!("key_unavailable"), "its key cannot be had now"),
+            (json!("key_withdrawn"), "its key was withdrawn"),
+            (
+                json!("not_asked"),
+                "the server did not ask for its key in this answer",
+            ),
+            (
+                json!("not_opened"),
+                "it does not open under the log's keys, or the key service refuses its key alone",
+            ),
+            (json!("later"), "the server did not open it"),
+            (Value::Null, "the server did not open it"),
+        ] {
+            let e = header_of(content);
+            let line = fmt_audit_entry(&e);
+            assert_eq!(
+                line,
+                format!(
+                    "#6    2026-10-24T10:00:00Z  DENY  decision  (sealed: {why})  \
+                     reason=policy_deny  id=rec1"
+                )
+            );
+            let view = render_entry_view(&json!({"entry": e, "lease_states": [],
+                "covered_by_checkpoint": null, "policy_reloaded_after": null}));
+            assert!(view.starts_with(&format!("{line}\n")), "{view}");
+            assert!(
+                view.contains(&format!("\nrecord      sealed and not opened: {why}. ")),
+                "{view}"
+            );
+            assert!(view.contains("\nchain       L1\n"), "{view}");
+            assert!(!view.contains("tag-"), "{view}");
+        }
+        let mut result = header_of(json!("key_withdrawn"));
+        result["record"]["kind"] = json!("tool_result");
+        let line = fmt_audit_entry(&result);
+        assert!(
+            line.contains("Z  tool_result  (sealed: its key was withdrawn)"),
+            "{line}"
+        );
+    }
+
+    /// An entry the server opened reads as one in the clear, and the view says how it is stored.
+    #[test]
+    fn an_opened_entry_prints_its_record() {
+        let clear = json!({"seq": 6, "entry_hash": "h6", "prev_hash": "h5",
+            "record": {"id": "rec1", "at": "2026-10-24T10:00:00Z", "kind": "decision",
+                       "decision": "allow", "agents": ["planner"], "server": "github",
+                       "tool": "read_file", "originating_subject": "alice"}});
+        let mut opened = clear.clone();
+        opened["content"] = json!("opened");
+        assert_eq!(fmt_audit_entry(&opened), fmt_audit_entry(&clear));
+        let view = |e: &Value| {
+            render_entry_view(&json!({"entry": e, "lease_states": [],
+                "covered_by_checkpoint": null, "policy_reloaded_after": null}))
+        };
+        let how = "record      stored sealed, opened by the server with the log's key\n";
+        assert!(!view(&clear).contains("record "), "{}", view(&clear));
+        assert_eq!(view(&opened).replacen(how, "", 1), view(&clear));
+        assert!(view(&opened).contains(how));
+    }
+
+    /// `null` is the server's word that no reload was recorded. A member that is not there is
+    /// not.
+    #[test]
+    fn an_answer_without_the_reload_does_not_say_there_was_none() {
+        let mut v = json!({"entry": header_of(json!("key_unavailable")), "lease_states": [],
+                           "covered_by_checkpoint": null, "policy_reloaded_after": null});
+        let none = "policy      not reloaded since this entry\n";
+        assert!(render_entry_view(&v).contains(none));
+        v.as_object_mut().unwrap().remove("policy_reloaded_after");
+        let text = render_entry_view(&v);
+        assert!(!text.contains(none), "{text}");
+        assert!(
+            text.contains("policy      not known whether it was reloaded since: "),
+            "{text}"
         );
     }
 

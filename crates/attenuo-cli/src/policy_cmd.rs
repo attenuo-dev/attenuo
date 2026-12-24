@@ -582,9 +582,12 @@ pub(crate) fn lint_with_schema(
             Ok(base) => builder = builder.with_schema_str(&base),
             Err(e) => return Run::error(format!("reading {}: {e}", p.display())),
         }
-        if let Err(e) = builder.check_schema() {
-            return Run::error(format!("{}: {e}", p.display()));
-        }
+    }
+    if let Err(e) = builder.check_schema() {
+        return Run::error(match &base_path {
+            Some(p) => format!("{}: {e}", p.display()),
+            None => e.to_string(),
+        });
     }
     let schema = builder.schema_text();
     // More than one issuer of originating users: `User::"<sub>"` names a user at each of
@@ -606,6 +609,9 @@ pub(crate) fn lint_with_schema(
             undeclared_catalog: config.is_none(),
             platform_ids_reserved: tenancy,
             many_user_issuers,
+            // The platform's `[tenancy] max_policy_checks` and the tenant's own are not known
+            // here.
+            max_policy_checks: None,
         },
     );
 
@@ -1187,6 +1193,31 @@ cases:
     fn lint_missing_file_is_an_error() {
         let r = lint(Path::new("/nonexistent.cedar"), None, false, false);
         assert_eq!(r.status, Status::Error);
+    }
+
+    /// A catalog whose schema is over the size limit is an error, with no schema file too: there
+    /// is nothing to check the policy against.
+    #[test]
+    fn lint_with_a_catalog_that_is_too_large_is_an_error() {
+        let d = tempfile::tempdir().unwrap();
+        let policy = write(d.path(), "p.cedar", POLICY);
+        let lint = |name: usize| {
+            let input = "i".repeat(name);
+            let tool = format!("{CONFIG}inputs = {{ {input} = \"string\" }}\n");
+            let config = write(d.path(), "c.toml", &tool);
+            lint(&policy, Some(&config), false, true)
+        };
+        // With its quotes a name has at most 1,000 bytes.
+        let most = lint(998);
+        assert_eq!(most.status, Status::Ok, "{}{}", most.stdout, most.stderr);
+        let more = lint(999);
+        assert_eq!(more.status, Status::Error, "{}", more.stdout);
+        assert!(
+            more.stderr.contains("more than 1000 bytes"),
+            "{}",
+            more.stderr
+        );
+        assert_eq!(more.stdout, "");
     }
 
     /// A base schema that adds an optional `owner` to `Tool`, and a policy that reads it.

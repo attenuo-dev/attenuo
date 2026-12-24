@@ -192,7 +192,7 @@ fn build_checked(
     // With the tenant's `max_policy_bytes` and the platform guard in force now (plan PR 9):
     // a state built with a guard that is no longer in force is built again
     // (`TenantRegistry::built`).
-    let bounds = crate::state::PolicyBounds::tenancy(spec.caps.max_policy_bytes, state.tenants());
+    let bounds = crate::state::PolicyBounds::tenancy(&spec.caps, state.tenants());
     let (engine, policies_sha256) = crate::state::build_engine_for(&c, name, &bounds)?;
     // Tests: once the engine holds the guard it read (a guard reload may land after this).
     #[cfg(test)]
@@ -323,7 +323,7 @@ fn user_exchange(
     if spec.user_exchange.routes.is_empty() {
         return Ok(None);
     }
-    let secrets = c.check_token_brokers_of(Some(&spec.id))?;
+    let secrets = c.check_token_brokers_of(Some(&spec.id), false)?;
     // This build may be the first to see the tenants in force. A tenant that was disabled or
     // removed since the build began has no place for tokens any more.
     drop(state.tenants().follow_user_tokens(&state.metrics));

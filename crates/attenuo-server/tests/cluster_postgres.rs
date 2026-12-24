@@ -12,6 +12,10 @@
 
 mod common;
 mod fake_vault;
+#[path = "cluster_postgres/lone_node.rs"]
+mod lone_node;
+#[path = "cluster_postgres/opened_reads.rs"]
+mod opened_reads;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -31,9 +35,27 @@ const REQUIRE_ENV: &str = "ATTENUO_REQUIRE_POSTGRES";
 const ADMIN: &str = "cluster-admin";
 const GATEWAY: &str = "cluster-gateway";
 
-const TTL: Duration = Duration::from_millis(2_000);
+/// The lease of a test's node: far longer than a busy machine (or its database) stops a test
+/// for. A node that has no renewal confirmed for the TTL less the margin stops leading, as it
+/// must, and a test that needs it to lead then fails.
+const TTL: Duration = Duration::from_secs(30);
 const RENEW_EVERY: Duration = Duration::from_millis(200);
-const MARGIN: Duration = Duration::from_millis(500);
+const MARGIN: Duration = Duration::from_secs(1);
+
+/// The lease of a node that is about to lose it by time alone ([`Node::let_run_out`]), and of
+/// a standby whose database answers are to become too old. Never of a node a test needs to
+/// lead.
+const SHORT_TTL: Duration = Duration::from_secs(2);
+const SHORT_MARGIN: Duration = Duration::from_millis(500);
+
+/// The lease of a node whose takeover reload is held for longer than the TTL while it renews.
+/// Between two limits: the lease outlives a stall of up to four seconds, and a reload held for
+/// the TTL and the margin ends four seconds before the server gives up on reading a file.
+const RENEWED_TTL: Duration = Duration::from_secs(5);
+
+/// The time limit of a takeover reload that a test holds until the limit cuts it off: its
+/// first steps, which use the database, are to be done before.
+const HELD_RELOAD_LIMIT: Duration = Duration::from_secs(5);
 
 /// The deployment's files, as the replicas share them: the config file names the signing key,
 /// the retired keys still trusted, and the operators; the policy file is beside it.
@@ -335,15 +357,57 @@ impl Node {
         self.serving()
     }
 
+    /// From its next renewal or takeover on, the node holds its lease for `ttl`, with the
+    /// self-fence `margin` before its end. A renewal still has the time of a long lease to be
+    /// confirmed.
+    async fn set_ttl(&self, ttl: Duration, margin: Duration) {
+        self.set_lease(ttl, margin, TTL - MARGIN).await;
+    }
+
+    /// [`set_ttl`](Self::set_ttl) with `budget` as the time a renewal has to be confirmed.
+    async fn set_lease(&self, ttl: Duration, margin: Duration, budget: Duration) {
+        let state = self.state.clone().unwrap();
+        tokio::task::spawn_blocking(move || {
+            state
+                .leadership
+                .with_lease_for_tests(move |l| l.set_ttl_for_tests(ttl, margin, budget))
+        })
+        .await
+        .unwrap()
+        .expect("the lease thread runs");
+    }
+
+    /// Renew the lease a last time, for [`SHORT_TTL`], and tick no more, as a process that
+    /// stopped would: the node may act until its self-fence, then its lease runs out on the
+    /// database's clock. No renewal has to come in time for it: the node has its long lease
+    /// until this one, and again from its next tick on.
+    async fn let_run_out(&self) {
+        self.state().leadership.pause_ticks(true);
+        self.set_ttl(SHORT_TTL, SHORT_MARGIN).await;
+        let role = self.tick().await;
+        assert!(matches!(role, Role::Leader { .. }), "{role:?}");
+        self.set_ttl(TTL, MARGIN).await;
+    }
+
     /// Block the lease thread, as a process that stopped would: it neither ticks nor publishes
     /// a role until the guard is dropped, so the published role stays what it was while the
     /// fence runs out on its own clock.
     fn stall(&self) -> Stall {
+        self.stall_after(|_| {})
+    }
+
+    /// [`stall`](Self::stall) once `f` has run on the lease's thread, with nothing published
+    /// between the two.
+    fn stall_after(
+        &self,
+        f: impl FnOnce(&mut attenuo_audit::LeaderLease) + Send + 'static,
+    ) -> Stall {
         let (release, wait) = std::sync::mpsc::channel::<()>();
         let (started, running) = std::sync::mpsc::channel::<()>();
         let state = self.state.clone().unwrap();
         let thread = std::thread::spawn(move || {
-            state.leadership.with_lease_for_tests(move |_| {
+            state.leadership.with_lease_for_tests(move |lease| {
+                f(lease);
                 let _ = started.send(());
                 let _ = wait.recv();
             });
@@ -637,8 +701,8 @@ async fn two_nodes_on_one_database_and_only_one_leads() {
 
 /// The leader's process stops ticking and its lease connection is killed: the standby, ticking
 /// on its own timer, takes the lead, and only after the old leader's self-fence ran out (the
-/// old leader's last moment to act comes before the new leader's takeover was sent), so the
-/// two never act at once. The old leader then answers `not_leader` and, ticking again, finds
+/// old leader's last moment to act comes before the new leader's takeover is confirmed), so
+/// the two never act at once. The old leader then answers `not_leader` and, ticking again, finds
 /// the new one. Order, not durations: nothing here depends on how fast the machine is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn killing_the_leaders_lease_connection_promotes_the_standby() {
@@ -662,22 +726,24 @@ async fn killing_the_leaders_lease_connection_promotes_the_standby() {
     .await
     .unwrap();
     // Its last renewal: it may act until then, and no later (no tick runs while paused).
+    a.let_run_out().await;
     let a_until = a.fence().until_for_tests().expect("a leads");
     db.admin
         .execute_batch(&format!("SELECT pg_terminate_backend({pid})"))
         .unwrap();
-    assert_eq!(
-        eventually_serving(&b).await,
-        Some(2),
+    // The new leader may act from its confirmed takeover on, and not from when it sent it: a
+    // database that stops meanwhile judges the old lease by its own clock when it goes on.
+    assert!(
+        eventually(|| b.fence().epoch().is_some()).await,
         "the standby never led"
     );
-    // The takeover was sent at its fence's end less the TTL less the margin.
-    let b_sent = b.fence().until_for_tests().expect("b leads") - (TTL - MARGIN);
+    let b_from = Instant::now();
     assert!(
-        a_until <= b_sent,
+        a_until <= b_from,
         "the old leader could act until {:?} after the new one took over",
-        a_until - b_sent
+        a_until - b_from
     );
+    assert_eq!(eventually_serving(&b).await, Some(2));
     assert_eq!(a.serving(), None, "the old leader still serves");
     let (status, v) = a.get("/admin/audit").await;
     assert_eq!(
@@ -1169,12 +1235,32 @@ async fn a_stalled_lease_thread_stops_serving_at_the_self_fence() {
         return;
     };
     let a = db.node("a").await;
-    let b = db.node("b").await;
+    // The standby starts with a short TTL, which says how old the database's last answer may
+    // be; the lease it takes later is a long one.
+    let b = db.node_with("b", SHORT_TTL, SHORT_MARGIN).await;
+    b.set_ttl(TTL, MARGIN).await;
     assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
     assert_eq!(b.tick().await, Role::Standby);
     assert_eq!(a.ready().await, Some(1));
-    let stalled = a.stall();
-    // Its last renewal's end: the node stops serving then, and not before.
+
+    // The standby's thread stalls: its readiness is the database's last answer. (It ticks
+    // again by itself if a stop of the machine made one answer too old before.)
+    assert!(eventually_async(|| async { b.get("/readyz").await.0 == StatusCode::OK }).await);
+    let stalled = b.stall();
+    assert!(eventually(|| !b.state().leadership.database_answers()).await);
+    let (status, v) = b.get("/readyz").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert_eq!(v["checks"]["database"], "error", "{v}");
+    assert_eq!(v["checks"]["leader"], "standby", "{v}");
+    drop(stalled);
+
+    // The leader's thread stalls after a last renewal, for the short TTL: the node stops
+    // serving at the end that one gave, and not before.
+    let stalled = a.stall_after(|lease| {
+        lease.set_ttl_for_tests(SHORT_TTL, SHORT_MARGIN, TTL - MARGIN);
+        lease.tick().expect("the last renewal");
+        lease.set_ttl_for_tests(TTL, MARGIN, TTL - MARGIN);
+    });
     let until = a.fence().until_for_tests().expect("a leads");
     assert!(eventually(|| a.serving().is_none()).await);
     assert!(
@@ -1195,26 +1281,10 @@ async fn a_stalled_lease_thread_stops_serving_at_the_self_fence() {
     drop(stalled);
     // One of the two leads again (`a` renewed in time, or `b` took the lease).
     let deadline = Instant::now() + Duration::from_secs(30);
-    let standby = loop {
-        if a.ready().await.is_some() {
-            break &b;
-        }
-        if b.ready().await.is_some() {
-            break &a;
-        }
+    while a.ready().await.is_none() && b.ready().await.is_none() {
         assert!(Instant::now() < deadline, "nobody leads again");
         tokio::time::sleep(Duration::from_millis(5)).await;
-    };
-
-    // The standby's thread stalls: its readiness is the database's last answer.
-    let (status, _) = standby.get("/readyz").await;
-    assert_eq!(status, StatusCode::OK);
-    let _stalled = standby.stall();
-    assert!(eventually(|| !standby.state().leadership.database_answers()).await);
-    let (status, v) = standby.get("/readyz").await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{v}");
-    assert_eq!(v["checks"]["database"], "error", "{v}");
-    assert_eq!(v["checks"]["leader"], "standby", "{v}");
+    }
 }
 
 /// A tick that panics is caught and counted and the thread goes on (the node still leads);
@@ -1915,14 +1985,17 @@ async fn a_renewal_after_the_self_fence_starts_a_new_term() {
     let Some(db) = Db::new("a_renewal_after_the_self_fence_starts_a_new_term").await else {
         return;
     };
-    // The fence runs out half a second after a renewal; the lease in the database lasts ten.
-    let a = db
-        .node_with("a", Duration::from_secs(10), Duration::from_millis(9_500))
-        .await;
+    let a = db.node("a").await;
     assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
     assert_eq!(a.ready().await, Some(1));
     a.state().leadership.pause_ticks(true);
     let term = a.state().leadership.state().term;
+    // The fence runs out half a second after this renewal; the lease in the database lasts a
+    // minute. The next renewal is for the long lease again.
+    a.set_ttl(Duration::from_secs(60), Duration::from_millis(59_500))
+        .await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    a.set_ttl(TTL, MARGIN).await;
     assert_eq!(a.fence().admitted(), Some((1, term)));
     assert!(eventually(|| a.fence().epoch().is_none()).await);
     assert_eq!(a.serving(), None);
@@ -2631,11 +2704,9 @@ async fn a_takeover_whose_caller_goes_away_still_ends() {
     let stalled = a.stall();
     db.run_out();
     assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
-    b.state()
-        .leadership
-        .set_reload_timeout(Duration::from_millis(1_500));
-    // The lease is renewed while the reload runs.
-    b.state().leadership.pause_ticks(false);
+    b.state().leadership.set_reload_timeout(HELD_RELOAD_LIMIT);
+    // `b` does not tick here (its lease outlives the reload), so it does not take the lease
+    // back after the wait that follows a failed reload, before `a` ticks.
     let gone = tokio::time::timeout(
         Duration::from_millis(300),
         b.state().leadership.ensure_ready(),
@@ -2643,10 +2714,8 @@ async fn a_takeover_whose_caller_goes_away_still_ends() {
     .await;
     assert!(gone.is_err(), "the caller waited for the reload to end");
     // The keys step ran: the file's key is in force while the reload waits.
-    assert_eq!(
-        b.state().unscoped_audit().checkpoint_signer_kid(),
-        Some(kid_of(&db, "k2.pem"))
-    );
+    let kid = Some(kid_of(&db, "k2.pem"));
+    assert!(eventually(|| b.state().unscoped_audit().checkpoint_signer_kid() == kid).await);
     assert!(eventually(|| takeover_count(&b, false) == 1).await);
     assert_eq!(
         b.counters()
@@ -2736,6 +2805,7 @@ async fn a_takeover_reload_longer_than_the_ttl_succeeds() {
     );
     let stalled = a.stall();
     db.run_out();
+    b.set_ttl(RENEWED_TTL, MARGIN).await;
     assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
     b.state().leadership.pause_ticks(false);
     let l = Arc::clone(&b.state.as_ref().unwrap().leadership);
@@ -2744,7 +2814,7 @@ async fn a_takeover_reload_longer_than_the_ttl_succeeds() {
         l.serving_epoch()
     });
     drop(stalled);
-    let until = Instant::now() + TTL + TTL / 2;
+    let until = Instant::now() + RENEWED_TTL + MARGIN;
     while Instant::now() < until {
         assert_eq!(a.tick().await, Role::Standby, "the other node took over");
         tokio::time::sleep(RENEW_EVERY).await;
@@ -2771,13 +2841,26 @@ async fn a_takeover_reload_that_never_ends_lets_another_node_lead() {
     );
     let stalled = a.stall();
     db.run_out();
+    b.set_ttl(RENEWED_TTL, MARGIN).await;
     assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
-    b.state().leadership.set_reload_timeout(TTL + TTL / 2);
+    b.state()
+        .leadership
+        .set_reload_timeout(RENEWED_TTL + MARGIN);
     b.state().leadership.pause_ticks(false);
     drop(stalled);
     let started = Instant::now();
-    assert_eq!(b.ready().await, None);
-    assert!(started.elapsed() >= TTL, "{:?}", started.elapsed());
+    let l = Arc::clone(&b.state.as_ref().unwrap().leadership);
+    let caller = tokio::spawn(async move {
+        l.ensure_ready().await;
+        (l.serving_epoch(), started.elapsed())
+    });
+    // It renews for longer than the TTL, then ticks no more: it does not take the lease back
+    // after the wait that follows a failed reload, before `a` ticks.
+    tokio::time::sleep(RENEWED_TTL + RENEW_EVERY).await;
+    b.state().leadership.pause_ticks(true);
+    let (served, took) = caller.await.unwrap();
+    assert_eq!(served, None);
+    assert!(took >= RENEWED_TTL, "{took:?}");
     assert_eq!(
         b.counters()
             .takeover_timeouts
@@ -2805,8 +2888,7 @@ async fn nothing_is_signed_before_the_takeover_reloads_the_keys() {
     assert_eq!(a.ready().await, Some(1));
     a.mint_root().await;
     checkpoint_every(&db, 1);
-    // `a` renews until `b` is up (opening a node can take longer than the TTL on a loaded
-    // machine), then both stop ticking.
+    // `a` renews until `b` is up, then both stop ticking.
     let b = db.node("b").await;
     assert_eq!(b.tick().await, Role::Standby);
     a.state().leadership.pause_ticks(true);
@@ -2885,24 +2967,25 @@ async fn a_takeover_that_fails_past_the_self_fence_gives_the_lease_up() {
         return;
     };
     let (a, b) = two_paused(&db).await;
-    let held = Fifo::new(
-        &db,
-        "policies.cedar",
-        b"permit(principal, action, resource);",
-    );
+    let held = Fifo::new(&db, "policies.cedar", b"this is not a policy");
     let _stalled = a.stall();
     db.run_out();
     assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
-    // Past the self-fence (TTL less the margin after the tick), before the lease runs out.
-    b.state()
-        .leadership
-        .set_reload_timeout(TTL - MARGIN + (MARGIN / 2));
-    assert_eq!(b.ready().await, None);
-    assert_eq!(
-        b.fence().epoch(),
-        None,
-        "the reload ended before the self-fence"
-    );
+    let l = Arc::clone(&b.state.as_ref().unwrap().leadership);
+    let caller = tokio::spawn(async move { l.ensure_ready().await });
+    // The reload waits at its policies step.
+    assert!(eventually(|| b.state().leadership.takeover_records_held() == 1).await);
+    // The last renewal: the self-fence comes half a second after it, the lease in the database
+    // lasts a minute.
+    b.set_ttl(Duration::from_secs(60), Duration::from_millis(59_500))
+        .await;
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert!(eventually(|| b.fence().epoch().is_none()).await);
+    assert_eq!(takeover_count(&b, false), 0, "the reload already failed");
+    // The reload fails now, past the self-fence.
+    drop(held);
+    caller.await.unwrap();
+    assert_eq!(takeover_count(&b, false), 1);
     // Given up (a release, not the lease running out), with no tick.
     let released = || {
         db.admin
@@ -2913,7 +2996,6 @@ async fn a_takeover_that_fails_past_the_self_fence_gives_the_lease_up() {
             == 1
     };
     assert!(eventually(released).await, "the lease was not given up");
-    drop(held);
 }
 
 /// A refused takeover puts back the trusted checkpoint keys exactly: the key its file named is
@@ -2979,17 +3061,21 @@ async fn a_refused_takeover_trusts_no_key_its_file_added() {
 /// next takeover is a new term that runs to its end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_takeover_starts_before_the_last_one_stepped_down() {
-    let Some(db) = Db::new("no_takeover_starts_before_the_last_one_stepped_down").await else {
+    let Some(mut db) = Db::new("no_takeover_starts_before_the_last_one_stepped_down").await else {
         return;
     };
+    // The database ends neither the wait for the head nor the transaction that holds it.
+    let long = Duration::from_secs(120);
+    db.config.lock_timeout = long;
+    db.config.statement_timeout = long;
+    db.config.idle_in_transaction_timeout = long;
+    db.config.transaction_timeout = long;
+    db.config.io_timeout = long;
     let a = db.node("a").await;
     assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
     assert_eq!(a.ready().await, Some(1));
-    // `a` renews until `b` is up (opening a node can take longer than the TTL on a loaded
-    // machine), then both stop ticking.
-    let b = db
-        .node_with("b", Duration::from_secs(20), Duration::from_secs(2))
-        .await;
+    // `a` renews until `b` is up, then both stop ticking.
+    let b = db.node("b").await;
     assert_eq!(b.tick().await, Role::Standby);
     a.state().leadership.pause_ticks(true);
     b.state().leadership.pause_ticks(true);
@@ -2997,9 +3083,7 @@ async fn no_takeover_starts_before_the_last_one_stepped_down() {
     db.run_out();
     assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
     let term = b.state().leadership.state().term;
-    b.state()
-        .leadership
-        .set_reload_timeout(Duration::from_millis(1_500));
+    b.state().leadership.set_reload_timeout(HELD_RELOAD_LIMIT);
     let held = Fifo::new(
         &db,
         "policies.cedar",
@@ -3017,15 +3101,20 @@ async fn no_takeover_starts_before_the_last_one_stepped_down() {
     let config = db.config.clone();
     let locker = std::thread::spawn(move || {
         let admin = PostgresLeaseStore::open(&config, &Fence::new()).unwrap();
-        let _ = admin.with_raw_tx(|tx| {
-            tx.value_i64("SELECT 1 FROM (SELECT seq FROM audit_head WHERE id = 1 FOR UPDATE) h")?;
-            let _ = locked.send(());
-            let _ = wait.recv_timeout(Duration::from_secs(60));
-            Ok(())
-        });
+        admin
+            .with_raw_tx(|tx| {
+                tx.value_i64(
+                    "SELECT 1 FROM (SELECT seq FROM audit_head WHERE id = 1 FOR UPDATE) h",
+                )?;
+                let _ = locked.send(());
+                let _ = wait.recv_timeout(Duration::from_secs(60));
+                Ok(())
+            })
+            .expect("the head is held until the test lets it go");
     });
     has.recv_timeout(Duration::from_secs(30)).unwrap();
-    // The policies step reads its file, then waits for the head on the blocking pool.
+    // The policies step reads its file; the promotion then waits for the head on the blocking
+    // pool.
     let policy = b
         .state()
         .tenants()
@@ -4582,7 +4671,7 @@ fn metric(node: &Node, name: &str) -> u64 {
 /// timer, takes over and serves `epoch`.
 async fn fail_over(from: &Node, to: &Node, epoch: u64) {
     to.state().leadership.pause_ticks(false);
-    from.state().leadership.pause_ticks(true);
+    from.let_run_out().await;
     assert!(
         eventually(|| from.serving().is_none()).await,
         "the old leader still serves"
@@ -4980,9 +5069,9 @@ async fn a_standby_does_not_lead_on_a_schema_or_format_newer_than_its_build() {
             None,
         ),
     ];
-    // `a` holds a long lease, so a slow start of `b` and `c` (a loaded machine) does not let
-    // it lapse before both are standbys; `run_out` ends it for each case.
-    let a = db.node_with("a", Duration::from_secs(60), MARGIN).await;
+    // The lease of `a` does not lapse before both others are standbys; `run_out` ends it for
+    // each case.
+    let a = db.node("a").await;
     let b = db.node("b").await;
     let c = db.node("c").await;
     assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
@@ -5901,6 +5990,38 @@ async fn a_new_leader_ships_again_only_a_checkpoint_not_yet_delivered() {
     assert_eq!(v["replication"]["rollback_detected"], false, "{v}");
 }
 
+/// Deliveries that name a key no node holds: a node that starts goes by what the sink answers,
+/// and its metrics count that no delivery of the chain is known.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chain_with_no_delivery_that_counts_is_counted() {
+    let Some(mut db) = Db::new("a_chain_with_no_delivery_that_counts_is_counted").await else {
+        return;
+    };
+    let (_hook, _receiver) = with_reference(&mut db).await;
+    let a = db.node("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    a.mint_root().await;
+    let (status, v) = a.get("/admin/audit/checkpoint").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let newest = checkpoint_kids(&a).await.last().unwrap().0;
+    assert!(eventually(|| delivered_in_db(&db) >= newest).await);
+    let unknown = |node: &Node| metric(node, "cluster_deliveries_unknown_total");
+    let b = db.node("b").await;
+    assert_eq!(unknown(&b), 0);
+    db.admin
+        .with_raw_tx(|tx| {
+            tx.batch(
+                "ALTER TABLE checkpoint_deliveries DISABLE TRIGGER USER; \
+                 UPDATE checkpoint_deliveries SET kid = 'gone'; \
+                 ALTER TABLE checkpoint_deliveries ENABLE TRIGGER USER",
+            )
+        })
+        .unwrap();
+    let c = db.node("c").await;
+    assert!(unknown(&c) > 0);
+}
+
 /// Plan PR 8: the sink holds a checkpoint the database does not (it lost the entries, as a
 /// failover to a standby that was behind does). A standby that takes over runs the full check
 /// and refuses: it never leads, and answers `503 audit_rollback_detected`; a node that starts
@@ -5929,7 +6050,7 @@ async fn a_database_behind_the_sink_refuses_the_takeover_and_the_start() {
     // rollback found.
     hook.plant(&shipped_ahead_by(&db, "k2.pem", head + 10));
     b.state().leadership.pause_ticks(false);
-    a.state().leadership.pause_ticks(true);
+    a.let_run_out().await;
     assert!(eventually(|| a.serving().is_none()).await);
     let checks = || metric(&b, "cluster_rollback_checks_total");
     let before = checks();
@@ -6757,10 +6878,10 @@ async fn the_approval_expiry_watch_carries_over_a_failover() {
     let (hook, _receiver, url) = Hook::start().await;
     let env = "ATTENUO_TEST_CLUSTER_APPROVAL_NOTIFY_SECRET";
     std::env::set_var(env, "cluster-approval-".repeat(3));
-    // Five seconds: long enough for the failover to end first, so the expiry is `b`'s to
+    // Fifteen seconds: long enough for the failover to end first, so the expiry is `b`'s to
     // find (checked below, not assumed).
     let extra = format!(
-        "[approvals]\nttl_seconds = 5\n\n\
+        "[approvals]\nttl_seconds = 15\n\n\
          [approvals.notify]\nurl = {url:?}\nsecret_env = {env:?}\ninitial_backoff_ms = 20\n\
          max_backoff_seconds = 1\nmax_attempts = 1000\n"
     );
@@ -7528,6 +7649,38 @@ async fn a_sealed_logs_export_and_archive_name_its_format() {
         assert!(header.get("chain").is_none(), "{header}");
     }
 
+    // The key bundle of the same store: the default tenant's rows, and not another's.
+    let acme = attenuo_core::TenantId::parse("acme").unwrap();
+    let (rows, own) = (
+        state.unscoped_leases(),
+        attenuo_core::TenantId::default_tenant(),
+    );
+    let stored = serving.run(|| {
+        let mut theirs = rows.key_rows(&own).unwrap()[0].clone();
+        theirs.id = "of-acme".into();
+        assert!(rows.insert_key_row(&acme, &theirs).unwrap());
+        rows.key_rows(&own).unwrap()
+    });
+    let request = node.client.get(node.main.url("/admin/encryption/keys"));
+    let answer = request.bearer_auth(ADMIN).send().await.unwrap();
+    assert_eq!(answer.status(), StatusCode::OK);
+    let bundle = attenuo_audit::KeyBundle::parse(&answer.text().await.unwrap()).unwrap();
+    assert_eq!(
+        (bundle.tenant(), bundle.keys().len()),
+        (&own, 2),
+        "{bundle:?}"
+    );
+    assert_eq!(bundle.keys(), stored);
+    // Its record is in the chain, sealed as every record of it.
+    let entry = serving.run(|| log.head().unwrap().unwrap());
+    assert!(entry.is_sealed(), "{entry:?}");
+    let record = serving.run(|| log.open_entry(&entry).unwrap());
+    assert_eq!(
+        (record.tool.as_str(), record.originating_subject.as_str()),
+        ("admin.encryption.keys.export", "urn:attenuo:admin")
+    );
+    assert_eq!(record.at, bundle.exported_at());
+
     let last = serving.run(|| log.head().unwrap().unwrap().seq) / 10 * 10;
     assert!(eventually(|| delivered_in_db(&db) >= last).await);
     // As the timer runs one: in the term the node serves.
@@ -7548,8 +7701,10 @@ async fn a_sealed_logs_export_and_archive_name_its_format() {
     let header = sealed::header(&file);
     assert_eq!(header["format"], attenuo_audit::EXPORT_FORMAT_V4);
     log.postgres().fail_prune_at_step(0);
-    // The failed prune wrote the records of the keys again, with the time of the test keys.
-    append();
+    // The failed prune wrote the records of the keys again, at a time of 200 days before the
+    // node's: they do not count as the newest entry.
+    let newest = serving.run(|| log.head().unwrap().unwrap().record);
+    assert!(newest.encryption.is_some() && newest.at < state.now() - time::Duration::days(100));
     let run = prune().await;
     assert_eq!(
         (run.outcome, run.archive.as_deref()),

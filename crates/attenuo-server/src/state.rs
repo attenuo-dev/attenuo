@@ -38,6 +38,8 @@ pub struct AppState {
     /// every start, with tenancy on or off (`StoreRules::tenancy_on` says which). `None` only
     /// in the start the library's own tests hold a server without tenancy against.
     store_rules: Option<crate::tenancy::platform::StoreRules>,
+    /// The places of the pages of the audit list that ask for keys of sealed entries.
+    pub(crate) key_readers: crate::routes::shown_entry::KeyReaders,
     /// The platform chain as this node holds it: its key once installed and whether the store
     /// is enabled for tenancy (`crate::tenancy::platform::PlatformChain`). Empty, and never
     /// set, without tenancy.
@@ -939,6 +941,9 @@ impl AppState {
             tenants: TenantRegistry::with_default(default_tenant),
             tenancy: None,
             store_rules,
+            key_readers: crate::routes::shown_entry::KeyReaders::of_server(
+                config.tenancy.as_ref().is_some_and(|t| t.enabled),
+            ),
             platform: at_start
                 .as_ref()
                 .map(|t| Arc::clone(&t.platform))
@@ -1188,6 +1193,12 @@ impl AppState {
         self.tenancy.as_ref()
     }
 
+    /// Tests: `tenancy` in place of the one the start made.
+    #[cfg(test)]
+    pub(crate) fn set_tenancy_for_tests(&mut self, tenancy: crate::tenancy::Tenancy) {
+        self.tenancy = Some(Arc::new(tenancy));
+    }
+
     /// The store's tenancy rules a takeover runs again: there on every start, with tenancy on
     /// or off, so what needs tenancy asks [`AppState::platform_records_required`].
     pub(crate) fn store_rules(&self) -> Option<&crate::tenancy::platform::StoreRules> {
@@ -1256,7 +1267,8 @@ impl AppState {
     /// The admin credentials in force for one request: the platform config's
     /// ([`AppState::admin_credentials`]) and, with tenancy on and `routed` naming a tenant
     /// other than the default (the request came by `/t/{tenant}/admin/`), the `[[operators]]`
-    /// of that tenant when it is enabled (ADR-0039 section 4), each set as one snapshot. A
+    /// of that tenant when it is enabled (ADR-0039 section 4), with the identity provider's
+    /// tokens, none of which is such an operator (ADR-0045), each set as one snapshot. A
     /// tenant's operators are never tried for another tenant, so a handler authenticates
     /// against this and never reaches the tenant registry itself.
     pub(crate) fn admin_credentials_now(
@@ -1275,7 +1287,15 @@ impl AppState {
                 .map(|spec| Arc::clone(&spec.operators)),
             _ => None,
         };
-        crate::operators::CredentialsNow { platform, tenant }
+        let provider = tenant
+            .as_ref()
+            .and_then(|_| self.console_scim())
+            .map(crate::console_scim::ConsoleScim::tokens);
+        crate::operators::CredentialsNow {
+            platform,
+            tenant,
+            provider,
+        }
     }
 
     /// Write the DPoP liveness marker now, as the heartbeat thread does (`crate::dpop`,
@@ -1808,7 +1828,8 @@ pub(crate) fn check_key_source(issuer: &crate::config::IssuerSection) -> anyhow:
 
 /// The issuer whose key `[issuer.vault]` holds: connect, trust the key's other versions, and
 /// run the self-test, so a signer that cannot sign stops the server before it serves. The
-/// signer signs for `tenant`, with a share of `limiter`.
+/// signer signs for `tenant`, with a share of `limiter`. `once`: not again in a takeover for a
+/// key that passed before ([`crate::external_signer::SelfTest::Once`]).
 ///
 /// # Errors
 ///
@@ -1819,6 +1840,7 @@ pub(crate) fn external_issuer(
     tenant: &str,
     limiter: &Arc<Limiter>,
     metrics: &Arc<Metrics>,
+    once: bool,
 ) -> anyhow::Result<Issuer> {
     let signer = crate::external_signer::vault::connect(
         vault,
@@ -1828,12 +1850,17 @@ pub(crate) fn external_issuer(
         Some(Arc::clone(metrics)),
     )?;
     let named = |label: &str, version: &u64| format!("{label} version {version}");
-    issuer_of_signer(ic, signer, "[issuer.vault]", "Vault", named)
+    let test = if once {
+        crate::external_signer::SelfTest::once_of(vault)
+    } else {
+        crate::external_signer::SelfTest::Always
+    };
+    issuer_of_signer(ic, signer, "[issuer.vault]", "Vault", &test, named)
 }
 
 /// The issuer whose key `signer` holds: trust the key's other versions, and run the self-test.
 /// `at` is the config section, `holder` who has the key, and `named` a version of the key from
-/// its label and the version, for the messages.
+/// its label and the version, for the messages; `test` says when the self-test runs.
 ///
 /// # Errors
 ///
@@ -1843,6 +1870,7 @@ pub(crate) fn issuer_of_signer<B: crate::external_signer::Backend>(
     signer: crate::external_signer::Signer<B>,
     at: &str,
     holder: &str,
+    test: &crate::external_signer::SelfTest,
     named: impl Fn(&str, &B::Version) -> String,
 ) -> anyhow::Result<Issuer> {
     let signer = Arc::new(signer);
@@ -1859,7 +1887,7 @@ pub(crate) fn issuer_of_signer<B: crate::external_signer::Backend>(
                 )
             })?;
     }
-    issuer.self_test().with_context(|| {
+    test.run(&issuer).with_context(|| {
         format!(
             "{at}: the self-test signature of {} failed",
             named(signer.label(), signing)
@@ -1870,7 +1898,7 @@ pub(crate) fn issuer_of_signer<B: crate::external_signer::Backend>(
         key = %signer.label(),
         version = signing,
         other_versions = ?signer.other_versions().iter().map(|v| &v.version).collect::<Vec<_>>(),
-        "the issuer key is held by {holder}; the self-test signature verified"
+        "the issuer key is held by {holder}, and its self-test passed"
     );
     Ok(issuer)
 }
@@ -2017,11 +2045,7 @@ impl TenancyAtStart {
                     "{why}; give a tenant a smaller override, or remove a tenant directory"
                 )
             })?;
-        let bounds = PolicyBounds {
-            max_bytes: Some(tenancy.caps().max_policy_bytes),
-            guard: guard.guard.clone(),
-            reserve_platform_ids: true,
-        };
+        let bounds = PolicyBounds::of_caps(tenancy.caps(), guard.guard.clone());
         let (engine, policies_sha256) =
             build_engine_for(config, crate::tenant::DEFAULT_TENANT, &bounds)
                 .context("the default tenant's policies with tenancy on")?;
@@ -2570,6 +2594,10 @@ pub(crate) struct PolicyBounds {
     /// The largest policy file in bytes (`[tenancy] max_policy_bytes`, as the tenant's caps
     /// lower it), checked before the text is parsed; `None`: no bound.
     pub(crate) max_bytes: Option<u64>,
+    /// The most checks the policies, and the guard, may take against the tenant's schema
+    /// (`[tenancy] max_policy_checks`, as the tenant's caps lower it), counted before Cedar
+    /// validates them; `None`: no bound.
+    pub(crate) max_checks: Option<u64>,
     /// The platform guard in force, put with the engine (validated against its schema).
     pub(crate) guard: Option<Arc<attenuo_policy::Guard>>,
     /// Refuse a policy id only the guard may use (`platform:`) in the tenant's set.
@@ -2577,21 +2605,33 @@ pub(crate) struct PolicyBounds {
 }
 
 impl PolicyBounds {
-    /// The bounds of a tenant's engine with tenancy on: its caps' `max_policy_bytes`, the
-    /// guard of `registry` in force now, and the guard's ids reserved.
-    pub(crate) fn tenancy(max_bytes: u64, registry: &crate::tenant::TenantRegistry) -> Self {
+    /// The bounds of a tenant's engine with tenancy on: its caps' `max_policy_bytes` and
+    /// `max_policy_checks`, `guard`, and the guard's ids reserved.
+    pub(crate) fn of_caps(
+        caps: &crate::config::TenantCaps,
+        guard: Option<Arc<attenuo_policy::Guard>>,
+    ) -> Self {
         Self {
-            max_bytes: Some(max_bytes),
-            guard: registry.guard(),
+            max_bytes: Some(caps.max_policy_bytes),
+            max_checks: Some(caps.max_policy_checks),
+            guard,
             reserve_platform_ids: true,
         }
+    }
+
+    /// [`PolicyBounds::of_caps`] with the guard of `registry` in force now.
+    pub(crate) fn tenancy(
+        caps: &crate::config::TenantCaps,
+        registry: &crate::tenant::TenantRegistry,
+    ) -> Self {
+        Self::of_caps(caps, registry.guard())
     }
 
     /// The bounds of `state`'s default tenant: [`PolicyBounds::tenancy`] with the platform's
     /// caps with tenancy on, none without.
     pub(crate) fn of_default(state: &AppState) -> Self {
         match state.tenancy() {
-            Some(t) => Self::tenancy(t.caps().max_policy_bytes, state.tenants()),
+            Some(t) => Self::tenancy(t.caps(), state.tenants()),
             None => PolicyBounds::default(),
         }
     }
@@ -2669,7 +2709,7 @@ pub(crate) fn build_engine_for(
     tenant: &str,
     bounds: &PolicyBounds,
 ) -> anyhow::Result<(PolicyEngine, Option<String>)> {
-    PolicyInputs::read(config, tenant, bounds)?.build()
+    PolicyInputs::read(config, tenant, bounds)?.build_and_log()
 }
 
 /// Everything the build of a policy engine reads. [`PolicyInputs::build`] has nothing else to
@@ -2758,11 +2798,13 @@ impl PolicyInputs {
         } = self;
         let PolicyBounds {
             max_bytes,
+            max_checks,
             guard,
             reserve_platform_ids,
         } = bounds;
         let section = serde_json::to_vec(section).ok()?;
         let max_bytes = max_bytes.map(u64::to_be_bytes);
+        let max_checks = max_checks.map(u64::to_be_bytes);
         let mut h = sha2::Sha256::new();
         for part in [
             Some(tenant.as_bytes()),
@@ -2772,6 +2814,7 @@ impl PolicyInputs {
             Some(attenuo_policy::DEFAULT_SCHEMA.as_bytes()),
             policies_text.as_deref().map(str::as_bytes),
             max_bytes.as_ref().map(<[u8; 8]>::as_slice),
+            max_checks.as_ref().map(<[u8; 8]>::as_slice),
             guard.as_deref().map(|g| g.text().as_bytes()),
             Some(&[u8::from(*reserve_platform_ids)]),
         ] {
@@ -2787,7 +2830,22 @@ impl PolicyInputs {
         Some(h.finalize().into())
     }
 
-    /// Build the engine, with the SHA-256 of the policy text.
+    /// [`build`](Self::build), and log what is loaded and its warnings.
+    ///
+    /// # Errors
+    ///
+    /// As [`build`](Self::build).
+    pub(crate) fn build_and_log(self) -> anyhow::Result<(PolicyEngine, Option<String>)> {
+        let (tenant, section) = (self.tenant.clone(), self.section.clone());
+        log_policy_section(&tenant, &section);
+        let (engine, digest) = self.build()?;
+        log_engine(&tenant, &engine, digest.as_deref());
+        Ok((engine, digest))
+    }
+
+    /// Build the engine, with the SHA-256 of the policy text. Logs nothing: a caller that may
+    /// build the same policies again and again logs them itself ([`log_policies`]) when it puts
+    /// new ones in force.
     ///
     /// # Errors
     ///
@@ -2806,6 +2864,7 @@ impl PolicyInputs {
         let mut builder = PolicyEngineBuilder::new()
             .with_tenant(&tenant)
             .with_platform_ids_reserved(bounds.reserve_platform_ids)
+            .with_max_policy_checks(bounds.max_checks)
             .with_catalog(catalog)
             .with_unknown_tools(section.unknown_tools)
             .with_legacy_bare_actions(section.legacy_bare_actions)
@@ -2813,68 +2872,89 @@ impl PolicyInputs {
             .with_track_usage(section.track_usage);
         if let Some(base) = &schema_text {
             builder = builder.with_schema_str(base);
-            if let Some(path) = &section.schema_path {
-                tracing::info!(tenant, path = %path.display(), "custom base schema");
-            }
-        }
-        if section.legacy_bare_actions {
-            tracing::warn!(
-                tenant,
-                "[policy] legacy_bare_actions = true is deprecated: policies name actions as \
-                 Action::\"<tool>\", which matches that tool on every server (SR-13). Rewrite \
-                 them as Action::\"<server>/<tool>\" (`attenuo policy lint` lists them) and \
-                 remove the switch"
-            );
         }
         let user_attrs = attenuo_policy::parse_user_attributes(&section.user_attributes)
             .map_err(|e| anyhow::anyhow!("[policy] {e}"))?;
         for (name, ty) in user_attrs {
             builder = builder.with_user_attr(name, ty);
         }
-        match section.unknown_tools {
-            attenuo_policy::UnknownTools::Deny => {}
-            attenuo_policy::UnknownTools::Sensitive => tracing::info!(
-                tenant,
-                "[policy] unknown_tools = \"sensitive\": tools missing from the catalog are \
-                 evaluated as sensitive"
-            ),
-            attenuo_policy::UnknownTools::Allow => tracing::warn!(
-                tenant,
-                "[policy] unknown_tools = \"allow\": tools missing from the catalog are \
-                 evaluated as neither readonly nor sensitive, so forbids keyed on \
-                 resource.sensitive do not apply to them"
-            ),
-        }
         let digest = match &policies_text {
             Some(text) => {
                 builder = builder.with_policies_str(text);
                 Some(hex::encode(sha2::Sha256::digest(text.as_bytes())))
             }
-            None => {
-                tracing::warn!(
-                    tenant,
-                    "policy.policies_path is not set; no policies are loaded and every call is \
-                     denied"
-                );
-                None
-            }
+            None => None,
         };
         if let Some(guard) = &bounds.guard {
             builder = builder.with_platform_guard(Arc::clone(guard));
         }
         let engine = builder.build().context("loading policies")?;
-        for w in engine.validation_warnings() {
-            tracing::warn!(tenant, warning = %w, "policy validation warning");
-        }
-        tracing::info!(
-            tenant,
-            policies = ?engine.policy_ids(),
-            sha256 = ?digest,
-            run_usage = ?engine.usage_tracking_reasons(),
-            "policies loaded"
-        );
         Ok((engine, digest))
     }
+}
+
+/// Log what [`PolicyInputs::build_and_log`] logs of a build of `section` that gave `engine` from
+/// the policy text whose SHA-256 is `sha256`: for a caller that used [`PolicyInputs::build`] and
+/// has put the engine in force.
+pub(crate) fn log_policies(
+    tenant: &str,
+    section: &crate::config::PolicySection,
+    engine: &PolicyEngine,
+    sha256: Option<&str>,
+) {
+    log_policy_section(tenant, section);
+    log_engine(tenant, engine, sha256);
+}
+
+/// The log lines of a policy load that `[policy]` alone gives.
+fn log_policy_section(tenant: &str, section: &crate::config::PolicySection) {
+    if let Some(path) = &section.schema_path {
+        tracing::info!(tenant, path = %path.display(), "custom base schema");
+    }
+    if section.legacy_bare_actions {
+        tracing::warn!(
+            tenant,
+            "[policy] legacy_bare_actions = true is deprecated: policies name actions as \
+             Action::\"<tool>\", which matches that tool on every server (SR-13). Rewrite \
+             them as Action::\"<server>/<tool>\" (`attenuo policy lint` lists them) and \
+             remove the switch"
+        );
+    }
+    match section.unknown_tools {
+        attenuo_policy::UnknownTools::Deny => {}
+        attenuo_policy::UnknownTools::Sensitive => tracing::info!(
+            tenant,
+            "[policy] unknown_tools = \"sensitive\": tools missing from the catalog are \
+             evaluated as sensitive"
+        ),
+        attenuo_policy::UnknownTools::Allow => tracing::warn!(
+            tenant,
+            "[policy] unknown_tools = \"allow\": tools missing from the catalog are \
+             evaluated as neither readonly nor sensitive, so forbids keyed on \
+             resource.sensitive do not apply to them"
+        ),
+    }
+    if section.policies_path.is_none() {
+        tracing::warn!(
+            tenant,
+            "policy.policies_path is not set; no policies are loaded and every call is denied"
+        );
+    }
+}
+
+/// The log lines of a policy load that the built `engine` gives: the warnings of its
+/// validation, and what is loaded.
+fn log_engine(tenant: &str, engine: &PolicyEngine, sha256: Option<&str>) {
+    for w in engine.validation_warnings() {
+        tracing::warn!(tenant, warning = %w, "policy validation warning");
+    }
+    tracing::info!(
+        tenant,
+        policies = ?engine.policy_ids(),
+        sha256 = ?sha256,
+        run_usage = ?engine.usage_tracking_reasons(),
+        "policies loaded"
+    );
 }
 
 /// A file sink on the same filesystem as the SQLite log does not get the checkpoints off the
@@ -3057,7 +3137,9 @@ fn gate_checkpoint_sink(
         let marked = attenuo_audit::BackgroundJob::Delivery
             .run(|| mark_anchor_shipped(audit.as_ref(), a, clock.now_utc()));
         if let Err(e) = marked {
-            // Read again at the next term and shipped again; a second copy is harmless.
+            // Still owed at the next run of `sink::owed`, unless its delivery row was written,
+            // which counts as well. That run records it again in this term; a later term ships
+            // it again, and a second copy is harmless.
             tracing::warn!(error = %e, through_seq = a.through_seq, "recording an anchor's delivery failed");
         }
     });
@@ -3133,8 +3215,9 @@ fn record_deliveries(
         let recorded = attenuo_audit::BackgroundJob::Delivery
             .run(|| audit.record_delivery_in(&chain, kind, seq, digest));
         if let Err(e) = recorded {
-            // Not recorded: the prune guard waits for a later delivery, and a new leader
-            // ships it again; a second copy is harmless.
+            // Not recorded: the prune guard waits until the next run of `sink::owed` records
+            // it, or for a later delivery. A new leader ships it again; a second copy is
+            // harmless.
             tracing::warn!(error = %e, seq, "recording a delivery of the checkpoint sink failed");
         }
     });
@@ -3166,7 +3249,8 @@ fn ship_unshipped_anchors(
         let marked = attenuo_audit::BackgroundJob::Delivery
             .run(|| mark_anchor_shipped(audit.as_ref(), a, clock.now_utc()));
         if let Err(e) = marked {
-            // The anchor is queued again at the next start; a second copy is harmless.
+            // Still owed at the next run of `sink::owed`, which records it again; the next start
+            // ships it again, and a second copy is harmless.
             tracing::error!(error = %e, through_seq = a.through_seq, "recording an anchor's delivery failed");
         }
     });

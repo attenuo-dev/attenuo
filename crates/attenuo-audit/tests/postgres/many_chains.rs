@@ -9,9 +9,10 @@ use attenuo_audit::postgres::{
     POSTGRES_SCHEMA_VERSION,
 };
 use attenuo_audit::{
-    AuditChainsIn, AuditLog, AuditSink, ChainOptions, ChainRef, CheckpointTrust, PostgresAudit,
+    AuditChainsIn, AuditError, AuditLog, AuditSink, ChainOptions, ChainRef, CheckpointTrust,
+    PostgresAudit,
 };
-use attenuo_core::TenantId;
+use attenuo_core::{Decision, RecordKind, TenantId};
 
 use crate::audit::{issuer, limits, prune_record};
 use crate::cluster::Bare;
@@ -366,8 +367,8 @@ fn expected_at_8(tenants: &[TenantId], views: &[Result<RollbackView, attenuo_aud
     );
 }
 
-/// A chain with more planted deliveries than one read looks at cannot be told: that is its own
-/// error, and the chains beside it are read.
+/// A chain with more planted deliveries that name a trusted key than one read looks at cannot be
+/// told: that is its own error, and the chains beside it are read.
 #[test]
 fn a_chain_that_cannot_be_read_is_an_error_of_its_own() {
     let Some(db) = Bare::new("a_chain_that_cannot_be_read_is_an_error_of_its_own") else {
@@ -384,7 +385,8 @@ fn a_chain_that_cannot_be_read_is_an_error_of_its_own() {
     db.sql(&format!(
         "INSERT INTO checkpoint_deliveries (kind, seq, digest, sink, epoch, node_id, kid, \
          signature, delivered_at, chain) SELECT 'checkpoint', {at}, '{hash}', 'sink-a', 1, \
-         '{me}', 'k', 's' || g, now(), 'acme' FROM generate_series(1, 256) g"
+         '{me}', '{}', 's' || g, now(), 'acme' FROM generate_series(1, 256) g",
+        node.key_id()
     ))
     .unwrap();
     let asked = [t("acme"), t("beta")];
@@ -465,8 +467,9 @@ fn the_newest_deliveries_are_read_by_index() {
          ANALYZE checkpoint_deliveries;",
     )
     .unwrap();
-    // Neither read trusts a row here, so the rows behind the newest are read too: 256 of each
-    // chain, or its 400 where the planner sorts them, and all of them through the index.
+    // Neither read holds the key a row names, so the rows behind the newest are read too: 256 of
+    // each chain, or its 400 where the planner sorts them, then its 400 for one of a key held,
+    // and all of them through the index.
     let read = |index: &str| {
         db.value(&format!(
             "SELECT COALESCE(sum(idx_tup_read), 0) FROM pg_stat_user_indexes \
@@ -480,10 +483,10 @@ fn the_newest_deliveries_are_read_by_index() {
         )
     };
     let scanned = seq_scans();
-    assert!(log.delivered_through().is_err(), "256 rows, none verifies");
+    assert_eq!(log.delivered_through().unwrap(), None);
     let asked: Vec<TenantId> = (1..=50).map(|n| t(&format!("t{n}"))).collect();
     let through = log.delivered_through_each(&asked).unwrap();
-    assert!(through.iter().all(Result::is_err));
+    assert!(through.iter().all(|d| matches!(d, Ok(None))));
     // A session reports what it read once it is idle for a while.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let (default, tenants) = loop {
@@ -491,15 +494,131 @@ fn the_newest_deliveries_are_read_by_index() {
             read("checkpoint_deliveries_default_idx"),
             read("checkpoint_deliveries_chain_idx"),
         );
-        if now.0 >= 256 && now.1 >= 50 * 257 {
+        if now.0 >= 656 && now.1 >= 50 * 657 {
             break now;
         }
         assert!(std::time::Instant::now() < deadline, "{now:?}");
         log.delivered_through_each(&[t("absent")]).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(200));
     };
-    assert!(default <= 400 && tenants <= 50 * 401, "{default} {tenants}");
+    assert!(default <= 800 && tenants <= 50 * 801, "{default} {tenants}");
     assert_eq!(seq_scans(), scanned, "the table was read as a whole");
+}
+
+/// The newest admin records of many chains are found through their index: chains with hundreds
+/// of other records cost no read of those, whether they have such a record or not.
+#[test]
+fn the_newest_admin_records_are_read_by_index() {
+    let Some(db) = Bare::new("the_newest_admin_records_are_read_by_index") else {
+        return;
+    };
+    let (_lease, log) = led_log(&db, "sink-a", &issuer());
+    // 50 chains of 400 records, every tenth with two retires near its start; 300 of each
+    // chain's other records are admin records too, of other tools.
+    db.sql(
+        "ALTER TABLE tenant_audit DISABLE TRIGGER USER; \
+         ALTER TABLE tenant_audit_heads DISABLE TRIGGER USER; \
+         INSERT INTO chain_meta SELECT 't' || n, 2, 1 FROM generate_series(1, 50) n; \
+         INSERT INTO tenant_audit (tenant, seq, prev_hash, entry_hash, record_id, at, \
+             decision, reason, originating_subject, agents, chain_depth, chain_digest, \
+             leases, server, tool, arguments_digest, session_id, policy_ids, record_json, \
+             kind, chain_id, epoch) SELECT 't' || n, g, 'p', 'h' || g, n || 'r' || g, 'at', \
+             'allow', 'r', 's', '[]', 0, '', '[]', 'attenuo', \
+             CASE WHEN n % 10 = 0 AND g < 3 THEN 'tenant.retired' ELSE 'admin.' || g END, '', \
+             NULL, '[]', '{}', CASE WHEN g > 300 THEN 'decision' ELSE 'admin' END, NULL, 1 \
+             FROM generate_series(1, 400) g, generate_series(1, 50) n; \
+         INSERT INTO tenant_audit_heads (tenant, seq, entry_hash, epoch) \
+             SELECT 't' || n, 400, 'h400', 1 FROM generate_series(1, 50) n; \
+         ALTER TABLE tenant_audit ENABLE TRIGGER USER; \
+         ALTER TABLE tenant_audit_heads ENABLE TRIGGER USER; \
+         ANALYZE tenant_audit;",
+    )
+    .unwrap();
+    let count = |table: &str, column: &str, of: &str| {
+        let of = format!("schemaname = current_schema() AND {of}");
+        db.value(&format!(
+            "SELECT COALESCE(sum({column}), 0)::bigint FROM {table} WHERE {of}"
+        ))
+    };
+    let of_table = "relname = 'tenant_audit'";
+    let whole = || count("pg_stat_user_tables", "seq_tup_read", of_table);
+    let others = "relname = 'tenant_audit' AND indexrelname <> 'tenant_audit_admin_idx'";
+    let by_others = || count("pg_stat_user_indexes", "idx_tup_read", others);
+    let of_index = "indexrelname = 'tenant_audit_admin_idx'";
+    let by_index = || count("pg_stat_user_indexes", "idx_scan", of_index);
+    let entries = || count("pg_stat_user_indexes", "idx_tup_read", of_index);
+    let before = (whole(), by_others(), entries());
+    let none: Vec<TenantId> = (1..=50)
+        .filter(|n| n % 10 != 0)
+        .map(|n| t(&format!("t{n}")))
+        .collect();
+    let found = log
+        .chains_newest_admin(&none, "tenant.retired", 64)
+        .unwrap();
+    assert!(found.iter().all(Vec::is_empty));
+    // Its rows are no records, which the read says once it has them.
+    let one = log.chains_newest_admin(&[t("t10")], "tenant.retired", 1);
+    assert!(one.is_err(), "{one:?}");
+    // A session reports what it read once it is idle for a while.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while by_index() < 45 + 2 {
+        assert!(std::time::Instant::now() < deadline, "{}", by_index());
+        log.chains_newest_admin(&[t("absent")], "tenant.retired", 1)
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let read = (whole() - before.0, by_others() - before.1);
+    assert_eq!(read, (0, 0), "read past the index");
+    // The index has 15,000 entries, of which two are retires of the one chain that was found.
+    let entries = entries() - before.2;
+    assert!(entries <= 4, "{entries} entries of the index were read");
+}
+
+/// Which chains have a newest admin record is read in one statement for a page of them, and only
+/// those that have one are read on their own. A chain past the first page is read as any other,
+/// and a node that does not lead reads none.
+#[test]
+fn the_newest_admin_records_take_the_statements_of_a_page() {
+    let Some(db) = Bare::new("the_newest_admin_records_take_the_statements_of_a_page") else {
+        return;
+    };
+    let (_lease, log) = led_log(&db, "sink-a", &issuer());
+    let tenants: Vec<TenantId> = (0..=CHAINS_PER_READ)
+        .map(|i| t(&format!("t{i:04}")))
+        .collect();
+    let last = tenants.last().unwrap();
+    let mut r = record(1);
+    (r.kind, r.decision) = (RecordKind::Admin, Decision::Allow);
+    r.tool = "tenant.retired".into();
+    append(&log, &tenants[0], 0..3);
+    log.chain_append(last, r, PLAIN).unwrap();
+    let read = |of: &[TenantId], tool: &str| {
+        let before = statements_of_this_thread();
+        let found = log.chains_newest_admin(of, tool, 64).unwrap();
+        let cost = statements_of_this_thread() - before;
+        assert_eq!(found.len(), of.len());
+        (cost, found.iter().map(Vec::len).collect::<Vec<_>>())
+    };
+    let none = "tenant.name_reused";
+    let page = read(&tenants[..1], none).0;
+    assert!(page > 0);
+    assert_eq!(read(&tenants[..20], none).0, page);
+    assert_eq!(read(&tenants[..CHAINS_PER_READ], none).0, page);
+    assert_eq!(read(&tenants, none).0, 2 * page);
+    assert_eq!(read(&[], none).0, 0);
+    let (cost, found) = read(&tenants, "tenant.retired");
+    let mut want = vec![0; CHAINS_PER_READ];
+    want.push(1);
+    assert_eq!(found, want);
+    let alone = read(std::slice::from_ref(last), "tenant.retired").0;
+    assert_eq!(cost, page + alone);
+
+    let standby = PostgresAudit::open(&db.config, &attenuo_audit::Fence::new()).unwrap();
+    let refused = standby.chains_newest_admin(&tenants[..1], none, 1);
+    assert!(
+        matches!(refused, Err(AuditError::NotLeader { .. })),
+        "{refused:?}"
+    );
 }
 
 /// Migration 24 from version 23: the rows stay where they are, the index that named no chain is

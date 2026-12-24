@@ -1076,6 +1076,8 @@ mod tests {
         "takeover.rs",
         "join_settings.rs",
         "cluster_status.rs",
+        // What every chain owes the checkpoint sink: the platform's sink, on its own timer.
+        "sink/owed.rs",
         "state.rs",
         "tenant.rs",
         "tenancy/admin.rs",
@@ -1204,6 +1206,8 @@ mod tests {
         "join_settings.rs",
         // The accounts of the console, as the identity provider changes them: platform rows too.
         "scim/accounts.rs",
+        // The job that reads what each chain owes the checkpoint sink, never for a request.
+        "sink/owed.rs",
         "state.rs",
         "tenant.rs",
         // A tenant's keys reload (plan PR 7): platform code that binds the tenant it names to
