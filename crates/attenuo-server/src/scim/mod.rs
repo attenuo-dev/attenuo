@@ -1,11 +1,11 @@
 //! The listener that the console's identity provider calls (`[admin_ui.scim]`, ADR-0045): SCIM
-//! 2.0 (RFC 7643 and RFC 7644) for the accounts of console operators.
+//! 2.0 (RFC 7643 and RFC 7644) for the accounts and groups of console operators.
 //!
 //! **It takes access away and never gives any.** A call can block a console account, lift that
-//! block, or delete the account. It gives no role: a role comes only from the claims of an ID
-//! token, and nothing here reads or writes one. The store has every rule of who is signed out
-//! ([`attenuo_audit::ConsoleAccountStore`]); this module reads calls, chooses the store call and
-//! writes the answer.
+//! block, or delete the account, and it can sign out whoever leaves a group. It gives no role: a role
+//! comes only from the claims of an ID token, and nothing here reads or writes one. The store has
+//! every rule of who is signed out ([`attenuo_audit::ConsoleAccountStore`]); this module reads
+//! calls, chooses the store call and writes the answer.
 //!
 //! **Only `/scim/v2/*` is here.** The listener has no admin route, no metrics and no health
 //! route, and no other listener has a SCIM route. The provider's token
@@ -16,15 +16,16 @@
 //! ([`crate::cluster::gate`]), then the bearer token, all before a byte of the body is read. A live
 //! token is let through whatever came from its address before.
 //! Then the calls of the minute are counted. A call that takes access away has a count of its
-//! own ([`limits`]); whether a call with a body is one is known only once the body was read, so
-//! the body is small ([`BODY_LIMIT`]).
+//! own ([`limits`]). Whether a call for a user is one is known only once the body was read, so that
+//! body is small ([`BODY_LIMIT`]). The body of a call for a group can hold every member, and long ones
+//! share a bound ([`body`]).
 //!
-//! **Where the parts are.** [`names`], [`json`], [`read`], [`filter`], [`project`] and [`query`] are
-//! pure: text in, a plain value out. [`accounts`] makes the store calls and writes the audit
-//! records. [`users`] and [`describe`] have the routes.
-//!
-//! Not reachable from a config yet: the start refuses the section
-//! ([`crate::config::Config::refuse_console_scim_at_start`]).
+//! **Where the parts are.** [`names`], [`json`], [`read`], [`fold`], [`group_json`],
+//! [`group_members`], [`group_read`], [`filter`], [`project`] and [`query`] are pure: text in, a
+//! plain value out. [`accounts`] and [`group_calls`] make the store calls and write the audit
+//! records; [`store_places`] says how many at once, and [`arrivals`] which of two came first.
+//! [`users`], [`groups`] and [`describe`] have the routes, and [`admin`] has those that an operator
+//! reads.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -36,6 +37,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
+use serde::Serialize;
 use serde_json::{json, Value};
 use tower_http::trace::TraceLayer;
 
@@ -46,8 +48,18 @@ use crate::state::AppState;
 
 pub(crate) mod accounts;
 pub(crate) mod admin;
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) mod alike;
+mod arrivals;
+mod body;
 pub(crate) mod describe;
 pub(crate) mod filter;
+mod fold;
+pub(crate) mod group_calls;
+mod group_json;
+mod group_members;
+pub(crate) mod group_read;
+pub(crate) mod groups;
 pub(crate) mod json;
 pub(crate) mod limits;
 pub(crate) mod metrics;
@@ -55,9 +67,11 @@ pub(crate) mod names;
 pub(crate) mod project;
 pub(crate) mod query;
 pub(crate) mod read;
+pub(crate) mod store_places;
 pub(crate) mod users;
 
-/// Most bytes of a request body. A user of the largest providers has a few KiB.
+/// Most bytes of the body of a call for a user. A user of the largest providers has a few KiB. The
+/// body of a call for a group can be longer ([`limits::group_body_limit`]).
 pub(crate) const BODY_LIMIT: usize = 64 * 1024;
 
 /// The media type of every answer (RFC 7644 section 8.1).
@@ -76,6 +90,14 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
                 .put(users::replace)
                 .patch(users::patch)
                 .delete(users::delete),
+        )
+        .route("/scim/v2/Groups", get(groups::list).post(groups::create))
+        .route(
+            "/scim/v2/Groups/{id}",
+            get(groups::show)
+                .put(groups::replace)
+                .patch(groups::patch)
+                .delete(groups::delete),
         )
         .route(
             "/scim/v2/ServiceProviderConfig",
@@ -244,9 +266,22 @@ impl IntoResponse for ScimError {
 }
 
 /// An answer with `body`: SCIM's media type, and never kept by a cache.
-pub(crate) fn scim_json(status: StatusCode, body: &Value) -> Response {
-    let mut answer = (status, body.to_string()).into_response();
+pub(crate) fn scim_json(status: StatusCode, body: &impl Serialize) -> Response {
+    let mut answer = match serde_json::to_vec(body) {
+        Ok(text) => (status, text).into_response(),
+        // No body here can fail: every key is a text.
+        Err(e) => return ScimError::from(ApiError::internal(e)).into_response(),
+    };
     set_scim_headers(answer.headers_mut());
+    answer
+}
+
+/// The answer of a call that has nothing to show.
+pub(crate) fn no_content() -> Response {
+    let mut answer = StatusCode::NO_CONTENT.into_response();
+    answer
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     answer
 }
 

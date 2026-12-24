@@ -1,11 +1,11 @@
 # SAML and SCIM for console operators: plan
 
-- Status: proposed, with [ADR-0045](../decisions/0045-saml-and-scim-for-console-operators.md). The owner's answers are recorded there (2026-12-22). PR 1, the bridge guide, is merged. PR 2, the store part of the SCIM endpoint, is built. PR 3, the config and the login rule, and PR 4, the calls for accounts, are built; every start still refuses the config, so only tests turn them on. PR 5 and PR 6 are to be built next.
+- Status: proposed, with [ADR-0045](../decisions/0045-saml-and-scim-for-console-operators.md). The owner's answers are recorded there (2026-12-22). PR 1, the bridge guide, is merged. PR 2, the store part of the SCIM endpoint, is built. PR 3, the config and the login rule, PR 4, the calls for accounts, and PR 5, the calls for groups, are built. A start accepts `[admin_ui.scim]`, as experimental. PR 6 is to be built next.
 - Date: 2026-12-22. Base: schema 21.
 - Shape: no SAML in attenuo, a tested bridge guide instead; a small SCIM endpoint that can block a console account and end its sessions, lift that block, or end the sessions of a person who leaves a group, and can never give a role; off by default.
 - Builds on: [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) section 9 and PR 14 to PR 16 of the [multi-tenancy plan](multi-tenancy-plan.md) (console sign-in, sessions, step-up, revocation).
 
-The plan follows the owner's answers. The facts about SCIM that PR 2 and PR 4 rely on were checked against RFC 7643 and RFC 7644, and the ADR lists them with their sections. It also lists what it says about IdPs from notes of their pages, and what is from memory, both not checked: each PR checks the facts it relies on. New names (config keys, tables, codes, routes) are proposals.
+The plan follows the owner's answers. The facts about SCIM that PR 2 and PR 4 rely on were checked against RFC 7643 and RFC 7644, and the ADR lists them with their sections. It also lists what it says about IdPs from notes of their pages, and what is from memory, both not checked: each PR checks the facts it relies on. New names (config keys, tables, codes, routes) were proposals; the references have those that were built.
 
 ## 1. What each step touches
 
@@ -24,7 +24,7 @@ The plan follows the owner's answers. The facts about SCIM that PR 2 and PR 4 re
 ## 2. Rules for every PR
 
 - With `[admin_ui.scim]` absent, every route, record and cookie is as before.
-- `[admin_ui.scim]` is refused at start until PR 5. Tests turn it on through a test-only constructor.
+- `[admin_ui.scim]` was refused at start until PR 5, and tests turned it on through a test-only constructor. Since PR 5 a start accepts it.
 - **One schema change.** All of it is in PR 2. Its number is assigned when it lands, and no other schema change may be in work at that time.
 - `Refs: ADR-0045` in each commit.
 - No token-shaped text in tests or docs. Tokens are made at run time.
@@ -139,14 +139,14 @@ None of these needs tenancy step 13c-8 of the [tenancy design](tenancy-enable-an
 - **As built.** `config/console_scim.rs` has the section and its rules, `console_scim.rs` the provider's tokens in force, `join_settings.rs` the end of all sessions when the settings change, and `console_oidc/reload.rs` what the operators reload reads again. The rule itself is one call in each of the two paths of `console_oidc/mod.rs` (`account_of`) and one argument to the store. What is not in the scope above, or differs from it:
   1. **The tokens are entries**, `[[admin_ui.scim.tokens]]`, with the two keys of `[[admin.operators]]`. The caps are 5000 accounts, 500 groups and 20000 members by default. `tls_proxy = true` says that a proxy ends TLS. Every key is in the [config reference](../reference/config.md#adminuiscim).
   2. **`join_claim`**: more claims are refused than the scope names: every name and contact claim of OpenID Connect Core 1.0 section 5.1, `unique_name`, and the claims with one value for many people (`tid`, `client_id`, `groups` and others). The names are compared without case, so `Sub` is refused too. No list can know every claim that a person may edit, so the config reference, the error text and ADR section 5 say that `join_claim` must not be one.
-  3. **Order of the start.** The rules of the section run first and name a mistake, then the start refuses the section. The seam for tests is `AppState::from_config_accepting_scim_for_tests` (`cfg(test)`), and one more for Postgres.
+  3. **Order of the start.** The rules of the section run first and name a mistake, then the start refused the section, until PR 5. The two seams that turned it on for tests are gone since then.
   4. **A value that names no account** answers `console_login_id_token_invalid` with a fixed reason: `join_claim_missing`, `join_claim_not_a_string`, `join_claim_empty`, `join_claim_nul` or `join_claim_too_long`. One warning a minute for each issuer and reason names the claim, never the value. A step-up refused like this leaves the session as it was.
   5. **A refused step-up** of an unknown or a blocked account ends the session in the store, and the page's next request shows the sign-in, as after `console_step_up_no_role`.
   6. **When the join settings are applied.** A single node does it at the end of its start, before a listener answers. A cluster does it in the takeover, after the digests were compared and the promotion was recorded, and before the node serves. Both do it always, also without `[admin_ui.scim]` and without `[admin_ui.oidc]`. A failure fails the start or the takeover.
   7. **The record** of it is `console.sessions.reset`, by `urn:attenuo:admin:server.start` or `urn:attenuo:admin:cluster.takeover`. No operator can have such a name: it has a dot. It is written for every change, also when nobody was signed in, because the change is another rule for who may sign in. The change stands without it.
   8. **The digest.** `console_roles` covers `join_claim`, `unknown_accounts`, `name`, the three caps and the token entries, only when the section is on. `listen`, `tls_proxy` and the certificate are each node's own.
   9. **The reload** checks each token against the operators of the same file. When the file has no `[admin_ui.scim]`, the tokens in force stay, and a new operator with one of them is refused. A reload that only takes a token away, or ends it earlier, counts as one that takes access away. The answer and the record have `console_scim_tokens`. The digests of an empty token and of the tokens that examples use are refused, at start and in a reload.
-  10. **A tenant's operators.** The operators reload also refuses a provider's token that a loaded tenant's operator has. A tenants reload, the one in a takeover too, and a start with tenancy on do not look at the provider's tokens yet: that code is under `src/tenancy`, which this step left alone. PR 5 closes it before it accepts the section.
+  10. **A tenant's operators.** The operators reload also refuses a provider's token that a loaded tenant's operator has. A tenants reload, the one in a takeover too, and a start with tenancy on did not look at the provider's tokens in this step: that code is under `src/tenancy`, which this step left alone. PR 5 closed that, with one function in `console_scim.rs` (its point 11).
   11. **Beside `[encryption]`** the section is refused by `Config::check_console_scim`, which names both. Until `[encryption]` is accepted, its own refusal comes first at a real start. Accounts and groups that are left in the store after the section was removed are not seen by this check: the start rule for them is PR 7 of the [plan for customer-held keys](byok-plan.md).
   12. **The files of `[admin_ui.scim.tls]`** were not read at start in this step. PR 4 reads them, with the listener.
   13. **PR 2 and PR 3 go into one release.** A build with PR 2 alone signs people in without an `external_id` and does not tell the store that accounts are off, so a session of such a build could stay when the section is turned on again.
@@ -162,7 +162,7 @@ None of these needs tenancy step 13c-8 of the [tenancy design](tenancy-enable-an
   | Skip the rule at the step-up only (the claim is read) | `a_step_up_needs_an_account_that_may_sign_in`, `a_join_claim_is_compared_exactly`, `an_unknown_commit_with_the_rule_records_what_happened` |
   | Read a list with one entry as its entry | `an_id_token_whose_join_claim_names_no_account_is_refused` |
   | Keep old sessions under `"allow"` | `a_start_with_other_settings_ends_every_session`, `turning_it_on_ends_the_sessions_of_before`, `off_and_on_again_ends_every_session`; cluster `a_standby_with_other_settings_ends_no_session_until_accepted` |
-  | Accept `email` as `join_claim` | config `the_join_claim_must_be_able_to_name_one_person`; `a_real_start_refuses_the_section` |
+  | Accept `email` as `join_claim` | config `the_join_claim_must_be_able_to_name_one_person`; the test of a real start (now `a_start_takes_the_section_and_says_that_it_is_experimental`) |
   | Apply the join settings before the digests are compared | cluster `a_standby_with_other_settings_ends_no_session_until_accepted`, `a_takeover_that_cannot_apply_the_settings_does_not_serve` |
   | Do not apply them without `[admin_ui.oidc]` | `off_and_on_again_ends_every_session`; cluster `a_leader_without_the_section_in_between_ends_the_sessions` |
   | Leave the token entries out of the digest | `the_digest_covers_the_settings_and_the_tokens`, `a_reload_changes_the_providers_tokens`; cluster `a_standby_with_a_token_that_was_taken_away_does_not_take_over` |
@@ -331,7 +331,7 @@ None of these needs tenancy step 13c-8 of the [tenancy design](tenancy-enable-an
   1. **What cannot be read under `active`** (half of a surrogate pair, a number that no float holds, a member name that is not readable) made the whole body one that is not read, so an `active: false` beside it blocked nobody. Now it is skipped by itself, the call is refused, and the `false` counts. `serde_json` checks the body, and then `Rest` in `json.rs` finds each value and reads each text by itself. The feature `raw_value` of `serde_json` would do it with less code, but it also changes how a `Value` is read: `{"$serde_json::private::RawValue": "..."}` becomes the JSON inside that text. It is on for the whole program or not at all, and the proxy decides about arguments that are read into a `Value`. A user in a form that is refused is read in the same way.
   2. **`User` alone,** as a path or a field, is the user in a form that is not read: a 400, and a `false` in it blocks. `User.roles` is still an attribute that is not kept.
   3. **An attribute beside `op`, `path` and `value`** is refused (`Problem::Beside`, as for groups in PR 5), also in an operation that is right without it. A `false` for `active` there blocks, in a `remove` too, and a `true` is not applied.
-  4. **A test lists the starts that accept `[admin_ui.scim]`,** on SQLite and on Postgres, and asks that each is built for tests only. It goes away with `accept_scim` in PR 5.
+  4. **A test lists the starts that accept `[admin_ui.scim]`,** on SQLite and on Postgres, and asks that each is built for tests only. It went away with `accept_scim` in PR 5.
   5. **Texts:** the lengths of the two lists in the CHANGELOG, the comment on `UNAUDITED_TOOLS`, and the log line after a second record that failed.
 
   Tests: in `scim/read.rs` `an_active_that_cannot_be_read_loses_no_false_beside_it`, `attributes_beside_the_value_are_refused_and_their_false_is_kept`, `a_text_that_cannot_be_read_as_the_value_of_an_operation` and `a_value_ends_where_it_ends`, and more rows in the tables of the third round; `only_the_tests_constructors_accept_the_scim_section` in `tenancy/guard_tests.rs`. The property tests of a readable `false`, the fuzz target and `active_is_read_in_every_form_the_providers_send` make the new forms too.
@@ -361,6 +361,260 @@ None of these needs tenancy step 13c-8 of the [tenancy design](tenancy-enable-an
 - **Tests.** For each group call, the roles that every live session has afterwards are the same as before or the session is gone. No group call changes an account's state: a blocked account stays blocked. A source test: the code that works out roles does not name the group tables. A callback held at the fake IdP while the person is taken out makes no session, and the next sign-in has the role of the new claims. An unknown member, a group as a member, and a `PATCH` path that names `members` in a way we do not read are refused, and the refused member is not stored. The same `POST /Groups` twice makes one group, and the second answers `409` with `uniqueness`. After a refused `PATCH`, a `GET` of the group shows it as before. A `PUT` without `members`, with `null` and with an empty list each end every member's sessions. A `PATCH` with a good removal and an operation we do not read, and a `PUT` with a name we do not take and one member fewer, each end the right sessions and answer an error. A list at the member cap fits the body limit. `Members` and the name with the URN are read as `members`. Taking the present id of a deleted account out succeeds. A group without `externalId`, created twice, is one group. A `remove` on `members` with a list takes out only that list. `members` twice in one object keeps only those on both, in a `PUT` and a first create; in a `PATCH` it is refused, the members stay stored, and those it takes out in either reading lose their sessions. After a `PUT` without `members`, a later list without one person ends that person's sessions. A `PATCH` that adds and then takes out one person stores no member. A rename of a group without `externalId` to a name in use, and a change to an `externalId` in use, still end the sessions that the call takes away: with the same members in the call, those of every member, for a `PUT` and a `PATCH` alike. A group removal stands without its record. The memberships of a deleted account are not shown, and a list that names its present id is no error. Group removals get through while lookups are at their limit. The fuzz target of PR 4 takes group bodies too.
 - **Mutations.** Set `active` from a group call. Answer success for an unknown member. Skip the change counter. Treat a rename as no change. Commit the members first and delete the sessions in a second transaction. Refuse the whole call for one unknown member. Check the whole call before the removal. Leave `incomplete` out. Store the known adds of a refused `PATCH`. Roll the ended sessions back together with a refused `PATCH`. Answer success to a repeated create.
 - **Must not break.** With no group ever sent, everything is as after PR 4.
+- **As built.** `crates/attenuo-server/src/scim/`. `body.rs` bounds the long bodies, `fold.rs` and `group_json.rs` read a body as JSON whose names have any case, and `group_read.rs` says what a call asks of the store and what is wrong with it: these know neither a store nor HTTP. `group_calls.rs` makes each store call with its record and its answer, `groups.rs` has the routes, `admin.rs` the list for an admin. No new rule was needed in the store: whom a call signs out is worked out by PR 2 alone. What is not in the scope above, or differs from it:
+  1. **The store goes first, always.** No group call gives access, so none waits for a record and each stands without it. After a fault of the store nobody can say from outside whether a session ended, so there is a record of what can be seen in the group and a line at error level about the rest.
+  2. **What has a record** is in ADR section 8: a session that ended, a name, a delete, and the mark `incomplete`. Members who come or go without the end of a session have none. The arguments are the issuer and the SCIM id of the group only. The reasons are those of accounts: `admin_action`, and `refused_call_ended_access` for a refused call. The slack of the audit log is for calls that ended a session.
+  3. **`GET /admin/console/groups`** is new, because nobody could see the mark `incomplete`, or a group without members, in the list of accounts. That list shows the names of each person's groups.
+  4. **How a body is read.** A `PATCH` is read twice, as in PR 4. A key that is there twice, in any case or with the URN, is joined and not lost. The ADR (section 7, "More forms of a group call") lists each form that is refused and whom it signs out. A body that is not a JSON object signs nobody out and marks the group; one that did not come in full does nothing.
+  5. **Which calls count as taking access away:** every `PUT` and `DELETE`, before the body is read, and a `PATCH` with a `remove`, a whole list, a name, or anything that is not read. A create, and a `PATCH` that only adds, count with the lookups.
+  6. **Of several refusals the first counts:** what is not read, a text that cannot be stored, an unknown member (each `400`), a name in use (`409`), a full table (`507`). A repeated create is always `409`. An answer names ten members at most, and only what has the form of an id of attenuo.
+  7. **The body limit** of a call for a group is 64 KiB and 512 bytes for each member of `max_members`. All bodies over 64 KiB share a bound on memory (second round, 8), and wait for a place. A short body never waits. The time a body waits for a place was a part of its time until the fourth round.
+  8. **New in the store**, read only: a page of groups without their members, the members of a page, the names of the groups of a page of accounts, and the count of groups and members. The Postgres store plans each account call for its own list of ids (`plan_cache_mode`, for the transaction only): a plan that was kept from a short list made the sign-out of a very large group more than twice as slow.
+  9. **The metrics** have the groups, the members and their caps, and the log warns from 80 percent on.
+  10. **The section is accepted**, with a warning at start that it is experimental, and the two test-only ways to turn it on are gone. The server has no command that checks a config without a start, the CLI does not read the server's config, and there is no OpenAPI file, so nothing had to be changed there.
+  11. **The provider's tokens and the tenants' operators** (PR 3, point 10). `refuse_provider_tokens` in `console_scim.rs` refuses a tenant whose operator has one of the provider's tokens in force, expired or not. The start with tenancy on and the tenants reload call it, and a takeover runs that same reload. Such a tenant is not served at a start and keeps what it had at a reload, as for the token of a platform credential, and the reason has the same form.
+  12. **What a large group costs.** Measured on a machine with 4 CPUs, with the client in the same process, 4096 live sessions, and every account in one group:
+
+  | Call | SQLite, default caps (5000 accounts) | Postgres, same | SQLite, largest caps (100000 accounts) | Postgres, same |
+  |---|---|---|---|---|
+  | `PUT` of all into an empty group | 68 ms | 164 ms | 1.2 s | 3.3 s |
+  | `PUT` of the same list again | 33 ms | 59 ms | 0.7 s | 1.0 s |
+  | `PUT` of an empty list, all signed out | 51 ms | 113 ms | 0.7 s | 1.8 s |
+  | `DELETE` of the full group | 49 ms | 127 ms | 0.6 s | 2.1 s |
+  | `PATCH` that takes one person out | 13 ms | 33 ms | 0.3 s | 0.4 s |
+
+  At the largest caps on Postgres one call holds the account tables for 2 to 3 seconds, and a sign-in waits for it. That is under the timeout of a statement (5 s).
+
+  Tests, all in the library of `attenuo-server` unless a note says otherwise. "Tables" are the four tests of `provider_tests/group_tests.rs`, one row for each form of a call: `a_put_signs_out_whoever_is_not_on_its_list`, `a_patch_signs_out_whomever_it_takes_out`, `a_refused_patch_leaves_the_group_and_signs_people_out` and `a_repeated_create_is_no_success_and_signs_people_out`. After each call they look at the answer, every session and its role, the state of every account (one of them blocked), the stored members, the mark, the records and the metric. On Postgres the same tables run in `every_group_change_works_on_the_leader_of_a_cluster`:
+
+  | From the list above | Test |
+  |---|---|
+  | The role stays or the session is gone; no group call changes an account | tables |
+  | The code for roles does not name the group tables | `scim_tests.rs` `no_role_is_worked_out_from_an_account_or_a_group` |
+  | A callback that is overtaken | `a_sign_in_that_a_removal_overtakes_makes_no_session` |
+  | An unknown member, a group as a member, another path for `members` | tables; `group_read_tests.rs` `a_group_is_no_member`, `a_path_that_names_members_in_another_form_is_refused` |
+  | The same create twice, with and without `externalId`; a name or an `externalId` in use | `a_name_and_an_external_id_are_in_use_once`, tables |
+  | A `GET` after a refused `PATCH` | tables |
+  | A `PUT` without `members`, with `null`, with an empty list | tables |
+  | A good removal beside something refused | tables |
+  | A list at the member cap | `a_list_at_the_member_cap_fits_the_body_limit`; `body_tests.rs` `a_full_list_fits_into_the_limit` |
+  | `Members`, and the name with the URN | tables; `group_read_tests.rs` `members_and_their_keys_are_read_in_any_case_and_with_the_urn` |
+  | A deleted account: its id is taken out or named, it is not shown | `a_deleted_account_keeps_its_groups_and_is_not_shown` |
+  | A `remove` with a list; an add and a removal of one person | tables |
+  | `members` twice in one object | tables; `group_read_tests.rs` `members_twice_keep_only_those_on_every_list` |
+  | A later list after a `PUT` without `members` | `after_a_list_that_is_not_complete_the_next_whole_one_signs_out_all_others` |
+  | A removal without its record | `a_group_change_stands_without_its_record` |
+  | Removals while lookups are at their limit | `group_removals_get_through_while_lookups_are_at_their_limit` |
+  | The fuzz target | `scim_body` takes group bodies and filters |
+  | The provider's tokens against the operators of tenants | `tenant_views_tests.rs` `a_tenant_operator_with_the_providers_token_is_refused_at_start`, `a_tenants_reload_refuses_a_tenant_operator_with_the_providers_token`; cluster `a_takeover_refuses_a_tenant_operator_with_the_providers_token` in `join_settings/cluster_tests.rs` |
+
+  The rest: `a_group_from_its_create_to_its_delete`, `an_answer_without_members_reads_no_member`, `the_groups_are_paged_with_and_without_a_filter`, `group_calls_at_one_moment_are_one_after_the_other`, `the_admins_credentials_are_the_same_after_every_group_call`, `a_group_of_another_issuer_is_not_there`, `the_calls_of_a_large_provider_in_their_order` (the shapes of Microsoft's page; no provider was asked; the shapes that Okta is said to send are in `a_patch_in_forms_that_were_not_checked`), `a_full_table_of_groups_or_members_names_its_setting`, `the_log_warns_before_a_table_of_groups_is_full`, `long_bodies_share_a_bound_and_hold_no_short_call_up`, `an_answer_and_the_log_hold_no_value_of_a_group_call`, `a_store_that_fails_changes_no_group`, `only_a_group_change_that_ends_a_session_uses_the_slack`, `an_admin_reads_the_groups_and_nobody_else_does`, `a_start_takes_the_section_and_says_that_it_is_experimental`, and the property tests of `group_read_prop_tests.rs` (`a_removal_is_never_lost`, `a_part_that_names_a_kept_attribute_is_applied_or_refused` and 3 more). On Postgres: `the_group_calls_work_on_the_leader_of_a_cluster`, `a_group_change_whose_answer_was_lost_has_a_record_or_a_line`, and in the store `a_call_with_a_list_is_planned_for_that_list`. With the real binary: `tests/scim.rs` `the_binary_ends_the_session_of_a_person_who_leaves_a_group`, and with two nodes `tests/cluster_postgres.rs` `a_person_who_leaves_a_group_is_signed_out_on_the_next_leader`. The example config: `the_example_config_has_a_section_that_is_accepted`.
+
+  Mutations, each written by hand, seen to fail, and taken back. They were built behind a switch into the test programs and run one at a time. The tests of the server ran on SQLite and on Postgres, and at least one of the cluster tests failed for each mutation. "Unit" and "conformance" are the tests of the store in `attenuo-audit`. A conformance case counts once for each form of the memory and SQLite stores (sealed or not, default or other tenant). Its Postgres cases ran without a mutation only:
+
+  | Mutation | What failed |
+  |---|---|
+  | Set `active` from a group call | tables, `a_deleted_account_keeps_its_groups_and_is_not_shown`; both cluster tests |
+  | Answer success for an unknown member | `a_put_signs_out_whoever_is_not_on_its_list`, `a_refused_patch_leaves_the_group_and_signs_people_out` and 4 more; both cluster tests |
+  | Skip the change counter | `a_sign_in_that_a_removal_overtakes_makes_no_session` and 6 more; 96 conformance |
+  | Treat a rename as no change | tables, `a_group_from_its_create_to_its_delete`, `a_name_and_an_external_id_are_in_use_once` and 7 more; 5 unit, 70 conformance |
+  | Commit the members first and delete the sessions in a second transaction | `a_store_that_fails_changes_no_group`, `a_group_change_stands_without_its_record` and 6 more; 20 conformance |
+  | Refuse the whole call for one unknown member | `a_put_signs_out_whoever_is_not_on_its_list`, `a_refused_patch_leaves_the_group_and_signs_people_out` and 4 more; 5 unit, 120 conformance |
+  | Check the whole call before the removal | the same two and 12 more; 11 unit, 130 conformance |
+  | Leave `incomplete` out | `after_a_list_that_is_not_complete_the_next_whole_one_signs_out_all_others` and 8 more; 12 unit, 130 conformance |
+  | Store the known adds of a refused `PATCH` | `a_refused_patch_leaves_the_group_and_signs_people_out` and 3 more; 4 unit, 30 conformance |
+  | Roll the ended sessions back together with a refused `PATCH` | `a_refused_patch_leaves_the_group_and_signs_people_out` and 11 more; 7 unit, 60 conformance |
+  | Answer success to a repeated create | `a_repeated_create_is_no_success_and_signs_people_out`, `a_name_and_an_external_id_are_in_use_once` and 8 more |
+  | Do not check the provider's tokens at a start with tenancy on | `a_tenant_operator_with_the_providers_token_is_refused_at_start` |
+  | Do not check them in a tenants reload | `a_tenants_reload_refuses_a_tenant_operator_with_the_providers_token`, `a_takeover_refuses_a_tenant_operator_with_the_providers_token` |
+  | Check only those that have no end | `a_tenants_reload_refuses_a_tenant_operator_with_the_providers_token` |
+
+  **Second round.** What changed after the first build. The forms are in the ADR, section 7, "More forms of a group call":
+
+  1. **A group as a member without an id that can be read** was dropped, and the call answered success. It is refused, and marks the group where it could be added or kept. A property test and the fuzz target ask for each item of each list of members, in each call: the store gets its id, or the call is refused.
+  2. **`Group.members`, `Group.displayName` and `Group.externalId`,** also behind a URN, were taken for attributes that are not kept. They are refused, as `User.active` is (PR 4, third round). `is_attribute_itself` in `names.rs` says which names can mean nothing but the attribute. The value of such a `members` is read for what it takes away. One with a sub-attribute or a filter (`Group.members.value`) is refused without a look at its value.
+  3. **An attribute beside `op`, `path` and `value`** (`{"op": "add", "members": [...]}`) is refused with an error of its own, and members there mark the group. Beside a path and a value that are right it was dropped, and the call answered success.
+  4. **The answer to a refused removal** says "not taken out", and not "not taken as members".
+  5. **A bound on the calls inside the store** (`store_places.rs`): one on SQLite, a quarter of the pool and at most four on Postgres. A call waits for a place without a thread and without a connection, and one that takes access away goes first. Before, the calls of a large sync could hold every connection while they waited for the lock of the console's tables. An audit record is written outside of the place. A `PATCH` or `PUT` is read before the call takes one. The ADR, section 8, says what stays shared.
+  6. **A removal in a form that is refused signs out whom it names,** and not everyone or nobody. The table is in the [HTTP reference](../reference/http-api.md#groups-from-the-identity-provider). A value that cannot be told from "all of them" still signs everyone out. One in which nobody can be read has a line in the server log.
+  7. **`Group` alone** as a path or a key is a name that is not read, and is refused. An `add` or a `replace` of members without a `value` sets the mark.
+  8. **The bound on long bodies counts memory** and not text, with factors that were measured with a counting allocator. Reading takes at most 2.3 bytes for each byte of text, text included, and 3 are charged. The store takes 767 bytes for each id with an account and 335 to 433 on average for the most ids that a call can have; 800 and 450 are charged. So that this is a bound, a call has at most `max_accounts` and `max_members` ids and operations together, and a text that is no id of attenuo is counted and not kept.
+  9. **An item of a list is read in the time that its length takes,** whatever it holds. `group_members.rs` compares an id only with the first one of the item. The test counts the comparisons, not the time.
+  10. **A timeout of the store** was only described before. A test on Postgres shows that a sign-out which passes `statement_timeout_ms` or `lock_timeout_ms` changes nothing and what the log says.
+  11. **Beside the calls:** a sign-in that crosses a takeover while the person is taken out has a test, the message for a missing key names its own table, and `attenuo admin operator reload` prints `console_scim_tokens`.
+
+  What the bound of point 5 does. A debug build on 4 CPUs, 5001 accounts, one group, and clients that send `PUT` with one of two lists of 2500 people in turn, for 20 seconds. Median and worst time of a call beside them:
+
+  | Store, clients, places | `/readyz` | Look up a lease | Mint a token | Console sign-in | Delete of a person | `PUT`s done, refused |
+  |---|---|---|---|---|---|---|
+  | Postgres, none | 7 / 10 ms | 5 / 9 ms | 18 / 30 ms | 23 / 42 ms | 6 / 9 ms | |
+  | Postgres, 40, no bound | 2.8 s | 2.6 s | not measured | 9.6 s | 5.2 s | 138, 7 |
+  | Postgres, 40, 4 places | 14 / 34 ms | 10 / 21 ms | 40 / 58 ms | 440 / 494 ms | 5.1 / 5.3 s | 239, 0 |
+  | SQLite, none | 3 / 20 ms | 2 / 3 ms | 5 / 40 ms | 10 / 12 ms | 2 / 3 ms | |
+  | SQLite, 16, no bound | 132 / 299 ms | 57 / 339 ms | 4.4 / 5.4 s | 5.7 s | 1.5 s | 254, 0 |
+  | SQLite, 16, 4 places | 86 / 238 ms | 171 / 466 ms | 639 / 816 ms | 774 / 1069 ms | 1.3 / 1.5 s | 272, 0 |
+  | SQLite, 16, 1 place | 48 / 120 ms | 16 / 135 ms | 50 / 170 ms | 179 / 221 ms | 1.1 / 1.3 s | 323, 0 |
+
+  Mutations of the second round, built behind a switch into one test program of the server and run one at a time, on SQLite. Without a mutation all 70 tests of these parts passed:
+
+  | Mutation | What failed |
+  |---|---|
+  | Say nothing about a group without an id | `every_item_of_a_list_is_taken_or_refused`, `a_group_without_an_id_is_never_dropped`, `after_a_list_that_is_not_complete_the_next_whole_one_signs_out_all_others`, tables |
+  | Say nothing about an item that is no object | `every_item_of_a_list_is_taken_or_refused`, `an_item_that_is_not_an_object_with_one_id_is_not_read`, tables and 2 more |
+  | Do not know `Group` in front of a name | `a_group_has_names_of_its_own`, `a_part_that_names_a_kept_attribute_is_applied_or_refused`, tables and 6 more |
+  | Do not look at the value of a path `Group.members` | `members_under_another_name_are_refused_and_take_away`, `a_removal_is_never_lost`, tables |
+  | The same for a key `Group.members` | the same three and `attributes_beside_the_value_are_refused_and_take_away` |
+  | Do not count it as a second list in a `PUT` | `members_under_another_name_are_refused_and_take_away`, `a_put_signs_out_whoever_is_not_on_its_list` |
+  | Take `members.value` for `members` | `a_name_with_nothing_behind_it_is_the_attribute_itself`, `a_path_that_names_members_in_another_form_is_refused`, tables |
+  | Let a list be whole beside a removal that is not read | `members_under_another_name_are_refused_and_take_away` |
+  | Drop what stands beside the value | `an_attribute_beside_the_value_is_refused`, `attributes_beside_the_value_are_refused_and_take_away`, tables |
+  | Refuse it without the mark | the first two of these |
+  | Do not take out whom it takes out | `attributes_beside_the_value_are_refused_and_take_away`, tables |
+  | Say "not taken as members" for a removal | `an_answer_tells_who_was_not_taken_out`, `an_answer_and_the_log_hold_no_value_of_a_group_call` |
+  | Name ten ids of each kind | `an_answer_tells_who_was_not_taken_out` |
+
+  Mutations for points 5 to 11, in the same way, on SQLite and with one node on Postgres. Without a mutation all 110 tests of the parts for the provider passed. "Tables" is `a_refused_patch_leaves_the_group_and_signs_people_out`:
+
+  | Mutation | What failed |
+  |---|---|
+  | Give the provider the whole pool of Postgres | `a_store_has_a_few_places` |
+  | Give it four places on SQLite | `one_call_at_a_time_is_inside_the_store`, `a_delete_overtakes_the_lookups_that_wait` and 3 more |
+  | Leave the bound out | `one_call_at_a_time_is_inside_the_store`, `calls_that_wait_for_a_lock_leave_the_pool_to_the_gateway` and 7 more |
+  | Give the place back before the call is in the store | the same two and 4 more |
+  | Give the other calls every place | `a_place_is_left_for_a_call_that_takes_access_away`, `calls_that_wait_for_a_lock_leave_the_pool_to_the_gateway` |
+  | Let the other calls go first | `a_delete_overtakes_the_lookups_that_wait`, `the_order_of_those_that_wait` and 3 more |
+  | Put a change whose record is written behind the others | `the_order_of_those_that_wait` |
+  | Count a place that was given to a call that is gone | `a_call_that_gives_up_takes_no_place` and the tests that wait after it do not end |
+  | Write the first record inside of the place | `a_record_that_takes_its_time_holds_no_other_call_up`, `a_create_that_finds_no_place_again_makes_no_account` |
+  | Write the late records inside of it | `a_record_that_takes_its_time_holds_no_other_call_up` |
+  | Go on when no place comes free again; write no second record then (one each) | `a_create_that_finds_no_place_again_makes_no_account` |
+  | Look through all ids of an item for each new one | `an_item_is_read_in_the_time_that_its_length_takes` |
+  | Do not read an id in a list that is no object | `a_removal_in_another_form_takes_out_whom_it_names`, `a_removal_is_never_lost`, tables and 1 more |
+  | Do not read an id in the place of the list | `a_removal_in_another_form_takes_out_whom_it_names`, tables |
+  | Take one object in the place of the list for all | `a_removal_in_another_form_takes_out_whom_it_names`, `a_value_that_is_no_list_is_never_a_whole_list`, tables |
+  | Do not read a `$ref` alone | `a_removal_in_another_form_takes_out_whom_it_names`, `a_removal_is_never_lost`, tables |
+  | Read a `$ref` beside an id too | `a_removal_in_another_form_takes_out_whom_it_names` |
+  | Do not take out whom a list without a path names | `a_removal_in_another_form_takes_out_whom_it_names`, `a_removal_is_never_lost`, tables |
+  | The same for a path that names a part of one member | `a_removal_in_another_form_takes_out_whom_it_names`, `a_removal_is_never_lost`, tables |
+  | The same for the value beside a path that is not read, or under such a key (one each) | `a_removal_in_another_form_takes_out_whom_it_names` |
+  | Say nothing about a text that is no id, to add; to take out (one each) | `every_item_of_a_list_is_taken_or_refused`, `a_text_that_is_no_id_is_counted_and_not_kept` |
+  | Refuse it without the mark | `every_item_of_a_list_is_taken_or_refused` |
+  | Say that nobody can be read whenever a removal is refused | `a_removal_that_names_nobody_has_one_line_in_the_log`, `a_removal_in_another_form_takes_out_whom_it_names` and 2 more |
+  | Leave the line in the log out | `a_removal_that_names_nobody_has_one_line_in_the_log` |
+  | Take `Group` alone for a name that is not kept | `a_group_has_names_of_its_own`, `a_removal_is_never_lost`, tables and 5 more |
+  | Sign nobody out at a `remove` of `Group` | `a_removal_is_never_lost`, `a_remove_without_a_path_is_refused_and_takes_out_whom_its_value_names` |
+  | Leave the mark out at an `add` without a `value`; at a `replace` (one each) | `an_operation_on_members_without_a_value_sets_the_mark` |
+  | Do not count the ids of a `PUT`; of a `PATCH`; sign nobody out at too many; set the mark at each such call (one each) | `a_call_with_too_many_members_is_refused_and_takes_everyone_out` |
+  | Allow one id in a call | `a_list_at_the_member_cap_fits_the_body_limit`, tables and 18 more |
+  | Keep a long text as it came | `a_text_that_cannot_be_stored_is_cut` |
+  | Cut a long name to one that is read | `a_long_name_stands_for_the_same_when_it_is_cut` |
+  | Count the text once; do not count the ids (one each) | `a_body_is_counted_by_the_memory_that_it_can_take` |
+  | Do not look at the counter of changes when a sign-in ends | `a_sign_in_that_crosses_a_takeover_sees_who_was_taken_out` |
+  | Name the table above the one that misses a key | `a_missing_key_is_named_with_its_table` |
+  | Take the header for every kind of error | `toml_error_text_never_repeats_a_value` |
+  | Do not print `console_scim_tokens` | `operator_cmd.rs` `reload_says_what_became_of_the_providers_tokens` |
+  | Take no lock in `lock_accounts` (`attenuo-audit`, Postgres) | `a_callback_waits_for_a_change_and_makes_no_session`, `a_change_waits_for_a_callback_and_ends_its_session` |
+
+  **Third round.** The last round of PR 4 and main are merged in, and four things changed:
+
+  1. **One reader of JSON for both.** `fold.rs` reads the body of a group from the same `Rest` as `json.rs` reads that of a user, and no longer through a visitor of `serde_json`. So a value or a name that cannot be read is refused in its place in a call for a group, and whom the rest takes out is signed out. Before, half of a surrogate pair anywhere in the body lost every removal in it. `Rest::of` checks the JSON and skips the byte order mark for both. `User` alone and `Group` alone are one rule in `names.rs`.
+  2. **The section is accepted.** `accept_scim`, the two constructors for the tests and the test that listed them are gone. In their place are a real start with the section on SQLite, which refuses it beside `[encryption]`, and one on Postgres. `tenants_are_put_in_force_only_after_their_operators_were_compared` reads the source: wherever the tenants of the directory are put in force, those with an operator that has the token of the provider are refused first. There are two such places, the start and the reload, and a takeover uses the second.
+  3. **A short call that takes access away goes before the long lists** that wait (`Turn` in `store_places.rs`; the ADR, section 8, has the order). A long list has its turn after eight short calls.
+  4. **A wait for the lock of the console's tables that takes too long is a 503 `overloaded`.** The store tells it apart from a statement that is slow, as it does for the quotas of a tenant (`ACCOUNTS_BUSY` in `attenuo-audit`). A slow statement stays a 500.
+
+  What point 3 does, measured as in the table of the second round. Before it a delete had its place behind the lists that waited. The second round measured 5.1 s on Postgres before long bodies shared a bound on memory; the numbers here are of the same day and the same program, with a switch:
+
+  | Store, clients | Delete of a person before | Delete of a person now | `PUT`s done before, now | Console sign-in now |
+  |---|---|---|---|---|
+  | Postgres, 40 | 1.07 / 1.38 s | 237 / 436 ms | 216, 225 | 296 / 499 ms |
+  | SQLite, 16 | 1.12 / 1.21 s | 54 / 146 ms | 178, 231 | 204 / 334 ms |
+
+  Mutations of the third round, built behind a switch as before. Without a mutation all tests that were run passed:
+
+  | Mutation | What failed |
+  |---|---|
+  | Say nothing about a name that cannot be read: in a member; among the attributes; in an operation; beside `Operations` (one each) | `a_name_that_cannot_be_read_loses_nobody_who_is_taken_out` |
+  | End the object at such a name | the same, and the property tests do not end |
+  | Say nothing about a text that cannot be read | `a_value_that_cannot_be_read_loses_nobody_who_is_taken_out`, `every_item_of_a_list_is_taken_or_refused`, `an_attribute_beside_the_value_is_refused` |
+  | Read 3 levels of a group | `the_message_of_a_patch_must_be_one`, `a_removal_is_never_lost` and 27 more |
+  | Do not skip the byte order mark | `one_byte_order_mark_in_front_of_a_group_is_skipped`, `one_byte_order_mark_in_front_is_skipped` |
+  | Take `User` and `Group` alone for names that are not kept | `a_user_in_another_form_is_never_taken_for_an_unknown_name`, `a_group_has_names_of_its_own` and 10 more |
+  | Know only `User` alone | `a_group_has_names_of_its_own`, `a_removal_is_never_lost` and 4 more |
+  | Refuse the section at a start | `a_start_takes_the_section_and_says_that_it_is_experimental`, `a_start_takes_the_section_for_a_scim_provider` and all tests of the provider that were run |
+  | Do not compare the tokens of tenants at a start | `a_tenant_operator_with_the_providers_token_is_refused_at_start` |
+  | The same at a reload | `a_tenants_reload_refuses_a_tenant_operator_with_the_providers_token`, `a_takeover_refuses_a_tenant_operator_with_the_providers_token` |
+  | Take either check out of the source | `tenants_are_put_in_force_only_after_their_operators_were_compared` |
+  | Leave the issuer out of the line about ended sessions | `the_log_names_the_settings_that_changed` |
+  | Let the long lists go first | `a_short_call_that_takes_access_away_overtakes_the_long_lists`, `the_order_of_those_that_wait` and 3 more |
+  | Give them every place | `a_place_is_left_for_a_short_call_that_takes_access_away`, `calls_that_wait_for_a_lock_leave_the_pool_to_the_gateway` |
+  | Do not count them among those inside | `one_call_at_a_time_is_inside_the_store` and 2 more |
+  | Never give a long list its turn; do not count again after one; count while none waits (one each) | `many_short_calls_do_not_hold_a_long_one_up` |
+  | Put a call that comes back behind the others | `a_call_steps_out_and_comes_back` |
+  | Take a deactivate for a long call; a delete; a short `PATCH` (one each) | `a_short_call_that_takes_access_away_overtakes_the_long_lists` |
+  | Take the delete of a group for a short call; a `PATCH` that shows the members (one each) | the same |
+  | Take a rename for short; another `externalId`; members that are not read; a whole list; any number of ids (one each) | `a_short_call_names_a_few_people` |
+  | Answer a wait that took too long with a 500 | `a_change_that_waits_too_long_for_the_others_is_to_be_sent_again`, `a_full_writer_share_is_an_overload_and_a_full_queue_a_fault` |
+  | Know only `lock_timeout_ms` | `a_change_that_waits_too_long_for_the_others_is_to_be_sent_again` |
+  | Take a slow statement for such a wait | `a_change_that_passes_a_timeout_of_the_store_is_not_made` |
+  | Do not know that nothing was written then (`attenuo-audit`) | `only_a_certain_answer_says_that_nothing_was_written` |
+
+  **Fourth round.** Nothing new is asked of the store. What changed:
+
+  1. **A call that gives access never undoes a block that arrived after it.** Before, a deactivate that went ahead of a waiting `active: true` was undone by it. `arrivals.rs` gives each call for an account a number before the body is read. A call that takes access away leaves its number at the account (id, `externalId`, `userName`) before its write, also when it then changes nothing or fails. A call that gives access looks there after its look at the account, and again after its record, and answers the `409` of `ChangedMeanwhile`. The store's counter of changes, read at the arrival, was the other choice. It would need a store call before the call has its place, and a sign-out by a group raises it too, so people who are only moved between teams would get a `409`.
+  2. **All changes of groups keep their order**, and one is inside at a time (`Turn::Group`). Only a `PATCH` that removes at most 100 named people and does nothing else goes ahead. That is not safe in every order by itself: ahead of an earlier `add` it is, because whom it names is signed out in any case; but a later `add` of the same person must not go ahead of it. So nothing passes a short call that came earlier. A `remove` of all members is no short call, because it signs out only who is stored.
+  3. **Every line has its turn** after eight calls of the lines before it: lookups, creates and lifted blocks too.
+  4. **The lists of an operation with several `op`** are counted once for each reading, as each is kept.
+  5. **An empty list beside a path that names one member** is like no value, so the member is taken out. It was refused before, and the provider would have sent it for ever.
+  6. **The time of a long body** begins when it has room.
+  7. **A panic after a change** loses no record: `Drop` of `Accounts` writes it, or logs and counts it.
+  8. **`tenancy::merge` takes a `Compared`**, which only `compare_tokens` makes. This takes the place of the test of the third round that read the source.
+  9. **`scim_store_calls`** shows the calls inside the store and those that wait.
+  10. **`Rest` and `serde_json`** are compared by property tests and by the fuzz target (`alike.rs`).
+
+  What point 2 does, measured with a debug build, 4 CPUs, 5120 accounts, and clients that each send whole lists of 2500 without a pause for 20 s, while people are deleted one after the other (median / worst). The program is another one than that of the third round, and its lists change every member each time, so the numbers of the two are not to be compared:
+
+  | Store, clients | Delete of a person | Lookup | `PUT`s done |
+  |---|---|---|---|
+  | Postgres, 40, up to three group changes inside | 461 / 485 ms | 1.32 / 1.45 s | 186 |
+  | Postgres, 40, one inside | 28 / 178 and 30 / 553 ms (two runs) | 4 / 9 ms | 161, 160 |
+  | SQLite, 16 | 191 / 388 ms | 1.26 / 1.32 s | 159 |
+
+  On SQLite a delete waits for the one list that is inside, and a lookup for eight of them.
+
+  Mutations of the fourth round, built behind a switch as before. Without a mutation all tests that were run passed:
+
+  | Mutation | What failed |
+  |---|---|
+  | Do not look for a later block in an update; in a create; after the record (one each) | `a_call_that_waits_does_not_undo_a_later_block`, and the same on Postgres (`_on_the_leader`) |
+  | Look for it only before the look at the account | the same two, `a_block_beside_a_call_that_is_inside_is_not_undone` |
+  | Leave the number only after the write | `a_block_beside_a_call_that_is_inside_is_not_undone` |
+  | Leave it only when the account was active; not at a create; not at a delete; only at the id (one each) | `a_call_that_waits_does_not_undo_a_later_block` and more |
+  | Give the number after the body was read | `a_block_while_the_body_comes_is_the_later_one` |
+  | Do not compare the `externalId`; the `userName`; compare the `userName` as it is written (one each) | `a_call_that_waits_does_not_undo_a_later_block`, `a_block_counts_for_the_calls_that_came_before_it` |
+  | Do not compare the id | `a_block_counts_for_the_calls_that_came_before_it` and 2 more |
+  | Count an earlier block too | `a_block_counts_for_the_calls_that_came_before_it` |
+  | Keep the number of the block that is made last, not of the one that arrived last | `the_later_one_of_two_blocks_counts` |
+  | Forget nothing; forget all when one call ends (one each) | `nothing_is_kept_for_calls_that_are_gone` and more |
+  | Take an `add` for a short call | `the_changes_of_a_group_keep_their_order`, `a_short_removal_names_a_few_people` and 1 more |
+  | Take a whole list, or a `remove` of all, for one | `a_short_removal_names_a_few_people` |
+  | Take the delete of a group for one; a removal that shows the members (one each) | `a_short_call_that_takes_access_away_overtakes_the_changes_of_groups` |
+  | Put the create of a group in the last line | `the_changes_of_a_group_keep_their_order` |
+  | Let the last change of a group go first | the same and 3 more |
+  | Let two changes of groups inside; let one inside beside a short call that came earlier (one each) | `the_changes_of_groups_are_made_one_after_the_other` |
+  | Let a turn go ahead of a short call that came earlier | `no_turn_goes_ahead_of_a_short_call_that_came_before` |
+  | Give no turn to the changes of groups; to those with a record; to the others (one each) | `no_line_waits_for_good_while_another_keeps_coming` and 1 or 2 more |
+  | Do not count again after a turn; count while nobody waits (one each) | `many_short_calls_do_not_hold_a_change_of_a_group_up` |
+  | Count the ids of an operation once | `a_call_with_too_many_members_is_refused_and_takes_everyone_out` |
+  | Refuse the empty list beside one member | `one_member_in_a_path_can_only_be_removed` |
+  | Do not begin the time of a body again | `a_body_that_waited_for_room_has_its_whole_time` |
+  | Write nothing at a panic; do not log when that write fails; keep the place meanwhile (one each) | `a_panic_after_a_change_does_not_lose_its_record` |
+  | Swap `inside` and `waiting` | `the_metrics_show_the_line_at_the_store` |
+  | End a text at a wrong quote; count brackets inside of texts; do not count `[`; keep the byte order mark (one each) | `every_json_is_read_as_it_was_written` and more |
+  | Do not check what is behind the JSON | `any_bytes_are_read_alike`, `a_broken_json_is_refused_by_both_or_read_alike` |
+  | Leave the tokens of the provider out of `compare_tokens` | `a_tenant_operator_with_the_providers_token_is_refused_at_start`, `a_tenants_reload_refuses_a_tenant_operator_with_the_providers_token`, `a_takeover_refuses_a_tenant_operator_with_the_providers_token` |
+  | Leave the platform's out | `a_tenant_operator_with_a_platform_token_is_refused_at_start`, `a_tenants_reload_refuses_a_tenant_operator_with_a_platform_token` |
+
+  A last change after the fourth round: the number of a call for an account is given in front of the leader gate (`limits::in_flight`), and no longer when its handler starts. Calls wait at that gate while a node begins to lead, and go on in any order. `a_node_that_does_not_lead_sends_the_provider_away` counts the numbers of calls that the gate refused, and fails when the number is given behind it. The ADR now says that a change of a group takes its place in the line once its body is read, and what follows from that.
 
 ### PR 6. Docs, and real IdPs when there are test accounts
 

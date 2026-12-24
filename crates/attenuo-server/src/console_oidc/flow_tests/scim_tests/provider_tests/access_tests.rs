@@ -17,7 +17,12 @@ const ROUTES: &[(&str, &str)] = &[
     ("GET", "/scim/v2/Schemas/x"),
     ("GET", "/scim/v2/Me"),
     ("POST", "/scim/v2/Bulk"),
-    ("GET", "/scim/v2/Groups"),
+    ("GET", GROUPS),
+    ("POST", GROUPS),
+    ("GET", "/scim/v2/Groups/x"),
+    ("PUT", "/scim/v2/Groups/x"),
+    ("PATCH", "/scim/v2/Groups/x"),
+    ("DELETE", "/scim/v2/Groups/x"),
     ("GET", "/nothing"),
 ];
 
@@ -38,6 +43,7 @@ async fn each_credential_works_on_its_own_listener_only() {
             "/admin/whoami",
             "/admin/audit",
             "/admin/console/accounts",
+            "/admin/console/groups",
             "/admin/policies",
         ] {
             let r = client()
@@ -121,8 +127,8 @@ async fn the_listener_serves_nothing_but_scim() {
         "/mcp/github",
         "/admin/ui/",
         "/scim/v2",
-        "/scim/v2/Groups",
         "/scim/v1/Users",
+        "/scim/v2/groups",
         "/scim/v2/users",
     ] {
         assert_eq!(p.get(path).await.status, 404, "{path}");
@@ -329,7 +335,10 @@ pub(in crate::console_oidc::flow_tests::scim_tests) async fn off_and_on(
 
 /// The code of the refusal of a sign-in whose callback waits at the provider's token endpoint
 /// while `meanwhile` runs.
-async fn held_callback(h: &H, meanwhile: impl std::future::Future<Output = ()>) -> String {
+pub(super) async fn held_callback(
+    h: &H,
+    meanwhile: impl std::future::Future<Output = ()>,
+) -> String {
     let s = h.start_login().await;
     let code = h.idp.authorize(&s.location);
     let hold = Arc::new(Hold::default());
@@ -407,7 +416,7 @@ async fn an_admin_reads_the_accounts_and_nobody_else_does() {
     let members: Vec<&String> = first.as_object().unwrap().keys().collect();
     assert_eq!(
         members.len(),
-        10,
+        11,
         "the reference names the members: {members:?}"
     );
     assert_eq!(first["id"], ids[0].as_str());
@@ -468,4 +477,135 @@ async fn an_admin_reads_the_accounts_and_nobody_else_does() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
     assert_eq!(r.json::<Value>().await.unwrap()["code"], "not_found");
+}
+
+/// `GET /admin/console/groups`, and the groups that `GET /admin/console/accounts` shows of each
+/// person: what the provider cannot read, page by page, for an admin of the platform only.
+#[tokio::test]
+async fn an_admin_reads_the_groups_and_nobody_else_does() {
+    use super::group_tests::{group, group_digest};
+    let h = start(UnknownAccountsRule::Refuse).await;
+    let p = Provider::of(&h).await;
+    let path = "/admin/console/groups";
+    let empty = admin_get(&h, path).await;
+    assert_eq!(
+        empty,
+        json!({
+            "issuer": h.idp.issuer, "groups": [], "total": 0, "max_groups": 500,
+            "members": 0, "max_members": 20_000, "next_cursor": null,
+        })
+    );
+    let alice = p.made(ALICE).await;
+    let bob = p.made("b").await;
+    let mut ids = Vec::new();
+    for (n, (external_id, members)) in [
+        (Some("g-0"), vec![alice.as_str(), bob.as_str()]),
+        (None, vec![alice.as_str()]),
+        (Some("g-2"), vec![]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        h.clock.advance(Duration::from_secs(1));
+        let name = format!("Group {n}");
+        ids.push(p.made_group(&name, external_id, &members).await);
+    }
+    // A list that was left out marks the group. Only an admin sees that.
+    let mut body = group("Group 2", Some("g-2"), &[]);
+    body.as_object_mut().unwrap().remove("members");
+    let a = p.put_group(&ids[2], &body).await;
+    assert_eq!((a.status, a.body.get("incomplete")), (200, None));
+
+    let session = h.sign_in().await;
+    let csrf = h.csrf(&session).await;
+    let on_console = h
+        .session_req(reqwest::Method::GET, path, &session)
+        .header(super::super::super::super::CSRF_HEADER, csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(on_console.status(), StatusCode::OK);
+    let whole = admin_get(&h, path).await;
+    assert_eq!(on_console.json::<Value>().await.unwrap(), whole);
+    assert_eq!((&whole["total"], &whole["members"]), (&json!(3), &json!(3)));
+    let shown = |n: usize| whole["groups"][n].clone();
+    let first = shown(0);
+    assert_eq!(
+        first,
+        json!({
+            "id": ids[0],
+            "display_name": "Group 0",
+            "external_id": "g-0",
+            "incomplete": false,
+            "members": 2,
+            "created_at": first["created_at"],
+            "updated_at": first["created_at"],
+            "records_digest": group_digest(&h, &ids[0]),
+        })
+    );
+    assert_eq!(
+        (&shown(1)["external_id"], &shown(1)["members"]),
+        (&Value::Null, &json!(1))
+    );
+    assert_eq!(
+        (&shown(2)["incomplete"], &shown(2)["members"]),
+        (&json!(true), &json!(0))
+    );
+    // The groups of a person.
+    let of = |id: usize, name: &str| json!({"id": ids[id], "display_name": name});
+    assert_eq!(
+        seen(&h, ALICE).await["groups"],
+        json!([of(0, "Group 0"), of(1, "Group 1")])
+    );
+    assert_eq!(seen(&h, "b").await["groups"], json!([of(0, "Group 0")]));
+
+    // Page by page, the same groups. A cursor of another list is refused.
+    let mut paged = Vec::new();
+    let mut cursor = String::new();
+    loop {
+        let page = admin_get(&h, &format!("{path}?limit=2{cursor}")).await;
+        paged.extend(page["groups"].as_array().unwrap().clone());
+        match page["next_cursor"].as_str() {
+            Some(next) => cursor = format!("&cursor={next}"),
+            None => break,
+        }
+    }
+    assert_eq!(&json!(paged), &whole["groups"]);
+    let status = |path: String, token: &'static str| {
+        let req = client().get(h.admin.url(&path)).bearer_auth(token);
+        async move { req.send().await.unwrap().status().as_u16() }
+    };
+    let accounts = "/admin/console/accounts";
+    assert_eq!(status(format!("{path}?limit=0"), ADMIN).await, 400);
+    assert_eq!(status(format!("{path}?limit=1001"), ADMIN).await, 400);
+    assert_eq!(status(format!("{path}?cursor=x"), ADMIN).await, 400);
+    assert_eq!(
+        status(format!("{accounts}?limit=2{cursor}"), ADMIN).await,
+        400
+    );
+    assert_eq!(status(path.to_owned(), TOKEN).await, 401);
+
+    // Not for the role `viewer`, and not without the section.
+    h.idp.claims(|c| {
+        c.insert(CLAIM.into(), json!(ALICE));
+        c.insert("groups".into(), json!([VIEWERS]));
+    });
+    let viewer = h.sign_in().await;
+    let csrf = h.csrf(&viewer).await;
+    let r = h
+        .session_req(reqwest::Method::GET, path, &viewer)
+        .header(super::super::super::super::CSRF_HEADER, csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    drop(p);
+    let h = restart(h, |cfg| cfg.admin_ui.scim = None).await;
+    let r = client()
+        .get(h.admin.url(path))
+        .bearer_auth(ADMIN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
 }
