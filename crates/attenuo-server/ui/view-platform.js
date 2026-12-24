@@ -41,6 +41,8 @@ export const TOOL_GROUPS = [
   ['takeover', 'Takeovers', ['cluster.promote']],
   ['reloads', 'Operators and TLS reloads', ['admin.operators.reload', 'admin.tls.reload']],
   ['console', 'Console sign-ins', ['admin.console.login', 'admin.console.logout', 'admin.console.step_up', 'admin.console.sessions.revoke', 'console.sessions.reset']],
+  ['accounts', 'Console accounts', ['admin.console.accounts.create', 'admin.console.accounts.activate', 'admin.console.accounts.deactivate', 'admin.console.accounts.delete']],
+  ['groups', 'Console groups', ['admin.console.groups.create', 'admin.console.groups.change', 'admin.console.groups.delete']],
   ['keys', 'Platform key reloads', ['admin.platform.keys.reload']],
 ];
 
@@ -187,7 +189,7 @@ export function platformRecords() {
   const verifyBtn = h('button', { type: 'button', class: 'primary', id: 'platform-verify-run' }, 'Verify the platform chain');
   verifyBtn.addEventListener('click', () => runVerify(verifyBtn, verifyOut));
   append(panel, [
-    h('p', { class: 'small muted' }, 'The platform’s own records: tenants and guard reloads, accesses to a tenant, takeovers, operators and TLS reloads, console sign-ins and the platform key’s reloads. Each access is also recorded in the log of the tenant it opens, with the same reason, so the tenant sees who entered, when, why and until when.'),
+    h('p', { class: 'small muted' }, 'The platform’s own records: tenants and guard reloads, accesses to a tenant, takeovers, operators and TLS reloads, console sign-ins and accounts, and the platform key’s reloads. Each access is also recorded in the log of the tenant it opens, with the same reason, so the tenant sees who entered, when, why and until when.'),
     h('div', { class: 'row' }, h('div', { class: 'field' }, h('label', { for: 'platform-records-group' }, 'Tools'), group)),
     listBox,
     h('h3', null, 'Verification'),

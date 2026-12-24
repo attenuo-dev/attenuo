@@ -331,7 +331,7 @@ pub fn is_reserved_subject(subject: &str) -> bool {
 /// off they stay in the default chain, as before. `platform.access` is not among them: its
 /// tenant's record goes to the tenant's chain and its second record to the platform chain
 /// (`crate::tenancy::access`).
-pub(crate) const PLATFORM_TOOLS: [&str; 11] = [
+pub(crate) const PLATFORM_TOOLS: [&str; 18] = [
     "admin.operators.reload",
     "admin.tls.reload",
     "admin.tenants.reload",
@@ -343,6 +343,13 @@ pub(crate) const PLATFORM_TOOLS: [&str; 11] = [
     "admin.console.sessions.revoke",
     "admin.platform.keys.reload",
     crate::join_settings::SESSIONS_RESET_TOOL,
+    crate::scim::accounts::CREATE_TOOL,
+    crate::scim::accounts::ACTIVATE_TOOL,
+    crate::scim::accounts::DEACTIVATE_TOOL,
+    crate::scim::accounts::DELETE_TOOL,
+    crate::scim::group_calls::CREATE_TOOL,
+    crate::scim::group_calls::CHANGE_TOOL,
+    crate::scim::group_calls::DELETE_TOOL,
 ];
 
 /// Whether `tool` is one of [`PLATFORM_TOOLS`].
@@ -518,9 +525,11 @@ pub(crate) fn audit_admin_in(
 pub(crate) enum Slack {
     /// A defensive or recovery action that changed something: a lease revocation that
     /// revoked a lease, a keys reload that changed a key, an operators or agents reload that
-    /// only removes or narrows entries.
+    /// only removes or narrows entries, a call of the console's identity provider that took
+    /// access away from a person who could sign in or had a session.
     Use,
-    /// Anything else: a revocation or keys reload that changed nothing, a budget refund. Its
+    /// Anything else: a revocation or keys reload that changed nothing, a block of a person who
+    /// was blocked already, a budget refund. Its
     /// record is appended as any other; when that fails it goes unaudited as below.
     No,
 }
@@ -530,13 +539,16 @@ pub(crate) enum Slack {
 /// unsafe direction), a keys reload (how the signer is fixed), an operators or agents reload
 /// that only removes or narrows entries (how a leaked credential is taken away), and a
 /// budget refund (two stores, see ADR-0035). The record is allowed, with `reason`:
-/// [`REASON_ADMIN_ACTION`], or [`REASON_ADMIN_ACTION_UNFINISHED`]. With
+/// [`REASON_ADMIN_ACTION`], [`REASON_ADMIN_ACTION_UNFINISHED`], or
+/// [`attenuo_audit::ACCOUNT_REFUSED_CALL`] for a call of the console's identity provider that was
+/// refused and ended access all the same. With
 /// [`Slack::Use`] it uses the audit log's checkpoint slack
 /// ([`attenuo_audit::AuditLog::append_with_slack`]): while the log is at its bound of
 /// unsigned entries and the external signer cannot sign, up to `min(64, checkpoint_every)`
-/// such records are written anyway. Only those actions, and only when they changed something, use it; nothing an agent
-/// or an unauthenticated caller can cause does, but for the records of an encrypted tenant's
-/// keys, which the store appends itself.
+/// such records are written anyway. Only those actions, and only when they changed something, use
+/// it, and so do the calls of the console's identity provider that took access away from a person
+/// who had it ([`crate::scim::accounts`]). Nothing an agent or an unauthenticated caller can cause
+/// does, but for the records of an encrypted tenant's keys, which the store appends itself.
 ///
 /// Returns the record's id, or `None` when it could not be written even so: the slack is used
 /// up, or the log fails. The action stands then; the record it would have had, with its
@@ -630,6 +642,11 @@ pub(crate) fn log_unaudited(
         "admin.budget.refund" => "budget refund",
         "admin.operators.reload" => "operators reload",
         "admin.agents.reload" => "agents reload",
+        crate::scim::accounts::DEACTIVATE_TOOL => "deactivate of a console account",
+        crate::scim::accounts::DELETE_TOOL => "delete of a console account",
+        crate::scim::group_calls::CREATE_TOOL => "create of a group of console accounts",
+        crate::scim::group_calls::CHANGE_TOOL => "change of a group of console accounts",
+        crate::scim::group_calls::DELETE_TOOL => "delete of a group of console accounts",
         other => other,
     };
     tracing::error!(

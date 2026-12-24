@@ -1242,8 +1242,10 @@ pub struct LinkProblem {
 /// - an anchor in the later file's header names the earlier file's end (`through_seq` and
 ///   `through_hash`);
 /// - both headers name the same chain in the same form (or neither names one);
-/// - no entry of the later file is in the clear after a sealed entry of an earlier one, but
-///   the records that may be ([`clear_after_sealed`](crate::sealed_log::clear_after_sealed)).
+/// - no entry of the later file is in the clear when the log is sealed since an earlier one (it
+///   holds a sealed entry, the record that encryption was turned on, or that of a key taken into
+///   use), but the records that may be
+///   ([`clear_after_sealed`](crate::sealed_log::clear_after_sealed)).
 ///
 /// And over all the files, whatever is between them: the record id of a sealed entry is on no
 /// other entry, sealed or in the clear. The first entry of each file that repeats one is
@@ -1296,8 +1298,8 @@ pub fn link_exports(exports: &[&Export]) -> Vec<LinkProblem> {
         }
         if let Some(e) = b.entries.iter().find(|e| !after_sealed.allows(e)) {
             fail(format!(
-                "an earlier file holds a sealed entry, and the later file's entry at seq {} is \
-                 in the clear",
+                "the log is encrypted from an earlier file on, and the later file's entry at seq \
+                 {} is in the clear",
                 e.seq
             ));
         }

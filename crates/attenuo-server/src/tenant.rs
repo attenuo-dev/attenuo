@@ -1117,6 +1117,16 @@ mod tests {
         // served tenant from the registry, and the tenant's own route
         // (`GET /t/{tenant}/admin/readyz`) reads it for the name of its `TenantCtx` only.
         "tenancy/readiness.rs",
+        // The identity provider's listener (ADR-0045): the accounts of the console, which are
+        // the platform's, as its sessions are. Its routes and the platform routes
+        // `GET /admin/console/accounts` and `GET /admin/console/groups` name no tenant.
+        "scim/mod.rs",
+        "scim/limits.rs",
+        "scim/users.rs",
+        "scim/accounts.rs",
+        "scim/groups.rs",
+        "scim/group_calls.rs",
+        "scim/admin.rs",
         // Tests only: its one handler probes the `TenantCtx` extractor off the dispatch.
         "tenancy/routes_tests.rs",
     ];
@@ -1192,6 +1202,8 @@ mod tests {
         // The console's sessions are the platform's: which account a sign-in belongs to, told to
         // the store at a start and at a takeover, never for a request.
         "join_settings.rs",
+        // The accounts of the console, as the identity provider changes them: platform rows too.
+        "scim/accounts.rs",
         "state.rs",
         "tenant.rs",
         // A tenant's keys reload (plan PR 7): platform code that binds the tenant it names to

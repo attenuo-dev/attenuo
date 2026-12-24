@@ -27,7 +27,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": true
     },
     {
       "may_follow": true,
@@ -56,7 +57,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.index_key_created"
-      }
+      },
+      "starts_the_rule": true
     },
     {
       "may_follow": true,
@@ -79,7 +81,8 @@
         "reason": "encryption_key_unavailable",
         "server": "",
         "tool": ""
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": true,
@@ -100,7 +103,704 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "admin.lease.revoke"
-      }
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": true,
+      "name": "a record that the keys could not be reached",
+      "record": {
+        "agents": [],
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.key_unreachable"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "a record that the keys could not be reached, with no key named",
+      "record": {
+        "agents": [],
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.key_unreachable"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "a record that the keys could not be reached, with a digest of a text",
+      "record": {
+        "agents": [],
+        "arguments_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.key_unreachable"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "a record that the keys could not be reached, with a session",
+      "record": {
+        "agents": [],
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "session_id": "s",
+        "tool": "encryption.key_unreachable"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "a record that the keys could not be reached, with a text",
+      "record": {
+        "agents": [],
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "note": "a text",
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.key_unreachable"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "a record that the keys could not be reached, of another reason",
+      "record": {
+        "agents": [],
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "a text",
+        "server": "attenuo",
+        "tool": "encryption.key_unreachable"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "a record that the keys could not be reached, of a user",
+      "record": {
+        "agents": [],
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "alice",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.key_unreachable"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "a record that the keys could not be reached, denied",
+      "record": {
+        "agents": [],
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "deny",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.key_unreachable"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": true,
+      "name": "a record that the keys were withdrawn",
+      "record": {
+        "agents": [],
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.key_withdrawn"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "a record that the keys were withdrawn, with no key named",
+      "record": {
+        "agents": [],
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.key_withdrawn"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "a record that the keys were withdrawn, with a digest of a text",
+      "record": {
+        "agents": [],
+        "arguments_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.key_withdrawn"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "a record that the keys were withdrawn, with a session",
+      "record": {
+        "agents": [],
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "session_id": "s",
+        "tool": "encryption.key_withdrawn"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "a record that the keys were withdrawn, with a text",
+      "record": {
+        "agents": [],
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "note": "a text",
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.key_withdrawn"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "a record that the keys were withdrawn, of another reason",
+      "record": {
+        "agents": [],
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "a text",
+        "server": "attenuo",
+        "tool": "encryption.key_withdrawn"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "a record that the keys were withdrawn, of a user",
+      "record": {
+        "agents": [],
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "alice",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.key_withdrawn"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "a record that the keys were withdrawn, denied",
+      "record": {
+        "agents": [],
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "deny",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.key_withdrawn"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": true,
+      "name": "a record that the keys can be used again",
+      "record": {
+        "agents": [],
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.key_restored"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "a record that the keys can be used again, with no key named",
+      "record": {
+        "agents": [],
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.key_restored"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "a record that the keys can be used again, with a digest of a text",
+      "record": {
+        "agents": [],
+        "arguments_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.key_restored"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "a record that the keys can be used again, with a session",
+      "record": {
+        "agents": [],
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "session_id": "s",
+        "tool": "encryption.key_restored"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "a record that the keys can be used again, with a text",
+      "record": {
+        "agents": [],
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "note": "a text",
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.key_restored"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "a record that the keys can be used again, of another reason",
+      "record": {
+        "agents": [],
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "a text",
+        "server": "attenuo",
+        "tool": "encryption.key_restored"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "a record that the keys can be used again, of a user",
+      "record": {
+        "agents": [],
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "alice",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.key_restored"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "a record that the keys can be used again, denied",
+      "record": {
+        "agents": [],
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "deny",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.key_restored"
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": true,
@@ -129,7 +829,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": true
     },
     {
       "may_follow": true,
@@ -158,7 +859,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": true
     },
     {
       "may_follow": true,
@@ -187,7 +889,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": true
     },
     {
       "may_follow": true,
@@ -216,7 +919,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": true
     },
     {
       "may_follow": true,
@@ -245,7 +949,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": true
     },
     {
       "may_follow": true,
@@ -268,7 +973,8 @@
         "reason": "encryption_key_unavailable",
         "server": "",
         "tool": ""
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": true,
@@ -287,7 +993,8 @@
         "reason": "encryption_key_unavailable",
         "server": "",
         "tool": ""
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -317,7 +1024,8 @@
         "server": "github",
         "session_id": "sess-0",
         "tool": "create_issue"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -336,7 +1044,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -355,7 +1064,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "admin.policies.reload"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -384,7 +1094,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.other"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -413,7 +1124,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.rewrap"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -442,7 +1154,8 @@
         "reason": "admin_action",
         "server": "github",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -471,7 +1184,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -500,7 +1214,8 @@
         "reason": "policy_allow",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -529,7 +1244,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -558,7 +1274,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -587,7 +1304,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -616,7 +1334,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -645,7 +1364,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -676,7 +1396,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -705,7 +1426,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -734,7 +1456,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -764,7 +1487,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -795,7 +1519,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -825,7 +1550,8 @@
         "server": "attenuo",
         "session_id": "s",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -857,7 +1583,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -893,7 +1620,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -923,7 +1651,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -952,7 +1681,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -982,7 +1712,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1010,7 +1741,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1039,7 +1771,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1068,7 +1801,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1097,7 +1831,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1126,7 +1861,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1155,7 +1891,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1184,7 +1921,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1213,7 +1951,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1242,7 +1981,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1271,7 +2011,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1300,7 +2041,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1329,7 +2071,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1358,7 +2101,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1386,7 +2130,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1415,7 +2160,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1444,7 +2190,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1473,7 +2220,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "encryption.dek_created"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1496,7 +2244,8 @@
         "reason": "policy_deny",
         "server": "",
         "tool": ""
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1519,7 +2268,8 @@
         "reason": "encryption_key_unavailable",
         "server": "",
         "tool": ""
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1542,7 +2292,8 @@
         "reason": "encryption_key_unavailable",
         "server": "",
         "tool": ""
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1567,7 +2318,8 @@
         "reason": "encryption_key_unavailable",
         "server": "",
         "tool": ""
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1590,7 +2342,8 @@
         "reason": "encryption_key_unavailable",
         "server": "",
         "tool": ""
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1613,7 +2366,8 @@
         "reason": "encryption_key_unavailable",
         "server": "",
         "tool": ""
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1636,7 +2390,8 @@
         "reason": "encryption_key_unavailable",
         "server": "github",
         "tool": ""
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1659,7 +2414,8 @@
         "reason": "encryption_key_unavailable",
         "server": "",
         "tool": "create_issue"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1682,7 +2438,8 @@
         "reason": "encryption_key_unavailable",
         "server": "",
         "tool": ""
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1706,7 +2463,8 @@
         "server": "",
         "session_id": "s",
         "tool": ""
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1732,7 +2490,8 @@
         "reason": "encryption_key_unavailable",
         "server": "",
         "tool": ""
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1756,7 +2515,8 @@
         "reason": "encryption_key_unavailable",
         "server": "",
         "tool": ""
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1780,7 +2540,8 @@
         "reason": "encryption_key_unavailable",
         "server": "",
         "tool": ""
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1801,7 +2562,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "admin.keys.reload"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1822,7 +2584,8 @@
         "reason": "admin_action",
         "server": "github",
         "tool": "admin.lease.revoke"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1843,7 +2606,8 @@
         "reason": "a text",
         "server": "attenuo",
         "tool": "admin.lease.revoke"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1864,7 +2628,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "admin.lease.revoke"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1885,7 +2650,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "admin.lease.revoke"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1906,7 +2672,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "admin.lease.revoke"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1929,7 +2696,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "admin.lease.revoke"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1950,7 +2718,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "admin.lease.revoke"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1972,7 +2741,8 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "admin.lease.revoke"
-      }
+      },
+      "starts_the_rule": false
     },
     {
       "may_follow": false,
@@ -1996,7 +2766,528 @@
         "reason": "admin_action",
         "server": "attenuo",
         "tool": "admin.lease.revoke"
-      }
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "the record that encryption was turned on",
+      "record": {
+        "agents": [],
+        "arguments_digest": "98f6bd95c60030857c83cd16aae87085df1f61c0383200d33f8e0762788164f2",
+        "at": "2026-12-10T09:00:05Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000005",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:ops",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.enable"
+      },
+      "starts_the_rule": true
+    },
+    {
+      "may_follow": false,
+      "name": "the record that encryption was turned on, by another operator",
+      "record": {
+        "agents": [],
+        "arguments_digest": "98f6bd95c60030857c83cd16aae87085df1f61c0383200d33f8e0762788164f2",
+        "at": "2026-12-10T09:00:05Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000005",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:a.b_c-9",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.enable"
+      },
+      "starts_the_rule": true
+    },
+    {
+      "may_follow": false,
+      "name": "the record that encryption was turned on, by a long name",
+      "record": {
+        "agents": [],
+        "arguments_digest": "98f6bd95c60030857c83cd16aae87085df1f61c0383200d33f8e0762788164f2",
+        "at": "2026-12-10T09:00:05Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000005",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:oooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.enable"
+      },
+      "starts_the_rule": true
+    },
+    {
+      "may_follow": false,
+      "name": "the record that encryption was turned on, with another digest",
+      "record": {
+        "agents": [],
+        "arguments_digest": "a text",
+        "at": "2026-12-10T09:00:05Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000005",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:ops",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.enable"
+      },
+      "starts_the_rule": true
+    },
+    {
+      "may_follow": false,
+      "name": "the record that encryption was turned on, of another time",
+      "record": {
+        "agents": [],
+        "arguments_digest": "98f6bd95c60030857c83cd16aae87085df1f61c0383200d33f8e0762788164f2",
+        "at": "2026-12-10T09:00:00.5+05:30",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000005",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:ops",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.enable"
+      },
+      "starts_the_rule": true
+    },
+    {
+      "may_follow": false,
+      "name": "the record that encryption was turned on, by the admin token",
+      "record": {
+        "agents": [],
+        "arguments_digest": "98f6bd95c60030857c83cd16aae87085df1f61c0383200d33f8e0762788164f2",
+        "at": "2026-12-10T09:00:05Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000005",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.enable"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "the record that encryption was turned on, by no name",
+      "record": {
+        "agents": [],
+        "arguments_digest": "98f6bd95c60030857c83cd16aae87085df1f61c0383200d33f8e0762788164f2",
+        "at": "2026-12-10T09:00:05Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000005",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.enable"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "the record that encryption was turned on, by a name in capitals",
+      "record": {
+        "agents": [],
+        "arguments_digest": "98f6bd95c60030857c83cd16aae87085df1f61c0383200d33f8e0762788164f2",
+        "at": "2026-12-10T09:00:05Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000005",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:Ops",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.enable"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "the record that encryption was turned on, by a name with a colon",
+      "record": {
+        "agents": [],
+        "arguments_digest": "98f6bd95c60030857c83cd16aae87085df1f61c0383200d33f8e0762788164f2",
+        "at": "2026-12-10T09:00:05Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000005",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:a:b",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.enable"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "the record that encryption was turned on, by too long a name",
+      "record": {
+        "agents": [],
+        "arguments_digest": "98f6bd95c60030857c83cd16aae87085df1f61c0383200d33f8e0762788164f2",
+        "at": "2026-12-10T09:00:05Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000005",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:ooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.enable"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "the record that encryption was turned on, by a user",
+      "record": {
+        "agents": [],
+        "arguments_digest": "98f6bd95c60030857c83cd16aae87085df1f61c0383200d33f8e0762788164f2",
+        "at": "2026-12-10T09:00:05Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000005",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "ops",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.enable"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "the record that encryption was turned on, of another tool",
+      "record": {
+        "agents": [],
+        "arguments_digest": "98f6bd95c60030857c83cd16aae87085df1f61c0383200d33f8e0762788164f2",
+        "at": "2026-12-10T09:00:05Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000005",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:ops",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.enabled"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "the record that encryption was turned on, of another server",
+      "record": {
+        "agents": [],
+        "arguments_digest": "98f6bd95c60030857c83cd16aae87085df1f61c0383200d33f8e0762788164f2",
+        "at": "2026-12-10T09:00:05Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000005",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:ops",
+        "reason": "admin_action",
+        "server": "github",
+        "tool": "encryption.enable"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "the record that encryption was turned on, of another kind",
+      "record": {
+        "agents": [],
+        "arguments_digest": "98f6bd95c60030857c83cd16aae87085df1f61c0383200d33f8e0762788164f2",
+        "at": "2026-12-10T09:00:05Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000005",
+        "kind": "decision",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:ops",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.enable"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "the record that encryption was turned on, denied",
+      "record": {
+        "agents": [],
+        "arguments_digest": "98f6bd95c60030857c83cd16aae87085df1f61c0383200d33f8e0762788164f2",
+        "at": "2026-12-10T09:00:05Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "deny",
+        "id": "00000000-0000-4000-8000-000000000005",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:ops",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.enable"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "the record that encryption was turned on, of another reason",
+      "record": {
+        "agents": [],
+        "arguments_digest": "98f6bd95c60030857c83cd16aae87085df1f61c0383200d33f8e0762788164f2",
+        "at": "2026-12-10T09:00:05Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000005",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:ops",
+        "reason": "policy_allow",
+        "server": "attenuo",
+        "tool": "encryption.enable"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "the record that encryption was turned on, with a chain digest of nothing",
+      "record": {
+        "agents": [],
+        "arguments_digest": "98f6bd95c60030857c83cd16aae87085df1f61c0383200d33f8e0762788164f2",
+        "at": "2026-12-10T09:00:05Z",
+        "chain_depth": 0,
+        "chain_digest": "",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000005",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:ops",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.enable"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "the record that encryption was turned on, with an agent",
+      "record": {
+        "agents": [
+          "planner"
+        ],
+        "arguments_digest": "98f6bd95c60030857c83cd16aae87085df1f61c0383200d33f8e0762788164f2",
+        "at": "2026-12-10T09:00:05Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000005",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:ops",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.enable"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "the record that encryption was turned on, with a depth",
+      "record": {
+        "agents": [],
+        "arguments_digest": "98f6bd95c60030857c83cd16aae87085df1f61c0383200d33f8e0762788164f2",
+        "at": "2026-12-10T09:00:05Z",
+        "chain_depth": 1,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000005",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:ops",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.enable"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "the record that encryption was turned on, with a chain id",
+      "record": {
+        "agents": [],
+        "arguments_digest": "98f6bd95c60030857c83cd16aae87085df1f61c0383200d33f8e0762788164f2",
+        "at": "2026-12-10T09:00:05Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "chain_id": "lease-1",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000005",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:ops",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.enable"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "the record that encryption was turned on, with a lease",
+      "record": {
+        "agents": [],
+        "arguments_digest": "98f6bd95c60030857c83cd16aae87085df1f61c0383200d33f8e0762788164f2",
+        "at": "2026-12-10T09:00:05Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000005",
+        "kind": "admin",
+        "leases": [
+          "lease-1"
+        ],
+        "originating_subject": "urn:attenuo:admin:ops",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.enable"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "the record that encryption was turned on, with a session",
+      "record": {
+        "agents": [],
+        "arguments_digest": "98f6bd95c60030857c83cd16aae87085df1f61c0383200d33f8e0762788164f2",
+        "at": "2026-12-10T09:00:05Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000005",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:ops",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "session_id": "s",
+        "tool": "encryption.enable"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "the record that encryption was turned on, with a policy",
+      "record": {
+        "agents": [],
+        "arguments_digest": "98f6bd95c60030857c83cd16aae87085df1f61c0383200d33f8e0762788164f2",
+        "at": "2026-12-10T09:00:05Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000005",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:ops",
+        "policy_ids": [
+          "p"
+        ],
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.enable"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "the record that encryption was turned on, with a key",
+      "record": {
+        "agents": [],
+        "arguments_digest": "98f6bd95c60030857c83cd16aae87085df1f61c0383200d33f8e0762788164f2",
+        "at": "2026-12-10T09:00:05Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "k",
+          "made_at": "2026-12-10T09:00:01Z",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000005",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:ops",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.enable"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "the record that encryption was turned on, with a member no record has",
+      "record": {
+        "agents": [],
+        "arguments_digest": "98f6bd95c60030857c83cd16aae87085df1f61c0383200d33f8e0762788164f2",
+        "at": "2026-12-10T09:00:05Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000005",
+        "kind": "admin",
+        "leases": [],
+        "note": "a text",
+        "originating_subject": "urn:attenuo:admin:ops",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.enable"
+      },
+      "starts_the_rule": false
     }
   ],
   "entries": [

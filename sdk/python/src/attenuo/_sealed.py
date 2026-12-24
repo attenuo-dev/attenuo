@@ -1,6 +1,7 @@
 """Sealed entries of an audit export, as they are read without the key (ADR-0040 section 2). It
 follows the Rust ``seal::RecordEnvelope::parse`` and ``sealed_log``: which ``record`` is an
-envelope, and which clear records may follow a sealed one."""
+envelope, which clear records may stand in a sealed log, and from which record on a log is
+sealed."""
 
 from __future__ import annotations
 
@@ -17,7 +18,15 @@ import rfc8785
 ENTRY_HASH_SEALED_VERSION = "attenuo-audit-entry-v3"
 
 _SEALED_RECORD = "attenuo-sealed-record-v1"
+_ENABLE_TOOL = "encryption.enable"
+#: The tools of the record of a key taken into use, and those of the records about an outage of the
+#: keys, which have the same form.
 _KEY_RECORD_TOOLS = ("encryption.dek_created", "encryption.index_key_created")
+_KEY_STATE_TOOLS = (
+    "encryption.key_unreachable",
+    "encryption.key_withdrawn",
+    "encryption.key_restored",
+)
 _KEY_UNAVAILABLE_REASON = "encryption_key_unavailable"
 _REVOKE_TOOL = "admin.lease.revoke"
 _KINDS = (
@@ -48,6 +57,7 @@ _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _BACKEND = re.compile(r"[a-z0-9-]{1,32}")
 _NODE = re.compile(r"[!-~]{1,64}/[0-9a-f]{32}")
 _ADMIN = re.compile(r"urn:attenuo:admin(?::[A-Za-z0-9._:-]{1,256})?")
+_OPERATOR = re.compile(r"urn:attenuo:admin:[a-z0-9._-]{1,64}")
 _B64URL = re.compile(r"[A-Za-z0-9_-]*")
 _TIME = re.compile(
     r"([0-9]{4})-([0-9]{2})-([0-9]{2})T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]"
@@ -159,19 +169,21 @@ def _is_key_info(v: Any) -> bool:
     )
 
 
-def may_follow_sealed(record: Mapping[str, Any]) -> bool:
-    """Whether the clear ``record`` may follow a sealed entry: the record of a data key or an
-    index key taken into use, or a denial or an operator's lease revocation recorded while the key
-    was unavailable, each member for member. Its ``tenant`` is not looked at here."""
-    rid, at, subject = record.get("id"), record.get("at"), record.get("originating_subject")
+def _is_key_record_tool(tool: Any) -> bool:
+    return tool in _KEY_RECORD_TOOLS or tool in _KEY_STATE_TOOLS
+
+
+def _plain_start(record: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The members every clear record has that this module makes again, with the id and the time of
+    ``record`` and the rest empty; ``None`` when no such record can be ``record``."""
+    rid, at = record.get("id"), record.get("at")
     if not (isinstance(rid, str) and _UUID.fullmatch(rid)):
-        return False
+        return None
     if not (isinstance(at, str) and _is_time(at)):
-        return False
+        return None
     if not _uint(record.get("chain_depth"), 0, 0):
-        return False
-    by_admin = isinstance(subject, str) and _ADMIN.fullmatch(subject) is not None
-    want: dict[str, Any] = {
+        return None
+    return {
         "id": rid,
         "at": at,
         "agents": [],
@@ -183,21 +195,45 @@ def may_follow_sealed(record: Mapping[str, Any]) -> bool:
         "arguments_digest": "",
         "originating_subject": "",
     }
+
+
+def _admin_action(tool: str, subject: str, arguments_digest: str) -> dict[str, Any]:
+    """The members of an allowed admin record of the server with ``tool``."""
+    return {
+        "kind": "admin",
+        "decision": "allow",
+        "reason": "admin_action",
+        "originating_subject": subject,
+        "server": "attenuo",
+        "tool": tool,
+        "chain_digest": hashlib.sha256(b"null").hexdigest(),
+        "arguments_digest": arguments_digest,
+    }
+
+
+def _same(record: Mapping[str, Any], want: dict[str, Any]) -> bool:
+    try:
+        return bool(rfc8785.dumps(dict(record)) == rfc8785.dumps(want))
+    except (ValueError, TypeError, OverflowError, rfc8785.CanonicalizationError):
+        return False
+
+
+def may_follow_sealed(record: Mapping[str, Any]) -> bool:
+    """Whether the clear ``record`` may stand in a sealed log: the record of a data key or an index
+    key taken into use, one of the three about an outage of the keys, or a denial or an operator's
+    lease revocation recorded while the key was unavailable, each member for member. Its
+    ``tenant`` is not looked at here."""
+    want = _plain_start(record)
+    if want is None:
+        return False
+    subject = record.get("originating_subject")
+    by_admin = isinstance(subject, str) and _ADMIN.fullmatch(subject) is not None
     if "encryption" in record:
         info, tool = record["encryption"], record.get("tool")
-        if not (_is_key_info(info) and by_admin and tool in _KEY_RECORD_TOOLS):
+        if not (_is_key_info(info) and by_admin and _is_key_record_tool(tool)):
             return False
-        want |= {
-            "kind": "admin",
-            "decision": "allow",
-            "reason": "admin_action",
-            "originating_subject": subject,
-            "server": "attenuo",
-            "tool": tool,
-            "chain_digest": hashlib.sha256(b"null").hexdigest(),
-            "arguments_digest": hashlib.sha256(rfc8785.dumps(info)).hexdigest(),
-            "encryption": info,
-        }
+        digest = hashlib.sha256(rfc8785.dumps(info)).hexdigest()
+        want |= _admin_action(str(tool), str(subject), digest) | {"encryption": info}
     else:
         if not _strings(record.get("leases")):
             return False
@@ -227,7 +263,28 @@ def may_follow_sealed(record: Mapping[str, Any]) -> bool:
             return False
     if "tenant" in record:
         want["tenant"] = record["tenant"]
-    try:
-        return bool(rfc8785.dumps(dict(record)) == rfc8785.dumps(want))
-    except (ValueError, TypeError, OverflowError, rfc8785.CanonicalizationError):
+    return _same(record, want)
+
+
+def _is_enable_record(record: Mapping[str, Any]) -> bool:
+    """Whether ``record`` says that the encryption of its log was turned on, member for member but
+    for the digest of its arguments. Only the default chain has such a record."""
+    want = _plain_start(record)
+    subject, digest = record.get("originating_subject"), record.get("arguments_digest")
+    if want is None or not (isinstance(subject, str) and _OPERATOR.fullmatch(subject)):
         return False
+    if not isinstance(digest, str):
+        return False
+    return _same(record, want | _admin_action(_ENABLE_TOOL, subject, digest))
+
+
+def ends_clear_records(record: Mapping[str, Any]) -> bool:
+    """Whether a log is sealed from ``record`` on, so that no clear record may come after it but
+    the ones :func:`may_follow_sealed` takes: it is sealed, or a clear record that a log has only
+    since its encryption was turned on: the record of that, or of a key taken into use."""
+    if is_sealed(record):
+        return True
+    tool = record.get("tool")
+    if tool == _ENABLE_TOOL:
+        return _is_enable_record(record)
+    return tool in _KEY_RECORD_TOOLS and may_follow_sealed(record)

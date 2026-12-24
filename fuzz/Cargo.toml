@@ -244,6 +244,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "scim_body"
+path = "fuzz_targets/scim_body.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "jwks_reader"
 path = "fuzz_targets/jwks_reader.rs"
 test = false

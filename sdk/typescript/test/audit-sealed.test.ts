@@ -12,6 +12,7 @@ import {
   ENTRY_HASH_SEALED_VERSION,
   ENTRY_HASH_VERSION,
   ExportError,
+  GENESIS_HASH,
   entryHash,
   verifyExport,
   verifyExports,
@@ -67,9 +68,10 @@ function asRust(r: ExportReport): Obj {
 
 describe("the shared verdicts", () => {
   it("the shared files hold every case", () => {
-    expect(CASES.length).toBeGreaterThan(60);
-    expect(SETS.length).toBeGreaterThan(6);
-    expect(RULE.cases.length).toBeGreaterThan(60);
+    expect(CASES.length).toBeGreaterThan(80);
+    expect(SETS.length).toBeGreaterThan(14);
+    expect(RULE.cases.length).toBeGreaterThan(120);
+    expect(RULE.cases.filter((c) => c.starts_the_rule === true).length).toBe(12);
   });
 
   it.each(CASES.map((c) => [c.name as string, c] as const))(
@@ -181,6 +183,35 @@ describe("clear records after a sealed one", () => {
     },
   );
 
+  // A log of the record and an ordinary clear one: the second is a break after a record of
+  // encryption turned on or of a key taken into use, and after no other.
+  it.each(RULE.cases.map((c) => [c.name as string, c] as const))(
+    "a log is sealed from the records that say so in rust: %s",
+    async (_, c) => {
+      const plain = JSON.parse(lines("clear-after-sealed.jsonl")[12] as string) as Obj;
+      const entries: Obj[] = [];
+      let prev = GENESIS_HASH;
+      for (const [i, record] of [c.record as Obj, plain.record as Obj].entries()) {
+        const hash = await entryHash(i + 1, prev, record);
+        entries.push({ type: "entry", seq: i + 1, prev_hash: prev, record, entry_hash: hash });
+        prev = hash;
+      }
+      const header = {
+        ...(JSON.parse(lines("clear-after-enable.jsonl")[0] as string) as Obj),
+        to: 2,
+      };
+      const run = verifyExport(
+        [header, ...entries].map((x) => JSON.stringify(x)),
+        { checkpointPublicKeys: JWKS, allowUnsignedTail: true },
+      );
+      if (!Number.isSafeInteger(((c.record as Obj).encryption as Obj | undefined)?.epoch ?? 0)) {
+        await expect(run).rejects.toBeInstanceOf(ExportError);
+        return;
+      }
+      expect((await run).firstBadSeq).toBe(c.starts_the_rule === true ? 2 : undefined);
+    },
+  );
+
   it("no clear entry follows a sealed one of an earlier file", async () => {
     const archive = lines("sealed-archive.jsonl");
     const whole = await verifyExports([archive, lines("sealed-pruned.jsonl")], {
@@ -212,8 +243,8 @@ describe("clear records after a sealed one", () => {
     expect(report.files.every((f) => f.ok)).toBe(true);
     expect(report.ok).toBe(false);
     expect(report.links.map((p) => p.reason)).toEqual([
-      `an earlier file holds a sealed entry, and the later file's entry at seq ${seq} is in ` +
-        "the clear",
+      "the log is encrypted from an earlier file on, and the later file's entry at seq " +
+        `${seq} is in the clear`,
     ]);
   });
 });

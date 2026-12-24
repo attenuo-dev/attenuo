@@ -1063,7 +1063,11 @@ async fn a_tenant_operator_with_a_platform_token_is_refused_at_start() {
     let (app, state) = f.server();
     let tokens = [legacy(), platform_op("admin")];
     let others = state.tenants().others();
+    let known = state.tenancy().unwrap().policy_checks.names();
+    assert!(!known.is_empty());
     for name in ["gamma", "delta"] {
+        // Its files load, and still nothing is known of its policies.
+        assert!(!known.contains(&name.to_owned()), "{known:?}");
         let entry = &others.entries[name];
         assert!(entry.spec.is_none(), "{name}");
         refused_for(
@@ -3879,6 +3883,341 @@ fn rotate_platform_key_files(f: &Fixture) -> String {
     second
 }
 
+/// A platform keys reload whose read hangs answers within its limit, as for a key file that
+/// cannot be read: the platform chain's keys stay, its `deny` is in the platform chain, and its
+/// lock is free. What the read gives later changes nothing and is not recorded; the next reload
+/// reads the files again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_platform_keys_reload_ends_by_its_limit_when_its_read_hangs() {
+    let f = Fixture::new();
+    let (app, state) = enabled_server(&f, &f.config, None);
+    let platform = attenuo_core::TenantId::platform();
+    let first = state.unscoped_audit().chain_signer_kid(&platform).unwrap();
+    let second = rotate_platform_key_files(&f);
+    let token = platform_op("admin");
+    let short = std::time::Duration::from_millis(300);
+    let hold = |reads| {
+        crate::tenancy::key_reload::hold_reloaded_keys(
+            &state,
+            &[attenuo_core::tenant::PLATFORM],
+            reads,
+            short,
+        )
+    };
+    let reload = || async {
+        let sent = post(&app, "/admin/platform/keys/reload", &token, json!({}));
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(20), sent).await;
+        answer.expect("a platform keys reload waits for a read that hangs")
+    };
+    let in_force = || {
+        (
+            crate::tenancy::key_reload::platform_kids_held(&state),
+            state.unscoped_audit().chain_signer_kid(&platform),
+            platform_records_of(&state, crate::tenancy::platform_keys::TOOL).len(),
+        )
+    };
+    let release = hold(1);
+    let (status, body) = reload().await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["code"], "key_file_unreadable", "{body}");
+    let detail = body["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("reading the key files in <keys>/platform: not done within 0.3 s")
+            && detail.contains("verifying keys are unchanged"),
+        "{detail}"
+    );
+    assert!(state.platform_chain().reload.try_lock().is_ok());
+    let records = platform_records_of(&state, crate::tenancy::platform_keys::TOOL);
+    let [deny] = records.as_slice() else {
+        panic!("{records:?}");
+    };
+    assert_eq!(deny.decision, attenuo_core::Decision::Deny);
+    assert_eq!(deny.reason, "key_file_unreadable");
+    let after = in_force();
+    assert_eq!(after.0.iter().collect::<Vec<_>>(), [&first]);
+    assert_eq!(after.1.as_ref(), Some(&first));
+    // The metric is of tenants' keys, and an alert on it names a tenant's.
+    let metrics = state.metrics.render();
+    assert!(metrics.contains("attenuo_tenant_key_reads_late_total 0\n"));
+
+    // The read ends, with the new key in its hands.
+    drop(release);
+    state.reload_reads.all_ended().await;
+    assert_eq!(in_force(), after, "a read nobody waited for did something");
+
+    // It has the bound of one file on the reads that have not ended.
+    let release = hold(usize::MAX);
+    for _ in 0..crate::reload_reads::MAX_UNENDED {
+        assert_eq!(reload().await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let (_, body) = reload().await;
+    let detail = body["detail"].as_str().unwrap();
+    assert!(detail.contains("8 earlier reads have not ended"), "{body}");
+    drop(release);
+    state.reload_reads.all_ended().await;
+
+    state.reload_reads.set_limits(&[]);
+    let (status, body) = reload().await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["signing_kid"], json!(second), "{body}");
+    assert_eq!(
+        state.unscoped_audit().chain_signer_kid(&platform),
+        Some(second)
+    );
+}
+
+/// A whole takeover that finds a tenant's keys reload of the term before under way, its read
+/// hanging, waits for it no longer than the read's limit, and the node serves with the tenant's
+/// keys in force.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_is_not_held_by_a_keys_reload_whose_read_hangs() {
+    let f = Fixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (app, state, _) = f.takeover_server(dir.path(), &fixture_operators());
+    state.leadership.ensure_ready().await;
+    let kid = || {
+        let entry = state.tenants().tenant_keys("alpha").unwrap();
+        let keys = entry.keys().unwrap_or_else(|e| panic!("{e}"));
+        keys.issuer.key_id()
+    };
+    let own = kid();
+    let limit = std::time::Duration::from_secs(1);
+    let release = crate::tenancy::key_reload::hold_reloaded_keys(&state, &["alpha"], 1, limit);
+    let sent = {
+        let app = app.clone();
+        tokio::spawn(async move {
+            let admin = tenant_op("alpha", "admin");
+            post(&app, "/t/alpha/admin/keys/reload", &admin, json!({})).await
+        })
+    };
+    let lock = Arc::clone(&state.tenants().tenant_keys("alpha").unwrap().reload);
+    let in_time = std::time::Duration::from_secs(20);
+    tokio::time::timeout(in_time, async {
+        while lock.try_lock().is_ok() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the keys reload takes its lock");
+    let took = tokio::time::timeout(in_time, take_over(&state)).await;
+    assert!(took.expect("a takeover waits for a read that hangs"));
+    let (status, body) = sent.await.unwrap();
+    assert!(!status.is_success(), "{body}");
+    assert_eq!(kid(), own);
+    drop(release);
+    state.reload_reads.all_ended().await;
+    assert_eq!(kid(), own);
+}
+
+/// A takeover that finds a whole line of slow reloads of the term before it waits for the one
+/// that reads, and for no other: each of those behind it asks for its term as soon as it has the
+/// lock, answers `not_leader`, and reads nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_waits_for_one_reload_of_a_line_of_them() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const LINE: usize = 8;
+    let slow = std::time::Duration::from_millis(400);
+    let in_time = std::time::Duration::from_secs(60);
+    let alpha = tenant_op("alpha", "admin");
+    // Each reload, what its own first read is named, and how many of its reads one reload and
+    // the takeover's own of it make at most.
+    let reloads = [
+        ("/t/alpha/admin/keys/reload", &alpha, "alpha", 2),
+        (
+            "/t/alpha/admin/policies/reload",
+            &alpha,
+            "the files of tenant `alpha`",
+            7,
+        ),
+        (
+            "/admin/tenants/reload",
+            &legacy(),
+            crate::tenancy::reads::DIRECTORY,
+            2,
+        ),
+        ("/admin/guard/reload", &legacy(), "guard.cedar", 2),
+    ];
+    for (path, token, read, most) in reloads {
+        let mut f = Fixture::new();
+        let guard = f._tmp.path().join("guard.cedar");
+        let rule = "forbid (principal, action, resource) when { false };";
+        std::fs::write(&guard, rule).unwrap();
+        f.config.tenancy.as_mut().unwrap().guard_policies = Some(guard);
+        let dir = tempfile::tempdir().unwrap();
+        let (app, state, _) = f.takeover_server(dir.path(), &fixture_operators());
+        state.leadership.ensure_ready().await;
+        let tenancy = state.tenancy().unwrap();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let hook: crate::tenancy::TestHook = {
+            let reads = Arc::clone(&reads);
+            Arc::new(move |name: &str| {
+                if name.contains(read) {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(slow);
+                }
+            })
+        };
+        let of_keys = path.ends_with("keys/reload");
+        let (hooks, lock) = if of_keys {
+            let entry = state.tenants().tenant_keys("alpha").unwrap();
+            (&tenancy.before_key_read, Arc::clone(&entry.reload))
+        } else {
+            (&tenancy.before_files_read, Arc::clone(&tenancy.reload))
+        };
+        *hooks.lock().unwrap() = Some(hook);
+        // Each of the line holds the lock's `Arc` while it waits for it.
+        let held = Arc::strong_count(&lock);
+        let line: Vec<_> = (1..=LINE)
+            .map(|_| {
+                let (app, path, token) = (app.clone(), path.to_owned(), token.clone());
+                tokio::spawn(async move { post(&app, &path, &token, json!({})).await })
+            })
+            .collect();
+        tokio::time::timeout(in_time, async {
+            while Arc::strong_count(&lock) < held + LINE || reads.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the reloads stand in line");
+        let took = tokio::time::timeout(in_time, take_over(&state)).await;
+        assert!(
+            took.expect("a takeover waits for a line of reloads"),
+            "{path}"
+        );
+        for sent in line {
+            let (status, body) = sent.await.unwrap();
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {body}");
+            assert_eq!(body["code"], "not_leader", "{path}: {body}");
+        }
+        let reads = reads.load(Ordering::SeqCst);
+        assert!(reads <= most, "{path}: {reads} slow reads");
+    }
+}
+
+/// An operators reload and a platform keys reload whose term ends while they stand in line for
+/// their lock ask for it before they read: they answer `not_leader`, and read nothing.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_platform_reload_whose_term_ended_in_line_reads_nothing() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let in_time = std::time::Duration::from_secs(20);
+    for path in ["/admin/operators/reload", "/admin/platform/keys/reload"] {
+        let f = Fixture::new();
+        let dir = tempfile::tempdir().unwrap();
+        let (app, state, config) = f.takeover_server(dir.path(), &fixture_operators());
+        state.leadership.ensure_ready().await;
+        let tenancy = state.tenancy().unwrap();
+        // A read of the key is counted, and one of the config file does not end.
+        let keys_read = Arc::new(AtomicUsize::new(0));
+        let hook: crate::tenancy::TestHook = {
+            let keys_read = Arc::clone(&keys_read);
+            Arc::new(move |_: &str| {
+                keys_read.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        *tenancy.before_key_read.lock().unwrap() = Some(hook);
+        std::fs::remove_file(&config).unwrap();
+        crate::test_mkfifo(&config);
+        let file = config.display().to_string();
+        let short = std::time::Duration::from_millis(100);
+        state.reload_reads.set_limit(&file, short);
+
+        let lock = if path.contains("operators") {
+            Arc::clone(&tenancy.reload)
+        } else {
+            Arc::clone(&state.platform_chain().reload)
+        };
+        let before = Arc::clone(&lock).lock_owned().await;
+        // The one in line holds the lock's `Arc` while it waits for it.
+        let held = Arc::strong_count(&lock);
+        let sent = tokio::spawn({
+            let app = app.clone();
+            async move { post(&app, path, &legacy(), json!({})).await }
+        });
+        tokio::time::timeout(in_time, async {
+            while Arc::strong_count(&lock) == held {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the reload stands in line");
+        state.leadership.set_serving(None);
+        drop(before);
+        let (status, body) = tokio::time::timeout(in_time, sent).await.unwrap().unwrap();
+        let files_read = state.reload_reads.unended(&file);
+        // Ends the read there may be, so that the test can end.
+        let mut both = std::fs::OpenOptions::new();
+        drop(both.read(true).write(true).open(&config).unwrap());
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {body}");
+        assert_eq!(body["code"], "not_leader", "{path}: {body}");
+        let read = (files_read, keys_read.load(Ordering::SeqCst));
+        assert_eq!(read, (0, 0), "{path}: read the config file, read the key");
+    }
+}
+
+/// A takeover that finds one tenant's files on a mount that does not answer ends, and the node
+/// serves every tenant: that one from what it had in force, the others as their files say. An operators reload
+/// after a policy reload that waited for such files goes on too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn files_of_one_tenant_that_hang_hold_neither_a_takeover_nor_an_operators_reload() {
+    let f = Fixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (app, state, _) = f.takeover_server(dir.path(), &fixture_operators());
+    state.leadership.ensure_ready().await;
+    let spec = |tenant: &str| {
+        let others = state.tenants().others();
+        others.entries[tenant].spec.clone().unwrap()
+    };
+    let served = |name: &'static str| {
+        let app = app.clone();
+        async move {
+            let path = format!("/t/{name}/admin/policies");
+            let (status, body) = get(&app, &path, &tenant_op(name, "admin")).await;
+            assert_eq!(status, StatusCode::OK, "{name}: {body}");
+        }
+    };
+    served("alpha").await;
+    let before = spec("alpha");
+    let text = std::fs::read_to_string(f.tenant_file("beta")).unwrap();
+    let named = format!("display_name = \"beta 2\"\n{text}");
+    std::fs::write(f.tenant_file("beta"), named).unwrap();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = std::sync::Mutex::new(held);
+    let hook: crate::tenancy::TestHook = Arc::new(move |name: &str| {
+        if name.contains("tenant `alpha`") {
+            let _ = held.lock().unwrap().recv();
+        }
+    });
+    *state.tenancy().unwrap().before_files_read.lock().unwrap() = Some(hook);
+    let short = std::time::Duration::from_millis(300);
+    let of_alpha = crate::reload_reads::of_tenant("alpha");
+    state.reload_reads.set_limit(&of_alpha, short);
+    let in_time = std::time::Duration::from_secs(20);
+
+    let admin = tenant_op("alpha", "admin");
+    let sent = post(&app, "/t/alpha/admin/policies/reload", &admin, json!({}));
+    let answer = tokio::time::timeout(in_time, sent).await;
+    let (status, body) = answer.expect("a policy reload waits for a read that hangs");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], "tenant_files_not_read", "{body}");
+    let legacy = legacy();
+    let sent = post(&app, "/admin/operators/reload", &legacy, json!({}));
+    let answer = tokio::time::timeout(in_time, sent).await;
+    let (status, body) = answer.expect("the operators reload waits for a lock");
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let took = tokio::time::timeout(in_time, take_over(&state)).await;
+    assert!(took.expect("a takeover waits for a read that hangs"));
+    assert_eq!(spec("alpha").digest, before.digest);
+    let beta = spec("beta");
+    assert_eq!(beta.file.display_name.as_deref(), Some("beta 2"));
+    served("alpha").await;
+    served("beta").await;
+    drop(release);
+    state.reload_reads.all_ended().await;
+}
+
 /// A store fault at the platform key's swap (after the new signer is
 /// set, before the trust) leaves the platform chain with the signer it had, not with none,
 /// and answers `500 platform_keys_swap_failed`, not a `422 tenant_key_shared` that says
@@ -4591,6 +4930,152 @@ async fn the_platform_verify_checks_again_with_the_keys_after_a_rotation() {
         .lock()
         .unwrap()
         .is_none());
+}
+
+/// A tenant's own reloads are counted for the tenant (`[limits] tenant_reloads_per_minute`),
+/// the keys reload and the policy reload each apart, one count for the main listener,
+/// `[admin] listen` and the console together. Only a request let in as an admin of the tenant
+/// uses the count up, a platform admin with a live access among them; the next one is `429`
+/// with `Retry-After` and is not recorded. The other route, another tenant, the default
+/// tenant's reloads and the platform's are not limited by it.
+#[tokio::test]
+async fn a_tenants_own_reloads_have_a_limit_that_only_its_admins_use_up() {
+    let keys = ("/admin/keys/reload", "admin.keys.reload");
+    let policies = ("/admin/policies/reload", "admin.policies.reload");
+    for ((route, tool), (other_route, _)) in [(keys, policies), (policies, keys)] {
+        let mut f = Fixture::new();
+        f.config.limits.tenant_reloads_per_minute = 4;
+        let (app, state) = f.server();
+        let mut config = f.config.clone();
+        config.admin_ui.allow_write = true;
+        let console = crate::admin_ui::router(Arc::clone(&state), &config);
+        let admin_listener = crate::admin_router(Arc::clone(&state));
+        let listeners = [&app, &admin_listener, &console];
+        let alpha = tenant(&state, "alpha").await;
+        let path = format!("/t/alpha{route}");
+        let path = path.as_str();
+        let admin = tenant_op("alpha", "admin");
+
+        // Not let in: more than the limit of each, on every listener.
+        let operator = tenant_op("alpha", "operator");
+        let other = tenant_op("beta", "admin");
+        for listener in listeners {
+            for _ in 0..5 {
+                for (token, status) in [
+                    (None, StatusCode::UNAUTHORIZED),
+                    (Some("wrong"), StatusCode::NOT_FOUND),
+                    (Some(operator.as_str()), StatusCode::FORBIDDEN),
+                    (Some(other.as_str()), StatusCode::NOT_FOUND),
+                ] {
+                    let (got, body) = send(listener, "POST", path, token, Some(json!({}))).await;
+                    assert_eq!(got, status, "{token:?}: {body}");
+                }
+            }
+        }
+        let platform = platform_op("admin");
+        let (status, body) = access(&app, "alpha", &platform).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for (listener, token) in listeners
+            .into_iter()
+            .zip([&admin; 3])
+            .chain([(&app, &platform)])
+        {
+            let (status, body) = post(listener, path, token, json!({})).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        let recorded = records_of(&alpha, tool).len();
+        assert_eq!(recorded, 4);
+        // Refused before any lock is waited for: the answer comes while others hold them.
+        let tenancy = state.tenancy().unwrap();
+        let tenants_lock = Arc::clone(&tenancy.reload).lock_owned().await;
+        let own = Arc::clone(&state.tenants().tenant_keys("alpha").unwrap().reload);
+        let own_lock = own.lock_owned().await;
+        for (listener, token) in listeners.into_iter().zip([&admin, &platform, &admin]) {
+            let request = Request::post(path)
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap();
+            let sent = listener.clone().oneshot(request);
+            let answer = tokio::time::timeout(std::time::Duration::from_secs(20), sent).await;
+            let answer = answer.expect("the 429 waits for a lock").unwrap();
+            assert_eq!(answer.status(), StatusCode::TOO_MANY_REQUESTS);
+            let retry = answer.headers()["retry-after"].to_str().unwrap().to_owned();
+            assert!((1..=60).contains(&retry.parse::<u64>().unwrap()), "{retry}");
+            let body = axum::body::to_bytes(answer.into_body(), 1 << 20).await;
+            let body: Value = serde_json::from_slice(&body.unwrap()).unwrap();
+            assert_eq!(body["code"], "rate_limited", "{body}");
+        }
+        drop((tenants_lock, own_lock));
+        assert_eq!(records_of(&alpha, tool).len(), recorded);
+
+        let (status, body) = post(&app, &format!("/t/beta{route}"), &other, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for _ in 0..4 {
+            let path = format!("/t/alpha{other_route}");
+            let (status, body) = post(&app, &path, &admin, json!({})).await;
+            assert_eq!(status, StatusCode::OK, "the other route: {body}");
+        }
+        for _ in 0..6 {
+            let (status, body) = post(&app, "/admin/tenants/reload", &legacy(), json!({})).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let (status, body) = post(&app, "/admin/policies/reload", &legacy(), json!({})).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            // There is no config file to reload keys from, which the reload says itself.
+            let (status, body) = post(&app, "/admin/keys/reload", &legacy(), json!({})).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["code"], "reload_unavailable", "{body}");
+        }
+        // A tenants reload gives the tenant no new count.
+        let (status, _) = post(&app, path, &admin, json!({})).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    }
+}
+
+/// A reload is counted before its body is parsed: one whose body is refused uses the count up
+/// too, and past the limit the answer is `429` whatever the body holds.
+#[tokio::test]
+async fn a_reload_with_a_body_that_is_refused_is_counted() {
+    let mut f = Fixture::new();
+    f.config.limits.tenant_reloads_per_minute = 2;
+    let (app, _state) = f.server();
+    let admin = tenant_op("alpha", "admin");
+    let path = "/t/alpha/admin/keys/reload";
+    let unknown = json!({"allow_everything": true});
+    for _ in 0..2 {
+        let (status, body) = post(&app, path, &admin, unknown.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+    for sent in [unknown, json!({})] {
+        let (status, body) = post(&app, path, &admin, sent).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+        assert_eq!(body["code"], "rate_limited", "{body}");
+    }
+}
+
+/// A takeover reads every tenant's files and keys again also when the tenant used its own
+/// reloads up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_is_not_limited_by_a_tenants_reloads() {
+    let f = Fixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (app, state, _) = f.takeover_server(dir.path(), &fixture_operators());
+    state.leadership.ensure_ready().await;
+    let admin = tenant_op("alpha", "admin");
+    for route in ["keys", "policies"] {
+        let path = format!("/t/alpha/admin/{route}/reload");
+        for _ in 0..crate::config::DEFAULT_TENANT_RELOADS_PER_MINUTE {
+            let (status, body) = post(&app, &path, &admin, json!({})).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        let (status, _) = post(&app, &path, &admin, json!({})).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    }
+    let entry = state.tenants().tenant_keys("alpha").unwrap();
+    assert!(take_over(&state).await);
+    let again = state.tenants().tenant_keys("alpha").unwrap();
+    assert!(again.keys().is_ok());
+    assert!(!Arc::ptr_eq(&entry, &again), "its keys were not read again");
 }
 
 /// `[dev] allow_root_mint` with tenancy on: the route mints for the default tenant alone. The

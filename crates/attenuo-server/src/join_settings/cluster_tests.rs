@@ -3,10 +3,9 @@
 //! the provider's tokens as a part of the cluster's digests.
 //!
 //! The database comes from `ATTENUO_TEST_POSTGRES_URL`, as for `tests/cluster_postgres.rs`;
-//! without it a test says why and passes, unless `ATTENUO_REQUIRE_POSTGRES=1`. No server can be
-//! started with the section yet, so the nodes come from the test-only
-//! `AppState::from_config_on_postgres_accepting_scim_for_tests` and these tests live in the
-//! library. Each node has a config file of its own, as on two machines.
+//! without it a test says why and passes, unless `ATTENUO_REQUIRE_POSTGRES=1`. These tests live in
+//! the library because they look at a node from inside. Each node has a config file of its own, as
+//! on two machines.
 #![cfg(feature = "postgres")]
 
 use std::sync::atomic::Ordering;
@@ -147,8 +146,18 @@ impl Db {
         leader.margin = Duration::from_millis(500);
         let pg = self.config.clone();
         let state = tokio::task::spawn_blocking(move || {
-            AppState::from_config_on_postgres_accepting_scim_for_tests(&cfg, clock, &pg, leader)
-                .map(Arc::new)
+            // A real start refuses `[tenancy]`.
+            let mut cfg = cfg;
+            if cfg.tenancy.is_none() {
+                return AppState::from_config_on_postgres(&cfg, clock, &pg, leader).map(Arc::new);
+            }
+            cfg.server.public_url = Some("https://attenuo.example".into());
+            let storage = crate::state::Storage::Postgres {
+                config: Box::new(pg),
+                leader,
+                checks: None,
+            };
+            AppState::on_enabled_store_for_tests(&cfg, clock, storage, None).map(Arc::new)
         })
         .await
         .unwrap()
@@ -157,10 +166,31 @@ impl Db {
         Node { state: Some(state) }
     }
 
-    fn run_out(&self) {
-        self.admin
-            .execute_batch("UPDATE cluster_lease SET lease_until = '-infinity'")
+    /// The lease of the node that leads runs out.
+    pub(crate) fn run_out(&self) {
+        self.run("UPDATE cluster_lease SET lease_until = '-infinity'");
+    }
+
+    /// Run `sql` beside the nodes.
+    pub(crate) fn run(&self, sql: &str) {
+        self.admin.execute_batch(sql).unwrap();
+    }
+
+    /// The Postgres settings of the nodes that start from now on.
+    pub(crate) fn settings(&mut self) -> &mut PostgresConfig {
+        &mut self.config
+    }
+
+    /// Take the lock that every write of the console's tables takes, beside the nodes.
+    pub(crate) fn hold_console_lock(&self) -> ConsoleLock {
+        let mut one = self.config.clone();
+        one.pool_size = 1;
+        let store = PostgresLeaseStore::open(&one, &Fence::new()).expect("open it");
+        let key = PostgresLeaseStore::lock_key(&self.config.schema, "console_sessions", &[]);
+        store
+            .execute_batch(&format!("SELECT pg_advisory_lock({key})"))
             .unwrap();
+        ConsoleLock { store, key }
     }
 
     /// Fails unless the condition `sql` holds in the database, whichever node leads.
@@ -209,6 +239,32 @@ impl Drop for Db {
         if let Err(e) = self.admin.execute_batch(&sql) {
             eprintln!("could not drop the test schema {}: {e}", self.config.schema);
         }
+    }
+}
+
+/// The lock of [`Db::hold_console_lock`], until this is dropped.
+pub(crate) struct ConsoleLock {
+    /// Its one connection holds the lock.
+    store: PostgresLeaseStore,
+    key: i64,
+}
+
+impl ConsoleLock {
+    /// How many writes wait for the lock. Each has a connection of a node.
+    pub(crate) fn waiting(&self) -> i64 {
+        self.store.lock_waiters(self.key).unwrap()
+    }
+}
+
+impl Drop for ConsoleLock {
+    fn drop(&mut self) {
+        let unlock = format!(
+            "DO $$ BEGIN IF NOT pg_advisory_unlock({}) THEN RAISE EXCEPTION 'not held'; END IF; \
+             END $$",
+            self.key
+        );
+        let done = self.store.execute_batch(&unlock);
+        assert!(done.is_ok() || std::thread::panicking(), "{done:?}");
     }
 }
 
@@ -279,6 +335,7 @@ impl Node {
                         user_name: Some("alice".into()),
                         active: true,
                         refused: false,
+                        seen_last_change: None,
                     };
                     let account = match store.console_create_account(ISSUER, &account, &bounds, now)
                     {
@@ -549,6 +606,82 @@ async fn a_standby_with_a_token_that_was_taken_away_does_not_take_over() {
     assert_eq!(db.in_force().await, second);
 }
 
+/// A refused takeover puts the certificate of every listener back: the main one, the console's and
+/// that of the identity provider's listener. The TLS reload has put the new ones in force before
+/// the digests are compared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_takeover_puts_every_certificate_back() {
+    let Some(db) = Db::new("a_refused_takeover_puts_every_certificate_back").await else {
+        return;
+    };
+    let dir = db.dir.path();
+    let ca = crate::read_limits_tests::new_ca();
+    let renew = || {
+        for name in ["main", "console", "scim"] {
+            crate::read_limits_tests::write_certificate(dir, &ca, name);
+        }
+    };
+    renew();
+    let write = |node: &str, tokens: &[&str]| {
+        db.write(node, Some((SETTINGS, tokens)));
+        let text = std::fs::read_to_string(db.path(node)).unwrap();
+        // The console speaks TLS here.
+        let mut text = text.replace("http://localhost", "https://localhost");
+        text.push_str("[server]\npublic_url = \"https://localhost\"\n");
+        for (section, name) in [
+            ("server.tls", "main"),
+            ("admin_ui.tls", "console"),
+            ("admin_ui.scim.tls", "scim"),
+        ] {
+            text.push_str(&format!(
+                "[{section}]\ncert_pem_path = {:?}\nkey_pem_path = {:?}\n",
+                dir.join(format!("{name}.crt")).display().to_string(),
+                dir.join(format!("{name}.key")).display().to_string(),
+            ));
+        }
+        std::fs::write(db.path(node), text).unwrap();
+    };
+    write("a", &["one"]);
+    write("b", &["one"]);
+    let a = db.start("a").await;
+    let b = db.start("b").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+    let in_force = || {
+        let s = b.state();
+        [&s.main_tls, &s.console_tls, &s.scim_tls]
+            .map(|tls| tls.as_ref().unwrap().current().leaf_sha256_hex())
+    };
+    let on_disk = || {
+        let s = b.state();
+        [&s.main_tls, &s.console_tls, &s.scim_tls].map(|tls| {
+            let read = tls.as_ref().unwrap().read_new(s.now());
+            read.unwrap().leaf_sha256_hex()
+        })
+    };
+    let old = in_force();
+
+    // New certificates, and a token that the leader does not accept.
+    renew();
+    write("b", &["one", "two"]);
+    drop(a);
+    db.run_out();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while b.refused() < 1 {
+        assert_eq!(b.ready().await, None, "served with files that differ");
+        assert!(Instant::now() < deadline);
+    }
+    assert_eq!(in_force(), old, "a certificate was not put back");
+
+    // With the files of the leader it takes over, and all three are new.
+    write("b", &["one"]);
+    assert!(b.eventually_serving().await.is_some());
+    let new = in_force();
+    assert_eq!(new, on_disk());
+    assert!(new.iter().zip(&old).all(|(new, old)| new != old));
+}
+
 /// The sets of `node`'s files that differ from those in force, as it reports them.
 async fn drift_of(db: &Db, node: &Node) -> Value {
     crate::cluster_status::report_now(node.state())
@@ -589,4 +722,76 @@ async fn a_leader_without_the_section_in_between_ends_the_sessions() {
         .unwrap();
     assert!(b.eventually_serving().await.is_some());
     db.assert_kept(0, 0, true, 2);
+}
+
+/// The tenants reload of a takeover refuses a tenant whose operator has the provider's token, on
+/// the files of the node that takes over: the tenant keeps what it had, and the node serves. So the
+/// token gives no role in the tenant, whichever node leads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_refuses_a_tenant_operator_with_the_providers_token() {
+    let Some(db) = Db::new("a_takeover_refuses_a_tenant_operator_with_the_providers_token").await
+    else {
+        return;
+    };
+    let tenants = db.dir.path().join("tenants");
+    std::fs::create_dir_all(tenants.join("acme")).unwrap();
+    let tenants = std::fs::canonicalize(tenants).unwrap();
+    let keys = db.dir.path().join("tenant-keys");
+    std::fs::create_dir(&keys).unwrap();
+    let operator = |name: &str, token: &str| {
+        format!(
+            "[[operators]]\nname = \"{name}\"\nrole = \"admin\"\ntoken_sha256 = \"{}\"\n",
+            crate::operators::token_sha256_hex(token)
+        )
+    };
+    let write = |text: String| {
+        let file = tenants.join("acme").join(crate::tenancy::spec::TENANT_FILE);
+        std::fs::write(file, text).unwrap();
+    };
+    write(operator("ann", "acme-ops-token"));
+    let mut nodes = Vec::new();
+    for node in ["a", "b"] {
+        db.write(node, Some((SETTINGS, &["one"])));
+        let mut cfg = Config::load(&db.path(node)).unwrap();
+        cfg.tenancy = Some(crate::config::TenancySection {
+            enabled: true,
+            directory: Some(tenants.clone()),
+            egress_allow: vec!["10.0.0.0/8".into()],
+            keys_directory: Some(keys.clone()),
+            ..crate::config::TenancySection::default()
+        });
+        let clock = attenuo_core::clock::system_clock();
+        nodes.push(db.start_with(node, cfg, clock).await);
+    }
+    let (b, a) = (nodes.pop().unwrap(), nodes.pop().unwrap());
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+
+    // While `a` leads, the tenant's file gets an operator with the provider's token.
+    write(operator("ann", "acme-ops-token") + &operator("thief", "one"));
+    drop(a);
+    db.run_out();
+    assert!(b.eventually_serving().await.is_some());
+    let others = b.state().tenants().others();
+    let acme = &others.entries["acme"];
+    let kept: Vec<_> = acme
+        .spec
+        .as_ref()
+        .unwrap()
+        .operators
+        .named_digests()
+        .collect();
+    assert_eq!(kept.len(), 1, "what the tenant had");
+    assert_eq!(kept[0].0, "ann");
+    let why = acme.last_error.as_deref().unwrap();
+    assert!(
+        why.contains("[[operators]] `thief` has the token of the identity provider"),
+        "{why}"
+    );
+    assert!(
+        !why.contains(&crate::operators::token_sha256_hex("one")),
+        "{why}"
+    );
+    assert_eq!(b.check("one"), TokenCheck::Live);
 }

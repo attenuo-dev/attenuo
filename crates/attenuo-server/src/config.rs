@@ -34,7 +34,7 @@ pub use console_oidc::{
 pub(crate) use console_scim::check_scim_tokens;
 pub use console_scim::{
     scim_tokens_from_toml, ConsoleScimSection, ConsoleScimToken, UnknownAccountsRule,
-    MAX_ACCOUNTS_RANGE, MAX_GROUPS_RANGE, MAX_MEMBERS_RANGE, MAX_SCIM_TOKENS,
+    MAX_ACCOUNTS_RANGE, MAX_GROUPS_RANGE, MAX_MEMBERS_RANGE, MAX_SCIM_TOKENS, SCIM_REQUESTS_RANGE,
 };
 pub use encryption::{
     EncryptionBackend, EncryptionSection, EncryptionVaultSection, DEFAULT_DEK_MAX_AGE_SECONDS,
@@ -46,7 +46,6 @@ pub use store::{
     StoreBackend, StoreReplication, StoreRollbackReference, StoreSection, StoreTls,
     MAX_LEADER_TTL_SECONDS, MAX_POOL_SIZE, MAX_TIMEOUT_MS, START_SKEW_FACTOR,
 };
-pub(crate) use tenancy::check_signature_limit;
 pub use tenancy::{
     default_shares_fit, share_part, tenants_total, DefaultSplit, ExplicitShares, PinnedImport,
     ReuseName, TenancySection, TenancyVaultSection, TenantCaps, TenantOverride, TenantTotals,
@@ -1074,7 +1073,8 @@ pub struct VaultSignerSection {
     pub max_attempts: u32,
     /// How many signatures this server asks Vault for each second, retries included (at least
     /// 5). A fifth of it, at least 2, is kept for the audit log. Unset (the default): no limit.
-    /// Not with `[tenancy.vault]`, whose tenants would each get this rate.
+    /// One limit for the server: with `[tenancy.vault]` the default tenant, the platform chain
+    /// and every tenant sign through it. A keys reload changes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_signatures_per_second: Option<u32>,
 }
@@ -1295,6 +1295,16 @@ impl PolicySection {
     ///
     /// When `catalog_path` is set and the file cannot be read or does not parse as a catalog.
     pub fn load_catalog(&self) -> anyhow::Result<ToolCatalog> {
+        self.read_catalog().map(|(catalog, _)| catalog)
+    }
+
+    /// [`load_catalog`](Self::load_catalog), with the text of `catalog_path` it was made from
+    /// (`None` without the key).
+    ///
+    /// # Errors
+    ///
+    /// As [`load_catalog`](Self::load_catalog).
+    pub(crate) fn read_catalog(&self) -> anyhow::Result<(ToolCatalog, Option<String>)> {
         let mut catalog = ToolCatalog::new();
         let mut add = |tables: &BTreeMap<String, BTreeMap<String, ToolAttrs>>| {
             for (server, tools) in tables {
@@ -1304,14 +1314,16 @@ impl PolicySection {
             }
         };
         add(&self.catalog);
+        let mut read = None;
         if let Some(path) = &self.catalog_path {
             let text = crate::tenancy::files::read_to_string(path)
                 .map_err(|e| anyhow::anyhow!("reading catalog {}: {e}", path.display()))?;
             let tables: BTreeMap<String, BTreeMap<String, ToolAttrs>> = serde_json::from_str(&text)
                 .map_err(|e| anyhow::anyhow!("parsing catalog {}: {e}", path.display()))?;
             add(&tables);
+            read = Some(text);
         }
-        Ok(catalog)
+        Ok((catalog, read))
     }
 }
 
@@ -2970,10 +2982,9 @@ pub struct AdminUiSection {
     /// before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oidc: Option<ConsoleOidcSection>,
-    /// `[admin_ui.scim]`: the identity provider ends console access (ADR-0045). Read and
-    /// checked, and refused at start until a later release accepts it
-    /// ([`Config::refuse_console_scim_at_start`]). Never serialized when absent, so the section
-    /// digests of a config without it are as before.
+    /// `[admin_ui.scim]`: the identity provider ends console access (ADR-0045), experimental:
+    /// the server logs a warning at start when it is set. Never serialized when absent, so the
+    /// section digests of a config without it are as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scim: Option<ConsoleScimSection>,
 }
@@ -3380,19 +3391,22 @@ impl ProxySection {
 /// - `header_read_timeout_seconds` bounds the wait for a request's headers on every listener,
 ///   the idle time of a kept-alive connection included; past it the connection is closed.
 /// - `request_body_timeout_seconds` bounds the read of a request body, from the moment its
-///   headers are in; past it the answer is `408` (`400` with the JSON-RPC shape on `/mcp`).
+///   headers are in; past it the answer is `408` (`400` with the JSON-RPC shape on `/mcp`). A long
+///   body on the identity provider's listener that waits for room has this time from then on.
 /// - `request_timeout_seconds` bounds the time to an answer of every route of the main
 ///   listener except `/mcp/{server}` (bounded by the `[proxy]` upstream deadlines, and whose
 ///   streams must stay open) and `/admin/*` (an audit verify or export of a large log may take
 ///   longer); past it the answer is `503` with `Retry-After`.
 /// - `token_requests_per_minute`, `token_unauthenticated_requests_per_minute`,
 ///   `admin_failed_auth_per_minute`, `mcp_requests_per_minute` and
-///   `authzen_search_requests_per_minute` are per-caller fixed-window rate limits: `POST
+///   `authzen_search_requests_per_minute` are per-caller fixed-window rate limits, and
+///   `tenant_reloads_per_minute` one per tenant: `POST
 ///   /token` per authenticated agent, `POST /token` requests that authenticated no agent per
 ///   peer address (default 1200), failed admin sign-ins per peer address (default 60),
 ///   `/mcp/{server}` per run (the chain's root lease), and `POST /access/v1/search/action` per
-///   run, in a table of its own; the others are off (0) by default. Over the limit the answer
-///   is `429` with `Retry-After`.
+///   run, in a table of its own; and `POST /t/{tenant}/admin/keys/reload` and `POST
+///   /t/{tenant}/admin/policies/reload`, each per tenant (default 10). The others are off (0) by default. Over the limit the answer is `429` with
+///   `Retry-After`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LimitsSection {
@@ -3443,6 +3457,14 @@ pub struct LimitsSection {
     /// counted (they are audited). 0 (the default) turns it off; at most 1000000.
     #[serde(default)]
     pub authzen_search_requests_per_minute: u64,
+    /// Reloads per minute that the admins of each tenant other than the default may ask for
+    /// (`POST /t/{tenant}/admin/keys/reload` and `POST /t/{tenant}/admin/policies/reload`, on
+    /// the admin API and on the console): this many of each of the two, counted once the caller
+    /// is let in as an admin of the tenant and before the reload waits for a lock or reads a
+    /// file. The reloads of the default tenant and of the platform, the tenants reload among
+    /// them, are not counted. 0 turns it off. Default 10, at most 1000000.
+    #[serde(default = "default_tenant_reloads_per_minute")]
+    pub tenant_reloads_per_minute: u64,
     /// Requests and notifications an upstream sends on its own that the proxy records per
     /// minute, per run (the chain's root lease) and upstream (output labelling). Past it, the
     /// rest of the minute's messages are withheld: not relayed and not recorded, counted in
@@ -3482,6 +3504,10 @@ pub const DEFAULT_TOKEN_UNAUTHENTICATED_REQUESTS_PER_MINUTE: u64 = 1_200;
 /// Default `[limits] admin_failed_auth_per_minute`: one a second from one address, far more
 /// than people and scripts with a mistyped or stale token make, and a bound on guessing.
 pub const DEFAULT_ADMIN_FAILED_AUTH_PER_MINUTE: u64 = 60;
+/// Default `[limits] tenant_reloads_per_minute`: a rotation is two or three keys reloads (add
+/// the new key, sign with it, drop the old one), each may first be refused and sent again with
+/// a flag, and a minute is the longest a tenant that used them up waits for the next.
+pub const DEFAULT_TENANT_RELOADS_PER_MINUTE: u64 = 10;
 /// Largest `[limits] max_in_flight` and largest per-minute rate.
 pub const MAX_LIMITS_COUNT: u64 = 1_000_000;
 
@@ -3513,6 +3539,10 @@ fn default_token_unauthenticated_requests_per_minute() -> u64 {
     DEFAULT_TOKEN_UNAUTHENTICATED_REQUESTS_PER_MINUTE
 }
 
+fn default_tenant_reloads_per_minute() -> u64 {
+    DEFAULT_TENANT_RELOADS_PER_MINUTE
+}
+
 fn default_admin_failed_auth_per_minute() -> u64 {
     DEFAULT_ADMIN_FAILED_AUTH_PER_MINUTE
 }
@@ -3530,6 +3560,7 @@ impl Default for LimitsSection {
             admin_failed_auth_per_minute: DEFAULT_ADMIN_FAILED_AUTH_PER_MINUTE,
             mcp_requests_per_minute: 0,
             authzen_search_requests_per_minute: 0,
+            tenant_reloads_per_minute: DEFAULT_TENANT_RELOADS_PER_MINUTE,
             upstream_messages_per_minute: DEFAULT_UPSTREAM_MESSAGES_PER_MINUTE,
             rate_limit_max_keys: DEFAULT_RATE_LIMIT_MAX_KEYS,
         }
@@ -3592,6 +3623,12 @@ impl LimitsSection {
             (
                 "authzen_search_requests_per_minute",
                 self.authzen_search_requests_per_minute,
+                0,
+                MAX_LIMITS_COUNT,
+            ),
+            (
+                "tenant_reloads_per_minute",
+                self.tenant_reloads_per_minute,
                 0,
                 MAX_LIMITS_COUNT,
             ),
@@ -4518,7 +4555,14 @@ pub(crate) fn toml_error_text(text: &str, e: &toml::de::Error) -> String {
         message = message.replace(&format!("'{value}'"), "'…'");
     }
     let message = redact_quoted(&message);
-    let place = start.map(|s| toml_place(text, s)).unwrap_or_default();
+    // A key that a table does not have: the error points at the header of that table.
+    let of_header = span
+        .filter(|_| message.starts_with("missing field"))
+        .and_then(|s| text.get(s))
+        .filter(|h| h.starts_with('['));
+    let place = start
+        .map(|s| toml_place(text, s, of_header))
+        .unwrap_or_default();
     format!("the config file is not valid TOML (line {line}{place}): {message}")
 }
 
@@ -4550,8 +4594,9 @@ fn redact_quoted(message: &str) -> String {
 
 /// `, key `k` in [table]` for the error at byte `at` of `text`: the bare key before `=` on its
 /// line and the last table header above it, each only when it is made of the characters a bare
-/// key or a header holds (nothing that could be a value). Empty when neither is found.
-fn toml_place(text: &str, at: usize) -> String {
+/// key or a header holds (nothing that could be a value). `header` is the table instead when the
+/// error points at it. Empty when neither is found.
+fn toml_place(text: &str, at: usize, header: Option<&str>) -> String {
     let bare = |s: &str, extra: &[char]| {
         !s.is_empty()
             && s.chars()
@@ -4565,13 +4610,9 @@ fn toml_place(text: &str, at: usize) -> String {
         .split_once('=')
         .map(|(k, _)| k.trim())
         .filter(|k| bare(k, &[]));
-    let table = before
-        .get(..line_start)
-        .unwrap_or_default()
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|l| l.starts_with('['))
+    let above = before.get(..line_start).unwrap_or_default().lines().rev();
+    let table = header
+        .or_else(|| above.map(str::trim).find(|l| l.starts_with('[')))
         .filter(|h| bare(h, &['[', ']']));
     match (key, table) {
         (Some(k), Some(t)) => format!(", key `{k}` in {t}"),
@@ -5843,9 +5884,10 @@ mod tests {
                 l.admin_failed_auth_per_minute,
                 l.mcp_requests_per_minute,
                 l.authzen_search_requests_per_minute,
+                l.tenant_reloads_per_minute,
                 l.rate_limit_max_keys,
             ),
-            (0, 1_200, 60, 0, 0, 10_000)
+            (0, 1_200, 60, 0, 0, 10, 10_000)
         );
         l.check().unwrap();
         // The edges of each range are accepted.
@@ -5967,6 +6009,37 @@ mod tests {
             ),
         ] {
             let err = parse(text);
+            assert!(err.contains(want), "{want}: {err}");
+            assert!(!err.contains("hunter2"), "{err}");
+        }
+    }
+
+    /// The table that misses a key is the one that the message names, not the one above it.
+    #[test]
+    fn a_missing_key_is_named_with_its_table() {
+        let roles = "[admin_ui.oidc]\nissuer = \"https://idp.example.com\"\nclient_id = \"c\"\n\
+             client_secret_file = \"f\"\nredirect_uri = \"http://localhost:9101/admin/ui/callback\"\n\
+             [[admin_ui.oidc.roles]]\nclaim = \"groups\"\nvalue = \"a\"\nrole = \"admin\"\n";
+        let scim = "[admin_ui.scim] # the provider\nlisten = \"127.0.0.1:9104\"\nname = \"idp\"\n\
+             join_claim = \"oid\"\n";
+        let tokens = "[[admin_ui.scim.tokens]]\nexpires_at = \"2027-01-31T00:00:00Z\"\n";
+        for (text, want) in [
+            (
+                format!("{roles}{scim}"),
+                "(line 10, in [admin_ui.scim]): missing field `unknown_accounts`",
+            ),
+            (
+                format!("{roles}{scim}unknown_accounts = \"refuse\"\n{tokens}"),
+                "(line 15, in [[admin_ui.scim.tokens]]): missing field `token_sha256`",
+            ),
+            // In one line, the key and the table above it say where.
+            (
+                "[audit]\n[admin_ui]\nscim = { name = \"s3cret-hunter2\" }\n".into(),
+                "(line 3, key `scim` in [admin_ui]): missing field",
+            ),
+        ] {
+            let err = Config::reparse(&text, std::iter::empty::<(String, String)>()).unwrap_err();
+            let err = format!("{err:#}");
             assert!(err.contains(want), "{want}: {err}");
             assert!(!err.contains("hunter2"), "{err}");
         }

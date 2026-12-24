@@ -1269,6 +1269,15 @@ pub(crate) fn render_keys_reload(v: &Value) -> String {
         "audit checkpoints signed by: {}\n",
         one("audit_signing_kid")
     ));
+    // Named only when the reload changed it; null is no limit.
+    if let Some(limit) = v.get("max_signatures_per_second") {
+        let shown = |l: &Value| l.as_u64().map_or("no limit".to_owned(), |l| l.to_string());
+        out.push_str(&format!(
+            "signatures a second asked of the key service, at most: {} -> {}\n",
+            shown(&v["previous_max_signatures_per_second"]),
+            shown(limit)
+        ));
+    }
     let restart = strs("restart_needed");
     if !restart.is_empty() {
         out.push_str(&format!(
@@ -1283,13 +1292,16 @@ pub(crate) fn render_keys_reload(v: &Value) -> String {
 /// certificate before and after, its validity dates and the length of its chain.
 pub(crate) fn render_tls_reload(v: &Value) -> String {
     // The main listener's certificate (`[server.tls]`) at the top level, when the server has
-    // one; the console's (`[admin_ui.tls]`) under `admin_ui`, when it has one.
+    // one; the console's (`[admin_ui.tls]`) under `admin_ui`, and that of the identity provider's
+    // listener (`[admin_ui.scim.tls]`) under `admin_ui_scim`, when it has them.
     let mut out = String::new();
     if v.get("certificate_sha256").is_some() {
         out.push_str(&render_one_certificate(v, ""));
     }
-    if let Some(console) = v.get("admin_ui").filter(|c| c.is_object()) {
-        out.push_str(&render_one_certificate(console, "console "));
+    for (member, prefix) in [("admin_ui", "console "), ("admin_ui_scim", "scim ")] {
+        if let Some(cert) = v.get(member).filter(|c| c.is_object()) {
+            out.push_str(&render_one_certificate(cert, prefix));
+        }
     }
     out
 }
@@ -1370,7 +1382,8 @@ mod tests {
     }
 
     /// Without `admin_ui` the reload renders as it always did; with it, the console's lines
-    /// follow, each marked `console`; with the console alone, only its lines.
+    /// follow, each marked `console`; with the console alone, only its lines. Those of the
+    /// identity provider's listener come last, each marked `scim`.
     #[test]
     fn tls_reload_renders_each_listener() {
         let cert = |sha: &str| {
@@ -1410,6 +1423,13 @@ mod tests {
             "{text}"
         );
         assert_eq!(text.lines().count(), 3, "{text}");
+        both["admin_ui_scim"] = cert("scim-new");
+        let text = render_tls_reload(&both);
+        assert!(
+            text.contains("\nscim certificate (sha256): old -> scim-new\n"),
+            "{text}"
+        );
+        assert_eq!(text.lines().count(), 9, "{text}");
     }
     #[test]
     fn decision_line_is_unchanged_with_or_without_a_kind() {
@@ -2494,6 +2514,18 @@ would revoke 1 lease(s) if revoked now
             "verifying_kids": ["k", "a"], "added": ["a"], "removed": [], "audit_signing_kid": "k",
         }));
         assert!(kept.starts_with("signing key: k (kept)\n"), "{kept}");
+        assert!(!kept.contains("Vault"), "{kept}");
+        for (before, now, line) in [
+            (json!(null), json!(50), "at most: no limit -> 50\n"),
+            (json!(50), json!(null), "at most: 50 -> no limit\n"),
+        ] {
+            let limited = super::render_keys_reload(&json!({
+                "signing_kid": "k", "previous_signing_kid": "k", "changed": false,
+                "verifying_kids": ["k"], "audit_signing_kid": "k",
+                "max_signatures_per_second": now, "previous_max_signatures_per_second": before,
+            }));
+            assert!(limited.ends_with(line), "{limited}");
+        }
         assert_eq!(
             super::keys_reload_warnings(&json!({
                 "kept_until_restart": ["[token] dpop_nonce"], "warnings": ["w1"],

@@ -98,16 +98,19 @@ pub enum RateLimitedBy {
     AuthzenSearch = 3,
     /// `admin_failed_auth_per_minute`, failed admin sign-ins per peer address.
     AdminFailedAuth = 4,
+    /// `tenant_reloads_per_minute`, a tenant's own keys and policy reloads.
+    TenantReload = 5,
 }
 
 impl RateLimitedBy {
     /// Every limit, in index order.
-    pub const ALL: [RateLimitedBy; 5] = [
+    pub const ALL: [RateLimitedBy; 6] = [
         RateLimitedBy::Token,
         RateLimitedBy::TokenUnauthenticated,
         RateLimitedBy::Mcp,
         RateLimitedBy::AuthzenSearch,
         RateLimitedBy::AdminFailedAuth,
+        RateLimitedBy::TenantReload,
     ];
 
     /// The label value.
@@ -118,6 +121,7 @@ impl RateLimitedBy {
             RateLimitedBy::Mcp => "mcp",
             RateLimitedBy::AuthzenSearch => "authzen_search",
             RateLimitedBy::AdminFailedAuth => "admin_failed_auth",
+            RateLimitedBy::TenantReload => "tenant_reload",
         }
     }
 }
@@ -482,6 +486,9 @@ pub struct Metrics {
     cluster: std::sync::OnceLock<Arc<crate::cluster::ClusterCounters>>,
     /// The tenants' egress counters, once [`Metrics::watch_egress`] set them (tenancy on).
     egress: std::sync::OnceLock<Arc<crate::tenancy::egress::EgressCounters>>,
+    /// The series of the identity provider's listener, once [`Metrics::watch_scim`] set them
+    /// (`[admin_ui.scim]` on).
+    scim: std::sync::OnceLock<Arc<crate::scim::metrics::ScimMetrics>>,
     /// The store's tenancy state as this node last read it, once
     /// [`Metrics::watch_tenancy_store_state`] set it (tenancy on).
     tenancy_store_state: std::sync::OnceLock<Arc<crate::tenancy::platform::StoreStateSeen>>,
@@ -539,15 +546,21 @@ pub const UNDO_KINDS: [&str; 4] = [
     "lease_renew",
 ];
 
-/// The tools of `admin_actions_unaudited_total`: the operator actions that stand without
-/// their audit record when it cannot be written ([`attenuo_audit::SLACK_TOOLS`] and a budget
-/// refund), and [`UNAUDITED_FOR_A_KEY`].
-pub const UNAUDITED_TOOLS: [&str; 7] = [
+/// The tools of `admin_actions_unaudited_total`: the actions that stand without
+/// their audit record when it cannot be written ([`attenuo_audit::SLACK_TOOLS`] without the
+/// promotion, a budget refund, and a new group of console accounts), and
+/// [`UNAUDITED_FOR_A_KEY`].
+pub const UNAUDITED_TOOLS: [&str; 12] = [
     attenuo_audit::SLACK_TOOLS[0],
     attenuo_audit::SLACK_TOOLS[1],
     attenuo_audit::SLACK_TOOLS[2],
     attenuo_audit::SLACK_TOOLS[3],
     "admin.budget.refund",
+    attenuo_audit::ACCOUNT_DEACTIVATE_TOOL,
+    attenuo_audit::ACCOUNT_DELETE_TOOL,
+    crate::scim::group_calls::CREATE_TOOL,
+    attenuo_audit::GROUP_CHANGE_TOOL,
+    attenuo_audit::GROUP_DELETE_TOOL,
     UNAUDITED_FOR_A_KEY[0],
     UNAUDITED_FOR_A_KEY[1],
 ];
@@ -649,6 +662,7 @@ impl Default for Metrics {
             cluster: std::sync::OnceLock::new(),
             tenancy_digest_sets: std::sync::atomic::AtomicBool::new(false),
             egress: std::sync::OnceLock::new(),
+            scim: std::sync::OnceLock::new(),
             tenancy_store_state: std::sync::OnceLock::new(),
             client_certificate_crl_unchecked: Default::default(),
             spiffe_bundle_fetches: Default::default(),
@@ -1036,7 +1050,7 @@ impl Metrics {
         header_lines(
             out,
             "tenant_requests_rate_limited_total",
-            "Requests of a tenant answered 429 by one of its own rate tables, by limit (token, mcp, authzen_search) and cause (limit, table_full). Also counted in requests_rate_limited_total.",
+            "Requests of a tenant answered 429 by one of its own rate tables, by limit (token, mcp, authzen_search, tenant_reload) and cause (limit, table_full). Also counted in requests_rate_limited_total.",
             "counter",
         );
         for (t, c) in &tenants {
@@ -1044,6 +1058,7 @@ impl Metrics {
                 RateLimitedBy::Token,
                 RateLimitedBy::Mcp,
                 RateLimitedBy::AuthzenSearch,
+                RateLimitedBy::TenantReload,
             ] {
                 for (cause, n) in ["limit", "table_full"]
                     .iter()
@@ -1180,7 +1195,7 @@ impl Metrics {
         }
     }
 
-    /// Count one operator action (a lease revocation or keys reload,
+    /// Count one action (a lease revocation, a keys reload, a console account that was blocked,
     /// [`attenuo_audit::SLACK_TOOLS`]) that took effect without its audit record. Another tool
     /// is not counted.
     pub fn admin_action_unaudited(&self, tool: &str) {
@@ -1285,6 +1300,12 @@ impl Metrics {
     /// when tenancy is on; without it the series is not written.
     pub fn watch_egress(&self, counters: Arc<crate::tenancy::egress::EgressCounters>) {
         let _ = self.egress.set(counters);
+    }
+
+    /// Write the series of the identity provider's listener from now on. Set once, when the
+    /// server's state is made; without it they are not written.
+    pub(crate) fn watch_scim(&self, counters: Arc<crate::scim::metrics::ScimMetrics>) {
+        let _ = self.scim.set(counters);
     }
 
     /// Show the store's tenancy state (`tenancy_store_state`): set once, when tenancy is on;
@@ -1539,7 +1560,8 @@ impl Metrics {
         self.tenant_keys_shared.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Count one tenant's key not read within its deadline (plan PR 7).
+    /// Count one tenant's key not read within its deadline (plan PR 7), at a takeover, a tenants
+    /// reload or its own keys reload.
     pub fn tenant_key_read_late(&self) {
         self.tenant_key_reads_late.fetch_add(1, Ordering::Relaxed);
     }
@@ -2187,7 +2209,8 @@ impl Metrics {
             "requests_rate_limited_total",
             "Requests answered 429 by a [limits] rate limit, by limit (token: per agent, \
              token_unauthenticated: per peer address, mcp: per run, authzen_search: action \
-             searches per run, admin_failed_auth: failed admin sign-ins per peer address) and cause (limit: the caller used up its minute; table_full: a new caller while rate_limit_max_keys \
+             searches per run, admin_failed_auth: failed admin sign-ins per peer address, \
+             tenant_reload: a tenant's own keys and policy reloads) and cause (limit: the caller used up its minute; table_full: a new caller while rate_limit_max_keys \
              callers were inside their minute).",
             "counter",
         );
@@ -2253,6 +2276,9 @@ impl Metrics {
             );
         }
         self.render_tenants(&mut out);
+        if let Some(scim) = self.scim.get() {
+            scim.render_into(&mut out);
+        }
         self.render_tls(&mut out);
         self.render_cluster(&mut out);
         self.authorize.render(
@@ -2607,9 +2633,10 @@ impl Metrics {
         header_lines(
             out,
             "tls_handshake_failures_total",
-            "Failed TLS handshakes of the main listener ([server.tls]) and of the console \
-             listener ([admin_ui.tls]), by reason (bad_client_certificate, protocol, \
-             peer_alert, timeout, other). Always 0 without either section.",
+            "Failed TLS handshakes of the main listener ([server.tls]), of the console \
+             listener ([admin_ui.tls]) and of the identity provider's ([admin_ui.scim.tls]), by \
+             reason (bad_client_certificate, protocol, peer_alert, timeout, other). Always 0 \
+             without these sections.",
             "counter",
         );
         for reason in HandshakeFailure::ALL {
@@ -2630,10 +2657,12 @@ impl Metrics {
         header_lines(
             out,
             "admin_actions_unaudited_total",
-            "Operator actions that took effect without an audit record, by tool \
-             (admin.lease.revoke, admin.keys.reload, admin.operators.reload, \
-             admin.agents.reload, admin.budget.refund): the audit log failed, or it was at its \
-             bound of unsigned entries while the external signer could not sign and the \
+            "Actions of an operator or of the console's identity provider that took effect \
+             without an audit record, by tool (admin.lease.revoke, admin.keys.reload, \
+             admin.operators.reload, admin.agents.reload, admin.console.accounts.deactivate, \
+             admin.console.accounts.delete, admin.console.groups.create, \
+             admin.console.groups.change, admin.console.groups.delete, admin.budget.refund): the \
+             audit log failed, or it was at its bound of unsigned entries while the external signer could not sign and the \
              checkpoint slack was used up. The record each would have had is in the error log.",
             "counter",
         );
@@ -2820,7 +2849,9 @@ impl Metrics {
             out,
             "tenant_key_reads_late_total",
             "Tenant keys not read within the deadline of a takeover or a tenants reload (a slow \
-             Vault): the tenant has no keys and fails closed until its keys reload.",
+             Vault): the tenant has no keys and fails closed until its keys reload. Also a \
+             tenant's own keys reload that did not get the keys in time: the tenant keeps what \
+             it had.",
             &self.tenant_key_reads_late,
         );
         simple_counter(
@@ -3004,7 +3035,7 @@ pub(crate) struct TenantShares {
     pub(crate) sessions: Option<Arc<attenuo_proxy::SessionPool>>,
 }
 
-fn header_lines(out: &mut String, name: &str, help: &str, kind: &str) {
+pub(crate) fn header_lines(out: &mut String, name: &str, help: &str, kind: &str) {
     let _ = writeln!(out, "# HELP {PREFIX}_{name} {help}");
     let _ = writeln!(out, "# TYPE {PREFIX}_{name} {kind}");
 }

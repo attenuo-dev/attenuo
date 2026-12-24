@@ -1140,3 +1140,127 @@ async fn an_operators_reload_that_takes_a_tenant_operators_token_for_the_provide
     let (st, v) = h.reload(&file(&h, &[("scim-two", None)], "")).await;
     assert_eq!(st, StatusCode::OK, "{v}");
 }
+
+/// The tenants of `h` as `GET /admin/tenants` holds them: whether `alpha` is loaded, and why its
+/// files were refused last.
+fn alpha(h: &H) -> (bool, Option<String>) {
+    let others = h.state.tenants().others();
+    let entry = &others.entries["alpha"];
+    (entry.spec.is_some(), entry.last_error.clone())
+}
+
+/// The reason names the tenant, the operator and what holds the token, and shows neither the token
+/// nor its digest.
+fn names_the_provider(why: &str, op: &str, token: &str) {
+    assert!(
+        why.contains(&format!(
+            "tenant `alpha`: [[operators]] `{op}` has the token of the identity provider"
+        )),
+        "{why}"
+    );
+    assert!(!why.contains(token), "{why}");
+    let digest = crate::operators::token_sha256_hex(token);
+    assert!(!why.contains(&digest), "{why}");
+}
+
+/// At a start with tenancy on, a tenant whose operator has a token of the identity provider is
+/// refused and not served, and the others are.
+#[tokio::test]
+async fn a_tenant_operator_with_the_providers_token_is_refused_at_start() {
+    let section = super::scim_tests::section(crate::config::UnknownAccountsRule::Refuse);
+    let h = start_with("scim-one", Some(section)).await;
+    let (loaded, why) = alpha(&h);
+    assert!(!loaded);
+    names_the_provider(&why.unwrap(), "ann", "scim-one");
+    let r = client()
+        .get(h.admin.url("/t/alpha/admin/whoami"))
+        .bearer_auth("scim-one")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    let others = h.state.tenants().others();
+    assert!(others.entries["beta"].enabled());
+    assert!(others.entries["beta"].last_error.is_none());
+}
+
+/// A tenants reload refuses a tenant whose operator has a token of the identity provider that is in
+/// force, an expired one too. The tenant keeps what it had. What counts is the tokens in force, not
+/// those of the start.
+#[tokio::test]
+async fn a_tenants_reload_refuses_a_tenant_operator_with_the_providers_token() {
+    let section = super::scim_tests::section(crate::config::UnknownAccountsRule::Refuse);
+    let h = start_with("alpha-ops-token", Some(section)).await;
+    assert_eq!(alpha(&h), (true, None));
+    let path = h
+        .dir
+        .path()
+        .join("tenants/alpha")
+        .join(crate::tenancy::spec::TENANT_FILE);
+    let before = std::fs::read_to_string(&path).unwrap();
+    let reload = |token: &'static str| {
+        let more = format!(
+            "\n[[operators]]\nname = \"thief\"\ntoken_sha256 = \"{}\"\nrole = \"viewer\"\n",
+            crate::operators::token_sha256_hex(token)
+        );
+        std::fs::write(&path, format!("{before}{more}")).unwrap();
+        let sent = client()
+            .post(h.admin.url("/admin/tenants/reload"))
+            .bearer_auth(ADMIN)
+            .json(&json!({}))
+            .send();
+        async move {
+            let r = sent.await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            r.json::<Value>().await.unwrap()
+        }
+    };
+    let whoami = |token: &'static str| {
+        let sent = client()
+            .get(h.admin.url("/t/alpha/admin/whoami"))
+            .bearer_auth(token)
+            .send();
+        async move { sent.await.unwrap().status() }
+    };
+    // Why the reload refused `alpha`; `None` when it took its files.
+    let why = |v: &Value| {
+        let refused = v["changes"]["refused"].as_array().unwrap();
+        let of = refused.iter().find(|r| r["name"] == "alpha")?;
+        assert_eq!(of["kept_previous"], true, "{v}");
+        Some(of["reason"].as_str().unwrap().to_owned())
+    };
+    let refused = |v: &Value, token: &str| {
+        names_the_provider(&why(v).unwrap(), "thief", token);
+        let digest = crate::operators::token_sha256_hex(token);
+        assert!(!v.to_string().contains(&digest), "{v}");
+    };
+
+    // The tenant serves before its files change on disk.
+    assert_eq!(whoami("alpha-ops-token").await, StatusCode::OK);
+    let v = reload("scim-one").await;
+    refused(&v, "scim-one");
+    let (loaded, last_error) = alpha(&h);
+    assert!(loaded);
+    names_the_provider(&last_error.unwrap(), "thief", "scim-one");
+    // As every unknown token on a tenant's path.
+    assert_eq!(whoami("scim-one").await, StatusCode::NOT_FOUND);
+    assert_eq!(whoami("alpha-ops-token").await, StatusCode::OK);
+
+    // The provider gets other tokens, one of them expired: the old one is free.
+    let past = "2020-01-01T00:00:00Z";
+    let (st, v) = h
+        .reload(&file(
+            &h,
+            &[("scim-two", None), ("scim-old", Some(past))],
+            "",
+        ))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    for token in ["scim-two", "scim-old"] {
+        refused(&reload(token).await, token);
+    }
+    let v = reload("scim-one").await;
+    assert_eq!(why(&v), None);
+    assert_eq!(alpha(&h), (true, None));
+    assert_eq!(whoami("scim-one").await, StatusCode::OK);
+}

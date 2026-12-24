@@ -185,6 +185,24 @@ impl ApiError {
         self
     }
 
+    /// Log this answer as it is sent: a `5xx` with a bound ([`log_server_error`]), any other at
+    /// debug level. For an answer in another form than this type's ([`crate::scim`]);
+    /// [`IntoResponse`] calls it for the others.
+    pub(crate) fn log(&self) {
+        if self.status.is_server_error() {
+            log_server_error(
+                &SERVER_ERROR_LOG,
+                std::time::Instant::now(),
+                self.status,
+                &self.code,
+                self.stable_code(),
+                &self.detail,
+            );
+        } else {
+            tracing::debug!(status = %self.status, code = ?self.code, detail = ?self.detail, "request rejected");
+        }
+    }
+
     /// A 400 with this `code`.
     pub fn bad_request(code: impl Into<String>, detail: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, code, detail)
@@ -269,18 +287,7 @@ pub(crate) fn log_server_error(
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        if self.status.is_server_error() {
-            log_server_error(
-                &SERVER_ERROR_LOG,
-                std::time::Instant::now(),
-                self.status,
-                &self.code,
-                self.stable_code(),
-                &self.detail,
-            );
-        } else {
-            tracing::debug!(status = %self.status, code = ?self.code, detail = ?self.detail, "request rejected");
-        }
+        self.log();
         self.debug_check();
         let code = self.stable_code();
         let mut body = json!({ "error": self.code, "code": code, "detail": self.detail });
@@ -344,6 +351,17 @@ impl IntoResponse for ApiError {
         }
         resp
     }
+}
+
+/// The store is too busy for this call, and nothing was written: the answer of the in-flight cap.
+fn overloaded() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "temporarily_unavailable",
+        crate::limits::OVERLOADED_DETAIL,
+    )
+    .with_description(crate::limits::OVERLOADED)
+    .with_retry_after(1)
 }
 
 /// The one mapping of a store refusal to an HTTP answer, so a route that uses `?` on a domain
@@ -492,13 +510,16 @@ impl From<attenuo_audit::AuditError> for ApiError {
             // overload, answered as the in-flight cap answers, naming no tenant and no count.
             // Only a tenant other than the default has such a share, so with tenancy off
             // nothing reaches this arm.
-            E::Overloaded(why) if attenuo_audit::is_tenant_share(why) => ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "temporarily_unavailable",
-                crate::limits::OVERLOADED_DETAIL,
-            )
-            .with_description(crate::limits::OVERLOADED)
-            .with_retry_after(1),
+            E::Overloaded(why) if attenuo_audit::is_tenant_share(why) => overloaded(),
+            // A write of the console's accounts or groups (Postgres): an overload too, and the
+            // operator can do something about it.
+            E::Overloaded(attenuo_audit::ACCOUNTS_BUSY) => {
+                tracing::warn!(
+                    "a change of the console's accounts was not made: it waited for others longer \
+                     than [store] lock_timeout_ms or statement_timeout_ms"
+                );
+                overloaded()
+            }
             // The keys of sealed values cannot be had now (ADR-0040): a later try may succeed.
             // Nothing reaches this while `[encryption]` is refused at start.
             E::Sealing {
@@ -1333,6 +1354,10 @@ mod tests {
         let quota = ApiError::from(E::Overloaded(attenuo_audit::QUOTA_BUSY));
         assert_eq!(quota.status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(quota.stable_code(), crate::limits::OVERLOADED);
+        // A change of the console's accounts that waited too long for the others (Postgres).
+        let accounts = ApiError::from(E::Overloaded(attenuo_audit::ACCOUNTS_BUSY));
+        assert_eq!(accounts.stable_code(), crate::limits::OVERLOADED);
+        assert_eq!(accounts.retry_after, Some(1));
         let queue = ApiError::from(E::Overloaded("the audit writer's queue is full"));
         assert_eq!(queue.status, StatusCode::INTERNAL_SERVER_ERROR);
     }

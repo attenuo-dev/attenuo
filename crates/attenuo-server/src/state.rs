@@ -16,6 +16,7 @@ use crate::actor::ActorTrustRegistry;
 use crate::authz::Pipeline;
 use crate::clientauth::{ClientRules, SharedClients};
 use crate::config::{ActorAuth, Config};
+use crate::external_signer::limiter::Limiter;
 use crate::idp::IdpRegistry;
 use crate::issuer_keys::{IssuerKeys, SharedKeys};
 use crate::metrics::Metrics;
@@ -64,6 +65,12 @@ pub struct AppState {
     /// It holds whether each pool's shares were over its tenants' total at the last change
     /// (by `metrics::SHARE_POOLS` index), so a change of that is logged once.
     pub(crate) shares_lock: std::sync::Mutex<[bool; 4]>,
+    /// The limit on how often the key service (`[issuer.vault]` or `[issuer.gcp_kms]`) is asked
+    /// for signatures (`max_signatures_per_second`), for every signer of this server: the default
+    /// tenant's, the platform chain's and each tenant's hold shares of it. Made at the start and kept, so
+    /// no reload fills it again; a keys reload changes its rate, and each change of the keys in
+    /// force says who signs through it ([`AppState::signers_changed`]).
+    pub(crate) signature_limiter: Arc<Limiter>,
     /// The lease registry, unscoped. It shares the audit log's SQLite file unless that is
     /// `:memory:`. Private: platform jobs read it through [`AppState::unscoped_leases`]; a
     /// request handler takes its tenant's scoped handle ([`TenantStores::leases`]).
@@ -160,6 +167,13 @@ pub struct AppState {
     /// read at startup and swapped by `POST /admin/tls/reload` together with
     /// [`main_tls`](Self::main_tls); `None` for plain HTTP.
     pub(crate) console_tls: Option<Arc<crate::tls::ServerTls>>,
+    /// `[admin_ui.scim.tls]`: the TLS configuration of the identity provider's listener
+    /// ([`crate::scim`]), read at startup and swapped as [`console_tls`](Self::console_tls);
+    /// `None` for plain HTTP and without the section.
+    pub(crate) scim_tls: Option<Arc<crate::tls::ServerTls>>,
+    /// The calls of the identity provider: their limits ([`crate::scim`]); `None` without
+    /// `[admin_ui.scim]`.
+    pub(crate) scim_limits: Option<Arc<crate::scim::limits::ScimLimits>>,
     /// `[server.forwarded_client_cert]`, checked at startup ([`crate::forwarded`]); `None`
     /// when the section is absent. [`crate::run`] serves its listener, and every router
     /// refuses the `Client-Cert` headers anywhere else.
@@ -313,7 +327,7 @@ impl AppState {
         if config.store.is_postgres() {
             return Self::from_config_on_configured_postgres(config, clock, tenancy);
         }
-        Self::start(config, clock, Storage::Sqlite(None), tenancy, false)
+        Self::start(config, clock, Storage::Sqlite(None), tenancy)
     }
 
     /// `[store] backend = "postgres"`: the store and the leader lease from `[store]`, with
@@ -354,7 +368,6 @@ impl AppState {
                 checks: Some(Box::new(wiring)),
             },
             tenancy,
-            false,
         )
     }
 
@@ -431,7 +444,7 @@ impl AppState {
         clock: Arc<dyn attenuo_core::Clock>,
         storage: Storage,
     ) -> anyhow::Result<Self> {
-        Self::start(config, clock, storage, TenancyStart::Shipped, false)
+        Self::start(config, clock, storage, TenancyStart::Shipped)
     }
 
     /// Tests: [`AppState::from_config`] with `config`'s `[tenancy] enabled = true` accepted,
@@ -454,55 +467,6 @@ impl AppState {
         )
     }
 
-    /// Tests: [`AppState::from_config`] with `clock` and `config`'s `[admin_ui.scim]`
-    /// accepted, as a release that turns it on will accept it: the one difference from a real
-    /// start is that the refusal of the section is skipped. Every check of it runs.
-    ///
-    /// # Errors
-    ///
-    /// As [`AppState::from_config`].
-    #[cfg(test)]
-    pub(crate) fn from_config_accepting_scim_for_tests(
-        config: &Config,
-        clock: Arc<dyn attenuo_core::Clock>,
-    ) -> anyhow::Result<Self> {
-        config.store.check(&config.audit)?;
-        Self::start(
-            config,
-            clock,
-            Storage::Sqlite(None),
-            TenancyStart::Shipped,
-            true,
-        )
-    }
-
-    /// Tests: [`AppState::from_config_on_postgres`] with `[admin_ui.scim]` accepted
-    /// ([`AppState::from_config_accepting_scim_for_tests`]).
-    ///
-    /// # Errors
-    ///
-    /// As [`AppState::from_config_on_postgres`].
-    #[cfg(all(test, feature = "postgres"))]
-    pub(crate) fn from_config_on_postgres_accepting_scim_for_tests(
-        config: &Config,
-        clock: Arc<dyn attenuo_core::Clock>,
-        postgres: &attenuo_audit::PostgresConfig,
-        leader: attenuo_audit::LeaderConfig,
-    ) -> anyhow::Result<Self> {
-        check_postgres_seam(config, postgres)?;
-        Self::start(
-            config,
-            clock,
-            Storage::Postgres {
-                config: Box::new(postgres.clone()),
-                leader,
-                checks: None,
-            },
-            TenancyStart::Shipped,
-            true,
-        )
-    }
-
     /// Tests: [`AppState::from_config`] with every check of a real start on the store `[store]`
     /// names, and none of the store's tenancy rules: what a server without tenancy is held
     /// against.
@@ -517,14 +481,12 @@ impl AppState {
         )
     }
 
-    /// The start. Every path a config reaches passes [`TenancyStart::Shipped`], and `false` for
-    /// `accept_scim`, with which only the tests skip the refusal of `[admin_ui.scim]`.
+    /// The start. Every path a config reaches passes [`TenancyStart::Shipped`].
     fn start(
         config: &Config,
         clock: Arc<dyn attenuo_core::Clock>,
         storage: Storage,
         tenancy: TenancyStart,
-        accept_scim: bool,
     ) -> anyhow::Result<Self> {
         // The tenants' keys go on their chains here, one tenant after another: one pass.
         let pass = attenuo_audit::KeyPass::default();
@@ -588,12 +550,17 @@ impl AppState {
         // An entry that has expired is kept (its token is refused), so an old entry does not
         // stop the server; it is named in a warning.
         admin_credentials.warn_expired(clock.now_utc(), "at startup");
-        // `[admin_ui.scim]` (ADR-0045): checked, so that a mistake is named, and then refused
-        // until its listener is built.
+        // `[admin_ui.scim]` (ADR-0045).
         config.check_console_scim()?;
-        if !accept_scim {
-            config.refuse_console_scim_at_start()?;
-        }
+        // Its certificate too is read here: a file that cannot be used stops the server.
+        let scim_tls = config
+            .admin_ui
+            .scim
+            .as_ref()
+            .and_then(|scim| scim.tls.as_ref())
+            .map(|t| crate::tls::ServerTls::load(t, crate::tls::ADMIN_UI_SCIM_TLS))
+            .transpose()?
+            .map(Arc::new);
         config.metrics.check_listen()?;
         config.admin_ui.check_listen()?;
         if config.authzen.max_batch == 0 {
@@ -624,7 +591,13 @@ impl AppState {
         let user_window_retention = config.leases.user_window_retention()?;
         // Before the issuer: an external signer counts its requests on it.
         let metrics = Metrics::new();
-        let issuer = load_issuer(config, &metrics)?;
+        // The one limit on how often a key service is asked for signatures, for every signer
+        // this server makes until it ends.
+        let signature_limiter = Limiter::of(
+            crate::external_signer::ExternalKey::of(&config.issuer)
+                .and_then(|key| key.max_signatures_per_second()),
+        );
+        let issuer = load_issuer(config, &signature_limiter, &metrics)?;
         // Server DPoP nonces are keyed by the issuer's private key (see `crate::dpop`), or, for
         // an external signer, by its signature over a fixed message (ADR-0035).
         let key_secret = crate::external_signer::secret::key_secret(&issuer, None)?;
@@ -692,6 +665,7 @@ impl AppState {
             Some(tenancy) => Some(TenancyAtStart::prepare(
                 config,
                 tenancy,
+                &signature_limiter,
                 &metrics,
                 &keys.snapshot(),
                 clock.now_utc(),
@@ -905,7 +879,18 @@ impl AppState {
             crate::console_oidc::ConsoleOidc::from_config(config, metrics.clone(), console_store)?
                 .map(Arc::new);
         if let Some(scim) = console_oidc.as_ref().and_then(|o| o.scim()) {
+            scim.warn_experimental();
             scim.tokens().warn_expired(clock.now_utc(), "at startup");
+        }
+        let scim_limits = config.admin_ui.scim.as_ref().map(|section| {
+            Arc::new(crate::scim::limits::ScimLimits::new(
+                section,
+                &config.limits,
+                &config.store,
+            ))
+        });
+        if let Some(limits) = &scim_limits {
+            metrics.watch_scim(Arc::clone(&limits.metrics));
         }
 
         let user_exchange = crate::user_exchange::UserExchange::from_config(
@@ -967,6 +952,7 @@ impl AppState {
             append_timeout: config.audit.append_limits()?.1,
             append_queue_max: config.audit.append_limits()?.0,
             shares_lock: std::sync::Mutex::new([false; 4]),
+            signature_limiter,
             leases,
             recorded,
             session_retention: config.leases.session_retention(),
@@ -1007,6 +993,8 @@ impl AppState {
             )),
             main_tls,
             console_tls,
+            scim_tls,
+            scim_limits,
             forwarded,
             worker_gate: workers.clone(),
             leadership,
@@ -1060,8 +1048,7 @@ impl AppState {
     /// takeover) writes the records that finish the step. The store is read as a build that
     /// reads those records will read it. A config with the store in memory, which is never
     /// enabled, gets a new file beside its tenants directory. `resolver` resolves the names of
-    /// the tenants' egress rule. `[admin_ui.scim]` is accepted, as in
-    /// `from_config_accepting_scim_for_tests`.
+    /// the tenants' egress rule.
     ///
     /// # Errors
     ///
@@ -1112,13 +1099,7 @@ impl AppState {
                 }
             }
         }
-        Self::start(
-            &config,
-            clock,
-            storage,
-            TenancyStart::Accepted(resolver),
-            true,
-        )
+        Self::start(&config, clock, storage, TenancyStart::Accepted(resolver))
     }
 
     /// Turn tenancy on for a state that does not serve yet (plan PR 9): the one place a state
@@ -1420,6 +1401,51 @@ impl AppState {
         }
     }
 
+    /// Say to the limit on signatures who signs through it with the keys in force: the
+    /// default tenant and each other one whose signing key an external signer holds. The
+    /// platform chain is not among them: it signs no token, and its checkpoints take from what
+    /// is kept for the audit log. A tenant with a key file takes no part. Logs when the limit
+    /// is too low for the enabled tenants whose keys are in Vault, those without keys now too,
+    /// and when it no longer is.
+    ///
+    /// Called after each change of the keys in force, by [`crate::tenancy::forget_unserved`]
+    /// and the default tenant's keys reload, which hold [`AppState::shares_lock`] (`_held`), so
+    /// that the keys read last are the ones applied last.
+    pub(crate) fn signers_changed(&self, _held: &std::sync::MutexGuard<'_, [bool; 4]>) {
+        let external = |keys: &IssuerKeys| keys.issuer.signer_backend().is_some();
+        let mut signing = std::collections::BTreeSet::new();
+        if external(&self.tenants.default_tenant().keys.snapshot()) {
+            signing.insert(crate::tenant::DEFAULT_TENANT.to_owned());
+        }
+        let mut wanted = signing.len();
+        for (name, entry) in self.tenants.keyring().iter() {
+            if entry.keys().is_ok_and(|k| external(&k)) {
+                signing.insert(name.clone());
+            }
+            // A tenant whose key is in Vault and could not be read, for want of a slot perhaps,
+            // is one the limit has to do for.
+            let in_vault = self.tenancy.as_ref().is_some_and(|t| {
+                attenuo_core::TenantId::parse(name)
+                    .is_ok_and(|id| t.key_source().vault_pin(&id).is_some())
+            });
+            wanted += usize::from(in_vault);
+        }
+        self.signature_limiter.set_signing(signing, wanted);
+        match self.signature_limiter.crowded_anew() {
+            Some(Some(crowded)) => tracing::warn!(
+                limit = crowded.rate,
+                for_tokens = crowded.for_tokens,
+                tenants = crowded.tenants,
+                "{crowded}"
+            ),
+            Some(None) => tracing::info!(
+                "[issuer.vault] max_signatures_per_second leaves every tenant that signs through \
+                 it a signature a second again"
+            ),
+            None => {}
+        }
+    }
+
     /// Put in force the shares of the tenants `others` serves (loaded and enabled), other than
     /// the default, from their caps (ADR-0039 section 8; plan PR 11): the in-flight share and
     /// the size of the rate tables ([`crate::limits::Limits::serve_shares`]), the share of
@@ -1559,7 +1585,7 @@ impl AppState {
     }
 
     /// `[admin_ui.scim]`: the provider's tokens and the settings for accounts. `None` without
-    /// the section, so always in this release: the start refuses it.
+    /// the section.
     pub fn console_scim(&self) -> Option<&crate::console_scim::ConsoleScim> {
         self.console_oidc.as_ref()?.scim()
     }
@@ -1717,14 +1743,18 @@ pub(crate) fn max_ttl(config: &Config) -> anyhow::Result<Duration> {
 /// Read the issuer key, or generate it (and write it if a path is configured), or connect to
 /// the external signer that holds it (`[issuer.vault]`, ADR-0035, or `[issuer.gcp_kms]`,
 /// ADR-0041) and check that it signs.
-fn load_issuer(config: &Config, metrics: &Arc<Metrics>) -> anyhow::Result<Issuer> {
+fn load_issuer(
+    config: &Config,
+    limiter: &Arc<Limiter>,
+    metrics: &Arc<Metrics>,
+) -> anyhow::Result<Issuer> {
     let ic = issuer_config(config)?;
     check_key_source(&config.issuer)?;
     let tenancy = config.tenancy.as_ref().is_some_and(|t| t.enabled);
     crate::external_signer::gcp_kms::check_tenancy(&config.issuer, tenancy)?;
     let external = crate::external_signer::ExternalKey::of(&config.issuer);
     let mut issuer = match (external, &config.issuer.private_key_pem_path) {
-        (Some(key), _) => key.issuer(ic, metrics)?,
+        (Some(key), _) => key.issuer(ic, crate::tenant::DEFAULT_TENANT, limiter, metrics)?,
         (None, Some(path)) if path.exists() => {
             let pem = std::fs::read_to_string(path)
                 .with_context(|| format!("reading issuer key {}", path.display()))?;
@@ -1777,7 +1807,8 @@ pub(crate) fn check_key_source(issuer: &crate::config::IssuerSection) -> anyhow:
 }
 
 /// The issuer whose key `[issuer.vault]` holds: connect, trust the key's other versions, and
-/// run the self-test, so a signer that cannot sign stops the server before it serves.
+/// run the self-test, so a signer that cannot sign stops the server before it serves. The
+/// signer signs for `tenant`, with a share of `limiter`.
 ///
 /// # Errors
 ///
@@ -1785,10 +1816,14 @@ pub(crate) fn check_key_source(issuer: &crate::config::IssuerSection) -> anyhow:
 pub(crate) fn external_issuer(
     ic: IssuerConfig,
     vault: &crate::config::VaultSignerSection,
+    tenant: &str,
+    limiter: &Arc<Limiter>,
     metrics: &Arc<Metrics>,
 ) -> anyhow::Result<Issuer> {
     let signer = crate::external_signer::vault::connect(
         vault,
+        tenant,
+        limiter,
         &|var| std::env::var_os(var),
         Some(Arc::clone(metrics)),
     )?;
@@ -1830,6 +1865,7 @@ pub(crate) fn issuer_of_signer<B: crate::external_signer::Backend>(
             named(signer.label(), signing)
         )
     })?;
+    signer.connected();
     tracing::info!(
         key = %signer.label(),
         version = signing,
@@ -1928,7 +1964,7 @@ impl TenancyAtStart {
     /// cannot be read, is too large, does not parse, holds no policy without
     /// `guard_allow_empty`, or sits under the tenants directory refuses the start), the
     /// tenants directory (each tenant checked with that guard; a tenant whose operator holds a
-    /// platform credential's token is refused), the default tenant's engine built again with
+    /// platform credential's token, or the identity provider's, is refused), the default tenant's engine built again with
     /// the tenancy bounds ([`PolicyBounds`]: `max_policy_bytes`, the guard, the reservation of
     /// the guard's ids and the id rule), and last, once nothing in the config is wrong, the
     /// key of each enabled tenant (made when missing). Blocking.
@@ -1941,10 +1977,14 @@ impl TenancyAtStart {
     pub(crate) fn prepare(
         config: &Config,
         tenancy: crate::tenancy::Tenancy,
+        limiter: &Arc<Limiter>,
         metrics: &Arc<Metrics>,
         default_keys: &IssuerKeys,
         now: OffsetDateTime,
     ) -> anyhow::Result<Self> {
+        // The tenants' keys are signed with over the default tenant's connection, so under its
+        // limit.
+        let tenancy = tenancy.with_signature_limiter(limiter);
         // Every `[[admin.operators]]` entry must have a scope with tenancy on (ADR-0039
         // section 4): an entry with neither `scope` nor `tenant` refuses the start, so nobody
         // keeps platform rights by accident. `[admin] token` becomes the platform's admin and
@@ -1952,16 +1992,19 @@ impl TenancyAtStart {
         let admin = crate::operators::AdminCredentials::with_tenancy(&config.admin)
             .context("[[admin.operators]] with tenancy on")?;
         let guard = crate::tenancy::guard::load_at_start(&tenancy, now)?;
-        let mut scan = tenancy
+        let scan = tenancy
             .scan(now, guard.guard.clone())
             .map_err(|e| anyhow::anyhow!(e))?;
         // A tenant's operator never has the token of a platform credential: such a tenant is
-        // refused, and is not served (ADR-0039 section 4).
-        crate::tenancy::refuse_platform_tokens(&mut scan, &admin);
+        // refused, and is not served (ADR-0039 section 4). Nor that of the identity provider
+        // (ADR-0045).
+        let scim = crate::console_scim::ConsoleScim::from_config(config)?;
+        let scan = crate::tenancy::compare_tokens(scan, &admin, scim.as_ref());
         let (tenants, changes) =
             crate::tenancy::merge(&crate::tenancy::Tenants::default(), scan, now);
         for r in &changes.refused {
             tracing::warn!(tenant = %r.name, reason = %r.reason, "tenant refused at start");
+            tenancy.policy_checks.forget(&r.name);
         }
         // The overrides must leave each tenant directory with a default share at least one
         // place of each pool, every directory counted at the platform's value whatever its
@@ -2101,6 +2144,7 @@ impl TenancyAtStart {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for name in verdict.refused.keys() {
             read.remove(name);
+            self.tenancy.policy_checks.forget(name);
         }
         Ok(())
     }
@@ -2625,75 +2669,212 @@ pub(crate) fn build_engine_for(
     tenant: &str,
     bounds: &PolicyBounds,
 ) -> anyhow::Result<(PolicyEngine, Option<String>)> {
-    let catalog = config.policy.load_catalog()?;
-    let mut builder = PolicyEngineBuilder::new()
-        .with_tenant(tenant)
-        .with_platform_ids_reserved(bounds.reserve_platform_ids)
-        .with_catalog(catalog)
-        .with_unknown_tools(config.policy.unknown_tools)
-        .with_legacy_bare_actions(config.policy.legacy_bare_actions)
-        .with_annotation_import(config.policy.import_annotations)
-        .with_track_usage(config.policy.track_usage);
-    if let Some(path) = &config.policy.schema_path {
-        let base = crate::tenancy::files::read_to_string(path)
-            .with_context(|| format!("[policy] schema_path: reading {}", path.display()))?;
-        builder = builder.with_schema_str(&base);
-        tracing::info!(path = %path.display(), "custom base schema");
+    PolicyInputs::read(config, tenant, bounds)?.build()
+}
+
+/// Everything the build of a policy engine reads. [`PolicyInputs::build`] has nothing else to
+/// build from, and [`PolicyInputs::key`] names every field, so an input added here and left out
+/// of the key does not compile.
+#[derive(Debug)]
+pub(crate) struct PolicyInputs {
+    /// The tenant's name (`context.attenuo_tenant`).
+    tenant: String,
+    /// The `[policy]` section: the inline catalog, the user attributes and every switch.
+    section: crate::config::PolicySection,
+    /// The effective catalog, made from the section and `catalog_text`.
+    catalog: attenuo_policy::ToolCatalog,
+    /// The text of `catalog_path`.
+    pub(crate) catalog_text: Option<String>,
+    /// The text of `schema_path`; `None`: [`attenuo_policy::DEFAULT_SCHEMA`].
+    pub(crate) schema_text: Option<String>,
+    /// The text of `policies_path`.
+    pub(crate) policies_text: Option<String>,
+    /// The size bound, the platform guard and the reservation of its ids.
+    bounds: PolicyBounds,
+}
+
+impl PolicyInputs {
+    /// Read the files `config`'s `[policy]` names, each once. Blocking.
+    ///
+    /// # Errors
+    ///
+    /// When a file cannot be read, the catalog file does not parse, or the policy file is
+    /// larger than `bounds` allows.
+    pub(crate) fn read(
+        config: &Config,
+        tenant: &str,
+        bounds: &PolicyBounds,
+    ) -> anyhow::Result<Self> {
+        let section = &config.policy;
+        let (catalog, catalog_text) = section.read_catalog()?;
+        let schema_text = match &section.schema_path {
+            Some(path) => Some(
+                crate::tenancy::files::read_to_string(path)
+                    .with_context(|| format!("[policy] schema_path: reading {}", path.display()))?,
+            ),
+            None => None,
+        };
+        let policies_text = match &section.policies_path {
+            Some(path) => {
+                let text = crate::tenancy::files::read_to_string(path)
+                    .with_context(|| format!("loading policies: reading {}", path.display()))?;
+                // The bound before the text is parsed.
+                bounds.check_size("[policy] policies_path", text.len() as u64)?;
+                Some(text)
+            }
+            None => None,
+        };
+        Ok(Self {
+            tenant: tenant.to_owned(),
+            section: section.clone(),
+            catalog,
+            catalog_text,
+            schema_text,
+            policies_text,
+            bounds: bounds.clone(),
+        })
     }
-    if config.policy.legacy_bare_actions {
-        tracing::warn!(
-            "[policy] legacy_bare_actions = true is deprecated: policies name actions as \
-             Action::\"<tool>\", which matches that tool on every server (SR-13). Rewrite them as \
-             Action::\"<server>/<tool>\" (`attenuo policy lint` lists them) and remove the switch"
-        );
+
+    /// The tenant the engine is for.
+    pub(crate) fn tenant(&self) -> &str {
+        &self.tenant
     }
-    let user_attrs = attenuo_policy::parse_user_attributes(&config.policy.user_attributes)
-        .map_err(|e| anyhow::anyhow!("[policy] {e}"))?;
-    for (name, ty) in user_attrs {
-        builder = builder.with_user_attr(name, ty);
-    }
-    match config.policy.unknown_tools {
-        attenuo_policy::UnknownTools::Deny => {}
-        attenuo_policy::UnknownTools::Sensitive => tracing::info!(
-            "[policy] unknown_tools = \"sensitive\": tools missing from the catalog are \
-             evaluated as sensitive"
-        ),
-        attenuo_policy::UnknownTools::Allow => tracing::warn!(
-            "[policy] unknown_tools = \"allow\": tools missing from the catalog are evaluated \
-             as neither readonly nor sensitive, so forbids keyed on resource.sensitive do not \
-             apply to them"
-        ),
-    }
-    let (mut builder, digest) = match &config.policy.policies_path {
-        Some(path) => {
-            let text = crate::tenancy::files::read_to_string(path)
-                .with_context(|| format!("loading policies: reading {}", path.display()))?;
-            // The bound before the text is parsed.
-            bounds.check_size("[policy] policies_path", text.len() as u64)?;
-            let digest = hex::encode(sha2::Sha256::digest(text.as_bytes()));
-            (builder.with_policies_str(&text), Some(digest))
+
+    /// The SHA-256 of every input, each with its length: two builds with the same key are the
+    /// same build. Of each file it takes the text that was read, never a size or a time.
+    /// `None` when the section cannot be written as JSON (a path that is not UTF-8): such a
+    /// build is like no other.
+    pub(crate) fn key(&self) -> Option<[u8; 32]> {
+        // Every field by name, with no `..`: see the type.
+        let Self {
+            tenant,
+            section,
+            // Made from `section` and `catalog_text`.
+            catalog: _,
+            catalog_text,
+            schema_text,
+            policies_text,
+            bounds,
+        } = self;
+        let PolicyBounds {
+            max_bytes,
+            guard,
+            reserve_platform_ids,
+        } = bounds;
+        let section = serde_json::to_vec(section).ok()?;
+        let max_bytes = max_bytes.map(u64::to_be_bytes);
+        let mut h = sha2::Sha256::new();
+        for part in [
+            Some(tenant.as_bytes()),
+            Some(section.as_slice()),
+            catalog_text.as_deref().map(str::as_bytes),
+            schema_text.as_deref().map(str::as_bytes),
+            Some(attenuo_policy::DEFAULT_SCHEMA.as_bytes()),
+            policies_text.as_deref().map(str::as_bytes),
+            max_bytes.as_ref().map(<[u8; 8]>::as_slice),
+            guard.as_deref().map(|g| g.text().as_bytes()),
+            Some(&[u8::from(*reserve_platform_ids)]),
+        ] {
+            match part {
+                None => h.update([0]),
+                Some(bytes) => {
+                    h.update([1]);
+                    h.update((bytes.len() as u64).to_be_bytes());
+                    h.update(bytes);
+                }
+            }
         }
-        None => {
+        Some(h.finalize().into())
+    }
+
+    /// Build the engine, with the SHA-256 of the policy text.
+    ///
+    /// # Errors
+    ///
+    /// When a user attribute's type is unknown, or the catalog, the schema, the policies or
+    /// the guard do not build.
+    pub(crate) fn build(self) -> anyhow::Result<(PolicyEngine, Option<String>)> {
+        let Self {
+            tenant,
+            section,
+            catalog,
+            catalog_text: _,
+            schema_text,
+            policies_text,
+            bounds,
+        } = self;
+        let mut builder = PolicyEngineBuilder::new()
+            .with_tenant(&tenant)
+            .with_platform_ids_reserved(bounds.reserve_platform_ids)
+            .with_catalog(catalog)
+            .with_unknown_tools(section.unknown_tools)
+            .with_legacy_bare_actions(section.legacy_bare_actions)
+            .with_annotation_import(section.import_annotations)
+            .with_track_usage(section.track_usage);
+        if let Some(base) = &schema_text {
+            builder = builder.with_schema_str(base);
+            if let Some(path) = &section.schema_path {
+                tracing::info!(tenant, path = %path.display(), "custom base schema");
+            }
+        }
+        if section.legacy_bare_actions {
             tracing::warn!(
-                "policy.policies_path is not set; no policies are loaded and every call is denied"
+                tenant,
+                "[policy] legacy_bare_actions = true is deprecated: policies name actions as \
+                 Action::\"<tool>\", which matches that tool on every server (SR-13). Rewrite \
+                 them as Action::\"<server>/<tool>\" (`attenuo policy lint` lists them) and \
+                 remove the switch"
             );
-            (builder, None)
         }
-    };
-    if let Some(guard) = &bounds.guard {
-        builder = builder.with_platform_guard(Arc::clone(guard));
+        let user_attrs = attenuo_policy::parse_user_attributes(&section.user_attributes)
+            .map_err(|e| anyhow::anyhow!("[policy] {e}"))?;
+        for (name, ty) in user_attrs {
+            builder = builder.with_user_attr(name, ty);
+        }
+        match section.unknown_tools {
+            attenuo_policy::UnknownTools::Deny => {}
+            attenuo_policy::UnknownTools::Sensitive => tracing::info!(
+                tenant,
+                "[policy] unknown_tools = \"sensitive\": tools missing from the catalog are \
+                 evaluated as sensitive"
+            ),
+            attenuo_policy::UnknownTools::Allow => tracing::warn!(
+                tenant,
+                "[policy] unknown_tools = \"allow\": tools missing from the catalog are \
+                 evaluated as neither readonly nor sensitive, so forbids keyed on \
+                 resource.sensitive do not apply to them"
+            ),
+        }
+        let digest = match &policies_text {
+            Some(text) => {
+                builder = builder.with_policies_str(text);
+                Some(hex::encode(sha2::Sha256::digest(text.as_bytes())))
+            }
+            None => {
+                tracing::warn!(
+                    tenant,
+                    "policy.policies_path is not set; no policies are loaded and every call is \
+                     denied"
+                );
+                None
+            }
+        };
+        if let Some(guard) = &bounds.guard {
+            builder = builder.with_platform_guard(Arc::clone(guard));
+        }
+        let engine = builder.build().context("loading policies")?;
+        for w in engine.validation_warnings() {
+            tracing::warn!(tenant, warning = %w, "policy validation warning");
+        }
+        tracing::info!(
+            tenant,
+            policies = ?engine.policy_ids(),
+            sha256 = ?digest,
+            run_usage = ?engine.usage_tracking_reasons(),
+            "policies loaded"
+        );
+        Ok((engine, digest))
     }
-    let engine = builder.build().context("loading policies")?;
-    for w in engine.validation_warnings() {
-        tracing::warn!(warning = %w, "policy validation warning");
-    }
-    tracing::info!(
-        policies = ?engine.policy_ids(),
-        sha256 = ?digest,
-        run_usage = ?engine.usage_tracking_reasons(),
-        "policies loaded"
-    );
-    Ok((engine, digest))
 }
 
 /// A file sink on the same filesystem as the SQLite log does not get the checkpoints off the
