@@ -1,6 +1,6 @@
 # Per-user upstream credentials: plan
 
-- Status: proposed, with [ADR-0046](../decisions/0046-per-user-upstream-credentials.md). PR 0, PR 1, PR 2a, PR 2b and PR 4 are done: step 1 works on a server without tenants, as experimental ([guide](../guides/per-user-credentials.md)). A tenant's file with these settings is still refused.
+- Status: proposed, with [ADR-0046](../decisions/0046-per-user-upstream-credentials.md). PR 0 to PR 4 are done: step 1 is built, as experimental ([guide](../guides/per-user-credentials.md)). A tenant's file can have it too, but tenancy itself cannot be turned on yet.
 - Date: 2026-12-22. Base: `main` at c3649a6, schema 21.
 - Shape: the proxy asks a credential source for each request instead of reading one secret per upstream. The first source exchanges a statement signed by attenuo at the company's broker and stores nothing. The second uses a refresh token that the user gave by signing in once, stored sealed.
 - Builds on: [ADR-0030](../decisions/0030-upstream-credentials.md) (upstream credentials), [ADR-0037](../decisions/0037-postgres-and-high-availability.md) section 11 (the lease check before a send), [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) (tenants, egress, the OIDC code), [ADR-0040](../decisions/0040-customer-held-encryption-keys.md) (sealed values, step 2 only).
@@ -350,6 +350,8 @@ Step 1 waits for nothing but the ADR. It already follows the recommended answer 
   | Cut a value that is no URL with a host at `;` or `?` | `the_normal_form_of_a_url_is_the_same_for_every_spelling` |
   | Take an empty query of a `resource` for none, or count its first parameter only | `two_resources_may_differ_in_the_query_alone` |
 
+  The refusal of a tenant's broker is gone since PR 3, and `a_tenants_token_broker_is_checked_and_then_refused` is now `a_tenants_token_broker_loads_when_it_passes_every_check`.
+
 ### PR 2b. The exchange and the memory. Security-marked.
 
 - **Scope.** Both grants, the answer rules, the two lists, the limits, the errors, the counter and the new record value of ADR sections 3 to 7. The settings are accepted, as experimental. The source finds the broker of a `CredentialKey` by the key's upstream (`key.user().upstream()` and `url()`) and by nothing else, and refuses a key whose upstream or URL it has no broker for: `UserKeys::statement` checks the provider only, and two brokers may have one provider. When the external signer answers `MessageTooLarge`, the call fails with `upstream_credential_unavailable` (`502`), because an operator has to act and asking again does not help, and one error log a minute names the upstream. It is not `signer_unavailable` with a `Retry-After`, and not the `400` that a token request gets. A guide with the setup for Keycloak and for an RFC 8693 broker, the checks the operator should turn on at the broker, that the broker reads attenuo's keys from the JWKS address and not from a copy, the clock, what to do about runs from before (ADR section 2), and the limits: Okta, Entra ID, GitHub and Slack do not work with this step. The threat model gets the new asset (user tokens in memory) and the new power of the issuer key.
@@ -382,7 +384,7 @@ Step 1 waits for nothing but the ADR. It already follows the recommended answer 
   The broker of a key is found by the name and the URL of the key's upstream, both, and a key without such a broker gets no token. SR-792 left that to this step. The test is `a_key_gets_the_broker_of_the_upstream_with_its_name_and_its_url`.
 
   What differs from the plan, or was left open by it or the ADR. Where it was open, the stricter reading is built:
-  - One source and one memory serve all upstreams of the server. The proxy gets the source for an upstream only when the source has a broker for its name and URL. An upstream of this kind without one is not mounted.
+  - One source and one memory serve all upstreams of the server. (Since PR 3: of each tenant.) The proxy gets the source for an upstream only when the source has a broker for its name and URL. An upstream of this kind without one is not mounted.
   - A statement is signed on the blocking pool, with the key in force at that moment. With `[issuer.vault]` it counts as a token for `max_signatures_per_second` and is refused at once when there is no slot. The signature and the request touch no store, so they need no scope of the cluster. A standby answers `/mcp/{server}` with `not_leader`, so it signs no statement and asks no broker.
   - The request to the broker belongs to no request of an agent. So its log lines are in no request's span.
   - A statement that cannot be made has an outcome of its own (`no_statement`). It says nothing about the broker, so it starts no pause and does not count as an answer. The key rests 10 seconds, as after any failure.
@@ -398,7 +400,7 @@ Step 1 waits for nothing but the ADR. It already follows the recommended answer 
   - When nothing was asked for as `scope` and the answer names one, a warning says so.
   - `invalid_grant` and `access_denied` mean that the user is refused with any `4xx` but `429`.
   - No connection to a broker is kept open between two requests.
-  - A server with `[tenancy]` on refuses these settings in its own file too. No release accepts `[tenancy]` yet, so only a test can see it.
+  - A server with `[tenancy]` on refused these settings in its own file too, until PR 3.
   - A reload of keys counts from the next statement. A change of a broker, a secret or an upstream needs a restart, as for the other keys of `[[upstreams]]`. A shutdown and `/readyz` do nothing new: a fetch holds no store, and a broker that is down does not make the server unready.
 
   Mutations, each applied by hand, seen to fail and taken back. The number is that of section 2. The parts were tested with 62 mutations of the request and 82 of the memory, grouped here, and the joining code with 41. The rules of closed connections, of time-outs of two users, of the characters of a token and of the search were tested with 37 more. None is left without a failing test. The tests of the first two groups are unit tests of `broker.rs` and `memory.rs`.
@@ -484,7 +486,6 @@ Step 1 waits for nothing but the ADR. It already follows the recommended answer 
   | 2: mount an upstream without its source, or with a shared credential beside it | `an_entry_of_kind_user_exchange_is_mounted_with_its_source_only` |
   | Set a source for an upstream with a shared credential | `a_source_with_a_shared_credential_or_for_no_upstream_is_an_error` |
   | No warning at start; `max_cache_seconds` of 10 | `a_good_configuration_starts_and_is_called_experimental`, `the_names_and_values_of_a_broker_are_checked` |
-  | Accept the settings with `[tenancy]` on; in a tenant's file | `a_user_credential_of_the_platform_is_refused_with_tenancy_on`, `a_brokers_provider_is_compared_within_one_tenant` |
 
   Mutation 3 (ask the broker before the decision) is in the table of PR 1, with the code it changes. `the_broker_is_not_asked_for_what_is_not_forwarded` tests the same through a whole server.
 
@@ -494,6 +495,98 @@ Step 1 waits for nothing but the ADR. It already follows the recommended answer 
 - **Tests.** Two tenants with the same provider, users, agents, upstream name and broker name: no token crosses. A broker on a private address is refused. A name that changes to a private address after start is refused. One tenant's slow broker does not hold up another tenant. After a reload with a new secret, a token from before is not sent and is still found in an answer.
 - **Mutations.** Standard 1 for the tenant. Sign with the platform's key. Skip the egress rule at connection time.
 - **Must not break.** A server without tenants.
+
+- **As built (2026-12-23).** `tenancy/user_tokens.rs` keeps the tokens of each tenant beside the tenants in force, `user_exchange/settings.rs` says what a token was got with, and `user_exchange/memory.rs` compares it. `tenancy/runtime.rs` makes the source of a tenant with each build of its state, inside the tenant's egress rule and from the bytes of its files that were checked.
+
+  What differs from the plan, or was left open by it or the ADR:
+  - **The memory outlives the tenant's state.** A state is built again for a policy or a guard too. With the memory inside it, each such reload would send every user to the broker at once, and an answer would no longer be searched for older tokens.
+  - **The settings are compared whole** and not by a number or a digest of the file: the upstream's URL and credential entry, the broker's entry, the digests of the secret and the CA file, and the claim that names the user. A change elsewhere in the file ends no token. They are read when the tenant loads and kept with its spec, so nothing reads the disk later to compare them.
+  - **The change counts at the reload** and not when the next state is built. The memory gives each version of an upstream and of a broker a number of its own. A request of the old state, and a fetch that began before the change, have an old number or old settings and get no token to send. Settings that come back get a new number, so an old fetch does not count for them either.
+  - **A call that waited through the change gets `503`** and not the token it waited for, which was got with the old settings. The outcome is `settings_changed` when the broker was not asked, and that of the broker's answer when it was. `settings_changed` exists for tenants only, so the series of a server without tenants are as before.
+  - **An old fetch still brings its token.** It is only searched for. A failure from before the change makes nothing rest and pauses nothing.
+  - **The settings are looked at again right before a request is sent.** A fetch can wait for a place at the broker, then for a place to sign, and then for the signer. So it is made in two steps, the statement and the request, and the number and the pause are looked at between them. The time of the token and the count of answers start there too. The look is right before the connection is begun, so a request whose connection has begun still goes out, for up to 5 seconds. Each request makes a connection of its own.
+  - **The search goes by the upstream's name and not by its URL.** So a changed URL does not end it. Which changes do is in [ADR-0046 section 6](../decisions/0046-per-user-upstream-credentials.md#6-the-echo-check-with-many-secrets). The guide says to end the old tokens at the broker then.
+  - **An open session keeps its token for attenuo's own requests.** The proxy answers a request of the upstream with the newest token in memory, or else with that of the session. After a reload there is none in memory, so the second one goes out, to the URL that has it already.
+  - **The memory of a tenant that is disabled or removed is closed for good.** The tenant gets a new one when it is served again. So a fetch, a request or a build from before can put nothing into the new one. A state with a closed memory is not served, but built again.
+  - **No request waits for the tokens of another tenant.** Whether a memory is closed is read without a lock. One that is closed is dropped after every shared lock was let go. A reload that changes a broker moves the tenant's tokens under the lock of all tenants, for which only a build and another reload wait. The tenants that were followed last are not followed again, so a thousand builds after a guard reload do not go over a thousand tenants each.
+  - **A changed broker starts with free places.** Requests that the old one has got keep theirs until they end, for at most 10 seconds. A fetch that still waits to be signed keeps its place for up to 5 seconds and the time of the signer, and then sends nothing. So for that time up to 128 requests can be at the endpoint: 64 with the old settings and 64 with the new ones.
+  - **Moving many tokens at once can reach the limits of the search list.** They are those of the ADR, with their warning.
+  - A build fails when a broker's client is not bound to the tenant's egress rule, as for the key sources.
+  - `[issuer.vault] max_signatures_per_second` is refused with `[tenancy.vault]`, and `[issuer.gcp_kms]` with tenancy, so tenants share no budget for signatures yet. A statement is signed through the tenant's own keys and counts as a token there, so a budget for each tenant will hold for it too.
+  - **Three limits more.** A file has at most 32 brokers and at most 128 upstreams of this kind, and at most 16 statements are signed at once for one tenant. Each upstream has 12 series in `/metrics`. The places at a broker are for each broker, so without these a tenant with many brokers and a slow external signer could hold the threads that all tenants share.
+  - Tests with two tenants and the default one are in `tenancy/user_exchange_tests.rs`, inside the crate, because only a test can turn tenancy on.
+
+  Mutations, each applied by hand, seen to fail and taken back:
+
+  | Mutation | Failing tests |
+  |---|---|
+  | 1: one memory for all tenants | `each_tenant_sends_and_searches_for_its_own_tokens`, `calls_of_the_same_users_at_once_do_not_mix_the_tenants_up`, `one_tenants_broker_holds_up_no_other_tenant` |
+  | Sign with the platform's key | `each_tenant_sends_and_searches_for_its_own_tokens`, `calls_of_the_same_users_at_once_do_not_mix_the_tenants_up` |
+  | **The egress rule** | |
+  | No check of `token_url` when the tenant loads | `a_broker_at_an_address_that_is_not_allowed_does_not_load` |
+  | Leave the brokers out of the check that a build is bound to the rule | `a_build_with_a_broker_not_bound_to_the_tenant_is_refused` |
+  | A client without the rule at the connection | `a_broker_whose_name_turns_to_another_address_is_sent_nothing` |
+  | No check of the URL before a request | `a_request_goes_only_where_a_key_fetch_would` |
+  | A tenant's client follows redirects | `any_other_status_is_no_token_and_a_redirect_is_not_followed` |
+  | A tenant's client takes the proxy that the environment names | `a_loopback_broker_is_never_behind_a_proxy` |
+  | A tenant's client does not trust the CA of the entry | `the_ca_of_the_entry_is_trusted_and_no_other_certificate_is` |
+  | **What a token was got with** | |
+  | Leave out the secret; the URL; the credential entry; the broker's entry; the broker as a whole; compare the name of a file and not its bytes | `a_reload_ends_the_tokens_of_what_changed_and_of_nothing_else`, or `every_part_of_the_settings_counts` |
+  | Leave out the CA file; the claim that names the user | `every_part_of_the_settings_counts` |
+  | Do not pass the digest of the CA file on from the tenant's files | `other_bytes_in_a_ca_file_end_the_tokens` |
+  | Find the digest of a file by its name and not by its whole path | `files_of_one_name_in_two_directories_are_told_apart` |
+  | **A change** | |
+  | The reload does not reach the memory; go on sending the old tokens; keep the rests | `a_reload_ends_the_tokens_of_what_changed_and_of_nothing_else` |
+  | Drop the old tokens from the list to search for; find that list by the URL too | `a_reload_ends_the_tokens_of_what_changed_and_of_nothing_else` |
+  | A new memory with each build | `a_reload_ends_the_tokens_of_what_changed_and_of_nothing_else`, `a_refused_reload_keeps_the_tokens` |
+  | A changed broker keeps its pause and places | `a_changed_broker_starts_anew_and_the_others_do_not` |
+  | A changed upstream makes its broker a new one | `a_changed_upstream_leaves_its_broker_as_it_is` |
+  | An old number adds to the tokens to send; its waiters get the token; it ends the fetch of the new state | `a_fetch_from_before_a_change_gives_no_token_to_send` |
+  | Join a fetch of the old state | `a_token_that_arrives_after_a_reload_is_only_searched_for`, `a_fetch_from_before_a_change_gives_no_token_to_send` |
+  | A source with the old settings goes on; gives out its newest token | `a_changed_broker_starts_anew_and_the_others_do_not` |
+  | Ask the broker after a wait for a place though the settings changed | `a_fetch_that_waited_through_a_change_is_not_made` |
+  | Do not look again after the signature; look only at the pause | `a_fetch_whose_statement_was_signed_too_late_is_not_sent`, `a_call_that_waited_for_a_place_to_sign_sends_nothing_after_a_change`, `a_call_that_waits_for_a_place_to_sign_through_a_reload_is_not_made` |
+  | Look again only at the settings | `a_fetch_whose_statement_was_signed_too_late_is_not_sent`, `a_call_that_waited_for_a_place_to_sign_sends_nothing_after_a_change` |
+  | Do not look before the signer is asked | `a_fetch_that_waited_for_its_place_too_long_asks_no_signer` |
+  | Count the time of a token, or the answers of the broker, from before the signature | `a_slow_signer_takes_nothing_from_a_tokens_time` |
+  | No end of the wait for a signature | `a_statement_that_never_comes_is_given_up` |
+  | 60 seconds for the statement and 60 for the request | `the_statement_and_the_request_share_the_limit` |
+  | Keep the running fetch of an upstream that goes | `an_upstream_that_comes_back_waits_for_no_fetch_from_before` and seven more |
+  | No limit for a token that arrives after the change | `a_fetch_from_before_a_change_gives_no_token_to_send` |
+  | Search whatever the user's key is | `a_reload_ends_the_tokens_of_what_changed_and_of_nothing_else` and four more |
+  | Search whatever the upstream's name is; whatever the user's issuer is | `a_reload_ends_the_tokens_of_what_changed_and_of_nothing_else` |
+  | Close the memory of a tenant that has no upstream of this kind left; keep its old settings in force | `an_upstream_that_is_gone_has_no_series` |
+  | Send attenuo's own answer in an open session without a token | `an_answer_in_an_open_session_has_the_token_of_the_session` |
+  | A call that waited does not look at the settings again; compares them and not their number | `a_change_right_after_the_fetch_counts_for_the_calls_that_waited` |
+  | The same token from the old and the new settings counts as old | `the_same_token_from_before_and_after_a_change_is_sent` |
+  | **A tenant that is not served** | |
+  | Do not close its memory; keep it; let a late token in; serve a disabled one | `a_disabled_tenant_leaves_nothing_behind` |
+  | Open a closed memory again | `what_is_closed_stays_empty` |
+  | Close a memory only when it is dropped | `the_tokens_of_a_tenant_end_before_they_are_dropped` |
+  | Do not drop what a closed memory kept | `a_disabled_tenant_leaves_nothing_behind`, `a_tenant_whose_tokens_are_changed_or_dropped_holds_up_no_other` |
+  | A build that is the first to see a tenant gone does not drop its tokens | `a_build_that_sees_another_tenant_go_drops_its_tokens` |
+  | Read the tenants in force before the lock | `a_look_that_was_overtaken_applies_no_older_tenants` |
+  | **One tenant and the others** | |
+  | A request takes the lock of the tokens of all tenants | `a_tenant_whose_tokens_are_changed_or_dropped_holds_up_no_other` (does not end) |
+  | Drop a closed memory under that lock; under the lock of the reloads | `a_tenant_whose_tokens_are_changed_or_dropped_holds_up_no_other` |
+  | Follow the same tenants again | `the_same_tenants_are_followed_once` |
+  | Serve a state whose memory is closed | `the_tenants_from_before_can_be_put_back` |
+  | Make a source for a tenant that is no longer served | `a_build_of_a_tenant_not_served_any_more_makes_no_source` |
+  | A build does not look at the tenants in force first | `a_build_right_after_the_tenants_changed_has_a_place_for_its_tokens` |
+  | **Counter and log** | |
+  | Count one tenant under another; no `tenant` label; start at 0 again at a reload | `users_tokens_of_the_tenants_are_counted_apart`, `each_tenant_sends_and_searches_for_its_own_tokens` |
+  | Keep the series of a tenant that is gone; of an upstream that is gone | `a_disabled_tenant_leaves_nothing_behind`, `an_upstream_that_is_gone_has_no_series` |
+  | No tenant in the lines about a request; a statement; the memory | `a_broker_whose_name_turns_to_another_address_is_sent_nothing`, `a_log_line_of_a_tenants_statement_names_the_tenant`, `the_log_lines_of_a_tenants_memory_name_the_tenant` |
+  | No tenant in the line about a broker that no upstream uses; about an experimental setting | `the_log_of_a_start_names_the_tenant` |
+  | **Loading** | |
+  | Check the names of the platform only; accept `[dev] allow_root_mint` with a tenant's user credential | `a_tenants_token_broker_loads_when_it_passes_every_check` |
+  | Do not give the source to the tenant's proxy | `each_tenant_sends_and_searches_for_its_own_tokens` |
+  | **Limits** | |
+  | No limit of the signatures at once; one limit for all tenants | `the_signatures_at_once_are_limited_for_each_tenant` |
+  | Places to sign for each build of a tenant's state | `a_call_that_waits_for_a_place_to_sign_through_a_reload_is_not_made` (does not end) |
+  | One more broker than 32 | `a_file_has_at_most_32_brokers` |
+  | No limit of the upstreams; count those of another kind too | `a_file_has_at_most_128_upstreams_with_a_users_token` |
+  | Hold the limit of the brokers, or of the upstreams, for the server's own file only | `a_tenants_file_has_at_most_32_brokers_and_128_upstreams` |
 
 ### PR 4. A run against a real Keycloak
 

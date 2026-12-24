@@ -802,25 +802,53 @@ async fn a_disabled_tenants_operators_reach_nothing() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
-/// A server with tenants does not start with the settings of a user credential (ADR-0046), the
-/// smallest of them included, and says which one.
+/// The server's own file may have the settings of a user credential (ADR-0046) with tenancy on,
+/// under the same checks as without tenants: they are the default tenant's.
 #[test]
-fn a_user_credential_of_the_platform_is_refused_with_tenancy_on() {
+fn a_user_credential_of_the_platform_is_accepted_with_tenancy_on() {
     let f = Fixture::new();
+    let secret = f._tmp.path().join("broker.secret");
+    std::fs::write(&secret, "s".repeat(20)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let mut config = f.config.clone();
     config.idps.push(
-        serde_json::from_value(json!({"issuer": "https://idp.test", "user_key_claim": "sub"}))
-            .unwrap(),
+        serde_json::from_value(json!({
+            "issuer": "https://idp.test", "user_key_claim": "oid", "attribute_claims": ["oid"],
+        }))
+        .unwrap(),
     );
+    config.token_brokers.push(
+        serde_json::from_value(json!({
+            "name": "corp", "token_url": "https://sso.test/token", "grant": "jwt_bearer",
+            "assertion_audience": "https://sso.test", "idp": "https://idp.test",
+            "client_id": "attenuo-proxy", "client_auth": "client_secret_basic",
+            "client_secret_path": secret,
+        }))
+        .unwrap(),
+    );
+    config.upstreams.push(
+        serde_json::from_value(json!({
+            "name": "jira", "url": "https://jira.test/mcp",
+            "credential": {"kind": "user_exchange", "broker": "corp", "scope": "read"},
+        }))
+        .unwrap(),
+    );
+    let state = AppState::from_config_with_tenancy_for_tests(&config).unwrap();
+    let source = state.tenants().default_tenant().user_exchange.clone();
+    assert!(source.is_some_and(|s| s.serves("jira", "https://jira.test/mcp")));
+    // Each check that the server without tenants makes.
+    config.token_brokers[0].idp = "https://other.test".into();
     let e = AppState::from_config_with_tenancy_for_tests(&config)
         .err()
         .expect("refused");
     assert!(
-        format!("{e:#}").contains("[[idps]] user_key_claim is not available yet with tenants"),
+        format!("{e:#}").contains("idp is not the issuer of an [[idps]] entry"),
         "{e:#}"
     );
-    config.idps[0].user_key_claim = None;
-    assert!(AppState::from_config_with_tenancy_for_tests(&config).is_ok());
 }
 
 /// With tenancy on, a `[[admin.operators]]` entry without a scope stops the start, and an
