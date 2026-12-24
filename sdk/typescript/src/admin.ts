@@ -475,7 +475,11 @@ export interface StoredCheckpoint {
   [key: string]: unknown;
 }
 
-/** One audit entry with its context (`GET /admin/audit/entries/{seq}` or `/records/{id}`). */
+/**
+ * One audit entry with its context (`GET /admin/audit/entries/{seq}` or `/records/{id}`). For an
+ * entry that is stored sealed, `entry.raw.content` says what `entry.record` is: `"opened"`, or why
+ * it is only the clear header, with tags in place of names and most members missing.
+ */
 export interface AuditEntryDetail {
   entry: AuditEntry;
   /** One per lease in the record, root first. */
@@ -484,7 +488,8 @@ export interface AuditEntryDetail {
   coveredByCheckpoint: StoredCheckpoint | undefined;
   /**
    * The seq of the first policy reload after the entry. When set, the policy in force now may
-   * not be the one that decided.
+   * not be the one that decided. Also undefined when the server left it out because it could not
+   * look for a reload in a sealed log.
    */
   policyReloadedAfter: number | undefined;
 }

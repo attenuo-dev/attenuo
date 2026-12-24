@@ -177,7 +177,7 @@ In an encrypted log a record is stored as an envelope: a header in the clear (th
 {"entry_hash":"...","opened":{...},"prev_hash":"...","record":{"at":"...","ct":"...","decision":"allow",...},"seq":42,"stream":{"content":"both","format":"attenuo-audit-stream-v1","prev_seq":41,"sink":"pipeline"},"type":"entry"}
 ```
 
-**A copy in the clear stays.** With `opened` or `both` the receiver holds readable records. When you withdraw or destroy the key, attenuo can no longer read its log, and the receiver still can read its copy. Such a copy also tells which user, agent, server or tool a tag in the sealed log stands for. If destroying the key must make the records unreadable everywhere, use `content = "sealed"`. The server logs a warning at start for each sink that sends opened records of an encrypted log.
+**A copy in the clear stays.** (An [opened copy](../concepts/audit-log.md#an-opened-copy) made with `attenuo audit export --open` is another one.) With `opened` or `both` the receiver holds readable records. When you withdraw or destroy the key, attenuo can no longer read its log, and the receiver still can read its copy. Such a copy also tells which user, agent, server or tool a tag in the sealed log stands for. If destroying the key must make the records unreadable everywhere, use `content = "sealed"`. The server logs a warning at start for each sink that sends opened records of an encrypted log.
 
 **When a key cannot be had.** The sink opens records on its own thread, so a slow key service delays this sink and no decision.
 

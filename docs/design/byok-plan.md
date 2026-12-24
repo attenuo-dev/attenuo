@@ -620,6 +620,55 @@ PR 1 to PR 7 give encryption at rest with a local key file for a single-tenant d
   | a log line for each unopened record | `a_run_of_unopened_records_is_logged_once` |
   | a stopped sink goes on asking for keys | `a_slow_key_service_holds_up_its_own_sink_only` |
 
+  **The opened copy and the admin reads.** `attenuo audit export --open` and `GET /admin/audit/export?open=true` (each chain), the views of one entry, refunds, the lease tree and the automatic prune read sealed records through `AuditLog::open_entry`. The parts: `crates/attenuo-audit/src/opened_export.rs` (the format and its refusal), `crates/attenuo-server/src/opened.rs` (`Opener`, for one answer), `routes/opened_export.rs`, `routes/shown_entry.rs`, `routes/admin.rs`, `auto_prune.rs`, and in the CLI `opened_copy.rs` and `render.rs`. The list `GET /admin/audit` is still to be built on `shown_entries`. Choices, and where the build differs from the plan:
+
+  1. **A format of its own.** The scope says that `--open` writes records opened. In a v4 file the hashes would not match the records, and the file would look like an export that was tampered with. `attenuo-audit-opened-v1` is refused by name at the header, by every reader of evidence: `parse_export`, `verify_export` and its variants, `chain_of_export`, `link_exports`, `audit verify --file`, both imports and both SDKs, with a text that says what the file is.
+  2. **The file says when it is whole.** The status line of the answer is sent before the first key is asked for, so a failure can only be in the body. The last line counts the entries, the opened ones and the others. A key that cannot be had, a store fault or a prune of entries still to come ends the stream with an error and without that line, and the CLI then leaves no file. A withdrawn key or a record that does not open never gets better by waiting, so that entry keeps its envelope, is counted, and makes the CLI exit 1.
+  3. **Nothing is held around a key.** A page is read and its connection given back, then its records are opened, one second or 256 KiB at a time on the blocking pool. A client that goes away stops it at the next record. Each read of this part is tested on Postgres with a pool of one connection: after a record was opened, the test asks for the connection.
+  4. **A log without its keys** answers 400 for `open=true`, and `key_unavailable` in a view. `open_entry` calls that `Refused`, which would say that the entry is a forgery. A kind of fault that this code does not know counts as unavailable too.
+  5. **After the first key that cannot be had, no other is asked for** in the same answer, so an answer waits for the key service once.
+  6. **One function says how a sealed entry looks** (`shown_entries`): `content` says what `record` is, and an entry that was not opened has its clear header without the ciphertext and the nonce. An entry in the clear has no new member. The header lacks members that a record always has, so a client that reads a record strictly fails and does not show tags as names.
+  7. **`policy_reloaded_after` is left out**, not null, when the search needs a key that cannot be used, or when the log has sealed records and no keys: null says that no reload was recorded.
+  8. **A refund** ends its change unit before it reads the audit log, and begins another one for the allow that a denial names. Only a decision is opened: other kinds charge nothing, and the kind is in the clear. Without the key the answer is 503 `encryption_key_unavailable`; a withdrawn key and a record that does not open give 500, as in the other sealed reads until PR 7 adds 410.
+  9. **The lease tree** opens the records that issued its leases after its other sealed parts. The time and the seq are in the clear. An agent whose record cannot be opened is null with `keys_unavailable`, never the tag. A record that is not what its key sealed fails the answer, as a value of the tree does.
+  10. **The automatic prune** asks which entry is the newest that is not a prune record. A record of another kind than `admin` is none, by its header. An admin record is opened. One that cannot be, and an admin denial that was recorded without the key and so has no tool, is passed over like a prune record, and the result is no later than its time: both answers to the question then allow at least as much as the run takes. Key records are passed over too, since a prune writes them again at its own time, and they do not count toward the 64 entries that are looked at. No fault of a key fails this step. The prune itself still needs keys: it signs and seals, and it opens the entries that no checkpoint covered yet.
+  11. **What needs no opening.** The lease page's list of renewals and `lease_states` use lease ids, which are in the clear. `readyz`, the export's head, the rollback checks and the retention plan use seqs, hashes, times and whether a row is there.
+
+  Without encryption nothing changes: `AuditEntry::envelope` is empty for every entry of such a log, each function returns what it returned before without asking anything, and the tests of the clear export, views, refunds, lease trees and prunes are unchanged. `open=false` gives the bytes of the export without it.
+
+  Tests: `opened_reads_tests.rs` (SQLite: the default chain, a tenant's and the platform's), `tests/cluster_postgres/opened_reads.rs` (Postgres, one connection), `audit_auto_prune.rs`, `tests/audit_opened.rs` and `audit_verify_sealed.rs` of the CLI, `tests/sealed_logs.rs`, `tests/postgres/import.rs` and `tenant_import.rs`, the shared `testdata/sealed-logs/opened.jsonl` with its verdicts in both SDKs, and two tests of `scripts/console-smoke.sh` on stubbed answers.
+
+  Mutations made by hand, each reverted:
+
+  | Mutation | Failed |
+  | --- | --- |
+  | the refusal of an opened copy left out, one place at a time: both forms in `parse_export`, `verify_export_file`, `verify_export_in`, `chain_of_export`, `link_exports`, the two imports, and both forms in each SDK (eleven mutations) | the shared verdicts, `sealed_logs.rs`, the two import tests, the tests of each SDK |
+  | a chain without keys answers `open=true` | `open_needs_a_chain_with_keys_and_a_boolean` |
+  | an unavailable key ends the copy as if whole; the error swallowed | `an_opened_export_that_cannot_be_finished_ends_with_an_error` |
+  | the last line left out | the same, `an_opened_export_opens_the_records_of_its_own_chain` |
+  | each chain opened with the default chain's keys | `an_opened_export_opens_the_records_of_its_own_chain` |
+  | keys asked for after the client went away | `an_opened_export_stops_when_its_client_goes_away` |
+  | the CLI: the file not private, or keeps the mode of the file before (three mutations); the header, the last line or the count not checked; exit 0 with unopened entries; no warning; `--format json` allowed | the tests of `audit_opened.rs` |
+  | the clear header called `opened`; the header record of the entry shown in its place (two mutations) | `an_entry_that_is_not_opened_shows_its_header` |
+  | `content` on an entry in the clear | `an_entry_is_shown_opened` and two more |
+  | the ciphertext left in a header | `an_entry_that_is_not_opened_shows_its_header` |
+  | a store fault taken for a missing key | `a_store_fault_is_the_answer_of_a_view` |
+  | a key asked for again after one that cannot be had | `a_page_asks_for_no_key_after_one_that_cannot_be_had` |
+  | `policy_reloaded_after` null without the key, asked for again, or searched without keys (three mutations) | `an_entry_that_is_not_opened_shows_its_header`, `an_entry_of_a_log_without_its_keys_is_not_opened` |
+  | a connection held while a key is asked for: in the view, a refund, the lease tree and the export (four mutations) | the test of each in `cluster_postgres/opened_reads.rs` |
+  | a refund reads the header, or takes a key's fault for a decision that charged nothing | `a_refund_reads_the_opened_record_of_the_decision`, `a_refund_by_the_id_of_a_sealed_follow_up_refunds_the_allow` |
+  | a refund opens every kind of record | `a_refund_reads_the_opened_record_of_the_decision` |
+  | the tree shows the tag of an agent, or asks again after a fault | `a_lease_tree_names_the_agents_of_sealed_issuance_records` |
+  | the prune compares the header of a sealed record; an admin record that does not open is a newer entry | `a_sealed_prune_record_makes_nothing_more_old_enough_opened_or_not` |
+  | such a record is a prune record, and its time is dropped | `the_time_of_a_record_that_does_not_open_still_counts` |
+  | a key's fault fails the run | `the_automatic_prune_goes_on_without_the_key` and two more |
+  | a key record is the newest entry | `a_sealed_prune_record_makes_nothing_more_old_enough_opened_or_not` |
+  | a denial without its tool is the newest entry | `a_denial_without_its_tool_makes_nothing_more_old_enough` |
+  | the CLI prints a tag, or says that there was no reload, no window or no agent (five mutations) | the tests of `render.rs` |
+  | the console shows a tag, or calls a missing value not recorded (two mutations) | the two console tests |
+
+  One mutation changed no answer: a refund that keeps its first change unit while it reads the log. On Postgres a refund that is refused rolls back and gives its connection back at once. The unit is ended all the same, so this does not rest on that.
+
 ### PR 9. The Vault Transit backend. Security review.
 
 - **Scope.** The Vault client moves into `attenuo-kms` unchanged. A pause between tries while the service is down, so an outage does not turn every use of a key into a call (pass 22, SR-149), and one call per key at a refresh however many requests find it due (single flight, SR-157). `VaultWrapper` with `encrypt`, `decrypt`, `rewrap` on an `aes256-gcm96` key; after a `403`, `auth/token/lookup-self` decides credential-class or key-class; `400` for a missing or deleted key is key-class; connect errors, `429`, `5xx` service-class. Start checks key type and not exportable. The fake Vault gets the routes, `lookup-self`, disable, delete, rotate, and token expiry. `scripts/live-vault-smoke.sh` gains the wrap steps; the ADR's facts from memory are checked against the Vault documentation.

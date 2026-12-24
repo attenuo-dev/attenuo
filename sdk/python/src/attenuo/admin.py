@@ -439,7 +439,12 @@ class AuditEntryDetail:
     ``covered_by_checkpoint`` is the oldest stored checkpoint whose signature covers the entry
     (``None`` when the entry is newer than all of them), as stored, unverified.
     ``policy_reloaded_after`` is the seq of the first policy reload after the entry: when set,
-    the policy in force now may not be the one that decided."""
+    the policy in force now may not be the one that decided.
+
+    For an entry that is stored sealed, ``entry.raw["content"]`` says what ``entry.record`` is:
+    ``"opened"``, or why it is only the clear header, with tags in place of names and most
+    members missing. ``policy_reloaded_after`` is also ``None`` when the server left it out
+    because it could not look for a reload."""
 
     entry: AuditEntry
     lease_states: list[LeaseState]
