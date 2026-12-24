@@ -154,27 +154,32 @@ impl Endpoint {
 }
 
 /// A server that reads one request from each connection, answers with `answer` byte for byte,
-/// and then closes the connection, or keeps it open. The [`Notify`] says that it answered.
+/// and then closes the connection, or keeps it open. The [`Notify`] says that it answered. A
+/// connection that sends no whole request is dropped, and the server goes on: its port may have
+/// been another test's a moment ago, and a late connect of that test must not end this one.
 async fn raw(answer: &'static [u8], close: bool) -> (String, Arc<Notify>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/token", listener.local_addr().unwrap());
     let answered = Arc::new(Notify::new());
     let told = answered.clone();
     tokio::spawn(async move {
-        let mut open = Vec::new();
         while let Ok((mut stream, _)) = listener.accept().await {
-            let mut request = Vec::new();
-            while !request.ends_with(b"=jira.read") {
-                let mut chunk = [0; 4096];
-                let n = stream.read(&mut chunk).await.unwrap();
-                assert!(n > 0, "the request ended early");
-                request.extend_from_slice(&chunk[..n]);
-            }
-            stream.write_all(answer).await.unwrap();
-            told.notify_one();
-            if !close {
-                open.push(stream);
-            }
+            let told = told.clone();
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                while !request.ends_with(b"=jira.read") {
+                    let mut chunk = [0; 4096];
+                    match stream.read(&mut chunk).await {
+                        Ok(n) if n > 0 => request.extend_from_slice(&chunk[..n]),
+                        _ => return,
+                    }
+                }
+                stream.write_all(answer).await.unwrap();
+                told.notify_one();
+                if !close {
+                    std::future::pending::<()>().await;
+                }
+            });
         }
     });
     (url, answered)
@@ -815,14 +820,11 @@ async fn an_answer_in_small_pieces_has_no_more_time() {
 async fn an_answer_that_ends_early_is_one_and_a_closed_connection_is_none() {
     let _clock = Clock::stopped();
     let (logs, _guard) = Logs::start();
-    let closed = {
-        let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}/token", gone.local_addr().unwrap())
-    };
+    let closed = attenuo_proxy::testing::refused_addr();
     let early = "the answer ends before its end";
     let ends = |text: &'static str| raw(text.as_bytes(), true);
     for (url, want, said) in [
-        (closed, FetchError::NoConnection, "refused"),
+        (closed.url("/token"), FetchError::NoConnection, "refused"),
         (
             ends("").await.0,
             FetchError::Closed,
@@ -876,14 +878,15 @@ async fn an_answer_that_ends_early_is_one_and_a_closed_connection_is_none() {
 async fn the_log_of_a_failed_connection_has_no_path_or_query() {
     let mut clock = Clock::stopped();
     let (logs, _guard) = Logs::start();
-    let gone = {
-        let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}/token", gone.local_addr().unwrap())
-    };
+    let gone = attenuo_proxy::testing::refused_addr();
     let (closed, _) = raw(b"", true).await;
     let (hangs, answered) = raw(b"", false).await;
     for (url, want, said) in [
-        (gone, FetchError::NoConnection, "no connection"),
+        (
+            gone.url("/token"),
+            FetchError::NoConnection,
+            "no connection",
+        ),
         (closed, FetchError::Closed, "closed the connection"),
         (hangs.clone(), FetchError::TimedOut, "no answer in time"),
     ] {

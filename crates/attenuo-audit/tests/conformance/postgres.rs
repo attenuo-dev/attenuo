@@ -7,7 +7,7 @@
 //! it cannot connect. Every case then runs on it, with its skips taken from `skips.rs` like any
 //! backend's. Without the feature it answers [`Availability::NotBuilt`].
 //!
-//! `ATTENUO_REQUIRE_POSTGRES=1` (the `test-postgres` CI job, `just test-postgres`) makes an
+//! `ATTENUO_REQUIRE_POSTGRES=1` (the `test-postgres-conformance` CI job, `just test-postgres`) makes an
 //! unreachable database, or a build without the backend, a failure instead of a skip with a
 //! hint, so that CI cannot pass with the Postgres cases quietly not run.
 
@@ -78,7 +78,7 @@ fn decide(availability: Availability, required: bool) -> Plan {
     match availability {
         Availability::Ready(f) => Plan::Run(f),
         // A build without the crate's `postgres` feature: a required run fails, or the
-        // `test-postgres` job would pass with no Postgres case run if its command lost the
+        // `test-postgres-conformance` job would pass with no Postgres case run if its command lost the
         // feature.
         Availability::NotBuilt if required => Plan::Fail(format!(
             "{REQUIRE_ENV}=1 but this build has no Postgres backend: build the tests with \
@@ -184,7 +184,7 @@ fn an_unreachable_database_fails_only_when_required() {
 }
 
 /// A required run in a build without the Postgres backend fails, naming the feature, so the
-/// `test-postgres` job cannot pass with no Postgres case run if its command loses
+/// `test-postgres-conformance` job cannot pass with no Postgres case run if its command loses
 /// `--features postgres`.
 #[test]
 fn not_built_plus_required_fails() {

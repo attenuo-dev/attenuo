@@ -244,71 +244,43 @@ pub(crate) enum TenantCmd {
     /// source file as hostile, check every value in it before anything is written, copy the
     /// source's audit log and history into the target under the tenant's name in one
     /// transaction, verify the copy under the keys of `--jwks` before it commits, and keep the
-    /// source's public keys with the import, for the imported records only. The tenant is held
-    /// until a server starts with a signing key of the tenant's own and writes its
+    /// source's public keys with the import, for the imported records only. It ends with the
+    /// config lines that pin the import: without them no server serves the tenant. The tenant
+    /// is held until a server starts with a signing key of the tenant's own and writes its
     /// `tenant.import` records.
-    Import {
-        /// The stopped single-tenant server's SQLite file.
-        #[arg(long, value_name = "PATH")]
-        from: std::path::PathBuf,
-        /// The tenant's name.
-        #[arg(long = "as", value_name = "TENANT")]
-        tenant: String,
-        /// JWKS file with every key that signed the source's checkpoints and anchors (public
-        /// keys only).
-        #[arg(long, value_name = "PATH")]
-        jwks: std::path::PathBuf,
-        /// The target servers' config file.
-        #[arg(long, value_name = "PATH")]
-        config: std::path::PathBuf,
-        /// The target's SQLite file: its `[audit] sqlite_path`.
-        #[arg(
-            long,
-            value_name = "PATH",
-            conflicts_with = "url",
-            required_unless_present = "url"
-        )]
-        db: Option<std::path::PathBuf>,
-        /// The target's Postgres database URL, without a password, as for `store migrate`.
-        #[arg(long, value_name = "URL")]
-        url: Option<String>,
-        /// The Postgres schema that holds the target.
-        #[arg(long, value_name = "NAME", default_value = "attenuo", requires = "url")]
-        schema: String,
-        /// A file holding the Postgres password (readable by its owner only).
-        #[arg(
-            long,
-            value_name = "PATH",
-            requires = "url",
-            conflicts_with = "password_env"
-        )]
-        password_file: Option<std::path::PathBuf>,
-        /// The environment variable that holds the Postgres password.
-        #[arg(long, value_name = "NAME", requires = "url")]
-        password_env: Option<String>,
-        /// PEM file of the CA certificates to verify the Postgres server with.
-        #[arg(long, value_name = "PATH", requires = "url")]
-        ca_file: Option<std::path::PathBuf>,
-        /// PEM file of a client certificate chain to present (with `--client-key`).
-        #[arg(long, value_name = "PATH", requires_all = ["client_key", "ca_file"])]
-        client_cert: Option<std::path::PathBuf>,
-        /// PEM file of the client certificate's key (readable by its owner only).
-        #[arg(long, value_name = "PATH", requires = "client_cert")]
-        client_key: Option<std::path::PathBuf>,
-        /// Who imports: 1 to 64 characters of a-z, 0-9, '.', '_' and '-'. Recorded in the
-        /// import's marker and records.
-        #[arg(long, value_name = "NAME")]
-        operator: Option<String>,
-        /// Make every check and the copy, then roll it back. Changes nothing.
-        #[arg(long)]
-        dry_run: bool,
-        /// Rows per insert statement.
-        #[arg(long, value_name = "N", default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..=10_000))]
-        batch_rows: u64,
-        /// The most rows any copied table of the source may hold.
-        #[arg(long, value_name = "N", default_value_t = 50_000_000, value_parser = clap::value_parser!(u64).range(1..))]
-        max_rows: u64,
-    },
+    Import(TenantImportArgs),
+}
+
+/// `attenuo tenant import`. `--db` and `--url` name the target.
+#[derive(Debug, Args)]
+pub(crate) struct TenantImportArgs {
+    /// The stopped single-tenant server's SQLite file.
+    #[arg(long, value_name = "PATH")]
+    pub from: std::path::PathBuf,
+    /// The tenant's name.
+    #[arg(long = "as", value_name = "TENANT")]
+    pub tenant: String,
+    /// JWKS file with every key that signed the source's checkpoints and anchors (public keys
+    /// only).
+    #[arg(long, value_name = "PATH")]
+    pub jwks: std::path::PathBuf,
+    /// The config file of the target's servers, for the keys they hold. Run the command as the
+    /// servers' account and with their `ATTENUO__` variables: it reads the key files the config
+    /// names and changes nothing.
+    #[arg(long, value_name = "PATH")]
+    pub config: std::path::PathBuf,
+    #[command(flatten)]
+    pub target: AnyStoreArgs,
+    /// Who imports: 1 to 64 characters of a-z, 0-9, '.', '_' and '-'. Recorded in the import's
+    /// marker and records.
+    #[arg(long, value_name = "NAME")]
+    pub operator: String,
+    /// Make every check and the copy, then roll it back. Changes nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// The most rows any copied table of the source may hold.
+    #[arg(long, value_name = "N", default_value_t = 50_000_000, value_parser = clap::value_parser!(u64).range(1..))]
+    pub max_rows: u64,
 }
 
 /// `attenuo store`.
@@ -1529,6 +1501,7 @@ pub(crate) enum AuditCmd {
     /// as one log: each file must verify, and each must link to the next (contiguous seqs,
     /// the next file's first `prev_hash` is this file's last entry hash, this file ends at a
     /// checkpoint, and a header anchor in the next file, if present, names this file's end).
+    /// The record id of a sealed entry must be on no other entry of any of the files.
     /// It reports where the set starts: from genesis, right after a prune, or at a later seq
     /// whose earlier entries are not covered.
     Verify {

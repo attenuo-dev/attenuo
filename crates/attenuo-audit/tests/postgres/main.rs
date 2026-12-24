@@ -49,6 +49,7 @@ mod import;
 mod import_chains;
 mod lock_facts;
 mod locks;
+mod many_chains;
 mod migrate_tenant;
 mod names;
 mod notify_tenant;
@@ -738,8 +739,8 @@ fn the_role_script_limits_the_runtime_role() {
         );
         return;
     }
-    a.execute_batch(ROLES_SQL).unwrap();
-    a.execute_batch(ROLES_SQL).unwrap();
+    audit::run_role_script(a, ROLES_SQL).unwrap();
+    audit::run_role_script(a, ROLES_SQL).unwrap();
     // Passwords made here, for this run only.
     let dir = tempfile::tempdir().unwrap();
     let login = |role: &str| {
@@ -1002,21 +1003,24 @@ fn the_role_script_limits_the_runtime_role() {
     // A schema of that name owned by another role is refused, not taken over.
     let taken = fresh("pgroles");
     a.execute_batch(&format!("CREATE SCHEMA {taken}")).unwrap();
-    let err = a
-        .execute_batch(&attenuo_audit::postgres::roles_sql(&taken).unwrap())
+    let err = audit::run_role_script(a, &attenuo_audit::postgres::roles_sql(&taken).unwrap())
         .unwrap_err();
     a.execute_batch(&format!("DROP SCHEMA {taken}")).unwrap();
     assert!(err.to_string().contains("not attenuo_migrate"), "{err}");
-    // An existing attenuo role with more power than the script gives is refused, not kept.
-    a.execute_batch("ALTER ROLE attenuo_prune CREATEDB")
-        .unwrap();
-    let refused = a.execute_batch(ROLES_SQL);
-    // Put the role back before any assert, so a failure leaves the cluster as it was.
+    // An existing attenuo role with more power than the script gives is refused, not kept. The
+    // change and the script are one batch, so one transaction: the refusal undoes the change,
+    // and no other test of this binary sees the role with it.
+    let refused = audit::run_role_script(
+        a,
+        &format!("ALTER ROLE attenuo_prune CREATEDB; {ROLES_SQL}"),
+    );
+    // Had the script kept the role, the change would be committed: put the role back before
+    // any assert, so a failure leaves the cluster as it was.
     a.execute_batch("ALTER ROLE attenuo_prune NOCREATEDB")
         .unwrap();
     let err = refused.expect_err("a role with CREATEDB was kept");
     assert!(err.to_string().contains("attenuo_prune"), "{err}");
-    a.execute_batch(ROLES_SQL).unwrap();
+    audit::run_role_script(a, ROLES_SQL).unwrap();
 }
 
 /// `url` with its user replaced by `user` (a `postgres://` URL or a `key=value` string).

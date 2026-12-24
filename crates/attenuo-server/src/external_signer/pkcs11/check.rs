@@ -108,7 +108,11 @@ pub(super) fn check(c: &Pkcs11SignerSection) -> anyhow::Result<Checked> {
     }
     limits::check_expected_kids(at, &c.expected_kids)?;
     limits::check_wait(at, c.timeout_ms, c.max_attempts)?;
-    limits::check_rate(at, c.max_signatures_per_second)?;
+    limits::check_rate(
+        at,
+        c.max_signatures_per_second,
+        ", or be left out for no limit",
+    )?;
     if c.max_sessions == 0 || c.max_sessions > MAX_SESSIONS {
         anyhow::bail!("{at} max_sessions must be 1 to {MAX_SESSIONS}");
     }

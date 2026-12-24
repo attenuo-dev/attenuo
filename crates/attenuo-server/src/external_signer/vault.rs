@@ -95,7 +95,11 @@ pub(crate) fn check(c: &VaultSignerSection) -> anyhow::Result<()> {
         _ => {}
     }
     limits::check_wait(at, c.timeout_ms, c.max_attempts)?;
-    limits::check_rate(at, c.max_signatures_per_second)?;
+    limits::check_rate(
+        at,
+        c.max_signatures_per_second,
+        ", or be left out for no limit",
+    )?;
     Ok(())
 }
 

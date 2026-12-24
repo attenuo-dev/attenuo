@@ -235,6 +235,9 @@ pub struct ClusterCounters {
     /// and whose keys the node does not have, passed unjudged because no rollback reference
     /// is required (plan PR 7).
     pub rollback_unjudged: AtomicU64,
+    /// Chains of a full rollback check that the sink did not answer for in the time the run has
+    /// for it.
+    pub rollback_late: AtomicU64,
     /// `1` while the last tick of the lease refused the replication settings, `0` otherwise.
     pub replication_refused: AtomicU64,
     /// `1` while the last tick of the lease found a replication warning (no standby in sync,
@@ -249,9 +252,10 @@ pub struct ClusterCounters {
     /// Requests the gate answered `503 not_leader` because the takeover reload was not done
     /// within [`GATE_WAIT`], or [`GATE_WAITERS`] requests waited already (tests read it).
     pub gate_gave_up: AtomicU64,
-    /// `1` while the digests of what this leader enforces could not be recorded in force after
-    /// a change (a reload given up after it recorded its digests ahead, or a change recorded
-    /// after its swap), `0` once a record of them is written: its report tick tries again.
+    /// Not `0` while the digests in force wait to be recorded again, `0` once a record of them
+    /// is written: the digests of what this leader enforces could not be recorded after a
+    /// change, or name keys whose reload was ended by a hold. Its report tick records them. The
+    /// value is the number of the newest mark, so that a record does not clear a later one.
     pub in_force_unrecorded: AtomicU64,
 }
 
@@ -349,13 +353,13 @@ pub struct Leadership {
     /// the record or a key ceiling does not verify and it did not read its keys.
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub(crate) in_force_lock: std::sync::Mutex<()>,
-    /// Digests a leader's change records in force before it puts them in force, by digest
-    /// name, from that record until the change is made or given up: every record of the
-    /// digests in force made meanwhile names them (`crate::cluster_status::record_ahead`).
-    /// Each with the id of its change, since a later change may name the same digest.
+    /// The new keys of the tenants whose keys reload recorded them in force ahead of its swap,
+    /// by tenant name, from that record until the reload ends: every record of the digests in
+    /// force made meanwhile names them while the reload can still put them in force
+    /// (`crate::cluster_status::record_ahead`).
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub(crate) in_force_ahead:
-        std::sync::Mutex<std::collections::BTreeMap<String, (uuid::Uuid, String)>>,
+        std::sync::Mutex<std::collections::BTreeMap<String, crate::cluster_status::KeysAhead>>,
     /// The digests of the tenants' last keys in force, by tenant name, and which tenants with
     /// no keys now are held to theirs: noted by this node's last takeover from the digests in
     /// force, and by its reloads (`crate::cluster_status::KeptKeys`).
@@ -561,6 +565,13 @@ impl Leadership {
             #[cfg(feature = "postgres")]
             Kind::Lease(node) => node.fence.epoch(),
         }
+    }
+
+    /// Whether this node is in the term `term` and may act at its `epoch` by its fence, whether
+    /// or not it serves yet. The epoch alone does not say it: a node that takes its own
+    /// released lease again leads at the same epoch in a new term.
+    pub(crate) fn holds(&self, term: u64, epoch: u64) -> bool {
+        self.held_epoch() == Some(epoch) && self.state().term == term
     }
 
     /// The (term, epoch) this node may serve at now, `None` when it may not: it does not lead,
@@ -3335,12 +3346,12 @@ mod tests {
             ("tenancy/readiness.rs", 1, "the read of a tenant's chain head for its readiness: a task under the Scope of the request that started it (cluster::scoped), whose result every request that asks meanwhile shares"),
             (
                 "console_oidc/mod.rs",
-                2,
-                "the audit record of a console sign-in, step-up, logout or revocation, on the \
-                 default tenant's handle, awaited by its request or by its to_the_end task: \
-                 Carry takes the scope of either along; what such a request writes and records \
-                 (to_the_end): a task under the Scope of the request that started it \
-                 (cluster::scoped)",
+                3,
+                "the audit record of a console sign-in or step-up, and that of a logout or \
+                 revocation (audit_standing), on the default tenant's handle, awaited by its \
+                 request or by its to_the_end task: Carry takes the scope of either along; what \
+                 such a request writes and records (to_the_end): a task under the Scope of the \
+                 request that started it (cluster::scoped)",
             ),
             (
                 "console_oidc/sessions.rs",
@@ -3479,7 +3490,7 @@ mod tests {
                                        chains have them";
         const INSTALL: &str = "AppState::install_tenancy, on the only handle to a state that \
                                does not serve yet (Changing::unshared from &mut AppState), at \
-                               a start with tenancy on and in the test-only constructor";
+                               a start with tenancy on";
         // The mutators of the sets in force, as they read with no blanks. The sets in an
         // `InForce` cell take the `Changing` proof that only `change_memory` and
         // `put_back_memory` make, so the compiler checks them first; the audit log's signer
@@ -3509,10 +3520,10 @@ mod tests {
             ("routes/keys.rs", ".swap(", 2, GUARDED),
             ("routes/keys.rs", "SignerSwap::commit", 1, GUARDED),
             ("routes/keys.rs", "apply_checkpoint_trust(", 1, GUARDED),
-            ("routes/admin.rs", ".swap(", 3, GUARDED),
+            ("routes/admin.rs", ".swap(", 4, GUARDED),
             ("routes/admin.rs", ".loaded_policies.update(", 1, GUARDED),
             ("routes/tls_reload.rs", ".swap(", 1, GUARDED),
-            ("takeover.rs", ".swap(", 3, PUT_BACK),
+            ("takeover.rs", ".swap(", 4, PUT_BACK),
             ("takeover.rs", ".put_back(", 3, PUT_BACK),
             ("takeover.rs", "SignerSwap::commit", 1, PUT_BACK),
             ("takeover.rs", "apply_checkpoint_trust(", 1, PUT_BACK),
@@ -3568,7 +3579,7 @@ mod tests {
             (
                 "state.rs",
                 "chain_set_signer(",
-                3,
+                2,
                 "give_chain_key (a tenant's signer) and close_chain_on (the signer set to none, \
                  which only takes a key away): run only after change_memory passed for the \
                  change that gives the keys (a tenants or tenant keys reload, which return \
@@ -3578,9 +3589,7 @@ mod tests {
                  back just before, after the stores' admission was withdrawn), hold_memory (a \
                  reconnect's hold, which installs no key: the held chains' signer and trust \
                  taken away), or \
-                 AppState::install_tenancy before the state serves; \
-                 open_postgres: the tests' chain keys, given before the store starts and before \
-                 the node can lead",
+                 AppState::install_tenancy before the state serves",
             ),
             (
                 "state.rs",
@@ -3634,7 +3643,7 @@ mod tests {
             ("client_spiffe.rs", 3, "SPIFFE bundles, fetched from their source"),
             ("client_spiffe_endpoint.rs", 6, "SPIFFE bundles, fetched from their source"),
             ("clientauth.rs", 1, "the agents and peps in force: changed through change_memory"),
-            ("cluster.rs", 48, "the leadership's own state: its role, counters and gauges (the replication and rollback ones too, the unjudged references, the requests that wait at the gate, and whether the digests in force wait to be recorded again), the clock gap, the in-force lock, the digests a tenant keys reload recorded in force ahead of its swap, the keys digests a takeover kept for tenants it could not read, the accepted digests and the last refused override value, the records a takeover holds back and the full rollback check, set once at start (none of them a set in force)"),
+            ("cluster.rs", 49, "the leadership's own state: its role, counters and gauges (the replication and rollback ones too, the unjudged references, the chains the sink was late for, the requests that wait at the gate, and whether the digests in force wait to be recorded again), the clock gap, the in-force lock, the digests a tenant keys reload recorded in force ahead of its swap, the keys digests a takeover kept for tenants it could not read, the accepted digests and the last refused override value, the records a takeover holds back and the full rollback check, set once at start (none of them a set in force)"),
             ("dpop.rs", 13, "proof jtis seen (only refuses more), the liveness beat, the restart and takeover fence (only rises, so only refuses more), whether a takeover set it (the refusal text only), and the check of the tenants served, set once at start"),
             ("early_close.rs", 1, "one response's own state"),
             ("encryption/ring.rs", 28, "one tenant's key ring (ADR-0040): the keys it keeps, the handle each is used under and when the key service last answered for it, their key records and whether they were written, their order of use, the count of forgets, the lock that makes one key at a time (and a test's hold of it), and eight test hooks; keys, not what the node enforces, and nothing builds a ring yet"),
@@ -3653,10 +3662,11 @@ mod tests {
                 1,
                 "tests only (cfg(test)): the store fault a test asks for, enforced nowhere",
             ),
+            ("console_scim.rs", 1, "the identity provider's tokens in force: changed through change_memory, by the operators reload"),
             ("in_force.rs", 1, "the cell of a set in force: written only with the Changing proof that change_memory and put_back_memory make"),
             ("issuer_keys.rs", 3, "the keys in force (changed through change_memory) and their generation counter"),
             ("limits.rs", 17, "the size of the share a tenant served before its own is set gets (set from the tenants in force after each change of them); the two fields a share made for a tenant served before its caps were set starts with (its table size and that it is served); rate windows and in-flight counts, each tenant's rate tables (made at its first request, kept while the tenant is served), each served tenant's share of the in-flight cap, admin share and table size (set from the tenants in force after each change of them, kept while a request still holds a place), the size of each in-flight count and the places it still owes after a shrink, and the check of the tenants served, set once at start: a count made late refuses more, never less"),
-            ("metrics.rs", 148, "metrics, read by no decision (the counters of users' tokens, set once at start, the tenants' notifier, export and egress series, each tenant's session share gauges, whether the tenancy digest sets are written, the store's tenancy state as last read (set once at a start with tenancy on), the count of directories refused for a retired name, the failed sign-in counters and the count of malformed client messages among them)"),
+            ("metrics.rs", 149, "metrics, read by no decision (the access tokens of the external signers in use, for /readyz, the counters of users' tokens, set once at start, the tenants' notifier, export and egress series, each tenant's session share gauges, whether the tenancy digest sets are written, the store's tenancy state as last read (set once at a start with tenancy on), the count of directories refused for a retired name, the failed sign-in counters and the count of malformed client messages among them)"),
             ("reload_reads.rs", 2, "the reads of the reloads that have not ended, which only refuse one more read; and the limit its tests set"),
             ("replay.rs", 4, "the cap of the share a tenant served before its own is set gets (set from the tenants in force after each change of them); the check of the tenants served, set once at start (a tenant served before its share is set gets a default one, never none); each served tenant's count of live replay markers and its generation (set from the tenants in force after each change of them, read again from the store at each seeding): a count made late refuses more, never less"),
             ("notify.rs", 12, "the notifier threads' state: the outbox cursor names its term (Workers), and a new term drops what an earlier one queued and reads the outbox again; the count of backlog reads refused for now, which only sets when the outbox is read again; the rows queued now, which a read of the outbox skips, and when the next sweep reads it again; a held notifier's backlog, set to drain for good, so it only stores; and the tests' shorter sweep and lower cap of open notices (cfg(test))"),
@@ -3674,7 +3684,7 @@ mod tests {
             ("tenancy/egress.rs", 5, "the origins a set of tenant clients is bound to (the key fetches learn more, up to a bound; a learnt origin only lets a client send where the egress rule already allows), the counts of refusals of the server's own listeners, and the snapshot of this host's interface addresses; none is read by a decision of policy, only by the egress check, whose answer for a new address is refused until read"),
             ("tenancy/keys.rs", 1, "a tenant's keys reload lock"),
             ("tenancy/imports.rs", 1, "a reference to the lock of tenancy/mod.rs that one completion of an import holds; it holds no state of its own"),
-            ("tenancy/mod.rs", 24, "the tenants reload lock; the lock one completion of a tenant's import holds while it reads and writes the import's records; the imports of the store that the last pass over them found not to agree with their marker or did not judge, kept so each is logged once and read by no decision; the reads of a tenant's chain head for readiness in flight now, so a request meanwhile shares one and a stalled read is not started again; the tenants whose key files a cluster report reads now, so a late read is not started again; and test hooks and test overrides (cfg(test))"),
+            ("tenancy/mod.rs", 25, "the tenants reload lock; the lock one completion of a tenant's import holds while it reads and writes the import's records; the imports of the store that the last pass over them found not to agree with their marker or did not judge, kept so each is logged once and read by no decision; the reads of a tenant's chain head for readiness in flight now, so a request meanwhile shares one and a stalled read is not started again; the tenants whose key files a cluster report reads now, so a late read is not started again; and test hooks and test overrides (cfg(test))"),
             ("tenancy/platform.rs", 11, "the ids of a platform key a takeover read and has not installed yet, which only keep tenants from claiming it; the platform chain's key as this node installed it, with its JWK Set and the count of installs (what the platform chain's audit reads verify with and the platform keys route shows), the platform keys reload's lock (held around a reload, changes nothing), whether the store is enabled for tenancy, and the record of the digests in force the store's marker names as the last made before the enable (PlatformChain): set at a start, by the takeover's step, by the full rollback check's loader and by the platform keys reload, each where it installs the platform key on the chain itself, the last once, from the marker; they choose the chain the platform's records go to and the key the digests in force are signed and checked with, never what a request is allowed; the store's tenancy state as last read and why the node could not take the platform chain at its last try, which only the metrics and readiness show; and test hooks the platform chain's verify runs after it took the keys and before it waits for a reload to end (cfg(test))"),
             ("tenancy/spec.rs", 1, "when a tenant route last logged why the egress rule refused a URL, so a flood is written once a window; read by no decision"),
             ("tenant.rs", 21, "a tenant's loaded policies' digest (changed through change_memory; twice, in the state and in the parts it is built from), its three reload locks, the registry's other tenants and their keys (changed through change_memory by the tenants reload and a tenant's keys reload, and put back by a failed takeover), the platform guard (changed through change_memory by the guard reload, and put back by a failed takeover), the keyring lock (held around those changes, changes nothing), and the states built for the other tenants with the locks held while one is built (plan PR 8: a cache of what a tenant's spec and keys give, keyed by those very allocations, so it follows each change of them and changes nothing itself); each tenant's holds, one per name for the process's lifetime (they only refuse a lease or an approval, never allow one); the count of reloads, which only lets a failed build be tried again sooner; the MCP proxy router of a tenant's state, set once when the state is built and before it is kept (its tables are the proxy's, listed under proxy/), never changed; the notifiers and export sinks running for each tenant (plan PR 12: started and stopped by crate::tenancy::workers::reconcile under the lock of forget_unserved, after each change of the tenants in force; they decide nothing, and a state built with others is built again); whether the shutdown took them, after which no reconcile puts workers in place (set and read with their map locked); and the build hook and build count of the tests (cfg(test))"),
@@ -3682,6 +3692,7 @@ mod tests {
             ("tls.rs", 2, "the certificate in force (changed through change_memory) and its reload lock"),
             ("external_signer/core.rs", 1, "an external signer's fail-fast state, one per class of signature"),
             ("external_signer/limiter.rs", 2, "the slots of an external signer's rate limit and the tenants that share them: they only refuse a signature or make it wait; and the clock its tests move by hand"),
+            ("external_signer/gcp_kms.rs", 3, "the access token Google refused last, and the longest message it has signed: which token is replaced and how a refusal for a size is told from another one, never what the node enforces"),
             ("external_signer/pkcs11/fake.rs", 4, "tests only (cfg(test)): the state of the module the tests make up"),
             ("external_signer/pkcs11/hsm.rs", 3, "the PIN an HSM's sessions log in with, the last refusal of one, and the public key that the first session read, set once, which a session's test signature is checked with: what the server signs in with at the HSM and whether a session is used, never what the node enforces"),
             ("external_signer/pkcs11/login.rs", 5, "whether an HSM's PIN file is being read, whether a login to a token is under way, the digests of the PINs the token refused and took, the unclear answers in a row and whether it said that its PIN is locked: they only refuse a login"),

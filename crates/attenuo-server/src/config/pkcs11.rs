@@ -5,6 +5,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use super::TokenSigning;
+
 /// `[issuer.pkcs11]`: sign with an Ed25519 key that an HSM holds, through the vendor's PKCS#11
 /// module. Needs a Linux server built with the `pkcs11` feature; a server built without it
 /// refuses the section at start. Holds no secret: the PIN is read from the file `pin_path`
@@ -107,17 +109,6 @@ pub enum Pkcs11Mechanism {
     /// `"cloudhsm_eddsa"`: AWS CloudHSM's own mechanism. Refused at start: not supported yet.
     #[serde(rename = "cloudhsm_eddsa")]
     CloudHsmEddsa,
-}
-
-/// `[issuer.pkcs11] token_signing`: what signs the tokens.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TokenSigning {
-    /// `"direct"`: the HSM signs every token.
-    Direct,
-    /// `"delegated"`: the HSM certifies short-lived keys that sign the tokens. Refused at
-    /// start: not built yet.
-    Delegated,
 }
 
 fn default_timeout_ms() -> u64 {

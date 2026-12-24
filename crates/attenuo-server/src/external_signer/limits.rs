@@ -58,13 +58,14 @@ pub(super) fn check_wait(at: &str, timeout_ms: u64, max_attempts: u32) -> anyhow
     Ok(())
 }
 
-/// Whether a `max_signatures_per_second` that is set is high enough to start with.
-pub(super) fn check_rate(at: &str, rate: Option<u32>) -> anyhow::Result<()> {
+/// Whether a `max_signatures_per_second` that is set is high enough to start with. `or_else`
+/// ends the sentence for a section that can do without it.
+pub(super) fn check_rate(at: &str, rate: Option<u32>, or_else: &str) -> anyhow::Result<()> {
     if let Some(rate) = rate.filter(|r| *r < MIN_RATE) {
         anyhow::bail!(
-            "{at} max_signatures_per_second is {rate}; it must be at least {MIN_RATE}, or be \
-             left out for no limit. Two a second are kept for the audit log, and a start alone \
-             signs three messages at once"
+            "{at} max_signatures_per_second is {rate}; it must be at least {MIN_RATE}{or_else}. \
+             Two a second are kept for the audit log, and a start alone signs three messages at \
+             once"
         );
     }
     Ok(())

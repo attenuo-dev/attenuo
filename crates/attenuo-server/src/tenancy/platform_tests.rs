@@ -312,6 +312,33 @@ fn the_first_start_finishes_turning_tenancy_on() {
     assert_eq!(f.written().3, 1);
 }
 
+/// A store the first start finished is a whole one to the commands that read it offline: a
+/// backup of it is consistent and it compacts, with the platform chain walked in both.
+#[test]
+fn an_enabled_store_is_backed_up_and_compacted() {
+    let (f, _) = Fixture::new().pending();
+    drop(f.start().unwrap());
+    let copy = attenuo_audit::backup(&f.db(), &f.root.join("copy.sqlite")).unwrap();
+    assert!(copy.consistent(), "{copy:?}");
+    let chains = |s: &attenuo_audit::CompactState| -> Vec<(String, bool)> {
+        s.tenant_chains
+            .iter()
+            .map(|c| (c.tenant.clone(), c.chain.ok))
+            .collect()
+    };
+    let platform = [("platform".to_owned(), true)];
+    assert_eq!(chains(&copy.state), platform);
+    let options = attenuo_audit::CompactOptions::default();
+    let report = attenuo_audit::compact(&f.db(), options).unwrap();
+    assert_eq!(chains(&report.before), platform);
+    assert_eq!(
+        Some(&report.before.tenant_chains),
+        report.after.as_ref().map(|a| &a.tenant_chains)
+    );
+    // And a start goes on from it.
+    drop(f.start().unwrap());
+}
+
 /// A stop between the steps (made by a test hook, as a crash would stop it): the start
 /// refuses, and the next start finishes with the key the first made and each record once.
 #[test]
@@ -910,8 +937,8 @@ fn tenancy_on_needs_the_store_rules_on_too() {
         format!("{e:#}").contains("tenancy rules run with tenancy off"),
         "{e:#}"
     );
-    // The tests' older seam: no store rules at all.
-    assert!(crate::state::same_tenancy_predicate(None).is_ok());
+    // Nor over a store whose rules did not run.
+    assert!(crate::state::same_tenancy_predicate(None).is_err());
 }
 
 /// A tenant `gamma` brought into the store of `f` as `attenuo tenant import` leaves it, with
@@ -1193,7 +1220,6 @@ fn keys_holding_a_source_key_give_an_imported_chain_no_signer() {
 
 /// A stopped single-tenant server's SQLite file at `path`, signed by `source`: four records,
 /// the head signed.
-#[cfg(feature = "postgres")]
 pub(crate) fn single_tenant_store(path: &std::path::Path, source: &attenuo_token::Issuer) {
     use attenuo_audit::AuditLog as _;
     let single = SqliteAudit::open(path)
@@ -1212,9 +1238,7 @@ pub(crate) fn single_tenant_store(path: &std::path::Path, source: &attenuo_token
 }
 
 /// The import of a new single-tenant store of `source`'s, made in `dir`, as the tenant
-/// `name` into `target`, as the command's library makes it: the marker it left. The library's
-/// command is built with the Postgres store only, for a SQLite target too.
-#[cfg(feature = "postgres")]
+/// `name` into `target`, as the command's library makes it: the marker it left.
 pub(crate) fn import_as(
     name: &str,
     target: attenuo_audit::tenant_import::TenantImportTarget<'_>,
@@ -1229,7 +1253,7 @@ pub(crate) fn import_as(
     let mut ask = TenantImport::new(name, &path, source_jwks(source), "ops", at);
     ask.reader = attenuo_audit::TENANCY_READER_VERSION;
     match tenant_import(target, &ask).expect("the import") {
-        TenantImportReport::Imported(marker) => *marker,
+        TenantImportReport::Imported(marker, _) => *marker,
         other => panic!("not imported: {other:?}"),
     }
 }
@@ -1317,7 +1341,6 @@ pub(crate) fn served_with_its_records(
 /// the tenant's directory and key and reload the tenants. The start writes nothing for the
 /// import, which is no fault; the reload ends with the tenant served with its two records,
 /// and later reloads and starts write no other.
-#[cfg(feature = "postgres")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_import_then_a_tenants_reload_serves_the_tenant_with_its_records() {
     let (f, _) = Fixture::new().pending();
@@ -1355,6 +1378,40 @@ async fn an_import_then_a_tenants_reload_serves_the_tenant_with_its_records() {
     drop(state);
     let state = tokio::task::block_in_place(|| f.start()).unwrap();
     served_with_its_records(&state, &marker);
+}
+
+/// The steps the command prints for a SQLite file, in their order: its config lines, the
+/// tenant's files, one start. The server makes the tenant's key, writes the two records and
+/// serves the tenant. Without the lines the same start holds it.
+#[test]
+fn after_an_import_one_start_with_its_lines_serves_the_tenant() {
+    let (mut f, _) = Fixture::new().pending();
+    drop(f.start().unwrap());
+    let source = attenuo_token::Issuer::generate(crate::state::issuer_config(&f.config).unwrap());
+    let marker = import_as(
+        "gamma",
+        attenuo_audit::tenant_import::TenantImportTarget::Sqlite(&f.db()),
+        &f.root,
+        &source,
+    );
+    let dir = f.root.join("tenants/gamma");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join(crate::tenancy::spec::TENANT_FILE), "").unwrap();
+    f.pins_as_stored = false;
+    let state = f.start().unwrap();
+    let (code, _) = held(&state).expect("held with no lines");
+    assert_eq!(code, attenuo_audit::tenant_import::TENANT_IMPORT_UNPINNED);
+    assert_eq!(import_records(&**state.unscoped_audit()), (0, 0));
+    drop(state);
+
+    let lines = marker.config_lines(&gamma()).join("\n");
+    let pasted: toml::Table = lines.parse().unwrap();
+    let section: TenancySection = pasted["tenancy"].clone().try_into().unwrap();
+    f.config.tenancy.as_mut().unwrap().imports = section.imports;
+    for _ in 0..2 {
+        served_with_its_records(&f.start().unwrap(), &marker);
+    }
+    assert!(f.root.join("keys/gamma/signing.pem").exists());
 }
 
 /// A tenant held because its import does not agree (another head in the marker, no marker at

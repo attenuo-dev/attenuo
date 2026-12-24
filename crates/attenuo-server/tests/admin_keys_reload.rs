@@ -1310,7 +1310,10 @@ async fn an_agents_reload_says_when_an_external_signer_differs() {
     );
     let vault = "[issuer.vault]\naddress = \"https://127.0.0.1:1\"\nkey = \"k\"\nkey_version = 1\n\
                  expected_kids = []\n";
-    for (name, section) in [("pkcs11", hsm.as_str()), ("vault", vault)] {
+    let kms = "[issuer.gcp_kms]\nkey = \"projects/p/locations/global/keyRings/r/cryptoKeys/k\"\n\
+               key_version = 1\nexpected_kids = []\ntoken_signing = \"direct\"\n\
+               max_signatures_per_second = 50\ncredentials = \"metadata\"\n";
+    for (name, section) in [("pkcs11", hsm.as_str()), ("gcp_kms", kms), ("vault", vault)] {
         h.write(&File {
             extra: section,
             ..File::default()

@@ -95,6 +95,25 @@ scope = "platform"
 tenant = "default"
 role = "admin"
 
+[admin_ui.scim]
+listen = "127.0.0.1:9104"
+name = "corp-idp"
+join_claim = "sub"
+unknown_accounts = "refuse"
+tls_proxy = false
+max_accounts = 5000
+max_groups = 500
+max_members = 20000
+
+[admin_ui.scim.tls]
+cert_pem_path = "scim.crt"
+key_pem_path = "scim.key"
+client_certificates = "off"
+
+[[admin_ui.scim.tokens]]
+token_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+expires_at = "2030-01-01T00:00:00Z"
+
 [server.forwarded_client_cert]
 listen = "127.0.0.1:8444"
 trusted_peers = ["127.0.0.1/32"]
@@ -114,6 +133,19 @@ token_env = "VAULT_TOKEN"
 token_path = "/run/secrets/vault-token"
 ca_pem_path = "vault-ca.pem"
 max_signatures_per_second = 50
+
+[issuer.gcp_kms]
+key = "projects/p/locations/global/keyRings/r/cryptoKeys/k"
+key_version = 2
+verify_versions = [1]
+expected_kids = ["AAAAAAAAAAAAAAAAAAAAAA"]
+token_signing = "direct"
+max_signatures_per_second = 100
+credentials = "metadata"
+protection_level = "SOFTWARE"
+endpoint = "https://cloudkms.googleapis.com"
+timeout_ms = 1000
+max_attempts = 2
 
 [issuer.pkcs11]
 module_path = "/usr/lib/hsm.so"

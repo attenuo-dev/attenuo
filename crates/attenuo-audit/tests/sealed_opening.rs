@@ -1,6 +1,6 @@
 //! The SQLite store's signer, and its prune, open the sealed entries a checkpoint would cover
 //! (ADR-0040 section 2): the shared checks of `common/opening.rs` and `common/pruning.rs`, and
-//! what a writer of the file can change.
+//! what a writer of the file can change. So are its archives (`common/archives.rs`).
 
 mod common;
 
@@ -11,11 +11,14 @@ use std::sync::Arc;
 use attenuo_audit::record_seal::testing::TestRecordSealing;
 use attenuo_audit::record_seal::{RecordSealer, RecordSealing};
 use attenuo_audit::{
-    AuditChainsIn, AuditError, AuditLog, AuditSink, CommitFault, KeyRowsIn, SqliteAudit,
-    SqliteLeaseStore,
+    AuditChainsIn, AuditError, AuditLog, CommitFault, KeyRowsIn, SqliteAudit, SqliteLeaseStore,
 };
 use attenuo_core::TenantId;
 use attenuo_token::{Issuer, IssuerConfig};
+use common::archives::{
+    a_copy_of_an_archived_record_is_found, a_lowered_reader_version_writes_no_archive,
+    an_archive_has_the_format_of_its_rows,
+};
 use common::opening::{
     a_checkpoint_waits_for_the_keys, a_foreign_entry_latches_the_signer,
     a_sealed_chain_grows_past_its_bound, a_signer_waits_for_its_sealing, other_keys, reopened,
@@ -29,7 +32,7 @@ use common::pruning::{
     prunes_on_a_chain_with_no_signer,
 };
 use common::record;
-use common::sealed::{acme, encrypted, sealing_of, Sealed, PLAIN};
+use common::sealed::{encrypted, sealing_of, Sealed, PLAIN};
 use rusqlite::Connection;
 
 fn issuer() -> Issuer {
@@ -116,16 +119,75 @@ fn a_sealed_chain_is_pruned_and_goes_on() {
 #[test]
 fn a_prune_below_the_records_of_the_keys_copies_nothing() {
     on_file(|s, path, issuer| {
-        let clear = signed(path, issuer);
-        for i in 0..4 {
-            clear.append(record(i)).unwrap();
-            clear.chain_append(&acme(), record(i), PLAIN).unwrap();
-        }
-        clear.checkpoint_signed(common::t0()).unwrap();
-        clear
-            .chain_checkpoint_signed(&acme(), common::t0())
-            .unwrap();
+        a_clear_start(s, path, issuer);
         a_prune_below_the_keys_copies_nothing(s);
+    });
+}
+
+/// Four clear entries of each encrypted chain, the last one signed, by a handle with no keys.
+fn a_clear_start(s: &Sealed<SqliteAudit>, path: &Path, issuer: &Issuer) -> Sealed<SqliteAudit> {
+    let clear = Sealed {
+        log: Arc::new(signed(path, issuer)),
+        sealing: s.sealing.clone(),
+    };
+    for t in encrypted() {
+        clear.append_all(&t, 0..4);
+        clear.checkpoint(&t).unwrap();
+    }
+    clear
+}
+
+#[test]
+fn an_archive_has_the_format_of_its_rows_and_is_made_again_the_same() {
+    on_file(|s, path, issuer| {
+        let clear = a_clear_start(s, path, issuer);
+        an_archive_has_the_format_of_its_rows(s, &clear, issuer);
+    });
+}
+
+#[test]
+fn a_copy_of_an_archived_record_is_found_with_the_archive() {
+    on_file(|s, path, issuer| {
+        let conn = Connection::open(path).unwrap();
+        a_copy_of_an_archived_record_is_found(s, issuer, |sql| conn.execute_batch(sql).unwrap());
+    });
+}
+
+#[test]
+fn no_archive_is_written_with_a_lowered_reader_version() {
+    on_file(|s, path, _| {
+        a_lowered_reader_version_writes_no_archive(s, || {
+            let conn = Connection::open(path).unwrap();
+            drop_triggers(&conn);
+            let sql = "UPDATE audit_meta SET value = '2' WHERE key = 'min_reader_version'";
+            conn.execute_batch(sql).unwrap();
+        });
+    });
+}
+
+/// A sealed entry a long way back in the range is found too, and none before the range is.
+#[test]
+fn a_sealed_entry_under_many_clear_ones_is_found() {
+    const MANY: usize = 10_100;
+    on_file(|s, path, _| {
+        for t in encrypted() {
+            s.append(&t, record(0), PLAIN).unwrap();
+            let clear = Sealed {
+                log: Arc::new(SqliteAudit::open(path).unwrap()),
+                sealing: s.sealing.clone(),
+            };
+            clear.append_all(&t, 0..MANY);
+            let head = MANY as u64 + 3;
+            let holds = |from, to| match t.is_default() {
+                true => clear.log.holds_sealed(from, to).unwrap(),
+                false => clear.log.chain_holds_sealed(&t, from, to).unwrap(),
+            };
+            assert!(
+                holds(1, head) && holds(3, head) && holds(3, u64::MAX),
+                "{t}"
+            );
+            assert!(!holds(4, head) && !holds(1, 2) && !holds(4, 20), "{t}");
+        }
     });
 }
 

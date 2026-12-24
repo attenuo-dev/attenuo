@@ -28,7 +28,7 @@ const TOOL: &str = "admin.keys.reload";
 
 /// What the new signing key is read from, the external signer already connected.
 enum Signing {
-    /// The issuer whose key `[issuer.vault]` or `[issuer.pkcs11]` holds.
+    /// The issuer whose key `[issuer.vault]`, `[issuer.gcp_kms]` or `[issuer.pkcs11]` holds.
     External(Box<attenuo_token::Issuer>),
     /// `[issuer] private_key_pem_path`, with the settings in force.
     File(attenuo_token::IssuerConfig, std::path::PathBuf),
@@ -64,11 +64,11 @@ pub(crate) fn drop_flags_need_record(who: &AdminIdentity, drop_flag: bool) -> bo
     matches!(who.scope, crate::operators::AdminScope::Tenant(_)) && drop_flag
 }
 
-/// `POST /admin/keys/reload`: re-read `[issuer] private_key_pem_path` (or `[issuer.vault]`
-/// or `[issuer.pkcs11]`) and `previous_key_paths` from the config file the server was started
-/// with (the paths as the file on disk gives them now), read those key files (or connect to
-/// Vault or the HSM again, read the key and run the self-test), and put the new signing key and the new verifying
-/// keys in force in one step. Tokens signed by a key that is still among the
+/// `POST /admin/keys/reload`: re-read `[issuer] private_key_pem_path` (or `[issuer.vault]`,
+/// `[issuer.gcp_kms]` or `[issuer.pkcs11]`) and `previous_key_paths` from the config file the
+/// server was started with (the paths as the file on disk gives them now), read those key files
+/// (or connect to the external signer again, read its keys and run the self-test), and put the
+/// new signing key and the new verifying keys in force in one step. Tokens signed by a key that is still among the
 /// verifying keys keep verifying; new tokens, approval tokens, audit checkpoints and prune
 /// anchors are signed with the new key; the JWKS lists the new set. The other settings of
 /// `[issuer]` (`issuer`, `audience`, the lifetimes) stay as they are; a section of the file that
@@ -87,9 +87,9 @@ pub(crate) fn drop_flags_need_record(who: &AdminIdentity, drop_flag: bool) -> bo
 /// from a config file; 500 `config_unreadable` when the file cannot be read (the cause is in
 /// the log); 400 `invalid_request` for a body that is not the expected JSON; 422
 /// `keys_config_invalid` when the file does not parse as the server's config, sets no
-/// `[issuer] private_key_pem_path`, no `[issuer.vault]` and no `[issuer.pkcs11]` (a reload never
-/// generates a key), or sets more than one; 422 `keys_signer_failed` when `[issuer.vault]` or
-/// `[issuer.pkcs11]` cannot be used; 422
+/// `[issuer] private_key_pem_path` and no section of an external signer (a reload never
+/// generates a key), or sets more than one; 422 `keys_signer_failed` when the external signer
+/// cannot be used; 422
 /// `config_file_mismatch` without `allow_mismatch`; 422 `key_file_unreadable`,
 /// `key_file_invalid` or `key_duplicate` for a key file that cannot be read (the reads have a
 /// time limit of 10 s), holds no Ed25519
@@ -166,8 +166,9 @@ pub async fn reload_keys(
                 "keys_config_invalid",
                 format!(
                     "the file sets no [issuer] private_key_pem_path: a reload reads the signing key \
-                     from a file and never generates one (or from Vault, with [issuer.vault], or \
-                     from an HSM, with [issuer.pkcs11]); {unchanged}"
+                     from a file and never generates one (or from Vault, with [issuer.vault], from \
+                     Google Cloud KMS, with [issuer.gcp_kms], or from an HSM, with \
+                     [issuer.pkcs11]); {unchanged}"
                 ),
             );
             return Err(audited_refusal(&state, &tenant, who, TOOL, &path, refusal, now).await);
@@ -214,7 +215,8 @@ pub async fn reload_keys(
     let signing = match source {
         Source::External(key) => {
             let section = key.section();
-            // Connecting and the self-test wait on Vault or the HSM: off the async workers.
+            // Connecting and the self-test wait on the key service or the HSM: off the async
+            // workers.
             let connecting = std::sync::Arc::clone(&state);
             let connected = state
                 .reload_reads
@@ -400,7 +402,7 @@ pub async fn reload_keys(
             backquoted(&dropped_audit)
         ));
     }
-    // An issuer held by Vault or an HSM was connected again for this reload: a new token file,
+    // An issuer held by a key service or an HSM was connected again for this reload: a new token file,
     // CA file, PIN file, address or timeout is in the new client, so it goes in force even when
     // the keys are the same.
     let reconnected = new.issuer.signer_backend().is_some();
@@ -654,8 +656,8 @@ pub(crate) fn platform_tenant_only(tenant: &attenuo_core::TenantId) -> Result<()
 ///
 /// # Errors
 ///
-/// Two sources of the signing key; a signature limit the tenants do not share; an HSM's key
-/// with tenancy on.
+/// Two sources of the signing key; a signature limit the tenants do not share; the key in Google
+/// Cloud KMS or in an HSM with tenancy on.
 pub(crate) fn check_source(
     state: &AppState,
     issuer: &crate::config::IssuerSection,
@@ -663,12 +665,12 @@ pub(crate) fn check_source(
     let tenants_use_vault = state.tenancy().is_some_and(|t| t.key_source().is_vault());
     crate::state::check_key_source(issuer)?;
     crate::config::check_signature_limit(tenants_use_vault, issuer.vault.as_ref())?;
-    crate::external_signer::pkcs11::check_tenancy(issuer, state.tenancy().is_some())
+    crate::external_signer::check_tenancy(issuer, state.tenancy().is_some())
 }
 
 /// Where a reload takes the signing key from.
 enum Source {
-    /// `[issuer.vault]` or `[issuer.pkcs11]`.
+    /// `[issuer.vault]`, `[issuer.gcp_kms]` or `[issuer.pkcs11]`.
     External(ExternalKey),
     /// `[issuer] private_key_pem_path`.
     File(std::path::PathBuf),
@@ -693,13 +695,13 @@ fn backquoted(kids: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Config, TenancySection, TenancyVaultSection};
+    use crate::config::{Config, TenancySection};
     use crate::state::AppState;
     use tower::ServiceExt as _;
 
     /// With tenants whose keys Vault holds, a reload that would put `max_signatures_per_second`
-    /// in force is refused before Vault is asked: each key would get the whole limit. So is an
-    /// HSM's key with tenancy on. The report of the node's files says the same of such a file,
+    /// in force is refused before Vault is asked: each key would get the whole limit. So is a
+    /// key in Google Cloud KMS or in an HSM with tenancy on. The report of the node's files says the same of such a file,
     /// since a takeover would refuse it.
     #[tokio::test]
     async fn a_limit_the_tenants_do_not_share_is_refused() {
@@ -714,14 +716,14 @@ mod tests {
         let path = tmp.path().join("attenuo.toml");
         std::fs::write(&path, &base).unwrap();
         let mut config = Config::load(&path).unwrap();
+        // The platform's own keys and the platform chain's are in Vault, as the tenants' are.
+        let in_vault = crate::vault_for_tests::TestVault::start();
+        config.issuer.vault = Some(in_vault.issuer());
         config.tenancy = Some(TenancySection {
             enabled: true,
             directory: Some(tenants),
             egress_allow: vec!["10.0.0.0/8".into()],
-            vault: Some(TenancyVaultSection {
-                key_prefix: "tenant-".into(),
-                ..TenancyVaultSection::default()
-            }),
+            vault: Some(in_vault.tenancy(&[])),
             ..TenancySection::default()
         });
         let state = Arc::new(AppState::from_config_with_tenancy_for_tests(&config).unwrap());
@@ -730,7 +732,11 @@ mod tests {
         let vault = "[issuer.vault]\naddress = \"https://127.0.0.1:1\"\nkey = \"k\"\n\
                      key_version = 1\nexpected_kids = []\ntoken_path = \"missing\"\n";
         let limited = format!("{vault}max_signatures_per_second = 50\n");
-        // An HSM holds the key of a server with one tenant only (ADR-0041).
+        // Google Cloud KMS and an HSM hold the key of a server with one tenant only (ADR-0041).
+        let kms = "[issuer.gcp_kms]\n\
+                   key = \"projects/p/locations/global/keyRings/r/cryptoKeys/k\"\n\
+                   key_version = 1\nexpected_kids = []\ntoken_signing = \"direct\"\n\
+                   max_signatures_per_second = 50\ncredentials = \"metadata\"\n";
         let hsm = "[issuer.pkcs11]\nmodule_path = \"/none.so\"\nmodule_sha256 = \"00\"\n\
                    slot_label = \"a\"\npin_path = \"pin\"\nexpected_kids = []\n";
         for (section, want, in_config) in [
@@ -740,6 +746,11 @@ mod tests {
                 true,
             ),
             (vault, "token_path", false),
+            (
+                kms,
+                "[issuer.gcp_kms] is not supported with [tenancy] enabled",
+                true,
+            ),
             (
                 hsm,
                 "[issuer.pkcs11] is not supported with [tenancy] enabled",

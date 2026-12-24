@@ -35,7 +35,9 @@
 //!
 //! **The console's role mappings** (finding C of an outside audit): with console sign-in on
 //! (`[admin_ui.oidc]`), one more digest, `console_roles` ([`CONSOLE_ROLES`]): the SHA-256 of
-//! `[[admin_ui.oidc.roles]]` in force, as a set, and `tenant_claims`. The operators reload
+//! `[[admin_ui.oidc.roles]]` in force, as a set, and `tenant_claims`, and with
+//! `[admin_ui.scim]` its settings and its tokens, so that a standby whose file still lists a
+//! token that was taken away does not take over and accept it again. The operators reload
 //! re-reads the mappings, so it records this digest with its own, and a takeover compares it
 //! as the other sets: a standby whose file maps claims to other roles does not take over with
 //! them. A tenant's own `[[console_roles]]` are in its `tenant.toml`, so in `tenant:<name>`.
@@ -113,9 +115,10 @@ pub const PLATFORM_KEYS: &str = "platform-keys";
 /// The keys digest of a tenant, or of the platform chain, with no keys.
 pub const NOKEY: &str = "nokey";
 
-/// The digest of the console's role mappings, with console sign-in on (`[admin_ui.oidc]`):
-/// `console_roles_digest` of `[[admin_ui.oidc.roles]]` in force and `tenant_claims`. The
-/// operators reload updates it. Compared after the [`SETS`] and before the guard.
+/// The digest of what decides who signs in to the console, with console sign-in on
+/// (`[admin_ui.oidc]`): `[[admin_ui.oidc.roles]]` in force and `tenant_claims`, and with
+/// `[admin_ui.scim]` the settings that join a sign-in to an account and the provider's tokens in
+/// force (`ConsoleOidc::console_digest`). The operators reload updates it. Compared after the [`SETS`] and before the guard.
 pub const CONSOLE_ROLES: &str = "console_roles";
 
 /// The `set` labels of the drift and mismatch series, in their order: the [`SETS`], then the
@@ -167,9 +170,9 @@ pub const NONE: &str = "none";
 /// drift.
 pub const UNREADABLE: &str = "unreadable";
 
-/// The digest of a set this node did not read (the keys of `[issuer.vault]`, `[issuer.pkcs11]`
-/// and `[tenancy.vault]`, between takeovers: reading them connects to the key service; and any
-/// set a report did not read within 5 s).
+/// The digest of a set this node did not read (the keys of `[issuer.vault]`, `[issuer.gcp_kms]`,
+/// `[issuer.pkcs11]` and `[tenancy.vault]`, between takeovers: reading them connects to the key
+/// service; and any set a report did not read within 5 s).
 pub const UNCHECKED: &str = "unchecked";
 
 /// The digests of the file sets, by set.
@@ -533,6 +536,21 @@ pub(crate) fn console_settings(
     settings
 }
 
+/// The settings of `[admin_ui.scim]` in the [`CONSOLE_ROLES`] digest: those that decide who may
+/// sign in and what a node keeps of the provider's accounts. Not the listener and its
+/// certificate, which are each node's own. The tokens are given apart, since a reload reads
+/// them again ([`crate::console_oidc::ConsoleOidc::console_digest`]).
+pub(crate) fn scim_settings(section: &crate::config::ConsoleScimSection) -> Value {
+    json!({
+        "join_claim": section.join_claim,
+        "max_accounts": section.max_accounts,
+        "max_groups": section.max_groups,
+        "max_members": section.max_members,
+        "name": section.name,
+        "unknown_accounts": section.unknown_accounts,
+    })
+}
+
 /// The [`CONSOLE_ROLES`] digest of the role mappings `roles` and the sign-in `settings`
 /// ([`console_settings`]). A console role is the highest one any matching mapping gives, so
 /// neither the order of the mappings nor a mapping given twice decides anything: the digest is
@@ -582,7 +600,7 @@ pub fn in_memory(state: &AppState) -> Digests {
     if let Some(oidc) = state.console_oidc() {
         d.set(
             CONSOLE_ROLES,
-            console_roles_digest(&oidc.roles(), &oidc.digest_settings()),
+            oidc.console_digest(&oidc.roles(), oidc.scim().map(|s| s.tokens()).as_deref()),
         );
     }
     if state.tenancy().is_some() {
@@ -595,8 +613,9 @@ pub fn in_memory(state: &AppState) -> Digests {
     let others = state.tenants().others();
     d.set_tenants(&others);
     if let Some(tenancy) = state.tenancy() {
-        d.set_tenant_keys(tenancy.key_source(), &others, &state.tenants().keyring());
-        settle_keys(state, &others, &mut d);
+        let keyring = state.tenants().keyring();
+        d.set_tenant_keys(tenancy.key_source(), &others, &keyring);
+        settle_keys(state, &others, &keyring, &mut d);
     }
     d
 }
@@ -622,11 +641,18 @@ fn is_on(tenants: &crate::tenancy::Tenants, name: &str) -> bool {
 /// keys of ([`KeptKeys::enforced`]) and cannot read now, as one held and read again is, has the
 /// digest of those: only for the next leader, which compares its own files with them; a reload
 /// on this one still takes the keys its files give. A keys change recorded ahead of its swap
-/// ([`record_ahead`]) names its new keys, unless its tenant is off in `tenants`: that change is
-/// refused, and its keys never go in force. Every other tenant with a kept digest (disabled,
+/// ([`record_ahead`]) names its new keys while it can still be made with `tenants` and
+/// `keyring` in force ([`keys_change_stands`]), and not else: that change is refused, and its
+/// keys never go in force. Every other tenant with a kept digest (disabled,
 /// removed, refused its keys as another's) has it in an entry of its own
-/// ([`TENANT_KEYS_KEPT_PREFIX`]). Reads only: a report or a `GET` changes nothing here.
-pub(crate) fn settle_keys(state: &AppState, tenants: &crate::tenancy::Tenants, d: &mut Digests) {
+/// ([`TENANT_KEYS_KEPT_PREFIX`]). `tenants` and `keyring` are the ones `d` is of. Reads only: a
+/// report or a `GET` changes nothing here.
+pub(crate) fn settle_keys(
+    state: &AppState,
+    tenants: &crate::tenancy::Tenants,
+    keyring: &crate::tenancy::keys::Keyring,
+    d: &mut Digests,
+) {
     d.drop_kept();
     let (kept, enforced) = {
         let k = kept_digests(state);
@@ -640,19 +666,9 @@ pub(crate) fn settle_keys(state: &AppState, tenants: &crate::tenancy::Tenants, d
             now.clone_from(digest);
         }
     }
-    {
-        let ahead = state
-            .leadership
-            .in_force_ahead
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (name, (_, digest)) in ahead.iter() {
-            let off = name
-                .strip_prefix(TENANT_KEYS_PREFIX)
-                .is_some_and(|tenant| !is_on(tenants, tenant));
-            if let Some(now) = d.0.get_mut(name).filter(|_| !off) {
-                now.clone_from(digest);
-            }
+    for (name, ahead) in keys_ahead(state).iter() {
+        if ahead.stands(state, tenants, keyring, name) {
+            d.set(&format!("{TENANT_KEYS_PREFIX}{name}"), ahead.digest.clone());
         }
     }
     for (name, digest) in kept {
@@ -734,20 +750,75 @@ pub(crate) fn keep_last_keys(state: &AppState, off: BTreeMap<String, String>) {
     kept_digests(state).last.extend(off);
 }
 
-/// Take out the digests recorded ahead ([`record_ahead`]) for the keys of the tenants that are
-/// not on in `tenants`, those of a tenants reload, once its record is made and while it holds
-/// the in-force lock. The keys reload of such a tenant is refused, also when the tenant is on
-/// again by then, so no later record names its keys.
-pub(crate) fn drop_ahead_of_tenants_off(state: &AppState, tenants: &crate::tenancy::Tenants) {
+/// The new keys of a tenant's keys reload, named in the digests in force ahead of its swap
+/// ([`record_ahead`]).
+#[derive(Debug, Clone)]
+pub(crate) struct KeysAhead {
+    /// Which change: a later one of the same tenant may be named meanwhile.
+    id: uuid::Uuid,
+    /// The (term, epoch) it was asked for in.
+    asked_in: (u64, u64),
+    /// The digest of the new keys.
+    digest: String,
+    /// The tenant's keys entry the change began with ([`keys_change_stands`]).
+    entry: std::sync::Weak<crate::tenancy::keys::TenantKeys>,
+}
+
+impl KeysAhead {
+    /// Whether the change can still be made with `tenants` and `keyring` in force
+    /// ([`keys_change_stands`]): in its own term only. A later one of the same node refuses
+    /// it, so neither the takeover's digests nor those of the term name its keys.
+    fn stands(
+        &self,
+        state: &AppState,
+        tenants: &crate::tenancy::Tenants,
+        keyring: &crate::tenancy::keys::Keyring,
+        name: &str,
+    ) -> bool {
+        state.leadership.holds(self.asked_in.0, self.asked_in.1)
+            && keys_change_stands(tenants, keyring, name, &self.entry)
+    }
+}
+
+/// The digests named ahead, by tenant name.
+fn keys_ahead(state: &AppState) -> std::sync::MutexGuard<'_, BTreeMap<String, KeysAhead>> {
     state
         .leadership
         .in_force_ahead
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .retain(|set, _| {
-            set.strip_prefix(TENANT_KEYS_PREFIX)
-                .is_none_or(|name| is_on(tenants, name))
-        });
+}
+
+/// Whether a keys reload of the tenant `name` that began with its keys entry `entry` can still
+/// put its keys in force, with `tenants` and `keyring` in force: the tenant is on, and that
+/// entry is still its own. Another entry takes its place, or none, in a tenants reload that
+/// turns the tenant off or reads the keys of one that had none, in a hold, and in the keys
+/// reload of another tenant that signs with a key this one lists. The reload is then refused,
+/// also when the tenant is on again by then. What its other checks under the keyring lock find
+/// is not asked here: its keys stay named until those refuse it.
+pub(crate) fn keys_change_stands(
+    tenants: &crate::tenancy::Tenants,
+    keyring: &crate::tenancy::keys::Keyring,
+    name: &str,
+    entry: &std::sync::Weak<crate::tenancy::keys::TenantKeys>,
+) -> bool {
+    is_on(tenants, name)
+        && keyring
+            .get(name)
+            .is_some_and(|now| std::ptr::eq(Arc::as_ptr(now), entry.as_ptr()))
+}
+
+/// After tenants were held: when that ended a keys reload whose keys the digests in force name
+/// ahead, have them recorded again without those ([`record_in_force_again`]). Takes neither the
+/// keyring lock nor the in-force lock, so it may be called with both held.
+pub(crate) fn note_held(state: &AppState) {
+    let (tenants, keyring) = (state.tenants().others(), state.tenants().keyring());
+    let ended = keys_ahead(state)
+        .iter()
+        .any(|(name, ahead)| !ahead.stands(state, &tenants, &keyring, name));
+    if ended {
+        want_in_force_recorded(state);
+    }
 }
 
 /// The digest kept for the tenant `name` ([`settle_keys`]), if any.
@@ -918,7 +989,7 @@ impl OnDisk {
 
     /// Whether the digests in force verify, from `ok`, their check with the keys of these
     /// files: not known (`None`) when it failed on a node that does not lead (`leads`) and the
-    /// keys it takes (`needs`, [`keys_of`]) were not read ([`UNCHECKED`]: Vault or
+    /// keys it takes (`needs`, [`keys_of`]) were not read ([`UNCHECKED`]: a key service or
     /// an HSM holds them, or their files were not read in time). The check then had the keys in
     /// memory, and a standby does not reload: after a rotation on the leader they are older than
     /// the record. The leader's are the keys in force, so there a failed check stays one.
@@ -927,8 +998,8 @@ impl OnDisk {
         if !ok && !leads && needs.iter().any(|set| self.unchecked(set)) {
             tracing::warn!(
                 "the digests in force do not verify with the keys in memory, and this node did \
-                 not read its keys again (Vault or an HSM holds them, or their files did not \
-                 answer in time): whether they verify is not known"
+                 not read its keys again (a key service or an HSM holds them, or their files did \
+                 not answer in time): whether they verify is not known"
             );
             return None;
         }
@@ -1050,10 +1121,10 @@ impl Found {
 
 /// Read this node's files as the reloads do, and put nothing in force. A set the server
 /// cannot reload (no config file, no `policy.policies_path`, no `[server.tls]`) has its
-/// digest in memory: nothing can change it. The keys of an `[issuer.vault]` or an
-/// `[issuer.pkcs11]` are [`UNCHECKED`] (reading them connects to Vault or to the HSM), and so
-/// is a set whose files were not read within [`REPORT_READ_LIMIT`]: it holds up no other set,
-/// and [`OnDisk::unread`] names it.
+/// digest in memory: nothing can change it. The keys of an external signer are
+/// [`UNCHECKED`] (reading them connects to it, or opens a session with the HSM), and so is a set
+/// whose files were not read within [`REPORT_READ_LIMIT`]: it holds up no other set, and
+/// [`OnDisk::unread`] names it.
 ///
 /// # Errors
 ///
@@ -1160,8 +1231,8 @@ async fn config_on_disk(
     crate::routes::keys::check_source(state, &file.issuer).map_err(|e| format!("keys: {e:#}"))?;
     let external = crate::external_signer::ExternalKey::of(&file.issuer);
     let key_files = match (external, &file.issuer.private_key_pem_path) {
-        // Reading the keys of a Vault issuer connects to Vault: not between takeovers. Nor does
-        // it open the sessions of an HSM.
+        // Reading the keys of an external signer connects to it, or opens a session with the
+        // HSM: not between takeovers.
         (Some(_), _) => None,
         (None, Some(signing)) => Some((signing.clone(), file.issuer.previous_key_paths.clone())),
         (None, None) => {
@@ -1214,14 +1285,13 @@ async fn config_on_disk(
     found.set("operators", operators.fingerprint());
     // The console's role mappings: as the operators reload reads them. A file without
     // `[admin_ui.oidc]` keeps the mappings in force (turning sign-in off takes a restart).
+    // The provider's tokens the same, with `[admin_ui.scim]` on.
     if let Some(oidc) = state.console_oidc() {
-        let roles =
-            crate::config::roles_from_toml(&text).map_err(|e| format!("operators: {e:#}"))?;
-        if let Some(roles) = roles {
-            found.set(
-                CONSOLE_ROLES,
-                console_roles_digest(&roles, &oidc.digest_settings()),
-            );
+        let read = crate::console_oidc::reload::ReadAgain::from_toml(oidc, &text)
+            .and_then(|r| r.check_apart(oidc, &operators).map(|()| r))
+            .map_err(|e| format!("operators: {e:#}"))?;
+        if let Some(digest) = read.digest(oidc) {
+            found.set(CONSOLE_ROLES, digest);
         }
     }
     match clients {
@@ -1960,7 +2030,20 @@ pub(crate) async fn promote(
     finish_platform(state, platform).await?;
     state.leadership.keys_in_force();
     write_held(state, held, true).await?;
+    apply_join_settings(state).await?;
     finish_imports(state).await
+}
+
+/// The console's join settings of this node, told to the store
+/// ([`crate::join_settings::apply`]). Only here, after the digests of the node's
+/// files passed and the promotion is recorded: when they differ from those of the last leader,
+/// every console session ends, so a standby with an old file that is refused again and again
+/// must not get this far. Before the node serves: a failure fails the takeover, and the next
+/// one does it again.
+async fn apply_join_settings(state: &Arc<AppState>) -> Result<(), String> {
+    state
+        .blocking(|s| crate::join_settings::apply(s, crate::takeover::TAKEOVER_OPERATOR))
+        .await
 }
 
 /// The last step of a takeover ([`crate::tenancy::imports::finish_takeover`]): nothing of a
@@ -2328,7 +2411,8 @@ async fn promote_on_postgres(
         );
     }
     state.leadership.note_refused_override(None);
-    note_in_force(state, true);
+    // Whatever was found before is of an older term: this one's record is the promotion's.
+    note_in_force(state, in_force_wanted(state), true);
     // A field with no value is left out of the line: none without tenancy.
     let passed_over = state
         .tenancy()
@@ -2343,6 +2427,7 @@ async fn promote_on_postgres(
         reloads = ?reloaded,
         "promotion recorded (cluster.promote); the digests in force are this node's"
     );
+    apply_join_settings(state).await?;
     finish_imports(state).await
 }
 
@@ -2547,11 +2632,12 @@ impl Drop for InForceWrite<'_> {
         }
         #[cfg(feature = "postgres")]
         if let Some(store) = self.state.leadership.cluster_store() {
+            let wanted = in_force_wanted(self.state);
             let digests = in_memory(self.state);
             let recorded = in_force_signer(self.state, None)
                 .map_err(attenuo_audit::AuditError::Storage)
                 .and_then(|signer| store.record_in_force(self.epoch, &digests.json(), &signer));
-            note_in_force(self.state, recorded.is_ok());
+            note_in_force(self.state, wanted, recorded.is_ok());
             if let Err(e) = recorded {
                 tracing::error!(
                     error = %e,
@@ -2581,50 +2667,82 @@ pub(crate) fn record_in_force_now(state: &AppState) {
             .in_force_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let wanted = in_force_wanted(state);
         let digests = in_memory(state);
         let written = in_force_signer(state, None)
             .map_err(attenuo_audit::AuditError::Storage)
             .and_then(|signer| store.record_in_force(epoch, &digests.json(), &signer));
-        note_in_force(state, written.is_ok());
+        note_in_force(state, wanted, written.is_ok());
         if let Err(e) = written {
             tracing::error!(
                 error = %e,
-                "the digests in force could not be recorded after a change: a standby with the \
-                 new files is refused at a takeover until they are recorded or accepted; this \
-                 leader's report tries again every few seconds \
-                 (cluster_in_force_unrecorded)"
+                "the digests of what this leader enforces could not be recorded in force: until \
+                 they are, a takeover compares a standby's files with the digests recorded \
+                 before, and a standby with the files this leader enforces may be refused; this \
+                 leader's report tries again every few seconds (cluster_in_force_unrecorded)"
             );
         }
     }
     let _ = state;
 }
 
-/// Note whether the digests of what this leader enforces were recorded in force after a change
-/// (`ClusterCounters::in_force_unrecorded`).
+/// The mark that the digests in force need another record
+/// (`ClusterCounters::in_force_unrecorded`), `0` for none: read before the digests of a record
+/// are made, and given to [`note_in_force`] with its outcome.
 #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
-fn note_in_force(state: &AppState, written: bool) {
+fn in_force_wanted(state: &AppState) -> u64 {
     state
         .leadership
         .counters()
         .in_force_unrecorded
-        .store(u64::from(!written), std::sync::atomic::Ordering::Relaxed);
+        .load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Have the digests in force recorded again by the next report of this leader. Each mark has a
+/// number of its own in this process, so a record clears the one it read and no later one.
+fn want_in_force_recorded(state: &AppState) {
+    static MARKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let mark = MARKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    state
+        .leadership
+        .counters()
+        .in_force_unrecorded
+        .store(mark, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Note whether the digests of what this leader enforces were recorded in force after a change.
+/// A record made does not count for what was found since `wanted` was read
+/// ([`in_force_wanted`]): its digests may be from before that.
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+fn note_in_force(state: &AppState, wanted: u64, written: bool) {
+    if written {
+        let _ = state
+            .leadership
+            .counters()
+            .in_force_unrecorded
+            .compare_exchange(
+                wanted,
+                0,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            );
+    } else {
+        want_in_force_recorded(state);
+    }
 }
 
 /// On a leader serving a term whose digests in force could not be recorded after a change
-/// ([`record_in_force_now`]), record them again now, in that term. Elsewhere the mark is
-/// cleared: the next leader records its own at its promotion. From the report tick.
+/// ([`record_in_force_now`]), or name what is no longer to go in force ([`note_held`]), record
+/// them again now, in that term. Elsewhere the mark is cleared: the next leader records its own
+/// at its promotion. From the report tick.
 #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
 async fn record_in_force_again(state: &Arc<AppState>) {
-    let counters = state.leadership.counters();
-    if counters
-        .in_force_unrecorded
-        .load(std::sync::atomic::Ordering::Relaxed)
-        == 0
-    {
+    let wanted = in_force_wanted(state);
+    if wanted == 0 {
         return;
     }
     let Some((term, epoch)) = state.leadership.serving() else {
-        note_in_force(state, true);
+        note_in_force(state, wanted, true);
         return;
     };
     state
@@ -2636,15 +2754,16 @@ async fn record_in_force_again(state: &Arc<AppState>) {
         .await;
 }
 
-/// A change recorded in the digests in force ahead of its swap ([`record_ahead`]): while it
-/// lives, every record of the digests in force names its digest. Dropped, the change was made
-/// or given up: the digest leaves the overlay and the digests of what this node enforces are
-/// recorded again (a failure logged). So a change given up is not left in force, and one made
-/// is recorded with what it changed beside its own digest (another tenant that lost a key).
+/// A tenant's keys reload whose new keys are named in the digests in force ahead of its swap
+/// ([`record_ahead`]): while it lives and can still be made ([`keys_change_stands`]), every
+/// record of the digests in force names them. Dropped, the change was made or given up: the
+/// digest leaves the overlay and the digests of what this node enforces are recorded again (a
+/// failure logged). So a change given up is not left in force, and one made is recorded with
+/// what it changed beside its own digest (another tenant that lost a key).
 #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
 pub(crate) struct InForceAhead<'a> {
     state: &'a AppState,
-    name: String,
+    tenant: String,
     id: uuid::Uuid,
 }
 
@@ -2657,44 +2776,57 @@ impl Drop for InForceAhead<'_> {
                 .in_force_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut ahead = self
-                .state
-                .leadership
-                .in_force_ahead
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut ahead = keys_ahead(self.state);
             // Only its own: a later change may have named the digest since.
-            if ahead.get(&self.name).is_some_and(|(id, _)| *id == self.id) {
-                ahead.remove(&self.name);
+            if ahead.get(&self.tenant).is_some_and(|a| a.id == self.id) {
+                ahead.remove(&self.tenant);
             }
         }
         record_in_force_now(self.state);
     }
 }
 
-/// Record the digests in force with the digest named `name` (a tenant's keys) set to
-/// `digest`, before the change that puts it in force writes its record or makes its swap: on
-/// a leader on Postgres serving a term. For a change whose record goes in a tenant's own
-/// chain, which cannot commit with the digests in force: no such change is in force on any
+/// Why [`record_ahead`] named nothing: the keys reload is refused, and nothing changed.
+#[derive(Debug)]
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+pub(crate) enum NotAhead {
+    /// The change can no longer be made ([`keys_change_stands`]).
+    Ended,
+    /// `503 cluster_in_force_unrecorded`: the digests in force could not be written, or their
+    /// write gave no answer. `503 not_leader`: the term the reload was asked for in is over.
+    Refused(ApiError),
+}
+
+/// Record the digests in force with the keys digest of `tenant` set to `digest`, before its
+/// keys reload, which began with the keys entry `entry`, writes its record or makes its swap:
+/// on a leader on Postgres serving a term. The reload's record goes in the tenant's own chain,
+/// which cannot commit with the digests in force: no such change is in force on any
 /// node, or recorded, before the digests in force name it. A crash at any point after leaves
 /// the digests in force naming the new digest: a standby whose files give the old one is
 /// refused at its takeover; one whose files give the new one takes over and judges the
 /// tenant's chain under the keys it reads, as every takeover does. Elsewhere nothing, and
 /// `None`. The returned write keeps `digest` in every record of the digests in force made
-/// until it is dropped ([`InForceAhead`]). Takes the in-force lock for the write only, so
-/// it may be called with no keyring lock held and the keyring lock taken after.
+/// until it is dropped ([`InForceAhead`]), while the change can still be made. Takes the
+/// in-force lock for the write only, so it may be called with no keyring lock held and the
+/// keyring lock taken after.
 ///
 /// # Errors
 ///
-/// `503 cluster_in_force_unrecorded` when the digests in force could not be written: the
-/// change is refused, and nothing was written.
+/// [`NotAhead`]. Whether the change can still be made is asked under the in-force lock, which
+/// a tenants reload holds until its swap: so a change named here is never one that such a
+/// reload ended before, and never takes the place of one that can still be made.
+///
+/// After an error of the store the write may be in the database all the same (a commit whose
+/// answer was lost): the digests of what is in force are then recorded again by this leader's
+/// next report.
 pub(crate) fn record_ahead<'a>(
     state: &'a AppState,
-    name: &str,
+    tenant: &str,
+    entry: &Arc<crate::tenancy::keys::TenantKeys>,
     digest: String,
-) -> Result<Option<InForceAhead<'a>>, ApiError> {
+) -> Result<Option<InForceAhead<'a>>, NotAhead> {
     #[cfg(feature = "postgres")]
-    if let (Some(store), Some(crate::cluster::Scope::Term { epoch, .. })) = (
+    if let (Some(store), Some(crate::cluster::Scope::Term { term, epoch })) = (
         state.leadership.cluster_store(),
         crate::cluster::Scope::current(),
     ) {
@@ -2703,33 +2835,46 @@ pub(crate) fn record_ahead<'a>(
             .in_force_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let ahead = || {
-            state
-                .leadership
-                .in_force_ahead
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        };
+        state.leadership.may_change().map_err(NotAhead::Refused)?;
+        let entry = Arc::downgrade(entry);
+        let (tenants, keyring) = (state.tenants().others(), state.tenants().keyring());
+        if !keys_change_stands(&tenants, &keyring, tenant, &entry) {
+            return Err(NotAhead::Ended);
+        }
         let id = uuid::Uuid::new_v4();
-        let before = ahead().insert(name.to_owned(), (id, digest));
+        let named = KeysAhead {
+            id,
+            asked_in: (term, epoch),
+            digest,
+            entry,
+        };
+        let before = keys_ahead(state).insert(tenant.to_owned(), named);
         let digests = in_memory(state).json();
-        if let Err(e) = in_force_signer(state, None)
-            .map_err(attenuo_audit::AuditError::Storage)
-            .and_then(|signer| store.record_in_force(epoch, &digests, &signer))
-        {
-            let mut ahead = ahead();
-            ahead.remove(name);
+        let refused = |e: &attenuo_audit::AuditError| {
+            let mut ahead = keys_ahead(state);
+            ahead.remove(tenant);
             // The one an earlier change named stays named until that change ends.
-            ahead.extend(before.map(|b| (name.to_owned(), b)));
-            return Err(in_force_refused(name, &digests, &e));
+            ahead.extend(before.clone().map(|b| (tenant.to_owned(), b)));
+            let set = format!("{TENANT_KEYS_PREFIX}{tenant}");
+            NotAhead::Refused(in_force_refused(&set, &digests, e))
+        };
+        let signer = in_force_signer(state, None)
+            .map_err(|why| refused(&attenuo_audit::AuditError::Storage(why)))?;
+        if let Err(e) = store.record_in_force(epoch, &digests, &signer) {
+            let refused = refused(&e);
+            // A record too long is never sent.
+            if digests.chars().count() <= attenuo_audit::IN_FORCE_DIGESTS_MAX {
+                want_in_force_recorded(state);
+            }
+            return Err(refused);
         }
         return Ok(Some(InForceAhead {
             state,
-            name: name.to_owned(),
+            tenant: tenant.to_owned(),
             id,
         }));
     }
-    let _ = (state, name, digest);
+    let _ = (state, tenant, entry, digest);
     Ok(None)
 }
 
@@ -3080,7 +3225,8 @@ impl<'a> Reload<'a> {
             Err(failed) if taken.is_some() => {
                 // A defensive reload goes on without its record: the digests in force alone.
                 if let Err(e) = store.record_in_force(epoch, &digests, &in_force_signer) {
-                    write.done();
+                    // Its commit may have gone through all the same: the digests of what
+                    // stays in force are recorded again as `write` drops.
                     return Err(in_force_refused(set, &digests, &e));
                 }
                 crate::routes::log_unaudited(
@@ -3784,7 +3930,7 @@ async fn own_report(state: &Arc<AppState>) -> (Value, Option<Vec<String>>) {
             .counters()
             .in_force_unrecorded
             .load(std::sync::atomic::Ordering::Relaxed)
-            == 1,
+            != 0,
         "clock_skew_seconds": clock_seconds(state),
     });
     (report, drift)
@@ -4609,8 +4755,8 @@ mod tests {
         assert_ne!(keys_digest(&other), keys_digest(&keys));
     }
 
-    /// The file's key is in an HSM or in Vault: the report of the files does not ask for it, as
-    /// that opens a session or a connection. It is `unchecked`, not the digest in force, so a
+    /// The file's key is held by a key service or an HSM: the report of the files does not ask
+    /// for it, as that opens a connection or a session. It is `unchecked`, not the digest in force, so a
     /// node whose file names another source does not pass for one that agrees; what a record is
     /// checked with are the keys in memory. A file that names two sources is one that a reload
     /// refuses: an error, not `unchecked`.
@@ -4636,6 +4782,9 @@ mod tests {
              \"0000000000000000000000000000000000000000000000000000000000000000\"\n\
              slot_label = \"attenuo\"\nkey_label = \"issuer\"\nmechanism = \"eddsa\"\n\
              token_signing = \"direct\"\npin_path = \"/nowhere/pin\"\nexpected_kids = []\n",
+            "[issuer.gcp_kms]\nkey = \"projects/p/locations/global/keyRings/r/cryptoKeys/k\"\n\
+             key_version = 1\nexpected_kids = []\ntoken_signing = \"direct\"\n\
+             max_signatures_per_second = 50\ncredentials = \"metadata\"\n",
             "[issuer.vault]\naddress = \"https://127.0.0.1:1\"\nkey = \"k\"\nkey_version = 1\n\
              expected_kids = []\n",
         ] {

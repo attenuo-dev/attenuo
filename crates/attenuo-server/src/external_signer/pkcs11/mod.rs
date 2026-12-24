@@ -64,14 +64,19 @@ pub(crate) const SECTION: &str = "[issuer.pkcs11]";
 ///
 /// # Errors
 ///
-/// When `private_key_pem_path` or `[issuer.vault]` is set too.
+/// When `private_key_pem_path`, `[issuer.vault]` or `[issuer.gcp_kms]` is set too.
 pub(crate) fn check_only_source(issuer: &IssuerSection) -> anyhow::Result<()> {
     if issuer.pkcs11.is_none() {
         return Ok(());
     }
-    if issuer.vault.is_some() {
+    let other = match (&issuer.vault, &issuer.gcp_kms) {
+        (Some(_), _) => Some((super::vault::SECTION, "Vault")),
+        (None, Some(_)) => Some((super::gcp_kms::SECTION, "Google Cloud KMS")),
+        (None, None) => None,
+    };
+    if let Some((section, holder)) = other {
         anyhow::bail!(
-            "[issuer] has both [issuer.vault] and {SECTION}: the signing key is held by Vault or \
+            "[issuer] has both {section} and {SECTION}: the signing key is held by {holder} or \
              by an HSM, not by both. Remove one of them, and list the public file of the key \
              that is no longer used in previous_key_paths so that tokens it signed keep \
              verifying"
@@ -148,12 +153,19 @@ mod tests {
         slot_label = \"attenuo\"\nkey_label = \"issuer\"\nmechanism = \"eddsa\"\n\
         token_signing = \"direct\"\npin_path = \"pin\"\nexpected_kids = []\n";
 
+    const VAULT_TOML: &str = "[issuer.vault]\naddress = \"https://127.0.0.1:1\"\nkey = \"k\"\n\
+        key_version = 1\nexpected_kids = []\n";
+    const KMS_TOML: &str =
+        "[issuer.gcp_kms]\nkey = \"projects/p/locations/global/keyRings/r/cryptoKeys/k\"\n\
+        key_version = 1\nexpected_kids = []\ntoken_signing = \"direct\"\n\
+        max_signatures_per_second = 50\ncredentials = \"metadata\"\n";
+
     fn issuer_section(before: &str, after: &str) -> IssuerSection {
         let text = format!("[issuer]\n{before}\n{SECTION_TOML}\n{after}");
         Config::from_toml(&text).unwrap().issuer
     }
 
-    /// One source of the key: with the HSM's section, neither a file nor Vault.
+    /// One source of the key: with the HSM's section, no file, Vault or Google Cloud KMS.
     #[test]
     fn the_hsm_is_the_only_source_of_the_key() {
         crate::state::check_key_source(&issuer_section("", "")).unwrap();
@@ -162,15 +174,23 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("both private_key_pem_path and [issuer.pkcs11]"));
-        let vault = issuer_section(
-            "",
-            "[issuer.vault]\naddress = \"https://127.0.0.1:1\"\nkey = \"k\"\nkey_version = 1\n\
-             expected_kids = []\n",
+        for (other, held_by, section) in [
+            ("[issuer.vault]", "Vault", VAULT_TOML),
+            ("[issuer.gcp_kms]", "Google Cloud KMS", KMS_TOML),
+        ] {
+            let both = issuer_section("", section);
+            let e = crate::state::check_key_source(&both)
+                .unwrap_err()
+                .to_string();
+            let start = format!("[issuer] has both {other} and [issuer.pkcs11]");
+            assert!(e.starts_with(&start) && e.contains(held_by), "{e}");
+        }
+        // With two of them already, the file or the HSM beside them changes nothing.
+        let four = issuer_section(
+            "private_key_pem_path = \"a.pem\"",
+            &format!("{VAULT_TOML}{KMS_TOML}"),
         );
-        let e = crate::state::check_key_source(&vault)
-            .unwrap_err()
-            .to_string();
-        assert!(e.contains("both [issuer.vault] and [issuer.pkcs11]"), "{e}");
+        assert!(crate::state::check_key_source(&four).is_err());
     }
 
     /// Not with tenancy on, and nothing to refuse without the section.
@@ -197,6 +217,7 @@ mod tests {
     fn a_message_names_the_section_in_use() {
         use super::super::{section_of, ExternalKey};
         assert_eq!(section_of(Some("vault")), "[issuer.vault]");
+        assert_eq!(section_of(Some("gcp_kms")), "[issuer.gcp_kms]");
         assert_eq!(section_of(Some("pkcs11")), "[issuer.pkcs11]");
         assert_eq!(section_of(None), "[issuer]");
         let hsm = ExternalKey::of(&issuer_section("", "")).unwrap();

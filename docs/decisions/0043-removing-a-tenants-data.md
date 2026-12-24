@@ -114,7 +114,7 @@ The statement then says so. It gives the last signed position, the last stored p
 
 ### 4. The archive
 
-An **archive** is the tenant's retained chain as an export file (format `attenuo-audit-export-v3`, which exists), with the tenant's public keys next to it. It is not a database backup. It holds no leases, approvals or counters.
+An **archive** is the tenant's retained chain as an export file (format `attenuo-audit-export-v3`, which exists; version 4 once the chain holds sealed records, ADR-0040), with the tenant's public keys next to it. It is not a database backup. It holds no leases, approvals or counters.
 
 - **The best time to export is before the tenant is disabled.** The tenant's own operators can run `attenuo audit export --tenant <name>` then. After that its routes answer 404. With encryption on, it is also the last easy time to export in readable form.
 - Let the tenant's SIEM exports catch up before disabling too. What was not sent by then is never sent.
