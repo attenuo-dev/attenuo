@@ -3465,6 +3465,73 @@ mod tests {
         out
     }
 
+    /// Every reload that reads files or keys under a lock of the tenants' or the platform chain's
+    /// asks for its term as soon as it has it, before it reads: a takeover takes the same locks,
+    /// and stands behind any number of them. A new taker of such a lock fails this test until it
+    /// does the same, or says here why it need not.
+    #[test]
+    fn every_reload_under_a_lock_of_the_tenants_asks_for_its_term_first() {
+        // (file, how it takes the last lock it needs, right before it asks)
+        const RELOADS: &[(&str, &str)] = &[
+            (
+                "routes/admin.rs",
+                "crate::tenancy::lock_tenants_reload(&state)",
+            ),
+            (
+                "tenancy/admin.rs",
+                "Arc::clone(&tenancy.reload).lock_owned()",
+            ),
+            (
+                "tenancy/guard.rs",
+                "Arc::clone(&default.policy_reload).lock_owned()",
+            ),
+            (
+                "tenancy/key_reload.rs",
+                "Arc::clone(&entry.reload).lock_owned()",
+            ),
+            (
+                "tenancy/platform_keys.rs",
+                "Arc::clone(&state.platform_chain().reload).lock_owned()",
+            ),
+            (
+                "tenancy/policy_reload.rs",
+                "Arc::clone(&tenancy.reload).lock_owned()",
+            ),
+        ];
+        // The other takers, one in each file: the helper that takes the tenants reload's lock,
+        // the takeover's wait for every tenant's, and a retire, which asks on the blocking pool
+        // before it reads.
+        const OTHERS: &[&str] = &[
+            "tenancy/mod.rs",
+            "tenancy/key_reload.rs",
+            "tenancy/names.rs",
+        ];
+        for (name, code) in sources(true) {
+            let code = code.replace("crate::tenancy::key_reload::may_still", "may_still");
+            let reload = RELOADS.iter().find(|(file, _)| *file == name);
+            let taken = code.matches(".reload).lock_owned()").count()
+                + code
+                    .matches("=crate::tenancy::lock_tenants_reload(")
+                    .count();
+            let known = usize::from(reload.is_some()) + usize::from(OTHERS.contains(&&*name));
+            assert_eq!(
+                taken, known,
+                "{name}: takers of a lock of the tenants' reloads"
+            );
+            let asks = code.matches("may_still_change(").count()
+                - code.matches("fnmay_still_change(").count();
+            assert_eq!(
+                asks,
+                usize::from(reload.is_some()),
+                "{name}: asks for a term"
+            );
+            if let Some((_, lock)) = reload {
+                let at_once = format!("{lock}.await;may_still_change(");
+                assert!(code.contains(&at_once), "{name}: asks later than it could");
+            }
+        }
+    }
+
     /// Every change of what the node enforces from memory goes through
     /// [`Leadership::change_memory`], which refuses work whose term is not the one served
     /// (round three of the PR 7b-1 review: a reload admitted in term 1 swapped the keys in term

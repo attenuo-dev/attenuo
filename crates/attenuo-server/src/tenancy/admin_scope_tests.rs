@@ -4059,6 +4059,67 @@ async fn a_takeover_waits_for_one_reload_of_a_line_of_them() {
     }
 }
 
+/// An operators reload and a platform keys reload whose term ends while they stand in line for
+/// their lock ask for it before they read: they answer `not_leader`, and read nothing.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_platform_reload_whose_term_ended_in_line_reads_nothing() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let in_time = std::time::Duration::from_secs(20);
+    for path in ["/admin/operators/reload", "/admin/platform/keys/reload"] {
+        let f = Fixture::new();
+        let dir = tempfile::tempdir().unwrap();
+        let (app, state, config) = f.takeover_server(dir.path(), &fixture_operators());
+        state.leadership.ensure_ready().await;
+        let tenancy = state.tenancy().unwrap();
+        // A read of the key is counted, and one of the config file does not end.
+        let keys_read = Arc::new(AtomicUsize::new(0));
+        let hook: crate::tenancy::TestHook = {
+            let keys_read = Arc::clone(&keys_read);
+            Arc::new(move |_: &str| {
+                keys_read.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        *tenancy.before_key_read.lock().unwrap() = Some(hook);
+        std::fs::remove_file(&config).unwrap();
+        crate::test_mkfifo(&config);
+        let file = config.display().to_string();
+        let short = std::time::Duration::from_millis(100);
+        state.reload_reads.set_limit(&file, short);
+
+        let lock = if path.contains("operators") {
+            Arc::clone(&tenancy.reload)
+        } else {
+            Arc::clone(&state.platform_chain().reload)
+        };
+        let before = Arc::clone(&lock).lock_owned().await;
+        // The one in line holds the lock's `Arc` while it waits for it.
+        let held = Arc::strong_count(&lock);
+        let sent = tokio::spawn({
+            let app = app.clone();
+            async move { post(&app, path, &legacy(), json!({})).await }
+        });
+        tokio::time::timeout(in_time, async {
+            while Arc::strong_count(&lock) == held {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the reload stands in line");
+        state.leadership.set_serving(None);
+        drop(before);
+        let (status, body) = tokio::time::timeout(in_time, sent).await.unwrap().unwrap();
+        let files_read = state.reload_reads.unended(&file);
+        // Ends the read there may be, so that the test can end.
+        let mut both = std::fs::OpenOptions::new();
+        drop(both.read(true).write(true).open(&config).unwrap());
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {body}");
+        assert_eq!(body["code"], "not_leader", "{path}: {body}");
+        let read = (files_read, keys_read.load(Ordering::SeqCst));
+        assert_eq!(read, (0, 0), "{path}: read the config file, read the key");
+    }
+}
+
 /// A takeover that finds one tenant's files on a mount that does not answer ends, and the node
 /// serves every tenant: that one from what it had in force, the others as their files say. An operators reload
 /// after a policy reload that waited for such files goes on too.

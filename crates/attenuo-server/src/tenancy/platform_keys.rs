@@ -121,6 +121,8 @@ pub(crate) async fn reload_platform_keys(
     let reloading = Arc::clone(&state.platform_chain().reload)
         .lock_owned()
         .await;
+    // Before the key is read, as every reload under such a lock: its term may be over by now.
+    crate::tenancy::key_reload::may_still_change(&state)?;
     let now = state.now();
     let from = Arc::clone(&tenancy);
     let whose = TenantId::platform();
