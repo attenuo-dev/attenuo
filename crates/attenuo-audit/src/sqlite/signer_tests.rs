@@ -1484,6 +1484,10 @@ fn the_record_of_an_acknowledgement_is_handed_to_the_signer() {
             Some(t) => log.chain_range(t, 4, 5).unwrap().remove(0),
         };
         assert_eq!(entry.record.tool, super::ACKNOWLEDGE_TOOL);
+        // The signer's thread is awake since the acknowledgement. Its pass waits until the row
+        // is changed: one that read the row before and signs after the gate opens would find
+        // nothing wrong.
+        let pass = log.inner.signer.hold_pass();
         append(&log, 4).unwrap();
         let mut r = entry.record.clone();
         r.reason = "changed".into();
@@ -1506,6 +1510,7 @@ fn the_record_of_an_acknowledgement_is_handed_to_the_signer() {
         })
         .unwrap();
         h.set(Gate::Good);
+        drop(pass);
         let r = match tenant {
             None => log.settle_checkpoints(),
             Some(t) => log.chain_settle_checkpoints(t),
