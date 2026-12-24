@@ -297,13 +297,14 @@ impl KeyRowsIn for Rows {
     }
 }
 
-/// The fake key service, with more ways to go wrong: unwraps refused while wraps still work,
-/// unwraps of chosen key ids failed, and another key given back for one key id. It counts its
-/// wraps, and keeps the ids of the keys it was asked for.
+/// The fake key service, with more ways to go wrong: unwraps refused while wraps still
+/// work, the other way round, unwraps of chosen key ids failed, and another key given back for one key id. It counts
+/// its wraps, and keeps the ids of the keys it was asked for.
 #[derive(Default)]
 pub(super) struct Kek {
     inner: FakeWrapper,
     refuse_unwrap: Mutex<Option<WrapErrorKind>>,
+    refuse_wrap: Mutex<Option<WrapErrorKind>>,
     pub(super) refuse_keys: Mutex<HashMap<String, WrapErrorKind>>,
     other_key_for: Mutex<Option<String>>,
     /// Run once inside the next unwrap, with no lock of the fake held, so it may use the ring.
@@ -315,6 +316,10 @@ pub(super) struct Kek {
 }
 
 impl Kek {
+    pub(super) fn refuse_wrap(&self, kind: Option<WrapErrorKind>) {
+        *self.refuse_wrap.lock().unwrap() = kind;
+    }
+
     pub(super) fn refuse_key(&self, id: &str, kind: WrapErrorKind) {
         self.refuse_keys.lock().unwrap().insert(id.to_owned(), kind);
     }
@@ -367,6 +372,9 @@ impl KeyWrapper for Kek {
         deadline: Instant,
     ) -> Result<Wrapped, WrapError> {
         self.wraps.fetch_add(1, Ordering::SeqCst);
+        if let Some(kind) = *self.refuse_wrap.lock().unwrap() {
+            return Err(WrapError::new(kind, "the test refused the wrap"));
+        }
         if self.another_from_next_wrap.swap(false, Ordering::SeqCst) {
             self.refuse_unwrap(Some(WrapErrorKind::UnwrapRefused));
         }
@@ -4518,8 +4526,8 @@ fn a_refused_newest_row_drops_no_key_that_is_in_memory() {
     assert_eq!(fx.wrapper.calls(), calls);
 }
 
-/// The keys are let go of between the two steps of the check of the newest keys, as another
-/// thread can do. The check is made once more, and passes.
+/// The keys are let go of between the two steps of the check at a start or a takeover, as the
+/// timer of the term before can do. The check is made once more, and passes.
 #[test]
 fn a_check_whose_keys_are_let_go_of_is_made_again() {
     let mut fx = Fx::new();
