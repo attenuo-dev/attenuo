@@ -334,6 +334,24 @@ fn plant(path: &Path, rows: &Rows) {
     for e in &rows.entries {
         common::rows::insert(&conn, Some("acme"), e).unwrap();
     }
+    if let Some(a) = &rows.anchor {
+        conn.execute(
+            "INSERT INTO tenant_audit_anchors (tenant, through_seq, through_hash, prune_seq, \
+             prune_entry_hash, archive_sha256, at, kid, signature, state) \
+             VALUES ('acme', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'done')",
+            params![
+                a.through_seq as i64,
+                a.through_hash,
+                a.prune_seq as i64,
+                a.prune_entry_hash,
+                a.archive_sha256,
+                a.at,
+                a.kid,
+                a.signature
+            ],
+        )
+        .unwrap();
+    }
     for cp in &rows.checkpoints {
         conn.execute(
             "INSERT INTO tenant_checkpoints (tenant, seq, head_hash, at, kid, signature) \
@@ -400,16 +418,19 @@ fn the_golden_imported_chains_are_judged_in_a_store() {
 
 #[test]
 fn an_imported_chain_of_an_encrypted_source_goes_on() {
-    for from_checkpoint in [false, true] {
-        on_file(|s, path, issuer| {
-            an_imported_chain_starts_its_own_encryption(
-                s,
-                from_checkpoint,
-                |rows| plant(path, rows),
-                || SqliteAudit::open(path).unwrap(),
-                || signed(path, issuer),
-            );
-        });
+    for source in ["imported-sealed.jsonl", "imported-pruned-source.jsonl"] {
+        for from_checkpoint in [false, true] {
+            on_file(|s, path, issuer| {
+                an_imported_chain_starts_its_own_encryption(
+                    s,
+                    source,
+                    from_checkpoint,
+                    |rows| plant(path, rows),
+                    || SqliteAudit::open(path).unwrap(),
+                    || signed(path, issuer),
+                );
+            });
+        }
     }
 }
 

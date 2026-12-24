@@ -151,6 +151,45 @@ fn imported_log() -> Imported {
     log
 }
 
+/// The last seq that [`pruned_source`] had pruned when it was imported, and the last one it had.
+const BASE: u64 = 3;
+const BASE_HEAD: u64 = 7;
+
+/// An encrypted source that was pruned through [`BASE`] before the import, with the records of its
+/// keys written again before that of the prune, and the anchor of the prune. Then `more` of its own.
+fn pruned_source(more: &[DecisionRecord]) -> (Imported, Anchor) {
+    let keys = Keys::new("default");
+    let d1 = keys.dek(1);
+    let mut source = Log::new(ChainRef::default_chain());
+    source
+        .clear(index_record(&keys.index, 1))
+        .clear(dek_record(&d1, 2))
+        .seal(&d1, &keys.index, plain(3))
+        .seal(&d1, &keys.index, plain(4))
+        .clear(index_record(&keys.index, 5))
+        .clear(dek_record(&d1, 6));
+    let prune = prune_record(&source, BASE_HEAD, BASE, &[BASE]);
+    source.seal(&d1, &keys.index, prune);
+    for r in more {
+        source.clear(r.clone());
+    }
+    let anchor = Anchor::sign_in(
+        &issuer().detached_signer(),
+        &source.chain,
+        BASE,
+        source.hash(BASE),
+        BASE_HEAD,
+        source.hash(BASE_HEAD),
+        None,
+        Some(sha(&source.export(1, BASE, None, &[BASE]))),
+        at(200),
+    )
+    .unwrap();
+    let form = ChainMeta::imported(BASE, source.entries.len() as u64 + 1).unwrap();
+    source.chain = ChainRef::with_meta(&acme(), form).unwrap();
+    (Imported(source), anchor)
+}
+
 /// The files `imported-*` but the verdicts, by name.
 fn golden() -> BTreeMap<&'static str, String> {
     let mut out = BTreeMap::new();
@@ -281,6 +320,35 @@ fn golden() -> BTreeMap<&'static str, String> {
     let mut first = Imported::new(ChainRef::of(&acme()));
     first.import().clear(plain(2));
     out.insert("tenant-import-first.jsonl", first.whole(&[2]));
+
+    // A source that was pruned before the import, and one with a clear entry after what its prune
+    // left sealed.
+    let (mut based, anchor) = pruned_source(&[]);
+    based
+        .import()
+        .clear(plain(9))
+        .clear(index_record(&keys.index, 10))
+        .clear(dek_record(&d1, 11))
+        .seal(&d1, &keys.index, plain(12));
+    out.insert(
+        "imported-pruned-source.jsonl",
+        based.export(BASE + 1, 12, Some(anchor), &[4, 7, 8, 12]),
+    );
+    let (mut based, anchor) = pruned_source(&[plain(8)]);
+    based.import().clear(plain(10));
+    out.insert(
+        "imported-pruned-source-clear-in-section.jsonl",
+        based.export(BASE + 1, 10, Some(anchor), &[7, 8, 10]),
+    );
+
+    // The record that encryption was turned on in the tenant's own section. No verifier knows it
+    // there: the rule starts at the tenant's first key or sealed entry.
+    let mut own_enable = source(HEAD + 1);
+    own_enable.import().clear(enabled(7)).clear(plain(8));
+    out.insert(
+        "imported-enable-in-own-section.jsonl",
+        own_enable.whole(&[5, 6, 8]),
+    );
     out
 }
 
@@ -316,6 +384,9 @@ const OWN_KEY: &str = "imported-clear-after-own-key.jsonl";
 const OWN_SEALED: &str = "imported-clear-after-own-sealed.jsonl";
 const ENABLE: &str = "imported-clear-after-enable.jsonl";
 const AFTER_ENABLE: &str = "imported-after-enable.jsonl";
+const OWN_ENABLE: &str = "imported-enable-in-own-section.jsonl";
+const BASED: &str = "imported-pruned-source.jsonl";
+const BASED_CLEAR: &str = "imported-pruned-source-clear-in-section.jsonl";
 const AGAIN: &str = "imported-twice.jsonl";
 const NATIVE: &str = "tenant-import-after-sealed.jsonl";
 const FIRST: &str = "tenant-import-first.jsonl";
@@ -348,10 +419,13 @@ const CASES: &[Case] = &[
     Case { name: "the archive and the chain after the prune", files: &[all(ARCHIVE), all(PRUNED)], through: Some(5) },
     Case { name: "a source that ends as its encryption was turned on", files: &[all(AFTER_ENABLE)], through: Some(2) },
     Case { name: "that source and the tenant's own section in two files", files: &[cut(AFTER_ENABLE, 1, 2), cut(AFTER_ENABLE, 3, 4)], through: Some(2) },
+    Case { name: "a source that was pruned before the import", files: &[all(BASED)], through: Some(7) },
+    Case { name: "a clear entry after encryption.enable in the tenant's own section", files: &[all(OWN_ENABLE)], through: Some(5) },
     Case { name: "a native chain that starts with an import record", files: &[all(FIRST)], through: None },
     // A clear entry in the source's section, after what says that the source is sealed.
     Case { name: "a clear entry after the sealed ones of the section", files: &[all(IN_SECTION)], through: Some(6) },
     Case { name: "the same over two files", files: &[cut(IN_SECTION, 1, 5), cut(IN_SECTION, 6, 8)], through: Some(6) },
+    Case { name: "a clear entry after what the source's prune left sealed", files: &[all(BASED_CLEAR)], through: Some(8) },
     Case { name: "a clear entry after the source's encryption was turned on", files: &[all(ENABLE)], through: Some(3) },
     Case { name: "a clear entry after the source's encryption was turned on, over two files", files: &[cut(ENABLE, 1, 2), cut(ENABLE, 3, 5)], through: Some(3) },
     // A clear entry after the tenant's own section is sealed.
@@ -502,7 +576,7 @@ fn the_imported_files_are_current() {
     }
 }
 
-/// The cases that verify are the first thirteen. Each other one fails at the entry that may not be
+/// The cases that verify are the first fifteen. Each other one fails at the entry that may not be
 /// there, in its file or where the files join, or is refused for what its header says.
 #[test]
 fn only_the_import_record_of_the_chain_starts_the_rule_again() {
@@ -527,11 +601,12 @@ fn only_the_import_record_of_the_chain_starts_the_rule_again() {
         found.push((c.name, ok, refused, bad, clear.join(" ")));
     }
     let good = found.iter().take_while(|f| f.1).count();
-    assert_eq!(good, 13, "{found:#?}");
+    assert_eq!(good, 15, "{found:#?}");
     let none = |n| vec![None; n];
     let want: Vec<(bool, Vec<Option<u64>>, &str)> = vec![
         (false, vec![Some(6)], ""),
         (false, none(2), "6"),
+        (false, vec![Some(8)], ""),
         (false, vec![Some(3)], ""),
         (false, none(2), "3"),
         (false, vec![Some(8)], ""),

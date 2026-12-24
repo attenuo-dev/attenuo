@@ -839,6 +839,76 @@
       "files": [
         {
           "drop_lines": [],
+          "file": "imported-pruned-source.jsonl",
+          "replace": []
+        }
+      ],
+      "imported_through": 7,
+      "links": [],
+      "name": "a source that was pruned before the import",
+      "reports": [
+        {
+          "anchors": 1,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 4,
+          "entries": 9,
+          "first_bad_seq": null,
+          "first_seq": 4,
+          "from_anchor": true,
+          "from_genesis": false,
+          "last_seq": 12,
+          "last_signed_seq": 12,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": 3,
+          "sealed_entries": 3,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        }
+      ]
+    },
+    {
+      "error": null,
+      "files": [
+        {
+          "drop_lines": [],
+          "file": "imported-enable-in-own-section.jsonl",
+          "replace": []
+        }
+      ],
+      "imported_through": 5,
+      "links": [],
+      "name": "a clear entry after encryption.enable in the tenant's own section",
+      "reports": [
+        {
+          "anchors": 0,
+          "bad_anchors": [],
+          "bad_checkpoints": [],
+          "checkpoints": 3,
+          "entries": 8,
+          "first_bad_seq": null,
+          "first_seq": 1,
+          "from_anchor": false,
+          "from_genesis": true,
+          "last_seq": 8,
+          "last_signed_seq": 8,
+          "ok": true,
+          "outside_range": 0,
+          "pruned_through": null,
+          "sealed_entries": 3,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        }
+      ]
+    },
+    {
+      "error": null,
+      "files": [
+        {
+          "drop_lines": [],
           "file": "tenant-import-first.jsonl",
           "replace": []
         }
@@ -990,6 +1060,46 @@
           "ok": true,
           "outside_range": 0,
           "pruned_through": null,
+          "truncated": false,
+          "unsigned_tail": 0,
+          "unsigned_tail_rejected": false
+        }
+      ]
+    },
+    {
+      "error": null,
+      "files": [
+        {
+          "drop_lines": [],
+          "file": "imported-pruned-source-clear-in-section.jsonl",
+          "replace": []
+        }
+      ],
+      "imported_through": 8,
+      "links": [],
+      "name": "a clear entry after what the source's prune left sealed",
+      "reports": [
+        {
+          "anchors": 1,
+          "bad_anchors": [],
+          "bad_checkpoints": [
+            {
+              "reason": "no checkpoint signed by a key of the tenant's own covers seq 9, the first of the chain of tenant `acme`'s own rows (its `tenant.import` record): where the imported section ends must be vouched for by the tenant's own key, not by the export's header",
+              "seq": 9
+            }
+          ],
+          "checkpoints": 3,
+          "entries": 5,
+          "first_bad_seq": 8,
+          "first_seq": 4,
+          "from_anchor": true,
+          "from_genesis": false,
+          "last_seq": 10,
+          "last_signed_seq": 7,
+          "ok": false,
+          "outside_range": 0,
+          "pruned_through": 3,
+          "sealed_entries": 2,
           "truncated": false,
           "unsigned_tail": 0,
           "unsigned_tail_rejected": false

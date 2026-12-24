@@ -141,6 +141,8 @@ fn an_imported_chain_of_an_encrypted_source_verifies() {
             5,
         ),
         (&["imported-after-enable.jsonl"], 2),
+        (&["imported-pruned-source.jsonl"], 7),
+        (&["imported-enable-in-own-section.jsonl"], 5),
     ] {
         let out = verify_imported(files, through, &[]);
         assert_eq!(out.status.code(), Some(0), "{files:?}: {}", text(&out));
@@ -153,6 +155,7 @@ fn an_imported_chain_of_an_encrypted_source_verifies() {
 fn a_clear_entry_in_an_imported_chain_fails_elsewhere() {
     for (file, through, seq) in [
         ("imported-clear-in-section.jsonl", 6, 6),
+        ("imported-pruned-source-clear-in-section.jsonl", 8, 8),
         ("imported-clear-after-own-key.jsonl", 5, 8),
         ("imported-clear-after-own-sealed.jsonl", 5, 13),
         ("imported-twice.jsonl", 5, 13),

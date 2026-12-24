@@ -143,7 +143,7 @@ def test_the_shared_imported_cases_are_all_there() -> None:
         c["error"] is None and not c["links"] and all(r["ok"] for r in c["reports"])
         for c in IMPORTED["cases"]
     ]
-    assert (ok.count(True), ok.count(False)) == (13, 20)
+    assert (ok.count(True), ok.count(False)) == (15, 21)
 
 
 def follows_a_sealed_entry(record: dict[str, Any]) -> bool:

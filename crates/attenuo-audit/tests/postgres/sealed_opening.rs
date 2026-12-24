@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use attenuo_audit::{AuditError, KeyRowsIn, PostgresAudit};
+use attenuo_audit::{AuditError, ChainRef, KeyRowsIn, PostgresAudit};
 use attenuo_token::Issuer;
 
 use crate::audit::{issuer, log, signed, sql};
@@ -13,7 +13,7 @@ use crate::common::archives::{
     an_archive_has_the_format_of_its_rows,
 };
 use crate::common::imported::{
-    a_store_judges_the_golden_file, an_imported_chain_is_pruned,
+    a_changed_form_is_not_followed, a_store_judges_the_golden_file, an_imported_chain_is_pruned,
     an_imported_chain_starts_its_own_encryption, another_record_after_the_source_latches, Rows,
     WHOLE,
 };
@@ -292,6 +292,21 @@ fn plant(schema: &Schema, rows: &Rows) {
         ),
     ];
     stmts.extend(rows.entries.iter().map(|e| entry_row(Some("acme"), e)));
+    stmts.extend(rows.anchor.iter().map(|a| {
+        format!(
+            "INSERT INTO tenant_audit_anchors (tenant, through_seq, through_hash, prune_seq, \
+             prune_entry_hash, archive_sha256, at, kid, signature, state) \
+             VALUES ('acme', {}, {}, {}, {}, {}, {}, {}, {}, 'done')",
+            a.through_seq,
+            lit(&a.through_hash),
+            a.prune_seq,
+            lit(&a.prune_entry_hash),
+            lit(a.archive_sha256.as_ref().unwrap()),
+            lit(&a.at),
+            lit(&a.kid),
+            lit(&a.signature)
+        )
+    }));
     stmts.extend(rows.checkpoints.iter().map(|cp| {
         format!(
             "INSERT INTO tenant_checkpoints (tenant, seq, head_hash, at, kid, signature) \
@@ -305,6 +320,42 @@ fn plant(schema: &Schema, rows: &Rows) {
     }));
     stmts.push("SET LOCAL session_replication_role = origin".into());
     sql(schema, &stmts.join("; ")).unwrap();
+}
+
+/// Write the `chain_meta` row of `acme` for `chain`, and the marker of an import, over what the
+/// schema has, past its triggers, as only its owner can.
+fn write_form(schema: &Schema, chain: &ChainRef, marker: &str) {
+    let meta = chain.meta();
+    let stmts = [
+        "SET LOCAL session_replication_role = replica".to_owned(),
+        format!(
+            "UPDATE chain_meta SET genesis_version = {}, v2_from_seq = {}, base_seq = {} \
+             WHERE tenant = 'acme'",
+            meta.genesis_version(),
+            meta.v2_from_seq(),
+            meta.base_seq()
+        ),
+        "DELETE FROM audit_meta WHERE key = 'tenant_import:acme'".into(),
+        format!(
+            "INSERT INTO audit_meta (key, value) VALUES ('tenant_import:acme', {})",
+            lit(marker)
+        ),
+        "SET LOCAL session_replication_role = origin".into(),
+    ];
+    sql(schema, &stmts.join("; ")).unwrap();
+}
+
+#[test]
+fn a_chain_whose_stored_form_was_changed_is_not_signed() {
+    let test = "a_chain_whose_stored_form_was_changed_is_not_signed";
+    check(test, 0, |schema, issuer, s| {
+        a_changed_form_is_not_followed(
+            s,
+            |chain, marker| write_form(schema, chain, marker),
+            || log(schema),
+            || signed(schema, issuer, 0),
+        );
+    });
 }
 
 /// Every whole golden file of an imported chain, walked in a store as it is in a file.
@@ -321,16 +372,19 @@ fn the_golden_imported_chains_are_judged_in_a_store() {
 #[test]
 fn an_imported_chain_of_an_encrypted_source_goes_on() {
     let test = "an_imported_chain_of_an_encrypted_source_goes_on";
-    for from_checkpoint in [false, true] {
-        check(test, 0, |schema, issuer, s| {
-            an_imported_chain_starts_its_own_encryption(
-                s,
-                from_checkpoint,
-                |rows| plant(schema, rows),
-                || log(schema),
-                || signed(schema, issuer, 0),
-            );
-        });
+    for source in ["imported-sealed.jsonl", "imported-pruned-source.jsonl"] {
+        for from_checkpoint in [false, true] {
+            check(test, 0, |schema, issuer, s| {
+                an_imported_chain_starts_its_own_encryption(
+                    s,
+                    source,
+                    from_checkpoint,
+                    |rows| plant(schema, rows),
+                    || log(schema),
+                    || signed(schema, issuer, 0),
+                );
+            });
+        }
     }
 }
 

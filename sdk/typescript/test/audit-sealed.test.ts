@@ -176,7 +176,7 @@ describe("the shared verdicts", () => {
         (c.links as Obj[]).length === 0 &&
         (c.reports as Obj[]).every((r) => r.ok === true),
     );
-    expect([ok.length, IMPORTED.cases.length - ok.length]).toEqual([13, 20]);
+    expect([ok.length, IMPORTED.cases.length - ok.length]).toEqual([15, 21]);
   });
 });
 
