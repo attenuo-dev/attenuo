@@ -19,6 +19,7 @@ use crate::config::{Config, TenancySection};
 use crate::error::ApiError;
 use crate::operators::AdminIdentity;
 use crate::state::AppState;
+use crate::tenancy::admin_scope_tests::platform_records_of;
 use crate::tenant::{TenantCtx, TenantState};
 
 const PUBLIC: &str = "https://attenuo.example";
@@ -565,7 +566,7 @@ async fn a_guard_reload_refuses_what_the_guard_may_not_hold() {
             &default.pipeline.policy_snapshot(),
             &before.guard
         ));
-        let denied = records_of(&default, crate::tenancy::guard::RELOAD_TOOL);
+        let denied = platform_records_of(&state, crate::tenancy::guard::RELOAD_TOOL);
         let last = denied.last().unwrap();
         assert_eq!(last.decision, attenuo_core::Decision::Deny, "{what}");
         assert_eq!(last.reason, code, "{what}");
@@ -589,7 +590,7 @@ async fn a_guard_reload_refuses_what_the_guard_may_not_hold() {
     let answer = reload_guard(&state).await.unwrap();
     assert_eq!(answer["sha256"], sha256_hex(text), "{answer}");
     assert_eq!(answer["policy_ids"], json!(["platform:no-read"]));
-    let allowed = records_of(&default, crate::tenancy::guard::RELOAD_TOOL);
+    let allowed = platform_records_of(&state, crate::tenancy::guard::RELOAD_TOOL);
     let last = allowed.last().unwrap();
     assert_eq!(last.decision, attenuo_core::Decision::Allow);
     assert_eq!(answer["audit_id"], json!(last.id));
@@ -1204,7 +1205,7 @@ async fn an_empty_guard_is_refused_unless_asked_for() {
         );
         assert!(err.detail.contains("allow_empty"), "{}", err.detail);
         assert!(Arc::ptr_eq(&state.tenants().guard_in_force(), &before));
-        let last = records_of(&default, crate::tenancy::guard::RELOAD_TOOL)
+        let last = platform_records_of(&state, crate::tenancy::guard::RELOAD_TOOL)
             .pop()
             .unwrap();
         assert_eq!(last.decision, attenuo_core::Decision::Deny);
@@ -1578,7 +1579,7 @@ fn a_start_with_tenancy_installs_the_platform_policy() {
     // only when, `Tenancy::from_config` says it is on, and then installs it.
     let start = body_of(code, "    fn start(");
     for step in [
-        "let at_start = match crate::tenancy::Tenancy::from_config(config)? {\n            \
+        "let at_start = match tenancy.tenancy_of(config)? {\n            \
          Some(tenancy) => Some(TenancyAtStart::prepare(",
         "match at_start {\n            \
          Some(at_start) => state.install_tenancy(at_start),\n            \
@@ -1607,10 +1608,15 @@ fn a_start_with_tenancy_installs_the_platform_policy() {
     ] {
         assert!(install.contains(step), "install_tenancy: {step}");
     }
-    // The test constructor goes through the same functions.
-    let tests = body_of(code, "    pub(crate) fn with_tenancy_for_tests(");
-    assert!(tests.contains("TenancyAtStart::prepare("));
-    assert!(tests.contains("self.install_tenancy(at_start)"));
+    // What the start reads is the config's `[tenancy]`; only a test's own resolver is added.
+    let of = body_of(code, "    fn tenancy_of(");
+    assert!(of.contains("crate::tenancy::Tenancy::from_config(config)?"));
+    not_test_only(code, "    fn tenancy_of(");
+    // The tests' constructor is that start, on a store it marked first.
+    let tests = body_of(code, "    pub(crate) fn on_enabled_store_for_tests(");
+    let tests: String = tests.split_whitespace().collect();
+    assert!(tests
+        .ends_with("Self::start(&config,clock,storage,TenancyStart::Accepted(resolver),true,)"));
     // And the guard's load at start is not test-only either.
     let guard = include_str!("guard.rs");
     let at = guard.find("pub(crate) fn load_at_start(").unwrap();
@@ -1618,8 +1624,9 @@ fn a_start_with_tenancy_installs_the_platform_policy() {
     assert!(!attrs.contains("cfg"), "{attrs}");
 }
 
-/// Only the tests' own constructors build a state without the store's tenancy rules, or accept
-/// `[tenancy] enabled = true`: every other start is the shipped one.
+/// Only the tests' own constructors accept `[tenancy] enabled = true`, and only the start that
+/// tests hold a server without tenancy against runs without the store's tenancy rules (it is in
+/// no build but the library's own tests): every other start is the shipped one.
 #[test]
 fn only_the_tests_constructors_start_without_the_store_rules() {
     let src = include_str!("../state.rs");
@@ -1643,24 +1650,25 @@ fn only_the_tests_constructors_start_without_the_store_rules() {
         }
     }
     let expected = [
-        ("Accepted", vec!["from_config_accepting_tenancy_for_tests"]),
+        (
+            "Accepted",
+            vec![
+                "from_config_accepting_tenancy_for_tests",
+                "on_enabled_store_for_tests",
+            ],
+        ),
         (
             "Shipped",
             vec![
                 "from_config_accepting_scim_for_tests",
                 "from_config_on_postgres_accepting_scim_for_tests",
-                "from_config_on_postgres_with_chain_keys",
                 "from_config_with",
                 "from_config_with_clock",
             ],
         ),
         (
             "WithoutStoreRules",
-            vec![
-                "from_config_on_postgres_with_chain_keys",
-                "from_config_without_store_rules_for_tests",
-                "without_store_rules_for_tests",
-            ],
+            vec!["from_config_without_store_rules_for_tests"],
         ),
     ]
     .map(|(kind, fns)| (kind, fns.into_iter().collect()));
@@ -1973,14 +1981,13 @@ async fn a_tenants_directory_that_hangs_changes_nothing() {
 async fn a_guard_file_that_hangs_changes_nothing_and_frees_both_locks() {
     let f = Fixture::new(Some(GUARD));
     let (_, state) = f.server();
-    let default = tenant(&state, "default").await;
     let before = state.tenants().guard_in_force();
     std::fs::write(f.guard_file(), GUARD_NAMES_ACTION).unwrap();
     let release = hold_reads(&state, "guard_policies", "guard_policies");
 
     let err = in_time(reload_guard(&state)).await.unwrap_err();
     assert_eq!(err.stable_code(), "guard_unreadable", "{}", err.detail);
-    let last = records_of(&default, crate::tenancy::guard::RELOAD_TOOL).pop();
+    let last = platform_records_of(&state, crate::tenancy::guard::RELOAD_TOOL).pop();
     let last = last.expect("the refusal is recorded");
     assert_eq!(last.decision, attenuo_core::Decision::Deny);
     assert_eq!(last.reason, "guard_unreadable");
@@ -2019,8 +2026,7 @@ async fn a_tenant_whose_files_hang_does_not_hold_a_guard_reload() {
     assert_eq!(not_checked[0]["tenant"], "alpha", "{answer}");
     let why = not_checked[0]["reason"].as_str().unwrap();
     assert!(why.contains("reading its files: not done within"), "{why}");
-    let default = tenant(&state, "default").await;
-    let last = records_of(&default, crate::tenancy::guard::RELOAD_TOOL).pop();
+    let last = platform_records_of(&state, crate::tenancy::guard::RELOAD_TOOL).pop();
     let args = json!({
         "path": f.guard_file(),
         "sha256": answer["sha256"],

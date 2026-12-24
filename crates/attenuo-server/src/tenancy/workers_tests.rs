@@ -329,15 +329,12 @@ fn sample(state: &AppState, series: &str) -> u64 {
 
 /// A server whose node leadership the test sets, leading at first.
 fn led_server(f: &Fixture) -> (axum::Router, Arc<AppState>) {
-    let mut base = f.config.clone();
-    base.tenancy = None;
-    let state = AppState::without_store_rules_for_tests(
-        &base,
+    let state = AppState::on_enabled_store_for_tests(
+        &f.config,
         attenuo_core::clock::system_clock(),
         crate::state::Storage::Sqlite(Some(Box::new(crate::cluster::Leadership::manual(Some(1))))),
+        None,
     )
-    .unwrap()
-    .with_tenancy_for_tests(&f.config)
     .unwrap();
     let state = Arc::new(state);
     (f.router(&state), state)
@@ -1257,16 +1254,13 @@ async fn a_tenant_url_that_resolves_to_an_own_listener_is_never_sent_a_request()
         "hook.test".to_owned(),
         vec![IpAddr::from([127, 0, 0, 1])],
     )])));
-    let mut base = f.config.clone();
-    base.tenancy = None;
     let state = Arc::new(
-        AppState::without_store_rules_for_tests(
-            &base,
+        AppState::on_enabled_store_for_tests(
+            &f.config,
             attenuo_core::clock::system_clock(),
             crate::state::Storage::Sqlite(None),
+            Some(resolver),
         )
-        .unwrap()
-        .with_tenancy_resolving_for_tests(&f.config, resolver)
         .unwrap(),
     );
     let app = f.router(&state);
@@ -1392,16 +1386,13 @@ async fn an_own_listener_sees_no_connection_from_a_tenant_client() {
         "hook.test".to_owned(),
         vec![IpAddr::from([127, 0, 0, 1])],
     )])));
-    let mut base = f.config.clone();
-    base.tenancy = None;
     let state = Arc::new(
-        AppState::without_store_rules_for_tests(
-            &base,
+        AppState::on_enabled_store_for_tests(
+            &f.config,
             attenuo_core::clock::system_clock(),
             crate::state::Storage::Sqlite(None),
+            Some(resolver),
         )
-        .unwrap()
-        .with_tenancy_resolving_for_tests(&f.config, resolver)
         .unwrap(),
     );
     let app = f.router(&state);
@@ -1718,6 +1709,7 @@ async fn a_disabled_tenants_checkpoint_sink_lane_stops() {
     );
     let (_app, state) = f.server();
     let sink = state.checkpoint_sink.as_ref().expect("a sink");
+    // The platform chain's own lane is there from the start, which signed that chain.
     for (tenant, seq) in [("alpha", 1), ("beta", 1)] {
         sink.handle().push(&attenuo_audit::Checkpoint {
             seq,
@@ -1728,10 +1720,10 @@ async fn a_disabled_tenants_checkpoint_sink_lane_stops() {
             tenant: Some(tenant.into()),
         });
     }
-    assert_eq!(sink.lane_tenants(), ["alpha", "beta"]);
+    assert_eq!(sink.lane_tenants(), ["alpha", "beta", "platform"]);
     f.edit_tenant("alpha", |t| format!("enabled = false\n{t}"));
     reload(&state).await;
-    assert_eq!(sink.lane_tenants(), ["beta"]);
+    assert_eq!(sink.lane_tenants(), ["beta", "platform"]);
 }
 
 /// The platform chain's lane of the checkpoint sink is no tenant's: every reconcile of the
@@ -1890,3 +1882,6 @@ async fn held_runs_nothing(by_keys_reload: bool) {
 
 #[path = "readiness_tests.rs"]
 mod readiness_tests;
+
+#[path = "tenant_admin_tests.rs"]
+mod tenant_admin_tests;

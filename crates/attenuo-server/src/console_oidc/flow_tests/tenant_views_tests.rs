@@ -112,13 +112,12 @@ async fn start_with(alpha_token: &str, scim: Option<crate::config::ConsoleScimSe
         ..crate::config::TenancySection::default()
     });
     let state = Arc::new(
-        AppState::without_store_rules_for_tests(
-            &cfg,
+        AppState::on_enabled_store_for_tests(
+            &with,
             clock.clone(),
             crate::state::Storage::Sqlite(None),
+            None,
         )
-        .unwrap()
-        .with_tenancy_for_tests(&with)
         .unwrap(),
     );
     let oidc = state.console_oidc().expect("sign-in is on").clone();

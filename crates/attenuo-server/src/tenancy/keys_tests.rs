@@ -82,18 +82,16 @@ impl Fixture {
         Arc::new(AppState::from_config_with_tenancy_for_tests(&self.config).unwrap())
     }
 
-    /// As [`state`](Self::state), with `before` run on the platform's state first.
-    fn state_with(&self, before: impl FnOnce(&AppState)) -> Arc<AppState> {
-        let mut base = self.config.clone();
-        base.tenancy = None;
-        let state = AppState::without_store_rules_for_tests(
-            &base,
-            attenuo_core::clock::system_clock(),
-            crate::state::Storage::Sqlite(None),
-        )
-        .unwrap();
-        before(&state);
-        Arc::new(state.with_tenancy_for_tests(&self.config).unwrap())
+    /// As [`state`](Self::state), with a platform's key of its own in a file, and `before` run
+    /// with it before the start.
+    fn state_with(&self, before: impl FnOnce(&Issuer)) -> Arc<AppState> {
+        let mut config = self.config.clone();
+        let platform = Issuer::generate(crate::state::issuer_config(&config).unwrap());
+        let file = self.keys.parent().unwrap().join("issuer.pem");
+        std::fs::write(&file, platform.private_key_pem()).unwrap();
+        config.issuer.private_key_pem_path = Some(file);
+        before(&platform);
+        Arc::new(AppState::from_config_with_tenancy_for_tests(&config).unwrap())
     }
 }
 
@@ -331,16 +329,7 @@ fn a_key_shared_with_the_platform_or_another_tenant_is_refused() {
         // gamma's retired keys hold the platform's key.
         let prev = f.key_dir("gamma").join(PREVIOUS_DIR);
         std::fs::create_dir_all(&prev).unwrap();
-        std::fs::write(
-            prev.join("platform.pem"),
-            platform
-                .tenants()
-                .default_tenant()
-                .keys()
-                .issuer
-                .private_key_pem(),
-        )
-        .unwrap();
+        std::fs::write(prev.join("platform.pem"), platform.private_key_pem()).unwrap();
         // beta's signing key is alpha's.
         let a = Issuer::generate(crate::state::issuer_config(&f.config).unwrap());
         for t in ["alpha", "beta"] {
@@ -2030,13 +2019,11 @@ async fn a_late_keys_reload_leaves_a_tenant_with_no_keys_without_any() {
     assert!(has_none(), "a late read gave a tenant its keys");
     let audit = state.unscoped_audit();
     assert!(audit.chain_head(&beta).unwrap().is_none());
-    let platforms = &state.tenants().default_tenant().stores.audit;
-    let head = attenuo_audit::AuditSink::head(&**platforms).unwrap();
-    let record = head.unwrap().record;
-    assert_eq!(
-        (record.tool.as_str(), record.reason.as_str()),
-        ("admin.keys.reload", "key_file_unreadable")
-    );
+    let records =
+        crate::tenancy::admin_scope_tests::platform_records_of(&state, "admin.keys.reload");
+    let reasons: Vec<_> = records.iter().map(|r| r.reason.as_str()).collect();
+    assert_eq!(reasons, ["key_file_unreadable"]);
+    assert_eq!(records[0].decision, attenuo_core::Decision::Deny);
     drop(release);
     state.reload_reads.all_ended().await;
     assert!(has_none(), "a read nobody waited for did something");
