@@ -1847,7 +1847,8 @@ DROP INDEX checkpoint_deliveries_newest_idx;";
 /// record signs one digest over all of them (`tenants`), so its text stays short.
 ///
 /// The rows are of the newest record only, so they are changed and deleted. A trigger takes the
-/// share lock of the leader epoch for every change and refuses a row that names another epoch.
+/// share lock of the leader epoch once for each statement that changes them, and refuses a
+/// statement that leaves a row with another epoch.
 /// It cannot tell the leader's rows from others: the digest in the signed record does.
 const V25: &str = "CREATE TABLE cluster_in_force_entries (
     name   TEXT   PRIMARY KEY CHECK (length(name) BETWEEN 1 AND 64),
@@ -1861,18 +1862,22 @@ DECLARE
     leader BIGINT;
 BEGIN
     leader := {schema}.cluster_epoch_locked();
-    IF TG_OP = 'DELETE' THEN
-        RETURN OLD;
+    IF TG_OP <> 'DELETE' THEN
+        IF EXISTS (SELECT 1 FROM changed c WHERE c.epoch IS DISTINCT FROM leader) THEN
+            RAISE EXCEPTION 'attenuo: an entry of the digests in force is written only at the '
+                'leader epoch now';
+        END IF;
     END IF;
-    IF NEW.epoch IS DISTINCT FROM leader THEN
-        RAISE EXCEPTION 'attenuo: an entry of the digests in force is written only at the '
-            'leader epoch now';
-    END IF;
-    RETURN NEW;
+    RETURN NULL;
 END $$;
-CREATE TRIGGER cluster_in_force_entries_changes BEFORE INSERT OR UPDATE OR DELETE
-    ON cluster_in_force_entries
-    FOR EACH ROW EXECUTE FUNCTION cluster_in_force_entries_guard();
+CREATE TRIGGER cluster_in_force_entries_inserts AFTER INSERT ON cluster_in_force_entries
+    REFERENCING NEW TABLE AS changed
+    FOR EACH STATEMENT EXECUTE FUNCTION cluster_in_force_entries_guard();
+CREATE TRIGGER cluster_in_force_entries_updates AFTER UPDATE ON cluster_in_force_entries
+    REFERENCING NEW TABLE AS changed
+    FOR EACH STATEMENT EXECUTE FUNCTION cluster_in_force_entries_guard();
+CREATE TRIGGER cluster_in_force_entries_deletes AFTER DELETE ON cluster_in_force_entries
+    FOR EACH STATEMENT EXECUTE FUNCTION cluster_in_force_entries_guard();
 CREATE TRIGGER cluster_in_force_entries_no_truncate BEFORE TRUNCATE ON cluster_in_force_entries
     FOR EACH STATEMENT EXECUTE FUNCTION audit_refuse();";
 
@@ -2663,7 +2668,9 @@ const DELEGATION_TRIGGERS: &[(&str, &str, &str)] = &[
 /// The triggers of version 25: the guard of the entries of the digests in force.
 #[rustfmt::skip]
 const ENTRIES_TRIGGERS: &[(&str, &str, &str)] = &[
-    ("cluster_in_force_entries_changes", "cluster_in_force_entries", "cluster_in_force_entries_guard"),
+    ("cluster_in_force_entries_inserts", "cluster_in_force_entries", "cluster_in_force_entries_guard"),
+    ("cluster_in_force_entries_updates", "cluster_in_force_entries", "cluster_in_force_entries_guard"),
+    ("cluster_in_force_entries_deletes", "cluster_in_force_entries", "cluster_in_force_entries_guard"),
     ("cluster_in_force_entries_no_truncate", "cluster_in_force_entries", "audit_refuse"),
 ];
 

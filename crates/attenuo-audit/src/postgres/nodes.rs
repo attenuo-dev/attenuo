@@ -69,6 +69,10 @@ pub const IN_FORCE_DIGESTS_MAX: usize = 4096;
 /// read stops one row past it, and the entries then count for nothing.
 pub const IN_FORCE_ENTRIES_MAX: usize = 65_536;
 
+/// The most entries one statement writes, so that the time a statement may take
+/// (`statement_timeout_ms`) is not the time for all of them.
+const IN_FORCE_ENTRIES_AT_ONCE: usize = 8_192;
+
 /// The most characters of an entry's name and of its digest: the checks of
 /// `cluster_in_force_entries`.
 const IN_FORCE_ENTRY_CHARS: usize = 64;
@@ -1004,19 +1008,21 @@ fn put_in_force_entries(
          (SELECT 1 FROM unnest($1::text[]) AS now (name) WHERE now.name = old.name)",
         &[&names],
     )?;
-    if names.is_empty() {
-        return Ok(());
+    for (names, digests) in names
+        .chunks(IN_FORCE_ENTRIES_AT_ONCE)
+        .zip(digests.chunks(IN_FORCE_ENTRIES_AT_ONCE))
+    {
+        tx.execute(
+            "INSERT INTO cluster_in_force_entries AS old (name, digest, epoch, seq) \
+             SELECT now.name, now.digest, $3, $4 \
+             FROM unnest($1::text[], $2::text[]) AS now (name, digest) \
+             LEFT JOIN cluster_in_force_entries here ON here.name = now.name \
+             WHERE here.digest IS DISTINCT FROM now.digest \
+             ON CONFLICT (name) DO UPDATE \
+             SET digest = EXCLUDED.digest, epoch = EXCLUDED.epoch, seq = EXCLUDED.seq",
+            &[&names, &digests, &e, &seq],
+        )?;
     }
-    tx.execute(
-        "INSERT INTO cluster_in_force_entries AS old (name, digest, epoch, seq) \
-         SELECT now.name, now.digest, $3, $4 \
-         FROM unnest($1::text[], $2::text[]) AS now (name, digest) \
-         LEFT JOIN cluster_in_force_entries here ON here.name = now.name \
-         WHERE here.digest IS DISTINCT FROM now.digest \
-         ON CONFLICT (name) DO UPDATE \
-         SET digest = EXCLUDED.digest, epoch = EXCLUDED.epoch, seq = EXCLUDED.seq",
-        &[&names, &digests, &e, &seq],
-    )?;
     Ok(())
 }
 
