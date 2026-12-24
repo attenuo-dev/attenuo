@@ -13,7 +13,8 @@ use attenuo_core::{Decision, DecisionRecord, DelegationChain, LeaseId, RecordKin
 use crate::cases::signed_log::{limits, now, signed};
 use crate::common::{chain, record, record_for};
 use crate::factory::{Cap, Factory};
-use crate::support::{keys, prune_record};
+use crate::support::switched_issuer;
+use crate::support::{keys, keys_of, prune_record};
 
 fn tenant(name: &str) -> TenantId {
     TenantId::parse(name).unwrap()
@@ -334,6 +335,103 @@ pub fn tenant_chains_are_signed_on_their_own(f: &dyn Factory) {
             "{name}: {err:?}"
         );
     }
+}
+
+/// The platform chain is one more chain to the signer: the timer signs its head when it
+/// moved, beside the tenants' chains, with the platform's own key, and signs nothing for it
+/// when it did not. While the platform has no key its chain is not signed, and the chains
+/// beside it are.
+pub fn the_platform_chain_is_signed_as_the_others_are(f: &dyn Factory) {
+    let (_switch, store, db) = signed(f, 4);
+    let log = db.raw_audit();
+    let name = f.name();
+    let (a, p) = (tenant("chain-a"), TenantId::platform());
+    let (of_a, of_p) = (switched_issuer().1, switched_issuer().1);
+    log.chains_require_own_keys();
+    log.chain_set_signer(&a, Some(of_a.detached_signer()))
+        .unwrap();
+    log.chain_append(&p, record(0), PLAIN).unwrap();
+    log.chain_append(&a, record(1), PLAIN).unwrap();
+    assert_eq!(
+        log.chains_checkpoint_if_new(now()).unwrap(),
+        1,
+        "{name}: A alone while the platform has no key"
+    );
+    assert_eq!(
+        log.chain_checkpoint_covering(&p, 0).unwrap(),
+        None,
+        "{name}"
+    );
+
+    log.chain_set_signer(&p, Some(of_p.detached_signer()))
+        .unwrap();
+    let signed_now = |head: u64| {
+        let of_chain = log.chain_checkpoints_before(&p, u64::MAX, 1).unwrap();
+        let cp = of_chain.first().unwrap_or_else(|| panic!("{name}: {head}"));
+        assert_eq!(cp.seq, head, "{name}");
+        assert_eq!(cp.kid, of_p.key_id(), "{name}");
+        assert_eq!(cp.tenant.as_deref(), Some("platform"), "{name}");
+        assert_eq!(
+            cp.head_hash,
+            log.chain_range(&p, head, 1).unwrap()[0].entry_hash,
+            "{name}"
+        );
+    };
+    assert_eq!(log.chains_checkpoint_if_new(now()).unwrap(), 1, "{name}");
+    signed_now(1);
+    // The signer's own pass signs the boundary at 4: nothing here asks for it.
+    for i in 2..5 {
+        log.chain_append(&p, record(i), PLAIN).unwrap();
+    }
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while log.chain_checkpoint_covering(&p, 4).unwrap().is_none() {
+        assert!(
+            std::time::Instant::now() < until,
+            "{name}: the boundary of the platform chain is not signed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    signed_now(4);
+    // Both moved: both are signed. Then neither: nothing is.
+    log.chain_append(&p, record(5), PLAIN).unwrap();
+    log.chain_append(&a, record(6), PLAIN).unwrap();
+    assert_eq!(log.chains_checkpoint_if_new(now()).unwrap(), 2, "{name}");
+    signed_now(5);
+    assert_eq!(log.chains_checkpoint_if_new(now()).unwrap(), 0, "{name}");
+
+    let report = log.chain_verify_signed(&p, &keys(&of_p)).unwrap();
+    assert!(report.ok, "{name}: {report:?}");
+    assert_eq!((report.checkpoints, report.unsigned_tail), (3, 0), "{name}");
+    // The platform's key answers for its chain only: the store's signer keeps none of it.
+    let kids = log.signing_kids().unwrap();
+    assert!(!kids.contains(&of_p.key_id()), "{name}: {kids:?}");
+    assert!(!kids.contains(&store.key_id()), "{name}: {kids:?}");
+}
+
+/// The key ids the store answers for hold no key of the platform chain, also on a handle that
+/// was not given that key yet: a reload of the store's keys never asks for it. A tenant's
+/// chain whose own keys that handle was not given is answered for.
+pub fn the_platform_chains_key_is_never_the_stores_to_keep(f: &dyn Factory) {
+    let (_switch, store, db) = signed(f, 4);
+    let log = db.raw_audit();
+    let name = f.name();
+    let (a, p) = (tenant("chain-a"), TenantId::platform());
+    let (of_a, of_p) = (switched_issuer().1, switched_issuer().1);
+    for (t, key) in [(&a, &of_a), (&p, &of_p)] {
+        log.chain_set_signer(t, Some(key.detached_signer()))
+            .unwrap();
+        log.chain_append(t, record(0), PLAIN).unwrap();
+    }
+    assert_eq!(log.chains_checkpoint_if_new(now()).unwrap(), 2, "{name}");
+    // Postgres names only keys the handle trusts: it is given both.
+    let second = f.open_second(&db);
+    second
+        .raw_audit()
+        .trust_checkpoint_keys(&keys_of(&[&store, &of_a, &of_p]))
+        .unwrap();
+    let kids = second.raw_audit().signing_kids().unwrap();
+    assert!(kids.contains(&of_a.key_id()), "{name}: {kids:?}");
+    assert!(!kids.contains(&of_p.key_id()), "{name}: {kids:?}");
 }
 
 /// Plan test 9 (multi-tenancy plan PR 5, part 5c): a prune of one tenant's chain deletes that
