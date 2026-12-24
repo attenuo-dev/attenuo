@@ -469,7 +469,7 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
   | Loose base64url in the header, in the payload | a header with an unused bit set; a payload with an unused bit set | all three |
   | `alg` of a JWK is not read | P-256 key: alg EdDSA | all three |
   | `use` of a JWK is not read | P-256 key: for encryption | all three |
-  | The length of a coordinate is not compared | Rust and Python: Ed25519 key: x of 31 bytes; TypeScript: the test `says why it cannot be used` (its library checks the length too) | all three |
+  | The length of a coordinate is not compared | Rust and Python: Ed25519 key: x of 31 bytes; TypeScript: P-256 key: x of 33 bytes and y of 31 | all three |
   | Loose base64url in a coordinate | P-256 key: x with an unused bit set | all three |
   | The point is not checked to be on the curve | P-256 key: a point off the curve | Rust (in the SDKs the library cannot load such a key) |
   | A coordinate at or above the prime is taken | P-256 key: y of a point with the prime added | Python (`ring` and WebCrypto refuse it) |

@@ -12,7 +12,7 @@ Test tokens for every verifier of attenuo's delegation and approval tokens: the 
 | `kind` | `delegation` or `approval`: which check it is for |
 | `jwks` | The name of the JWK Set to verify it with |
 | `token` | The parts of the token; join them with dots |
-| `refused` | `null` for a token to accept, else what is wrong: `key` (no key to check it with), `alg` (the algorithm is not the key's), `signature` (it does not verify) or `form` (a part is not in strict base64url) |
+| `refused` | `null` for a token to accept, else what is wrong: `key` (no key to check it with), `alg` (the algorithm is not the key's), `signature` (it does not verify) or `form` (not three parts, or a part is not in strict base64url) |
 
 The keys were made when the file was written and thrown away. No private key is in it.
 

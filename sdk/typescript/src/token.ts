@@ -278,12 +278,13 @@ function audienceOf(aud: unknown): [unknown, string[]] {
  * Verify `jwt` against a JWKS document and return the decoded, verified token.
  *
  * Checks: the signature, by an Ed25519 key (`EdDSA`) or a P-256 key (`ES256`) of `jwks`, `typ`,
- * `exp`, `iss`/`aud` (see below), and that `sub` and `act` agree with `chain`. `typ` must be exactly `attenuo+jwt` both in the header and in the claims, so
- * another kind of JWT signed with the same key is refused. A token bound to MCP endpoints has an
- * array `aud`: the audience first, then its `Token.resources`; `audience` pins the first member.
- * Such a token is refused unless `resource` names one of its resources (or `ignoreResources` is
- * set by a caller that checks them itself). Rejects with `VerificationError` when a check fails or
- * `jwt` cannot be read as a delegation token.
+ * `exp`, `iss`/`aud` (see below), and that `sub` and `act` agree with `chain`. `typ` must be
+ * exactly `attenuo+jwt` both in the header and in the claims, so another kind of JWT signed with
+ * the same key is refused. A token bound to MCP endpoints has an array `aud`: the audience first,
+ * then its `Token.resources`; `audience` pins the first member. Such a token is refused unless
+ * `resource` names one of its resources (or `ignoreResources` is set by a caller that checks them
+ * itself). Rejects with `VerificationError` when a check fails or `jwt` cannot be read as a
+ * delegation token.
  *
  * **Key and algorithm.** The kind of a key fixes its algorithm. The header's `kid` names the key,
  * and `alg` must be the algorithm of that key; without a `kid`, each key of the header's `alg` is

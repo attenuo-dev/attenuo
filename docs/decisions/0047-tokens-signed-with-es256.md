@@ -22,7 +22,7 @@ All three sign ECDSA over P-256 with SHA-256. The key service gets a 32-byte dig
 
 How does attenuo issue and verify ES256 tokens beside Ed25519 ones, without a way for a token to choose how it is checked, and what do verifiers have to do?
 
-Nothing in this ADR is built. Names marked *(proposed)* do not exist today.
+Only the verifiers are built (step 13a, under More Information). Names marked *(proposed)* do not exist today.
 
 ## Decision Drivers
 
