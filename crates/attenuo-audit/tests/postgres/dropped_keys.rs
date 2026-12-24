@@ -421,6 +421,14 @@ fn a_ceiling_that_does_not_verify_gives_no_time() {
         .unwrap();
     assert_eq!(delivered(&bed.log, "acme"), Ok(None));
     assert!(unknown(&bed.log) > 0);
+    // The reads of one check that found no time look for it again.
+    let reads = bed.log.rollback_reads();
+    let read = || {
+        reads
+            .delivered_through_in(&ChainRef::of(&t("acme")))
+            .unwrap()
+    };
+    assert_eq!(read(), None);
     bed.db
         .sql(&format!(
             "ALTER TABLE audit_key_ceilings DISABLE TRIGGER USER; \
@@ -430,6 +438,7 @@ fn a_ceiling_that_does_not_verify_gives_no_time() {
         ))
         .unwrap();
     store(&new);
+    assert_eq!(read(), Some(seq));
     assert_eq!(delivered(&bed.log, "acme"), Ok(Some(seq)));
     bed.fill_ceilings();
     assert_eq!(delivered(&bed.log, "acme"), Ok(None));
