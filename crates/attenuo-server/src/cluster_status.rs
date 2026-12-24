@@ -3261,9 +3261,9 @@ impl<'a> Reload<'a> {
             }
         }
         if let Some((_, listed)) = ceilings {
-            let conflicts = &state.leadership.counters().key_ceiling_conflicts;
+            let counters = state.leadership.counters();
             for (kid, ceiling, w) in written {
-                note_ceiling(conflicts, listed, kid, ceiling, w);
+                note_ceiling(&counters, listed, kid, ceiling, w);
             }
         }
         Ok((Some(write), Some(id)))
@@ -3591,18 +3591,19 @@ fn ceiling_refused(kid: &str, e: &attenuo_audit::AuditError) -> ApiError {
 
 /// What the store found when it stored the ceiling `ceiling` of the dropped key `kid`: a row
 /// there already for that key and signer is kept. When it is lower than the one wanted (the
-/// ceiling of an earlier drop), that is logged and counted in `conflicts`: a node that starts or
-/// takes over goes by the rows, so it trusts the key for less than this one. A higher one takes
-/// nothing away. A row there that the signer did not make (a planted one) never gets here: the
-/// store refuses it, naming the key and the signer, and the keys reload with it.
+/// ceiling of an earlier drop), that is logged and counted: a node that starts or takes over
+/// goes by the rows, so it trusts the key for less than this one. A higher one takes nothing
+/// away. A row there that the signer did not make (a planted one) never gets here: the store
+/// refuses it, naming the key and the signer, and the keys reload with it.
 #[cfg(feature = "postgres")]
 fn note_ceiling(
-    conflicts: &std::sync::atomic::AtomicU64,
+    counters: &crate::cluster::ClusterCounters,
     listed: &attenuo_audit::CheckpointKeys,
     kid: &str,
     ceiling: u64,
     written: attenuo_audit::CeilingWrite,
 ) {
+    let conflicts = &counters.key_ceiling_conflicts;
     match written {
         attenuo_audit::CeilingWrite::Inserted(at) if at == ceiling => {}
         attenuo_audit::CeilingWrite::Inserted(at) => {
@@ -4789,9 +4790,9 @@ mod tests {
             })
         };
         let conflicts = |listed: &crate::issuer_keys::IssuerKeys, written| {
-            let n = std::sync::atomic::AtomicU64::new(0);
+            let n = crate::cluster::ClusterCounters::default();
             note_ceiling(&n, &listed.checkpoint_keys, &kid, 9, written);
-            n.into_inner()
+            n.key_ceiling_conflicts.into_inner()
         };
         for (written, count) in [
             (row(0), 1),
