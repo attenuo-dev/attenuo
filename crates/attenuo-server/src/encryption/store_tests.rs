@@ -130,6 +130,8 @@ impl ValueSealing for Rings {
                     clock: d.clock.clone(),
                     chain: d.chain.clone(),
                     node: node(),
+                    may_write: Arc::new(|| Ok(())),
+                    first_keys: true,
                     config: RingConfig::default(),
                 };
                 let ring = KeyRing::new(tenant.clone(), parts).unwrap();

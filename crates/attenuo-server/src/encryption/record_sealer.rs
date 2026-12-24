@@ -2,20 +2,50 @@
 //! sections 2 and 3, plan PR 5): [`RecordSealer`] for [`RingSealer`], which also seals the
 //! tenant's column values, so that a key's record is written once for both.
 //!
-//! **Not reachable yet**, as the ring: nothing in the server builds one until plan PR 7.
+//! **Not reachable yet**, as the ring: no config that has `[encryption]` starts.
 //!
 //! The errors are those of the column values' sealer (`sealer.rs`): they name the key and the
 //! kind of failure, never the record or the key service's own words.
 
 use std::sync::Arc;
+use std::time::Instant;
 
-use attenuo_audit::record_seal::{ReadyRecordSealer, RecordSealer};
+use attenuo_audit::record_seal::{PageOpener, ReadyRecordSealer, RecordSealer};
 use attenuo_audit::seal::{RecordEnvelope, TagField};
-use attenuo_audit::AuditError;
+use attenuo_audit::{AuditError, SealingFault};
 use attenuo_core::DecisionRecord;
+use attenuo_kms::WrapErrorKind;
 
-use super::ring::{KeyRing, ReadyKeys, RingError};
+use super::ring::{KeyRing, ReadPage, ReadyKeys, RingError};
 use super::sealer::{fault, RingSealer};
+
+/// The page of one answer, with the ring that opens it.
+struct RingPage {
+    ring: Arc<KeyRing>,
+    page: ReadPage,
+}
+
+impl PageOpener for RingPage {
+    fn open(&self, envelope: &RecordEnvelope) -> Result<Option<DecisionRecord>, AuditError> {
+        match self.ring.open_record_on(&self.page, envelope) {
+            Ok(record) => Ok(Some(record)),
+            // A key that left the cache at that moment, for another use: nothing is known of it.
+            Err(RingError::NotAsked | RingError::NotKept | RingError::Dropped) => Ok(None),
+            Err(RingError::Unavailable(e)) if e.kind() == WrapErrorKind::BadResponse => {
+                tracing::debug!(error = %e, "the key service gave no valid answer for a key");
+                let key = &envelope.header().dek;
+                Err(AuditError::Sealing {
+                    kind: SealingFault::KeyRefused,
+                    detail: format!(
+                        "an audit record under key `{key}`: the key service gives no valid \
+                         answer for one of its keys"
+                    ),
+                })
+            }
+            Err(e) => Err(not_opened(&self.ring, envelope, e)),
+        }
+    }
+}
 
 /// The keys got ready, with the ring that uses them.
 struct ReadyRecords {
@@ -49,6 +79,13 @@ impl RecordSealer for RingSealer {
         self.ring
             .lookup_tags(field, value, true)
             .map_err(|e| fault(self.ring.tenant(), "a search of the audit log by tag", e))
+    }
+
+    fn page(&self, until: Option<Instant>) -> Result<Box<dyn PageOpener>, AuditError> {
+        Ok(Box::new(RingPage {
+            ring: self.ring.clone(),
+            page: self.ring.page(until),
+        }))
     }
 }
 

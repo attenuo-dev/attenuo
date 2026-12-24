@@ -271,7 +271,7 @@ The placeholder paragraph of the Platform page on branch `feat/console-tenant-vi
 ### 3.10 HA
 
 - **Fence.** The platform chain's head is a row of `tenant_audit_heads` with its epoch; the chain trigger and `cluster_epoch_guard` already cover every tenant head, so a deposed leader cannot append to it.
-- **Takeover reads.** The store rules and marker checks are run again (D18); the full check judges the platform chain (3.3); the platform key is re-read with the tenants' keys, and a node that cannot read or judge it refuses the takeover (3.3); a pending store is completed before the promotion (3.4); the promotion goes to the platform chain (3.5); a changed default set is written in the default chain (D17); the platform chain's lane gets what it is owed at the new term (PR 12 lanes).
+- **Takeover reads.** The store rules and marker checks are run again (D18); the full check judges the platform chain (3.3); the platform key is re-read with the tenants' keys, and a node that cannot read or judge it refuses the takeover (3.3); a pending store is completed before the promotion (3.4); the promotion goes to the platform chain (3.5); a changed default set is written in the default chain (D17); the platform chain's lane gets what it is owed at the new term (PR 12 lanes; as built in 4.17).
 - **Standbys** do not complete, write or prune anything of the platform chain.
 
 ### 3.11 Security rules, negative tests and mutations
@@ -1559,7 +1559,7 @@ There were two ways out: a longer wait after a refusal that trying again cannot 
 
 ### 4.15 A start and a takeover with thousands of tenants (schema step of its own)
 
-**Status: approved on 23 December 2026. The rollback check, the indexes and the check of the policies are built, the rest is not** ("As built" and "The pull requests" below). With section 4.14 the record no longer limits the number of tenants. The time of a takeover does. This section says where the time goes and how the work stops growing with a wait for each tenant. Measured on commit `3d6204df`, an optimized build, Postgres 16.
+**Status: approved on 23 December 2026. The rollback check, the indexes, the name guard and the check of the policies are built, the rest is not** ("As built" and "The pull requests" below). With section 4.14 the record no longer limits the number of tenants. The time of a takeover does. This section says where the time goes and how the work stops growing with a wait for each tenant. Measured on commit `3d6204df`, an optimized build, Postgres 16.
 
 #### What it takes today
 
@@ -1659,7 +1659,7 @@ The limit of 60 seconds stays. The supported number of tenants in the operator g
 - **Keys in Vault.** They are read 16 at a time and within 20 seconds in all, as today. A tenant whose key is late is held.
 - **SQLite.** A start does the same steps with no network. It gets the facts read once and the map of keys, through the same call. Its name guard reads a long chain in the same way as on Postgres, so it gets the same index.
 
-#### As built: the rollback check and the indexes
+#### As built: the rollback check, the indexes and the name guard
 
 The schema step is number 24.
 
@@ -1675,7 +1675,7 @@ The schema step is number 24.
 - **A checkpoint in the sink that does not verify.** What the database alone records is looked at first, so a delivery above the head of that chain is a rollback and not only a reason to hold it. A run did this for the tenants before; now it is done for the platform chain too, and for a tenant that is judged before its keys go in force.
 - **`judge_tenants`** judges the tenants that are about to get keys in the same pages, each under those keys: the sink's checkpoint and the checkpoint and anchor rows of the database (`rollback_view_each_under`). The chain has no key then, or an older one, and would vouch for no row its next keys signed. A run does the same with the keys it took before it asked the sink, so a tenant turned off meanwhile is no rollback. When the run finds a rollback and the chain has other keys by then, its rows are read once more under those, against the same answer of the sink: a prune under a new key is no rollback. The sink is not asked again, since a later checkpoint could be of the history after a loss, and when that read fails the rollback stands. Known limit: a prune anchor over the sink's newest checkpoint counts only under a key among those given. When the key that signed it was dropped, and no later checkpoint reached the sink, the judgement finds a rollback. A keys reload drops such a key only with `allow_drop_audit_key` and `allow_hold_unjudged`. The same comes of a tenant whose keys change, that is pruned through that checkpoint and is turned off or held, all while a run waits for the sink. A reload that adds many tenants makes the same few statements.
 - **Read alone.** Beside a chain whose newest row does not verify, these are read as before, each on its own: the default chain, a tenant asked for twice, and a chain whose row at the reference does not decode. An error of such a read counts for that chain alone.
-- **No statement is sure to use the admin index yet.** That of today gives the conditions as parameters. The name guard comes with its own pull request. Its statement must name `kind = 'admin'` and `decision = 'allow'` as they stand in the index and not as parameters, or a general plan does not take the index.
+- **The name guard uses the admin index.** `AuditChainsIn::chains_newest_admin` answers for many chains the newest allowed administrative records of one tool. The guard asks it for 256 names at a time, once for each of the two kinds of record, so a store that is too busy is asked again for these alone. On Postgres one statement for each page of 256 chains finds the chains that have such a record at all, and only those are read, each under its tenant's scope. On SQLite each chain is one read for each form its tool is stored in. The statements name `kind = 'admin'` and `decision = 'allow'` as they stand in the index and not as parameters, or a general plan on Postgres does not take it. On SQLite the statement names the index too, since without statistics of the table SQLite takes the primary key. A record that does not read refuses the pass: the chains of its page are then read one after another, and the message names the first that fails and says why. A store that is gone, too busy or led by another node fails for every chain, so there none is read again and no tenant is named. A column that the database cannot give back in its type looks the same.
 - **Tests:** `crates/attenuo-server/src/rollback/tests.rs` counts the statements and the reads of the sink with 20 and with 300 tenants. `crates/attenuo-audit/tests/postgres/many_chains.rs` compares the shared reads with the single ones, as the superuser and as the runtime role under row-level security, on chains with rows that do not verify, rows swapped between tenants, a damaged row, an imported chain and the platform chain.
 
 #### As built: the policies
@@ -1719,7 +1719,7 @@ So where nothing changed, a tenant costs 0.05 to 0.3 ms. The worst case stays as
 | Pull request | Scope | Schema | Needs |
 |---|---|---|---|
 | Rollback check | Points 1 and 5 | one step | nothing |
-| Name guard | Point 3 | none | the open change of the tenant names (`tenancy/names.rs`) |
+| Name guard (built) | Point 3 | none | the open change of the tenant names (`tenancy/names.rs`) |
 | Policies (built) | Point 6 | none | nothing |
 | Keys on the chains | Points 2 and 4, the timer, the 2,000-tenant test | none | the import and key checks, and section 4.14 |
 
@@ -1737,7 +1737,7 @@ The deliveries of every chain are signed with the store's key. A keys reload tha
 - **Too many ceilings.** A read that takes 4,096 rows may lack the earliest row of a key, so it gives no time of any key, and no delivery of a dropped key counts on these chains.
 - **The epoch.** `audit_key_ceilings` has no epoch column, so the epoch of a delivery is not compared.
 - **A key the node does not hold.** A reader first looks at the newest 256 rows of the chain. When none counts and there were 256, it reads up to 256 more, and only rows that a key it holds may vouch for (by name, and by the seq or the time of the key's bound). 256 rows of those that do not verify are an error, as before. Otherwise no delivery is known: that is logged with the chain and at most 8 of the keys the rows name, and counted (`cluster_deliveries_unknown_total`).
-- **Keys that signed deliveries only.** The plan of a reload keeps a ceiling for a dropped key also when the newest delivery that counts, of a checkpoint or of an anchor, of a chain other than the default one names it. When it signed nothing the default chain holds, the ceiling is the one it has already, or 0. At most the checkpoint of an empty log has that seq. A stored 0 is there for its time: it is the key's ceiling only when no other row of the key verifies. So a key that is listed again, signs the default chain and is dropped again gets the ceiling of that. Only when the signer in force at the second drop has stored a 0 for the key before, at the first drop or at a reload since, does the table keep that row, and then the key has the 0 again after a restart, which is logged and counted at the drop: list the key for as long as those checkpoints and anchors must verify. While the newest anchor does not verify, every prune is refused. A second row for the same key and signer needs a schema step, and is owed before tenancy can be turned on. A node that held the 0 while another one led takes the stored ceiling at its next takeover, as a node that starts does. A first ceiling above 0 holds after a second drop while its signer is listed, also when the log holds none of the key's rows any more, and a reload logs what that leaves unverified. On the chain of a tenant and on the platform chain the lowest row counts, also a 0. A reload reads no row above the ceiling of a dropped key when it looks for the keys that signed the log, so such rows end no reload. When the newest delivery of a chain cannot be told, for 256 rows that do not verify or a read that fails, that is logged, the search ends and the plan keeps every key it drops. So such rows neither stop a reload nor make it forget the key of an honest delivery. A store with no chain but the default one needs no time of a drop: there the plan keeps only the keys that signed a row the default chain holds. When such a store gets another chain later, a ceiling of a signer that was not kept leaves its key with no time, which is the safe side.
+- **Keys that signed deliveries only.** The plan of a reload keeps a ceiling for a dropped key also when the newest delivery that counts, of a checkpoint or of an anchor, of a chain other than the default one names it. When it signed nothing the default chain holds, the ceiling is the one it has already, or 0. At most the checkpoint of an empty log has that seq. A stored 0 is there for its time: it is the key's ceiling only when no other row of the key verifies. So a key that is listed again, signs the default chain and is dropped again gets the ceiling of that. Since schema 26 the table holds that one beside the 0, also when the same signer stored both (4.18). A node that held the 0 while another one led takes the stored ceiling at its next takeover, as a node that starts does. A first ceiling above 0 holds after a second drop while its signer is listed, also when the log holds none of the key's rows any more, and a reload logs what that leaves unverified. On the chain of a tenant and on the platform chain the lowest row counts, also a 0. A reload reads no row above the ceiling of a dropped key when it looks for the keys that signed the log, so such rows end no reload. When the newest delivery of a chain cannot be told, for 256 rows that do not verify or a read that fails, that is logged, the search ends and the plan keeps every key it drops. So such rows neither stop a reload nor make it forget the key of an honest delivery. A store with no chain but the default one needs no time of a drop: there the plan keeps only the keys that signed a row the default chain holds. When such a store gets another chain later, a ceiling of a signer that was not kept leaves its key with no time, which is the safe side.
 - **At a start** the node holds the keys of the file only. The check adds the keys that the stored ceilings name, each under its ceiling (`RollbackReads::with_stored_ceilings`), as a takeover does. When the check reads the `[issuer]` keys again, it goes on with them for the other chains if they leave out none of the keys the node held by itself: the added ones do not matter there.
 - **A reload that fails after it stored the ceiling.** The key signs on, and the next try keeps the first time. What the key signed in between does not count on these chains once it is dropped.
 - **Cost.** A run of the check, and each judgement of tenants before they get keys, reads the stored ceilings once, and once more with their times when a delivery by a dropped key is met, also while the ceilings fill a read. The plan of a reload reads the newest deliveries of all chains when it leaves out a key that signed nothing the default chain holds, also one that an earlier reload dropped and that still has a ceiling. It reads 256 chains in a statement, once for checkpoints and once for anchors, and each chain whose newest row does not count once more by itself, 64 of those at most. At 64 the search ends, that is logged, and the plan keeps every key it drops. The signer of the log waits for the plan: no checkpoint is signed in the meantime. The second read uses the index of the chain backwards: on Postgres 16, 38 to 70 ms past 100,000 rows of keys not held, and 0.4 ms past 300. A run of the check does it twice for each chain of which no delivery counts, so after a key was dropped by a restart the cost grows with the number of such chains and the length of their histories.
@@ -1794,6 +1794,103 @@ Tests: `crates/attenuo-audit/tests/postgres/dropped_keys.rs`, four in `crates/at
 | "No delivery known" is not counted | `deliveries_of_keys_not_held_are_passed_over` |
 | The count does not reach the metrics | `a_chain_with_no_delivery_that_counts_is_counted` |
 
+### 4.17 As built: what each chain is owed at the sink
+
+SR-1338. Code: `sink/owed.rs` (the job) and `sink.rs` (the queues) in the server, `AuditChainsIn::chains_owed` in `attenuo-audit` (`postgres/deliveries/owed.rs`, `sqlite/tenant_chain.rs`). No schema step.
+
+A chain is owed its newest checkpoint, when no delivery of it or of a later one is known, and the anchor of each of its prunes that is not recorded as shipped. A checkpoint is queued in memory when it is signed, so one that was not delivered when its node stopped is in no queue any more, and an idle chain signs no later one that covers it.
+
+- **When.** A job of its own (`[audit.sink]` set) runs as soon as the node serves, at a start or after a takeover, and then every 60 seconds in that term, behind the term's fence. A read that failed, a checkpoint signed inside a takeover and a tenant that is served again wait for the next run and have no path of their own.
+- **Which chains.** The default chain, the platform chain, and the chain of each tenant that is served with keys now. A tenant that is off, or held with no keys, is shipped nothing.
+- **What is read.** On Postgres, one snapshot for a page of up to 256 tenants, on a connection of the pool. A chain that those rows do not settle is read once more on its own, a tenant's on the delivery job's connection: its form cannot be read, its newest checkpoint does not verify, its newest delivery does not count, or its newest anchor is not marked as shipped. With `[audit.sink]` set, a prune waits until the anchor of the one before it was delivered, so no older anchor of the chain's own that was not delivered is left behind one that is marked. Without it no anchor is marked, and the chain is read on its own once a sink is set. The default chain is always read so. An error of that read is that chain's alone: its name is logged, 8 names a page at most.
+- **What the job ships.** Only what verifies under the keys the chain trusts and names the chain's tenant. A row that does not verify is passed over for the newest one before it that does. Nothing of an imported section is shipped: its checkpoints and anchors name no tenant.
+- **What a prune waits for.** With `[audit.sink]` set a prune waits until the anchor of the one before it was delivered, and until a checkpoint at its boundary or later was. On an imported chain the first prune finds the source's last anchor in the place of the one before. The job never ships that one, so neither the plan nor the prune waits for it (`ChainRef::waits_for_delivery`), whether the source shipped it or not. The other wait holds. The checkpoint must be the tenant's own, since no prune ends inside the imported section, so it covers the `tenant.import` record. The hash of that record's arguments binds the digest of the import, which is over every table that was copied, the anchors too. To check that after the prune took the record, keep the import marker, with its pin in the config, and the archive of the prune, which holds the record. The tenant's first own anchor names the boundary of the source's, and the second prune waits for it as on any other chain. On Postgres the plan and the prune of a tenant's chain both count a recorded delivery of that anchor, also when marking it as shipped failed: the job does not send such an anchor again. `unshipped_anchors` still lists the source's anchor with the time the source gave it, or none.
+- **A delivery that cannot be told** (256 rows of the chain, none of which counts) counts as none: the checkpoint is sent once more. A second copy proves nothing wrong: the cross-check takes it, an S3 object gets the same name, and a file gets one more line. A webhook must answer it with a 2xx, or nothing newer of that chain is delivered.
+- **Pages.** The next page waits until the last one's items were delivered, 10 seconds at most. After an outage of the sink the lanes do not all start at once, and a receiver that refuses one chain holds up the others for that time only.
+- **Once in a term.** An item that the chain's queue holds in this term, waiting or being sent, is not queued again, nor a checkpoint that a later one there covers. An item that this term delivered, but whose record could not be written, is recorded again and not sent again. A page does that for 5 seconds at most, since each record is signed; the rest waits for the next run.
+- **A tenant turned off while its page is read** may be given its lane again by the push. The job looks at the tenants in force before the push and after it, and stops that lane then. What the lane got in between may still go out in the 60 seconds a stopped lane has for what it holds.
+- **A panic** ends one page and not the job.
+- **The default chain** still gets what it is owed first thing in a new term, from its own queue. That path also sends an anchor of a prune that is done and whose key was dropped since; the job sends only what verifies. The job covers a failure of that path.
+- **SQLite** keeps no record of the checkpoints delivered. The job knows what this process delivered, so each start sends the newest checkpoint of each chain once more, and so does a tenant that is turned off and on again.
+
+Limits:
+
+- On SQLite the first run after a start gives a lane, and so a thread, to each tenant chain that has a checkpoint, also an idle one.
+- A tenant that is turned off, or held with no keys, with a checkpoint that was not delivered: the sink does not get it until the tenant is served with keys again. Until then the rollback check has no proof from the sink for the end of that chain.
+- A checkpoint signed by a key of the tenant that has a ceiling is shipped, while the rollback check judges what the sink holds under keys with no ceiling. No server stores a ceiling for a tenant's key today; one that does must settle this first.
+- Someone with the runtime login can add rows to a chain that do not verify. Many of them make the read of that chain long, up to its deadline of 10 seconds, for each such chain. A very large one can fail the read of a page, and then no chain of that page is sent what it is owed; the first page holds the default chain too. Both are logged at each run.
+- A chain whose newest checkpoints were signed by a key that is not kept is read back at each run to the first one that verifies, or to its start when there is none. On SQLite that read has no deadline.
+- Each anchor not marked as shipped costs the read of its chain one statement or two, inside the same deadline.
+- A stop waits for the read of the page that the job is in.
+- Between two runs a tenant that is served again waits up to 60 seconds, and longer when many pages do not settle: 10 seconds for each page of 256 tenants with a chain that the receiver refuses.
+- On SQLite the store takes the delivered seq that its caller gives it. The admin routes of a prune give that of the default chain, and they are not served for a tenant. When they are, they must give the one of the tenant's chain (`delivered_through_in`).
+- On Postgres the record of a delivery names an anchor by its boundary and the hash there, on every chain, and rests on the issuer key that signs it.
+- An earlier checkpoint that was not delivered is not sent: the newest covers its entries. The sink then lacks that checkpoint, as when a full queue drops one.
+
+Tests: `crates/attenuo-audit/tests/postgres/owed_to_sink.rs`, one in `crates/attenuo-audit/tests/shipped.rs`, two conformance cases, `crates/attenuo-server/src/tenancy/cluster_tests/sink_owed_tests.rs`, and tests in `sink.rs`, `sink/owed.rs` and `tests/checkpoint_sink.rs` of the server. Each of these mutations fails a test:
+
+| Mutation | Fails |
+|---|---|
+| The default chain is not read | `a_start_sends_the_newest_checkpoint_of_the_log` |
+| The platform chain, or the chains of tenants, are not read | `a_new_leader_ships_what_each_idle_chain_is_owed` |
+| The job runs once in a term | `a_failed_read_of_what_is_owed_is_tried_again` |
+| The first run waits for the next term, or the job is never started | `a_start_sends_the_newest_checkpoint_of_the_log` |
+| All tenants in one page; a page waits without end for the last one, or not at all; a stop waits for the receiver | `a_page_waits_for_the_last_one_but_not_without_end` |
+| A stop waits for a takeover | `a_stop_does_not_wait_for_a_takeover` |
+| A panic of a page ends the job; recording again has no time limit; an item that was delivered is not recorded again | `a_panic_ends_one_page_and_not_the_job` |
+| An item that waits is queued a second time; a waiting checkpoint does not cover an older one | `an_owed_checkpoint_already_queued_is_not_queued_again` |
+| An item delivered in the term is sent again; one of an ended term counts as delivered; a checkpoint covers an anchor; an anchor is not marked as pending, or not as delivered | `an_owed_item_delivered_in_the_term_is_recorded_again_and_not_sent` |
+| An item of an ended term is queued; one queued in an ended term counts in this one | `an_owed_item_of_an_ended_term_is_not_sent` |
+| What a new term owes goes behind what a lane holds twice | `a_new_terms_owed_items_go_before_what_a_lane_holds` |
+| The store answers a node that no longer leads | `a_deposed_node_reads_nothing_owed` |
+| A checkpoint or an anchor that does not verify is answered, of a tenant or of the default chain | `a_checkpoint_that_does_not_verify_is_never_owed` |
+| A checkpoint of an imported section is answered, by the read of a page or by the one of a chain | `an_imported_sections_checkpoint_is_never_owed` |
+| An anchor of an imported section is answered, on either store; a chain that is asked for twice is answered from the page | `imported_chains_an_imported_section_is_not_owed_to_the_sink` |
+| An anchor of an imported section costs its chain a read of its own | `an_imported_anchor_costs_no_read_of_its_own` |
+| A delivery of a later checkpoint does not count, or one with another hash does; deliveries are not looked at | `a_delivery_counts_for_its_checkpoint_and_those_before_it` |
+| An anchor not marked as shipped is passed over on Postgres | `a_chain_owes_what_no_delivery_of_it_is_recorded_for` |
+| Deliveries that cannot be told are an error | `a_delivery_that_cannot_be_told_leaves_the_checkpoint_owed` |
+| The fault of one chain ends the read, in the page or on its own | `a_chain_that_cannot_be_read_stops_no_other` |
+| SQLite answers a checkpoint or an anchor that does not verify, or looks at the newest checkpoint only | `a_sqlite_log_answers_the_newest_checkpoint_of_each_chain` |
+| SQLite answers no anchors | `chains_each_prune_anchor_is_owed_until_it_is_shipped` |
+| The plan on SQLite, the plan on Postgres, or the prune waits for the anchor of an imported section (three mutations) | `imported_chains_an_imported_chain_goes_on_as_the_tenants` |
+| The prune of a tenant's chain on Postgres counts no recorded delivery of the anchor before it, when it prepares or when it commits, or checks that row under the keys of the chain (three mutations) | `the_first_prune_of_an_imported_chain_waits_for_the_tenants_own_checkpoint` |
+| No anchor of a tenant's chain is waited for, or the first prune of an imported chain asks for no delivered checkpoint | the same |
+| The anchors of the default chain are not waited for | `every_guard_refuses_and_writes_nothing` |
+| Postgres reads the anchors of an imported section as the tenant's own: the newest one, a page of them, or those not shipped (three mutations) | `imported_chains_an_imported_section_the_store_cannot_check_is_never_left_out` |
+
+Two looks at the tenants in force, before and after the push, stand behind the choice of the tenants of a page. Each of the three can go alone and no test fails, since the other two do its work. With both looks gone, `a_tenant_turned_off_meanwhile_keeps_no_lane` fails. The term an item is marked with is the one the queue serves, which the push checks first, so to mark it with the queue's own term changes nothing either.
+
+### 4.18 As built: a second ceiling beside a 0 (schema 26)
+
+`audit_key_ceilings` held one row for each chain, dropped key and signer. On the default chain a 0 says when the key was dropped and bounds nothing (4.16). So a key that was dropped with a 0, listed again, used and dropped again under the same signer had a new ceiling in the memory of the leader and the 0 in the table. A node that started or took over went by the 0, and what the key had signed since its first drop did not verify there.
+
+- **The step.** The unique index `audit_key_ceilings_key` gets a fourth column, `chain IS NULL AND ceiling = 0`. So a key and a signer have room for one 0 and one ceiling above 0 on the default chain. On every other chain a 0 is a bound like any other, that column is always false, and there is one row as before.
+- **No row is written.** The step makes an index from the rows and drops the old one. The trigger that refuses a change of a row stays in force during the step. Every row that fitted the old index fits the new one.
+- **The rule for readers is as before:** on the default chain a 0 counts only when the key has no other ceiling that verifies, and of the others the lowest counts. The time of a drop is the earliest of all rows (4.16), so the second row, which is later, moves no time.
+- **The writer** (`insert_ceiling`) reads the rows of the key and the signer first. It stores a ceiling above 0 when there is none or only a 0, and a 0 when there is no row. Else it gives back the row that is there, the one above 0 when there are two. Only a row that verifies under the signer answers. Another one is passed over, as readers do, and logged with its ceiling. When it has the place of the ceiling to store and no row that verifies is there, the reload is refused as before. Beside a 0 that verifies the reload goes on with that 0, and a lower ceiling is counted. The log says which row to delete. The other row of the key stays, since it may hold the time of the drop.
+- **A log that ends below the ceiling.** The guard caps a ceiling at the head of the log, and a capped row never verifies. Beside a 0 that verifies no such row is stored: the 0 stays, and that is logged and counted as a lower ceiling.
+- **What stays.** A first ceiling above 0 holds, also at a third drop. `cluster_key_ceiling_conflicts_total` counts a second drop only in that case and in the two above, where a 0 stays alone.
+- **Keys dropped twice before the step** keep the 0 alone: the step stores nothing for them. When nobody else can have the key, list it and drop it once more to store its ceiling.
+- **A store that was never enabled for tenancy** sees nothing of this, with one exception. A reload there keeps only keys that signed a row of the default chain, and their ceilings are above 0. The exception is a key that signed only the checkpoint of an empty log: its ceiling is 0, and when it is dropped again later it gets a second one. The handling of a row that its signer did not make is the same there.
+- **SQLite** stores no ceilings: only the version moves.
+- **Other builds.** `compatible_from` is 26. A build of schema 25 names the three columns of the old index in its insert, which Postgres refuses without that index.
+
+Tests: `a_ceiling_is_stored_beside_a_zero_of_the_default_chain_only` and `migration_26_makes_room_beside_a_zero_and_writes_no_row` in `crates/attenuo-audit/tests/postgres/chain_ceilings.rs`, and `a_key_dropped_twice_under_one_signer_keeps_its_second_ceiling_after_a_restart` in `dropped_keys.rs`. Each of these mutations fails a test:
+
+| Mutation | Fails |
+|---|---|
+| The index has no fourth column, or one that looks at the 0 only | `migration_26_makes_room_beside_a_zero_and_writes_no_row` |
+| The step writes a row again | `migration_26_makes_room_beside_a_zero_and_writes_no_row` |
+| A ceiling above 0 is not stored beside a 0 | `a_key_dropped_twice_under_one_signer_keeps_its_second_ceiling_after_a_restart` |
+| A 0 is stored beside a ceiling above 0 | `a_ceiling_is_stored_beside_a_zero_of_the_default_chain_only` |
+| A ceiling above the head is stored beside a 0 | `a_ceiling_is_stored_beside_a_zero_of_the_default_chain_only` |
+| Of two rows the lower one answers | `a_ceiling_is_stored_beside_a_zero_of_the_default_chain_only` |
+| A row that does not verify answers | `a_ceiling_is_stored_beside_a_zero_of_the_default_chain_only` |
+| A row that does not verify refuses the reload where another row answers, or where a 0 that verifies is beside it | `a_ceiling_is_stored_beside_a_zero_of_the_default_chain_only` |
+
+That a 0 of another chain has no room beside it is held by the index: to leave that condition out of the writer changes nothing.
+
 ## 5. Schema numbers and order
 
 Main is at 17. Only one schema-changing pull request is in flight at a time; a number is taken when its pull request starts and is merged in this order. If other work takes a number first, these move up by one each, in the same order.
@@ -1803,6 +1900,7 @@ Main is at 17. Only one schema-changing pull request is in flight at a time; a n
 | 18 | 13b-1 | SQLite: `audit_meta.min_reader_version` and the marker triggers; Postgres: `audit_meta_guard` replaced (markers owner-only and immutable); both: `tenant_names` |
 | 19 | 13c-1 | `chain_meta.base_seq` and checks; the tenant chain guards and triggers for version 1 chains |
 | 20 | 13c-7 | Postgres: `audit_key_ceilings.chain`; SQLite: version step only |
+| 26 | 4.18 | Postgres: a second key ceiling beside a 0 of the default chain; SQLite: version step only |
 
 Each migration is tested on a store at the version before it with rows in every table it touches, rewrites no row (`pg_relation_filenode` checks on Postgres), and is added to the schema table of [the server design](server.md#schema-versions-and-migrations).
 

@@ -46,6 +46,9 @@
 //! told to [`CheckpointSink::on_anchor_delivered`] (the server records the anchor's
 //! `shipped_at`), and the server queues again at start-up any anchor not delivered yet.
 //!
+//! The queues are in memory only. What the log signed and no delivery is known of, of any
+//! chain, is read from the log and queued again by a job of its own (`sink/owed.rs`).
+//!
 //! The queue itself ([`Queue`]) is generic over what it carries, so the approval notifier
 //! (`[approvals.notify]`) and the revocation notifier (`[leases.notify]`), both in
 //! [`crate::notify`], run on the same code with their own metrics and one difference: a
@@ -70,6 +73,7 @@ use crate::cloud::aws::xml::error_code as s3_error_code_of;
 use crate::config::{SinkKind, SinkSection, SINK_TOKEN_ENV};
 use crate::metrics::Metrics;
 
+pub(crate) mod owed;
 pub mod reference;
 
 // SigV4 is shared with the cloud signers (`crate::cloud::aws`); these names stay here for the
@@ -80,6 +84,34 @@ pub use crate::cloud::aws::sigv4::{
 
 /// A (term, epoch) pair the node served (`crate::cluster::Workers`).
 type Term = (u64, u64);
+
+/// What of its chain a checkpoint or an anchor ships.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mark {
+    anchor: bool,
+    seq: u64,
+    digest: String,
+}
+
+impl Mark {
+    /// Whether an item so marked leaves nothing of `owed` to ship: it is the same item, or a
+    /// later checkpoint, which covers the entries an earlier one does.
+    fn covers(&self, owed: &Self) -> bool {
+        self == owed || (!self.anchor && !owed.anchor && self.seq > owed.seq)
+    }
+}
+
+/// What a queue did with an item it was given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Put {
+    /// Queued now.
+    Queued,
+    /// Not queued: this term's queue has it, or a later checkpoint, waiting or on its way, or
+    /// it delivered a later one.
+    Held,
+    /// Not queued: this very item was delivered in this term.
+    Delivered,
+}
 
 /// What the checkpoint sink ships: a signed checkpoint, or the signed anchor of a prune.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,6 +188,12 @@ pub trait QueueItem: Send + Sync + 'static {
     /// stays. Default: one group for every item, so the oldest goes.
     fn group(&self) -> String {
         String::new()
+    }
+
+    /// What of its chain the item ships, for a queue that is asked whether it has it already
+    /// (`QueueHandle::push_owed`). `None` for an item that is never asked about.
+    fn mark(&self) -> Option<Mark> {
+        None
     }
 }
 
@@ -243,6 +281,21 @@ impl QueueItem for Shipped {
     /// chain's checkpoints never push out another chain's newest.
     fn group(&self) -> String {
         self.tenant().unwrap_or_default().to_owned()
+    }
+
+    fn mark(&self) -> Option<Mark> {
+        Some(match self {
+            Self::Checkpoint(c) => Mark {
+                anchor: false,
+                seq: c.checkpoint.seq,
+                digest: c.checkpoint.head_hash.clone(),
+            },
+            Self::Anchor(a) => Mark {
+                anchor: true,
+                seq: a.anchor.through_seq,
+                digest: a.anchor.through_hash.clone(),
+            },
+        })
     }
 }
 
@@ -456,8 +509,8 @@ struct Queued<T> {
 #[derive(Debug)]
 struct State<T> {
     queue: VecDeque<Queued<T>>,
-    /// The item being delivered, by when it was queued.
-    in_flight: Option<(Instant, SystemTime)>,
+    /// The item being delivered.
+    in_flight: Option<InFlight>,
     /// First failure since the last successful delivery; cleared on success.
     failing_since: Option<Instant>,
     last_error: Option<String>,
@@ -466,6 +519,90 @@ struct State<T> {
     /// A gated queue: the term its items belong to, set by the delivery thread when it enters
     /// a term ([`Settle::begin_term`]); `None` before the first.
     term: Option<(u64, u64)>,
+    /// What was delivered in the newest term that anything was delivered in: its newest
+    /// checkpoint, and its anchors, one for each prune.
+    delivered: (Option<(u64, u64)>, Vec<Mark>),
+}
+
+/// The item being delivered: when it was queued, in which term, and what it ships.
+#[derive(Debug)]
+struct InFlight {
+    since: Instant,
+    since_wall: SystemTime,
+    term: Option<(u64, u64)>,
+    mark: Option<Mark>,
+}
+
+impl<T: QueueItem> State<T> {
+    /// What this queue has, in `term`, of the item `owed` ([`Put`]): the item itself, or one
+    /// that covers it.
+    fn has(&self, owed: &Mark, term: Option<(u64, u64)>) -> Put {
+        self.has_by(owed, term, Mark::covers)
+    }
+
+    /// [`has`](Self::has), with `by` saying which item leaves nothing of `owed` to ship.
+    fn has_by(
+        &self,
+        owed: &Mark,
+        term: Option<(u64, u64)>,
+        by: impl Fn(&Mark, &Mark) -> bool,
+    ) -> Put {
+        let covers = |of: Option<(u64, u64)>, mark: Option<&Mark>| {
+            of == term && mark.is_some_and(|m| by(m, owed))
+        };
+        let sending = self.in_flight.as_ref();
+        if sending.is_some_and(|f| covers(f.term, f.mark.as_ref()))
+            || self
+                .queue
+                .iter()
+                .any(|q| covers(q.term, q.item.mark().as_ref()))
+        {
+            return Put::Held;
+        }
+        let (of, marks) = &self.delivered;
+        if *of == term && marks.contains(owed) {
+            Put::Delivered
+        } else if marks.iter().any(|m| covers(*of, Some(m))) {
+            Put::Held
+        } else {
+            Put::Queued
+        }
+    }
+
+    /// The item in flight was delivered: nothing is in flight now.
+    fn note_delivered(&mut self) {
+        let sent = self.in_flight.take();
+        let Some((term, mark)) = sent.and_then(|f| Some((f.term, f.mark?))) else {
+            return;
+        };
+        let (of, marks) = &mut self.delivered;
+        if *of != term {
+            *of = term;
+            marks.clear();
+        }
+        if !marks.iter().any(|m| m.covers(&mark)) {
+            marks.retain(|m| !mark.covers(m));
+            marks.push(mark);
+        }
+    }
+
+    /// Put `items` of `term` before everything queued, in order, but for those the queue has
+    /// in that term already ([`has`](Self::has)).
+    fn put_front(&mut self, items: Vec<T>, term: Option<(u64, u64)>) {
+        let (since, since_wall) = (Instant::now(), SystemTime::now());
+        let new: Vec<T> = items
+            .into_iter()
+            .filter(|i| i.mark().is_none_or(|m| self.has(&m, term) == Put::Queued))
+            .collect();
+        for item in new.into_iter().rev() {
+            self.queue.push_front(Queued {
+                item,
+                since,
+                since_wall,
+                term,
+            });
+        }
+    }
 }
 
 impl<T> Default for State<T> {
@@ -477,6 +614,7 @@ impl<T> Default for State<T> {
             last_error: None,
             stop_at: None,
             term: None,
+            delivered: (None, Vec::new()),
         }
     }
 }
@@ -524,6 +662,8 @@ impl<T> Shared<T> {
 
     fn oldest(st: &State<T>) -> Option<(Instant, SystemTime)> {
         st.in_flight
+            .as_ref()
+            .map(|f| (f.since, f.since_wall))
             .or_else(|| st.queue.front().map(|q| (q.since, q.since_wall)))
     }
 
@@ -573,7 +713,8 @@ impl<T> Clone for QueueHandle<T> {
 }
 
 impl<T: QueueItem> QueueHandle<T> {
-    /// Queue `item` for delivery. Never blocks on the network or on disk. When the queue is
+    /// Queue `item` for delivery, unless this very item is here already or was delivered in this
+    /// term ([`QueueItem::mark`]). Never blocks on the network or on disk. When the queue is
     /// full the oldest queued item that is not [kept](QueueItem::keep) and that a later item
     /// of its [group](QueueItem::group) covers is dropped and counted; with none, the queue
     /// grows past its capacity.
@@ -583,15 +724,68 @@ impl<T: QueueItem> QueueHandle<T> {
             .gate
             .get()
             .and_then(crate::cluster::Workers::term);
-        self.push_in(item, term);
+        // What the log reads as owed can be queued before the hook that announces it runs.
+        self.put(item, term, |st, (mark, term)| {
+            mark.map_or(Put::Queued, |m| st.has_by(&m, term, Mark::eq))
+        });
     }
 
     /// [`push`](Self::push) for an item of `term`: a gated queue delivers it only in that
     /// term, and drops it at the next one (the hook then rebuilds what is owed).
     pub(crate) fn push_in(&self, item: T, term: Option<(u64, u64)>) {
+        self.put(item, term, |_, _| Put::Queued);
+    }
+
+    /// Queue `item`, read from the log in `term` as not delivered, behind what is queued, unless
+    /// this queue has it in that term already. A queue that is not gated has one term: `term`
+    /// says nothing there.
+    pub(crate) fn push_owed(&self, item: T, term: Term) -> Put {
+        self.put(item, self.of_term(term), |st, (mark, term)| {
+            mark.map_or(Put::Queued, |m| st.has(&m, term))
+        })
+    }
+
+    /// Whether `mark`, queued in `term`, still waits to be delivered.
+    pub(crate) fn holds(&self, mark: &Mark, term: Term) -> bool {
+        let term = self.of_term(term);
+        let st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.in_flight
+            .as_ref()
+            .is_some_and(|f| f.term == term && f.mark.as_ref() == Some(mark))
+            || st
+                .queue
+                .iter()
+                .any(|q| q.term == term && q.item.mark().as_ref() == Some(mark))
+    }
+
+    /// Whether the items of `term` can still be delivered. A queue that is not gated has one term.
+    fn serves(&self, term: Term) -> bool {
+        self.shared
+            .gate
+            .get()
+            .is_none_or(|g| g.term() == Some(term))
+    }
+
+    /// The term the items of this queue are marked with when `term` is served.
+    fn of_term(&self, term: Term) -> Option<Term> {
+        self.shared.gate.get().map(|_| term)
+    }
+
+    /// Queue `item` of `term` when `has`, asked under the queue's lock, says that it is not
+    /// here; what it said.
+    fn put(
+        &self,
+        item: T,
+        term: Option<(u64, u64)>,
+        has: impl FnOnce(&State<T>, (Option<Mark>, Option<Term>)) -> Put,
+    ) -> Put {
         let Ok(mut st) = self.shared.state.lock() else {
-            return;
+            return Put::Held;
         };
+        let found = has(&st, (item.mark(), term));
+        if found != Put::Queued {
+            return found;
+        }
         let mut dropped = None;
         if st.queue.len() >= self.shared.limits.capacity {
             // The oldest item not kept that a later item of its group covers: walk from the
@@ -634,11 +828,13 @@ impl<T: QueueItem> QueueHandle<T> {
         if let Some(old) = dropped {
             self.shared.settled(&old, Settled::Dropped);
         }
+        Put::Queued
     }
 
     /// Items of `term` that go before everything queued, oldest first (what a new term owes,
-    /// as [`Settle::begin_term`] puts them). Never dropped for room: each is kept (anchors) or
-    /// the newest of its chain at the time it was owed.
+    /// as [`Settle::begin_term`] puts them), but for those it has already in that term. Never
+    /// dropped for room: each is kept (anchors) or the newest of its chain at the time it was
+    /// owed.
     pub(crate) fn push_front_in(&self, items: Vec<T>, term: Option<(u64, u64)>) {
         if items.is_empty() {
             return;
@@ -646,15 +842,7 @@ impl<T: QueueItem> QueueHandle<T> {
         let Ok(mut st) = self.shared.state.lock() else {
             return;
         };
-        let (since, since_wall) = (Instant::now(), SystemTime::now());
-        for item in items.into_iter().rev() {
-            st.queue.push_front(Queued {
-                item,
-                since,
-                since_wall,
-                term,
-            });
-        }
+        st.put_front(items, term);
         self.shared.gauges(&st);
         drop(st);
         self.shared.wake.notify_all();
@@ -1102,6 +1290,24 @@ impl Lanes {
         self.try_start(tenant, lane);
     }
 
+    /// [`push`](Self::push) of an item read from the log as not delivered
+    /// (`QueueHandle::push_owed`).
+    fn push_read(&self, tenant: &str, item: Shipped, term: Term) -> Put {
+        let mut set = self.lock();
+        let lane = self.lane(&mut set, tenant);
+        let put = lane.queue.handle.push_owed(item, term);
+        self.try_start(tenant, lane);
+        put
+    }
+
+    /// [`QueueHandle::holds`] of the lane of `tenant`.
+    fn holds(&self, tenant: &str, mark: &Mark, term: Term) -> bool {
+        self.lock()
+            .lanes
+            .get(tenant)
+            .is_some_and(|l| l.queue.handle.holds(mark, term))
+    }
+
     /// What a new term owes on `tenant`'s chain, oldest first: before everything its lane
     /// holds, as the default chain's queue puts its own.
     fn push_owed(&self, tenant: &str, items: Vec<Shipped>, term: Term) {
@@ -1479,6 +1685,49 @@ impl SinkHandle {
             )));
         }
         fresh
+    }
+
+    /// Ship `item`, which the log read in `term` does not know as delivered. It is queued
+    /// behind what its chain's queue holds, unless that queue has it in this term already. One
+    /// that was delivered in this term is not sent again: the caller has it recorded
+    /// ([`record_again`](Self::record_again)). When `term` has ended it takes no room in a
+    /// queue: the next one's run reads it again.
+    pub(crate) fn push_owed(&self, item: Shipped, term: Term) -> Put {
+        if !self.queue.serves(term) {
+            return Put::Held;
+        }
+        // Marked as pending first, so the prune's own hook does not queue it a second time.
+        if let Shipped::Anchor(a) = &item {
+            let key = anchor_key(&a.anchor);
+            let mut sets = self.anchors.lock();
+            if !sets.delivered.contains(&key) {
+                sets.pending.insert(key);
+            }
+        }
+        match item.tenant().map(str::to_owned) {
+            Some(t) => self.lanes.push_read(&t, item, term),
+            None => self.queue.push_owed(item, term),
+        }
+    }
+
+    /// Run the hooks that record the delivery of `item` once more, on this thread and under the
+    /// caller's scope: this term delivered it, and the log does not know.
+    pub(crate) fn record_again(&self, item: &Shipped) {
+        if let Shipped::Anchor(a) = item {
+            self.anchors.delivered(&a.anchor);
+        }
+        if let Some(f) = self.lanes.on_delivered.0.get() {
+            f(item);
+        }
+    }
+
+    /// Whether the item `mark` of the chain of `tenant` (`None`: the default chain), queued in
+    /// `term`, still waits to be delivered.
+    pub(crate) fn holds(&self, tenant: Option<&str>, mark: &Mark, term: Term) -> bool {
+        match tenant {
+            Some(t) => self.lanes.holds(t, mark, term),
+            None => self.queue.holds(mark, term),
+        }
     }
 
     /// The anchor through `through_seq` is queued and not yet delivered.
@@ -1974,7 +2223,7 @@ fn run<T: QueueItem>(shared: Arc<Shared<T>>, deliver: Box<dyn Deliver<T>>) {
             let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             match result {
                 Ok(()) => {
-                    st.in_flight = None;
+                    st.note_delivered();
                     st.failing_since = None;
                     st.last_error = None;
                     shared.gauges(&st);
@@ -2158,7 +2407,12 @@ fn next_item<T: QueueItem>(shared: &Shared<T>) -> Option<(Queued<T>, Option<Term
                 shared.gauges(&st);
                 continue;
             }
-            st.in_flight = Some((q.since, q.since_wall));
+            st.in_flight = Some(InFlight {
+                since: q.since,
+                since_wall: q.since_wall,
+                term: q.term,
+                mark: q.item.mark(),
+            });
             let term = st.term;
             return Some((q, term));
         }
@@ -2271,15 +2525,7 @@ fn enter_term<T: QueueItem>(shared: &Shared<T>, term: (u64, u64)) {
     });
     if !front.is_empty() {
         let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        let (since, since_wall) = (Instant::now(), SystemTime::now());
-        for item in front.into_iter().rev() {
-            st.queue.push_front(Queued {
-                item,
-                since,
-                since_wall,
-                term: Some(term),
-            });
-        }
+        st.put_front(front, Some(term));
         shared.gauges(&st);
     }
     shared.wake.notify_all();
@@ -3170,6 +3416,172 @@ mod tests {
         sink.shutdown(Duration::from_secs(1));
     }
 
+    fn owed(tenant: Option<&str>, seq: u64) -> Shipped {
+        let cp = Checkpoint {
+            tenant: tenant.map(str::to_owned),
+            ..cp(seq)
+        };
+        Shipped::Checkpoint(ShippedCheckpoint::new(&cp, None))
+    }
+
+    /// What the log reads as owed is queued once: not while the chain's queue holds that item
+    /// or a later checkpoint, waiting or being sent, whichever came first, the item read from
+    /// the log or the one its signer pushed. Another chain's item at the same seq, or another
+    /// head hash, is another item.
+    #[test]
+    fn an_owed_checkpoint_already_queued_is_not_queued_again() {
+        let term = (1, 0);
+        let fake = Arc::new(Fake::default());
+        fake.fail.store(true, Ordering::SeqCst);
+        let sink = CheckpointSink::with_deliver(
+            Box::new(FakeRef(fake.clone())),
+            limits(16, Duration::from_secs(60)),
+            None,
+            Metrics::new(),
+        )
+        .unwrap();
+        let h = sink.handle();
+        h.push(&cp(5));
+        // Being sent: it is in the queue no more, and still held.
+        wait_until(|| fake.attempts.load(Ordering::SeqCst) >= 1);
+        assert_eq!(h.push_owed(owed(None, 5), term), Put::Held);
+        assert_eq!(h.push_owed(owed(None, 4), term), Put::Held);
+        assert_eq!(h.push_owed(owed(Some("acme"), 5), term), Put::Queued);
+        assert_eq!(h.push_owed(owed(Some("acme"), 5), term), Put::Held);
+        assert_eq!(h.push_owed(owed(None, 7), term), Put::Queued);
+        assert_eq!(h.push_owed(owed(None, 7), term), Put::Held);
+        assert_eq!(h.push_owed(owed(None, 6), term), Put::Held);
+        // The hook of the signing, which may run after the log was read.
+        h.push(&cp(7));
+        assert_eq!(h.status().queued, 1, "7 waits once behind 5");
+        let mut other = cp(7);
+        other.head_hash = "ff".repeat(32);
+        let other = Shipped::Checkpoint(ShippedCheckpoint::new(&other, None));
+        let mark = other.mark().unwrap();
+        assert!(!h.holds(None, &mark, term));
+        assert_eq!(h.push_owed(other, term), Put::Queued);
+        assert!(h.holds(None, &mark, term));
+        assert!(!h.holds(Some("acme"), &mark, term));
+        fake.fail.store(false, Ordering::SeqCst);
+        wait_until(|| h.delivered() == 4);
+        assert_eq!(fake.of(""), [5, 7, 7]);
+        assert_eq!(fake.of("acme"), [5]);
+        assert!(!h.holds(None, &mark, term), "delivered");
+        sink.shutdown(Duration::from_secs(1));
+    }
+
+    /// An item read as owed that this term delivered already, its record lost, is not sent
+    /// again: the hooks that record it run once more. An earlier checkpoint is covered by the
+    /// one delivered, and there is nothing to record.
+    #[test]
+    fn an_owed_item_delivered_in_the_term_is_recorded_again_and_not_sent() {
+        let term = (1, 0);
+        let fake = Arc::new(Fake::default());
+        let sink = CheckpointSink::with_deliver(
+            Box::new(FakeRef(fake.clone())),
+            limits(16, Duration::from_secs(60)),
+            None,
+            Metrics::new(),
+        )
+        .unwrap();
+        let (recorded, anchors) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (r, a) = (recorded.clone(), anchors.clone());
+        sink.on_delivered(move |_| {
+            r.fetch_add(1, Ordering::SeqCst);
+        });
+        sink.on_anchor_delivered(move |_| {
+            a.fetch_add(1, Ordering::SeqCst);
+        });
+        let h = sink.handle();
+        h.push(&cp(5));
+        h.push_owed(owed(Some("acme"), 5), term);
+        let prune = |through| Shipped::Anchor(ShippedAnchor::new(&anchor(through), None));
+        assert_eq!(h.push_owed(prune(3), term), Put::Queued);
+        assert!(!h.push_anchor(&anchor(3)), "its prune's hook came after");
+        assert_eq!(h.push_owed(prune(4), term), Put::Queued);
+        wait_until(|| h.delivered() == 4 && recorded.load(Ordering::SeqCst) == 4);
+        for (item, put, records) in [
+            (owed(None, 5), Put::Delivered, 5),
+            (owed(None, 4), Put::Held, 5),
+            (owed(Some("acme"), 5), Put::Delivered, 6),
+            (prune(3), Put::Delivered, 7),
+            (prune(4), Put::Delivered, 8),
+        ] {
+            let found = h.push_owed(item.clone(), term);
+            assert_eq!(found, put, "{item:?}");
+            if found == Put::Delivered {
+                h.record_again(&item);
+            }
+            assert_eq!(recorded.load(Ordering::SeqCst), records, "{item:?}");
+        }
+        assert_eq!(anchors.load(Ordering::SeqCst), 4);
+        // The hook of a checkpoint comes last when the log was read right after its commit.
+        h.push(&cp(5));
+        assert_eq!(h.status().queued, 0);
+        h.push(&cp(6));
+        wait_until(|| h.delivered() == 5);
+        assert_eq!(fake.of(""), [5, 1003, 1004, 6]);
+        assert_eq!(fake.of("acme"), [5]);
+        sink.shutdown(Duration::from_secs(1));
+    }
+
+    /// An item read in one term is sent in that term only: queued as the term ends, or handed
+    /// over after it, it is dropped, and what the next term reads is queued again, though the
+    /// term before delivered it.
+    #[test]
+    fn an_owed_item_of_an_ended_term_is_not_sent() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let l = Arc::new(crate::cluster::Leadership::manual(Some(1)));
+        rt.block_on(l.ensure_ready());
+        let fake = Arc::new(Fake::default());
+        let sink = CheckpointSink::with_deliver(
+            Box::new(FakeRef(fake.clone())),
+            limits(16, Duration::from_secs(60)),
+            None,
+            Metrics::new(),
+        )
+        .unwrap();
+        sink.gate(crate::cluster::Workers::of(&l));
+        let h = sink.handle();
+        let first = l.serving().unwrap();
+        for t in [None, Some("acme")] {
+            assert_eq!(h.push_owed(owed(t, 5), first), Put::Queued);
+        }
+        wait_until(|| h.delivered() == 2);
+        fake.fail.store(true, Ordering::SeqCst);
+        for t in [None, Some("acme")] {
+            assert_eq!(h.push_owed(owed(t, 6), first), Put::Queued);
+        }
+        l.set_serving(None);
+        l.set_serving(Some(2));
+        rt.block_on(l.ensure_ready());
+        let next = l.serving().unwrap();
+        assert_ne!(first, next);
+        for t in [None, Some("acme")] {
+            // Read before the term ended, handed over after.
+            assert_eq!(h.push_owed(owed(t, 7), first), Put::Held);
+            let late = Anchor {
+                tenant: t.map(str::to_owned),
+                ..anchor(3)
+            };
+            let late = Shipped::Anchor(ShippedAnchor::new(&late, None));
+            assert_eq!(h.push_owed(late, first), Put::Held);
+            assert!(h.anchors.lock().pending.is_empty(), "it is in no queue");
+            assert_eq!(h.push_owed(owed(t, 5), next), Put::Queued, "{t:?}");
+            let mark = owed(t, 7).mark().unwrap();
+            assert!(!h.holds(t, &mark, first));
+        }
+        fake.fail.store(false, Ordering::SeqCst);
+        wait_until(|| h.delivered() == 4);
+        assert_eq!(fake.of(""), [5, 5]);
+        assert_eq!(fake.of("acme"), [5, 5]);
+        assert_eq!(h.status().queued, 0);
+        sink.shutdown(Duration::from_secs(1));
+    }
+
     /// A sink whose deliverers cannot be made while `lanes_fail` is set (set it after the
     /// start, which makes the default chain's).
     fn sink_with_make(
@@ -3231,49 +3643,50 @@ mod tests {
 
     /// What a new term owes on a tenant's chain goes before everything the lane holds, oldest
     /// first, as the default queue puts its own; the default chain's owed items stay with
-    /// the default queue.
+    /// the default queue. What the lane has in that term already, or a later checkpoint of it
+    /// covers, is not put there a second time, and an item of another term counts for nothing.
     #[test]
     fn a_new_terms_owed_items_go_before_what_a_lane_holds() {
-        let fake = Arc::new(Fake::default());
-        let sink = CheckpointSink::with_deliver(
-            Box::new(FakeRef(fake.clone())),
-            limits(16, Duration::from_secs(60)),
-            None,
-            Metrics::new(),
-        )
-        .unwrap();
-        let of = |t: &str, seq: u64| {
-            Shipped::Checkpoint(ShippedCheckpoint::new(
-                &Checkpoint {
-                    tenant: Some(t.into()),
-                    ..cp(seq)
-                },
+        let (term, other) = ((2, 1), (1, 0));
+        for (held, of_term, want) in [
+            (302, other, vec![300, 301, 302]),
+            (302, term, vec![302]),
+            (301, term, vec![301]),
+            (300, term, vec![301, 300]),
+        ] {
+            let fake = Arc::new(Fake::default());
+            let sink = CheckpointSink::with_deliver(
+                Box::new(FakeRef(fake.clone())),
+                limits(16, Duration::from_secs(60)),
                 None,
-            ))
-        };
-        sink.on_new_term(move || {
-            vec![
-                of("acme", 300),
-                Shipped::Checkpoint(ShippedCheckpoint::new(&cp(100), None)),
-                of("acme", 301),
-            ]
-        });
-        // A lane that holds a later item of the new term, and is not started meanwhile.
-        sink.lanes
-            .idle_lane("acme", Instant::now() + Duration::from_secs(3600));
-        sink.lanes.push("acme", of("acme", 302));
-        let default = sink.term.begin_term((2, 1), &|| {});
-        assert_eq!(default.len(), 1);
-        assert_eq!(default[0].tenant(), None);
-        assert_eq!(
-            sink.lanes.queued("acme"),
-            [
-                "checkpoint seq 300 of tenant acme",
-                "checkpoint seq 301 of tenant acme",
-                "checkpoint seq 302 of tenant acme"
-            ]
-        );
-        sink.shutdown(Duration::from_secs(1));
+                Metrics::new(),
+            )
+            .unwrap();
+            sink.on_new_term(move || {
+                vec![
+                    owed(Some("acme"), 300),
+                    owed(None, 100),
+                    owed(Some("acme"), 301),
+                ]
+            });
+            // A lane that holds an item, and is not started meanwhile.
+            sink.lanes
+                .idle_lane("acme", Instant::now() + Duration::from_secs(3600));
+            {
+                let set = sink.lanes.lock();
+                let lane = &set.lanes["acme"].queue.handle;
+                lane.push_in(owed(Some("acme"), held), Some(of_term));
+            }
+            let default = sink.term.begin_term(term, &|| {});
+            assert_eq!(default.len(), 1);
+            assert_eq!(default[0].tenant(), None);
+            let want: Vec<String> = want
+                .iter()
+                .map(|n| format!("checkpoint seq {n} of tenant acme"))
+                .collect();
+            assert_eq!(sink.lanes.queued("acme"), want, "{held} of {of_term:?}");
+            sink.shutdown(Duration::from_secs(1));
+        }
     }
 
     /// The lane of a tenant no longer served leaves the set and its thread ends; a served

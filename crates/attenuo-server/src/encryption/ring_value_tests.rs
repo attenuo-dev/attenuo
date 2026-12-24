@@ -611,3 +611,26 @@ fn a_lookup_that_meets_a_damaged_row_withdraws_no_ready_key() {
     ring.seal_value_ready(&again, &cell(ACME), b"value")
         .unwrap();
 }
+
+/// A page that may make no call meets the ring's own index key when that is due. It says that the
+/// key was not asked for, and the ring still holds the key.
+#[test]
+fn a_page_that_may_not_ask_leaves_the_rings_own_index_key() {
+    let fx = Fx::new();
+    let ring = fx.ring(ACME);
+    let sealed = fx.seal_and_write(&ring, ACME);
+    let keys = ready(&fx, &ring);
+    let value = ring.seal_value_ready(&keys, &cell(ACME), b"value").unwrap();
+    // `cache_seconds` of the default cache.
+    fx.clock.advance(Duration::from_secs(300));
+    // The data key alone is asked for again.
+    ring.open_value(&cell(ACME), &value).unwrap();
+    let (held, calls) = (ring.held_for_tests(), fx.wrapper.calls());
+    let e = ring
+        .open_record_on(&ring.page(None), sealed.envelope())
+        .unwrap_err();
+    assert!(matches!(e, RingError::NotAsked), "{e:?}");
+    assert_eq!(fx.wrapper.calls(), calls);
+    assert_eq!(ring.held_for_tests(), held);
+    assert!(held.index.is_some());
+}

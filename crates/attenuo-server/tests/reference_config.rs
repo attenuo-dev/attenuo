@@ -446,6 +446,7 @@ max_unavailable_seconds = 900
 max_cached_keys = 1024
 dek_max_age_seconds = 86400
 index_key_max_age_seconds = 2592000
+max_unwraps_per_request = 64
 
 [encryption.vault]
 address = "https://vault.internal:8200"

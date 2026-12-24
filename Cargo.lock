@@ -227,6 +227,7 @@ dependencies = [
  "anyhow",
  "attenuo-audit",
  "attenuo-core",
+ "attenuo-kms",
  "attenuo-policy",
  "attenuo-proxy",
  "attenuo-server",
@@ -243,12 +244,14 @@ dependencies = [
  "rustix",
  "rustls",
  "rustls-pki-types",
+ "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "time",
  "tokio",
  "tokio-rustls",
+ "toml",
  "zeroize",
 ]
 

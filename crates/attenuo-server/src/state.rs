@@ -38,6 +38,8 @@ pub struct AppState {
     /// every start, with tenancy on or off (`StoreRules::tenancy_on` says which). `None` only
     /// in the start the library's own tests hold a server without tenancy against.
     store_rules: Option<crate::tenancy::platform::StoreRules>,
+    /// The places of the pages of the audit list that ask for keys of sealed entries.
+    pub(crate) key_readers: crate::routes::shown_entry::KeyReaders,
     /// The platform chain as this node holds it: its key once installed and whether the store
     /// is enabled for tenancy (`crate::tenancy::platform::PlatformChain`). Empty, and never
     /// set, without tenancy.
@@ -939,6 +941,9 @@ impl AppState {
             tenants: TenantRegistry::with_default(default_tenant),
             tenancy: None,
             store_rules,
+            key_readers: crate::routes::shown_entry::KeyReaders::of_server(
+                config.tenancy.as_ref().is_some_and(|t| t.enabled),
+            ),
             platform: at_start
                 .as_ref()
                 .map(|t| Arc::clone(&t.platform))
@@ -3132,7 +3137,9 @@ fn gate_checkpoint_sink(
         let marked = attenuo_audit::BackgroundJob::Delivery
             .run(|| mark_anchor_shipped(audit.as_ref(), a, clock.now_utc()));
         if let Err(e) = marked {
-            // Read again at the next term and shipped again; a second copy is harmless.
+            // Still owed at the next run of `sink::owed`, unless its delivery row was written,
+            // which counts as well. That run records it again in this term; a later term ships
+            // it again, and a second copy is harmless.
             tracing::warn!(error = %e, through_seq = a.through_seq, "recording an anchor's delivery failed");
         }
     });
@@ -3208,8 +3215,9 @@ fn record_deliveries(
         let recorded = attenuo_audit::BackgroundJob::Delivery
             .run(|| audit.record_delivery_in(&chain, kind, seq, digest));
         if let Err(e) = recorded {
-            // Not recorded: the prune guard waits for a later delivery, and a new leader
-            // ships it again; a second copy is harmless.
+            // Not recorded: the prune guard waits until the next run of `sink::owed` records
+            // it, or for a later delivery. A new leader ships it again; a second copy is
+            // harmless.
             tracing::warn!(error = %e, seq, "recording a delivery of the checkpoint sink failed");
         }
     });
@@ -3241,7 +3249,8 @@ fn ship_unshipped_anchors(
         let marked = attenuo_audit::BackgroundJob::Delivery
             .run(|| mark_anchor_shipped(audit.as_ref(), a, clock.now_utc()));
         if let Err(e) = marked {
-            // The anchor is queued again at the next start; a second copy is harmless.
+            // Still owed at the next run of `sink::owed`, which records it again; the next start
+            // ships it again, and a second copy is harmless.
             tracing::error!(error = %e, through_seq = a.through_seq, "recording an anchor's delivery failed");
         }
     });

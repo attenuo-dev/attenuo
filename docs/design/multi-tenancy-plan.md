@@ -326,7 +326,7 @@ PR 0 (console TLS) --> PR 14 --> PR 15 --> PR 16 (needs PR 10)
     - Import of tenant chains (PR 13). Signer or trust changes through a tenant's handle, and key ceilings per chain (PR 7).
     - Server routes for a tenant's prune, export or verify: none until PR 8. The server's automatic prune serves the default chain only.
   - **Known limits.**
-    - At start the server queues the unshipped anchors of the default chain only; a tenant's unshipped anchor is shipped again only by its next prune. The sink's rebuild at a new term covers the default chain only.
+    - What each chain is owed at the sink, at a start, at a new term and in it: done later, see [the design, section 4.17](tenancy-enable-and-import.md#417-as-built-what-each-chain-is-owed-at-the-sink).
     - `audit verify --file --tenant` cannot be used with `--checkpoints`: shipped items are cross-checked for the default chain only.
     - The rollback check reads every tenant chain's reference at start and at takeover, so it grows with the number of chains.
     - Head-of-line blocking in the checkpoint sink, owed to PR 12: the sink has one queue and delivers in order, so an item that cannot be delivered holds back every item behind it, whatever its chain. A tenant's place in the sink that refuses (a broken prefix, a webhook that fails for one tenant) holds the default chain's deliveries too, until it is fixed or the item is dropped for a newer checkpoint of the same chain. Fixed in PR 12: each tenant chain has a lane of its own in the sink (see its As built).

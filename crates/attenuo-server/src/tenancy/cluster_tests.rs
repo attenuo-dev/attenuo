@@ -29,6 +29,8 @@ use crate::config::{Config, TenancySection};
 use crate::read_limits_tests::{ends, hold};
 use crate::AppState;
 
+mod sink_owed_tests;
+
 const URL_ENV: &str = "ATTENUO_TEST_POSTGRES_URL";
 const REQUIRE_ENV: &str = "ATTENUO_REQUIRE_POSTGRES";
 const THROWAWAY_ENV: &str = "ATTENUO_TEST_POSTGRES_THROWAWAY";
@@ -272,9 +274,10 @@ impl Db {
             ..keys
         });
         let mut leader = LeaderConfig::new(name);
-        leader.ttl = Duration::from_millis(2_000);
+        // Far longer than a busy machine stops a test for: see `join_settings::cluster_tests`.
+        leader.ttl = Duration::from_secs(30);
         leader.renew_every = Duration::from_millis(200);
-        leader.margin = Duration::from_millis(500);
+        leader.margin = Duration::from_secs(1);
         let pg = self.config.clone();
         let state = tokio::task::spawn_blocking(move || {
             AppState::on_enabled_store_for_tests(
@@ -1304,6 +1307,9 @@ struct Reference {
     got: std::sync::Mutex<Vec<axum::body::Bytes>>,
     refuse: std::sync::atomic::AtomicBool,
     down: std::sync::atomic::AtomicBool,
+    /// The tenant whose chain's deliveries alone are refused, and how many were.
+    refuse_of: std::sync::Mutex<Option<String>>,
+    refused: std::sync::atomic::AtomicUsize,
     /// While set, `GET` answers the default chain's newest checkpoint, whatever it was asked.
     ignores_tenant: std::sync::atomic::AtomicBool,
     /// Each chain a reference was asked for: `None` is the default one.
@@ -1350,6 +1356,12 @@ impl Reference {
             if r.refuse.load(std::sync::atomic::Ordering::SeqCst)
                 || r.down.load(std::sync::atomic::Ordering::SeqCst)
             {
+                return axum::http::StatusCode::SERVICE_UNAVAILABLE;
+            }
+            let of: Option<Value> = serde_json::from_slice(&body).ok();
+            let of = of.and_then(|v| v["checkpoint"]["tenant"].as_str().map(str::to_owned));
+            if of.is_some() && of == *r.refuse_of.lock().unwrap() {
+                r.refused.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 return axum::http::StatusCode::SERVICE_UNAVAILABLE;
             }
             r.got.lock().unwrap().push(body);
@@ -1508,9 +1520,10 @@ impl Db {
                 StoreRollbackReference::NoneAttested
             },
             node_name: Some(name.to_owned()),
-            leader_ttl_seconds: 2,
+            // As in `node_of`.
+            leader_ttl_seconds: 30,
             leader_renew_ms: 200,
-            leader_margin_ms: 500,
+            leader_margin_ms: 1_000,
             ..StoreSection::default()
         }
     }
