@@ -3,8 +3,8 @@
 //!
 //! No config turns this on yet: the start refuses the section
 //! ([`Config::refuse_console_scim_at_start`](crate::config::Config::refuse_console_scim_at_start)).
-//! There is no route and no listener here. The sign-in reads the settings through
-//! [`crate::console_oidc`].
+//! There is no route and no listener here: those are in the `scim` module. The sign-in reads the
+//! settings through [`crate::console_oidc`].
 //!
 //! The tokens are in an [`InForce`] cell, as the operators' credentials are: only a change
 //! checked by the node's term may swap them, and a takeover that fails puts them back.

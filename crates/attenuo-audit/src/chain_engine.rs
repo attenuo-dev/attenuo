@@ -87,18 +87,32 @@ pub fn slack_tail_limit(every: u64) -> u64 {
 /// The tools of the records
 /// [`AuditLog::append_with_slack`](crate::AuditLog::append_with_slack) takes past the
 /// ordinary bound: an operator's lease revocation, keys reload, and an operators or agents
-/// reload that only removes or narrows entries, all defensive or recovery actions that have
+/// reload that only removes or narrows entries, and the deactivate and the delete of a console
+/// account by the identity provider, all defensive or recovery actions that have
 /// taken effect before their record is written; and a new leader's promotion record when its
 /// configuration is the old leader's ([`PROMOTE_TOOL`], ADR-0037 section 2). Only allowed
 /// records of server `attenuo` (the server's own) of these tools and kinds, made by an
 /// operator, qualify ([`slack_eligible`]).
-pub const SLACK_TOOLS: [&str; 5] = [
+pub const SLACK_TOOLS: [&str; 7] = [
     "admin.lease.revoke",
     "admin.keys.reload",
     "admin.operators.reload",
     "admin.agents.reload",
     PROMOTE_TOOL,
+    ACCOUNT_DEACTIVATE_TOOL,
+    ACCOUNT_DELETE_TOOL,
 ];
+
+/// The tool of the record that the identity provider ended a console account's access
+/// (ADR-0045 section 8).
+pub const ACCOUNT_DEACTIVATE_TOOL: &str = "admin.console.accounts.deactivate";
+
+/// The tool of the record that the identity provider deleted a console account.
+pub const ACCOUNT_DELETE_TOOL: &str = "admin.console.accounts.delete";
+
+/// The `reason` of an [`ACCOUNT_DEACTIVATE_TOOL`] record for a call that was refused and took
+/// the access away all the same (ADR-0045 section 7).
+pub const ACCOUNT_REFUSED_CALL: &str = "refused_call_ended_access";
 
 /// The tool of a new leader's promotion record (ADR-0037 section 2, takeover step 4). The
 /// server's takeover writes it (PR 7b-2a, `attenuo_server::cluster_status`). It may use the
@@ -126,6 +140,9 @@ const ADMIN_SUBJECT: &str = "urn:attenuo:admin";
 ///   `admin_action`;
 /// - a keys, operators or agents reload: kind `admin`, its tool in [`SLACK_TOOLS`], reason
 ///   `admin_action`;
+/// - the end of a console account's access by the identity provider: kind `admin`, tool
+///   [`ACCOUNT_DEACTIVATE_TOOL`] with reason `admin_action` or [`ACCOUNT_REFUSED_CALL`], or
+///   [`ACCOUNT_DELETE_TOOL`] with reason `admin_action`;
 /// - a promotion: kind `admin`, tool [`PROMOTE_TOOL`], reason [`PROMOTE_NO_DRIFT`] and no
 ///   other (a promotion recorded with `admin_action` had a configuration digest that differs).
 ///
@@ -144,7 +161,10 @@ pub fn slack_eligible(record: &DecisionRecord) -> bool {
         && match record.kind {
             RecordKind::LeaseRevoke => tool == SLACK_TOOLS[0] && record.reason == ADMIN_ACTION,
             RecordKind::Admin if tool == PROMOTE_TOOL => record.reason == PROMOTE_NO_DRIFT,
-            RecordKind::Admin => SLACK_TOOLS[1..4].contains(&tool) && record.reason == ADMIN_ACTION,
+            RecordKind::Admin if tool == ACCOUNT_DEACTIVATE_TOOL => {
+                [ADMIN_ACTION, ACCOUNT_REFUSED_CALL].contains(&record.reason.as_str())
+            }
+            RecordKind::Admin => SLACK_TOOLS[1..].contains(&tool) && record.reason == ADMIN_ACTION,
             _ => false,
         }
 }

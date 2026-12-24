@@ -177,6 +177,8 @@ fn spawned(h: &Harness, on: Listener) -> &Spawned {
         Listener::Main => &h.main,
         Listener::Admin => &h.admin,
         Listener::Console => &h.console,
+        // Its routes are all leader-only, and this server has no such section.
+        Listener::Scim => panic!("no route of the identity provider's listener is on any node"),
     }
 }
 

@@ -103,10 +103,11 @@ pub use console::{
     CONSOLE_PRUNE_BATCH, TAKEN_CLIENT,
 };
 pub use console_accounts::{
-    AccountBounds, AccountCreate, AccountDeleted, AccountProblem, AccountRule, AccountState,
-    AccountUpdate, AccountUpdated, ConsoleAccount, ConsoleAccountStore, ConsoleGroup,
-    ConsoleGroupWithMembers, GroupChange, GroupChanged, GroupCreate, GroupDeleted, GroupProblem,
-    JoinSettings, MemberOp, NewAccount, NewGroup, Page, UnknownAccounts, MAX_ACCOUNT_TEXT_BYTES,
+    is_storable_account_text, AccountBounds, AccountCounts, AccountCreate, AccountDeleted,
+    AccountProblem, AccountRule, AccountState, AccountUpdate, AccountUpdated, ConsoleAccount,
+    ConsoleAccountStore, ConsoleGroup, ConsoleGroupWithMembers, GroupChange, GroupChanged,
+    GroupCreate, GroupDeleted, GroupProblem, JoinSettings, MemberOp, NewAccount, NewGroup, Page,
+    UnknownAccounts, MAX_ACCOUNT_TEXT_BYTES,
 };
 pub use delegated_keys::{DelegatedKeyRow, DelegatedKeysIn};
 pub use enable::{
@@ -183,7 +184,8 @@ pub use sqlite::{
     AFTER_VACUUM_STEPS, BACKUP_BUSY_TIMEOUT, COMPACT_BUSY_TIMEOUT,
 };
 pub use sqlite::{
-    checkpoint_slack, ordinary_tail_limit, slack_eligible, slack_tail_limit, CHECKPOINT_SLACK_MAX,
+    checkpoint_slack, ordinary_tail_limit, slack_eligible, slack_tail_limit,
+    ACCOUNT_DEACTIVATE_TOOL, ACCOUNT_DELETE_TOOL, ACCOUNT_REFUSED_CALL, CHECKPOINT_SLACK_MAX,
     PROMOTE_NO_DRIFT, PROMOTE_TOOL, SIGNING_BUDGET, SLACK_TOOLS,
 };
 pub use sqlite::{

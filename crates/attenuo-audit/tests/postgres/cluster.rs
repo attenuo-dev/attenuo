@@ -799,7 +799,9 @@ const CLASSES: &[(&str, &str, Fenced)] =
         ("ConsoleAccountStore", "console_account", Read),
         ("ConsoleAccountStore", "console_account_by_user_name", Read),
         ("ConsoleAccountStore", "console_account_by_external_id", Read),
+        ("ConsoleAccountStore", "console_account_row", Read),
         ("ConsoleAccountStore", "console_list_accounts", Read),
+        ("ConsoleAccountStore", "console_count_accounts", Read),
         ("ConsoleAccountStore", "console_create_group", Write),
         ("ConsoleAccountStore", "console_change_group", Write),
         ("ConsoleAccountStore", "console_delete_group", Write),
@@ -1376,6 +1378,7 @@ fn call(
                 user_name: Some("alice".into()),
                 active: true,
                 refused: false,
+                seen_last_change: None,
             },
             &ACCOUNT_BOUNDS,
             1,
@@ -1393,9 +1396,11 @@ fn call(
         ("ConsoleAccountStore", "console_account_by_external_id") => {
             unit(s.console_account_by_external_id(IDP, "e"))
         }
+        ("ConsoleAccountStore", "console_account_row") => unit(s.console_account_row(IDP, "e")),
         ("ConsoleAccountStore", "console_list_accounts") => {
             unit(s.console_list_accounts(IDP, true, 0, 10))
         }
+        ("ConsoleAccountStore", "console_count_accounts") => unit(s.console_count_accounts(IDP)),
         ("ConsoleAccountStore", "console_create_group") => unit(s.console_create_group(
             IDP,
             &attenuo_audit::NewGroup {

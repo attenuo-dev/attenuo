@@ -1530,6 +1530,8 @@ pub struct AuditQuery {
     pub tool: Option<String>,
     /// The record's `chain_id`.
     pub chain_id: Option<String>,
+    /// The record's `arguments_digest`: 64 hex digits in lower case.
+    pub arguments_digest: Option<String>,
     /// Records at or after this RFC 3339 time.
     pub since: Option<String>,
     /// Records strictly before this RFC 3339 time.
@@ -1589,6 +1591,7 @@ fn entry_filter(q: &AuditQuery) -> Result<EntryFilter, ApiError> {
         server: text("server", &q.server)?,
         tool: text("tool", &q.tool)?,
         chain_id: text("chain_id", &q.chain_id)?,
+        arguments_digest: text("arguments_digest", &q.arguments_digest)?,
         since: time("since", &q.since)?,
         until: time("until", &q.until)?,
     })
@@ -1604,9 +1607,9 @@ fn entry_filter(q: &AuditQuery) -> Result<EntryFilter, ApiError> {
 ///   once the range has been read (oldest first: up to the head as it was when the page was
 ///   read; a later request with `from` just above the last seq reads what was appended since).
 /// - Filters (`kind`, `decision`, `reason`, `subject`, `agent`, `lease`, `server`, `tool`,
-///   `chain_id`, `since`, `until`) keep only matching entries; all are exact matches. A
-///   filtered page reads at most [`MAX_AUDIT_SCAN`] seqs, so it can come back short, even
-///   empty, with `next_cursor` set: keep paging until it is null.
+///   `chain_id`, `arguments_digest`, `since`, `until`) keep only matching entries; all are
+///   exact matches. A filtered page reads at most [`MAX_AUDIT_SCAN`] seqs, so it can come back
+///   short, even empty, with `next_cursor` set: keep paging until it is null.
 ///
 /// The cursor's position is a seq, so entries appended while a client pages never shift the
 /// ones it has not read: each is returned once. `head` is the newest seq (0 for an empty log);

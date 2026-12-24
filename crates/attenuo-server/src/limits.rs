@@ -1009,7 +1009,7 @@ fn admin_refusal(retry: u64) -> ApiError {
 }
 
 /// Whole seconds to wait, rounded up, at least 1.
-fn retry_seconds(d: Duration) -> u64 {
+pub(crate) fn retry_seconds(d: Duration) -> u64 {
     let secs = d.as_secs() + u64::from(d.subsec_nanos() > 0);
     secs.max(1)
 }

@@ -329,7 +329,7 @@ pub fn is_reserved_subject(subject: &str) -> bool {
 /// off they stay in the default chain, as before. `platform.access` is not among them: its
 /// tenant's record goes to the tenant's chain and its second record to the platform chain
 /// (`crate::tenancy::access`).
-pub(crate) const PLATFORM_TOOLS: [&str; 11] = [
+pub(crate) const PLATFORM_TOOLS: [&str; 15] = [
     "admin.operators.reload",
     "admin.tls.reload",
     "admin.tenants.reload",
@@ -341,6 +341,10 @@ pub(crate) const PLATFORM_TOOLS: [&str; 11] = [
     "admin.console.sessions.revoke",
     "admin.platform.keys.reload",
     crate::join_settings::SESSIONS_RESET_TOOL,
+    crate::scim::accounts::CREATE_TOOL,
+    crate::scim::accounts::ACTIVATE_TOOL,
+    crate::scim::accounts::DEACTIVATE_TOOL,
+    crate::scim::accounts::DELETE_TOOL,
 ];
 
 /// Whether `tool` is one of [`PLATFORM_TOOLS`].
@@ -516,9 +520,11 @@ pub(crate) fn audit_admin_in(
 pub(crate) enum Slack {
     /// A defensive or recovery action that changed something: a lease revocation that
     /// revoked a lease, a keys reload that changed a key, an operators or agents reload that
-    /// only removes or narrows entries.
+    /// only removes or narrows entries, a call of the console's identity provider that took
+    /// access away from a person who could sign in or had a session.
     Use,
-    /// Anything else: a revocation or keys reload that changed nothing, a budget refund. Its
+    /// Anything else: a revocation or keys reload that changed nothing, a block of a person who
+    /// was blocked already, a budget refund. Its
     /// record is appended as any other; when that fails it goes unaudited as below.
     No,
 }
@@ -531,9 +537,10 @@ pub(crate) enum Slack {
 /// [`Slack::Use`] it uses the audit log's checkpoint slack
 /// ([`attenuo_audit::AuditLog::append_with_slack`]): while the log is at its bound of
 /// unsigned entries and the external signer cannot sign, up to `min(64, checkpoint_every)`
-/// such records are written anyway. Only those actions, and only when they changed something, use it; nothing an agent
-/// or an unauthenticated caller can cause does, but for the records of an encrypted tenant's
-/// keys, which the store appends itself.
+/// such records are written anyway. Only those actions, and only when they changed something, use
+/// it, and so do the calls of the console's identity provider that took access away from a person
+/// who had it ([`crate::scim::accounts`]). Nothing an agent or an unauthenticated caller can cause
+/// does, but for the records of an encrypted tenant's keys, which the store appends itself.
 ///
 /// Returns the record's id, or `None` when it could not be written even so: the slack is used
 /// up, or the log fails. The action stands then; the record it would have had, with its
@@ -550,11 +557,39 @@ pub(crate) fn audit_taken_action(
     now: OffsetDateTime,
     slack: Slack,
 ) -> Option<uuid::Uuid> {
+    audit_taken_action_as(
+        state,
+        tenant,
+        actor,
+        tool,
+        REASON_ADMIN_ACTION,
+        leases,
+        arguments,
+        now,
+        slack,
+    )
+}
+
+/// [`audit_taken_action`] with another `reason` than `admin_action`: for the call of an identity
+/// provider that was refused and ended access all the same
+/// ([`attenuo_audit::ACCOUNT_REFUSED_CALL`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn audit_taken_action_as(
+    state: &AppState,
+    tenant: &attenuo_audit::TenantScoped<dyn attenuo_audit::AuditStore>,
+    actor: &AdminIdentity,
+    tool: &'static str,
+    reason: &'static str,
+    leases: Vec<LeaseId>,
+    arguments: Value,
+    now: OffsetDateTime,
+    slack: Slack,
+) -> Option<uuid::Uuid> {
     let record = admin_record(
         actor,
         tool,
         Decision::Allow,
-        REASON_ADMIN_ACTION,
+        reason,
         leases,
         arguments.clone(),
         now,
@@ -626,6 +661,8 @@ pub(crate) fn log_unaudited(
         "admin.budget.refund" => "budget refund",
         "admin.operators.reload" => "operators reload",
         "admin.agents.reload" => "agents reload",
+        crate::scim::accounts::DEACTIVATE_TOOL => "deactivate of a console account",
+        crate::scim::accounts::DELETE_TOOL => "delete of a console account",
         other => other,
     };
     tracing::error!(

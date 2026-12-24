@@ -1150,6 +1150,7 @@ fn a_block_and_a_removal_need_no_key(f: &dyn Factory) {
             user_name: Some(format!("{external_id}@example.com")),
             active: true,
             refused: false,
+            seen_last_change: None,
         };
         match accounts.console_create_account(&issuer, &new, &bounds, NOW) {
             Ok(AccountCreate::Created { account, .. }) => account.id,

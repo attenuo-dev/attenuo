@@ -355,6 +355,9 @@ macro_rules! with_cases {
             console_accounts_a_sign_in_and_a_step_up_check_the_account => cases::console_accounts::a_sign_in_and_a_step_up_check_the_account, [];
             console_accounts_new_join_settings_end_every_session_and_mark_every_group => cases::console_accounts::new_join_settings_end_every_session_and_mark_every_group, [];
             console_accounts_revoking_everyone_ends_everything_and_marks_every_group => cases::console_accounts::revoking_everyone_ends_everything_and_marks_every_group, [];
+            console_accounts_a_change_after_the_look_gives_no_access => cases::console_accounts::a_change_after_the_look_gives_no_access, [];
+            console_accounts_a_row_is_found_whatever_its_state => cases::console_accounts::a_row_is_found_whatever_its_state, [];
+            console_accounts_accounts_are_counted_by_what_they_may_do => cases::console_accounts::accounts_are_counted_by_what_they_may_do, [];
             console_accounts_lists_are_paged_in_one_order => cases::console_accounts::lists_are_paged_in_one_order, [];
             console_accounts_a_callback_racing_a_change_leaves_no_session => cases::console_accounts::a_callback_racing_a_change_leaves_no_session, [];
             console_accounts_a_step_up_racing_a_change_leaves_no_session => cases::console_accounts::a_step_up_racing_a_change_leaves_no_session, [];

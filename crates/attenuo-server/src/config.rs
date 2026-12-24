@@ -34,7 +34,7 @@ pub use console_oidc::{
 pub(crate) use console_scim::check_scim_tokens;
 pub use console_scim::{
     scim_tokens_from_toml, ConsoleScimSection, ConsoleScimToken, UnknownAccountsRule,
-    MAX_ACCOUNTS_RANGE, MAX_GROUPS_RANGE, MAX_MEMBERS_RANGE, MAX_SCIM_TOKENS,
+    MAX_ACCOUNTS_RANGE, MAX_GROUPS_RANGE, MAX_MEMBERS_RANGE, MAX_SCIM_TOKENS, SCIM_REQUESTS_RANGE,
 };
 pub use encryption::{
     EncryptionBackend, EncryptionSection, EncryptionVaultSection, DEFAULT_DEK_MAX_AGE_SECONDS,

@@ -426,6 +426,25 @@ impl AuditError {
         }
     }
 
+    /// Whether a write that failed with this error certainly changed nothing, and will not: the
+    /// database answered that it took the transaction back, or the store refused the call before
+    /// it began. `false` for every other error (a lost connection, an I/O error, a full disk, a
+    /// commit that was not replicated): the write may be in the database, now or later. For a
+    /// write of one transaction, such as those of
+    /// [`ConsoleAccountStore`](crate::ConsoleAccountStore).
+    pub fn says_nothing_was_written(&self) -> bool {
+        match self {
+            // `Poisoned`: the lock is taken before the transaction begins.
+            AuditError::LeaderFenced { .. }
+            | AuditError::NotLeader { .. }
+            | AuditError::Poisoned => true,
+            #[cfg(feature = "postgres")]
+            AuditError::Database(e) if crate::postgres::rolled_back(e) => true,
+            AuditError::Database(e) => crate::sqlite::rolled_back(e),
+            _ => false,
+        }
+    }
+
     /// Whether the store refused the record for its content before writing anything
     /// ([`AuditError::Unstorable`]): the store itself is fine.
     pub fn is_unstorable(&self) -> bool {
@@ -488,5 +507,69 @@ impl std::error::Error for DatabaseError {
 impl<T> From<std::sync::PoisonError<T>> for AuditError {
     fn from(_: std::sync::PoisonError<T>) -> Self {
         AuditError::Poisoned
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only an answer that the transaction was taken back, or that it never began, says that
+    /// nothing was written.
+    #[test]
+    fn only_a_certain_answer_says_that_nothing_was_written() {
+        use rusqlite::ffi;
+        for (code, certain) in [
+            (ffi::SQLITE_CONSTRAINT, true),
+            (ffi::SQLITE_CONSTRAINT_TRIGGER, true),
+            (ffi::SQLITE_BUSY, true),
+            (ffi::SQLITE_ERROR, true),
+            (ffi::SQLITE_READONLY, true),
+            (ffi::SQLITE_IOERR, false),
+            (ffi::SQLITE_FULL, false),
+            (ffi::SQLITE_CORRUPT, false),
+            (ffi::SQLITE_NOMEM, false),
+        ] {
+            let e = rusqlite::Error::SqliteFailure(ffi::Error::new(code), None);
+            assert_eq!(
+                AuditError::from(e).says_nothing_was_written(),
+                certain,
+                "{code}"
+            );
+        }
+        for (e, certain) in [
+            (AuditError::LeaderFenced { epoch: None }, true),
+            (AuditError::NotLeader { epoch: Some(1) }, true),
+            (AuditError::Poisoned, true),
+            (AuditError::OutcomeUnknown { found: false }, false),
+            (AuditError::Storage("x".into()), false),
+            (
+                AuditError::Database(DatabaseError::new("sqlite", "no code")),
+                false,
+            ),
+        ] {
+            assert_eq!(e.says_nothing_was_written(), certain, "{e}");
+        }
+    }
+
+    /// The same for what a Postgres server answers, and for a connection that is gone.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn a_postgres_error_says_it_only_with_the_code_of_a_rollback() {
+        use crate::postgres::ServerError;
+        let server = |severity: &str, code: &str| {
+            let e = ServerError::for_tests(severity, code, "m");
+            AuditError::Database(DatabaseError::new("postgres", e)).says_nothing_was_written()
+        };
+        for code in ["23505", "P0001", "42P01", "40001", "57014"] {
+            assert!(server("ERROR", code), "{code}");
+            assert!(!server("FATAL", code), "{code}");
+        }
+        for code in ["08006", "57P01", "58000", "XX000", "40003"] {
+            assert!(!server("ERROR", code), "{code}");
+        }
+        let gone = std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "gone");
+        let gone = AuditError::Database(DatabaseError::new("postgres", gone));
+        assert!(!gone.says_nothing_was_written());
     }
 }

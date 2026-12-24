@@ -22,8 +22,8 @@ use tokio_postgres::Row;
 use super::{get, limit, PostgresLeaseStore, Tx};
 use crate::console::ConsoleLimits;
 use crate::console_accounts::{
-    impl_console_account_store, name_key, AccountRows, AccountState, By, ConsoleAccount,
-    ConsoleGroup, Text, Whom,
+    impl_console_account_store, name_key, AccountCounts, AccountRows, AccountState, By,
+    ConsoleAccount, ConsoleGroup, Text, Whom,
 };
 use crate::error::AuditError;
 
@@ -154,6 +154,24 @@ impl AccountRows for PgRows<'_, '_> {
              AND ($2 OR state <> 'deleted')",
             &[&issuer, &with_deleted],
         )?)
+    }
+
+    fn count_by_state(&mut self, issuer: &str) -> Result<AccountCounts, AuditError> {
+        let mut counts = AccountCounts::default();
+        for r in &self.0.query(
+            "SELECT state, held, count(*) FROM console_accounts WHERE issuer = $1 \
+             GROUP BY state, held",
+            &[&issuer],
+        )? {
+            let state: String = get(r, 0)?;
+            let n: i64 = get(r, 2)?;
+            counts.add(
+                AccountState::from_text(&state)?,
+                get(r, 1)?,
+                usize::try_from(n).unwrap_or(0),
+            );
+        }
+        Ok(counts)
     }
 
     fn list_accounts(

@@ -11,13 +11,14 @@ use super::leases::SqliteLeaseStore;
 use super::usize_to_i64;
 use crate::console::ConsoleLimits;
 use crate::console_accounts::{
-    impl_console_account_store, name_key, AccountRows, AccountState, By, ConsoleAccount,
-    ConsoleGroup, Text, Whom,
+    impl_console_account_store, name_key, AccountCounts, AccountRows, AccountState, By,
+    ConsoleAccount, ConsoleGroup, Text, Whom,
 };
 use crate::error::AuditError;
 
 /// The tables, their indexes and the columns of the console tables, made by migration 22.
-/// Platform rows: no `tenant` column. `console_scim_state` has at most one row, and none is
+/// The two `_key` columns hold a name in the form in which names are compared
+/// ([`name_key`]: lower case, then NFC). Platform rows: no `tenant` column. `console_scim_state` has at most one row, and none is
 /// inserted: a missing row reads as zeros and no settings.
 pub(super) const CONSOLE_ACCOUNTS_SCHEMA: &str = "ALTER TABLE console_logins
     ADD COLUMN started_at_change INTEGER NOT NULL DEFAULT 0;
@@ -196,6 +197,23 @@ impl AccountRows for SqliteRows<'_> {
              AND (?2 OR state <> 'deleted')",
             params![issuer, with_deleted],
         )
+    }
+
+    fn count_by_state(&mut self, issuer: &str) -> Result<AccountCounts, AuditError> {
+        let mut counts = AccountCounts::default();
+        for (state, held, n) in self.all(
+            "SELECT state, held, count(*) FROM console_accounts WHERE issuer = ?1 \
+             GROUP BY state, held",
+            params![issuer],
+            |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get::<_, i64>(2)?)),
+        )? {
+            counts.add(
+                AccountState::from_text(&state)?,
+                held,
+                usize::try_from(n).unwrap_or(0),
+            );
+        }
+        Ok(counts)
     }
 
     fn list_accounts(

@@ -3,8 +3,8 @@
 //!
 //! The series are read from a fresh [`attenuo_server::metrics::Metrics`]'s text and from the
 //! `audit_wal_*` series, which appear only when the WAL checkpointer runs, and
-//! `console_token_logins_total`, which appears only with console sign-in, and the `tenant_*`
-//! series and `egress_own_listener_refused_total`, which appear only with tenancy on (the
+//! `console_token_logins_total`, which appears only with console sign-in, the `scim_*` series,
+//! which appear only with `[admin_ui.scim]`, and the `tenant_*` series and `egress_own_listener_refused_total`, which appear only with tenancy on (the
 //! page says so in prose). A row is a table
 //! line whose first cell is a backticked name.
 
@@ -23,6 +23,11 @@ const CONDITIONAL: &[(&str, &str)] = &[
     ("audit_wal_last_complete_timestamp_seconds", "gauge"),
     ("console_token_logins_total", "counter"),
     ("console_tenant_sessions_refused_total", "counter"),
+    ("scim_auth_failures_total", "counter"),
+    ("scim_requests_rate_limited_total", "counter"),
+    ("scim_sessions_ended_total", "counter"),
+    ("scim_accounts", "gauge"),
+    ("scim_accounts_max", "gauge"),
     ("tenant_requests_shed_total", "counter"),
     ("tenant_requests_rate_limited_total", "counter"),
     ("tenant_replay_refused_total", "counter"),

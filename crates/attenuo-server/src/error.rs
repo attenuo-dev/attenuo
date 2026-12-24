@@ -167,6 +167,24 @@ impl ApiError {
         self
     }
 
+    /// Log this answer as it is sent: a `5xx` with a bound ([`log_server_error`]), any other at
+    /// debug level. For an answer in another form than this type's ([`crate::scim`]);
+    /// [`IntoResponse`] calls it for the others.
+    pub(crate) fn log(&self) {
+        if self.status.is_server_error() {
+            log_server_error(
+                &SERVER_ERROR_LOG,
+                std::time::Instant::now(),
+                self.status,
+                &self.code,
+                self.stable_code(),
+                &self.detail,
+            );
+        } else {
+            tracing::debug!(status = %self.status, code = ?self.code, detail = ?self.detail, "request rejected");
+        }
+    }
+
     /// A 400 with this `code`.
     pub fn bad_request(code: impl Into<String>, detail: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, code, detail)
@@ -251,18 +269,7 @@ pub(crate) fn log_server_error(
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        if self.status.is_server_error() {
-            log_server_error(
-                &SERVER_ERROR_LOG,
-                std::time::Instant::now(),
-                self.status,
-                &self.code,
-                self.stable_code(),
-                &self.detail,
-            );
-        } else {
-            tracing::debug!(status = %self.status, code = ?self.code, detail = ?self.detail, "request rejected");
-        }
+        self.log();
         self.debug_check();
         let code = self.stable_code();
         let mut body = json!({ "error": self.code, "code": code, "detail": self.detail });

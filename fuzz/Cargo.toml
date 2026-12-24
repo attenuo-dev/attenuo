@@ -242,3 +242,10 @@ path = "fuzz_targets/sts_credentials_xml.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "scim_body"
+path = "fuzz_targets/scim_body.rs"
+test = false
+doc = false
+bench = false

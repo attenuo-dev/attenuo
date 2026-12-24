@@ -157,10 +157,14 @@ impl Db {
         Node { state: Some(state) }
     }
 
-    fn run_out(&self) {
-        self.admin
-            .execute_batch("UPDATE cluster_lease SET lease_until = '-infinity'")
-            .unwrap();
+    /// The lease of the node that leads runs out.
+    pub(crate) fn run_out(&self) {
+        self.run("UPDATE cluster_lease SET lease_until = '-infinity'");
+    }
+
+    /// Run `sql` beside the nodes.
+    pub(crate) fn run(&self, sql: &str) {
+        self.admin.execute_batch(sql).unwrap();
     }
 
     /// Fails unless the condition `sql` holds in the database, whichever node leads.
@@ -279,6 +283,7 @@ impl Node {
                         user_name: Some("alice".into()),
                         active: true,
                         refused: false,
+                        seen_last_change: None,
                     };
                     let account = match store.console_create_account(ISSUER, &account, &bounds, now)
                     {
@@ -547,6 +552,82 @@ async fn a_standby_with_a_token_that_was_taken_away_does_not_take_over() {
     assert_eq!(b.check("one"), TokenCheck::Unknown);
     assert_eq!(b.check("two"), TokenCheck::Live);
     assert_eq!(db.in_force().await, second);
+}
+
+/// A refused takeover puts the certificate of every listener back: the main one, the console's and
+/// that of the identity provider's listener. The TLS reload has put the new ones in force before
+/// the digests are compared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_takeover_puts_every_certificate_back() {
+    let Some(db) = Db::new("a_refused_takeover_puts_every_certificate_back").await else {
+        return;
+    };
+    let dir = db.dir.path();
+    let ca = crate::read_limits_tests::new_ca();
+    let renew = || {
+        for name in ["main", "console", "scim"] {
+            crate::read_limits_tests::write_certificate(dir, &ca, name);
+        }
+    };
+    renew();
+    let write = |node: &str, tokens: &[&str]| {
+        db.write(node, Some((SETTINGS, tokens)));
+        let text = std::fs::read_to_string(db.path(node)).unwrap();
+        // The console speaks TLS here.
+        let mut text = text.replace("http://localhost", "https://localhost");
+        text.push_str("[server]\npublic_url = \"https://localhost\"\n");
+        for (section, name) in [
+            ("server.tls", "main"),
+            ("admin_ui.tls", "console"),
+            ("admin_ui.scim.tls", "scim"),
+        ] {
+            text.push_str(&format!(
+                "[{section}]\ncert_pem_path = {:?}\nkey_pem_path = {:?}\n",
+                dir.join(format!("{name}.crt")).display().to_string(),
+                dir.join(format!("{name}.key")).display().to_string(),
+            ));
+        }
+        std::fs::write(db.path(node), text).unwrap();
+    };
+    write("a", &["one"]);
+    write("b", &["one"]);
+    let a = db.start("a").await;
+    let b = db.start("b").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+    let in_force = || {
+        let s = b.state();
+        [&s.main_tls, &s.console_tls, &s.scim_tls]
+            .map(|tls| tls.as_ref().unwrap().current().leaf_sha256_hex())
+    };
+    let on_disk = || {
+        let s = b.state();
+        [&s.main_tls, &s.console_tls, &s.scim_tls].map(|tls| {
+            let read = tls.as_ref().unwrap().read_new(s.now());
+            read.unwrap().leaf_sha256_hex()
+        })
+    };
+    let old = in_force();
+
+    // New certificates, and a token that the leader does not accept.
+    renew();
+    write("b", &["one", "two"]);
+    drop(a);
+    db.run_out();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while b.refused() < 1 {
+        assert_eq!(b.ready().await, None, "served with files that differ");
+        assert!(Instant::now() < deadline);
+    }
+    assert_eq!(in_force(), old, "a certificate was not put back");
+
+    // With the files of the leader it takes over, and all three are new.
+    write("b", &["one"]);
+    assert!(b.eventually_serving().await.is_some());
+    let new = in_force();
+    assert_eq!(new, on_disk());
+    assert!(new.iter().zip(&old).all(|(new, old)| new != old));
 }
 
 /// The sets of `node`'s files that differ from those in force, as it reports them.

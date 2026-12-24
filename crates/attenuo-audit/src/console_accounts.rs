@@ -50,6 +50,15 @@
 //! itself. It may set a mark, which is not part of the resource: [`ConsoleAccount::held`] or
 //! [`ConsoleGroup::incomplete`]. A mark alone never changes `updated_at`.
 //!
+//! **A look before a call.** A caller that looks at a row, writes a record and then gives access
+//! can be overtaken by a call that takes the access away. So a call that gives access can name the
+//! `last_change` that its caller saw ([`AccountUpdate::seen_last_change`],
+//! [`NewAccount::seen_last_change`]). Every sign-out raises `last_change`, so another value says
+//! that one came between, and the call gives nothing. A call that takes access away has no
+//! condition, and waits for no other call. A create whose caller found no row does not look at
+//! `unknown_change`: a refused create for the same person that came between, and stored no row,
+//! does not stop it.
+//!
 //! **One set of rules.** The rules are here once, for every store: a store gives the rows
 //! (`AccountRows`) in one transaction, and the functions of this module decide.
 //! `plan_group_change` works out who is taken out of a group, for a change, a repeated create
@@ -61,15 +70,20 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
 use crate::console::{ConsoleLimits, ConsoleSession};
 use crate::error::AuditError;
 
-/// The form in which `userName` and `displayName` are compared: Rust's `to_lowercase`. It is
+/// The form in which `userName` and `displayName` are compared, and what the columns
+/// `user_name_key` and `display_name_key` hold: Rust's `to_lowercase`, then Unicode's composed form
+/// (NFC), so that an accented letter written as one character or as two is the same name. It is
 /// worked out in code, not in SQL, because SQLite lowers ASCII letters only.
+///
+/// Every row in the tables was written with this form, so a change of it needs a migration.
 pub fn name_key(name: &str) -> String {
-    name.to_lowercase()
+    name.to_lowercase().nfc().collect()
 }
 
 /// Most bytes of a `userName`, a `displayName`, an `externalId` or an id that is stored or looked
@@ -108,6 +122,12 @@ impl<'a> Text<'a> {
     pub(crate) fn key(&self) -> &str {
         &self.key
     }
+}
+
+/// Whether every store can keep `text` as a `userName`, a `displayName` or an `externalId`: the
+/// check that a write makes itself, for a caller that has to know the answer before it.
+pub fn is_storable_account_text(text: &str) -> bool {
+    Text::of(text).is_some()
 }
 
 /// Whether an account may sign in.
@@ -282,6 +302,42 @@ pub struct Page<T> {
     pub total: usize,
 }
 
+/// How many accounts of one issuer there are, by what they mean for a sign-in. Every account is in
+/// exactly one of the four.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AccountCounts {
+    /// May sign in ([`ConsoleAccount::usable`]).
+    pub active: usize,
+    /// `active`, and [`held`](ConsoleAccount::held).
+    pub held: usize,
+    /// `inactive`, held or not.
+    pub inactive: usize,
+    /// `deleted`. Their rows stay, and count for [`AccountBounds::max_accounts`].
+    pub deleted: usize,
+}
+
+impl AccountCounts {
+    /// Every row of the issuer: what [`AccountBounds::max_accounts`] bounds.
+    pub fn total(&self) -> usize {
+        self.active + self.held + self.inactive + self.deleted
+    }
+
+    /// Those that may not sign in.
+    pub fn blocked(&self) -> usize {
+        self.held + self.inactive + self.deleted
+    }
+
+    /// Count `n` accounts of this state and mark.
+    pub(crate) fn add(&mut self, state: AccountState, held: bool, n: usize) {
+        *match (state, held) {
+            (AccountState::Active, false) => &mut self.active,
+            (AccountState::Active, true) => &mut self.held,
+            (AccountState::Inactive, _) => &mut self.inactive,
+            (AccountState::Deleted, _) => &mut self.deleted,
+        } += n;
+    }
+}
+
 /// The bounds of a write, given by the caller on each call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AccountBounds {
@@ -311,6 +367,13 @@ pub struct NewAccount {
     /// The caller found another part of the call that it cannot accept. Then no account is
     /// created ([`AccountCreate::Refused`]).
     pub refused: bool,
+    /// The [`last_change`](ConsoleAccount::last_change) of the person's row when the caller looked
+    /// before this call, and 0 when it found no row. `None` for no condition. It counts only when
+    /// a deleted account is to be created again as an active one: when the row has another value
+    /// by then, the person was signed out meanwhile, and no account is created
+    /// ([`AccountProblem::ChangedMeanwhile`]). A deleted row was signed out by its delete, so its
+    /// value is never 0.
+    pub seen_last_change: Option<i64>,
 }
 
 /// What [`ConsoleAccountStore::console_create_account`] did.
@@ -340,7 +403,8 @@ pub enum AccountCreate {
     /// nothing was stored.
     Refused {
         /// Why: [`Refused`](AccountProblem::Refused) for [`NewAccount::refused`] or a call
-        /// without a user name, and each text that cannot be stored. Never empty.
+        /// without a user name, each text that cannot be stored, and
+        /// [`ChangedMeanwhile`](AccountProblem::ChangedMeanwhile). Never empty.
         problems: Vec<AccountProblem>,
         /// The live sessions that ended: those of the person named by the `external_id`, when
         /// the new account was to be inactive. None for an `external_id` that cannot be stored,
@@ -379,6 +443,12 @@ pub struct AccountUpdate {
     /// A refused one that says `false` sets [`held`](ConsoleAccount::held). A refused one that
     /// is not atomic (a `PUT`) makes the account inactive.
     pub atomic: bool,
+    /// The [`last_change`](ConsoleAccount::last_change) of the account when the caller looked
+    /// before this call; `None` for no condition. It counts only when the last value of `active`
+    /// is `true`: when the account has another value by then, the person was signed out meanwhile,
+    /// and the call is refused ([`AccountProblem::ChangedMeanwhile`]). A `false` never depends on
+    /// it.
+    pub seen_last_change: Option<i64>,
 }
 
 /// Why a change to an account, or a create of one, was refused.
@@ -395,6 +465,15 @@ pub enum AccountProblem {
     ExternalIdChanged,
     /// Another account that is not deleted has the user name.
     UserNameTaken,
+    /// The call gives access, and the person was signed out after the caller looked
+    /// ([`AccountUpdate::seen_last_change`], [`NewAccount::seen_last_change`]). It is the last of
+    /// the problems of a call.
+    ChangedMeanwhile,
+}
+
+/// Whether the person was signed out between the look that found `seen` and now.
+fn changed_since(seen: Option<i64>, last_change: i64) -> bool {
+    seen.is_some_and(|seen| seen != last_change)
 }
 
 /// What [`ConsoleAccountStore::console_update_account`] did.
@@ -591,8 +670,10 @@ pub struct GroupDeleted {
 /// Every method fails on a store fault: [`AuditError::Poisoned`] when a writer panicked holding
 /// the store's lock, [`AuditError::Database`] when a query or the commit fails,
 /// [`AuditError::Storage`] when a stored row is not one this build writes, and on Postgres
-/// [`AuditError::LeaderFenced`] or [`AuditError::NotLeader`] on a node that does not lead. A
-/// fault changes nothing, and the caller must never answer it as a success.
+/// [`AuditError::LeaderFenced`] or [`AuditError::NotLeader`] on a node that does not lead. The
+/// caller must never answer a fault as a success. A fault of which
+/// [`AuditError::says_nothing_was_written`] is true changed nothing; after any other one the
+/// change may have been made, or may still be made.
 pub trait ConsoleAccountStore: Send + Sync {
     /// Create an account.
     ///
@@ -676,6 +757,18 @@ pub trait ConsoleAccountStore: Send + Sync {
         external_id: &str,
     ) -> Result<Option<ConsoleAccount>, AuditError>;
 
+    /// The row with exactly this `external_id`, also when it is deleted: whether a create finds
+    /// the person, makes them again or makes them for the first time.
+    ///
+    /// # Errors
+    ///
+    /// A store fault (see [`ConsoleAccountStore`]).
+    fn console_account_row(
+        &self,
+        issuer: &str,
+        external_id: &str,
+    ) -> Result<Option<ConsoleAccount>, AuditError>;
+
     /// The accounts of the issuer from `offset` on, at most `limit`, the oldest first (by
     /// `created_at`, then by id). Deleted ones only when `with_deleted` (the admin's list).
     ///
@@ -689,6 +782,13 @@ pub trait ConsoleAccountStore: Send + Sync {
         offset: usize,
         limit: usize,
     ) -> Result<Page<ConsoleAccount>, AuditError>;
+
+    /// How many accounts the issuer has, deleted ones included, by their state.
+    ///
+    /// # Errors
+    ///
+    /// A store fault (see [`ConsoleAccountStore`]).
+    fn console_count_accounts(&self, issuer: &str) -> Result<AccountCounts, AuditError>;
 
     /// Create a group with the members that are known and fit.
     ///
@@ -917,6 +1017,7 @@ pub(crate) trait AccountRows {
     ) -> Result<BTreeMap<String, ConsoleAccount>, AuditError>;
     /// How many account rows the issuer has, with or without the deleted ones.
     fn count_accounts(&mut self, issuer: &str, with_deleted: bool) -> Result<usize, AuditError>;
+    fn count_by_state(&mut self, issuer: &str) -> Result<AccountCounts, AuditError>;
     fn list_accounts(
         &mut self,
         issuer: &str,
@@ -1087,6 +1188,13 @@ pub(crate) fn create_account(
     if user_name == Some(None) {
         problems.push(AccountProblem::UserNameNotStorable);
     }
+    if new.active
+        && found
+            .as_ref()
+            .is_some_and(|old| changed_since(new.seen_last_change, old.last_change))
+    {
+        problems.push(AccountProblem::ChangedMeanwhile);
+    }
     let (Some(_), Some(Some(user_name)), true) = (&external_id, user_name, problems.is_empty())
     else {
         let sessions = end_access_unstored(rows, issuer, new, found, bounds, now)?;
@@ -1166,6 +1274,11 @@ fn plan_account_update(
         }
         _ if name_taken => problems.push(AccountProblem::UserNameTaken),
         _ => {}
+    }
+    if update.active.last() == Some(&true)
+        && changed_since(update.seen_last_change, before.last_change)
+    {
+        problems.push(AccountProblem::ChangedMeanwhile);
     }
     let mut after = before.clone();
     let says_false = update.active.contains(&false);
@@ -1825,6 +1938,24 @@ macro_rules! impl_console_account_store {
                 })
             }
 
+            fn console_account_row(
+                &self,
+                issuer: &str,
+                external_id: &str,
+            ) -> Result<Option<crate::console_accounts::ConsoleAccount>, crate::error::AuditError>
+            {
+                self.account_read(
+                    |rows| match crate::console_accounts::Text::of(external_id) {
+                        Some(e) => rows.find_account(
+                            issuer,
+                            crate::console_accounts::By::ExternalId(&e),
+                            false,
+                        ),
+                        None => Ok(None),
+                    },
+                )
+            }
+
             fn console_list_accounts(
                 &self,
                 issuer: &str,
@@ -1841,6 +1972,13 @@ macro_rules! impl_console_account_store {
                         total: rows.count_accounts(issuer, with_deleted)?,
                     })
                 })
+            }
+
+            fn console_count_accounts(
+                &self,
+                issuer: &str,
+            ) -> Result<crate::console_accounts::AccountCounts, crate::error::AuditError> {
+                self.account_read(|rows| rows.count_by_state(issuer))
             }
 
             fn console_create_group(
@@ -2038,6 +2176,16 @@ impl AccountRows for MemoryRows<'_> {
         Ok(self
             .list_accounts(issuer, with_deleted, 0, usize::MAX)?
             .len())
+    }
+
+    fn count_by_state(&mut self, issuer: &str) -> Result<AccountCounts, AuditError> {
+        let mut counts = AccountCounts::default();
+        for a in self.accounts.accounts.values() {
+            if a.issuer == issuer {
+                counts.add(a.state, a.held, 1);
+            }
+        }
+        Ok(counts)
     }
 
     fn list_accounts(

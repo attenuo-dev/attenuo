@@ -108,8 +108,9 @@ pub use leases::SqliteLeaseStore;
 pub use log::CommitFault;
 pub use log::{
     checkpoint_slack, ordinary_tail_limit, slack_eligible, slack_tail_limit, AppendStats,
-    SignerStats, SqliteAudit, CHECKPOINT_SLACK_MAX, DEFAULT_APPEND_QUEUE, DEFAULT_APPEND_TIMEOUT,
-    MAX_BATCH, PROMOTE_NO_DRIFT, PROMOTE_TOOL, SIGNING_BUDGET, SLACK_TOOLS,
+    SignerStats, SqliteAudit, ACCOUNT_DEACTIVATE_TOOL, ACCOUNT_DELETE_TOOL, ACCOUNT_REFUSED_CALL,
+    CHECKPOINT_SLACK_MAX, DEFAULT_APPEND_QUEUE, DEFAULT_APPEND_TIMEOUT, MAX_BATCH,
+    PROMOTE_NO_DRIFT, PROMOTE_TOOL, SIGNING_BUDGET, SLACK_TOOLS,
 };
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
@@ -139,6 +140,30 @@ impl From<rusqlite::Error> for AuditError {
     fn from(e: rusqlite::Error) -> Self {
         AuditError::Database(crate::error::DatabaseError::new("sqlite", e))
     }
+}
+
+/// Whether SQLite's error `e` means that the transaction it came in is taken back whole: a
+/// statement or the commit was refused, and the transaction ends without a commit. An I/O error,
+/// a full disk and every code that is not here leave it open: at the commit, WAL recovery may
+/// still bring the write back.
+pub(crate) fn rolled_back(e: &crate::error::DatabaseError) -> bool {
+    use rusqlite::ErrorCode as E;
+    e.downcast_ref::<rusqlite::Error>()
+        .and_then(rusqlite::Error::sqlite_error_code)
+        .is_some_and(|code| {
+            matches!(
+                code,
+                E::ConstraintViolation
+                    | E::DatabaseBusy
+                    | E::DatabaseLocked
+                    | E::ReadOnly
+                    | E::SchemaChanged
+                    | E::TooBig
+                    | E::TypeMismatch
+                    // SQLITE_ERROR: a statement that cannot run, such as one on a missing table.
+                    | E::Unknown
+            )
+        })
 }
 
 fn fmt_time(t: OffsetDateTime) -> Result<String, AuditError> {
