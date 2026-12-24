@@ -59,7 +59,7 @@ attenuo-audit = { workspace = true, features = ["testing"] }
 # `audit compact` tests change a file's schema version directly.
 rusqlite = { workspace = true }
 attenuo-core = { workspace = true }
-attenuo-server = { path = "../attenuo-server" }
+attenuo-server = { path = "../attenuo-server", features = ["testing"] }
 attenuo-proxy = { workspace = true, features = ["testing"] }
 # The TLS tests (`tests/tls_options.rs`, the unit tests of `tls.rs`) make a CA, server and
 # client certificates and serve TLS, with the server tests' helpers (`tests/common/tls.rs` of

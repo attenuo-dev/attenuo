@@ -304,7 +304,8 @@ impl TenancyStart {
 struct Seams {
     /// How the start takes `[tenancy]`.
     tenancy: TenancyStart,
-    /// Sign the default tenant's tokens with delegated keys of these times.
+    /// Sign the default tenant's tokens with delegated keys of these times. Only the
+    /// constructors for tests set it.
     delegated: Option<crate::config::DelegatedKeyTimes>,
     /// Skip the refusal of `[admin_ui.scim]`.
     accept_scim: bool,
@@ -574,6 +575,7 @@ impl AppState {
     ///
     /// As [`AppState::from_config`]; a config with `[tenancy]` on, for which delegated keys are
     /// not built; a first key that cannot be made.
+    #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
     pub fn from_config_with_delegated_keys_for_tests(
         config: &Config,
@@ -593,7 +595,7 @@ impl AppState {
     /// # Errors
     ///
     /// As those two.
-    #[cfg(feature = "postgres")]
+    #[cfg(all(feature = "postgres", any(test, feature = "testing")))]
     #[doc(hidden)]
     pub fn from_config_on_postgres_with_delegated_keys_for_tests(
         config: &Config,

@@ -108,6 +108,9 @@ attenuo-audit = { workspace = true, features = ["testing"] }
 # The fake key service and the clock moved by hand, for the key ring's tests.
 attenuo-kms = { workspace = true, features = ["testing"] }
 attenuo-proxy = { workspace = true, features = ["testing"] }
+# This crate's own integration tests start a server with what no setting reaches
+# (`AppState::from_config_with_delegated_keys_for_tests`).
+attenuo-server = { path = ".", features = ["testing"] }
 # An external signer that is not deterministic, for the tests of `external_signer::secret`.
 attenuo-token = { workspace = true, features = ["testing"] }
 rusqlite = { workspace = true }

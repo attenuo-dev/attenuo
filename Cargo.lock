@@ -349,6 +349,7 @@ dependencies = [
  "attenuo-kms",
  "attenuo-policy",
  "attenuo-proxy",
+ "attenuo-server",
  "attenuo-token",
  "axum",
  "base64 0.23.1",
