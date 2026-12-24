@@ -44,7 +44,8 @@ pub struct StoredAnchor {
     pub state: AnchorState,
     /// When `[audit.sink]` delivered the anchor (RFC 3339); `None` until then. The server
     /// queues an undelivered anchor again at start-up, and refuses the next prune with
-    /// `sink_behind` until it is delivered.
+    /// `sink_behind` until it is delivered. An anchor of a chain's imported section keeps what
+    /// the source stored here: it is never queued, and no prune waits for it.
     pub shipped_at: Option<String>,
 }
 
@@ -216,7 +217,9 @@ pub struct PlanGuards {
     /// A prune is still deleting: nothing can be pruned until it is done.
     pub in_progress: bool,
     /// With a sink: the anchor of the newest prune is not delivered yet, so nothing can be
-    /// pruned until it is (`sink_behind`). False for a log never pruned or without a sink.
+    /// pruned until it is (`sink_behind`). False for a log never pruned, without a sink, and
+    /// for a tenant's chain whose newest anchor is that of its imported section: that one is
+    /// never shipped, and no prune waits for it.
     pub anchor_undelivered: bool,
     /// What set `through` below `requested`: the refusal code of a guard, or `"before"` when
     /// it was the `before` time asked for; `None` when `through` is the request.
