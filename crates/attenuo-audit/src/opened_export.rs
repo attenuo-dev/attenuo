@@ -59,12 +59,10 @@ pub(crate) fn refuse_opened(header: Option<&Value>) -> Result<(), AuditError> {
 }
 
 /// The longest header [`refuse_opened_file`] reads.
-#[cfg(feature = "postgres")]
 const MAX_HEADER: u64 = 64 * 1024;
 
 /// Refuse the file at `path` when it starts as an opened copy does. A file that cannot be read is
 /// for its reader to report.
-#[cfg(feature = "postgres")]
 pub(crate) fn refuse_opened_file(path: &std::path::Path) -> Result<(), AuditError> {
     use std::io::{BufRead, Read};
 
