@@ -1837,6 +1837,13 @@ fn a_target_that_is_not_empty_is_refused() {
 
     for (table, insert) in [
         (
+            "cluster_in_force_entries",
+            // The guard takes a row at the leader's epoch only, and no node ever led here.
+            "ALTER TABLE cluster_in_force_entries DISABLE TRIGGER USER; \
+             INSERT INTO cluster_in_force_entries VALUES ('tenant:a', 'd', 1, 1); \
+             ALTER TABLE cluster_in_force_entries ENABLE TRIGGER USER",
+        ),
+        (
             "console_accounts",
             "INSERT INTO console_accounts (id, issuer, external_id, user_name, user_name_key, \
              state, created_at, updated_at) VALUES ('a', 'i', 'e', 'n', 'n', 'active', 1, 1)",

@@ -1434,7 +1434,7 @@ async fn read_keys_noting_late(
     let permits = Arc::new(tokio::sync::Semaphore::new(KEY_READS_AT_ONCE));
     let mut reads = tokio::task::JoinSet::new();
     // Each read runs as its caller does: in a takeover it tests no key that passed before
-    // ([`crate::external_signer::self_test`]).
+    // ([`crate::external_signer::SelfTest`]).
     let scope = crate::cluster::Scope::current();
     for spec in specs {
         let name = spec.id.as_str().to_owned();

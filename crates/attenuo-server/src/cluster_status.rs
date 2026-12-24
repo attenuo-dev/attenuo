@@ -192,6 +192,9 @@ pub const UNREADABLE: &str = "unreadable";
 /// set a report did not read within 5 s).
 pub const UNCHECKED: &str = "unchecked";
 
+/// Digests by name.
+type ByName = BTreeMap<String, String>;
+
 /// The digests of the file sets, by set.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Digests(pub BTreeMap<String, String>);
@@ -233,8 +236,8 @@ impl Digests {
     /// # Errors
     ///
     /// A name that is neither: one with a colon and no known prefix, or [`TENANTS`] itself.
-    fn split(&self) -> Result<(BTreeMap<String, String>, BTreeMap<String, String>), String> {
-        let (entries, mut sets): (BTreeMap<_, _>, BTreeMap<_, _>) = self
+    fn split(&self) -> Result<(ByName, ByName), String> {
+        let (entries, mut sets): (ByName, ByName) = self
             .0
             .iter()
             .map(|(name, digest)| (name.clone(), digest.clone()))
@@ -2346,10 +2349,9 @@ async fn promote_on_postgres(
     // other keys when it is turned on again.
     keep_in_force_keys(
         state,
-        found
+        checked
             .as_ref()
-            .filter(|_| matches!(checked, Some(Ok(()))))
-            .and_then(|found| found.digests.as_ref().ok()),
+            .and_then(|checked| checked.as_ref().ok().copied()),
         &retired,
     );
     let mut memory = in_memory(state);
@@ -2366,50 +2368,48 @@ async fn promote_on_postgres(
     let (old_epoch, old_digests, differs): (Option<u64>, Option<Digests>, Vec<String>) =
         match (&found, checked) {
             (None, _) | (_, None) => (None, None, Vec::new()),
-            (Some(found @ Recorded { row, .. }), Some(checked)) => {
-                match checked.and_then(|()| found.counted()) {
-                    Ok(old) => {
-                        let (d, passed) = memory.refused_over(old);
-                        passed_over = passed;
-                        (Some(row.epoch), Some(old.clone()), d)
-                    }
-                    Err(InForceCheck::Signer(why)) => {
-                        tracing::error!(
-                            in_force_epoch = row.epoch,
-                            in_force_seq = row.seq,
-                            kid = %row.kid,
-                            why = %why,
-                            code = CLUSTER_IN_FORCE_SIGNER,
-                            "the newest record of the digests in force does not verify under the \
-                             platform key (cluster_in_force_signer): on a store enabled for \
-                             tenancy only the platform key vouches for the cluster's sets, and the \
-                             `[issuer]` key only for the last record made before the enable"
-                        );
-                        (Some(row.epoch), None, memory.all_sets())
-                    }
-                    Err(InForceCheck::Unverified(why)) => {
-                        tracing::error!(
-                            in_force_epoch = row.epoch,
-                            in_force_seq = row.seq,
-                            kid = %row.kid,
-                            why = %why,
-                            "the newest record of the digests in force does not verify under a key \
-                             this node's keys file lists"
-                        );
-                        (Some(row.epoch), None, memory.all_sets())
-                    }
-                    Err(InForceCheck::Entries(why)) => {
-                        tracing::error!(
-                            in_force_epoch = row.epoch,
-                            in_force_seq = row.seq,
-                            why = %why,
-                            "the newest record of the digests in force cannot be used, though its \
-                             signature verifies"
-                        );
-                        (Some(row.epoch), None, memory.all_sets())
-                    }
+            (Some(Recorded { row, .. }), Some(checked)) => match checked {
+                Ok(old) => {
+                    let (d, passed) = memory.refused_over(old);
+                    passed_over = passed;
+                    (Some(row.epoch), Some(old.clone()), d)
                 }
-            }
+                Err(InForceCheck::Signer(why)) => {
+                    tracing::error!(
+                        in_force_epoch = row.epoch,
+                        in_force_seq = row.seq,
+                        kid = %row.kid,
+                        why = %why,
+                        code = CLUSTER_IN_FORCE_SIGNER,
+                        "the newest record of the digests in force does not verify under the \
+                         platform key (cluster_in_force_signer): on a store enabled for \
+                         tenancy only the platform key vouches for the cluster's sets, and the \
+                         `[issuer]` key only for the last record made before the enable"
+                    );
+                    (Some(row.epoch), None, memory.all_sets())
+                }
+                Err(InForceCheck::Unverified(why)) => {
+                    tracing::error!(
+                        in_force_epoch = row.epoch,
+                        in_force_seq = row.seq,
+                        kid = %row.kid,
+                        why = %why,
+                        "the newest record of the digests in force does not verify under a key \
+                         this node's keys file lists"
+                    );
+                    (Some(row.epoch), None, memory.all_sets())
+                }
+                Err(InForceCheck::Entries(why)) => {
+                    tracing::error!(
+                        in_force_epoch = row.epoch,
+                        in_force_seq = row.seq,
+                        why = %why,
+                        "the newest record of the digests in force cannot be used, though its \
+                         signature verifies"
+                    );
+                    (Some(row.epoch), None, memory.all_sets())
+                }
+            },
         };
     // The value that accepts these files over the newest record: what the refusal prints,
     // and what an acceptance must be. With no record at all there is nothing to override.
@@ -3527,16 +3527,12 @@ impl Recorded {
         Self { row, digests }
     }
 
-    /// The digests, for a record whose signature verifies.
+    /// The digests, for a record whose signature verifies: what [`check_in_force`] answers, and
+    /// the one way to them for what decides on them.
     fn counted(&self) -> Result<&Digests, InForceCheck> {
         self.digests
             .as_ref()
             .map_err(|why| InForceCheck::Entries(why.clone()))
-    }
-
-    /// Whether the record says what the digests in force are, its signature apart.
-    fn counts(&self) -> Result<(), InForceCheck> {
-        self.counted().map(|_| ())
     }
 }
 
@@ -3575,13 +3571,14 @@ pub(crate) enum InForceCheck {
 /// store's marker names (the last made before the enable, bound to the enable records by the
 /// marker's digest), signed with a key of `issuer`. Every other record on an enabled store is
 /// refused. On any other store, signed with a key of `issuer`, as before. Then its entries must
-/// be the ones it signs. The takeover's check and the node's report decide alike.
+/// be the ones it signs. The digests of a record that counts. The takeover's check and the
+/// node's report decide alike.
 #[cfg(feature = "postgres")]
-pub(crate) fn check_in_force(
+pub(crate) fn check_in_force<'a>(
     state: &AppState,
-    found: &Recorded,
+    found: &'a Recorded,
     issuer: &attenuo_audit::CheckpointKeys,
-) -> Result<(), InForceCheck> {
+) -> Result<&'a Digests, InForceCheck> {
     check_in_force_with(state, found, issuer, None)
 }
 
@@ -3614,16 +3611,16 @@ fn keys_on_enabled(
 /// [`check_in_force`] under `platform`, the platform key's public keys as its files hold them
 /// now, in place of the key in memory (the reports); the key in memory when `None`.
 #[cfg(feature = "postgres")]
-fn check_in_force_with(
+fn check_in_force_with<'a>(
     state: &AppState,
-    found: &Recorded,
+    found: &'a Recorded,
     issuer: &attenuo_audit::CheckpointKeys,
     platform: Option<&attenuo_audit::CheckpointKeys>,
-) -> Result<(), InForceCheck> {
+) -> Result<&'a Digests, InForceCheck> {
     let chain = state.platform_chain();
     if !chain.is_enabled() {
         found.row.verify(issuer).map_err(InForceCheck::Unverified)?;
-        return found.counts();
+        return found.counted();
     }
     let memory = chain.checkpoint_keys();
     check_enabled(
@@ -3640,12 +3637,12 @@ fn check_in_force_with(
 /// store too: the takeover finishes the step if the digests pass, so the record it compares
 /// with must already be one the enabled store accepts. `None`: as [`check_in_force`].
 #[cfg(feature = "postgres")]
-fn check_in_force_at_takeover(
+fn check_in_force_at_takeover<'a>(
     state: &AppState,
-    found: &Recorded,
+    found: &'a Recorded,
     issuer: &attenuo_audit::CheckpointKeys,
     platform: Option<&crate::tenancy::platform::TakeoverKey>,
-) -> Result<(), InForceCheck> {
+) -> Result<&'a Digests, InForceCheck> {
     match platform {
         Some(key) => check_enabled(
             found,
@@ -3661,12 +3658,12 @@ fn check_in_force_at_takeover(
 /// checkpoint keys (`platform`; `None` when this node holds none) and the record the store's
 /// marker names (`marked`).
 #[cfg(feature = "postgres")]
-fn check_enabled(
-    found: &Recorded,
+fn check_enabled<'a>(
+    found: &'a Recorded,
     issuer: &attenuo_audit::CheckpointKeys,
     platform: Option<&attenuo_audit::CheckpointKeys>,
     marked: Option<attenuo_audit::InForceMark>,
-) -> Result<(), InForceCheck> {
+) -> Result<&'a Digests, InForceCheck> {
     let Some(platform) = platform else {
         return Err(InForceCheck::Signer(
             "platform_key_unavailable: the store is enabled for tenancy and this node holds no \
@@ -3676,12 +3673,12 @@ fn check_enabled(
     };
     let row = &found.row;
     let by_platform = match row.verify(platform) {
-        Ok(()) => return found.counts(),
+        Ok(()) => return found.counted(),
         Err(e) => e,
     };
     let marked = marked.is_some_and(|m| (m.epoch, m.seq) == (row.epoch, row.seq));
     if marked && row.verify(issuer).is_ok() {
-        return found.counts();
+        return found.counted();
     }
     Err(InForceCheck::Signer(if marked {
         by_platform
@@ -4112,7 +4109,7 @@ async fn judged_by(state: &Arc<AppState>) -> Result<JudgedBy, attenuo_audit::Aud
 impl JudgedBy {
     /// Whether `found` counts under the keys of `files`; `None` when that cannot be told.
     fn check(&self, state: &AppState, files: &OnDisk, found: &Recorded) -> Option<bool> {
-        if found.counts().is_err() {
+        if found.counted().is_err() {
             // Whatever the keys are: no signature makes up for that.
             return Some(false);
         }
@@ -4135,7 +4132,7 @@ impl JudgedBy {
     /// matter to its answer.
     fn needs(&self, state: &AppState, found: &Recorded) -> &'static [&'static str] {
         match self {
-            _ if found.counts().is_err() => &[],
+            _ if found.counted().is_err() => &[],
             Self::Memory => keys_of(state, &found.row),
             Self::Marker(marked) => keys_on_enabled(&found.row, *marked),
             Self::Unknown => &[],
@@ -4229,6 +4226,18 @@ fn as_leader(
     Ok(Some((judged, issuer)))
 }
 
+/// What [`own_report`] found.
+struct OwnReport {
+    /// This node's row in `cluster_nodes`: short, its texts cut.
+    row: Value,
+    /// The sets whose files differ from the digests in force; `None` when not known.
+    drift: Option<Vec<String>>,
+    /// Why this node's files say nothing, in full, for the log.
+    error: Option<String>,
+    /// The files that were not read, each with the reason in full, for the log.
+    unread: Vec<String>,
+}
+
 /// What this node says of itself in `cluster_nodes`, short whatever the number of tenants
 /// ([`OnDisk::short_json`]; [`cluster_status`] shows this node's own digests in full), and the
 /// drift it found, every name of it: the digests of
@@ -4237,7 +4246,7 @@ fn as_leader(
 /// them: it would not take over), and its clock gap. No drift found (`None`) when the store did
 /// not give the digests in force: it is not known.
 #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
-async fn own_report(state: &Arc<AppState>) -> (Value, Option<Vec<String>>) {
+async fn own_report(state: &Arc<AppState>) -> OwnReport {
     #[cfg(feature = "postgres")]
     let (mut files, by) = tokio::join!(on_disk(state), judged_by(state));
     #[cfg(not(feature = "postgres"))]
@@ -4316,7 +4325,19 @@ async fn own_report(state: &Arc<AppState>) -> (Value, Option<Vec<String>>) {
             report["drift_left_out"] = json!(more);
         }
     }
-    (report, drift)
+    let (error, unread) = match files {
+        Ok(f) => {
+            let unread = f.unread.into_iter();
+            (None, unread.map(|(set, e)| format!("{set}: {e}")).collect())
+        }
+        Err(e) => (Some(e), Vec::new()),
+    };
+    OwnReport {
+        row: report,
+        drift,
+        error,
+        unread,
+    }
 }
 
 #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
@@ -4356,21 +4377,26 @@ async fn report_after(state: &Arc<AppState>, left_out: &mut LeftOut) -> Result<(
             return Ok(());
         }
         record_in_force_again(state).await;
-        let (mut report, drift) = own_report(state).await;
-        report_pins(state, &mut report, left_out).await;
+        let OwnReport {
+            mut row,
+            drift,
+            error,
+            unread,
+        } = own_report(state).await;
+        report_pins(state, &mut row, left_out).await;
         // Not known: the gauges stay as they were.
         if let Some(drift) = &drift {
             set_drift(&state.leadership.counters(), drift);
         }
         let drift = drift.unwrap_or_default();
-        if let (Some(error), false) = (report["files"]["error"].as_str(), drift.is_empty()) {
+        if let (Some(error), false) = (&error, drift.is_empty()) {
             tracing::warn!(
-                error,
+                error = %error,
                 differing = %shown(&drift),
                 "this node's files cannot be read, or a reload would refuse them: every set \
                  counts as different from the digests in force, and it would not take over"
             );
-        } else if report["in_force_verified"] == json!(false) {
+        } else if row["in_force_verified"] == json!(false) {
             tracing::warn!(
                 "the newest record of the digests in force does not verify under this node's \
                  keys, or its entries are not the ones it signs: every set counts as different, \
@@ -4382,11 +4408,7 @@ async fn report_after(state: &Arc<AppState>, left_out: &mut LeftOut) -> Result<(
                 "this node's files differ from the digests in force: it would not take over"
             );
         }
-        if let Some(unread) = report["files"]["unread"].as_object() {
-            let unread: Vec<String> = unread
-                .iter()
-                .map(|(set, e)| format!("{set}: {}", e["error"].as_str().unwrap_or_default()))
-                .collect();
+        if !unread.is_empty() {
             tracing::warn!(
                 unread = %unread.join(", "),
                 "this node's cluster report does not have these files: a file system may not \
@@ -4398,7 +4420,7 @@ async fn report_after(state: &Arc<AppState>, left_out: &mut LeftOut) -> Result<(
             .blocking(move |s| {
                 s.leadership
                     .cluster_store()
-                    .map_or(Ok(()), |c| c.report(role, epoch, &report))
+                    .map_or(Ok(()), |c| c.report(role, epoch, &row))
             })
             .await
             .map_err(|e| e.to_string())
@@ -4835,7 +4857,21 @@ mod tests {
         assert_eq!(row(&made.signed, Some(made.entries.clone())), Ok(all));
         let plain = digests(&[("keys", "k")]);
         let without = plain.to_record().unwrap();
-        assert_eq!(without.signed, plain.json());
+        assert_eq!(without.signed, r#"{"keys":"k"}"#);
+        // The text of a server without tenancy, as it was before there were entries.
+        let five = digests(&[
+            ("tls", "t"),
+            ("policies", "p"),
+            ("operators", "o"),
+            ("keys", "k"),
+            ("agents", "a"),
+        ]);
+        let five = five.to_record().unwrap();
+        assert_eq!(
+            five.signed,
+            r#"{"agents":"a","keys":"k","operators":"o","policies":"p","tls":"t"}"#
+        );
+        assert!(five.entries.is_empty());
         assert_eq!(row(&without.signed, Some(BTreeMap::new())), Ok(plain));
 
         type Change = fn(&mut BTreeMap<String, String>);

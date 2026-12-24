@@ -1777,8 +1777,9 @@ pub(crate) fn check_key_source(issuer: &crate::config::IssuerSection) -> anyhow:
 }
 
 /// The issuer whose key `[issuer.vault]` holds: connect, trust the key's other versions, and
-/// run the self-test ([`crate::external_signer::self_test`]), so a signer that cannot sign stops
-/// the server before it serves.
+/// run the self-test, so a signer that cannot sign stops the server before it serves. `once`:
+/// not again in a takeover for a key that passed before
+/// ([`crate::external_signer::SelfTest::Once`]).
 ///
 /// # Errors
 ///
@@ -1787,6 +1788,7 @@ pub(crate) fn external_issuer(
     ic: IssuerConfig,
     vault: &crate::config::VaultSignerSection,
     metrics: &Arc<Metrics>,
+    once: bool,
 ) -> anyhow::Result<Issuer> {
     let signer = crate::external_signer::vault::connect(
         vault,
@@ -1794,20 +1796,17 @@ pub(crate) fn external_issuer(
         Some(Arc::clone(metrics)),
     )?;
     let named = |label: &str, version: &u64| format!("{label} version {version}");
-    let place = format!(
-        "vault {} {} {} {}",
-        vault.address,
-        vault.namespace.as_deref().unwrap_or_default(),
-        vault.mount,
-        vault.key
-    );
-    issuer_of_signer(ic, signer, "[issuer.vault]", "Vault", &place, named)
+    let test = if once {
+        crate::external_signer::SelfTest::once_of(vault)
+    } else {
+        crate::external_signer::SelfTest::Always
+    };
+    issuer_of_signer(ic, signer, "[issuer.vault]", "Vault", &test, named)
 }
 
 /// The issuer whose key `signer` holds: trust the key's other versions, and run the self-test.
 /// `at` is the config section, `holder` who has the key, and `named` a version of the key from
-/// its label and the version, for the messages; `place` is where the key is held, for
-/// [`crate::external_signer::self_test`].
+/// its label and the version, for the messages; `test` says when the self-test runs.
 ///
 /// # Errors
 ///
@@ -1817,7 +1816,7 @@ pub(crate) fn issuer_of_signer<B: crate::external_signer::Backend>(
     signer: crate::external_signer::Signer<B>,
     at: &str,
     holder: &str,
-    place: &str,
+    test: &crate::external_signer::SelfTest,
     named: impl Fn(&str, &B::Version) -> String,
 ) -> anyhow::Result<Issuer> {
     let signer = Arc::new(signer);
@@ -1834,7 +1833,7 @@ pub(crate) fn issuer_of_signer<B: crate::external_signer::Backend>(
                 )
             })?;
     }
-    crate::external_signer::self_test(place, &issuer).with_context(|| {
+    test.run(&issuer).with_context(|| {
         format!(
             "{at}: the self-test signature of {} failed",
             named(signer.label(), signing)

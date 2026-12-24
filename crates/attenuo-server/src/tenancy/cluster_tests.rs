@@ -225,6 +225,18 @@ impl Db {
         self.node_of(name, keys, None).await
     }
 
+    /// Make the shared config file name the `[issuer]` key in `vault`, as the file of a node of
+    /// [`node_with_vault`](Self::node_with_vault) would: what a takeover reads again.
+    fn issuer_in_vault(&self, vault: &crate::vault_for_tests::TestVault) {
+        let path = self.dir.path().join("attenuo.toml");
+        let mut file: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        let issuer = file["issuer"].as_table_mut().unwrap();
+        issuer.remove("private_key_pem_path");
+        let section = toml::Value::try_from(vault.issuer()).unwrap();
+        issuer.insert("vault".into(), section);
+        std::fs::write(&path, toml::to_string(&file).unwrap()).unwrap();
+    }
+
     /// A node with every key in `vault`, those of `tenants` pinned.
     async fn node_with_vault(
         &self,
@@ -3928,6 +3940,86 @@ async fn a_platform_chain_born_during_a_standbys_check_is_no_rollback() {
     );
 }
 
+/// The rows of the tenants' digests in force are not signed one by one: a holder of the runtime
+/// credential may change them, and the digest that the record signs over all of them finds it.
+/// For every kind of change, and for rows that an earlier record had: the reports of both nodes
+/// and `GET /admin/cluster` say that the record does not verify, also on a standby that cannot
+/// check a signature because it does not read its keys between takeovers. The next record of
+/// the leader puts the rows right. A standby with the leader's own files is refused while they
+/// are wrong, and gives no tenant other keys for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changed_rows_of_the_digests_in_force_refuse_the_takeover() {
+    let Some(db) = Db::new("changed_rows_of_the_digests_in_force_refuse_the_takeover").await else {
+        return;
+    };
+    let vault = crate::vault_for_tests::TestVault::start();
+    db.issuer_in_vault(&vault);
+    let tenants = ["acme", "beta", "off"];
+    for t in tenants {
+        db.write_tenant(t, "");
+    }
+    let a = db.node_with_vault("a", &vault, &tenants).await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let sql = |sql: &str| db.admin.execute_batch(sql).unwrap();
+    sql("CREATE TABLE rows_before AS SELECT name, digest FROM cluster_in_force_entries");
+    // One that is off has the digest of its last keys in a row.
+    db.write_tenant("off", "enabled = false\n");
+    reload_tenants_on(&a).await.unwrap();
+    let b = db.node_with_vault("b", &vault, &tenants).await;
+    assert_eq!(b.tick().await, Role::Standby);
+    let verified = async |node: &Node| {
+        let report = db.report_of(node).await["in_force_verified"].clone();
+        let route = ends(route_of(node)).await["in_force"]["verified"].clone();
+        assert_eq!(report, route);
+        report
+    };
+    assert_eq!(verified(&a).await, json!(true));
+    // Its keys in Vault are not read: whether the record verifies is not known.
+    let unknown = verified(&b).await;
+    assert_ne!(unknown, json!(false));
+
+    for change in [
+        "UPDATE cluster_in_force_entries SET digest = 'x' WHERE name = 'tenant-keys:acme'",
+        "UPDATE cluster_in_force_entries SET digest = 'x' WHERE name = 'tenant-keys-kept:off'",
+        "INSERT INTO cluster_in_force_entries VALUES ('tenant:new', 'x', 1, 1)",
+        "INSERT INTO cluster_in_force_entries VALUES ('other', 'x', 1, 1)",
+        "DELETE FROM cluster_in_force_entries WHERE name = 'tenant-keys-kept:off'",
+        "UPDATE cluster_in_force_entries SET name = 'tenant:acmf' WHERE name = 'tenant:acme'",
+        "DELETE FROM cluster_in_force_entries; \
+         INSERT INTO cluster_in_force_entries SELECT name, digest, 1, 1 FROM rows_before",
+        "DELETE FROM cluster_in_force_entries",
+    ] {
+        sql(change);
+        for node in [&a, &b] {
+            assert_eq!(verified(node).await, json!(false), "{change}");
+        }
+        reload_tenants_on(&a).await.unwrap();
+        assert_eq!(verified(&a).await, json!(true), "{change}");
+        assert_eq!(verified(&b).await, unknown, "{change}");
+    }
+
+    let kept = in_force_on(&db).await["tenant-keys-kept:off"].clone();
+    assert!(kept.is_string());
+    drop(a);
+    sql("UPDATE cluster_in_force_entries SET digest = 'x' WHERE name = 'tenant-keys-kept:off'");
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(b.ready().await, None, "served on rows nobody signed");
+    let why = b.state().leadership.takeover_failures();
+    assert!(why[0].starts_with("cluster_digest_mismatch"), "{why:?}");
+    assert_eq!(newest_in_force(&db).await.epoch, 1, "nothing was recorded");
+    // The rows as the record signs them: the same node leads, and the tenant that is off is
+    // still held to its last keys.
+    sql(&format!(
+        "UPDATE cluster_in_force_entries SET digest = '{}', epoch = 2 \
+         WHERE name = 'tenant-keys-kept:off'",
+        kept.as_str().unwrap()
+    ));
+    assert!(b.eventually_serving().await.is_some());
+    assert_eq!(in_force_on(&db).await["tenant-keys-kept:off"], kept);
+}
+
 /// A cluster with a hundred tenants, and the last keys of two thousand that are gone, leads and
 /// hands over: no record, report or refusal grows with their number. A change of one tenant
 /// writes the row of that tenant alone. A standby on which one tenant of all differs says
@@ -3990,15 +4082,17 @@ async fn a_cluster_with_many_tenants_leads_and_hands_over() {
 }
 
 /// A takeover that is refused, for a cause that trying again does not change, asks the key
-/// service for no signature at a next try, however many tenants there are. A tenant this node
-/// loads for the first time has its key tested once, at the first try. The takeover that goes
-/// through asks for its own signatures alone, not for any of a tenant's key.
+/// service at each try for the two test signatures of the `[issuer]` key and of the platform's,
+/// and for none of a tenant's key, however many tenants there are. A tenant this node loads for
+/// the first time has its key tested once, at the first try. The takeover that goes through asks
+/// for one more, that of its record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_refused_takeover_tried_again_asks_for_no_signatures() {
-    let Some(db) = Db::new("a_refused_takeover_tried_again_asks_for_no_signatures").await else {
+async fn a_refused_takeover_tried_again_tests_no_tenants_key() {
+    let Some(db) = Db::new("a_refused_takeover_tried_again_tests_no_tenants_key").await else {
         return;
     };
     let vault = crate::vault_for_tests::TestVault::start();
+    db.issuer_in_vault(&vault);
     let tenants = ["t0", "t1", "t2", "late"];
     for t in &tenants[..3] {
         db.write_tenant(t, "");
@@ -4033,7 +4127,7 @@ async fn a_refused_takeover_tried_again_asks_for_no_signatures() {
     }
     let why = b.state().leadership.takeover_failures();
     assert!(why[0].starts_with("cluster_digest_mismatch"), "{why:?}");
-    assert_eq!(asked, [2, 0, 0]);
+    assert_eq!(asked, [6, 4, 4]);
 
     let refused = b.state().leadership.refused_override().unwrap();
     b.state()
@@ -4047,8 +4141,8 @@ async fn a_refused_takeover_tried_again_asks_for_no_signatures() {
     }
     assert_eq!(
         vault.signs() - before,
-        1,
-        "the record of the digests in force"
+        5,
+        "the two keys and the record of the digests in force"
     );
 }
 
@@ -7372,7 +7466,7 @@ async fn the_record_made_before_the_enable_is_checked_under_the_issuer_key_once(
         .clone();
     let check = |row: &attenuo_audit::InForceRecord| {
         let found = crate::cluster_status::Recorded::of(row.clone());
-        crate::cluster_status::check_in_force(b.state(), &found, &issuer)
+        crate::cluster_status::check_in_force(b.state(), &found, &issuer).map(|_| ())
     };
     assert!(check(&before).is_ok());
     assert!(matches!(

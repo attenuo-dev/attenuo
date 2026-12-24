@@ -2,7 +2,8 @@
 //! depend on the service (`core`), the check of its keys against `expected_kids` (`pins`), the
 //! checks of a config section that every service shares (`limits`), the limit on how often it is
 //! asked (`limiter`), the secret that DPoP nonces and subject digests are keyed with
-//! (`secret`), when a key's self-test runs (`self_test`), and one module per service ([`vault`], [`gcp_kms`]).
+//! (`secret`), when a key's self-test runs (`self_test`), and one module per service ([`vault`],
+//! [`gcp_kms`]).
 
 mod core;
 mod crc32c;
@@ -19,7 +20,7 @@ use std::sync::Arc;
 use attenuo_token::{Issuer, IssuerConfig};
 
 pub(crate) use self::core::{Backend, Signer};
-pub(crate) use self::self_test::self_test;
+pub(crate) use self::self_test::SelfTest;
 use crate::config::{GcpKmsSignerSection, IssuerSection, VaultSignerSection};
 use crate::metrics::Metrics;
 
@@ -62,7 +63,7 @@ impl ExternalKey {
         metrics: &Arc<Metrics>,
     ) -> anyhow::Result<Issuer> {
         match self {
-            Self::Vault(vault) => crate::state::external_issuer(config, vault, metrics),
+            Self::Vault(vault) => crate::state::external_issuer(config, vault, metrics, false),
             Self::GcpKms(kms) => gcp_kms::issuer(config, kms, metrics),
         }
     }

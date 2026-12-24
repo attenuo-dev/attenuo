@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use attenuo_audit::{
     AuditLog, AuditSink, CeilingWrite, ClusterStore, Fence, InForceDigests, KeyCeiling, LeaderRole,
-    KEY_CEILING_CONTEXT, KEY_CEILING_V2_CONTEXT,
+    PostgresLeaseStore, KEY_CEILING_CONTEXT, KEY_CEILING_V2_CONTEXT,
 };
 use serde_json::json;
 
@@ -174,6 +174,27 @@ fn the_runtime_role_cannot_rewrite_the_cluster_tables() {
         "42501",
         "",
     );
+    // Every change waits for the lock of the leader epoch, a delete too: so a node that lost the
+    // lead takes no row from the record of the next one.
+    let (deleted, changed) = db
+        .admin
+        .with_raw_tx(|tx| {
+            tx.value_text("SELECT epoch::text FROM cluster_epoch WHERE id = 1 FOR UPDATE")?;
+            let other = |stmt: &str| {
+                PostgresLeaseStore::open(&db.config, &Fence::new())
+                    .expect("another session")
+                    .execute_batch(&format!(
+                        "SET LOCAL ROLE attenuo_runtime; SET LOCAL lock_timeout = '200ms'; {stmt}"
+                    ))
+            };
+            Ok((
+                other("DELETE FROM cluster_in_force_entries"),
+                other("UPDATE cluster_in_force_entries SET digest = 'cc'"),
+            ))
+        })
+        .unwrap();
+    refused(deleted, "55P03", "");
+    refused(changed, "55P03", "");
     runtime("DELETE FROM cluster_in_force_entries").unwrap();
     // A superuser that writes a node row directly is the owner's member: the guard is for a
     // grant made by mistake to another role.

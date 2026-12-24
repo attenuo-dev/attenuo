@@ -232,7 +232,9 @@ impl InForceRecord {
         .into_bytes()
     }
 
-    /// `Ok` when the signature verifies under the key of `keys` the record names.
+    /// `Ok` when the signature verifies under the key of `keys` the record names. It is the
+    /// signature of [`digests`](Self::digests), not of [`entries`](Self::entries): whoever reads
+    /// those compares them with the digest that the text has of them.
     ///
     /// # Errors
     ///
