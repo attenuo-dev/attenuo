@@ -186,6 +186,9 @@ pub struct TenantLimits {
     /// Bytes of the policy file.
     #[serde(default)]
     pub max_policy_bytes: Option<u64>,
+    /// Checks the policies may take against the tenant's schema.
+    #[serde(default)]
+    pub max_policy_checks: Option<u64>,
     /// MCP session bindings of the tenant's proxy.
     #[serde(default)]
     pub max_sessions: Option<u64>,
@@ -980,6 +983,11 @@ fn tenant_caps(platform: &TenantCaps, limits: &TenantLimits) -> Result<TenantCap
             limits.max_policy_bytes,
             platform.max_policy_bytes,
         )?,
+        max_policy_checks: lower(
+            "max_policy_checks",
+            limits.max_policy_checks,
+            platform.max_policy_checks,
+        )?,
         max_sessions: lower("max_sessions", limits.max_sessions, platform.max_sessions)?,
         // Only the platform sets a share by hand. A tenant's own value is an upper bound on
         // its share and nothing else: counting it as set would let one tenant write the whole
@@ -1279,11 +1287,7 @@ fn check_sections(
         let policies = crate::state::PolicyInputs::read(
             &c,
             id.as_str(),
-            &crate::state::PolicyBounds {
-                max_bytes: Some(caps.max_policy_bytes),
-                guard: cx.guard.clone(),
-                reserve_platform_ids: true,
-            },
+            &crate::state::PolicyBounds::of_caps(caps, cx.guard.clone()),
         )?;
         if quiet_warnings {
             cx.policies.check_quietly(policies)?;

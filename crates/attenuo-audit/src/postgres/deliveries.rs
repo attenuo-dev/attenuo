@@ -42,6 +42,8 @@ use super::{big, get, Tx};
 use crate::chain::ChainRef;
 use crate::error::AuditError;
 
+mod owed;
+
 /// Domain separation of the signature of a delivery row.
 pub const DELIVERY_CONTEXT: &str = "attenuo-checkpoint-delivery-v1";
 

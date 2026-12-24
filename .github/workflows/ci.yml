@@ -8,7 +8,8 @@ name: CI
 #   it changes the deploying guide, whose commands they run.
 # - every push to main: the same, plus the nightly fuzz build and the docker compose demo, and
 #   without the macOS leg of the install script.
-# - weekly (Monday) and on manual dispatch: everything, including the macOS tests.
+# - weekly (Monday) and on manual dispatch: everything, including the macOS tests and a build
+#   of the four release targets (`release-build`), which otherwise only a tag would run.
 # macOS minutes are billed at 10x on a private repository and the hosted macOS arm64 pool often
 # cannot start the job within 15 minutes, so macOS is weekly, not per push. The install script's
 # macOS leg follows the same rule: it runs on a pull request that changes the script, its test
@@ -405,8 +406,10 @@ jobs:
     name: test (macos, stable)
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ inputs.macos-runner || 'macos-latest' }}
-    # Counts from the moment a runner picks the job up; queue time is not billed.
-    timeout-minutes: 45
+    # Counts from the moment a runner picks the job up; queue time is not billed. With no
+    # cache (only a run on main saves one) the arm64 runner took 41 minutes on 2026-12-24,
+    # and the Intel runner compiled for 25 minutes and was still in the tests at 45.
+    timeout-minutes: 90
     env:
       RUSTFLAGS: ""
       PROPTEST_RNG_SEED: "20261024"
@@ -426,6 +429,55 @@ jobs:
           for i in $(seq 0 99); do sudo ifconfig lo0 alias "127.0.1.$i" up; done
           for i in 1 10 11; do sudo ifconfig lo0 alias "127.0.2.$i" up; done
       - run: cargo test --workspace --locked
+
+  # The four release targets, built as the `build` job of release.yml builds them at a tag:
+  # the same runners, the toolchain of rust-toolchain.toml, the same command, no cargo cache.
+  # Weekly and on manual dispatch, like the macOS tests, so a target that stopped building (a
+  # dependency with C or assembly parts, a linker a runner lacks) shows before a tag is pushed
+  # and not in the release run. Nothing is packed, uploaded or signed. No job needs it.
+  # `scripts/check-release-build.py` fails when what decides the build (the runner, the
+  # strategy, the environment, the steps) differs from release.yml: change both together.
+  # Without a `name`, a skipped run shows as `release-build`.
+  release-build:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.os }}
+    # As in release.yml: a cold release build (thin LTO, one codegen unit, no cache).
+    timeout-minutes: 90
+    env:
+      # release.yml sets none, so a warning does not stop a release build.
+      RUSTFLAGS: ""
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            musl: true
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            musl: true
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Read the pinned toolchain
+        id: toolchain
+        shell: bash
+        run: |
+          v="$(sed -n -E 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml | head -n1)"
+          test -n "$v" || { echo "no channel in rust-toolchain.toml" >&2; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: ${{ steps.toolchain.outputs.version }}
+          targets: ${{ matrix.target }}
+      - name: Install musl tools
+        if: matrix.musl
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }} -p attenuo-server -p attenuo-cli --features attenuo-server/postgres,attenuo-cli/postgres
 
   msrv:
     name: msrv (rust-version from Cargo.toml)
@@ -840,6 +892,8 @@ jobs:
         run: python3 scripts/check-public-hygiene.py
       - name: Check that the upgrade guide lists every BREAKING entry
         run: python3 scripts/check-upgrading.py
+      - name: Check that ci.yml builds the release targets as release.yml does
+        run: python3 scripts/check-release-build.py
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         if: needs.changes.outputs.rust == 'true'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

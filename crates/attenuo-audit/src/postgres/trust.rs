@@ -358,7 +358,7 @@ impl Trust {
 
     /// Whether `a` carries a valid signature by a trusted key, its prune record at or below
     /// that key's ceiling.
-    fn anchor(&self, a: &Anchor) -> bool {
+    pub(super) fn anchor(&self, a: &Anchor) -> bool {
         !self.above_ceiling(&a.kid, a.prune_seq)
             && self.verifies(&a.kid, ANCHOR_CONTEXT, &a.signing_payload(), &a.signature)
     }
@@ -2218,6 +2218,37 @@ pub(super) fn tenant_checkpoint_rows_at(
     .collect()
 }
 
+/// The newest checkpoint row of each of `chains`, whether or not it verifies, by the tenant the
+/// row names: one statement, one row for each chain. When it verifies it is the newest of
+/// [`tenant_signed_before`]; when it does not, one behind it may.
+///
+/// # Errors
+///
+/// As [`tenant_checkpoint_rows_at`].
+pub(super) fn tenant_newest_checkpoints(
+    tx: &mut Tx<'_>,
+    chains: &BTreeMap<String, ChainRef>,
+) -> Result<BTreeMap<String, Checkpoint>, AuditError> {
+    let names: Vec<&str> = chains.keys().map(String::as_str).collect();
+    tx.query(
+        concat!(
+            "SELECT p.* FROM unnest($1::text[]) AS c(name) CROSS JOIN LATERAL (SELECT ",
+            checkpoint_columns!(),
+            ", tenant FROM tenant_checkpoints WHERE tenant = c.name \
+             ORDER BY seq DESC LIMIT 1) p"
+        ),
+        &[&names],
+    )?
+    .iter()
+    .map(|row| {
+        let name: String = get(row, 5)?;
+        let chain = chains.get(&name).ok_or_else(not_asked_for)?;
+        let cp = tenant_checkpoint_of(chain, row)?;
+        Ok((name, cp))
+    })
+    .collect()
+}
+
 /// The newest anchor of each chain of `tenants`, whatever its state and whether or not it
 /// verifies, by the tenant the row names: one statement, one row for each chain. When it
 /// verifies it is [`tenant_signed_anchor`]'s answer; when it does not, that chain's anchors are
@@ -2262,9 +2293,11 @@ fn named<'a>(
     i: usize,
 ) -> Result<&'a TenantId, AuditError> {
     let name: String = get(row, i)?;
-    asked.get(name.as_str()).copied().ok_or_else(|| {
-        AuditError::Storage("a row of a tenant's chain that was not asked for".into())
-    })
+    asked.get(name.as_str()).copied().ok_or_else(not_asked_for)
+}
+
+fn not_asked_for() -> AuditError {
+    AuditError::Storage("a row of a tenant's chain that was not asked for".into())
 }
 
 /// Names on rows that do not verify that [`named_kids`] reports, at most, from each table (they
