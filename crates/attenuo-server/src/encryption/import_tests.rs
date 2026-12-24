@@ -15,11 +15,12 @@ use attenuo_audit::record_seal::{ChainKeyRecords, RecordSealer, RecordSealing};
 use attenuo_audit::sealed_log::{DEK_CREATED_TOOL, INDEX_KEY_CREATED_TOOL};
 use attenuo_audit::value_seal::{TenantSealer, ValueSealing};
 use attenuo_audit::{
-    Approval, ApprovalState, ApprovalStore, AuditEntry, AuditLog, AuditRetention, AuditSink,
-    CheckpointKeys, Fence, HopLimit, KeyCheck, KeyRow, KeyRowPurpose, KeyRowState, KeyRowsIn,
-    LeaseRegistry, LeaseTree, NewNotice, NoticeOutbox, PasswordSource, PostgresAudit,
-    PostgresConfig, PostgresLeaseStore, PruneExpect, PruneLimits, RunLimits, SetValuesSealed,
-    SqliteAudit, SqliteLeaseStore, PRUNE_TOOL, SEALED_READER_VERSION,
+    enable_encryption_record, Approval, ApprovalState, ApprovalStore, AuditEntry, AuditLog,
+    AuditRetention, AuditSink, CheckpointKeys, Durability, EncryptionState, Fence, HopLimit,
+    KeyCheck, KeyRow, KeyRowPurpose, KeyRowState, KeyRowsIn, LeaseRegistry, LeaseTree, NewNotice,
+    NoticeOutbox, PasswordSource, PostgresAudit, PostgresConfig, PostgresLeaseStore, PruneExpect,
+    PruneLimits, RunLimits, SetValuesSealed, SqliteAudit, SqliteEncryptionStep, SqliteLeaseStore,
+    PRUNE_TOOL, SEALED_READER_VERSION,
 };
 use attenuo_core::{
     AgentId, Capability, CapabilitySet, Decision, DecisionRecord, DelegationChain, LeaseId, Limits,
@@ -115,7 +116,7 @@ fn issuer() -> Issuer {
     })
 }
 
-fn verify_keys(issuer: &Issuer) -> CheckpointKeys {
+pub(super) fn verify_keys(issuer: &Issuer) -> CheckpointKeys {
     use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
     use base64::Engine as _;
     let key = |(kid, pem): (String, String)| {
@@ -140,12 +141,12 @@ impl Process {
     fn start(node: &str, path: &Path, key: &Path, issuer: &Issuer) -> Self {
         let log = SqliteAudit::open(path).unwrap();
         let log = Arc::new(log.with_checkpointing(issuer.detached_signer(), 0));
-        let rows = Arc::new(SqliteLeaseStore::open(path).unwrap());
+        let durability = Durability::default();
+        let rows = Arc::new(SqliteLeaseStore::open_for_key_rows(path, durability).unwrap());
         let of: Arc<dyn ChainKeyRecords> = log.clone();
         let rings = Rings::new(node, Arc::downgrade(&of), rows.clone(), key);
         log.set_record_sealing(rings.clone()).unwrap();
-        let store = SqliteLeaseStore::open(path).unwrap();
-        let store = store.with_value_sealing(rings.clone());
+        let store = SqliteLeaseStore::open_sealed(path, durability, rings.clone()).unwrap();
         Self {
             log,
             store,
@@ -303,8 +304,8 @@ impl Encrypted {
 
 /// Two processes one after the other, each with a data key of its own: records and values
 /// sealed under both, one index key, the first data key retired, and a spare nobody used. The
-/// log is pruned past the first key records, so the retained ones are those the prune wrote
-/// again. The key file has another path from the second process on, as after a move of it, so
+/// log is pruned past the record that encryption was turned on and the first key records, so
+/// the retained ones are those the prune wrote again. The key file has another path from the second process on, as after a move of it, so
 /// the rows name two references of one KEK.
 fn encrypted_store(dir: &Path) -> Encrypted {
     let (path, key) = (dir.join("source.sqlite"), dir.join("kek"));
@@ -313,13 +314,18 @@ fn encrypted_store(dir: &Path) -> Encrypted {
     write_key(&moved, 7);
     let issuer = issuer();
     drop(SqliteAudit::open(&path).unwrap());
-    raw(
-        &path,
-        "UPDATE audit_meta SET value = '3' WHERE key = 'min_reader_version'",
-    );
+    drop(SqliteLeaseStore::open(&path).unwrap());
     attenuo_audit::read_as_sealed_build_for_tests(&path.to_string_lossy());
 
+    // The step that turns encryption on, with the run-limit keys sealed under the first data key.
+    let step = SqliteEncryptionStep::begin(&path).unwrap();
+    step.passed().unwrap();
+    let (id, now) = (uuid::Uuid::new_v4(), OffsetDateTime::now_utc());
+    let turned_on = enable_encryption_record("ops", "file", &key.to_string_lossy(), id, now);
+    assert!(step.record(turned_on.unwrap()).unwrap());
     let first = Process::start("node-a", &path, &key, &issuer);
+    assert!(step.seal_hmac_keys(&*first.rings.sealer).unwrap());
+    drop(step);
     first.append();
     let through = first.log.checkpoint_signed(OffsetDateTime::now_utc());
     let through = through.unwrap().seq;
@@ -537,12 +543,20 @@ fn an_encrypted_store_goes_over_and_opens_with_the_same_kek() {
     let fence = attenuo_audit::postgres::lead_for_tests(&target.config).unwrap();
     let log = PostgresAudit::open(&target.config, &fence).unwrap();
     let log = Arc::new(log.with_checkpointing(source.issuer.detached_signer(), 0));
-    let rows = Arc::new(PostgresLeaseStore::open(&target.config, &fence).unwrap());
+    let rows = PostgresLeaseStore::open_for_key_rows(&target.config, &fence).unwrap();
+    let rows = Arc::new(rows);
     let of: Arc<dyn ChainKeyRecords> = log.clone();
     let rings = Rings::new("node-a", Arc::downgrade(&of), rows.clone(), &here);
     log.set_record_sealing(rings.clone()).unwrap();
-    let store = PostgresLeaseStore::open(&target.config, &fence).unwrap();
-    let store = store.with_value_sealing(rings.clone());
+    let store = PostgresLeaseStore::open_sealed(&target.config, &fence, rings.clone()).unwrap();
+    // A server starts on the copy as on the source, and has the source's run-limit keys.
+    assert_eq!(log.encryption_state().unwrap(), EncryptionState::Enabled);
+    let run_limits = store.run_limit_keys();
+    let first = &source.rows_of(KeyRowPurpose::Dek, true)[0].id;
+    assert_eq!(run_limits.sealed_under(), std::slice::from_ref(first));
+    assert!(!run_limits.are_open());
+    run_limits.open(rings.clone()).unwrap();
+    assert!(run_limits.are_open());
 
     let entries = log.range(1, 1000).unwrap();
     assert_eq!(
@@ -748,6 +762,34 @@ fn a_source_whose_keys_the_target_cannot_use_is_refused_before_a_write() {
         "bad_value",
         &["hop_limits", "broken envelope"],
     );
+    // The run-limit keys are held to their data key as every sealed value is, and are sealed
+    // all three or not at all.
+    let platform = |from: &str, to: &str, of: &str| {
+        format!("UPDATE budget_meta SET value = replace(value, '{from}', '{to}') WHERE {of}")
+    };
+    for name in ["value_key", "span_key", "user_key"] {
+        let place = format!("the sealed run-limit key {name} of budget_meta");
+        let of = format!("key = '{name}'");
+        for (to, code) in [
+            (&gone, "key_row_missing"),
+            (&spare.id, "key_record_missing"),
+        ] {
+            let path = changed(&source, "limits.sqlite", &platform(&one.id, to, &of));
+            check(&path, &good, code, &[to, &place, "tenant default"]);
+        }
+    }
+    let hex_key = "f".repeat(64);
+    let clear = |of: &str| format!("UPDATE budget_meta SET value = '{hex_key}' WHERE {of}");
+    let path = changed(&source, "limits.sqlite", &clear("key = 'span_key'"));
+    let some = "some of the keys are sealed and some are not";
+    check(&path, &good, "bad_value", &["budget_meta.value", some]);
+    let cut = "UPDATE budget_meta SET value = substr(value, 1, 40)";
+    let path = changed(&source, "limits.sqlite", cut);
+    check(&path, &good, "bad_value", &["budget_meta.value"]);
+    // In the clear beside sealed records, which no step leaves: no server starts on it either.
+    let path = changed(&source, "limits.sqlite", &clear("1"));
+    let words = ["the keys of its run limits are in the clear"];
+    check(&path, &good, "bad_value", &words);
     // The source has all its values sealed. A clear one among them, and a tag column that does
     // not fit its carrier: the server refuses each at its next read of the row.
     let clear = "UPDATE hop_limits SET limits = '[]'";

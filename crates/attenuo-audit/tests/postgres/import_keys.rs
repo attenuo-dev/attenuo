@@ -12,18 +12,20 @@ use attenuo_audit::postgres::{
 };
 use attenuo_audit::record_seal::testing::TestRecordSealing;
 use attenuo_audit::record_seal::ChainKeyRecords;
-use attenuo_audit::seal::{Cell, KeyPart};
+use attenuo_audit::seal::{Cell, KeyPart, SealingDek};
 use attenuo_audit::sealed_log::{
     key_record, DEK_CREATED_TOOL, KEY_RESTORED_TOOL, KEY_UNREACHABLE_TOOL,
 };
 use attenuo_audit::{
-    AuditChainsIn, AuditEntry, AuditLog, AuditSink, ChainOptions, KeyCheck, KeyRefusal, KeyRow,
-    KeyRowsIn, PostgresAudit, PostgresConfig, PostgresLeaseStore, SealingFault, SetValuesSealed,
-    SqliteAudit, SqliteLeaseStore, SEALED_READER_VERSION,
+    enable_encryption_record, AuditChainsIn, AuditEntry, AuditLog, AuditSink, ChainOptions,
+    EncryptionState, KeyCheck, KeyRefusal, KeyRow, KeyRowsIn, PostgresAudit, PostgresConfig,
+    PostgresLeaseStore, SealingFault, SetValuesSealed, SqliteAudit, SqliteLeaseStore,
+    SEALED_READER_VERSION,
 };
 use attenuo_core::{Decision, DecisionRecord, EncryptionInfo, RecordKind, TenantId};
 
 use crate::audit::{keys, now};
+use crate::common::enabling::HMAC_KEYS;
 use crate::common::record;
 use crate::common::sealed::revocation;
 use crate::import::{populated, refused, setup, Target};
@@ -88,6 +90,8 @@ fn sealed_store_after(dir: tempfile::TempDir, before: impl Fn(&SqliteAudit)) -> 
         .unwrap()
         .with_checkpointing(k.default.detached_signer(), 0);
     before(&log);
+    let turned_on = enable_encryption_record("ops", "file", "kek", record(799).id, now());
+    log.append(turned_on.unwrap()).unwrap();
     let log = Arc::new(log);
     log.chain_set_signer(&acme(), Some(k.acme.detached_signer()))
         .unwrap();
@@ -139,12 +143,39 @@ fn sealed_store_after(dir: tempfile::TempDir, before: impl Fn(&SqliteAudit)) -> 
     log.chain_checkpoint_signed(&acme(), now()).unwrap();
     log.settle_checkpoints().unwrap();
     drop((log, rows));
+    seal_run_limit_keys(
+        &path,
+        &sealing.sealer(&TenantId::default_tenant()).keys().dek,
+    );
     checkpoint_wal(&path);
     Sealed {
         path,
         k,
         sealing,
         _dir: dir,
+    }
+}
+
+/// Seal the three run-limit keys of the file under `dek`, as the end of the step that turns
+/// encryption on does.
+fn seal_run_limit_keys(path: &Path, dek: &SealingDek) {
+    let c = rusqlite::Connection::open(path).unwrap();
+    for name in HMAC_KEYS {
+        let row_key = [KeyPart::Text(name)];
+        let cell = Cell {
+            tenant: "default",
+            table: "budget_meta",
+            column: "value",
+            row_key: &row_key,
+        };
+        let read = "SELECT value FROM budget_meta WHERE key = ?1";
+        let clear: String = c.query_row(read, [name], |r| r.get(0)).unwrap();
+        let sealed = dek.seal_value(&cell, clear.as_bytes()).unwrap().to_json();
+        c.execute(
+            "UPDATE budget_meta SET value = ?1 WHERE key = ?2",
+            [sealed.as_str(), name],
+        )
+        .unwrap();
     }
 }
 
@@ -258,9 +289,18 @@ fn copy_every_tenant(test: &str, role: Option<&str>) {
     attenuo_audit::read_as_sealed_build_for_tests(&target.config.schema);
     let fence = lead_for_tests(&login).unwrap();
     let pg = PostgresAudit::open(&login, &fence).unwrap();
-    let rows = PostgresLeaseStore::open(&login, &fence).unwrap();
+    let rows = PostgresLeaseStore::open_for_key_rows(&login, &fence).unwrap();
     let sqlite = SqliteAudit::open(&source.path).unwrap();
-    let from = SqliteLeaseStore::open(&source.path).unwrap();
+    let from = SqliteLeaseStore::open_for_key_rows(&source.path, Default::default()).unwrap();
+    assert_eq!(sqlite.encryption_state().unwrap(), EncryptionState::Enabled);
+    assert_eq!(pg.encryption_state().unwrap(), EncryptionState::Enabled);
+    let names = "SELECT string_agg(key || value, ',' ORDER BY key COLLATE \"C\") FROM budget_meta";
+    let copied = target.text(names);
+    let c = rusqlite::Connection::open(&source.path).unwrap();
+    let names = "SELECT group_concat(key || value) FROM (SELECT * FROM budget_meta ORDER BY key)";
+    let stored: String = c.query_row(names, [], |r| r.get(0)).unwrap();
+    assert_eq!(copied, stored, "the sealed run-limit keys, as stored");
+    assert_eq!(rows.run_limit_keys().sealed_under(), ["dek-1"]);
     for t in [TenantId::default_tenant(), acme()] {
         let read = |log: &dyn AuditLog, chains: &dyn AuditChainsIn| -> Vec<AuditEntry> {
             if t.is_default() {
@@ -295,6 +335,93 @@ fn copy_every_tenant(test: &str, role: Option<&str>) {
         }
         assert_eq!(rows.key_rows(&t).unwrap(), from.key_rows(&t).unwrap());
     }
+}
+
+/// A file where turning encryption on began and did not end is refused, before a key is asked
+/// for, whichever write came last; and so is one no order of the writes leaves.
+#[test]
+fn a_store_that_was_not_enabled_to_the_end_is_refused() {
+    let test = "a_store_that_was_not_enabled_to_the_end_is_refused";
+    let Some((config, _, dir)) = setup(test) else {
+        return;
+    };
+    let k = Keys::new();
+    let clear = enabled_store(dir.path(), &k);
+    let target = Target::new(&config);
+    let from = |path: &Path| {
+        let kek = Arc::new(Asked::default());
+        let options = ImportOptions::default()
+            .reading_for_tests(SEALED_READER_VERSION)
+            .chain_keys(ChainKeys::from_dir(&k.dir(dir.path())).unwrap())
+            .key_check(kek.clone());
+        let r = import_sqlite(path, &target.config, &keys(&k.default), options);
+        assert_eq!((target.marker().as_str(), target.rows()), ("none", 0));
+        assert!(
+            kek.of.lock().unwrap().is_empty(),
+            "the key service is asked"
+        );
+        r
+    };
+    let gate = "UPDATE audit_meta SET value = '3' WHERE key = 'min_reader_version'";
+    let path = changed(&clear, "step.db", gate);
+    attenuo_audit::read_as_sealed_build_for_tests(&path.to_string_lossy());
+    let log = SqliteAudit::open(&path)
+        .unwrap()
+        .with_checkpointing(k.default.detached_signer(), 0);
+    let turned_on = enable_encryption_record("ops", "file", "kek", record(799).id, now());
+    log.append(turned_on.unwrap()).unwrap();
+    log.checkpoint_signed(now()).unwrap();
+    log.settle_checkpoints().unwrap();
+    drop(log);
+    checkpoint_wal(&path);
+    let unfinished = |path: &Path| {
+        let why = refused(from(path), "encryption_unfinished");
+        assert!(why.contains("store enable-encryption"), "{why}");
+    };
+    // The record alone, and then the first keys: the run-limit keys are still clear.
+    unfinished(&path);
+    let log = SqliteAudit::open(&path).unwrap();
+    let rows = SqliteLeaseStore::open(&path).unwrap();
+    let of: Arc<dyn ChainKeyRecords> = Arc::new(log);
+    let tenants = [TenantId::default_tenant()];
+    let sealing = TestRecordSealing::new(&tenants, &rows, Arc::downgrade(&of));
+    drop((of, rows));
+    checkpoint_wal(&path);
+    unfinished(&path);
+    // The run-limit keys sealed and no row of a key: nothing could open them, and the file says
+    // nowhere else that it is encrypted.
+    let lone = changed(&clear, "lone.db", "");
+    seal_run_limit_keys(&lone, &sealing.sealer(&tenants[0]).keys().dek);
+    checkpoint_wal(&lone);
+    let why = refused(from(&lone), "bad_value");
+    assert!(why.contains("is not 32 bytes in lower-case hex"), "{why}");
+    // A file with the keys, first below the version of sealed records, then at it with no record
+    // of the step.
+    let sql = "INSERT INTO encryption_forget (tenant, generation) VALUES ('gone', 1)";
+    let marked = changed(&clear, "marked.db", sql);
+    let c = rusqlite::Connection::open(&marked).unwrap();
+    c.execute("ATTACH ?1 AS step", [path.to_str().unwrap()])
+        .unwrap();
+    c.execute_batch("INSERT INTO encryption_keys SELECT * FROM step.encryption_keys")
+        .unwrap();
+    drop(c);
+    checkpoint_wal(&marked);
+    let why = refused(from(&marked), "bad_value");
+    assert!(why.contains("min_reader_version is not 3"), "{why}");
+    rusqlite::Connection::open(&marked)
+        .unwrap()
+        .execute_batch(gate)
+        .unwrap();
+    checkpoint_wal(&marked);
+    let why = refused(from(&marked), "bad_value");
+    let no_record = "has no record that encryption was turned on";
+    assert!(why.contains(no_record), "{why}");
+    // The last write ends the step, and this check passes. No record of a key is in
+    // the chain here, so the import has a reason of its own.
+    seal_run_limit_keys(&path, &sealing.sealer(&tenants[0]).keys().dek);
+    checkpoint_wal(&path);
+    let why = refused(from(&path), "key_record_missing");
+    assert!(why.contains("run-limit key"), "{why}");
 }
 
 /// What is wrong with a tenant's keys is refused with the tenant's name, before a write.
