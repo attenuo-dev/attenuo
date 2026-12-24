@@ -78,15 +78,15 @@ impl Login {
     }
 }
 
-struct Db {
+pub(crate) struct Db {
     /// The schema as the test cluster's superuser, for what its owner does.
-    config: PostgresConfig,
+    pub(crate) config: PostgresConfig,
     /// The server's logins of a start from the config.
     runtime: Login,
     prune: Login,
-    admin: PostgresLeaseStore,
+    pub(crate) admin: PostgresLeaseStore,
     reader: Arc<attenuo_audit::ClusterStore>,
-    dir: tempfile::TempDir,
+    pub(crate) dir: tempfile::TempDir,
     /// Whether the schema was enabled for tenancy, which a start with tenancy on needs.
     enabled: std::sync::atomic::AtomicBool,
     /// `[tenancy] reuse_names` of the next [`Db::start`].
@@ -99,7 +99,7 @@ struct Db {
 }
 
 impl Db {
-    async fn new(test: &str) -> Option<Self> {
+    pub(crate) async fn new(test: &str) -> Option<Self> {
         let Ok(url) = std::env::var(URL_ENV) else {
             let required = std::env::var(REQUIRE_ENV).is_ok_and(|v| v == "1");
             assert!(!required, "{REQUIRE_ENV}=1 but {URL_ENV} is not set");
@@ -310,7 +310,7 @@ impl Db {
         Node { state: Some(state) }
     }
 
-    fn run_out(&self) {
+    pub(crate) fn run_out(&self) {
         self.admin
             .execute_batch("UPDATE cluster_lease SET lease_until = '-infinity'")
             .unwrap();
@@ -350,16 +350,16 @@ impl Drop for Db {
     }
 }
 
-struct Node {
-    state: Option<Arc<AppState>>,
+pub(crate) struct Node {
+    pub(crate) state: Option<Arc<AppState>>,
 }
 
 impl Node {
-    fn state(&self) -> &Arc<AppState> {
+    pub(crate) fn state(&self) -> &Arc<AppState> {
         self.state.as_ref().unwrap()
     }
 
-    async fn tick(&self) -> Role {
+    pub(crate) async fn tick(&self) -> Role {
         self.try_tick().await.unwrap()
     }
 
@@ -371,7 +371,7 @@ impl Node {
             .map_err(|e| e.to_string())
     }
 
-    async fn ready(&self) -> Option<u64> {
+    pub(crate) async fn ready(&self) -> Option<u64> {
         self.state().leadership.ensure_ready().await;
         self.state().leadership.serving_epoch()
     }
@@ -392,7 +392,7 @@ impl Node {
 
     /// The takeover just tried failed, and only for a reason that names `why`.
     #[track_caller]
-    fn refused_to_lead_for(&self, why: &str) {
+    pub(crate) fn refused_to_lead_for(&self, why: &str) {
         let failed = self.state().leadership.takeover_failures();
         assert!(
             !failed.is_empty() && failed.iter().all(|e| e.contains(why)),

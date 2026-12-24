@@ -421,7 +421,7 @@ impl PostgresAudit {
     /// As [`PostgresLeaseStore::open`], and [`AuditError::Storage`] for a record format this
     /// build cannot read.
     pub fn open(config: &PostgresConfig, fence: &super::Fence) -> Result<Self, AuditError> {
-        let mut store = PostgresLeaseStore::open(config, fence)?;
+        let mut store = PostgresLeaseStore::open_for_key_rows(config, fence)?;
         let meta = store.read(format_meta)?;
         format_verdict(&meta, crate::log::reader_for(&config.schema))?;
         let shares = crate::chain_share::ChainShares::default();
@@ -480,12 +480,17 @@ impl PostgresAudit {
     }
 
     /// Seal the values this log's change units write, as the lease store the server holds does
-    /// ([`PostgresLeaseStore::with_value_sealing`](super::PostgresLeaseStore)). Test only.
-    #[cfg(any(test, feature = "testing"))]
-    #[doc(hidden)]
+    /// opened with [`PostgresLeaseStore::open_sealed`](super::PostgresLeaseStore::open_sealed).
+    /// Call before the first append.
     pub fn with_value_sealing(mut self, sealing: Arc<dyn crate::value_seal::ValueSealing>) -> Self {
         self.inner_mut().store.sealing = crate::sealed_rows::StoreSealing::new(sealing);
         self
+    }
+
+    /// The run-limit keys this log's change units charge with, a copy of their own of those of the
+    /// lease store ([`PostgresLeaseStore::run_limit_keys`](super::PostgresLeaseStore::run_limit_keys)).
+    pub fn run_limit_keys(&self) -> crate::RunLimitKeys {
+        self.inner.store.run_limit_keys()
     }
 
     /// Keep one connection of this log's pool
@@ -1436,14 +1441,23 @@ impl CheckpointTx for PgChainTx<'_, '_> {
 
     fn first_sealed_row(&mut self, after: u64, through: u64) -> Result<Option<u64>, AuditError> {
         self.flush()?;
-        let row = self.tx.query_one(
-            "SELECT min(seq) FROM audit WHERE seq > $1 AND seq <= $2 \
-             AND strpos(record_json, $3) > 0",
-            &[&big(after, "seq")?, &big(through, "seq")?, &SEALED_MEMBER],
-        )?;
-        let min: Option<i64> = get(&row, 0)?;
-        Ok(min.and_then(|s| u64::try_from(s).ok()))
+        first_sealed_in(self.tx, big(after, "seq")?, big(through, "seq")?)
     }
+}
+
+/// The first row of the default chain in `(after, through]` that is read as a sealed one
+/// ([`SEALED_MEMBER`]).
+pub(super) fn first_sealed_in(
+    tx: &mut Tx<'_>,
+    after: i64,
+    through: i64,
+) -> Result<Option<u64>, AuditError> {
+    let row = tx.query_one(
+        "SELECT min(seq) FROM audit WHERE seq > $1 AND seq <= $2 AND strpos(record_json, $3) > 0",
+        &[&after, &through, &SEALED_MEMBER],
+    )?;
+    let min: Option<i64> = get(&row, 0)?;
+    Ok(min.and_then(|s| u64::try_from(s).ok()))
 }
 
 /// Whether a server `ERROR` of SQLSTATE `code` at `COMMIT` means the transaction was rolled

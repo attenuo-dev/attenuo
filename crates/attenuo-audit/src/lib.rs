@@ -40,9 +40,11 @@ pub mod console_accounts;
 pub mod delegated_keys;
 pub mod enable;
 pub mod enable_encryption;
+pub mod encryption_rows;
 pub mod error;
 pub mod export;
 pub mod fsutil;
+mod hmac_keys;
 pub mod key_bundle;
 pub mod key_check;
 pub mod key_rows;
@@ -123,8 +125,10 @@ pub use enable::{
     TenancyState, UnverifiedAnchor,
 };
 pub use enable_encryption::{
-    enable_encryption_record, ENABLE_ENCRYPTION_SUBJECT_PREFIX, ENABLE_ENCRYPTION_TOOL,
+    enable_encryption_record, EncryptionCheck, EncryptionState, ENABLE_ENCRYPTION_SUBJECT_PREFIX,
+    ENABLE_ENCRYPTION_TOOL,
 };
+pub use encryption_rows::{EncryptionRow, CONSOLE_ACCOUNT_TABLES, ENCRYPTION_TABLES};
 pub use error::{AuditError, DatabaseError, SealingFault};
 pub use export::{
     chain_of_export, checkpoint_line, entry_line, header_line, link_exports, parse_export,
@@ -132,6 +136,7 @@ pub use export::{
     verify_export_with, Export, ExportChain, ExportFileReport, ExportHeader, ExportReport,
     LinkProblem, RecordFilter, VerifyOptions, EXPORT_FORMAT, EXPORT_FORMAT_V3, EXPORT_FORMAT_V4,
 };
+pub use hmac_keys::RunLimitKeys;
 pub use key_bundle::{KeyBundle, KeyBundleError, KEY_BUNDLE_FORMAT};
 pub use key_check::{KeyCheck, KeyRefusal};
 #[cfg(any(test, feature = "testing"))]
@@ -148,8 +153,8 @@ pub use lease::{
 };
 pub use log::{
     canonical_record_json, check_format_gate, compute_entry_hash, entry_hash_from_json,
-    verify_entries, verify_entries_in, AuditEntry, AuditSink, VerifyReport, ENTRY_HASH_VERSION,
-    GENESIS_HASH, READER_VERSION,
+    reads_sealed_records, verify_entries, verify_entries_in, AuditEntry, AuditSink, VerifyReport,
+    ENTRY_HASH_VERSION, GENESIS_HASH, READER_VERSION,
 };
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
@@ -210,10 +215,10 @@ pub use sqlite::{
 };
 pub use sqlite::{
     AppendStats, Durability, Filesystem, NewNotice, OutboxNotice, SchemaState, SignerStats,
-    SingleWriterLatch, SpanCountMismatch, SqliteAudit, SqliteLeaseStore, WalCheckpoint, WalStats,
-    WriterFence, CHECKPOINT_PRESYNC_LEAD, DEFAULT_APPEND_QUEUE, DEFAULT_APPEND_TIMEOUT,
-    DEFAULT_WAL_CHECKPOINT_INTERVAL, SCHEMA_VERSION, WAL_CHECKPOINT_COMMITS,
-    WAL_WRITER_BACKSTOP_FRAMES,
+    SingleWriterLatch, SpanCountMismatch, SqliteAudit, SqliteEncryptionStep, SqliteLeaseStore,
+    WalCheckpoint, WalStats, WriterFence, CHECKPOINT_PRESYNC_LEAD, DEFAULT_APPEND_QUEUE,
+    DEFAULT_APPEND_TIMEOUT, DEFAULT_WAL_CHECKPOINT_INTERVAL, SCHEMA_VERSION,
+    WAL_CHECKPOINT_COMMITS, WAL_WRITER_BACKSTOP_FRAMES,
 };
 #[cfg(feature = "testing")]
 #[doc(hidden)]

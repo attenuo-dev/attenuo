@@ -2665,6 +2665,14 @@ mod tests {
     /// and messages. A new one fails the test until it is added here, after a look at whether
     /// it reads a row.
     const ALLOWED: &[(&str, &str)] = &[
+        // `attenuo store enable-encryption` counts the anchors, to refuse its first write when a
+        // prune wrote one after the checks. It reads nothing of them.
+        (
+            "postgres/enable_encryption.rs",
+            "SELECT (SELECT epoch FROM cluster_epoch WHERE id = 1), h.seq, h.entry_hash, \
+             (SELECT min(seq) FROM audit), (SELECT count(*) FROM audit_anchors) \
+             FROM audit_head h WHERE h.id = 1",
+        ),
         // The start-up privilege check: the table grants of the migration, by name, compared
         // with the privileges the catalogue reports. It reads no row of either table.
         ("postgres/privileges.rs", "checkpoints"),

@@ -310,3 +310,15 @@ pub(super) fn open_memory_connection() -> Result<Connection, AuditError> {
     conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
     Ok(conn)
 }
+
+/// Have SQLite overwrite with zeros what this connection deletes from the database file.
+pub(super) fn secure_delete(conn: &Connection) -> Result<(), AuditError> {
+    conn.pragma_update_and_check(None, "secure_delete", "ON", |_| Ok(()))?;
+    Ok(())
+}
+
+/// Tests: whether this connection overwrites what it deletes ([`secure_delete`]).
+#[cfg(any(test, feature = "testing"))]
+pub(super) fn secure_delete_is_on(conn: &Connection) -> Result<bool, AuditError> {
+    Ok(conn.pragma_query_value(None, "secure_delete", |r| r.get::<_, i64>(0))? == 1)
+}

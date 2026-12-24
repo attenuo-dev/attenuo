@@ -6,9 +6,10 @@
 //! `console_token_logins_total`, which appears only with console sign-in, the `scim_*` series,
 //! which appear only with `[admin_ui.scim]`, the `tenant_*`
 //! series, `egress_own_listener_refused_total`, `tenancy_store_state` and
-//! `cluster_import_pins_differing`, which appear only with tenancy on (the page says so in
-//! prose), and `audit_export_unopened_records_total`, which appears with the first such record.
-//! A row is a table line whose first cell is a backticked name.
+//! `cluster_import_pins_differing`, which appear only with tenancy on, and the `encryption_*`
+//! series, which appear only with `[encryption]` (the page says so in prose), and
+//! `audit_export_unopened_records_total`, which appears with the first such record. A row is a
+//! table line whose first cell is a backticked name.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -50,6 +51,12 @@ const CONDITIONAL: &[(&str, &str)] = &[
     ("egress_own_listener_refused_total", "counter"),
     ("audit_export_unopened_records_total", "counter"),
     ("tenancy_store_state", "gauge"),
+    ("encryption_kms_requests_total", "counter"),
+    ("encryption_kms_request_duration_seconds", "histogram"),
+    ("encryption_kms_failing", "gauge"),
+    ("encryption_keys_cached", "gauge"),
+    ("encryption_deks_created_total", "counter"),
+    ("encryption_header_only_records_total", "counter"),
     ("cluster_import_pins_differing", "gauge"),
 ];
 

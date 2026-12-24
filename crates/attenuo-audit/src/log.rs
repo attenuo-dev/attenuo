@@ -63,6 +63,13 @@ pub(crate) fn reader_for(place: &str) -> u32 {
     READER_VERSION
 }
 
+/// Whether this build reads sealed records (record format 3) in the store at `place` (a SQLite
+/// file's path, or a Postgres schema's name). Without that, a store that encryption was turned
+/// on for, or where turning it on began, does not open.
+pub fn reads_sealed_records(place: &str) -> bool {
+    reader_for(place) >= attenuo_core::RECORD_FORMAT_SEALED
+}
+
 /// Tests only: the places read as a build that reads a later format, and that format.
 #[cfg(any(test, feature = "testing"))]
 static TEST_READERS: std::sync::Mutex<std::collections::BTreeMap<String, u32>> =

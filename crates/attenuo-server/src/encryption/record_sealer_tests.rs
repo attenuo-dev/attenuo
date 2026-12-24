@@ -201,8 +201,16 @@ impl ChainKeyRecords for LogOf {
         self.log().append_key_record(t, r)
     }
 
+    fn append_key_state(&self, t: &TenantId, r: DecisionRecord) -> Result<AuditEntry, AuditError> {
+        self.log().append_key_state(t, r)
+    }
+
     fn key_records(&self, t: &TenantId, tool: &str) -> Result<Vec<DecisionRecord>, AuditError> {
         self.log().key_records(t, tool)
+    }
+
+    fn key_states(&self, t: &TenantId) -> Result<Vec<DecisionRecord>, AuditError> {
+        self.log().key_states(t)
     }
 }
 

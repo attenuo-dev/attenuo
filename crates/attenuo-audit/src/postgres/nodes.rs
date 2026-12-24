@@ -732,7 +732,7 @@ impl ClusterStore {
             .map_err(|_| AuditError::Storage("could not generate a node nonce".into()))?;
         let mut config = config.clone();
         config.pool_size = config.pool_size.clamp(1, 2);
-        let store = PostgresLeaseStore::open(&config, fence)?;
+        let store = PostgresLeaseStore::open_for_key_rows(&config, fence)?;
         let budget_keys = store.cached_budget_keys().map(str::to_owned);
         Ok(Self {
             store,
