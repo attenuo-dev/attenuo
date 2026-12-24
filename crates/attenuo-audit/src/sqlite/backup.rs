@@ -353,13 +353,14 @@ fn copy_and_check(src: &Connection, tmp: &Path) -> Result<Checked, BackupError> 
             "the snapshot had {seen:?} and the copy has {copied:?} (schema version, entries, head)"
         ));
     }
+    // Before the walk below, which can fail on a damaged copy and hide what is wrong with it.
+    if !mismatches.is_empty() {
+        return Err(BackupError::Mismatch { mismatches });
+    }
     // The full record (the chain walk, a digest of every table) is made on the copy. The
     // copy is in rollback-journal mode on purpose; report the source's mode.
     let mut before = state(&dst)?;
     before.journal_mode.clone_from(&seen.journal_mode);
-    if !mismatches.is_empty() {
-        return Err(BackupError::Mismatch { mismatches });
-    }
     let problems = checkpoint_problems(&dst)?;
     let span_counts: Vec<SpanCountMismatch> = super::span_counts::mismatches(&dst, None)?
         .into_iter()
@@ -496,30 +497,28 @@ impl ChainRows<'_> {
         }
     }
 
-    fn text_at(&self, column: &str, table: &str, seq: i64) -> Result<Option<String>, BackupError> {
-        Ok(self
-            .conn
+    fn text_at(&self, column: &str, table: &str, seq: i64) -> rusqlite::Result<Option<String>> {
+        self.conn
             .prepare_cached(&format!(
                 "SELECT {column} FROM {table} WHERE {} AND seq = ?2",
                 self.own()
             ))?
             .query_row(rusqlite::params![self.tenant, seq], |r| r.get(0))
-            .optional()?)
+            .optional()
     }
 
-    fn entry_hash(&self, seq: i64) -> Result<Option<String>, BackupError> {
+    fn entry_hash(&self, seq: i64) -> rusqlite::Result<Option<String>> {
         self.text_at("entry_hash", self.audit, seq)
     }
 
-    fn head(&self) -> Result<i64, BackupError> {
-        Ok(self
-            .conn
+    fn head(&self) -> rusqlite::Result<i64> {
+        self.conn
             .prepare_cached(&format!(
                 "SELECT COALESCE(MAX(seq), 0) FROM {} WHERE {}",
                 self.audit,
                 self.own()
             ))?
-            .query_row([self.tenant], |r| r.get(0))?)
+            .query_row([self.tenant], |r| r.get(0))
     }
 }
 
@@ -527,15 +526,16 @@ impl ChainRows<'_> {
 /// `audit verify` would report about them, other than the signatures. One line per problem,
 /// which names the chain when it is not the default one.
 fn checkpoint_problems(conn: &Connection) -> Result<Vec<String>, BackupError> {
-    let mut problems = chain_problems(&ChainRows {
+    let mut problems = readable(chain_problems(&ChainRows {
         conn,
         audit: "audit",
         checkpoints: "checkpoints",
         anchors: "audit_anchors",
         tenant: None,
         genesis: crate::log::GENESIS_HASH.to_string(),
-    })?;
-    let names: Vec<String> = conn
+    }))?;
+    // Read as they are: a row whose name is no text is a problem too.
+    let names: Vec<rusqlite::types::Value> = conn
         .prepare(
             "SELECT tenant FROM tenant_checkpoints UNION SELECT tenant FROM tenant_audit_anchors \
              ORDER BY 1",
@@ -543,26 +543,49 @@ fn checkpoint_problems(conn: &Connection) -> Result<Vec<String>, BackupError> {
         .query_map([], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     for name in names {
+        let rusqlite::types::Value::Text(name) = name else {
+            problems.push("a stored checkpoint or anchor of a tenant names no chain".into());
+            continue;
+        };
         let whose = super::compact::chain_name(&name);
         let Ok(tenant) = crate::chains::stored_chain_tenant(&name) else {
             problems.push(format!("{whose}: no chain is kept under this name"));
             continue;
         };
-        let found = chain_problems(&ChainRows {
+        let found = readable(chain_problems(&ChainRows {
             conn,
             audit: "tenant_audit",
             checkpoints: "tenant_checkpoints",
             anchors: "tenant_audit_anchors",
             tenant: Some(&name),
             genesis: super::tenant_chain::stored_chain(conn, &tenant)?.genesis_hash(),
-        })?;
+        }))?;
         problems.extend(found.into_iter().map(|p| format!("{whose}: {p}")));
     }
     Ok(problems)
 }
 
+/// `found`, or one problem when a value does not read as its column's type: the file is
+/// damaged, and the copy is kept to show it.
+fn readable(found: rusqlite::Result<Vec<String>>) -> Result<Vec<String>, BackupError> {
+    use rusqlite::Error::{
+        FromSqlConversionFailure, IntegralValueOutOfRange, InvalidColumnType, Utf8Error,
+    };
+    match found {
+        Err(
+            e @ (InvalidColumnType(..)
+            | FromSqlConversionFailure(..)
+            | IntegralValueOutOfRange(..)
+            | Utf8Error(..)),
+        ) => Ok(vec![format!(
+            "a stored checkpoint or anchor does not read: {e}"
+        )]),
+        other => Ok(other?),
+    }
+}
+
 /// [`checkpoint_problems`] of one chain.
-fn chain_problems(rows: &ChainRows<'_>) -> Result<Vec<String>, BackupError> {
+fn chain_problems(rows: &ChainRows<'_>) -> rusqlite::Result<Vec<String>> {
     let mut problems = Vec::new();
     let head = rows.head()?;
 

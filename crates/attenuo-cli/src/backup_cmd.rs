@@ -1,10 +1,10 @@
 //! `attenuo audit backup`: a consistent copy of the server's SQLite file while it runs
 //! (`attenuo_audit::backup`, guide `docs/guides/backup-restore.md`).
 //!
-//! Exit status: 0 when the copy was written, its snapshot's hash chain verifies and its stored
+//! Exit status: 0 when the copy was written, each hash chain of it verifies and its stored
 //! checkpoints and anchors fit its entries (checked without keys: the signatures are checked
 //! only by `audit verify`); 2 when a check refused (nothing written) or the copy did not match
-//! (deleted), and also 2 when the copy was written but its chain or its checkpoints do not
+//! (deleted), and also 2 when the copy was written but a chain or a checkpoint does not
 //! fit (kept as evidence), or when only span counts differ (the copy is usable: the server
 //! recounts them when it opens the file); 1 on any other error, including one after the copy
 //! was placed (the message says the copy is there).
