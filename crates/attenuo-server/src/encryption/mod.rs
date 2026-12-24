@@ -36,7 +36,7 @@ pub mod wrapper;
 #[cfg(test)]
 mod import_tests;
 #[cfg(test)]
-mod record_sealer_tests;
+pub(crate) mod record_sealer_tests;
 #[cfg(test)]
 mod ring_tests;
 #[cfg(test)]

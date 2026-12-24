@@ -14,14 +14,8 @@ import {
   UnavailableError,
 } from "./errors.js";
 import type { DpopKeyLike } from "./dpop.js";
-import {
-  b64urlDecode,
-  bearer,
-  checkResources,
-  decodeToken,
-  parseTime,
-  type Token,
-} from "./token.js";
+import { b64urlDecode } from "./b64.js";
+import { bearer, checkResources, decodeToken, parseTime, type Token } from "./token.js";
 
 export const TOKEN_EXCHANGE_GRANT = "urn:ietf:params:oauth:grant-type:token-exchange";
 export const TYPE_JWT = "urn:ietf:params:oauth:token-type:jwt";

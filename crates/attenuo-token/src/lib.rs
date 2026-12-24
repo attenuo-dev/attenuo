@@ -2,8 +2,9 @@
 //! [`DelegationChain`](attenuo_core::DelegationChain).
 //!
 //! An [`Issuer`] holds an Ed25519 key (or an [`ExternalSigner`] that holds it, ADR-0035) and
-//! mints short-lived JWTs (`alg` = EdDSA, `typ` = `attenuo+jwt`). A [`Verifier`] holds only the public key and checks tokens
-//! strictly. The guarantees are:
+//! mints short-lived JWTs (`alg` = EdDSA, `typ` = `attenuo+jwt`). A [`Verifier`] holds only
+//! public keys and checks tokens strictly, signed with Ed25519 or with P-256 (`alg` = ES256,
+//! [`verifying_key`], ADR-0047; no issuer here signs with P-256 yet). The guarantees are:
 //!
 //! 1. **The originating-user block is signed once.** At [`Issuer::issue_root`] the issuer signs
 //!    `iss`, the canonical JSON of the `OriginatingUser` and the root hop, domain-separated
@@ -98,8 +99,11 @@ pub mod signer;
 pub mod subject;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
+#[cfg(test)]
+mod token_vectors;
 pub mod user_statement;
 pub mod verifier;
+pub mod verifying_key;
 
 pub use approval::{
     ApprovalClaims, ApprovalGrant, ApprovalMismatch, IssuedApproval, APPROVAL_TOKEN_TYPE,
@@ -123,3 +127,4 @@ pub use user_statement::{
     UserKeyClaim, UserStatement, USER_STATEMENT_TTL_SECONDS, USER_STATEMENT_TYPE,
 };
 pub use verifier::{VerifiedToken, Verifier};
+pub use verifying_key::{KeyAlgorithm, VerifyingKey};

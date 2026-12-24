@@ -59,7 +59,7 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
 
 1. PR 0, PR 1, PR 2a, PR 5, PR 7 and PR 11 can start at once.
 2. PR 3 and PR 4 need PR 2b. PR 6 needs PR 3, PR 4, PR 5 and the gate. PR 8 needs PR 3, PR 4 and PR 7.
-3. PR 9a needs PR 6; PR 9b needs PR 8. PR 10 needs PR 2b. PR 12 is last of these: it does not wait for PR 13. PR 13 (tokens signed directly with ES256) needs ADR-0047 accepted. Its step for AWS, 13c, needs PR 4, PR 6 and PR 11, and waits for neither PR 8 nor PR 10. 13d needs the backend it is for.
+3. PR 9a needs PR 6; PR 9b needs PR 8. PR 10 needs PR 2b. PR 12 is last of these: it does not wait for PR 13. PR 13 (tokens signed directly with ES256) needs ADR-0047 accepted, which it is since 2026-12-24. Its step for AWS, 13c, needs PR 4, PR 6 and PR 11, and waits for neither PR 8 nor PR 10. 13d needs the backend it is for.
 
 ### PR 0. A live probe against real accounts
 
@@ -506,3 +506,41 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
 - **Why last.** A second algorithm touches the server, the proxy, both SDKs and `ou_sig`. The backends of PR 6, PR 8 and PR 10 can be used without it.
 - **Until then.** AWS CloudHSM through PR 10 is the one route on AWS with no token key outside an HSM, in non-FIPS mode only.
 - **Must not break.** A verifier that knows only Ed25519 refuses an ES256 token and does not guess. A server with an Ed25519 key issues the same bytes as before.
+- **As built (13a).** The verifiers accept ES256; no server signs with a P-256 key, publishes one or has a setting for one. ADR-0047 records [the points the ADR left open](../decisions/0047-tokens-signed-with-es256.md#step-13a-as-built-2026-12-23).
+  1. `attenuo-token`: `src/verifying_key.rs` has `VerifyingKey`, an Ed25519 or a P-256 key, whose kind gives its `KeyAlgorithm`. `Verifier` holds these. The issuer's own `PublicKey` stays an Ed25519 key, so the signing side, `delegation.rs`, `detached.rs` and the audit chain are as they were. 13b has to widen `ExternalSigner::public_key`, `Issuer` and `previous_key_paths`.
+  2. The verifier takes a token apart itself (`jose::CompactJws`) and no longer goes through `jsonwebtoken`, whose list of accepted algorithms belongs to the verifier and not to the key. The HTTP codes are the same; a few refusals have another variant of `TokenError` than before (for example, a token without a `kid` whose `alg` is `ES256` is `InvalidSignature` where only Ed25519 keys are trusted). One thing is looser: a header member that is not read (`jwk`, `x5c` and the like) may now hold anything, where the library refused some malformed ones.
+  3. `ring` checks a P-256 point when it uses it and has no call that only checks. So reading such a key runs one key agreement with a throwaway key and drops the result.
+  4. One reader of a JWKS for tokens: `Verifier::from_jwks`, used by the CLI. The server and the proxy verify with the keys the server holds and read no JWKS of attenuo's own. `CheckpointKeys::from_jwks` (audit chain) already skips every key that is not Ed25519 and is unchanged.
+  5. The SDKs have the rules in one file each, `_jws.py` and `jws.ts`, with no new dependency: `cryptography` and WebCrypto both have P-256.
+  6. Test files: `testdata/es256-tokens`, with good and bad tokens of both kinds and the ECDSA vectors of Project Wycheproof. The Rust test `write_token_vectors` writes the tokens with keys it makes and throws away. `Es256Key` in the `testing` feature signs; 13b can build its in-memory signer on it.
+  7. Fuzz targets: `token_header`, which works out from the header alone whether a token is good, and `jwks_reader`.
+  8. The strict reader for DER is part of 13b. Until then a DER signature in a token is refused for its length.
+
+  Each check was taken out once by hand. The case or test named failed, in each language given. Cases are those of `testdata/es256-tokens/tokens.json`, which the tests `the_shared_tokens_get_their_verdicts` (Rust), `test_a_shared_token_gets_its_verdict` (Python) and `the shared tokens` (TypeScript) go through:
+
+  | Taken out | What failed | Where |
+  | --- | --- | --- |
+  | The `alg` of the key that `kid` names is not compared | the kid of the key of the other algorithm | all three |
+  | Without a `kid`, every key is tried whatever its kind | no key of its algorithm in the JWKS, and no kid | all three |
+  | An unknown `kid` falls back to the other keys | a kid no key has | all three |
+  | Without a `kid`, only the first key is tried | without a kid, JWKS: two of each, the signing ones last | both SDKs |
+  | The higher `S` passes | ES256, the higher S; also `the_wycheproof_signatures_get_their_verdicts` | all three |
+  | The length of the signature is not compared | Python: ES256, a zero between R and S; TypeScript: no signature (its library checks the length too, so only the reason changes) | both SDKs (in Rust `ring` checks it) |
+  | Loose base64url in the signature | a signature with padding; with an unused bit set | all three |
+  | Loose base64url in the header, in the payload | a header with an unused bit set; a payload with an unused bit set | all three |
+  | `alg` of a JWK is not read | P-256 key: alg EdDSA | all three |
+  | `use` of a JWK is not read | P-256 key: for encryption | all three |
+  | The length of a coordinate is not compared | Rust and Python: Ed25519 key: x of 31 bytes; TypeScript: P-256 key: x of 33 bytes and y of 31 | all three |
+  | Loose base64url in a coordinate | P-256 key: x with an unused bit set | all three |
+  | The point is not checked to be on the curve | P-256 key: a point off the curve | Rust (in the SDKs the library cannot load such a key) |
+  | A coordinate at or above the prime is taken | P-256 key: y of a point with the prime added | Python (`ring` and WebCrypto refuse it) |
+  | A token with more than three parts is taken | a fourth part | all three |
+  | A key goes by the `kid` computed from it, not by the one listed | a kid the issuer chose | Rust |
+  | A weak Ed25519 key is taken | Ed25519 key: a key of small order | all three |
+  | Of two keys with one `kid` the last is used | one kid for two keys | all three |
+  | A key that cannot be used stops the reader | P-256 key: alg EdDSA, and then a good one with the same kid | all three |
+  | A key of another kind stops the reader | the test `a_jwk_is_a_key_or_skipped_or_says_what_is_wrong` | Rust |
+  | `ou_sig` is checked with another key than `ou_kid` names; loose base64url in it | the test `ou_sig_is_held_to_its_key_and_its_one_form` | Rust (the SDKs do not check `ou_sig`) |
+  | `crit` is not refused | the test `a_header_needs_one_alg_and_no_crit` | Rust (the SDKs say that they do not check it) |
+  | `algorithms` is not applied; not checked | the tests `test_algorithms_narrows_what_is_accepted` and `test_algorithms_must_name_one_of_the_two`, and their TypeScript twins | both SDKs |
+  | A `kid` that is not a string is let through | the tests `test_a_header_member_of_another_type_is_refused` and `refuses a header member of another type` | both SDKs |

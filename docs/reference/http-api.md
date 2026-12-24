@@ -685,6 +685,21 @@ A JWT names its kind in the header `typ`, and one kind is not taken as another (
 
 In this table a `typ` is compared as RFC 7515 section 4.1.9 says: letter case does not matter, and `application/` may stand in front. A delegation token, an approval token and a DPoP proof are checked where they are used, against exactly the `typ` above. The SDKs' offline checks do the same: `verify_token` / `verifyToken` for a delegation token and `verify_approval_token` / `verifyApprovalToken` for an approval token. No place in attenuo takes a statement of who the user is.
 
+### Keys and algorithms of tokens
+
+This server signs delegation and approval tokens with Ed25519 (`alg` `EdDSA`), and lists only such keys in its JWKS. The verifier in the server, the proxy and the CLI, and both SDKs, can also check tokens by a P-256 key (`ES256`), so that they are ready before a server signs with one ([ADR-0047](../decisions/0047-tokens-signed-with-es256.md)). A server or a proxy cannot be given such a key yet; the CLI and the SDKs take it from the JWKS. Ed25519 is the default. ES256 will be a further choice, once a server can sign with it, for deployments whose token key may not leave a key service. Neither is safe against a large quantum computer.
+
+The verifiers share these rules, and so should any other verifier of these tokens:
+
+| Key | Members in the JWKS | `alg` of its tokens | Signature |
+| --- | --- | --- | --- |
+| Ed25519 | `kty` `OKP`, `crv` `Ed25519`, `alg` `EdDSA`, `use` `sig`, `kid`, `x` | `EdDSA` | 64 bytes |
+| P-256 | `kty` `EC`, `crv` `P-256`, `alg` `ES256`, `use` `sig`, `kid`, `x`, `y` | `ES256` | `R` and `S`, 32 bytes each, `S` at most half the order |
+
+- The kind of the key fixes the algorithm. The header's `kid` names the key, and a token whose `alg` is not that key's algorithm is refused. A token without a `kid` is tried under each key of its `alg`. `jwk`, `jku`, `x5c` and `x5u` in the header are not read.
+- A reader of the JWKS skips keys of other kinds, and keys it cannot use: `alg` or `use` says something else than the table, a coordinate is missing or is not 32 bytes in base64url without padding, a P-256 key is not a point on the curve, or an Ed25519 key is weak. The other keys still verify. Of two usable keys with one `kid`, the first is used.
+- Each part of the token is base64url without padding, with the unused bits of its last character zero. Any other spelling is refused. The SDKs and the CLI first take white space off both ends of the text they are given, and the SDKs do not check `crit` or a header member that is there twice.
+
 ## Decision
 
 The three AuthZEN endpoints echo a request's `X-Request-ID` header on the response, whatever its status (AuthZEN 1.0 section 10.1.3). What of the AuthZEN specification is implemented, extended and left out, with the conformance fixtures that check it: [AuthZEN conformance](authzen.md).
@@ -818,7 +833,7 @@ An approval:
 
 ### Approval tokens
 
-`approval_token` is a JWT signed with the issuer key that signs delegation tokens (same `kid`, same `/.well-known/jwks.json`), header `typ: attenuo-approval+jwt`, `alg: EdDSA`. Claims:
+`approval_token` is a JWT signed with the issuer key that signs delegation tokens (same `kid`, same `/.well-known/jwks.json`), header `typ: attenuo-approval+jwt`, `alg: EdDSA`. A verifier follows [the rules for keys and algorithms](#keys-and-algorithms-of-tokens). Claims:
 
 | Claim | Value |
 |---|---|
@@ -1727,7 +1742,7 @@ The SDKs send the block from Python `policy_evaluate(..., budget=StatedBudget(..
 
 `GET /metrics` is served by a separate listener, never on the proxy port. It is enabled with `[metrics] enabled = true`, has no authentication and returns Prometheus text format 0.0.4.
 
-Every series is prefixed `attenuo_`. Label values come from fixed sets, so the number of series is bounded: nothing is labelled by lease, user, run, agent, tool or argument value. The one label taken from the config file, `sink` on the `audit_export_*` series, is an `[[audit.export]]` name, at most 16 of them, each written at start. Series with fixed label sets are written at zero before anything happens, so a rate over them is defined from the first scrape. Counters start at zero when the process starts.
+Every series is prefixed `attenuo_`. Label values come from fixed sets, so the number of series is bounded: nothing is labelled by lease, user, run, agent, tool or argument value. The one label taken from the config file, `sink` on the `audit_export_*` series, is an `[[audit.export]]` name, at most 16 of them, each written at start (but `audit_export_unopened_records_total`, which appears with the first such record). Series with fixed label sets are written at zero before anything happens, so a rate over them is defined from the first scrape. Counters start at zero when the process starts.
 
 | Series | Type | Labels | Help |
 |---|---|---|---|
@@ -1764,6 +1779,7 @@ Every series is prefixed `attenuo_`. Label values come from fixed sets, so the n
 | `audit_sink_queue_depth` | gauge | none | Checkpoints waiting in the `[audit.sink]` queue of the default chain. Each tenant chain has a queue of its own, not counted here. |
 | `audit_sink_oldest_undelivered_timestamp_seconds` | gauge | none | Unix time the oldest undelivered checkpoint of the default chain was queued; 0 when none. |
 | `audit_export_records_delivered_total` | counter | `sink`, `tenant` | Audit records an `[[audit.export]]` sink delivered (accepted by the receiver), since the server started. A record sent again after a restart counts again. |
+| `audit_export_unopened_records_total` | counter | `sink`, `reason` (`key_withdrawn`, `not_opened`), `tenant` | Sealed audit records an `[[audit.export]]` sink with `content` `opened` or `both` delivered unopened (as their envelope, or its clear header), because their key was withdrawn or destroyed (`key_withdrawn`) or the record did not open (`not_opened`), since the server started. `not_opened` also counts a key that the key service refuses alone while it gives the tenant's others back, such as one that is damaged in the store: look into it. Just after a start such a key can be counted as `key_withdrawn` ([guide](../guides/audit-to-siem.md#sealed-records)). A series appears with the first such record, so a server whose log is not encrypted never writes it. |
 | `audit_export_failures_total` | counter | `sink`, `tenant` | Batch deliveries by an `[[audit.export]]` sink that failed and will be retried. |
 | `audit_export_dropped_records_total` | counter | `sink`, `tenant` | Audit records a prune deleted before an `[[audit.export]]` sink delivered them (`max_lag_records`), in all, as recorded in the database. |
 | `audit_export_lag_records` | gauge | `sink`, `tenant` | Records in the audit log after the last one an `[[audit.export]]` sink has delivered. |

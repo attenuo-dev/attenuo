@@ -189,4 +189,10 @@ These were written from memory, without the vendors' documents at hand, and shou
 - Good, because many SIEMs take OTLP through a collector.
 - Bad, because the OpenTelemetry crates in the build export traces only; logs would need more of them, and OTLP gives no cursor or gap signal of its own. A follow-up, next to ADR-0012.
 
+## More Information
+
+What a sink sends of a record sealed under a customer-held key, and what it does when the key cannot be had, is decided in [ADR-0040](0040-customer-held-encryption-keys.md) (section 7) and described in the [guide](../guides/audit-to-siem.md#sealed-records). The rules here do not change: every record in order, at least once, and none skipped.
+
+One sentence of this ADR does not hold for such a record: "a stopped server's store is not kept open by it". The log opens the record, so the sink holds the log while a key service answers, and a key call cannot be cut as a request to the receiver is. A sink that is stopped then ends when the call returns (each key call has a limit of 10 seconds, and one record can need a few), asks for no other key, sends nothing and writes no cursor. A server on SQLite closes its store only after that. If the process ends first, the signer's last pass and the last WAL checkpoint are left out: nothing is lost, and the next start signs the tail. On Postgres the lease was given up before, so a takeover does not wait.
+
 Related: ADR-0015 (pruning and its guards), ADR-0030 (the secret rules), ADR-0012 (trace export), SR-21 (`[audit.sink]`).
