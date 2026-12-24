@@ -2066,10 +2066,13 @@ async fn write_private_copy(
         let mut sink = std::io::BufWriter::new(file);
         return copy_export(resp, format, terminal, &mut sink, true).await;
     }
-    let target = behind_links(out)?;
-    // A link of `/proc` can lead to a file that has no name any more.
-    if there.is_some() && !target.is_file() {
-        anyhow::bail!("{} leads to a file that has no name", out.display());
+    let target = name_of_descriptor(behind_links(out)?)?;
+    // `/dev/stdout` can lead to a file that has no name any more, or whose name another has now.
+    if there.is_some_and(|there| !is_file_at(&there, &target)) {
+        anyhow::bail!(
+            "{} leads to a file that has no name any more",
+            out.display()
+        );
     }
     write_then_rename(resp, format, &target, None, true).await
 }
@@ -2091,6 +2094,37 @@ fn behind_links(path: &std::path::Path) -> Result<std::path::PathBuf> {
         }
     }
     anyhow::bail!("too many symbolic links at {}", path.display())
+}
+
+/// Whether `file`, a regular file, is what `path` names.
+fn is_file_at(file: &std::fs::Metadata, path: &std::path::Path) -> bool {
+    let named = std::fs::symlink_metadata(path).ok();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        named.is_some_and(|m| (m.dev(), m.ino()) == (file.dev(), file.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        file.is_file() && named.is_some_and(|m| m.is_file())
+    }
+}
+
+/// `path`, or the name of the file that is open there. Linux has a link in `/proc` that names
+/// the file behind `/dev/stdout`. macOS has the open file itself, `/dev/fd/1`, and no file can be
+/// made beside that.
+fn name_of_descriptor(path: std::path::PathBuf) -> Result<std::path::PathBuf> {
+    #[cfg(target_vendor = "apple")]
+    if path.parent() == Some(std::path::Path::new("/dev/fd")) {
+        use std::os::unix::ffi::OsStringExt as _;
+        let name = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .and_then(|file| Ok(rustix::fs::getpath(&file)?))
+            .with_context(|| format!("the name of the file behind {}", path.display()))?;
+        return Ok(std::ffi::OsString::from_vec(name.into_bytes()).into());
+    }
+    Ok(path)
 }
 
 /// [`write_export`], then flush `sink`. With `open`, only an opened copy is written, an error
