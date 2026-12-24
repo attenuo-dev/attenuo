@@ -14,18 +14,19 @@
 //!    than the run's cutoff old enough ([`attenuo_audit::AuditRetention::prune_plan`]). The
 //!    cutoff is `min(now, newest entry, bound) - keep_seconds`. The newest entry is the
 //!    newest one that is not a prune record, so on an idle server the last `keep_seconds`
-//!    before it stay. The bound is the wall time at start plus the monotonic time since, so
-//!    inside one process a wall clock that jumps ahead never makes more old enough than the
-//!    real time that passed, with or without new entries. Every guard of a manual prune
-//!    applies: a signed checkpoint at the boundary, no live run below it, and `[audit.sink]`
-//!    caught up (not degraded, a checkpoint at or past the boundary delivered since start, the
-//!    anchor of the prune before delivered). Nothing allowed: the run is `skipped`, with the
-//!    guard that stopped it as the reason. A plan of more than `max_entries_per_run` entries
-//!    is planned again with that limit, so a large old log is pruned in several runs; when no
-//!    checkpoint falls inside the limit, the smallest allowed checkpoint above it is the
-//!    boundary. With `archive_dir`, an archive file a run left there for a smaller boundary
-//!    from the same first seq (a crash before its commit) sets the boundary, so that the file
-//!    is used and not left beside a second one.
+//!    before it stay. A sealed record is opened to tell; one that cannot be opened never makes
+//!    more old enough than one that can (`newest_entry_at`). The bound is the wall time at start
+//!    plus the monotonic time since, so inside one process a wall clock that jumps ahead never
+//!    makes more old enough than the real time that passed, with or without new entries. Every
+//!    guard of a manual prune applies: a signed checkpoint at the boundary, no live run below it,
+//!    and `[audit.sink]` caught up (not degraded, a checkpoint at or past the boundary delivered
+//!    since start, the anchor of the prune before delivered). Nothing allowed: the run is
+//!    `skipped`, with the guard that stopped it as the reason. A plan of more than
+//!    `max_entries_per_run` entries is planned again with that limit, so a large old log is pruned
+//!    in several runs; when no checkpoint falls inside the limit, the smallest allowed checkpoint
+//!    above it is the boundary. With `archive_dir`, an archive file a run left there for a smaller
+//!    boundary from the same first seq (a crash before its commit) sets the boundary, so that the
+//!    file is used and not left beside a second one.
 //! 2. Verify the prefix the prune would remove, on the reader
 //!    ([`attenuo_audit::AuditRetention::verify_retained_through`]): the chain from the newest
 //!    anchor (or genesis), every checkpoint, and the anchors. It must pass, and a checkpoint at
@@ -67,16 +68,18 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use attenuo_audit::sealed_log::clear_after_sealed;
 use attenuo_audit::{
-    Anchor, AuditError, Checkpoint, PlanBound, PruneExpect, PruneGuard, PruneLimits, PrunePlan,
-    VerifyOptions, PRUNE_TOOL,
+    Anchor, AuditEntry, AuditError, Checkpoint, PlanBound, PruneExpect, PruneGuard, PruneLimits,
+    PrunePlan, VerifyOptions, PRUNE_TOOL,
 };
-use attenuo_core::Decision;
+use attenuo_core::{Decision, RecordKind};
 use futures_util::FutureExt;
 use serde::Serialize;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
+use crate::opened::Opener;
 use crate::operators::AdminIdentity;
 use crate::routes::{admin_record, REASON_ADMIN_ACTION};
 use crate::state::AppState;
@@ -384,27 +387,54 @@ fn run_of(
 }
 
 /// How many entries below the head [`newest_entry_at`] looks at for one that is not a
-/// prune record.
+/// prune record. Key records are not counted.
 const NEWEST_LOOKBACK: usize = 64;
+
+/// What an entry says of how old the rest of the log is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Says {
+    /// Something happened at its time.
+    Time,
+    /// Nothing: it is a prune record, stamped by the server's clock when it prunes.
+    Prune,
+    /// Nothing: it is a key record, which a prune can write too.
+    Key,
+    /// It may be a prune record: its record cannot be read.
+    NotKnown,
+}
 
 /// The time of the newest entry that is not a prune record (the automatic prune's own, or an
 /// admin's): those are stamped by the server's clock when it prunes, so they say nothing about
-/// how old the rest of the log is. When the last [`NEWEST_LOOKBACK`] entries are all prune
-/// records, the oldest of them. `None` for an empty log.
+/// how old the rest of the log is, and neither do the key records of a sealed log. When the last
+/// [`NEWEST_LOOKBACK`] entries are all prune records, the oldest of them. `None` for an empty
+/// log.
+///
+/// A sealed record that can be a prune record is opened to tell. When its key cannot be used, a
+/// run neither waits for the key nor fails: the entry is passed over as a prune record would be,
+/// and the answer is no later than its time. So whatever it is, nothing more is old enough than
+/// with the key.
 fn newest_entry_at(s: &AppState) -> Result<Option<OffsetDateTime>, AuditError> {
-    let Some(mut e) = s.unscoped_audit().head()? else {
+    let log = s.unscoped_audit();
+    let mut opener = Opener::new(&**log);
+    let Some(mut e) = log.head()? else {
         return Ok(None);
     };
-    for _ in 0..NEWEST_LOOKBACK {
-        let prune =
-            e.record.tool == PRUNE_TOOL || e.record.originating_subject == AUTO_PRUNE_SUBJECT;
-        if !prune {
-            break;
+    let mut not_known: Option<OffsetDateTime> = None;
+    let mut looked_at = 0;
+    while looked_at < NEWEST_LOOKBACK {
+        match says(&mut opener, &e)? {
+            Says::Time => break,
+            Says::Prune => looked_at += 1,
+            Says::Key => {}
+            Says::NotKnown => {
+                looked_at += 1;
+                not_known = Some(not_known.map_or(e.record.at, |t| t.min(e.record.at)));
+            }
         }
         match e
             .seq
             .checked_sub(1)
-            .map(|p| s.unscoped_audit().entry_at(p))
+            .map(|p| log.entry_at(p))
             .transpose()?
             .flatten()
         {
@@ -412,7 +442,41 @@ fn newest_entry_at(s: &AppState) -> Result<Option<OffsetDateTime>, AuditError> {
             None => break,
         }
     }
-    Ok(Some(e.record.at))
+    let at = e.record.at;
+    Ok(Some(not_known.map_or(at, |t| t.min(at))))
+}
+
+/// What `e` says of the age of the log. `at` and `kind` are in the clear of every entry; the
+/// tool and the subject of a sealed one are tags there, so the header of one is never compared
+/// with a prune's.
+fn says(opener: &mut Opener<'_>, e: &AuditEntry) -> Result<Says, AuditError> {
+    if e.record.encryption.is_some() {
+        return Ok(Says::Key);
+    }
+    let opened;
+    let record = if e.is_sealed() {
+        // A prune record is an admin's or the server's own, which has the same kind.
+        if e.record.kind != RecordKind::Admin {
+            return Ok(Says::Time);
+        }
+        opened = match opener.record(e) {
+            Ok(record) => record,
+            Err(AuditError::Sealing { .. }) => return Ok(Says::NotKnown),
+            Err(e) => return Err(e),
+        };
+        &opened
+    } else {
+        // A denial recorded without the key: the tool was left out.
+        if e.record.kind == RecordKind::Admin
+            && e.record.decision == Decision::Deny
+            && clear_after_sealed(&e.record)
+        {
+            return Ok(Says::NotKnown);
+        }
+        &e.record
+    };
+    let prune = record.tool == PRUNE_TOOL || record.originating_subject == AUTO_PRUNE_SUBJECT;
+    Ok(if prune { Says::Prune } else { Says::Time })
 }
 
 /// The cutoff of this run: entries older than it may be pruned. It is

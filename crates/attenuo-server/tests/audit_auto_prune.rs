@@ -1609,3 +1609,203 @@ async fn the_archive_of_a_sealed_log_is_used_by_the_run_after_a_failed_one() {
     assert!(problems.is_empty(), "{problems:?}");
     h.verify_ok();
 }
+
+/// A decision of a user, written at `at`: no prune record, by its kind alone.
+fn decided(at: OffsetDateTime) -> DecisionRecord {
+    DecisionRecord {
+        kind: RecordKind::Decision,
+        originating_subject: "user:alice".into(),
+        server: "bank".into(),
+        tool: "send".into(),
+        ..record(0, at)
+    }
+}
+
+/// Older than nothing on a server with traffic now, and old enough once the newest entry is of
+/// today: 95 days.
+fn aged() -> OffsetDateTime {
+    OffsetDateTime::now_utc() - Duration::days(95)
+}
+
+/// A server whose log is stored sealed.
+async fn start_sealed(change: impl FnOnce(&mut Config)) -> (Harness, common::sealed::Keys) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(&dir);
+    change(&mut cfg);
+    let db = cfg.audit.sqlite_path.clone();
+    drop(attenuo_audit::SqliteAudit::open(&db).unwrap());
+    let sql = rusqlite::Connection::open(&db).unwrap();
+    sql.execute_batch(common::sealed::RAISE_GATE).unwrap();
+    attenuo_audit::read_as_sealed_build_for_tests(&db);
+    let h = start(dir, cfg).await;
+    let keys = common::sealed::seal(&h.state);
+    (h, keys)
+}
+
+/// `n` old entries, then `m` aged ones, then a decision of ten days ago.
+async fn idle_since_ten_days(h: &Harness, n: usize, m: usize) {
+    let log = h.state.unscoped_audit();
+    for i in 0..n {
+        assert!(log.append(record(i, old())).unwrap().is_sealed());
+    }
+    for i in 0..m {
+        log.append(record(i, aged())).unwrap();
+    }
+    log.append(decided(recent())).unwrap();
+    delivered(h).await;
+}
+
+async fn delivered(h: &Harness) {
+    let head = h.state.unscoped_audit().head().unwrap().unwrap().seq;
+    let sink = h.state.checkpoint_sink.as_ref().unwrap();
+    wait_for(|| sink.delivered_through() >= Some(head / 10 * 10)).await;
+}
+
+/// The next `times` records do not open, for `fault`.
+fn fail_open(
+    sealer: &attenuo_audit::record_seal::testing::TestRecordSealer,
+    fault: Option<&attenuo_audit::AuditError>,
+    times: usize,
+) {
+    sealer.open_faults_end();
+    if let Some(attenuo_audit::AuditError::Sealing { kind, detail }) = fault {
+        for _ in 0..times {
+            let (kind, detail) = (*kind, detail.clone());
+            sealer.fail_open(attenuo_audit::AuditError::Sealing { kind, detail });
+        }
+    }
+}
+
+fn key_faults() -> [attenuo_audit::AuditError; 3] {
+    use attenuo_audit::SealingFault::{Refused, Unavailable, Withdrawn};
+    [Withdrawn, Refused, Unavailable].map(|kind| attenuo_audit::AuditError::Sealing {
+        kind,
+        detail: "a test key".into(),
+    })
+}
+
+/// On a sealed log too, a prune record is not the newest entry, and neither are the records of
+/// the keys that the prune wrote again: on an idle server the entries of the last `keep_seconds`
+/// before the newest one stay. That is so when the prune record does not open, whatever the
+/// reason: its header, which shows a tag for the tool, is never taken for a record that is not
+/// a prune's.
+#[tokio::test]
+async fn a_sealed_prune_record_makes_nothing_more_old_enough_opened_or_not() {
+    let (h, keys) = start_sealed(|_| ()).await;
+    let sealer = keys
+        .sealing
+        .sealer(&attenuo_core::TenantId::default_tenant());
+    idle_since_ten_days(&h, 22, 12).await;
+    let run = auto_prune_once(&h.state).await;
+    assert_eq!(
+        (run.outcome, run.through),
+        (OUTCOME_PRUNED, Some(20)),
+        "{run:?}"
+    );
+    settle(&h.state).await;
+    let log = h.state.unscoped_audit();
+    let above = log.range(run.prune_seq.unwrap() - 2, 3).unwrap();
+    assert!(above[0].record.encryption.is_some() && above[1].record.encryption.is_some());
+    assert!(above[2].is_sealed(), "the prune record");
+    // An operator's, refused.
+    let denied = DecisionRecord {
+        decision: Decision::Deny,
+        tool: PRUNE_TOOL.into(),
+        ..record(0, h.state.now())
+    };
+    log.append(denied).unwrap();
+
+    let [withdrawn, refused, unavailable] = key_faults();
+    for (fault, asked) in [
+        (None, 2),
+        (Some(withdrawn), 2),
+        (Some(refused), 2),
+        // Not asked for again in the same run.
+        (Some(unavailable), 1),
+    ] {
+        let before = sealer.opened();
+        let why = format!("{fault:?}");
+        fail_open(sealer, fault.as_ref(), asked);
+        let run = auto_prune_once(&h.state).await;
+        assert_eq!(
+            (run.outcome, run.reason),
+            (OUTCOME_SKIPPED, "prune_too_recent"),
+            "{why}: {run:?}"
+        );
+        assert_eq!(sealer.opened(), before + asked, "{why}: the prune records");
+    }
+    assert_eq!(log.pruned_through().unwrap(), Some(20));
+    h.verify_ok();
+}
+
+/// A denial recorded while the key could not be had leaves out its tool. It may be the denial
+/// of a prune, which does not count as the newest entry in the clear, so it does not here.
+#[tokio::test]
+async fn a_denial_without_its_tool_makes_nothing_more_old_enough() {
+    let (h, _keys) = start_sealed(|_| ()).await;
+    idle_since_ten_days(&h, 22, 12).await;
+    let now = OffsetDateTime::now_utc();
+    let denial = attenuo_audit::sealed_log::header_only_denial(
+        RecordKind::Admin,
+        None,
+        Vec::new(),
+        uuid::Uuid::new_v4(),
+        now,
+    );
+    let entry = h.state.unscoped_audit().append(denial).unwrap();
+    assert!(!entry.is_sealed());
+    let run = auto_prune_once(&h.state).await;
+    assert_eq!(
+        (run.outcome, run.through),
+        (OUTCOME_PRUNED, Some(20)),
+        "{run:?}"
+    );
+}
+
+/// An admin record that does not open may be the newest entry. When it is older than the one
+/// below it, its time counts, as it does with the key.
+#[tokio::test]
+async fn the_time_of_a_record_that_does_not_open_still_counts() {
+    let (h, keys) = start_sealed(|_| ()).await;
+    let sealer = keys
+        .sealing
+        .sealer(&attenuo_core::TenantId::default_tenant());
+    idle_since_ten_days(&h, 22, 12).await;
+    h.state.unscoped_audit().append(record(0, old())).unwrap();
+    for fault in std::iter::once(None).chain(key_faults().map(Some)) {
+        let why = format!("{fault:?}");
+        fault.into_iter().for_each(|e| sealer.fail_open(e));
+        let run = auto_prune_once(&h.state).await;
+        assert_eq!(
+            (run.outcome, run.reason),
+            (OUTCOME_SKIPPED, "prune_too_recent"),
+            "{why}: {run:?}"
+        );
+    }
+    assert_eq!(h.state.unscoped_audit().pruned_through().unwrap(), None);
+}
+
+/// A key that was withdrawn, or cannot be had, does not stop the automatic prune: what is old
+/// enough by the entries that say so goes. (The prune itself needs the keys it signs and seals
+/// with, so only what asks for a key before it fails here.)
+#[tokio::test]
+async fn the_automatic_prune_goes_on_without_the_key() {
+    let (h, keys) = start_sealed(|c| c.audit.retention.max_entries_per_run = Some(10)).await;
+    let sealer = keys
+        .sealing
+        .sealer(&attenuo_core::TenantId::default_tenant());
+    idle_since_ten_days(&h, 32, 2).await;
+    let [withdrawn, _, unavailable] = key_faults();
+    // The records of the prunes before are on top.
+    for (through, fault) in [(10, None), (20, Some(&withdrawn)), (30, Some(&unavailable))] {
+        fail_open(sealer, fault, 1);
+        let run = auto_prune_once(&h.state).await;
+        assert_eq!(
+            (run.outcome, run.through),
+            (OUTCOME_PRUNED, Some(through)),
+            "{run:?}"
+        );
+        settle(&h.state).await;
+    }
+    h.verify_ok();
+}

@@ -23,7 +23,16 @@ const SERVING: attenuo_audit::FenceScope = attenuo_audit::FenceScope::Serving;
 
 impl Bed {
     async fn new(test: &str) -> Option<Self> {
+        Self::with(test, "").await
+    }
+
+    /// With the tables `extra` in its configuration.
+    async fn with(test: &str, extra: &str) -> Option<Self> {
         let mut db = Db::new(test).await?;
+        db.write_config(&Files {
+            extra,
+            ..Files::default()
+        });
         db.config.pool_size = 1;
         db.config.checkout_timeout = Duration::from_secs(2);
         db.admin.execute_batch(sealed::RAISE_GATE).unwrap();
@@ -117,6 +126,32 @@ async fn an_entry_view_holds_no_connection_while_it_opens() {
         assert_eq!(view["entry"]["record"]["originating_subject"], "alice");
         assert_eq!(view["policy_reloaded_after"], Value::Null);
     }
+    drop(b.db);
+}
+
+/// A run of the automatic prune opens an admin record to tell whether it is a prune's: with the
+/// connection given back, as the reads before it do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_automatic_prune_holds_no_connection_while_it_opens() {
+    let (hook, _receiver, url) = Hook::start().await;
+    hook.accept();
+    let retention = format!(
+        "[audit.sink]\nkind = \"webhook\"\nurl = {url:?}\nreference_url = {url:?}\n\n\
+         [audit.retention]\nprune = \"auto\"\nkeep_seconds = 7776000\n"
+    );
+    let test = "the_automatic_prune_holds_no_connection_while_it_opens";
+    let Some(b) = Bed::with(test, &retention).await else {
+        return;
+    };
+    let mut record = a_tenant_record();
+    record.kind = attenuo_core::RecordKind::Admin;
+    b.append(record);
+    let while_open = b.when_opened();
+    let (term, epoch) = b.state.leadership.serving().unwrap();
+    let served = attenuo_server::cluster::Scope::Term { term, epoch };
+    let run = attenuo_server::auto_prune_once(&b.state);
+    let run = attenuo_server::cluster::scoped(Some(served), run).await;
+    assert_eq!(while_open.lock().unwrap().take(), Some(Ok(())), "{run:?}");
     drop(b.db);
 }
 
