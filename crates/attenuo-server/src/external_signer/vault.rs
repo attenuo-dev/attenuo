@@ -328,7 +328,10 @@ pub(crate) fn connect(
     let label = format!("{}/{}", c.mount, c.key);
     let versions = link
         .read_listing(wanted(c))
-        .map_err(|e| anyhow::anyhow!("[issuer.vault] reading the key {label}: {e}"))?;
+        .map_err(|e| super::KeyNotRead {
+            shown: format!("[issuer.vault] reading the key {label}: {e}"),
+            kind: e.kind,
+        })?;
     let keys = pinned_versions(c, &label, versions)?;
     Ok(Signer::new(link, keys, label, Some(share)))
 }

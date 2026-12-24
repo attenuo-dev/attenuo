@@ -170,9 +170,9 @@ mod signer;
 mod tenant_chain;
 mod tenant_export_cursor;
 mod tenant_import;
-#[cfg(any(test, feature = "testing"))]
-pub use tenant_import::tenant_import_between_for_tests;
 pub(crate) use tenant_import::tenant_import_into;
+#[cfg(any(test, feature = "testing"))]
+pub use tenant_import::{tenant_import_between_for_tests, tenant_import_within_for_tests};
 mod tenant_retention;
 mod tls;
 mod trust;
@@ -221,8 +221,9 @@ pub use log::{PostgresAudit, DEFAULT_DRAIN_INTERVAL, READER_VERSION};
 pub use migrations::undo_key_ceilings_per_chain_sql;
 pub use migrations::{FormatActivation, SchemaVersion, POSTGRES_SCHEMA_VERSION};
 pub use nodes::{
-    CeilingWrite, ClusterStore, InForceRecord, KeyCeiling, LeaseView, NodeRow, IN_FORCE_CONTEXT,
-    IN_FORCE_DIGESTS_MAX, KEY_CEILING_CONTEXT, KEY_CEILING_V2_CONTEXT,
+    CeilingWrite, ClusterStore, InForceDigests, InForceRecord, KeyCeiling, LeaseView, NodeRow,
+    IN_FORCE_CONTEXT, IN_FORCE_DIGESTS_MAX, IN_FORCE_ENTRIES_MAX, KEY_CEILING_CONTEXT,
+    KEY_CEILING_V2_CONTEXT,
 };
 pub use plain::{MIN_SCRAM_ITERATIONS, NOT_SCRAM, WEAK_SCRAM};
 #[cfg(any(test, feature = "testing"))]
@@ -302,13 +303,18 @@ fn budget_keys_text(keys: &std::collections::BTreeMap<String, String>) -> String
     keys.iter().map(|(k, v)| format!("{k}={v}\n")).collect()
 }
 
+/// The text of [`not_replicated`].
+const NOT_REPLICATED: &str = "the commit came with a warning from Postgres (a commit not \
+     replicated to a synchronous standby gets one): it is in the primary, but may be lost at a \
+     failover, so its outcome is not known";
+
 pub(crate) fn not_replicated() -> AuditError {
-    AuditError::Storage(
-        "the commit came with a warning from Postgres (a commit not replicated to a \
-         synchronous standby gets one): it is in the primary, but may be lost at a failover, so \
-         its outcome is not known"
-            .into(),
-    )
+    AuditError::Storage(NOT_REPLICATED.into())
+}
+
+/// Whether `e` is [`not_replicated`].
+pub(crate) fn is_not_replicated(e: &AuditError) -> bool {
+    matches!(e, AuditError::Storage(why) if why == NOT_REPLICATED)
 }
 
 /// How many times a method is run again after a deadlock or a serialization failure.
@@ -1122,22 +1128,38 @@ pub(crate) fn busy_as(e: AuditError, why: &'static str) -> AuditError {
     e
 }
 
-/// `e`, or [`AuditError::Overloaded`] with `why` when it ended a statement that does nothing
-/// but wait for one lock: the lock not granted within `lock_timeout` (`55P03`), or the
-/// statement's `statement_timeout` (`57014`) reached first. The two are 5 s each by default,
-/// and the statement's timer starts first, so with the defaults a wait usually ends as
-/// `57014`. Only for such a statement: elsewhere `57014` is a slow statement, a fault.
-pub(crate) fn busy_on_wait(e: AuditError, why: &'static str) -> AuditError {
-    let AuditError::Database(db) = &e else {
-        return e;
+/// Whether `e` ended a statement that does nothing but wait for one lock because the lock was
+/// not granted in time: within `lock_timeout` (`55P03`), or the statement's `statement_timeout`
+/// (`57014`) reached first. The two are 5 s each by default, and the statement's timer starts
+/// first, so with the defaults a wait usually ends as `57014`. Only for such a statement:
+/// elsewhere `57014` is a slow statement, a fault.
+pub(crate) fn waited_out(e: &AuditError) -> bool {
+    has_code(e, &SqlState::LOCK_NOT_AVAILABLE) || has_code(e, &SqlState::QUERY_CANCELED)
+}
+
+/// Whether `e` says that a lock was not granted within `lock_timeout` (`55P03`), whatever else
+/// the statement does.
+pub(crate) fn lock_not_granted(e: &AuditError) -> bool {
+    has_code(e, &SqlState::LOCK_NOT_AVAILABLE)
+}
+
+/// Whether `e` is the server's error `code`.
+fn has_code(e: &AuditError, code: &SqlState) -> bool {
+    let AuditError::Database(db) = e else {
+        return false;
     };
-    if db.downcast_ref::<ServerError>().is_some_and(|s| {
-        s.code() == SqlState::LOCK_NOT_AVAILABLE.code()
-            || s.code() == SqlState::QUERY_CANCELED.code()
-    }) {
-        return AuditError::Overloaded(why);
+    db.downcast_ref::<ServerError>()
+        .is_some_and(|s| s.code() == code.code())
+}
+
+/// `e`, or [`AuditError::Overloaded`] with `why` when a statement waited for its lock in vain
+/// ([`waited_out`]).
+pub(crate) fn busy_on_wait(e: AuditError, why: &'static str) -> AuditError {
+    if waited_out(&e) {
+        AuditError::Overloaded(why)
+    } else {
+        e
     }
-    e
 }
 
 /// A short random wait before attempt `attempt` (1-based) is run again: 5 to 25 ms times the

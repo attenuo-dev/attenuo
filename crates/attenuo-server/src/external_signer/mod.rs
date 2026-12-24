@@ -2,7 +2,8 @@
 //! depend on the service (`core`), the check of its keys against `expected_kids` (`pins`), the
 //! checks of a config section that every service shares (`limits`), the limit on how often it is
 //! asked (`limiter`), the secret that DPoP nonces and subject digests are keyed with
-//! (`secret`), and one module per service ([`vault`], [`gcp_kms`], [`pkcs11`]).
+//! (`secret`), when a key's self-test runs (`self_test`), and one module per service ([`vault`],
+//! [`gcp_kms`], [`pkcs11`]).
 
 mod core;
 mod crc32c;
@@ -14,16 +15,18 @@ mod moved_key_tests;
 mod pins;
 pub(crate) mod pkcs11;
 pub(crate) mod secret;
+mod self_test;
 #[cfg(test)]
 pub(crate) mod test_vault;
 pub(crate) mod vault;
 
 use std::sync::Arc;
 
-use attenuo_token::{Issuer, IssuerConfig};
+use attenuo_token::{Issuer, IssuerConfig, SignerErrorKind, TokenError};
 
 pub(crate) use self::core::{Backend, Signer};
 use self::limiter::Limiter;
+pub(crate) use self::self_test::SelfTest;
 use crate::config::{GcpKmsSignerSection, IssuerSection, Pkcs11SignerSection, VaultSignerSection};
 use crate::metrics::Metrics;
 
@@ -83,7 +86,7 @@ impl ExternalKey {
     ) -> anyhow::Result<Issuer> {
         match self {
             Self::Vault(vault) => {
-                crate::state::external_issuer(config, vault, tenant, limiter, metrics)
+                crate::state::external_issuer(config, vault, tenant, limiter, metrics, false)
             }
             Self::GcpKms(kms) => gcp_kms::issuer(config, kms, tenant, limiter, metrics),
             Self::Pkcs11(hsm) => pkcs11::issuer(config, hsm, tenant, limiter, metrics),
@@ -110,5 +113,52 @@ fn section_of(backend: Option<&str>) -> &'static str {
         Some(gcp_kms::BACKEND) => gcp_kms::SECTION,
         Some(pkcs11::BACKEND) => pkcs11::SECTION,
         _ => "[issuer]",
+    }
+}
+
+/// The key service's answer to the read of a key's versions was an error of `kind`. Shown as
+/// `shown` alone and with no source, so a start that fails with it prints what it always did.
+#[derive(Debug)]
+pub(crate) struct KeyNotRead {
+    pub(crate) kind: SignerErrorKind,
+    pub(crate) shown: String,
+}
+
+impl std::fmt::Display for KeyNotRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.shown)
+    }
+}
+
+impl std::error::Error for KeyNotRead {}
+
+/// Whether `e`, of a key held by a key service, may pass with nothing changed: the service
+/// could not be reached or answered that it cannot serve now, did not answer in time, or
+/// limits the rate. False for what it refused (the credential, the key's name), for an answer
+/// that is not what was asked for, for a pin or a signature that does not match, and for every
+/// other fault of the config or of a file.
+///
+/// A service that cannot be reached counts as one that may answer later, whatever the cause: a
+/// wrong `address`, a certificate that the configured CA does not cover and a redirect look
+/// from here as an outage or a standby does.
+///
+/// Vault's `412` (a node that is not up to date yet), `472` and `473` (a standby that does not
+/// serve) count as such a service too ([`SignerErrorKind::Unavailable`]).
+pub(crate) fn may_pass(e: &anyhow::Error) -> bool {
+    let kind = if let Some(read) = e.downcast_ref::<KeyNotRead>() {
+        read.kind
+    } else if let Some(TokenError::Signer(signed)) = e.downcast_ref::<TokenError>() {
+        signed.kind
+    } else {
+        return false;
+    };
+    match kind {
+        SignerErrorKind::Unavailable | SignerErrorKind::Timeout | SignerErrorKind::Throttled => {
+            true
+        }
+        SignerErrorKind::Denied
+        | SignerErrorKind::BadResponse
+        | SignerErrorKind::BadSignature
+        | SignerErrorKind::MessageTooLarge => false,
     }
 }

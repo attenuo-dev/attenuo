@@ -1098,6 +1098,49 @@ fn a_refused_tenant_keeps_its_old_state() {
     assert!(!fourth.entries["delta"].enabled());
 }
 
+/// A tenant file with one entry of `section` whose secret is one the shipped configs and docs
+/// publish.
+fn with_a_published_secret(section: &str) -> String {
+    use sha2::Digest as _;
+    let published = crate::config::PLACEHOLDER_CLIENT_SECRETS[0];
+    let digest = hex::encode(sha2::Sha256::digest(published.as_bytes()));
+    format!("[[{section}]]\nid = \"told\"\nsecret_sha256 = \"{digest}\"\n")
+}
+
+/// A tenant's `[[agents]]` or `[[peps]]` entry with a published example secret is refused
+/// while the server listens off loopback, as the platform's own entries are. On loopback it is
+/// taken, with a warning that names the tenant.
+#[test]
+fn a_tenants_published_example_secret_is_refused_off_loopback() {
+    for section in ["agents", "peps"] {
+        let mut f = Fixture::new();
+        f.write("acme", &with_a_published_secret(section));
+        let (loaded, text) =
+            crate::tenancy::platform::platform_tests::logged(|| f.load("acme").map(drop));
+        assert_eq!(loaded, Ok(()), "{section}");
+        let warned = text
+            .lines()
+            .find(|l| l.contains("published example secret"))
+            .unwrap_or_else(|| panic!("no warning: {text}"));
+        assert!(warned.contains(" WARN "), "{warned}");
+        assert!(warned.contains("tenant=acme"), "{warned}");
+        assert!(
+            warned.contains(&format!("[[{section}]] `told`")),
+            "{warned}"
+        );
+
+        f.config.server.listen = "0.0.0.0:0".parse().unwrap();
+        let why = f.refused("acme");
+        assert!(why.contains("published example secret"), "{why}");
+        assert!(why.contains(&format!("[[{section}]] `told`")), "{why}");
+        // Another listener off loopback counts as well, as for the platform.
+        f.config.server.listen = "127.0.0.1:0".parse().unwrap();
+        f.config.admin.listen = Some("0.0.0.0:0".parse().unwrap());
+        let why = f.refused("acme");
+        assert!(why.contains("[admin] listen"), "{why}");
+    }
+}
+
 // ---- The routes ----
 
 async fn send(app: &axum::Router, method: &str, path: &str, token: &str) -> (StatusCode, Value) {
@@ -1132,6 +1175,37 @@ fn tenant<'a>(body: &'a Value, name: &str) -> &'a Value {
         .iter()
         .find(|t| t["name"] == name)
         .unwrap_or_else(|| panic!("{name} in {body}"))
+}
+
+/// Off loopback a tenants reload refuses a tenant whose files now hold a published example
+/// secret: the tenant stays served as its earlier files say, and the answer names it.
+#[tokio::test]
+async fn a_reload_refuses_a_published_example_secret_and_keeps_the_earlier_files() {
+    for section in ["agents", "peps"] {
+        let mut f = Fixture::new();
+        f.config.server.listen = "0.0.0.0:0".parse().unwrap();
+        f.config.admin.serve_on_main_listener = true;
+        full_tenant(&f, "acme");
+        let (app, state) = server(&f);
+        let spec = || {
+            state.tenants().others().entries["acme"]
+                .spec
+                .clone()
+                .unwrap()
+        };
+        let before = spec();
+        f.write("acme", &with_a_published_secret(section));
+        let (status, body) = send(&app, "POST", "/admin/tenants/reload", &admin_token()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let refused = &body["changes"]["refused"][0];
+        assert_eq!(refused["name"], "acme", "{body}");
+        assert_eq!(refused["kept_previous"], true, "{body}");
+        let why = refused["reason"].as_str().unwrap();
+        assert!(why.contains("published example secret"), "{why}");
+        assert_eq!(spec().digest, before.digest, "{section}");
+        assert!(spec().enabled);
+        assert_eq!(spec().file.agents[0].id, "coder");
+    }
 }
 
 /// The two routes with tenancy on: the list, and a reload that breaks one tenant, keeps the

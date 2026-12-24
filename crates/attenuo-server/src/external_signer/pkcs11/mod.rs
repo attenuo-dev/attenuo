@@ -145,7 +145,8 @@ fn issuer_of<T: token::Token>(
 ) -> anyhow::Result<Issuer> {
     // The version is the key's CKA_ID, which the label does not hold.
     let named = |label: &str, id: &String| format!("{label} (id {id})");
-    crate::state::issuer_of_signer(config, signer, SECTION, "an HSM", named)
+    let test = super::SelfTest::Always;
+    crate::state::issuer_of_signer(config, signer, SECTION, "an HSM", &test, named)
 }
 
 /// `[issuer.pkcs11]` in a build that cannot use it: refused.

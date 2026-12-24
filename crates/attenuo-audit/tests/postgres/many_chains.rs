@@ -366,8 +366,8 @@ fn expected_at_8(tenants: &[TenantId], views: &[Result<RollbackView, attenuo_aud
     );
 }
 
-/// A chain with more planted deliveries than one read looks at cannot be told: that is its own
-/// error, and the chains beside it are read.
+/// A chain with more planted deliveries that name a trusted key than one read looks at cannot be
+/// told: that is its own error, and the chains beside it are read.
 #[test]
 fn a_chain_that_cannot_be_read_is_an_error_of_its_own() {
     let Some(db) = Bare::new("a_chain_that_cannot_be_read_is_an_error_of_its_own") else {
@@ -384,7 +384,8 @@ fn a_chain_that_cannot_be_read_is_an_error_of_its_own() {
     db.sql(&format!(
         "INSERT INTO checkpoint_deliveries (kind, seq, digest, sink, epoch, node_id, kid, \
          signature, delivered_at, chain) SELECT 'checkpoint', {at}, '{hash}', 'sink-a', 1, \
-         '{me}', 'k', 's' || g, now(), 'acme' FROM generate_series(1, 256) g"
+         '{me}', '{}', 's' || g, now(), 'acme' FROM generate_series(1, 256) g",
+        node.key_id()
     ))
     .unwrap();
     let asked = [t("acme"), t("beta")];
@@ -465,8 +466,9 @@ fn the_newest_deliveries_are_read_by_index() {
          ANALYZE checkpoint_deliveries;",
     )
     .unwrap();
-    // Neither read trusts a row here, so the rows behind the newest are read too: 256 of each
-    // chain, or its 400 where the planner sorts them, and all of them through the index.
+    // Neither read holds the key a row names, so the rows behind the newest are read too: 256 of
+    // each chain, or its 400 where the planner sorts them, then its 400 for one of a key held,
+    // and all of them through the index.
     let read = |index: &str| {
         db.value(&format!(
             "SELECT COALESCE(sum(idx_tup_read), 0) FROM pg_stat_user_indexes \
@@ -480,10 +482,10 @@ fn the_newest_deliveries_are_read_by_index() {
         )
     };
     let scanned = seq_scans();
-    assert!(log.delivered_through().is_err(), "256 rows, none verifies");
+    assert_eq!(log.delivered_through().unwrap(), None);
     let asked: Vec<TenantId> = (1..=50).map(|n| t(&format!("t{n}"))).collect();
     let through = log.delivered_through_each(&asked).unwrap();
-    assert!(through.iter().all(Result::is_err));
+    assert!(through.iter().all(|d| matches!(d, Ok(None))));
     // A session reports what it read once it is idle for a while.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let (default, tenants) = loop {
@@ -491,14 +493,14 @@ fn the_newest_deliveries_are_read_by_index() {
             read("checkpoint_deliveries_default_idx"),
             read("checkpoint_deliveries_chain_idx"),
         );
-        if now.0 >= 256 && now.1 >= 50 * 257 {
+        if now.0 >= 656 && now.1 >= 50 * 657 {
             break now;
         }
         assert!(std::time::Instant::now() < deadline, "{now:?}");
         log.delivered_through_each(&[t("absent")]).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(200));
     };
-    assert!(default <= 400 && tenants <= 50 * 401, "{default} {tenants}");
+    assert!(default <= 800 && tenants <= 50 * 801, "{default} {tenants}");
     assert_eq!(seq_scans(), scanned, "the table was read as a whole");
 }
 

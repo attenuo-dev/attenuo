@@ -854,6 +854,31 @@ fn a_patch_in_the_forms_of_a_large_provider() {
     }
 }
 
+/// How authentik 2026.11.1 renames a group: no `schemas` beside `Operations`, and those of the group
+/// in the value. Its calls for members have `schemas`.
+#[test]
+fn a_patch_in_the_form_of_authentik() {
+    let rename = json!({"Operations": [{"op": "replace", "value": {
+        "displayName": "console-owners",
+        "schemas": [GROUP_URN],
+        "externalId": "2fbfb2c3-6e86-42b2-a5af-1d677dafe0bf",
+    }}]});
+    assert_eq!(
+        read(Kind::Patch, &body(&rename)),
+        GroupCall {
+            display_name: Some("console-owners".into()),
+            external_id: Some("2fbfb2c3-6e86-42b2-a5af-1d677dafe0bf".into()),
+            ..GroupCall::default()
+        }
+    );
+    // What takes somebody out is read as in any other call.
+    let out = json!({"Operations": [{"op": "remove", "path": "members", "value": [{"value": A}]}]});
+    assert_eq!(
+        read(Kind::Patch, &body(&out)),
+        patched(&[remove(&[A])], &[])
+    );
+}
+
 /// Shapes that Okta is said to send. They were not checked against its own page.
 #[test]
 fn a_patch_in_forms_that_were_not_checked() {
@@ -1719,6 +1744,7 @@ fn the_message_of_a_patch_must_be_one() {
     for schemas in [
         json!(null),
         json!([]),
+        json!({}),
         json!(PATCH_URN),
         json!([GROUP_URN]),
         json!([1]),
@@ -1740,6 +1766,13 @@ fn the_message_of_a_patch_must_be_one() {
             "{group}"
         );
     }
+    let twice =
+        r#"{"schemas":["S"],"schemas":["S"],"Operations":[{"op":"remove","path":"members"}]}"#
+            .replace('S', PATCH_URN);
+    assert_eq!(
+        read(Kind::Patch, twice.as_bytes()),
+        all_out(&[Problem::PatchSchemas])
+    );
     assert_eq!(patch(&json!([])), patched(&[], &[Problem::Operations]));
     assert_eq!(patch(&json!(null)), patched(&[], &[Problem::Operations]));
     assert_eq!(patch(&remove_all), all_out(&[Problem::Operations]));

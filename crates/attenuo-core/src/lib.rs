@@ -14,6 +14,7 @@
 //! - [`windows`]: per-user windows across runs (run limits phase 3), read by policies as
 //!   `context.usage.user_window`.
 //! - [`names`]: what server and tool names may contain (one rule for every boundary).
+//! - [`display_text`]: text that others chose, as a message for people shows it.
 //! - [`tenant`]: tenant names ([`TenantId`], ADR-0039).
 //! - [`fingerprint`]: fingerprints of results and arguments for argument-level taint
 //!   (ADR-0009, phase 2).
@@ -43,6 +44,7 @@ pub mod chain;
 pub mod clock;
 pub mod decision;
 pub mod digest;
+pub mod display_text;
 pub mod error;
 pub mod error_codes;
 pub mod fingerprint;

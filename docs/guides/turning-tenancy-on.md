@@ -31,7 +31,7 @@ Have these ready:
 - **Two directories**, neither inside the other: one for the tenants' files and one for their keys. Or, in place of the second, keys in Vault ([below](#keys-in-vault)).
 - **A scope for each operator.** Every `[[admin.operators]]` entry needs `scope = "platform"` or `tenant = "default"` ([reference](../reference/config.md#with-tenancy-on)).
 - **An issuer key that works with tenancy.** A key in files or in Vault does. With `[issuer.gcp_kms]` (Google Cloud KMS) or `[issuer.pkcs11]` (an HSM) the server does not start with tenancy on. Move the issuer key first, or do not turn tenancy on.
-- **Your number of tenants.** On Postgres a cluster can lead about 20 tenants today ([Known limits](#known-limits)).
+- **Your number of tenants.** Above 896 a start needs a higher limit, and on Postgres the time of a takeover grows with them ([Known limits](#known-limits)).
 
 In the examples the config is `/etc/attenuo/attenuo.toml`, the SQLite file `/var/lib/attenuo/attenuo.sqlite`, and the server runs as the account `attenuo`. For Postgres, `PG` stands for the connection flags of the schema's owner:
 
@@ -339,15 +339,16 @@ Each start signs for the platform and for every tenant. With key files this is t
 | --- | --- | --- | --- | --- |
 | SQLite, start | 7 + 2 for each tenant | 0.53 s | 2.58 s | 21.6 s |
 | SQLite, tenants reload that adds as many again | 2 for each new tenant | 0.12 s | 0.25 s | 1.89 s |
-| Postgres, start of a node | 5 + 2 for each tenant | 0.60 s | 2.77 s | not measured |
-| Postgres, takeover | 3 + 2 for each tenant | 0.30 s | 0.52 s | not measured |
+| Postgres, start of a node | 5 + 2 for each tenant | 0.60 s | 2.74 s | 22.7 s |
+| Postgres, takeover | 5 | 0.33 s | 0.44 s | 1.52 s |
 
-A takeover signs for every tenant each time, not only the first time. A reload that finds nothing new signs nothing.
+A takeover asks for the same few signatures at any number of tenants, and for two more once for each tenant whose key this node has not tested yet. With the issuer key in a file it asks for two fewer. A reload that finds nothing new signs nothing on SQLite, and one record on Postgres.
 
 ## Known limits
 
 - **There is no way back.** See [Before you start](#before-you-start).
-- **A Postgres cluster can lead about 20 tenants, and about 15 when their names have 40 characters.** The record of the digests in force takes at most 4,096 characters. A tenant with keys takes 159 characters and twice the length of its name. A disabled one takes more, 187 and three times its name. One that is removed takes 87 and its name, until you retire the name. Past the limit a tenants reload answers `503 cluster_in_force_unrecorded` and changes nothing. Near the limit that can happen when you disable a tenant too, and the tenant is then still served. Take its directory out on every node instead, and reload. If the directory grows past it while no node leads, no node can take the lead until you take directories out again. SQLite does not have this limit.
+- **A takeover on Postgres is tested with 100 tenants.** Its time grows with the number of tenants, and with the time one answer of the database takes: the new leader puts each tenant's keys on its audit log and reads what it needs of each. A takeover has 60 seconds, and one that needs more is given up and tried again. When the number of tenants is the cause, the next try needs as long. Before you go far above 100 tenants, measure one on your own database.
+- **The digests in force have room for 65,536 entries** on Postgres: two for a tenant, up to three for a disabled one, and one for a tenant that is removed until you retire its name. Past the limit a tenants reload answers `503 cluster_in_force_unrecorded` and changes nothing.
 - **The default limits stop at 896 tenants.** Each tenant needs a place of its own in `[limits] max_in_flight` (1,024 by default, one eighth of it kept for the platform). Above that the start is refused and names the key. Raise the limit. `[audit] append_queue_max` has the same default and holds a place for each tenant too.
 - **A tenant can use up to seven threads** on every node, when it has both notifiers and two export sinks ([Deploying](deploying.md)).
 - **`egress_allow` is one list.** A range you open for one tenant is open to all of them.

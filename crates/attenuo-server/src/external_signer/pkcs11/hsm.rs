@@ -23,6 +23,7 @@ use crate::config::Pkcs11SignerSection;
 use crate::external_signer::core::{Backend, Link, Signer, Words, LOG_TARGET};
 use crate::external_signer::limiter::Limiter;
 use crate::external_signer::pins::{kid, pin, KeyVersion, Listing, PinRefusal, Wanted};
+use crate::external_signer::KeyNotRead;
 use crate::metrics::Metrics;
 use crate::tenancy::key_reload::KEY_READ_DEADLINE;
 
@@ -518,9 +519,7 @@ fn open<T: Token>(
         refused: Mutex::new(None),
         pin_file: PinFile::at(&c.pin_path),
     };
-    let First { public, took } = hsm
-        .find_key(OPEN_LIMIT)
-        .map_err(|e| anyhow::anyhow!("{SECTION}: {e}"))?;
+    let First { public, took } = hsm.find_key(OPEN_LIMIT).map_err(not_read)?;
     say_what_a_session_takes(took, timeout);
     let (id, public_key) = public;
     let id = if id.is_empty() {
@@ -533,6 +532,14 @@ fn open<T: Token>(
         public_key,
     };
     Ok(hsm)
+}
+
+/// The key was not read, for the reason `e`.
+fn not_read(e: SignerError) -> KeyNotRead {
+    KeyNotRead {
+        shown: format!("{SECTION}: {e}"),
+        kind: e.kind,
+    }
 }
 
 /// Log how long the first session took, as a warning when that is more than a signature may.
@@ -576,9 +583,7 @@ pub(super) fn connect_to<T: Token>(
         None => format!("{}/{id}", c.slot_label),
     };
     let wanted = || Wanted::Named(vec![id.clone()]);
-    let listing = link
-        .read_listing(wanted())
-        .map_err(|e| anyhow::anyhow!("{SECTION}: {e}"))?;
+    let listing = link.read_listing(wanted()).map_err(not_read)?;
     let keys = pin_key(c, &label, &wanted(), &listing)?;
     // The time to wait for a slot begins here: a slow module may have used up more than that.
     let share = limiter.share(tenant).connecting(KEY_READ_DEADLINE);
@@ -2085,6 +2090,24 @@ mod tests {
         setup.write_pin(&right);
         setup.connect().unwrap();
         assert_eq!(setup.logins(), 2);
+    }
+
+    /// A start that does not get the key keeps the kind of the failure under its one line of
+    /// text: an HSM that has no session to give may have one later, a PIN that is refused is not
+    /// taken later.
+    #[test]
+    fn a_key_that_is_not_read_says_whether_it_may_be_later() {
+        for (pin, may_pass) in [(None, true), (Some("mistyped"), false)] {
+            let setup = Setup::new();
+            match pin {
+                None => setup.hsm.state().open_fails = Some(RvError::DeviceError),
+                Some(pin) => setup.write_pin(pin),
+            }
+            let e = setup.connect().map(drop).unwrap_err();
+            assert!(e.to_string().starts_with("[issuer.pkcs11]: "), "{e:#}");
+            assert_eq!(e.chain().count(), 1, "{e:?}");
+            assert_eq!(crate::external_signer::may_pass(&e), may_pass, "{e:#}");
+        }
     }
 
     /// The PIN is changed at the HSM and in the file while the server runs. The old one is

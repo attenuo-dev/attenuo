@@ -170,7 +170,7 @@ for _ in $(seq 1 300); do
   sleep 0.1
 done
 curl -sf "$ATTENUO_SERVER/healthz" >/dev/null || fail "the server did not start"
-grep -q "held by an HSM; the self-test signature verified" "$WORK/server.log" || fail "no self-test line"
+grep -q "held by an HSM, and its self-test passed" "$WORK/server.log" || fail "no self-test line"
 ok "started; the self-test signatures verified"
 if grep -q "the token does not say that this attribute" "$WORK/server.log"; then
   echo "note a warning names an attribute of the key: a copy of it may exist"

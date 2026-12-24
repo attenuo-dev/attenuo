@@ -405,3 +405,27 @@ fn the_worse_of_two_access_tokens_is_shown() {
         );
     }
 }
+
+/// A start that does not get the public keys keeps the kind of the failure under its one line of
+/// text: a Google that does not answer in time may answer later, a section that is refused is
+/// not another one later.
+#[test]
+fn a_key_that_is_not_read_says_whether_it_may_be_later() {
+    let mut c = section();
+    c.endpoint = silent_google("a-token", 3600);
+    crate::cloud::gcp::testing::use_metadata_server(&c.endpoint, &c.endpoint);
+    c.timeout_ms = 100;
+    c.max_attempts = 1;
+    let limiter = Limiter::of(None);
+    let late = connect(&c, "default", &limiter, None).expect_err("no answer");
+    let text = format!("{late:#}");
+    assert!(
+        text.starts_with("[issuer.gcp_kms] reading the public keys of projects/p-1/"),
+        "{text}"
+    );
+    assert_eq!(late.chain().count(), 1, "{late:?}");
+    assert!(crate::external_signer::may_pass(&late), "{text}");
+    c.timeout_ms = 0;
+    let refused = connect(&c, "default", &limiter, None).expect_err("refused");
+    assert!(!crate::external_signer::may_pass(&refused), "{refused:#}");
+}
