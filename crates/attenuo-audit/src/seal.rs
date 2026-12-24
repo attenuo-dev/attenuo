@@ -380,7 +380,7 @@ fn decode_lower_hex(text: &str, len: usize) -> Option<Vec<u8>> {
 
 /// Strict base64url without padding: the decoding of `text` only when encoding it again
 /// gives `text` back.
-fn decode_b64(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn decode_b64(text: &str) -> Option<Vec<u8>> {
     let bytes = URL_SAFE_NO_PAD.decode(text).ok()?;
     (URL_SAFE_NO_PAD.encode(&bytes) == text).then_some(bytes)
 }
