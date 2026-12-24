@@ -49,6 +49,7 @@ mod import;
 mod import_chains;
 mod lock_facts;
 mod locks;
+mod many_chains;
 mod migrate_tenant;
 mod names;
 mod notify_tenant;

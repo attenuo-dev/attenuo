@@ -1867,14 +1867,14 @@ async fn tenant_with_no_keys_is_held(required: bool) {
         return;
     };
     let (reference, _sink, url) = Reference::start().await;
-    for t in ["acme", "gamma"] {
+    for t in ["acme", "delta", "gamma"] {
         db.write_tenant(t, "display_name = \"Same\"\n");
         db.spoil_key(t);
     }
-    let (ka, kg) = (new_key(), new_key());
+    let (ka, kd, kg) = (new_key(), new_key(), new_key());
     reference.plant("acme", &ka, 13);
     let a = db.start_with("a", &url, required).await.expect("a starts");
-    for t in ["acme", "gamma"] {
+    for t in ["acme", "delta", "gamma"] {
         assert!(a.state().tenants().tenant_keys(t).unwrap().keys().is_err());
         assert_eq!(chain_signer(&a, t), None);
     }
@@ -1896,8 +1896,10 @@ async fn tenant_with_no_keys_is_held(required: bool) {
     // acme's key is back, but at acme's place the sink holds a checkpoint signed with another
     // key, which acme's keys do not verify: whether acme's chain was lost cannot be told,
     // reference required or not, so neither a tenants reload nor acme's keys reload puts its
-    // keys in force.
+    // keys in force. delta's key is back too, and its chain is judged beside acme's: the same
+    // tenants reload puts delta's keys in force.
     db.write_key("acme", &ka);
+    db.write_key("delta", &kd);
     reference.plant("acme", &kg, 13);
     reload_tenants_on(&a).await.unwrap();
     let entry = a.state().tenants().tenant_keys("acme").unwrap();
@@ -1905,6 +1907,7 @@ async fn tenant_with_no_keys_is_held(required: bool) {
     assert_eq!(err.code(), "tenant_chain_unjudged", "{err}");
     assert!(err.to_string().contains("does not verify"), "{err}");
     assert_eq!(chain_signer(&a, "acme"), None);
+    assert_eq!(chain_signer(&a, "delta"), Some(kd.key_id()));
     let e = reload_in_term(&a, "acme", Default::default())
         .await
         .unwrap_err();

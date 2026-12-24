@@ -510,6 +510,22 @@ impl std::fmt::Debug for PgConn {
 pub(crate) type Opened<S, T> =
     Result<(tokio_postgres::Client, tokio_postgres::Connection<S, T>), AuditError>;
 
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    /// The statements this thread sent, on any connection ([`statements_of_this_thread`]).
+    static STATEMENTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Tests: how many statements this thread sent to Postgres so far (a transaction's `BEGIN` and
+/// `COMMIT` included), each a wait for one answer: what a call costs with a database that is
+/// not on the same machine. The first use of a statement on a connection waits once more, to
+/// prepare it; that is not counted.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn statements_of_this_thread() -> u64 {
+    STATEMENTS.with(std::cell::Cell::get)
+}
+
 impl PgConn {
     fn client(&self) -> &tokio_postgres::Client {
         self.client.as_ref().expect("a client until dropped")
@@ -594,6 +610,8 @@ impl PgConn {
 
     /// Run `sql` (one or more statements, no parameters) with the simple protocol.
     pub(crate) fn batch(&mut self, sql: &str, deadline: Deadline) -> Result<(), AuditError> {
+        #[cfg(any(test, feature = "testing"))]
+        STATEMENTS.with(|n| n.set(n.get() + 1));
         let (rt, client, broken) = self.parts();
         Self::wait(rt, broken, deadline, client.batch_execute(sql))
     }
@@ -605,6 +623,8 @@ impl PgConn {
         params: &[&(dyn ToSql + Sync)],
         deadline: Deadline,
     ) -> Result<Vec<Row>, AuditError> {
+        #[cfg(any(test, feature = "testing"))]
+        STATEMENTS.with(|n| n.set(n.get() + 1));
         let stmt = self.statement(sql, deadline)?;
         let (rt, client, broken) = self.parts();
         Self::wait(rt, broken, deadline, client.query(&stmt, params))
@@ -617,6 +637,8 @@ impl PgConn {
         params: &[&(dyn ToSql + Sync)],
         deadline: Deadline,
     ) -> Result<u64, AuditError> {
+        #[cfg(any(test, feature = "testing"))]
+        STATEMENTS.with(|n| n.set(n.get() + 1));
         let stmt = self.statement(sql, deadline)?;
         let (rt, client, broken) = self.parts();
         Self::wait(rt, broken, deadline, client.execute(&stmt, params))
