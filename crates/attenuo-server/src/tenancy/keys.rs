@@ -83,6 +83,7 @@ use attenuo_core::TenantId;
 use attenuo_token::{Issuer, IssuerConfig};
 
 use crate::config::{Config, TenantVaultKey, VaultSignerSection};
+use crate::external_signer::limiter::Limiter;
 use crate::issuer_keys::{IssuerKeys, KeyFileError, SharedKeys};
 use crate::metrics::Metrics;
 use crate::tenancy::spec::TenantSpec;
@@ -122,6 +123,10 @@ pub enum KeySource {
         /// `[issuer.vault]`, whose connection settings every tenant's key is reached with;
         /// `None` when the platform has none, and then no tenant has a key.
         connection: Option<Box<VaultSignerSection>>,
+        /// The limit on how often that connection is asked for signatures: the server's one
+        /// (`crate::tenancy::Tenancy::with_signature_limiter`), so the platform's and every
+        /// tenant's signer take their slots from the same place.
+        limiter: Arc<Limiter>,
     },
 }
 
@@ -346,6 +351,13 @@ impl KeySource {
                 pins: v.tenants.clone(),
                 platform: v.platform.clone(),
                 connection: config.issuer.vault.clone().map(Box::new),
+                limiter: Limiter::of(
+                    config
+                        .issuer
+                        .vault
+                        .as_ref()
+                        .and_then(|v| v.max_signatures_per_second),
+                ),
             }),
             _ => anyhow::bail!(
                 "[tenancy] needs exactly one of keys_directory and [tenancy.vault]: the platform \
@@ -378,6 +390,21 @@ impl KeySource {
         }
     }
 
+    /// The keys of `tenant` were not read in time, or not at all because earlier reads of them
+    /// have not ended (`why`): the error of a key file that cannot be read, or of a Vault key
+    /// that cannot be used, as in the default tenant's keys reload.
+    pub(crate) fn not_read(&self, tenant: &TenantId, why: &str) -> KeyLoadError {
+        let Some(path) = self.dir_of(tenant) else {
+            return KeyLoadError::Signer(format!("connecting to Vault for its key: {why}"));
+        };
+        let shown = self.scrub(&format!(
+            "reading the key files in {}: {why}",
+            path.display()
+        ));
+        let why = why.to_owned();
+        KeyLoadError::File(KeyFileError::Unreadable { path, why }, shown)
+    }
+
     /// The Vault key of `tenant`: its connection, name and pin.
     ///
     /// # Errors
@@ -390,6 +417,7 @@ impl KeySource {
             pins,
             platform,
             connection,
+            ..
         } = self
         else {
             return Err(KeyLoadError::Signer("the tenants' keys are files".into()));
@@ -447,17 +475,18 @@ impl KeySource {
         metrics: &Arc<Metrics>,
         generate: bool,
     ) -> Result<Issuer, KeyLoadError> {
-        match self.dir_of(tenant) {
-            Some(dir) => {
+        match self {
+            Self::Directory(keys) => {
+                let dir = keys.join(tenant.as_str());
                 if generate {
                     self.make_files(&dir, &config, "tenant")?;
                 }
                 self.read_files(&dir, config)?
                     .ok_or_else(|| self.no_signing_file(&dir))
             }
-            None => {
+            Self::Vault { limiter, .. } => {
                 let section = self.vault_section(tenant)?;
-                crate::state::external_issuer(config, &section, metrics)
+                crate::state::external_issuer(config, &section, tenant.as_str(), limiter, metrics)
                     .map_err(|e| KeyLoadError::Signer(format!("{e:#}")))
             }
         }
