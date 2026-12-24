@@ -829,13 +829,13 @@ fn a_key_dropped_twice_has_a_ceiling_and_stops_no_reload() {
     }
 }
 
-/// The table keeps one ceiling for a key and a signing key. So a key dropped twice under the same
-/// one, the first time with a ceiling of 0, has that 0 again after a restart, and its deliveries
-/// before the first drop still count.
+/// A key dropped twice under the same signer, the first time with a ceiling of 0, has the ceiling
+/// of the second drop, after a restart too, and its deliveries before the first drop still
+/// count. A third drop changes nothing: the ceiling above 0 that came first holds.
 #[test]
-fn a_key_dropped_twice_under_one_signer_has_its_first_ceiling_after_a_restart() {
+fn a_key_dropped_twice_under_one_signer_keeps_its_second_ceiling_after_a_restart() {
     let (first, twice) = (issuer(), issuer());
-    let test = "a_key_dropped_twice_under_one_signer_has_its_first_ceiling_after_a_restart";
+    let test = "a_key_dropped_twice_under_one_signer_keeps_its_second_ceiling_after_a_restart";
     let Some(mut bed) = Bed::new(test, &first) else {
         return;
     };
@@ -846,14 +846,26 @@ fn a_key_dropped_twice_under_one_signer_has_its_first_ceiling_after_a_restart() 
     bed.reload(&first, &[&first]);
     bed.reload(&twice, &[&twice, &first]);
     let last = bed.write("default", 2).0;
+    // Recorded after the first drop: the second row, which is later, does not make it count.
+    let since = bed.deliver("acme", 3);
+    assert_eq!(delivered(&bed.log, "acme"), Ok(Some(since)));
     let plan = bed.reload(&first, &[&first]);
     assert_eq!(plan.ceiling(&kid), Some(last));
     assert_eq!(bed.log.checkpoint_trust().ceiling(&kid), Some(last));
     let started = bed.started(&first, &[&first]);
-    assert_eq!(started.checkpoint_trust().ceiling(&kid), Some(0));
+    assert_eq!(started.checkpoint_trust().ceiling(&kid), Some(last));
     for log in [&bed.log, &started] {
         assert_eq!(delivered(log, "acme"), Ok(Some(acme)));
+        assert!(log.signing_kids().unwrap().contains(&kid));
     }
+    let rows = "SELECT count(*) FROM audit_key_ceilings";
+    assert_eq!(bed.db.value(rows), 2);
+    bed.reload(&twice, &[&twice, &first]);
+    bed.write("default", 2);
+    bed.reload(&first, &[&first]);
+    assert_eq!(bed.db.value(rows), 2);
+    let started = bed.started(&first, &[&first]);
+    assert_eq!(started.checkpoint_trust().ceiling(&kid), Some(last));
 }
 
 /// A dropped key that is kept for a delivery keeps the ceiling it is under once a prune took its
