@@ -7896,12 +7896,32 @@ fn unit_log(node: &Node) -> Arc<attenuo_audit::PostgresAudit> {
     Arc::clone(store.audit().unwrap())
 }
 
+/// A transaction of a session of its own that holds the row of a tenant's name. Dropped, it ends
+/// the transaction and waits until it has ended: only then is the row free, and a node whose lock
+/// timeout is short reads it at once.
+struct HeldName {
+    release: Option<std::sync::mpsc::Sender<()>>,
+    /// The session's thread, once the row is held.
+    session: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>>,
+}
+
+impl Drop for HeldName {
+    fn drop(&mut self) {
+        drop(self.release.take());
+        let session = self.session.lock().unwrap().take();
+        let ended = session.map(|s| tokio::task::block_in_place(|| s.join()));
+        if !std::thread::panicking() {
+            assert!(
+                !matches!(ended, Some(Err(_))),
+                "the session that held the name failed"
+            );
+        }
+    }
+}
+
 /// A session of its own that takes the row of `tenant`'s name when the function is run, and holds
-/// it until the sender is dropped.
-fn holder_of_the_name(
-    db: &Db,
-    tenant: &str,
-) -> (std::sync::mpsc::Sender<()>, impl FnOnce() + Send + 'static) {
+/// it until the [`HeldName`] is dropped.
+fn holder_of_the_name(db: &Db, tenant: &str) -> (HeldName, impl FnOnce() + Send + 'static) {
     let long = Duration::from_secs(120);
     let mut patient = db.config.clone();
     patient.idle_in_transaction_timeout = long;
@@ -7911,8 +7931,13 @@ fn holder_of_the_name(
     let sql = format!("SELECT state FROM tenant_names WHERE tenant = '{tenant}' FOR UPDATE");
     let (release, released) = std::sync::mpsc::channel::<()>();
     let (holds, held) = std::sync::mpsc::channel();
+    let session = Arc::new(std::sync::Mutex::new(None));
+    let name = HeldName {
+        release: Some(release),
+        session: Arc::clone(&session),
+    };
     let hold = move || {
-        std::thread::spawn(move || {
+        let thread = std::thread::spawn(move || {
             holder
                 .with_raw_tx(|tx| {
                     tx.value_text(&sql)?;
@@ -7922,25 +7947,22 @@ fn holder_of_the_name(
                 })
                 .unwrap();
         });
+        *session.lock().unwrap() = Some(thread);
         held.recv().unwrap();
     };
-    (release, hold)
+    (name, hold)
 }
 
 /// Another session holds the row of `tenant`'s name from the moment the next commit of
 /// `node` fails until the answer is dropped.
-fn hold_the_name_after_the_commit(
-    db: &Db,
-    node: &Node,
-    tenant: &str,
-) -> std::sync::mpsc::Sender<()> {
+fn hold_the_name_after_the_commit(db: &Db, node: &Node, tenant: &str) -> HeldName {
     let (release, hold) = holder_of_the_name(db, tenant);
     unit_log(node).before_next_lookup(hold);
     release
 }
 
 /// Another session holds the row of `tenant`'s name from now until the answer is dropped.
-fn hold_the_name(db: &Db, tenant: &str) -> std::sync::mpsc::Sender<()> {
+fn hold_the_name(db: &Db, tenant: &str) -> HeldName {
     let (release, hold) = holder_of_the_name(db, tenant);
     tokio::task::block_in_place(hold);
     release
