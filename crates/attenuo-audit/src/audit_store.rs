@@ -337,6 +337,22 @@ pub trait AuditLog: AuditSink {
     /// row, or its record in the chain, is read.
     fn open_entry(&self, entry: &AuditEntry) -> Result<DecisionRecord, AuditError>;
 
+    /// Whether an entry with `from <= seq <= through` is sealed ([`AuditEntry::is_sealed`]). It
+    /// picks the format of an export or archive of that range
+    /// ([`ExportHeader::with_sealed`](crate::ExportHeader::with_sealed)), so it goes by the
+    /// stored rows alone: the same range gives the same answer at any time, until it is
+    /// pruned. Ask it of a range above the newest anchor. A `through` past the head stands for
+    /// the head.
+    ///
+    /// No row is read while the store's `min_reader_version` is below the format of sealed
+    /// records, as in every store without customer-held keys. Else the rows are looked at from
+    /// the newest on, until a sealed one is found.
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    fn holds_sealed(&self, from: u64, through: u64) -> Result<bool, AuditError>;
+
     /// Up to `limit` entries with `from_seq <= seq <= to_seq` that match `filter`, in order.
     /// An empty filter is the same as [`AuditSink::range`] bounded by `to_seq`.
     ///

@@ -1547,3 +1547,65 @@ async fn a_prune_just_before_the_commit_is_a_concurrent_skip() {
     assert!(names(&archive).is_empty(), "{:?}", names(&archive));
     h.verify_ok();
 }
+
+/// The archive of a log whose records are stored sealed names the format of one, and is made
+/// again byte for byte: a run whose prune failed after its archive was written leaves a file
+/// that the next run checks against the log and uses. The next prune's archive goes on from it.
+#[tokio::test]
+async fn the_archive_of_a_sealed_log_is_used_by_the_run_after_a_failed_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, archive) = with_archive(&dir);
+    let db = cfg.audit.sqlite_path.clone();
+    drop(attenuo_audit::SqliteAudit::open(&db).unwrap());
+    let sql = rusqlite::Connection::open(&db).unwrap();
+    sql.execute_batch(common::sealed::RAISE_GATE).unwrap();
+    attenuo_audit::read_as_sealed_build_for_tests(&db);
+    let h = start(dir, cfg).await;
+    let _keys = common::sealed::seal(&h.state);
+    fill(&h.state, 25, old()).await;
+    let log = h.state.unscoped_audit();
+    assert!(log.entry_at(3).unwrap().unwrap().is_sealed());
+
+    log.fail_prune_at_step(3);
+    let name = archive_file_name(1, 20);
+    let run = auto_prune_once(&h.state).await;
+    assert_eq!(
+        (run.outcome, run.reason, run.archive.as_deref()),
+        (OUTCOME_FAILED, "error", Some(name.as_str())),
+        "{run:?}"
+    );
+    let file = std::fs::read_to_string(archive.join(&name)).unwrap();
+    let header = common::sealed::header(&file);
+    assert_eq!(header["format"], attenuo_audit::EXPORT_FORMAT_V4);
+
+    log.fail_prune_at_step(0);
+    let run = auto_prune_once(&h.state).await;
+    assert_eq!(
+        (run.outcome, run.through, run.archive.as_deref()),
+        (OUTCOME_PRUNED, Some(20), Some(name.as_str())),
+        "{run:?}"
+    );
+    assert_eq!(names(&archive), vec![name.clone()]);
+    assert_eq!(
+        std::fs::read_to_string(archive.join(&name)).unwrap(),
+        file,
+        "the file is as the first run wrote it"
+    );
+    let first = log.newest_anchor().unwrap().unwrap().anchor;
+    assert_eq!(
+        first.archive_sha256.as_deref(),
+        Some(sha256_hex(&archive.join(&name)).as_str())
+    );
+
+    settle(&h.state).await;
+    fill(&h.state, 20, old()).await;
+    let run = auto_prune_once(&h.state).await;
+    assert_eq!(run.outcome, OUTCOME_PRUNED, "{run:?}");
+    let next = run.archive.unwrap();
+    let next = std::fs::read_to_string(archive.join(next)).unwrap();
+    let files = [&file, &next].map(|f| attenuo_audit::parse_export(f).unwrap());
+    assert_eq!(files[1].header.as_ref().unwrap().anchor, Some(first));
+    let problems = attenuo_audit::link_exports(&[&files[0], &files[1]]);
+    assert!(problems.is_empty(), "{problems:?}");
+    h.verify_ok();
+}

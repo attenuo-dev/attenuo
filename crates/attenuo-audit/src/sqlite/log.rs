@@ -2570,6 +2570,17 @@ impl AuditLog for SqliteAudit {
         self.inner.sealing.open(&ChainRef::default_chain(), entry)
     }
 
+    fn holds_sealed(&self, from: u64, through: u64) -> Result<bool, AuditError> {
+        chain_engine::holds_sealed(through, |through| {
+            let conn = self.read_conn()?;
+            let mut tx = SqliteTx {
+                conn: &conn,
+                log: None,
+            };
+            chain_engine::look_for_sealed(&mut tx, from, through)
+        })
+    }
+
     fn range_filtered(
         &self,
         from_seq: u64,

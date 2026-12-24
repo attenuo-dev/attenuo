@@ -623,11 +623,13 @@ pub const AUDIT_OUTCOME_UNKNOWN_DETAIL: &str = "the audit store could not say wh
      applied and nothing it charged was given back (see the server log)";
 
 /// `code` of an answer refused because the external signer that holds the issuer key
-/// (`[issuer.vault]`, ADR-0035) gave no usable signature: nothing was signed or written.
+/// (`[issuer.vault]`, `[issuer.gcp_kms]`) gave no usable signature: nothing was signed or
+/// written.
 pub const SIGNER_UNAVAILABLE: &str = "signer_unavailable";
 
 /// `code` of an answer refused because what was to be signed is longer than the external
-/// signer that holds the issuer key signs. It is refused before the signer is asked.
+/// signer that holds the issuer key signs. It is refused before the signer is asked when the
+/// limit is known, and by the signer otherwise.
 pub const SIGNER_MESSAGE_TOO_LARGE: &str = "signer_message_too_large";
 
 /// The code of a tenant at its quota of live leases or pending approvals (`429`, ADR-0039
@@ -655,7 +657,7 @@ fn token_too_large_to_sign() -> ApiError {
 }
 
 /// `503 temporarily_unavailable`, `code` [`SIGNER_UNAVAILABLE`], with `Retry-After: 1`: the
-/// external signer gave no usable signature. The cause (its category and Vault's words, never
+/// external signer gave no usable signature. The cause (its category and the signer's words, never
 /// a credential) is logged; the body says only that signing failed and to retry. An audit
 /// message too long for the signer is a server fault that no retry mends: `500
 /// server_error`, `code` [`SIGNER_MESSAGE_TOO_LARGE`].

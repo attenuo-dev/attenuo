@@ -652,6 +652,15 @@ pub fn a_tenants_reads_never_yield_another_chains_row(f: &dyn Factory) {
             "{name}"
         );
     }
+    // Nothing is sealed in either, and an entry opens as the record it is.
+    for t in [&a, &b] {
+        assert!(!log.chain_holds_sealed(t, 1, u64::MAX).unwrap(), "{name}");
+    }
+    assert_eq!(
+        log.chain_open_entry(&a, &own[2]).unwrap(),
+        own[2].record,
+        "{name}"
+    );
     for r in &later {
         let id = r.id.to_string();
         assert_eq!(
@@ -733,6 +742,7 @@ pub fn a_tenants_reads_never_yield_another_chains_row(f: &dyn Factory) {
         log.chain_first_entry_after(&d, 0, RecordKind::Decision, &tool, &Decision::Deny)
             .err(),
         log.chain_issuance_records(&d, "l1", &[&l1]).err(),
+        log.chain_holds_sealed(&d, 1, 100).err(),
         log.chain_open_entry(&d, &own[0]).err(),
     ];
     for err in refused {
