@@ -193,7 +193,7 @@ The OAuth `error` follows §7. The `error_description` is attenuo's stable code,
 | 400 `invalid_grant` | `malformed_token` | Not a three-part JWT |
 | 400 `invalid_grant` | `untrusted_issuer` | No entry matches `iss` (with no entry at all, the request takes the ID-JAG path and gets `typ_mismatch`, see section 4) |
 | 400 `invalid_grant` | `tenant_mismatch` | The entry's tenant claim has another value |
-| 400 `invalid_grant` | `missing_claim` | `iss`, `sub`, `aud`, `exp`, `iat`, `jti` or the tenant claim is missing or not the right type |
+| 400 `invalid_grant` | `missing_claim` | `iss`, `sub`, `aud`, `exp`, `iat`, `jti` or the tenant claim is missing or not the right type, or `nbf` is present and not a number |
 | 400 `invalid_grant` | `typ_mismatch` | `typ` is not `oauth-wag+jwt` on the WAG path |
 | 400 `invalid_grant` | `unsupported_alg`, `missing_kid`, `unknown_kid`, `bad_signature` | As for `[[idps]]` |
 | 400 `invalid_grant` | `audience_mismatch` | `aud` is not attenuo's issuer as a single string (an array, even of one value, is refused) |

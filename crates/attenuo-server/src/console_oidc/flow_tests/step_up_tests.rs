@@ -285,6 +285,49 @@ async fn the_step_up_reads_auth_time_never_iat() {
     );
 }
 
+/// An `auth_time` that is present and not a number gives no session, and raises none: the sign-in
+/// and the step-up are refused, audited, and the token's `iat` is not read in its place.
+#[tokio::test]
+async fn an_auth_time_that_is_not_a_number_is_refused() {
+    let h = H::start().await;
+    let session = h.sign_in().await;
+    let before = h.auth_time(&session).await;
+    let bad = crate::idp::not_numeric_dates();
+    for v in &bad {
+        let auth_time = v.clone();
+        h.idp.claims(move |c| {
+            c.insert("auth_time".into(), auth_time.clone());
+        });
+        let (st, code, text) = h.sign_in_refused().await;
+        assert_eq!(
+            (st, code.as_str()),
+            (StatusCode::BAD_REQUEST, "console_login_id_token_invalid"),
+            "{v}"
+        );
+        assert!(text.contains("auth_time_invalid"), "{v}: {text}");
+        assert_eq!(h.live().await, 1, "{v}");
+        let (st, code) = refused_step_up(&h, &session).await;
+        assert_eq!(
+            (st, code.as_str()),
+            (StatusCode::BAD_REQUEST, "console_step_up_auth_time_missing"),
+            "{v}"
+        );
+        assert_eq!(h.auth_time(&session).await, before, "{v}");
+    }
+    for (tool, reason) in [
+        ("admin.console.login", "console_login_id_token_invalid"),
+        ("admin.console.step_up", "console_step_up_auth_time_missing"),
+    ] {
+        let denied: Vec<_> = h
+            .records_of(tool)
+            .into_iter()
+            .filter(|r| r.decision == attenuo_core::Decision::Deny)
+            .collect();
+        assert_eq!(denied.len(), bad.len(), "{tool}");
+        assert!(denied.iter().all(|r| r.reason == reason), "{tool}");
+    }
+}
+
 /// A provider that sends no `auth_time` cannot do step-up: the step-up routes are refused to
 /// its sessions (fail closed), the step-up itself is refused, and an admin bearer still works.
 #[tokio::test]
