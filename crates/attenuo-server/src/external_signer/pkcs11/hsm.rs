@@ -1489,6 +1489,35 @@ mod tests {
         });
     }
 
+    /// A session can sign the test's message well and others wrong. It is kept after the first
+    /// wrong signature, and replaced after a second. How long a message with a wrong signature
+    /// was says nothing of how long one may be.
+    #[test]
+    fn a_session_that_signs_only_its_test_well_is_replaced() {
+        let mut setup = Setup::new();
+        setup.section.max_sessions = 1;
+        let hsm = setup.open_for(Duration::from_secs(5));
+        let ask = |len: usize, how| {
+            setup.hsm.state().signs.extend(how);
+            let (message, by) = (vec![0; len], Instant::now() + Duration::from_secs(5));
+            let class = SignatureClass::Audit;
+            let signature = block_on(hsm.sign_once(class, &String::new(), &message, by))?;
+            until("it is quiet", || hsm.pool.is_quiet());
+            let verifies = verifies(&setup.hsm, &message, &signature);
+            Ok::<_, SignerError>((verifies, setup.hsm.state().opened))
+        };
+        assert_eq!(ask(10, None).unwrap(), (true, 1));
+        assert_eq!(ask(20, Some(Sign::Garbage)).unwrap(), (false, 1));
+        assert_eq!(setup.hsm.state().tests, 1);
+        assert_eq!(ask(10, None).unwrap(), (true, 1));
+        let refused = Some(Sign::Fails(RvError::DataInvalid));
+        let e = ask(15, refused).unwrap_err();
+        assert_eq!(e.kind, SignerErrorKind::MessageTooLarge, "{e}");
+        assert_eq!(ask(10, Some(Sign::Garbage)).unwrap(), (false, 2));
+        assert_eq!(ask(10, None).unwrap(), (true, 2));
+        assert_eq!(setup.logins(), 1);
+    }
+
     /// The key was replaced in the token under the same name, so every session signs with
     /// another one, the new ones too. Nothing it signs gets out, the state shows as for any
     /// wrong signature, and it costs few sessions and no login. When the key is back, the
@@ -1552,10 +1581,13 @@ mod tests {
     #[test]
     fn a_lost_login_is_found_for_every_signer() {
         std::thread::scope(|all| {
-            for (hides_key, rv) in [
-                (true, RvError::UserNotLoggedIn),
-                (false, RvError::UserNotLoggedIn),
-                (false, RvError::DeviceError),
+            for (hides_key, rv, none_left) in [
+                (true, RvError::UserNotLoggedIn, false),
+                (false, RvError::UserNotLoggedIn, false),
+                (false, RvError::DeviceError, false),
+                // It has no session of its own to close.
+                (true, RvError::UserNotLoggedIn, true),
+                (false, RvError::UserNotLoggedIn, true),
             ] {
                 all.spawn(move || {
                     let setup = Setup::new();
@@ -1563,6 +1595,9 @@ mod tests {
                     until("both are quiet", || {
                         used.pool.is_quiet() && idle.pool.is_quiet()
                     });
+                    if none_left {
+                        drop(used.pool.without_sessions());
+                    }
                     setup.hsm.state().no_login_answer = Some(rv);
                     setup.hsm.lose_the_login_unnoticed(hides_key);
                     let within = |hsm| {
@@ -1572,7 +1607,7 @@ mod tests {
                     };
                     until("the used one signs", || within(&used));
                     until("the idle one signs", || within(&idle));
-                    assert_eq!(setup.logins(), 2, "{hides_key} {rv:?}");
+                    assert_eq!(setup.logins(), 2, "{hides_key} {rv:?} {none_left}");
                 });
             }
         });

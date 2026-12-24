@@ -586,7 +586,9 @@ mod tests {
             let old = t.right();
             t.hsm.state().pin = "new".into();
             refuses();
-            t.login(&old).unwrap_err();
+            let e = t.login(&old).unwrap_err();
+            assert!(e.contains("the HSM refused"), "{e}");
+            t.time.advance(UNCLEAR_PAUSE * 2);
             t.login(&old).unwrap_err();
             assert_eq!(t.tried(), 4, "{name}");
             t.login("new").unwrap();
@@ -837,20 +839,6 @@ mod tests {
         let e = t.login(&right).unwrap_err();
         assert!(e.contains("not tried again until the file"), "{e}");
         assert_eq!(t.tried(), 4);
-    }
-
-    /// A PIN that expired was looked at: it is a refusal, also of a PIN that worked.
-    #[test]
-    fn an_expired_pin_is_a_refused_one() {
-        let t = Hsm::new();
-        t.login(&t.right()).unwrap();
-        t.hsm.lose_sessions();
-        t.hsm.state().login_answers.push_back(RvError::PinExpired);
-        let e = t.login(&t.right()).unwrap_err();
-        assert!(e.contains("CKR_PIN_EXPIRED: the HSM refused"), "{e}");
-        t.time.advance(UNCLEAR_PAUSE * 2);
-        t.login(&t.right()).unwrap_err();
-        assert_eq!(t.tried(), 2);
     }
 
     /// A login that panics may have reached the token: it counts as an unclear answer, and the
