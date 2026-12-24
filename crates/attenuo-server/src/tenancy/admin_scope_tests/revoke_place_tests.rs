@@ -101,18 +101,23 @@ impl Server {
         )
     }
 
-    /// The requests refused for a limit: all, and alpha's.
+    /// [`shed_counts`] of its state.
     fn sheds(&self) -> [u64; 2] {
-        let text = self.state.metrics.render();
-        [
-            "attenuo_requests_shed_total ",
-            "attenuo_tenant_requests_shed_total{tenant=\"alpha\"} ",
-        ]
-        .map(|line| {
-            let of = text.lines().find_map(|l| l.strip_prefix(line)).unwrap();
-            of.trim().parse().unwrap()
-        })
+        shed_counts(&self.state)
     }
+}
+
+/// The requests refused for a limit: all, and alpha's.
+fn shed_counts(state: &AppState) -> [u64; 2] {
+    let text = state.metrics.render();
+    [
+        "attenuo_requests_shed_total ",
+        "attenuo_tenant_requests_shed_total{tenant=\"alpha\"} ",
+    ]
+    .map(|line| {
+        let of = text.lines().find_map(|l| l.strip_prefix(line)).unwrap();
+        of.trim().parse().unwrap()
+    })
 }
 
 /// `POST path` as `token`, with `body` as JSON.
@@ -604,13 +609,16 @@ async fn the_revokes_that_wait_for_a_tenants_state_are_few() {
         ));
         waiting(n + 1).await;
     }
+    let sheds = || shed_counts(&state);
+    let [all, of_alpha] = sheds();
     // More than the total, all on the main listener, which alone counts in it.
-    for n in 0..20 {
-        let one = send_one(3 * n, None);
+    for n in 0..20_u64 {
+        let one = send_one(3 * n as usize, None);
         let answer = tokio::time::timeout(std::time::Duration::from_secs(20), one).await;
         let (status, body) = answer.expect("more wait than may").unwrap();
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
         assert_eq!(body["code"], "overloaded", "{body}");
+        assert_eq!(sheds(), [all + n + 1, of_alpha + n + 1]);
     }
     for app in &listeners {
         for route in REVOKES {

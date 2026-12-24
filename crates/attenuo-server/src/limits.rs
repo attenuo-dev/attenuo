@@ -42,7 +42,8 @@
 //! its arrival, as every request of a tenant there. A request to these routes that must wait for
 //! its tenant's state to be built (its caller is not known yet) takes one of
 //! [`REVOKES_WAITING`] places of the tenant for that wait alone, so the revokes of one tenant
-//! cannot fill the tenants' total then; one more is answered the same `503`.
+//! cannot fill the tenants' total then (unless it is no larger than that count); one more is
+//! answered the same `503`.
 //!
 //! **Deadlines** ([`deadlines`]). Every request body must arrive within
 //! `request_body_timeout_seconds` of its headers. Every route except the proxy
