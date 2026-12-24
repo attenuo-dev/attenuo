@@ -1016,10 +1016,10 @@ async fn only_keys_vault_may_give_later_are_worth_another_try() {
         ("307", said(307), Reply::Never, true),
         ("403", said(403), Reply::Never, false),
         ("404", said(404), Reply::Never, false),
-        // These three may pass, but read as an answer that is not what was asked for.
-        ("412", said(412), Reply::Never, false),
-        ("472", said(472), Reply::Never, false),
-        ("473", said(473), Reply::Never, false),
+        // A node that cannot serve the request yet; another one may.
+        ("412", said(412), Reply::Never, true),
+        ("472", said(472), Reply::Never, true),
+        ("473", said(473), Reply::Never, true),
         ("another type", other_type, Reply::Never, false),
         ("not JSON", not_json, Reply::Never, false),
         ("a signature: 503", key(), said(503), true),
