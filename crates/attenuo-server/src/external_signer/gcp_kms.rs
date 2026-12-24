@@ -833,4 +833,5 @@ fn signature(body: &[u8], asked: &str) -> Result<Vec<u8>, SignerError> {
 }
 
 #[cfg(test)]
+#[path = "gcp_kms_tests.rs"]
 mod tests;
