@@ -424,6 +424,8 @@ impl Leadership {
         backoff: Arc<std::sync::Mutex<Backoff>>,
         reload_timeout: Duration,
     ) -> Self {
+        #[cfg(test)]
+        hang_watchdog::hang_watchdog();
         Self {
             kind,
             role,
@@ -523,8 +525,6 @@ impl Leadership {
     /// the stream re-check, the probes); a store keeps its own fence.
     #[doc(hidden)]
     pub fn manual(serving: Option<u64>) -> Self {
-        #[cfg(test)]
-        tests::hang_watchdog();
         let l = Self::of(
             Kind::Manual(AtomicU64::new(u64::MAX)),
             Arc::new(watch::Sender::new(RoleState {
@@ -2528,6 +2528,11 @@ impl Leadership {
 }
 
 #[cfg(test)]
+#[allow(unreachable_pub)]
+#[path = "../../attenuo-audit/tests/common/hang_watchdog.rs"]
+mod hang_watchdog;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2675,27 +2680,6 @@ mod tests {
     }
 
     /// A hook for tests: counts its runs, and answers what `answer` says when they run.
-    /// No run of this test binary hangs forever: the first test that starts a node (or a
-    /// schema) starts a thread that aborts the process past 15 minutes, a deadlock in the
-    /// code under test included (a lock that never comes back cannot be timed out from inside
-    /// the test). A run on a loaded machine takes about a minute.
-    pub(super) fn hang_watchdog() {
-        static STARTED: std::sync::Once = std::sync::Once::new();
-        STARTED.call_once(|| {
-            let _ = std::thread::Builder::new()
-                .name("hang-watchdog".into())
-                .spawn(|| {
-                    let (_never, wait) = std::sync::mpsc::channel::<()>();
-                    let _ = wait.recv_timeout(std::time::Duration::from_secs(15 * 60));
-                    eprintln!(
-                        "{}: still running after 15 minutes: aborting",
-                        module_path!()
-                    );
-                    std::process::abort();
-                });
-        });
-    }
-
     fn counting_hook(
         l: &Leadership,
         answer: impl Fn(
