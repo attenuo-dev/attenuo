@@ -3476,8 +3476,9 @@ impl<'a> Reload<'a> {
             }
         }
         if let Some((_, listed)) = ceilings {
+            let counters = state.leadership.counters();
             for (kid, ceiling, w) in written {
-                note_ceiling(state, listed, kid, ceiling, w);
+                note_ceiling(&counters, listed, kid, ceiling, w);
             }
         }
         Ok((Some(write), Some(id)))
@@ -3854,26 +3855,24 @@ fn ceiling_refused(kid: &str, e: &attenuo_audit::AuditError) -> ApiError {
 }
 
 /// What the store found when it stored the ceiling `ceiling` of the dropped key `kid`: a row
-/// there already for that key and signer is kept; when it is not the one wanted (a lower
-/// ceiling stored before) that is logged and counted, and the lower row wins for readers,
-/// which fails closed. A row there that the signer did not make (a planted one) never gets
-/// here: the store refuses it, naming the key and the signer, and the keys reload with it.
+/// there already for that key and signer is kept. When it is lower than the one wanted (the
+/// ceiling of an earlier drop), that is logged and counted: a node that starts or takes over
+/// goes by the rows, so it trusts the key for less than this one. A higher one takes nothing
+/// away. A row there that the signer did not make (a planted one) never gets here: the store
+/// refuses it, naming the key and the signer, and the keys reload with it.
 #[cfg(feature = "postgres")]
 fn note_ceiling(
-    state: &AppState,
+    counters: &crate::cluster::ClusterCounters,
     listed: &attenuo_audit::CheckpointKeys,
     kid: &str,
     ceiling: u64,
     written: attenuo_audit::CeilingWrite,
 ) {
+    let conflicts = &counters.key_ceiling_conflicts;
     match written {
         attenuo_audit::CeilingWrite::Inserted(at) if at == ceiling => {}
         attenuo_audit::CeilingWrite::Inserted(at) => {
-            state
-                .leadership
-                .counters()
-                .key_ceiling_conflicts
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            conflicts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             tracing::warn!(
                 kid,
                 wanted = ceiling,
@@ -3884,20 +3883,17 @@ fn note_ceiling(
         }
         attenuo_audit::CeilingWrite::Present(row) => {
             let verifies = row.verify(listed).is_ok();
-            if !verifies || row.ceiling != ceiling {
-                state
-                    .leadership
-                    .counters()
-                    .key_ceiling_conflicts
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if !verifies || row.ceiling < ceiling {
+                conflicts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 tracing::warn!(
                     kid,
                     wanted = ceiling,
                     stored = row.ceiling,
                     verifies,
-                    "a key ceiling row of this key and signer was there already, and is \
-                     not the one this leader would store: readers take the lowest \
-                     ceiling that verifies, and none from a row that does not"
+                    "a key ceiling row of this key and signer was there already, lower than the \
+                     one this leader would store: after a restart or a takeover a node trusts \
+                     the key up to the stored one, or, when that is 0, up to the lowest other \
+                     ceiling of the key that verifies"
                 );
             }
         }
@@ -5324,6 +5320,50 @@ mod tests {
             kids_digest(&b.clone(), vec![a, b]),
             "the signing kid counts"
         );
+    }
+
+    /// A ceiling row found in place of the one to store is a conflict when it leaves the key
+    /// less: a lower one, one that does not verify, or a new one capped at the audit head. The
+    /// same one or a higher one is none (a prune took the newest rows of the key since).
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn a_ceiling_found_in_place_is_a_conflict_when_it_leaves_the_key_less() {
+        use attenuo_audit::{CeilingWrite, KeyCeiling, KEY_CEILING_CONTEXT};
+        let (dropped, signer) = (test_issuer().detached_signer(), test_issuer());
+        let listed = crate::issuer_keys::IssuerKeys::new(signer).unwrap();
+        let other = crate::issuer_keys::IssuerKeys::new(test_issuer()).unwrap();
+        let signer = listed.issuer.detached_signer();
+        let kid = dropped.kid();
+        let row = |ceiling| {
+            let public_key = dropped.public_key();
+            let payload = KeyCeiling::signing_payload(&kid, &public_key, ceiling);
+            CeilingWrite::Present(KeyCeiling {
+                chain: None,
+                kid: kid.clone(),
+                signer_kid: signer.kid(),
+                public_key,
+                ceiling,
+                signature: signer.sign(KEY_CEILING_CONTEXT, &payload).unwrap(),
+                recorded_at: None,
+            })
+        };
+        let conflicts = |listed: &crate::issuer_keys::IssuerKeys, written| {
+            let n = crate::cluster::ClusterCounters::default();
+            note_ceiling(&n, &listed.checkpoint_keys, &kid, 9, written);
+            n.key_ceiling_conflicts.into_inner()
+        };
+        for (written, count) in [
+            (row(0), 1),
+            (row(8), 1),
+            (row(9), 0),
+            (row(12), 0),
+            (CeilingWrite::Inserted(9), 0),
+            (CeilingWrite::Inserted(8), 1),
+        ] {
+            let what = format!("{written:?}");
+            assert_eq!(conflicts(&listed, written), count, "{what}");
+        }
+        assert_eq!(conflicts(&other, row(12)), 1, "a row that does not verify");
     }
 
     fn test_issuer() -> attenuo_token::Issuer {
