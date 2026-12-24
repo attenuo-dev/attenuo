@@ -267,21 +267,23 @@ fn silent_google(token: &'static str, seconds: u32) -> String {
     std::thread::spawn(move || {
         let mut open = Vec::new();
         for stream in listener.incoming() {
-            let mut stream = stream.unwrap();
+            // A stray connection to the port must not end the server.
+            let Ok(mut stream) = stream else { continue };
             let mut head = [0; 4096];
-            let n = stream.read(&mut head).unwrap();
+            let Ok(n) = stream.read(&mut head) else {
+                continue;
+            };
             if head[..n].starts_with(b"GET /computeMetadata/") {
                 let body = json!({
                     "access_token": token, "expires_in": seconds, "token_type": "Bearer",
                 });
                 let body = body.to_string();
-                write!(
+                let _ = write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nMetadata-Flavor: Google\r\nContent-Length: {}\r\n\
                      Connection: close\r\n\r\n{body}",
                     body.len()
-                )
-                .unwrap();
+                );
             } else {
                 open.push(stream);
             }
