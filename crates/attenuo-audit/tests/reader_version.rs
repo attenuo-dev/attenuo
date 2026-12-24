@@ -152,7 +152,9 @@ fn the_shipped_reader_version_is_one_until_the_config_is_accepted() {
 /// writes to the platform chain (`tenant_import.rs`), the platform's writers (the choice point and its guard in
 /// `routes/mod.rs`, the handle in `state.rs`, the promotion in `cluster_status.rs`, the access
 /// in `tenancy/access.rs`) and the tenants' shares the platform chain takes no part of
-/// (`chain_share.rs`, `postgres/mod.rs`); the names tenants were served under, where the
+/// (`chain_share.rs`, `postgres/mod.rs`); the list of the tenants' chains, which leaves the
+/// platform chain out for the readers that ask for it by itself (`postgres/tenant_chain.rs`);
+/// the names tenants were served under, where the
 /// platform has no name row (`names.rs`); the delegated token keys, of which the platform has
 /// none, since it signs no tokens (`delegated_keys.rs`); a name is retired only in a change unit of the
 /// platform chain (`postgres/recorded.rs`), and the server's name guard and retire read and
@@ -175,6 +177,7 @@ fn the_platform_tenant_is_named_only_where_it_is_defined() {
         "attenuo-audit/src/names.rs",
         "attenuo-audit/src/postgres/mod.rs",
         "attenuo-audit/src/postgres/recorded.rs",
+        "attenuo-audit/src/postgres/tenant_chain.rs",
         "attenuo-server/src/cluster_status.rs",
         "attenuo-audit/src/sqlite/import_source.rs",
         "attenuo-audit/src/tenant_import.rs",
@@ -200,6 +203,30 @@ fn the_platform_tenant_is_named_only_where_it_is_defined() {
         .into_iter()
         .chain(test)
         .filter(defined)
+        .collect();
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+/// `stored_chain_tenant` answers the platform tenant for the name `platform`, so it reads only
+/// names a store kept or signed: the places below, and no place that reads a request.
+#[test]
+fn a_stored_chain_name_is_read_only_where_a_store_kept_it() {
+    const ALLOWED: &[&str] = &[
+        "attenuo-audit/src/chains.rs",
+        "attenuo-audit/src/lib.rs",
+        "attenuo-audit/src/postgres/deliveries.rs",
+        "attenuo-audit/src/postgres/signer.rs",
+        "attenuo-audit/src/postgres/tenant_chain.rs",
+        "attenuo-audit/src/sqlite/backup.rs",
+        "attenuo-audit/src/sqlite/compact.rs",
+        "attenuo-audit/src/sqlite/single_writer.rs",
+        "attenuo-audit/src/sqlite/tenant_chain.rs",
+        // The items the sink delivered, which name the chain of the checkpoint they carry.
+        "attenuo-server/src/state.rs",
+    ];
+    let found: Vec<(String, usize)> = named_in_code("stored_chain_tenant")
+        .into_iter()
+        .filter(|(f, _)| !ALLOWED.contains(&f.as_str()))
         .collect();
     assert!(found.is_empty(), "{found:#?}");
 }

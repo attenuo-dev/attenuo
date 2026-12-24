@@ -2893,7 +2893,7 @@ fn mark_anchor_shipped(
     match a.tenant.as_deref() {
         None => audit.mark_anchor_shipped(a.through_seq, at),
         Some(t) => {
-            let tenant = attenuo_core::TenantId::parse(t).map_err(|e| {
+            let tenant = attenuo_audit::stored_chain_tenant(t).map_err(|e| {
                 attenuo_audit::AuditError::ChainNotServed(format!("the anchor's tenant: {e}"))
             })?;
             audit
@@ -2939,12 +2939,13 @@ fn record_deliveries(
                 a.anchor.through_hash.as_str(),
             ),
         };
-        // A tenant's item is recorded on its own chain (plan PR 5, part 5c).
-        let chain = match item.tenant().map(attenuo_core::TenantId::parse) {
+        // A tenant's item is recorded on its own chain (plan PR 5, part 5c), and so is the
+        // platform chain's.
+        let chain = match item.tenant().map(attenuo_audit::stored_chain_tenant) {
             None => attenuo_audit::ChainRef::default_chain(),
             Some(Ok(t)) => attenuo_audit::ChainRef::of(&t),
             Some(Err(e)) => {
-                tracing::warn!(error = %e, seq, "a delivered item names no tenant this version accepts");
+                tracing::warn!(error = %e, seq, "a delivered item names no chain this version keeps");
                 return;
             }
         };

@@ -132,10 +132,15 @@ impl Delivery {
         )
     }
 
-    /// The chain this row is of. A `chain` that is no tenant name stands for no chain a
-    /// reader asks for (it is read only where its column matches).
+    /// The chain this row is of: a tenant's, the platform chain, or the default chain. A
+    /// `chain` no chain is kept under stands for no chain a reader asks for (it is read only
+    /// where its column matches).
     fn chain_ref(&self) -> ChainRef {
-        match self.chain.as_deref().map(TenantId::parse) {
+        match self
+            .chain
+            .as_deref()
+            .map(crate::chains::stored_chain_tenant)
+        {
             Some(Ok(t)) => ChainRef::of(&t),
             _ => ChainRef::default_chain(),
         }
