@@ -937,8 +937,8 @@ fn tenancy_on_needs_the_store_rules_on_too() {
         format!("{e:#}").contains("tenancy rules run with tenancy off"),
         "{e:#}"
     );
-    // The tests' older seam: no store rules at all.
-    assert!(crate::state::same_tenancy_predicate(None).is_ok());
+    // Nor over a store whose rules did not run.
+    assert!(crate::state::same_tenancy_predicate(None).is_err());
 }
 
 /// A tenant `gamma` brought into the store of `f` as `attenuo tenant import` leaves it, with
