@@ -304,10 +304,10 @@ impl<B: Backend> Link<B> {
     /// ([`SignerErrorKind::Throttled`]) is not asked again; when that came from the backend's own
     /// queue ([`Backend::OWN_QUEUE`]) after an attempt that failed, the failure is the answer.
     /// Every attempt but the first is made only when `again` allows it (the limiter's slot; the
-    /// first one's is the caller's business), and the last error stands when it does not. Everything ends by `deadline`: an
-    /// attempt that would start after it is not made, and the wait for one is cut at it. That
-    /// `deadline` is at most `max_wait` from now is the caller's business; the budget of an
-    /// audit transaction can end it sooner.
+    /// first one's is the caller's business), and the last error stands when it does not.
+    /// Everything ends by `deadline`: an attempt that would start after it is not made, and the
+    /// wait for one is cut at it. That `deadline` is at most `max_wait` from now is the caller's
+    /// business; the budget of an audit transaction can end it sooner.
     fn call_by<T: Send + 'static, F>(
         self: &Arc<Self>,
         attempt: impl Fn(Arc<Self>, Instant) -> F,
