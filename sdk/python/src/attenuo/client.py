@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable, Iterator
 from types import TracebackType
 from typing import Any
 
@@ -20,6 +20,7 @@ import httpx
 from . import _retry, _tls
 from . import _wire as w
 from ._http import AsyncHttpClient, HttpClient
+from ._jws import ALGORITHMS
 from ._retry import DEFAULT_MAX_RETRY_DELAY, RetryPolicy
 from ._sse import DEFAULT_MAX_EVENT_BYTES, CallStream, Deadline, StreamEvent, check_deadline
 from ._tls import PathArg
@@ -661,13 +662,15 @@ class Client:
         audience: str | None = None,
         resource: str | None = None,
         ignore_resources: bool = False,
+        algorithms: Collection[str] = ALGORITHMS,
     ) -> Token:
-        """Decode a delegation token; with ``verify=True`` also check its Ed25519 signature.
+        """Decode a delegation token; with ``verify=True`` also check its signature.
 
         Without ``verify`` nothing is checked and ``Token.verified`` is false. With it, the
         server's JWKS is fetched and :class:`~attenuo.VerificationError` is raised on failure.
-        ``resource`` and ``ignore_resources`` are as for :func:`~attenuo.verify_token`: a token
-        bound to resources is refused unless ``resource`` is one of them.
+        ``resource``, ``ignore_resources`` and ``algorithms`` are as for
+        :func:`~attenuo.verify_token`: a token bound to resources is refused unless ``resource``
+        is one of them.
         """
         raw = jwt.jwt if isinstance(jwt, Token) else jwt
         if not verify:
@@ -679,6 +682,7 @@ class Client:
             audience=audience,
             resource=resource,
             ignore_resources=ignore_resources,
+            algorithms=algorithms,
         )
 
 
@@ -1137,6 +1141,7 @@ class AsyncClient:
         audience: str | None = None,
         resource: str | None = None,
         ignore_resources: bool = False,
+        algorithms: Collection[str] = ALGORITHMS,
     ) -> Token:
         raw = jwt.jwt if isinstance(jwt, Token) else jwt
         if not verify:
@@ -1148,6 +1153,7 @@ class AsyncClient:
             audience=audience,
             resource=resource,
             ignore_resources=ignore_resources,
+            algorithms=algorithms,
         )
 
 

@@ -28,7 +28,7 @@ Nothing in this ADR is built. Names marked *(proposed)* do not exist today.
 
 ## Where attenuo uses cryptography
 
-Read from the code of `main` on 2026-12-24.
+Read from the code of `main` on 2026-12-24. Verifiers there also accept ES256 tokens (ADR-0047), though no server signs with it yet.
 
 ### What a quantum computer would break
 
@@ -130,7 +130,7 @@ The table of ADR-0047 section 1 grows. Every rule there holds for each row: the 
 | Key | `alg` | JWK | State |
 | --- | --- | --- | --- |
 | Ed25519 | `EdDSA` | `OKP`, `Ed25519` | The default, as today |
-| P-256 | `ES256` | `EC`, `P-256` | ADR-0047, opt-in |
+| P-256 | `ES256` | `EC`, `P-256` | ADR-0047 (accepted), opt-in. The verifiers are built, signing is not |
 | P-384 | `ES384` | `EC`, `P-384` | This ADR, opt-in, in a key service |
 | ML-DSA | `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87` | `AKP`, with `alg` and `pub` | This ADR, opt-in, in a file or a key service |
 
@@ -138,7 +138,7 @@ The table of ADR-0047 section 1 grows. Every rule there holds for each row: the 
 - `kid` is made as for the others, over the SubjectPublicKeyInfo of [RFC 9881](https://www.rfc-editor.org/rfc/rfc9881).
 - ML-DSA is used in its pure form with an empty context, as RFC 9964 says. The pre-hashed variant is not accepted. For AWS and Google attenuo computes the external mu, which gives the same kind of signature.
 - A private ML-DSA key in a file is its 32-byte seed in PKCS#8.
-- ES384 gets the rules ADR-0047 has for ES256: a fixed-length signature, low `S`, a strict reader for DER. This changes the answer to question 3 there ("no ES384 for now"): Google and the [NSA's advice](https://pqc-security.org/articles/nsa-december-2026-post-quantum-advisory-elliptic-curves) name P-384 as the curve to use until post-quantum signatures are possible, and Azure's HSMs have nothing stronger.
+- ES384 gets the rules ADR-0047 has for ES256: a fixed-length signature, low `S`, a strict reader for DER. The owner's answer there was no ES384 until a customer's rules ask for it. This ADR proposes to add it now. Google and the [NSA's advice](https://pqc-security.org/articles/nsa-december-2026-post-quantum-advisory-elliptic-curves) name P-384 as the curve to use until post-quantum signatures are possible, and Azure's HSMs have nothing stronger.
 - RSA is not added for attenuo's own tokens. ES384 serves the same rules with a signature a quarter the size.
 
 **The guide recommends** Ed25519 for most deployments today, ML-DSA-44 for tokens that must be post-quantum (the smallest), and ML-DSA-87 for the audit chain, where size does not matter and the signature has to last. It says that ES256 and ES384 are for rules that ask for a NIST curve, and that neither is post-quantum.
@@ -220,7 +220,7 @@ Each is its own pull request or a few, with an independent security review where
 | --- | --- | --- | --- |
 | Q1 (S) | TLS with `aws-lc-rs`, hybrid key exchange preferred, the metric, `key_exchange` | Nothing | Everyone, without a setting |
 | Q2 | The rest of `ring`'s uses move to `aws-lc-rs`, so that there is one library | Q1 | Nobody |
-| Q3 (S) | Verifiers accept ES384 and ML-DSA: Rust, CLI, both SDKs, shared test files | ADR-0047 step 13a, Q2 | Verifiers. No server issues them |
+| Q3 (S) | Verifiers accept ES384 and ML-DSA: Rust, CLI, both SDKs, shared test files | ADR-0047 step 13a (built), Q2 | Verifiers. No server issues them |
 | Q4 (S) | The second signature on the audit chain, `audit verify`, both SDKs' export checks | Q3 | Operators who set the key |
 | Q5 (S) | An ML-DSA issuer key from a file, `ou_sig_v` 4, `secret_material_path`, the size limits, the proxy guide | Q3 | Operators who set the key |
 | Q6 (S) | Client assertions, identity providers' tokens and DPoP proofs with ML-DSA | Q3 | Operators who allow it |

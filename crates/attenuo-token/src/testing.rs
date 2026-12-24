@@ -1,12 +1,100 @@
-//! Test doubles of an external signer. Behind the `testing` feature; never in a release build.
+//! Test doubles: an external signer, and a P-256 key that signs tokens as ADR-0047 describes.
+//! Behind the `testing` feature; never in a release build.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use ring::digest::{digest, Context, SHA512};
 use ring::rand::{SecureRandom as _, SystemRandom};
-use ring::signature::{Ed25519KeyPair, KeyPair as _};
+use ring::signature::{
+    EcdsaKeyPair, Ed25519KeyPair, KeyPair as _, ECDSA_P256_SHA256_FIXED_SIGNING,
+};
 
 use crate::signer::{ExternalSigner, SignerError};
+use crate::verifying_key::VerifyingKey;
+
+/// A P-256 key in memory. It signs with the lower of the two forms of `S`, the only one a
+/// verifier accepts. No issuer uses it.
+pub struct Es256Key {
+    pair: EcdsaKeyPair,
+}
+
+/// The order of P-256, big-endian.
+pub const P256_ORDER: [u8; 32] = [
+    0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
+];
+
+impl Es256Key {
+    /// A new key.
+    ///
+    /// # Panics
+    ///
+    /// When the system has no random numbers.
+    #[must_use]
+    pub fn generate() -> Self {
+        let rng = SystemRandom::new();
+        let algorithm = &ECDSA_P256_SHA256_FIXED_SIGNING;
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(algorithm, &rng).expect("random numbers");
+        Self {
+            pair: EcdsaKeyPair::from_pkcs8(algorithm, pkcs8.as_ref(), &rng).expect("a new key"),
+        }
+    }
+
+    /// The uncompressed point: `04`, `x`, `y`.
+    #[must_use]
+    pub fn point(&self) -> &[u8] {
+        self.pair.public_key().as_ref()
+    }
+
+    /// The public half.
+    ///
+    /// # Panics
+    ///
+    /// Never: the key's own point is on the curve.
+    #[must_use]
+    pub fn public(&self) -> VerifyingKey {
+        VerifyingKey::p256(self.point()).expect("a point on the curve")
+    }
+
+    /// `R` and `S` of a signature over `message`, 32 bytes each, `S` the lower one.
+    ///
+    /// # Panics
+    ///
+    /// When the system has no random numbers.
+    #[must_use]
+    pub fn sign(&self, message: &[u8]) -> Vec<u8> {
+        let signature = self
+            .pair
+            .sign(&SystemRandom::new(), message)
+            .expect("random numbers");
+        let one = signature.as_ref().to_vec();
+        let other = other_s(&one);
+        one.min(other)
+    }
+}
+
+impl std::fmt::Debug for Es256Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Es256Key").finish_non_exhaustive()
+    }
+}
+
+/// The other form of a P-256 signature that is as valid: `R` and `n - S`.
+///
+/// # Panics
+///
+/// When `signature` is not 64 bytes long.
+#[must_use]
+pub fn other_s(signature: &[u8]) -> Vec<u8> {
+    let mut out = signature.to_vec();
+    let mut borrow = 0;
+    for i in (0..32).rev() {
+        let word = 0x100 + u16::from(P256_ORDER[i]) - u16::from(signature[32 + i]) - borrow;
+        borrow = 1 - (word >> 8);
+        out[32 + i] = word.to_le_bytes()[0];
+    }
+    out
+}
 
 /// An Ed25519 signer in memory that takes a random nonce for each signature, as some hardware
 /// does ("hedged" signing): every signature verifies, and two of one message differ. `ring`
