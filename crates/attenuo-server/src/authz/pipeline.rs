@@ -50,6 +50,22 @@ pub const REASON_LEASE_UNKNOWN: &str = "lease_unknown";
 pub const REASON_LEASE_ERROR: &str = "lease_error";
 /// Reason code: the decision could not be written to the audit log (fail closed).
 pub const REASON_AUDIT_ERROR: &str = "audit_error";
+/// The keys the tenant's records are sealed with cannot be used, so the call is denied
+/// (ADR-0040 section 4). The denial is recorded, with its header only while they cannot.
+pub const REASON_KEY_UNAVAILABLE: &str = crate::error::ENCRYPTION_KEY_UNAVAILABLE;
+/// The one diagnostic of a call that is denied since its tenant's keys cannot be used.
+pub(crate) const KEY_UNAVAILABLE_DIAGNOSTIC: &str =
+    "the keys that the records of the audit log are \
+    sealed with cannot be used; the server's log says more under the decision id";
+/// What a diagnostic says of a store's `e`, which the server's log has. Why a key cannot be used,
+/// and which key it is, is for the operator only.
+pub(super) fn told(e: &attenuo_audit::AuditError) -> String {
+    if e.is_key_unusable() {
+        "a key that stored values are sealed with cannot be used".into()
+    } else {
+        e.to_string()
+    }
+}
 /// Reason code: a result's `tool_result` record or the run's label could not be written, so
 /// the result is withheld (ADR-0009).
 pub const REASON_LABEL_ERROR: &str = attenuo_proxy::REASON_LABEL_ERROR;
@@ -852,11 +868,14 @@ impl Pipeline {
                     // stands (design 3.4 denies only calls a limit applies to). The next read
                     // of an unreadable store sees the worst case (see `budget_view`).
                     tracing::error!(error = %e, "run usage could not be charged; deciding anyway");
-                    diagnostics.push(format!("run usage could not be charged: {e}"));
+                    diagnostics.push(format!("run usage could not be charged: {}", told(&e)));
                 }
                 Err(e) => {
                     tracing::error!(error = %e, "budget counters could not be charged; denying");
-                    diagnostics.push(format!("budget counters could not be charged: {e}"));
+                    diagnostics.push(format!(
+                        "budget counters could not be charged: {}",
+                        told(&e)
+                    ));
                     (decision, reason, policy_ids) =
                         (Decision::Deny, REASON_BUDGET_ERROR.to_string(), Vec::new());
                     policy_source = None;
@@ -937,6 +956,8 @@ impl Pipeline {
             .usage
             .as_ref()
             .map(|u| record_usage(u, &budget.windows));
+        // For the log line of a call whose record cannot say it.
+        let decided = record.reason.clone();
         // The record moves into the log; the entry hands it back, so it is never cloned. A
         // deferred `sum` charge is durable once this synced append returns, before the call is
         // answered or forwarded; if the append fails, the charge is refunded below.
@@ -979,7 +1000,59 @@ impl Pipeline {
             audit_append_us = micros(append_time),
             "decision stages"
         );
+        // The denial of a call that was not decided, or whose decision is in no record.
+        let undecided = |reason: &str, audit_seq, diagnostics| PipelineDecision {
+            decision: Decision::Deny,
+            reason: reason.into(),
+            decision_id,
+            audit_seq,
+            policy_ids: Vec::new(),
+            policy_source: None,
+            diagnostics,
+            approval: None,
+            declined: None,
+            consumed_approval: None,
+            approval_by_token: false,
+            budget: BudgetContext::default(),
+            limit: None,
+            charged: None,
+            untrusted_args: Vec::new(),
+            usage: None,
+        };
+        // As that, for a tenant whose keys cannot be used: which call it was, what the policy and
+        // the limits said of it, and why the keys failed when that is known here, are in the
+        // server's log only. `decided` is the reason the call would have had. Debug-formatted as in the line "decision" below.
+        // The log is in the clear and the tenant's records are not, so no value of the call's
+        // arguments goes into it: of the limit neither the amount asked for nor what was used,
+        // and of the diagnostics, in which a policy's error can quote one, their number.
+        let told_nobody = diagnostics.len();
+        let without_keys = |reason: &str, audit_seq, error: Option<&attenuo_audit::AuditError>| {
+            let limit = limit.as_ref();
+            let limit = limit.map(|l| (l.kind, l.hop, l.cap, l.arg.as_deref(), l.max));
+            tracing::warn!(
+                decision_id = %decision_id,
+                seq = audit_seq,
+                reason,
+                ?decided,
+                policy_ids = ?policy_ids,
+                policy_source = ?policy_source,
+                limit = ?limit,
+                subject = ?self.subject_log.show(&chain.originating_user.subject),
+                agent = ?chain.current_agent().map(|a| a.0.as_str()).unwrap_or(""),
+                server = ?call.server,
+                tool = ?call.tool,
+                diagnostics = told_nobody,
+                error = error.map(tracing::field::display),
+                "a call was denied while the keys of its records cannot be used"
+            );
+            undecided(reason, audit_seq, vec![KEY_UNAVAILABLE_DIAGNOSTIC.into()])
+        };
         match appended {
+            // A denial recorded without the tenant's keys: what the call was refused for is in
+            // no record, so it is not told either.
+            Ok(entry) if entry.is_header_only() => {
+                without_keys(&entry.record.reason, Some(entry.seq), None)
+            }
             Ok(entry) => {
                 // Of a sealed entry the record is its clear header: the kind, the decision and
                 // the reason. What else is told below comes from the call itself.
@@ -1062,6 +1135,14 @@ impl Pipeline {
                         self.refund_unrecorded(decision_id, now);
                     }
                 }
+                if e.is_key_unusable() {
+                    // The record needs its content sealed, and the call may not go on without
+                    // it: the denial of the call is recorded in its place.
+                    return match self.record_no_key(chain, call, decision_id, now) {
+                        Ok(seq) => without_keys(REASON_KEY_UNAVAILABLE, Some(seq), Some(&e)),
+                        Err(_) => without_keys(REASON_AUDIT_ERROR, None, Some(&e)),
+                    };
+                }
                 // The latch's seqs are for the operator's log, not for callers: they get the
                 // fixed text the routes answer with.
                 if matches!(e, attenuo_audit::AuditError::SingleWriterLatched { .. }) {
@@ -1073,23 +1154,35 @@ impl Pipeline {
                     diagnostics.push(format!("audit append failed: {e}"));
                 }
                 PipelineDecision {
-                    decision: Decision::Deny,
-                    reason: REASON_AUDIT_ERROR.to_string(),
-                    decision_id,
-                    audit_seq: None,
-                    policy_ids: Vec::new(),
-                    policy_source: None,
-                    diagnostics,
-                    approval: None,
-                    declined: None,
-                    consumed_approval: None,
-                    approval_by_token: false,
                     budget: budget.context,
-                    limit: None,
-                    charged: None,
                     untrusted_args: record_labels.untrusted_args,
                     usage: budget.usage,
+                    ..undecided(REASON_AUDIT_ERROR, None, diagnostics)
                 }
+            }
+        }
+    }
+
+    /// Record that `call` was denied since the tenant's keys cannot be used, as decision
+    /// `decision_id`: with its header only while they cannot, and in full, sealed, when they can
+    /// again. The seq of its entry.
+    fn record_no_key(
+        &self,
+        chain: &DelegationChain,
+        call: &ToolCall,
+        decision_id: Uuid,
+        now: OffsetDateTime,
+    ) -> Result<u64, attenuo_audit::AuditError> {
+        let reason = REASON_KEY_UNAVAILABLE;
+        let mut record = DecisionRecord::new(now, Decision::Deny, reason, chain, call, Vec::new());
+        record.id = decision_id;
+        let appended = self.metrics.time_audit_append(|| self.audit.append(record));
+        match appended {
+            Ok(entry) => Ok(entry.seq),
+            Err(e) => {
+                tracing::error!(error = %e, "the denial of a call without keys was not recorded");
+                self.metrics.audit_append_error();
+                Err(e)
             }
         }
     }
@@ -1127,7 +1220,7 @@ impl Pipeline {
             Ok(ApprovalTake::OtherHolder(id)) => Err(ApprovalRefusal::other_holder(id)),
             Err(e) => {
                 tracing::error!(error = %e, "approval store unreadable; deciding without approval");
-                diagnostics.push(format!("approval store unreadable: {e}"));
+                diagnostics.push(format!("approval store unreadable: {}", told(&e)));
                 Ok(None)
             }
         }
@@ -1237,7 +1330,7 @@ impl Pipeline {
             }
             Err(e) => {
                 tracing::error!(error = %e, "approval store unreadable; refusing the approval token");
-                Err(format!("approval store unreadable: {e}").into())
+                Err(format!("approval store unreadable: {}", told(&e)).into())
             }
         }
     }
@@ -1313,7 +1406,10 @@ impl Pipeline {
                 return BudgetView {
                     charges,
                     usage: Some(UNREADABLE_USAGE),
-                    usage_error: Some(format!("run usage unreadable, worst case assumed: {e}")),
+                    usage_error: Some(format!(
+                        "run usage unreadable, worst case assumed: {}",
+                        told(&e)
+                    )),
                     ..BudgetView::default()
                 };
             }
@@ -1323,7 +1419,7 @@ impl Pipeline {
                     context: refused(
                         limited,
                         REASON_BUDGET_ERROR,
-                        format!("budget counters unreadable: {e}"),
+                        format!("budget counters unreadable: {}", told(&e)),
                     ),
                     charges,
                     usage: None,
@@ -1568,7 +1664,7 @@ impl Pipeline {
             Err(e) => {
                 tracing::error!(error = %e, "declined approvals unreadable; asking as before");
                 self.metrics.approval_decline_lookup_error();
-                diagnostics.push(format!("declined approvals unreadable: {e}"));
+                diagnostics.push(format!("declined approvals unreadable: {}", told(&e)));
                 return None;
             }
         };
@@ -1645,7 +1741,10 @@ impl Pipeline {
             }
             Err(e) => {
                 tracing::error!(error = %e, "pending approval could not be stored");
-                diagnostics.push(format!("pending approval could not be stored: {e}"));
+                diagnostics.push(format!(
+                    "pending approval could not be stored: {}",
+                    told(&e)
+                ));
                 return None;
             }
         };
@@ -1690,7 +1789,10 @@ impl Pipeline {
                 if applied {
                     self.drop_unrecorded_request(&stored, now);
                 }
-                diagnostics.push(format!("approval request could not be recorded: {e}"));
+                diagnostics.push(format!(
+                    "approval request could not be recorded: {}",
+                    told(&e)
+                ));
                 return None;
             }
             self.metrics.approval_created();
@@ -1739,7 +1841,8 @@ impl Pipeline {
                     record: RecordLabels::default(),
                     sources: Vec::new(),
                     error: Some(format!(
-                        "taint state unreadable, run treated as tainted: {e}"
+                        "taint state unreadable, run treated as tainted: {}",
+                        told(&e)
                     )),
                 }
             }
@@ -1849,7 +1952,8 @@ impl Pipeline {
                     (
                         unreadable(&fingerprinted),
                         Some(format!(
-                            "span index unreadable, unpinned arguments treated as untrusted: {e}"
+                            "span index unreadable, unpinned arguments treated as untrusted: {}",
+                            told(&e)
                         )),
                     )
                 }
@@ -2203,6 +2307,14 @@ impl Pipeline {
                     seq = entry.seq,
                     "request rejected"
                 );
+                if entry.is_header_only() {
+                    tracing::warn!(
+                        decision_id = %id,
+                        seq = entry.seq,
+                        "a rejection is recorded with its header only: the keys of its records \
+                         cannot be used"
+                    );
+                }
                 // The proxy's `attenuo.stream_end` span, carried onto this thread; a no-op
                 // in any span that does not declare the field.
                 tracing::Span::current().record("attenuo.audit.seq", otel_int(entry.seq));

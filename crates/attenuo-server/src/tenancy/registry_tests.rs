@@ -1712,7 +1712,8 @@ fn a_tenants_token_broker_loads_when_it_passes_every_check() {
         assert!(e.contains(want), "{want}: {e}");
     }
 
-    // The development root mint is the platform's switch and mints for every tenant.
+    // The development root mint is the platform's switch and mints for the default tenant only. A
+    // tenant with a user credential is refused with it all the same.
     f.config.dev.allow_root_mint = true;
     let e = refused(&f, "corp", "corp");
     assert!(e.contains("is refused with [dev] allow_root_mint"), "{e}");

@@ -30,25 +30,36 @@
 //!
 //! A record is sealed before it waits for the writer, a lock or a connection. A call that cannot
 //! have its keys fails there, with nothing written.
+//!
+//! # While the keys cannot be used
+//!
+//! When the key service cannot be used, or refuses the tenant's key
+//! ([`AuditError::is_key_unusable`]), a denial and an operator's lease revocation are written all
+//! the same, holding their header only (`crate::sealed_log`): the entry an append gives back is
+//! then what was written, with the reason
+//! [`KEY_UNAVAILABLE_REASON`](crate::sealed_log::KEY_UNAVAILABLE_REASON) for a denial
+//! ([`AuditEntry::is_header_only`]). The store decides that too from the record alone. Every
+//! other record fails as above. A key that is refused for what it is, one that does not match
+//! its commitment say, is no such time: nothing is written then.
 
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
-use attenuo_core::tenant::PLATFORM;
+use attenuo_core::tenant::{DEFAULT_TENANT, PLATFORM};
 use attenuo_core::{DecisionRecord, RecordKind, TenantId, RECORD_FORMAT_SEALED};
 use attenuo_token::DetachedSigner;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::chain::ChainRef;
-use crate::chain_engine::{fault, refuse_unopened, Item, SealedRun};
+use crate::chain_engine::{copy_error, fault, refuse_unopened, Item, SealedRun};
 use crate::enable::ENABLE_SERVER;
 use crate::error::{AuditError, SealingFault};
 use crate::log::AuditEntry;
 use crate::opening::{open_through, Marks, NotOpened, OpenTx, Reads, Within};
 use crate::seal::{RecordEnvelope, TagField};
-use crate::sealed_log::{clear_after_sealed, key_record, KEY_RECORD_TOOLS};
+use crate::sealed_log::{clear_after_sealed, header_only_form, key_record, KEY_RECORD_TOOLS};
 use crate::tenant_import::IMPORT_TOOL;
 
 #[cfg(any(test, feature = "testing"))]
@@ -81,8 +92,9 @@ pub trait RecordSealer: Send + Sync {
     /// # Errors
     ///
     /// [`AuditError::Sealing`]: of kind [`SealingFault::Refused`] when the envelope does not
-    /// open under a key the tenant's chain vouches for or does not match its header; a store
-    /// fault.
+    /// open under a key the tenant's chain vouches for or does not match its header, of kind
+    /// [`SealingFault::KeyRefused`] when the key service refuses that one key, and of the two
+    /// other kinds when the tenant's keys cannot be had or were withdrawn; a store fault.
     fn open(&self, envelope: &RecordEnvelope) -> Result<DecisionRecord, AuditError>;
 
     /// What a sealed record that says `value` for `field` can have there: its tag under each
@@ -356,15 +368,17 @@ impl SealingSlot {
         tx: &mut dyn OpenTx,
     ) -> Result<BeforePrune, NotOpened> {
         // A store of a format before sealed records holds no key records either.
-        if ready.0.is_none() && tx.min_reader_version()? < RECORD_FORMAT_SEALED {
+        if !ready.seals() && tx.min_reader_version()? < RECORD_FORMAT_SEALED {
             return Ok(BeforePrune::Nothing);
         }
         let keys = keys_only_through(tx, chain, through)?;
         if !keys.is_empty() {
             return Ok(BeforePrune::Restate(keys));
         }
-        let Some(ready) = &ready.0 else {
-            return Ok(BeforePrune::Nothing);
+        let ready = match &ready.0 {
+            Keys::Clear => return Ok(BeforePrune::Nothing),
+            Keys::Got(ready) => ready,
+            Keys::Without(e) => return Err(copy_error(e).into()),
         };
         if !self.marks.near(chain, head.0) {
             return Ok(BeforePrune::Open);
@@ -390,10 +404,20 @@ impl SealingSlot {
     /// be in the log then, the caller's own record is not.
     pub(crate) fn ready(&self, chain: &ChainRef) -> Result<Ready, AuditError> {
         self.sealer(chain)
-            .map_or(Ok(Ready(None)), |s| prepared(&*s))
+            .map_or(Ok(Ready::default()), |s| prepared(&*s))
     }
 
-    /// `record` as `chain` stores it, sealed or not. It may block, as [`Self::ready`].
+    /// As [`Self::ready`], for a write whose effect must not wait for a key: a failure to get
+    /// the keys ready, whatever it is, is no error yet, but one of each record that needs them
+    /// ([`Ready::item`]).
+    #[cfg(feature = "postgres")]
+    pub(crate) fn ready_or_without(&self, chain: &ChainRef) -> Ready {
+        self.ready(chain)
+            .unwrap_or_else(|e| Ready(Keys::Without(Arc::new(e))))
+    }
+
+    /// `record` as `chain` stores it: sealed or not, and its header only while the keys cannot be
+    /// used. It may block, as [`Self::ready`].
     ///
     /// # Errors
     ///
@@ -406,13 +430,20 @@ impl SealingSlot {
         let Some(sealer) = self.sealer(chain).filter(|_| !stays_clear(&record)) else {
             return Ok(record.into());
         };
-        match prepared(&*sealer)?.seal(&record) {
+        let ready = match prepared(&*sealer) {
+            Ok(ready) => ready,
+            Err(e) => return header_only(&record, e),
+        };
+        match ready.seal(&record) {
             // The keys were dropped, or the data key made its last encryption, since they were
             // got ready: once more.
             Err(AuditError::Sealing {
                 kind: SealingFault::Unavailable,
                 ..
-            }) => prepared(&*sealer)?.item(record),
+            }) => match prepared(&*sealer) {
+                Ok(ready) => ready.last_item(record),
+                Err(e) => header_only(&record, e),
+            },
             Err(e) => Err(e),
             Ok(None) => Ok(record.into()),
             Ok(Some(envelope)) => Item::sealed(record, envelope),
@@ -449,7 +480,7 @@ pub(crate) fn open_entry(
 fn prepared(sealer: &dyn RecordSealer) -> Result<Ready, AuditError> {
     sealer
         .prepare()
-        .map(|ready| Ready(Some(ready)))
+        .map(|ready| Ready(Keys::Got(ready)))
         .map_err(of_key_record)
 }
 
@@ -546,47 +577,104 @@ pub(crate) fn restate(
 /// What the records of one chain are stored with, ready to use under a lock or in a
 /// transaction ([`SealingSlot::ready`]). `Default`: in the clear.
 #[derive(Clone, Default)]
-pub(crate) struct Ready(Option<Arc<dyn ReadyRecordSealer>>);
+pub(crate) struct Ready(Keys);
+
+#[derive(Clone, Default)]
+enum Keys {
+    /// The chain is written clear.
+    #[default]
+    Clear,
+    /// The chain is sealed with these.
+    Got(Arc<dyn ReadyRecordSealer>),
+    /// The chain is sealed and its keys were not got ready, for this reason
+    /// ([`SealingSlot::ready_or_without`]).
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    Without(Arc<AuditError>),
+}
 
 impl fmt::Debug for Ready {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Ready").field(&self.0.is_some()).finish()
+        f.write_str(match self.0 {
+            Keys::Clear => "Ready(Clear)",
+            Keys::Got(_) => "Ready(Got)",
+            Keys::Without(_) => "Ready(Without)",
+        })
     }
 }
 
 impl Ready {
     /// Who opens the sealed entries under a checkpoint of the chain these keys are for.
     pub(crate) fn sealed_run(&self) -> SealedRun {
-        match self.0 {
-            Some(_) => SealedRun::Opened,
-            None => SealedRun::Refuse,
+        if self.seals() {
+            SealedRun::Opened
+        } else {
+            SealedRun::Refuse
         }
     }
 
     /// Whether the chain's records are sealed.
-    #[cfg(feature = "postgres")]
     pub(crate) fn seals(&self) -> bool {
-        self.0.is_some()
+        !matches!(self.0, Keys::Clear)
     }
 
     fn seal(&self, record: &DecisionRecord) -> Result<Option<RecordEnvelope>, AuditError> {
         match &self.0 {
-            Some(ready) if !stays_clear(record) => ready.seal(record).map(Some),
-            _ => Ok(None),
+            Keys::Clear => Ok(None),
+            _ if stays_clear(record) => Ok(None),
+            Keys::Got(ready) => ready.seal(record).map(Some),
+            Keys::Without(e) => Err(copy_error(e)),
         }
     }
 
-    /// `record` as its chain stores it, from memory.
+    /// `record` as its chain stores it, from memory. While the keys cannot be used
+    /// ([`AuditError::is_key_unusable`]) a denial or a lease revocation is stored with its header
+    /// only.
     ///
     /// # Errors
     ///
-    /// [`AuditError::Sealing`] when it cannot be sealed with these keys.
+    /// The error the keys were not got ready for. [`AuditError::Sealing`] when the record cannot
+    /// be sealed with keys that were: other keys may do then, so a record that has a header-only
+    /// form is not given it here.
     pub(crate) fn item(&self, record: DecisionRecord) -> Result<Item, AuditError> {
-        match self.seal(&record)? {
-            None => Ok(record.into()),
-            Some(envelope) => Item::sealed(record, envelope),
+        match self.seal(&record) {
+            Ok(None) => Ok(record.into()),
+            Ok(Some(envelope)) => Item::sealed(record, envelope),
+            Err(e) if matches!(self.0, Keys::Without(_)) => header_only(&record, e),
+            Err(e) => Err(e),
         }
     }
+
+    /// [`item`](Self::item) when no other keys are asked for after these: a record with a
+    /// header-only form takes it too when they were dropped since they were got ready.
+    ///
+    /// # Errors
+    ///
+    /// As [`item`](Self::item), for a record with no such form.
+    pub(crate) fn last_item(&self, record: DecisionRecord) -> Result<Item, AuditError> {
+        match self.seal(&record) {
+            Ok(None) => Ok(record.into()),
+            Ok(Some(envelope)) => Item::sealed(record, envelope),
+            Err(e) => header_only(&record, e),
+        }
+    }
+}
+
+/// The header-only form of `record`, which could not be sealed for the reason `e`. `e` for a
+/// record that has none, and for any other failure than that of a key that cannot be used
+/// ([`AuditError::is_key_unusable`]): nothing is written then.
+fn header_only(record: &DecisionRecord, e: AuditError) -> Result<Item, AuditError> {
+    let Some(form) = header_only_form(record).filter(|_| e.is_key_unusable()) else {
+        return Err(e);
+    };
+    tracing::warn!(
+        record = %record.id,
+        kind = record.kind.as_str(),
+        chain = record.tenant.as_deref().unwrap_or(DEFAULT_TENANT),
+        error = %e,
+        "attenuo-audit: a record is written with its header only: the keys it is sealed with \
+         cannot be used"
+    );
+    Ok(form.into())
 }
 
 #[cfg(test)]
@@ -631,6 +719,119 @@ mod tests {
         // The platform chain's copy, and a record of the default chain.
         changed(&import, |r| r.tenant = Some("platform".into()));
         changed(&import, |r| r.tenant = None);
+    }
+
+    /// Which records have a form that needs no key, and what it holds: a denial but of an
+    /// approval's own records, and an operator's lease revocation. A chain takes that form in the
+    /// clear, and it has nothing of the record but its header.
+    #[test]
+    fn a_denial_and_a_lease_revocation_have_a_header_only_form() {
+        let at = datetime!(2026-12-10 09:00:00 UTC);
+        let full = |kind: RecordKind, decision: Decision| {
+            let id = Uuid::from_u128(7);
+            let mut r = header_only_denial(kind, Some("run".into()), Vec::new(), id, at);
+            r.decision = decision;
+            r.reason = "policy_deny".into();
+            r.originating_subject = "urn:attenuo:admin:ops".into();
+            r.leases = vec![attenuo_core::LeaseId::new("lease-1")];
+            r.server = "github".into();
+            r.tool = "delete_repo".into();
+            r.arguments_digest = "ab".repeat(32);
+            r.session_id = Some("s".into());
+            r.tenant = Some("acme".into());
+            r
+        };
+        for kind in RecordKind::ALL {
+            for decision in [Decision::Allow, Decision::Deny] {
+                let record = full(kind, decision.clone());
+                let form = header_only_form(&record);
+                let approval = matches!(
+                    kind,
+                    RecordKind::ApprovalRequest | RecordKind::ApprovalGrant
+                );
+                let has_one = match decision {
+                    Decision::Deny => !approval,
+                    Decision::Allow => kind == RecordKind::LeaseRevoke,
+                };
+                assert_eq!(form.is_some(), has_one, "{kind:?} {decision:?}");
+                let Some(form) = form else { continue };
+                assert!(stays_clear(&form), "{form:?}");
+                assert_eq!((form.id, form.at, form.kind), (record.id, record.at, kind));
+                assert_eq!(form.decision, record.decision);
+                assert_eq!(
+                    (&form.leases, &form.tenant),
+                    (&record.leases, &record.tenant)
+                );
+                assert_eq!(
+                    (&*form.arguments_digest, form.session_id.as_ref()),
+                    ("", None)
+                );
+                let json = crate::canonical_record_json(&form);
+                assert!(!json.contains("delete_repo") && !json.contains("policy_deny"));
+                assert!(!json.contains("github"), "{json}");
+            }
+        }
+        // The user's own name for itself stays out of the clear.
+        let mut by_user = full(RecordKind::LeaseRevoke, Decision::Allow);
+        by_user.originating_subject = "user:alice".into();
+        assert_eq!(header_only_form(&by_user), None);
+    }
+
+    /// Without keys a record that has a header-only form is stored in it, a record that stays
+    /// clear as it is, and any other fails with the error the keys failed with.
+    #[test]
+    fn without_keys_only_records_that_need_none_are_stored() {
+        let at = datetime!(2026-12-10 09:00:00 UTC);
+        let clear = header_only_denial(RecordKind::Decision, None, vec![], Uuid::nil(), at);
+        let mut denied = clear.clone();
+        denied.reason = "policy_deny".into();
+        let mut allowed = denied.clone();
+        allowed.decision = Decision::Allow;
+        let faults = [
+            SealingFault::Unavailable,
+            SealingFault::Withdrawn,
+            SealingFault::KeyRefused,
+        ];
+        for kind in faults {
+            let detail = "the key".to_owned();
+            let ready = Ready(Keys::Without(Arc::new(AuditError::Sealing {
+                kind,
+                detail,
+            })));
+            for record in [&clear, &denied] {
+                assert_eq!(ready.item(record.clone()).unwrap().record, clear);
+                assert_eq!(ready.last_item(record.clone()).unwrap().record, clear);
+            }
+            for e in [
+                ready.item(allowed.clone()),
+                ready.last_item(allowed.clone()),
+            ] {
+                let e = e.err().unwrap();
+                assert!(
+                    matches!(&e, AuditError::Sealing { kind: k, .. } if *k == kind),
+                    "{e}"
+                );
+            }
+        }
+        // Any other failure is given back as it is, also for a record that has such a form: the
+        // module's text.
+        let refused = AuditError::Sealing {
+            kind: SealingFault::Refused,
+            detail: "the commitment".into(),
+        };
+        let others = [
+            refused,
+            AuditError::Storage("no answer".into()),
+            AuditError::Overloaded("busy"),
+        ];
+        for e in others {
+            let text = e.to_string();
+            let ready = Ready(Keys::Without(Arc::new(e)));
+            assert_eq!(ready.item(clear.clone()).unwrap().record, clear);
+            for e in [ready.item(denied.clone()), ready.last_item(denied.clone())] {
+                assert_eq!(e.err().unwrap().to_string(), text);
+            }
+        }
     }
 
     /// The rows a store reads as key records are key records of the chain asked for, each with
@@ -697,7 +898,7 @@ mod tests {
         let at = datetime!(2026-12-10 09:00:00 UTC);
         let mut r = header_only_denial(RecordKind::Decision, None, Vec::new(), Uuid::new_v4(), at);
         r.session_id = Some("s".into());
-        let envelope = ready.0.as_ref().unwrap().seal(&r).unwrap();
+        let envelope = ready.seal(&r).unwrap().unwrap();
         let prev = held.entries.values().next_back().map(|(e, _)| e.clone());
         let chain = ChainRef::default_chain();
         let e = AuditEntry::next_sealed_in(&chain, prev.as_ref(), envelope).unwrap();
