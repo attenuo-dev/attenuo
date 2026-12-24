@@ -230,7 +230,7 @@ The export of a sealed log holds the envelopes as they are stored. It verifies w
 - Its header names the format `attenuo-audit-opened-v1`. The line of an entry that is stored sealed has its record in the clear and `"sealed": true`.
 - An entry whose key was withdrawn, or that does not open, keeps its envelope, and `unopened` says why. The last line counts the entries, the opened ones and the ones that were not opened. A copy without that line is not whole.
 - It proves nothing. The hashes in it are those of the sealed entries, so nobody can check the records shown against them. `audit verify --file`, both SDKs, `store import` and `tenant import` refuse the file and say what it is. Keep the plain export as evidence.
-- It is a copy in the clear. Withdrawing or destroying the key does not reach it. The CLI makes the file readable by its owner only.
+- It is a copy in the clear. Withdrawing or destroying the key does not reach it. The CLI makes the file readable by its owner only, and gives it its name only when the copy is whole.
 
 ### Verifying in code
 
