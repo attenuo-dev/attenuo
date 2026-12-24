@@ -837,6 +837,23 @@ mod tests {
         }
     }
 
+    /// However long the module takes to load, the signer then has its whole time to wait for the
+    /// slots of its self-test.
+    #[test]
+    fn a_module_that_loads_slowly_leaves_the_time_to_wait_for_a_slot() {
+        let setup = Setup::new();
+        let time = ManualTime::new();
+        let limiter = Limiter::new(5, time.clone());
+        let load = |_: &Checked| {
+            time.advance(KEY_READ_DEADLINE * 2);
+            Ok(Arc::clone(&setup.module))
+        };
+        let signer = connect_to(load, &setup.section, "a", &limiter, None).unwrap();
+        while limiter.audit_slot(Duration::ZERO).is_some() {}
+        sign(&signer).unwrap();
+        assert!(time.passed() > KEY_READ_DEADLINE * 2, "it waited");
+    }
+
     /// `n` signatures of the audit log at the same time, all of them under way when `then` runs.
     /// Each must succeed.
     fn sign_at_once(setup: &Setup, signer: &Signs, n: usize, then: impl FnOnce()) {

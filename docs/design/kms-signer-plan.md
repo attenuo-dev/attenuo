@@ -755,6 +755,7 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
      | The signer has a limiter of its own | `one_limiter_holds_over_a_move_to_an_hsm_and_back` and the three other tests for an HSM in `moved_key_tests.rs` |
      | It signs its self-test as any token; or its share has the name of the key at the HSM | `one_limiter_holds_over_a_move_to_an_hsm_and_back`, `the_audit_log_keeps_its_part_with_the_key_in_an_hsm`, for each |
      | It has no share when the section sets no limit | `one_limiter_holds_over_a_move_to_an_hsm_and_back` |
+     | The time to wait for the slots of its self-test begins before the module is loaded | `a_module_that_loads_slowly_leaves_the_time_to_wait_for_a_slot` |
      | A start or a keys reload takes no limit from `[issuer.pkcs11]` | the four tests for an HSM in `moved_key_tests.rs` |
      | The other sessions are not doubted after a failure that may pass | `a_restart_is_known_after_three_tests`, `a_restart_with_slow_sessions_costs_one_window` |
      | A failure for good doubts them too | `a_failure_for_good_doubts_no_other_session` |
