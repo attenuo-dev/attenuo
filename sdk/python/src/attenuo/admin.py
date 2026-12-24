@@ -98,7 +98,12 @@ class AuditEntry:
     An allow record means the call was decided, not that it was forwarded: a call whose
     leases were revoked after its allow was recorded is stopped, and a later ``decision``
     record (``deny``, the lease reason) names the allow in ``record["decision_id"]``
-    (ADR-0037 section 11). Only such a record has ``decision_id`` among decision records."""
+    (ADR-0037 section 11). Only such a record has ``decision_id`` among decision records.
+
+    An entry can be stored sealed, under a key the customer holds (ADR-0040); no released server
+    writes one yet. When the server did not open it (:attr:`holds_record` is false), ``record`` is
+    only what the log keeps in the clear: ``agents``, ``subject``, ``server`` and ``tool`` are tags
+    in it, not names, and a member that is missing is not known, not absent."""
 
     seq: int
     record: dict[str, Any]
@@ -117,12 +122,30 @@ class AuditEntry:
         return self.record.get("reason")
 
     @property
+    def content(self) -> str | None:
+        """What ``record`` is, for an entry that is stored sealed: ``opened``, the whole record;
+        ``key_unavailable``, ``key_withdrawn`` or ``not_opened``, only what the log keeps in the
+        clear, and why. ``None`` for an entry that is stored in the clear."""
+        content = self.raw.get("content")
+        return content if isinstance(content, str) else None
+
+    @property
+    def holds_record(self) -> bool:
+        """``record`` is the whole record: it is stored in the clear, or the server opened it."""
+        if "content" in self.raw:
+            return self.content == "opened"
+        return "sealed" not in self.record
+
+    @property
     def tool(self) -> str | None:
-        return self.record.get("tool")
+        """The tool's name; ``None`` when there is none, and when the record is not held
+        (:attr:`holds_record`): ``record["tool"]`` is then a tag, not a name."""
+        return self.record.get("tool") if self.holds_record else None
 
     @property
     def server(self) -> str | None:
-        return self.record.get("server")
+        """The server's name; ``None`` as :attr:`tool`."""
+        return self.record.get("server") if self.holds_record else None
 
     @property
     def kind(self) -> str | None:
@@ -137,10 +160,11 @@ class AuditEntry:
         return self.record.get("chain_id")
 
     @property
-    def dpop_bound(self) -> bool:
+    def dpop_bound(self) -> bool | None:
         """The request proved possession of the key its token is bound to (DPoP); for an
-        issuance, the new token is bound."""
-        return bool(self.record.get("dpop_bound", False))
+        issuance, the new token is bound. ``None`` when that is not known, because the record is
+        sealed and was not opened (:attr:`holds_record`)."""
+        return bool(self.record.get("dpop_bound", False)) if self.holds_record else None
 
 
 @dataclass(frozen=True)
@@ -441,15 +465,15 @@ class AuditEntryDetail:
     ``policy_reloaded_after`` is the seq of the first policy reload after the entry: when set,
     the policy in force now may not be the one that decided.
 
-    For an entry that is stored sealed, ``entry.raw["content"]`` says what ``entry.record`` is:
-    ``"opened"``, or why it is only the clear header, with tags in place of names and most
-    members missing. ``policy_reloaded_after`` is also ``None`` when the server left it out
-    because it could not look for a reload."""
+    ``policy_reload_known`` is false when the server could not look for a reload, because a key
+    that the search needs cannot be used now: ``policy_reloaded_after`` is then ``None`` although
+    there may have been one. ``entry.content`` says whether a sealed entry was opened."""
 
     entry: AuditEntry
     lease_states: list[LeaseState]
     covered_by_checkpoint: dict[str, Any] | None
     policy_reloaded_after: int | None
+    policy_reload_known: bool = True
 
 
 @dataclass(frozen=True)
@@ -473,7 +497,8 @@ class ApprovalPage:
 @dataclass(frozen=True)
 class LeaseNode:
     """One lease of a :class:`LeaseTree`. ``agent``, ``issued_at`` and ``issued_seq`` come from
-    the audit record that issued it, ``None`` when there is none."""
+    the audit record that issued it, ``None`` when there is none. ``agent`` is also ``None`` when
+    that record is sealed and was not opened (see :class:`LeaseTree`)."""
 
     lease_id: str
     parent: str | None
@@ -513,6 +538,16 @@ class LeaseUserWindows:
 
 
 @dataclass(frozen=True)
+class UnopenedAgent:
+    """A lease of a :class:`LeaseTree` whose ``agent`` is not known although there is one: the
+    audit record that issued it is sealed and cannot be opened. ``unopened`` says why:
+    ``key_withdrawn`` or ``not_opened``."""
+
+    lease_id: str
+    unopened: str
+
+
+@dataclass(frozen=True)
 class LeaseTree:
     """What a revoke of the lease would reach, changing nothing.
 
@@ -521,7 +556,13 @@ class LeaseTree:
     count a revoke sent now would return (whole subtree, ignoring ``max_nodes``).
     ``user_windows`` is the run's originating user's per-user windows, read at ``root``;
     ``None`` when the root lease was issued before the server kept the user's issuer, or the
-    server is older than the member."""
+    server is older than the member.
+
+    ``keys_unavailable`` is true when a key of the sealed values in the tree cannot be used now:
+    ``agent``, ``budget`` and ``user_windows`` may then be ``None`` although there is a value.
+    Ask again later. ``agents_unopened`` lists the leases whose ``agent`` is ``None`` because the
+    audit record that issued them does not open, or its key was withdrawn. No released server
+    seals values yet."""
 
     root: str
     ancestors: list[LeaseNode]
@@ -529,6 +570,8 @@ class LeaseTree:
     would_revoke: int
     truncated: bool
     user_windows: LeaseUserWindows | None = None
+    keys_unavailable: bool = False
+    agents_unopened: list[UnopenedAgent] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -929,6 +972,8 @@ def _entry_detail(b: Any) -> AuditEntryDetail:
         ],
         covered_by_checkpoint=b.get("covered_by_checkpoint"),
         policy_reloaded_after=b.get("policy_reloaded_after"),
+        # Null says there was no reload. Left out says the server could not look for one.
+        policy_reload_known="policy_reloaded_after" in b,
     )
 
 
@@ -982,6 +1027,11 @@ def _lease_tree(b: Any) -> LeaseTree:
         would_revoke=int(b.get("would_revoke", 0)),
         truncated=b.get("truncated") is True,
         user_windows=_user_windows(b.get("user_windows")),
+        keys_unavailable=b.get("keys_unavailable") is True,
+        agents_unopened=[
+            UnopenedAgent(str(a["lease_id"]), str(a["unopened"]))
+            for a in b.get("agents_unopened") or []
+        ],
     )
 
 

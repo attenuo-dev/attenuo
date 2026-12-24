@@ -126,6 +126,7 @@ export type {
   StatedSession,
   StatedUsage,
   StoredCheckpoint,
+  UnopenedAgent,
   VerifyReport,
 } from "./admin.js";
 export {

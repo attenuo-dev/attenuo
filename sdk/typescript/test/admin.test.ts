@@ -926,6 +926,70 @@ describe("AdminClient console endpoints", () => {
     expect(r.entry.record.id).toBe("0b7c");
   });
 
+  // What the server sends of a sealed record it did not open: the clear header, with tags for names.
+  const header = {
+    sealed: "attenuo-sealed-v1",
+    id: "0b7c",
+    kind: "decision",
+    decision: "allow",
+    chain_id: "root",
+    server: "t1:cc",
+    tool: "t1:dd",
+  };
+
+  it.each(["key_unavailable", "key_withdrawn", "not_opened", "a_new_one"])(
+    "shows an entry that was not opened (%s)",
+    async (content) => {
+      // An undefined member is left out of the answer's JSON.
+      const { fetch } = mockFetch(() =>
+        jsonResponse({
+          ...detail,
+          entry: { seq: 7, content, record: header },
+          policy_reloaded_after: undefined,
+        }),
+      );
+      const d = await new AdminClient(URL_, "adm", { fetch }).auditEntry(7);
+      expect(d.entry.content).toBe(content);
+      expect(d.entry.holdsRecord).toBe(false);
+      // What the header leaves out is not known: it is not "no".
+      expect(d.entry.dpopBound).toBeUndefined();
+      expect(d.entry.kind).toBe("decision");
+      expect(d.entry.chainId).toBe("root");
+      expect(d.entry.record).toEqual(header);
+      expect(d.policyReloadedAfter).toBeUndefined();
+      expect(d.policyReloadKnown).toBe(false);
+    },
+  );
+
+  it("shows an entry that holds its record", async () => {
+    for (const content of [undefined, "opened"]) {
+      const record = { kind: "decision", server: "gh", tool: "read", dpop_bound: true };
+      const { fetch } = mockFetch(() =>
+        jsonResponse({ ...detail, entry: { seq: 7, content, record } }),
+      );
+      const d = await new AdminClient(URL_, "adm", { fetch }).auditEntry(7);
+      expect(d.entry.content).toBe(content);
+      expect(d.entry.holdsRecord).toBe(true);
+      expect(d.entry.dpopBound).toBe(true);
+      // Null is the server's word that there was no reload.
+      expect(d.policyReloadedAfter).toBeUndefined();
+      expect(d.policyReloadKnown).toBe(true);
+    }
+  });
+
+  it("does not hold a sealed entry without a word on it", async () => {
+    const entries = [
+      { seq: 7, record: header },
+      { seq: 8, record: { kind: "admin" } },
+    ];
+    const { fetch } = mockFetch(() => jsonResponse({ entries, next_cursor: null, head: 8 }));
+    const page = await new AdminClient(URL_, "adm", { fetch }).auditQuery();
+    expect(page.entries.map((e) => [e.content, e.holdsRecord, e.dpopBound])).toEqual([
+      [undefined, false, undefined],
+      [undefined, true, false],
+    ]);
+  });
+
   it("maps a missing entry to ApiError 404", async () => {
     const { fetch } = mockFetch(() =>
       jsonResponse({ error: "not_found", detail: "no entry at seq 99" }, 404),
@@ -1024,6 +1088,28 @@ describe("AdminClient console endpoints", () => {
     });
     // An older server sends no `user_windows`.
     expect(tree.userWindows).toBeUndefined();
+    // Sent only of a tree whose values are sealed.
+    expect(tree.keysUnavailable).toBe(false);
+    expect(tree.agentsUnopened).toEqual([]);
+  });
+
+  it("says what of a lease tree could not be opened", async () => {
+    const { fetch } = mockFetch(() =>
+      jsonResponse({
+        root: "r",
+        ancestors: [],
+        nodes: [{ lease_id: "r", parent: null, agent: null, active: true, expires_at: "x" }],
+        would_revoke: 1,
+        truncated: false,
+        user_windows: null,
+        keys_unavailable: true,
+        agents_unopened: [{ lease_id: "r", unopened: "key_withdrawn" }],
+      }),
+    );
+    const tree = await new AdminClient(URL_, "adm", { fetch }).leaseTree("r");
+    expect(tree.keysUnavailable).toBe(true);
+    expect(tree.nodes[0]!.agent).toBeUndefined();
+    expect(tree.agentsUnopened).toEqual([{ leaseId: "r", unopened: "key_withdrawn" }]);
   });
 
   it("types the user windows of a lease tree", async () => {
