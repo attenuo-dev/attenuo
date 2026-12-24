@@ -128,6 +128,17 @@ async function signIn(p) {
   await p.page.locator('#nav:not([hidden])').waitFor();
 }
 
+/**
+ * Sign out, and wait until the server has ended the session: a page closed before that leaves
+ * its session live. A user has at most 8 of them. One more ends the one used longest ago, to
+ * the second, which can be that of the page `c` that every test here uses.
+ */
+async function signOut(p) {
+  const ended = p.page.waitForResponse((r) => new URL(r.url()).pathname === '/admin/ui/logout');
+  await p.page.locator('#lock').click();
+  assert.ok((await ended).ok(), 'the server did not end the session');
+}
+
 /** Every request the page sends to the console's admin API (the page's own files aside). */
 function recordAdminRequests(page) {
   const out = [];
@@ -374,6 +385,7 @@ test('a tenant name in whoami that breaks the name rule is left out of the picke
       assert.match(r.path, /^\/(admin|t\/(alpha|beta)\/admin)\//, `a request outside the known tenants: ${r.path}`);
     }
     assert.equal(await p.page.locator('#tenant-picker b').count(), 0);
+    await signOut(p);
   } finally {
     await p.close();
   }
@@ -741,7 +753,7 @@ test('a sign-out drops the requests in flight, a platform read\'s too', async ()
         abortOf(p.page, (x) => x === '/t/beta/admin/audit'),
         abortOf(p.page, (x) => x === '/admin/tenants'),
       ]);
-      await p.page.locator('#lock').click();
+      await signOut(p);
       await aborted;
       await p.page.locator('#sign-in').waitFor();
     } finally {
@@ -1094,6 +1106,7 @@ test('the platform page of a node without the platform chain says so as text', a
     // The rest of the page works.
     await p.page.locator('#platform-tenants tbody tr').first().waitFor();
     assert.deepEqual(await problemsBut(p, [/401.*\/admin\/whoami/, NOT_READY, NOT_READY_LOG]), []);
+    await signOut(p);
   } finally {
     await p.page.unroute(pred, handler);
     await p.close();
