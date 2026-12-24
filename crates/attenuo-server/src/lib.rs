@@ -1005,17 +1005,18 @@ async fn checkpoint_ticks(
     }
 }
 
-/// What one run of the checkpoint timer did: the default chain's answer, then the tenant
-/// chains'.
+/// What one run of the checkpoint timer did: the default chain's answer, then that of the
+/// tenants' chains and the platform chain.
 type TickResult = (
     Result<Option<attenuo_audit::Checkpoint>, attenuo_audit::AuditError>,
     Result<usize, attenuo_audit::AuditError>,
 );
 
 /// One run of the checkpoint timer: a checkpoint of the default chain's head, then of the
-/// head of every tenant's chain that moved since its newest checkpoint (ADR-0039 section 6,
-/// point 7), each logged. Every tenant's chain is asked for at once; the store's signer
-/// serves them in turn, a few a pass. A failure on one does not stop the other.
+/// head of every tenant's chain, and of the platform chain, that moved since its newest
+/// checkpoint (ADR-0039 section 6, point 7), each logged. All of them are asked for at once;
+/// the store's signer serves them in turn, a few a pass. A failure on one does not stop the
+/// other.
 fn checkpoint_tick(s: &AppState) -> TickResult {
     let now = time::OffsetDateTime::now_utc();
     let log = s.unscoped_audit();
@@ -1028,9 +1029,15 @@ fn checkpoint_tick(s: &AppState) -> TickResult {
     let tenants = log.chains_checkpoint_if_new(now);
     match &tenants {
         Ok(0) => {}
-        Ok(n) => tracing::info!(chains = n, "audit checkpoints of tenant chains signed"),
+        Ok(n) => tracing::info!(
+            chains = n,
+            "audit checkpoints of the tenants' chains and the platform chain signed"
+        ),
         Err(e) => {
-            tracing::error!(error = %e, "signing the tenant chains' audit checkpoints failed")
+            tracing::error!(
+                error = %e,
+                "signing the audit checkpoints of the tenants' chains and the platform chain failed"
+            )
         }
     }
     (default, tenants)

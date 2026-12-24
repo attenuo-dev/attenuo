@@ -2177,6 +2177,26 @@ fn narrowing_reloads_may_use_the_slack() {
     assert!(crate::sqlite::slack_eligible(&r));
 }
 
+/// The record of a revocation that revoked leases and then failed takes the slack as the record
+/// of one that finished does; no other tool's or kind's record with that reason does.
+#[test]
+fn an_unfinished_revocation_may_use_the_slack() {
+    const UNFINISHED: &str = "admin_action_unfinished";
+    let mut r = revocation(1);
+    r.reason = UNFINISHED.into();
+    assert!(crate::sqlite::slack_eligible(&r));
+    let mut other = r.clone();
+    other.tool = "admin.console.revoke".into();
+    assert!(!crate::sqlite::slack_eligible(&other));
+    r.decision = Decision::Deny;
+    assert!(!crate::sqlite::slack_eligible(&r));
+    for tool in ["admin.keys.reload", "admin.lease.revoke"] {
+        let mut r = own_record(1, RecordKind::Admin, tool, Decision::Allow);
+        r.reason = UNFINISHED.into();
+        assert!(!crate::sqlite::slack_eligible(&r), "{tool}");
+    }
+}
+
 /// `checkpoint_signed` asks the external signer within the signing budget: the deadline it
 /// passes is at most `SIGNING_BUDGET` from now.
 #[test]

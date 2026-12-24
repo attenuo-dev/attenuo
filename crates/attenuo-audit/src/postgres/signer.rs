@@ -803,9 +803,9 @@ fn drain_pass(inner: &Inner) -> Result<(), AuditError> {
         Ok(())
     };
     for name in tenants {
-        let done = match attenuo_core::TenantId::parse(&name) {
-            Ok(t) if !t.is_default() => inner.drain_tenant_now(&crate::chain::ChainRef::of(&t), &t),
-            _ => Err(AuditError::Corrupt {
+        let done = match crate::chains::stored_chain_tenant(&name) {
+            Ok(t) => inner.drain_tenant_now(&crate::chain::ChainRef::of(&t), &t),
+            Err(_) => Err(AuditError::Corrupt {
                 seq: 0,
                 detail: "a pending record names no tenant this version accepts".into(),
             }),

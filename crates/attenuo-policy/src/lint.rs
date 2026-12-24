@@ -17,12 +17,12 @@
 //! And it checks `@obligation` annotations (stage `obligations`, ADR-0009): the only value is
 //! `"approval"`, and only on a `forbid`. The engine refuses to load anything else.
 
-use std::str::FromStr;
-
-use cedar_policy::{PolicySet, Schema, ValidationMode, Validator};
+use cedar_policy::{PolicySet, ValidationMode, Validator};
 use miette::Diagnostic;
 use serde::Serialize;
 use serde_json::Value;
+
+use crate::nesting;
 
 /// Whether an issue fails the lint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -488,28 +488,29 @@ pub fn lint(policy_text: &str, schema_text: &str) -> LintReport {
 
 /// [`lint`] with options.
 pub fn lint_with_options(policy_text: &str, schema_text: &str, options: LintOptions) -> LintReport {
+    nesting::on_a_large_stack(|| lint_on_this_stack(policy_text, schema_text, options))
+}
+
+fn lint_on_this_stack(policy_text: &str, schema_text: &str, options: LintOptions) -> LintReport {
     let mut report = LintReport::default();
 
-    let schema = match Schema::from_cedarschema_str(schema_text) {
-        Ok((s, _)) => s,
+    let schema = match nesting::parse_schema(schema_text) {
+        Ok(s) => s,
         Err(e) => {
-            report.issues.push(issue(
-                LintSeverity::Error,
-                "schema",
-                None,
-                e.to_string(),
-                None,
-            ));
+            report
+                .issues
+                .push(issue(LintSeverity::Error, "schema", None, e, None));
             return report;
         }
     };
 
-    let parsed = match PolicySet::from_str(policy_text) {
+    let parsed = match nesting::parse(policy_text) {
         Ok(p) => p,
         Err(e) => {
             let mut found = Vec::new();
             leaves(&e, policy_text, &mut found);
             for (message, loc) in found {
+                let message = nesting::parse_message(&message);
                 report
                     .issues
                     .push(issue(LintSeverity::Error, "parse", None, message, loc));

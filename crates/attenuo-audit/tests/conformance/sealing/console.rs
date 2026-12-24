@@ -171,6 +171,7 @@ on_both!(
     index_keys_that_keep_changing_fail_the_end_of_the_sessions,
     one_index_key_that_cannot_be_used_does_not_stop_the_end_of_the_sessions,
     a_session_whose_own_cell_is_refused_is_ended_with_an_account,
+    a_session_whose_data_key_is_refused_is_ended_with_an_account,
     a_session_whose_data_key_cannot_be_had_stays_and_is_no_success,
     a_session_that_changed_after_it_was_opened_is_looked_at_again,
     a_session_is_deleted_by_its_id_with_no_key,
@@ -501,6 +502,25 @@ fn a_session_whose_own_cell_is_refused_is_ended_with_an_account(f: &dyn Factory)
     assert!(line.contains("ended=2"), "{line}");
     assert!(line.contains(&"0b".repeat(32)), "{line}");
     assert!(!log.contains("MARK-"), "{log}");
+}
+
+/// A key service that refuses the data key of one session refuses it for everyone, so that
+/// session is ended too, as one whose own cell is refused.
+fn a_session_whose_data_key_is_refused_is_ended_with_an_account(f: &dyn Factory) {
+    let bed = Bed::new(f);
+    let s = sessions(&bed.db);
+    under_two_keys(&bed);
+    first_key(&bed, Some(SealingFault::Unavailable));
+    let opens = AtomicUsize::new(0);
+    bed.keys.on_call(move |_, call| match call {
+        Call::Open(..) if opens.fetch_add(1, Ordering::SeqCst) == 0 => Err(AuditError::Sealing {
+            kind: SealingFault::KeyRefused,
+            detail: "the wrapped key does not open".into(),
+        }),
+        _ => Ok(()),
+    });
+    assert_eq!(revoke(s, A).unwrap().sessions, 3);
+    assert_eq!(stored_numbers(&bed), [11, 12, 21]);
 }
 
 /// A session whose own cell cannot be opened for now may be one of the account. It stays, every

@@ -26,7 +26,10 @@ use time::OffsetDateTime;
 
 use super::extract::{param, Body, Path, Query};
 use super::page;
-use super::{audit_admin, bearer_of, record_revocation, Slack, REASON_ADMIN_ACTION};
+use super::{
+    audit_admin, bearer_of, record_revocation, Slack, REASON_ADMIN_ACTION,
+    REASON_ADMIN_ACTION_UNFINISHED,
+};
 use crate::error::{revocation_failed, ApiError};
 use crate::metrics::{AdminAuthFailure, RefundSource};
 use crate::notify::LeaseRevocation;
@@ -483,7 +486,6 @@ pub async fn revoke_lease(
                 revoked,
                 &shown,
                 &|pending, record| pending.revoke_recorded(&lease, &reason, now, &|n| record(&n)),
-                |first, _| first,
                 &|| tenant.stores.leases.revoke(&lease, &reason, now),
                 now,
             )?;
@@ -724,17 +726,16 @@ fn selector_response(
 /// `user`, `chain_id` and `session`, or gives an empty one, and 500 `server_error` when the lease
 /// store fails (nothing is revoked then). Where the users of leases are sealed (ADR-0040), a
 /// revocation by `user` that needs a key it cannot have is a 503 `encryption_key_unavailable`,
-/// or a 500 for a key that was withdrawn or is refused. When that is found first, nothing is
-/// revoked ([`REVOKED_NOTHING_DETAIL`](crate::error::REVOKED_NOTHING_DETAIL)). When it is found
+/// a 410 `encryption_key_withdrawn` for one that was withdrawn, or a 500 for one that is refused
+/// for what it is. When that is found first, nothing is revoked
+/// ([`REVOKED_NOTHING_DETAIL`](crate::error::REVOKED_NOTHING_DETAIL)). When it is found
 /// at the read of the keys that follows a revocation, what was revoked stays revoked
 /// ([`REVOKED_IN_PART_DETAIL`](crate::error::REVOKED_IN_PART_DETAIL)), and the answer names no
-/// lease. They are named:
-///
-/// - on SQLite, in the server's log (the `error` line "a revocation by user did not finish"):
-///   there is no audit record;
-/// - on Postgres, in the audit record that each try committed with its revocation: in the chain
-///   for the first try, pending until the log takes it for the second. Only the last try, made
-///   when no record can be written, has none: its leases are in that line of the server's log.
+/// lease. The audit record of the revocation names them, and the server's log (the `error` line
+/// "a revocation by user did not finish"). On Postgres each try commits its record with its
+/// revocation; on SQLite, and for a last try made when no such record could be written, a record
+/// with the reason `admin_action_unfinished` follows. The leases are counted and are in a
+/// `lease.revoked` notice either way.
 ///
 /// Matching nothing and a failed audit append are not errors.
 pub async fn revoke_by_selector(
@@ -758,17 +759,6 @@ pub async fn revoke_by_selector(
         .blocking(&state, move |state, tenant| {
             resolve_shown(tenant, &selector, &mut shown)?;
             let failed = |e| revocation_failed(&selector, e);
-            if q.preview {
-                let leases = &tenant.stores.leases;
-                let out = leases.preview_selected(&selector).map_err(failed)?;
-                return Ok(selector_response(shown, &out, None, None, false));
-            }
-            // The revocation and its record commit together (one transaction on Postgres).
-            // It stands even if it cannot be recorded (see `revoke_lease`).
-            let unit = tenant.stores.recorded.begin_change();
-            let out = unit
-                .revoke_selected(&selector, &reason, now)
-                .map_err(failed)?;
             let describe = |out: &SelectorRevocation| {
                 let revoked = out.revoked.len() as u64;
                 let audited: Vec<LeaseId> = out
@@ -787,6 +777,25 @@ pub async fn revoke_by_selector(
                 });
                 (audited, arguments, revoked)
             };
+            let failed_revoking = |e: AuditError| {
+                record_in_part(state, tenant, &who, &e, &describe, &shown, &reason, now);
+                failed(e)
+            };
+            if q.preview {
+                let leases = &tenant.stores.leases;
+                let out = leases.preview_selected(&selector).map_err(failed)?;
+                return Ok(selector_response(shown, &out, None, None, false));
+            }
+            // The revocation and its record commit together (one transaction on Postgres).
+            // It stands even if it cannot be recorded (see `revoke_lease`).
+            let unit = tenant.stores.recorded.begin_change();
+            let out = match unit.revoke_selected(&selector, &reason, now) {
+                Ok(out) => out,
+                Err(e) => {
+                    drop(unit);
+                    return Err(failed_revoking(e));
+                }
+            };
             let (out, audit_id, audit_pending) = record_revocation(
                 state,
                 tenant.stores.recorded.as_pending(),
@@ -797,7 +806,6 @@ pub async fn revoke_by_selector(
                 &|pending, record| {
                     pending.revoke_selected_recorded(&selector, &reason, now, record)
                 },
-                attenuo_audit::SelectorRevocation::joined,
                 &|| {
                     tenant
                         .stores
@@ -806,7 +814,7 @@ pub async fn revoke_by_selector(
                 },
                 now,
             )
-            .map_err(failed)?;
+            .map_err(failed_revoking)?;
             let revoked = out.revoked.len() as u64;
             state.metrics.leases_revoked(revoked);
             tracing::warn!(
@@ -836,6 +844,66 @@ pub async fn revoke_by_selector(
             ))
         })
         .await
+}
+
+/// The leases, arguments and count of a revocation by selector, for its record.
+type Describe<'a> = &'a dyn Fn(&SelectorRevocation) -> (Vec<LeaseId>, Value, u64);
+
+/// What a revocation by selector leaves to do when it fails with `e` after it revoked leases
+/// ([`AuditError::RevokedInPart`]): every lease it revoked is counted and is in one
+/// `lease.revoked` notice, since the same call made again finds them revoked. Those with no
+/// record get one, with the reason [`REASON_ADMIN_ACTION_UNFINISHED`] and `"finished": false`
+/// among its arguments; while the keys of the audit log cannot be used it holds its header only,
+/// which is that of any revocation. Nothing is done for any other error.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_in_part(
+    state: &AppState,
+    tenant: &TenantState,
+    who: &AdminIdentity,
+    e: &AuditError,
+    describe: Describe<'_>,
+    shown: &Value,
+    reason: &str,
+    now: OffsetDateTime,
+) {
+    let AuditError::RevokedInPart {
+        recorded,
+        unrecorded,
+        ..
+    } = e
+    else {
+        return;
+    };
+    let all = [recorded.as_slice(), unrecorded].concat();
+    if all.is_empty() {
+        return;
+    }
+    let audit_id = (!unrecorded.is_empty())
+        .then(|| {
+            let (leases, mut arguments, _) = describe(&SelectorRevocation {
+                matched: unrecorded.clone(),
+                revoked: unrecorded.clone(),
+            });
+            arguments["finished"] = false.into();
+            super::audit_taken_action(
+                state,
+                &tenant.stores.audit,
+                who,
+                "admin.lease.revoke",
+                REASON_ADMIN_ACTION_UNFINISHED,
+                leases,
+                arguments,
+                now,
+                Slack::Use,
+            )
+        })
+        .flatten();
+    let revoked = all.len() as u64;
+    state.metrics.leases_revoked(revoked);
+    let selector = Some(shown.clone());
+    notify_revoked(
+        tenant, who, &all, &all, selector, revoked, reason, now, audit_id,
+    );
 }
 
 /// Body of `POST /admin/budgets/refund`.
@@ -2993,7 +3061,7 @@ pub struct AgentsReloadBody {
 }
 
 /// The two sections whose difference makes a file look like another server's.
-pub(super) const IDENTITY_SECTIONS: [&str; 2] = ["[audit]", "[issuer]"];
+pub(crate) const IDENTITY_SECTIONS: [&str; 2] = ["[audit]", "[issuer]"];
 
 /// `POST /admin/agents/reload`: re-read `[[agents]]` and `[[peps]]` from the config file the
 /// server was started with, check them as startup does (the same function, against the other

@@ -51,7 +51,7 @@ use super::ScimError;
 use crate::config::UnknownAccountsRule;
 use crate::operators::AdminIdentity;
 use crate::routes::{
-    audit_platform, audit_taken_action_as, not_audited, platform_audit, Slack, REASON_ADMIN_ACTION,
+    audit_platform, audit_taken_action, not_audited, platform_audit, Slack, REASON_ADMIN_ACTION,
 };
 use crate::state::AppState;
 
@@ -562,7 +562,7 @@ impl<'a> Accounts<'a> {
         let arguments = arguments(self.issuer, external_id);
         match platform_audit(self.state) {
             Ok(audit) => {
-                audit_taken_action_as(
+                audit_taken_action(
                     self.state,
                     &audit,
                     &self.who,
