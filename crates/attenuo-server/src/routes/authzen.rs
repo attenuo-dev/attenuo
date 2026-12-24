@@ -15,7 +15,8 @@
 //!   (HTTP Basic, or `pep_id` and `pep_secret` in the body; 401 `invalid_client` otherwise), and
 //!   `subject.properties.chain` is then checked structurally (`validate_at`) and hop by hop
 //!   against what this server issued: each hop's lease must carry a binding equal to the digest
-//!   of the chain up to that hop (`LeaseRegistry::bind`). A chain that does not match (a forged
+//!   of the chain up to that hop (`LeaseRegistry::bind`), the comparison the pipeline makes for
+//!   the chain of a token too ([`Pipeline::check_leases`]). A chain that does not match (a forged
 //!   user, widened attributes, a lease reused on another hop) is refused with 403
 //!   `chain_not_issued` *before* any audit record is written, so it cannot put records in a
 //!   victim's name. Lease ids alone are not secret (they are in every token), which is why they
@@ -47,6 +48,7 @@
 //! `pep_secret` in the body (SR-17).
 //!
 //! [`Pipeline`]: crate::authz::Pipeline
+//! [`Pipeline::check_leases`]: crate::authz::Pipeline::check_leases
 
 use std::sync::Arc;
 
@@ -69,8 +71,9 @@ use crate::error::{ApiError, REASON_INVALID_TOKEN, REASON_MISSING_TOKEN};
 use crate::state::AppState;
 use crate::tenant::{TenantCtx, TenantState};
 
-/// Error code when a body chain does not match what this server issued.
-pub const CHAIN_NOT_ISSUED: &str = "chain_not_issued";
+/// Error code when a body chain does not match what this server issued: the reason a token whose
+/// chain does not is denied with.
+pub const CHAIN_NOT_ISSUED: &str = crate::authz::REASON_CHAIN_NOT_ISSUED;
 /// `code` of a PEP's unsigned body chain that does not validate (an expired hop, a widening,
 /// too deep): sent with `error` `invalid_request`.
 pub const INVALID_CHAIN: &str = "invalid_chain";
@@ -1399,14 +1402,21 @@ fn admit(
                 // The code `POST /admin/policies/check` answers a chain that does not validate.
                 ApiError::bad_request("invalid_request", e.to_string()).with_code(INVALID_CHAIN)
             })?;
-        check_issued(tenant, &chain_value).map_err(|detail| {
-            tracing::warn!(pep = ?pep, detail = ?detail, "AuthZEN body chain was not issued here");
-            ApiError::new(StatusCode::FORBIDDEN, CHAIN_NOT_ISSUED, detail)
-        })?;
+        // Whatever the state of its leases, which the pipeline judges: one that is unknown has no
+        // binding. A store that cannot be read is a server fault, as in the other routes.
+        let status = tenant.stores.leases.check_all(&chain_value.leases(), now)?;
+        if !crate::authz::issued_here(&status, &chain_value) {
+            tracing::warn!(pep = ?pep, "AuthZEN body chain was not issued here");
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                CHAIN_NOT_ISSUED,
+                crate::authz::CHAIN_NOT_ISSUED_DETAIL,
+            ));
+        }
         tracing::debug!(pep = ?pep, "AuthZEN body chain accepted from an authenticated PEP");
     }
     // RFC 8707 (ADR-0032). Every hop's lease is bound to the chain prefix it was issued for
-    // (`check_issued`), and each lease to one token, so the last hop's lease names the token
+    // (checked above), and each lease to one token, so the last hop's lease names the token
     // whose resources hold for this chain.
     // Without a bearer the chain is a PEP's body chain, validated and matched above.
     let resources = match (bearer, chain_value.hops.last()) {
@@ -1670,26 +1680,6 @@ fn answer(
         decision: allow,
         context: Some(context),
     }
-}
-
-/// Every hop's lease must be bound to the digest of the chain up to that hop.
-fn check_issued(tenant: &TenantState, chain: &DelegationChain) -> Result<(), String> {
-    for (i, hop) in chain.hops.iter().enumerate() {
-        let expected = chain
-            .prefix_digest(i)
-            .ok_or_else(|| format!("hop {i} is out of range"))?;
-        let bound = tenant
-            .stores
-            .leases
-            .binding(&hop.lease)
-            .map_err(|e| format!("lease registry error: {e}"))?;
-        if bound.as_deref() != Some(expected.as_str()) {
-            return Err(format!(
-                "hop {i} does not match the chain this server issued for its lease"
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// Put the verified chain into `subject.properties.chain`, or check the one already there.

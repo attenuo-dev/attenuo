@@ -108,6 +108,7 @@ fn pipeline(
     leases
         .register(&LeaseId::new("l1"), None, now + Duration::hours(1))
         .unwrap();
+    super::bind_hops(&*leases, root(now));
     pipeline_over(leases, audit)
 }
 
@@ -227,6 +228,7 @@ fn a_revoked_ancestor_stops_the_allowed_call() {
             8,
         )
         .unwrap();
+    let child = super::bind_hops(&*leases, child);
     revoke_after_first_allow(&p, &leases, "l1", now);
     let d = p.decide(&child, &ToolCall::new("bank", "balance", json!({})), now);
     assert_eq!(d.reason, REASON_LEASE_REVOKED, "{d:#?}");
@@ -379,6 +381,7 @@ fn a_store_error_at_the_recheck_stops_the_allowed_call() {
     leases
         .register(&LeaseId::new("l1"), None, now + Duration::hours(1))
         .unwrap();
+    super::bind_hops(&*leases, root(now));
     let audit = Arc::new(MemoryAudit::new());
     let p = pipeline_over(leases.clone(), audit.clone());
     let broken = leases.clone();
@@ -410,6 +413,7 @@ fn recheck_allowed_fails_closed_on_a_store_error() {
     leases
         .register(&LeaseId::new("l1"), None, now + Duration::hours(1))
         .unwrap();
+    super::bind_hops(&*leases, root(now));
     let audit = Arc::new(MemoryAudit::new());
     let p = pipeline_over(leases.clone(), audit.clone());
     let allow = Uuid::new_v4();
@@ -1269,6 +1273,7 @@ async fn a_lease_check_refused_because_the_node_was_deposed_is_not_leader() {
     leases
         .register(&LeaseId::new("l1"), None, now + Duration::hours(1))
         .unwrap();
+    super::bind_hops(&*leases, root(now));
     let p = pipeline_over(leases.clone(), Arc::new(MemoryAudit::new()));
     let leadership = Arc::new(crate::cluster::Leadership::manual(Some(1)));
     leadership.ensure_ready().await;

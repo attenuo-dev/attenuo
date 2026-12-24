@@ -46,6 +46,13 @@ pub const REASON_LEASE_REVOKED: &str = "lease_revoked";
 pub const REASON_LEASE_EXPIRED: &str = "lease_expired";
 /// Reason code: a lease in the chain is not in the registry (fail closed).
 pub const REASON_LEASE_UNKNOWN: &str = "lease_unknown";
+/// Reason code: the leases of the chain are live, and this chain is not the one the server
+/// issued them for ([`Pipeline::check_leases`]).
+pub const REASON_CHAIN_NOT_ISSUED: &str = "chain_not_issued";
+/// What a refusal with [`REASON_CHAIN_NOT_ISSUED`] says to the caller. It does not say which
+/// hop differs; the server's log does.
+pub(crate) const CHAIN_NOT_ISSUED_DETAIL: &str =
+    "the chain is not the one this server issued for its leases";
 /// Reason code: the lease registry could not be read (fail closed).
 pub const REASON_LEASE_ERROR: &str = "lease_error";
 /// Reason code: the decision could not be written to the audit log (fail closed).
@@ -136,7 +143,7 @@ impl PipelineDecision {
 /// Lease check, policy evaluation and audit, in that order.
 pub struct Pipeline {
     pub(super) policy: Arc<SharedPolicy>,
-    leases: Arc<dyn TenantLeaseStore>,
+    pub(super) leases: Arc<dyn TenantLeaseStore>,
     audit: Arc<dyn AuditSink>,
     /// Change units over `leases` and `audit`: a decision's charge and the approval it takes,
     /// an approval's creation, and a result's labels commit with their records
@@ -2360,13 +2367,24 @@ impl Pipeline {
         }
     }
 
-    /// `Ok` when every lease in the chain is live.
+    /// `Ok` when every lease in the chain is live, and `chain` is the chain this server issued
+    /// them for: the binding recorded with the lease of each hop equals the digest of the chain
+    /// up to that hop (`LeaseStatus::first_hop_not_issued`).
+    ///
+    /// The second condition stands beside the signature of the token `chain` came in: a verified
+    /// token is accepted only for what the lease store says was issued, user, agents, grants,
+    /// times and leases of every hop. It costs no read of its own, since the store answers the
+    /// state and the bindings together (`LeaseRegistry::check_all`), and it is made on every
+    /// check: nothing remembers that a chain passed. A lease with no binding does not pass. The
+    /// server has recorded one for every lease since its first release (0.1.0), before the token
+    /// is handed out, so no token of a running deployment is without.
     ///
     /// # Errors
     ///
     /// [`REASON_LEASE_ERROR`] with the store's message when the lease store cannot be read, and
     /// otherwise, in this order of precedence, [`REASON_LEASE_REVOKED`], [`REASON_LEASE_EXPIRED`]
-    /// or [`REASON_LEASE_UNKNOWN`] with the ids of the leases concerned.
+    /// or [`REASON_LEASE_UNKNOWN`] with the ids of the leases concerned, and last
+    /// [`REASON_CHAIN_NOT_ISSUED`], which does not say which hop differs: the server's log does.
     pub fn check_leases(
         &self,
         chain: &DelegationChain,
@@ -2378,9 +2396,16 @@ impl Pipeline {
             .map_err(|e| (REASON_LEASE_ERROR, vec![e.to_string()]))?;
         if status.active {
             // Live in the store, but held here after an undo that failed.
-            return match self.quarantine.lease_refusal(&chain.leases(), now) {
-                Some(refusal) => Err(refusal),
-                None => Ok(()),
+            if let Some(refusal) = self.quarantine.lease_refusal(&chain.leases(), now) {
+                return Err(refusal);
+            }
+            return if issued_here(&status, chain) {
+                Ok(())
+            } else {
+                Err((
+                    REASON_CHAIN_NOT_ISSUED,
+                    vec![CHAIN_NOT_ISSUED_DETAIL.to_string()],
+                ))
             };
         }
         let ids = |v: &[attenuo_core::LeaseId]| {
@@ -2403,6 +2428,21 @@ impl Pipeline {
             ))
         }
     }
+}
+
+/// Whether `chain` is the chain its leases were issued for, by `status`, what the lease store
+/// answered for `chain.leases()`. When it is not, the server's log says which hop differs
+/// first; what the caller is told does not.
+pub(crate) fn issued_here(status: &attenuo_audit::LeaseStatus, chain: &DelegationChain) -> bool {
+    let Some(hop) = status.first_hop_not_issued(chain) else {
+        return true;
+    };
+    tracing::warn!(
+        hop,
+        lease = ?chain.hops.get(hop).map(|h| &h.lease.0),
+        "a chain is not the one this server issued for its leases"
+    );
+    false
 }
 
 /// Run a blocking pipeline step on tokio's blocking pool, so lease lookups and the audit append

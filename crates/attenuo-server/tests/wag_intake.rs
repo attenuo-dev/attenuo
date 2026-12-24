@@ -452,6 +452,10 @@ async fn a_wag_yields_a_token_for_the_prefixed_workload() {
     assert_eq!(chain.hops.len(), 1);
     assert_eq!(chain.hops[0].agent.0, format!("{PREFIX}db-agent-17"));
     assert_eq!(chain.hops[0].capabilities.len(), 1);
+    // The lease is bound to exactly the chain the token carries.
+    let leases = &h.state.tenants().default_tenant().stores.leases;
+    let bound = attenuo_audit::LeaseRegistry::binding(&**leases, &chain.hops[0].lease);
+    assert_eq!(bound.unwrap(), Some(chain.digest()));
 
     // Within the ceiling: allowed; outside the token's capabilities: denied.
     let allowed = h.call(token, "read_ticket").await;

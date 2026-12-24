@@ -253,6 +253,7 @@ export const REASONS = {
   lease_revoked: 'A lease in the chain, or one of its ancestors, was revoked.',
   lease_expired: 'A lease in the chain had expired.',
   lease_unknown: 'A lease in the chain is not in the registry, so the call failed closed.',
+  chain_not_issued: 'The leases are live, but the chain is not the one this server issued for them.',
   lease_error: 'The lease registry could not be read, so the call failed closed.',
   audit_error: 'The decision could not be written to the audit log, so the call failed closed.',
   encryption_key_unavailable: 'The keys that the records of the audit log are sealed with could not be used, so the request was denied. What else it was denied for is not in the record.',

@@ -3,9 +3,11 @@
 //! [`Pipeline::decide`] is the one place a tool call is decided. Both the MCP proxy (through
 //! [`ServerAuthorizer`]) and the AuthZEN endpoint call it, so they cannot disagree:
 //!
-//! 1. **Leases.** Every lease in the chain must be known, unrevoked and unexpired
-//!    (`LeaseRegistry::check_all`). Otherwise: deny with `lease_revoked`, `lease_expired` or
-//!    `lease_unknown` (checked in that order), or `lease_error` if the store fails.
+//! 1. **Leases.** Every lease in the chain must be known, unrevoked and unexpired, and the
+//!    chain must be the one the server issued them for: the binding of each hop's lease equals
+//!    the digest of the chain up to that hop (one read, `LeaseRegistry::check_all`). Otherwise:
+//!    deny with `lease_revoked`, `lease_expired`, `lease_unknown` or `chain_not_issued` (checked
+//!    in that order), or `lease_error` if the store fails.
 //! 2. **Labels and budgets.** The taint state of the delegation run (`RunState::labels`
 //!    for the chain id, ADR-0009); a store that cannot be read counts as tainted. And the
 //!    run limits (ADR-0010): every limited capability, in every hop, that matches the call
@@ -105,14 +107,31 @@ pub use labels::{
 };
 #[cfg(test)]
 pub(crate) use pipeline::KEY_UNAVAILABLE_DIAGNOSTIC;
+pub(crate) use pipeline::{issued_here, CHAIN_NOT_ISSUED_DETAIL};
 pub use pipeline::{
     Pipeline, PipelineDecision, DIAG_TENANT_QUOTA_EXCEEDED, DIAG_TOO_MANY_PENDING_APPROVALS,
-    REASON_AUDIT_ERROR, REASON_KEY_UNAVAILABLE, REASON_LABEL_ERROR, REASON_LEASE_ERROR,
-    REASON_LEASE_EXPIRED, REASON_LEASE_REVOKED, REASON_LEASE_UNKNOWN,
+    REASON_AUDIT_ERROR, REASON_CHAIN_NOT_ISSUED, REASON_KEY_UNAVAILABLE, REASON_LABEL_ERROR,
+    REASON_LEASE_ERROR, REASON_LEASE_EXPIRED, REASON_LEASE_REVOKED, REASON_LEASE_UNKNOWN,
 };
 pub use shared_policy::SharedPolicy;
 pub use usage::{result_digest, usage_json, UNREADABLE_USAGE};
 pub use windows::UNREADABLE_WINDOW;
+
+/// Unit tests: bind the registered lease of every hop of `chain` to the chain it is issued
+/// for, as the issuer does, and return the chain.
+#[cfg(test)]
+pub(crate) fn bind_hops<S>(
+    leases: &S,
+    chain: attenuo_core::DelegationChain,
+) -> attenuo_core::DelegationChain
+where
+    S: attenuo_audit::LeaseRegistry + ?Sized,
+{
+    for (hop, binding) in chain.hops.iter().zip(chain.prefix_digests()) {
+        leases.bind(&hop.lease, &binding).unwrap();
+    }
+    chain
+}
 
 #[cfg(test)]
 mod arg_taint_tests;

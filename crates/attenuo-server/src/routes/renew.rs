@@ -8,9 +8,11 @@
 //! ```
 //!
 //! and never earlier than the current expiry. Renewal fails (400 `invalid_grant`, with `code`
-//! `lease_revoked`, `lease_expired` or `lease_unknown`) when the lease, or any ancestor lease,
-//! is revoked or unknown, or when an ancestor lease has expired: a child cannot outlive a
-//! parent that stopped renewing. An expired or invalid *token* is a
+//! `lease_revoked`, `lease_expired` or `lease_unknown`) when the lease, or any ancestor lease, is
+//! revoked or unknown, or when an ancestor lease has expired: a child cannot outlive a parent that
+//! stopped renewing. It fails the same way with `chain_not_issued` when the token's chain is not
+//! the one the server issued its leases for ([`crate::authz::Pipeline::check_leases`]), its own
+//! lapsed lease included. An expired or invalid *token* is a
 //! 401. A token bound to a key (`cnf.jkt`) needs a DPoP proof for `POST /token/renew`
 //! ([`crate::dpop`]); a token bound to a TLS client certificate (`cnf.x5t#S256`) needs a
 //! request that shows that certificate (`crate::cert_binding`). Every renewal is appended to
@@ -22,7 +24,7 @@
 //! [`crate::authz::Pipeline::record_rejection`]: one `deny` record of kind `decision` against
 //! the token's chain, server `attenuo`, tool `lease.renew` (the tool of a successful renewal,
 //! so `--tool lease.renew` finds both), and a reason from [`RENEW_REFUSAL_REASONS`]:
-//! `lease_revoked`, `lease_expired` (an ancestor's), `lease_unknown`,
+//! `lease_revoked`, `lease_expired` (an ancestor's), `lease_unknown`, `chain_not_issued`,
 //! `tenant_quota_exceeded` (a renewal that would make a lapsed lease live again while the
 //! tenant holds its quota of live leases, answered `429`), or `encryption_key_unavailable` (the
 //! keys the tenant's records are sealed with cannot be used, answered `503`; the record holds its
@@ -38,7 +40,7 @@
 use std::sync::Arc;
 
 use attenuo_audit::{AuditError, ChainOptions, LeaseRegistry, LeaseTree, RecordedChanges};
-use attenuo_core::{DelegationChain, RecordKind, ToolCall};
+use attenuo_core::{DelegationChain, LeaseId, RecordKind, ToolCall};
 use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
@@ -48,7 +50,10 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 use crate::authz::quarantine::{retry_undo, UndoKind};
-use crate::authz::{REASON_LEASE_EXPIRED, REASON_LEASE_REVOKED, REASON_LEASE_UNKNOWN};
+use crate::authz::{
+    issued_here, CHAIN_NOT_ISSUED_DETAIL, REASON_CHAIN_NOT_ISSUED, REASON_LEASE_EXPIRED,
+    REASON_LEASE_REVOKED, REASON_LEASE_UNKNOWN,
+};
 
 use super::{bearer_of, commit_recorded, event_record, no_store};
 use crate::client_cert::ClientCertificate;
@@ -63,7 +68,8 @@ use crate::tenant::{TenantCtx, TenantState};
 ///
 /// As the module docs say: 401 for a missing, invalid or expired token or a failed DPoP proof; 400
 /// `invalid_grant` (audited, with its `decision_id`, and the lease reason as `code`) when the
-/// lease or an ancestor lease is revoked or unknown, or an ancestor lease has expired; 503
+/// lease or an ancestor lease is revoked or unknown, an ancestor lease has expired, or the chain
+/// is not the one the leases were issued for; 503
 /// `encryption_key_unavailable` (audited too) when the keys of the tenant cannot be used; 500
 /// `server_error` when the lease store fails or the renewal cannot be audited.
 pub async fn renew(
@@ -145,17 +151,19 @@ fn renew_sync(
     }
 }
 
-/// Every reason code a refused renewal can be audited with: the lease reasons, and the
-/// tenant's quota. Once the token verified, the refusals the caller causes are a lease (its
-/// own, or an ancestor's) that is revoked or unknown, an ancestor that has expired, and a
-/// renewal that would make the token's lapsed lease live again while the tenant holds its
-/// quota of live leases (`tenant_quota_exceeded`); the token's own lease may have lapsed, which
-/// is what renewal repairs. So there is no `renew_*` code. A renewal is refused too while the
-/// keys its record is sealed with cannot be used (`encryption_key_unavailable`).
-pub const RENEW_REFUSAL_REASONS: [&str; 5] = [
+/// Every reason code a refused renewal can be audited with: the lease reasons, and the tenant's
+/// quota. Once the token verified, the refusals the caller causes are a lease (its own, or an
+/// ancestor's) that is revoked or unknown, an ancestor that has expired, and a renewal that would
+/// make the token's lapsed lease live again while the tenant holds its quota of live leases
+/// (`tenant_quota_exceeded`); the token's own lease may have lapsed, which is what renewal
+/// repairs. A chain that is not the one its leases were issued for is refused as everywhere
+/// (`chain_not_issued`). So there is no `renew_*` code. A renewal is refused too while the keys
+/// its record is sealed with cannot be used (`encryption_key_unavailable`).
+pub const RENEW_REFUSAL_REASONS: [&str; 6] = [
     REASON_LEASE_REVOKED,
     REASON_LEASE_EXPIRED,
     REASON_LEASE_UNKNOWN,
+    REASON_CHAIN_NOT_ISSUED,
     crate::error::REASON_TENANT_QUOTA_EXCEEDED,
     crate::authz::REASON_KEY_UNAVAILABLE,
 ];
@@ -222,19 +230,23 @@ fn renew_verified(
         .last()
         .ok_or_else(|| ApiError::internal("token has no hops"))?;
 
-    // Every ancestor must still be live; the hop's own lease is checked by `renew` (it may
-    // have lapsed, which is exactly what renewal repairs, but it may not be revoked).
+    // Every ancestor must still be live. The hop's own lease may have lapsed, which is exactly
+    // what renewal repairs, but it may not be revoked (`renew` below checks that again) or
+    // unknown. One read for the state of all of them and the chain each was issued for.
     let leases = chain.leases();
     let ancestors = &leases[..leases.len() - 1];
-    let status = tenant.stores.leases.check_all(ancestors, now)?;
-    if !status.active {
-        let reason = if !status.revoked.is_empty() {
-            REASON_LEASE_REVOKED
-        } else if !status.expired.is_empty() {
-            REASON_LEASE_EXPIRED
-        } else {
-            REASON_LEASE_UNKNOWN
-        };
+    let status = tenant.stores.leases.check_all(&leases, now)?;
+    let above = |found: &[LeaseId]| found.iter().any(|l| *l != hop.lease);
+    let dead = if above(&status.revoked) {
+        Some(REASON_LEASE_REVOKED)
+    } else if above(&status.expired) {
+        Some(REASON_LEASE_EXPIRED)
+    } else if above(&status.unknown) {
+        Some(REASON_LEASE_UNKNOWN)
+    } else {
+        None
+    };
+    if let Some(reason) = dead {
         return Err(Failure::Refused {
             reason,
             ancestor: true,
@@ -243,6 +255,21 @@ fn renew_verified(
                 format!("an ancestor lease is not live: {reason}"),
             )
             .with_code(reason),
+        });
+    }
+    if !status.revoked.is_empty() {
+        return Err(own_lease_refused(REASON_LEASE_REVOKED));
+    }
+    if !status.unknown.is_empty() {
+        return Err(own_lease_refused(REASON_LEASE_UNKNOWN));
+    }
+    // The second condition of `Pipeline::check_leases`, after the state of the leases as there.
+    if !issued_here(&status, chain) {
+        return Err(Failure::Refused {
+            reason: REASON_CHAIN_NOT_ISSUED,
+            ancestor: false,
+            error: ApiError::bad_request("invalid_grant", CHAIN_NOT_ISSUED_DETAIL)
+                .with_code(REASON_CHAIN_NOT_ISSUED),
         });
     }
 
@@ -477,6 +504,8 @@ mod tests {
                 lease.clone(),
             )
             .unwrap();
+            let store = &state.tenants().default_tenant().stores.leases;
+            let chain = crate::authz::bind_hops(&**store, chain);
             Self {
                 _dir: dir,
                 state,
@@ -841,6 +870,8 @@ mod tests {
         hop.lease = child.clone();
         hop.agent = AgentId::new("coder");
         chain.hops.push(hop);
+        let store = &parent.state.tenants().default_tenant().stores.leases;
+        let chain = crate::authz::bind_hops(&**store, chain);
         assert!(renew_verified(
             &parent.state,
             parent.state.tenants().default_tenant(),
@@ -873,14 +904,15 @@ mod tests {
 
     #[test]
     fn renew_refusal_reasons_are_the_lease_reasons() {
-        // The metric label set stays fixed: every reason is a known lease code, the tenant's
-        // quota or keys that cannot be used, none is `lease_error` (a store fault is a 500, not a
-        // refusal).
+        // The metric label set stays fixed: every reason is a known lease code, the chain not
+        // being the one issued for its leases, the tenant's quota or keys that cannot be used,
+        // none is `lease_error` (a store fault is a 500, not a refusal).
         for r in RENEW_REFUSAL_REASONS {
             assert!(
                 r.starts_with("lease_")
                     || r == crate::error::REASON_TENANT_QUOTA_EXCEEDED
-                    || r == crate::authz::REASON_KEY_UNAVAILABLE,
+                    || r == crate::authz::REASON_KEY_UNAVAILABLE
+                    || r == crate::authz::REASON_CHAIN_NOT_ISSUED,
                 "{r}"
             );
             assert_ne!(r, crate::authz::REASON_LEASE_ERROR);

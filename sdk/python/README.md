@@ -550,7 +550,7 @@ All SDK errors derive from `AttenuoError`, transport failures included.
 | `RefreshError` (`.reason`) | A `TokenRefresher` gave up: `lease_revoked`, `lease_lost`, `token_expired`, `refused`, `key_mismatch`. |
 | `VerificationError` | `inspect(verify=True)` failed: the one error for every token it refuses. |
 
-**`Unauthorized.reason`** is the server's stable code, the same for `call_tool` and the REST routes: `missing_token`, `invalid_token`, `token_expired`, `dpop_required`, `invalid_dpop_proof`, `use_dpop_nonce` (the clients already retry this one once with the server's nonce), and from the proxy also `lease_revoked`, `lease_expired` and `lease_unknown`. A lease refusal of a request the proxy decides nothing for (`initialize`, `tools/list`, ...) is recorded in the audit log, and `decision_id` names the record. `error` keeps its old value: `"unauthorized"` for every proxy 401, and the REST body's `error` (`unauthorized`, `dpop_required`, ...) otherwise.
+**`Unauthorized.reason`** is the server's stable code, the same for `call_tool` and the REST routes: `missing_token`, `invalid_token`, `token_expired`, `dpop_required`, `invalid_dpop_proof`, `use_dpop_nonce` (the clients already retry this one once with the server's nonce), and from the proxy also `lease_revoked`, `lease_expired`, `lease_unknown` and `chain_not_issued` (the lease is live, for another chain). A lease refusal of a request the proxy decides nothing for (`initialize`, `tools/list`, ...) is recorded in the audit log, and `decision_id` names the record. `error` keeps its old value: `"unauthorized"` for every proxy 401, and the REST body's `error` (`unauthorized`, `dpop_required`, ...) otherwise.
 
 ```python
 from attenuo import Denied, TransportError, Unauthorized
@@ -558,8 +558,8 @@ from attenuo import Denied, TransportError, Unauthorized
 try:
     ob.call_tool(token, "github", "read_file", {"repo": "alice/docs"})
 except Unauthorized as e:
-    if e.reason in ("lease_revoked", "lease_unknown"):
-        stop(e.decision_id)  # the run was revoked: do not retry
+    if e.reason in ("lease_revoked", "lease_unknown", "chain_not_issued"):
+        stop(e.decision_id)  # this token will not work again: do not retry
     elif e.reason == "lease_expired":
         ob.renew(token)  # the lease stopped renewing: renew once, then retry once
     else:

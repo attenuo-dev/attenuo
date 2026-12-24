@@ -971,6 +971,33 @@ async fn jag_bearer(h: &Harness, jag: &str, dpop: Option<String>) -> (StatusCode
     (status, resp.json().await.unwrap_or(Value::Null))
 }
 
+/// A root token minted from an ID token and one minted from an ID-JAG carry the chain their
+/// lease is bound to, the user's attributes and times included, so a call with either passes
+/// the comparison the lease check makes.
+#[tokio::test]
+async fn the_lease_of_an_intake_is_bound_to_the_chain_of_its_token() {
+    let h = Harness::start().await;
+    let from_id_token = h.intake(&h.idp.id_token("alice"), "github:read_file").await;
+    let jag = h.idp.sign(
+        &h.idp.key,
+        Some("oauth-id-jag+jwt"),
+        &h.idp.id_jag_claims("alice", "planner"),
+    );
+    let from_id_jag = jag_bearer(&h, &jag, None).await;
+    for (what, (status, body)) in [("ID token", from_id_token), ("ID-JAG", from_id_jag)] {
+        assert_eq!(status, StatusCode::OK, "{what}: {body}");
+        let chain = h.verify(body["access_token"].as_str().unwrap());
+        let tenant = h.state.tenants().default_tenant();
+        let bound = attenuo_audit::LeaseRegistry::binding(
+            &*tenant.stores.leases,
+            &chain.hops.last().unwrap().lease,
+        );
+        assert_eq!(bound.unwrap(), Some(chain.digest()), "{what}");
+        let checked = tenant.pipeline.check_leases(&chain, h.state.now());
+        assert_eq!(checked, Ok(()), "{what}");
+    }
+}
+
 /// The checks draft-ietf-oauth-identity-assertion-authz-grant-06 §4.4.1 adds to (or states more
 /// plainly than) what -04 had: the `typ` media type in either spelling, a one-element `aud`,
 /// `jti` required.
