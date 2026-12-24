@@ -1412,23 +1412,25 @@ impl FullCheck {
     ) -> Vec<Result<(), RollbackVerdict>> {
         let run = self.runs.load(Ordering::SeqCst);
         let kept = self.kept.load(Ordering::SeqCst);
-        let mut reads = Reads::new(self.audit.rollback_reads(), SINK_TIME);
+        let rows = attenuo_audit::key_step(|| self.audit.rollback_reads().with_stored_ceilings())
+            .map_err(|e| unread(&e));
         let mut page: Vec<Due> = tenants
             .into_iter()
             .map(|(t, keys)| Due::new(t, CheckpointTrust::of_keys(&keys), kept, false))
             .collect();
         // The database reads of this check are key steps: the load of the default tenant and of
         // the other tenants must not leave a tenant without keys.
-        let listed = self.held_now(&page);
-        if let Ok(listed) = &listed {
+        let mut reads = rows.and_then(|rows| {
+            let listed = self.held_now(&page)?;
             for d in &mut page {
                 d.in_database = listed.contains(&d.tenant);
             }
-        }
+            Ok(Reads::new(rows, SINK_TIME))
+        });
         let mut out = Vec::with_capacity(page.len());
         for page in page.chunks(CHAINS_PER_READ) {
-            let seen = match &listed {
-                Ok(_) => self.read(page, &mut reads),
+            let seen = match &mut reads {
+                Ok(reads) => self.read(page, reads),
                 Err(v) => Err(v.clone()),
             };
             match seen {
@@ -1706,10 +1708,16 @@ impl FullCheck {
     }
 
     /// The default chain's check: its newest checkpoint in the sink, under the keys the node
-    /// trusts now, against its rows, checkpoints, anchor, deliveries and the export cursors.
-    /// Answers the reference's seq, and what the run reads the other chains with.
+    /// trusts now and the dropped ones with a stored ceiling, against its rows, checkpoints,
+    /// anchor, deliveries and the export cursors. Answers the reference's seq, and what the run
+    /// reads the other chains with.
     fn judge_default(&self, when: When) -> Result<(Option<u64>, RollbackReads), RollbackVerdict> {
-        let mut seen = self.read_default(self.audit.rollback_reads());
+        // A node that started after a keys reload dropped a key, and has not led since, holds
+        // none of the key: what it signed before is read under its stored ceiling.
+        let rows = self.audit.rollback_reads();
+        let own = rows.node_trust();
+        let rows = rows.with_stored_ceilings();
+        let mut seen = self.read_default(rows.map_err(|e| unread(&e))?);
         let settled = !matches!(seen.newest, Newest::Unverified(..))
             && seen.delivered.is_ok()
             && seen.rows.newest_delivery_counts().map_err(|e| unread(&e))?;
@@ -1719,7 +1727,7 @@ impl FullCheck {
                 || Ok(seen.rows.node_trust().uncapped_keys()),
                 |read| read(when),
             );
-            seen = self.read_default_again(seen, keys)?;
+            seen = self.read_default_again(&own, seen, keys)?;
         }
         seen.judge(self.required)?;
         if let Newest::Unverified(seq, why) = &seen.newest {
@@ -1770,9 +1778,11 @@ impl FullCheck {
     /// - Otherwise `first` stands, and is judged as without a second read. The second read can
     ///   only fail the run: by a rollback, or by a delivery that the keys read now vouch for and
     ///   the sink's answer is behind. The other chains are read under the keys read now only
-    ///   when these leave out no key the node holds, except one dropped with a stored ceiling.
+    ///   when these leave out no key of `own`, the ones the node held before the stored ceilings
+    ///   were read, except one dropped with a stored ceiling.
     fn read_default_again(
         &self,
+        own: &CheckpointTrust,
         first: DefaultSeen,
         read: Result<CheckpointKeys, String>,
     ) -> Result<DefaultSeen, RollbackVerdict> {
@@ -1842,7 +1852,7 @@ impl FullCheck {
                 }
                 let now = second.rows.node_trust();
                 let kept: Vec<_> = now.kids().collect();
-                if reached && rows.node_trust().kids().all(|kid| kept.contains(&kid)) {
+                if reached && own.kids().all(|kid| kept.contains(&kid)) {
                     rows = second.rows;
                 }
                 why
