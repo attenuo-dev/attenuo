@@ -36,6 +36,7 @@ use serde_json::Value;
 use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};
 
+use crate::chains::stored_chain_tenant;
 use crate::key_rows::{sort_rows, KeyRow, KeyRowPurpose, KeyRowState};
 use crate::seal::decode_b64;
 use crate::strict_json::strict_json;
@@ -164,11 +165,10 @@ impl WireKey {
 
 /// The tenant called `name`, `default` and `platform` included.
 fn tenant_named(name: &str) -> Result<TenantId, KeyBundleError> {
-    match name {
-        attenuo_core::tenant::DEFAULT_TENANT => Ok(TenantId::default_tenant()),
-        attenuo_core::tenant::PLATFORM => Ok(TenantId::platform()),
-        _ => TenantId::parse(name).map_err(|e| bad(format!("the bundle's `tenant`: {e}"))),
+    if name == attenuo_core::tenant::DEFAULT_TENANT {
+        return Ok(TenantId::default_tenant());
     }
+    stored_chain_tenant(name).map_err(|e| bad(format!("the bundle's `tenant`: {e}")))
 }
 
 /// serde reads a struct from an array too, with the members by position. A bundle has one form.
