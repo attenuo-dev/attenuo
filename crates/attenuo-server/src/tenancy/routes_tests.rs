@@ -2162,6 +2162,7 @@ async fn every_file_a_build_reads_is_the_checked_one() {
         cert_pem_path: tls_dir.join("cert.pem"),
         key_pem_path: tls_dir.join("key.pem"),
         client_certificates: crate::config::ClientCertificates::Optional,
+        key_exchange: crate::config::KeyExchange::default(),
     });
     if let Some(t) = f.config.tenancy.as_mut() {
         t.egress_allow.push("spire.example.org".into());

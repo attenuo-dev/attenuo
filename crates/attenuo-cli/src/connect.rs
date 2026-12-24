@@ -2438,7 +2438,7 @@ pub(crate) async fn run(server: &str, args: ConnectArgs, tls: &crate::tls::Tls) 
     // Every request goes to `--server`: its CA and the client certificate, when given.
     let http = tls.build(
         crate::tls::Target::Server,
-        reqwest::Client::builder()
+        attenuo_tls::http_client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(CONNECT_TIMEOUT),
     )?;

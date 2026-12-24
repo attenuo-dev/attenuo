@@ -2328,7 +2328,7 @@ fn sink_client(
     extra_roots
         .iter()
         .fold(
-            reqwest::Client::builder()
+            attenuo_tls::http_client_builder()
                 .timeout(timeout)
                 .redirect(reqwest::redirect::Policy::none()),
             |b, c| b.add_root_certificate(c.clone()),

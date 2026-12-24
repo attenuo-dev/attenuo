@@ -593,7 +593,7 @@ pub(crate) fn http_client() -> Result<reqwest::Client> {
 
 /// The settings of [`http_client`], before it is built.
 pub(crate) fn client_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
+    attenuo_tls::http_client_builder()
         .timeout(std::time::Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
 }

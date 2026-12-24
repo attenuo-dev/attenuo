@@ -179,6 +179,13 @@ pub(crate) async fn serve(
                         // to finish.
                         _ = stop.changed() => return,
                     };
+                    metrics.tls_handshake_done(
+                        stream
+                            .get_ref()
+                            .1
+                            .negotiated_key_exchange_group()
+                            .map(|g| g.name()),
+                    );
                     // The end-entity certificate, when the client sent one: its handshake
                     // signature verified (`crate::client_cert_verifier`). The certificates
                     // the client sent after it are kept as intermediates (bounded,

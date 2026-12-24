@@ -23,6 +23,9 @@ postgres = ["attenuo-audit/postgres"]
 
 [dependencies]
 attenuo-core = { workspace = true }
+# The TLS provider with a post-quantum key exchange (ADR-0048), and the builder of every HTTP
+# client.
+attenuo-tls = { workspace = true, features = ["http"] }
 attenuo-token = { workspace = true }
 attenuo-audit = { workspace = true }
 attenuo-policy = { workspace = true }
@@ -53,6 +56,9 @@ zeroize = { workspace = true }
 rustix = { version = "1", default-features = false, features = ["std", "process", "fs"] }
 
 [dev-dependencies]
+# A plain `reqwest::Client` in a test, with the provider the client brings itself; attenuo's own
+# clients are made with attenuo-tls's.
+reqwest = { workspace = true, features = ["rustls-tls"] }
 tempfile = { workspace = true }
 # `tests/store.rs` reads the Postgres schema it imported into with the store's test access.
 attenuo-audit = { workspace = true, features = ["testing"] }

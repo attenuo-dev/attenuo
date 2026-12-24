@@ -20,6 +20,7 @@ testing = []
 # the server's `[store] backend = "postgres"`. Off by default, so a default build has none of
 # these dependencies; the release binaries turn it on through the server and the CLI.
 postgres = [
+    "dep:attenuo-tls",
     "dep:tokio-postgres",
     "dep:tokio",
     "dep:rustls",
@@ -48,6 +49,7 @@ subtle = { workspace = true }
 # A fresh id for the record of a single-writer acknowledgement (`sqlite/latch_marker.rs`).
 uuid = { workspace = true }
 # The `postgres` feature only.
+attenuo-tls = { workspace = true, optional = true }
 tokio-postgres = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }

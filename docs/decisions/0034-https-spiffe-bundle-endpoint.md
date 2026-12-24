@@ -182,3 +182,7 @@ These should be checked against the published texts before the status moves to a
 Not done here: option (b); the profile for `[[actor_trust]]`; a metric for state file writes; a fetch at start.
 
 Related: ADR-0028 (the bundle source this extends), ADR-0020 (the SPIFFE ID rules), ADR-0017 (the fetch rules).
+
+### Update 2026-12-24: the provider is `aws-lc-rs`
+
+The decision above stands, with one change: the `ring` provider is replaced by `aws-lc-rs`, as the crate `attenuo-tls` sets it up, because `ring` has no post-quantum key exchange ([ADR-0048](0048-post-quantum-cryptography.md) section 2). The SVID of the endpoint is checked with the same signature algorithms as before.

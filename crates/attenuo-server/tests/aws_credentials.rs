@@ -981,8 +981,8 @@ async fn an_https_endpoint_is_trusted_through_ca_pem_path() {
         .unwrap()
         .signed_by(&key, &issuer)
         .unwrap();
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    // Post-quantum only: whoever connects here has to offer it (ADR-0048).
+    let provider = attenuo_tls::provider(attenuo_tls::KeyExchange::RequirePostQuantum);
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()

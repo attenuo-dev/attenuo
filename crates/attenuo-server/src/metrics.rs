@@ -225,7 +225,7 @@ pub enum HandshakeFailure {
     /// does not verify.
     BadClientCertificate = 0,
     /// The peer does not speak TLS 1.3 with `http/1.1` as this listener does: another TLS
-    /// version, no common cipher suite, group or ALPN protocol, a message out of order, or
+    /// version, no common cipher suite or ALPN protocol, a message out of order, or
     /// bytes that are not TLS (a plain-HTTP request).
     Protocol = 1,
     /// The peer ended the handshake with a TLS alert, for example because it does not trust
@@ -235,16 +235,20 @@ pub enum HandshakeFailure {
     Timeout = 3,
     /// Anything else: the connection closed or broke during the handshake.
     Other = 4,
+    /// The client offers no key exchange group the listener accepts: with `key_exchange =
+    /// "require_post_quantum"`, a client without `X25519MLKEM768`.
+    KeyExchange = 5,
 }
 
 impl HandshakeFailure {
     /// Every reason, in index order.
-    pub const ALL: [HandshakeFailure; 5] = [
+    pub const ALL: [HandshakeFailure; 6] = [
         HandshakeFailure::BadClientCertificate,
         HandshakeFailure::Protocol,
         HandshakeFailure::PeerAlert,
         HandshakeFailure::Timeout,
         HandshakeFailure::Other,
+        HandshakeFailure::KeyExchange,
     ];
 
     /// The label value.
@@ -255,6 +259,7 @@ impl HandshakeFailure {
             HandshakeFailure::PeerAlert => "peer_alert",
             HandshakeFailure::Timeout => "timeout",
             HandshakeFailure::Other => "other",
+            HandshakeFailure::KeyExchange => "key_exchange",
         }
     }
 }
@@ -468,6 +473,9 @@ pub struct Metrics {
     requests_shed: AtomicU64,
     rate_limited: [[AtomicU64; 2]; RateLimitedBy::ALL.len()],
     request_timeouts: [AtomicU64; 2],
+    /// Finished TLS handshakes of the main and the console listener, by key exchange
+    /// ([`attenuo_tls::KEY_EXCHANGE_LABELS`]).
+    tls_handshakes: [AtomicU64; attenuo_tls::KEY_EXCHANGE_LABELS.len()],
     /// Failed client authentications, by [`CLIENT_AUTH_KINDS`] and [`ClientAuthFailure`].
     client_auth_failures: [[AtomicU64; ClientAuthFailure::ALL.len()]; 2],
     /// Failed admin sign-ins, by [`AdminAuthFailure`].
@@ -643,6 +651,7 @@ impl Default for Metrics {
             request_timeouts: Default::default(),
             client_auth_failures: Default::default(),
             admin_auth_failures: Default::default(),
+            tls_handshakes: Default::default(),
             tls_handshake_failures: Default::default(),
             tls_certificate_not_after_unix: AtomicU64::default(),
             tls_reloads: Default::default(),
@@ -1144,6 +1153,19 @@ impl Metrics {
     /// Count one request past a `[limits]` deadline.
     pub fn request_timed_out(&self, kind: TimeoutKind) {
         self.request_timeouts[kind as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one finished TLS handshake, by the key exchange group it used.
+    pub fn tls_handshake_done(&self, group: Option<rustls::NamedGroup>) {
+        let label = attenuo_tls::key_exchange_label(group);
+        for (name, count) in attenuo_tls::KEY_EXCHANGE_LABELS
+            .iter()
+            .zip(&self.tls_handshakes)
+        {
+            if *name == label {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Count one failed TLS handshake of the main listener.
@@ -2606,10 +2628,29 @@ impl Metrics {
     fn render_tls(&self, out: &mut String) {
         header_lines(
             out,
+            "tls_handshakes_total",
+            "Finished TLS handshakes of the main listener ([server.tls]) and of the console \
+             listener ([admin_ui.tls]), by key exchange (x25519mlkem768, x25519, secp256r1, \
+             secp384r1, other). Only x25519mlkem768 is post-quantum. Always 0 without either \
+             section.",
+            "counter",
+        );
+        for (label, count) in attenuo_tls::KEY_EXCHANGE_LABELS
+            .iter()
+            .zip(&self.tls_handshakes)
+        {
+            let _ = writeln!(
+                out,
+                "{PREFIX}_tls_handshakes_total{{key_exchange=\"{label}\"}} {}",
+                count.load(Ordering::Relaxed)
+            );
+        }
+        header_lines(
+            out,
             "tls_handshake_failures_total",
             "Failed TLS handshakes of the main listener ([server.tls]) and of the console \
              listener ([admin_ui.tls]), by reason (bad_client_certificate, protocol, \
-             peer_alert, timeout, other). Always 0 without either section.",
+             peer_alert, timeout, other, key_exchange). Always 0 without either section.",
             "counter",
         );
         for reason in HandshakeFailure::ALL {
@@ -4182,6 +4223,20 @@ mod tests {
                 "attenuo_client_certificate_crl_unchecked_total{{list=\"{list}\"}} 0\n"
             )));
         }
+        for label in [
+            "x25519mlkem768",
+            "x25519",
+            "secp256r1",
+            "secp384r1",
+            "other",
+        ] {
+            let line = format!("attenuo_tls_handshakes_total{{key_exchange=\"{label}\"}} 0\n");
+            assert!(text.contains(&line), "{line}: {text}");
+        }
+        m.tls_handshake_done(Some(rustls::NamedGroup::X25519MLKEM768));
+        m.tls_handshake_done(Some(rustls::NamedGroup::X25519MLKEM768));
+        m.tls_handshake_done(Some(rustls::NamedGroup::X25519));
+        m.tls_handshake_done(None);
         m.client_certificate_crl_unchecked(true);
         m.tls_handshake_failed(HandshakeFailure::Timeout);
         m.tls_handshake_failed(HandshakeFailure::Timeout);
@@ -4193,6 +4248,10 @@ mod tests {
         let text = m.render();
         check_text_format(&text).unwrap();
         for line in [
+            "attenuo_tls_handshakes_total{key_exchange=\"x25519mlkem768\"} 2",
+            "attenuo_tls_handshakes_total{key_exchange=\"x25519\"} 1",
+            "attenuo_tls_handshakes_total{key_exchange=\"secp256r1\"} 0",
+            "attenuo_tls_handshakes_total{key_exchange=\"other\"} 1",
             "attenuo_tls_handshake_failures_total{reason=\"timeout\"} 2",
             "attenuo_tls_handshake_failures_total{reason=\"peer_alert\"} 1",
             "attenuo_tls_handshake_failures_total{reason=\"protocol\"} 0",

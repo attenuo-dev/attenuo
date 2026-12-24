@@ -39,16 +39,6 @@ fn certificates(path: &Path, what: &str) -> Result<Vec<CertificateDer<'static>>,
     Ok(certs)
 }
 
-/// The *ring* crypto provider the Postgres TLS client is built with.
-///
-/// rustls marks its constructor deprecated since 0.23.48 because *ring* has no post-quantum
-/// key exchange. attenuo still builds rustls with the `ring` feature only, so this is the one
-/// place in this crate that calls it.
-#[allow(deprecated)]
-pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::ring::default_provider()
-}
-
 /// A `rustls` client configuration that trusts only the CA certificates in `ca_file` and,
 /// with `client`, presents that certificate chain and key.
 ///
@@ -73,7 +63,7 @@ pub(crate) fn client_config(
             ))
         })?;
     }
-    let provider = Arc::new(ring_provider());
+    let provider = attenuo_tls::provider(attenuo_tls::KeyExchange::PreferPostQuantum);
     let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| AuditError::Storage(format!("Postgres TLS: {e}")))?
@@ -207,11 +197,13 @@ mod tests {
     /// anything is sent: no handshake with some other name.
     #[test]
     fn a_name_that_does_not_parse_fails_the_connection() {
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(ring_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(rustls::RootCertStore::empty())
-            .with_no_client_auth();
+        let config = rustls::ClientConfig::builder_with_provider(attenuo_tls::provider(
+            attenuo_tls::KeyExchange::PreferPostQuantum,
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

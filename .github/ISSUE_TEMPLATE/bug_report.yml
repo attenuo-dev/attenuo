@@ -21,6 +21,7 @@ body:
       multiple: true
       options:
         - attenuo-core
+        - attenuo-tls
         - attenuo-token
         - attenuo-policy
         - attenuo-audit

@@ -178,3 +178,23 @@ top      attenuo-cli     ──► core, token, policy, audit, server
 ```
 
 No new external crate enters the workspace: the CLI had the server as a dev-dependency already. The two are released together, for the same targets and in one image. ADR-0040 names the missing edge as a reason why the CLI cannot reach the Vault client; the edge is there now, and the function opens no connection.
+
+### Amendment 2026-12-24: `attenuo-tls`
+
+The decision still stands. A tenth crate, `attenuo-tls`, holds the TLS cryptography of every connection ([ADR-0048](0048-post-quantum-cryptography.md), step Q1): one `rustls` provider, `aws-lc-rs` with `X25519MLKEM768` first, and with its feature `http` the builder that every HTTP client of the workspace starts from.
+
+- **Why a crate of its own.** The listeners, the HTTP clients of five crates and the Postgres client need the same provider, and a copy in each could drift. `attenuo-core` is free of I/O and is what the fuzz targets and the verifiers build, so an HTTP client and a TLS library do not belong there.
+- **Where it sits.** It depends on no crate of the workspace. `attenuo-audit` uses it only with its `postgres` feature, and without `http`. `attenuo-bench` uses it too, for its load client.
+- **How it stays the only one.** A test of the crate reads the source of the others and fails when shipped code makes a `reqwest` client or a `rustls` provider without it. `reqwest` is built with no provider of its own, so a client made another way panics when it is built instead of using other cryptography.
+
+```text
+top      attenuo-cli     ──► core, tls, token, policy, audit, server
+         attenuo-server  ──► core, tls, token, policy, audit, proxy, kms
+middle   attenuo-proxy   ──► core, tls
+         attenuo-audit   ──► token, core, tls (postgres)
+         attenuo-kms     ──► core, tls
+base     attenuo-tls         (no workspace dependencies)
+outside  attenuo-bench   ──► tls
+```
+
+New external crates: `aws-lc-rs` and `aws-lc-sys`, through `rustls`. `aws-lc-sys` compiles C and assembly, as the bundled SQLite already does.

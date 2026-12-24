@@ -117,3 +117,7 @@ The decision above stands, with one change: the files are no longer read only at
 ### Note 2026-12-22: text out of date at acceptance
 
 The console listener can serve TLS now. The admin and metrics listeners are still plain HTTP.
+
+### Update 2026-12-24: the provider is `aws-lc-rs`
+
+The decision above stands, with one change: the `ring` provider is replaced by `aws-lc-rs`, as the crate `attenuo-tls` sets it up, because `ring` has no post-quantum key exchange ([ADR-0048](0048-post-quantum-cryptography.md) section 2). It is still given to the rustls builder explicitly. The keys and certificates it accepts are the same. `[server.tls]` has one more setting, `key_exchange`.

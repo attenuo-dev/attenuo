@@ -580,7 +580,7 @@ impl VaultClient {
             check_namespace(at, ns)?;
         }
         let token = check_token(at, &c.token)?;
-        let mut builder = reqwest::Client::builder()
+        let mut builder = attenuo_tls::http_client_builder()
             .timeout(c.timeout)
             .connect_timeout(c.timeout)
             .redirect(reqwest::redirect::Policy::none());
