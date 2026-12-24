@@ -439,6 +439,22 @@ async fn bad_id_tokens_are_rejected_with_stable_codes() {
         bad("expired", with("exp", json!(now - 3600))),
         bad("not_yet_valid", with("iat", json!(now + 3600))),
         bad("missing_claim", with("sub", Value::Null)),
+        // Optional time claims: one that is present must be a number.
+        bad("missing_claim", with("nbf", json!((now - 60).to_string()))),
+        bad("missing_claim", with("nbf", Value::Null)),
+        // The JWT library does not decode claims whose `exp` or `nbf` is an object or an array
+        // with a member. An empty one is decoded, and is no number.
+        bad("bad_signature", with("nbf", json!({"seconds": now - 60}))),
+        bad("bad_signature", with("exp", json!({"seconds": now + 60}))),
+        bad("bad_signature", with("exp", json!([now + 60]))),
+        bad("missing_claim", with("nbf", json!({}))),
+        bad("missing_claim", with("nbf", json!([]))),
+        bad("missing_claim", with("exp", json!({}))),
+        bad(
+            "missing_claim",
+            with("auth_time", json!((now - 60).to_string())),
+        ),
+        bad("missing_claim", with("auth_time", Value::Null)),
         bad(
             "bad_signature",
             idp.sign(&impostor, Some("JWT"), &idp.id_token_claims("alice")),
@@ -969,6 +985,33 @@ async fn jag_bearer(h: &Harness, jag: &str, dpop: Option<String>) -> (StatusCode
     let resp = req.send().await.unwrap();
     let status = resp.status();
     (status, resp.json().await.unwrap_or(Value::Null))
+}
+
+/// A root token minted from an ID token and one minted from an ID-JAG carry the chain their
+/// lease is bound to, the user's attributes and times included, so a call with either passes
+/// the comparison the lease check makes.
+#[tokio::test]
+async fn the_lease_of_an_intake_is_bound_to_the_chain_of_its_token() {
+    let h = Harness::start().await;
+    let from_id_token = h.intake(&h.idp.id_token("alice"), "github:read_file").await;
+    let jag = h.idp.sign(
+        &h.idp.key,
+        Some("oauth-id-jag+jwt"),
+        &h.idp.id_jag_claims("alice", "planner"),
+    );
+    let from_id_jag = jag_bearer(&h, &jag, None).await;
+    for (what, (status, body)) in [("ID token", from_id_token), ("ID-JAG", from_id_jag)] {
+        assert_eq!(status, StatusCode::OK, "{what}: {body}");
+        let chain = h.verify(body["access_token"].as_str().unwrap());
+        let tenant = h.state.tenants().default_tenant();
+        let bound = attenuo_audit::LeaseRegistry::binding(
+            &*tenant.stores.leases,
+            &chain.hops.last().unwrap().lease,
+        );
+        assert_eq!(bound.unwrap(), Some(chain.digest()), "{what}");
+        let checked = tenant.pipeline.check_leases(&chain, h.state.now());
+        assert_eq!(checked, Ok(()), "{what}");
+    }
 }
 
 /// The checks draft-ietf-oauth-identity-assertion-authz-grant-06 §4.4.1 adds to (or states more

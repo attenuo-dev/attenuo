@@ -64,6 +64,9 @@ fn chains_for(
             leases
                 .register(&issued.lease, None, now + Duration::days(1))
                 .expect("lease");
+            leases
+                .bind(&issued.lease, &issued.chain.digest())
+                .expect("binding");
             verifier.verify(&issued.token, now).expect("verifies").chain
         })
         .collect()

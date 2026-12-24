@@ -243,6 +243,7 @@ async fn a_grant_whose_record_may_be_in_the_log_removes_the_approval() {
         lease.clone(),
     )
     .unwrap();
+    bind(&h, &chain);
     let a = Approval {
         id: uuid::Uuid::new_v4().to_string(),
         chain_id: lease.clone(),
@@ -677,6 +678,18 @@ impl Harness {
     }
 }
 
+/// The chain `token` carries: what its lease is bound to.
+fn chain_of(h: &Harness, token: &str) -> DelegationChain {
+    h.state
+        .tenants()
+        .default_tenant()
+        .keys()
+        .verifier
+        .verify(token, h.state.now())
+        .unwrap()
+        .chain
+}
+
 /// A one-hop chain over `lease`: what any token or chain naming the lease is checked with.
 fn chain_over(lease: &LeaseId, now: time::OffsetDateTime) -> DelegationChain {
     DelegationChain::root(
@@ -768,14 +781,14 @@ async fn a_root_mint_whose_lease_cannot_be_revoked_is_refused_by_the_lease_check
     assert_eq!(h.undo_failed("lease_issue"), "1");
     assert_undo_degraded(&h).await;
     // Other leases are not touched: the next mint goes through and its lease is live.
-    let (_, other) = h.mint().await;
+    let (other, _) = h.mint().await;
     let now = h.state.now();
     assert!(h
         .state
         .tenants()
         .default_tenant()
         .pipeline
-        .check_leases(&chain_over(&LeaseId::new(other), now), now)
+        .check_leases(&chain_of(&h, &other), now)
         .is_ok());
 }
 
@@ -802,7 +815,7 @@ async fn an_exchange_whose_lease_cannot_be_revoked_is_refused_by_the_lease_check
         .tenants()
         .default_tenant()
         .pipeline
-        .check_leases(&chain_over(&LeaseId::new(root_lease), now), now)
+        .check_leases(&chain_of(&h, &root), now)
         .is_ok());
 }
 
@@ -889,7 +902,7 @@ async fn a_renewal_that_cannot_be_undone_adds_no_usable_time() {
     assert!(renewed > previous, "the undo was meant to fail");
     assert_eq!(h.undo_failed("lease_renew"), "1");
     assert_undo_degraded(&h).await;
-    let chain = chain_over(&lease, h.state.now());
+    let chain = chain_of(&h, &token);
     // Before the old expiry the lease is live; from it on the added time is refused, though
     // the store holds the new expiry.
     let inside = previous - time::Duration::seconds(1);
@@ -937,6 +950,17 @@ async fn a_renewal_that_cannot_be_undone_adds_no_usable_time() {
     assert!(r["checks"].get("undo").is_none(), "{r}");
 }
 
+/// Bind the one lease of `chain` to it, as the issuer does.
+fn bind(h: &Harness, chain: &DelegationChain) {
+    h.state
+        .tenants()
+        .default_tenant()
+        .stores
+        .leases
+        .bind(&chain.hops[0].lease, &chain.digest())
+        .unwrap();
+}
+
 /// An approval for a gated `github/delete_repo` by run `run0`, asked through the pipeline:
 /// `(chain, call, approval id)`.
 fn ask(h: &Harness) -> (DelegationChain, attenuo_core::ToolCall, String) {
@@ -950,6 +974,7 @@ fn ask(h: &Harness) -> (DelegationChain, attenuo_core::ToolCall, String) {
         .register(&lease, None, now + time::Duration::hours(1))
         .unwrap();
     let chain = chain_over(&lease, now);
+    bind(h, &chain);
     let call = attenuo_core::ToolCall::new("github", "delete_repo", json!({"repo": "x"}));
     let d = h
         .state
