@@ -30,7 +30,7 @@ use std::sync::Arc;
 use attenuo_core::TenantId;
 use attenuo_token::DetachedSigner;
 
-use super::log::{seq_of, PostgresAudit};
+use super::log::{seq_of, Inner, PostgresAudit};
 use super::{big, get, Tx};
 use crate::chain::ChainRef;
 use crate::error::AuditError;
@@ -43,7 +43,7 @@ pub const DELIVERY_CONTEXT: &str = "attenuo-checkpoint-delivery-v1";
 pub const DELIVERY_SCAN_MAX: i64 = 256;
 
 /// Chains whose rows one shared read takes, at most
-/// ([`PostgresAudit::delivered_through_each`], [`PostgresAudit::rollback_view_each`]).
+/// ([`RollbackReads::delivered_through_each`], [`RollbackReads::rollback_view_each`]).
 pub const CHAINS_PER_READ: usize = 256;
 
 /// What a shared read found of one chain; the error is of that chain's own read.
@@ -488,22 +488,6 @@ impl PostgresAudit {
             .snapshot(|tx| rows(tx, chain, &sink, kind, None))
     }
 
-    /// The highest checkpoint seq a verified delivery row of this handle's sink names, if
-    /// any. A plain read.
-    ///
-    /// # Errors
-    ///
-    /// A store fault.
-    pub fn delivered_through(&self) -> Result<Option<u64>, AuditError> {
-        let Some(sink) = self.inner.delivery_sink.clone() else {
-            return Ok(None);
-        };
-        let trust = &self.inner.trust;
-        self.inner.store.snapshot(|tx| {
-            Ok(newest_verified(tx, trust, &sink, DeliveryKind::Checkpoint)?.map(|d| d.seq))
-        })
-    }
-
     /// [`record_delivery`](Self::record_delivery) of a checkpoint or anchor of the chain
     /// `chain`: for a tenant's chain the row names the chain, is signed over it, and is
     /// written in a transaction of that tenant (the trigger finds the tenant's checkpoint or
@@ -537,6 +521,164 @@ impl PostgresAudit {
         self.inner.store.tenant_write(tenant, |tx| insert(tx, &row))
     }
 
+    /// The reads of the full rollback check, a delivery row counting when it verifies under a
+    /// key this handle trusts.
+    pub fn rollback_reads(&self) -> RollbackReads {
+        RollbackReads {
+            inner: Arc::clone(&self.inner),
+            node: Arc::clone(&self.inner.trust),
+        }
+    }
+
+    /// [`rollback_reads`](Self::rollback_reads) under `node` in place of the trust of this
+    /// handle: the delivery rows of every chain, and the checkpoints and anchors of the default
+    /// chain, which the node's key signs. A tenant's own rows stay under its own keys. For a
+    /// node that must judge what a leader signed with a key made since; nothing is installed.
+    pub fn rollback_reads_under(&self, node: crate::CheckpointTrust) -> RollbackReads {
+        RollbackReads {
+            inner: Arc::clone(&self.inner),
+            node: Arc::new(super::trust::Trust::of(node)),
+        }
+    }
+
+    /// [`RollbackReads::delivered_through`] under this handle's trust.
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    pub fn delivered_through(&self) -> Result<Option<u64>, AuditError> {
+        self.rollback_reads().delivered_through()
+    }
+
+    /// [`RollbackReads::delivered_through_in`] under this handle's trust.
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    pub fn delivered_through_in(&self, chain: &ChainRef) -> Result<Option<u64>, AuditError> {
+        self.rollback_reads().delivered_through_in(chain)
+    }
+
+    /// [`RollbackReads::delivered_through_each`] under this handle's trust.
+    ///
+    /// # Errors
+    ///
+    /// A fault of a shared read: it says nothing of any chain.
+    pub fn delivered_through_each(
+        &self,
+        tenants: &[TenantId],
+    ) -> Result<Vec<OfChain<Option<u64>>>, AuditError> {
+        self.rollback_reads().delivered_through_each(tenants)
+    }
+
+    /// [`RollbackReads::rollback_view_each`] under this handle's trust.
+    ///
+    /// # Errors
+    ///
+    /// A fault of a shared read: it says nothing of any chain.
+    pub fn rollback_view_each(
+        &self,
+        asked: &[(TenantId, Option<u64>)],
+    ) -> Result<Vec<OfChain<super::RollbackView>>, AuditError> {
+        self.rollback_reads().rollback_view_each(asked)
+    }
+
+    /// [`RollbackReads::rollback_view_each_under`] under this handle's trust.
+    ///
+    /// # Errors
+    ///
+    /// As [`rollback_view_each`](Self::rollback_view_each).
+    pub fn rollback_view_each_under(
+        &self,
+        asked: &[(TenantId, Option<u64>)],
+        under: &BTreeMap<TenantId, crate::CheckpointTrust>,
+    ) -> Result<Vec<OfChain<super::RollbackView>>, AuditError> {
+        self.rollback_reads().rollback_view_each_under(asked, under)
+    }
+
+    /// [`RollbackReads::rollback_view_in`] under this handle's trust.
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    pub fn rollback_view_in(
+        &self,
+        chain: &ChainRef,
+        reference_seq: Option<u64>,
+    ) -> Result<super::RollbackView, AuditError> {
+        self.rollback_reads().rollback_view_in(chain, reference_seq)
+    }
+
+    /// [`RollbackReads::rollback_view`] under this handle's trust.
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    pub fn rollback_view(
+        &self,
+        reference_seq: Option<u64>,
+    ) -> Result<super::RollbackView, AuditError> {
+        self.rollback_reads().rollback_view(reference_seq)
+    }
+}
+
+/// What the full rollback check reads of the database (ADR-0037 section 7), under one trust for
+/// what the node's key signs ([`PostgresAudit::rollback_reads`]).
+#[derive(Clone)]
+pub struct RollbackReads {
+    inner: Arc<Inner>,
+    /// The keys that vouch for the delivery rows, and for the default chain's checkpoints and
+    /// anchors.
+    node: Arc<super::trust::Trust>,
+}
+
+impl std::fmt::Debug for RollbackReads {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RollbackReads").finish_non_exhaustive()
+    }
+}
+
+impl RollbackReads {
+    /// The highest checkpoint seq a verified delivery row of this handle's sink names, if
+    /// any. A plain read.
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    pub fn delivered_through(&self) -> Result<Option<u64>, AuditError> {
+        let Some(sink) = self.inner.delivery_sink.clone() else {
+            return Ok(None);
+        };
+        let trust = &*self.node;
+        self.inner.store.snapshot(|tx| {
+            Ok(newest_verified(tx, trust, &sink, DeliveryKind::Checkpoint)?.map(|d| d.seq))
+        })
+    }
+
+    /// Whether the newest delivery row of the default chain counts, as
+    /// [`delivered_through`](Self::delivered_through) reads them; also when there is none. A row
+    /// that does not may be of a key these reads do not have.
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    pub fn newest_delivery_counts(&self) -> Result<bool, AuditError> {
+        let Some(sink) = self.inner.delivery_sink.clone() else {
+            return Ok(true);
+        };
+        let chain = ChainRef::default_chain();
+        let rows = self
+            .inner
+            .store
+            .snapshot(|tx| rows(tx, &chain, &sink, DeliveryKind::Checkpoint, None))?;
+        Ok(settled(&self.node, &chain, rows.first()).is_some())
+    }
+
+    /// The keys that vouch for what the node's key signs, as they are now.
+    pub fn node_trust(&self) -> crate::CheckpointTrust {
+        self.node.state()
+    }
+
     /// [`delivered_through`](Self::delivered_through) of the chain `chain`: the highest
     /// checkpoint seq of that chain a verified delivery row of this handle's sink names. For a
     /// tenant's chain it is a step of the check that decides whether the tenant has keys
@@ -553,7 +695,7 @@ impl PostgresAudit {
         let Some(sink) = self.inner.delivery_sink.clone() else {
             return Ok(None);
         };
-        let trust = &self.inner.trust;
+        let trust = &*self.node;
         crate::chain_share::key_step(|| {
             self.inner.store.snapshot(|tx| {
                 Ok(
@@ -593,7 +735,7 @@ impl PostgresAudit {
                 let chain = ChainRef::of(t);
                 // The rows of the default chain name no tenant: the shared read has none of it.
                 let seq = (!t.is_default())
-                    .then(|| settled(&self.inner.trust, &chain, newest.get(t.as_str())))
+                    .then(|| settled(&self.node, &chain, newest.get(t.as_str())))
                     .flatten();
                 out.push(match seq {
                     Some(seq) => Ok(seq),
@@ -714,7 +856,7 @@ impl PostgresAudit {
                     Some(Ok(hash)) => Some(hash.clone()),
                     Some(Err(_)) => return None,
                 };
-                let delivered_seq = settled(&self.inner.trust, &chain, deliveries.get(name))?;
+                let delivered_seq = settled(&self.node, &chain, deliveries.get(name))?;
                 let anchor = match anchors.remove(name) {
                     None => None,
                     Some(a) if trust.tenant_anchor(&chain, &a.anchor) => {
@@ -771,7 +913,7 @@ impl PostgresAudit {
         let Some(tenant) = chain.tenant() else {
             return self.rollback_view(reference_seq);
         };
-        let trust = &self.inner.trust;
+        let trust = &*self.node;
         let sink = self.inner.delivery_sink.clone();
         let t = tenant.as_str();
         // The platform's check of the chain, which decides whether its tenant has keys: not on
@@ -825,7 +967,7 @@ impl PostgresAudit {
         &self,
         reference_seq: Option<u64>,
     ) -> Result<super::RollbackView, AuditError> {
-        let trust = &self.inner.trust;
+        let trust = &*self.node;
         let sink = self.inner.delivery_sink.clone();
         self.inner.store.snapshot(|tx| {
             let head = tx.query_one("SELECT seq, entry_hash FROM audit_head WHERE id = 1", &[])?;

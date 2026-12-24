@@ -115,6 +115,7 @@ The CHANGELOG's Unreleased section is the full record. The list below has one li
 - Rust API: `attenuo_server::AppState::from_config_on_postgres_with_chain_keys`, a function for tests, is gone. Call `AppState::from_config_on_postgres`. Config files, policies and the HTTP API need no change for this.
 - Rust API: set `gcp_kms` to `None` where `attenuo_server::config::IssuerSection` or `attenuo_server::issuer_keys::KeyPaths` is built with a struct literal, or keep `..Default::default()` for the first. Config files need no change for this.
 - Rust API: set `scim` to `None` where you build `attenuo_server::config::AdminUiSection` with a struct literal. Add an arm for `AccountUnknown`, `AccountInactive` and `SignInAgain` to a `match` on `attenuo_server::console_oidc::SessionStoreError`, and pass `None` as the new `external_id` of `Sessions::step_up`.
+- Rust API: remove the third argument, `keys`, where you call `attenuo_server::rollback::FullCheck::new`. Trust those keys on the audit store you pass instead (`with_checkpointing`, `trust_checkpoint_keys`). Config files and the HTTP API need no change for this.
 
 ## Upgrading from 0.5.0 to 0.6.0
 

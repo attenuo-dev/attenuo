@@ -3186,9 +3186,12 @@ async fn timer_run(node: &Node) -> (attenuo_audit::AuditEntry, Vec<attenuo_audit
 }
 
 /// Wait until the database records the delivery of the checkpoint at `seq` of `tenant`'s chain
-/// (or the platform's).
+/// (or the platform's, or the default one).
 async fn delivered_on(node: &Node, tenant: &str, seq: u64) {
-    let chain = attenuo_audit::ChainRef::of(&attenuo_audit::stored_chain_tenant(tenant).unwrap());
+    let chain = match tenant {
+        "default" => attenuo_audit::ChainRef::default_chain(),
+        _ => attenuo_audit::ChainRef::of(&attenuo_audit::stored_chain_tenant(tenant).unwrap()),
+    };
     let audit = Arc::clone(
         node.state()
             .leadership
@@ -4694,6 +4697,148 @@ async fn record_in_force_on(node: &Node) {
         },
     )
     .await;
+}
+
+/// The `[issuer]` key is rotated on the leader of a cluster without tenancy, and the leader
+/// ships a checkpoint of the log signed with the new key. When its lease's connection is opened
+/// again, its check judges that checkpoint under the keys in force and it goes on. A standby
+/// that started before the rotation reads the key files again, at a reconnect and at its
+/// takeover, and judges the log under them: no restart is needed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cluster_goes_on_after_an_issuer_key_rotation_with_a_reference() {
+    for required in [true, false] {
+        let test = "a_cluster_goes_on_after_an_issuer_key_rotation_with_a_reference";
+        let Some(db) = Db::new(test).await else {
+            return;
+        };
+        let (_reference, _sink, url) = Reference::start().await;
+        let a = db.start_as("a", &url, required, false).await.unwrap();
+        assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+        assert!(a.eventually_serving().await.is_some());
+        let b = db.start_as("b", &url, required, false).await.unwrap();
+        assert_eq!(b.tick().await, Role::Standby);
+        b.state().leadership.pause_ticks(true);
+
+        let (key, _) = rotate_issuer_key(&db, &["attenuo-a.toml", "attenuo-b.toml"]);
+        platform_reload_in_term(&a).await.unwrap();
+        let state = Arc::clone(a.state());
+        let (term, epoch) = state.leadership.serving().expect("a serves");
+        let newest = crate::cluster::scoped(
+            Some(crate::cluster::Scope::Term { term, epoch }),
+            state.blocking(|s| {
+                crate::checkpoint_tick(s).0.unwrap();
+                s.unscoped_audit()
+                    .checkpoints_before(u64::MAX, 1)
+                    .unwrap()
+                    .remove(0)
+            }),
+        )
+        .await;
+        assert_eq!(newest.kid, key.key_id());
+        delivered_on(&a, "default", newest.seq).await;
+
+        a.reopen_lease().await;
+        assert_eq!(a.try_tick().await, Ok(Role::Leader { epoch: 1 }));
+        b.reopen_lease().await;
+        assert_eq!(b.try_tick().await, Ok(Role::Standby));
+        let kid = |node: &Node| node.state().unscoped_audit().checkpoint_trust();
+        assert!(
+            !kid(&b).kids().any(|k| k == key.key_id()),
+            "the check puts nothing in force"
+        );
+
+        drop(a);
+        db.run_out();
+        assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+        b.state().leadership.pause_ticks(false);
+        assert!(b.eventually_serving().await.is_some(), "b does not serve");
+        assert!(kid(&b).kids().any(|k| k == key.key_id()));
+        assert!(b.state().leadership.rollback_detected().is_none());
+    }
+}
+
+/// What the rollback check reads again of the `[issuer]` keys follows the rules of a keys
+/// reload: another server's file, a key in two files, a file that is not read in time, and a
+/// config with no key are refused with why, and an external signer is asked nothing at a
+/// reconnect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_issuer_keys_are_read_again_by_the_rules_of_a_reload() {
+    use crate::rollback::When;
+    let test = "the_issuer_keys_are_read_again_by_the_rules_of_a_reload";
+    let Some(db) = Db::new(test).await else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    let node = db.start_as("a", &url, true, false).await.unwrap();
+    let state = node.state();
+    let config = state.config_path.clone().unwrap();
+    let started_with = std::fs::read_to_string(&config).unwrap();
+    let again = async |when| crate::issuer_keys::read_again(state, when).await;
+    let kids = |keys: attenuo_audit::CheckpointKeys| {
+        let mut kids: Vec<String> = keys.kids().map(str::to_owned).collect();
+        kids.sort();
+        kids
+    };
+    let held = kids(state.unscoped_audit().checkpoint_trust().uncapped_keys());
+    assert_eq!(kids(again(When::Reconnect).await.unwrap()), held);
+
+    let (key, _) = rotate_issuer_key(&db, &["attenuo-a.toml"]);
+    let rotated = std::fs::read_to_string(&config).unwrap();
+    let mut both = held.clone();
+    both.push(key.key_id());
+    both.sort();
+    for when in [When::Reconnect, When::Takeover] {
+        assert_eq!(kids(again(when).await.unwrap()), both);
+    }
+    let trusted = kids(state.unscoped_audit().checkpoint_trust().uncapped_keys());
+    assert_eq!(trusted, held, "nothing is put in force");
+
+    let refused = async |text: &str, why: &str| {
+        std::fs::write(&config, text).unwrap();
+        let e = again(When::Reconnect).await.err().unwrap();
+        assert!(e.contains(why), "{why}: {e}");
+        std::fs::write(&config, &rotated).unwrap();
+    };
+    let line = |text: &str, start: &str| {
+        let line = text.lines().find(|l| l.starts_with(start));
+        line.unwrap_or_else(|| panic!("no {start}")).to_owned()
+    };
+    let issuer = line(&rotated, "issuer = ");
+    refused(
+        &rotated.replace(&issuer, "issuer = \"https://another.example\""),
+        "another server's file",
+    )
+    .await;
+    let signing = line(&rotated, "private_key_pem_path");
+    let first = line(&started_with, "private_key_pem_path");
+    refused(&rotated.replace(&signing, &first), "same key").await;
+    refused(&rotated.replace(&signing, ""), "sets no [issuer]").await;
+    refused("[issuer", "TOML").await;
+    let vault = "\n[issuer.vault]\naddress = \"https://127.0.0.1:1\"\nkey = \"k\"\n\
+                 token_path = \"/nowhere\"\nkey_version = 1\nexpected_kids = []\n";
+    refused(&started_with.replace(&first, vault), "restart this node").await;
+
+    #[cfg(unix)]
+    {
+        let second = db.dir.path().join("k2.pem");
+        let held = std::fs::read(&second).unwrap();
+        std::fs::remove_file(&second).unwrap();
+        crate::test_mkfifo(&second);
+        state
+            .reload_reads
+            .set_limit("k2.pem", Duration::from_millis(100));
+        refused(&rotated, "k2.pem").await;
+        // The read waits for a writer: one that says nothing ends it.
+        drop(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&second)
+                .unwrap(),
+        );
+        std::fs::remove_file(&second).unwrap();
+        std::fs::write(&second, held).unwrap();
+        assert_eq!(kids(again(When::Reconnect).await.unwrap()), both);
+    }
 }
 
 /// On a cluster without tenancy, where the `[issuer]` key signs the record of the digests in
