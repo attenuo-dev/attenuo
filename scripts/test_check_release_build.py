@@ -86,13 +86,7 @@ ONE_SIDED = {
         BUILD + "        env:\n          CARGO_PROFILE_RELEASE_LTO: fat\n",
         None,
     ),
-    "release: the command over several lines": (
-        "release.yml",
-        BUILD,
-        "        run: |\n          cargo build --release --locked \\\n            --target ${{ matrix.target }}\n",
-        None,
-    ),
-    "release: a step that names the command before the build": ("release.yml", MUSL, ECHO + MUSL, RELEASE_JOB),
+    "release: a step before the build": ("release.yml", MUSL, ECHO + MUSL, RELEASE_JOB),
     "release: a variable of the job": (
         "release.yml",
         "    timeout-minutes: 90\n    strategy:",
@@ -119,6 +113,12 @@ ONE_SIDED = {
         "      - run: cargo build --release -p attenuo-cli\n      - name: Package\n",
         None,
     ),
+    "release: cross after the build": (
+        "release.yml",
+        "      - name: Package\n",
+        "      - run: cross build --release --target riscv64gc-unknown-linux-gnu\n      - name: Package\n",
+        None,
+    ),
     "release: a step renamed": ("release.yml", MUSL, "      - name: Install the musl tools\n", RELEASE_JOB),
 }
 
@@ -135,6 +135,77 @@ def test_a_step_that_names_the_command_does_not_end_the_comparison(tree):
     change(tree, "ci.yml", MUSL, ECHO + MUSL, CI_JOB)
     assert check(tree) == 0
     change(tree, "release.yml", BUILD, BUILD.replace("--locked", "--locked --offline"))
+    assert check(tree) == 1
+
+
+def over_lines(more: str) -> str:
+    return (
+        "        run: |\n          cargo build --release --locked \\\n"
+        f"            --target ${{{{ matrix.target }}}}{more}\n"
+    )
+
+
+def test_a_command_over_several_lines_is_compared_to_its_end(tree):
+    # The same first line in both, and then another second line in one of them.
+    change(tree, "release.yml", BUILD, over_lines(""))
+    change(tree, "ci.yml", BUILD, over_lines(""), CI_JOB)
+    assert check(tree) == 0
+    change(tree, "release.yml", over_lines(""), over_lines(" --features x"))
+    assert check(tree) == 1
+
+
+def test_the_build_may_be_on_a_later_line_of_what_a_step_runs(tree):
+    both = "        run: |\n          echo start\n          cargo build --release --locked\n"
+    change(tree, "release.yml", BUILD, both)
+    change(tree, "ci.yml", BUILD, both, CI_JOB)
+    assert check(tree) == 0
+
+
+def test_the_last_step_of_the_ci_job_must_be_the_build(tree):
+    # Both jobs alike, and neither builds: the ci.yml job then proves nothing.
+    for name, job in (("release.yml", RELEASE_JOB), ("ci.yml", CI_JOB)):
+        change(tree, name, BUILD, "        run: cargo check --release --locked\n", job)
+    assert check(tree) == 1
+    # The ci.yml job stops one step before the build.
+    for name, job in (("release.yml", RELEASE_JOB), ("ci.yml", CI_JOB)):
+        shutil.copy(ROOT / WORKFLOWS / name, tree / WORKFLOWS / name)
+    change(tree, "ci.yml", "      - name: Build\n" + BUILD, "", CI_JOB)
+    assert check(tree) == 1
+
+
+# An `env` or a list in a form the check does not read: it must stop, not pass.
+UNREADABLE = {
+    "a value on the next line": ("  CARGO_INCREMENTAL: 0\n", "  CARGO_INCREMENTAL: 0\n  RUSTFLAGS:\n    -C target-cpu=native\n", None),
+    "a block": ("  CARGO_INCREMENTAL: 0\n", "  CARGO_INCREMENTAL: 0\n  RUSTFLAGS: >-\n    -C target-cpu=native\n", None),
+    "an env in braces": (
+        "    timeout-minutes: 90\n    strategy:",
+        "    timeout-minutes: 90\n    env: {RUSTFLAGS: -Dwarnings}\n    strategy:",
+        RELEASE_JOB,
+    ),
+    "an env from an expression": (
+        "    timeout-minutes: 90\n    strategy:",
+        "    timeout-minutes: 90\n    env: ${{ fromJSON(vars.X) }}\n    strategy:",
+        RELEASE_JOB,
+    ),
+    "a list that is not deeper than its key": (
+        "    runs-on: ${{ matrix.os }}\n",
+        "    runs-on:\n    - self-hosted\n    - linux\n",
+        RELEASE_JOB,
+    ),
+}
+
+
+@pytest.mark.parametrize("case", UNREADABLE)
+def test_a_form_the_check_cannot_read_stops_it(tree, case):
+    change(tree, "release.yml", *UNREADABLE[case])
+    done = subprocess.run([sys.executable, str(tree / SCRIPT)], capture_output=True, text=True)
+    assert done.returncode == 1
+    assert "cannot read" in done.stderr, done.stdout
+
+
+def test_an_escaped_quote_does_not_end_a_string(tree):
+    for name, job, word in (("release.yml", RELEASE_JOB, "one"), ("ci.yml", CI_JOB, "two")):
+        change(tree, name, MUSL, f'      - run: echo "a \\" # {word}"\n' + MUSL, job)
     assert check(tree) == 1
 
 

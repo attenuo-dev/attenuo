@@ -14,19 +14,22 @@ the same thing, so this check compares what decides that:
 - the `defaults` of the workflow;
 - the steps. Every step of the ci.yml job must be, whole, the step at the same place in
   release.yml, the last of them must run `cargo build --release`, and no later step of
-  release.yml may run cargo.
+  release.yml may name cargo, cross or rustc.
 
 Comments and blank lines are left out. What release.yml does after the build (packing, the
 upload, the image, the draft release) is not in ci.yml and is not compared.
 
-The check reads the two files as text with the indentation they have (two spaces a level,
-the steps of a job deeper than `steps:`). A file written another way fails it.
+The check reads the two files as text, in the form they have: two spaces a level, what is
+under a key deeper than the key, and an `env` of lines `NAME: value`. It stops with an error
+at an `env` in another form (a value on the next line, a block, `{ .. }`, an expression) and
+at a list that is not deeper than its key. It is no YAML parser: review a change of form.
 
 Exit 0 when all parts are equal, 1 otherwise (or when a job or a part is missing).
 Its tests: `python3 -m pytest scripts/test_check_release_build.py`.
 """
 
 import pathlib
+import re
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -48,9 +51,14 @@ def without_comment(line: str) -> str:
     """`line` up to a `#` that starts a comment: one at the start of the line or after a
     space, outside single and double quotes."""
     quote = ""
+    escaped = False
     for i, c in enumerate(line):
-        if quote:
-            if c == quote:
+        if escaped:
+            escaped = False
+        elif quote:
+            if c == "\\" and quote == '"':
+                escaped = True
+            elif c == quote:
                 quote = ""
         elif c in "'\"":
             quote = c
@@ -74,7 +82,9 @@ def keys(lines: list[str], at: int) -> dict[str, list[str]]:
     out: dict[str, list[str]] = {}
     name = None
     for line in lines:
-        if indent(line) == at and ":" in line:
+        if indent(line) == at:
+            if line.lstrip().startswith("- ") or ":" not in line:
+                sys.exit(f"cannot read this line, which is not deeper than its key: {line.strip()}")
             name = line.strip().split(":", 1)[0]
             out[name] = [line]
         elif indent(line) > at and name is not None:
@@ -85,11 +95,18 @@ def keys(lines: list[str], at: int) -> dict[str, list[str]]:
 
 
 def env(lines: list[str]) -> dict[str, str]:
-    """The variables of an `env` block, as text."""
-    out = {}
+    """The variables of an `env` block, as text. Each is one line `NAME: value`."""
+    out: dict[str, str] = {}
+    if not lines:
+        return out
+    if lines[0].strip() != "env:":
+        sys.exit(f"cannot read an `env` in this form: {lines[0].strip()}")
     for line in lines[1:]:
         name, _, value = line.strip().partition(":")
-        out[name] = value.strip()
+        value = value.strip()
+        if indent(line) != indent(lines[1]) or not value or value[0] in "|>{[&*!":
+            sys.exit(f"cannot read this line of an `env`: {line.strip()}")
+        out[name] = value
     return out
 
 
@@ -106,6 +123,9 @@ def steps(lines: list[str]) -> list[list[str]]:
             return []
         out[-1].append(line)
     return out
+
+
+BUILDERS = re.compile(r"\b(cargo|cross|rustc)\b")
 
 
 def runs(step: list[str], what: str) -> bool:
@@ -165,8 +185,8 @@ def main() -> int:
     if not runs(ci.steps[-1], BUILD):
         found.append(f"the last step of {ci.where} does not run `{BUILD}`")
     for step in release.steps[len(ci.steps) :]:
-        if runs(step, "cargo "):
-            found.append(f"a step of {release.where} after the build runs cargo: {show(step[:1])}")
+        if any(BUILDERS.search(line) for line in step):
+            found.append(f"a step of {release.where} after the build names cargo, cross or rustc: {show(step[:1])}")
     if found:
         print(f"{release.where} and {ci.where} differ:")
         print("\n".join(found))
