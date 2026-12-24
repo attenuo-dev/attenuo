@@ -820,8 +820,9 @@ PR 1 to PR 7 give encryption at rest with a local key file for a single-tenant d
   | the CLI: a file under `/dev` written by its name, the mode of the old file kept, the temporary file not private, a symbolic link replaced (four mutations) | `an_opened_copy_is_private_wherever_its_file_is` |
   | the CLI: written through to the target, or a part left after a failure (two mutations) | `a_copy_that_is_not_whole_is_no_file`, `a_copy_that_is_stopped_is_no_file` |
   | the CLI: a signal leaves the part, or nothing is said of a part that cannot be removed (two mutations) | `a_copy_that_is_stopped_is_no_file` |
-  | the CLI: a handler for a signal that was ignored at the start, or the ignored signals read one off (two mutations) | `a_signal_that_was_ignored_at_the_start_does_not_stop_a_copy` |
+  | the CLI: a handler for a signal that was ignored at the start, the ignored signals read one off, or every signal taken for ignored (three mutations) | `a_signal_that_was_ignored_at_the_start_does_not_stop_a_copy` |
   | the CLI's lease tree: no line for the leases, or every agent called sealed when one is (two mutations) | `a_lease_tree_without_its_keys_says_what_is_not_known` |
+  | the words for `not_opened` leave out that the key service may refuse the key alone: the CLI's entry and lease tree, the console's entry and lease page (four mutations) | the tests of `render.rs`, the two console tests on stubbed answers |
   | the console's audit list or platform records take a header for the record, or say nothing of an admin record; no line on the lease page (six mutations) | the tests on stubbed answers |
   | an SDK: a tag given as a name, `false` for a binding that is not known, no reload in place of not known, a word it does not know taken for an opened record, a member of the tree dropped (seventeen mutations) | the tests of `test_admin.py` and `admin.test.ts` |
 
