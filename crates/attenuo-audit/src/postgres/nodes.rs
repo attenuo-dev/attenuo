@@ -392,6 +392,9 @@ pub(super) struct Drops {
     /// When the database recorded the drop of each key, in microseconds since 1970: the
     /// earliest of its rows that count.
     pub(super) at: BTreeMap<String, i64>,
+    /// The keys with rows that count and no time all the same: an earlier row of the key names a
+    /// signer that is not known, so it may have been dropped before the time the others give.
+    pub(super) untimed: BTreeSet<String>,
     /// The keys that signed those rows, for each key.
     pub(super) signed_by: BTreeMap<String, BTreeSet<String>>,
     /// The read was full: there may be rows it lacks, so it says nothing of any key.
@@ -407,6 +410,10 @@ pub(super) struct Drops {
 /// ceiling again under the new signer, with the time of that reload, and by that row alone the
 /// key would look dropped later than it was. A dropped key can only add a row, and a row can
 /// only make a time earlier, so fewer deliveries count, never more.
+///
+/// A row whose signer is not known cannot be checked: the signer may have been dropped with no
+/// ceiling of its own, as by a restart. When such a row is earlier than the time the others
+/// give, the key has no time ([`Drops::untimed`]), which is logged.
 ///
 /// A read of [`CEILING_ROWS_MAX`] rows may lack the earliest one of a key, so it gives no time
 /// of any key ([`Drops::full`]).
@@ -463,6 +470,21 @@ pub(super) fn drops(
             false
         });
         signers = found;
+    }
+    // What is left names a signer that is not known.
+    left.retain(|(c, at)| c.names_its_key().is_ok() && out.at.get(&c.kid).is_some_and(|t| at < t));
+    for (c, _) in left {
+        out.at.remove(&c.kid);
+        if out.untimed.insert(c.kid.clone()) {
+            tracing::warn!(
+                key = %c.kid,
+                signer = %c.signer_kid,
+                "a stored ceiling of a dropped audit key names a signer this node does not know, \
+                 and it is earlier than the ones that verify: when the key was dropped cannot be \
+                 told, so no delivery it signed counts on the chains of tenants and on the \
+                 platform chain. The Postgres durability guide says what to do"
+            );
+        }
     }
     Ok(out)
 }

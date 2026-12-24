@@ -1714,7 +1714,9 @@ impl FullCheck {
     fn judge_default(&self, when: When) -> Result<(Option<u64>, RollbackReads), RollbackVerdict> {
         // A node that started after a keys reload dropped a key, and has not led since, holds
         // none of the key: what it signed before is read under its stored ceiling.
-        let rows = self.audit.rollback_reads().with_stored_ceilings();
+        let rows = self.audit.rollback_reads();
+        let own = rows.node_trust();
+        let rows = rows.with_stored_ceilings();
         let mut seen = self.read_default(rows.map_err(|e| unread(&e))?);
         let settled = !matches!(seen.newest, Newest::Unverified(..))
             && seen.delivered.is_ok()
@@ -1725,7 +1727,7 @@ impl FullCheck {
                 || Ok(seen.rows.node_trust().uncapped_keys()),
                 |read| read(when),
             );
-            seen = self.read_default_again(seen, keys)?;
+            seen = self.read_default_again(&own, seen, keys)?;
         }
         seen.judge(self.required)?;
         if let Newest::Unverified(seq, why) = &seen.newest {
@@ -1776,9 +1778,11 @@ impl FullCheck {
     /// - Otherwise `first` stands, and is judged as without a second read. The second read can
     ///   only fail the run: by a rollback, or by a delivery that the keys read now vouch for and
     ///   the sink's answer is behind. The other chains are read under the keys read now only
-    ///   when these leave out no key the node holds, except one dropped with a stored ceiling.
+    ///   when these leave out no key of `own`, the ones the node held before the stored ceilings
+    ///   were read, except one dropped with a stored ceiling.
     fn read_default_again(
         &self,
+        own: &CheckpointTrust,
         first: DefaultSeen,
         read: Result<CheckpointKeys, String>,
     ) -> Result<DefaultSeen, RollbackVerdict> {
@@ -1848,7 +1852,7 @@ impl FullCheck {
                 }
                 let now = second.rows.node_trust();
                 let kept: Vec<_> = now.kids().collect();
-                if reached && rows.node_trust().kids().all(|kid| kept.contains(&kid)) {
+                if reached && own.kids().all(|kid| kept.contains(&kid)) {
                     rows = second.rows;
                 }
                 why

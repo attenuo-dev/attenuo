@@ -3290,3 +3290,51 @@ fn a_start_knows_the_default_deliveries_of_a_dropped_key() {
     assert_eq!(asked.lock().unwrap()["default"], [2]);
     assert_eq!(unknown.load(Ordering::Relaxed), 0);
 }
+
+/// A node that still holds a dropped key when it takes over reads the other chains under the keys
+/// as they are kept now, whatever ceilings of older keys the dropped one signed: those are no keys
+/// of the node, so it does not matter that the keys read now leave them out. A delivery by the
+/// new key above the head of a chain is then found.
+#[test]
+fn an_old_ceiling_by_the_dropped_key_keeps_no_chain_under_the_older_keys() {
+    let test = "an_old_ceiling_by_the_dropped_key_keeps_no_chain_under_the_older_keys";
+    for old_ceiling in [false, true] {
+        let Some(mut db) = Dropped::new(test) else {
+            return;
+        };
+        if old_ceiling {
+            let (oldest, signer) = (issuer(), db.bed.platform.detached_signer());
+            let key = oldest.detached_signer().public_key();
+            db.bed
+                .admin
+                .execute_batch("UPDATE cluster_lease SET lease_until = '-infinity'")
+                .unwrap();
+            let fence = lead_for_tests(&db.bed.config).unwrap();
+            attenuo_audit::ClusterStore::open(&db.bed.config, &fence, "a")
+                .unwrap()
+                .record_key_ceiling(&oldest.key_id(), &key, 1, &signer)
+                .unwrap();
+        }
+        // The dropped key signed the newest checkpoint the sink has, and the new key recorded
+        // its delivery.
+        let shipped = db.heads["default"].clone();
+        db.reload(true);
+        db.heads.insert("default".to_owned(), shipped);
+        db.bed
+            .admin
+            .execute_batch(
+                "ALTER TABLE checkpoint_deliveries DISABLE TRIGGER USER; \
+                 DELETE FROM checkpoint_deliveries; \
+                 ALTER TABLE checkpoint_deliveries ENABLE TRIGGER USER",
+            )
+            .unwrap();
+        db.deliveries("default", 2, 1, &db.new);
+        assert_eq!(db.run(After::Takeover).0, Ok(Some(2)), "{old_ceiling}");
+        db.deliveries("acme", 9, 1, &db.new);
+        let (out, _) = db.run(After::Takeover);
+        assert!(
+            rollback(&out).contains("tenant `acme`"),
+            "{old_ceiling}: {out:?}"
+        );
+    }
+}

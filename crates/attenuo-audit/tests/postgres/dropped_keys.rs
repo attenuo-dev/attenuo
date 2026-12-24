@@ -379,6 +379,83 @@ fn a_later_reload_moves_the_time_of_no_dropped_key() {
     assert_eq!(delivered(&bed.log, "acme"), Ok(Some(newer)));
 }
 
+/// The signer of a key's first ceiling can go with no ceiling of its own: by a node that starts
+/// without it, or by a reload once no row needs it. A later ceiling of the key, stored while the
+/// signer was still listed, then gives a later time than that of the drop, so the key has none:
+/// what it signed after its drop never counts. The keys listed again tell the time again.
+#[test]
+fn a_dropped_key_has_no_time_once_the_signer_of_its_first_ceiling_is_gone() {
+    let (old, second, third) = (issuer(), issuer(), issuer());
+    let test = "a_dropped_key_has_no_time_once_the_signer_of_its_first_ceiling_is_gone";
+    for by_reload in [true, false] {
+        let Some(mut bed) = Bed::new(test, &old) else {
+            return;
+        };
+        let seq = bed.deliver("acme", 3);
+        bed.reload(&second, &[&second]);
+        let at = bed.dropped_at(&old.key_id(), &second);
+        bed.plant("acme", &old, [(1_000, at + 1)]);
+        bed.reload(&third, &[&third, &second]);
+        assert!(bed.dropped_at(&old.key_id(), &third) > at + 1);
+        assert_eq!(delivered(&bed.log, "acme"), Ok(Some(seq)));
+        // By a reload: the newest delivery that counts is by the key in force, so no other key
+        // is kept.
+        let newer = by_reload.then(|| {
+            let newer = bed.deliver("acme", 3);
+            assert_eq!(bed.reload(&third, &[&third]).ceilings().count(), 0);
+            newer
+        });
+        let log = bed.started(&third, &[&third]);
+        assert_eq!(delivered(&log, "acme"), Ok(newer));
+        assert_eq!(unknown(&log) > 0, !by_reload);
+        let again = bed.started(&third, &[&third, &second]);
+        assert_eq!(delivered(&again, "acme"), Ok(newer.or(Some(seq))));
+    }
+}
+
+/// A ceiling whose signer is not known takes the time of its key only when it was recorded before
+/// the ones that verify and names the key it is of. The other dropped keys keep theirs.
+#[test]
+fn an_earlier_ceiling_of_an_unknown_signer_takes_the_time_of_its_key() {
+    let (first, old, new, listed) = (issuer(), issuer(), issuer(), issuer());
+    let test = "an_earlier_ceiling_of_an_unknown_signer_takes_the_time_of_its_key";
+    let Some(mut bed) = Bed::new(test, &first) else {
+        return;
+    };
+    let beta = bed.deliver("beta", 3);
+    bed.reload(&old, &[&old]);
+    let acme = bed.deliver("acme", 3);
+    bed.reload(&new, &[&new, &listed]);
+    let at = bed.dropped_at(&old.key_id(), &new);
+    let key = hex::encode(old.detached_signer().public_key());
+    let weak = "00".repeat(32);
+    for (signer, key, at, known) in [
+        ("unknown", &key, at + 1, true),
+        ("unknown", &key, at, true),
+        ("unknown", &weak, at - 1, true),
+        // Its signer is known, and did not sign it.
+        (listed.key_id().as_str(), &key, at - 1, true),
+        ("unknown", &key, at - 1, false),
+    ] {
+        bed.db
+            .sql(&format!(
+                "ALTER TABLE audit_key_ceilings DISABLE TRIGGER USER; \
+                 DELETE FROM audit_key_ceilings WHERE signature = 'junk'; \
+                 INSERT INTO audit_key_ceilings (kid, signer_kid, public_key, ceiling, \
+                     signature, recorded_at) VALUES ('{}', '{signer}', decode('{key}', 'hex'), 0, \
+                     'junk', timestamptz 'epoch' + {at} * interval '1 microsecond'); \
+                 ALTER TABLE audit_key_ceilings ENABLE TRIGGER USER",
+                old.key_id()
+            ))
+            .unwrap();
+        for log in [&bed.log, &bed.started(&new, &[&new, &listed])] {
+            let found = delivered(log, "acme");
+            assert_eq!(found, Ok(known.then_some(acme)), "{signer} {key} {at}");
+            assert_eq!(delivered(log, "beta"), Ok(Some(beta)));
+        }
+    }
+}
+
 /// A ceiling whose signature does not verify under a key the keys file lists says nothing of
 /// when its key was dropped: with no other, no delivery of that key counts. Neither does a
 /// ceiling when the rows of the table fill a read, for an earlier one may be past it.
@@ -432,9 +509,10 @@ fn a_ceiling_that_does_not_verify_gives_no_time() {
     bed.db
         .sql(&format!(
             "ALTER TABLE audit_key_ceilings DISABLE TRIGGER USER; \
-             DELETE FROM audit_key_ceilings WHERE signer_kid = '{}'; \
+             DELETE FROM audit_key_ceilings WHERE signer_kid IN ('{}', '{}'); \
              ALTER TABLE audit_key_ceilings ENABLE TRIGGER USER",
-            new.key_id()
+            new.key_id(),
+            other.key_id()
         ))
         .unwrap();
     store(&new);
@@ -682,6 +760,36 @@ fn a_chain_that_cannot_be_told_keeps_every_dropped_key() {
     }
 }
 
+/// A reload reads at most 64 chains on their own to find the signers of the newest deliveries,
+/// so that rows that do not count make no reload wait for long. At that many it cannot tell, and
+/// keeps every key it drops.
+#[test]
+fn a_reload_reads_a_bounded_number_of_chains_on_their_own() {
+    let (old, new) = (issuer(), issuer());
+    let test = "a_reload_reads_a_bounded_number_of_chains_on_their_own";
+    let Some(mut bed) = Bed::new(test, &old) else {
+        return;
+    };
+    let names: Vec<String> = (0..80).map(|i| format!("t{i:02}")).collect();
+    for name in &names {
+        bed.write(name, 1);
+    }
+    let cost = |chains: std::ops::Range<usize>| {
+        for name in &names[chains] {
+            bed.junk(name, "gone", 1_000, 1, 0);
+        }
+        let start = statements_of_this_thread();
+        let plan = bed.log.plan_checkpoint_trust(&keys_of(&[&new])).unwrap();
+        let ceilings = plan.ceilings().count();
+        (ceilings, statements_of_this_thread() - start)
+    };
+    let (ceilings, _) = cost(0..63);
+    assert_eq!(ceilings, 0);
+    let (ceilings, at_the_limit) = cost(63..64);
+    assert_eq!(ceilings, 1);
+    assert_eq!(cost(64..80), (1, at_the_limit));
+}
+
 /// On the default chain the second read takes, of a dropped key, only rows up to its ceiling.
 #[test]
 fn rows_above_the_ceiling_of_a_dropped_key_hide_none_below_it() {
@@ -806,7 +914,7 @@ fn a_page_after_a_drop_takes_the_statements_of_one_chain() {
 
 /// The times of the dropped keys are read once for all chains of a check, also for those whose
 /// newest row does not count: such a chain costs the statements it costs when no key was
-/// dropped. So while the ceilings fill a read and give no time.
+/// dropped. So while the key has no time that can be told, and while the ceilings fill a read.
 #[test]
 fn the_drops_are_read_once_for_a_check() {
     let (old, new) = (issuer(), issuer());
@@ -830,6 +938,16 @@ fn the_drops_are_read_once_for_a_check() {
     let before = for_each(&bed.log, Some(1));
     bed.reload(&new, &[&new]);
     assert_eq!(for_each(&bed.log, Some(1)), before);
+    bed.db
+        .sql(
+            "ALTER TABLE audit_key_ceilings DISABLE TRIGGER USER; \
+             INSERT INTO audit_key_ceilings (kid, signer_kid, public_key, ceiling, signature, \
+                 recorded_at) SELECT kid, 'unknown', public_key, 0, 's', timestamptz 'epoch' \
+             FROM audit_key_ceilings; \
+             ALTER TABLE audit_key_ceilings ENABLE TRIGGER USER",
+        )
+        .unwrap();
+    assert_eq!(for_each(&bed.log, None), before);
     bed.fill_ceilings();
     assert_eq!(for_each(&bed.log, None), before);
 }

@@ -54,6 +54,10 @@ pub const DELIVERY_SCAN_MAX: i64 = 256;
 /// ([`RollbackReads::delivered_through_each`], [`RollbackReads::rollback_view_each`]).
 pub const CHAINS_PER_READ: usize = 256;
 
+/// Chains that [`PostgresAudit::newest_delivery_signers`] reads on their own, at most: each such
+/// read can check the signatures of twice [`DELIVERY_SCAN_MAX`] rows.
+const SIGNER_READS_MAX: usize = 64;
+
 /// What a shared read found of one chain; the error is of that chain's own read.
 type OfChain<T> = Result<T, AuditError>;
 
@@ -382,8 +386,9 @@ struct DeliveryKeys<'a> {
 
 /// When the dropped keys were dropped, as one read of a rollback check found it, with the keys
 /// it was read for: those trusted for every row, and those bound by the time of their drop.
-/// Kept only when it has a time for each of the second, so a ceiling stored since is not missed,
-/// or when the ceilings filled the read, which another read would find again.
+/// Kept only when it says of each of the second when it was dropped or that this cannot be told,
+/// so a ceiling stored since is not missed, or when the ceilings filled the read, which another
+/// read would find again.
 #[derive(Default)]
 struct KeptDrops(Mutex<Option<(KeptFor, Arc<super::nodes::Drops>)>>);
 
@@ -428,7 +433,11 @@ impl<'a> DeliveryKeys<'a> {
         }
         let listed = |kid: &str| self.listed.contains(kid);
         let drops = Arc::new(super::nodes::drops(tx, &self.listed, listed)?);
-        let told = drops.full || read_for.1.iter().all(|kid| drops.at.contains_key(kid));
+        let told = drops.full
+            || read_for
+                .1
+                .iter()
+                .all(|kid| drops.at.contains_key(kid) || drops.untimed.contains(kid));
         if let Some(kept) = kept.as_deref_mut().filter(|_| told) {
             *kept = Some((read_for, Arc::clone(&drops)));
         }
@@ -768,8 +777,9 @@ impl PostgresAudit {
     }
 
     /// The keys that signed the newest delivery that counts, of a checkpoint and of an anchor, of
-    /// each chain but the default one. `None` when that cannot be told of a chain, which is
-    /// logged: too many of its rows do not count, or its read failed. The search ends there.
+    /// each chain but the default one. `None` when that cannot be told, which is logged: too many
+    /// rows of a chain do not count, its read failed, or [`SIGNER_READS_MAX`] chains had to be
+    /// read on their own. The search ends there: the signer of the log waits for it.
     ///
     /// # Errors
     ///
@@ -787,10 +797,18 @@ impl PostgresAudit {
             .map(|(t, _)| t)
             .collect();
         let reads = self.rollback_reads();
+        let mut on_their_own = 0;
         for kind in [DeliveryKind::Checkpoint, DeliveryKind::Anchor] {
             let mut untold = None;
-            reads.newest_of(&chains, kind, |t, found| {
+            reads.newest_of(&chains, kind, |t, own_read, found| {
+                on_their_own += usize::from(own_read);
                 match found {
+                    _ if on_their_own >= SIGNER_READS_MAX => {
+                        let e = format!(
+                            "the newest delivery of {SIGNER_READS_MAX} chains does not count"
+                        );
+                        untold = Some((t.clone(), AuditError::Storage(e)));
+                    }
                     Ok(Search::Found(d)) => {
                         kids.insert(d.kid);
                     }
@@ -1139,7 +1157,7 @@ impl RollbackReads {
             out.resize_with(tenants.len(), || Ok(None));
             return Ok(out);
         }
-        self.newest_of(tenants, kind, |t, found| {
+        self.newest_of(tenants, kind, |t, _, found| {
             let newest = found.and_then(|d| d.known(&self.node, &ChainRef::of(t), kind));
             out.push(newest.map(|d| d.map(|d| d.seq)));
             true
@@ -1149,12 +1167,13 @@ impl RollbackReads {
 
     /// Give `each` the newest delivery of `kind` that counts of the chain of each of `tenants`,
     /// in their order, read as [`delivered_through_each`](Self::delivered_through_each) says,
-    /// for as long as it answers true. Without a sink it gives none.
+    /// and whether the chain had to be read on its own, for as long as it answers true. Without a
+    /// sink it gives none.
     fn newest_of(
         &self,
         tenants: &[TenantId],
         kind: DeliveryKind,
-        mut each: impl FnMut(&TenantId, OfChain<Search>) -> bool,
+        mut each: impl FnMut(&TenantId, bool, OfChain<Search>) -> bool,
     ) -> Result<(), AuditError> {
         let Some(sink) = self.inner.delivery_sink.as_deref() else {
             return Ok(());
@@ -1175,6 +1194,7 @@ impl RollbackReads {
                 let settled = (!t.is_default())
                     .then(|| settled(&keys, &chain, newest.get(t.as_str())))
                     .flatten();
+                let own_read = settled.is_none();
                 let found = match settled {
                     Some(Some(d)) => Ok(Search::Found(d.clone())),
                     Some(None) => Ok(Search::None(BTreeSet::new())),
@@ -1184,7 +1204,7 @@ impl RollbackReads {
                             .snapshot(|tx| self.newest_in(tx, &chain, sink, kind))
                     }),
                 };
-                if !each(t, found) {
+                if !each(t, own_read, found) {
                     return Ok(());
                 }
             }

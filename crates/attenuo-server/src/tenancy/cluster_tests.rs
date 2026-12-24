@@ -8983,7 +8983,7 @@ async fn a_tenants_chain_is_judged_while_the_default_tenant_holds_the_connection
         check.judge_tenant(&gamma, &keys).expect("gamma's chain");
         let default = check.run(crate::rollback::When::Takeover);
         let why = default.expect_err("the default chain's reads find no connection");
-        let read = "the deliveries could not be read: ";
+        let read = "the database could not be read: ";
         assert!(why.detail().starts_with(read), "{why:?}");
         drop(rest);
         check
