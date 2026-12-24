@@ -257,30 +257,44 @@ pub fn an_imported_chain_goes_on_as_the_tenants(f: &dyn Factory) {
         ..limits()
     };
     // The imported anchor keeps its shipped time: a source with no sink never shipped it, so
-    // it is listed as not shipped, and with a sink the tenant's first prune waits for it to be
-    // delivered, as for an anchor of its own.
-    let unshipped: Vec<u64> = ra
-        .unshipped_anchors()
-        .unwrap()
-        .iter()
-        .map(|a| a.anchor.through_seq)
-        .collect();
-    assert_eq!(unshipped, vec![4], "{name}");
-    let with_sink = attenuo_audit::PruneLimits {
+    // it is listed as not shipped. Nothing here ships it either, so with a sink the tenant's
+    // first prune does not wait for it. It waits for a checkpoint of the tenant's own.
+    let unshipped = || -> Vec<u64> {
+        let listed = ra.unshipped_anchors().unwrap();
+        listed.iter().map(|a| a.anchor.through_seq).collect()
+    };
+    assert_eq!(unshipped(), vec![4], "{name}");
+    let delivered = |through: Option<u64>| attenuo_audit::PruneLimits {
         sink: Some(attenuo_audit::SinkProgress {
             degraded: false,
-            delivered_through: Some(16),
+            delivered_through: through,
         }),
         ..any_age
     };
-    let r = ra.prune_through_expecting(12, None, &Default::default(), &with_sink, &prune_record);
-    assert!(
-        matches!(&r, Err(AuditError::PruneRefused { guard: attenuo_audit::PruneGuard::SinkBehind, detail })
-            if detail.contains("through seq 4")),
-        "{name}: {r:?}"
-    );
-    ra.mark_anchor_shipped(4, now()).unwrap();
-    assert!(ra.unshipped_anchors().unwrap().is_empty(), "{name}");
+    let sink_behind = |r: &Result<attenuo_audit::PruneOutcome, AuditError>, why: &str| {
+        matches!(r, Err(AuditError::PruneRefused { guard: attenuo_audit::PruneGuard::SinkBehind, detail })
+            if detail.contains(why))
+    };
+    for through in [None, Some(11)] {
+        let limits = delivered(through);
+        let plan = ra
+            .prune_plan(attenuo_audit::PlanBound::Through(16), &limits)
+            .unwrap();
+        assert!(!plan.guards.anchor_undelivered, "{name}: {plan:?}");
+        assert_eq!(plan.through, None, "{name}: {plan:?}");
+        assert_eq!(plan.guards.limited_by, Some("sink_behind"), "{name}");
+        let r = ra.prune_through_expecting(12, None, &Default::default(), &limits, &prune_record);
+        assert!(
+            sink_behind(&r, "a checkpoint at or after seq 12"),
+            "{name}: {r:?}"
+        );
+    }
+    let with_sink = delivered(Some(16));
+    let plan = ra
+        .prune_plan(attenuo_audit::PlanBound::Through(12), &with_sink)
+        .unwrap();
+    assert!(!plan.guards.anchor_undelivered, "{name}: {plan:?}");
+    assert_eq!(plan.through, Some(12), "{name}: {plan:?}");
     let out = ra
         .prune_through_expecting(12, None, &Default::default(), &with_sink, &prune_record)
         .unwrap();
@@ -312,6 +326,30 @@ pub fn an_imported_chain_goes_on_as_the_tenants(f: &dyn Factory) {
     assert!(report.ok, "{name}: {report:?}");
     assert_eq!(report.pruned_through, Some(12), "{name}");
     assert_eq!(boundaries(), [Some(12), Some(4), None], "{name}");
+
+    // The tenant's own anchor holds the next prune until it is delivered, as on any chain.
+    log.chain_settle_checkpoints(&a).unwrap();
+    let head = log.chain_checkpoint_signed(&a, now()).unwrap().seq;
+    let with_sink = delivered(Some(head));
+    let bound = attenuo_audit::PlanBound::Through(head);
+    let plan = ra.prune_plan(bound, &with_sink).unwrap();
+    assert!(plan.guards.anchor_undelivered, "{name}: {plan:?}");
+    assert_eq!(plan.through, None, "{name}: {plan:?}");
+    assert_eq!(plan.guards.limited_by, Some("sink_behind"), "{name}");
+    let r = ra.prune_through_expecting(head, None, &Default::default(), &with_sink, &prune_record);
+    assert!(
+        sink_behind(&r, "the anchor of the prune through seq 12"),
+        "{name}: {r:?}"
+    );
+    ra.mark_anchor_shipped(12, now()).unwrap();
+    assert_eq!(unshipped(), vec![4], "{name}");
+    let plan = ra.prune_plan(bound, &with_sink).unwrap();
+    assert!(!plan.guards.anchor_undelivered, "{name}: {plan:?}");
+    assert_eq!(plan.through, Some(head), "{name}: {plan:?}");
+    let out = ra
+        .prune_through_expecting(head, None, &Default::default(), &with_sink, &prune_record)
+        .unwrap();
+    assert_eq!(out.anchor.anchor.previous_through_seq, Some(12), "{name}");
 }
 
 /// A source never pruned is imported from its genesis: `base_seq` 0, its first row links to
@@ -593,6 +631,22 @@ pub fn an_imported_section_the_store_cannot_check_is_never_left_out(f: &dyn Fact
     assert!(!own.contains(&import.checkpoints[0].signature), "{name}");
     log.chain_apply_trust(&a, scoped(&issuer, &source)).unwrap();
     let text = export(&*ra, 5).unwrap();
+    // The source's anchor starts the range, as it was signed: it names no tenant.
+    let source_anchor = &import.anchors[0].anchor;
+    assert_eq!(source_anchor.tenant, None, "{name}");
+    let header: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    assert_eq!(
+        header["anchor"],
+        serde_json::to_value(source_anchor).unwrap(),
+        "{name}"
+    );
+    for read in [
+        ra.newest_anchor().unwrap().into_iter().collect(),
+        ra.anchors_before(u64::MAX, 10).unwrap(),
+        ra.unshipped_anchors().unwrap(),
+    ] {
+        assert_eq!(read, import.anchors, "{name}");
+    }
     for cp in import.checkpoints.iter().filter(|c| c.seq >= 5) {
         assert!(
             text.contains(&cp.signature),

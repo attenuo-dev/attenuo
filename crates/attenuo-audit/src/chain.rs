@@ -227,6 +227,15 @@ impl ChainRef {
         Some(tenant)
     }
 
+    /// Whether a prune of this chain waits until `[audit.sink]` has delivered `anchor`, its
+    /// newest one. Not for an anchor of an imported section: of a tenant's chain only those
+    /// name no tenant. They are the source's, and nothing here ships them. The caller has
+    /// read the anchor in the chain's stored form, and checked it as it checks any other of the
+    /// chain.
+    pub(crate) fn waits_for_delivery(&self, anchor: &crate::prune::StoredAnchor) -> bool {
+        anchor.shipped_at.is_none() && (self.is_default() || anchor.anchor.tenant.is_some())
+    }
+
     /// Whether this is the default chain.
     pub fn is_default(&self) -> bool {
         self.tenant.is_none()
