@@ -2226,6 +2226,15 @@ impl AuditLog for PostgresAudit {
         self.inner.sealing.open(&ChainRef::default_chain(), entry)
     }
 
+    fn holds_sealed(&self, from: u64, through: u64) -> Result<bool, AuditError> {
+        chain_engine::holds_sealed(through, |through| {
+            self.inner.store.fenced_snapshot(|tx| {
+                let mut chain = PgChainTx::new(tx, false, &self.inner.trust);
+                chain_engine::look_for_sealed(&mut chain, from, through)
+            })
+        })
+    }
+
     fn range_filtered(
         &self,
         from_seq: u64,

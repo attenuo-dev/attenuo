@@ -463,6 +463,14 @@ The writer (plan PR 5, `crates/attenuo-audit/src/record_seal.rs`) fixed these de
 6. **The prune opens what its checkpoint covers**, as the signer does, and seals its own record.
 7. **A search uses every index key of the chain**, not only those of the range (section 6). A chain makes one a month, so the list stays short, and the chain says at once which keys there are. A key that cannot be had fails the search.
 
+### Amendment (2026-12-23): exports and archives of a sealed log
+
+The exports (plan PR 8) fixed these details of section 8.
+
+1. **The format is `attenuo-audit-export-v4`**, for the export or archive of any chain whose declared range holds a sealed entry. The plan said version 3, which became the format of a tenant's chain in 0.6.0. A verifier older than version 4 refuses such a file at its header, and one that knows version 4 refuses a sealed entry in a file of version 2 or 3. The export of a range with no sealed entry keeps its version and its bytes.
+2. **The stored rows choose the format**, not the configuration, the clock or a filter, so an archive made again is the same file.
+3. **The record id of a sealed entry is on one entry only**, over all the files that are verified together. The store can keep apart only the ids of the rows it still has. So a copy of an archived sealed record that was appended to the live chain is found when the archive and the live export are verified together, not in the live export alone.
+
 ### 10. Out of scope
 
 - Encrypting configuration, policy or key files (the issuer key has ADR-0035).

@@ -13,6 +13,7 @@ import {
   DpopKey,
   ENTRY_HASH_VERSION,
   EXPORT_FORMAT,
+  EXPORT_FORMAT_V4,
   GENESIS_HASH,
   PROOF_TYPE,
   RateLimitedError,
@@ -598,6 +599,7 @@ describe("the audit constants (K-11)", () => {
     expect(GENESIS_HASH).toBe("0".repeat(64));
     expect(ENTRY_HASH_VERSION).toBe("attenuo-audit-entry-v2");
     expect(EXPORT_FORMAT).toBe("attenuo-audit-export-v2");
+    expect(EXPORT_FORMAT_V4).toBe("attenuo-audit-export-v4");
     expect(SHIPPED_FORMAT).toBe("attenuo-shipped-checkpoint-v1");
     expect(PROOF_TYPE).toBe("dpop+jwt");
     // The value the Python SDK's `entry_hash(1, GENESIS_HASH, {"a": 1})` gives.
