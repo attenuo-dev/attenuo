@@ -343,6 +343,25 @@ async fn a_checkpoint_past_the_head_exits_2_and_keeps_the_copy() {
         tables.iter().any(|t| t["name"] == "audit_export_cursors"),
         "{report}"
     );
+
+    // The newest checkpoint is there and does not read: not the answer of a log without one.
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "UPDATE checkpoints SET head_hash = x'00ff' WHERE seq = 10",
+            [],
+        )
+        .unwrap();
+    let copy3 = dir.path().join("copy3.sqlite");
+    let t = assert_exit(&backup(&db, &copy3, false).await, 2);
+    assert!(t.contains("newest checkpoint: none that reads"), "{t}");
+    assert!(
+        t.contains(
+            "CHECKPOINT DOES NOT FIT: the hash of the stored checkpoint at seq 10 is no text"
+        ),
+        "{t}"
+    );
+    assert!(copy3.is_file());
 }
 
 /// A chain other than the default one that does not verify: exit 2, the text and the JSON name

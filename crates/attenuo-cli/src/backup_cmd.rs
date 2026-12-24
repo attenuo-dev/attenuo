@@ -159,7 +159,13 @@ fn report_lines(r: &BackupReport) -> Vec<String> {
         _ => "empty log".to_string(),
     };
     let checkpoint = r.newest_checkpoint.as_ref().map_or_else(
-        || "none".to_string(),
+        || {
+            if r.checkpoint_problems.is_empty() {
+                "none".to_owned()
+            } else {
+                "none that reads".to_owned()
+            }
+        },
         |(seq, hash)| format!("seq {seq}, head hash {hash}"),
     );
     let rows = |name: &str| {

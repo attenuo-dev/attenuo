@@ -208,6 +208,17 @@ fn a_backup_holds_an_imported_chain_to_its_own_rows() {
             "tenant `chain-a`: the hash of the stored checkpoint at seq 2 is no text",
         ),
         (
+            true,
+            "UPDATE tenant_checkpoints SET head_hash = CAST(head_hash AS BLOB) WHERE seq = 4"
+                .into(),
+            "tenant `chain-a`: the hash of the stored checkpoint at seq 4 is no text",
+        ),
+        (
+            false,
+            "UPDATE tenant_checkpoints SET seq = 'two' WHERE seq = 2".into(),
+            "tenant `chain-a`: the seq of a stored checkpoint is no number",
+        ),
+        (
             false,
             "UPDATE tenant_checkpoints SET tenant = CAST(tenant AS BLOB) WHERE seq = 2".into(),
             "a stored checkpoint or anchor of a tenant names no chain",

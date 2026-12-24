@@ -69,7 +69,7 @@ pub struct BackupReport {
     pub bytes: u64,
     /// SHA-256 (hex) of the copy's bytes, for the record of where it is kept.
     pub sha256: String,
-    /// The newest signed checkpoint in the copy, if any: `(seq, head_hash)`. Compare it with
+    /// The newest signed checkpoint in the copy, if any that reads: `(seq, head_hash)`. Compare it with
     /// the checkpoints shipped off the host.
     pub newest_checkpoint: Option<(u64, String)>,
     /// The state of the copy: the snapshot of the source taken in one read transaction.
@@ -646,14 +646,17 @@ fn find_problems(rows: &ChainRows<'_>, problems: &mut Vec<String>) -> rusqlite::
                  anchor names"
             ));
         }
-        match rows.text_at("head_hash", rows.checkpoints, *through)? {
-            None => problems.push(format!(
+        match rows.text_at("head_hash", rows.checkpoints, *through) {
+            // Named with the checkpoints below, which start at this one.
+            Err(e) if wrong_type(&e) => {}
+            Err(e) => return Err(e),
+            Ok(None) => problems.push(format!(
                 "no stored checkpoint at the newest anchor's through_seq {through}"
             )),
-            Some(h) if &h != through_hash => problems.push(format!(
+            Ok(Some(h)) if &h != through_hash => problems.push(format!(
                 "the checkpoint at seq {through} names another hash than the anchor through it"
             )),
-            Some(_) => {}
+            Ok(Some(_)) => {}
         }
     }
 
