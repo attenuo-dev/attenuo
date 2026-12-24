@@ -9,11 +9,18 @@ use super::*;
 
 pub(super) mod access_tests;
 pub(super) mod fault_tests;
+mod group_fault_tests;
+pub(super) mod group_life_tests;
+mod group_limit_tests;
+pub(super) mod group_tests;
 mod limit_tests;
 pub(super) mod scenarios_tests;
+pub(super) mod store_place_tests;
 
 pub(super) const USERS: &str = "/scim/v2/Users";
+pub(super) const GROUPS: &str = "/scim/v2/Groups";
 const USER_URN: &str = "urn:ietf:params:scim:schemas:core:2.0:User";
+const GROUP_URN: &str = "urn:ietf:params:scim:schemas:core:2.0:Group";
 const PATCH_URN: &str = "urn:ietf:params:scim:api:messages:2.0:PatchOp";
 const LIST_URN: &str = "urn:ietf:params:scim:api:messages:2.0:ListResponse";
 const ERROR_URN: &str = "urn:ietf:params:scim:api:messages:2.0:Error";
@@ -42,11 +49,11 @@ pub(super) struct Answer {
 
 impl Answer {
     /// The status and the `scimType` of a refusal.
-    fn refusal(&self) -> (u16, Option<&str>) {
+    pub(super) fn refusal(&self) -> (u16, Option<&str>) {
         (self.status, self.body["scimType"].as_str())
     }
 
-    fn id(&self) -> String {
+    pub(super) fn id(&self) -> String {
         assert!(self.status < 300, "{self:?}");
         self.body["id"].as_str().expect("an id").to_owned()
     }
@@ -116,7 +123,7 @@ impl Provider {
     }
 
     /// A request with the provider's token and `body` as text.
-    async fn text(&self, method: &str, path: &str, body: &str) -> Answer {
+    pub(super) async fn text(&self, method: &str, path: &str, body: &str) -> Answer {
         let bearer = format!("Bearer {TOKEN}");
         let mut headers = vec![("authorization", bearer.as_str())];
         if !body.is_empty() {
@@ -231,7 +238,7 @@ pub(super) async fn state_of(h: &H, external_id: &str) -> (String, bool) {
     )
 }
 
-fn is(state: &str, held: bool) -> (String, bool) {
+pub(super) fn is(state: &str, held: bool) -> (String, bool) {
     (state.to_owned(), held)
 }
 
@@ -276,7 +283,7 @@ pub(super) fn told(records: &[(&str, &str, &str)]) -> Vec<(String, String, Strin
 }
 
 /// How many records the audit log has.
-async fn log_length(h: &H) -> u64 {
+pub(super) async fn log_length(h: &H) -> u64 {
     admin_get(h, "/admin/audit?limit=1").await["head"]
         .as_u64()
         .unwrap()

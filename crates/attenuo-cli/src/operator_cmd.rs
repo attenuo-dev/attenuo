@@ -128,7 +128,8 @@ pub(crate) fn hash_output(token: &str, json: bool) -> String {
 }
 
 /// What `admin operator reload` prints for the server's answer: a summary line, then one
-/// line per operator added, removed or changed.
+/// line per operator added, removed or changed. A server that runs with `[admin_ui.scim]` says what
+/// became of the identity provider's tokens, and that is the last line.
 pub(crate) fn reload_output(resp: &Value) -> String {
     let names = |key: &str| -> Vec<String> {
         resp[key]
@@ -153,6 +154,15 @@ pub(crate) fn reload_output(resp: &Value) -> String {
         for name in list {
             out.push_str(&format!("  {what:<8} {name}\n"));
         }
+    }
+    if let Some(tokens) = resp["console_scim_tokens"].as_str() {
+        let more = match tokens {
+            "restart_needed" => {
+                " (the file has no [admin_ui.scim]: the tokens in force stay until a restart)"
+            }
+            _ => "",
+        };
+        out.push_str(&format!("console_scim_tokens: {tokens}{more}\n"));
     }
     out
 }
@@ -236,6 +246,31 @@ mod tests {
         assert_eq!(
             reload_output(&json!({"added": [], "removed": [], "changed": []})),
             "reloaded operators: 0 added, 0 removed, 0 changed\n"
+        );
+    }
+
+    /// The tokens of the identity provider can change when no operator does, so the summary line
+    /// alone would say that the reload did nothing.
+    #[test]
+    fn reload_says_what_became_of_the_providers_tokens() {
+        let shown = |tokens: &str| {
+            reload_output(&json!({
+                "added": [], "removed": [], "changed": [], "console_scim_tokens": tokens,
+            }))
+        };
+        let summary = "reloaded operators: 0 added, 0 removed, 0 changed\n";
+        for tokens in ["changed", "unchanged"] {
+            assert_eq!(
+                shown(tokens),
+                format!("{summary}console_scim_tokens: {tokens}\n")
+            );
+        }
+        assert_eq!(
+            shown("restart_needed"),
+            format!(
+                "{summary}console_scim_tokens: restart_needed (the file has no [admin_ui.scim]: \
+                 the tokens in force stay until a restart)\n"
+            )
         );
     }
 

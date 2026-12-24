@@ -31,6 +31,7 @@
 pub(crate) mod access;
 pub(crate) mod admin;
 pub(crate) mod admin_routes;
+mod compared;
 pub mod egress;
 pub(crate) mod files;
 pub(crate) mod guard;
@@ -61,6 +62,8 @@ use time::OffsetDateTime;
 
 use crate::config::{Config, TenantCaps};
 use spec::TenantSpec;
+
+pub(crate) use compared::{compare_tokens, Compared};
 
 pub use held::{held_kids, HeldKids, HeldKidsError};
 
@@ -959,7 +962,7 @@ pub(crate) fn serves(tenants: &Tenants, name: &str) -> bool {
 /// start it is not served. The same token in two tenants is allowed: a tenant's operator is
 /// only ever tried on its own tenant's path. The reason names the operator, never the token
 /// or its digest.
-pub fn refuse_platform_tokens(scan: &mut Scan, platform: &crate::operators::AdminCredentials) {
+fn refuse_platform_tokens(scan: &mut Scan, platform: &crate::operators::AdminCredentials) {
     let platform: std::collections::BTreeSet<[u8; 32]> =
         platform.named_digests().map(|(_, d)| d).collect();
     for (name, slot) in &mut scan.tenants {
@@ -1097,8 +1100,10 @@ pub(crate) async fn lock_tenants_reload(
 
 /// The snapshot after `scan`, from `old`: a tenant that loaded is put in (added, changed,
 /// disabled or unchanged); a tenant whose files are refused keeps its old spec, with the
-/// reason; a tenant gone from the directory is removed.
-pub fn merge(old: &Tenants, scan: Scan, now: OffsetDateTime) -> (Tenants, Changes) {
+/// reason; a tenant gone from the directory is removed. The tokens of the operators were compared
+/// before ([`compare_tokens`]).
+pub(crate) fn merge(old: &Tenants, scan: Compared, now: OffsetDateTime) -> (Tenants, Changes) {
+    let scan = scan.into_scan();
     let mut next = Tenants {
         entries: BTreeMap::new(),
         refused: Vec::new(),

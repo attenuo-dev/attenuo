@@ -814,7 +814,10 @@ const CLASSES: &[(&str, &str, Fenced)] =
         ("ConsoleAccountStore", "console_groups_by_display_name", Read),
         ("ConsoleAccountStore", "console_group_by_external_id", Read),
         ("ConsoleAccountStore", "console_list_groups", Read),
-        ("ConsoleAccountStore", "console_groups_of_account", Read),
+        ("ConsoleAccountStore", "console_group_row", Read),
+        ("ConsoleAccountStore", "console_groups_of_accounts", Read),
+        ("ConsoleAccountStore", "console_group_sizes", Read),
+        ("ConsoleAccountStore", "console_count_groups", Read),
         ("DelegatedKeysIn", "insert_delegated_key", Write),
         ("DelegatedKeysIn", "delegated_key", Plain(TOKEN_KEYS)),
         ("DelegatedKeysIn", "delegated_keys_in_force", Plain(TOKEN_KEYS)),
@@ -1433,9 +1436,14 @@ fn call(
             unit(s.console_group_by_external_id(IDP, "e"))
         }
         ("ConsoleAccountStore", "console_list_groups") => unit(s.console_list_groups(IDP, 0, 10)),
-        ("ConsoleAccountStore", "console_groups_of_account") => {
-            unit(s.console_groups_of_account(IDP, "a"))
+        ("ConsoleAccountStore", "console_group_row") => unit(s.console_group_row(IDP, "g")),
+        ("ConsoleAccountStore", "console_groups_of_accounts") => {
+            unit(s.console_groups_of_accounts(IDP, &["a".into()]))
         }
+        ("ConsoleAccountStore", "console_group_sizes") => {
+            unit(s.console_group_sizes(IDP, &["g".into()]))
+        }
+        ("ConsoleAccountStore", "console_count_groups") => unit(s.console_count_groups(IDP)),
         ("DelegatedKeysIn", "insert_delegated_key") => unit(s.insert_delegated_key(
             &tenant,
             &crate::common::delegated::row(&issuer(), &tenant, t),

@@ -295,7 +295,7 @@ The operator then uses the token like any admin token (`ATTENUO_ADMIN_TOKEN`, `-
 
 ### `admin operator reload`
 
-Ask the server to re-read `[[admin.operators]]` from the config file it was started with and put them in force without a restart (`POST /admin/operators/reload`, role `admin`). Prints the operators added, removed and changed (role, token or expiry), by name; `--json` prints the server's answer. Only the operators are re-read: `[admin] token` and the rest of the file are not reloaded. Use it to add an operator, to withdraw a leaked token (remove its entry, or give it an `expires_at` in the past, then reload), or to change a role.
+Ask the server to re-read `[[admin.operators]]` from the config file it was started with and put them in force without a restart (`POST /admin/operators/reload`, role `admin`). Prints the operators added, removed and changed (role, token or expiry), by name; `--json` prints the server's answer. With [`[admin_ui.scim]`](config.md#adminuiscimtokens) in the running server, the identity provider's tokens are read in the same step, and a last line `console_scim_tokens:` says `changed`, `unchanged` or `restart_needed` (the file has no `[admin_ui.scim]`, so the tokens in force stay). Nothing else is re-read: `[admin] token` and the rest of the file are not reloaded. Use it to add an operator, to withdraw a leaked token (remove its entry, or give it an `expires_at` in the past, then reload), or to change a role.
 
 ```console
 $ attenuo admin operator reload
@@ -355,7 +355,7 @@ A refusal exits 1 with the server's code, and the keys in force stay as they wer
 
 ### `admin tls reload`
 
-Ask the server to put a renewed TLS certificate in force without a restart (`POST /admin/tls/reload`, role `admin`). The server reads the `[server.tls]`, `[admin_ui.tls]` and `[admin_ui.scim.tls]` certificate and key files again, from the paths it was started with, and uses them for new connections. With `[admin_ui.tls]` the console's three lines follow, each starting with `console`. With `[admin_ui.scim.tls]`, which this release does not accept yet, three more start with `scim`. Open connections keep the old certificate. Prints the SHA-256 of the certificate before and after, its validity dates and the length of its chain; `--json` prints the server's answer. No key and no file content is printed. The steps are in [Deploying](../guides/deploying.md#renewing-the-certificate).
+Ask the server to put a renewed TLS certificate in force without a restart (`POST /admin/tls/reload`, role `admin`). The server reads the `[server.tls]`, `[admin_ui.tls]` and `[admin_ui.scim.tls]` certificate and key files again, from the paths it was started with, and uses them for new connections. With `[admin_ui.tls]` the console's three lines follow, each starting with `console`. With `[admin_ui.scim.tls]` three more start with `scim`. Open connections keep the old certificate. Prints the SHA-256 of the certificate before and after, its validity dates and the length of its chain; `--json` prints the server's answer. No key and no file content is printed. The steps are in [Deploying](../guides/deploying.md#renewing-the-certificate).
 
 ```console
 $ attenuo admin tls reload
