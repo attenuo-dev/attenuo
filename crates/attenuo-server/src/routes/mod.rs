@@ -262,6 +262,9 @@ pub const RESERVED_SUBJECT_PREFIX: &str = "urn:attenuo:";
 pub const ADMIN_SUBJECT: &str = "urn:attenuo:admin";
 /// Audit `reason` of a successful admin action.
 pub const REASON_ADMIN_ACTION: &str = "admin_action";
+/// Audit `reason` of an admin action that did a part of its work, which stands, and then failed:
+/// the operator was told to send the call again.
+pub const REASON_ADMIN_ACTION_UNFINISHED: &str = "admin_action_unfinished";
 
 /// A user subject the store cannot record (ADR-0037, the PR 6 note on U+0000): on Postgres
 /// the triggers turn a record into text, which cannot hold the character U+0000, so a

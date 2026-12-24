@@ -69,6 +69,7 @@ pub mod shipped;
 pub mod spans;
 pub mod sqlite;
 pub mod store;
+mod store_copy;
 mod strict_json;
 pub mod tenant_import;
 pub mod value_seal;

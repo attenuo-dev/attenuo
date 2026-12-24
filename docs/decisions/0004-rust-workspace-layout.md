@@ -168,17 +168,23 @@ The decision still stands. With plan PR 9 of ADR-0040, the HTTP client for Vault
 
 `attenuo-kms` now also depends on `reqwest`, `tokio`, `bytes`, `serde` and `serde_json`, at the versions and with the features the workspace already uses, so no new external crate enters the workspace. A program that wants only the key file and the cache builds the HTTP client too; a feature to leave it out can come when such a program exists.
 
-### Amendment 2026-12-23: the CLI depends on `attenuo-kms` and `attenuo-server`
+### Amendment 2026-12-23: the CLI depends on `attenuo-server`
 
-The decision still stands. With plan PR 8 of ADR-0040, `attenuo audit verify --open` opens sealed entries offline. For that the CLI needs the key wrapper of `attenuo-kms`, as the amendments above expected, and two things of `attenuo-server`: the `[encryption]` section with its checks, and the code that makes a key wrapper from it. They live in the server because the server's config does. Until now the server was a dependency of the CLI's tests only.
+The decision still stands. `attenuo tenant import` must know the id of every key the target's servers hold, and `attenuo-cli` now depends on `attenuo-server`, without its optional features, for one read-only function: `attenuo_server::tenancy::held_kids`. The config and the key files are then read by the server's own code, and not by a second reader that could miss a key the server trusts. The server never depends on the CLI.
 
-- **Why not a copy, or a move.** A second reader of the section could take what the server refuses, or build another key wrapper from the same words. Moving the section to `attenuo-kms` would give that crate a config format; that can still be done, and would remove the edge again.
-- **What it does not change.** The CLI starts no server and opens no store through it. It decides nothing online, and holds a key only while `--open` runs. `attenuo-server` is taken without its default features, so the command does not bring in the OpenTelemetry client. No external crate is new to the workspace.
-- **The cost.** The CLI's build now compiles the server crate, and its binary is larger by what it uses of it.
+```text
+top      attenuo-cli     ──► core, token, policy, audit, server
+         attenuo-server  ──► core, token, policy, audit, proxy, kms
+```
+
+No new external crate enters the workspace: the CLI had the server as a dev-dependency already. The two are released together, for the same targets and in one image. ADR-0040 names the missing edge as a reason why the CLI cannot reach the Vault client; the edge is there now, and the function opens no connection.
+
+### Amendment 2026-12-24: the CLI depends on `attenuo-kms`
+
+The decision still stands. With plan PR 8 of ADR-0040, `attenuo audit verify --open` opens sealed entries offline. For that the CLI needs the key wrapper of `attenuo-kms`, as the amendments above expected, and two more things of `attenuo-server`: the `[encryption]` section with its checks, and the code that makes a key wrapper from it. A second reader of the section could take what the server refuses, or build another key wrapper from the same words. The CLI holds a key only while `--open` runs, and decides nothing online.
 
 ```text
 top      attenuo-cli     ──► core, token, policy, audit, kms, server
          attenuo-server  ──► core, token, policy, audit, proxy, kms
 ```
 
-The CLI is above the server in this list, so every edge still points downward.

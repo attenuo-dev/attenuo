@@ -160,6 +160,9 @@ const MIGRATION_22_OBJECTS: &[&str] = &[
     "table console_scim_state",
 ];
 
+/// What migration 24 adds to the schema, as [`objects`] names it: one index.
+const MIGRATION_24_OBJECTS: &[&str] = &["index tenant_audit_admin_idx"];
+
 /// The tables migration 22 adds.
 const ACCOUNT_TABLES: [&str; 4] = [
     "console_accounts",
@@ -189,6 +192,7 @@ fn objects_since_18() -> Vec<&'static str> {
         .chain(MIGRATION_21_OBJECTS)
         .chain(MIGRATION_22_OBJECTS)
         .chain(DELEGATED_KEYS_OBJECTS)
+        .chain(MIGRATION_24_OBJECTS)
         .copied()
         .collect();
     all.sort_unstable();
@@ -2156,7 +2160,7 @@ fn a_version_10_file_gains_the_tenant_column_and_answers_the_same() {
 
     let store = SqliteLeaseStore::open(&path).unwrap();
     assert_eq!(store.schema().version, SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 23);
+    assert_eq!(SCHEMA_VERSION, 24);
     assert_eq!(store.schema().migrated_from, Some(10));
     assert_eq!(objects(&path), current_objects());
     let after = dump(&path);
@@ -2301,7 +2305,7 @@ fn a_version_12_file_gains_only_the_tenant_chain_tables() {
     let objects_before = objects(&path);
     let head_before = head(&path);
     let store = SqliteLeaseStore::open(&path).unwrap();
-    assert_eq!(SCHEMA_VERSION, 23);
+    assert_eq!(SCHEMA_VERSION, 24);
     assert_eq!(store.schema().version, SCHEMA_VERSION);
     assert_eq!(store.schema().migrated_from, Some(12));
     let objects_after = objects(&path);
@@ -2546,7 +2550,7 @@ fn migration_16_keeps_every_row() {
         );
     }
     // With migration 17's table of the tenants' export cursors, and what migrations 18, 21,
-    // 22 and the one after them add.
+    // 22 and the two after them add.
     assert!(added.contains(&"table tenant_export_cursors".to_owned()));
     assert!(objects_since_18()
         .iter()
@@ -3057,6 +3061,7 @@ fn migration_19_keeps_every_row_and_each_chain_native() {
                 .iter()
                 .chain(MIGRATION_22_OBJECTS)
                 .chain(DELEGATED_KEYS_OBJECTS)
+                .chain(MIGRATION_24_OBJECTS)
                 .map(|o| (*o).to_owned()),
         )
         .collect();
@@ -3605,8 +3610,13 @@ fn migration_22_keeps_sign_ins_and_sessions_and_adds_empty_account_tables() {
         .into_iter()
         .filter(|o| !objects_before.contains(o))
         .collect();
-    // The step after it ran too: from version 21 the open goes through both.
-    let mut want = [MIGRATION_22_OBJECTS, DELEGATED_KEYS_OBJECTS].concat();
+    // The steps after it ran too: from version 21 the open goes through all of them.
+    let mut want = [
+        MIGRATION_22_OBJECTS,
+        DELEGATED_KEYS_OBJECTS,
+        MIGRATION_24_OBJECTS,
+    ]
+    .concat();
     want.sort_unstable();
     assert_eq!(added, want);
     let after = dump(&path);
@@ -3796,8 +3806,7 @@ fn the_delegated_keys_migration_keeps_every_row_and_adds_an_empty_table() {
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(attenuo_audit::sqlite::undo_delegated_keys_sql())
             .unwrap();
-        conn.pragma_update(None, "user_version", SCHEMA_VERSION - 1)
-            .unwrap();
+        conn.pragma_update(None, "user_version", 22).unwrap();
     }
     let (rows, objects_before, head_before) = (dump(&path), objects(&path), head(&path));
     assert!(!rows.contains_key("delegated_keys"));
@@ -3808,14 +3817,16 @@ fn the_delegated_keys_migration_keeps_every_row_and_adds_an_empty_table() {
     let store = SqliteLeaseStore::open(&path).unwrap();
     assert_eq!(
         (store.schema().version, store.schema().migrated_from),
-        (SCHEMA_VERSION, Some(SCHEMA_VERSION - 1))
+        (SCHEMA_VERSION, Some(22))
     );
     assert_eq!(objects(&path), current_objects());
     let added: Vec<String> = objects(&path)
         .into_iter()
         .filter(|o| !objects_before.contains(o))
         .collect();
-    assert_eq!(added, DELEGATED_KEYS_OBJECTS);
+    let mut want = [DELEGATED_KEYS_OBJECTS, MIGRATION_24_OBJECTS].concat();
+    want.sort_unstable();
+    assert_eq!(added, want, "the step after it ran too");
     let after = dump(&path);
     assert_rows_kept(&rows, &after);
     assert_eq!(after.len(), rows.len() + 1);
@@ -3846,7 +3857,7 @@ fn the_delegated_keys_migration_keeps_every_row_and_adds_an_empty_table() {
 #[test]
 fn the_undo_of_the_delegated_keys_gives_the_schema_of_the_version_before() {
     let mut before = Connection::open_in_memory().unwrap();
-    attenuo_audit::sqlite::migrate_to_for_tests(&mut before, SCHEMA_VERSION - 1).unwrap();
+    attenuo_audit::sqlite::migrate_to_for_tests(&mut before, 22).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("undone.sqlite");
     drop(SqliteAudit::open(&path).unwrap());

@@ -525,9 +525,67 @@ fn enable_on_one_session(
     between: Option<&str>,
 ) -> Result<EnableReport, EnableCommandError> {
     let mut marker = TenancyMarker::new(&ask.operator, ask.at)?;
-    let mut conn = Connector::new(config)?.connect()?;
     let budget = config.io_timeout.max(std::time::Duration::from_secs(60));
-    let mode = if ask.dry_run {
+    let how = OneSession {
+        budget,
+        read_only: ask.dry_run,
+        // A real run locks `cluster_in_force` against inserts (an insert's `ROW EXCLUSIVE`
+        // conflicts with `SHARE`) before any statement takes the transaction's snapshot: `SET
+        // LOCAL` and `LOCK TABLE` take none, so the snapshot is taken after the lock is
+        // granted and sees every row committed before it. The newest row the mark names is
+        // then the newest there is until the commit (a dry run writes nothing and takes no
+        // lock, which a read-only transaction may not).
+        lock: if ask.dry_run {
+            ""
+        } else {
+            " LOCK TABLE cluster_in_force IN SHARE MODE;"
+        },
+        between,
+    };
+    on_one_session(config, &how, |tx| {
+        let out = (|| -> Result<Option<EnableReport>, EnableCommandError> {
+            checks(tx, !ask.dry_run)?;
+            if let Some(report) = checks_report(tx, budget)? {
+                return Ok(Some(report));
+            }
+            if ask.dry_run {
+                return Ok(Some(EnableReport::DryRun));
+            }
+            mark_in(tx, &mut marker)?;
+            Ok(None)
+        })();
+        finish(tx, out, &marker)
+    })
+}
+
+/// How [`on_one_session`] runs an offline command.
+pub(super) struct OneSession<'a> {
+    /// How long one statement, and the transaction between two, may take.
+    pub(super) budget: std::time::Duration,
+    /// The transaction writes nothing.
+    pub(super) read_only: bool,
+    /// Table locks taken before the transaction's snapshot.
+    pub(super) lock: &'a str,
+    /// Run after the checks made before the transaction ([`enable_tenancy_between_for_tests`]).
+    pub(super) between: Option<&'a str>,
+}
+
+/// Run `body` in the one transaction of an offline command (`store enable-tenancy`, `tenant
+/// import`), on a session that holds the migration's lock and is the schema owner's. `body`
+/// ends the transaction; one it left open is rolled back.
+///
+/// # Errors
+///
+/// `in_use` when another session holds the lock, `not_owner`, `schema_not_current`,
+/// `session_moved`, an error of the database, and what `body` answers.
+pub(super) fn on_one_session<T, E: From<EnableCommandError> + From<AuditError>>(
+    config: &PostgresConfig,
+    how: &OneSession<'_>,
+    body: impl FnOnce(&mut Tx<'_>) -> Result<T, E>,
+) -> Result<T, E> {
+    let mut conn = Connector::new(config)?.connect()?;
+    let budget = how.budget;
+    let mode = if how.read_only {
         "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;"
     } else {
         "BEGIN ISOLATION LEVEL REPEATABLE READ;"
@@ -540,7 +598,8 @@ fn enable_on_one_session(
         epoch: None,
     };
     // The migration's lock, held by this session before the transaction begins: the
-    // transaction's snapshot is taken after it, so a migration that held it is wholly seen.
+    // transaction's snapshot is taken after it, so a migration (or another offline command)
+    // that held it is wholly seen.
     // A pooler in transaction mode may run the transaction on another server session, which
     // the lock does not cover: the transaction asks whether its own session holds it.
     let migrate = lock_id(&config.schema, "migrate", &[]);
@@ -549,24 +608,13 @@ fn enable_on_one_session(
         0,
     )?;
     if !locked {
-        return Err(locked_out());
+        return Err(locked_out().into());
     }
-    let result = (|| -> Result<EnableReport, EnableCommandError> {
+    let result = (|| -> Result<T, E> {
         check_login(&mut tx)?;
-        if let Some(sql) = between {
+        if let Some(sql) = how.between {
             tx.batch(sql)?;
         }
-        // A real run locks `cluster_in_force` against inserts (an insert's `ROW EXCLUSIVE`
-        // conflicts with `SHARE`) before any statement takes the transaction's snapshot: `SET
-        // LOCAL` and `LOCK TABLE` take none, so the snapshot is taken after the lock is
-        // granted and sees every row committed before it. The newest row the mark names is
-        // then the newest there is until the commit (a dry run writes nothing and takes no
-        // lock, which a read-only transaction may not).
-        let lock = if ask.dry_run {
-            ""
-        } else {
-            " LOCK TABLE cluster_in_force IN SHARE MODE;"
-        };
         // The search path is set again for this transaction, so on another server session the
         // lock names the same table and the check of the session below is what refuses.
         // As every transaction of the store: the commit waits for the standby, and the warning
@@ -584,27 +632,25 @@ fn enable_on_one_session(
         let begin = format!(
             "{mode} SET LOCAL search_path TO {}; SET LOCAL client_min_messages = warning; \
              SET LOCAL synchronous_commit = on; SET LOCAL statement_timeout = {millis}; \
-             SET LOCAL idle_in_transaction_session_timeout = {millis};{whole}{}{lock}",
+             SET LOCAL idle_in_transaction_session_timeout = {millis};{whole}{}{}",
             config.schema,
-            Scope::Platform.settings_sql()?
+            Scope::Platform.settings_sql()?,
+            how.lock
         );
         tx.batch(&begin)?;
         tx.open = true;
-        let out = (|| -> Result<Option<EnableReport>, EnableCommandError> {
-            if !get::<bool>(&tx.query_one(HOLDS_LOCK, &[&migrate])?, 0)? {
-                return Err(session_moved());
-            }
-            checks(&mut tx, !ask.dry_run)?;
-            if let Some(report) = checks_report(&mut tx, budget)? {
-                return Ok(Some(report));
-            }
-            if ask.dry_run {
-                return Ok(Some(EnableReport::DryRun));
-            }
-            mark_in(&mut tx, &mut marker)?;
-            Ok(None)
-        })();
-        finish(&mut tx, out, &marker)
+        let held = tx
+            .query_one(HOLDS_LOCK, &[&migrate])
+            .and_then(|r| get::<bool>(&r, 0));
+        let out = match held {
+            Ok(true) => body(&mut tx),
+            Ok(false) => Err(session_moved().into()),
+            Err(e) => Err(e.into()),
+        };
+        if tx.open {
+            end(&mut tx);
+        }
+        out
     })();
     // The session's lock; a connection that cannot answer, or answers that it did not hold
     // the lock, is closed. On a direct connection, or through a pooler in session mode, that
@@ -657,7 +703,7 @@ fn finish(
 }
 
 /// The refusal of a connection whose statements reach more than one server session.
-fn session_moved() -> EnableCommandError {
+pub(super) fn session_moved() -> EnableCommandError {
     EnableCommandError::refused(
         REFUSED_SESSION_MOVED,
         "the command's statements ran on more than one server session, and the migration's lock \
@@ -752,8 +798,9 @@ fn check_login(tx: &mut Tx<'_>) -> Result<(), EnableCommandError> {
             REFUSED_NOT_OWNER,
             format!(
                 "the login {login:?} does not have the rights of the role that owns the schema's \
-                 tables (it is no member of it, or does not inherit its rights): turn tenancy on with the migration login (`attenuo_migrate`), as for `attenuo \
-                 store migrate`, never with the runtime login"
+                 tables (it is no member of it, or does not inherit its rights): use the migration \
+                 login (`attenuo_migrate`), as for `attenuo store migrate`, never the runtime \
+                 login"
             ),
         )),
         _ => Err(not_current(super::migrations::current(tx)?.map(|(v, _)| v))),
@@ -772,6 +819,30 @@ fn not_current(found: Option<u32>) -> EnableCommandError {
     )
 }
 
+/// Refuse while a node leads (`in_use`). With `lock`, the lease's row stays locked to the end of
+/// the transaction, so no node takes the lease meanwhile. A row another session keeps locked
+/// past `lock_timeout`, or changed since this transaction began, is a node taking over.
+pub(super) fn no_node_leads(tx: &mut Tx<'_>, lock: bool) -> Result<(), EnableCommandError> {
+    let lease = if lock {
+        "SELECT lease_until > now() FROM cluster_lease WHERE id = 1 FOR UPDATE"
+    } else {
+        "SELECT lease_until > now() FROM cluster_lease WHERE id = 1"
+    };
+    let row = match tx
+        .query_one(lease, &[])
+        .map_err(super::busy_if_lock_timeout)
+    {
+        Ok(row) => row,
+        Err(AuditError::Overloaded(_)) => return Err(in_use()),
+        Err(e) if super::retryable(&e) => return Err(in_use()),
+        Err(e) => return Err(e.into()),
+    };
+    if get::<bool>(&row, 0)? {
+        return Err(in_use());
+    }
+    Ok(())
+}
+
 /// The schema, the lease and the import: refused unless current, unheld and finished. With
 /// `lock`, the lease's row stays locked to the end of the transaction, so a node's takeover
 /// waits for the marker's commit and then reads the raised `min_reader_version`.
@@ -779,21 +850,7 @@ fn checks(tx: &mut Tx<'_>, lock: bool) -> Result<(), EnableCommandError> {
     let Some((found, _)) = super::migrations::current(tx)? else {
         return Err(not_current(None));
     };
-    let lease = if lock {
-        "SELECT lease_until > now() FROM cluster_lease WHERE id = 1 FOR UPDATE"
-    } else {
-        "SELECT lease_until > now() FROM cluster_lease WHERE id = 1"
-    };
-    // A node that changed the lease since this transaction began is taking over.
-    let row = match tx.query_one(lease, &[]) {
-        Ok(row) => row,
-        Err(e) if super::retryable(&e) => return Err(in_use()),
-        Err(e) => return Err(e.into()),
-    };
-    let held: bool = get(&row, 0)?;
-    if held {
-        return Err(in_use());
-    }
+    no_node_leads(tx, lock)?;
     if found != POSTGRES_SCHEMA_VERSION {
         return Err(not_current(Some(found)));
     }

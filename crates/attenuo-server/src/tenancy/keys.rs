@@ -284,6 +284,18 @@ impl KeyLoadError {
         Self::Chain(code, Unjudged::of(shown, Some(keys)))
     }
 
+    /// The same hold with the digest of `keys`, those a tenant had in force, in place of the
+    /// digest of the ones it was refused. An error that holds no keys stays as it is.
+    pub(crate) fn holding(self, keys: &IssuerKeys) -> Self {
+        let of = |held: Unjudged| Unjudged::of(held.shown, Some(keys));
+        match self {
+            Self::Unjudged(held) => Self::Unjudged(of(held)),
+            Self::Import(code, held) => Self::Import(code, of(held)),
+            Self::Chain(code, held) => Self::Chain(code, of(held)),
+            other => other,
+        }
+    }
+
     /// The hold of a tenant for as long as it takes to put its new `keys` on its chain.
     pub(crate) fn being_given(keys: &IssuerKeys) -> Self {
         Self::Chain(
@@ -587,6 +599,30 @@ impl KeySource {
                 .transpose()
                 .map_err(|e| KeyLoadError::Signer(format!("{e:#}")))
         }))
+    }
+
+    /// The kids of `tenant`'s retired key files alone, for a tenant with no signing key file
+    /// yet: a start makes that one and then trusts these too. `None` for keys in Vault.
+    /// Blocking; it makes nothing.
+    pub(crate) fn read_retired_kids(
+        &self,
+        tenant: &TenantId,
+    ) -> Option<Result<Vec<String>, KeyLoadError>> {
+        let dir = self.dir_of(tenant)?;
+        Some(self.retired_kids_in(&dir))
+    }
+
+    fn retired_kids_in(&self, dir: &Path) -> Result<Vec<String>, KeyLoadError> {
+        let Some(opened) = self.open_dir(dir)? else {
+            return Ok(Vec::new());
+        };
+        let previous = read_previous(&opened, dir).map_err(|e| self.file_error(e))?;
+        self.same_dir(dir, &opened)?;
+        previous
+            .iter()
+            .map(|(path, pem)| crate::issuer_keys::previous_key_id(path, pem))
+            .collect::<Result<_, _>>()
+            .map_err(|e| self.file_error(e))
     }
 
     /// The pin of `tenant`'s Vault key (`[tenancy.vault.tenants.<tenant>]`, or

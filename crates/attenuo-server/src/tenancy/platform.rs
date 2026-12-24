@@ -126,9 +126,9 @@ pub(crate) struct PlatformChain {
 }
 
 /// A store's tenancy state as this node last read it, for the gauge `tenancy_store_state`: at
-/// its start, at each takeover, and when it reads a platform key it started without. A node
-/// that waits as a standby does not read it again meanwhile. Kept apart from the keys, so the
-/// metrics that show it hold no key.
+/// its start, at each takeover, and when it reads a platform key it started without. The
+/// reports of a node that waits as a standby read the state too (`marked_in_force`) and do
+/// not keep it here. Kept apart from the keys, so the metrics that show it hold no key.
 #[derive(Debug, Default)]
 pub(crate) struct StoreStateSeen {
     /// One above the state's number; 0 before the first read.
@@ -153,6 +153,22 @@ impl StoreStateSeen {
             .load(std::sync::atomic::Ordering::Acquire)
             .checked_sub(1)
     }
+}
+
+/// For a node's cluster report only: `None` when the store is not marked for tenancy, else the
+/// record of the digests in force its marker names, if it names one. Reads the store and keeps
+/// nothing: what this node knows of the store changes at a start and a takeover alone.
+///
+/// # Errors
+///
+/// The store cannot be read, or its marker does not agree with its chains
+/// ([`AuditError::Tenancy`]).
+#[cfg(feature = "postgres")]
+pub(crate) fn marked_in_force(
+    state: &crate::AppState,
+) -> Result<Option<Option<attenuo_audit::InForceMark>>, AuditError> {
+    let found = state.unscoped_audit().tenancy_state()?;
+    Ok(found.progress().map(|p| p.marker.pre_enable_in_force))
 }
 
 /// Why a node cannot take the platform chain, as `/readyz` names it.

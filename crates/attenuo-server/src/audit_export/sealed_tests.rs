@@ -669,9 +669,11 @@ async fn a_record_waits_when_the_store_fails_its_key() {
 #[tokio::test]
 async fn a_record_that_never_opens_goes_out_as_its_envelope() {
     let (hook, rx) = Hook::new().await;
-    for (kind, why) in [
-        (SealingFault::Withdrawn, "key_withdrawn"),
-        (SealingFault::Refused, "not_opened"),
+    // A withdrawn key answers for the records after it under the same key; a record that does
+    // not open says nothing of the next.
+    for (kind, why, unopened) in [
+        (SealingFault::Withdrawn, "key_withdrawn", 4),
+        (SealingFault::Refused, "not_opened", 2),
     ] {
         for (t, content, omit) in [
             (dt(), ExportContent::Opened, false),
@@ -694,7 +696,7 @@ async fn a_record_that_never_opens_goes_out_as_its_envelope() {
             until("every record", || bed.delivered(&t, "siem") == 6).await;
             let (entries, lines) = (bed.entries(&t), hook.lines("siem"));
             assert_eq!(seqs(&lines), [1, 2, 3, 4, 5, 6]);
-            for (e, l) in entries.iter().zip(&lines).skip(2).take(2) {
+            for (e, l) in entries.iter().zip(&lines).skip(2).take(unopened) {
                 assert_eq!(l["stream"]["content"], "sealed", "{l}");
                 assert_eq!(l["stream"]["unopened"], why, "{l}");
                 assert_eq!(wire::canonical(&l["record"]), e.stored_json());
@@ -702,7 +704,7 @@ async fn a_record_that_never_opens_goes_out_as_its_envelope() {
                 assert!(l["stream"].get("omitted").is_none(), "{l}");
                 assert_eq!(l.get("entry_hash").is_none(), omit, "{l}");
             }
-            for l in &lines[4..] {
+            for l in &lines[2 + unopened..] {
                 assert_eq!(l["stream"]["content"], content.as_str(), "{l}");
                 assert!(l["stream"].get("unopened").is_none(), "{l}");
             }
@@ -712,7 +714,7 @@ async fn a_record_that_never_opens_goes_out_as_its_envelope() {
             };
             let sample = format!(
                 "attenuo_audit_export_unopened_records_total\
-                 {{sink=\"siem\",reason=\"{why}\"{tenant}}} 2"
+                 {{sink=\"siem\",reason=\"{why}\"{tenant}}} {unopened}"
             );
             until("the count", || !bed.unopened().is_empty()).await;
             assert_eq!(bed.unopened(), [sample]);
@@ -834,7 +836,7 @@ fn a_batch_of_sealed_records_keeps_the_rules_of_a_batch() {
             if fails_at == Some(e.seq) {
                 return Err(Wait::Keys(e.seq, "a test".into()));
             }
-            open(&*chain, e)
+            open(&*chain, &mut RefusedKeys::default(), e)
         });
         (built, asked)
     };
