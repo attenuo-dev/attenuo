@@ -146,7 +146,8 @@ pub(super) fn issuer(
 ) -> anyhow::Result<Issuer> {
     let signer = connect(c, tenant, limiter, Some(Arc::clone(metrics)))?;
     let named = |label: &str, version: &u64| format!("{label} version {version}");
-    crate::state::issuer_of_signer(config, signer, SECTION, "Google Cloud KMS", named)
+    let test = super::SelfTest::Always;
+    crate::state::issuer_of_signer(config, signer, SECTION, "Google Cloud KMS", &test, named)
 }
 
 /// Check `[issuer.gcp_kms]` as the file states it (nothing is read or sent).
@@ -537,7 +538,10 @@ pub(crate) fn connect(
     let link = Link::start(kms, c.timeout_ms, c.max_attempts, metrics.clone())?;
     let versions = link
         .read_listing(wanted(c))
-        .map_err(|e| anyhow::anyhow!("{SECTION} reading the public keys of {}: {e}", c.key))?;
+        .map_err(|e| super::KeyNotRead {
+            shown: format!("{SECTION} reading the public keys of {}: {e}", c.key),
+            kind: e.kind,
+        })?;
     let keys = pinned_versions(c, &versions)?;
     if let Some(metrics) = metrics {
         metrics.watch_signer_credentials(&tokens);

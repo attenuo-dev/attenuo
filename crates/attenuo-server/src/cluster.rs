@@ -231,8 +231,8 @@ pub struct ClusterCounters {
     pub clock_skew_micros: std::sync::atomic::AtomicI64,
     /// Whether [`clock_skew_micros`](Self::clock_skew_micros) holds a measure.
     pub clock_skew_known: std::sync::atomic::AtomicBool,
-    /// Key ceilings the leader wanted to store and found another row for (a planted row, or a
-    /// lower ceiling stored before).
+    /// Key ceilings the leader wanted to store and found a lower row for (the ceiling of an
+    /// earlier drop), or found capped at the audit head.
     pub key_ceiling_conflicts: AtomicU64,
     /// Checkpoints in the sink for a registered tenant whose chain the database does not hold
     /// and whose keys the node does not have, passed unjudged because no rollback reference
@@ -241,6 +241,9 @@ pub struct ClusterCounters {
     /// Chains of a full rollback check that the sink did not answer for in the time the run has
     /// for it.
     pub rollback_late: AtomicU64,
+    /// Reads of a chain's deliveries that found rows and none that counts: the audit store's
+    /// own count (`PostgresAudit::deliveries_unknown`), given with the cluster tables.
+    pub deliveries_unknown: std::sync::OnceLock<Arc<AtomicU64>>,
     /// `1` while the last tick of the lease refused the replication settings, `0` otherwise.
     pub replication_refused: AtomicU64,
     /// `1` while the last tick of the lease found a replication warning (no standby in sync,
@@ -2443,6 +2446,12 @@ impl Leadership {
 
     /// Give the node its cluster tables. The first call wins.
     pub fn set_cluster_store(&self, store: attenuo_audit::ClusterStore) {
+        if let Some(audit) = store.audit() {
+            let _ = self
+                .counters
+                .deliveries_unknown
+                .set(audit.deliveries_unknown());
+        }
         let _ = self.cluster_store.set(store);
     }
 
@@ -3780,7 +3789,7 @@ mod tests {
             ("client_spiffe.rs", 3, "SPIFFE bundles, fetched from their source"),
             ("client_spiffe_endpoint.rs", 6, "SPIFFE bundles, fetched from their source"),
             ("clientauth.rs", 1, "the agents and peps in force: changed through change_memory"),
-            ("cluster.rs", 50, "the leadership's own state: its role, counters and gauges (the replication and rollback ones too, the unjudged references, the chains the sink was late for, the import pins that are not the leader's, the requests that wait at the gate, and whether the digests in force wait to be recorded again), the clock gap, the in-force lock, the digests a tenant keys reload recorded in force ahead of its swap, the keys digests a takeover kept for tenants it could not read, the accepted digests and the last refused override value, the records a takeover holds back and the full rollback check, set once at start (none of them a set in force)"),
+            ("cluster.rs", 51, "the leadership's own state: its role, counters and gauges (the replication and rollback ones too, the unjudged references, the chains the sink was late for, the audit store's count of the chains with no delivery that counts, the import pins that are not the leader's, the requests that wait at the gate, and whether the digests in force wait to be recorded again), the clock gap, the in-force lock, the digests a tenant keys reload recorded in force ahead of its swap, the keys digests a takeover kept for tenants it could not read, the accepted digests and the last refused override value, the records a takeover holds back and the full rollback check, set once at start (none of them a set in force)"),
             ("delegated_keys/mod.rs", 3, "the end of the keys' thread, the lock that holds that end off while a new key is recorded and published, and whether the thread runs"),
             ("delegated_keys/manager.rs", 6, "the keys the thread made, the certificates it read and the withdrawal still owed to the store, all of one (term, epoch) and dropped with it; the lock that makes one key at a time; the hold of a keys reload on the first of these locks; and whether its last try failed or has to wait, which only the metrics and readiness show. What of them is in force goes there through change_memory"),
             ("dpop.rs", 13, "proof jtis seen (only refuses more), the liveness beat, the restart and takeover fence (only rises, so only refuses more), whether a takeover set it (the refusal text only), and the check of the tenants served, set once at start"),
@@ -3829,7 +3838,7 @@ mod tests {
             ("tenancy/egress.rs", 5, "the origins a set of tenant clients is bound to (the key fetches learn more, up to a bound; a learnt origin only lets a client send where the egress rule already allows), the counts of refusals of the server's own listeners, and the snapshot of this host's interface addresses; none is read by a decision of policy, only by the egress check, whose answer for a new address is refused until read"),
             ("tenancy/keys.rs", 1, "a tenant's keys reload lock"),
             ("tenancy/imports.rs", 1, "a reference to the lock of tenancy/mod.rs that one completion of an import holds; it holds no state of its own"),
-            ("tenancy/mod.rs", 28, "the tenants reload lock; the lock one completion of a tenant's import holds while it reads and writes the import's records; the imports of the store that the last pass over them found not to agree with their marker or did not judge, kept so each is logged once and read by no decision; the reads of a tenant's chain head for readiness in flight now, so a request meanwhile shares one and a stalled read is not started again; the tenants whose key files a cluster report reads now, so a late read is not started again; the name the next reading of all the tenants' files begins with, which only orders the reads; and test hooks and test overrides (cfg(test))"),
+            ("tenancy/mod.rs", 29, "the tenants reload lock; the names whose retire ended as not known, which a tenants reload reads again under their row's lock before it judges them (written and read only by the blocking tasks of a retire and of a tenants reload, each of which owns the tenants reload lock also once its request is gone; they only make a reload wait or fail); the lock one completion of a tenant's import holds while it reads and writes the import's records; the imports of the store that the last pass over them found not to agree with their marker or did not judge, kept so each is logged once and read by no decision; the reads of a tenant's chain head for readiness in flight now, so a request meanwhile shares one and a stalled read is not started again; the tenants whose key files a cluster report reads now, so a late read is not started again; the name the next reading of all the tenants' files begins with, which only orders the reads; and test hooks and test overrides (cfg(test))"),
             ("tenancy/platform.rs", 11, "the ids of a platform key a takeover read and has not installed yet, which only keep tenants from claiming it; the platform chain's key as this node installed it, with its JWK Set and the count of installs (what the platform chain's audit reads verify with and the platform keys route shows), the platform keys reload's lock (held around a reload, changes nothing), whether the store is enabled for tenancy, and the record of the digests in force the store's marker names as the last made before the enable (PlatformChain): set at a start, by the takeover's step, by the full rollback check's loader and by the platform keys reload, each where it installs the platform key on the chain itself, the last once, from the marker; they choose the chain the platform's records go to and the key the digests in force are signed and checked with, never what a request is allowed; the store's tenancy state as last read and why the node could not take the platform chain at its last try, which only the metrics and readiness show; and test hooks the platform chain's verify runs after it took the keys and before it waits for a reload to end (cfg(test))"),
             ("tenancy/policy_checks.rs", 5, "the digest of what each tenant's policies were last built from by a check that passed: it only spares a reload the build of the same policies again, and what goes in force is built from the files; the names whose build is in hand, so another pass waits for it; how many tenants a pass built and knew, which only the log shows; the next item of a pass; and the count of builds and the build hook of the tests (cfg(test))"),
             ("tenancy/spec.rs", 1, "when a tenant route last logged why the egress rule refused a URL, so a flood is written once a window; read by no decision"),

@@ -564,7 +564,7 @@ pub async fn reload_tenant_keys(
             .and_then(|issuer| {
                 IssuerKeys::new(issuer)
                     .map(|k| k.with_max_ttl(max_ttl))
-                    .map_err(|e| KeyLoadError::Signer(format!("{e:#}")))
+                    .map_err(|e| KeyLoadError::of_signer(&e))
             })
     })
     .await;
@@ -596,7 +596,7 @@ pub async fn reload_tenant_keys(
         judged
             .into_values()
             .next()
-            .map_or_else(|| Err(KeyLoadError::Signer("not read".into())), |(_, r)| r)
+            .map_or_else(|| Err(KeyLoadError::signer("not read".into())), |(_, r)| r)
     } else {
         read
     };
@@ -1566,10 +1566,13 @@ async fn read_keys_noting_late(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .unwrap_or(KEY_READS_TOTAL);
-    let late = |why: String| Err(KeyLoadError::Signer(why));
+    let late = |shown: String| Err(KeyLoadError::Signer { shown, retry: true });
     let mut out: BTreeMap<String, KeyRead> = BTreeMap::new();
     let mut pending: BTreeSet<String> = BTreeSet::new();
     let mut was_late: BTreeSet<String> = BTreeSet::new();
+    // Each read runs as its caller does: in a takeover it tests no key that passed before
+    // ([`crate::external_signer::SelfTest`]).
+    let scope = crate::cluster::Scope::current();
     specs.sort_by_cached_key(|s| state.reload_reads.unended(&reads_for.of(s.id.as_str())));
     let mut waiting = VecDeque::new();
     for spec in specs {
@@ -1626,6 +1629,7 @@ async fn read_keys_noting_late(
                     reader.blocking(read).await
                 };
                 let what = reads_for.of(&name);
+                let read = crate::cluster::scoped(scope, read);
                 let read = state.reload_reads.try_within(&what, deadline, read).await;
                 (name, url, read)
             });

@@ -112,6 +112,8 @@ The other messages the keys sign, context framing included (`attenuo-token` and 
 
 The record of the digests in force grows with the number of tenants and passes 4,096 bytes at 19 tenants with 12-character names. `ou_sig` covers the user and every capability of hop 0, so it grows with them; it is always smaller than the token that carries it. The statement for a token broker holds no capability. It grows with the names of the agents and with the broker's `assertion_audience`, which may have 2,048 bytes, so no check keeps it under 4,096 bytes when the key service signs it. A delegated key signs it as it signs a token, without a limit. The certification statement of a delegated key is 263 bytes with the names of a small deployment and 351 with the longest tenant and node name of letters, measured on 2026-12-23 when it was built.
 
+Update 2026-12-24: from schema 25 on, the record of the digests in force no longer grows with the number of tenants. It signs one digest for all of them, and its message has at most 937 bytes ([tenancy design](../design/tenancy-enable-and-import.md), section 4.14). So AWS KMS can sign it at any number of tenants, and the sentence under "Rate limiting and priority classes" that this record is not bounded no longer holds.
+
 ### Options
 
 - **A. The key service signs every token** (ADR-0035 option A, what Vault does).

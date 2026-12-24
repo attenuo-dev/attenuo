@@ -22,6 +22,7 @@ use tower::ServiceExt as _;
 use crate::config::{AdminOperator, Config, ReuseName, TenancySection};
 use crate::operators::AdminRole;
 use crate::state::AppState;
+use crate::tenancy::names::hooks;
 
 /// A bearer made at run time for `who`.
 fn secret(who: &str) -> String {
@@ -843,8 +844,128 @@ async fn a_reuse_of_a_name_whose_import_does_not_agree_is_refused_alone() {
     assert!(s.serves("beta"));
 }
 
-/// A tenant's own keys that Vault does not give now may be read later; those of a broken key
-/// file, or of a Vault key the config does not pin, not.
+/// How [`Transit`] answers a request.
+#[derive(Clone)]
+pub(crate) enum Reply {
+    /// This status and body.
+    Text(u16, String),
+    /// Nothing, until the test ends.
+    Never,
+}
+
+/// A small server in Vault's place: it answers the read of a key and a signature as told.
+pub(crate) struct Transit {
+    pub(crate) address: String,
+    replies: Arc<std::sync::Mutex<(Reply, Reply)>>,
+}
+
+impl Transit {
+    pub(crate) fn start() -> Self {
+        use std::io::{BufRead as _, Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let replies = Arc::new(std::sync::Mutex::new((Reply::Never, Reply::Never)));
+        let said = Arc::clone(&replies);
+        std::thread::spawn(move || {
+            let mut kept = Vec::new();
+            for conn in listener.incoming() {
+                let Ok(mut conn) = conn else { break };
+                let mut reader = std::io::BufReader::new(conn.try_clone().unwrap());
+                let (mut first, mut length) = (String::new(), 0);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(n) = lower.strip_prefix("content-length:") {
+                        length = n.trim().parse().unwrap();
+                    }
+                    if first.is_empty() {
+                        first = line;
+                    }
+                }
+                let mut body = vec![0; length];
+                let _ = reader.read_exact(&mut body);
+                let (key, sign) = said.lock().unwrap().clone();
+                match if first.starts_with("GET") { key } else { sign } {
+                    Reply::Text(status, text) => {
+                        let _ = write!(
+                            conn,
+                            "HTTP/1.1 {status} Told\r\ncontent-type: application/json\r\n\
+                             content-length: {}\r\nconnection: close\r\n\r\n{text}",
+                            text.len()
+                        );
+                    }
+                    Reply::Never => kept.push(conn),
+                }
+            }
+        });
+        Self { address, replies }
+    }
+
+    /// Answer the read of the key with `key` and a signature with `sign` from now on.
+    pub(crate) fn say(&self, key: Reply, sign: Reply) {
+        *self.replies.lock().unwrap() = (key, sign);
+    }
+
+    /// Vault's answer to the read of a key of type `kind` whose one version is `issuer`'s.
+    pub(crate) fn listing(issuer: &attenuo_token::Issuer, kind: &str) -> Reply {
+        use base64::Engine as _;
+        let raw = issuer.detached_signer().public_key();
+        let public = base64::engine::general_purpose::STANDARD.encode(raw);
+        Reply::Text(
+            200,
+            json!({"data": {"type": kind, "derived": false, "latest_version": 1,
+                "keys": {"1": {"public_key": public}}}})
+            .to_string(),
+        )
+    }
+
+    /// `config` with the tenants' keys at this server, `tenant`'s pinned to `kid`, the token
+    /// in a file of `root`. One try of 500 ms for each request.
+    pub(crate) fn config(
+        &self,
+        config: &Config,
+        root: &std::path::Path,
+        tenant: &str,
+        kid: &str,
+    ) -> Config {
+        let token = root.join("vault-token");
+        std::fs::write(&token, secret("vault")).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&token, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+        let mut vault = config.clone();
+        vault.issuer.vault = Some(
+            toml::from_str(&format!(
+                "address = \"{}\"\nmount = \"transit\"\nkey = \"main\"\nkey_version = 1\n\
+                 expected_kids = [\"main-kid\"]\ntoken_path = {:?}\ntimeout_ms = 500\n\
+                 max_attempts = 1\n",
+                self.address,
+                token.display().to_string(),
+            ))
+            .unwrap(),
+        );
+        vault.issuer.private_key_pem_path = None;
+        let t = vault.tenancy.as_mut().unwrap();
+        t.keys_directory = None;
+        t.vault = Some(
+            toml::from_str(&format!(
+                "key_prefix = \"tenant-\"\n[platform]\nkey_version = 1\n\
+                 expected_kids = [\"platform-kid\"]\n[tenants.{tenant}]\nkey_version = 1\n\
+                 expected_kids = [\"{kid}\"]\n"
+            ))
+            .unwrap(),
+        );
+        vault
+    }
+}
+
+/// A tenant's own keys that Vault does not give now may be read later: it does not answer, not
+/// in time, says it cannot serve now, or limits the rate, at the read of the key or at the
+/// signature that tests it. Not those of a broken key file, of a Vault key the config does not
+/// pin, or whose pin, type, name or token Vault's answer refuses.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_keys_vault_may_give_later_are_worth_another_try() {
     let f = Fixture::new();
@@ -867,26 +988,67 @@ async fn only_keys_vault_may_give_later_are_worth_another_try() {
     assert_eq!(ask(&f.config), Ok(()));
     std::fs::write(f.key_file("acme"), "no key").unwrap();
     assert_eq!(ask(&f.config), Err(("key_file_invalid".into(), false)));
+    let signer = |retry| Err(("keys_signer_failed".to_owned(), retry));
+    let issuer = attenuo_token::Issuer::generate(crate::state::issuer_config(&f.config).unwrap());
+    let transit = Transit::start();
+    let config = transit.config(&f.config, &f.root, "acme", &issuer.key_id());
     // Nothing answers at that address.
-    let mut vault = f.config.clone();
-    vault.issuer.vault = Some(
-        toml::from_str(
-            "address = \"http://127.0.0.1:1\"\nmount = \"transit\"\nkey = \"main\"\n\
-             key_version = 1\nexpected_kids = [\"main-kid\"]\ntoken_env = \"PATH\"\n",
-        )
-        .unwrap(),
-    );
-    vault.issuer.private_key_pem_path = None;
-    let t = vault.tenancy.as_mut().unwrap();
-    t.keys_directory = None;
-    let pins = "key_prefix = \"tenant-\"\n[platform]\nkey_version = 1\n\
-                expected_kids = [\"platform-kid\"]\n";
-    t.vault = Some(toml::from_str(pins).unwrap());
-    assert_eq!(ask(&vault), Err(("keys_signer_failed".into(), false)));
-    let pin = "[tenants.acme]\nkey_version = 1\nexpected_kids = [\"acme-kid\"]\n";
-    let t = vault.tenancy.as_mut().unwrap();
-    t.vault = Some(toml::from_str(&format!("{pins}{pin}")).unwrap());
-    assert_eq!(ask(&vault), Err(("keys_signer_failed".into(), true)));
+    let mut gone = config.clone();
+    gone.issuer.vault.as_mut().unwrap().address = "http://127.0.0.1:1".into();
+    assert_eq!(ask(&gone), signer(true));
+    // No pin, and a token file that is not there: nothing is asked.
+    let other = transit.config(&f.config, &f.root, "beta", &issuer.key_id());
+    assert_eq!(ask(&other), signer(false));
+    let mut no_token = config.clone();
+    let vault = no_token.issuer.vault.as_mut().unwrap();
+    vault.token_path = Some(f.root.join("no-such-token"));
+    assert_eq!(ask(&no_token), signer(false));
+
+    let said = |status: u16| Reply::Text(status, r#"{"errors": ["told"]}"#.to_owned());
+    let key = || Transit::listing(&issuer, "ed25519");
+    let other_type = Transit::listing(&issuer, "aes256-gcm96");
+    let not_json = Reply::Text(200, "<html>".to_owned());
+    let bad_signature = || {
+        use base64::Engine as _;
+        let sig = base64::engine::general_purpose::STANDARD.encode([7u8; 64]);
+        let body = json!({"data": {"signature": format!("vault:v1:{sig}"), "key_version": 1}});
+        Reply::Text(200, body.to_string())
+    };
+    for (what, read, sign, retry) in [
+        ("503", said(503), Reply::Never, true),
+        ("429", said(429), Reply::Never, true),
+        ("no answer in time", Reply::Never, Reply::Never, true),
+        ("401", said(401), Reply::Never, false),
+        // A redirect is not followed: a standby answers so, and a wrong address may too.
+        ("307", said(307), Reply::Never, true),
+        ("403", said(403), Reply::Never, false),
+        ("404", said(404), Reply::Never, false),
+        // A node that cannot serve the request yet; another one may.
+        ("412", said(412), Reply::Never, true),
+        ("472", said(472), Reply::Never, true),
+        ("473", said(473), Reply::Never, true),
+        ("another type", other_type, Reply::Never, false),
+        ("not JSON", not_json, Reply::Never, false),
+        ("a signature: 503", key(), said(503), true),
+        ("a signature: 429", key(), said(429), true),
+        ("a signature: no answer in time", key(), Reply::Never, true),
+        ("a signature: 403", key(), said(403), false),
+        (
+            "a signature that does not verify",
+            key(),
+            bad_signature(),
+            false,
+        ),
+    ] {
+        transit.say(read, sign);
+        assert_eq!(ask(&config), signer(retry), "{what}");
+    }
+    // A pin of another key than Vault's.
+    let elsewhere =
+        attenuo_token::Issuer::generate(crate::state::issuer_config(&f.config).unwrap());
+    let config = transit.config(&f.config, &f.root, "acme", &elsewhere.key_id());
+    transit.say(key(), said(503));
+    assert_eq!(ask(&config), signer(false), "another key");
 }
 
 /// The current confirmation is not enough: the tenant's keys must verify the old chain's
@@ -1122,6 +1284,737 @@ async fn a_reuse_of_a_chain_nothing_signed_is_refused() {
     assert_eq!(s.row("acme"), Some(NameState::Retired));
 }
 
+/// How many records of a retire with `decision` each chain holds: `acme`'s, the platform's.
+fn retires(s: &Server, decision: Decision) -> [usize; 2] {
+    [tenant_id("acme"), TenantId::platform()].map(|chain| {
+        let rows = s
+            .state
+            .unscoped_audit()
+            .chain_range(&chain, 1, 10_000)
+            .unwrap();
+        rows.iter()
+            .filter(|e| e.record.tool == TOOL_TENANT_RETIRED && e.record.decision == decision)
+            .count()
+    })
+}
+
+/// Whether `acme`, disabled, is still in the registry as its files say.
+fn still_loaded(s: &Server) -> bool {
+    let others = s.state.tenants().others();
+    let entry = &others.entries["acme"];
+    entry.spec.is_some() && entry.last_error.is_none()
+}
+
+/// The platform's record of a retire is committed and its answer is lost: the record is found
+/// by its id, so the retire is made and answered as any other, with no `deny` after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retire_whose_commit_answer_is_lost_is_answered_as_made() {
+    for lookup_answers in [true, false] {
+        let f = Fixture::new();
+        f.tenant("acme", false);
+        let s = f.start();
+        // The tenant's own record goes by, then the platform's.
+        s.state.unscoped_audit().fail_commit_after(
+            1,
+            attenuo_audit::CommitFault::ErrorAfterCommit,
+            lookup_answers,
+        );
+        let (status, body) = s.retire("acme").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["state"], "retired");
+        let id = body["audit_id"].as_str().unwrap().to_owned();
+        for chain in [tenant_id("acme"), TenantId::platform()] {
+            assert_eq!(
+                s.records_in(&chain, TOOL_TENANT_RETIRED),
+                std::slice::from_ref(&id)
+            );
+        }
+        assert_eq!(retires(&s, Decision::Deny), [0, 0]);
+        assert_eq!(s.row("acme"), Some(NameState::Retired));
+        assert_eq!(s.row_record("acme").as_deref(), Some(id.as_str()));
+        assert!(!still_loaded(&s));
+        drop(s);
+        let why = f.start().last_error("acme").unwrap();
+        assert!(why.contains("tenant_name_retired"), "{why}");
+    }
+}
+
+/// The platform's record is not committed: the name is served as before, each chain that may
+/// hold the retire gets a `deny`, and a second request retires the name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retire_that_was_not_committed_leaves_the_tenant_as_it_was() {
+    use attenuo_audit::CommitFault::{AutoRolledBack, BusyLeftOpen};
+    for (fault, denies) in [(AutoRolledBack, [1, 1]), (BusyLeftOpen, [1, 0])] {
+        let f = Fixture::new();
+        f.tenant("acme", false);
+        let s = f.start();
+        s.state.unscoped_audit().fail_commit_after(1, fault, true);
+        let (status, body) = s.retire("acme").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["code"], "admin_action_not_audited", "{body}");
+        assert_eq!(s.row("acme"), Some(NameState::Served), "{fault:?}");
+        assert!(still_loaded(&s), "{fault:?}");
+        assert_eq!(retires(&s, Decision::Allow), [1, 0], "{fault:?}");
+        assert_eq!(retires(&s, Decision::Deny), denies, "{fault:?}");
+        // A start does not take it for a retired name either.
+        drop(s);
+        let s = f.start();
+        assert!(still_loaded(&s), "{fault:?}");
+        let (status, body) = s.retire("acme").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(s.row("acme"), Some(NameState::Retired));
+    }
+}
+
+/// The names whose retire ended as not known on `s`.
+fn open_names(s: &Server) -> Vec<String> {
+    crate::tenancy::names::open_names(s.state.tenancy().unwrap())
+}
+
+/// What the commit came to cannot be read: the tenant is dropped, the answer says to run a
+/// tenants reload, and that reload finds the name as the store has it, retired or served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retire_whose_outcome_cannot_be_read_waits_for_a_reload() {
+    use attenuo_audit::CommitFault::{AutoRolledBack, ErrorAfterCommit};
+    for (fault, committed) in [(ErrorAfterCommit, true), (AutoRolledBack, false)] {
+        let f = Fixture::new();
+        f.tenant("acme", false);
+        let s = f.start();
+        let audit = s.state.unscoped_audit();
+        audit.fail_commit_after(1, fault, false);
+        // The name's last act is read first, before anything is written.
+        hooks::break_reads_after(&**audit, 1);
+        let (status, body) = s.retire("acme").await;
+        hooks::mend(&**audit);
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["code"], "admin_action_not_audited", "{body}");
+        let detail = body["detail"].as_str().unwrap();
+        assert!(detail.contains("Run a tenants reload"), "{detail}");
+        assert!(!still_loaded(&s), "{fault:?}");
+        assert_eq!(retires(&s, Decision::Deny), [1, 1], "{fault:?}");
+        // Until a reload has read the name, the list says that the outcome is not known.
+        assert_eq!(open_names(&s), ["acme"], "{fault:?}");
+        let (status, list) = s.send("GET", "/admin/tenants", &platform(), "").await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        let shown = list["tenants"][0]["last_error"].as_str().unwrap();
+        assert!(shown.contains("tenant_retire_unknown"), "{shown}");
+        assert!(shown.contains("outcome is not known"), "{shown}");
+        assert!(shown.contains("reads the name again"), "{shown}");
+        assert!(!shown.contains("tenant_name_retired"), "{shown}");
+        s.reload().await;
+        assert!(open_names(&s).is_empty(), "{fault:?}");
+        let why = s.last_error("acme").unwrap_or_default();
+        assert_eq!(why.contains("tenant_name_retired"), committed, "{why}");
+        assert!(!why.contains("tenant_retire_unknown"), "{why}");
+        assert_eq!(still_loaded(&s), !committed, "{fault:?}");
+        let state = if committed {
+            NameState::Retired
+        } else {
+            NameState::Served
+        };
+        assert_eq!(s.row("acme"), Some(state), "{fault:?}");
+    }
+}
+
+/// The next retire on `s` ends as not known: the commit of the platform's record comes to
+/// `fault` and nothing can be read back.
+async fn retire_with_no_answer(s: &Server, tenant: &str, fault: attenuo_audit::CommitFault) {
+    let audit = s.state.unscoped_audit();
+    audit.fail_commit_after(1, fault, false);
+    // The name's last act is read first, before anything is written.
+    hooks::break_reads_after(&**audit, 1);
+    let (status, body) = s.retire(tenant).await;
+    hooks::mend(&**audit);
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["code"], "admin_action_not_audited", "{body}");
+}
+
+/// A name with no directory whose retire has no known outcome: the registry gets an entry that
+/// only shows it. A second retire is refused with a text of its own. The next tenants reload
+/// takes the entry away and names it under `removed`, and another retire then shows the outcome:
+/// a retire that was made is not recorded again, and its row is put right; one that was not made
+/// is made now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_retire_of_a_name_with_no_directory_is_shown_until_a_reload() {
+    use attenuo_audit::CommitFault::{AutoRolledBack, ErrorAfterCommit};
+    for fault in [ErrorAfterCommit, AutoRolledBack] {
+        let f = Fixture::new();
+        f.tenant("acme", false);
+        let s = f.start();
+        f.remove("acme");
+        let body = s.reload().await;
+        assert_eq!(body["changes"]["removed"], json!(["acme"]), "{body}");
+        assert!(!s.state.tenants().others().entries.contains_key("acme"));
+        retire_with_no_answer(&s, "acme", fault).await;
+        let entry = s.state.tenants().others().entries["acme"].clone();
+        assert!(entry.spec.is_none() && entry.loaded_at.is_none());
+        assert_eq!(
+            entry.retire_unknown,
+            Some(crate::tenancy::RetireUnknown {
+                had_directory: false
+            })
+        );
+        let (_, list) = s.send("GET", "/admin/tenants", &platform(), "").await;
+        let shown = list["tenants"][0]["last_error"].as_str().unwrap();
+        assert!(shown.contains("tenant_retire_unknown"), "{shown}");
+        assert_eq!(list["tenants"][0]["loaded"], false, "{list}");
+        let (status, body) = s.retire("acme").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "tenant_retire_unknown", "{body}");
+        assert!(
+            body["detail"].as_str().unwrap().contains("tenants reload"),
+            "{body}"
+        );
+        assert_eq!(open_names(&s), ["acme"]);
+        let body = s.reload().await;
+        assert_eq!(body["changes"]["removed"], json!(["acme"]), "{body}");
+        assert_eq!(body["changes"]["refused"], json!([]), "{body}");
+        assert_eq!(body["tenants"], json!([]), "{body}");
+        assert!(open_names(&s).is_empty());
+        // With no directory the pass does not judge the name: a retire shows the outcome.
+        assert_eq!(s.row("acme"), Some(NameState::Served), "{fault:?}");
+        let made = s.records_in(&TenantId::platform(), TOOL_TENANT_RETIRED);
+        let (status, body) = s.retire("acme").await;
+        if fault == ErrorAfterCommit {
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["code"], "tenant_name_retired", "{body}");
+            assert_eq!(retires(&s, Decision::Allow), [1, 1]);
+            assert_eq!(made.len(), 1);
+            assert_eq!(s.row_record("acme"), Some(made[0].clone()));
+        } else {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(made.is_empty(), "{made:?}");
+            assert_eq!(s.row_record("acme").as_deref(), body["audit_id"].as_str());
+        }
+        assert_eq!(s.row("acme"), Some(NameState::Retired), "{fault:?}");
+    }
+}
+
+/// A retire whose two records are written and whose row is not: the name is retired. The next
+/// retire of it, with no start and no reload between, writes no second pair of records and puts
+/// the row right with the first one's id, whether the name has a directory or not. While the row
+/// still cannot be written it answers as the first one did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retire_whose_row_was_not_written_is_not_recorded_again() {
+    for has_directory in [true, false] {
+        let f = Fixture::new();
+        f.tenant("acme", false);
+        let s = f.start();
+        if !has_directory {
+            f.remove("acme");
+            s.reload().await;
+        }
+        let db = rusqlite::Connection::open(&f.config.audit.sqlite_path).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER no_row BEFORE UPDATE ON tenant_names \
+             BEGIN SELECT RAISE(ABORT, 'no row'); END",
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let (status, body) = s.retire("acme").await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+            assert_eq!(body["code"], "tenant_names_unavailable", "{body}");
+            assert_eq!(retires(&s, Decision::Allow), [1, 1], "{has_directory}");
+            assert_eq!(s.row("acme"), Some(NameState::Served), "{has_directory}");
+        }
+        db.execute_batch("DROP TRIGGER no_row").unwrap();
+        let entry = s.state.tenants().others().entries.get("acme").cloned();
+        assert_eq!(entry.is_some(), has_directory);
+        assert!(entry.is_none_or(|e| e.spec.is_none()));
+        let (status, body) = s.retire("acme").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{has_directory}: {body}");
+        assert_eq!(body["code"], "tenant_name_retired", "{body}");
+        assert_eq!(retires(&s, Decision::Allow), [1, 1], "{has_directory}");
+        assert_eq!(retires(&s, Decision::Deny), [0, 0], "{has_directory}");
+        assert_eq!(s.row("acme"), Some(NameState::Retired), "{has_directory}");
+        let first = s.records_in(&TenantId::platform(), TOOL_TENANT_RETIRED);
+        assert_eq!(s.row_record("acme"), Some(first[0].clone()));
+    }
+}
+
+/// A name served again after a retire (a confirmed reuse) is served: its older retire does not
+/// stand in the way of a new one, which writes records of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_reused_after_a_retire_can_be_retired_again() {
+    let mut f = Fixture::new();
+    f.tenant("acme", true);
+    let s = f.start();
+    s.activity("acme", 4);
+    s.signed("acme");
+    f.tenant("acme", false);
+    s.reload().await;
+    let (status, first) = s.retire("acme").await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    drop(s);
+    let confirm = confirm_in(&f.start().last_error("acme").unwrap());
+    f.reuse(&[("acme", &confirm)]);
+    let s = f.start();
+    s.reload().await;
+    assert_eq!(s.row("acme"), Some(NameState::Served));
+    assert_eq!(
+        s.records_in(&tenant_id("acme"), TOOL_TENANT_NAME_REUSED)
+            .len(),
+        1
+    );
+    let (status, second) = s.retire("acme").await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_ne!(first["audit_id"], second["audit_id"]);
+    assert_eq!(retires(&s, Decision::Allow), [2, 2]);
+    assert_eq!(s.row("acme"), Some(NameState::Retired));
+    assert_eq!(s.row_record("acme").as_deref(), second["audit_id"].as_str());
+}
+
+/// The records of a name whose row says served cannot be read: whether it is retired is not
+/// known, so nothing is written in any chain, the row and the tenant stay, and the same call
+/// retires the name once they can. They are asked before the import records of the tenant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retire_that_cannot_read_the_last_act_of_the_name_writes_nothing() {
+    let f = Fixture::new();
+    f.tenant("acme", false);
+    f.tenant("beta", false);
+    let s = f.start();
+    let audit = Arc::clone(s.state.unscoped_audit());
+    let chains = || {
+        [tenant_id("acme"), TenantId::platform()]
+            .map(|chain| audit.chain_range(&chain, 1, 10_000).unwrap().len())
+    };
+    let before = chains();
+    hooks::break_reads(&*audit);
+    let (status, body) = s.retire("acme").await;
+    hooks::mend(&*audit);
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["code"], "tenant_names_unavailable", "{body}");
+    assert_eq!(chains(), before);
+    assert_eq!(s.row("acme"), Some(NameState::Served));
+    assert!(still_loaded(&s));
+    assert!(open_names(&s).is_empty());
+    let (status, body) = s.retire("acme").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // The step of the import refuses this one: a marker for a chain that was not imported.
+    rusqlite::Connection::open(&f.config.audit.sqlite_path)
+        .unwrap()
+        .execute(
+            "INSERT INTO audit_meta (key, value) VALUES ('tenant_import:beta', '{}')",
+            [],
+        )
+        .unwrap();
+    for (broken, code) in [
+        (true, "tenant_names_unavailable"),
+        (false, "admin_action_not_audited"),
+    ] {
+        if broken {
+            hooks::break_reads(&*audit);
+        }
+        let (status, body) = s.retire("beta").await;
+        hooks::mend(&*audit);
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["code"], code, "{body}");
+    }
+}
+
+/// A second retire of a tenant whose first one has no known outcome is refused with a text of
+/// its own, writes nothing, and says to run the tenants reload. After it the retire is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_retire_of_an_open_name_says_to_reload_the_tenants() {
+    let f = Fixture::new();
+    f.tenant("acme", false);
+    let s = f.start();
+    retire_with_no_answer(&s, "acme", attenuo_audit::CommitFault::AutoRolledBack).await;
+    let before = [Decision::Allow, Decision::Deny].map(|d| retires(&s, d));
+    let (status, body) = s.retire("acme").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "tenant_retire_unknown", "{body}");
+    let detail = body["detail"].as_str().unwrap();
+    assert!(detail.contains("is not known"), "{detail}");
+    assert!(detail.contains("run a tenants reload"), "{detail}");
+    let after = [Decision::Allow, Decision::Deny].map(|d| retires(&s, d));
+    assert_eq!(before, after);
+    assert_eq!(open_names(&s), ["acme"]);
+    s.reload().await;
+    let (status, body) = s.retire("acme").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// An entry that only shows an open retire of a name with no directory is no directory counted
+/// before: one added for the name later is checked as any new one, and refused when the tenants'
+/// shares are full. The directories counted stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_retire_with_no_directory_does_not_hold_a_place_in_the_shares() {
+    let mut f = Fixture::new();
+    f.config.proxy.max_sessions = 800;
+    // 700 for the tenants: `big` leaves two default places.
+    f.config.tenancy.as_mut().unwrap().overrides.insert(
+        "big".into(),
+        crate::config::TenantOverride {
+            max_sessions: Some(698),
+            ..Default::default()
+        },
+    );
+    for t in ["acme", "big", "one"] {
+        f.tenant(t, false);
+    }
+    let s = f.start();
+    f.remove("acme");
+    f.tenant("two", false);
+    let body = s.reload().await;
+    assert_eq!(body["changes"]["refused"], json!([]), "{body}");
+    retire_with_no_answer(&s, "acme", attenuo_audit::CommitFault::AutoRolledBack).await;
+    f.tenant("acme", true);
+    for _ in 0..2 {
+        let body = s.reload().await;
+        let refused = body["changes"]["refused"].as_array().unwrap();
+        assert_eq!(refused.len(), 1, "{body}");
+        assert_eq!(refused[0]["name"], "acme", "{body}");
+        let why = refused[0]["reason"].as_str().unwrap();
+        assert!(why.contains(crate::tenancy::DOES_NOT_FIT), "{why}");
+        assert!(!s.serves("acme"));
+    }
+    // One of a tenant that had its directory all along keeps its place.
+    retire_with_no_answer(&s, "one", attenuo_audit::CommitFault::AutoRolledBack).await;
+    let body = s.reload().await;
+    let refused = body["changes"]["refused"].as_array().unwrap();
+    assert_eq!(refused.len(), 1, "{body}");
+    assert_eq!(refused[0]["name"], "acme", "{body}");
+}
+
+/// The pass of a tenants reload over the names, and its writes for the imports, own the
+/// reload's lock: when the request is gone, a retire sent meanwhile waits until the step has
+/// ended. Its own open name then stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reload_whose_request_is_gone_keeps_the_lock_until_its_step_ends() {
+    for held_at in [hooks::JUDGED, hooks::IMPORTS] {
+        let f = Fixture::new();
+        f.tenant("acme", false);
+        f.tenant("beta", false);
+        let s = Arc::new(f.start());
+        let audit = Arc::clone(s.state.unscoped_audit());
+        retire_with_no_answer(&s, "acme", attenuo_audit::CommitFault::AutoRolledBack).await;
+        let (reached, at_step) = std::sync::mpsc::channel::<()>();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (reached, wait) = (std::sync::Mutex::new(reached), std::sync::Mutex::new(wait));
+        hooks::on_steps(&*audit, move |step| {
+            if step == held_at {
+                let _ = reached.lock().unwrap().send(());
+                let _ = wait.lock().unwrap().recv();
+            }
+        });
+        let reload = tokio::spawn({
+            let s = Arc::clone(&s);
+            async move { s.reload().await }
+        });
+        let at_step = tokio::task::spawn_blocking(move || {
+            at_step.recv_timeout(Duration::from_secs(30)).unwrap();
+        });
+        at_step.await.unwrap();
+        // The request is gone; the step goes on.
+        reload.abort();
+        assert!(reload.await.unwrap_err().is_cancelled());
+        let lock = Arc::clone(&s.state.tenancy().unwrap().reload);
+        assert!(
+            lock.try_lock().is_err(),
+            "{held_at}: the step owns the lock"
+        );
+        let open_before = open_names(&s);
+        audit.fail_commit_after(1, attenuo_audit::CommitFault::AutoRolledBack, false);
+        // The name's last act is read first, before anything is written.
+        hooks::break_reads_after(&*audit, 1);
+        let retire = tokio::spawn({
+            let s = Arc::clone(&s);
+            async move { s.retire("beta").await }
+        });
+        for _ in 0..60 {
+            assert!(!retire.is_finished(), "{held_at}: the retire waits");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(open_names(&s), open_before, "{held_at}: nothing in between");
+        let beta = s.records_in(&tenant_id("beta"), TOOL_TENANT_RETIRED);
+        assert!(beta.is_empty(), "{held_at}: {beta:?}");
+        go.send(()).unwrap();
+        let (status, body) = retire.await.unwrap();
+        hooks::mend(&*audit);
+        hooks::no_steps(&*audit);
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        let detail = body["detail"].as_str().unwrap();
+        assert!(detail.contains("Run a tenants reload"), "{detail}");
+        // The reload took out the name it judged, and only that one.
+        assert_eq!(open_names(&s), ["beta"], "{held_at}");
+        s.reload().await;
+        assert!(open_names(&s).is_empty(), "{held_at}");
+    }
+}
+
+/// A panic in the task that owns the reload's lock: the lock is free afterwards, the open names
+/// are as that task left them, and the next tenants reload works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panic_in_a_step_of_a_reload_frees_the_lock() {
+    for (at, still_open) in [(hooks::JUDGED, true), (hooks::IMPORTS, false)] {
+        let f = Fixture::new();
+        f.tenant("acme", false);
+        let s = Arc::new(f.start());
+        let audit = Arc::clone(s.state.unscoped_audit());
+        retire_with_no_answer(&s, "acme", attenuo_audit::CommitFault::AutoRolledBack).await;
+        hooks::on_steps(&*audit, move |step| {
+            assert_ne!(step, at, "a panic put in by a test");
+        });
+        let reload = tokio::spawn({
+            let s = Arc::clone(&s);
+            async move { s.reload().await }
+        });
+        assert!(reload.await.unwrap_err().is_panic(), "{at}");
+        hooks::no_steps(&*audit);
+        let lock = Arc::clone(&s.state.tenancy().unwrap().reload);
+        assert!(lock.try_lock().is_ok(), "{at}: the lock is free");
+        assert_eq!(open_names(&s) == ["acme"], still_open, "{at}");
+        assert!(!still_loaded(&s), "{at}: nothing in force changed");
+        s.reload().await;
+        assert!(open_names(&s).is_empty(), "{at}");
+        assert!(still_loaded(&s), "{at}");
+    }
+}
+
+/// Only what a pass settled leaves the set of open retires: a name whose retire is another one
+/// by the end of the pass stays, and so does a name that came meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pass_takes_out_only_the_open_retires_it_settled() {
+    let f = Fixture::new();
+    f.tenant("acme", false);
+    let s = f.start();
+    let audit = Arc::clone(s.state.unscoped_audit());
+    let tenancy = Arc::clone(s.state.tenancy().unwrap());
+    let set = |names: &[(&str, &str)]| {
+        let names = names.iter().map(|(n, r)| (tenant_id(n), (*r).to_owned()));
+        tenancy.open_retires.lock().unwrap().extend(names);
+    };
+    set(&[("acme", "first"), ("beta", "first")]);
+    let during = Arc::clone(&tenancy);
+    hooks::on_steps(&*audit, move |step| {
+        if step == hooks::JUDGED {
+            let mut open = during.open_retires.lock().unwrap();
+            open.insert(tenant_id("acme"), "second".to_owned());
+            open.insert(tenant_id("gamma"), "first".to_owned());
+        }
+    });
+    s.reload().await;
+    hooks::no_steps(&*audit);
+    let left = tenancy.open_retires.lock().unwrap().clone();
+    let expected = [("acme", "second"), ("gamma", "first")];
+    let expected = expected.map(|(n, r)| (tenant_id(n), r.to_owned()));
+    assert_eq!(left, std::collections::BTreeMap::from(expected));
+}
+
+/// A tenants reload that fails at its record, after the names were judged: nothing in force
+/// changes, the list still shows the open retire, and a second retire is refused as open. The
+/// name itself was read, so the next reload has nothing left to wait for and judges it afresh.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_that_fails_after_it_judged_the_names_leaves_the_tenant_dropped() {
+    use attenuo_audit::CommitFault::{AutoRolledBack, ErrorAfterCommit};
+    for (fault, committed) in [(ErrorAfterCommit, true), (AutoRolledBack, false)] {
+        let f = Fixture::new();
+        f.tenant("acme", false);
+        let s = f.start();
+        retire_with_no_answer(&s, "acme", fault).await;
+        let db = rusqlite::Connection::open(&f.config.audit.sqlite_path).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER no_reload BEFORE INSERT ON tenant_audit \
+             WHEN json_extract(NEW.record_json, '$.tool') = 'admin.tenants.reload' \
+             BEGIN SELECT RAISE(ABORT, 'no reload'); END",
+        )
+        .unwrap();
+        let (status, body) = s
+            .send("POST", "/admin/tenants/reload", &platform(), "{}")
+            .await;
+        db.execute_batch("DROP TRIGGER no_reload").unwrap();
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["code"], "admin_action_not_audited", "{body}");
+        assert!(open_names(&s).is_empty(), "{fault:?}: it was read");
+        let shown = s.last_error("acme").unwrap();
+        assert!(shown.contains("tenant_retire_unknown"), "{shown}");
+        assert!(!still_loaded(&s));
+        let (status, body) = s.retire("acme").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        // Also when the guard wrote the row before the reload failed.
+        let row = if committed {
+            NameState::Retired
+        } else {
+            NameState::Served
+        };
+        assert_eq!(s.row("acme"), Some(row), "{fault:?}");
+        assert_eq!(body["code"], "tenant_retire_unknown", "{fault:?}");
+        s.reload().await;
+        assert_eq!(still_loaded(&s), !committed, "{fault:?}");
+        let why = s.last_error("acme").unwrap_or_default();
+        assert_eq!(why.contains("tenant_name_retired"), committed, "{why}");
+    }
+}
+
+/// A commit SQLite rolled back itself may come back from the file's log until another commit
+/// is made after it. With no `deny` written the tenant is dropped, as when nothing could be
+/// read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retire_not_found_with_no_commit_after_it_is_not_taken_as_served() {
+    let f = Fixture::new();
+    f.tenant("acme", false);
+    let s = f.start();
+    let db = rusqlite::Connection::open(&f.config.audit.sqlite_path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER no_deny BEFORE INSERT ON tenant_audit \
+         WHEN json_extract(NEW.record_json, '$.decision') = 'deny' \
+         BEGIN SELECT RAISE(ABORT, 'no deny'); END",
+    )
+    .unwrap();
+    s.state
+        .unscoped_audit()
+        .fail_commit_after(1, attenuo_audit::CommitFault::AutoRolledBack, true);
+    let (status, body) = s.retire("acme").await;
+    db.execute_batch("DROP TRIGGER no_deny").unwrap();
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    let detail = body["detail"].as_str().unwrap();
+    assert!(detail.contains("Run a tenants reload"), "{detail}");
+    assert_eq!(retires(&s, Decision::Deny), [0, 0]);
+    assert!(!still_loaded(&s));
+    s.reload().await;
+    assert!(still_loaded(&s));
+}
+
+/// The row of `acme`'s name is gone from the file of `f`, as someone who can write the file
+/// takes it away: with the table's guards off, and on again after it.
+fn forget(f: &Fixture) {
+    let db = rusqlite::Connection::open(&f.config.audit.sqlite_path).unwrap();
+    let guards: Vec<String> = db
+        .prepare(
+            "SELECT name FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'tenant_names'",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let sql = |name: &str| -> String {
+        let text = "SELECT sql FROM sqlite_schema WHERE name = ?1";
+        db.query_row(text, [name], |r| r.get(0)).unwrap()
+    };
+    let back: Vec<String> = guards.iter().map(|g| sql(g)).collect();
+    for g in &guards {
+        db.execute_batch(&format!("DROP TRIGGER \"{g}\"")).unwrap();
+    }
+    let gone = "DELETE FROM tenant_names WHERE tenant = 'acme'";
+    assert_eq!(db.execute(gone, []).unwrap(), 1);
+    for sql in back {
+        db.execute_batch(&sql).unwrap();
+    }
+}
+
+/// The row of a retired name is gone from the file and its chain is still there: the name is
+/// not a new one. It is refused at a start and at a tenants reload, its row is back as the
+/// retire left it, and a confirmed reuse finds it. A name with no chain is new, and served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retired_name_with_no_row_is_refused_by_its_chain() {
+    let mut f = Fixture::new();
+    f.tenant("acme", true);
+    let s = f.start();
+    s.activity("acme", 4);
+    s.signed("acme");
+    f.tenant("acme", false);
+    s.reload().await;
+    let (status, body) = s.retire("acme").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["audit_id"].as_str().unwrap().to_owned();
+    f.tenant("acme", true);
+    let refused = |s: &Server, at: &str| {
+        let why = s.last_error("acme").expect(at);
+        assert!(why.contains("tenant_name_retired"), "{at}: {why}");
+        assert!(!s.serves("acme"), "{at}");
+        assert_eq!(s.chain_kid("acme"), None, "{at}");
+        assert_eq!(s.row("acme"), Some(NameState::Retired), "{at}");
+        assert_eq!(s.row_record("acme").as_deref(), Some(id.as_str()), "{at}");
+        why
+    };
+    // At a tenants reload, beside a name that was never used.
+    forget(&f);
+    assert_eq!(s.row("acme"), None);
+    f.tenant("beta", true);
+    s.reload().await;
+    refused(&s, "a reload");
+    assert!(s.serves("beta"));
+    assert_eq!(s.row("beta"), Some(NameState::Served));
+    drop(s);
+    // At a start.
+    forget(&f);
+    f.tenant("gamma", true);
+    let s = f.start();
+    let why = refused(&s, "a start");
+    assert!(s.serves("gamma"));
+    assert_eq!(s.row("gamma"), Some(NameState::Served));
+    drop(s);
+    // The confirmation the refusal shows serves it again.
+    f.reuse(&[("acme", &confirm_in(&why))]);
+    let s = f.start();
+    s.reload().await;
+    assert!(s.serves("acme"));
+}
+
+/// A pass that finds a retired name with no row puts the row back as `served` and then retires
+/// it. A stop between the two leaves a `served` row: the next reload, and the next start, still
+/// refuse the name by its chain and retire the row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_between_putting_a_row_back_and_retiring_it_still_refuses_the_name() {
+    let f = Fixture::new();
+    f.tenant("acme", false);
+    let s = f.start();
+    let (status, body) = s.retire("acme").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["audit_id"].as_str().unwrap().to_owned();
+    f.tenant("acme", true);
+    let stopped = |s: &Server| {
+        forget(&f);
+        let (audit, now) = (s.state.unscoped_audit(), s.state.now());
+        audit.tenant_names_serve(&[tenant_id("acme")], now).unwrap();
+        assert_eq!(s.row("acme"), Some(NameState::Served));
+        assert_eq!(s.row_record("acme"), None);
+    };
+    let refused = |s: &Server, at: &str| {
+        let why = s.last_error("acme").expect(at);
+        assert!(why.contains("tenant_name_retired"), "{at}: {why}");
+        assert!(!s.serves("acme"), "{at}");
+        assert_eq!(s.row("acme"), Some(NameState::Retired), "{at}");
+        assert_eq!(s.row_record("acme").as_deref(), Some(id.as_str()), "{at}");
+    };
+    stopped(&s);
+    s.reload().await;
+    refused(&s, "a reload");
+    stopped(&s);
+    drop(s);
+    let s = f.start();
+    refused(&s, "a start");
+}
+
+/// An entry of `reuse_names` for a name that is not retired is logged. One whose name this pass
+/// finds retired by its chain, its row gone, is not: the entry is not stale.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reuse_entry_of_a_name_refused_by_its_chain_is_not_logged_as_stale() {
+    let mut f = Fixture::new();
+    f.tenant("acme", false);
+    f.tenant("beta", true);
+    let s = f.start();
+    let (status, body) = s.retire("acme").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    drop(s);
+    let none = "0".repeat(64);
+    f.reuse(&[("acme", &none), ("beta", &none)]);
+    let stale = |f: &Fixture, at: &str| {
+        let (s, log) = crate::tenancy::platform::platform_tests::logged(|| f.start());
+        let why = s.last_error("acme").expect(at);
+        assert!(why.contains("tenant_name_retired"), "{at}: {why}");
+        log.lines()
+            .filter(|l| l.contains("reuse_names") && l.contains("not retired"))
+            .map(|l| l.contains("tenant=beta"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(stale(&f, "with its row"), [true]);
+    forget(&f);
+    assert_eq!(stale(&f, "with no row"), [true]);
+}
+
 /// A stop between a retire's records and its row: the next start reads the records back,
 /// retires the row and refuses the directory. A record whose twin in the platform chain was
 /// never written did not happen: the name stays served.
@@ -1350,10 +2243,14 @@ async fn a_retire_drops_the_tenant_from_the_registry_at_once() {
     f.tenant("acme", false);
     let s = f.start();
     assert!(s.state.tenants().others().entries["acme"].spec.is_some());
+    let built = || s.state.tenancy().unwrap().policy_checks.names();
+    assert_eq!(built(), ["acme"]);
     assert_eq!(s.retire("acme").await.0, StatusCode::OK);
     let entry = s.state.tenants().others().entries["acme"].clone();
     assert!(entry.spec.is_none());
     assert!(entry.last_error.unwrap().contains("tenant_name_retired"));
+    // Nor what this process built of its policies.
+    assert!(built().is_empty());
 }
 
 /// A stop between a reuse's records and its row: the next start on SQLite serves the row,

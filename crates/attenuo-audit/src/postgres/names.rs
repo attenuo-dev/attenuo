@@ -31,6 +31,10 @@ const NAME_SERVE: &str = "INSERT INTO tenant_names (tenant, state, changed_at, r
 /// The state of one name, locked for the change that follows.
 const NAME_STATE: &str = "SELECT state FROM tenant_names WHERE tenant = $1 FOR UPDATE";
 
+/// The state of one name and the record that retired it, once no other transaction holds the
+/// row.
+const NAME_SETTLED: &str = "SELECT state, record_id FROM tenant_names WHERE tenant = $1 FOR UPDATE";
+
 /// The move of a served name to retired.
 const NAME_RETIRE: &str = "UPDATE tenant_names SET state = 'retired', \
      changed_at = $2::text::timestamptz, record_id = $3 WHERE tenant = $1 AND state = 'served'";
@@ -79,6 +83,33 @@ pub(super) fn retire_in(
     super::delegated_keys::withdraw_in(tx, tenant, now)?;
     tx.batch(&back.settings_sql()?)?;
     Ok(())
+}
+
+/// The row of `tenant`'s name once every transaction that was changing it has ended: its state
+/// and the id of the record that retired it, or `None` with no row. The row is locked
+/// (`FOR UPDATE`), so a retire whose commit gave no answer is waited for: a plain read would
+/// give the row as it was before a commit that is still to land. A wait past the lock timeout
+/// is an error. Nothing is written.
+///
+/// # Errors
+///
+/// The wait for the row timed out; the fence's refusals; a store fault.
+pub(super) fn settled(
+    store: &super::PostgresLeaseStore,
+    tenant: &TenantId,
+) -> Result<Option<(NameState, Option<String>)>, AuditError> {
+    check_name(tenant)?;
+    let t = tenant.as_str();
+    store.platform_write_with(|tx| {
+        let row = tx
+            .query_opt(NAME_SETTLED, &[&t])?
+            .map(|r| {
+                let state = NameState::parse(&get::<String>(&r, 0)?)?;
+                Ok::<_, AuditError>((state, get::<Option<String>>(&r, 1)?))
+            })
+            .transpose()?;
+        Ok(super::End::Rollback(row))
+    })
 }
 
 impl PostgresAudit {
