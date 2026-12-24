@@ -176,8 +176,9 @@ pub enum AuthError {
     /// the verifier's complaint, logged only.
     #[error("invalid token: {0}")]
     InvalidToken(String),
-    /// The token is valid but a lease in its chain is revoked, expired or unknown. The string
-    /// is a reason code (`lease_revoked`, `lease_expired`, `lease_unknown`, `lease_error`).
+    /// The token is valid but a lease in its chain is revoked, expired or unknown, or its chain
+    /// is not the one the leases were issued for. The string is a reason code (`lease_revoked`,
+    /// `lease_expired`, `lease_unknown`, `chain_not_issued`, `lease_error`).
     #[error("lease inactive: {0}")]
     LeaseInactive(String),
     /// The token is sender-constrained (`cnf.jkt`, or the server requires DPoP for every
@@ -919,6 +920,10 @@ mod challenge_tests {
             (
                 AuthError::LeaseInactive("lease_unknown".into()),
                 "lease_unknown",
+            ),
+            (
+                AuthError::LeaseInactive("chain_not_issued".into()),
+                "chain_not_issued",
             ),
             (
                 AuthError::CertificateBinding("client_certificate_required".into()),

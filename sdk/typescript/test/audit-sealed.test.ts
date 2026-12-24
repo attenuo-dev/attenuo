@@ -1,7 +1,8 @@
 // Offline verification of sealed entries, without any key. The files are in testdata/sealed-logs.
 // The Rust test `sealed_logs` of attenuo-audit writes them, with verdicts.json (what the Rust
 // verifier answers for each file and edit) and clear-after-sealed.json (which clear records may
-// follow a sealed entry). The cases and their names are those of
+// follow a sealed entry). imported-verdicts.json has the same for chains brought in from an
+// encrypted store. The cases and their names are those of
 // sdk/python/tests/test_audit_sealed.py.
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -31,6 +32,8 @@ const CASES = VERDICTS.cases;
 const SETS = VERDICTS.sets;
 const RULE: { cases: Obj[]; entries: Obj[] } = JSON.parse(read("clear-after-sealed.json"));
 const JWKS: { keys: unknown[] } = JSON.parse(read("jwks.json"));
+const IMPORTED: { chain: string; cases: Obj[] } = JSON.parse(read("imported-verdicts.json"));
+const IMPORTED_JWKS: { keys: unknown[] } = JSON.parse(read("imported-jwks.json"));
 
 /**
  * The lines of a file after each replacement (of the first occurrence), without the lines `drop`
@@ -143,6 +146,48 @@ describe("the shared verdicts", () => {
       expect(got.ok).toBe(reports.every((f) => f.ok) && links.length === 0);
     },
   );
+
+  it.each(IMPORTED.cases.map((c) => [c.name as string, c] as const))(
+    "each imported chain is judged as in rust: %s",
+    async (_, c) => {
+      const texts = (c.files as Obj[]).map((f) =>
+        lines(f.file as string, f.replace as Replace[], f.drop_lines as number[]),
+      );
+      const through = c.imported_through as number | null;
+      const run = verifyExports(texts, {
+        checkpointPublicKeys: IMPORTED_JWKS,
+        tenant: IMPORTED.chain,
+        ...(through === null ? {} : { sourcePublicKeys: JWKS, importedThrough: through }),
+      });
+      if (c.error !== null) {
+        const e: unknown = await run.then(
+          () => undefined,
+          (x: unknown) => x,
+        );
+        expect(e).toBeInstanceOf(ExportError);
+        const want = (c.error as string).replace("invalid audit export: ", "");
+        expect((e as Error).message).toBe(want);
+        return;
+      }
+      const got = await run;
+      const reports = c.reports as Obj[];
+      expect(got.files.map(asRust)).toEqual(reports);
+      expect(got.files.every((f) => f.chain?.tenant === IMPORTED.chain)).toBe(true);
+      expect(got.links).toEqual(c.links);
+      const links = c.links as Obj[];
+      expect(got.ok).toBe(reports.every((f) => f.ok === true) && links.length === 0);
+    },
+  );
+
+  it("the shared imported cases are all there", () => {
+    const ok = IMPORTED.cases.filter(
+      (c) =>
+        c.error === null &&
+        (c.links as Obj[]).length === 0 &&
+        (c.reports as Obj[]).every((r) => r.ok === true),
+    );
+    expect([ok.length, IMPORTED.cases.length - ok.length]).toEqual([15, 21]);
+  });
 });
 
 /**

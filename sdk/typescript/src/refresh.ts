@@ -82,11 +82,10 @@ function terminal(kind: Kind, e: unknown): RefreshError | undefined {
     const expired = code === "token_expired" || legacy.includes("token_expired");
     reason = expired ? "token_expired" : "refused";
   } else if (kind === "renew" && e.status === 400 && e.error === "invalid_grant") {
-    let gone: boolean;
-    if (LEASE_GONE.includes(code)) gone = true;
-    else if (code === "lease_expired") gone = false;
-    else gone = LEASE_GONE.some((r) => legacy.includes(r));
-    reason = gone ? "lease_revoked" : "lease_lost";
+    if (LEASE_GONE.includes(code)) reason = "lease_revoked";
+    else if (code === "lease_expired") reason = "lease_lost";
+    else if (code === "chain_not_issued") reason = "refused";
+    else reason = LEASE_GONE.some((r) => legacy.includes(r)) ? "lease_revoked" : "lease_lost";
   } else if (e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 429) {
     reason = "refused";
   } else {
