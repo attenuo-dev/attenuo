@@ -630,7 +630,9 @@ where
 
 /// [`verify_entries`] for the entries of `chain`: the first must link to the chain's genesis
 /// hash, and every record must name the tenant the chain has at its seq
-/// ([`ChainRef::check_record_at`]); a record that does not is a break at its seq.
+/// ([`ChainRef::check_record_at`]); a record that does not is a break at its seq. In a chain of
+/// the imported form the rule on clear entries starts again at its `v2_from_seq`, when the entry
+/// there is the tenant's `tenant.import` record: the entries before it are the source's.
 ///
 /// # Errors
 ///
@@ -703,7 +705,7 @@ where
             && entry.seq == expected_seq
             && entry.prev_hash == expected_prev
             && chain.check_record_at(entry.seq, &entry.record).is_ok()
-            && after_sealed.allows(&entry)
+            && after_sealed.allows(chain, &entry)
             && entry.hash_matches();
         let Some(next_seq) = next_seq.filter(|_| good) else {
             return Ok(VerifyReport {
@@ -713,7 +715,7 @@ where
                 unauthenticated_start: None,
             });
         };
-        after_sealed.passed(&entry);
+        after_sealed.passed(chain, &entry);
         on_ok(&entry);
         expected_seq = next_seq;
         expected_prev = entry.entry_hash;

@@ -70,8 +70,10 @@ the key, and ``sealed_entries`` counts such entries. What is sealed in them is n
 a sealed entry only the few clear records that say nothing of a call may follow; any other clear
 entry there fails the chain walk. The same holds after the record that the log's encryption was
 turned on, and after the record of a key taken into use, which come before the first sealed entry.
-So does the second entry with the record id of a sealed one: a
-sealed record is in a log once. ``verify_exports`` looks for that in all its files together, since
+In an imported chain this starts again at the tenant's ``tenant.import`` record, where the header's
+``v2_from_seq`` says that the tenant's own entries start: what is before it is the source's.
+The second entry with the record id of a sealed one fails the walk too, in every chain: a sealed
+record is in a log once. ``verify_exports`` looks for that in all its files together, since
 a server cannot see that an entry is the copy of one it has pruned.
 
 A file that fails verification gives a report with ``ok == False``; a file that cannot be read
@@ -490,11 +492,11 @@ def verify_exports(
     the earlier file's last entry hash, the earlier file has a checkpoint at its last seq naming
     that hash, and an anchor in the later file's header, if present, names the earlier file's
     end, and no entry is in the clear after ``encryption.enable``, the record of a key taken
-    into use or a sealed entry of an earlier file, but the few records that may be. Over all the
-    files, the record id of a sealed entry is on no other entry; the first entry of each file that
-    repeats one is reported. ``from_genesis`` and ``from_anchor`` say where the set starts:
-    neither is set when the first file starts at a later seq without an anchor, so entries before
-    it are not covered.
+    into use or a sealed entry of an earlier file, but the few records that may be (in an imported
+    chain this starts again at its ``tenant.import`` record). Over all the files, the record id of
+    a sealed entry is on no other entry; the first entry of each file that repeats one is reported.
+    ``from_genesis`` and ``from_anchor`` say where the set starts: neither is set when the first
+    file starts at a later seq without an anchor, so entries before it are not covered.
 
     ``tenant``, ``platform``, ``source_public_keys`` and ``imported_through`` are those of
     :func:`verify_export` and apply to every file. The files must name one chain in one form.
@@ -517,7 +519,7 @@ def verify_exports(
         )
         for i, (p, chain) in enumerate(zip(parsed, chains, strict=True))
     )
-    links = tuple(_link(parsed))
+    links = tuple(_link(parsed, chains))
     # Files that link are one log of one form, so what one of them proves holds for all.
     if not links and _form_signed(chains[0], files):
         files = tuple(
@@ -551,6 +553,7 @@ def _form_signed(chain: _Chain, files: tuple[ExportReport, ...]) -> bool:
 
 def _link(
     parsed: list[tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]],
+    chains: list[_Chain],
 ) -> list[LinkProblem]:
     out: list[LinkProblem] = []
     sealed = False
@@ -566,8 +569,9 @@ def _link(
                 f"the files are of different chains or forms: the earlier names {a_name}, the "
                 f"later {b_name}"
             )
-        sealed = sealed or any(ends_clear_records(e["record"]) for e in a_entries)
-        clear = next((e for e in b_entries if not _may_follow(e)), None) if sealed else None
+        for e in a_entries:
+            sealed = _sealed_after(chains[i], sealed, e)
+        clear = _clear_after(chains[i + 1], b_entries) if sealed else None
         if clear is not None:
             fail(
                 "the log is encrypted from an earlier file on, and the later file's entry at seq "
@@ -753,7 +757,7 @@ def _verify_parsed(
             and e["prev_hash"] == expected_prev
             and _names_its_chain(chain, e)
             and _hash_matches(e)
-            and (not clear_ended or _may_follow(e))
+            and (not clear_ended or _may_follow(e) or _starts_own_section(chain, e))
             and not sealed_ids.other_spelling(e)
             and not sealed_ids.repeats(e)
         )
@@ -763,7 +767,7 @@ def _verify_parsed(
         last_ok = e["seq"]
         ok_count += 1
         sealed += is_sealed(e["record"])
-        clear_ended = clear_ended or ends_clear_records(e["record"])
+        clear_ended = _sealed_after(chain, clear_ended, e)
         if e["seq"] in wanted:
             ok_hashes[e["seq"]] = e["entry_hash"]
         expected_seq, expected_prev = e["seq"] + 1, e["entry_hash"]
@@ -1462,6 +1466,44 @@ def _chain_of(header: Mapping[str, Any], name: str | None, keys: _Keys) -> _Chai
     return chain
 
 
+def _starts_own_section(chain: _Chain, e: dict[str, Any]) -> bool:
+    """Whether ``e`` is the entry that the tenant's own section of an imported chain starts with: at
+    the chain's ``v2_from_seq``, in the clear, and that tenant's ``tenant.import`` record. No entry
+    of any other chain is. The entries before it are the source's."""
+    r = e["record"]
+    return (
+        chain.imported
+        and e["seq"] == chain.v2_from_seq
+        and not is_sealed(r)
+        and r.get("kind") == "admin"
+        and r.get("server") == "attenuo"
+        and r.get("tool") == TENANT_IMPORT_TOOL
+        and r.get("reason") == "admin_action"
+        and r.get("tenant") == chain.tenant
+    )
+
+
+def _sealed_after(chain: _Chain, sealed: bool, e: dict[str, Any]) -> bool:
+    """Whether ``chain`` is sealed past its entry ``e``, when it is ``sealed`` before it: from the
+    first entry that :func:`ends_clear_records`, in an imported chain since the tenant's own section
+    started."""
+    if _starts_own_section(chain, e):
+        return False
+    return sealed or ends_clear_records(e["record"])
+
+
+def _clear_after(chain: _Chain, entries: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The first of ``entries``, a file of ``chain`` that follows a sealed one, that may not be in
+    the clear. Not past where the tenant's own section starts: from there the walk of the file
+    itself says what may be."""
+    for e in entries:
+        if _starts_own_section(chain, e):
+            return None
+        if not _may_follow(e):
+            return e
+    return None
+
+
 def _check_boundary(chain: _Chain, entries: list[dict[str, Any]]) -> None:
     """The first of an imported chain's own rows is its ``tenant.import`` record. Another record
     there means the header gives a form that is not the chain's."""
@@ -1470,14 +1512,7 @@ def _check_boundary(chain: _Chain, entries: list[dict[str, Any]]) -> None:
     e = next((e for e in entries if e["seq"] == chain.v2_from_seq), None)
     if e is None:
         return
-    r = e["record"]
-    if (
-        r.get("kind") != "admin"
-        or r.get("server") != "attenuo"
-        or r.get("tool") != TENANT_IMPORT_TOOL
-        or r.get("reason") != "admin_action"
-        or r.get("tenant") != chain.tenant
-    ):
+    if not _starts_own_section(chain, e):
         raise ExportError(
             f"the entry at seq {e['seq']}, where the export's header says {chain.describe()}'s "
             f"own rows start, is not the tenant's `{TENANT_IMPORT_TOOL}` record: the header gives "
