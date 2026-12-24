@@ -151,6 +151,52 @@ export function recordPill(record, big = false) {
 }
 
 /**
+ * What the `content` of an entry says, for an entry stored sealed (encrypted under a key the
+ * customer holds): the server opened it, or why it did not. An entry in the clear has none.
+ */
+const CONTENT = {
+  opened: 'This record is stored sealed. The server opened it with the log’s key to show it here. The entry hash covers the sealed form.',
+  key_unavailable: 'This record is stored sealed, and its key cannot be had right now. Try again when the key service answers.',
+  key_withdrawn: 'This record is stored sealed, and the key it is sealed under was withdrawn. It cannot be read until the key is given back.',
+  not_opened: 'This record is stored sealed and was not opened: it does not open under the log’s keys, or the key service refuses its key alone. Check the log on the Verify page, and the key at the key service.',
+};
+
+/**
+ * Whether `entry` holds its record, stored in the clear or opened. Of any other entry `record` is
+ * the clear header of a sealed one: names are tags in it, and most members are missing. Nothing
+ * may be concluded from what it lacks.
+ */
+export function holdsRecord(entry) {
+  if (entry.content !== undefined) return entry.content === 'opened';
+  return entry.record.sealed === undefined;
+}
+
+/** What to say of a sealed entry, as a paragraph; null for one stored in the clear. */
+export function contentNote(entry) {
+  const held = holdsRecord(entry);
+  if (held && entry.content === undefined) return null;
+  const known = Object.hasOwn(CONTENT, entry.content ?? '') ? CONTENT[entry.content] : null;
+  const text = known ?? 'This record is stored sealed, and the server did not open it.';
+  return h('p', { class: held ? 'small muted' : 'callout warn', id: 'entry-content' }, text,
+    held ? null : ' Below is only what the log keeps in the clear. The names, the policies, the arguments and the limits are missing here, not empty.');
+}
+
+/** In place of a value that is sealed and was not opened. */
+export function sealedValue() {
+  return h('span', { class: 'muted', title: 'Sealed: this record was not opened' }, 'sealed');
+}
+
+/**
+ * In place of the server and tool of a sealed entry that was not opened. An admin record can be a
+ * platform admin's access to a tenant or a prune, which only the opened record shows.
+ */
+export function sealedTool(record) {
+  return record.kind === 'admin'
+    ? [sealedValue(), ' ', h('span', { class: 'small muted' }, 'may be a platform access or a prune')]
+    : sealedValue();
+}
+
+/**
  * Whether `record` is a platform admin's access to a tenant: the admin record the server
  * itself writes (`attenuo` / `platform.access`). A call an agent makes to a tool of that name
  * is a decision record, never this.

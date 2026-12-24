@@ -30,6 +30,7 @@ mod health;
 mod import_cmd;
 mod init_cmd;
 mod jwt;
+mod opened_copy;
 mod operator_cmd;
 mod policy_cmd;
 mod prune_cmd;
@@ -741,6 +742,7 @@ async fn run(cli: Cli) -> Result<Outcome> {
             decision,
             tenant,
             platform,
+            open,
         }) => {
             let filter = attenuo_audit::RecordFilter {
                 kind,
@@ -749,8 +751,16 @@ async fn run(cli: Cli) -> Result<Outcome> {
                 decision: decision.map(Into::into),
             };
             let chain = AuditChain::of(tenant.as_deref(), platform)?;
-            let path = export_path(&chain, from, to, &filter);
-            audit_export(&client?, &path, format, out.as_deref()).await
+            let mut path = export_path(&chain, from, to, &filter);
+            if open {
+                if format == ExportFormat::Json {
+                    anyhow::bail!("`--open` writes JSON Lines only: leave out `--format json`");
+                }
+                path.push_str(if path.contains('?') { "&" } else { "?" });
+                path.push_str("open=true");
+                errln!("{}", opened_copy::WARNING);
+            }
+            audit_export(&client?, &path, format, out.as_deref(), open).await
         }
         Command::Audit(AuditCmd::Verify {
             tenant,
@@ -1908,24 +1918,27 @@ fn export_path(
 /// streamed) leaves no file that looks complete. A file it replaces keeps its mode. Any other
 /// `out` (a symbolic link, `/dev/stdout`, a FIFO, a process substitution, anything under
 /// `/dev` or `/proc`) is written directly, as before.
+///
+/// With `open` the export is an opened copy ([`opened_copy`], [`write_private_copy`]). The exit
+/// status is 1 for one with an entry that could not be opened; the file is kept.
 async fn audit_export(
     client: &Client,
     path: &str,
     format: ExportFormat,
     out: Option<&std::path::Path>,
+    open: bool,
 ) -> Result<Outcome> {
-    use std::io::Write;
-
     let resp = client.admin_get_stream(path).await?;
     let Some(out) = out else {
         // A terminal gets each line escaped; a pipe or a file gets the bytes as the server
         // sent them, which `audit verify --file` checks.
         let terminal = std::io::IsTerminal::is_terminal(&std::io::stdout());
         let mut sink = std::io::BufWriter::new(out::Stdout);
-        write_export(resp, format, terminal, &mut sink).await?;
-        sink.flush()?;
-        return Ok(Outcome::Ok);
+        return copy_export(resp, format, terminal, &mut sink, open).await;
     };
+    if open {
+        return write_private_copy(resp, format, out).await;
+    }
     let existing = match std::fs::symlink_metadata(out) {
         Ok(m) => Some(m),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -1947,31 +1960,147 @@ async fn audit_export(
         // `--out /dev/tty` is a terminal too.
         let terminal = std::io::IsTerminal::is_terminal(&file);
         let mut sink = std::io::BufWriter::new(file);
-        write_export(resp, format, terminal, &mut sink).await?;
-        sink.flush()?;
-        return Ok(Outcome::Ok);
+        return copy_export(resp, format, terminal, &mut sink, false).await;
     }
+    let mode = existing.map(|m| m.permissions());
+    write_then_rename(resp, format, out, mode, false).await
+}
+
+/// Write the export to a temporary file next to `out`, and rename it to `out` once it is whole.
+/// With `mode` it gets those permissions; with `open`, only its owner may read it, from its
+/// first byte on. After an error `out` is as it was, and the temporary file is gone; a line on
+/// stderr names one that could not be removed.
+async fn write_then_rename(
+    resp: reqwest::Response,
+    format: ExportFormat,
+    out: &std::path::Path,
+    mode: Option<std::fs::Permissions>,
+    open: bool,
+) -> Result<Outcome> {
+    // A command that is stopped leaves no part of an opened copy behind either. One that was
+    // started to go on without its terminal (`nohup`) does, as the clear export does.
+    let mut stop = open.then(stdio_bridge::StopSignals::unless_ignored);
     let tmp = partial_path(out);
-    let file = create_partial(&tmp, false)?;
+    let file = create_partial(&tmp, open)?;
     let written = async {
         let mut sink = std::io::BufWriter::new(file);
-        write_export(resp, format, false, &mut sink).await?;
+        let outcome = copy_export(resp, format, false, &mut sink, open).await?;
         let file = sink.into_inner().map_err(|e| e.into_error())?;
-        if let Some(m) = &existing {
-            file.set_permissions(m.permissions())?;
+        if let Some(mode) = mode {
+            file.set_permissions(mode)?;
         }
         file.sync_all()?;
         std::fs::rename(&tmp, out).with_context(|| format!("renaming to {}", out.display()))?;
         // Best effort for an export: the file is complete either way.
         let _ = sync_parent(out);
-        anyhow::Ok(())
+        anyhow::Ok(outcome)
+    };
+    let written = match &mut stop {
+        Some(stop) => tokio::select! {
+            written = written => written,
+            () = stop.recv() => Err(anyhow::anyhow!("stopped by a signal")),
+        },
+        None => written.await,
+    };
+    written.map_err(|e| {
+        match std::fs::remove_file(&tmp) {
+            Err(left) if left.kind() != std::io::ErrorKind::NotFound => errln!(
+                "attenuo: {} could not be removed ({left}). It holds part of the export: \
+                 remove it",
+                tmp.display()
+            ),
+            _ => {}
+        }
+        e.context(format!("the export was not written to {}", out.display()))
+    })
+}
+
+/// Write an opened copy to `out`. What `out` is decides how, not its name:
+///
+/// - No regular file (a terminal, a pipe, `/dev/null`): it is written as it is.
+/// - A regular file, or none yet, wherever it is: [`write_then_rename`], so that only its owner
+///   can read it and nothing of it is changed before the copy is whole. A symbolic link stays,
+///   and the file it leads to is replaced.
+async fn write_private_copy(
+    resp: reqwest::Response,
+    format: ExportFormat,
+    out: &std::path::Path,
+) -> Result<Outcome> {
+    let there = match std::fs::metadata(out) {
+        Ok(m) => Some(m),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("reading {}", out.display())),
+    };
+    if there.as_ref().is_some_and(|m| !m.is_file()) {
+        // Neither made nor emptied: a regular file that took its place since is not touched.
+        let file = std::fs::OpenOptions::new().write(true).open(out);
+        let file = file.with_context(|| format!("opening {}", out.display()))?;
+        if file.metadata()?.is_file() {
+            anyhow::bail!("{} was replaced by a file meanwhile", out.display());
+        }
+        let terminal = std::io::IsTerminal::is_terminal(&file);
+        let mut sink = std::io::BufWriter::new(file);
+        return copy_export(resp, format, terminal, &mut sink, true).await;
     }
-    .await;
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.context(format!("the export was not written to {}", out.display())));
+    let target = behind_links(out)?;
+    // A link of `/proc` can lead to a file that has no name any more.
+    if there.is_some() && !target.is_file() {
+        anyhow::bail!("{} leads to a file that has no name", out.display());
     }
-    Ok(Outcome::Ok)
+    write_then_rename(resp, format, &target, None, true).await
+}
+
+/// The path that `path` leads to when the symbolic links it names are followed. Nothing has to
+/// be there.
+fn behind_links(path: &std::path::Path) -> Result<std::path::PathBuf> {
+    let mut at = path.to_path_buf();
+    // As many as Linux follows.
+    for _ in 0..40 {
+        match std::fs::symlink_metadata(&at) {
+            Ok(m) if m.file_type().is_symlink() => {
+                let to = std::fs::read_link(&at)?;
+                at = at.parent().map_or_else(|| to.clone(), |dir| dir.join(&to));
+            }
+            Ok(_) => return Ok(at),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(at),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", at.display())),
+        }
+    }
+    anyhow::bail!("too many symbolic links at {}", path.display())
+}
+
+/// [`write_export`], then flush `sink`. With `open`, only an opened copy is written, an error
+/// says when it is not a whole one, and a line on stderr how many entries it could not open.
+async fn copy_export(
+    resp: reqwest::Response,
+    format: ExportFormat,
+    terminal: bool,
+    sink: &mut impl std::io::Write,
+    open: bool,
+) -> Result<Outcome> {
+    if !open {
+        write_export(resp, format, terminal, sink).await?;
+        sink.flush()?;
+        return Ok(Outcome::Ok);
+    }
+    let mut copy = opened_copy::OpenedCopy::new(&mut *sink);
+    write_export(resp, format, terminal, &mut copy).await?;
+    std::io::Write::flush(&mut copy)?;
+    // The reader of stdout has gone (`| head`): it has what it wanted.
+    if out::closed() {
+        return Ok(Outcome::Ok);
+    }
+    let end = copy.end()?;
+    if end.unopened == 0 {
+        return Ok(Outcome::Ok);
+    }
+    errln!(
+        "attenuo: {} of the {} sealed entries could not be opened: each is in the copy as its \
+         envelope, with the reason in `unopened`",
+        end.unopened,
+        end.unopened + end.opened
+    );
+    Ok(Outcome::Exit(1))
 }
 
 /// Copy an export body to `sink`: the JSON Lines as they come, or one JSON object. With
