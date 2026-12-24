@@ -144,7 +144,8 @@ pub(super) fn issuer(
 ) -> anyhow::Result<Issuer> {
     let signer = connect(c, Some(Arc::clone(metrics)))?;
     let named = |label: &str, version: &u64| format!("{label} version {version}");
-    crate::state::issuer_of_signer(config, signer, SECTION, "Google Cloud KMS", named)
+    let place = format!("gcp_kms {}", signer.label());
+    crate::state::issuer_of_signer(config, signer, SECTION, "Google Cloud KMS", &place, named)
 }
 
 /// Check `[issuer.gcp_kms]` as the file states it (nothing is read or sent).

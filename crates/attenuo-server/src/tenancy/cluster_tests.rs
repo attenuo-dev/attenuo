@@ -3989,6 +3989,69 @@ async fn a_cluster_with_many_tenants_leads_and_hands_over() {
     );
 }
 
+/// A takeover that is refused, for a cause that trying again does not change, asks the key
+/// service for no signature at a next try, however many tenants there are. A tenant this node
+/// loads for the first time has its key tested once, at the first try. The takeover that goes
+/// through asks for its own signatures alone, not for any of a tenant's key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_takeover_tried_again_asks_for_no_signatures() {
+    let Some(db) = Db::new("a_refused_takeover_tried_again_asks_for_no_signatures").await else {
+        return;
+    };
+    let vault = crate::vault_for_tests::TestVault::start();
+    let tenants = ["t0", "t1", "t2", "late"];
+    for t in &tenants[..3] {
+        db.write_tenant(t, "");
+    }
+    let a = db.node_with_vault("a", &vault, &tenants).await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let b = db.node_with_vault("b", &vault, &tenants).await;
+    assert_eq!(b.tick().await, Role::Standby);
+    // On the disk, and never reloaded on the leader: a tenant more, and one that changed.
+    db.write_tenant("late", "");
+    db.write_tenant("t0", "display_name = \"Other\"\n");
+    drop(a);
+    db.run_out();
+    let failed = |b: &Node| {
+        b.state().leadership.counters().takeover_reloads[1]
+            .load(std::sync::atomic::Ordering::SeqCst)
+    };
+    let mut asked = Vec::new();
+    for tries in 1..=3 {
+        let before = vault.signs();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        // Each wait is longer than the one before (`Backoff`).
+        while failed(&b) < tries {
+            assert!(Instant::now() < deadline, "no try {tries}");
+            b.tick().await;
+            assert_eq!(b.ready().await, None, "served with files that differ");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(failed(&b), tries);
+        asked.push(vault.signs() - before);
+    }
+    let why = b.state().leadership.takeover_failures();
+    assert!(why[0].starts_with("cluster_digest_mismatch"), "{why:?}");
+    assert_eq!(asked, [2, 0, 0]);
+
+    let refused = b.state().leadership.refused_override().unwrap();
+    b.state()
+        .leadership
+        .accept_cluster_digests(&refused.value())
+        .unwrap();
+    let before = vault.signs();
+    while b.ready().await.is_none() {
+        b.tick().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        vault.signs() - before,
+        1,
+        "the record of the digests in force"
+    );
+}
+
 /// The digests `row` records, the tenants' entries among them, as JSON.
 fn digests_of(row: attenuo_audit::InForceRecord) -> Value {
     json!(crate::cluster_status::Recorded::of(row).digests.unwrap().0)

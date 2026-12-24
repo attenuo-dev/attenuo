@@ -1433,6 +1433,9 @@ async fn read_keys_noting_late(
     let mut was_late: BTreeSet<String> = BTreeSet::new();
     let permits = Arc::new(tokio::sync::Semaphore::new(KEY_READS_AT_ONCE));
     let mut reads = tokio::task::JoinSet::new();
+    // Each read runs as its caller does: in a takeover it tests no key that passed before
+    // ([`crate::external_signer::self_test`]).
+    let scope = crate::cluster::Scope::current();
     for spec in specs {
         let name = spec.id.as_str().to_owned();
         let missing = if never_make.contains(&name) {
@@ -1457,7 +1460,7 @@ async fn read_keys_noting_late(
         pending.insert(name.clone());
         let (state, tenancy, permits) =
             (Arc::clone(state), Arc::clone(tenancy), Arc::clone(&permits));
-        reads.spawn(async move {
+        reads.spawn(crate::cluster::scoped(scope, async move {
             let _permit = permits.acquire_owned().await;
             #[cfg(test)]
             let hook = tenancy
@@ -1486,7 +1489,7 @@ async fn read_keys_noting_late(
             )
             .await;
             (name, url, read)
-        });
+        }));
     }
     let until = tokio::time::Instant::now() + total;
     loop {

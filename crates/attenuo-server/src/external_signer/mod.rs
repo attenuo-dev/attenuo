@@ -2,7 +2,7 @@
 //! depend on the service (`core`), the check of its keys against `expected_kids` (`pins`), the
 //! checks of a config section that every service shares (`limits`), the limit on how often it is
 //! asked (`limiter`), the secret that DPoP nonces and subject digests are keyed with
-//! (`secret`), and one module per service ([`vault`], [`gcp_kms`]).
+//! (`secret`), when a key's self-test runs (`self_test`), and one module per service ([`vault`], [`gcp_kms`]).
 
 mod core;
 mod crc32c;
@@ -11,6 +11,7 @@ pub(crate) mod limiter;
 mod limits;
 mod pins;
 pub(crate) mod secret;
+mod self_test;
 pub(crate) mod vault;
 
 use std::sync::Arc;
@@ -18,6 +19,7 @@ use std::sync::Arc;
 use attenuo_token::{Issuer, IssuerConfig};
 
 pub(crate) use self::core::{Backend, Signer};
+pub(crate) use self::self_test::self_test;
 use crate::config::{GcpKmsSignerSection, IssuerSection, VaultSignerSection};
 use crate::metrics::Metrics;
 
