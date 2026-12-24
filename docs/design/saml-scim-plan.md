@@ -372,7 +372,7 @@ None of these needs tenancy step 13c-8 of the [tenancy design](tenancy-enable-an
   8. **New in the store**, read only: a page of groups without their members, the members of a page, the names of the groups of a page of accounts, and the count of groups and members. The Postgres store plans each account call for its own list of ids (`plan_cache_mode`, for the transaction only): a plan that was kept from a short list made the sign-out of a very large group more than twice as slow.
   9. **The metrics** have the groups, the members and their caps, and the log warns from 80 percent on.
   10. **The section is accepted**, with a warning at start that it is experimental, and the two test-only ways to turn it on are gone. The server has no command that checks a config without a start, the CLI does not read the server's config, and there is no OpenAPI file, so nothing had to be changed there.
-  11. **The provider's tokens and the tenants' operators** (PR 3, point 10). `refuse_provider_tokens` in `console_scim.rs` refuses a tenant whose operator has one of the provider's tokens in force, expired or not. The start with tenancy on and the tenants reload call it, and a takeover runs that same reload. Such a tenant is not served at a start and keeps what it had at a reload, as for the token of a platform credential, and the reason has the same form.
+  11. **The provider's tokens and the tenants' operators** (PR 3, point 10). `refuse_provider_tokens` in `console_scim.rs` refuses a tenant whose operator has one of the provider's tokens in force, expired or not. The start with tenancy on and the tenants reload call it, and a takeover runs that same reload. Such a tenant is not served at a start and keeps what it had at a reload, as for the token of a platform credential, and the reason has the same form. The operators it keeps can include one whose token the provider has now, after a takeover with other tokens. So each request of a tenant's admin routes compares the token with those of the provider too (`CredentialsNow::providers_operator`), and such an operator is nobody there. The provider's listener does not ask.
   12. **What a large group costs.** Measured on a machine with 4 CPUs, with the client in the same process, 4096 live sessions, and every account in one group:
 
   | Call | SQLite, default caps (5000 accounts) | Postgres, same | SQLite, largest caps (100000 accounts) | Postgres, same |
@@ -613,6 +613,15 @@ None of these needs tenancy step 13c-8 of the [tenancy design](tenancy-enable-an
   | Do not check what is behind the JSON | `any_bytes_are_read_alike`, `a_broken_json_is_refused_by_both_or_read_alike` |
   | Leave the tokens of the provider out of `compare_tokens` | `a_tenant_operator_with_the_providers_token_is_refused_at_start`, `a_tenants_reload_refuses_a_tenant_operator_with_the_providers_token`, `a_takeover_refuses_a_tenant_operator_with_the_providers_token` |
   | Leave the platform's out | `a_tenant_operator_with_a_platform_token_is_refused_at_start`, `a_tenants_reload_refuses_a_tenant_operator_with_a_platform_token` |
+
+  Mutations for the tokens compared at each request (point 11), by hand, one at a time. "Flow" is `the_providers_token_is_no_tenant_operators_token` (SQLite, the main, the admin and the console listener), "takeover" is `after_a_takeover_the_providers_token_is_no_tenant_operators_token` (Postgres), and "unit" is `a_tenants_operators_are_its_own_and_a_shared_digest_is_nobodys`:
+
+  | Mutation | What failed |
+  |---|---|
+  | Do not compare in `CredentialsNow::authenticate` | flow, takeover, unit |
+  | Give the request no tokens of the provider | flow, takeover |
+  | Compare with the provider's live tokens only | flow, unit |
+  | Do not log the tenant and the operator | flow |
 
   A last change after the fourth round: the number of a call for an account is given in front of the leader gate (`limits::in_flight`), and no longer when its handler starts. Calls wait at that gate while a node begins to lead, and go on in any order. `a_node_that_does_not_lead_sends_the_provider_away` counts the numbers of calls that the gate refused, and fails when the number is given behind it. The ADR now says that a change of a group takes its place in the line once its body is read, and what follows from that.
 
