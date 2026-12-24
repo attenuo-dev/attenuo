@@ -16,6 +16,8 @@
 //! `dyn AuditStore` every method is available. What only a SQLite file has (the WAL
 //! checkpointer's figures, the file's size, the schema version) stays on [`SqliteAudit`].
 
+use std::time::Instant;
+
 use attenuo_core::{DecisionRecord, LeaseId};
 use serde_json::Value;
 use time::OffsetDateTime;
@@ -31,6 +33,7 @@ use crate::prune::{
     PlanBound, PruneExpect, PruneLimits, PruneOutcome, PrunePlan, PruneStep, StoredAnchor,
 };
 use crate::query::{EntryFilter, Order};
+use crate::record_seal::PageEntry;
 #[cfg(doc)]
 use crate::sqlite::{slack_eligible, SqliteAudit};
 use crate::sqlite::{ExportCursor, ExportProgress, ExportSinkSpec};
@@ -355,6 +358,25 @@ pub trait AuditLog: AuditSink {
     ///
     /// A store fault.
     fn holds_sealed(&self, from: u64, through: u64) -> Result<bool, AuditError>;
+
+    /// The records of `entries`, entries read from this log that one answer is to show: as
+    /// [`open_entry`](Self::open_entry) for each, within bounds that hold for all of them, in
+    /// their order. A key service is asked until `until`, or not at all with `None`, and no more
+    /// often than the keys of the chain allow for one answer; entries whose keys were not asked
+    /// for are [`NotAsked`](PageEntry::NotAsked). An entry whose hash does not fit it is not
+    /// opened. That an entry does not open is no error.
+    ///
+    /// No lock of the caller's may be held, as for [`open_entry`](Self::open_entry).
+    ///
+    /// # Errors
+    ///
+    /// A store fault or [`AuditError::Corrupt`], when a key's row, or its record in the chain,
+    /// is read.
+    fn open_page(
+        &self,
+        entries: &[AuditEntry],
+        until: Option<Instant>,
+    ) -> Result<Vec<PageEntry>, AuditError>;
 
     /// Whether this log seals the records it writes to its chain, under a key a customer holds:
     /// whether it was given the keys of the chain's tenant. Answered from memory.

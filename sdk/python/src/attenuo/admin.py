@@ -124,8 +124,9 @@ class AuditEntry:
     @property
     def content(self) -> str | None:
         """What ``record`` is, for an entry that is stored sealed: ``opened``, the whole record;
-        ``key_unavailable``, ``key_withdrawn`` or ``not_opened``, only what the log keeps in the
-        clear, and why. ``None`` for an entry that is stored in the clear."""
+        ``key_unavailable``, ``key_withdrawn``, ``not_opened`` or, in a page, ``not_asked``, only
+        what the log keeps in the clear, and why. ``None`` for an entry that is stored in the
+        clear."""
         content = self.raw.get("content")
         return content if isinstance(content, str) else None
 
@@ -441,11 +442,16 @@ class AuditPage:
     ``next_cursor`` fetches the following page in the same ``order`` (pass it back as
     ``cursor`` with the same filter and range); ``None`` once the range has been read. It is
     opaque. A filtered page can be short, even empty, with ``next_cursor`` still set: use
-    :meth:`AdminClient.audit_iter`, which follows it."""
+    :meth:`AdminClient.audit_iter`, which follows it.
+
+    ``not_asked_cursor`` is set when the page has entries whose ``content`` is ``not_asked``: one
+    page asks for a bounded number of keys. It fetches a page that starts at the first of them,
+    with the same filter, range and ``order``. No released server sends it."""
 
     entries: list[AuditEntry]
     next_cursor: str | None
     head: int
+    not_asked_cursor: str | None = None
 
 
 @dataclass(frozen=True)
@@ -950,11 +956,12 @@ def _audit_params(
 
 
 def _audit_page(page: Any) -> AuditPage:
-    return AuditPage(_entries(page), _next_cursor(page), _head(page))
+    not_asked = _next_cursor(page, "not_asked_cursor")
+    return AuditPage(_entries(page), _next_cursor(page), _head(page), not_asked)
 
 
-def _next_cursor(page: Any) -> str | None:
-    cur = page.get("next_cursor") if isinstance(page, dict) else None
+def _next_cursor(page: Any, name: str = "next_cursor") -> str | None:
+    cur = page.get(name) if isinstance(page, dict) else None
     return cur if isinstance(cur, str) else None
 
 

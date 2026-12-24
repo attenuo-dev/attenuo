@@ -35,6 +35,8 @@ pub mod sealer;
 pub mod wrapper;
 
 #[cfg(test)]
+mod read_page_tests;
+#[cfg(test)]
 pub(crate) mod record_sealer_tests;
 #[cfg(test)]
 mod ring_tests;
@@ -42,5 +44,7 @@ mod ring_tests;
 mod ring_value_tests;
 #[cfg(test)]
 mod sealer_tests;
+#[cfg(test)]
+mod shown_entry_tests;
 #[cfg(test)]
 pub(crate) mod store_tests;
