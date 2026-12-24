@@ -147,6 +147,8 @@ pub(super) struct Sessions<S> {
     nothing_works: Option<Instant>,
     /// When one could not be opened last, when none was since.
     not_opened: Option<Instant>,
+    /// The HSM refused that one, for this reason (the PIN, or the key), and nobody was told yet.
+    refused: Option<SignerError>,
     /// Every session is closed, so that the next one logs in.
     resetting: bool,
     /// The session that is opened now is that next one.
@@ -175,6 +177,7 @@ impl<S> Sessions<S> {
             bad_tests: 0,
             nothing_works: None,
             not_opened: None,
+            refused: None,
             resetting: false,
             logs_in: false,
             told: false,
@@ -434,6 +437,29 @@ impl<S> Sessions<S> {
         Some(at + RETRY_PAUSE)
     }
 
+    /// What the last opening failed for is not so any more, so the next one waits for no pause.
+    pub(super) fn may_open_now(&mut self) {
+        self.not_opened = None;
+    }
+
+    /// Why the last opening was refused, until somebody is told: when no session may work any
+    /// more, and it is not time for the next opening. That is the answer for whoever waits.
+    /// Without it, a signature would wait for the next opening to be refused too, only since
+    /// nobody waited when this one was, or another session could still work then
+    /// ([`Self::could_not_open`]). Time does not mend a refusal, but another PIN does, and it is
+    /// read only when somebody is told.
+    pub(super) fn refusal(&self, now: Instant) -> Option<&SignerError> {
+        let none_comes = self.usable() == 0 && self.opening == 0 && !self.resetting;
+        let early = self.opens_again().is_some_and(|at| now < at);
+        self.refused.as_ref().filter(|_| none_comes && early)
+    }
+
+    /// Somebody was told why the last session could not be opened. Whoever asks from now on waits
+    /// for the next one.
+    pub(super) fn is_told(&mut self) {
+        self.refused = None;
+    }
+
     pub(super) fn begins_opening(&mut self) {
         self.opening += 1;
         self.logs_in = self.resetting;
@@ -524,6 +550,8 @@ impl<S> Sessions<S> {
     pub(super) fn could_not_open(&mut self, why: &NotOpened, now: Instant) -> bool {
         self.opening -= 1;
         self.not_opened = Some(now);
+        let refused = why.error.kind == SignerErrorKind::Denied;
+        self.refused = refused.then(|| why.error.clone());
         if self.resetting && !self.logs_in {
             // It began before the others were closed, so it says nothing of the new login.
             return false;
@@ -597,6 +625,11 @@ impl<S> Sessions<S> {
     /// As if one were closed for a new login.
     pub(super) fn closes_one(&mut self) {
         self.closing += 1;
+    }
+
+    /// As if the last one that could not be opened had failed at `at`.
+    pub(super) fn failed_at(&mut self, at: Instant) {
+        self.not_opened = Some(at);
     }
 
     /// As if one were closed since another came.
@@ -942,9 +975,48 @@ mod tests {
         assert_eq!(b.0.opens_again(), Some(b.1 + RETRY_PAUSE));
         b.1 += RETRY_PAUSE;
         assert!(!b.wants(0, 0) && b.wants(0, 1));
+        // Another PIN waits for no pause, and when it is refused too the next one does.
+        assert!(b.cannot_open(SignerErrorKind::Denied, false) && !b.wants(0, 1));
+        b.0.may_open_now();
+        assert!(b.0.opens_again().is_none() && b.wants(0, 1));
+        assert!(b.cannot_open(SignerErrorKind::Denied, false) && !b.wants(0, 1));
+        b.1 += RETRY_PAUSE;
         b.open();
         assert_eq!(b.0.opens_again(), None);
         assert!(b.wants(0, 0), "the other one now");
+    }
+
+    /// An opening is refused while another session may still work. When that one does not, whoever
+    /// waits is told of the refusal at once; not of a failure that may pass, for which the next
+    /// opening is soon enough.
+    #[test]
+    fn a_refusal_is_the_answer_once_no_session_may_work() {
+        use SignerErrorKind::{Denied, Unavailable};
+        for (kind, told) in [(Denied, true), (Unavailable, false)] {
+            let mut b = Books::with(4, 2);
+            b.sign(0, Went::MayPass);
+            assert_eq!(b.test(|_| false), Some(0));
+            assert!(!b.cannot_open(kind, false), "the other one may work");
+            assert!(b.0.refusal(b.1).is_none());
+            assert_eq!(b.test(|_| false), Some(1));
+            assert_eq!(b.0.refusal(b.1).is_some(), told, "{kind:?}");
+            b.0.is_told();
+            assert!(b.0.refusal(b.1).is_none(), "once");
+        }
+        // When it is time for the next opening, or one is under way, that is the answer.
+        for next in [
+            |b: &mut Books| b.1 += RETRY_PAUSE,
+            |b: &mut Books| b.0.begins_opening(),
+            |b: &mut Books| b.0.may_open_now(),
+        ] {
+            let mut b = Books::with(4, 2);
+            b.sign(0, Went::MayPass);
+            assert_eq!(b.test(|_| false), Some(0));
+            assert!(!b.cannot_open(Denied, false));
+            assert_eq!(b.test(|_| false), Some(1));
+            next(&mut b);
+            assert!(b.0.refusal(b.1).is_none());
+        }
     }
 
     /// While another session is busy that may still work, nobody is told that none can be

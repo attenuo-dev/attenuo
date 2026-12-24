@@ -304,7 +304,13 @@ impl<T: Token> Hsm<T> {
                     .pin
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
+                if !pin.is(&refused.pin) {
+                    return true;
+                }
                 *pin = Arc::new(new);
+                // Before anybody who has the new PIN asks again.
+                self.pool.may_open_now();
+                drop(pin);
                 tracing::info!(target: LOG_TARGET, "{SECTION}: read a new PIN from pin_path");
                 true
             }
@@ -628,7 +634,7 @@ fn pin_key(
 mod tests {
     use super::super::fake::{facts, logged, Call, FakeHsm, Sign, State, PASSING};
     use super::super::login::UNCLEAR_PAUSE;
-    use super::super::sessions::{MAX_OPENING, RETRY_PAUSE};
+    use super::super::sessions::MAX_OPENING;
     use super::super::token::Flag;
     use super::*;
     use crate::config::Config;
@@ -1349,9 +1355,9 @@ mod tests {
     ];
 
     /// The HSM went away while one signature hangs, or takes a while, and another waits for a
-    /// session. One is asked for about ten times a second, however fast each of them fails: so
-    /// are the logins that say the PIN was not looked at, and a PIN that may have been is sent
-    /// once.
+    /// session. One is asked for about ten times a second, however fast each of them fails and
+    /// however short `timeout_ms` is: so are the logins that say the PIN was not looked at, and a
+    /// PIN that may have been is sent once.
     #[test]
     fn an_hsm_that_is_away_is_not_flooded() {
         std::thread::scope(|all| {
@@ -1362,11 +1368,11 @@ mod tests {
                 logs_in,
             } in &AWAY
             {
-                for hangs in [true, false] {
+                for (hangs, timeout) in [(true, 2_400), (false, 2_400), (true, 100), (false, 100)] {
                     all.spawn(move || {
                         let mut setup = Setup::new();
                         setup.section.max_sessions = 3;
-                        let hsm = setup.open_for(Duration::from_millis(2_400));
+                        let hsm = setup.open_for(Duration::from_millis(timeout));
                         setup.hsm.until("the other one is open", |s| s.opened == 2);
                         until("they are quiet", || hsm.pool.is_quiet());
                         setup.hsm.hold(Call::SignToken);
@@ -1385,22 +1391,31 @@ mod tests {
                             };
                             setup.hsm.lose_sessions();
                             let began = Instant::now();
-                            // The first finds out, and the second waits.
-                            within(SignatureClass::Audit, b"m", 1_500).unwrap_err();
+                            // The first finds out, and the others wait: one, or as many as
+                            // it takes, since none waits longer than its timeout.
+                            let ask = || {
+                                let asked = Instant::now();
+                                while asked.elapsed() < Duration::from_millis(900) {
+                                    within(SignatureClass::Audit, b"m", 1_500).unwrap_err();
+                                }
+                            };
+                            ask();
                             if !hangs {
                                 std::thread::sleep(Duration::from_millis(300));
                                 setup.hsm.release(Call::SignToken);
                             }
-                            within(SignatureClass::Audit, b"m", 1_500).unwrap_err();
+                            ask();
                             let state = setup.hsm.state();
                             let openings = state.openings - openings;
                             let logins = state.logins.len() - logins;
                             drop(state);
-                            let most = began.elapsed().as_millis() / RETRY_PAUSE.as_millis() + 2;
+                            // One that failed while others may still sign, one for a new
+                            // login, and one right at the end.
+                            let most = began.elapsed().as_millis() / 100 + 3;
                             let most = usize::try_from(most).unwrap();
                             eprintln!(
-                                "{what}, hangs: {hangs}: {openings} openings, {logins} logins, at \
-                                 most {most}"
+                                "{what}, hangs: {hangs}, {timeout} ms: {openings} openings, \
+                                 {logins} logins, at most {most}"
                             );
                             assert!(openings <= most, "{what}: {openings} of {most}");
                             assert!(!(*again && hangs) || openings > 2, "{what}: {openings}");
@@ -2136,6 +2151,32 @@ mod tests {
         setup.write_pin("newer pin");
         sign(&renewed).unwrap();
         assert_eq!(setup.logins(), 5);
+    }
+
+    /// So it is with a short `timeout_ms`, when a signature waits for less time than the pause
+    /// between two openings that fail one after the other. A machine that is busy can use up such
+    /// a time by itself, so there are some tries.
+    #[test]
+    fn a_new_pin_is_taken_up_within_one_signature_at_a_short_timeout() {
+        for timeout in [60, 100, 120] {
+            let taken_up = || {
+                let mut setup = Setup::new();
+                setup.section.max_attempts = 2;
+                setup.section.timeout_ms = timeout;
+                let Ok(signer) = setup.connect() else {
+                    return false;
+                };
+                setup.hsm.state().pin = "new pin".into();
+                setup.hsm.lose_sessions();
+                setup.write_pin("new pin");
+                let signed = sign(&signer);
+                eprintln!("{timeout} ms: {:?}", signed.as_ref().map(drop));
+                let signed = signed.is_ok();
+                assert!(!signed || setup.logins() == 3, "the old PIN once");
+                signed
+            };
+            assert!((0..50).any(|_| taken_up()), "{timeout} ms");
+        }
     }
 
     /// A file that was not changed says so, and one that was is told from the PIN that was

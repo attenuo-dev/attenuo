@@ -23,8 +23,10 @@
 //! A call takes a good session. When there is none it waits for the test of one or for a new
 //! one, until only the time is left that a signature needs ([`time_needed`]) and a tenth of its
 //! time more; then it takes whatever session there is. When a session cannot be opened and no
-//! other may work, the calls that wait are told why at once. While one that is busy may still
-//! work they wait, and the next is opened [`super::sessions::RETRY_PAUSE`] later.
+//! other may work, the calls that wait are told why at once. When the opening was refused and no
+//! call waited, or another session could still work, the next call is told as soon as none can.
+//! While one that is busy may still work they wait, and the next is opened
+//! [`super::sessions::RETRY_PAUSE`] later.
 //!
 //! An HSM that is slow is not one that hangs. When more is asked for than it signs, calls wait,
 //! and one that has waited until too little of its time is left is not made: it would be given
@@ -265,10 +267,15 @@ impl<S> State<S> {
         }
     }
 
-    /// Every call that waits is told `why`.
-    fn refuse_all(&mut self, why: &Refused) {
+    /// Every call that waits is told `why` no session could be opened.
+    fn refuse_all(&mut self, why: &SignerError) {
         let all = self.first.drain(..).chain(self.tokens.drain(..));
-        self.refused.extend(all.map(|call| (call.job, why.clone())));
+        let before = self.refused.len();
+        let refused = |call: Waiting<S>| (call.job, Refused::NotOpened(why.clone()));
+        self.refused.extend(all.map(refused));
+        if self.refused.len() > before {
+            self.sessions.is_told();
+        }
     }
 }
 
@@ -416,6 +423,15 @@ impl<S: Send + 'static> Pool<S> {
             id,
             work,
         })
+    }
+}
+
+impl<S: Send + 'static> Pool<S> {
+    /// The PIN that the last opening was refused for is another one now: a session may be opened
+    /// at once ([`Sessions::may_open_now`]).
+    pub(super) fn may_open_now(&self) {
+        self.0.state().sessions.may_open_now();
+        self.0.changed.notify_all();
     }
 }
 
@@ -733,7 +749,7 @@ impl<S: Send + 'static> Shared<S> {
     /// No session could be opened: when none may work, the calls that wait are told.
     fn not_opened(&self, state: &mut State<S>, why: &NotOpened, now: Instant) {
         if state.sessions.could_not_open(why, now) {
-            state.refuse_all(&Refused::NotOpened(why.error.clone()));
+            state.refuse_all(&why.error);
         }
         let replaced =
             why.error.kind == SignerErrorKind::BadSignature && !state.sessions.any_good();
@@ -776,6 +792,9 @@ impl<S: Send + 'static> Shared<S> {
         }
         let now = Instant::now();
         self.sweep(state, now);
+        if let Some(why) = state.sessions.refusal(now).cloned() {
+            state.refuse_all(&why);
+        }
         if let Some((job, why)) = state.refused.pop() {
             return Next::Refuse(job, why);
         }
@@ -2145,7 +2164,7 @@ mod tests {
         signs.2.send(Went::Well).unwrap();
         go.send(Went::MayPass).unwrap();
         given(&answer).unwrap();
-        // Now none works.
+        // Now none works. Whoever asks once somebody was told waits for the next opening.
         for _ in 0..3 {
             let Err(Refused::NotOpened(e)) = p.ask(Went::Well) else {
                 panic!("it was made");
@@ -2156,6 +2175,34 @@ mod tests {
         assert_eq!(p.ask(Went::Well).unwrap(), 2);
         until("the other one is replaced too", || p.fake.made() == 4);
         until("the old ones are closed", || p.fake.is_open() == 2);
+    }
+
+    /// An opening is refused when no call waits. The next call is told so at once, and does not
+    /// wait for another opening: its caller may have another PIN, and little time.
+    #[test]
+    fn a_refusal_that_nobody_heard_is_the_answer_for_the_next_call() {
+        for kind in [SignerErrorKind::Denied, SignerErrorKind::Unavailable] {
+            let p = pool(1, &Arc::default());
+            p.fake.state().fails = Some(no(kind));
+            p.fake.state().bad = HashSet::from([0]);
+            p.ask(Went::ForGood).unwrap();
+            until("it could not be opened", || {
+                let state = p.pool.0.state();
+                state.chores.is_empty() && state.sessions.opens_again().is_some()
+            });
+            p.fake.state().fails = None;
+            let failed_at = |at| p.pool.0.state().sessions.failed_at(at);
+            if kind == SignerErrorKind::Denied {
+                // The pause is not over, however busy the machine is.
+                failed_at(Instant::now() + TIMEOUT);
+                let Err(Refused::NotOpened(e)) = p.ask(Went::Well) else {
+                    panic!("it was made");
+                };
+                assert_eq!(e.kind, kind);
+                failed_at(Instant::now());
+            }
+            p.ask(Went::Well).unwrap();
+        }
     }
 
     /// Two pools number what they do alike, and what hangs in both counts twice.
