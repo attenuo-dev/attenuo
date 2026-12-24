@@ -165,24 +165,40 @@ This comes first because recorded traffic cannot be protected afterwards, and be
 
 ### 3. The audit chain: a second signature
 
-The chain is signed by a pair of keys: an Ed25519 key as today, and an ML-DSA key. Everything the audit signer signs carries both signatures over the same message: checkpoints, prune anchors, and on Postgres the delivery rows, key ceilings and records of the digests in force. The message starts with attenuo's own framing, which names what is signed. For the second signature that name is another one. (The context parameter of ML-DSA itself stays empty, as in section 1.)
+The chain is signed by a pair of keys: an Ed25519 key as today (or ES256, where step 13e of ADR-0047 allows it), and an ML-DSA key. "Ed25519" below stands for the first of the two. Everything the audit signer signs carries both signatures over the same message: checkpoints, prune anchors, and on Postgres the delivery rows, key ceilings and records of the digests in force. The message starts with attenuo's own framing, which names what is signed. For the second signature that name is another one. (The context parameter of ML-DSA itself stays empty, as in section 1.)
 
-These signatures are few, so their size costs little. The log stays sound if either algorithm falls. A verifier from before this step still finds the signature it knows.
+These signatures are few, so their size costs little. The log stays sound if either algorithm falls.
 
 **The keys.**
 
-- `[issuer] audit_cosign_key_path` *(proposed)*, or a key of the key service, is the ML-DSA key. `[issuer] audit_key_path` *(proposed)* is an Ed25519 key for the chain alone. Without it the issuer's Ed25519 key signs the chain, as today. It is required when the issuer's key is of another type, so a move of the tokens to ML-DSA never leaves the chain with one signature.
-- **Audit keys are published in the set of audit keys and not in the JWKS for tokens**, as [ADR-0041](0041-cloud-kms-and-hsm-signers.md) and ADR-0047 decided: anyone who has a key of the JWKS can make tokens. So a token signed with either audit key is refused, and an ML-DSA token key never counts for the chain. The one exception is today's case, an Ed25519 key that signs both. When tokens move to ML-DSA, that key goes from the JWKS to `previous_audit_key_paths`, or it could make tokens for as long as the log is kept. That set and that setting come with [plan](../design/kms-signer-plan.md) PR 4, so this waits for it.
-- Retired keys of both types go into `previous_audit_key_paths`.
+- `[issuer] audit_cosign_key_path` *(proposed)*, or a key of the key service, is the ML-DSA key. `[issuer] audit_key_path` *(proposed)* is an Ed25519 key for the chain alone. Without it the issuer's Ed25519 key signs the chain, as today. It is required when the issuer's key is of another type, so a move of the tokens to ML-DSA never leaves the chain with one signature. It is a new key: one that signs or signed tokens is refused there, because audit keys are not in the JWKS and the tokens in use would stop verifying.
+- **Audit keys are published in the set of audit keys and not in the JWKS for tokens**, as [ADR-0041](0041-cloud-kms-and-hsm-signers.md) and ADR-0047 decided: anyone who has a key of the JWKS can make tokens. So a token signed with either audit key is refused, and an ML-DSA token key never counts for the chain. The one exception is today's case, an Ed25519 key that signs both. When tokens have moved to ML-DSA and the last token of that key has expired, it goes from the JWKS to `previous_audit_key_paths`. Otherwise it could make tokens for as long as the log is kept. That set and that setting come with [plan](../design/kms-signer-plan.md) PR 4, so this waits for it.
+- Retired keys of both types go into `previous_audit_key_paths`. A new key of either type goes there first, on every node, and its hash to those who verify off the host. Then the keys are changed.
+- An ML-DSA key that only certifies token keys (section 4) is published as what it is and is not taken for the chain's second key.
 - An operator can keep the ML-DSA key in a key service and the Ed25519 key in a file, or the other way round.
 
-**The rule for a verifier that is given an ML-DSA audit key.** A checkpoint or anchor counts only when both signatures verify, each by a trusted key of its own type. One without the second signature is reported like entries after the last checkpoint: not covered. One with a signature that does not verify is invalid, whichever of the two it is.
+**The rule for a verifier that is given an ML-DSA audit key.**
 
-**The switch** is a command of its own *(proposed)*, run once when every node has the new version and the public keys. It verifies the log as it stands, signs its head with both keys, and adds the second signature to the newest anchor and to the signed rows of Postgres. After it, a server with the ML-DSA key set refuses any of these that has one signature. Because the switch is a command, a server never takes a row with one signature for one from before.
+- A checkpoint or anchor counts when both signatures verify, each by a trusted key of its own type.
+- One with only a valid Ed25519 signature is *not covered*, like entries after the last checkpoint. So is one whose second signature names an ML-DSA key the verifier does not trust. Neither is an error by itself, but nothing rests on it.
+- It is covered after all when what it says is confirmed by something with both signatures: a later checkpoint whose chain of hashes contains the hash it names, or an anchor that names the same one. This is what makes a log from before the switch verify.
+- One with a signature that does not verify under the trusted key it names is invalid, whichever of the two it is.
+- The newest anchor of a live log needs both, since nothing before it is left to confirm it.
+
+**The switch** is a command of its own *(proposed)*. It works on the store while no server signs: it takes the leader's place on Postgres, and the server is stopped on SQLite. It verifies the log with the keys it had, signs the head with both keys, and adds the second signature to every anchor in the store and to the signed rows of Postgres that are in force. It commits all of this or none of it.
+
+- **Before it,** every node that can lead has the new version and can sign with both keys. Having only the public keys is not enough: such a node could not lead after the switch.
+- **The config says what a server demands, never the store**, because whoever can write the store could take a marker out. With the ML-DSA key set, a server refuses any checkpoint, anchor or row in force that is not covered by the rule above. On a log that was never switched it refuses to start and names the command. Without the ML-DSA key, it refuses to start or to lead on a log that holds second signatures.
+- **It runs once.** It refuses a store that holds a second signature already. An attacker with a broken Ed25519 key could remove those and rewrite the log, and a second run would then sign the forgery. So the command also takes the copies shipped off the host, and refuses when one of them has a second signature. The guide says to keep such a copy and to ask why, before anyone runs the command on a log that was switched before.
+- **After it nothing is written with one signature.** When either signer is down, checkpoints stop, and with them the tool calls once the log reaches its limit without one, as today with a single signer.
+- **Going back** to one signature is a command as well, recorded in the log and signed with both keys. It never happens because a setting was left out.
+
+What this gives:
 
 - **The past is covered at once.** A checkpoint signs the hash of the head, and the chain of SHA-256 hashes ties every earlier entry to it. The first checkpoint with both signatures therefore covers the whole log up to it, as the log stood that day. No entry is signed again. This is the reason to switch early: it cannot vouch for what was changed before.
-- **Archives from before the switch** have one signature. They count when they are given together with the files after them, up to one that is covered, since each file starts with the hash the one before it ends with. Alone, an old archive is reported as signed with Ed25519 only.
-- **Copies shipped off the host** carry both signatures, so that a comparison with them shows a second signature that was removed.
+- **Archives from before the switch** have one signature, in their checkpoints and in the anchor of their header. They are covered when they are given together with the files after them, up to one with both, since each file starts with the hash the one before it ends with. Alone, an old archive is reported as signed with Ed25519 only.
+- **A prune after the switch at an older boundary** works by the same rule: the checkpoint there is covered by a later one.
+- **Copies shipped off the host** carry both signatures. The second one lies outside the object whose hash the copy records, so older readers still find that hash right. A copy with one signature matches a checkpoint that has got its second since. A copy with two and a checkpoint with one is a mismatch: the second signature was removed.
 
 **How a verifier knows to expect the second signature.** Whoever can change the set of audit keys that a verifier fetches can leave the ML-DSA key out, and the log then looks like one that never had a second signature. Or they can put a key of their own in its place. The set alone proves nothing against them. The answer lies with the verifier, in `attenuo audit verify` and in both SDKs' export checks:
 
@@ -203,10 +219,10 @@ An issuer whose key is ML-DSA signs tokens, approval tokens and broker statement
 `ou_sig` guards against a fault of attenuo itself: an exchange that changed the user or the first hop would be caught, though the outer signature is fine. A keyed digest does the same job wherever the secret is.
 
 - This is `ou_sig_v` 4, over the same message as version 3 but under a context of its own. It is used only with an ML-DSA issuer key. Version 3 stays for the other keys, byte for byte.
-- **The key** is derived with HKDF-SHA256 from the file `secret_material_path`, with a label of its own and the issuer's name, so that it differs from the keys for DPoP nonces and subject digests and between issuers. ADR-0041 and ADR-0047 introduce that file for keys whose signatures differ each time. With an ML-DSA issuer key it is always required, whatever the key service says about its signatures. It is the same on every node.
+- **The key** is derived with HKDF-SHA256 from the file `secret_material_path`, with a label of its own and the issuer's name, so that it differs from the keys for DPoP nonces and subject digests and between issuers. ADR-0041 and ADR-0047 introduce that file for keys whose signatures differ each time. With an ML-DSA issuer key it is always required, whatever the key service says about its signatures. For a key in a file the setting is `[issuer] secret_material_path` *(proposed)*. It is the same on every node, and the values of `ou_kid` below join the digest that nodes compare, so a node with another file is found before it leads.
 - **`ou_kid`** names the secret by a value derived with another label, which tells nothing of the key.
 - **The version must fit the key.** Version 4 is accepted only when `ou_kid` names a secret, and version 3 only when it names an Ed25519, P-256 or P-384 key that is still trusted. Version 3 under an ML-DSA key is refused. `ou_sig` is copied through every exchange, so for a while after a change of the issuer key there are tokens with version 3 inside and an ML-DSA signature outside, or the reverse. Both are valid as long as the key or secret of each is trusted.
-- **The order of a change.** The file may be set beside an issuer key of any type. Beside an Ed25519 key it is used only to check version 4, and DPoP nonces and subject digests stay as they are. So: put the file on every node, a standby first, and only then switch the issuer key. A node without it would refuse the tokens in use after a takeover. When going back to another key, the file stays until the last token with version 4 has expired.
+- **The order of a change.** The file may be set beside an issuer key of any type; today it is refused beside a key that does not need it. Beside an Ed25519 key it is used only to check version 4, and DPoP nonces and subject digests stay as they are. They change when the issuer key becomes ML-DSA, and again with the file, as ADR-0047 section 5 describes: nonces are asked for again, and a subject has another digest in the log from then on. So: put the file on every node, a standby first, and only then switch the issuer key. A node without it would refuse the tokens in use after a takeover. When going back to another key, the file stays until the last token with version 4 has expired.
 - **To change the file**, `previous_secret_material_paths` *(proposed)* lists secrets that are only checked against. The new file goes there on every node first, then the two change places, and the old one is taken out when the last token under it has expired.
 
 Who can check version 4:
@@ -226,8 +242,9 @@ No part treats a check it did not make as made. The outer signature covers the s
 
 Then:
 
-- `attenuo connect` takes tokens of up to 32 KiB, and the guide has the settings for nginx and other proxies, with the table above.
+- `attenuo connect` takes tokens of up to 32 KiB, the server's cache of verified tokens, which takes tokens of up to 16 KiB today, gets a limit on its total size so that it can take them too, and the guide has the settings for nginx and other proxies, with the table above.
 - An issuer can keep tokens small in the usual ways: fewer capabilities for each agent, plain ones where a constraint adds nothing.
+- **The brokers of [ADR-0046](0046-per-user-upstream-credentials.md)** verify statements that the issuer key signs. A broker that does not know ML-DSA refuses them, and per-user upstream tokens stop. Such a deployment keeps its Ed25519 issuer key until the broker is ready.
 - **Delegated keys** (ADR-0041) can be ML-DSA in the same way: an ML-DSA key in the key service certifies an ML-DSA token key that lives for an hour. A delegated Ed25519 key that an ML-DSA key certifies is **not** post-quantum, since verifiers trust the token key itself. It only leaves an attacker little time. The reverse is not post-quantum either: whoever breaks the Ed25519 key that certifies an ML-DSA token key, and can write the store, can certify a key of their own.
 - **Direct signing on AWS** works at every token size through `EXTERNAL_MU`, inside an HSM. For an organisation that allows no token key outside the key service, it is a post-quantum alternative to ES256.
 
@@ -236,7 +253,7 @@ Then:
 A DPoP proof carries its public key and a signature in every request. With ML-DSA-44 that is about 6,000 characters each time, over today's limit of 4,096 and on top of the token.
 
 - `ML-DSA-44` is accepted in proofs, opt-in, with a limit of 8,192 bytes for such a proof. ML-DSA-65 and 87 are not: they do not fit a header sensibly.
-- The guide recommends certificate-bound tokens ([ADR-0022](0022-certificate-bound-tokens.md)) with an ML-DSA client certificate instead. The large keys then travel once for each connection, not once for each request. It needs a CA of the organisation's own, and Rust or OpenSSL 3.5 clients.
+- The guide recommends certificate-bound tokens ([ADR-0022](0022-certificate-bound-tokens.md)) with an ML-DSA client certificate instead. The large keys then travel once for each connection, not once for each request. It needs a CA of the organisation's own, and Rust or OpenSSL 3.5 clients. It does not fit every delegation: a child token can only be bound to the certificate of its parent, so a sub-agent with a key of its own still needs DPoP, with ML-DSA-44 or with a key made for the run.
 - A DPoP key can be made anew for every run, and a proof is only useful while the token lives. So this is not urgent.
 
 ### 6. What others sign
@@ -249,7 +266,7 @@ Release signatures depend on Sigstore and npm. attenuo follows them. Each releas
 
 `attenuo crypto report` *(proposed)* reads a config and prints each use from the first table with the algorithm in force and whether it is post-quantum, as text and JSON. Agencies ask for such an inventory as the first step of a migration.
 
-`[crypto] require_post_quantum = true` *(proposed)* refuses the start while anything attenuo controls is not: the key exchange, the keys in the JWKS, the key that certifies delegated keys, the second audit key, the algorithms allowed for proofs and assertions. It names what is missing. What others control (an identity provider's keys, a public CA) is listed as a warning and does not stop the start.
+`[crypto] require_post_quantum = true` *(proposed)* refuses the start while anything attenuo controls is not: the key exchange, the keys in the JWKS, the key that certifies delegated keys, the second audit key (which implies the switch of section 3), the algorithms allowed for proofs and assertions. It names what is missing. What others control (an identity provider's keys, a public CA) is listed as a warning and does not stop the start.
 
 ## Steps
 
@@ -263,13 +280,14 @@ Each is its own pull request or a few. A change to the token format or the audit
 | Q4 | The second signature on the audit chain, the switch, `audit verify`, both SDKs' export checks | Q3, KMS plan PR 4 (the set of audit keys) | Operators who set the key |
 | Q5 | An ML-DSA issuer key from a file, issuing `ou_sig_v` 4, `audit_key_path`, the size limits, the proxy guide | Q3, KMS plan PR 4 | Operators who set the key |
 | Q6 | Client assertions, identity providers' tokens and DPoP proofs with ML-DSA | Q3 | Operators who allow it |
-| Q7 | Key services: OpenBao and Vault Enterprise, AWS KMS (with `EXTERNAL_MU`), Google, PKCS#11. ES384 there too | Q4, Q5, ADR-0047 step 13b, each backend | Operators there |
+| Q7 | Key services: OpenBao and Vault Enterprise, AWS KMS (with `EXTERNAL_MU`), Google, PKCS#11. ES384 there too, and delegated ML-DSA keys | Q4, Q5, ADR-0047 step 13b, each backend | Operators there |
 | Q8 | ML-DSA certificates tested and documented for the server and for clients | Q1 | Organisations with their own CA |
 | Q9 | `attenuo crypto report`, `require_post_quantum`, a migration guide | Q4 to Q6 | Everyone |
+| Q10 | Tenants: Q4 to Q7 with keys and a secret file for each. Until then a deployment with tenancy on has only the TLS part | Q4, Q5, tenancy | Operators with tenancy on |
 
 Q1 can start at once. Q3 is released before Q5, so that verifiers can be upgraded first, a standby and the CLI among them.
 
-**Moving a deployment** follows ADR-0047 section 8: upgrade every verifier, put the secret file on every node, publish the new key without signing with it, wait, and switch. Take the old key out of the JWKS once its last token has expired, and keep it for the audit chain only. Only that last point makes tokens post-quantum.
+**Moving a deployment** follows ADR-0047 section 8: upgrade every verifier (brokers too), put the secret file on every node, publish the new key without signing with it, wait, and switch. Take the old key out of the JWKS once its last token has expired, and keep its public key for checking the audit chain only. Only that last point makes tokens post-quantum.
 
 **Left for later**, each with a decision of its own: combined signatures (one more row of section 1 once registered), FN-DSA when it is a standard, SLH-DSA for the audit chain, and short tokens that only point to a record in attenuo's store, which would need no signature between attenuo and its own proxy.
 
@@ -280,6 +298,7 @@ Q1 can start at once. Q3 is released before Q5, so that verifiers can be upgrade
 - Good, because a customer can follow the rules they have: Ed25519, a NIST curve, or post-quantum.
 - Good, because `ring`'s deprecated TLS provider goes away.
 - Bad, because ML-DSA tokens are 3 KB larger or more. Some deployments have to raise a limit in front of attenuo, and some tokens will not pass a load balancer with a fixed one.
+- Bad, because after the switch the audit chain needs two signers, and stops when either is down.
 - Bad, because there are more algorithms to test, in three languages.
 - Bad, because `aws-lc-rs` compiles C and assembly: a longer build, a larger binary, and one more dependency to watch.
 - Bad, because ML-DSA is younger than elliptic curves. That is why the audit chain keeps both signatures, and why a new algorithm is one more row and not a new design.
@@ -297,7 +316,7 @@ Q1 can start at once. Q3 is released before Q5, so that verifiers can be upgrade
 
 - Q1: a handshake between attenuo and itself, and with Node.js 24, uses `X25519MLKEM768`. A client without it still connects under `prefer_post_quantum` and is refused under `require_post_quantum`. Every outgoing connection is covered by a test, Postgres included.
 - Q3: the tests that ADR-0047 lists, for each new row: another algorithm's name in the header, a `kid` of another kind of key, a signature that is one byte short or long, the pre-hashed variant, a non-empty context, an `AKP` key without `alg`, one with `priv`. Published test vectors (Wycheproof, NIST ACVP) run in all three languages.
-- Q4: a log whose second signatures were removed, or replaced by those of another key, is reported by the server, the CLI and both SDKs. So is a checkpoint with a good signature of one type and a bad one of the other, both ways round. A token signed with either audit key is refused, and a checkpoint signed with a token key does not count. A server past the switch refuses a delivery row, a ceiling, a record of the digests in force and an anchor with one signature. A log pruned before the switch verifies after it, and its old archives verify with the files that follow. A JWK Set without the ML-DSA key fails under `--require`, and one with another ML-DSA key fails under `--audit-key-sha256`, also when its `kid` is the expected one. A verifier of the version before still reads what it is meant to.
+- Q4: a log whose second signatures were removed, or replaced by those of another key, is reported by the server, the CLI and both SDKs. So is a checkpoint with a good signature of one type and a bad one of the other, both ways round. A token signed with either audit key is refused, and a checkpoint signed with a token key does not count. A server past the switch refuses a delivery row, a ceiling, a record of the digests in force and an anchor with one signature. A log pruned twice before the switch verifies after it, can be pruned at an older boundary, and its old archives verify with the files that follow. A crash at any point of the switch leaves the store as it was. A second run is refused, and so is a server without the ML-DSA key on a switched log, or with it on one that was not. A takeover after the switch keeps both signatures. A JWK Set without the ML-DSA key fails under `--require`, and one with another ML-DSA key fails under `--audit-key-sha256`, also when its `kid` is the expected one. A verifier of the version before still reads what it is meant to.
 - Q5: tokens of an Ed25519 issuer stay the same byte for byte. A token with a changed user and a valid outer signature is refused by the server. So are version 4 under an unknown secret and version 3 under an ML-DSA key. A takeover in the middle of each change (issuer key there and back, secret file) loses no token. A verifier without the secret returns a result that says the check was not made, and a test fails if that result can be read as a pass. The sizes in the table are measured on real tokens, and a test fails when they change.
 - Each check is taken out once by hand, and a named test fails.
 
