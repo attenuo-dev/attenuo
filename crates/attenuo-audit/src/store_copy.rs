@@ -1,8 +1,11 @@
 //! What the two offline imports share, `attenuo store import` (SQLite to Postgres,
 //! `postgres/import.rs`) and `attenuo tenant import` ([`crate::tenant_import`], into either
 //! store): the tables with their columns and types, the checks of a row beyond its types, the
-//! refusals, and the digest of a table's rows ([`digest`]). Nothing here needs a Postgres
-//! connection.
+//! refusals, and the digest of a table's rows ([`digest`]). In every build: an import from
+//! one SQLite file into another needs no Postgres.
+
+// `store import`, which uses the rest of it, is in a build with Postgres only.
+#![cfg_attr(not(feature = "postgres"), allow(dead_code, unreachable_pub))]
 
 pub(crate) mod digest;
 

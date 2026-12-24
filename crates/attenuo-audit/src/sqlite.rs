@@ -39,7 +39,6 @@ pub mod filesystem;
 mod golden_edge_tests;
 #[cfg(test)]
 mod golden_tests;
-#[cfg(feature = "postgres")]
 pub(crate) mod import_source;
 #[cfg(test)]
 mod imported_chain_tests;
@@ -66,10 +65,10 @@ mod single_writer;
 mod single_writer_tests;
 mod span_counts;
 mod tenant_chain;
-#[cfg(feature = "postgres")]
 mod tenant_import;
-#[cfg(feature = "postgres")]
 pub(crate) use tenant_import::tenant_import_into;
+#[cfg(any(test, feature = "testing"))]
+pub use tenant_import::tenant_import_on_for_tests;
 #[cfg(test)]
 mod tenant_chain_tests;
 mod tenant_export_cursor;

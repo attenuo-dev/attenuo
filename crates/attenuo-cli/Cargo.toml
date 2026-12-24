@@ -26,6 +26,9 @@ attenuo-core = { workspace = true }
 attenuo-token = { workspace = true }
 attenuo-audit = { workspace = true }
 attenuo-policy = { workspace = true }
+# `tenant import --config`: the server's own reading of its config and of the keys it names, so
+# the command does not read them another way. No server runs in this program.
+attenuo-server = { workspace = true }
 anyhow = { workspace = true }
 # The HTTP side of `stdio-bridge`; already in the workspace through the server and the proxy.
 axum = { workspace = true }
