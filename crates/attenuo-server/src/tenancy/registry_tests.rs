@@ -100,6 +100,11 @@ impl Fixture {
             .unwrap()
     }
 
+    /// The same after its tokens were compared with those of a server that has none.
+    fn compared(&self) -> Compared {
+        compare_tokens(self.scan(), &Default::default(), None)
+    }
+
     /// Load one tenant: its spec, or why it is refused.
     fn load(&self, tenant: &str) -> Result<spec::TenantSpec, String> {
         self.scan()
@@ -1023,7 +1028,7 @@ fn a_refused_tenant_keeps_its_old_state() {
     full_tenant(&f, "acme");
     f.write("beta", "");
     let now = time::OffsetDateTime::now_utc();
-    let (first, changes) = merge(&Tenants::default(), f.scan(), now);
+    let (first, changes) = merge(&Tenants::default(), f.compared(), now);
     assert_eq!(changes.added, ["acme", "beta"]);
     assert!(changes.complete());
     let beta_digest = first.entries["beta"].spec.as_ref().unwrap().digest.clone();
@@ -1036,7 +1041,7 @@ fn a_refused_tenant_keeps_its_old_state() {
         "forbid(principal, action, resource);",
     );
     f.write("gamma", "");
-    let (second, changes) = merge(&first, f.scan(), now);
+    let (second, changes) = merge(&first, f.compared(), now);
     assert_eq!(changes.changed, ["acme"]);
     assert_eq!(changes.added, ["gamma"]);
     assert_eq!(changes.refused.len(), 1);
@@ -1063,7 +1068,7 @@ fn a_refused_tenant_keeps_its_old_state() {
     f.write("acme", &format!("enabled = false\n{toml}"));
     std::fs::remove_dir_all(f.root("gamma")).unwrap();
     f.write("beta", "");
-    let (third, changes) = merge(&second, f.scan(), now);
+    let (third, changes) = merge(&second, f.compared(), now);
     assert_eq!(changes.disabled, ["acme"]);
     assert_eq!(changes.removed, ["gamma"]);
     assert_eq!(changes.unchanged, ["beta"]);
@@ -1078,7 +1083,7 @@ fn a_refused_tenant_keeps_its_old_state() {
 
     // A tenant refused on its first reading is recorded without a spec.
     f.write("delta", "[store]\n");
-    let (fourth, changes) = merge(&third, f.scan(), now);
+    let (fourth, changes) = merge(&third, f.compared(), now);
     let delta = changes.refused.iter().find(|r| r.name == "delta").unwrap();
     assert!(!delta.kept_previous);
     assert!(fourth.entries["delta"].spec.is_none());
@@ -1612,11 +1617,13 @@ fn a_load_for_a_tenant_route_uses_the_checked_file_and_names_no_egress_reason() 
     let now = time::OffsetDateTime::now_utc();
     let path = f.root("acme").join(spec::TENANT_FILE);
     let sha = |p: &Path| hex::encode(sha2::Sha256::digest(std::fs::read(p).unwrap()));
-    t.load_for_tenant_route(&id, now, None, &sha(&path))
+    t.read_for_tenant_route(&id, now, None, &sha(&path))
+        .map(drop)
         .unwrap();
     // Another `tenant.toml` than the one checked: only that, whatever it holds.
     assert_eq!(
-        t.load_for_tenant_route(&id, now, None, &"0".repeat(64))
+        t.read_for_tenant_route(&id, now, None, &"0".repeat(64))
+            .map(drop)
             .unwrap_err(),
         spec::RouteLoadError::FilesChanged
     );
@@ -1633,7 +1640,8 @@ fn a_load_for_a_tenant_route_uses_the_checked_file_and_names_no_egress_reason() 
     let platform = f.refused("acme");
     assert!(platform.contains("the URL is refused"), "{platform}");
     let spec::RouteLoadError::Refused(why) = t
-        .load_for_tenant_route(&id, now, None, &sha(&path))
+        .read_for_tenant_route(&id, now, None, &sha(&path))
+        .map(drop)
         .unwrap_err()
     else {
         panic!("refused for its files");

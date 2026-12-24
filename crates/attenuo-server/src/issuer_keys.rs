@@ -560,11 +560,7 @@ pub(crate) async fn read_again(
     let text = state.reload_reads.text(&path).await?;
     let (file, _) = crate::config::Config::reparse_with_overrides(&text, std::env::vars_os())
         .map_err(|e| format!("{e:#}"))?;
-    let tenants_use_vault = state.tenancy().is_some_and(|t| t.key_source().is_vault());
     crate::state::check_key_source(&file.issuer)
-        .and_then(|()| {
-            crate::config::check_signature_limit(tenants_use_vault, file.issuer.vault.as_ref())
-        })
         .and_then(|()| {
             let tenancy = state.tenancy().is_some();
             crate::external_signer::gcp_kms::check_tenancy(&file.issuer, tenancy)
@@ -611,7 +607,11 @@ pub(crate) async fn read_again(
                 .reload_reads
                 .within(&of_file(section, &text), CHECK_LIMIT, async move {
                     connecting
-                        .blocking(move |s| key.issuer(config, &s.metrics))
+                        .blocking(move |s| {
+                            // Under the limit in force: nothing of the file is installed here.
+                            let tenant = crate::tenant::DEFAULT_TENANT;
+                            key.issuer(config, tenant, &s.signature_limiter, &s.metrics)
+                        })
                         .await
                         .map_err(|e| format!("{e:#}"))
                 })

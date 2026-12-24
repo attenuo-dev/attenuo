@@ -1,10 +1,8 @@
 //! `[admin_ui.scim]`: the identity provider ends console access (ADR-0045).
 //!
-//! **Not available yet.** The section is read and checked, and then refused at start
-//! ([`Config::refuse_console_scim_at_start`]) until the rest is built: the provider can send
-//! accounts ([`crate::scim`]), and not yet groups. The checks run first, so that a mistake is
-//! named as such. Without the section nothing changes, and it is not serialized when absent, so
-//! the section digests are as before.
+//! **Experimental.** A start with the section logs a warning that says so. The provider can send
+//! accounts and groups ([`crate::scim`]). Without the section nothing changes, and it is not
+//! serialized when absent, so the section digests are as before.
 //!
 //! **What it settles.** `join_claim` is the ID token claim whose value is the provider's id of
 //! the person (`externalId`). A sign-in and a step-up are refused when the account with that id
@@ -114,8 +112,9 @@ pub struct ConsoleScimSection {
     #[serde(default = "default_max_members")]
     pub max_members: usize,
     /// Most calls of the provider a minute, 429 above it. Default 600, 1 to 100000. Calls that
-    /// take access away (an `active: false`, a delete) are counted apart, with as many of their
-    /// own, so that no number of other calls holds them up. Each node counts on its own; only
+    /// take access away (an `active: false`, a delete, a change that can take someone out of a
+    /// group) are counted apart, with as many of their own, so that no number of other calls
+    /// holds them up. Each node counts on its own; only
     /// the leader answers.
     #[serde(default = "default_requests_per_minute")]
     pub requests_per_minute: u64,
@@ -389,24 +388,6 @@ impl Config {
         let admin = crate::operators::AdminCredentials::from_config(&self.admin)?;
         crate::console_scim::ScimTokens::from_entries(&scim.tokens)?.check_apart(&admin)
     }
-
-    /// `[admin_ui.scim]` is refused at start until all of it is built (ADR-0045): nothing half
-    /// built is reachable from a config. Call it after
-    /// [`check_console_scim`](Self::check_console_scim), so that a mistake is named first.
-    ///
-    /// # Errors
-    ///
-    /// The section is set.
-    pub fn refuse_console_scim_at_start(&self) -> anyhow::Result<()> {
-        if self.admin_ui.scim.is_none() {
-            return Ok(());
-        }
-        anyhow::bail!(
-            "[admin_ui.scim] is not available yet: ending console access from the identity \
-             provider (SCIM) is being built (ADR-0045), and a server cannot run with it until a \
-             later release turns it on. Remove it"
-        )
-    }
 }
 
 #[cfg(test)]
@@ -472,6 +453,37 @@ mod tests {
         cfg.admin_ui.scim = Some(section(with.clone()).unwrap());
         cfg.check_console_scim()
             .unwrap_or_else(|e| panic!("{with}: {e}"));
+    }
+
+    /// The commented sections of `config/example.toml` for the console's provider start a server
+    /// once they are taken out of their comments and hold a digest.
+    #[test]
+    fn the_example_config_has_a_section_that_is_accepted() {
+        let example = include_str!("../../../../config/example.toml");
+        let lines: Vec<&str> = example
+            .lines()
+            .skip_while(|l| *l != "# [admin_ui.oidc]")
+            .map_while(|l| l.strip_prefix("# "))
+            .filter(|l| {
+                let key = l.split_once(" = ").map_or("", |(key, _)| key);
+                l.starts_with('[') || (!key.is_empty() && !key.contains(' '))
+            })
+            .collect();
+        let text = format!("[admin_ui]\nenabled = true\n{}\n", lines.join("\n"))
+            .replace("<64 hex characters>", &digest("one"));
+        let cfg: Config = toml::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
+        cfg.check_console_scim().unwrap();
+        let scim = cfg.admin_ui.scim.unwrap();
+        assert_eq!(
+            (scim.max_accounts, scim.max_groups, scim.max_members),
+            (
+                default_max_accounts(),
+                default_max_groups(),
+                default_max_members()
+            )
+        );
+        assert!(scim.tokens[0].expires_at.is_some());
+        assert_eq!(cfg.admin_ui.oidc.unwrap().roles.len(), 1);
     }
 
     /// The file's form, with its defaults; and what is required: `unknown_accounts` has no
@@ -740,7 +752,6 @@ mod tests {
             assert!(e.contains("needs console sign-in"), "{e}");
         }
         Config::default().check_console_scim().unwrap();
-        Config::default().refuse_console_scim_at_start().unwrap();
     }
 
     /// The accounts are stored in clear, so it does not go with `[encryption]`: the message names

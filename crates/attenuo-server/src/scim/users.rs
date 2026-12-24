@@ -10,18 +10,21 @@ use attenuo_audit::{AccountState, ConsoleAccount};
 use axum::body::Bytes;
 use axum::extract::{FromRequest, FromRequestParts, Path, RawQuery, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
+use axum::Extension;
 use serde_json::{json, Map, Value};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
-use super::accounts::Accounts;
+use super::accounts::{change_in_store, in_store, Accounts};
+use super::arrivals::Arrival;
 use super::filter::Filter;
 use super::names::{LIST_URN, USER_URN};
 use super::project::Projection;
 use super::query;
 use super::read::{self, Kind, UserCall};
-use super::{limits, not_configured, scim_json, ScimError};
+use super::store_places::Turn;
+use super::{limits, no_content, scim_json, ScimError};
 use crate::state::AppState;
 
 /// `GET /scim/v2/Users`: one account by `userName` or `externalId`, or a page of all of them, the
@@ -35,12 +38,13 @@ pub(crate) async fn list(
     RawQuery(raw): RawQuery,
 ) -> Result<Response, ScimError> {
     let raw = raw.as_deref();
-    let projection = query::projection(raw)?;
+    let projection = query::projection(USER_URN, raw)?;
     let filter = query::user_filter(raw)?;
     let paging = query::paging(raw)?;
-    let (rows, total) = state
-        .blocking(move |state| {
-            let accounts = Accounts::of(state).ok_or_else(not_configured)?;
+    let (rows, total) = in_store(
+        &state,
+        Turn::Others,
+        move |accounts| {
             let (issuer, store) = (accounts.issuer(), accounts.store());
             let found = match &filter {
                 Some(Filter::UserName(name)) => store.console_account_by_user_name(issuer, name)?,
@@ -56,14 +60,11 @@ pub(crate) async fn list(
                 }
             };
             let total = usize::from(found.is_some());
-            let rows = found
-                .into_iter()
-                .skip(paging.offset())
-                .take(paging.count)
-                .collect::<Vec<_>>();
-            Ok::<_, ScimError>((rows, total))
-        })
-        .await?;
+            Ok((paging.part_of(found.into_iter().collect()), total))
+        },
+        Ok,
+    )
+    .await?;
     let resources = rows
         .iter()
         .map(|a| resource(a, &projection))
@@ -90,16 +91,19 @@ pub(crate) async fn show(
     Path(id): Path<String>,
     RawQuery(raw): RawQuery,
 ) -> Result<Response, ScimError> {
-    let projection = query::projection(raw.as_deref())?;
-    let account = state
-        .blocking(move |state| {
-            let accounts = Accounts::of(state).ok_or_else(not_configured)?;
+    let projection = query::projection(USER_URN, raw.as_deref())?;
+    let account = in_store(
+        &state,
+        Turn::Others,
+        move |accounts| {
             accounts
                 .store()
                 .console_account(accounts.issuer(), &id)?
                 .ok_or_else(ScimError::no_such_resource)
-        })
-        .await?;
+        },
+        Ok,
+    )
+    .await?;
     answer(StatusCode::OK, &account, &projection)
 }
 
@@ -116,19 +120,16 @@ pub(crate) async fn show(
 /// and the 503s `not_leader` and `request_timeout`, the call may have been done or not.
 pub(crate) async fn create(
     State(state): State<Arc<AppState>>,
+    Extension(arrival): Extension<Arc<Arrival>>,
     req: Request,
 ) -> Result<Response, ScimError> {
     let Call {
         call, projection, ..
     } = Call::read(&state, Kind::Create, req).await?;
     let (projection, refused) = apart(projection);
-    let account = state
-        .blocking(move |state| {
-            Accounts::of(state)
-                .ok_or_else(not_configured)?
-                .create(&call, refused)
-        })
-        .await?;
+    let turn = turn_of(&call);
+    let create = move |accounts: &Accounts<'_>| accounts.create(&call, refused);
+    let account = change_in_store(&state, arrival, turn, create).await?;
     let mut answer = answer(StatusCode::CREATED, &account, &projection)?;
     let location = HeaderValue::from_str(&location(&account))
         .map_err(|e| ScimError::from(crate::error::ApiError::internal(e)))?;
@@ -149,9 +150,10 @@ pub(crate) async fn create(
 /// been done or not.
 pub(crate) async fn replace(
     State(state): State<Arc<AppState>>,
+    Extension(arrival): Extension<Arc<Arrival>>,
     req: Request,
 ) -> Result<Response, ScimError> {
-    update(state, Kind::Replace, req).await
+    update(state, arrival, Kind::Replace, req).await
 }
 
 /// `PATCH /scim/v2/Users/{id}`: a list of operations, all or none (RFC 7644 section 3.5.2). The
@@ -163,28 +165,29 @@ pub(crate) async fn replace(
 /// the person with the mark beside it.
 pub(crate) async fn patch(
     State(state): State<Arc<AppState>>,
+    Extension(arrival): Extension<Arc<Arrival>>,
     req: Request,
 ) -> Result<Response, ScimError> {
-    update(state, Kind::Patch, req).await
+    update(state, arrival, Kind::Patch, req).await
 }
 
-async fn update(state: Arc<AppState>, kind: Kind, req: Request) -> Result<Response, ScimError> {
+async fn update(
+    state: Arc<AppState>,
+    arrival: Arc<Arrival>,
+    kind: Kind,
+    req: Request,
+) -> Result<Response, ScimError> {
     let Call {
         call,
         projection,
         id,
     } = Call::read(&state, kind, req).await?;
     let (projection, refused) = apart(projection);
-    let account = state
-        .blocking(move |state| {
-            Accounts::of(state).ok_or_else(not_configured)?.update(
-                &id,
-                &call,
-                kind == Kind::Patch,
-                refused,
-            )
-        })
-        .await?;
+    let turn = turn_of(&call);
+    let account = change_in_store(&state, arrival, turn, move |accounts| {
+        accounts.update(&id, &call, kind == Kind::Patch, refused)
+    })
+    .await?;
     answer(StatusCode::OK, &account, &projection)
 }
 
@@ -195,16 +198,21 @@ async fn update(state: Arc<AppState>, kind: Kind, req: Request) -> Result<Respon
 /// 404 for an id that no account has, a second time too.
 pub(crate) async fn delete(
     State(state): State<Arc<AppState>>,
+    Extension(arrival): Extension<Arc<Arrival>>,
     Path(id): Path<String>,
 ) -> Result<Response, ScimError> {
-    state
-        .blocking(move |state| Accounts::of(state).ok_or_else(not_configured)?.delete(&id))
-        .await?;
-    let mut answer = StatusCode::NO_CONTENT.into_response();
-    answer
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok(answer)
+    let delete = move |accounts: &Accounts<'_>| accounts.delete(&id);
+    change_in_store(&state, arrival, Turn::Short, delete).await?;
+    Ok(no_content())
+}
+
+/// The turn of a call for one account.
+fn turn_of(call: &UserCall) -> Turn {
+    if call.takes_away() {
+        Turn::Short
+    } else {
+        Turn::Others
+    }
 }
 
 /// A call with a body.
@@ -230,17 +238,12 @@ impl Call {
                 id
             }
         };
-        let projection = query::projection(parts.uri.query());
-        let read = if is_json(&parts.headers) {
-            Bytes::from_request(Request::from_parts(parts, body), state)
+        let projection = query::projection(USER_URN, parts.uri.query());
+        let read = match check_media_type(&parts.headers) {
+            Ok(()) => Bytes::from_request(Request::from_parts(parts, body), state)
                 .await
-                .map_err(|e| crate::routes::extract::body_rejection(e).into())
-        } else {
-            Err(ScimError::new(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                None,
-                "the body must be application/scim+json or application/json",
-            ))
+                .map_err(|e| crate::routes::extract::body_rejection(e).into()),
+            Err(e) => Err(e),
         };
         let read = read.map(|body| read::read(kind, &body));
         limits::count_body(state, read.as_ref().is_ok_and(UserCall::takes_away))?;
@@ -253,11 +256,27 @@ impl Call {
 }
 
 /// The projection, and the refusal in its place.
-fn apart(projection: Result<Projection, ScimError>) -> (Projection, Option<ScimError>) {
+pub(super) fn apart(projection: Result<Projection, ScimError>) -> (Projection, Option<ScimError>) {
     match projection {
         Ok(projection) => (projection, None),
         Err(e) => (Projection::All, Some(e)),
     }
+}
+
+/// Whether a body can be read.
+///
+/// # Errors
+///
+/// 415 for another `Content-Type` than SCIM's or JSON's.
+pub(super) fn check_media_type(headers: &HeaderMap) -> Result<(), ScimError> {
+    if is_json(headers) {
+        return Ok(());
+    }
+    Err(ScimError::new(
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        None,
+        "the body must be application/scim+json or application/json",
+    ))
 }
 
 /// Whether the one `Content-Type` is SCIM's or JSON's, with or without parameters.
@@ -278,7 +297,12 @@ fn is_json(headers: &HeaderMap) -> bool {
 /// the request. RFC 7643 section 2.3.7 allows a relative reference, and from the address of the
 /// call as from the base of the API this one gives the same address.
 fn location(account: &ConsoleAccount) -> String {
-    format!("/scim/v2/Users/{}", account.id)
+    location_of(&account.id)
+}
+
+/// The same for an account of which only the id is known.
+pub(super) fn location_of(id: &str) -> String {
+    format!("/scim/v2/Users/{id}")
 }
 
 fn answer(
@@ -297,8 +321,6 @@ fn resource(
     account: &ConsoleAccount,
     projection: &Projection,
 ) -> Result<Map<String, Value>, ScimError> {
-    let time =
-        |unix: i64| rfc3339(unix).map_err(|e| ScimError::from(crate::error::ApiError::internal(e)));
     let mut user = Map::new();
     user.insert("schemas".into(), json!([USER_URN]));
     user.insert("id".into(), json!(account.id));
@@ -312,12 +334,17 @@ fn resource(
         "meta".into(),
         json!({
             "resourceType": "User",
-            "created": time(account.created_at)?,
-            "lastModified": time(account.updated_at)?,
+            "created": shown_time(account.created_at)?,
+            "lastModified": shown_time(account.updated_at)?,
             "location": location(account),
         }),
     );
     Ok(projection.apply(user))
+}
+
+/// [`rfc3339`] for an answer.
+pub(super) fn shown_time(unix: i64) -> Result<String, ScimError> {
+    rfc3339(unix).map_err(|e| crate::error::ApiError::internal(e).into())
 }
 
 /// A stored time as RFC 3339.

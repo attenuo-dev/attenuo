@@ -1,9 +1,7 @@
 //! `[admin_ui.scim]` (ADR-0045) at the console's sign-in, end to end against the test provider
 //! of the parent module: which account may sign in and step up, an ID token whose join claim
 //! names no account, what ends every session when the settings change, the revocation of
-//! everyone, and the reload of the provider's tokens. No server can be started with the section
-//! yet, so these servers come from the tests' seam
-//! ([`AppState::from_config_accepting_scim_for_tests`]).
+//! everyone, and the reload of the provider's tokens.
 //!
 //! Here the accounts are written to the store as the provider's calls write them; the calls
 //! themselves are in [`provider_tests`].
@@ -18,6 +16,10 @@ use super::*;
 use crate::config::{ConsoleScimSection, UnknownAccountsRule};
 use crate::console_scim::TokenCheck;
 
+#[cfg(feature = "postgres")]
+mod cluster_group_tests;
+#[cfg(feature = "postgres")]
+mod cluster_store_tests;
 #[cfg(feature = "postgres")]
 mod cluster_tests;
 mod provider_tests;
@@ -44,7 +46,7 @@ pub(super) fn section(unknown: UnknownAccountsRule) -> ConsoleScimSection {
     .unwrap()
 }
 
-/// A server with the section accepted, its provider naming `ALICE` in [`CLAIM`].
+/// A server with the section, its provider naming `ALICE` in [`CLAIM`].
 async fn start(unknown: UnknownAccountsRule) -> H {
     let dir = tempfile::tempdir().unwrap();
     let clock = ManualClock::new();
@@ -61,7 +63,7 @@ async fn start(unknown: UnknownAccountsRule) -> H {
     serve(idp, clock, cfg, dir, listener).await
 }
 
-/// [`H::serve`], with the section accepted.
+/// A server with `cfg` that reads the time from `clock`.
 async fn serve(
     idp: Idp,
     clock: Arc<ManualClock>,
@@ -69,8 +71,7 @@ async fn serve(
     dir: tempfile::TempDir,
     listener: tokio::net::TcpListener,
 ) -> H {
-    let state =
-        Arc::new(AppState::from_config_accepting_scim_for_tests(&cfg, clock.clone()).unwrap());
+    let state = Arc::new(AppState::from_config_with_clock(&cfg, clock.clone()).unwrap());
     listen(state, idp, clock, cfg, dir, listener).await
 }
 
@@ -145,8 +146,7 @@ async fn stop(h: H) -> Stopped {
 impl Stopped {
     /// Start a server with `cfg`, which may be without sign-in, and stop it again.
     async fn start_and_stop(&self, cfg: &Config) {
-        let state =
-            AppState::from_config_accepting_scim_for_tests(cfg, self.clock.clone()).unwrap();
+        let state = AppState::from_config_with_clock(cfg, self.clock.clone()).unwrap();
         let released = state.released();
         drop(state);
         tokio::time::timeout(Duration::from_secs(30), released)
@@ -877,6 +877,7 @@ fn no_role_is_worked_out_from_an_account_or_a_group() {
         "console_account",
         "console_group",
         "console_list_",
+        "console_count_",
         "AccountRule",
         "external_id",
         "unscoped_leases",
@@ -891,7 +892,7 @@ fn no_role_is_worked_out_from_an_account_or_a_group() {
         }
     }
     let module = include_str!("../mod.rs");
-    for name in &names[..6] {
+    for name in &names[..7] {
         for (i, line) in module.lines().enumerate() {
             let known = line.contains("console_accounts::{name_key")
                 || line.contains("console_accounts::name_key")
@@ -1002,6 +1003,53 @@ async fn a_change_of_the_settings_with_no_session_leaves_its_record() {
     assert_eq!(made[1].arguments_digest, digest_of(RESET, args));
 }
 
+/// The line in the log about other settings names all four that are in force now, whether a session
+/// ended or not. Without the section it names none.
+#[tokio::test]
+async fn the_log_names_the_settings_that_changed() {
+    let (h, _) = with_a_session(UnknownAccountsRule::Refuse).await;
+    let mut s = stop(h).await;
+    let mut line = |change: fn(&mut Config), says: &str| {
+        change(&mut s.cfg);
+        let said = crate::scim::listener_tests::lines_of(|| {
+            drop(AppState::from_config(&s.cfg).unwrap());
+        });
+        let found = said.lines().find(|l| l.contains(says));
+        found.unwrap_or_else(|| panic!("{said}")).to_owned()
+    };
+    let ended = line(
+        |c| {
+            let oidc = c.admin_ui.oidc.as_mut().unwrap();
+            oidc.issuer = "http://127.0.0.1:9".into();
+            oidc.client_id = "another-client".into();
+            let scim = c.admin_ui.scim.as_mut().unwrap();
+            scim.join_claim = "employee_id".into();
+            scim.unknown_accounts = UnknownAccountsRule::Allow;
+        },
+        "every console session ended",
+    );
+    let none = line(
+        |c| c.admin_ui.scim.as_mut().unwrap().join_claim = "oid".into(),
+        "no console session was live",
+    );
+    for (line, claim) in [(&ended, "employee_id"), (&none, "oid")] {
+        for field in [
+            "issuer=\"http://127.0.0.1:9\"",
+            "client_id=\"another-client\"",
+            &format!("join_claim=\"{claim}\""),
+            "unknown_accounts=Allow",
+            "accounts=true",
+        ] {
+            assert!(line.contains(field), "{field}: {line}");
+        }
+    }
+    let off = line(|c| c.admin_ui.scim = None, "no console session was live");
+    assert!(
+        off.contains("accounts=false") && !off.contains("issuer="),
+        "{off}"
+    );
+}
+
 /// Turned on for a console that ran without it: the sessions of before have no `external_id`,
 /// so no switch could end them; they end at the start.
 #[tokio::test]
@@ -1086,7 +1134,7 @@ async fn the_settings_stand_without_the_record_and_not_without_the_store() {
         "CREATE TRIGGER fault BEFORE DELETE ON console_sessions \
          BEGIN SELECT RAISE(ABORT, 'a test fault'); END;",
     );
-    let e = AppState::from_config_accepting_scim_for_tests(&s.cfg, s.clock.clone())
+    let e = AppState::from_config_with_clock(&s.cfg, s.clock.clone())
         .err()
         .expect("the start is refused");
     assert!(
@@ -1127,7 +1175,7 @@ async fn revoke(h: &H, body: &str) -> (StatusCode, Value) {
 /// `all` and name no account.
 #[tokio::test]
 async fn everyone_can_be_signed_out_at_once() {
-    // Without the section, as an operator can use it in this release.
+    // Without the section.
     let h = H::start().await;
     h.sign_in().await;
     h.idp.claims(|c| {
@@ -1660,36 +1708,38 @@ async fn the_digest_covers_the_settings_and_the_tokens() {
 // The start.
 // ---------------------------------------------------------------------------------------------
 
-/// Every start a config reaches refuses the section, in words that say it is not available;
-/// a mistake in it is named first.
+/// A start takes the section, and says once that it is experimental. A mistake in it still refuses
+/// the start, and so does `[encryption]` beside it. Without the section there is no such line. On
+/// Postgres it is `a_start_takes_the_section_for_a_scim_provider` in `tenancy::cluster_tests`.
 #[tokio::test]
-async fn a_real_start_refuses_the_section() {
+async fn a_start_takes_the_section_and_says_that_it_is_experimental() {
+    const LINE: &str = "[admin_ui.scim] is experimental";
     let h = start(UnknownAccountsRule::Refuse).await;
     let mut s = stop(h).await;
-    let refused = |cfg: &Config| {
-        format!(
-            "{:#}",
-            AppState::from_config(cfg)
-                .err()
-                .expect("the start is refused")
-        )
-    };
-    let e = refused(&s.cfg);
-    assert!(
-        e.contains("[admin_ui.scim] is not available yet") && e.contains("Remove it"),
-        "{e}"
-    );
-    // From a file too, as `attenuo-server --config` reads it.
+    // From a file, as `attenuo-server --config` reads it.
     let text = toml::to_string(&s.cfg).unwrap();
     let mut read = Config::from_toml(&text).unwrap();
     read.apply_env();
-    assert!(refused(&read).contains("not available yet"));
+    let lines = |cfg: &Config| {
+        crate::scim::listener_tests::lines_of(|| drop(AppState::from_config(cfg).unwrap()))
+    };
+    let said = lines(&read);
+    let warned: Vec<&str> = said.lines().filter(|l| l.contains(LINE)).collect();
+    assert_eq!(warned.len(), 1, "{said}");
+    assert!(
+        warned[0].contains(" WARN ") && !warned[0].contains("scim-one"),
+        "{warned:?}"
+    );
 
+    let refused = |cfg: &Config| format!("{:#}", AppState::from_config(cfg).err().unwrap());
+    let mut sealed = s.cfg.clone();
+    sealed.encryption = Some(serde_json::from_value(json!({ "backend": "file" })).unwrap());
+    let e = refused(&sealed);
+    assert!(e.contains("[encryption]"), "{e}");
     let scim = s.cfg.admin_ui.scim.as_mut().unwrap();
     scim.join_claim = "email".into();
     let e = refused(&s.cfg);
     assert!(e.contains("join_claim = \"email\""), "{e}");
-    assert!(!e.contains("not available yet"), "{e}");
     s.cfg.admin_ui.scim = None;
-    AppState::from_config(&s.cfg).unwrap();
+    assert!(!lines(&s.cfg).contains(LINE));
 }

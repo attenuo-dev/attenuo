@@ -9,8 +9,12 @@ mod crc32c;
 pub(crate) mod gcp_kms;
 pub(crate) mod limiter;
 mod limits;
+#[cfg(test)]
+mod moved_key_tests;
 mod pins;
 pub(crate) mod secret;
+#[cfg(test)]
+pub(crate) mod test_vault;
 pub(crate) mod vault;
 
 use std::sync::Arc;
@@ -18,6 +22,7 @@ use std::sync::Arc;
 use attenuo_token::{Issuer, IssuerConfig, SignerErrorKind, TokenError};
 
 pub(crate) use self::core::{Backend, Signer};
+use self::limiter::Limiter;
 use crate::config::{GcpKmsSignerSection, IssuerSection, VaultSignerSection};
 use crate::metrics::Metrics;
 
@@ -48,8 +53,17 @@ impl ExternalKey {
         }
     }
 
-    /// Connect to the signer and make the issuer whose key it holds, self-test included.
-    /// Blocking.
+    /// The section's `max_signatures_per_second`: what the server's [`Limiter`] is set to when
+    /// this signer comes into force. `None` for no limit.
+    pub(crate) fn max_signatures_per_second(&self) -> Option<u32> {
+        match self {
+            Self::Vault(vault) => vault.max_signatures_per_second,
+            Self::GcpKms(kms) => Some(kms.max_signatures_per_second),
+        }
+    }
+
+    /// Connect to the signer and make the issuer whose key it holds, self-test included. It
+    /// signs for `tenant`, with a share of `limiter`. Blocking.
     ///
     /// # Errors
     ///
@@ -57,11 +71,15 @@ impl ExternalKey {
     pub(crate) fn issuer(
         &self,
         config: IssuerConfig,
+        tenant: &str,
+        limiter: &Arc<Limiter>,
         metrics: &Arc<Metrics>,
     ) -> anyhow::Result<Issuer> {
         match self {
-            Self::Vault(vault) => crate::state::external_issuer(config, vault, metrics),
-            Self::GcpKms(kms) => gcp_kms::issuer(config, kms, metrics),
+            Self::Vault(vault) => {
+                crate::state::external_issuer(config, vault, tenant, limiter, metrics)
+            }
+            Self::GcpKms(kms) => gcp_kms::issuer(config, kms, tenant, limiter, metrics),
         }
     }
 }

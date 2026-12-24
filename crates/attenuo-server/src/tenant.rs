@@ -1118,12 +1118,14 @@ mod tests {
         // (`GET /t/{tenant}/admin/readyz`) reads it for the name of its `TenantCtx` only.
         "tenancy/readiness.rs",
         // The identity provider's listener (ADR-0045): the accounts of the console, which are
-        // the platform's, as its sessions are. Its routes and the platform route
-        // `GET /admin/console/accounts` name no tenant.
+        // the platform's, as its sessions are. Its routes and the platform routes
+        // `GET /admin/console/accounts` and `GET /admin/console/groups` name no tenant.
         "scim/mod.rs",
         "scim/limits.rs",
         "scim/users.rs",
         "scim/accounts.rs",
+        "scim/groups.rs",
+        "scim/group_calls.rs",
         "scim/admin.rs",
         // Tests only: its one handler probes the `TenantCtx` extractor off the dispatch.
         "tenancy/routes_tests.rs",

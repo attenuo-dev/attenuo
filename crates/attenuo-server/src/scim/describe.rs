@@ -15,7 +15,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use serde_json::{json, Value};
 
-use super::names::{LIST_URN, USER_URN};
+use super::names::{GROUP_URN, LIST_URN, USER_URN};
 use super::{query, scim_json, ScimError};
 
 /// The schema of `ServiceProviderConfig` (RFC 7643 section 5).
@@ -24,8 +24,9 @@ const CONFIG_URN: &str = "urn:ietf:params:scim:schemas:core:2.0:ServiceProviderC
 const RESOURCE_TYPE_URN: &str = "urn:ietf:params:scim:schemas:core:2.0:ResourceType";
 /// The schema of a schema (RFC 7643 section 7).
 const SCHEMA_URN: &str = "urn:ietf:params:scim:schemas:core:2.0:Schema";
-/// The id of the one resource type.
+/// The ids of the two resource types.
 const USER: &str = "User";
+const GROUP: &str = "Group";
 
 /// `GET /scim/v2/ServiceProviderConfig`.
 ///
@@ -38,34 +39,39 @@ pub(crate) async fn service_provider_config(
     answer(raw.as_deref(), &config())
 }
 
-/// `GET /scim/v2/ResourceTypes`: a list of one, the user.
+/// `GET /scim/v2/ResourceTypes`: the user and the group.
 ///
 /// # Errors
 ///
 /// 403 with a `filter`.
 pub(crate) async fn resource_types(RawQuery(raw): RawQuery) -> Result<Response, ScimError> {
-    answer(raw.as_deref(), &list_of(&user_type()))
+    answer(raw.as_deref(), &list_of(&[user_type(), group_type()]))
 }
 
 /// `GET /scim/v2/ResourceTypes/{id}`.
 ///
 /// # Errors
 ///
-/// 403 with a `filter`; 404 for another type than `User`.
+/// 403 with a `filter`; 404 for another type than `User` and `Group`.
 pub(crate) async fn resource_type(
     Path(id): Path<String>,
     RawQuery(raw): RawQuery,
 ) -> Result<Response, ScimError> {
-    one(raw.as_deref(), id == USER, &user_type())
+    let of_type = match id.as_str() {
+        USER => user_type(),
+        GROUP => group_type(),
+        _ => return Err(ScimError::no_such_resource()),
+    };
+    answer(raw.as_deref(), &of_type)
 }
 
-/// `GET /scim/v2/Schemas`: a list of one, the schema of the user.
+/// `GET /scim/v2/Schemas`: the schemas of the user and of the group.
 ///
 /// # Errors
 ///
 /// 403 with a `filter`.
 pub(crate) async fn schemas(RawQuery(raw): RawQuery) -> Result<Response, ScimError> {
-    answer(raw.as_deref(), &list_of(&user_schema()))
+    answer(raw.as_deref(), &list_of(&[user_schema(), group_schema()]))
 }
 
 /// `GET /scim/v2/Schemas/{id}`, the URN of the schema, in any case.
@@ -77,19 +83,14 @@ pub(crate) async fn schema(
     Path(id): Path<String>,
     RawQuery(raw): RawQuery,
 ) -> Result<Response, ScimError> {
-    one(
-        raw.as_deref(),
-        id.eq_ignore_ascii_case(USER_URN),
-        &user_schema(),
-    )
-}
-
-fn one(raw: Option<&str>, is_it: bool, resource: &Value) -> Result<Response, ScimError> {
-    if is_it {
-        answer(raw, resource)
+    let of_id = if id.eq_ignore_ascii_case(USER_URN) {
+        user_schema()
+    } else if id.eq_ignore_ascii_case(GROUP_URN) {
+        group_schema()
     } else {
-        Err(ScimError::no_such_resource())
-    }
+        return Err(ScimError::no_such_resource());
+    };
+    answer(raw.as_deref(), &of_id)
 }
 
 fn answer(raw: Option<&str>, body: &Value) -> Result<Response, ScimError> {
@@ -103,13 +104,13 @@ fn answer(raw: Option<&str>, body: &Value) -> Result<Response, ScimError> {
     Ok(scim_json(StatusCode::OK, body))
 }
 
-fn list_of(resource: &Value) -> Value {
+fn list_of(resources: &[Value]) -> Value {
     json!({
         "schemas": [LIST_URN],
-        "totalResults": 1,
+        "totalResults": resources.len(),
         "startIndex": 1,
-        "itemsPerPage": 1,
-        "Resources": [resource],
+        "itemsPerPage": resources.len(),
+        "Resources": resources,
     })
 }
 
@@ -140,17 +141,62 @@ fn config() -> Value {
 }
 
 fn user_type() -> Value {
+    resource_type_of(
+        USER,
+        "The account of a console operator",
+        "/Users",
+        USER_URN,
+    )
+}
+
+fn group_type() -> Value {
+    resource_type_of(
+        GROUP,
+        "A group of console operators. It gives no role; whoever leaves it is signed out",
+        "/Groups",
+        GROUP_URN,
+    )
+}
+
+fn resource_type_of(id: &str, description: &str, endpoint: &str, schema: &str) -> Value {
     json!({
         "schemas": [RESOURCE_TYPE_URN],
-        "id": USER,
-        "name": USER,
-        "description": "The account of a console operator",
-        "endpoint": "/Users",
-        "schema": USER_URN,
+        "id": id,
+        "name": id,
+        "description": description,
+        "endpoint": endpoint,
+        "schema": schema,
         "schemaExtensions": [],
         "meta": {
             "resourceType": "ResourceType",
-            "location": format!("/scim/v2/ResourceTypes/{USER}"),
+            "location": format!("/scim/v2/ResourceTypes/{id}"),
+        },
+    })
+}
+
+/// An attribute of a schema with one value, which a client may read and write.
+fn attribute(name: &str, kind: &str, description: &str) -> Value {
+    json!({
+        "name": name,
+        "type": kind,
+        "multiValued": false,
+        "description": description,
+        "required": false,
+        "mutability": "readWrite",
+        "returned": "default",
+    })
+}
+
+fn schema_of(id: &str, name: &str, description: &str, attributes: &[Value]) -> Value {
+    json!({
+        "schemas": [SCHEMA_URN],
+        "id": id,
+        "name": name,
+        "description": description,
+        "attributes": attributes,
+        "meta": {
+            "resourceType": "Schema",
+            "location": format!("/scim/v2/Schemas/{id}"),
         },
     })
 }
@@ -159,17 +205,6 @@ fn user_type() -> Value {
 /// 7643 section 3.1), and a schema may list one; here it is required and does not change, which the
 /// provider can read nowhere else.
 fn user_schema() -> Value {
-    let attribute = |name: &str, kind: &str, description: &str| {
-        json!({
-            "name": name,
-            "type": kind,
-            "multiValued": false,
-            "description": description,
-            "required": false,
-            "mutability": "readWrite",
-            "returned": "default",
-        })
-    };
     let mut user_name = attribute(
         "userName",
         "string",
@@ -192,18 +227,70 @@ fn user_schema() -> Value {
     external_id["caseExact"] = true.into();
     external_id["mutability"] = "immutable".into();
     external_id["uniqueness"] = "server".into();
-    json!({
-        "schemas": [SCHEMA_URN],
-        "id": USER_URN,
-        "name": USER,
-        "description": "The account of a console operator. Other attributes of a user are read \
-                        and not kept",
-        "attributes": [user_name, active, external_id],
-        "meta": {
-            "resourceType": "Schema",
-            "location": format!("/scim/v2/Schemas/{USER_URN}"),
-        },
-    })
+    schema_of(
+        USER_URN,
+        USER,
+        "The account of a console operator. Other attributes of a user are read and not kept",
+        &[user_name, active, external_id],
+    )
+}
+
+/// The three attributes that attenuo keeps of a group. `displayName` is required (RFC 7643 section
+/// 4.2 with erratum 5368). A part of a member never changes: to change a member is to remove one and
+/// to add another.
+fn group_schema() -> Value {
+    let mut display_name = attribute(
+        "displayName",
+        "string",
+        "The name of the group. No two groups without an externalId have the same one, in any case",
+    );
+    display_name["required"] = true.into();
+    display_name["caseExact"] = false.into();
+    // Two groups with an `externalId` may share a name.
+    display_name["uniqueness"] = "none".into();
+    let mut external_id = attribute(
+        "externalId",
+        "string",
+        "The provider's own id of the group. It can change, and cannot be removed",
+    );
+    external_id["caseExact"] = true.into();
+    external_id["uniqueness"] = "server".into();
+
+    let part = |name: &str, kind: &str, description: &str| {
+        let mut part = attribute(name, kind, description);
+        part["mutability"] = "immutable".into();
+        part["caseExact"] = (kind == "reference").into();
+        part["uniqueness"] = "none".into();
+        part
+    };
+    let mut value = part(
+        "value",
+        "string",
+        "The id of the user, as this server gave it",
+    );
+    value["required"] = true.into();
+    value["caseExact"] = true.into();
+    let mut reference = part("$ref", "reference", "Where the user is");
+    reference["referenceTypes"] = json!([USER]);
+    let mut kind = part(
+        "type",
+        "string",
+        "What the member is: a user. A group cannot be one",
+    );
+    kind["canonicalValues"] = json!([USER]);
+    let mut members = attribute(
+        "members",
+        "complex",
+        "The users in the group. Whoever leaves it is signed out",
+    );
+    members["multiValued"] = true.into();
+    members["subAttributes"] = json!([value, reference, kind]);
+    schema_of(
+        GROUP_URN,
+        GROUP,
+        "A group of console operators. Other attributes of a group are read and not kept",
+        &[display_name, external_id, members],
+    )
 }
 
 #[cfg(test)]
@@ -256,5 +343,28 @@ mod tests {
         let user = user_type();
         assert_eq!(user["schema"], schema["id"]);
         assert_eq!(user["endpoint"], "/Users");
+    }
+
+    #[test]
+    fn the_schema_of_a_group_says_what_is_kept() {
+        let schema = group_schema();
+        assert_eq!(schema["id"], GROUP_URN);
+        let attributes = schema["attributes"].as_array().unwrap();
+        let names: Vec<_> = attributes.iter().map(|a| &a["name"]).collect();
+        assert_eq!(names, ["displayName", "externalId", "members"]);
+        let required: Vec<_> = attributes.iter().map(|a| &a["required"]).collect();
+        assert_eq!(required, [true, false, false]);
+        assert_eq!(attributes[2]["multiValued"], true);
+        let parts = attributes[2]["subAttributes"].as_array().unwrap();
+        let names: Vec<_> = parts.iter().map(|a| &a["name"]).collect();
+        assert_eq!(names, ["value", "$ref", "type"]);
+        for part in parts {
+            assert_eq!(part["mutability"], "immutable", "{part}");
+        }
+        assert_eq!(parts[1]["referenceTypes"], json!(["User"]));
+        assert_eq!(parts[2]["canonicalValues"], json!(["User"]));
+        let group = group_type();
+        assert_eq!(group["schema"], schema["id"]);
+        assert_eq!(group["endpoint"], "/Groups");
     }
 }

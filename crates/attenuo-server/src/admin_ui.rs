@@ -330,7 +330,7 @@ async fn console_whoami(
 /// so it is here too; being a `POST` it requires a JSON `Content-Type` like the write routes.
 /// `GET /admin/audit/prune/plan` reads only (a plan and the automatic prune's state); it needs
 /// the `admin` role here as on the admin API, and the prune itself is not mounted.
-/// `GET /admin/console/accounts` needs the `admin` role too.
+/// `GET /admin/console/accounts` and `GET /admin/console/groups` need the `admin` role too.
 /// `GET /admin/whoami` needs the [`ConsoleSettings`] extension, which [`router`] adds.
 pub fn read_routes() -> Router<Arc<AppState>> {
     let evaluate = Router::new()
@@ -352,10 +352,14 @@ pub fn read_routes() -> Router<Arc<AppState>> {
         .route("/admin/audit/export/sinks", get(admin::audit_export_sinks))
         // Reads only; role `admin` (ROUTE_ROLES). `POST /admin/audit/prune` is never here.
         .route("/admin/audit/prune/plan", get(retention::prune_plan))
-        // The accounts of the identity provider: reads only, role `admin`.
+        // The accounts and groups of the identity provider: reads only, role `admin`.
         .route(
             "/admin/console/accounts",
             get(crate::scim::admin::list_accounts),
+        )
+        .route(
+            "/admin/console/groups",
+            get(crate::scim::admin::list_groups),
         )
         .route("/admin/leases/{lease_id}", get(admin::lease_status))
         .route("/admin/leases/{lease_id}/tree", get(admin::lease_tree))

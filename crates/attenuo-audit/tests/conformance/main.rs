@@ -361,6 +361,7 @@ macro_rules! with_cases {
             console_accounts_a_row_is_found_whatever_its_state => cases::console_accounts::a_row_is_found_whatever_its_state, [];
             console_accounts_accounts_are_counted_by_what_they_may_do => cases::console_accounts::accounts_are_counted_by_what_they_may_do, [];
             console_accounts_lists_are_paged_in_one_order => cases::console_accounts::lists_are_paged_in_one_order, [];
+            console_accounts_groups_and_members_are_counted_and_listed_for_many => cases::console_accounts::groups_and_members_are_counted_and_listed_for_many, [];
             console_accounts_a_callback_racing_a_change_leaves_no_session => cases::console_accounts::a_callback_racing_a_change_leaves_no_session, [];
             console_accounts_a_step_up_racing_a_change_leaves_no_session => cases::console_accounts::a_step_up_racing_a_change_leaves_no_session, [];
             console_accounts_a_revocation_racing_a_change_leaves_no_session => cases::console_accounts::a_revocation_racing_a_change_leaves_no_session, [];

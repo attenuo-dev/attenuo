@@ -3,11 +3,11 @@
 //! A parameter that is not read is ignored, `sortBy` too. One that is read may not be there
 //! twice: nobody can say which one is meant.
 
-use super::filter::{self, Filter};
+use super::filter::{self, Filter, GroupFilter};
 use super::project::Projection;
 use super::ScimError;
 
-/// Most accounts of one answer. `ServiceProviderConfig` says so.
+/// Most resources of one answer. `ServiceProviderConfig` says so.
 pub(crate) const MAX_PAGE: usize = 200;
 
 /// The one value of the parameter `name` in the query `raw`, decoded.
@@ -34,15 +34,15 @@ pub(crate) fn has_filter(raw: Option<&str>) -> bool {
     form_urlencoded::parse(raw.unwrap_or_default().as_bytes()).any(|(key, _)| key == "filter")
 }
 
-/// `attributes` and `excludedAttributes`.
+/// `attributes` and `excludedAttributes`, for a resource of the schema `urn`.
 ///
 /// # Errors
 ///
 /// Both are there, or one of them twice.
-pub(crate) fn projection(raw: Option<&str>) -> Result<Projection, ScimError> {
+pub(crate) fn projection(urn: &str, raw: Option<&str>) -> Result<Projection, ScimError> {
     let attributes = value(raw, "attributes")?;
     let excluded = value(raw, "excludedAttributes")?;
-    Projection::read(attributes.as_deref(), excluded.as_deref()).map_err(|_both| {
+    Projection::read(urn, attributes.as_deref(), excluded.as_deref()).map_err(|_both| {
         ScimError::bad_request(
             "invalidValue",
             "attributes and excludedAttributes cannot be used together",
@@ -67,6 +67,23 @@ pub(crate) fn user_filter(raw: Option<&str>) -> Result<Option<Filter>, ScimError
     })
 }
 
+/// `filter` of `GET /Groups`; `None` without one.
+///
+/// # Errors
+///
+/// `invalidFilter` for a filter that is not served.
+pub(crate) fn group_filter(raw: Option<&str>) -> Result<Option<GroupFilter>, ScimError> {
+    let Some(text) = value(raw, "filter")? else {
+        return Ok(None);
+    };
+    filter::read_group(&text).map(Some).ok_or_else(|| {
+        ScimError::bad_request(
+            "invalidFilter",
+            "the filters served here are displayName eq \"...\" and externalId eq \"...\"",
+        )
+    })
+}
+
 /// Which part of a list a call asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Paging {
@@ -80,6 +97,15 @@ impl Paging {
     /// How many resources come before the part.
     pub(crate) fn offset(self) -> usize {
         self.start_index - 1
+    }
+
+    /// The part of `found`, a whole list that is in memory.
+    pub(crate) fn part_of<T>(self, found: Vec<T>) -> Vec<T> {
+        found
+            .into_iter()
+            .skip(self.offset())
+            .take(self.count)
+            .collect()
     }
 }
 
@@ -116,6 +142,7 @@ mod tests {
     use axum::http::StatusCode;
 
     use super::*;
+    use crate::scim::names::USER_URN;
 
     #[test]
     fn paging_follows_the_rfc() {
@@ -156,9 +183,12 @@ mod tests {
         assert_eq!(user_filter(Some("sortBy=userName&sortBy=id")), Ok(None));
         user_filter(Some(&format!("{filter}&{filter}"))).unwrap_err();
         user_filter(Some("filter=")).unwrap_err();
-        projection(Some("attributes=id&attributes=id")).unwrap_err();
-        projection(Some("attributes=id&excludedAttributes=id")).unwrap_err();
-        assert_eq!(projection(Some("filter=x&filter=y")), Ok(Projection::All));
+        projection(USER_URN, Some("attributes=id&attributes=id")).unwrap_err();
+        projection(USER_URN, Some("attributes=id&excludedAttributes=id")).unwrap_err();
+        assert_eq!(
+            projection(USER_URN, Some("filter=x&filter=y")),
+            Ok(Projection::All)
+        );
         assert!(has_filter(Some("a=b&filter")));
         assert!(!has_filter(Some("a=filter")));
         assert!(!has_filter(None));
@@ -170,7 +200,12 @@ mod tests {
         for refused in [
             user_filter(Some("filter=hunter2")).map(|_| ()),
             paging(Some("count=hunter2")).map(|_| ()),
-            projection(Some("attributes=hunter2&excludedAttributes=hunter2")).map(|_| ()),
+            group_filter(Some("filter=hunter2")).map(|_| ()),
+            projection(
+                USER_URN,
+                Some("attributes=hunter2&excludedAttributes=hunter2"),
+            )
+            .map(|_| ()),
         ] {
             let e = refused.unwrap_err();
             assert!(!format!("{e:?}").contains("hunter2"), "{e:?}");

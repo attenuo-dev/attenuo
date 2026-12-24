@@ -277,7 +277,8 @@ pub const MAX_BATCH: usize = 256;
 pub use crate::chain_engine::{
     checkpoint_slack, ordinary_tail_limit, slack_eligible, slack_tail_limit,
     ACCOUNT_DEACTIVATE_TOOL, ACCOUNT_DELETE_TOOL, ACCOUNT_REFUSED_CALL, CHECKPOINT_SLACK_MAX,
-    PROMOTE_NO_DRIFT, PROMOTE_TOOL, SIGNING_BUDGET, SLACK_TOOLS,
+    GROUP_CHANGE_TOOL, GROUP_DELETE_TOOL, PROMOTE_NO_DRIFT, PROMOTE_TOOL, SIGNING_BUDGET,
+    SLACK_TOOLS,
 };
 
 /// Default of [`SqliteAudit::with_append_limits`]'s queue: appends that may wait for the

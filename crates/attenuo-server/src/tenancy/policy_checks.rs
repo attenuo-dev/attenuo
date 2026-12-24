@@ -14,30 +14,35 @@
 //!   a tenant builds its own engine from its files ([`crate::tenancy::runtime`]).
 //! - A refusal is not kept, and it removes what was known. A tenant whose policies do not build
 //!   is built, and refused with the reason, at every pass; one refused for another cause is
-//!   built again when that is mended. Only a guard reload that finds other files than those in
-//!   force keeps what is known: it has not looked at the policies ([`crate::tenancy::guard`]).
+//!   built again when that is mended. Only two leave what is known, since neither has looked at
+//!   the policies: a guard reload that finds other files than those in force
+//!   ([`crate::tenancy::guard`]), and a tenants reload or a guard reload that did not get the
+//!   tenant's files in time ([`crate::tenancy::reads::NoAnswer::Late`]).
 //!   Each refusal removes it where it is decided, so also in work that nobody waits for any
-//!   more. A tenant's own policy reload that is cut off forgets it too, and so does a retire
-//!   of the tenant's name.
+//!   more. A tenant's own policy reload forgets it whatever it answers but a success, a late
+//!   read among them, and when it is cut off. A retire of the tenant's name forgets it too.
 //! - The state of a tenant is built from its files only when they are the ones the last tenants
 //!   reload checked ([`crate::tenancy::spec::read_checked`]), as before: a file changed since is
 //!   refused there, whatever is known here.
 //! - Nothing is written to disk: a new process builds every tenant once.
 //! - The key is kept as soon as the tenant is checked. A pass that nobody waits for any more (a
-//!   takeover that ran out of time) goes on to its end. The next one builds only the rest: for
+//!   takeover that ran out of time) goes on to its end, its reads within their limits
+//!   ([`crate::tenancy::reads::to_its_end`]). The next one builds only the rest: for
 //!   a tenant the other pass has in hand it waits, and takes what that build found.
 //! - Such an old pass may write the key of files that have changed since, or of a tenant that
 //!   is gone or that a newer pass refused. That key is still one of inputs that did build, and
 //!   other files have another.
 //!   It may also remove what a newer pass wrote, and then the tenant is built once more.
 //!
-//! **Several tenants at a time.** [`in_order`] spreads the tenants over a few threads of its
-//! own and gives the answers in the order of the names. All passes of the process together
-//! build at most [`at_once`] tenants at a time.
+//! **Several tenants at a time.** At a start [`in_order`] spreads the tenants over a few threads
+//! of its own and gives the answers in the order of the names. A reload reads the files within
+//! limits and checks what they gave on the blocking pool ([`crate::tenancy::reads::each`]). All
+//! passes of the process together build at most [`at_once`] tenants at a time. No build reads a
+//! file, so one that waits for another waits for no disk.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use crate::state::PolicyInputs;
 
@@ -85,10 +90,15 @@ impl Drop for InHand<'_> {
 impl PolicyChecks {
     /// One pass over the tenants (or over one of them), which counts what it built.
     pub(crate) fn pass(&self) -> PolicyPass<'_> {
+        self.pass_of(&Arc::default())
+    }
+
+    /// A part of the pass that counts in `counts`: a reload checks each tenant in a task of its
+    /// own.
+    pub(crate) fn pass_of(&self, counts: &Arc<Counts>) -> PolicyPass<'_> {
         PolicyPass {
             checks: self,
-            built: AtomicUsize::new(0),
-            unchanged: AtomicUsize::new(0),
+            counts: Arc::clone(counts),
         }
     }
 
@@ -115,12 +125,31 @@ impl PolicyChecks {
     }
 }
 
+/// How many tenants' policies one pass built, and how many were known to build.
+#[derive(Debug, Default)]
+pub(crate) struct Counts {
+    built: AtomicUsize,
+    unchanged: AtomicUsize,
+}
+
+impl Counts {
+    /// Log the counts of a pass over all tenants; `what` is what it checks. A tenant that is
+    /// not built logs no line of its own: this one says how many there are.
+    pub(crate) fn log(&self, what: &str) {
+        tracing::info!(
+            check = what,
+            built = self.built.load(Ordering::Relaxed),
+            unchanged = self.unchanged.load(Ordering::Relaxed),
+            "the policies of the tenants are checked"
+        );
+    }
+}
+
 /// One pass: see [`PolicyChecks::pass`].
 #[derive(Debug)]
 pub(crate) struct PolicyPass<'a> {
     checks: &'a PolicyChecks,
-    built: AtomicUsize,
-    unchanged: AtomicUsize,
+    counts: Arc<Counts>,
 }
 
 impl PolicyPass<'_> {
@@ -137,7 +166,7 @@ impl PolicyPass<'_> {
         let mut known = self.checks.known();
         loop {
             if key.is_some() && known.passed.get(&tenant) == key.as_ref() {
-                self.unchanged.fetch_add(1, Ordering::Relaxed);
+                self.counts.unchanged.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             }
             if !known.building.contains(&tenant) && known.building.len() < at_once {
@@ -154,7 +183,7 @@ impl PolicyPass<'_> {
         known.building.insert(tenant.clone());
         drop(known);
         let _in_hand = InHand(self.checks, &tenant);
-        self.built.fetch_add(1, Ordering::Relaxed);
+        self.counts.built.fetch_add(1, Ordering::Relaxed);
         #[cfg(test)]
         self.checks.builds.fetch_add(1, Ordering::Relaxed);
         #[cfg(test)]
@@ -172,23 +201,17 @@ impl PolicyPass<'_> {
     }
 
     /// How many tenants' policies were built, and how many were known to build.
+    #[cfg(test)]
     pub(crate) fn counts(&self) -> (usize, usize) {
         (
-            self.built.load(Ordering::Relaxed),
-            self.unchanged.load(Ordering::Relaxed),
+            self.counts.built.load(Ordering::Relaxed),
+            self.counts.unchanged.load(Ordering::Relaxed),
         )
     }
 
-    /// Log [`counts`](Self::counts) of a pass over all tenants; `what` is what it checks. A
-    /// tenant that is not built logs no line of its own: this one says how many there are.
+    /// [`Counts::log`].
     pub(crate) fn log(&self, what: &str) {
-        let (built, unchanged) = self.counts();
-        tracing::info!(
-            check = what,
-            built,
-            unchanged,
-            "the policies of the tenants are checked"
-        );
+        self.counts.log(what);
     }
 }
 

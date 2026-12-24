@@ -16,6 +16,7 @@ use crate::actor::ActorTrustRegistry;
 use crate::authz::Pipeline;
 use crate::clientauth::{ClientRules, SharedClients};
 use crate::config::{ActorAuth, Config};
+use crate::external_signer::limiter::Limiter;
 use crate::idp::IdpRegistry;
 use crate::issuer_keys::{IssuerKeys, SharedKeys};
 use crate::metrics::Metrics;
@@ -64,6 +65,12 @@ pub struct AppState {
     /// It holds whether each pool's shares were over its tenants' total at the last change
     /// (by `metrics::SHARE_POOLS` index), so a change of that is logged once.
     pub(crate) shares_lock: std::sync::Mutex<[bool; 4]>,
+    /// The limit on how often the key service (`[issuer.vault]` or `[issuer.gcp_kms]`) is asked
+    /// for signatures (`max_signatures_per_second`), for every signer of this server: the default
+    /// tenant's, the platform chain's and each tenant's hold shares of it. Made at the start and kept, so
+    /// no reload fills it again; a keys reload changes its rate, and each change of the keys in
+    /// force says who signs through it ([`AppState::signers_changed`]).
+    pub(crate) signature_limiter: Arc<Limiter>,
     /// The lease registry, unscoped. It shares the audit log's SQLite file unless that is
     /// `:memory:`. Private: platform jobs read it through [`AppState::unscoped_leases`]; a
     /// request handler takes its tenant's scoped handle ([`TenantStores::leases`]).
@@ -320,7 +327,7 @@ impl AppState {
         if config.store.is_postgres() {
             return Self::from_config_on_configured_postgres(config, clock, tenancy);
         }
-        Self::start(config, clock, Storage::Sqlite(None), tenancy, false)
+        Self::start(config, clock, Storage::Sqlite(None), tenancy)
     }
 
     /// `[store] backend = "postgres"`: the store and the leader lease from `[store]`, with
@@ -361,7 +368,6 @@ impl AppState {
                 checks: Some(Box::new(wiring)),
             },
             tenancy,
-            false,
         )
     }
 
@@ -438,7 +444,7 @@ impl AppState {
         clock: Arc<dyn attenuo_core::Clock>,
         storage: Storage,
     ) -> anyhow::Result<Self> {
-        Self::start(config, clock, storage, TenancyStart::Shipped, false)
+        Self::start(config, clock, storage, TenancyStart::Shipped)
     }
 
     /// Tests: [`AppState::from_config`] with `config`'s `[tenancy] enabled = true` accepted,
@@ -461,55 +467,6 @@ impl AppState {
         )
     }
 
-    /// Tests: [`AppState::from_config`] with `clock` and `config`'s `[admin_ui.scim]`
-    /// accepted, as a release that turns it on will accept it: the one difference from a real
-    /// start is that the refusal of the section is skipped. Every check of it runs.
-    ///
-    /// # Errors
-    ///
-    /// As [`AppState::from_config`].
-    #[cfg(test)]
-    pub(crate) fn from_config_accepting_scim_for_tests(
-        config: &Config,
-        clock: Arc<dyn attenuo_core::Clock>,
-    ) -> anyhow::Result<Self> {
-        config.store.check(&config.audit)?;
-        Self::start(
-            config,
-            clock,
-            Storage::Sqlite(None),
-            TenancyStart::Shipped,
-            true,
-        )
-    }
-
-    /// Tests: [`AppState::from_config_on_postgres`] with `[admin_ui.scim]` accepted
-    /// ([`AppState::from_config_accepting_scim_for_tests`]).
-    ///
-    /// # Errors
-    ///
-    /// As [`AppState::from_config_on_postgres`].
-    #[cfg(all(test, feature = "postgres"))]
-    pub(crate) fn from_config_on_postgres_accepting_scim_for_tests(
-        config: &Config,
-        clock: Arc<dyn attenuo_core::Clock>,
-        postgres: &attenuo_audit::PostgresConfig,
-        leader: attenuo_audit::LeaderConfig,
-    ) -> anyhow::Result<Self> {
-        check_postgres_seam(config, postgres)?;
-        Self::start(
-            config,
-            clock,
-            Storage::Postgres {
-                config: Box::new(postgres.clone()),
-                leader,
-                checks: None,
-            },
-            TenancyStart::Shipped,
-            true,
-        )
-    }
-
     /// Tests: [`AppState::from_config`] with every check of a real start on the store `[store]`
     /// names, and none of the store's tenancy rules: what a server without tenancy is held
     /// against.
@@ -524,14 +481,12 @@ impl AppState {
         )
     }
 
-    /// The start. Every path a config reaches passes [`TenancyStart::Shipped`], and `false` for
-    /// `accept_scim`, with which only the tests skip the refusal of `[admin_ui.scim]`.
+    /// The start. Every path a config reaches passes [`TenancyStart::Shipped`].
     fn start(
         config: &Config,
         clock: Arc<dyn attenuo_core::Clock>,
         storage: Storage,
         tenancy: TenancyStart,
-        accept_scim: bool,
     ) -> anyhow::Result<Self> {
         // The tenants' keys go on their chains here, one tenant after another: one pass.
         let pass = attenuo_audit::KeyPass::default();
@@ -595,12 +550,8 @@ impl AppState {
         // An entry that has expired is kept (its token is refused), so an old entry does not
         // stop the server; it is named in a warning.
         admin_credentials.warn_expired(clock.now_utc(), "at startup");
-        // `[admin_ui.scim]` (ADR-0045): checked, so that a mistake is named, and then refused
-        // until a release turns it on.
+        // `[admin_ui.scim]` (ADR-0045).
         config.check_console_scim()?;
-        if !accept_scim {
-            config.refuse_console_scim_at_start()?;
-        }
         // Its certificate too is read here: a file that cannot be used stops the server.
         let scim_tls = config
             .admin_ui
@@ -640,7 +591,13 @@ impl AppState {
         let user_window_retention = config.leases.user_window_retention()?;
         // Before the issuer: an external signer counts its requests on it.
         let metrics = Metrics::new();
-        let issuer = load_issuer(config, &metrics)?;
+        // The one limit on how often a key service is asked for signatures, for every signer
+        // this server makes until it ends.
+        let signature_limiter = Limiter::of(
+            crate::external_signer::ExternalKey::of(&config.issuer)
+                .and_then(|key| key.max_signatures_per_second()),
+        );
+        let issuer = load_issuer(config, &signature_limiter, &metrics)?;
         // Server DPoP nonces are keyed by the issuer's private key (see `crate::dpop`), or, for
         // an external signer, by its signature over a fixed message (ADR-0035).
         let key_secret = crate::external_signer::secret::key_secret(&issuer, None)?;
@@ -708,6 +665,7 @@ impl AppState {
             Some(tenancy) => Some(TenancyAtStart::prepare(
                 config,
                 tenancy,
+                &signature_limiter,
                 &metrics,
                 &keys.snapshot(),
                 clock.now_utc(),
@@ -921,12 +879,14 @@ impl AppState {
             crate::console_oidc::ConsoleOidc::from_config(config, metrics.clone(), console_store)?
                 .map(Arc::new);
         if let Some(scim) = console_oidc.as_ref().and_then(|o| o.scim()) {
+            scim.warn_experimental();
             scim.tokens().warn_expired(clock.now_utc(), "at startup");
         }
         let scim_limits = config.admin_ui.scim.as_ref().map(|section| {
             Arc::new(crate::scim::limits::ScimLimits::new(
                 section,
                 &config.limits,
+                &config.store,
             ))
         });
         if let Some(limits) = &scim_limits {
@@ -992,6 +952,7 @@ impl AppState {
             append_timeout: config.audit.append_limits()?.1,
             append_queue_max: config.audit.append_limits()?.0,
             shares_lock: std::sync::Mutex::new([false; 4]),
+            signature_limiter,
             leases,
             recorded,
             session_retention: config.leases.session_retention(),
@@ -1087,8 +1048,7 @@ impl AppState {
     /// takeover) writes the records that finish the step. The store is read as a build that
     /// reads those records will read it. A config with the store in memory, which is never
     /// enabled, gets a new file beside its tenants directory. `resolver` resolves the names of
-    /// the tenants' egress rule. `[admin_ui.scim]` is accepted, as in
-    /// `from_config_accepting_scim_for_tests`.
+    /// the tenants' egress rule.
     ///
     /// # Errors
     ///
@@ -1139,13 +1099,7 @@ impl AppState {
                 }
             }
         }
-        Self::start(
-            &config,
-            clock,
-            storage,
-            TenancyStart::Accepted(resolver),
-            true,
-        )
+        Self::start(&config, clock, storage, TenancyStart::Accepted(resolver))
     }
 
     /// Turn tenancy on for a state that does not serve yet (plan PR 9): the one place a state
@@ -1453,6 +1407,51 @@ impl AppState {
         }
     }
 
+    /// Say to the limit on signatures who signs through it with the keys in force: the
+    /// default tenant and each other one whose signing key an external signer holds. The
+    /// platform chain is not among them: it signs no token, and its checkpoints take from what
+    /// is kept for the audit log. A tenant with a key file takes no part. Logs when the limit
+    /// is too low for the enabled tenants whose keys are in Vault, those without keys now too,
+    /// and when it no longer is.
+    ///
+    /// Called after each change of the keys in force, by [`crate::tenancy::forget_unserved`]
+    /// and the default tenant's keys reload, which hold [`AppState::shares_lock`] (`_held`), so
+    /// that the keys read last are the ones applied last.
+    pub(crate) fn signers_changed(&self, _held: &std::sync::MutexGuard<'_, [bool; 4]>) {
+        let external = |keys: &IssuerKeys| keys.issuer.signer_backend().is_some();
+        let mut signing = std::collections::BTreeSet::new();
+        if external(&self.tenants.default_tenant().keys.snapshot()) {
+            signing.insert(crate::tenant::DEFAULT_TENANT.to_owned());
+        }
+        let mut wanted = signing.len();
+        for (name, entry) in self.tenants.keyring().iter() {
+            if entry.keys().is_ok_and(|k| external(&k)) {
+                signing.insert(name.clone());
+            }
+            // A tenant whose key is in Vault and could not be read, for want of a slot perhaps,
+            // is one the limit has to do for.
+            let in_vault = self.tenancy.as_ref().is_some_and(|t| {
+                attenuo_core::TenantId::parse(name)
+                    .is_ok_and(|id| t.key_source().vault_pin(&id).is_some())
+            });
+            wanted += usize::from(in_vault);
+        }
+        self.signature_limiter.set_signing(signing, wanted);
+        match self.signature_limiter.crowded_anew() {
+            Some(Some(crowded)) => tracing::warn!(
+                limit = crowded.rate,
+                for_tokens = crowded.for_tokens,
+                tenants = crowded.tenants,
+                "{crowded}"
+            ),
+            Some(None) => tracing::info!(
+                "[issuer.vault] max_signatures_per_second leaves every tenant that signs through \
+                 it a signature a second again"
+            ),
+            None => {}
+        }
+    }
+
     /// Put in force the shares of the tenants `others` serves (loaded and enabled), other than
     /// the default, from their caps (ADR-0039 section 8; plan PR 11): the in-flight share and
     /// the size of the rate tables ([`crate::limits::Limits::serve_shares`]), the share of
@@ -1592,7 +1591,7 @@ impl AppState {
     }
 
     /// `[admin_ui.scim]`: the provider's tokens and the settings for accounts. `None` without
-    /// the section, so always in this release: the start refuses it.
+    /// the section.
     pub fn console_scim(&self) -> Option<&crate::console_scim::ConsoleScim> {
         self.console_oidc.as_ref()?.scim()
     }
@@ -1750,14 +1749,18 @@ pub(crate) fn max_ttl(config: &Config) -> anyhow::Result<Duration> {
 /// Read the issuer key, or generate it (and write it if a path is configured), or connect to
 /// the external signer that holds it (`[issuer.vault]`, ADR-0035, or `[issuer.gcp_kms]`,
 /// ADR-0041) and check that it signs.
-fn load_issuer(config: &Config, metrics: &Arc<Metrics>) -> anyhow::Result<Issuer> {
+fn load_issuer(
+    config: &Config,
+    limiter: &Arc<Limiter>,
+    metrics: &Arc<Metrics>,
+) -> anyhow::Result<Issuer> {
     let ic = issuer_config(config)?;
     check_key_source(&config.issuer)?;
     let tenancy = config.tenancy.as_ref().is_some_and(|t| t.enabled);
     crate::external_signer::gcp_kms::check_tenancy(&config.issuer, tenancy)?;
     let external = crate::external_signer::ExternalKey::of(&config.issuer);
     let mut issuer = match (external, &config.issuer.private_key_pem_path) {
-        (Some(key), _) => key.issuer(ic, metrics)?,
+        (Some(key), _) => key.issuer(ic, crate::tenant::DEFAULT_TENANT, limiter, metrics)?,
         (None, Some(path)) if path.exists() => {
             let pem = std::fs::read_to_string(path)
                 .with_context(|| format!("reading issuer key {}", path.display()))?;
@@ -1810,7 +1813,8 @@ pub(crate) fn check_key_source(issuer: &crate::config::IssuerSection) -> anyhow:
 }
 
 /// The issuer whose key `[issuer.vault]` holds: connect, trust the key's other versions, and
-/// run the self-test, so a signer that cannot sign stops the server before it serves.
+/// run the self-test, so a signer that cannot sign stops the server before it serves. The
+/// signer signs for `tenant`, with a share of `limiter`.
 ///
 /// # Errors
 ///
@@ -1818,10 +1822,14 @@ pub(crate) fn check_key_source(issuer: &crate::config::IssuerSection) -> anyhow:
 pub(crate) fn external_issuer(
     ic: IssuerConfig,
     vault: &crate::config::VaultSignerSection,
+    tenant: &str,
+    limiter: &Arc<Limiter>,
     metrics: &Arc<Metrics>,
 ) -> anyhow::Result<Issuer> {
     let signer = crate::external_signer::vault::connect(
         vault,
+        tenant,
+        limiter,
         &|var| std::env::var_os(var),
         Some(Arc::clone(metrics)),
     )?;
@@ -1863,6 +1871,7 @@ pub(crate) fn issuer_of_signer<B: crate::external_signer::Backend>(
             named(signer.label(), signing)
         )
     })?;
+    signer.connected();
     tracing::info!(
         key = %signer.label(),
         version = signing,
@@ -1961,7 +1970,7 @@ impl TenancyAtStart {
     /// cannot be read, is too large, does not parse, holds no policy without
     /// `guard_allow_empty`, or sits under the tenants directory refuses the start), the
     /// tenants directory (each tenant checked with that guard; a tenant whose operator holds a
-    /// platform credential's token is refused), the default tenant's engine built again with
+    /// platform credential's token, or the identity provider's, is refused), the default tenant's engine built again with
     /// the tenancy bounds ([`PolicyBounds`]: `max_policy_bytes`, the guard, the reservation of
     /// the guard's ids and the id rule), and last, once nothing in the config is wrong, the
     /// key of each enabled tenant (made when missing). Blocking.
@@ -1974,10 +1983,14 @@ impl TenancyAtStart {
     pub(crate) fn prepare(
         config: &Config,
         tenancy: crate::tenancy::Tenancy,
+        limiter: &Arc<Limiter>,
         metrics: &Arc<Metrics>,
         default_keys: &IssuerKeys,
         now: OffsetDateTime,
     ) -> anyhow::Result<Self> {
+        // The tenants' keys are signed with over the default tenant's connection, so under its
+        // limit.
+        let tenancy = tenancy.with_signature_limiter(limiter);
         // Every `[[admin.operators]]` entry must have a scope with tenancy on (ADR-0039
         // section 4): an entry with neither `scope` nor `tenant` refuses the start, so nobody
         // keeps platform rights by accident. `[admin] token` becomes the platform's admin and
@@ -1985,12 +1998,14 @@ impl TenancyAtStart {
         let admin = crate::operators::AdminCredentials::with_tenancy(&config.admin)
             .context("[[admin.operators]] with tenancy on")?;
         let guard = crate::tenancy::guard::load_at_start(&tenancy, now)?;
-        let mut scan = tenancy
+        let scan = tenancy
             .scan(now, guard.guard.clone())
             .map_err(|e| anyhow::anyhow!(e))?;
         // A tenant's operator never has the token of a platform credential: such a tenant is
-        // refused, and is not served (ADR-0039 section 4).
-        crate::tenancy::refuse_platform_tokens(&mut scan, &admin);
+        // refused, and is not served (ADR-0039 section 4). Nor that of the identity provider
+        // (ADR-0045).
+        let scim = crate::console_scim::ConsoleScim::from_config(config)?;
+        let scan = crate::tenancy::compare_tokens(scan, &admin, scim.as_ref());
         let (tenants, changes) =
             crate::tenancy::merge(&crate::tenancy::Tenants::default(), scan, now);
         for r in &changes.refused {

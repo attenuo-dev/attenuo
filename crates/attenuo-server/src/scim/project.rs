@@ -1,4 +1,4 @@
-//! `attributes` and `excludedAttributes`: which parts of a user an answer holds (RFC 7644
+//! `attributes` and `excludedAttributes`: which parts of a resource an answer holds (RFC 7644
 //! sections 3.4.2.5 and 3.9). Pure: no store, no HTTP.
 //!
 //! `schemas` and `id` are in every answer, whatever the call asks for. A name that attenuo does
@@ -34,16 +34,36 @@ pub(crate) struct Name {
 pub(crate) struct Both;
 
 impl Projection {
-    /// The two query parameters as given. One that is empty, or holds no name, counts as not
-    /// given.
-    pub(crate) fn read(attributes: Option<&str>, excluded: Option<&str>) -> Result<Self, Both> {
-        let only = attributes.map(names).filter(|n| !n.is_empty());
-        let without = excluded.map(names).filter(|n| !n.is_empty());
+    /// The two query parameters as given, for a resource of the schema `urn`. One that is empty,
+    /// or holds no name, counts as not given.
+    pub(crate) fn read(
+        urn: &str,
+        attributes: Option<&str>,
+        excluded: Option<&str>,
+    ) -> Result<Self, Both> {
+        let names = |list| Some(names(urn, list)).filter(|names| !names.is_empty());
+        let only = attributes.and_then(names);
+        let without = excluded.and_then(names);
         match (only, without) {
             (Some(_), Some(_)) => Err(Both),
             (Some(only), None) => Ok(Self::Only(only)),
             (None, Some(without)) => Ok(Self::Without(without)),
             (None, None) => Ok(Self::All),
+        }
+    }
+
+    /// Whether an answer holds the part `sub` of `attribute` (both in lower case). When it holds
+    /// none of the parts, nobody has to look the attribute up.
+    pub(crate) fn shows_part(&self, attribute: &str, sub: &str) -> bool {
+        let is_named = |names: &[Name]| {
+            names.iter().any(|n| {
+                n.attribute == attribute && n.sub.as_deref().is_none_or(|named| named == sub)
+            })
+        };
+        match self {
+            Self::All => true,
+            Self::Only(names) => is_named(names),
+            Self::Without(names) => !is_named(names),
         }
     }
 
@@ -86,12 +106,12 @@ impl Projection {
 }
 
 /// The names of a list with commas between them.
-fn names(list: &str) -> Vec<Name> {
+fn names(urn: &str, list: &str) -> Vec<Name> {
     list.split(',')
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .map(|name| {
-            let name = without_urn(name).to_ascii_lowercase();
+            let name = without_urn(urn, name).to_ascii_lowercase();
             // The dots of a URN of another schema (`…:2.0:…`) do not matter: no attribute of an
             // answer has such a name.
             match name.split_once('.') {
@@ -113,6 +133,46 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::scim::names::{GROUP_URN, USER_URN};
+
+    /// Which parts of its members an answer shows of a group.
+    #[test]
+    fn the_parts_of_the_members_of_a_group() {
+        let shown = |attributes, excluded| {
+            let p = Projection::read(GROUP_URN, attributes, excluded).unwrap();
+            ["value", "$ref", "type"]
+                .into_iter()
+                .filter(|part| p.shows_part("members", part))
+                .collect::<Vec<_>>()
+        };
+        let all = vec!["value", "$ref", "type"];
+        let none: Vec<&str> = vec![];
+        assert_eq!(shown(None, None), all);
+        for name in [
+            "members",
+            "MEMBERS",
+            "urn:ietf:params:scim:schemas:core:2.0:Group:members",
+            "id,members",
+            "members,members.value",
+        ] {
+            assert_eq!(shown(Some(name), None), all, "{name}");
+            assert_eq!(shown(None, Some(name)), none, "{name}");
+        }
+        for name in [
+            "displayName",
+            "id",
+            "member",
+            "x.members",
+            "members.display",
+        ] {
+            assert_eq!(shown(Some(name), None), none, "{name}");
+            assert_eq!(shown(None, Some(name)), all, "{name}");
+        }
+        for name in ["members.$ref", "Members.$REF"] {
+            assert_eq!(shown(Some(name), None), ["$ref"], "{name}");
+            assert_eq!(shown(None, Some(name)), ["value", "type"], "{name}");
+        }
+    }
 
     fn user() -> Map<String, Value> {
         let Value::Object(user) = json!({
@@ -134,7 +194,7 @@ mod tests {
 
     fn keys(attributes: Option<&str>, excluded: Option<&str>) -> Vec<String> {
         let mut out = Vec::new();
-        for (key, value) in Projection::read(attributes, excluded)
+        for (key, value) in Projection::read(USER_URN, attributes, excluded)
             .unwrap()
             .apply(user())
         {
@@ -235,14 +295,17 @@ mod tests {
             (Some(" , "), Some("")),
         ] {
             assert_eq!(
-                Projection::read(attributes, excluded),
+                Projection::read(USER_URN, attributes, excluded),
                 Ok(Projection::All),
                 "{attributes:?} {excluded:?}"
             );
         }
-        assert_eq!(Projection::read(Some("id"), Some("meta")), Err(Both));
+        assert_eq!(
+            Projection::read(USER_URN, Some("id"), Some("meta")),
+            Err(Both)
+        );
         assert!(matches!(
-            Projection::read(Some("id"), Some("")),
+            Projection::read(USER_URN, Some("id"), Some("")),
             Ok(Projection::Only(_))
         ));
     }
