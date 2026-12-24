@@ -612,13 +612,7 @@ pub(super) fn on_one_session<T, E: From<EnableCommandError> + From<AuditError>>(
     // A pooler in transaction mode may run the transaction on another server session, which
     // the lock does not cover: the transaction asks whether its own session holds it.
     let migrate = lock_id(&config.schema, "migrate", &[]);
-    let locked: bool = get(
-        &tx.query_one("SELECT pg_try_advisory_lock($1)", &[&migrate])?,
-        0,
-    )?;
-    if !locked {
-        return Err(locked_out().into());
-    }
+    lock_offline(&mut tx, migrate)?;
     let result = (|| -> Result<T, E> {
         check_login(&mut tx)?;
         if let Some(sql) = how.between {
@@ -626,27 +620,7 @@ pub(super) fn on_one_session<T, E: From<EnableCommandError> + From<AuditError>>(
         }
         // The search path is set again for this transaction, so on another server session the
         // lock names the same table and the check of the session below is what refuses.
-        // As every transaction of the store: the commit waits for the standby, and the warning
-        // that it did not comes through, whatever the login's own defaults are.
-        //
-        // The server's limits for a call of a running store are too short for a page of the walk
-        // and for the commit: a statement has the budget the client gives it, and the
-        // transaction as long as the walk takes.
-        let millis = budget.as_millis().min(i32::MAX as u128);
-        let whole = if tx.conn.server_version >= 170_000 {
-            " SET LOCAL transaction_timeout = 0;"
-        } else {
-            ""
-        };
-        let begin = format!(
-            "{mode} SET LOCAL search_path TO {}; SET LOCAL client_min_messages = warning; \
-             SET LOCAL synchronous_commit = on; SET LOCAL statement_timeout = {millis}; \
-             SET LOCAL idle_in_transaction_session_timeout = {millis};{whole}{}",
-            config.schema,
-            Scope::Platform.settings_sql()?
-        );
-        tx.batch(&begin)?;
-        tx.open = true;
+        begin_offline(&mut tx, mode, budget)?;
         // A failure of any of these leaves the transaction to be rolled back below.
         let out = (|| -> Result<T, E> {
             if !how.lock.is_empty() {
@@ -663,11 +637,30 @@ pub(super) fn on_one_session<T, E: From<EnableCommandError> + From<AuditError>>(
         }
         out
     })();
-    // The session's lock; a connection that cannot answer, or answers that it did not hold
-    // the lock, is closed. On a direct connection, or through a pooler in session mode, that
-    // frees it. Through a pooler in transaction mode the lock stays with the server session
-    // that took it, which closing the client connection does not end; the check above
-    // refuses before anything is written there, and the lock is then the pooler's to free.
+    unlock_offline(&mut tx, migrate);
+    result
+}
+
+/// Take the migration's lock for the session of `tx`, without waiting.
+pub(super) fn lock_offline(tx: &mut Tx<'_>, migrate: i64) -> Result<(), EnableCommandError> {
+    let locked: bool = get(
+        &tx.query_one("SELECT pg_try_advisory_lock($1)", &[&migrate])?,
+        0,
+    )?;
+    if locked {
+        Ok(())
+    } else {
+        Err(locked_out())
+    }
+}
+
+/// Give back the session's lock; a connection that cannot answer, or answers that it did not
+/// hold the lock, is closed. On a direct connection, or through a pooler in session mode, that
+/// frees it. Through a pooler in transaction mode the lock stays with the server session
+/// that took it, which closing the client connection does not end; the check in each
+/// transaction refuses before anything is written there, and the lock is then the pooler's to
+/// free.
+pub(super) fn unlock_offline(tx: &mut Tx<'_>, migrate: i64) {
     let unlocked = !tx.open
         && tx
             .query_one("SELECT pg_advisory_unlock($1)", &[&migrate])
@@ -676,7 +669,58 @@ pub(super) fn on_one_session<T, E: From<EnableCommandError> + From<AuditError>>(
     if !unlocked {
         tx.conn.poison();
     }
-    result
+}
+
+/// Begin a transaction of an offline command with `mode`, in the platform scope, on the search
+/// path of its schema. The caller asks first
+/// whether the session holds the migration's lock ([`HOLDS_LOCK`]).
+///
+/// As every transaction of the store: the commit waits for the standby, and the warning that it
+/// did not comes through, whatever the login's own defaults are.
+///
+/// The server's limits for a call of a running store are too short for a page of the walk and
+/// for the commit: a statement has the budget the client gives it, and the transaction as long
+/// as the walk takes.
+pub(super) fn begin_offline(
+    tx: &mut Tx<'_>,
+    mode: &str,
+    budget: std::time::Duration,
+) -> Result<(), AuditError> {
+    let millis = budget.as_millis().min(i32::MAX as u128);
+    let whole = if tx.conn.server_version >= 170_000 {
+        " SET LOCAL transaction_timeout = 0;"
+    } else {
+        ""
+    };
+    let begin = format!(
+        "{mode} SET LOCAL search_path TO {}; SET LOCAL client_min_messages = warning; \
+         SET LOCAL synchronous_commit = on; SET LOCAL statement_timeout = {millis}; \
+         SET LOCAL idle_in_transaction_session_timeout = {millis};{whole}{}",
+        tx.schema,
+        Scope::Platform.settings_sql()?
+    );
+    tx.batch(&begin)?;
+    tx.open = true;
+    Ok(())
+}
+
+/// Commit a transaction of an offline command. A `COMMIT` that fails, or comes with a warning,
+/// is not confirmed.
+pub(super) fn commit_offline(tx: &mut Tx<'_>) -> Result<(), EnableCommandError> {
+    let before = tx.conn.warnings();
+    let committed = tx.batch("COMMIT");
+    tx.open = false;
+    if let Err(e) = committed {
+        tx.conn.poison();
+        return Err(EnableCommandError::NotConfirmed(e.to_string()));
+    }
+    if tx.conn.warnings() > before {
+        tx.conn.poison();
+        return Err(EnableCommandError::NotConfirmed(
+            "the commit came with a warning that it may not be on the standby".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// The command's transaction ended: committed for `Ok(None)`, rolled back otherwise.
@@ -687,19 +731,7 @@ fn finish(
 ) -> Result<EnableReport, EnableCommandError> {
     match out {
         Ok(None) => {
-            let before = tx.conn.warnings();
-            let committed = tx.batch("COMMIT");
-            tx.open = false;
-            if let Err(e) = committed {
-                tx.conn.poison();
-                return Err(EnableCommandError::NotConfirmed(e.to_string()));
-            }
-            if tx.conn.warnings() > before {
-                tx.conn.poison();
-                return Err(EnableCommandError::NotConfirmed(
-                    "the commit came with a warning that it may not be on the standby".into(),
-                ));
-            }
+            commit_offline(tx)?;
             Ok(EnableReport::Marked(marker.clone()))
         }
         Ok(Some(report)) => {
@@ -726,7 +758,7 @@ pub(super) fn session_moved() -> EnableCommandError {
 }
 
 /// The refusal while a node leads.
-fn in_use() -> EnableCommandError {
+pub(super) fn in_use() -> EnableCommandError {
     EnableCommandError::refused(
         REFUSED_IN_USE,
         "a node holds the leader lease, or held it moments ago: stop every node first",
@@ -767,7 +799,7 @@ pub fn migrate_lock_id_for_tests(schema: &str) -> i64 {
 }
 
 /// Roll the command's transaction back.
-fn end(tx: &mut Tx<'_>) {
+pub(super) fn end(tx: &mut Tx<'_>) {
     if tx.batch("ROLLBACK").is_err() {
         tx.conn.poison();
     }
@@ -776,7 +808,7 @@ fn end(tx: &mut Tx<'_>) {
 
 /// Whether the server session of the statement holds the advisory lock `$1`: `pg_locks` has the
 /// high and the low half of its number apart.
-const HOLDS_LOCK: &str = "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_locks l \
+pub(super) const HOLDS_LOCK: &str = "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_locks l \
      WHERE l.locktype = 'advisory' AND l.granted AND l.pid = pg_backend_pid() \
      AND l.database = (SELECT d.oid FROM pg_catalog.pg_database d \
      WHERE d.datname = current_database()) AND l.objsubid = 1 \
@@ -808,7 +840,7 @@ fn path_is(path: &str, schema: &str) -> bool {
 /// would fail in the database's words for either. An answer from a server session
 /// without the search path this connection set when it was made (a pooler in transaction mode)
 /// would be about the tables of another schema: it is `session_moved`.
-fn check_login(tx: &mut Tx<'_>) -> Result<(), EnableCommandError> {
+pub(super) fn check_login(tx: &mut Tx<'_>) -> Result<(), EnableCommandError> {
     let schema = tx.schema;
     let row = tx.query_one(LOGIN_CHECK, &[&schema])?;
     let (owner, login): (Option<bool>, String) = (get(&row, 0)?, get(&row, 1)?);
@@ -834,7 +866,7 @@ fn check_login(tx: &mut Tx<'_>) -> Result<(), EnableCommandError> {
 }
 
 /// The refusal of a schema that is not at this build's version.
-fn not_current(found: Option<u32>) -> EnableCommandError {
+pub(super) fn not_current(found: Option<u32>) -> EnableCommandError {
     EnableCommandError::refused(
         REFUSED_SCHEMA_NOT_CURRENT,
         format!(
@@ -939,7 +971,7 @@ fn checks_report(
 /// since the runtime role may insert such a row. The rows below it are then still there and
 /// are walked, or a prune has begun to delete them: that is `prune_unfinished`, not a broken
 /// chain. No keys: the signed verify is the server's.
-fn default_chain_verifies(
+pub(super) fn default_chain_verifies(
     tx: &mut Tx<'_>,
     budget: std::time::Duration,
 ) -> Result<(), EnableCommandError> {

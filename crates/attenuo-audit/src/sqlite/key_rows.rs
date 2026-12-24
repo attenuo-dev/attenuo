@@ -53,6 +53,20 @@ fn read_row(r: &Row<'_>) -> Result<KeyRow, AuditError> {
     Ok(row)
 }
 
+/// The key rows of `tenant`, in the order of [`sort_rows`].
+pub(super) fn rows_of(
+    conn: &rusqlite::Connection,
+    tenant: &TenantId,
+) -> Result<Vec<KeyRow>, AuditError> {
+    let sql = format!("SELECT {COLUMNS} FROM encryption_keys WHERE tenant = ?1");
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt
+        .query_map(params![tenant.as_str()], |r| Ok(read_row(r)))?
+        .collect::<Result<Result<Vec<_>, _>, _>>()??;
+    sort_rows(&mut rows);
+    Ok(rows)
+}
+
 impl SqliteLeaseStore {
     /// Run `f` in one `IMMEDIATE` transaction under the write gate, committed with
     /// `synchronous=FULL`.
@@ -118,14 +132,7 @@ impl KeyRowsIn for SqliteLeaseStore {
     }
 
     fn key_rows(&self, tenant: &TenantId) -> Result<Vec<KeyRow>, AuditError> {
-        let conn = self.conn.lock()?;
-        let sql = format!("SELECT {COLUMNS} FROM encryption_keys WHERE tenant = ?1");
-        let mut stmt = conn.prepare(&sql)?;
-        let mut rows = stmt
-            .query_map(params![tenant.as_str()], |r| Ok(read_row(r)))?
-            .collect::<Result<Result<Vec<_>, _>, _>>()??;
-        sort_rows(&mut rows);
-        Ok(rows)
+        rows_of(&*self.conn.lock()?, tenant)
     }
 
     fn activate_spare(

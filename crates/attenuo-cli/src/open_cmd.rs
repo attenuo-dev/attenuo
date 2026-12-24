@@ -94,7 +94,9 @@ struct NoKek;
 
 impl KeyUnwrap for NoKek {
     fn unwrap_key(&self, _: &TenantId, _: &KeyRow) -> Result<KeyMaterial, KeyRefusal> {
-        Err(KeyRefusal::Unavailable)
+        Err(KeyRefusal::Unavailable {
+            cause: "unavailable",
+        })
     }
 }
 
