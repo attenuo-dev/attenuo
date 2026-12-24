@@ -784,9 +784,10 @@ pub(crate) const NOT_SERVED_ROUTES: &[(&str, &str)] = &[
 ];
 
 /// Path prefixes the forwarding listener never serves: the admin API (operators use the main
-/// or the `[admin] listen` listener).
+/// or the `[admin] listen` listener), and what the console's identity provider calls, which has a
+/// router and a listener of its own.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const NOT_SERVED_PREFIXES: &[&str] = &["/admin/", "/t/{tenant}/admin/"];
+pub(crate) const NOT_SERVED_PREFIXES: &[&str] = &["/admin/", "/t/{tenant}/admin/", "/scim/v2/"];
 
 /// Outermost layer of the main router when `[server.forwarded_client_cert]` is set: on the
 /// forwarding listener ([`ServedForwarded`]) a request whose matched route is not in

@@ -42,6 +42,14 @@ fn main() {
     );
     write("sts_credentials_xml", "two_parents.xml", split.as_bytes());
 
+    let user = r#"{"schemas":["urn:ietf:params:scim:schemas:core:2.0:User"],"externalId":"701984","userName":"bjensen","active":false}"#;
+    write("scim_body", "user.json", user.as_bytes());
+    let patch = r#"{"schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],"Operations":[{"op":"replace","path":"active","value":false},{"op":"Replace","value":{"active":"True"}}]}"#;
+    write("scim_body", "patch.json", patch.as_bytes());
+    let unread = r#"{"schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],"Operations":[{"op":"replace","path":"User.active","value":[{"value":"False"}]}]}"#;
+    write("scim_body", "patch_unread.json", unread.as_bytes());
+    write("scim_body", "filter", br#"userName eq "bjensen""#);
+
     let a = attenuo_fuzz::audit_fixture();
     write(
         "audit_export_bytes",

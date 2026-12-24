@@ -21,6 +21,11 @@
 //! client pages therefore never shift the items it has not read yet, so each item that
 //! existed when paging started is returned exactly once.
 //!
+//! `GET /admin/console/accounts` is the exception: its position counts accounts. None is ever
+//! removed from that list, but two things can shift the ones after it: an account that is created
+//! again after a delete, and so moves to the end, and a new account that goes in front of others
+//! created in the same second, or by a node whose clock was ahead.
+//!
 //! **Validation.** A cursor that is not base64url, has another length or version, names
 //! another list or another direction, or carries position 0 is a 400 `invalid_cursor`. The
 //! `detail` says which check failed and never quotes the cursor.
@@ -90,6 +95,9 @@ pub enum List {
     ActionSearch = 4,
     /// `GET /admin/audit/anchors`.
     Anchors = 5,
+    /// `GET /admin/console/accounts`: the position is one more than the number of accounts before
+    /// the page, an offset (see `scim::admin`).
+    ConsoleAccounts = 6,
 }
 
 impl List {
@@ -98,7 +106,11 @@ impl List {
     fn cursor_bytes(self) -> usize {
         match self {
             Self::ActionSearch => BOUND_CURSOR_BYTES,
-            Self::Audit | Self::Checkpoints | Self::Approvals | Self::Anchors => CURSOR_BYTES,
+            Self::Audit
+            | Self::Checkpoints
+            | Self::Approvals
+            | Self::Anchors
+            | Self::ConsoleAccounts => CURSOR_BYTES,
         }
     }
 }
@@ -369,6 +381,7 @@ mod tests {
             List::Checkpoints,
             List::Approvals,
             List::Anchors,
+            List::ConsoleAccounts,
         ] {
             for dir in [Direction::Ascending, Direction::Descending] {
                 for pos in [1, 2, 4096, u64::MAX] {
@@ -524,6 +537,7 @@ mod tests {
             List::Checkpoints,
             List::Approvals,
             List::Anchors,
+            List::ConsoleAccounts,
         ] {
             for dir in [Direction::Ascending, Direction::Descending] {
                 let e = decode(Some(&search), list, dir).unwrap_err();

@@ -41,6 +41,7 @@ pub(crate) fn apply(state: &AppState, operator: &str) -> Result<(), String> {
         Some(oidc) => (oidc.join_settings(), *oidc.sessions().limits()),
         None => (None, crate::console_oidc::limits_without_sign_in()),
     };
+    count_accounts(state);
     let now = state.now();
     let changed = state
         .unscoped_leases()
@@ -100,6 +101,42 @@ pub(crate) fn apply(state: &AppState, operator: &str) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// The accounts of the identity provider, as a server that starts to lead finds them: for the
+/// metrics of the listener, or, without `[admin_ui.scim]`, for a warning.
+///
+/// Without the section accounts are not looked up at a sign-in, so the people whom the provider
+/// had blocked may sign in again. The config says so and nothing is wrong with it, but the
+/// change of one file did it, for people who may have left. Nothing here stops the start: the
+/// store's answer to the settings does.
+fn count_accounts(state: &AppState) {
+    if let Some(accounts) = crate::scim::accounts::Accounts::of(state) {
+        accounts.count();
+        return;
+    }
+    let Some(oidc) = state.console_oidc() else {
+        return;
+    };
+    match state
+        .unscoped_leases()
+        .console_count_accounts(oidc.issuer())
+    {
+        Ok(counts) if counts.blocked() > 0 => tracing::warn!(
+            inactive = counts.inactive,
+            held = counts.held,
+            deleted = counts.deleted,
+            "[admin_ui.scim] is not set, and the store has accounts that the identity provider \
+             blocked: they are not looked up at a sign-in now, so these people may sign in to the \
+             console if the provider lets them. Set the section again to block them"
+        ),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(
+            error = %e,
+            "[admin_ui.scim] is not set, and the store did not say whether accounts are left that \
+             the identity provider blocked; they are not looked up at a sign-in now"
+        ),
+    }
 }
 
 // Postgres only: the file says so (`#![cfg(feature = "postgres")]`).

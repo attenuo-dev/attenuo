@@ -355,7 +355,7 @@ A refusal exits 1 with the server's code, and the keys in force stay as they wer
 
 ### `admin tls reload`
 
-Ask the server to put a renewed TLS certificate in force without a restart (`POST /admin/tls/reload`, role `admin`). The server reads the `[server.tls]` and `[admin_ui.tls]` certificate and key files again, from the paths it was started with, and uses them for new connections. With `[admin_ui.tls]` the console's three lines follow, each starting with `console`. Open connections keep the old certificate. Prints the SHA-256 of the certificate before and after, its validity dates and the length of its chain; `--json` prints the server's answer. No key and no file content is printed. The steps are in [Deploying](../guides/deploying.md#renewing-the-certificate).
+Ask the server to put a renewed TLS certificate in force without a restart (`POST /admin/tls/reload`, role `admin`). The server reads the `[server.tls]`, `[admin_ui.tls]` and `[admin_ui.scim.tls]` certificate and key files again, from the paths it was started with, and uses them for new connections. With `[admin_ui.tls]` the console's three lines follow, each starting with `console`. With `[admin_ui.scim.tls]`, which this release does not accept yet, three more start with `scim`. Open connections keep the old certificate. Prints the SHA-256 of the certificate before and after, its validity dates and the length of its chain; `--json` prints the server's answer. No key and no file content is printed. The steps are in [Deploying](../guides/deploying.md#renewing-the-certificate).
 
 ```console
 $ attenuo admin tls reload
@@ -524,6 +524,7 @@ Show the most recent audit entries, oldest of them first. Filters keep only matc
 | `--upstream` | all | The MCP upstream the call went to (the record's `server`). `--server` after `audit tail` is a deprecated spelling; the attenuo server URL is the global `--server` before the subcommand. |
 | `--tool` | all | The tool. attenuo's own records use `token.root`, `token.exchange`, `lease.renew` and `admin.*`. |
 | `--chain-id` | all | The delegation chain (the lease id of its first hop). |
+| `--arguments-digest` | all | The digest of the call's arguments (the record's `arguments_digest`). |
 | `--since`, `--until` | | RFC 3339 times: records with `at` in `[since, until)`. |
 
 A call whose leases were revoked (or expired) after its allow was recorded and before it was forwarded is stopped ([audit log](../concepts/audit-log.md#calls-stopped-after-their-allow)): its allow stays in the log, and a later `deny` with the lease reason names it. That line reads `DENY ... reason=lease_revoked  stops allow <allow id>  id=<its own id>`. To list them, `attenuo audit tail --kind decision --decision deny --reason lease_revoked` and look for `stops allow`.
