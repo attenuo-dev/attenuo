@@ -116,7 +116,9 @@ pub(crate) fn install(state: &Arc<AppState>) {
                 crate::cluster_status::reload_failed(&state, pair, &e).await;
                 return Err(e);
             }
-            crate::cluster_status::promote(&state, pair, rollback_check, platform).await
+            crate::cluster_status::promote(&state, pair, rollback_check, platform).await?;
+            take_token_keys(&state).await;
+            Ok(())
         })
     }));
     let weak = Arc::downgrade(state);
@@ -239,6 +241,31 @@ async fn take_dpop_fence(state: &Arc<AppState>) -> Result<(), String> {
             Ok(())
         })
         .await
+}
+
+/// The longest a takeover waits for the delegated token keys ([`take_token_keys`]).
+const TOKEN_KEYS_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The delegated token keys of the new term (ADR-0041 section 2, `crate::delegated_keys`): the
+/// rows in force, the old leader's among them, so that the tokens it issued verify here from the
+/// first request on, and then, where such keys sign the tokens, a key of this node. The keys
+/// reload put the issuer keys of the file in force before this, and the promotion is recorded:
+/// the record of the new key comes after it, at the new epoch.
+///
+/// It fails no takeover. A key service that is away stops the issuing of tokens, not the checks
+/// of those that were issued, and a node that serves without a key is of more use than none. So
+/// it waits for a short time only, and less when little of the takeover's own time is left; the
+/// thread of the keys goes on with what was not done, and says so.
+async fn take_token_keys(state: &Arc<AppState>) {
+    let wait = (state.leadership.takeover_time_left() / 2).min(TOKEN_KEYS_WAIT);
+    let keys = state.blocking(|s| s.delegated_keys().take_over());
+    if tokio::time::timeout(wait, keys).await.is_err() {
+        tracing::warn!(
+            waited_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+            "takeover: the delegated token keys are not there yet; this node serves without them \
+             until they are"
+        );
+    }
 }
 
 /// Count each tenant's share of replay markers again from the database

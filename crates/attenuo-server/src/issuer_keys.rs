@@ -172,8 +172,18 @@ impl IssuerKeys {
         jwks_from_keys(&self.issuer.token_public_keys(now))
     }
 
+    /// Whether a delegated key signs or verifies a token here, whatever the time.
+    pub(crate) fn has_delegated_keys(&self) -> bool {
+        let signs = self.issuer.signs_with_delegated_keys() && self.issuer.token_key_id().is_some();
+        signs
+            || self
+                .delegated
+                .as_ref()
+                .is_some_and(|d| !d.certificates.is_empty())
+    }
+
     /// The certificates of the delegated keys that are in the JWK Set at `now`: none unless
-    /// tokens are signed with such keys.
+    /// tokens are signed with such keys, or were until a short time ago.
     pub fn certificates(&self, now: OffsetDateTime) -> Vec<&KeyCertificate> {
         let now = now.unix_timestamp();
         self.delegated
@@ -186,11 +196,15 @@ impl IssuerKeys {
     /// How long what [`jwks`](Self::jwks) gives at `now` may be kept: half of the time a key is
     /// published before it signs, so that whoever keeps it that long has the next key before it
     /// meets a token of it, also behind one more cache; and never past the time the first of the
-    /// keys listed is trusted no more. `None` when no delegated key is involved: the set then
-    /// changes only by a reload, and says nothing about how long to keep it, as before.
+    /// keys listed is trusted no more. `None` when no delegated key is involved, also once the
+    /// last one of a time before is past its time: the set then changes only by a reload, and
+    /// says nothing about how long to keep it, as before.
     pub fn jwks_max_age(&self, now: OffsetDateTime) -> Option<time::Duration> {
         let half = self.delegated.as_ref()?.publish_ahead / 2;
         let first_end = self.certificates(now).iter().map(|c| c.verify_until).min();
+        if first_end.is_none() && !self.issuer.signs_with_delegated_keys() {
+            return None;
+        }
         let left = first_end.map(|end| time::Duration::seconds(end - now.unix_timestamp()));
         Some(left.map_or(half, |left| left.min(half)))
     }

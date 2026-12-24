@@ -16,7 +16,9 @@
 //! **Rows are kept.** The audit record of a key names only a digest of its certificate, so the
 //! certificate must stay readable. The runtime role cannot delete a row, and nothing prunes the
 //! table. A tenant whose key is replaced every hour adds under 9,000 rows a year of less than
-//! 1 KB each.
+//! 1 KB each. Which of them may go together with a prune of the audit log is decided in
+//! ADR-0041 (the amendment on the server, item 20), and needs a migration: the guard refuses
+//! every delete.
 //!
 //! [`DelegatedKeysIn`] is what a store implements. Every method names its tenant and reads or
 //! changes only that tenant's rows. The memory, SQLite and Postgres lease stores implement it;

@@ -5,23 +5,31 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use anyhow::Context;
-use attenuo_audit::{AuditSink, DelegatedKeyRow, DelegatedKeys};
+use attenuo_audit::{AuditError, AuditLog, AuditSink, DelegatedKeyRow, DelegatedKeys};
 use attenuo_core::{Clock, Decision};
 use attenuo_token::{DelegatedKey, Issuer, KeyCertificate};
 use time::OffsetDateTime;
 
-use super::schedule::{Schedule, Times};
-use super::{Gate, KeyStatus};
-use crate::cluster::Leadership;
+use super::schedule::{Schedule, Times, MOST_IN_FORCE};
+use super::{Gate, KeyStatus, ONLY_NODE};
+use crate::cluster::{Leadership, Role, Scope};
 use crate::config::{DelegatedKeyTimes, DELEGATED_KEY_LIFETIME_RANGE};
+use crate::error::ApiError;
 use crate::issuer_keys::{IssuerKeys, SharedKeys};
 use crate::metrics::{DelegatedKeyStep, Metrics};
+use crate::operators::AdminIdentity;
 use crate::tenant::TenantStores;
 
-/// The audit record's tool.
+/// The tool of a new key's audit record.
 pub(crate) const TOOL: &str = "admin.keys.delegate";
-/// The audit record's reason.
+/// The reason of a new key's audit record.
 const REASON: &str = "token_key_certified";
+/// The reason of the refusal of a key whose `kid` has a row with another certificate.
+const CONFLICT: &str = "token_key_conflict";
+/// The tool of a withdrawal's audit record.
+pub(crate) const WITHDRAW_TOOL: &str = "admin.keys.withdraw";
+/// The error code of a withdrawal that the store did not take.
+pub(crate) const NOT_WITHDRAWN: &str = "delegated_keys_not_withdrawn";
 /// The audit record's subject: the server itself. Under the reserved prefix `urn:attenuo:` and
 /// not under `urn:attenuo:admin`, so it is neither a user's nor an operator's.
 pub(crate) const SUBJECT: &str = "urn:attenuo:token-keys";
@@ -37,33 +45,46 @@ const BETWEEN: Duration = Duration::from_secs(10);
 /// For how long past its `verify_until` a certificate is kept in memory: a clock that is set
 /// back by less finds it again. It verifies nothing meanwhile.
 const KEPT_AFTER: i64 = 3_600;
+/// How long before a withdrawal a key may have ended and still be marked by the store, in
+/// seconds (`attenuo_audit::DelegatedKeysIn::withdraw_delegated_keys`).
+const WITHDRAWN_BEFORE: i64 = 3_600;
 
 /// What a [`Manager`] works with.
 pub(crate) struct Parts {
     /// The tenant's handles on the stores. They say which tenant it is.
     pub(crate) stores: TenantStores,
-    /// The tenant's keys in force, of an issuer that signs with delegated keys only.
+    /// The tenant's keys in force. Their issuer signs with delegated keys only when `times` is
+    /// there, and with the issuer key when it is not.
     pub(crate) keys: SharedKeys,
-    /// The lock of the tenant's keys reload.
-    pub(crate) reload: Arc<tokio::sync::Mutex<()>>,
     pub(crate) leadership: Arc<Leadership>,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) metrics: Arc<Metrics>,
-    /// The name the certificates give this node.
-    pub(crate) node: String,
-    pub(crate) times: DelegatedKeyTimes,
+    /// The times of the keys to make; `None` when the issuer key signs the tokens. Then no key
+    /// is made, and those of a time before are trusted until theirs.
+    pub(crate) times: Option<DelegatedKeyTimes>,
     /// The longest lifetime of a token or an approval.
     pub(crate) longest: time::Duration,
 }
 
-/// Makes, publishes and replaces the delegated keys of one tenant.
+/// Makes, publishes, replaces and withdraws the delegated keys of one tenant.
+///
+/// Everything it knows is under one lock ([`Manager::lock`]), and whoever puts other token keys
+/// in force holds it: a step that makes or changes keys, a withdrawal, a keys reload while it
+/// swaps ([`Adopting`]). The one exception is the put back after a failed takeover, which no step
+/// can run beside: the node does not serve then. The authority is never asked under this lock.
 pub(crate) struct Manager {
     parts: Parts,
     schedule: Schedule,
     state: Mutex<State>,
-    /// Whether the last try to make a key, or to read the rows, failed.
+    /// Held for the whole of a step, the signature of the authority included, so that two of
+    /// them do not each make a key. Taken before `state`.
+    stepping: Mutex<()>,
+    /// Whether the last try to make a key, to read the rows or to withdraw them failed.
     failing: AtomicBool,
+    /// Whether no key signs only because the next one has to wait for room.
+    waiting: AtomicBool,
     gate: Gate,
+    started: std::time::Instant,
 }
 
 /// A key this node made.
@@ -79,8 +100,22 @@ impl Held {
     }
 }
 
+/// A withdrawal that the store did not take.
+struct Owed {
+    who: AdminIdentity,
+    /// The keys that were in force when it was asked for.
+    in_force: Vec<String>,
+}
+
 #[derive(Default)]
 struct State {
+    /// The (term, epoch) all of this is of. Another one starts with nothing.
+    pair: Option<(u64, u64)>,
+    /// Counts what makes a key that is being certified useless: a new term, a keys reload, a
+    /// withdrawal.
+    changes: u64,
+    /// The withdrawal to make before anything else. No key is trusted, made or used before.
+    owed: Option<Owed>,
     /// Whether the rows of the store were read.
     read: bool,
     /// The certificates in force, this node's own included.
@@ -103,6 +138,41 @@ impl State {
         self.pause = Some((pause * 2).min(LAST_PAUSE));
         pause
     }
+
+    /// The next step need not wait for a pause of before.
+    fn at_once(&mut self) {
+        self.not_before = Duration::ZERO;
+        self.pause = None;
+    }
+
+    /// Nothing of the keys, and no pause: what a new term and a withdrawal start from.
+    fn clear(&mut self) {
+        self.changes += 1;
+        self.read = false;
+        self.certificates.clear();
+        self.signing = None;
+        self.next = None;
+        self.at_once();
+    }
+}
+
+/// What is due at a step.
+enum Plan {
+    /// Nothing.
+    Done,
+    /// Something, after a pause.
+    Later,
+    Make(Due),
+}
+
+/// A key to make.
+struct Due {
+    first_use: i64,
+    /// [`State::changes`] when it was planned.
+    changes: u64,
+    /// The name its certificate gives this node, and the epoch of its row.
+    node: String,
+    epoch: Option<u64>,
 }
 
 /// Why a step was not done.
@@ -113,6 +183,9 @@ enum StepError {
     /// The server ends.
     #[error("the server is shutting down")]
     Closed,
+    /// The key was planned before a new term, a keys reload or a withdrawal.
+    #[error("the keys were changed while this one was certified")]
+    Overtaken,
 }
 
 impl StepError {
@@ -121,27 +194,37 @@ impl StepError {
     }
 }
 
-/// The lock of the keys reload: nobody else changes the keys in force meanwhile.
-struct Reloading(#[allow(dead_code)] tokio::sync::OwnedMutexGuard<()>);
+/// What a withdrawal did.
+#[derive(Debug)]
+pub(crate) struct Withdrawal {
+    /// The `kid`s of the keys that the store withdrew.
+    pub(crate) withdrawn: Vec<String>,
+    /// The `kid`s of the keys in force before, one hour back included; those known in memory
+    /// when the rows could not be read.
+    pub(crate) in_force: Vec<String>,
+    /// Whether the rows could not be read before the withdrawal, as with a damaged one.
+    pub(crate) read_failed: bool,
+    /// The id of its audit record; `None` when it could not be written.
+    pub(crate) audit_id: Option<uuid::Uuid>,
+}
 
 impl Manager {
     pub(crate) fn new(parts: Parts) -> Self {
+        let times = parts.times.unwrap_or_default();
         Self {
-            schedule: Schedule::new(&parts.times, parts.longest),
+            schedule: Schedule::new(&times, parts.longest),
             parts,
             state: Mutex::default(),
+            stepping: Mutex::default(),
             failing: AtomicBool::new(false),
+            waiting: AtomicBool::new(false),
             gate: Gate::default(),
+            started: std::time::Instant::now(),
         }
     }
 
     pub(super) fn gate(&self) -> &Gate {
         &self.gate
-    }
-
-    #[cfg(test)]
-    pub(super) fn reload_lock_for_tests(&self) -> Arc<tokio::sync::Mutex<()>> {
-        Arc::clone(&self.parts.reload)
     }
 
     fn tenant(&self) -> &str {
@@ -152,29 +235,84 @@ impl Manager {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn stepping(&self) -> MutexGuard<'_, ()> {
+        self.stepping.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn now(&self) -> OffsetDateTime {
         self.parts.clock.now_utc()
     }
 
+    /// The time since the start, which the pauses between tries go by.
+    pub(super) fn since(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    /// Whether delegated keys sign the tokens.
+    pub(super) fn delegates(&self) -> bool {
+        self.parts.times.is_some()
+    }
+
+    pub(super) fn times(&self) -> Option<DelegatedKeyTimes> {
+        self.parts.times
+    }
+
+    /// The (term, epoch) the work on this thread acts in: the one its scope names, and on the
+    /// only node of a store always the same.
+    fn pair(&self) -> Option<(u64, u64)> {
+        if self.parts.leadership.is_single() {
+            return self.parts.leadership.serving();
+        }
+        match Scope::current()? {
+            Scope::Term { term, epoch } | Scope::Takeover { term, epoch, .. } => {
+                Some((term, epoch))
+            }
+        }
+    }
+
+    /// Whether there is something for the thread to do from time to time. With the issuer key
+    /// signing the tokens only what could not be done yet.
+    pub(super) fn has_work(&self) -> bool {
+        let state = self.lock();
+        self.delegates() || state.owed.is_some() || (state.pair.is_some() && !state.read)
+    }
+
     /// Before the server serves: check the retired keys, trust the rows in force, make the first
-    /// key, and sign with it. It is not published ahead, since nothing else could sign.
+    /// key, and sign with it. It is not published ahead, since nothing else could sign. A node
+    /// with a leader lease checks the retired keys only: the rest is for its takeover
+    /// ([`step_now`](Self::step_now)).
     ///
     /// Rows that cannot be read do not refuse the start (see the [module](super)): then there is
-    /// no key.
+    /// no key. Neither does a first key that has to wait for room
+    /// ([`Schedule::wait_for_room`]).
     ///
     /// # Errors
     ///
-    /// As [`check_retired_keys`](Self::check_retired_keys); the first key cannot be made: the
-    /// authority does not certify it, or its record or its row cannot be written.
+    /// As [`check_retired_keys`](Self::check_retired_keys); times with which the JWK Set would
+    /// be too long; the first key cannot be made: the authority does not certify it, or its
+    /// record or its row cannot be written.
     pub(super) fn start(&self) -> anyhow::Result<()> {
         self.check_retired_keys()?;
+        let most = self.schedule.in_force();
+        if self.delegates() && most > MOST_IN_FORCE {
+            anyhow::bail!(
+                "delegated_key_lifetime_seconds is too short for the lifetimes of the tokens and \
+                 approvals: {most} keys would be in the JWKS at a time, and at most \
+                 {MOST_IN_FORCE} may be. Raise it, or lower [issuer] max_ttl_seconds or \
+                 [approvals] ttl_seconds"
+            );
+        }
+        let Some(pair) = self.pair() else {
+            return Ok(());
+        };
+        let _stepping = self.stepping();
+        let started = self.step_in(pair, Duration::ZERO);
         let mut state = self.lock();
-        if let Err(e) = self.read_rows(&mut state) {
+        if let Err(e) = started {
+            if !matches!(e, StepError::Failed(DelegatedKeyStep::Read, _)) {
+                anyhow::bail!("the first delegated token key: {e}");
+            }
             self.failed(&mut state, Duration::ZERO, &e);
-        } else {
-            self.make(&mut state, self.now().unix_timestamp())
-                .map_err(|e| anyhow::anyhow!("the first delegated token key: {e}"))?;
-            state.not_before = BETWEEN;
         }
         self.show(&mut state);
         Ok(())
@@ -189,32 +327,59 @@ impl Manager {
     ///
     /// There is such a row, or the store cannot say.
     pub(crate) fn check_retired_keys(&self) -> anyhow::Result<()> {
-        let keys = self.parts.keys.snapshot();
-        for kid in keys.kids().iter().skip(1) {
-            let row = self
-                .parts
-                .stores
-                .leases
-                .delegated_key(kid)
-                .with_context(|| {
-                    format!("whether the retired key {kid} was a delegated token key")
-                })?;
-            if row.is_some() {
-                anyhow::bail!(
-                    "[issuer] previous_key_paths: the key {kid} was a delegated token key of \
-                     this server. Such a key is trusted for the time of its certificate only; \
-                     take its file out of the list"
-                );
-            }
+        if let Some(kid) = self.delegated_among(&self.parts.keys.snapshot())? {
+            anyhow::bail!(
+                "[issuer] previous_key_paths: the key {kid} was a delegated token key of this \
+                 server. Such a key is trusted for the time of its certificate only; take its \
+                 file out of the list"
+            );
         }
         Ok(())
+    }
+
+    /// The first of the retired keys in `keys` that has a row.
+    fn delegated_among(&self, keys: &IssuerKeys) -> anyhow::Result<Option<String>> {
+        for kid in keys.kids().into_iter().skip(1) {
+            let row = self.parts.stores.leases.delegated_key(&kid);
+            let row = row.with_context(|| {
+                format!("whether the retired key {kid} was a delegated token key")
+            })?;
+            if row.is_some() {
+                return Ok(Some(kid));
+            }
+        }
+        Ok(None)
+    }
+
+    /// One turn of the thread: a step in the term this node serves, or, when it serves none, the
+    /// end of the keys it held ([`stand_down`](Self::stand_down)).
+    pub(super) fn turn(&self) {
+        match self.parts.leadership.serving() {
+            None => self.stand_down(),
+            Some(_) if self.parts.leadership.is_single() => self.step(self.since()),
+            Some((term, epoch)) => {
+                let scope = Some(Scope::Term { term, epoch });
+                Scope::run(scope, || self.step(self.since()));
+            }
+        }
+    }
+
+    /// Do what is due now, in the scope of this thread, and wait for it: at a takeover, and
+    /// after a keys reload or a withdrawal that left no key to sign with.
+    pub(super) fn step_now(&self) {
+        self.step(self.since());
     }
 
     /// Do what is due at this time. `since` counts from the start of the server and is not
     /// moved when the clock is set: the pauses between tries go by it.
     pub(crate) fn step(&self, since: Duration) {
+        let Some(pair) = self.pair() else {
+            return;
+        };
+        let _stepping = self.stepping();
+        let done = self.step_in(pair, since);
         let mut state = self.lock();
-        match self.step_in(&mut state, since) {
+        match done {
             Ok(done) => {
                 if done && self.failing.fetch_and(false, Ordering::Relaxed) {
                     tracing::info!("the delegated token keys are in order again");
@@ -226,20 +391,77 @@ impl Manager {
     }
 
     /// [`step`](Self::step). Whether nothing is left that is due.
-    fn step_in(&self, state: &mut State, since: Duration) -> Result<bool, StepError> {
+    fn step_in(&self, pair: (u64, u64), since: Duration) -> Result<bool, StepError> {
+        let plan = {
+            let mut state = self.lock();
+            self.enter(&mut state, pair);
+            self.plan(&mut state, since)?
+        };
+        let due = match plan {
+            Plan::Done => return Ok(true),
+            Plan::Later => return Ok(false),
+            Plan::Make(due) => due,
+        };
+        // The authority is asked with no lock held that a request or a reload waits for: the
+        // key service may take seconds, and a reload may be what replaces it.
+        let certified = self.certify(&due);
+        let mut state = self.lock();
+        self.make(&mut state, &due, certified)?;
+        state.pause = None;
+        state.not_before = since + BETWEEN;
+        Ok(true)
+    }
+
+    /// Start with nothing when `pair` is another one than before: the keys of an earlier term
+    /// sign no more, and other nodes may have made some or withdrawn some since.
+    fn enter(&self, state: &mut State, pair: (u64, u64)) {
+        if state.pair == Some(pair) {
+            return;
+        }
+        self.forget(state);
+        state.pair = Some(pair);
+    }
+
+    /// Drop everything that is of a term.
+    fn forget(&self, state: &mut State) {
+        if state.owed.take().is_some() {
+            tracing::error!(
+                "a withdrawal of the delegated token keys was not made before this node's term \
+                 ended: whoever leads now trusts them; ask for it again"
+            );
+        }
+        state.clear();
+        state.pair = None;
+        state.said_none = false;
+        self.failing.store(false, Ordering::Relaxed);
+        self.waiting.store(false, Ordering::Relaxed);
+    }
+
+    /// What is due at this time, with all of it done that needs no signature of the authority.
+    fn plan(&self, state: &mut State, since: Duration) -> Result<Plan, StepError> {
         let waits = since < state.not_before;
+        if waits && (state.owed.is_some() || !state.read) {
+            return Ok(Plan::Later);
+        }
+        if let Some(owed) = &state.owed {
+            let kids = self.withdraw_rows(self.now());
+            let kids = kids.map_err(|e| StepError::at(DelegatedKeyStep::Withdraw)(e.into()))?;
+            tracing::warn!(kids = ?kids, "the delegated token keys are withdrawn now");
+            let args = withdrawal_args(&owed.in_force, None, Some(&kids));
+            self.record_withdrawal(&owed.who, args);
+            state.owed = None;
+        }
         if !state.read {
-            if waits {
-                return Ok(false);
-            }
             self.read_rows(state)?;
+        }
+        if !self.delegates() {
+            return Ok(Plan::Done);
         }
         let now = self.now().unix_timestamp();
         let signing = state.signing.as_ref().map(Held::times);
         if let Some(next) = state.next.clone() {
             if Schedule::takes_over(signing, next.times(), now) {
-                let reloading = self.reloading();
-                self.publish(&state.certificates, Some(&next), &reloading)?;
+                self.publish(&state.certificates, Some(&next))?;
                 tracing::info!(
                     kid = %next.certificate.kid,
                     not_after = %shown(next.certificate.not_after),
@@ -249,18 +471,82 @@ impl Manager {
                 state.next = None;
             }
         }
+        let authority = self.parts.keys.snapshot().issuer.key_id();
         let signing = state.signing.as_ref().map(Held::times);
         let next = state.next.as_ref().map(Held::times);
-        let Some(first_use) = self.schedule.due(signing, next, now) else {
-            return Ok(true);
+        let replaced = state
+            .signing
+            .as_ref()
+            .is_some_and(|s| s.certificate.certified_by != authority);
+        let mut first_use = self.schedule.due(signing, next, now);
+        let in_turn = first_use.is_some() && signing.is_some_and(|s| s.sign_at(now));
+        if replaced && first_use.is_none() {
+            first_use = self.schedule.due_after_a_change(signing, next, now);
+        }
+        let Some(first_use) = first_use else {
+            self.waiting.store(false, Ordering::Relaxed);
+            return Ok(Plan::Done);
         };
         if waits {
-            return Ok(false);
+            return Ok(Plan::Later);
         }
-        self.make(state, first_use)?;
-        state.pause = None;
-        state.not_before = since + BETWEEN;
-        Ok(true)
+        let in_force: Vec<Times> = state.certificates.iter().map(Times::of).collect();
+        let wait = self.schedule.wait_for_room(&in_force, now);
+        if let Some(seconds) = wait.filter(|_| !in_turn) {
+            if !self.waiting.fetch_or(true, Ordering::Relaxed) {
+                tracing::error!(
+                    listed = in_force.iter().filter(|k| now < k.verify_until).count(),
+                    seconds,
+                    "the next delegated token key has to wait: so many are in force that a server \
+                     must have been started, or have taken over, over and over. Find out why; a \
+                     withdrawal of the keys makes room at once"
+                );
+            }
+            return Ok(Plan::Later);
+        }
+        self.waiting.store(false, Ordering::Relaxed);
+        let epoch = state.pair.filter(|_| !self.parts.leadership.is_single());
+        Ok(Plan::Make(Due {
+            first_use,
+            changes: state.changes,
+            node: epoch.map_or(ONLY_NODE.to_owned(), |(_, epoch)| format!("leader-{epoch}")),
+            epoch: epoch.map(|(_, epoch)| epoch),
+        }))
+    }
+
+    /// Without the lead: drop the private keys and have the keys in force trust and use no
+    /// delegated one. Nothing on a node that leads and does not serve yet, since its takeover
+    /// may be under way, nor when there is nothing to drop.
+    ///
+    /// It only takes keys away, whatever the term, so it needs none
+    /// ([`Leadership::hold_memory`]). The next takeover reads the rows again.
+    fn stand_down(&self) {
+        let mut state = self.lock();
+        let role = self.parts.leadership.state();
+        let leads = |(term, epoch)| role.term == term && role.role == Role::Leader { epoch };
+        if state.pair.is_some_and(leads) {
+            return;
+        }
+        if state.pair.is_some() {
+            self.forget(&mut state);
+        }
+        let dropped = self.parts.leadership.hold_memory(|c| {
+            let current = self.parts.keys.snapshot();
+            if !current.has_delegated_keys() {
+                return Ok(false);
+            }
+            let new = self.assemble(&current, &[], None)?;
+            self.parts.keys.swap(new, c);
+            anyhow::Ok(true)
+        });
+        match dropped {
+            Ok(false) => {}
+            Ok(true) => tracing::info!("this node does not lead: it holds no delegated token key"),
+            Err(error) => {
+                tracing::error!(%error, "the delegated token keys of an ended term stay in memory");
+            }
+        }
+        self.parts.metrics.delegated_keys(0, 0);
     }
 
     /// Note a failed step: the next try is after a pause that doubles. The log says so once,
@@ -273,6 +559,20 @@ impl Manager {
         let pause_seconds = state.wait_longer(since).as_secs();
         if self.failing.fetch_or(true, Ordering::Relaxed) {
             tracing::debug!(step = step.label(), %error, pause_seconds, "it failed again");
+        } else if *step == DelegatedKeyStep::Withdraw {
+            tracing::error!(
+                %error,
+                pause_seconds,
+                "the delegated token keys are not withdrawn yet: none of them is trusted here, \
+                 no key is made and no token is signed until they are (trying again)"
+            );
+        } else if *step == DelegatedKeyStep::Read && !self.delegates() {
+            tracing::error!(
+                %error,
+                pause_seconds,
+                "the certificates of the delegated token keys of before cannot be read: none of \
+                 them is trusted until they can (trying again)"
+            );
         } else if *step == DelegatedKeyStep::Read {
             tracing::error!(
                 %error,
@@ -311,7 +611,7 @@ impl Manager {
             keys.certificates(now).len(),
             signing.map(|c| c.not_after).unwrap_or_default(),
         );
-        let none = signing.is_none();
+        let none = self.delegates() && signing.is_none();
         if none && !state.said_none {
             tracing::error!(
                 "no delegated key signs: every request for a token is refused with \
@@ -321,44 +621,69 @@ impl Manager {
         state.said_none = none;
     }
 
-    pub(super) fn status(&self) -> KeyStatus {
-        if signing_certificate(&self.parts.keys.snapshot(), self.now()).is_none() {
-            KeyStatus::None
-        } else if self.failing.load(Ordering::Relaxed) {
-            KeyStatus::Failing
-        } else {
-            KeyStatus::Ok
+    /// How the delegated keys are; `None` when the issuer key signs the tokens and nothing is
+    /// wrong with the rows of the time before.
+    pub(super) fn status(&self) -> Option<KeyStatus> {
+        let failing = self.failing.load(Ordering::Relaxed);
+        if !self.delegates() {
+            return failing.then_some(KeyStatus::Failing);
         }
+        Some(if self.signs().is_some() {
+            if failing {
+                KeyStatus::Failing
+            } else {
+                KeyStatus::Ok
+            }
+        } else if self.waiting.load(Ordering::Relaxed) {
+            KeyStatus::Waiting
+        } else {
+            KeyStatus::None
+        })
+    }
+
+    /// The `kid` of the delegated key that signs now.
+    pub(super) fn signs(&self) -> Option<String> {
+        let keys = self.parts.keys.snapshot();
+        signing_certificate(&keys, self.now()).map(|c| c.kid.clone())
     }
 
     /// Read the rows in force and trust those that [`admit`] lets through.
     fn read_rows(&self, state: &mut State) -> Result<(), StepError> {
-        let at = StepError::at;
-        let reloading = self.reloading();
         let now = self.now();
-        let rows = self
-            .parts
-            .stores
-            .leases
-            .delegated_keys_in_force(now)
-            .map_err(|e| at(DelegatedKeyStep::Read)(e.into()))?;
         let keys = self.parts.keys.snapshot();
-        let own = keys.issuer.key_id();
-        let changed = if rows.iter().all(|r| r.certified_by == own) {
-            None
-        } else {
-            self.changed_at(&keys.issuer, now)
-        };
-        let certificates = admit(&keys.issuer, self.tenant(), &rows, changed);
-        self.publish(&certificates, None, &reloading)?;
-        tracing::info!(
-            rows = rows.len(),
-            trusted = certificates.len(),
-            "read the delegated token keys in force"
-        );
+        let (rows, certificates) = self
+            .trusted_rows(&keys.issuer, now)
+            .map_err(|e| StepError::at(DelegatedKeyStep::Read)(e.into()))?;
+        if self.delegates() || !certificates.is_empty() {
+            self.publish(&certificates, None)?;
+        }
+        if rows > 0 {
+            tracing::info!(
+                rows,
+                trusted = certificates.len(),
+                "read the delegated token keys in force"
+            );
+        }
         state.certificates = certificates;
         state.read = true;
         Ok(())
+    }
+
+    /// How many rows are in force at `now`, and the certificates among them that `issuer`
+    /// trusts ([`admit`]).
+    fn trusted_rows(
+        &self,
+        issuer: &Issuer,
+        now: OffsetDateTime,
+    ) -> Result<(usize, Vec<KeyCertificate>), AuditError> {
+        let rows = self.parts.stores.leases.delegated_keys_in_force(now)?;
+        let own = issuer.key_id();
+        let changed = if rows.iter().all(|r| r.certified_by == own) {
+            None
+        } else {
+            self.changed_at(issuer, now)
+        };
+        Ok((rows.len(), admit(issuer, self.tenant(), &rows, changed)))
     }
 
     /// When the issuer key became the authority, as far as the rows can say: the earliest time
@@ -395,16 +720,22 @@ impl Manager {
         Some(first.map_or(now, |first| first.min(now)))
     }
 
-    /// Make a key that is first used at `first_use`: the steps of the [module](super)'s table.
-    fn make(&self, state: &mut State, first_use: i64) -> Result<(), StepError> {
+    /// Put the key of `certified` to use, as `due` says: the steps of the [module](super)'s
+    /// table from the third on.
+    fn make(
+        &self,
+        state: &mut State,
+        due: &Due,
+        certified: anyhow::Result<(DelegatedKey, KeyCertificate)>,
+    ) -> Result<(), StepError> {
         let at = StepError::at;
-        let times = self.schedule.key_used_from(first_use);
-        // The authority is asked with no lock of the reload held: the key service may take
-        // seconds, and a reload may be what replaces it.
-        let (key, certificate) = self.certify(times).map_err(at(DelegatedKeyStep::Certify))?;
-        let reloading = self.reloading();
+        let first_use = due.first_use;
         // From here to the end of this function, nothing more once the server ends.
         let _open = self.gate.enter().ok_or(StepError::Closed)?;
+        if state.changes != due.changes {
+            return Err(StepError::Overtaken);
+        }
+        let (key, certificate) = certified.map_err(at(DelegatedKeyStep::Certify))?;
         let authority = self.parts.keys.snapshot().issuer.key_id();
         if authority != certificate.certified_by {
             return Err(at(DelegatedKeyStep::Certify)(anyhow::anyhow!(
@@ -413,7 +744,7 @@ impl Manager {
         }
         self.record(&certificate)
             .map_err(at(DelegatedKeyStep::Record))?;
-        self.insert(&certificate)
+        self.insert(&certificate, due.epoch)
             .map_err(at(DelegatedKeyStep::Store))?;
         let held = Held {
             key: Arc::new(key),
@@ -430,7 +761,7 @@ impl Manager {
         } else {
             state.signing.as_ref()
         };
-        self.publish(&state.certificates, signs, &reloading)?;
+        self.publish(&state.certificates, signs)?;
         let c = &held.certificate;
         tracing::info!(
             kid = %c.kid,
@@ -445,7 +776,7 @@ impl Manager {
             state.signing = Some(held);
             state.next = None;
         } else {
-            let ahead = self.parts.times.publish_ahead().whole_seconds();
+            let ahead = self.publish_ahead().whole_seconds();
             if first_use - now < ahead {
                 tracing::warn!(
                     kid = %c.kid,
@@ -462,13 +793,14 @@ impl Manager {
 
     /// A new key and the authority's certificate for it, which was checked
     /// ([`Issuer::certify`]).
-    fn certify(&self, times: Times) -> anyhow::Result<(DelegatedKey, KeyCertificate)> {
+    fn certify(&self, due: &Due) -> anyhow::Result<(DelegatedKey, KeyCertificate)> {
+        let times = self.schedule.key_used_from(due.first_use);
         let key = DelegatedKey::generate()?;
         let time = |t| OffsetDateTime::from_unix_timestamp(t).context("a time out of range");
         let certificate = self.parts.keys.snapshot().issuer.certify(
             &key,
             self.tenant(),
-            &self.parts.node,
+            &due.node,
             time(times.not_before)?,
             time(times.not_after)?,
             time(times.verify_until)?,
@@ -480,13 +812,22 @@ impl Manager {
     /// certificate, signature included, so the digest in the record names the very certificate
     /// that the table holds and the published list shows.
     fn record(&self, certificate: &KeyCertificate) -> anyhow::Result<()> {
+        self.append(Decision::Allow, REASON, serde_json::to_value(certificate)?)
+    }
+
+    fn append(
+        &self,
+        decision: Decision,
+        reason: &str,
+        arguments: serde_json::Value,
+    ) -> anyhow::Result<()> {
         let mut record = crate::routes::admin_record(
-            &crate::operators::AdminIdentity::legacy(),
+            &AdminIdentity::legacy(),
             TOOL,
-            Decision::Allow,
-            REASON,
+            decision,
+            reason,
             Vec::new(),
-            serde_json::to_value(certificate)?,
+            arguments,
             self.now(),
         );
         record.originating_subject = SUBJECT.to_owned();
@@ -496,28 +837,58 @@ impl Manager {
         Ok(())
     }
 
-    fn insert(&self, certificate: &KeyCertificate) -> anyhow::Result<()> {
-        let tenant = self.parts.stores.leases.tenant();
-        // The only node: it has no leader epoch.
-        let row = DelegatedKeyRow::new(tenant, certificate, None, self.now())?;
-        if !self.parts.stores.leases.insert_delegated_key(&row)? {
-            anyhow::bail!("the store holds a delegated key {} already", row.kid);
+    /// Store the row of `certificate`.
+    ///
+    /// The store answers `false` for every `kid` it has a row of, and an error may come after
+    /// the row was written. So the row is read back: with this very certificate it is the row
+    /// that was to be written, and with another one the key is refused, and the refusal
+    /// recorded, since two keys cannot have one `kid`.
+    fn insert(&self, certificate: &KeyCertificate, epoch: Option<u64>) -> anyhow::Result<()> {
+        let leases = &self.parts.stores.leases;
+        let row = DelegatedKeyRow::new(leases.tenant(), certificate, epoch, self.now())?;
+        let inserted = leases.insert_delegated_key(&row);
+        if matches!(inserted, Ok(true)) {
+            return Ok(());
         }
-        Ok(())
+        let found = leases.delegated_key(&row.kid);
+        let there = match (inserted, found) {
+            (_, Ok(Some(there))) => there,
+            // The row was not written, or nobody knows: the first error says why.
+            (Err(e), _) | (Ok(_), Err(e)) => return Err(e.into()),
+            (Ok(_), Ok(None)) => anyhow::bail!(
+                "the store answered that it holds a delegated key {}, and it has none",
+                row.kid
+            ),
+        };
+        if there.certificate == row.certificate && there.withdrawn_at.is_none() {
+            tracing::warn!(kid = %row.kid, "the row of the new key was there already");
+            return Ok(());
+        }
+        let arguments = serde_json::json!({
+            "certificate": certificate,
+            "stored_certificate": there.certificate,
+            "withdrawn": there.withdrawn_at.is_some(),
+        });
+        if let Err(error) = self.append(Decision::Deny, CONFLICT, arguments) {
+            tracing::error!(%error, kid = %row.kid, "the refusal of a key was not recorded");
+        }
+        anyhow::bail!(
+            "the store holds another certificate for the key {}, or a withdrawn one: the new key \
+             is not used",
+            row.kid
+        )
     }
 
     /// Put a new set of token keys in force: every key of `certificates`, and `signs` to sign
-    /// with. The issuer is built anew from the one in force, since an issuer keeps every
-    /// delegated key it was given.
+    /// with.
     fn publish(
         &self,
         certificates: &[KeyCertificate],
         signs: Option<&Held>,
-        _reloading: &Reloading,
     ) -> Result<(), StepError> {
         let at = StepError::at;
         let new = self
-            .keys_with(certificates, signs)
+            .assemble(&self.parts.keys.snapshot(), certificates, signs)
             .map_err(at(DelegatedKeyStep::Publish))?;
         self.parts
             .leadership
@@ -526,40 +897,338 @@ impl Manager {
         Ok(())
     }
 
-    fn keys_with(
+    /// The keys of `base` with every key of `certificates`, and `signs` to sign with. The issuer
+    /// is built anew, since an issuer keeps every delegated key it was given.
+    fn assemble(
         &self,
+        base: &IssuerKeys,
         certificates: &[KeyCertificate],
         signs: Option<&Held>,
     ) -> anyhow::Result<IssuerKeys> {
         let now = self.now();
-        let current = self.parts.keys.snapshot();
-        let mut issuer = current.issuer.without_delegated_keys();
+        let mut issuer = base.issuer.without_delegated_keys();
+        if self.delegates() {
+            // An issuer read from the files says nothing of who signs the tokens.
+            issuer = issuer.with_delegated_tokens();
+        }
         let earlier = issuer.previous_public_keys();
         for certificate in certificates {
             issuer.trust_delegated_key(certificate, self.tenant(), &earlier)?;
         }
         // A key outside its times stays listed and signs nothing.
         if let Some(held) = signs.filter(|h| h.times().sign_at(now.unix_timestamp())) {
+            // One that an earlier authority certified goes on after a change of the authority.
+            // A new one is always of the authority in force ([`make`](Self::make)).
             let key = Arc::clone(&held.key);
-            issuer.use_delegated_key(key, &held.certificate, self.tenant(), now)?;
+            issuer.keep_delegated_key(key, &held.certificate, self.tenant(), &earlier, now)?;
         }
-        let ahead = self.parts.times.publish_ahead();
         Ok(IssuerKeys::new(issuer)?
-            .with_paths(current.paths().clone())
-            .with_max_ttl(current.max_ttl())
-            .with_certificates(certificates.to_vec(), ahead))
+            .with_paths(base.paths().clone())
+            .with_max_ttl(base.max_ttl())
+            .with_certificates(certificates.to_vec(), self.publish_ahead()))
     }
 
-    /// Take the lock of the keys reload. At a start nobody else holds it, so the runtime a
-    /// start may run on is not blocked.
-    fn reloading(&self) -> Reloading {
-        let lock = Arc::clone(&self.parts.reload);
-        Reloading(
-            Arc::clone(&lock)
-                .try_lock_owned()
-                .unwrap_or_else(|_| lock.blocking_lock_owned()),
-        )
+    fn publish_ahead(&self) -> time::Duration {
+        self.parts.times.unwrap_or_default().publish_ahead()
     }
+
+    /// Withdraw every delegated key of the tenant, for a private half that somebody else may
+    /// know: nothing of them is trusted once this returns, whatever it returns. The next step
+    /// makes a new key.
+    ///
+    /// They go out of memory first, before anything that can fail. Then the rows in force are
+    /// read, those that ended within the hour included, which are the ones the store marks; one
+    /// that cannot be read does not stop the withdrawal. Then the store withdraws them, then the
+    /// record is written. The withdrawal stands when it cannot be recorded, as every action
+    /// that only takes trust away does (it is logged and counted). With `record_first`, for a
+    /// caller whose rights are a tenant's, the record comes first and has to succeed.
+    ///
+    /// A withdrawal that the store does not take is owed: no key is trusted, made or used here
+    /// until it is made, which every step tries first.
+    ///
+    /// # Errors
+    ///
+    /// `503 not_leader` when the work on this thread may not act now; with `record_first`, that
+    /// the record cannot be written: nothing changed then. `503`
+    /// `delegated_keys_not_withdrawn` when the store did not take it.
+    pub(super) fn withdraw(
+        &self,
+        who: &AdminIdentity,
+        record_first: bool,
+    ) -> Result<Withdrawal, ApiError> {
+        self.parts.leadership.may_change()?;
+        let mut state = self.lock();
+        if let Some(pair) = self.pair() {
+            self.enter(&mut state, pair);
+        }
+        let known = |state: &State| {
+            state
+                .certificates
+                .iter()
+                .map(|c| c.kid.clone())
+                .collect::<Vec<_>>()
+        };
+        let now = self.now();
+        let from = now - time::Duration::seconds(WITHDRAWN_BEFORE);
+        let read = |known: Vec<String>| match self.parts.stores.leases.delegated_keys_in_force(from)
+        {
+            Ok(rows) => (rows.into_iter().map(|r| r.kid).collect(), false),
+            Err(error) => {
+                tracing::warn!(%error, "the rows cannot be read: they are withdrawn all the same");
+                (known, true)
+            }
+        };
+        let mut before = None;
+        let mut audit_id = None;
+        if record_first {
+            let (in_force, read_failed) = read(known(&state));
+            let args = withdrawal_args(&in_force, Some(read_failed), None);
+            let record = withdrawal_record(who, args, now);
+            audit_id = Some(record.id);
+            self.parts
+                .metrics
+                .time_audit_append(|| AuditSink::append(&*self.parts.stores.audit, record))?;
+            before = Some((in_force, read_failed));
+        }
+        let in_memory = known(&state);
+        state.clear();
+        self.waiting.store(false, Ordering::Relaxed);
+        if self.parts.keys.snapshot().has_delegated_keys() {
+            self.publish(&[], None)
+                .map_err(|e| ApiError::internal(e.to_string()))?;
+        }
+        let (in_force, read_failed) = before.unwrap_or_else(|| read(in_memory));
+        let withdrawn = match self.withdraw_rows(now) {
+            Ok(kids) => kids,
+            Err(e @ AuditError::NotLeader { .. }) => return Err(e.into()),
+            Err(e) => {
+                let e = StepError::at(DelegatedKeyStep::Withdraw)(e.into());
+                self.failed(&mut state, self.since(), &e);
+                self.show(&mut state);
+                state.owed = Some(Owed {
+                    who: who.clone(),
+                    in_force,
+                });
+                return Err(ApiError::new(
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    "temporarily_unavailable",
+                    format!(
+                        "the store did not take the withdrawal of the delegated token keys \
+                         ({e}). This server trusts none of them from now on, signs no token, and \
+                         tries again by itself. After a restart, or on another node, they are \
+                         trusted again: send this request again until it is answered 200"
+                    ),
+                )
+                .with_code(NOT_WITHDRAWN)
+                .with_retry_after(FIRST_PAUSE.as_secs()));
+            }
+        };
+        state.owed = None;
+        self.failing.store(false, Ordering::Relaxed);
+        tracing::warn!(
+            withdrawn = ?withdrawn,
+            in_force = ?in_force,
+            read_failed,
+            "the delegated token keys were withdrawn"
+        );
+        if !record_first {
+            let args = withdrawal_args(&in_force, Some(read_failed), Some(&withdrawn));
+            audit_id = self.record_withdrawal(who, args);
+        }
+        self.show(&mut state);
+        Ok(Withdrawal {
+            withdrawn,
+            in_force,
+            read_failed,
+            audit_id,
+        })
+    }
+
+    fn withdraw_rows(&self, now: OffsetDateTime) -> Result<Vec<String>, AuditError> {
+        self.parts.stores.leases.withdraw_delegated_keys(now)
+    }
+
+    /// The record of a withdrawal that was made. It may use the checkpoint slack: the key
+    /// service that signs the checkpoints may be away, which is a time to withdraw keys in too.
+    fn record_withdrawal(
+        &self,
+        who: &AdminIdentity,
+        arguments: serde_json::Value,
+    ) -> Option<uuid::Uuid> {
+        let record = withdrawal_record(who, arguments.clone(), self.now());
+        let (id, logged) = (
+            record.id,
+            serde_json::to_string(&record).unwrap_or_default(),
+        );
+        let metrics = &self.parts.metrics;
+        let appended =
+            metrics.time_audit_append(|| self.parts.stores.audit.append_with_slack(record));
+        if let Err(e) = appended {
+            crate::routes::log_unaudited(metrics, who, WITHDRAW_TOOL, &arguments, &logged, &e);
+            return None;
+        }
+        Some(id)
+    }
+
+    /// Hold the keys for a keys reload, from before it judges the new ones until it swapped
+    /// them. Nothing else changes them meanwhile.
+    pub(super) fn adopting(&self) -> Adopting<'_> {
+        Adopting {
+            manager: self,
+            state: self.lock(),
+            after: None,
+        }
+    }
+}
+
+/// Why a keys reload was refused for its delegated keys.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum AdoptError {
+    /// A retired key of the new set was a delegated key: this one.
+    #[error("the key `{0}` was a delegated token key")]
+    Delegated(String),
+    #[error("{0:#}")]
+    Failed(anyhow::Error),
+}
+
+/// The delegated keys that a keys reload keeps ([`Manager::adopting`]): [`keys`](Self::keys)
+/// makes the set to put in force, and [`done`](Self::done) says that it is. Dropped without
+/// that, nothing changed.
+pub(crate) struct Adopting<'m> {
+    manager: &'m Manager,
+    state: MutexGuard<'m, State>,
+    after: Option<After>,
+}
+
+/// What [`State`] is once the reload is in force.
+struct After {
+    read: bool,
+    certificates: Vec<KeyCertificate>,
+    signing: Option<Held>,
+    next: Option<Held>,
+}
+
+impl Adopting<'_> {
+    /// The keys of `new`, read from the files, with the delegated keys that are still trusted
+    /// under them: those that the new authority certified, or a retired key that `new` lists. A
+    /// key in use goes on, and the one that was to come next only if the new authority
+    /// certified it. At a takeover, and while a withdrawal is owed, there are none.
+    ///
+    /// The rows are read again, since the retired keys may be others now. When they cannot be
+    /// read, what this node knows of them is taken, which is all of them once it read them: a
+    /// reload is the way to put a key right and must not need more of the store than before.
+    ///
+    /// # Errors
+    ///
+    /// A retired key of `new` that was a delegated one; the store cannot say whether one was.
+    pub(crate) fn keys(&mut self, new: IssuerKeys) -> Result<IssuerKeys, AdoptError> {
+        let m = self.manager;
+        let kid = m.delegated_among(&new).map_err(AdoptError::Failed)?;
+        if let Some(kid) = kid {
+            return Err(AdoptError::Delegated(kid));
+        }
+        let after = if super::in_takeover() || self.state.owed.is_some() {
+            After {
+                read: false,
+                certificates: Vec::new(),
+                signing: None,
+                next: None,
+            }
+        } else {
+            self.kept(&new)
+        };
+        let (certificates, signing) = (&after.certificates, after.signing.as_ref());
+        let keys = if m.delegates() || !certificates.is_empty() {
+            m.assemble(&new, certificates, signing)
+        } else {
+            Ok(new)
+        };
+        self.after = Some(after);
+        keys.map_err(AdoptError::Failed)
+    }
+
+    fn kept(&self, new: &IssuerKeys) -> After {
+        let (m, now) = (self.manager, self.manager.now());
+        let (read, certificates) = match m.trusted_rows(&new.issuer, now) {
+            Ok((_, certificates)) => (true, certificates),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "keys reload: the rows of the delegated token keys cannot be read; those this \
+                     node knows are taken"
+                );
+                let tenant = m.parts.stores.leases.tenant();
+                let row = |c| DelegatedKeyRow::new(tenant, c, None, now).ok();
+                let rows: Vec<_> = self.state.certificates.iter().filter_map(row).collect();
+                // Each was admitted before under the issuer keys of then, so for one of a retired
+                // key the change is no later than now.
+                let changed = Some(now.unix_timestamp());
+                let trusted = admit(&new.issuer, m.tenant(), &rows, changed);
+                (self.state.read, trusted)
+            }
+        };
+        let trusted = |h: &&Held| certificates.contains(&h.certificate);
+        let signing = self.state.signing.as_ref().filter(trusted).cloned();
+        let own = new.issuer.key_id();
+        let next = self.state.next.as_ref().filter(trusted);
+        let next = next.filter(|h| h.certificate.certified_by == own).cloned();
+        After {
+            read,
+            certificates,
+            signing,
+            next,
+        }
+    }
+
+    /// The set that [`keys`](Self::keys) made is in force. Whether no delegated key signs now
+    /// though one should: a step is due then ([`Manager::step_now`]).
+    pub(crate) fn done(mut self) -> bool {
+        let Some(after) = self.after.take() else {
+            return false;
+        };
+        let state = &mut *self.state;
+        state.changes += 1;
+        state.read = after.read;
+        state.certificates = after.certificates;
+        state.signing = after.signing;
+        state.next = after.next;
+        state.at_once();
+        self.manager.show(state);
+        self.manager.delegates() && self.manager.signs().is_none()
+    }
+}
+
+/// The arguments of a withdrawal's record: the `kid`s that were in force, whether they could not
+/// be read, and those the store withdrew. What is not known when it is written is left out.
+fn withdrawal_args(
+    in_force: &[String],
+    read_failed: Option<bool>,
+    withdrawn: Option<&[String]>,
+) -> serde_json::Value {
+    let mut args = serde_json::json!({ "in_force": in_force });
+    if let Some(read_failed) = read_failed {
+        args["read_failed"] = read_failed.into();
+    }
+    if let Some(withdrawn) = withdrawn {
+        args["withdrawn"] = withdrawn.into();
+    }
+    args
+}
+
+fn withdrawal_record(
+    who: &AdminIdentity,
+    arguments: serde_json::Value,
+    now: OffsetDateTime,
+) -> attenuo_core::DecisionRecord {
+    crate::routes::admin_record(
+        who,
+        WITHDRAW_TOOL,
+        Decision::Allow,
+        crate::routes::REASON_ADMIN_ACTION,
+        Vec::new(),
+        arguments,
+        now,
+    )
 }
 
 /// The certificate of the delegated key that signs at `now`, if one does.

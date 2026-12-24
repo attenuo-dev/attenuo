@@ -1064,6 +1064,18 @@ impl Leadership {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = running;
     }
 
+    /// How long the takeover that runs has left before its time limit; nothing when none runs.
+    pub(crate) fn takeover_time_left(&self) -> Duration {
+        let deadline = self
+            .backoff
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reload_deadline;
+        deadline.map_or(Duration::ZERO, |d| {
+            d.saturating_duration_since(tokio::time::Instant::now())
+        })
+    }
+
     /// Whether the takeover attempt `attempt` of `(term, epoch)` runs now: begun and not yet
     /// ended (finished, failed or cut off at its time limit).
     pub(crate) fn runs_takeover(&self, term: u64, epoch: u64, attempt: u64) -> bool {
@@ -3484,6 +3496,11 @@ mod tests {
                                        put_keyring_in_force: the new keyring with the tenants \
                                        that get keys held, then with their keys once their \
                                        chains have them";
+        const DELEGATED: &str = "one inside Leadership::change_memory: the certificates of the \
+                                 store and the keys the leader made; one inside \
+                                 Leadership::hold_memory, on a node that does not lead any \
+                                 more: the keys in force without the delegated ones, so nothing \
+                                 is trusted or signed with that was not before";
         const INSTALL: &str = "AppState::install_tenancy, on the only handle to a state that \
                                does not serve yet (Changing::unshared from &mut AppState), at \
                                a start with tenancy on and in the test-only constructor";
@@ -3532,7 +3549,14 @@ mod tests {
             ("takeover.rs", ".replace_keyring(", 1, PUT_BACK),
             ("takeover.rs", ".replace_guard(", 1, PUT_BACK),
             ("tenancy/guard.rs", ".swap(", 1, GUARDED),
-            ("delegated_keys/manager.rs", ".swap(", 1, GUARDED),
+            ("delegated_keys/manager.rs", ".swap(", 2, DELEGATED),
+            (
+                "delegated_keys/manager.rs",
+                "hold_memory(",
+                1,
+                "stand_down: the delegated keys of a node that does not lead any more leave its \
+                 memory. It only takes keys away, so whatever the term it loosens nothing",
+            ),
             ("tenancy/guard.rs", ".loaded_policies.update(", 1, GUARDED),
             ("tenancy/guard.rs", ".replace_guard(", 1, GUARDED),
             ("tenancy/policy_reload.rs", ".replace_others(", 1, GUARDED),
@@ -3637,8 +3661,8 @@ mod tests {
             ("client_spiffe_endpoint.rs", 6, "SPIFFE bundles, fetched from their source"),
             ("clientauth.rs", 1, "the agents and peps in force: changed through change_memory"),
             ("cluster.rs", 48, "the leadership's own state: its role, counters and gauges (the replication and rollback ones too, the unjudged references, the requests that wait at the gate, and whether the digests in force wait to be recorded again), the clock gap, the in-force lock, the digests a tenant keys reload recorded in force ahead of its swap, the keys digests a takeover kept for tenants it could not read, the accepted digests and the last refused override value, the records a takeover holds back and the full rollback check, set once at start (none of them a set in force)"),
-            ("delegated_keys/mod.rs", 2, "the end of the keys' thread, and the lock that holds that end off while a new key is recorded and published"),
-            ("delegated_keys/manager.rs", 4, "the keys the thread made and the certificates it read, the lock of the keys reload it shares, and whether its last try failed: what of them is in force goes there through change_memory. The thread runs on the only node of a store: a store with a leader lease refuses delegated keys at the start"),
+            ("delegated_keys/mod.rs", 3, "the end of the keys' thread, the lock that holds that end off while a new key is recorded and published, and whether the thread runs"),
+            ("delegated_keys/manager.rs", 6, "the keys the thread made, the certificates it read and the withdrawal still owed to the store, all of one (term, epoch) and dropped with it; the lock that makes one key at a time; the hold of a keys reload on the first of these locks; and whether its last try failed or has to wait, which only the metrics and readiness show. What of them is in force goes there through change_memory"),
             ("dpop.rs", 13, "proof jtis seen (only refuses more), the liveness beat, the restart and takeover fence (only rises, so only refuses more), whether a takeover set it (the refusal text only), and the check of the tenants served, set once at start"),
             ("early_close.rs", 1, "one response's own state"),
             ("encryption/ring.rs", 28, "one tenant's key ring (ADR-0040): the keys it keeps, the handle each is used under and when the key service last answered for it, their key records and whether they were written, their order of use, the count of forgets, the lock that makes one key at a time (and a test's hold of it), and eight test hooks; keys, not what the node enforces, and nothing builds a ring yet"),
@@ -3714,7 +3738,7 @@ mod tests {
                     PUT_BACK => "put_back_memory(",
                     KEYRING => "put_keyring_in_force(",
                     // The nearest of the two; no other call ends so in that file.
-                    HOLD_OR_GUARDED => "_memory(",
+                    HOLD_OR_GUARDED | DELEGATED => "_memory(",
                     _ => continue,
                 };
                 for i in at {

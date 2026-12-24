@@ -9,7 +9,9 @@ use attenuo_audit::{
     AuditLog, AuditSink, AuditStore, DelegatedKeyRow, DelegatedKeysIn, ServerStore, SqliteAudit,
     SqliteLeaseStore,
 };
-use attenuo_core::{AgentId, Capability, CapabilitySet, Clock, OriginatingUser, TenantId};
+use attenuo_core::{
+    AgentId, Capability, CapabilitySet, Clock, Decision, DecisionRecord, OriginatingUser, TenantId,
+};
 use attenuo_token::{
     DelegatedKey, ExternalSigner, IssuedToken, Issuer, IssuerConfig, KeyCertificate, SignerError,
     SignerErrorKind, TokenError,
@@ -19,7 +21,7 @@ use time::OffsetDateTime;
 
 use super::manager::{Manager, Parts};
 use super::schedule::{LEAD, TRAIL};
-use super::{Gate, Keeper, KeyStatus, ONLY_NODE};
+use super::{AdoptError, Gate, Keeper, KeyStatus};
 use crate::cluster::{Leadership, Scope};
 use crate::config::DelegatedKeyTimes;
 use crate::issuer_keys::{IssuerKeys, SharedKeys};
@@ -58,9 +60,11 @@ struct Authority {
     asked: AtomicUsize,
     signed: AtomicUsize,
     away: AtomicBool,
-    /// Runs once, while the next signature is made.
-    meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs once, while the next signature is made, with what is signed.
+    meanwhile: Mutex<Option<Meanwhile>>,
 }
+
+type Meanwhile = Box<dyn FnOnce(&[u8]) + Send>;
 
 impl Authority {
     fn new() -> Arc<Self> {
@@ -85,6 +89,11 @@ impl Authority {
 
     /// Run `f` while the next signature is made.
     fn meanwhile(&self, f: impl FnOnce() + Send + 'static) {
+        self.meanwhile_of(move |_| f());
+    }
+
+    /// Run `f` with the statement that is signed while the next signature is made.
+    fn meanwhile_of(&self, f: impl FnOnce(&[u8]) + Send + 'static) {
         *self.meanwhile.lock().unwrap() = Some(Box::new(f));
     }
 
@@ -97,15 +106,22 @@ impl Authority {
     }
 
     fn issuer_of(self: &Arc<Self>, iss: &str) -> Issuer {
+        self.direct_issuer_of(iss).with_delegated_tokens()
+    }
+
+    /// An issuer that signs the tokens itself, with this key.
+    fn issuer_that_signs(self: &Arc<Self>) -> Issuer {
+        self.direct_issuer_of("https://attenuo.test")
+    }
+
+    fn direct_issuer_of(self: &Arc<Self>, iss: &str) -> Issuer {
         let config = IssuerConfig {
             issuer: iss.into(),
             audience: "attenuo".into(),
             max_depth: 4,
             default_ttl: time::Duration::minutes(5),
         };
-        Issuer::with_external_signer(config, self.clone())
-            .unwrap()
-            .with_delegated_tokens()
+        Issuer::with_external_signer(config, self.clone()).unwrap()
     }
 }
 
@@ -120,7 +136,7 @@ impl ExternalSigner for Authority {
         self.asked.fetch_add(1, Ordering::SeqCst);
         let meanwhile = self.meanwhile.lock().unwrap().take();
         if let Some(f) = meanwhile {
-            f();
+            f(message);
         }
         if self.away.load(Ordering::SeqCst) {
             let kind = SignerErrorKind::Unavailable;
@@ -182,22 +198,35 @@ impl Bed {
     }
 
     fn node_led_by(&self, issuer: Issuer, leadership: Arc<Leadership>) -> Node {
+        self.node_with(issuer, leadership, Some((LIFETIME, AHEAD)), LONGEST)
+    }
+
+    /// A node whose issuer key signs the tokens itself.
+    fn direct_node(&self, issuer: Issuer) -> Node {
+        self.node_with(issuer, Arc::new(Leadership::single()), None, LONGEST)
+    }
+
+    fn node_with(
+        &self,
+        issuer: Issuer,
+        leadership: Arc<Leadership>,
+        times: Option<(i64, i64)>,
+        longest: i64,
+    ) -> Node {
         let keys = SharedKeys::new(IssuerKeys::new(issuer).unwrap());
         let metrics = Metrics::new();
+        let times = times.map(|(lifetime, ahead)| {
+            DelegatedKeyTimes::new(Some(lifetime.unsigned_abs()), Some(ahead.unsigned_abs()))
+                .unwrap()
+        });
         let manager = Manager::new(Parts {
             stores: self.stores(),
             keys: keys.clone(),
-            reload: Arc::default(),
             leadership,
             clock: self.clock.clone(),
             metrics: metrics.clone(),
-            node: ONLY_NODE.into(),
-            times: DelegatedKeyTimes::new(
-                Some(LIFETIME.unsigned_abs()),
-                Some(AHEAD.unsigned_abs()),
-            )
-            .unwrap(),
-            longest: time::Duration::seconds(LONGEST),
+            times,
+            longest: time::Duration::seconds(longest),
         });
         Node {
             manager: Arc::new(manager),
@@ -233,14 +262,27 @@ impl Bed {
 
     /// The digests of the records of new keys, in order.
     fn records(&self) -> Vec<String> {
-        let entries = self.audit.range(0, 1_000).unwrap();
-        let of = |e: attenuo_audit::AuditEntry| {
-            assert_eq!(e.record.tool, "admin.keys.delegate");
-            assert_eq!(e.record.originating_subject, "urn:attenuo:token-keys");
-            assert_eq!(e.record.reason, "token_key_certified");
-            e.record.arguments_digest
+        let mine = |r: &DecisionRecord| r.tool == "admin.keys.delegate";
+        let allowed = |r: &DecisionRecord| r.decision == Decision::Allow;
+        let of = |r: DecisionRecord| {
+            assert_eq!(r.originating_subject, "urn:attenuo:token-keys");
+            assert_eq!(r.reason, "token_key_certified");
+            r.arguments_digest
         };
-        entries.into_iter().map(of).collect()
+        let all = self.all_records().into_iter();
+        all.filter(|r| mine(r) && allowed(r)).map(of).collect()
+    }
+
+    fn all_records(&self) -> Vec<DecisionRecord> {
+        let entries = self.audit.range(0, 1_000).unwrap();
+        entries.into_iter().map(|e| e.record).collect()
+    }
+
+    /// The records of withdrawals, in order.
+    fn withdrawals(&self) -> Vec<DecisionRecord> {
+        let mut all = self.all_records();
+        all.retain(|r| r.tool == "admin.keys.withdraw");
+        all
     }
 
     fn insert(&self, certificate: &KeyCertificate) {
@@ -273,12 +315,21 @@ impl Bed {
 
     /// Have every insert into the table fail, until [`mended`](Self::mended).
     fn broken(&self, on: Table) {
+        self.broken_at(on, "INSERT");
+    }
+
+    /// Have every withdrawal fail, until [`mended`](Self::mended).
+    fn broken_withdrawals(&self) {
+        self.broken_at(Table::Rows, "UPDATE");
+    }
+
+    fn broken_at(&self, on: Table, what: &str) {
         let name = match on {
             Table::Rows => "delegated_keys",
             Table::Records => "audit",
         };
         let sql = format!(
-            "CREATE TEMP TRIGGER broken BEFORE INSERT ON main.{name} \
+            "CREATE TEMP TRIGGER broken BEFORE {what} ON main.{name} \
              BEGIN SELECT RAISE(ABORT, 'broken'); END;"
         );
         self.sql(on, &sql);
@@ -420,7 +471,7 @@ fn the_first_key_signs_at_once_and_has_a_record_and_a_row() {
         node.token().unwrap();
     }
     assert_eq!(bed.authority.asked(), 1);
-    assert_eq!(node.manager.status(), KeyStatus::Ok);
+    assert_eq!(node.manager.status(), Some(KeyStatus::Ok));
     assert_eq!(node.metric("delegated_keys_listed"), 1);
     assert_eq!(
         node.metric("delegated_key_not_after_timestamp_seconds"),
@@ -482,7 +533,7 @@ fn over_many_changes_a_verifier_with_an_old_list_never_refuses_a_token() {
             list.contains(&kid),
             "{kid} at {now} is not in the list of {at}"
         );
-        assert_eq!(node.manager.status(), KeyStatus::Ok);
+        assert_eq!(node.manager.status(), Some(KeyStatus::Ok));
         if used.last() != Some(&kid) {
             used.push(kid);
         }
@@ -508,7 +559,7 @@ fn a_key_without_a_record_is_not_stored_nor_published() {
     assert_eq!(bed.records().len(), 1);
     assert_eq!(bed.row_kids(), [one.as_str()]);
     assert_eq!(node.listed(), [one.as_str()]);
-    assert_eq!(node.manager.status(), KeyStatus::Failing);
+    assert_eq!(node.manager.status(), Some(KeyStatus::Failing));
     assert_eq!(
         node.metric("delegated_key_failures_total{step=\"record\"}"),
         1
@@ -529,7 +580,7 @@ fn a_key_without_a_record_is_not_stored_nor_published() {
     // And the node that failed goes on by itself.
     node.step(ASK + 60);
     assert_eq!(node.listed().len(), 2);
-    assert_eq!(node.manager.status(), KeyStatus::Ok);
+    assert_eq!(node.manager.status(), Some(KeyStatus::Ok));
 }
 
 /// Recorded, and the row could not be written: a record of a key that signed nothing.
@@ -625,7 +676,7 @@ fn without_the_authority_the_key_signs_until_its_end_and_no_longer() {
     for now in [ASK, CHANGE - 1, CHANGE, END - 1] {
         node.step(now);
         assert_eq!(node.signer().unwrap(), one, "{now}");
-        assert_eq!(node.manager.status(), KeyStatus::Failing, "{now}");
+        assert_eq!(node.manager.status(), Some(KeyStatus::Failing), "{now}");
     }
     let last = node.token().unwrap().token;
     // With no step: the time alone ends it.
@@ -634,7 +685,7 @@ fn without_the_authority_the_key_signs_until_its_end_and_no_longer() {
         panic!("a key signed at its end");
     };
     assert_eq!(e.kind, SignerErrorKind::Unavailable);
-    assert_eq!(node.manager.status(), KeyStatus::None);
+    assert_eq!(node.manager.status(), Some(KeyStatus::None));
     let (_, log) = logged(|| node.step(END));
     assert!(log.contains("no delegated key signs"), "{log}");
     assert_eq!(node.metric("delegated_key_not_after_timestamp_seconds"), 0);
@@ -653,7 +704,7 @@ fn without_the_authority_the_key_signs_until_its_end_and_no_longer() {
     let two = node.signer().unwrap();
     assert_ne!(two, one);
     assert_eq!(node.certificate(&two).not_before, END + 40 - LEAD);
-    assert_eq!(node.manager.status(), KeyStatus::Ok);
+    assert_eq!(node.manager.status(), Some(KeyStatus::Ok));
 }
 
 /// An authority that is away for less than the lead time changes nothing for a verifier; one
@@ -781,7 +832,7 @@ fn a_table_that_cannot_be_read_signs_and_trusts_nothing() {
     started.unwrap();
     assert!(log.contains("cannot be read"), "{log}");
     assert!(log.contains("no delegated key signs"), "{log}");
-    assert_eq!(node.manager.status(), KeyStatus::None);
+    assert_eq!(node.manager.status(), Some(KeyStatus::None));
     assert!(matches!(node.token(), Err(TokenError::Signer(_))));
     assert!(!node.verifies(&token) && node.listed().is_empty());
     assert_eq!(
@@ -990,30 +1041,29 @@ fn a_certificate_of_an_issuer_key_that_was_replaced_meanwhile_is_not_used() {
     );
 }
 
-/// A new key waits for a keys reload that is under way, and the reload does not wait for the
-/// authority.
+/// A new key waits for a keys reload that puts its keys in force, and the reload does not wait
+/// for the authority.
 #[test]
-fn a_new_key_goes_in_force_under_the_lock_of_the_keys_reload() {
+fn a_new_key_and_a_keys_reload_go_in_force_one_after_the_other() {
     let bed = Bed::new();
     let node = Arc::new(bed.start());
-    let reload = node.manager.reload_lock_for_tests();
     let (asked, seen) = std::sync::mpsc::channel();
-    let held = reload.clone();
+    let (answer, answered) = std::sync::mpsc::channel::<()>();
     bed.authority.meanwhile(move || {
-        // Free while the authority is asked; taken here, as a reload would.
-        let guard = held
-            .try_lock_owned()
-            .expect("no lock while the authority signs");
-        asked.send(guard).unwrap();
+        asked.send(()).unwrap();
+        answered.recv().unwrap();
     });
     let stepping = {
         let node = node.clone();
         std::thread::spawn(move || node.step(ASK))
     };
-    let reloading = seen.recv_timeout(Duration::from_secs(30)).unwrap();
+    seen.recv_timeout(Duration::from_secs(30)).unwrap();
+    // Free while the authority signs.
+    let adopting = node.manager.adopting();
+    answer.send(()).unwrap();
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!((bed.records().len(), bed.row_kids().len()), (1, 1));
-    drop(reloading);
+    drop(adopting);
     stepping.join().unwrap();
     assert_eq!((bed.records().len(), bed.row_kids().len()), (2, 2));
     assert_eq!(node.listed().len(), 2);
@@ -1031,7 +1081,7 @@ fn nothing_is_written_once_the_server_ends() {
     assert_eq!((bed.records().len(), bed.row_kids().len()), (1, 1));
     assert_eq!(node.listed().len(), 1);
     // It is not a failure either.
-    assert_eq!(node.manager.status(), KeyStatus::Ok);
+    assert_eq!(node.manager.status(), Some(KeyStatus::Ok));
 }
 
 #[test]
@@ -1056,13 +1106,13 @@ fn a_step_that_panicked_waits_like_one_that_failed() {
         node.manager.panicked(Duration::from_secs(102));
     });
     assert_eq!(log.matches("panicked").count(), 2, "{log}");
-    assert_eq!(node.manager.status(), KeyStatus::Failing);
+    assert_eq!(node.manager.status(), Some(KeyStatus::Failing));
     *node.since.lock().unwrap() = Duration::from_secs(102);
     node.step_after(ASK, Duration::from_secs(3));
     assert_eq!(bed.authority.asked(), 1);
     node.step_after(ASK, Duration::from_secs(1));
     assert_eq!(bed.authority.asked(), 2);
-    assert_eq!(node.manager.status(), KeyStatus::Ok);
+    assert_eq!(node.manager.status(), Some(KeyStatus::Ok));
 }
 
 /// The thread does what is due by itself, outlives a panic, and ends with its keeper.
@@ -1091,7 +1141,7 @@ fn the_thread_keeps_the_keys_and_ends_with_its_keeper() {
         .meanwhile(|| panic!("a panic of the authority"));
     bed.set(ASK);
     until("the next key", &|| listed() == 2);
-    assert_eq!(keeper.status(), KeyStatus::Ok);
+    assert_eq!(keeper.status(), Some(KeyStatus::Ok));
     drop(keeper);
     until("the end of the thread", &|| kept.strong_count() == 0);
 }
@@ -1138,6 +1188,791 @@ fn what_is_shown_of_a_key_is_its_certificate_and_nothing_else() {
     {
         assert_eq!(members(key), "alg crv kid kty use x");
     }
+}
+
+impl Node {
+    /// What a keys reload does with the delegated keys, for the issuer key of `to` and `retired`
+    /// ones. Answers whether a step is due at once.
+    fn reload(&self, to: &Arc<Authority>, retired: &[[u8; 32]]) -> Result<bool, AdoptError> {
+        let mut issuer = to.issuer();
+        for key in retired {
+            issuer.trust_previous_public_key(*key).unwrap();
+        }
+        self.reload_with(issuer)
+    }
+
+    fn reload_with(&self, issuer: Issuer) -> Result<bool, AdoptError> {
+        let mut adopting = self.manager.adopting();
+        let new = adopting.keys(IssuerKeys::new(issuer).unwrap())?;
+        self.keys.swap(new, &crate::cluster::Changing::for_tests());
+        Ok(adopting.done())
+    }
+
+    fn withdraw(&self) -> Result<super::Withdrawal, crate::error::ApiError> {
+        self.manager.withdraw(&operator(), false)
+    }
+}
+
+fn operator() -> crate::operators::AdminIdentity {
+    crate::operators::AdminIdentity::legacy()
+}
+
+/// The issuer key is changed and the old one stays listed: the key in use signs on, the first key
+/// of the new authority is made at once, is listed for the whole lead time before it signs, and
+/// then takes over, long before the old one's time is up.
+#[test]
+fn after_a_reload_the_old_key_signs_until_one_of_the_new_authority_was_listed() {
+    let bed = Bed::new();
+    let node = bed.start();
+    let one = node.signer().unwrap();
+    let token = node.token().unwrap().token;
+    let new = Authority::new();
+    let due = node.reload(&new, &[bed.authority.public_key()]).unwrap();
+    assert!(!due, "a key signs");
+    assert_eq!(node.signer().unwrap(), one);
+    assert!(node.verifies(&token));
+    let old_signatures = bed.authority.signed();
+    node.step(T + 5);
+    assert_eq!((new.signed(), bed.authority.signed()), (1, old_signatures));
+    let listed = node.listed();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed, bed.row_kids());
+    for now in [T + 6, T + 5 + AHEAD - 1] {
+        node.step(now);
+        assert_eq!(node.signer().unwrap(), one, "{now}");
+    }
+    let late = node.token().unwrap().token;
+    node.step(T + 5 + AHEAD);
+    let two = node.signer().unwrap();
+    assert_ne!(two, one);
+    assert_eq!(node.certificate(&two).certified_by, new.issuer().key_id());
+    assert!(node.verifies(&late));
+    // One key was made for the change, and the next one in its turn.
+    node.step(T + 5 + AHEAD + 60);
+    assert_eq!(new.signed(), 1);
+    assert_eq!(node.listed(), listed);
+}
+
+/// The issuer key is changed near the end of the key in use: the new one takes over then, listed
+/// for as long as there was. And the one that was to come next, of the old authority, is not
+/// used.
+#[test]
+fn a_next_key_of_the_old_authority_is_not_used_after_a_reload() {
+    let bed = Bed::new();
+    let node = bed.start();
+    node.step(ASK);
+    let before = node.listed();
+    assert_eq!(before.len(), 2);
+    let new = Authority::new();
+    node.reload(&new, &[bed.authority.public_key()]).unwrap();
+    assert_eq!(node.listed(), before, "both have a row");
+    node.step(CHANGE - 100);
+    assert_eq!(node.listed().len(), 3);
+    node.step(CHANGE);
+    let two = node.signer().unwrap();
+    assert!(!before.contains(&two));
+    assert_eq!(node.certificate(&two).certified_by, new.issuer().key_id());
+}
+
+/// The old issuer key is not listed any more: its keys and their tokens go with it, and a new
+/// one is due at once.
+#[test]
+fn a_reload_that_drops_the_authority_takes_its_keys() {
+    let bed = Bed::new();
+    let node = bed.start();
+    let one = node.signer().unwrap();
+    let token = node.token().unwrap().token;
+    let new = Authority::new();
+    assert!(node.reload(&new, &[]).unwrap(), "nothing signs");
+    assert!(!node.verifies(&token) && node.listed().is_empty());
+    assert!(matches!(node.token(), Err(TokenError::Signer(_))));
+    // No pause of before holds it back.
+    node.step_after(T, Duration::ZERO);
+    let two = node.signer().unwrap();
+    assert_eq!(node.listed(), [two.as_str()]);
+    assert_ne!(two, one);
+    // Listed again, its certificate is good for as long as it says.
+    node.reload(&new, &[bed.authority.public_key()]).unwrap();
+    assert!(node.verifies(&token));
+    assert_eq!(node.signer().unwrap(), two);
+}
+
+/// A reload with the same issuer key changes nothing about the delegated ones, the next one
+/// included.
+#[test]
+fn a_reload_with_the_same_authority_keeps_every_key() {
+    let bed = Bed::new();
+    let node = bed.start();
+    let one = node.signer().unwrap();
+    node.step(ASK);
+    let listed = node.listed();
+    assert!(!node.reload(&bed.authority, &[]).unwrap());
+    assert_eq!(node.listed(), listed);
+    assert_eq!(node.signer().unwrap(), one);
+    node.step(CHANGE - 1);
+    assert_eq!(node.signer().unwrap(), one);
+    node.step(CHANGE);
+    assert_ne!(node.signer().unwrap(), one);
+    assert_eq!(bed.records().len(), 2);
+}
+
+/// A retired key that was a delegated one is refused by a reload as by a start, and nothing is
+/// changed. A store that cannot say whether one was refuses it too.
+#[test]
+fn a_reload_refuses_a_delegated_key_among_the_retired_ones() {
+    let bed = Bed::new();
+    let node = bed.start();
+    let one = node.signer().unwrap();
+    let raw = node.keys.snapshot().issuer.key_id();
+    let (key, certificate) = certified(&bed.authority.issuer(), T, T + 600);
+    bed.insert(&certificate);
+    let refused = node.reload(&bed.authority, &[key.public_key()]);
+    let Err(AdoptError::Delegated(kid)) = refused else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(kid, certificate.kid);
+    bed.sql(Table::Rows, "ALTER TABLE delegated_keys RENAME TO away;");
+    let retired = [Authority::new().public_key()];
+    let refused = node.reload(&bed.authority, &retired);
+    assert!(matches!(refused, Err(AdoptError::Failed(_))), "{refused:?}");
+    bed.sql(Table::Rows, "ALTER TABLE away RENAME TO delegated_keys;");
+    assert_eq!(node.signer().unwrap(), one);
+    assert_eq!(node.keys.snapshot().issuer.key_id(), raw);
+    node.step(ASK);
+    assert_eq!(node.listed().len(), 2, "it goes on");
+}
+
+/// The rows cannot be read at a reload: the keys this node knows are taken, and it goes on with
+/// them.
+#[test]
+fn a_reload_without_the_rows_keeps_the_keys_it_knows() {
+    let bed = Bed::new();
+    let node = bed.start();
+    let one = node.signer().unwrap();
+    bed.damaged_row(T + 9_000);
+    let new = Authority::new();
+    let (due, log) = logged(|| node.reload(&new, &[bed.authority.public_key()]).unwrap());
+    assert!(!due);
+    assert!(log.contains("cannot be read"), "{log}");
+    assert_eq!(node.listed(), [one.as_str()]);
+    node.step(T + 5);
+    node.step(T + 5 + AHEAD);
+    assert_ne!(node.signer().unwrap(), one);
+    // Without the old authority nothing of them is left.
+    assert!(node.reload(&Authority::new(), &[]).unwrap());
+    assert!(node.listed().is_empty());
+}
+
+/// A key that is certified while a reload or a withdrawal goes in force is thrown away, also
+/// when the issuer key is the same, and the next step makes one. It is no failure.
+#[test]
+fn a_key_that_was_planned_before_a_change_is_not_used() {
+    for withdrawal in [false, true] {
+        let bed = Bed::new();
+        let node = Arc::new(bed.start());
+        let (inner, authority) = (node.clone(), bed.authority.clone());
+        bed.authority.meanwhile(move || {
+            if withdrawal {
+                assert_eq!(inner.withdraw().unwrap().withdrawn.len(), 1);
+            } else {
+                inner.reload(&authority, &[]).unwrap();
+            }
+        });
+        node.step(ASK);
+        assert_eq!(bed.records().len(), 1, "{withdrawal}");
+        assert_eq!(bed.row_kids().len(), usize::from(!withdrawal));
+        assert_eq!(node.signer().is_some(), !withdrawal);
+        node.step_after(ASK, Duration::ZERO);
+        assert_eq!(bed.records().len(), 2);
+        assert!(node.signer().is_some());
+        assert_eq!(node.listed(), bed.row_kids());
+        assert_eq!(node.manager.status(), Some(KeyStatus::Ok));
+        assert_eq!(
+            node.metric("delegated_key_failures_total{step=\"certify\"}"),
+            0
+        );
+    }
+}
+
+/// Two steps at one time, as of the thread and of a request that needs a key, make one key.
+#[test]
+fn two_steps_at_once_make_one_key() {
+    let bed = Bed::new();
+    let node = Arc::new(bed.start());
+    let (asked, seen) = std::sync::mpsc::channel();
+    let (answer, answered) = std::sync::mpsc::channel::<()>();
+    bed.authority.meanwhile(move || {
+        asked.send(()).unwrap();
+        answered.recv().unwrap();
+    });
+    let step = |node: &Arc<Node>| {
+        let (manager, since) = (node.manager.clone(), Duration::from_secs(3_600));
+        std::thread::spawn(move || manager.step(since))
+    };
+    bed.set(ASK);
+    let first = step(&node);
+    seen.recv_timeout(Duration::from_secs(30)).unwrap();
+    let second = step(&node);
+    std::thread::sleep(Duration::from_millis(100));
+    answer.send(()).unwrap();
+    first.join().unwrap();
+    second.join().unwrap();
+    assert_eq!(bed.authority.asked(), 2);
+    assert_eq!(bed.records().len(), 2);
+}
+
+fn withdrawal_digest(arguments: serde_json::Value) -> String {
+    attenuo_core::ToolCall::new("attenuo", "admin.keys.withdraw", arguments).arguments_digest()
+}
+
+/// A withdrawal takes every key at once, those of another run and one that ended within the
+/// hour too; nothing of them verifies; and the next step makes a key that signs at once.
+#[test]
+fn a_withdrawal_takes_every_key_and_the_next_one_signs_at_once() {
+    let bed = Bed::new();
+    let tokens = [bed.start(), bed.start()].map(|n| n.token().unwrap().token);
+    let ended = certified(&bed.authority.issuer(), T - 5_000, T - LONGEST - 60).1;
+    bed.insert(&ended);
+    let node = bed.start();
+    let mine = node.token().unwrap().token;
+    assert_eq!(node.listed().len(), 3);
+    let mut all = bed.row_kids();
+    all.push(ended.kid.clone());
+    let done = node.withdraw().unwrap();
+    assert_eq!(sorted(done.withdrawn.clone()), sorted(all.clone()));
+    assert_eq!(done.in_force, done.withdrawn);
+    assert!(!done.read_failed);
+    assert!(node.listed().is_empty() && bed.row_kids().is_empty());
+    for token in tokens.iter().chain([&mine]) {
+        assert!(!node.verifies(token));
+    }
+    assert!(matches!(node.token(), Err(TokenError::Signer(_))));
+    // Recorded as the operator's, with both lists.
+    let records = bed.withdrawals();
+    assert_eq!(records.len(), 1);
+    assert_eq!(Some(records[0].id), done.audit_id);
+    assert_eq!(records[0].originating_subject, "urn:attenuo:admin");
+    let args = serde_json::json!({
+        "in_force": done.in_force, "read_failed": false, "withdrawn": done.withdrawn,
+    });
+    assert_eq!(records[0].arguments_digest, withdrawal_digest(args));
+    node.step_after(T, Duration::ZERO);
+    let new = node.signer().unwrap();
+    assert!(!all.contains(&new));
+    assert_eq!(node.listed(), [new.as_str()]);
+    // A restart does not bring them back.
+    let next = bed.start();
+    assert!(!next.verifies(&mine));
+    assert_eq!(next.listed().len(), 2);
+}
+
+/// The key service is away: the keys are withdrawn all the same, no token is signed until it is
+/// back, and then one is.
+#[test]
+fn a_withdrawal_needs_no_authority() {
+    let bed = Bed::new();
+    let node = bed.start();
+    let token = node.token().unwrap().token;
+    bed.authority.away(true);
+    let done = node.withdraw().unwrap();
+    assert_eq!(done.withdrawn.len(), 1);
+    assert_eq!(bed.authority.asked(), 1, "it was not asked");
+    node.step(T);
+    assert!(node.signer().is_none() && !node.verifies(&token));
+    assert_eq!(node.manager.status(), Some(KeyStatus::None));
+    bed.authority.away(false);
+    node.step(T + 5);
+    assert!(node.signer().is_some());
+    assert_eq!(node.manager.status(), Some(KeyStatus::Ok));
+}
+
+/// A damaged row stops the read and not the withdrawal, which is the way out of it.
+#[test]
+fn a_withdrawal_takes_the_rows_that_cannot_be_read() {
+    let bed = Bed::new();
+    let node = bed.start();
+    let one = node.signer().unwrap();
+    bed.damaged_row(T + 9_000);
+    let broken = bed.node();
+    broken.manager.start().unwrap();
+    assert_eq!(broken.manager.status(), Some(KeyStatus::None));
+    let done = broken.withdraw().unwrap();
+    assert!(done.read_failed);
+    assert_eq!(
+        sorted(done.withdrawn.clone()),
+        sorted(vec!["damaged".into(), one])
+    );
+    assert!(done.in_force.is_empty(), "it never read any");
+    let args = serde_json::json!({
+        "in_force": [], "read_failed": true, "withdrawn": done.withdrawn,
+    });
+    assert_eq!(
+        bed.withdrawals()[0].arguments_digest,
+        withdrawal_digest(args)
+    );
+    broken.step(T + 1);
+    assert_eq!(broken.manager.status(), Some(KeyStatus::Ok));
+}
+
+/// The audit log takes no record: the withdrawal stands, is logged and counted; and one that has
+/// to be recorded first changes nothing.
+#[test]
+fn a_withdrawal_stands_without_its_record_unless_that_has_to_come_first() {
+    let bed = Bed::new();
+    let node = bed.start();
+    let token = node.token().unwrap().token;
+    bed.broken(Table::Records);
+    assert!(node.manager.withdraw(&operator(), true).is_err());
+    assert!(node.verifies(&token) && node.signer().is_some());
+    assert_eq!(bed.row_kids().len(), 1);
+    let (done, log) = logged(|| node.withdraw().unwrap());
+    assert_eq!((done.withdrawn.len(), done.audit_id), (1, None));
+    assert!(!node.verifies(&token) && bed.row_kids().is_empty());
+    assert!(log.contains("was not audited"), "{log}");
+    let counted = node.metric("admin_actions_unaudited_total{tool=\"admin.keys.withdraw\"}");
+    assert_eq!(counted, 1);
+    bed.mended(Table::Records);
+    node.step(T);
+    // With its record first: what is in force, and not yet what was withdrawn.
+    let kid = node.signer().unwrap();
+    let done = node.manager.withdraw(&operator(), true).unwrap();
+    assert_eq!(done.withdrawn, [kid.as_str()]);
+    let records = bed.withdrawals();
+    assert_eq!(records.len(), 1);
+    assert_eq!(Some(records[0].id), done.audit_id);
+    let args = serde_json::json!({ "in_force": [kid], "read_failed": false });
+    assert_eq!(records[0].arguments_digest, withdrawal_digest(args));
+}
+
+/// The store does not take the withdrawal: nothing is trusted or signed here all the same, no key
+/// is made, and the withdrawal is tried again until it is there, with its record. A reload in
+/// between brings nothing back.
+#[test]
+fn a_withdrawal_that_the_store_refuses_is_owed() {
+    let bed = Bed::new();
+    let node = bed.start();
+    let token = node.token().unwrap().token;
+    let kid = node.signer().unwrap();
+    bed.broken_withdrawals();
+    let refused = node.withdraw().unwrap_err();
+    assert_eq!(refused.stable_code(), "delegated_keys_not_withdrawn");
+    assert_eq!(refused.status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    assert!(bed.withdrawals().is_empty());
+    let nothing = || {
+        assert!(!node.verifies(&token) && node.signer().is_none());
+        assert!(node.listed().is_empty());
+        assert_eq!(node.manager.status(), Some(KeyStatus::None));
+        assert_eq!(bed.authority.asked(), 1, "no key while one is owed");
+    };
+    nothing();
+    // The pause of a failed try holds here too.
+    node.step_after(T, Duration::ZERO);
+    let failed = || node.metric("delegated_key_failures_total{step=\"withdraw\"}");
+    assert_eq!(failed(), 1);
+    node.step(T + 5);
+    assert_eq!(failed(), 2);
+    nothing();
+    node.reload(&bed.authority, &[]).unwrap();
+    nothing();
+    bed.mended(Table::Rows);
+    node.step(T + 10);
+    let new = node.signer().unwrap();
+    assert_eq!(node.listed(), [new.as_str()]);
+    assert_eq!(bed.row_kids(), [new.as_str()]);
+    assert!(!node.verifies(&token));
+    let args = serde_json::json!({ "in_force": [kid], "withdrawn": [kid] });
+    let records = bed.withdrawals();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].arguments_digest, withdrawal_digest(args));
+}
+
+/// Where the issuer key signs the tokens there is no key to make. Those of a time before stay
+/// listed until theirs, beside the issuer key, and can be withdrawn; and a server that never had
+/// one says nothing of them.
+#[test]
+fn after_a_change_back_the_keys_in_force_are_listed_until_their_time() {
+    let bed = Bed::new();
+    let direct = |bed: &Bed| {
+        let node = bed.direct_node(bed.authority.issuer_that_signs());
+        node.manager.start().unwrap();
+        node
+    };
+    let never = direct(&bed);
+    assert_eq!(never.keys.snapshot().generation(), 0, "nothing was changed");
+    assert_eq!(never.keys.snapshot().jwks_max_age(at(T)), None);
+    assert_eq!(never.manager.status(), None);
+    assert!(!never.manager.has_work());
+
+    let before = bed.start();
+    let (token, kid) = (before.token().unwrap().token, before.signer().unwrap());
+    let asked = bed.authority.asked();
+    let node = direct(&bed);
+    assert!(node.verifies(&token));
+    assert!(!node.manager.has_work() && node.manager.status().is_none());
+    assert_eq!(node.metric("delegated_keys_listed"), 1);
+    let own = node.keys.snapshot().issuer.key_id();
+    let kids = |now: i64| -> Vec<String> {
+        let jwks = node.keys.snapshot().jwks(at(now)).unwrap();
+        let kids = jwks["keys"].as_array().unwrap().iter();
+        kids.map(|k| k["kid"].as_str().unwrap().into()).collect()
+    };
+    assert_eq!(kids(T), [own.clone(), kid.clone()]);
+    assert_eq!(kids(END + LONGEST - 1), [own.clone(), kid.clone()]);
+    assert_eq!(kids(END + LONGEST), std::slice::from_ref(&own));
+    let age = |now: i64| node.keys.snapshot().jwks_max_age(at(now));
+    assert_eq!(age(END + LONGEST - 7), Some(time::Duration::seconds(7)));
+    assert_eq!(age(END + LONGEST), None);
+    // The issuer key signs, and no key is made, now or later.
+    for now in [T, ASK, END] {
+        node.step(now);
+        assert_eq!(kid_of(&node.token().unwrap().token), own);
+    }
+    assert_eq!(bed.records().len(), 1);
+    assert_eq!(bed.authority.asked(), asked + 3 * 2, "two for each token");
+    // A keys reload keeps it, and one that drops its authority does not.
+    bed.set(T + 60);
+    node.reload_with(bed.authority.issuer_that_signs()).unwrap();
+    assert!(node.verifies(&token));
+    node.withdraw().unwrap();
+    assert!(!node.verifies(&token));
+    assert_eq!(kids(T + 60), [own]);
+    assert!(!direct(&bed).verifies(&token));
+}
+
+/// Rows that cannot be read do not keep such a server from starting or signing: none of the old
+/// keys is trusted, `/readyz` says so, and it is tried again.
+#[test]
+fn after_a_change_back_a_damaged_row_takes_the_old_keys_only() {
+    let bed = Bed::new();
+    let token = bed.start().token().unwrap().token;
+    bed.damaged_row(T + 9_000);
+    let node = bed.direct_node(bed.authority.issuer_that_signs());
+    let ((), log) = logged(|| node.manager.start().unwrap());
+    assert!(log.contains("none of them is trusted"), "{log}");
+    assert!(!log.contains("no delegated key signs"), "{log}");
+    assert!(node.token().is_ok() && !node.verifies(&token));
+    assert_eq!(node.manager.status(), Some(KeyStatus::Failing));
+    assert!(node.manager.has_work());
+    node.withdraw().unwrap();
+    node.step(T + 5);
+    assert_eq!(node.manager.status(), None);
+    assert!(!node.manager.has_work());
+}
+
+/// The thread of a server whose issuer key signs the tokens runs only while something is left to
+/// do.
+#[test]
+fn the_thread_ends_when_nothing_is_left_to_do() {
+    let bed = Bed::new();
+    drop(bed.start());
+    let node = bed.direct_node(bed.authority.issuer_that_signs());
+    let keeper = Keeper::start(Arc::into_inner(node.manager).unwrap()).unwrap();
+    let runs = || *keeper.runs.lock().unwrap();
+    assert!(!runs());
+    bed.broken_withdrawals();
+    assert!(keeper.withdraw(&operator(), false).is_err());
+    assert!(runs(), "the withdrawal is owed");
+    bed.mended(Table::Rows);
+    let start = Instant::now();
+    while runs() {
+        assert!(start.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(bed.row_kids().is_empty());
+    assert_eq!(bed.withdrawals().len(), 1);
+}
+
+/// A server that ends and starts again every ten seconds would list one key more each time. Once
+/// there are many the key of a start waits, so far apart that their number has a bound
+/// (`schedule`), the server says what is the matter, and no start is refused. One that then goes
+/// on running gets its key within a minute, and a withdrawal makes room.
+#[test]
+fn starts_over_and_over_do_not_grow_the_list_without_a_bound() {
+    let bed = Bed::new();
+    // What the schedule needs for these times, and the starts that nothing holds back.
+    let free = 3 + 128;
+    for _ in 0..free - 4 {
+        let (_, c) = certified(&bed.authority.issuer(), T - 60, T - 60 + LIFETIME);
+        bed.insert(&c);
+    }
+    let made: Vec<i64> = (0..30)
+        .map(|i| T + 10 * i)
+        .filter(|&start| {
+            bed.set(start);
+            let node = bed.node();
+            let ((), log) = logged(|| node.manager.start().unwrap());
+            if node.signer().is_some() {
+                assert_eq!(node.manager.status(), Some(KeyStatus::Ok));
+                return true;
+            }
+            assert!(node.listed().len() >= free);
+            assert_eq!(node.manager.status(), Some(KeyStatus::Waiting));
+            assert!(
+                log.contains("has to wait") && log.contains("listed="),
+                "{log}"
+            );
+            let ((), log) = logged(|| node.step_after(start + 1, Duration::from_secs(1)));
+            assert!(!log.contains("has to wait"), "said once: {log}");
+            false
+        })
+        .collect();
+    // Four at once, and from then on one in 36 s.
+    let after = |s: i64| T + 30 + s;
+    assert_eq!(made[..4], [T, T + 10, T + 20, T + 30]);
+    assert_eq!(made[4..], [40, 80, 120, 160, 200, 240].map(after));
+    let mut now = T + 300;
+    bed.set(now);
+    let node = bed.node();
+    node.manager.start().unwrap();
+    while node.signer().is_none() {
+        assert_eq!(node.manager.status(), Some(KeyStatus::Waiting));
+        now += 1;
+        assert!(now <= T + 306);
+        node.step_after(now, Duration::from_secs(1));
+    }
+    assert_eq!(node.manager.status(), Some(KeyStatus::Ok));
+    let node = bed.node();
+    node.manager.start().unwrap();
+    assert_eq!(node.manager.status(), Some(KeyStatus::Waiting));
+    node.withdraw().unwrap();
+    node.step_after(now, Duration::ZERO);
+    assert_eq!(node.manager.status(), Some(KeyStatus::Ok));
+    assert_eq!(node.listed().len(), 1);
+}
+
+/// Many keys are in force, and the successor of the one that signs is made in its turn all the
+/// same.
+#[test]
+fn the_next_key_in_turn_never_waits_for_room() {
+    let bed = Bed::new();
+    let node = bed.start();
+    let one = node.signer().unwrap();
+    for i in 0..200 {
+        let (_, c) = certified(&bed.authority.issuer(), T, T + LIFETIME + i);
+        bed.insert(&c);
+    }
+    node.reload(&bed.authority, &[]).unwrap();
+    assert_eq!(node.listed().len(), 201);
+    node.step(ASK);
+    assert_eq!(node.listed().len(), 202);
+    node.step(CHANGE);
+    assert_ne!(node.signer().unwrap(), one);
+}
+
+/// Times with which even keys in turn would make the list too long are refused at the start.
+#[test]
+fn times_that_would_list_too_many_keys_refuse_the_start() {
+    let bed = Bed::new();
+    let node = |longest: i64| {
+        let single = Arc::new(Leadership::single());
+        bed.node_with(bed.authority.issuer(), single, Some((600, 60)), longest)
+    };
+    let day = 86_400;
+    let e = node(4 * day).manager.start().unwrap_err().to_string();
+    assert!(e.contains("max_ttl_seconds"), "{e}");
+    assert_eq!(bed.authority.asked(), 0);
+    node(3 * day).manager.start().unwrap();
+}
+
+/// The `kid` in a statement that is signed.
+fn kid_signed(message: &[u8]) -> String {
+    let text = String::from_utf8_lossy(message);
+    let json = text.find('{').unwrap();
+    let statement: serde_json::Value = serde_json::from_str(&text[json..]).unwrap();
+    statement["kid"].as_str().unwrap().into()
+}
+
+/// The store has a row of the new key's `kid` when it is asked to write one. With the very
+/// certificate it is the row that was to be written, as after an answer that got lost, and the
+/// key is used. With another one the key is refused, and the refusal is recorded.
+#[test]
+fn a_row_that_is_there_already_is_read_back_and_compared() {
+    for same in [true, false] {
+        let bed = Bed::new();
+        let node = bed.start();
+        let one = node.signer().unwrap();
+        // The next insert is made twice: the store writes the row and then answers that it was
+        // there; or another certificate comes first.
+        let other = certified(&bed.authority.issuer(), T, T + 60).1;
+        let (leases, clock) = (bed.leases.clone(), bed.clock.clone());
+        let authority = bed.authority.clone();
+        let made = Arc::new(Mutex::new(String::new()));
+        let kept = made.clone();
+        bed.authority.meanwhile_of(move |message| {
+            let kid = kid_signed(message);
+            *kept.lock().unwrap() = kid.clone();
+            let text = String::from_utf8_lossy(message);
+            let json = &text[text.find('{').unwrap()..];
+            let mut members: serde_json::Value = serde_json::from_str(json).unwrap();
+            use base64::Engine as _;
+            let signature = authority.key.sign(message);
+            members["signature"] = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(signature.as_ref())
+                .into();
+            members["certified_by"] = authority.issuer().key_id().into();
+            let mut c: KeyCertificate = serde_json::from_value(members).unwrap();
+            if !same {
+                c.x.clone_from(&other.x);
+            }
+            let default = TenantId::default_tenant();
+            let row = DelegatedKeyRow::new(&default, &c, None, clock.now_utc()).unwrap();
+            assert!(leases.insert_delegated_key(&default, &row).unwrap());
+        });
+        let ((), log) = logged(|| node.step(ASK));
+        let kid = made.lock().unwrap().clone();
+        assert_eq!(node.listed().contains(&kid), same, "{log}");
+        assert_eq!(node.signer().unwrap(), one);
+        let denied: Vec<_> = bed
+            .all_records()
+            .into_iter()
+            .filter(|r| r.decision == Decision::Deny)
+            .map(|r| (r.tool, r.reason, r.originating_subject))
+            .collect();
+        if same {
+            assert!(denied.is_empty());
+            assert!(log.contains("there already"), "{log}");
+            node.step(CHANGE);
+            assert_eq!(node.signer().unwrap(), kid);
+        } else {
+            let of = |s: &str| s.to_owned();
+            assert_eq!(
+                denied,
+                [(
+                    of("admin.keys.delegate"),
+                    of("token_key_conflict"),
+                    of("urn:attenuo:token-keys")
+                )]
+            );
+            assert_eq!(
+                node.metric("delegated_key_failures_total{step=\"store\"}"),
+                1
+            );
+            // Another key, with a `kid` of its own, is made at the next try.
+            node.step(ASK + 60);
+            assert_eq!(node.listed().len(), 2);
+        }
+    }
+}
+
+/// A node that leads for a time and then does not: a [`Leadership`] a test sets, on the stores of
+/// the bed.
+struct Leader {
+    node: Node,
+    leads: Arc<Leadership>,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl Leader {
+    fn new(bed: &Bed) -> Self {
+        let leads = Arc::new(Leadership::manual(None));
+        let node = bed.node_led_by(bed.authority.issuer(), leads.clone());
+        node.manager.start().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        Self {
+            node,
+            leads,
+            runtime,
+        }
+    }
+
+    /// Take the lead at `epoch`, and do what a takeover does with the token keys.
+    fn lead(&self, epoch: u64) {
+        self.leads.set_serving(Some(epoch));
+        self.runtime.block_on(self.leads.ensure_ready());
+        self.node.manager.turn();
+    }
+
+    fn lose(&self) {
+        self.leads.set_serving(None);
+        self.node.manager.turn();
+    }
+}
+
+/// A standby makes no key. The node that takes the lead lists the keys of the one before, whose
+/// tokens verify, and signs with one of its own that names its epoch. The node that lost the
+/// lead has no key left in memory and signs nothing; when it leads again it begins anew.
+#[test]
+fn a_new_leader_lists_the_old_keys_and_the_old_leader_signs_nothing_more() {
+    let bed = Bed::new();
+    let (a, b) = (Leader::new(&bed), Leader::new(&bed));
+    a.node.manager.turn();
+    assert!(a.node.listed().is_empty() && bed.records().is_empty());
+    assert_eq!(a.node.metric("delegated_keys_listed"), 0);
+    a.lead(1);
+    let one = a.node.signer().unwrap();
+    let certificate = a.node.certificate(&one);
+    assert_eq!(certificate.node, "leader-1");
+    assert_eq!(bed.rows()[0].epoch, Some(1));
+    let token = a.node.token().unwrap().token;
+    a.lose();
+    assert!(a.node.token().is_err());
+    assert!(a.node.listed().is_empty());
+    let generation = a.node.keys.snapshot().generation();
+    a.node.manager.turn();
+    assert_eq!(a.node.keys.snapshot().generation(), generation, "once");
+    b.lead(2);
+    assert!(b.node.verifies(&token));
+    let two = b.node.signer().unwrap();
+    assert_ne!(two, one);
+    assert_eq!(b.node.certificate(&two).node, "leader-2");
+    assert_eq!(b.node.listed(), sorted(vec![one.clone(), two.clone()]));
+    // Its key goes on over a step, and is not made again.
+    b.node.manager.turn();
+    assert_eq!(b.node.signer().unwrap(), two);
+    b.lose();
+    a.lead(3);
+    let three = a.node.signer().unwrap();
+    assert!(
+        ![&one, &two].contains(&&three),
+        "its old private half is gone"
+    );
+    assert_eq!(a.node.listed(), sorted(vec![one, two, three]));
+}
+
+/// The clock of the new leader is behind: the keys of the old one, whose first use is still ahead
+/// there, are listed and verify, and its own key is for its own time. One whose clock is ahead
+/// drops the old keys when their time is up by its clock, and no later.
+#[test]
+fn a_new_leader_whose_clock_is_off_has_a_key_for_its_own_time() {
+    for (off, listed) in [(-600, 2), (-40, 2), (LIFETIME, 2), (LIFETIME + LONGEST, 1)] {
+        let bed = Bed::new();
+        let (a, b) = (Leader::new(&bed), Leader::new(&bed));
+        a.lead(1);
+        a.lose();
+        bed.set(T + off);
+        b.lead(2);
+        let own = b.node.signer().unwrap();
+        assert_eq!(b.node.certificate(&own).not_before, T + off - LEAD, "{off}");
+        assert_eq!(b.node.listed().len(), listed, "{off}");
+    }
+}
+
+/// A withdrawal that is still owed when the term ends is not made in a later one, where another
+/// leader may have made keys since. The log says so.
+#[test]
+fn a_withdrawal_owed_by_an_ended_term_is_not_made_later() {
+    let bed = Bed::new();
+    let (a, b) = (Leader::new(&bed), Leader::new(&bed));
+    a.lead(1);
+    bed.broken_withdrawals();
+    let scope = |term, epoch| Some(Scope::Term { term, epoch });
+    let (term, epoch) = a.leads.serving().unwrap();
+    let refused = Scope::run(scope(term, epoch), || a.node.withdraw());
+    assert!(refused.is_err());
+    bed.mended(Table::Rows);
+    let ((), log) = logged(|| a.lose());
+    assert!(log.contains("ask for it again"), "{log}");
+    b.lead(2);
+    b.lose();
+    a.lead(3);
+    assert_eq!(bed.row_kids().len(), 3);
+    assert_eq!(a.node.listed(), bed.row_kids());
+    // Work of an ended term withdraws nothing.
+    let refused = Scope::run(scope(term, epoch), || a.node.withdraw());
+    assert_eq!(refused.unwrap_err().stable_code(), "not_leader");
+    assert_eq!(bed.row_kids().len(), 3);
 }
 
 /// Run `f` and answer what it logged on this thread.

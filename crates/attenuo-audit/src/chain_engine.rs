@@ -86,17 +86,19 @@ pub fn slack_tail_limit(every: u64) -> u64 {
 
 /// The tools of the records
 /// [`AuditLog::append_with_slack`](crate::AuditLog::append_with_slack) takes past the
-/// ordinary bound: an operator's lease revocation, keys reload, and an operators or agents
-/// reload that only removes or narrows entries, all defensive or recovery actions that have
+/// ordinary bound: an operator's lease revocation, keys reload, an operators or agents
+/// reload that only removes or narrows entries, and a withdrawal of the delegated token keys
+/// (ADR-0041), all defensive or recovery actions that have
 /// taken effect before their record is written; and a new leader's promotion record when its
 /// configuration is the old leader's ([`PROMOTE_TOOL`], ADR-0037 section 2). Only allowed
 /// records of server `attenuo` (the server's own) of these tools and kinds, made by an
 /// operator, qualify ([`slack_eligible`]).
-pub const SLACK_TOOLS: [&str; 5] = [
+pub const SLACK_TOOLS: [&str; 6] = [
     "admin.lease.revoke",
     "admin.keys.reload",
     "admin.operators.reload",
     "admin.agents.reload",
+    "admin.keys.withdraw",
     PROMOTE_TOOL,
 ];
 
@@ -124,8 +126,8 @@ const ADMIN_SUBJECT: &str = "urn:attenuo:admin";
 ///
 /// - a lease revocation: kind `lease_revoke`, tool `admin.lease.revoke`, reason
 ///   `admin_action`;
-/// - a keys, operators or agents reload: kind `admin`, its tool in [`SLACK_TOOLS`], reason
-///   `admin_action`;
+/// - a keys, operators or agents reload, or a withdrawal of the delegated token keys: kind
+///   `admin`, its tool in [`SLACK_TOOLS`], reason `admin_action`;
 /// - a promotion: kind `admin`, tool [`PROMOTE_TOOL`], reason [`PROMOTE_NO_DRIFT`] and no
 ///   other (a promotion recorded with `admin_action` had a configuration digest that differs).
 ///
@@ -144,7 +146,7 @@ pub fn slack_eligible(record: &DecisionRecord) -> bool {
         && match record.kind {
             RecordKind::LeaseRevoke => tool == SLACK_TOOLS[0] && record.reason == ADMIN_ACTION,
             RecordKind::Admin if tool == PROMOTE_TOOL => record.reason == PROMOTE_NO_DRIFT,
-            RecordKind::Admin => SLACK_TOOLS[1..4].contains(&tool) && record.reason == ADMIN_ACTION,
+            RecordKind::Admin => SLACK_TOOLS[1..5].contains(&tool) && record.reason == ADMIN_ACTION,
             _ => false,
         }
 }

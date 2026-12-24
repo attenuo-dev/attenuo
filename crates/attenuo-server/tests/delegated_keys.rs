@@ -2,8 +2,10 @@
 //! a fake Vault: a token verifies with the published JWK Set alone, and the certificate of its
 //! key with the Vault key; Vault is asked once for a key and never for a token; while it is
 //! away tokens are signed until the key ends and then `503 signer_unavailable` is answered; a
-//! restart lists the keys of the run before; the audit log stays signed by the issuer key. No
-//! setting turns this on: the server is made by a constructor for tests.
+//! restart lists the keys of the run before; the audit log stays signed by the issuer key; a
+//! keys reload keeps the keys that the new issuer keys vouch for; and a withdrawal ends them
+//! all, whatever else does not work. No setting turns this on: the server is made by a
+//! constructor for tests.
 
 mod common;
 mod fake_vault;
@@ -88,26 +90,26 @@ impl Bed {
 
     /// The config, with `vault` at the end of `[issuer.vault]` and `more` at its own end.
     fn config(&self, vault: &str, more: &str) -> Config {
+        self.rewrite(1, &[1], "", &format!("{vault}\n{more}"))
+    }
+
+    /// Write the config with `version` of the Vault key to sign, `pinned` as its versions,
+    /// `issuer` at the end of `[issuer]`, and `more` right after `[issuer.vault]`.
+    fn rewrite(&self, version: u64, pinned: &[u64], issuer: &str, more: &str) -> Config {
         let path = self.dir.path().join("attenuo.toml");
-        let kid = Issuer::public_key_id(self.vault.public_key(1));
-        // The keys of a file are refused with the Postgres store.
-        let audit = if more.contains("postgres") {
-            String::new()
-        } else {
-            let file = self.dir.path().join("audit.sqlite");
-            let file = file.display();
-            format!("[audit]\nsqlite_path = \"{file}\"\ncheckpoint_every = 1000\n")
-        };
+        let kid = |v: &u64| Issuer::public_key_id(self.vault.public_key(*v));
+        let kids: Vec<String> = pinned.iter().map(kid).collect();
         let text = format!(
-            "[issuer]\nissuer = \"https://attenuo.test\"\nmax_ttl_seconds = {TOKENS}\n\n\
+            "[issuer]\nissuer = \"https://attenuo.test\"\nmax_ttl_seconds = {TOKENS}\n{issuer}\n\n\
              [issuer.vault]\naddress = \"{}\"\nkey = \"attenuo-issuer\"\ntoken_path = \"{}\"\n\
-             key_version = 1\nexpected_kids = [\"{kid}\"]\ntimeout_ms = 300\nmax_attempts = 2\n\
-             {vault}\n\
+             key_version = {version}\nexpected_kids = {kids:?}\ntimeout_ms = 300\n\
+             max_attempts = 2\n{more}\n\
              [approvals]\nttl_seconds = {APPROVALS}\n\n\
-             {audit}\n\
-             [admin]\ntoken = \"{}\"\n\n[dev]\nallow_root_mint = true\n\n{more}",
+             [audit]\nsqlite_path = \"{}\"\ncheckpoint_every = 1000\n\n\
+             [admin]\ntoken = \"{}\"\n\n[dev]\nallow_root_mint = true\n",
             self.vault.address(),
             self.dir.path().join("vault-token").display(),
+            self.dir.path().join("audit.sqlite").display(),
             self.admin,
         );
         std::fs::write(&path, text).unwrap();
@@ -174,8 +176,37 @@ impl Bed {
         }
     }
 
+    /// `POST /admin/keys/reload` with `body`.
+    async fn reload(&self, on: &Server, body: &Value) -> (StatusCode, Value) {
+        let request = self.client.post(on.http.url("/admin/keys/reload"));
+        self.send(request.bearer_auth(&self.admin).json(body)).await
+    }
+
+    /// Ask for tokens until `kid` signs one, and answer that one.
+    async fn signs_with(&self, on: &Server, kid: &str) -> String {
+        let start = Instant::now();
+        loop {
+            let token = self.token(on).await;
+            if verified(&token, &self.get(on, JWKS).await) == kid {
+                return token;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "another key");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Run `sql` on the store's file, beside the server.
+    fn sql(&self, sql: &str) {
+        let file = self.dir.path().join("audit.sqlite");
+        let store = rusqlite::Connection::open(file).unwrap();
+        store.busy_timeout(Duration::from_secs(20)).unwrap();
+        store.execute_batch(sql).unwrap();
+    }
+
     async fn readiness(&self, on: &Server) -> Value {
-        self.get(on, "/readyz").await["checks"]["delegated_key"].clone()
+        // Not ready just after a restart, while the fence for DPoP proofs holds.
+        let (_, body) = self.send(self.client.get(on.http.url("/readyz"))).await;
+        body["checks"]["delegated_key"].clone()
     }
 }
 
@@ -188,6 +219,21 @@ impl Server {
             .await
             .expect("the state is dropped");
     }
+}
+
+fn withdraw() -> Value {
+    json!({"withdraw_delegated_keys": true})
+}
+
+/// The raw Ed25519 public key `x` as a PEM file.
+fn public_pem(x: &[u8]) -> String {
+    use base64::engine::general_purpose::STANDARD;
+    let prefix = [
+        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+    ];
+    let der = [&prefix[..], x].concat();
+    let body = STANDARD.encode(der);
+    format!("-----BEGIN PUBLIC KEY-----\n{body}\n-----END PUBLIC KEY-----\n")
 }
 
 /// The `kid`s of a list of keys or certificates, in order.
@@ -362,21 +408,301 @@ async fn a_restart_takes_the_tokens_of_the_run_before() {
     assert!(!bed.listed(&second, 1).await.contains(&one));
 }
 
-/// A keys reload would take the delegated keys away: it is refused, and changes nothing.
+/// A rotation of the issuer key: the key in use goes on, tokens keep verifying, and the next
+/// key, which the new authority certifies, is made at once and not an hour later.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_keys_reload_is_refused_while_delegated_keys_sign() {
+async fn a_keys_reload_keeps_the_key_in_use_and_has_the_next_one_certified() {
     let bed = Bed::new();
     let server = bed.start().await;
     let token = bed.token(&server).await;
-    let reload = bed.client.post(server.http.url("/admin/keys/reload"));
-    let (status, body) = bed
-        .send(reload.bearer_auth(&bed.admin).json(&json!({})))
-        .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_eq!(body["code"], "reload_unavailable", "{body}");
-    verified(&token, &bed.get(&server, JWKS).await);
+    let one = verified(&token, &bed.get(&server, JWKS).await);
+    bed.vault.rotate_key();
+    let authority = Issuer::public_key_id(bed.vault.public_key(2));
+    bed.rewrite(2, &[1, 2], "", "");
+    let (status, body) = bed.reload(&server, &json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["signing_kid"], json!(authority), "{body}");
+    assert_eq!(body["audit_signing_kid"], json!(authority), "{body}");
+    assert_eq!(body["token_signing_kid"], json!(one), "{body}");
+    assert!(body.get("withdrawal").is_none() && body.get("refused").is_none());
+
+    // The key before, the next one, and the retired issuer key, which may have signed tokens.
+    let listed = bed.listed(&server, 3).await;
+    assert_eq!(listed[0], one, "it still signs");
+    let certificates = bed.get(&server, CERTIFICATES).await;
+    let certificates = certificates["certificates"].as_array().unwrap();
+    let next = certificates.iter().find(|c| c["kid"] != one).unwrap();
+    assert_eq!(next["certified_by"], authority);
+    let next = next["kid"].as_str().unwrap();
+    assert!(listed.iter().any(|kid| kid == next), "{listed:?}");
+    let jwks = bed.get(&server, JWKS).await;
+    assert_eq!(verified(&bed.token(&server).await, &jwks), one);
     let (status, body) = bed.renew(&server, &token).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    // The new key signs with the set read before it did.
+    bed.clock.ahead(AHEAD + 5);
+    verified(&bed.signs_with(&server, next).await, &jwks);
+    let (status, body) = bed.renew(&server, &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(bed.get(&server, "/admin/audit/verify").await["ok"], true);
+}
+
+/// A rotation that leaves the old issuer key out, as after its theft: every key it certified
+/// goes with it at once, and one of the new authority signs when the answer is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_keys_reload_that_drops_the_issuer_key_ends_the_keys_it_certified() {
+    let bed = Bed::new();
+    let server = bed.start().await;
+    let token = bed.token(&server).await;
+    let one = verified(&token, &bed.get(&server, JWKS).await);
+    bed.vault.rotate_key();
+    bed.vault.hide_below(2);
+    bed.rewrite(2, &[2], "", "");
+    let (status, body) = bed.reload(&server, &json!({})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["code"], "keys_reload_drops_current", "{body}");
+    assert_eq!(bed.renew(&server, &token).await.0, StatusCode::OK);
+    let flags = json!({"allow_drop_current": true, "allow_drop_audit_key": true});
+    let (status, body) = bed.reload(&server, &flags).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let new = body["token_signing_kid"].as_str().expect("a key signs");
+    assert_ne!(new, one);
+    let jwks = bed.get(&server, JWKS).await;
+    assert_eq!(kids(&jwks["keys"]), [new], "the old key is listed no more");
+    assert_eq!(verified(&bed.token(&server).await, &jwks), new);
+    let (status, body) = bed.renew(&server, &token).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+}
+
+/// A withdrawal: no token of the keys before is taken any more, on this run of the server or on
+/// the next, another key signs when it is answered, and it has a record of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_withdrawal_ends_the_keys_and_another_one_signs() {
+    let bed = Bed::new();
+    let server = bed.start().await;
+    let token = bed.token(&server).await;
+    let one = verified(&token, &bed.get(&server, JWKS).await);
+    let (status, body) = bed.reload(&server, &withdraw()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let withdrawal = &body["withdrawal"];
+    assert_eq!(withdrawal["withdrawn"], json!([one]), "{body}");
+    assert_eq!(withdrawal["in_force"], json!([one]), "{body}");
+    assert_eq!(withdrawal["read_failed"], false, "{body}");
+    assert!(body.get("refused").is_none(), "{body}");
+    // The reload after it changed nothing, and has its own record.
+    assert_eq!(body["changed"], false, "{body}");
+    let records = bed.get(&server, "/admin/audit?limit=20").await;
+    let id_of = |tool: &str| {
+        let entries = records["entries"].as_array().unwrap();
+        let found = entries.iter().find(|e| e["record"]["tool"] == tool);
+        found.unwrap_or_else(|| panic!("{tool} {records}"))["record"]["id"].clone()
+    };
+    assert_eq!(withdrawal["audit_id"], id_of("admin.keys.withdraw"));
+    assert_eq!(body["audit_id"], id_of("admin.keys.reload"));
+
+    let new = body["token_signing_kid"].as_str().expect("a key signs");
+    let jwks = bed.get(&server, JWKS).await;
+    assert_eq!(kids(&jwks["keys"]), [new]);
+    let (status, body) = bed.renew(&server, &token).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(verified(&bed.token(&server).await, &jwks), new);
+    server.stop().await;
+    let second = bed.start().await;
+    assert!(!bed.listed(&second, 2).await.contains(&one));
+    let (status, body) = bed.renew(&second, &token).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+}
+
+/// The key service is away, which is when a withdrawal may be needed: the keys go all the same,
+/// the answer says that no key was reloaded and that none signs, and one signs once it is back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_withdrawal_needs_no_key_service() {
+    let bed = Bed::new();
+    let server = bed.start().await;
+    let token = bed.token(&server).await;
+    let one = verified(&token, &bed.get(&server, JWKS).await);
+    bed.vault.set_mode(Mode::Down);
+    let (status, body) = bed.reload(&server, &withdraw()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["withdrawal"]["withdrawn"], json!([one]), "{body}");
+    assert_eq!(body["refused"]["error"], "keys_signer_failed", "{body}");
+    assert!(body["refused"]["detail"].is_string(), "{body}");
+    assert_eq!(body["token_signing_kid"], Value::Null, "{body}");
+    assert_eq!(
+        (&body["changed"], &body["audit_id"]),
+        (&json!(false), &Value::Null),
+        "{body}"
+    );
+    assert_eq!(
+        bed.renew(&server, &token).await.0,
+        StatusCode::UNAUTHORIZED,
+        "at once"
+    );
+    let (status, body) = bed.mint(&server).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], "signer_unavailable", "{body}");
+    assert_eq!(bed.readiness(&server).await, "none");
+    bed.vault.set_mode(Mode::Normal);
+    assert_ne!(bed.listed(&server, 1).await, [one]);
+    bed.token(&server).await;
+}
+
+/// A row that cannot be read stops the signing at the next start, and a withdrawal is the way
+/// out of it: it takes that row too, and the server signs again at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_withdrawal_takes_a_row_that_cannot_be_read() {
+    let bed = Bed::new();
+    bed.start().await.stop().await;
+    bed.sql(
+        "INSERT INTO delegated_keys (tenant, kid, node, certified_by, not_before, not_after, \
+         verify_until, certificate, created_at) SELECT tenant, 'damaged', node, certified_by, \
+         not_before, not_after, verify_until, '{}', created_at FROM delegated_keys",
+    );
+    let server = bed.start().await;
+    assert_eq!(bed.readiness(&server).await, "none");
+    assert_eq!(
+        bed.mint(&server).await.0,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "nothing is signed while the rows are not known"
+    );
+    let (status, body) = bed.reload(&server, &withdraw()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["withdrawal"]["read_failed"], true, "{body}");
+    let withdrawn = body["withdrawal"]["withdrawn"].as_array().unwrap();
+    assert!(
+        withdrawn.len() == 2 && withdrawn.contains(&json!("damaged")),
+        "{body}"
+    );
+    let new = body["token_signing_kid"].as_str().expect("a key signs");
+    let token = bed.token(&server).await;
+    assert_eq!(verified(&token, &bed.get(&server, JWKS).await), new);
+}
+
+/// The audit log takes nothing: the withdrawal stands, says that it has no record, and is
+/// counted; and no new key is used, since a key without a record never is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_withdrawal_stands_while_the_audit_log_fails() {
+    let bed = Bed::new();
+    let server = bed.start().await;
+    let token = bed.token(&server).await;
+    bed.sql(
+        "CREATE TRIGGER broken BEFORE INSERT ON audit \
+         BEGIN SELECT RAISE(ABORT, 'broken'); END;",
+    );
+    let (status, body) = bed.reload(&server, &withdraw()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["withdrawal"]["audit_id"], Value::Null, "{body}");
+    assert_eq!(
+        body["withdrawal"]["withdrawn"].as_array().unwrap().len(),
+        1,
+        "{body}"
+    );
+    assert_eq!(body["token_signing_kid"], Value::Null, "{body}");
+    assert_eq!(
+        bed.renew(&server, &token).await.0,
+        StatusCode::UNAUTHORIZED,
+        "it is not trusted"
+    );
+    let metrics = server.state.metrics.render();
+    let counted = "attenuo_admin_actions_unaudited_total{tool=\"admin.keys.withdraw\"} 1\n";
+    assert!(metrics.contains(counted), "{metrics}");
+    bed.sql("DROP TRIGGER broken;");
+    bed.listed(&server, 1).await;
+    bed.token(&server).await;
+}
+
+/// The store does not take the withdrawal: `503`, no key is trusted on this server from then
+/// on, and it goes on trying until the store takes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_withdrawal_that_the_store_refuses_is_a_503_and_is_made_later() {
+    let bed = Bed::new();
+    let server = bed.start().await;
+    let token = bed.token(&server).await;
+    let one = verified(&token, &bed.get(&server, JWKS).await);
+    bed.sql(
+        "CREATE TRIGGER broken BEFORE UPDATE ON delegated_keys \
+         BEGIN SELECT RAISE(ABORT, 'broken'); END;",
+    );
+    let (status, body) = bed.reload(&server, &withdraw()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], "delegated_keys_not_withdrawn", "{body}");
+    assert_eq!(body["error"], "temporarily_unavailable", "{body}");
+    assert!(kids(&bed.get(&server, JWKS).await["keys"]).is_empty());
+    assert_eq!(bed.renew(&server, &token).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(bed.mint(&server).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    bed.sql("DROP TRIGGER broken;");
+    assert_ne!(bed.listed(&server, 1).await, [one]);
+    bed.token(&server).await;
+}
+
+/// A key that was a delegated one can never be a retired issuer key, which is trusted with no
+/// end to it and for the audit log: neither at a reload nor at a start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delegated_key_listed_as_a_retired_issuer_key_is_refused() {
+    let bed = Bed::new();
+    let server = bed.start().await;
+    let token = bed.token(&server).await;
+    let key = bed.get(&server, JWKS).await["keys"][0].clone();
+    let x = URL_SAFE_NO_PAD.decode(key["x"].as_str().unwrap()).unwrap();
+    let file = bed.dir.path().join("delegated.pub");
+    std::fs::write(&file, public_pem(&x)).unwrap();
+    let previous = format!("previous_key_paths = [\"{}\"]", file.display());
+    let config = bed.rewrite(1, &[1], &previous, "");
+    let (status, body) = bed.reload(&server, &json!({})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["code"], "key_file_delegated", "{body}");
+    let kid = key["kid"].as_str().unwrap();
+    assert!(body.to_string().contains(kid), "{body}");
+    assert_eq!(bed.renew(&server, &token).await.0, StatusCode::OK);
+    // A withdrawn one is a delegated key too.
+    let (status, body) = bed.reload(&server, &withdraw()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["refused"]["error"], "key_file_delegated", "{body}");
+    server.stop().await;
+    let direct = attenuo_server::build(&config).map(|_| ());
+    for started in [bed.state(&config).map(|_| ()), direct] {
+        let e = format!("{:#}", started.expect_err("refused"));
+        assert!(e.contains(kid) && e.contains("previous_key_paths"), "{e}");
+    }
+}
+
+/// The change back to direct signing: the issuer key signs the tokens from the start on, and
+/// the tokens and keys of before are taken and listed until their time, or until they are
+/// withdrawn.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_change_back_the_keys_of_before_are_trusted_until_withdrawn() {
+    let bed = Bed::new();
+    let first = bed.start().await;
+    let token = bed.token(&first).await;
+    let one = verified(&token, &bed.get(&first, JWKS).await);
+    first.stop().await;
+
+    let config = bed.config("", "");
+    let (router, state) = attenuo_server::build_with_clock(&config, bed.clock.clone()).unwrap();
+    let http = spawn_router(router).await.unwrap();
+    let direct = Server { http, state };
+    let issuer_key = Issuer::public_key_id(bed.vault.public_key(1));
+    let jwks = bed.get(&direct, JWKS).await;
+    assert_eq!(kids(&jwks["keys"]), [issuer_key.as_str(), one.as_str()]);
+    let certificates = bed.get(&direct, CERTIFICATES).await;
+    assert_eq!(kids(&certificates["certificates"]), [one.as_str()]);
+    assert_eq!(verified(&bed.token(&direct).await, &jwks), issuer_key);
+    let (status, body) = bed.renew(&direct, &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(bed.readiness(&direct).await, Value::Null, "nothing to say");
+
+    let (status, body) = bed.reload(&direct, &json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.get("token_signing_kid").is_none(), "{body}");
+    assert_eq!(bed.renew(&direct, &token).await.0, StatusCode::OK);
+    let (status, body) = bed.reload(&direct, &withdraw()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["withdrawal"]["withdrawn"], json!([one]), "{body}");
+    assert_eq!(bed.renew(&direct, &token).await.0, StatusCode::UNAUTHORIZED);
+    let jwks = bed.get(&direct, JWKS).await;
+    assert_eq!(kids(&jwks["keys"]), [issuer_key.as_str()]);
+    assert_eq!(verified(&bed.token(&direct).await, &jwks), issuer_key);
+    assert_eq!(bed.get(&direct, "/admin/audit/verify").await["ok"], true);
 }
 
 /// A key service that is away refuses the start, as it does without delegated keys; and what is
@@ -388,9 +714,6 @@ async fn a_start_that_cannot_be_served_is_refused() {
         let e = format!("{:#}", bed.state(config).err().expect("refused"));
         assert!(e.contains(what), "{e}");
     };
-    let store = "[store]\nbackend = \"postgres\"\nurl = \"postgres://nobody@127.0.0.1:1/none\"\ntls = \"disable\"\nreplication = \"async_accepted\"\n";
-    let why = "delegated token keys are not built for the Postgres store yet";
-    refused(&bed.config("", store), why);
     refused(&bed.config("", "[tenancy]\nenabled = true\n"), "tenancy");
     // The setting itself, in the section that will have it.
     let config = bed.config("token_signing = \"delegated\"\n", "");
@@ -402,7 +725,7 @@ async fn a_start_that_cannot_be_served_is_refused() {
     );
     assert_eq!(bed.vault.reads.load(Ordering::SeqCst), 0);
     assert_eq!(bed.vault.signs.load(Ordering::SeqCst), 0);
-    // The key can be read, and nothing certified.
-    bed.vault.set_mode(Mode::FailOnly(Asks::Tokens, 503));
-    assert!(bed.state(&bed.config("", "")).is_err());
+    // Everything but the certificate of the first key.
+    bed.vault.set_mode(Mode::FailOnly(Asks::Certificates, 503));
+    refused(&bed.config("", ""), "the first delegated token key");
 }

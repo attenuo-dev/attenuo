@@ -28,6 +28,13 @@ pub(crate) const LEAD: i64 = 30;
 /// How long before its `not_after` a key is replaced, in seconds: what the change may be late
 /// by without a token being refused.
 pub(crate) const TRAIL: i64 = 30;
+/// How many keys may be in force beyond those the schedule makes before a key that is made out
+/// of turn waits ([`Schedule::wait_for_room`]), and how many of these more there may be then.
+pub(crate) const SPARE: i64 = 128;
+/// The most keys the schedule alone may have in force ([`Schedule::in_force`]). With
+/// [`SPARE`] twice, and as many again while the times in the configuration change, the JWK Set
+/// stays under 256 KiB, the most that verifiers of this project read.
+pub(crate) const MOST_IN_FORCE: i64 = 512;
 
 /// The times of the keys of one tenant, in seconds.
 #[derive(Debug, Clone, Copy)]
@@ -62,6 +69,11 @@ impl Times {
         self.not_before <= now && now < self.not_after
     }
 
+    /// When the key is first used, unless nothing else can sign before.
+    pub(crate) fn first_use(self) -> i64 {
+        self.not_before + LEAD
+    }
+
     /// When the key gives way to the next one.
     pub(crate) fn last_use(self) -> i64 {
         self.not_after - TRAIL
@@ -94,8 +106,7 @@ impl Schedule {
     /// to be published `ahead` before its own first use, with as much time again to try in, and
     /// not before `signing` is in use itself.
     pub(crate) fn ask_at(&self, signing: Times) -> i64 {
-        let first_use = signing.not_before + LEAD;
-        (signing.last_use() - 2 * self.ahead).max(first_use)
+        (signing.last_use() - 2 * self.ahead).max(signing.first_use())
     }
 
     /// The first use of the key to make at `now`, `None` when none is due. `signing` and `next`
@@ -113,10 +124,54 @@ impl Schedule {
         (!covered && now >= self.ask_at(signing)).then(|| change.max(now))
     }
 
-    /// Whether the key `next` takes over from `signing` at `now`: at the last use of `signing`,
-    /// or at once when `signing` cannot sign, and never outside its own times.
+    /// The first use of the key to make at `now` when `signing` was certified by an authority
+    /// that is replaced by now: as soon as a key that is published now may be used, and by the
+    /// last use of `signing`. `None` when `signing` cannot sign, or the next key is there:
+    /// [`due`](Self::due) says it then.
+    pub(crate) fn due_after_a_change(
+        &self,
+        signing: Option<Times>,
+        next: Option<Times>,
+        now: i64,
+    ) -> Option<i64> {
+        let signing = signing.filter(|s| s.sign_at(now) && next.is_none())?;
+        Some((now + self.ahead).min(signing.last_use()).max(now))
+    }
+
+    /// Whether the key `next` takes over from `signing` at `now`: at its own first use, at the
+    /// last use of `signing`, or at once when `signing` cannot sign, and never outside its own
+    /// times. The first two are the same but after a change of the authority
+    /// ([`due_after_a_change`](Self::due_after_a_change)).
     pub(crate) fn takes_over(signing: Option<Times>, next: Times, now: i64) -> bool {
-        next.sign_at(now) && signing.is_none_or(|s| !s.sign_at(now) || now >= s.last_use())
+        next.sign_at(now)
+            && signing.is_none_or(|s| !s.sign_at(now) || now >= next.first_use().min(s.last_use()))
+    }
+
+    /// How many keys are in force at most when each follows the one before in turn.
+    pub(crate) fn in_force(&self) -> i64 {
+        let every = self.lifetime - LEAD - TRAIL;
+        (self.lifetime + self.longest + every - 1) / every + 1
+    }
+
+    /// For how many seconds from `now` a key that is made out of turn has to wait, `None` when
+    /// it need not. `keys` are the keys in force, of whichever node.
+    ///
+    /// Every start and every takeover makes a key at once, and the private halves of those
+    /// before are gone, so a server that starts over and over would list more and more. The
+    /// first [`SPARE`] keys beyond those of the schedule are free, so no operator who restarts
+    /// a server for a reason meets this. From there on one is made at a time, so far apart that
+    /// no more than [`SPARE`] of them are in force together: a key is in force for
+    /// `lifetime + longest`. The successor of a key that signs is never held back.
+    pub(crate) fn wait_for_room(&self, keys: &[Times], now: i64) -> Option<i64> {
+        let listed = keys.iter().filter(|k| now < k.verify_until);
+        if i64::try_from(listed.count()).unwrap_or(i64::MAX) < self.in_force() + SPARE {
+            return None;
+        }
+        // A key that is first used later was made in turn, and says nothing of the starts.
+        let newest = keys.iter().map(|k| k.first_use()).filter(|t| *t <= now);
+        let apart = (self.lifetime + self.longest + SPARE - 1) / SPARE;
+        let wait = newest.max()? + apart - now;
+        (wait > 0).then_some(wait)
     }
 }
 
@@ -209,5 +264,86 @@ mod tests {
         assert_eq!(s.due(Some(one), Some(stale), change - 1), Some(change));
         assert_eq!(s.due(None, Some(stale), T), None);
         assert_eq!(s.due(None, Some(stale), change), Some(change));
+    }
+
+    /// After a change of the authority the next key is due at once, listed for the whole lead
+    /// time, and takes over then; near the end of the key in use, at its last use.
+    #[test]
+    fn after_a_change_of_the_authority_the_next_key_does_not_wait_for_its_turn() {
+        let s = schedule(3_600, 300);
+        let one = s.key_used_from(T);
+        for (now, first_use) in [
+            (T + 5, T + 305),
+            (one.last_use() - 300, one.last_use()),
+            (one.last_use() - 10, one.last_use()),
+            (one.last_use() + 3, one.last_use() + 3),
+        ] {
+            let due = s.due_after_a_change(Some(one), None, now);
+            assert_eq!(due, Some(first_use), "{now}");
+            let two = s.key_used_from(first_use);
+            let before = Schedule::takes_over(Some(one), two, first_use - 1);
+            assert_eq!(before, first_use > one.last_use(), "{now}");
+            assert!(Schedule::takes_over(Some(one), two, first_use));
+            assert_eq!(s.due_after_a_change(Some(one), Some(two), now), None);
+        }
+        assert_eq!(s.due_after_a_change(Some(one), None, one.not_after), None);
+        assert_eq!(s.due_after_a_change(None, None, T), None);
+    }
+
+    /// Keys in turn never wait, however many the times ask for; a key at every start does once
+    /// there are many, and the number in force has a bound for every setting.
+    #[test]
+    fn a_key_out_of_turn_waits_when_many_are_in_force() {
+        for (lifetime, ahead, longest) in [
+            (600, 60, 60),
+            (600, 300, 86_400),
+            (3_600, 300, 3_600),
+            (86_400, 60, 900),
+        ] {
+            let times = DelegatedKeyTimes::new(Some(lifetime), Some(ahead)).unwrap();
+            let s = Schedule::new(&times, time::Duration::seconds(longest));
+            // In turn: at most what is said, and none of them out of the bound.
+            let (mut keys, mut now) = (Vec::new(), T);
+            for _ in 0..3 * s.in_force() {
+                keys.retain(|k: &Times| now < k.verify_until);
+                let key = s.key_used_from(now);
+                keys.push(key);
+                now = key.last_use();
+                assert!(i64::try_from(keys.len()).unwrap() <= s.in_force());
+            }
+            // Out of turn, a start every second: never more than twice the spare ones besides.
+            let (mut keys, mut made, mut waited) = (Vec::new(), 0, 0);
+            for now in T..T + 3 * (i64::try_from(lifetime).unwrap() + longest) {
+                keys.retain(|k: &Times| now < k.verify_until);
+                match s.wait_for_room(&keys, now) {
+                    None => {
+                        keys.push(s.key_used_from(now));
+                        made += 1;
+                    }
+                    Some(wait) => {
+                        assert!(made >= SPARE, "{made}");
+                        waited = waited.max(wait);
+                    }
+                }
+                let most = s.in_force() + 2 * SPARE;
+                assert!(i64::try_from(keys.len()).unwrap() <= most, "{}", keys.len());
+            }
+            assert!(waited > 0);
+            // No start waits for longer than that, so the server never stays without a key.
+            assert!(waited <= (i64::try_from(lifetime).unwrap() + longest) / SPARE + 1);
+        }
+        let s = schedule(3_600, 300);
+        assert_eq!(s.in_force(), 4);
+        let full: Vec<Times> = (0..4 + SPARE).map(|i| s.key_used_from(T + i)).collect();
+        let newest = T + 3 + SPARE;
+        assert_eq!(s.wait_for_room(&full[1..], newest), None);
+        assert_eq!(s.wait_for_room(&full, newest), Some(57));
+        assert_eq!(s.wait_for_room(&full, newest + 56), Some(1));
+        assert_eq!(s.wait_for_room(&full, newest + 57), None);
+        // A next key that is listed already does not put it off, and one that ended is no key.
+        let mut with_next = full.clone();
+        with_next.push(s.key_used_from(newest + 1_000));
+        assert_eq!(s.wait_for_room(&with_next, newest + 57), None);
+        assert_eq!(s.wait_for_room(&full, newest + 9_000), None);
     }
 }

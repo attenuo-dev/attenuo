@@ -1015,7 +1015,7 @@ pub async fn reload_tenant_keys(
                     return Err(crate::routes::not_audited(TOOL, &ApiError::from(e)));
                 }
                 Err(e) => {
-                    crate::routes::log_unaudited(s, &who, TOOL, &args, &logged, &e);
+                    crate::routes::log_unaudited(&s.metrics, &who, TOOL, &args, &logged, &e);
                     None
                 }
             };

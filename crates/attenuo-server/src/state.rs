@@ -182,9 +182,10 @@ pub struct AppState {
     /// `[admin_ui.oidc]`: console sign-in, with its sign-ins and sessions in the store
     /// ([`crate::console_oidc`]); `None` when the section is absent.
     pub(crate) console_oidc: Option<Arc<crate::console_oidc::ConsoleOidc>>,
-    /// The delegated keys that sign the default tenant's tokens (`crate::delegated_keys`);
-    /// `None` when the issuer key signs them, which is always so on a real start.
-    pub(crate) delegated_keys: Option<crate::delegated_keys::Keeper>,
+    /// The delegated keys of the default tenant's tokens (`crate::delegated_keys`): the ones
+    /// that sign them, or, while the issuer key signs them, which is always so on a real start,
+    /// those that did before and are in force still.
+    delegated_keys: crate::delegated_keys::Keeper,
     /// The thread that keeps the DPoP liveness marker ahead of the clock; `None` for
     /// `:memory:`. Its drop runs before the single-writer fence below is released: it closes
     /// the marker, so no `Dpop` still held elsewhere (a router, a request) can move the
@@ -221,12 +222,9 @@ impl StoreRelease {
 }
 
 /// Refuse delegated token keys where they are not built yet.
-fn refuse_with_delegated_keys(config: &Config, storage: &Storage) -> anyhow::Result<()> {
+fn refuse_with_delegated_keys(config: &Config) -> anyhow::Result<()> {
     if config.tenancy.as_ref().is_some_and(|t| t.enabled) {
         anyhow::bail!("token_signing = \"delegated\" cannot be used with [tenancy] enabled yet");
-    }
-    if !matches!(storage, Storage::Sqlite(_)) {
-        anyhow::bail!("token_signing = \"delegated\" cannot be used with the Postgres store yet");
     }
     Ok(())
 }
@@ -578,6 +576,35 @@ impl AppState {
         Self::from_config_on_configured_store(config, clock, seams)
     }
 
+    /// Tests: [`AppState::from_config_with_delegated_keys_for_tests`] on the Postgres store and
+    /// with the leader lease of [`AppState::from_config_on_postgres`]. No setting reaches this.
+    ///
+    /// # Errors
+    ///
+    /// As those two.
+    #[cfg(feature = "postgres")]
+    #[doc(hidden)]
+    pub fn from_config_on_postgres_with_delegated_keys_for_tests(
+        config: &Config,
+        clock: Arc<dyn attenuo_core::Clock>,
+        postgres: &attenuo_audit::PostgresConfig,
+        leader: attenuo_audit::LeaderConfig,
+        times: crate::config::DelegatedKeyTimes,
+    ) -> anyhow::Result<Self> {
+        check_postgres_seam(config, postgres)?;
+        let storage = Storage::Postgres {
+            config: Box::new(postgres.clone()),
+            leader,
+            checks: None,
+            chain_keys: Vec::new(),
+        };
+        let seams = Seams {
+            tenancy: TenancyStart::Shipped,
+            delegated: Some(times),
+        };
+        Self::start(config, clock, storage, seams)
+    }
+
     /// The start. `seams` are the defaults on every path a config reaches: only the tests'
     /// constructors above set them.
     fn start(
@@ -609,7 +636,7 @@ impl AppState {
             None => config.issuer.delegated_key_times()?,
         };
         if delegated.is_some() {
-            refuse_with_delegated_keys(config, &storage)?;
+            refuse_with_delegated_keys(config)?;
         }
         config.check_server_names()?;
         config.check_ext_authz()?;
@@ -1019,7 +1046,19 @@ impl AppState {
             user_exchange,
         });
 
-        let mut state = Self {
+        let delegated_keys = crate::delegated_keys::Keeper::start(
+            crate::delegated_keys::Manager::new(crate::delegated_keys::Parts {
+                stores: default_tenant.stores.clone(),
+                keys: default_tenant.keys.clone(),
+                leadership: Arc::clone(&leadership),
+                clock: Arc::clone(&clock),
+                metrics: Arc::clone(&metrics),
+                times: delegated,
+                longest: max_ttl(config)?.max(config.approvals.ttl()),
+            }),
+        )?;
+
+        let state = Self {
             tenants: TenantRegistry::with_default(default_tenant),
             tenancy: None,
             store_rules,
@@ -1081,13 +1120,10 @@ impl AppState {
             worker_gate: workers.clone(),
             leadership,
             console_oidc,
-            delegated_keys: None,
+            delegated_keys,
             dpop_heartbeat,
             release,
         };
-        if let Some(times) = delegated {
-            state.delegated_keys = Some(state.keep_delegated_keys(config, times)?);
-        }
         // What is kept per tenant other than the default follows the tenants served
         // (`crate::tenancy::forget_unserved`).
         let served = state.tenants.served_check();
@@ -1105,26 +1141,9 @@ impl AppState {
         }
     }
 
-    /// Make the first delegated key of the default tenant and keep them from now on
-    /// (`crate::delegated_keys`).
-    fn keep_delegated_keys(
-        &self,
-        config: &Config,
-        times: crate::config::DelegatedKeyTimes,
-    ) -> anyhow::Result<crate::delegated_keys::Keeper> {
-        let tenant = self.tenants.default_tenant();
-        let parts = crate::delegated_keys::Parts {
-            stores: tenant.stores.clone(),
-            keys: tenant.keys.clone(),
-            reload: Arc::clone(&tenant.keys_reload),
-            leadership: Arc::clone(&self.leadership),
-            clock: Arc::clone(&self.clock),
-            metrics: Arc::clone(&self.metrics),
-            node: crate::delegated_keys::ONLY_NODE.to_owned(),
-            times,
-            longest: max_ttl(config)?.max(config.approvals.ttl()),
-        };
-        crate::delegated_keys::Keeper::start(crate::delegated_keys::Manager::new(parts))
+    /// The delegated token keys of the default tenant (`crate::delegated_keys`).
+    pub(crate) fn delegated_keys(&self) -> &crate::delegated_keys::Keeper {
+        &self.delegated_keys
     }
 
     /// Tests: [`AppState::from_config`] on SQLite with `config`'s `[tenancy]` (which must have
@@ -3943,18 +3962,17 @@ fn watch_append_shedding(metrics: &Metrics, audit: &Arc<SqliteAudit>) {
 mod tests {
     use super::*;
 
-    /// The check that a section which accepts `token_signing = "delegated"` will meet: neither
-    /// tenancy nor a store with a leader lease has its delegated keys yet.
+    /// The check that a section which accepts `token_signing = "delegated"` will meet: tenancy
+    /// has its delegated keys not yet.
     #[test]
     fn delegated_keys_are_refused_with_tenancy() {
         let mut config = Config::default();
-        let sqlite = Storage::Sqlite(None);
-        refuse_with_delegated_keys(&config, &sqlite).unwrap();
+        refuse_with_delegated_keys(&config).unwrap();
         config.tenancy = Some(toml::from_str("enabled = true").unwrap());
-        let e = refuse_with_delegated_keys(&config, &sqlite).unwrap_err();
+        let e = refuse_with_delegated_keys(&config).unwrap_err();
         assert!(e.to_string().contains("[tenancy]"), "{e}");
         config.tenancy = Some(toml::from_str("enabled = false").unwrap());
-        refuse_with_delegated_keys(&config, &sqlite).unwrap();
+        refuse_with_delegated_keys(&config).unwrap();
     }
 
     /// A start that cannot count the tenants' replay markers fails, unless it does not lead

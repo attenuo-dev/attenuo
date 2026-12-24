@@ -224,6 +224,8 @@ pub enum TimeoutKind {
 pub(crate) enum DelegatedKeyStep {
     /// Reading the rows in force, at the start.
     Read,
+    /// Withdrawing the rows in force, after the first try.
+    Withdraw,
     /// Making the key and having the issuer key certify it.
     Certify,
     /// Writing the audit record.
@@ -236,8 +238,9 @@ pub(crate) enum DelegatedKeyStep {
 
 impl DelegatedKeyStep {
     /// Every step, in the order of its place in the counts.
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::Read,
+        Self::Withdraw,
         Self::Certify,
         Self::Record,
         Self::Store,
@@ -248,6 +251,7 @@ impl DelegatedKeyStep {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Read => "read",
+            Self::Withdraw => "withdraw",
             Self::Certify => "certify",
             Self::Record => "record",
             Self::Store => "store",
@@ -581,11 +585,12 @@ pub const UNDO_KINDS: [&str; 4] = [
 /// The tools of `admin_actions_unaudited_total`: the operator actions that stand without
 /// their audit record when it cannot be written ([`attenuo_audit::SLACK_TOOLS`] and a budget
 /// refund).
-pub const UNAUDITED_TOOLS: [&str; 5] = [
+pub const UNAUDITED_TOOLS: [&str; 6] = [
     attenuo_audit::SLACK_TOOLS[0],
     attenuo_audit::SLACK_TOOLS[1],
     attenuo_audit::SLACK_TOOLS[2],
     attenuo_audit::SLACK_TOOLS[3],
+    attenuo_audit::SLACK_TOOLS[4],
     "admin.budget.refund",
 ];
 
@@ -2319,9 +2324,9 @@ impl Metrics {
         header_lines(
             &mut out,
             "delegated_key_failures_total",
-            "Tries to get the next delegated token key that failed, by step: read (the rows of \
-             the store), certify (the issuer key's signature), record (the audit record), store \
-             (the row), publish.",
+            "Tries to get the next delegated token key that failed, by step: withdraw (all of \
+             them, as an operator asked), read (the rows of the store), certify (the issuer \
+             key's signature), record (the audit record), store (the row), publish.",
             "counter",
         );
         for (step, c) in DelegatedKeyStep::ALL
@@ -2626,9 +2631,9 @@ impl Metrics {
             "admin_actions_unaudited_total",
             "Operator actions that took effect without an audit record, by tool \
              (admin.lease.revoke, admin.keys.reload, admin.operators.reload, \
-             admin.agents.reload, admin.budget.refund): the audit log failed, or it was at its \
-             bound of unsigned entries while the external signer could not sign and the \
-             checkpoint slack was used up. The record each would have had is in the error log.",
+             admin.agents.reload, admin.keys.withdraw, admin.budget.refund): the audit log \
+             failed, or it was at its bound of unsigned entries while the external signer could \
+             not sign and the checkpoint slack was used up. The record each would have had is in the error log.",
             "counter",
         );
         for (tool, c) in UNAUDITED_TOOLS.iter().zip(&self.admin_actions_unaudited) {

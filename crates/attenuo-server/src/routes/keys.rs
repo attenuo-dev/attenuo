@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use super::admin::{audited_refusal, audited_refusal_with, IDENTITY_SECTIONS};
 use super::extract::Body;
 use super::Slack;
+use crate::delegated_keys::{AdoptError, NOT_WITHDRAWN, WITHDRAW_TOOL};
 use crate::error::ApiError;
 use crate::issuer_keys::{IssuerKeys, KeyFileError, KeyPaths};
 use crate::operators::AdminIdentity;
@@ -33,7 +34,8 @@ enum Signing {
     File(attenuo_token::IssuerConfig, std::path::PathBuf),
 }
 
-/// The body of `POST /admin/keys/reload`: empty, or overrides of three refusals.
+/// The body of `POST /admin/keys/reload`: empty, or overrides of three refusals, and the
+/// withdrawal of the delegated token keys.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KeysReloadBody {
@@ -53,6 +55,10 @@ pub struct KeysReloadBody {
     /// another server's file.
     #[serde(default)]
     pub allow_mismatch: bool,
+    /// Withdraw every delegated token key first (ADR-0041 section 2): what one of them signed
+    /// verifies no more. It is done whatever becomes of the reload after it.
+    #[serde(default)]
+    pub withdraw_delegated_keys: bool,
 }
 
 /// Whether a keys reload by `who` sent with a drop flag (`drop_flag`) is applied only with its
@@ -90,10 +96,23 @@ fn name_limits(named: &mut Value, new: Option<Option<u32>>, before: Option<u32>)
 /// record. When it changed `[issuer.vault] max_signatures_per_second`, also the limit now in
 /// force under that name and `previous_max_signatures_per_second`, each `null` for none.
 ///
+/// The delegated token keys (ADR-0041 section 2, `crate::delegated_keys`; no setting turns them on
+/// yet) that a key among the new ones certified stay in force until their time, the one that
+/// signs too, and the next one is made under the new signing key at once. Those of a key that
+/// is not listed any more go with it. With delegated keys the answer has `token_signing_kid`,
+/// the one that signs the tokens now, `null` when there is none.
+///
+/// With `withdraw_delegated_keys` they are all withdrawn before anything else, and then the
+/// reload is made. Its answer has `withdrawal` with the `kid`s `withdrawn`, those that were
+/// `in_force` (from an hour before on), whether that read failed (`read_failed`), and the id of
+/// its own audit record (`admin.keys.withdraw`). A reload that is refused after that does not
+/// undo the withdrawal: the answer is a 200 with `refused` (`error` and `detail`) and the keys in
+/// force, unchanged.
+///
 /// # Errors
 ///
 /// Nothing changes on any error. 409 `reload_unavailable` when the server was not started
-/// from a config file, or when delegated keys sign the tokens (no setting turns that on yet); 500 `config_unreadable` when the file cannot be read (the cause is in
+/// from a config file; 500 `config_unreadable` when the file cannot be read (the cause is in
 /// the log); 400 `invalid_request` for a body that is not the expected JSON; 422
 /// `keys_config_invalid` when the file does not parse as the server's config, sets no
 /// `[issuer] private_key_pem_path` and no `[issuer.vault]` (a reload never generates a key),
@@ -120,6 +139,100 @@ pub async fn reload_keys(
     } else {
         super::parse_json(&body)?
     };
+    if !opts.withdraw_delegated_keys {
+        let mut answer = reload_from_file(&state, &tenant, who, &opts).await?;
+        name_token_key(&state, &tenant, &mut answer).await;
+        return Ok(Json(answer));
+    }
+    // First, and with nothing of the file, the key service or a reload that waits for them: they
+    // may be what is wrong.
+    let (asker, needs_record) = (who.clone(), drop_flags_need_record(&who, true));
+    let withdrawal = tenant
+        .blocking(&state, move |state, _| {
+            state.delegated_keys().withdraw(&asker, needs_record)
+        })
+        .await;
+    let withdrawal = match withdrawal {
+        Ok(withdrawal) => withdrawal,
+        Err(e) => {
+            // Only what the store did not take is a refusal of the withdrawal itself.
+            if e.stable_code() == NOT_WITHDRAWN {
+                let path = state.config_path.clone().unwrap_or_default();
+                let now = state.now();
+                return Err(
+                    audited_refusal(&state, &tenant, who, WITHDRAW_TOOL, &path, e, now).await,
+                );
+            }
+            return Err(e);
+        }
+    };
+    // The keys are gone. A reload that is refused now changes nothing of that, so it is answered
+    // beside it and not in its place.
+    let mut answer = match reload_from_file(&state, &tenant, who, &opts).await {
+        Ok(answer) => answer,
+        Err(refusal) => nothing_reloaded(&state, &tenant, &refusal),
+    };
+    answer["withdrawal"] = json!({
+        "withdrawn": withdrawal.withdrawn,
+        "in_force": withdrawal.in_force,
+        "read_failed": withdrawal.read_failed,
+        "audit_id": withdrawal.audit_id,
+    });
+    name_token_key(&state, &tenant, &mut answer).await;
+    Ok(Json(answer))
+}
+
+/// Where delegated keys sign the tokens, name the one that signs now in `answer`, after another
+/// try to make one when there is none: `token_signing_kid`, `null` while no token is signed. Not
+/// at a takeover, which makes its key once it is promoted.
+async fn name_token_key(state: &Arc<AppState>, tenant: &TenantCtx, answer: &mut Value) {
+    if state.delegated_keys().delegates() && !crate::delegated_keys::in_takeover() {
+        let kid = tenant
+            .blocking(state, |state, _| state.delegated_keys().sign_again())
+            .await;
+        answer["token_signing_kid"] = json!(kid);
+    }
+}
+
+/// The answer of a request whose withdrawal was made and whose reload was refused: the keys in
+/// force, unchanged, and the refusal.
+fn nothing_reloaded(state: &AppState, tenant: &TenantCtx, refusal: &ApiError) -> Value {
+    let keys = tenant.keys();
+    let (kid, kids) = (keys.issuer.key_id(), keys.kids());
+    let detail = &refusal.detail;
+    tracing::warn!(
+        code = refusal.stable_code(),
+        %detail,
+        "the delegated token keys were withdrawn, and the keys reload after it was refused"
+    );
+    let kept_until_restart: &[&str] = if kid == state.startup_kid {
+        &[]
+    } else {
+        &state.startup_key_uses
+    };
+    json!({
+        "signing_kid": kid,
+        "previous_signing_kid": kid,
+        "changed": false,
+        "verifying_kids": kids,
+        "added": [],
+        "removed": [],
+        "audit_signing_kid": tenant.stores.audit.checkpoint_signer_kid(),
+        "kept_until_restart": kept_until_restart,
+        "restart_needed": [],
+        "warnings": [],
+        "audit_id": null,
+        "refused": { "error": refusal.stable_code(), "detail": detail },
+    })
+}
+
+/// The reload of [`reload_keys`]: its answer, or its refusal, which changed nothing.
+async fn reload_from_file(
+    state: &Arc<AppState>,
+    tenant: &TenantCtx,
+    who: AdminIdentity,
+    opts: &KeysReloadBody,
+) -> Result<Value, ApiError> {
     // Only the default tenant's own operator (a credential scoped to `default`) is a tenant
     // caller; see `taken` below.
     let flags_need_record =
@@ -131,16 +244,6 @@ pub async fn reload_keys(
             "the server was not started from a config file; there is nothing to reload",
         )
     })?;
-    // A reload builds the issuer from the files alone, and would take the delegated keys and
-    // the tokens they signed with it.
-    if tenant.keys().issuer.signs_with_delegated_keys() {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "reload_unavailable",
-            "a keys reload is not available while delegated keys sign the tokens; restart the \
-             server to change its issuer key",
-        ));
-    }
     // One reload at a time, from reading the file to the swap and its audit record. An owned
     // guard, moved into the blocking task below: it is freed when that task ends, even when
     // this request is dropped while the task runs.
@@ -163,16 +266,18 @@ pub async fn reload_keys(
                     "keys_config_invalid",
                     format!("{e:#}; {unchanged}"),
                 );
-                return Err(audited_refusal(&state, &tenant, who, TOOL, &path, refusal, now).await);
+                return Err(audited_refusal(state, tenant, who, TOOL, &path, refusal, now).await);
             }
         };
-    if let Err(e) = crate::state::check_key_source(&file.issuer) {
+    let token_signing = crate::state::check_key_source(&file.issuer)
+        .and_then(|()| file.issuer.delegated_key_times());
+    if let Err(e) = &token_signing {
         let refusal = ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "keys_config_invalid",
             format!("{e:#}; {unchanged}"),
         );
-        return Err(audited_refusal(&state, &tenant, who, TOOL, &path, refusal, now).await);
+        return Err(audited_refusal(state, tenant, who, TOOL, &path, refusal, now).await);
     }
     let source = match (&file.issuer.vault, &file.issuer.private_key_pem_path) {
         (Some(vault), _) => Source::Vault(Box::new(vault.clone())),
@@ -187,7 +292,7 @@ pub async fn reload_keys(
                      {unchanged}"
                 ),
             );
-            return Err(audited_refusal(&state, &tenant, who, TOOL, &path, refusal, now).await);
+            return Err(audited_refusal(state, tenant, who, TOOL, &path, refusal, now).await);
         }
     };
     // Not expected to fail: the config serialized at startup. Without the comparison the
@@ -213,7 +318,7 @@ pub async fn reload_keys(
                 foreign.join(" and ")
             ),
         );
-        return Err(audited_refusal(&state, &tenant, who, TOOL, &path, refusal, now).await);
+        return Err(audited_refusal(state, tenant, who, TOOL, &path, refusal, now).await);
     }
 
     let current = tenant.keys();
@@ -231,7 +336,7 @@ pub async fn reload_keys(
     let signing = match source {
         Source::Vault(vault) => {
             // Connecting and the self-test wait on Vault: off the async workers.
-            let connecting = std::sync::Arc::clone(&state);
+            let connecting = std::sync::Arc::clone(state);
             let connected = state
                 .reload_reads
                 .within(&of_file("[issuer.vault]", &text), CHECK_LIMIT, async move {
@@ -260,7 +365,7 @@ pub async fn reload_keys(
                         format!("{e}; {unchanged}"),
                     );
                     return Err(
-                        audited_refusal(&state, &tenant, who, TOOL, &path, refusal, now).await,
+                        audited_refusal(state, tenant, who, TOOL, &path, refusal, now).await,
                     );
                 }
             }
@@ -289,7 +394,7 @@ pub async fn reload_keys(
                 "key_file_unreadable",
                 format!("reading the key files {key_files}: {e}; {unchanged}"),
             );
-            return Err(audited_refusal(&state, &tenant, who, TOOL, &path, refusal, now).await);
+            return Err(audited_refusal(state, tenant, who, TOOL, &path, refusal, now).await);
         }
     };
     let issuer = match read {
@@ -309,7 +414,7 @@ pub async fn reload_keys(
                     ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "key_duplicate", detail)
                 }
             };
-            return Err(audited_refusal(&state, &tenant, who, TOOL, &path, refusal, now).await);
+            return Err(audited_refusal(state, tenant, who, TOOL, &path, refusal, now).await);
         }
     };
     let new = IssuerKeys::new(issuer)
@@ -341,8 +446,8 @@ pub async fn reload_keys(
             ),
         );
         return Err(audited_refusal_with(
-            &state,
-            &tenant,
+            state,
+            tenant,
             who,
             TOOL,
             &path,
@@ -355,7 +460,7 @@ pub async fn reload_keys(
 
     // Keys that signed what the audit log holds, and the key that signs it now.
     let audit_kids = tenant
-        .blocking(&state, move |_, tenant| {
+        .blocking(state, move |_, tenant| {
             let mut kids = tenant.stores.audit.signing_kids()?;
             kids.extend(tenant.stores.audit.checkpoint_signer_kid());
             Ok::<_, attenuo_audit::AuditError>(kids)
@@ -381,7 +486,7 @@ pub async fn reload_keys(
             ),
         );
         return Err(
-            audited_refusal_with(&state, &tenant, who, TOOL, &path, args, refusal, now).await,
+            audited_refusal_with(state, tenant, who, TOOL, &path, args, refusal, now).await,
         );
     }
 
@@ -417,6 +522,13 @@ pub async fn reload_keys(
              the file has no effect while the variable is set",
             o.key, o.variable
         ));
+    }
+    if token_signing.is_ok_and(|times| times != state.delegated_keys().times()) {
+        warnings.push(
+            "token_signing, delegated_key_lifetime_seconds and jwks_publish_ahead_seconds are \
+             read at a start only: the file's are not in force before a restart"
+                .into(),
+        );
     }
     if !dropped_audit.is_empty() {
         warnings.push(format!(
@@ -487,7 +599,7 @@ pub async fn reload_keys(
     let who_refused = who.clone();
     let shared_args = kid_args();
     let done = tenant
-        .blocking(&state, move |state, tenant| {
+        .blocking(state, move |state, tenant| {
             let _reloading = reloading;
             // From the check below to the swaps, under the keyring lock: no tenant's keys
             // reload can put one of these keys in force meanwhile, nor this reload one of a
@@ -529,6 +641,27 @@ pub async fn reload_keys(
                     ),
                 )));
             }
+            // The delegated token keys, held until the swap: nobody makes, uses or withdraws one
+            // meanwhile. Before the audit signer below, which a new key's record may wait for.
+            let mut adopting = state.delegated_keys().adopting();
+            let new = match adopting.keys(new) {
+                Ok(new) => new,
+                Err(AdoptError::Delegated(kid)) => {
+                    return Ok(Err(ApiError::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "key_file_delegated",
+                        format!(
+                            "[issuer] previous_key_paths lists the key `{kid}`, which was a \
+                             delegated token key of this server: such a key is trusted for the \
+                             time of its certificate only, and never for the audit log. Take \
+                             its file out of the list; {unchanged}"
+                        ),
+                    )));
+                }
+                Err(AdoptError::Failed(e)) => {
+                    return Err(ApiError::internal(format!("{e:#}; {unchanged}")));
+                }
+            };
             // What the swaps wait for or read is done first, with no lock of the leadership
             // held: the signer swap waits for a checkpoint or prune transaction that holds
             // the key (and holds the next ones off until it is committed or dropped), and the
@@ -623,6 +756,9 @@ pub async fn reload_keys(
                 // do not.
                 tenant.stores.audit.apply_checkpoint_trust(trust);
             })?;
+            if swapped {
+                adopting.done();
+            }
             if let Some(w) = in_force {
                 w.done();
             }
@@ -659,8 +795,8 @@ pub async fn reload_keys(
         Ok(done) => done,
         Err(refusal) => {
             return Err(audited_refusal_with(
-                &state,
-                &tenant,
+                state,
+                tenant,
                 who_refused,
                 TOOL,
                 &path,
@@ -686,7 +822,7 @@ pub async fn reload_keys(
         "audit_id": audit_id,
     });
     name_limits(&mut answer, new_limit, limit_before);
-    Ok(Json(answer))
+    Ok(answer)
 }
 
 /// `Ok` for the default tenant, whose keys this reload reads from the config file; for any
