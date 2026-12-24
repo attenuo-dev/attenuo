@@ -1983,14 +1983,23 @@ async fn a_tenant_that_did_not_change_is_not_built_again() {
     assert_eq!(known(&state), ["alpha"]);
     reload_tenant(&state, "alpha").await.unwrap_err();
     assert!(known(&state).is_empty());
-    // A load that refuses the tenant, in a reload that is cut off after it.
     std::fs::write(&file, &text).unwrap();
     reload_tenants(&state).await;
     assert_eq!(known(&state), ["alpha"]);
+    // Its own reload, whose client goes away before the answer.
+    let cut = tokio::time::timeout(std::time::Duration::ZERO, reload_tenant(&state, "alpha")).await;
+    assert!(cut.is_err(), "the reload is cut off");
+    assert!(known(&state).is_empty());
+    reload_tenants(&state).await;
+    assert_eq!(known(&state), ["alpha"]);
+    // A load that refuses the tenant, in a reload that is cut off after it.
     std::fs::write(&file, "not a tenant file").unwrap();
     let scan = state.tenancy().unwrap().scan(state.now(), None).unwrap();
     assert!(scan.tenants["alpha"].is_err());
     assert!(known(&state).is_empty());
+    std::fs::write(&file, &text).unwrap();
+    reload_tenants(&state).await;
+    assert_eq!(known(&state), ["alpha"]);
     // The load refuses the file, or the reload refuses the tenant after its load.
     let operator = format!(
         "[[operators]]\nname = \"op\"\ntoken_sha256 = \"{}\"\nrole = \"admin\"\n",

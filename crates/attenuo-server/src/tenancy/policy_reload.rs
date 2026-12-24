@@ -162,15 +162,32 @@ pub(crate) async fn reload_tenant_policies(
     tenant: &str,
     who: AdminIdentity,
 ) -> Result<Value, ApiError> {
-    let answer = reload_policies(state, tenant, who).await;
-    // Whatever refused the reload, the next check builds the tenant's policies again.
-    if let (Err(_), Some(t)) = (&answer, state.tenancy()) {
-        t.policy_checks.forget(tenant);
+    /// Forgets what is known of the tenant's policies unless the reload put them in force:
+    /// whatever refused it, also when its client went away before the answer, the next check
+    /// builds them again.
+    struct Unless<'a> {
+        in_force: bool,
+        state: &'a AppState,
+        tenant: &'a str,
     }
+    impl Drop for Unless<'_> {
+        fn drop(&mut self) {
+            if let (false, Some(t)) = (self.in_force, self.state.tenancy()) {
+                t.policy_checks.forget(self.tenant);
+            }
+        }
+    }
+    let mut forget = Unless {
+        in_force: false,
+        state,
+        tenant,
+    };
+    let answer = reload_policies(state, tenant, who).await;
+    forget.in_force = answer.is_ok();
     answer
 }
 
-/// [`reload_tenant_policies`], which forgets what a refused reload checked.
+/// [`reload_tenant_policies`], which forgets what a reload checked that did not end well.
 async fn reload_policies(
     state: &Arc<AppState>,
     tenant: &str,
