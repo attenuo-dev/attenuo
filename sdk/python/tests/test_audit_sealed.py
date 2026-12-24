@@ -83,6 +83,7 @@ def test_each_shared_verdict_is_the_one_of_the_rust_verifier(case: dict[str, Any
             "unknown sealed format",
             "is sealed, and a file of format",
             "without a `chain` member is of the default chain",
+            "is an opened copy of an audit log",
         ):
             if why in case["error"]:
                 assert str(e.value).endswith(case["error"].removeprefix("invalid audit export: "))
@@ -92,6 +93,14 @@ def test_each_shared_verdict_is_the_one_of_the_rust_verifier(case: dict[str, Any
     want = {"sealed_entries": 0, **case["report"]}
     assert got == want
     assert (chain and chain["tenant"]) == case["chain"]
+
+
+def test_an_opened_copy_is_refused_in_the_json_form_too() -> None:
+    whole = json.dumps({"header": json.loads(lines("opened.jsonl")[0]), "entries": 3})
+    with pytest.raises(ExportError, match="is an opened copy of an audit log"):
+        verify_export([whole], checkpoint_public_keys=JWKS)
+    with pytest.raises(ExportError, match="is an opened copy of an audit log"):
+        verify_exports([lines("sealed.jsonl"), [whole]], checkpoint_public_keys=JWKS)
 
 
 @pytest.mark.parametrize("files", SETS, ids=[s["name"] for s in SETS])

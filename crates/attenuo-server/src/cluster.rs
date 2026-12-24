@@ -231,8 +231,8 @@ pub struct ClusterCounters {
     pub clock_skew_micros: std::sync::atomic::AtomicI64,
     /// Whether [`clock_skew_micros`](Self::clock_skew_micros) holds a measure.
     pub clock_skew_known: std::sync::atomic::AtomicBool,
-    /// Key ceilings the leader wanted to store and found another row for (a planted row, or a
-    /// lower ceiling stored before).
+    /// Key ceilings the leader wanted to store and found a lower row for (the ceiling of an
+    /// earlier drop), or found capped at the audit head.
     pub key_ceiling_conflicts: AtomicU64,
     /// Checkpoints in the sink for a registered tenant whose chain the database does not hold
     /// and whose keys the node does not have, passed unjudged because no rollback reference
@@ -241,6 +241,9 @@ pub struct ClusterCounters {
     /// Chains of a full rollback check that the sink did not answer for in the time the run has
     /// for it.
     pub rollback_late: AtomicU64,
+    /// Reads of a chain's deliveries that found rows and none that counts: the audit store's
+    /// own count (`PostgresAudit::deliveries_unknown`), given with the cluster tables.
+    pub deliveries_unknown: std::sync::OnceLock<Arc<AtomicU64>>,
     /// `1` while the last tick of the lease refused the replication settings, `0` otherwise.
     pub replication_refused: AtomicU64,
     /// `1` while the last tick of the lease found a replication warning (no standby in sync,
@@ -2423,6 +2426,12 @@ impl Leadership {
 
     /// Give the node its cluster tables. The first call wins.
     pub fn set_cluster_store(&self, store: attenuo_audit::ClusterStore) {
+        if let Some(audit) = store.audit() {
+            let _ = self
+                .counters
+                .deliveries_unknown
+                .set(audit.deliveries_unknown());
+        }
         let _ = self.cluster_store.set(store);
     }
 
@@ -3383,6 +3392,7 @@ mod tests {
             ("user_exchange/memory.rs", 1, "a request to a token broker for a user's token (ADR-0046): it belongs to no request of an agent, and reads and writes no store"),
             ("user_exchange/source.rs", 1, "the signature of the statement for a token broker: it reads and writes no store, and the task of memory.rs it is made for has no scope that could go along"),
             ("tenancy/routes.rs", 1, "the build of a tenant's state for its routes: a task under the Scope of the request that started it (cluster::scoped), which that request and the ones after it await"),
+            ("routes/opened_export.rs", 1, "the lines of an opened copy: a task under the Scope of its request (cluster::scoped)"),
             ("tenancy/policy_checks.rs", 1, "the threads that check the tenants' files and policies, which the reload that starts them waits for: no store, no scope"),
             ("tenancy/egress.rs", 1, "the thread that reads this host's interface addresses for the egress rule's check of the server's own listeners: no store, no scope"),
             ("tenancy/readiness.rs", 1, "the read of a tenant's chain head for its readiness: a task under the Scope of the request that started it (cluster::scoped), whose result every request that asks meanwhile shares"),
@@ -3746,7 +3756,7 @@ mod tests {
             ("client_spiffe.rs", 3, "SPIFFE bundles, fetched from their source"),
             ("client_spiffe_endpoint.rs", 6, "SPIFFE bundles, fetched from their source"),
             ("clientauth.rs", 1, "the agents and peps in force: changed through change_memory"),
-            ("cluster.rs", 50, "the leadership's own state: its role, counters and gauges (the replication and rollback ones too, the unjudged references, the chains the sink was late for, the import pins that are not the leader's, the requests that wait at the gate, and whether the digests in force wait to be recorded again), the clock gap, the in-force lock, the digests a tenant keys reload recorded in force ahead of its swap, the keys digests a takeover kept for tenants it could not read, the accepted digests and the last refused override value, the records a takeover holds back and the full rollback check, set once at start (none of them a set in force)"),
+            ("cluster.rs", 51, "the leadership's own state: its role, counters and gauges (the replication and rollback ones too, the unjudged references, the chains the sink was late for, the audit store's count of the chains with no delivery that counts, the import pins that are not the leader's, the requests that wait at the gate, and whether the digests in force wait to be recorded again), the clock gap, the in-force lock, the digests a tenant keys reload recorded in force ahead of its swap, the keys digests a takeover kept for tenants it could not read, the accepted digests and the last refused override value, the records a takeover holds back and the full rollback check, set once at start (none of them a set in force)"),
             ("dpop.rs", 13, "proof jtis seen (only refuses more), the liveness beat, the restart and takeover fence (only rises, so only refuses more), whether a takeover set it (the refusal text only), and the check of the tenants served, set once at start"),
             ("early_close.rs", 1, "one response's own state"),
             ("encryption/ring.rs", 29, "one tenant's key ring (ADR-0040): the keys it keeps, the handle each is used under and when the key service last answered for it, their key records and whether they were written, their order of use, the count of forgets, the lock that makes one key at a time (and a test's hold of it), and nine test hooks; keys, not what the node enforces, and nothing builds a ring yet"),
@@ -3774,7 +3784,7 @@ mod tests {
             ("console_scim.rs", 1, "the identity provider's tokens in force: changed through change_memory, by the operators reload"),
             ("in_force.rs", 1, "the cell of a set in force: written only with the Changing proof that change_memory and put_back_memory make"),
             ("issuer_keys.rs", 3, "the keys in force (changed through change_memory) and their generation counter"),
-            ("limits.rs", 17, "the size of the share a tenant served before its own is set gets (set from the tenants in force after each change of them); the two fields a share made for a tenant served before its caps were set starts with (its table size and that it is served); rate windows and in-flight counts, each tenant's rate tables (made at its first request, kept while the tenant is served), each served tenant's share of the in-flight cap, admin share and table size (set from the tenants in force after each change of them, kept while a request still holds a place), the size of each in-flight count and the places it still owes after a shrink, and the check of the tenants served, set once at start: a count made late refuses more, never less"),
+            ("limits.rs", 19, "the size of the share a tenant served before its own is set gets (set from the tenants in force after each change of them); the two fields a share made for a tenant served before its caps were set starts with (its table size and that it is served); rate windows and in-flight counts, each tenant's rate tables (made at its first request, kept while the tenant is served), each served tenant's share of the in-flight cap, admin share and table size (set from the tenants in force after each change of them, kept while a request still holds a place), the size of each in-flight count and the places it still owes after a shrink, the check of the tenants served, set once at start; and how many opened copies of each chain are being written, which only refuses one more: a count made late refuses more, never less"),
             ("metrics.rs", 154, "metrics, read by no decision (the access tokens of the external signers in use, for /readyz, the metrics of the identity provider's listener and the counters of users' tokens, each set once at start, and those of each tenant with the upstreams they count, which follow the tenants in force, the tenants' notifier, export and egress series, each tenant's session share gauges, whether the tenancy digest sets are written, the store's tenancy state as last read (set once at a start with tenancy on), the count of directories refused for a retired name, the failed sign-in counters, the count of malformed client messages and the counts of sealed records a sink sent unopened among them)"),
             ("reload_reads.rs", 2, "the reads of the reloads that have not ended, which only refuse one more read; and the limit its tests set"),
             ("replay.rs", 4, "the cap of the share a tenant served before its own is set gets (set from the tenants in force after each change of them); the check of the tenants served, set once at start (a tenant served before its share is set gets a default one, never none); each served tenant's count of live replay markers and its generation (set from the tenants in force after each change of them, read again from the store at each seeding): a count made late refuses more, never less"),

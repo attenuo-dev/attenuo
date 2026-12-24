@@ -63,6 +63,11 @@
 //! [`verify_export_with`] reports the second entry of a file with the record id of a sealed one
 //! as the first bad entry, and [`link_exports`] looks for such an id over all the files it is
 //! given. Two entries in the clear that share an id are not looked at.
+//!
+//! **An opened copy is not an export.** A file of format
+//! [`OPENED_FORMAT`] (`attenuo audit export --open`) holds the records of
+//! sealed entries in the clear. No entry hash covers those, so every reader here refuses it at
+//! its header and says what it is.
 
 use std::collections::HashMap;
 
@@ -77,6 +82,7 @@ use crate::checkpoint::{
 };
 use crate::error::AuditError;
 use crate::log::AuditEntry;
+use crate::opened_export::{not_evidence, refuse_opened, OPENED_FORMAT};
 use crate::sealed_log::{starts_own_section, AfterSealed};
 use crate::strict_json::strict_json;
 use attenuo_core::{Decision, RecordKind, TenantId};
@@ -259,6 +265,15 @@ impl ExportHeader {
         self.admits_sealed(entries.iter().find(|e| e.is_sealed()).map(|e| e.seq))
     }
 
+    /// Refuse the header of an opened copy, which only a caller that made the [`Export`] itself
+    /// can hand over ([`parse_export`] gives none).
+    fn is_evidence(&self) -> Result<(), AuditError> {
+        match self.format.as_str() {
+            OPENED_FORMAT => Err(not_evidence()),
+            _ => Ok(()),
+        }
+    }
+
     /// [`Self::admits`] for a file whose first sealed entry is at `sealed`.
     fn admits_sealed(&self, sealed: Option<u64>) -> Result<(), AuditError> {
         match sealed {
@@ -334,7 +349,7 @@ pub fn checkpoint_line(c: &Checkpoint) -> String {
     tagged("checkpoint", serde_json::to_value(c))
 }
 
-fn tagged(kind: &str, v: serde_json::Result<Value>) -> String {
+pub(crate) fn tagged(kind: &str, v: serde_json::Result<Value>) -> String {
     let mut v = v.expect("export types serialize");
     v["type"] = Value::String(kind.to_string());
     let mut s = attenuo_core::jcs::to_string(&v).expect("export lines have a canonical form");
@@ -355,8 +370,9 @@ fn bad(detail: impl Into<String>) -> AuditError {
 /// a JSONL file has a second header or a line of unknown `type`,
 /// when the JSON form's `entries` or `checkpoints` is not an array, when there is no header, or
 /// when the header's `format` is none of [`EXPORT_FORMAT`], [`EXPORT_FORMAT_V3`] and
-/// [`EXPORT_FORMAT_V4`] (the earlier `attenuo-audit-export-v1` is refused too), or when a file
-/// of the first two holds a sealed entry.
+/// [`EXPORT_FORMAT_V4`] (the earlier `attenuo-audit-export-v1` is refused too, and so is an opened
+/// copy, [`OPENED_FORMAT`], with an error that says what it is), or when a
+/// file of the first two holds a sealed entry.
 pub fn parse_export(text: &str) -> Result<Export, AuditError> {
     let trimmed = text.trim_start();
     if trimmed.starts_with('{') {
@@ -382,6 +398,7 @@ pub fn parse_export(text: &str) -> Result<Export, AuditError> {
         let v = strict_json(line).map_err(at)?;
         match v.get("type").and_then(Value::as_str) {
             Some("header") if export.header.is_none() => {
+                refuse_opened(Some(&v))?;
                 export.header = Some(serde_json::from_value(v).map_err(at)?)
             }
             Some("header") => return Err(bad(format!("line {}: second header", n + 1))),
@@ -397,6 +414,7 @@ pub fn parse_export(text: &str) -> Result<Export, AuditError> {
 }
 
 fn parse_json_form(v: Value) -> Result<Export, AuditError> {
+    refuse_opened(v.get("header"))?;
     let get = |k: &str| v.get(k).cloned();
     let list = |k: &str| match get(k) {
         Some(Value::Array(a)) => Ok(a),
@@ -474,6 +492,7 @@ pub fn chain_of_export(
     expected: Option<&TenantId>,
 ) -> Result<ChainRef, AuditError> {
     let header = export.header.as_ref().ok_or_else(missing_header)?;
+    header.is_evidence()?;
     chain_of_header(header, expected)
 }
 
@@ -668,6 +687,7 @@ pub fn verify_export_in(
     options: VerifyOptions,
 ) -> Result<ExportReport, AuditError> {
     let header = export.header.as_ref().ok_or_else(missing_header)?;
+    header.is_evidence()?;
     header.admits(&export.entries)?;
     refuse_filtered(header)?;
     header_names(header, chain)?;
@@ -1117,7 +1137,10 @@ pub fn verify_export_file_in(
         let at = |e: serde_json::Error| bad(format!("line {n}: {e}"));
         let v = strict_json(&line).map_err(at)?;
         match (v.get("type").and_then(Value::as_str), &header) {
-            (Some("header"), None) => header = Some(serde_json::from_value(v).map_err(at)?),
+            (Some("header"), None) => {
+                refuse_opened(Some(&v))?;
+                header = Some(serde_json::from_value(v).map_err(at)?);
+            }
             (Some("header"), Some(_)) => return Err(bad(format!("line {n}: second header"))),
             (_, None) => {
                 return Err(bad(format!(
@@ -1233,10 +1256,22 @@ pub struct LinkProblem {
 /// chain. Two entries in the clear with one id are not looked at. Of the files, only the record
 /// ids of the sealed entries are held twice.
 ///
+/// A file with the header of an opened copy ([`OPENED_FORMAT`]) is reported
+/// as itself (`later` is `earlier`). [`parse_export`] gives no such [`Export`].
+///
 /// It checks only how the files join. Verify each one with [`verify_export_with`] as well: a
 /// file whose own chain or checkpoints fail is reported there, at its seq.
 pub fn link_exports(exports: &[&Export]) -> Vec<LinkProblem> {
     let mut out = Vec::new();
+    for (i, export) in exports.iter().enumerate() {
+        if let Some(Err(e)) = export.header.as_ref().map(ExportHeader::is_evidence) {
+            out.push(LinkProblem {
+                earlier: i,
+                later: i,
+                reason: e.to_string(),
+            });
+        }
+    }
     let mut after_sealed = AfterSealed::default();
     for (i, pair) in exports.windows(2).enumerate() {
         let (a, b) = (pair[0], pair[1]);

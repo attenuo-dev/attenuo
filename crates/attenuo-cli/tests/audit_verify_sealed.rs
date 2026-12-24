@@ -254,6 +254,22 @@ fn a_copy_of_an_archived_record_fails_the_files_together() {
     }
 }
 
+/// An opened copy is no evidence: the answer says what the file is and what to take instead,
+/// whether it is given alone or beside an export.
+#[test]
+fn an_opened_copy_is_refused_as_what_it_is() {
+    for files in [&["opened.jsonl"][..], &["sealed.jsonl", "opened.jsonl"]] {
+        let out = verify(files, &[]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(
+            err.contains("this file is an opened copy of an audit log")
+                && err.contains("Take an export without `--open`"),
+            "{err}"
+        );
+    }
+}
+
 /// A sealed entry in a file of the format of clear logs is refused, with the seq and the format
 /// it needs.
 #[test]

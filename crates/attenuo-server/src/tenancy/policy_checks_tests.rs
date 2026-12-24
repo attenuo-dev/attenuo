@@ -318,7 +318,10 @@ fn a_text_in_another_place_is_another_input() {
 }
 
 /// Inputs with no key are like no others: they are built each time, and nothing is kept.
-#[cfg(unix)]
+///
+/// Not on macOS: its file systems refuse a file name that is not UTF-8 (`EILSEQ`), so a policy
+/// file with such a path, the one way to inputs with no key, cannot be there.
+#[cfg(all(unix, not(target_vendor = "apple")))]
 #[test]
 fn inputs_with_no_key_are_built_each_time() {
     use std::os::unix::ffi::OsStringExt;
