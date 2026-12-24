@@ -2088,6 +2088,48 @@ async fn a_reload_that_ran_out_of_time_leaves_its_checks_to_the_next() {
     assert_eq!(builds(&state), 4);
 }
 
+/// A tenant's own policy reload whose client goes away while the tenant loads: the load goes
+/// on, its policies build, and it refuses the tenant for a file that changed meanwhile. Nothing
+/// is known of the policies then.
+#[tokio::test]
+async fn a_refusal_that_nobody_waits_for_is_forgotten_too() {
+    let f = Fixture::new(Some(GUARD));
+    let (_, state) = f.server();
+    let tenancy = state.tenancy().unwrap();
+    let changed = format!("{}// changed\n", policy("alpha"));
+    std::fs::write(f.policy_file("alpha"), changed).unwrap();
+    let before = builds(&state);
+    let holders = Arc::strong_count(tenancy);
+    let (go, gate) = std::sync::mpsc::channel::<()>();
+    let gate = std::sync::Mutex::new(gate);
+    tenancy.policy_checks.on_build.set(move |_| {
+        let _ = gate
+            .lock()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(20));
+    });
+    let mut reload = Box::pin(reload_tenant(&state, "alpha"));
+    while builds(&state) == before {
+        let step = std::time::Duration::from_millis(5);
+        assert!(tokio::time::timeout(step, &mut reload).await.is_err());
+    }
+    drop(reload);
+    assert_eq!(tenancy.policy_checks.names(), ["beta"]);
+    std::fs::write(f.policy_file("alpha"), "// changed again\n").unwrap();
+    drop(go);
+    // The load lets go of the tenants when it ends.
+    let end = async {
+        while Arc::strong_count(tenancy) > holders {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), end)
+        .await
+        .expect("the load ends");
+    assert_eq!(builds(&state), before + 1, "its policies were built");
+    assert_eq!(tenancy.policy_checks.names(), ["beta"]);
+}
+
 /// A takeover whose tenants reload ran out of time, with files that changed, is tried again:
 /// its guard reload comes first and finds files that no tenants reload put in force, and its
 /// tenants reload still builds nothing that the first try built. What changed between the

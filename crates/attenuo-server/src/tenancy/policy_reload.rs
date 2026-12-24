@@ -164,7 +164,7 @@ pub(crate) async fn reload_tenant_policies(
 ) -> Result<Value, ApiError> {
     /// Forgets what is known of the tenant's policies unless the reload answered that it put
     /// them in force: also when its client went away before the answer. A load that still runs
-    /// then may add them again once they built.
+    /// then forgets them itself when it refuses the tenant ([`reload_policies`]).
     struct Unless<'a> {
         in_force: bool,
         state: &'a AppState,
@@ -321,25 +321,29 @@ async fn reload_policies(
                     h(i.as_str());
                 }
             }
-            let spec = t
-                .load_for_tenant_route(&i, now, guard.clone(), &tenant_file_sha256)
-                .map_err(|e| match e {
-                    RouteLoadError::FilesChanged => None,
-                    RouteLoadError::Refused(why) => Some(why),
-                })?;
-            let files = crate::tenancy::spec::read_checked(t.directory(), &spec)
-                .map_err(|e| Some(e.to_string()))?;
-            let engine = crate::tenancy::files::with_checked(Arc::new(files), || {
-                let c = crate::tenancy::runtime::tenant_config(t.platform(), &spec)?;
-                let bounds = PolicyBounds {
-                    max_bytes: Some(spec.caps.max_policy_bytes),
-                    guard,
-                    reserve_platform_ids: true,
-                };
-                crate::state::build_engine_for(&c, i.as_str(), &bounds).map(|(e, _)| e)
-            })
-            .map_err(|e| Some(format!("tenant `{i}`: {e:#}")))?;
-            Ok::<_, Option<String>>((spec, engine))
+            let load = || {
+                let spec = t
+                    .load_for_tenant_route(&i, now, guard.clone(), &tenant_file_sha256)
+                    .map_err(|e| match e {
+                        RouteLoadError::FilesChanged => None,
+                        RouteLoadError::Refused(why) => Some(why),
+                    })?;
+                let files = crate::tenancy::spec::read_checked(t.directory(), &spec)
+                    .map_err(|e| Some(e.to_string()))?;
+                let engine = crate::tenancy::files::with_checked(Arc::new(files), || {
+                    let c = crate::tenancy::runtime::tenant_config(t.platform(), &spec)?;
+                    let bounds = PolicyBounds {
+                        max_bytes: Some(spec.caps.max_policy_bytes),
+                        guard,
+                        reserve_platform_ids: true,
+                    };
+                    crate::state::build_engine_for(&c, i.as_str(), &bounds).map(|(e, _)| e)
+                })
+                .map_err(|e| Some(format!("tenant `{i}`: {e:#}")))?;
+                Ok::<_, Option<String>>((spec, engine))
+            };
+            // Here, where the load ends: it goes on when nobody waits for the answer any more.
+            load().inspect_err(|_| t.policy_checks.forget(i.as_str()))
         })
         .await;
     let (spec, engine) = match loaded {
