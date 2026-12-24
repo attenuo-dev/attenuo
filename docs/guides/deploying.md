@@ -609,7 +609,7 @@ With `[issuer.gcp_kms]` the issuer key is an Ed25519 key in Google Cloud KMS, an
 
 Before you choose it:
 
-- **The key is in Google's software keystore, not in a hardware security module.** Google has the protection level `SOFTWARE` only for Ed25519. If you need an HSM at Google, this section is not it: that takes keys of another algorithm (ES256), which attenuo does not have yet.
+- **The key is in Google's software keystore, not in a hardware security module.** Google has the protection level `SOFTWARE` only for Ed25519. If you need an HSM at Google, this section is not it: that takes keys of another algorithm (ES256), which attenuo cannot sign with yet.
 - **Google marks the algorithm `EC_SIGN_ED25519` as not recommended** in its [list of algorithms](https://docs.cloud.google.com/kms/docs/algorithms) (page of 17 December 2026), along with P-256 and others. The reason it gives is that they are not safe against a future quantum computer. That is true of every signature attenuo makes, with any key source.
 - **Google signs every token** (`token_signing = "direct"`), so each token costs one or two round trips to Google, counts against the project's quota and is billed.
 - **It has never been run against Google.** The tests use a fake written from Google's API reference. `scripts/live-gcp-kms-smoke.sh` checks it against a key of your own; nobody has run that script either. Run it before you rely on this.

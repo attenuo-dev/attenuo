@@ -62,15 +62,75 @@ pub fn check_crit(header: &Map<String, Value>) -> Result<(), &'static str> {
     }
 }
 
-/// The protected header of the compact JWS `token`, decoded and not checked: `None` when the
-/// text before the first `.` is not base64url JSON of an object.
-pub(crate) fn header_of(token: &str) -> Option<Map<String, Value>> {
-    let (head, _) = token.split_once('.')?;
-    let bytes = URL_SAFE_NO_PAD.decode(head).ok()?;
-    match serde_json::from_slice(&bytes).ok()? {
-        Value::Object(m) => Some(m),
+/// A compact JWS, taken apart and not checked.
+pub(crate) struct CompactJws<'a> {
+    /// The bytes that are signed: the header and the payload as they were sent.
+    pub(crate) signing_input: &'a [u8],
+    /// The members of the header that a verifier reads.
+    pub(crate) header: JwsHeader,
+    /// The payload, base64url as it was sent.
+    pub(crate) payload: &'a str,
+    /// The signature, decoded.
+    pub(crate) signature: Vec<u8>,
+}
+
+/// The members a verifier reads from the header of a token. Every other one is ignored, but
+/// for `crit`: a key in the header, or a link to one (`jwk`, `jku`, `x5c`, `x5u`), is not even
+/// parsed.
+#[derive(serde::Deserialize)]
+pub(crate) struct JwsHeader {
+    pub(crate) alg: String,
+    pub(crate) typ: Option<String>,
+    pub(crate) kid: Option<String>,
+}
+
+impl<'a> CompactJws<'a> {
+    /// Take `token` apart: three parts, each in base64url without padding, and a header without
+    /// `crit` ([`check_crit`]).
+    ///
+    /// # Errors
+    ///
+    /// A fixed text, as [`check_crit`].
+    pub(crate) fn parse(token: &'a str) -> Result<Self, &'static str> {
+        let mut parts = token.split('.');
+        let (Some(head), Some(payload), Some(signature), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err("a token has three parts separated by dots");
+        };
+        let bytes = URL_SAFE_NO_PAD
+            .decode(head)
+            .map_err(|_| "the header is not base64url without padding")?;
+        let members = object(&bytes).ok_or("the header is not a JSON object")?;
+        check_crit(&members)?;
+        let header = serde_json::from_slice(&bytes).map_err(|_| {
+            "the header has no `alg`, or an `alg`, `typ` or `kid` that is not one text"
+        })?;
+        let signature = URL_SAFE_NO_PAD
+            .decode(signature)
+            .map_err(|_| "the signature is not base64url without padding")?;
+        Ok(Self {
+            signing_input: &token.as_bytes()[..head.len() + 1 + payload.len()],
+            header,
+            payload,
+            signature,
+        })
+    }
+}
+
+fn object(json: &[u8]) -> Option<Map<String, Value>> {
+    match serde_json::from_slice(json).ok()? {
+        Value::Object(members) => Some(members),
         _ => None,
     }
+}
+
+/// The protected header of the compact JWS `token`, decoded and not checked: `None` when the
+/// text before the first `.` is not base64url JSON of an object.
+#[cfg(test)]
+pub(crate) fn header_of(token: &str) -> Option<Map<String, Value>> {
+    let (head, _) = token.split_once('.')?;
+    object(&URL_SAFE_NO_PAD.decode(head).ok()?)
 }
 
 #[cfg(test)]
