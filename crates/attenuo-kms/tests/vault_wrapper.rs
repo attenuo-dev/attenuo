@@ -977,6 +977,20 @@ fn a_connection_that_would_leak_the_token_is_refused() {
     std::fs::remove_file(&path).unwrap();
     assert!(err(open(settings("https://vault.example", &path))).contains("does not exist"));
 
+    // Only a token file that is not there yet may be there later: nothing else is told so.
+    let unread = |address: &str| {
+        open(settings(address, &path))
+            .unwrap_err()
+            .is_token_unread()
+    };
+    assert!(unread("https://vault.example"));
+    write_token(&path, &token, 0o644);
+    assert!(!unread("https://vault.example"));
+    write_token(&path, "two words", 0o600);
+    assert!(!unread("https://vault.example"));
+    write_token(&path, &token, 0o600);
+    assert!(!unread("http://vault.example"));
+
     write_token(&path, &token, 0o600);
     let connection = VaultConnection::open(settings("https://vault.example", &path)).unwrap();
     for key in ["", "..", "a/b", "a%2fb"] {

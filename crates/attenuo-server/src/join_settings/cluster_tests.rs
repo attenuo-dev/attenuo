@@ -141,9 +141,13 @@ impl Db {
         clock: Arc<dyn attenuo_core::Clock>,
     ) -> Node {
         let mut leader = LeaderConfig::new(node);
-        leader.ttl = Duration::from_millis(2_000);
+        // Far longer than a busy machine stops a test for. A node that renews nothing for `ttl`
+        // less `margin` stops leading, as it must, and its test then fails with `not_leader`. No
+        // test waits for this time: a lease runs out by `run_out`, and a node that is dropped
+        // gives it up.
+        leader.ttl = Duration::from_secs(30);
         leader.renew_every = Duration::from_millis(200);
-        leader.margin = Duration::from_millis(500);
+        leader.margin = Duration::from_secs(1);
         let pg = self.config.clone();
         let state = tokio::task::spawn_blocking(move || {
             // A real start refuses `[tenancy]`.

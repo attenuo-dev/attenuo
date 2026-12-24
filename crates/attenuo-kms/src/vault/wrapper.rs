@@ -110,17 +110,28 @@ impl fmt::Debug for VaultConnection {
     }
 }
 
-/// The token in the file at `path`, under the rules of a key file.
-fn read_token_file(path: &FilePath) -> Result<Zeroizing<String>, String> {
+/// The token in the file at `path`, under the rules of a key file; or why not, and whether the
+/// file is only missing or could not be read now ([`VaultConfigError::is_token_unread`]).
+fn read_token_file(path: &FilePath) -> Result<Zeroizing<String>, (String, bool)> {
     let at = path.display();
     let max = u64::try_from(MAX_TOKEN_BYTES + 2).unwrap_or(u64::MAX);
     let bytes = read_checked(path, max).map_err(|e| match e {
-        Unread::Missing(why) => format!("token_path {at}: the file does not exist ({why})"),
-        Unread::Refused(why) => format!("token_path {at}: {why}"),
-        Unread::Io(why) => format!("token_path {at}: cannot read the file ({why})"),
+        Unread::Missing(why) => (
+            format!("token_path {at}: the file does not exist ({why})"),
+            true,
+        ),
+        Unread::Refused(why) => (format!("token_path {at}: {why}"), false),
+        Unread::Io(why) => (
+            format!("token_path {at}: cannot read the file ({why})"),
+            true,
+        ),
     })?;
-    let text = std::str::from_utf8(&bytes)
-        .map_err(|_| format!("token_path {at}: the file is not UTF-8 text"))?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| {
+        (
+            format!("token_path {at}: the file is not UTF-8 text"),
+            false,
+        )
+    })?;
     Ok(Zeroizing::new(text.to_owned()))
 }
 
@@ -134,7 +145,10 @@ impl VaultConnection {
     /// holds no token.
     pub fn open(s: VaultSettings<'_>) -> Result<Arc<Self>, VaultConfigError> {
         let path: PathBuf = s.token_path.to_owned();
-        Self::start(s, Box::new(move || read_token_file(&path)))
+        Self::start(
+            s,
+            Box::new(move || read_token_file(&path).map_err(|(why, _)| why)),
+        )
     }
 
     /// [`VaultConnection::open`], with `read_again` in the place of the token file when Vault
@@ -153,8 +167,14 @@ impl VaultConnection {
 
     fn start(s: VaultSettings<'_>, read_again: TokenReader) -> Result<Arc<Self>, VaultConfigError> {
         let at = s.section;
-        let raw = read_token_file(s.token_path)
-            .map_err(|why| VaultConfigError::new(format!("{at} {why}")))?;
+        let raw = read_token_file(s.token_path).map_err(|(why, unread)| {
+            let text = format!("{at} {why}");
+            if unread {
+                VaultConfigError::token_unread(text)
+            } else {
+                VaultConfigError::new(text)
+            }
+        })?;
         let token = check_token(at, &raw)?;
         let client = VaultClient::new(VaultClientConfig {
             section: at,

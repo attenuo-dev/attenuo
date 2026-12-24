@@ -5,7 +5,7 @@
 
 import {
   h, append, replace, link, mono, short, time, recordPill, leaseStatePill, table,
-  empty, loading, kv, explainReason, jsonTree, holdsRecord, contentNote, sealedValue,
+  empty, loading, kv, explainReason, jsonTree, holdsRecord, contentNote, sealedValue, notHeldNote,
 } from './dom.js';
 import { api, qs, newestPrune, PRUNE_TOOL } from './api.js';
 import { loadPolicies } from './view-policy.js';
@@ -38,7 +38,7 @@ export async function entryView(root, { seq, id }) {
 
   replace(root,
     verdict(entry, held),
-    h('div', { class: 'grid-2' }, chainPanel(r, view.lease_states, held), policyPanel(r, view.policy_reloaded_after, held)),
+    h('div', { class: 'grid-2' }, chainPanel(entry, view.lease_states, held), policyPanel(entry, view.policy_reloaded_after, held)),
     held ? budgetPanel(r) : null,
     integrityPanel(entry, view.covered_by_checkpoint, held),
     timelinePanel(entry),
@@ -105,8 +105,8 @@ function pruneExplain(r) {
   return r.originating_subject === AUTO_PRUNE_SUBJECT ? AUTO_PRUNE_EXPLAIN : PRUNE_EXPLAIN;
 }
 
-// `held`: whether the answer has the entry's record. Else `r` is the clear header of a sealed
-// one, and what is marked or said of a record is left out: the header cannot show it.
+// `held`: whether the answer has the entry's record. Else `r` is a clear
+// header, and what is marked or said of a record is left out: the header cannot show it.
 function verdict(entry, held) {
   const r = entry.record;
   const prune = held && isPruneRecord(r);
@@ -124,7 +124,7 @@ function verdict(entry, held) {
     kv([
       ['Time', time(r.at)],
       ['Kind', h('span', { class: 'tag' }, r.kind)],
-      ['Server / tool', held ? mono(`${r.server} / ${r.tool}`) : sealedValue()],
+      ['Server / tool', held ? mono(`${r.server} / ${r.tool}`) : sealedValue(entry)],
       ['Record id', mono(r.id)],
       // A deny that stopped an allowed call before the forward names the allow (ADR-0037).
       ['Stops allow', only(() => (r.kind === 'decision' && r.decision_id
@@ -174,20 +174,21 @@ export function untrustedArgs(args) {
       : h('span', { class: 'muted' }, 'span index unreadable'))));
 }
 
-function chainPanel(r, leaseStates, held) {
+function chainPanel(entry, leaseStates, held) {
+  const r = entry.record;
   // Agents and leases are both root first; admin records have leases but no agents.
   const hops = Math.max(r.agents.length, r.leases.length);
   const items = [
     h('li', { class: 'subject' },
       h('span', { class: 'hop-label' }, 'user'),
-      held ? h('strong', null, r.originating_subject) : sealedValue()),
+      held ? h('strong', null, r.originating_subject) : sealedValue(entry)),
   ];
   for (let i = 0; i < hops; i++) {
     const lease = r.leases[i];
     const state = leaseStates.find((s) => s.lease_id === lease) || leaseStates[i];
     items.push(h('li', null,
       h('span', { class: 'hop-label' }, `hop ${i}`),
-      held || r.agents[i] === undefined ? h('strong', null, r.agents[i] ?? '—') : sealedValue(),
+      held || r.agents[i] === undefined ? h('strong', null, r.agents[i] ?? '—') : sealedValue(entry),
       lease ? link(['lease', lease], short(lease, 14)) : null,
       lease ? leaseStatePill(state) : null,
       state && state.revoked_at
@@ -251,7 +252,8 @@ export function budgetPanel(r) {
   return panel;
 }
 
-function policyPanel(r, reloadedAfter, held) {
+function policyPanel(entry, reloadedAfter, held) {
+  const r = entry.record;
   const box = h('div', { class: 'stack' });
   const panel = h('section', { class: 'panel' }, h('header', null, h('h2', null, 'Policies')));
   if (reloadedAfter !== null && reloadedAfter !== undefined) {
@@ -266,7 +268,7 @@ function policyPanel(r, reloadedAfter, held) {
       'Whether the policies were reloaded after this entry is not known: the key to search the sealed records cannot be used.')]);
   }
   if (!held) {
-    append(box, [h('p', { class: 'muted small' }, 'The policy ids are sealed, and this record was not opened.')]);
+    append(box, [h('p', { class: 'muted small' }, r.sealed === undefined ? 'This record does not say which policies matched.' : 'The policy ids are sealed, and this record was not opened.')]);
   } else if (!r.policy_ids || r.policy_ids.length === 0) {
     append(box, [h('p', { class: 'muted small' },
       'No policy ids are recorded. Either the call was decided before the policy stage (token, lease or capability checks), or no policy matched.')]);
@@ -291,9 +293,12 @@ function integrityPanel(entry, cp, held) {
       ['seq', mono(entry.seq)],
       ['prev_hash', mono(entry.prev_hash)],
       ['entry_hash', mono(entry.entry_hash)],
-      ['chain_digest', held ? mono(r.chain_digest) : sealedValue()],
-      ['arguments_digest', held ? mono(r.arguments_digest) : sealedValue()],
-      ['chain_depth', held ? mono(r.chain_depth) : sealedValue()],
+      ['chain_digest', held ? mono(r.chain_digest) : sealedValue(entry)],
+      ['arguments_digest', held ? mono(r.arguments_digest) : sealedValue(entry)],
+      ['chain_depth', held ? mono(r.chain_depth) : sealedValue(entry)],
+      // The keys the entry is sealed under and its tags are made with, by their ids.
+      ['Data key', r.sealed !== undefined ? mono(r.dek) : undefined],
+      ['Index key', r.sealed !== undefined ? mono(r.ix) : undefined],
     ]),
     cp
       ? h('div', { class: 'callout good' },
@@ -325,10 +330,11 @@ function timelinePanel(entry) {
       h('td', null, time(e.record.at)),
       h('td', null, h('span', { class: 'tag' }, e.record.kind)),
       h('td', null, recordPill(e.record)),
-      h('td', null, holdsRecord(e) || !e.record.agents.length ? e.record.agents.join(' > ') || '—' : sealedValue()),
-      h('td', { class: 'wrap' }, holdsRecord(e) ? mono(`${e.record.server} / ${e.record.tool}`) : sealedValue()),
+      h('td', null, holdsRecord(e) || !e.record.agents.length ? e.record.agents.join(' > ') || '—' : sealedValue(e)),
+      h('td', { class: 'wrap' }, holdsRecord(e) ? mono(`${e.record.server} / ${e.record.tool}`) : sealedValue(e)),
       h('td', null, mono(e.record.reason))));
     replace(box,
+      notHeldNote(page.entries),
       table(['Seq', 'Time', 'Kind', 'Decision', 'Agents', 'Server / tool', 'Reason'], rows, { short: true }),
       page.next_cursor !== null ? h('p', { class: 'small muted' }, `Showing the first ${TIMELINE_LIMIT}; the explorer has the rest.`) : null);
   }).catch((e) => replace(box, empty(`Could not load the chain: ${e.message}`)));

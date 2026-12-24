@@ -1,15 +1,17 @@
 //! Test only: a [`RecordSealing`] over the real sealing code (`seal.rs`), with keys held in
 //! memory and no key service. The tests of the stores use it; the server has its own.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::time::Instant;
 
 use attenuo_core::{DecisionRecord, EncryptionInfo, TenantId};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::{ChainKeyRecords, ReadyRecordSealer, RecordSealer, RecordSealing};
+use super::{ChainKeyRecords, PageOpener, ReadyRecordSealer, RecordSealer, RecordSealing};
 use crate::error::{AuditError, SealingFault};
 use crate::key_rows::{KeyRow, KeyRowPurpose, KeyRowState, KeyRowsIn};
 use crate::seal::{IndexKey, RecordEnvelope, SealingDek, TagField};
@@ -242,6 +244,40 @@ impl RecordSealer for Handle {
         let mut tags: Vec<_> = tags.collect();
         tags.reverse();
         Ok(tags)
+    }
+
+    fn page(&self, until: Option<Instant>) -> Result<Box<dyn PageOpener>, AuditError> {
+        Ok(Box::new(TestPage {
+            sealer: Self(self.0.clone()),
+            until,
+            down: Cell::new(false),
+        }))
+    }
+}
+
+/// The entries of one answer. Every key is one that would have to be asked for.
+struct TestPage {
+    sealer: Handle,
+    until: Option<Instant>,
+    down: Cell<bool>,
+}
+
+impl PageOpener for TestPage {
+    fn open(&self, envelope: &RecordEnvelope) -> Result<Option<DecisionRecord>, AuditError> {
+        if self.until.is_none_or(|t| Instant::now() >= t) {
+            return Ok(None);
+        }
+        if self.down.get() {
+            return Err(AuditError::Sealing {
+                kind: SealingFault::Unavailable,
+                detail: "the keys are down".into(),
+            });
+        }
+        let opened = RecordSealer::open(&self.sealer, envelope);
+        if let Err(AuditError::Sealing { kind, .. }) = &opened {
+            self.down.set(*kind == SealingFault::Unavailable);
+        }
+        opened.map(Some)
     }
 }
 

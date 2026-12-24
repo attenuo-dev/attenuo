@@ -61,6 +61,13 @@ pub const AUDIT_APPEND_FAILURE_HOLD: std::time::Duration = std::time::Duration::
 /// record, so it can make no decision that needs one. The member is absent otherwise. The store
 /// logs the latch once; the probe says no more.
 ///
+/// With `[encryption]` (which no release accepts yet), `checks.encryption` is `"ok"`;
+/// `"degraded"` (and `"degraded"` is true) while the last call to the key service failed but
+/// the keys are still held; `"run_limit_keys"` (and `"degraded"` is true) while the keys of the
+/// run limits do not open and the others do; or, with 503 while the keys cannot be used,
+/// `"wrong_key"` for another key than the one that wrapped the store's and `"error"` for any
+/// other cause. The member is absent without the section.
+///
 /// When the lease store keeps a change whose audit record could not be written and whose
 /// undo failed too (a lease or an approval held in memory, see `undo_failed_total`),
 /// `"degraded"` is true and `checks.undo` is `"failed"` until the last such hold expires;
@@ -280,6 +287,34 @@ pub async fn readyz(
             ready = false;
             body["ready"] = json!(false);
         }
+    }
+    // `[encryption]`: not ready while the keys cannot be used, since every decision is denied
+    // then. While the key service fails and the keys kept from before still serve: degraded.
+    // Another key than the store's is named, since no wait ends it; so are the keys of the run
+    // limits when the data key they are sealed under does not open, which stops only the calls
+    // that need them. Any other cause is in the log only.
+    if let Some(keys) = state.encryption().keys() {
+        use crate::encryption::outage::{KeyFault, KeyState};
+        body["checks"]["encryption"] = json!(match keys.state() {
+            KeyState::Up => "ok",
+            KeyState::Degraded => {
+                body["degraded"] = json!(true);
+                "degraded"
+            }
+            KeyState::RunLimitKeys => {
+                body["degraded"] = json!(true);
+                "run_limit_keys"
+            }
+            KeyState::Down(fault) => {
+                ready = false;
+                body["ready"] = json!(false);
+                if fault == KeyFault::WrongKey {
+                    "wrong_key"
+                } else {
+                    "error"
+                }
+            }
+        });
     }
     if let Some(chain) = platform_chain {
         body["checks"]["platform_chain"] = json!(chain.as_str());

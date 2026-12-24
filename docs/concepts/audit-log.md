@@ -62,6 +62,21 @@ Two top-level fields let you filter and join an export without reading anything 
 
 A record of a request made with a token bound to a DPoP key carries `"dpop_bound": true`, and one made with a token bound to a TLS client certificate carries `"cert_bound": true` ([binding tokens](../guides/binding-tokens-to-keys.md#binding-tokens-to-a-tls-client-certificate)). So does the record of an issuance that bound the new token. Each member is left out when false, so other records hash as before. A root token minted from an ID-JAG bound to a certificate (`cnf.x5t#S256`, [ADR-0025](../decisions/0025-id-jag-certificate-binding.md)) also has `"id_jag_cnf": "x5t#S256"` in the arguments its record digests; other records do not.
 
+### Records about the encryption keys
+
+A store with customer-held keys ([ADR-0040](../decisions/0040-customer-held-encryption-keys.md)) also has these records. They have kind `admin` and are always in the clear, so they can be read when nothing else can. No release writes them yet.
+
+| `tool` | Subject | Written when |
+| --- | --- | --- |
+| `encryption.enable` | `urn:attenuo:admin:<operator>` | Sealing was turned on for the store. The command that does it is not there yet. |
+| `encryption.index_key_created` | `urn:attenuo:admin:key-ring` | An index key was made. |
+| `encryption.dek_created` | `urn:attenuo:admin:key-ring` | A data key was made. |
+| `encryption.key_unreachable` | `urn:attenuo:admin:key-ring` | The server has no key to seal with, because the key service cannot be used or refuses the server's token. |
+| `encryption.key_withdrawn` | `urn:attenuo:admin:key-ring` | The key service refuses the key. |
+| `encryption.key_restored` | `urn:attenuo:admin:key-ring` | The keys have worked for 60 seconds after one of the two above. |
+
+The records of a new key hold a commitment to it, which ties the key in the database to the signed chain. An outage has each of its records once. A server that starts during an outage writes its own; one that starts after it writes no `encryption.key_restored` for it.
+
 Checkpoints are not records, so they have no kind: they sit in their own table and appear as `checkpoint` lines in an export.
 
 `chain_id` is the lease id of the chain's first hop. Every hop issued from a root token descends from it, so it is the same for the root token's issuance, each exchange, every call made with any token of the run, and each renewal, and it does not change as hops are added (`chain_digest` does). It is not a new token claim: the lease is already in the token. Admin records have no chain and no `chain_id`.
@@ -216,7 +231,7 @@ For every shipped checkpoint inside the export's range, the export must hold the
 - `attenuo audit export --open` writes an opened copy of a log whose records are stored sealed, for a person to read; see [An opened copy](#an-opened-copy). It is no evidence, and nothing verifies it.
 - That check is strict. It fails a file that starts or ends short of the range in its header (truncated), a file that holds entries outside that range, and a file with entries after its last valid checkpoint. Such entries are covered by the hash chain only, and anyone who can write the file can append them. To check an export taken while the log was ahead of its newest checkpoint, pass `--allow-unsigned-tail`; the report still says how many entries are unsigned. Or sign the head first (`GET /admin/audit/checkpoint`) and export up to it.
 - `--checkpoints shipped.jsonl` adds a cross-check against checkpoints shipped off the host; see [Shipping checkpoints off the host](#shipping-checkpoints-off-the-host).
-- `GET /admin/audit`, `/admin/audit/verify`, `/admin/audit/checkpoint` and `/admin/audit/export` are the matching admin endpoints. `GET /admin/audit` also filters (by kind, decision, reason, subject, agent, lease, server, tool, chain id and time) and pages newest first; `/admin/audit/entries/{seq}` and `/admin/audit/records/{id}` return one entry with the current state of its leases and the checkpoint that covers it; `/admin/audit/checkpoints` lists stored checkpoints without signing one. See the [HTTP API](../reference/http-api.md#querying-the-audit-log).
+- `GET /admin/audit`, `/admin/audit/verify`, `/admin/audit/checkpoint` and `/admin/audit/export` are the matching admin endpoints. `GET /admin/audit` also filters (by kind, decision, reason, subject, agent, lease, server, tool, chain id and time) and pages newest first; `/admin/audit/entries/{seq}` and `/admin/audit/records/{id}` return one entry with the current state of its leases and the checkpoint that covers it; `/admin/audit/checkpoints` lists stored checkpoints without signing one. `GET /admin/audit` shows a sealed entry opened, or, when its key cannot be used, with its clear header, and says which in the member `content`; it answers also while no key can be had. One answer asks for a bounded number of keys, and says where to go on when it needed more. See the [HTTP API](../reference/http-api.md#querying-the-audit-log).
 - The Python SDK (`attenuo.audit.verify_export`) and the TypeScript SDK (`verifyExport`) run the same strict check in your own code, with the issuer's JWKS as the only input; see [Verifying in code](#verifying-in-code).
 
 ### Filtering an export
@@ -267,6 +282,18 @@ The auditor needs four things:
 [encryption]
 backend = "file"
 key_path = "/home/auditor/kek"
+```
+
+With the KEK in Vault, the file names the Vault key and a file with the auditor's own token. The token needs `update` on `transit/decrypt/attenuo-kek` and `read` on `auth/token/lookup-self`, which Vault's default policy gives, and nothing else:
+
+```toml
+[encryption]
+backend = "vault"
+
+[encryption.vault]
+address = "https://vault.example.com:8200"
+key = "attenuo-kek"
+token_path = "/home/auditor/vault-token"
 ```
 
 Then one command says whether the log is whole and opens:

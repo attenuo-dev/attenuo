@@ -1762,14 +1762,20 @@ fn entry_filter(q: &AuditQuery) -> Result<EntryFilter, ApiError> {
 /// seq: 1, or one above the boundary of a prune (`[audit.retention]`). A range or a cursor
 /// below it is not refused: oldest first it starts at `first`, newest first it ends there.
 ///
+/// A sealed entry (ADR-0040) is shown opened, or with its clear header when its key cannot be
+/// used, and says which in its member `content` (the module `routes::shown_entry`). A page asks
+/// for a bounded number of keys: when some of its entries are `not_asked`, `not_asked_cursor` is
+/// the cursor of a page that starts at the first of them.
+///
 /// # Errors
 ///
 /// 400 `invalid_cursor` for a cursor that is malformed, of another route or of the other
 /// `order`; 400 `invalid_request` for an `order` other than `asc` or `desc`, a `limit` of 0 or
 /// above [`MAX_AUDIT_PAGE`], `from` or `to` of 0, `to < from`, the removed `before`, or a
 /// filter that is empty or does not parse (an unknown `kind`, a `decision` other than `allow`
-/// or `deny`, a `since` or `until` that is not RFC 3339); 500 `server_error` when the audit
-/// log fails.
+/// or `deny`, a `since` or `until` that is not RFC 3339); 503 `overloaded` for a search by a
+/// member that is stored sealed when too many other reads are asking for keys; 500 `server_error`
+/// when the audit log fails.
 pub async fn audit_range(
     State(state): State<Arc<AppState>>,
     tenant: TenantCtx,
@@ -1816,7 +1822,18 @@ pub(crate) async fn audit_range_in(
     } else {
         MAX_AUDIT_SCAN - 1
     };
-    let (entries, next, head, first) = tenant
+    // A search by a sealed member needs index keys, which may have to be asked for: it takes its
+    // place before it reads. Any other page takes one when it has read a sealed entry.
+    let readers = &state.encryption().readers;
+    let by_tag = [&q.subject, &q.agent, &q.server, &q.tool];
+    let by_tag = by_tag.iter().any(|f| f.is_some());
+    let whose = tenant.tenant().map(|t| t.id().clone());
+    let place = if by_tag {
+        shown_entry::place_for_keys(state, &tenant).await?
+    } else {
+        None
+    };
+    let (entries, place, next, head, first) = tenant
         .blocking(state, move |_, tenant| {
             // Read before the entries: entries appended after it are outside this page.
             let head = tenant.audit.head()?.map_or(0, |h| h.seq);
@@ -1864,15 +1881,36 @@ pub(crate) async fn audit_range_in(
                 }
             };
             entries.truncate(limit);
-            Ok::<_, attenuo_audit::AuditError>((entries, next, head, first))
+            Ok::<_, attenuo_audit::AuditError>((entries, place, next, head, first))
         })
         .await?;
-    Ok(Json(json!({
-        "entries": entries,
+    let place = match place {
+        None if entries.iter().any(AuditEntry::is_sealed) => readers.place(whose.as_ref()).await,
+        place => place,
+    };
+    // Every read of the page is over: a key may have to come from a key service. The place is
+    // the closure's, which runs on when the request is given up.
+    let shown = tenant
+        .blocking(state, move |_, tenant| {
+            shown_entry::shown(&*tenant.audit, &entries, place.as_ref())
+        })
+        .await?;
+    let mut body = json!({
+        "entries": shown.entries,
         "next_cursor": next.map(|p| page::encode(page::List::Audit, dir, p)),
         "head": head,
         "first": first,
-    })))
+    });
+    if let Some(seq) = shown.not_asked {
+        // A cursor names the first seq of an ascending page, and the seq that every entry of a
+        // descending one is below.
+        let at = match order {
+            Order::Ascending => seq,
+            Order::Descending => seq + 1,
+        };
+        body["not_asked_cursor"] = json!(page::encode(page::List::Audit, dir, at));
+    }
+    Ok(Json(body))
 }
 
 /// `from` and `to` of `GET /admin/audit`, as an inclusive range (`to` defaults to the
@@ -2069,9 +2107,9 @@ fn entry_view(state: &AppState, view: &ChainView, entry: AuditEntry) -> Result<V
         lease_states.push(state_of);
     }
     let covered = view.audit.checkpoint_covering(entry.seq)?;
-    let mut shown = shown_entry::shown_entries(&*view.audit, std::slice::from_ref(&entry))?;
+    let shown = shown_entry::shown_alone(&*view.audit, &entry)?;
     let mut answer = json!({
-        "entry": shown.entries.pop(),
+        "entry": shown.entry,
         "lease_states": lease_states,
         "covered_by_checkpoint": covered,
     });
@@ -2128,7 +2166,9 @@ fn policy_reloaded_after(
 ///
 /// 404 `not_found` when there is no entry at `seq`, 410 `audit_pruned` when `seq` is at or
 /// below the boundary of a prune (the body adds `pruned_through`, `prune_seq` and `first`),
-/// and 500 `server_error` when the audit log or the lease store fails.
+/// 503 `overloaded` when the records are stored sealed and too many other reads are asking for
+/// keys (the module `routes::shown_entry`), and 500 `server_error` when the audit log or the lease
+/// store fails.
 pub async fn audit_entry(
     State(state): State<Arc<AppState>>,
     tenant: TenantCtx,
@@ -2149,8 +2189,11 @@ pub(crate) async fn audit_entry_in(
             "the path parameter `seq` is not a valid u64",
         )
     })?;
+    let place = shown_entry::place_for_keys(state, &tenant).await?;
     tenant
         .blocking(state, move |s, tenant| {
+            // The closure's, which runs on when the request is given up.
+            let _place = place;
             let Some(entry) = tenant.audit.entry_at(seq)? else {
                 return Err(match tenant.audit.newest_anchor()? {
                     Some(a) if seq <= a.anchor.through_seq => ApiError::audit_pruned(
@@ -2179,7 +2222,7 @@ pub(crate) async fn audit_entry_in(
 ///
 /// 400 `invalid_request` when `id` is not a UUID, 404 `not_found` when no record has it (the
 /// message names the prune boundary when the log was pruned: ids carry no time, so a pruned
-/// id is not told apart), and 500 `server_error` when the audit log or the lease store fails.
+/// id is not told apart), and 503 and 500 as on [`audit_entry`].
 pub async fn audit_record(
     State(state): State<Arc<AppState>>,
     tenant: TenantCtx,
@@ -2197,8 +2240,11 @@ pub(crate) async fn audit_record_in(
     let id = param(&mut params, "id")?;
     let id = uuid::Uuid::parse_str(&id)
         .map_err(|_| ApiError::bad_request("invalid_request", "the record id must be a UUID"))?;
+    let place = shown_entry::place_for_keys(state, &tenant).await?;
     tenant
         .blocking(state, move |s, tenant| {
+            // As in `audit_entry_in`.
+            let _place = place;
             // Records store the hyphenated lower-case form.
             let Some(entry) = tenant.audit.entry_by_record_id(&id.to_string())? else {
                 // A record id carries no time, so a pruned id cannot be told from an unknown one.

@@ -1,7 +1,7 @@
 //! The sealer a store uses for one tenant's column values, over the tenant's key ring
 //! (ADR-0040 section 6, plan PR 6): [`TenantSealer`] for [`KeyRing`].
 //!
-//! **Not reachable yet**, as the ring: nothing in the server builds one until plan PR 7.
+//! **Not reachable yet**, as the ring: no config that has `[encryption]` starts.
 //!
 //! # Key records before values
 //!
@@ -18,7 +18,8 @@
 //! become [`AuditError::Sealing`]. Its kind is `Unavailable` for a key service out of reach,
 //! and also for keys that were dropped, or left the cache, while they were in use and for a
 //! data key that makes no more encryptions: for all of them the operation is to be run again.
-//! It is `Withdrawn` when the tenant's key was, and `KeyRefused` when the key service refuses
+//! It is `Withdrawn` when the tenant's key was, or the key service has another key than the one
+//! that wrapped the tenant's, and `KeyRefused` when the key service refuses
 //! the key of one row and nothing says that it refuses the tenant's others.
 //! A use of ready keys never answers `Withdrawn`: the next [`RingSealer::prepare`] asks the
 //! key service, and says so if that is what happened. The text names the
@@ -35,6 +36,7 @@ use attenuo_audit::{AuditError, SealingFault};
 use attenuo_core::TenantId;
 use zeroize::Zeroizing;
 
+use super::outage::Outages;
 use super::ring::{KeyRecord, KeyRing, ReadyKeys, RingError};
 
 /// Writes key records to a tenant's audit chain. [`super::chain_keys::ChainKeys`]
@@ -59,6 +61,8 @@ pub trait KeyRecorder: Send + Sync {
 pub struct RingSealer {
     pub(super) ring: Arc<KeyRing>,
     recorder: Arc<dyn KeyRecorder>,
+    /// Told each time the keys are asked for.
+    outages: Option<Arc<Outages>>,
     /// Held while key records are written, so that two operations that find the same records
     /// pending write them once.
     recording: Mutex<()>,
@@ -78,8 +82,23 @@ impl RingSealer {
         Self {
             ring,
             recorder,
+            outages: None,
             recording: Mutex::new(()),
         }
+    }
+
+    /// Have `outages` told each time the keys to seal with came or did not.
+    pub(super) fn noted_by(mut self, outages: Arc<Outages>) -> Self {
+        self.outages = Some(outages);
+        self
+    }
+
+    fn ask(&self) -> Result<(ReadyKeys, Vec<KeyRecord>), AuditError> {
+        let keys = self.ring.prepare_values();
+        if let Some(outages) = &self.outages {
+            outages.seen(keys.as_ref().err());
+        }
+        keys.map_err(|e| self.fault("the keys to seal with", e))
     }
 
     /// Get the keys of one operation ready, their records in the chain (the module docs).
@@ -88,11 +107,7 @@ impl RingSealer {
     ///
     /// As [`TenantSealer::prepare`].
     pub(super) fn ready_keys(&self) -> Result<ReadyKeys, AuditError> {
-        const WHAT: &str = "the keys to seal with";
-        let (keys, pending) = self
-            .ring
-            .prepare_values()
-            .map_err(|e| self.fault(WHAT, e))?;
+        let (keys, pending) = self.ask()?;
         if pending.is_empty() {
             return Ok(keys);
         }
@@ -101,15 +116,24 @@ impl RingSealer {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         // Asked again under the lock: another operation may have written them meanwhile.
-        let (keys, pending) = self
-            .ring
-            .prepare_values()
-            .map_err(|e| self.fault(WHAT, e))?;
+        let (keys, pending) = self.ask()?;
         if !pending.is_empty() {
             self.recorder.record(self.ring.tenant(), &pending)?;
             self.ring.confirm_recorded(&pending);
         }
         Ok(keys)
+    }
+
+    /// Have it noted whether the keys to seal with can be had again, for the timer. The ring's own
+    /// are asked for when it holds them. A process that sealed nothing since it started holds none,
+    /// and makes none for the question ([`KeyRing::could_make_a_key`]).
+    pub(super) fn ask_again(&self) {
+        if self.ring.has_keys_to_seal() {
+            // Its outcome is noted, and logged when it is a change.
+            let _ = self.ready_keys();
+        } else if let Some(outages) = &self.outages {
+            outages.seen(self.ring.could_make_a_key().as_ref().err());
+        }
     }
 
     fn fault(&self, what: impl fmt::Display, e: RingError) -> AuditError {
@@ -144,7 +168,9 @@ pub(super) fn fault(tenant: &TenantId, what: impl fmt::Display, e: RingError) ->
         | RingError::Seal(SealError::UseLimitReached)) => {
             (SealingFault::Unavailable, e.to_string())
         }
-        e @ RingError::Withdrawn(_) => (SealingFault::Withdrawn, e.to_string()),
+        e @ (RingError::Withdrawn(_) | RingError::WrongKey(_)) => {
+            (SealingFault::Withdrawn, e.to_string())
+        }
         e @ RingError::RowRefused { .. } => (SealingFault::KeyRefused, e.to_string()),
         e => (SealingFault::Refused, e.to_string()),
     };
@@ -266,6 +292,8 @@ mod tests {
                 RingError::Withdrawn(WrapErrorKind::KeyDisabled),
                 SealingFault::Withdrawn,
             ),
+            (RingError::WrongKey(id()), SealingFault::Withdrawn),
+            (RingError::NoKeys("data key"), refused),
             (
                 RingError::RowRefused {
                     id: id(),

@@ -42,12 +42,16 @@
 //! other record fails as above. A key that is refused for what it is, one that does not match
 //! its commitment say, is no such time: nothing is written then.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use attenuo_core::tenant::{DEFAULT_TENANT, PLATFORM};
-use attenuo_core::{DecisionRecord, EncryptionInfo, RecordKind, TenantId, RECORD_FORMAT_SEALED};
+use attenuo_core::{
+    Decision, DecisionRecord, EncryptionInfo, RecordKind, TenantId, RECORD_FORMAT_SEALED,
+};
 use attenuo_token::DetachedSigner;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -59,7 +63,9 @@ use crate::error::{AuditError, SealingFault};
 use crate::log::AuditEntry;
 use crate::opening::{open_through, Marks, NotOpened, OpenTx, Reads, Within};
 use crate::seal::{RecordEnvelope, TagField};
-use crate::sealed_log::{clear_after_sealed, header_only_form, key_record, KEY_RECORD_TOOLS};
+use crate::sealed_log::{
+    clear_after_sealed, header_only_form, key_record, KEY_RECORD_TOOLS, KEY_STATE_TOOLS,
+};
 use crate::tenant_import::IMPORT_TOOL;
 
 #[cfg(any(test, feature = "testing"))]
@@ -106,6 +112,45 @@ pub trait RecordSealer: Send + Sync {
     /// [`AuditError::Sealing`] when one of the keys cannot be had: no key is left out of the
     /// answer; a store or chain fault.
     fn record_tags(&self, field: TagField, value: &str) -> Result<Vec<String>, AuditError>;
+
+    /// What opens the envelopes of one answer, which may ask a key service until `until`, or not
+    /// at all with `None`. The sealer has a bound of its own on how often it asks for one
+    /// answer. Making it asks nothing.
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    fn page(&self, until: Option<Instant>) -> Result<Box<dyn PageOpener>, AuditError>;
+}
+
+/// Opens the envelopes of one answer ([`RecordSealer::page`]), within its bounds.
+pub trait PageOpener {
+    /// The record `envelope` holds, as [`RecordSealer::open`]; `None` when its key would have to
+    /// be asked for and may not, for the bounds of the answer: nothing is known of it then, and
+    /// a later answer may show it.
+    ///
+    /// After a key service that cannot be used, no other envelope has it asked. A key that the
+    /// key service gives no valid answer for is
+    /// [`KeyRefused`](SealingFault::KeyRefused): that is about the one key.
+    ///
+    /// # Errors
+    ///
+    /// As [`RecordSealer::open`].
+    fn open(&self, envelope: &RecordEnvelope) -> Result<Option<DecisionRecord>, AuditError>;
+}
+
+/// An entry of one answer, as [`AuditLog::open_page`](crate::AuditLog::open_page) has it.
+#[derive(Debug)]
+pub enum PageEntry {
+    /// The entry is in the clear.
+    Clear,
+    /// It is sealed, and this is the record it holds.
+    Opened(Box<DecisionRecord>),
+    /// It is sealed and did not open, for this cause.
+    NotOpened(SealingFault),
+    /// It is sealed, and its key was not asked for, for the bounds of the answer. An answer that
+    /// starts at this entry may show it.
+    NotAsked,
 }
 
 /// The keys [`RecordSealer::prepare`] got ready. In memory only.
@@ -146,6 +191,19 @@ pub trait ChainKeyRecords: Send + Sync {
         record: DecisionRecord,
     ) -> Result<AuditEntry, AuditError>;
 
+    /// Append `record`, a record about an outage of `tenant`'s keys
+    /// ([`KEY_STATE_TOOLS`]), to its chain, and return once it is durable.
+    /// It needs no key. It may not use the checkpoint slack.
+    ///
+    /// # Errors
+    ///
+    /// As [`append_key_record`](Self::append_key_record).
+    fn append_key_state(
+        &self,
+        tenant: &TenantId,
+        record: DecisionRecord,
+    ) -> Result<AuditEntry, AuditError>;
+
     /// The records of `tool` (one of [`KEY_RECORD_TOOLS`]) in `tenant`'s retained chain, oldest
     /// first. Each row is checked against its own hash; whether the chain links is for its
     /// signer and its verifiers to say.
@@ -155,6 +213,16 @@ pub trait ChainKeyRecords: Send + Sync {
     /// [`AuditError::Corrupt`] for a row that is no key record; a store fault.
     fn key_records(&self, tenant: &TenantId, tool: &str)
         -> Result<Vec<DecisionRecord>, AuditError>;
+
+    /// The records about outages of `tenant`'s keys ([`KEY_STATE_TOOLS`]) in its retained chain,
+    /// oldest first, each checked against its own hash. They say when keys could be used, and
+    /// vouch for no key.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Corrupt`] for a row that names such a tool and is no such record; a store
+    /// fault.
+    fn key_states(&self, tenant: &TenantId) -> Result<Vec<DecisionRecord>, AuditError>;
 }
 
 /// The tenant whose chain `chain` is.
@@ -176,16 +244,74 @@ pub(crate) fn check_key_record(record: &DecisionRecord) -> Result<(), AuditError
     }
 }
 
+/// Refuse a record [`ChainKeyRecords::append_key_state`] does not take.
+pub(crate) fn check_key_state(record: &DecisionRecord) -> Result<(), AuditError> {
+    if is_key_state(record) {
+        Ok(())
+    } else {
+        Err(AuditError::Storage(
+            "the record is not one about an outage of the keys".into(),
+        ))
+    }
+}
+
+/// Whether `record` is a record about an outage of a tenant's keys, member for member.
+fn is_key_state(record: &DecisionRecord) -> bool {
+    clear_after_sealed(record) && KEY_STATE_TOOLS.contains(&record.tool.as_str())
+}
+
 /// The records of `entries`, which must all be key records of `tenant`'s chain.
 pub(crate) fn key_records_of(
     tenant: &TenantId,
     entries: Vec<AuditEntry>,
 ) -> Result<Vec<DecisionRecord>, AuditError> {
+    clear_records_of(tenant, entries, is_key_record)
+}
+
+/// The records of `entries`, those of each of [`KEY_STATE_TOOLS`] in `tenant`'s chain, in the
+/// chain's order.
+pub(crate) fn key_states_of(
+    tenant: &TenantId,
+    mut entries: Vec<AuditEntry>,
+) -> Result<Vec<DecisionRecord>, AuditError> {
+    entries.sort_by_key(|e| e.seq);
+    clear_records_of(tenant, entries, is_key_state)
+}
+
+/// The records of `entries`, which must all be clear ones of `tenant`'s chain that `is` takes.
+fn clear_records_of(
+    tenant: &TenantId,
+    entries: Vec<AuditEntry>,
+    is: impl Fn(&DecisionRecord) -> bool,
+) -> Result<Vec<DecisionRecord>, AuditError> {
     let chain = ChainRef::of(tenant);
     entries
         .into_iter()
-        .map(|e| key_record_of(&chain, &e).map(drop).map(|()| e.record))
+        .map(|e| check_clear_entry(&chain, &e, &is).map(|()| e.record))
         .collect()
+}
+
+/// Refuse `e` unless it is in the clear, names `chain`'s tenant, holds a record that `is`
+/// takes, and matches its own hash.
+fn check_clear_entry(
+    chain: &ChainRef,
+    e: &AuditEntry,
+    is: impl Fn(&DecisionRecord) -> bool,
+) -> Result<(), AuditError> {
+    let corrupt = |detail| AuditError::Corrupt { seq: e.seq, detail };
+    let of_chain = e.record.tenant.as_deref() == chain.tenant().map(TenantId::as_str);
+    if e.is_sealed() || !of_chain || !is(&e.record) {
+        return Err(corrupt(format!(
+            "the entry names the tool `{}` and is no key record",
+            e.record.tool
+        )));
+    }
+    if !e.hash_matches() {
+        return Err(corrupt(
+            "the key record does not match its entry hash".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// The key that `e` records as taken into use in `chain`: `e` is in the clear, names the
@@ -195,21 +321,14 @@ pub(crate) fn key_record_of<'e>(
     chain: &ChainRef,
     e: &'e AuditEntry,
 ) -> Result<&'e EncryptionInfo, AuditError> {
-    let corrupt = |detail| AuditError::Corrupt { seq: e.seq, detail };
-    let of_chain = e.record.tenant.as_deref() == chain.tenant().map(TenantId::as_str);
-    let info = e.record.encryption.as_ref();
-    let Some(info) = info.filter(|_| !e.is_sealed() && of_chain && is_key_record(&e.record)) else {
-        return Err(corrupt(format!(
-            "the entry names the tool `{}` and is no key record",
-            e.record.tool
-        )));
-    };
-    if !e.hash_matches() {
-        return Err(corrupt(
-            "the key record does not match its entry hash".into(),
-        ));
-    }
-    Ok(info)
+    check_clear_entry(chain, e, is_key_record)?;
+    e.record
+        .encryption
+        .as_ref()
+        .ok_or_else(|| AuditError::Corrupt {
+            seq: e.seq,
+            detail: "the key record names no key".into(),
+        })
 }
 
 /// The records of one key in a chain do not say the same of it ([`agreed_key`]).
@@ -279,9 +398,34 @@ pub(crate) fn is_import_record(record: &DecisionRecord) -> bool {
         && record.tenant.as_deref().is_some_and(|t| t != PLATFORM)
 }
 
+/// How many records one log gave their header-only form, since it was opened: the denials and
+/// the lease revocations it met while their keys could not be used. A write that is tried again
+/// counts again. A clone is the same counts.
+#[derive(Debug, Clone, Default)]
+pub struct HeaderOnlyCounts(Arc<[AtomicU64; 2]>);
+
+impl HeaderOnlyCounts {
+    /// The denials.
+    pub fn denials(&self) -> u64 {
+        self.0[0].load(Ordering::Relaxed)
+    }
+
+    /// The lease revocations.
+    pub fn revocations(&self) -> u64 {
+        self.0[1].load(Ordering::Relaxed)
+    }
+
+    fn count(&self, form: &DecisionRecord) {
+        let revocation = form.decision == Decision::Allow;
+        self.0[usize::from(revocation)].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Where a store keeps the [`RecordSealing`] it was given.
 #[derive(Default)]
 pub(crate) struct SealingSlot {
+    /// The records written with their header only.
+    pub(crate) header_only: HeaderOnlyCounts,
     sealing: OnceLock<Arc<dyn RecordSealing>>,
     /// How far each chain was opened under it.
     marks: Marks,
@@ -333,6 +477,21 @@ impl SealingSlot {
         entry: &AuditEntry,
     ) -> Result<DecisionRecord, AuditError> {
         open_entry(self.sealer(chain).as_deref(), chain, entry)
+    }
+
+    /// `entries`, entries of `chain`, opened for one answer ([`open_page`]). It may block, as
+    /// [`Self::ready`].
+    ///
+    /// # Errors
+    ///
+    /// As [`open_page`].
+    pub(crate) fn open_page(
+        &self,
+        chain: &ChainRef,
+        entries: &[AuditEntry],
+        until: Option<Instant>,
+    ) -> Result<Vec<PageEntry>, AuditError> {
+        open_page(self.sealer(chain).as_deref(), entries, until)
     }
 
     /// What the entries of `chain` whose record says `value` for `field` have stored there:
@@ -451,7 +610,7 @@ impl SealingSlot {
     /// be in the log then, the caller's own record is not.
     pub(crate) fn ready(&self, chain: &ChainRef) -> Result<Ready, AuditError> {
         self.sealer(chain)
-            .map_or(Ok(Ready::default()), |s| prepared(&*s))
+            .map_or(Ok(Ready::default()), |s| self.prepared(&*s))
     }
 
     /// As [`Self::ready`], for a write whose effect must not wait for a key: a failure to get
@@ -460,7 +619,7 @@ impl SealingSlot {
     #[cfg(feature = "postgres")]
     pub(crate) fn ready_or_without(&self, chain: &ChainRef) -> Ready {
         self.ready(chain)
-            .unwrap_or_else(|e| Ready(Keys::Without(Arc::new(e))))
+            .unwrap_or_else(|e| Ready(Keys::Without(Arc::new(e)), self.header_only.clone()))
     }
 
     /// `record` as `chain` stores it: sealed or not, and its header only while the keys cannot be
@@ -477,9 +636,9 @@ impl SealingSlot {
         let Some(sealer) = self.sealer(chain).filter(|_| !stays_clear(&record)) else {
             return Ok(record.into());
         };
-        let ready = match prepared(&*sealer) {
+        let ready = match self.prepared(&*sealer) {
             Ok(ready) => ready,
-            Err(e) => return header_only(&record, e),
+            Err(e) => return header_only(&record, e, &self.header_only),
         };
         match ready.seal(&record) {
             // The keys were dropped, or the data key made its last encryption, since they were
@@ -487,14 +646,21 @@ impl SealingSlot {
             Err(AuditError::Sealing {
                 kind: SealingFault::Unavailable,
                 ..
-            }) => match prepared(&*sealer) {
+            }) => match self.prepared(&*sealer) {
                 Ok(ready) => ready.last_item(record),
-                Err(e) => header_only(&record, e),
+                Err(e) => header_only(&record, e, &self.header_only),
             },
             Err(e) => Err(e),
             Ok(None) => Ok(record.into()),
             Ok(Some(envelope)) => Item::sealed(record, envelope),
         }
+    }
+
+    fn prepared(&self, sealer: &dyn RecordSealer) -> Result<Ready, AuditError> {
+        sealer
+            .prepare()
+            .map(|ready| Ready(Keys::Got(ready), self.header_only.clone()))
+            .map_err(of_key_record)
     }
 }
 
@@ -524,11 +690,61 @@ pub(crate) fn open_entry(
     }
 }
 
-fn prepared(sealer: &dyn RecordSealer) -> Result<Ready, AuditError> {
-    sealer
-        .prepare()
-        .map(|ready| Ready(Keys::Got(ready)))
-        .map_err(of_key_record)
+/// Each of `entries`, entries of `chain`, opened with `sealer` for one answer. Clear entries need
+/// no sealer and ask it nothing. An entry whose hash does not fit what it holds is not opened: it
+/// was changed, or is not where it was written. A key that kept one entry shut is not asked for
+/// again.
+///
+/// # Errors
+///
+/// A store fault or [`AuditError::Corrupt`] while a key's row, or its record in the chain, is
+/// read.
+pub(crate) fn open_page(
+    sealer: Option<&dyn RecordSealer>,
+    entries: &[AuditEntry],
+    until: Option<Instant>,
+) -> Result<Vec<PageEntry>, AuditError> {
+    let mut opener = None;
+    // What became of the entries under a data key and an index key, one of which failed.
+    let mut shut: HashMap<(&str, &str), Option<SealingFault>> = HashMap::new();
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some(envelope) = entry.envelope() else {
+            out.push(PageEntry::Clear);
+            continue;
+        };
+        let (Some(sealer), true) = (sealer, entry.hash_matches()) else {
+            out.push(PageEntry::NotOpened(SealingFault::Refused));
+            continue;
+        };
+        let header = envelope.header();
+        let keys = (header.dek.as_str(), header.ix.as_str());
+        if let Some(fault) = shut.get(&keys) {
+            out.push(fault.map_or(PageEntry::NotAsked, PageEntry::NotOpened));
+            continue;
+        }
+        let opener = match &opener {
+            Some(opener) => opener,
+            None => opener.insert(sealer.page(until)?),
+        };
+        out.push(match opener.open(envelope) {
+            Ok(Some(record)) => PageEntry::Opened(Box::new(record)),
+            Ok(None) => {
+                shut.insert(keys, None);
+                PageEntry::NotAsked
+            }
+            Err(AuditError::Sealing { kind, detail }) => {
+                tracing::debug!(seq = entry.seq, %kind, %detail, "a sealed entry is not opened");
+                // `Refused` can be about the envelope alone.
+                if kind != SealingFault::Refused {
+                    shut.insert(keys, Some(kind));
+                }
+                PageEntry::NotOpened(kind)
+            }
+            Err(e) => return Err(e),
+        });
+    }
+    Ok(out)
 }
 
 /// `e`, met while the record of a key was appended before the caller's own record, which was
@@ -622,9 +838,10 @@ pub(crate) fn restate(
 }
 
 /// What the records of one chain are stored with, ready to use under a lock or in a
-/// transaction ([`SealingSlot::ready`]). `Default`: in the clear.
+/// transaction ([`SealingSlot::ready`]), and where the log counts the records that get their
+/// header only. `Default`: in the clear.
 #[derive(Clone, Default)]
-pub(crate) struct Ready(Keys);
+pub(crate) struct Ready(Keys, HeaderOnlyCounts);
 
 #[derive(Clone, Default)]
 enum Keys {
@@ -650,6 +867,12 @@ impl fmt::Debug for Ready {
 }
 
 impl Ready {
+    /// The keys of a sealed chain that were not got ready for the reason `e`.
+    #[cfg(test)]
+    fn without(e: Arc<AuditError>) -> Self {
+        Self(Keys::Without(e), HeaderOnlyCounts::default())
+    }
+
     /// Who opens the sealed entries under a checkpoint of the chain these keys are for.
     pub(crate) fn sealed_run(&self) -> SealedRun {
         if self.seals() {
@@ -686,7 +909,7 @@ impl Ready {
         match self.seal(&record) {
             Ok(None) => Ok(record.into()),
             Ok(Some(envelope)) => Item::sealed(record, envelope),
-            Err(e) if matches!(self.0, Keys::Without(_)) => header_only(&record, e),
+            Err(e) if matches!(self.0, Keys::Without(_)) => header_only(&record, e, &self.1),
             Err(e) => Err(e),
         }
     }
@@ -701,7 +924,7 @@ impl Ready {
         match self.seal(&record) {
             Ok(None) => Ok(record.into()),
             Ok(Some(envelope)) => Item::sealed(record, envelope),
-            Err(e) => header_only(&record, e),
+            Err(e) => header_only(&record, e, &self.1),
         }
     }
 }
@@ -709,7 +932,11 @@ impl Ready {
 /// The header-only form of `record`, which could not be sealed for the reason `e`. `e` for a
 /// record that has none, and for any other failure than that of a key that cannot be used
 /// ([`AuditError::is_key_unusable`]): nothing is written then.
-fn header_only(record: &DecisionRecord, e: AuditError) -> Result<Item, AuditError> {
+fn header_only(
+    record: &DecisionRecord,
+    e: AuditError,
+    counts: &HeaderOnlyCounts,
+) -> Result<Item, AuditError> {
     let Some(form) = header_only_form(record).filter(|_| e.is_key_unusable()) else {
         return Err(e);
     };
@@ -721,6 +948,7 @@ fn header_only(record: &DecisionRecord, e: AuditError) -> Result<Item, AuditErro
         "attenuo-audit: a record is written with its header only: the keys it is sealed with \
          cannot be used"
     );
+    counts.count(&form);
     Ok(form.into())
 }
 
@@ -841,14 +1069,16 @@ mod tests {
         ];
         for kind in faults {
             let detail = "the key".to_owned();
-            let ready = Ready(Keys::Without(Arc::new(AuditError::Sealing {
-                kind,
-                detail,
-            })));
+            let ready = Ready::without(Arc::new(AuditError::Sealing { kind, detail }));
             for record in [&clear, &denied] {
                 assert_eq!(ready.item(record.clone()).unwrap().record, clear);
                 assert_eq!(ready.last_item(record.clone()).unwrap().record, clear);
             }
+            assert_eq!((ready.1.denials(), ready.1.revocations()), (2, 0));
+            let mut revoked = header_only_revocation("urn:attenuo:admin", vec![], Uuid::nil(), at);
+            revoked.session_id = Some("s".into());
+            ready.item(revoked).unwrap();
+            assert_eq!((ready.1.denials(), ready.1.revocations()), (2, 1));
             for e in [
                 ready.item(allowed.clone()),
                 ready.last_item(allowed.clone()),
@@ -873,11 +1103,12 @@ mod tests {
         ];
         for e in others {
             let text = e.to_string();
-            let ready = Ready(Keys::Without(Arc::new(e)));
+            let ready = Ready::without(Arc::new(e));
             assert_eq!(ready.item(clear.clone()).unwrap().record, clear);
             for e in [ready.item(denied.clone()), ready.last_item(denied.clone())] {
                 assert_eq!(e.err().unwrap().to_string(), text);
             }
+            assert_eq!(ready.1.denials(), 0, "nothing was written");
         }
     }
 
