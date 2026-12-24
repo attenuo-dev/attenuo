@@ -43,7 +43,8 @@ use tokio::task::AbortHandle;
 pub(crate) const READ_LIMIT: Duration = Duration::from_secs(10);
 
 /// The longest a keys reload waits for `[issuer.vault]` (its CA and token files, the key's
-/// versions and the self-test; Vault's requests have limits of their own, which end sooner),
+/// versions and the self-test; Vault's requests have limits of their own, which end sooner) or
+/// for `[issuer.gcp_kms]` (the access token, the public keys and the self-test, with such limits),
 /// and an agents reload for the check of its lists, which reads every CA and CRL file they name.
 pub(crate) const CHECK_LIMIT: Duration = Duration::from_secs(20);
 

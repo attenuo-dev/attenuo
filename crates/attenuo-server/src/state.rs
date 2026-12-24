@@ -65,9 +65,9 @@ pub struct AppState {
     /// It holds whether each pool's shares were over its tenants' total at the last change
     /// (by `metrics::SHARE_POOLS` index), so a change of that is logged once.
     pub(crate) shares_lock: std::sync::Mutex<[bool; 4]>,
-    /// The limit on how often the key service of `[issuer.vault]` is asked for signatures
-    /// (`max_signatures_per_second`), for every signer of this server: the default tenant's,
-    /// the platform chain's and each tenant's hold shares of it. Made at the start and kept, so
+    /// The limit on how often the key service (`[issuer.vault]` or `[issuer.gcp_kms]`) is asked
+    /// for signatures (`max_signatures_per_second`), for every signer of this server: the default
+    /// tenant's, the platform chain's and each tenant's hold shares of it. Made at the start and kept, so
     /// no reload fills it again; a keys reload changes its rate, and each change of the keys in
     /// force says who signs through it ([`AppState::signers_changed`]).
     pub(crate) signature_limiter: Arc<Limiter>,
@@ -312,7 +312,7 @@ impl AppState {
         if config.store.is_postgres() {
             return Self::from_config_on_configured_postgres(config, clock, tenancy);
         }
-        Self::start(config, clock, Storage::Sqlite(None), tenancy)
+        Self::start(config, clock, Storage::Sqlite(None), tenancy, false)
     }
 
     /// `[store] backend = "postgres"`: the store and the leader lease from `[store]`, with
@@ -354,6 +354,7 @@ impl AppState {
                 chain_keys: Vec::new(),
             },
             tenancy,
+            false,
         )
     }
 
@@ -457,7 +458,7 @@ impl AppState {
             checks: None,
             chain_keys,
         };
-        Self::start(config, clock, storage, tenancy)
+        Self::start(config, clock, storage, tenancy, false)
     }
 
     fn from_config_with(
@@ -465,7 +466,7 @@ impl AppState {
         clock: Arc<dyn attenuo_core::Clock>,
         storage: Storage,
     ) -> anyhow::Result<Self> {
-        Self::start(config, clock, storage, TenancyStart::Shipped)
+        Self::start(config, clock, storage, TenancyStart::Shipped, false)
     }
 
     /// Tests: [`AppState::from_config`] with `config`'s `[tenancy] enabled = true` accepted,
@@ -488,9 +489,60 @@ impl AppState {
         )
     }
 
+    /// Tests: [`AppState::from_config`] with `clock` and `config`'s `[admin_ui.scim]`
+    /// accepted, as a release that turns it on will accept it: the one difference from a real
+    /// start is that the refusal of the section is skipped. Every check of it runs.
+    ///
+    /// # Errors
+    ///
+    /// As [`AppState::from_config`].
+    #[cfg(test)]
+    pub(crate) fn from_config_accepting_scim_for_tests(
+        config: &Config,
+        clock: Arc<dyn attenuo_core::Clock>,
+    ) -> anyhow::Result<Self> {
+        config.store.check(&config.audit)?;
+        Self::start(
+            config,
+            clock,
+            Storage::Sqlite(None),
+            TenancyStart::Shipped,
+            true,
+        )
+    }
+
+    /// Tests: [`AppState::from_config_on_postgres`] with `[admin_ui.scim]` accepted
+    /// ([`AppState::from_config_accepting_scim_for_tests`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`AppState::from_config_on_postgres`].
+    #[cfg(all(test, feature = "postgres"))]
+    pub(crate) fn from_config_on_postgres_accepting_scim_for_tests(
+        config: &Config,
+        clock: Arc<dyn attenuo_core::Clock>,
+        postgres: &attenuo_audit::PostgresConfig,
+        leader: attenuo_audit::LeaderConfig,
+    ) -> anyhow::Result<Self> {
+        check_postgres_seam(config, postgres)?;
+        Self::start(
+            config,
+            clock,
+            Storage::Postgres {
+                config: Box::new(postgres.clone()),
+                leader,
+                checks: None,
+                chain_keys: Vec::new(),
+            },
+            TenancyStart::Shipped,
+            true,
+        )
+    }
+
     /// Tests: a state on `storage` built without the store's tenancy rules, for
     /// [`AppState::with_tenancy_for_tests`] to turn tenancy on over
-    /// ([`TenancyStart::WithoutStoreRules`]).
+    /// ([`TenancyStart::WithoutStoreRules`]). `[admin_ui.scim]` is accepted, as in
+    /// [`AppState::from_config_accepting_scim_for_tests`].
     ///
     /// # Errors
     ///
@@ -502,7 +554,13 @@ impl AppState {
         storage: Storage,
     ) -> anyhow::Result<Self> {
         config.store.check(&config.audit)?;
-        Self::start(config, clock, storage, TenancyStart::WithoutStoreRules)
+        Self::start(
+            config,
+            clock,
+            storage,
+            TenancyStart::WithoutStoreRules,
+            true,
+        )
     }
 
     /// Tests: [`AppState::from_config`] with every check of a real start on the store `[store]`
@@ -519,12 +577,14 @@ impl AppState {
         )
     }
 
-    /// The start. Every path a config reaches passes [`TenancyStart::Shipped`].
+    /// The start. Every path a config reaches passes [`TenancyStart::Shipped`], and `false` for
+    /// `accept_scim`, with which only the tests skip the refusal of `[admin_ui.scim]`.
     fn start(
         config: &Config,
         clock: Arc<dyn attenuo_core::Clock>,
         storage: Storage,
         tenancy: TenancyStart,
+        accept_scim: bool,
     ) -> anyhow::Result<Self> {
         // The tenants' keys go on their chains here, one tenant after another: one pass.
         let pass = attenuo_audit::KeyPass::default();
@@ -588,6 +648,12 @@ impl AppState {
         // An entry that has expired is kept (its token is refused), so an old entry does not
         // stop the server; it is named in a warning.
         admin_credentials.warn_expired(clock.now_utc(), "at startup");
+        // `[admin_ui.scim]` (ADR-0045): checked, so that a mistake is named, and then refused
+        // until its listener is built.
+        config.check_console_scim()?;
+        if !accept_scim {
+            config.refuse_console_scim_at_start()?;
+        }
         config.metrics.check_listen()?;
         config.admin_ui.check_listen()?;
         if config.authzen.max_batch == 0 {
@@ -618,9 +684,12 @@ impl AppState {
         let user_window_retention = config.leases.user_window_retention()?;
         // Before the issuer: an external signer counts its requests on it.
         let metrics = Metrics::new();
-        // The one limit on how often `[issuer.vault]` is asked for signatures, for every signer
+        // The one limit on how often a key service is asked for signatures, for every signer
         // this server makes until it ends.
-        let signature_limiter = Limiter::of(config.issuer.vault.as_ref());
+        let signature_limiter = Limiter::of(
+            crate::external_signer::ExternalKey::of(&config.issuer)
+                .and_then(|key| key.max_signatures_per_second()),
+        );
         let issuer = load_issuer(config, &signature_limiter, &metrics)?;
         // Server DPoP nonces are keyed by the issuer's private key (see `crate::dpop`), or, for
         // an external signer, by its signature over a fixed message (ADR-0035).
@@ -902,6 +971,9 @@ impl AppState {
         let console_oidc =
             crate::console_oidc::ConsoleOidc::from_config(config, metrics.clone(), console_store)?
                 .map(Arc::new);
+        if let Some(scim) = console_oidc.as_ref().and_then(|o| o.scim()) {
+            scim.tokens().warn_expired(clock.now_utc(), "at startup");
+        }
 
         let user_exchange = crate::user_exchange::UserExchange::from_config(
             config,
@@ -1021,10 +1093,17 @@ impl AppState {
         // through it, so none starts without the guard, the reservation of its ids and the
         // size bound. Unreachable from a config until `enabled = true` is accepted: it is
         // refused above.
-        match at_start {
+        let state = match at_start {
             Some(at_start) => state.install_tenancy(at_start),
             None => Ok(state),
+        }?;
+        // A single node leads from its start; a node with a leader lease does this in each
+        // takeover (`crate::cluster_status::promote`). Before any listener answers.
+        if state.leadership.is_single() {
+            crate::join_settings::apply(&state, crate::join_settings::START_OPERATOR)
+                .map_err(anyhow::Error::msg)?;
         }
+        Ok(state)
     }
 
     /// Tests: [`AppState::from_config`] on SQLite with `config`'s `[tenancy]` (which must have
@@ -1442,7 +1521,7 @@ impl AppState {
         }
     }
 
-    /// Say to the limit of `[issuer.vault]` who signs through it with the keys in force: the
+    /// Say to the limit on signatures who signs through it with the keys in force: the
     /// default tenant and each other one whose signing key an external signer holds. The
     /// platform chain is not among them: it signs no token, and its checkpoints take from what
     /// is kept for the audit log. A tenant with a key file takes no part. Logs when the limit
@@ -1625,6 +1704,12 @@ impl AppState {
         self.console_oidc.as_ref()
     }
 
+    /// `[admin_ui.scim]`: the provider's tokens and the settings for accounts. `None` without
+    /// the section, so always in this release: the start refuses it.
+    pub fn console_scim(&self) -> Option<&crate::console_scim::ConsoleScim> {
+        self.console_oidc.as_ref()?.scim()
+    }
+
     /// The tenants ([`crate::tenant`]). For platform jobs (the takeover, the cluster digests,
     /// start-up and shutdown) and tests: a request handler takes a
     /// [`crate::tenant::TenantCtx`] instead, and a test checks that none reaches this.
@@ -1776,7 +1861,8 @@ pub(crate) fn max_ttl(config: &Config) -> anyhow::Result<Duration> {
 }
 
 /// Read the issuer key, or generate it (and write it if a path is configured), or connect to
-/// the external signer that holds it (`[issuer.vault]`, ADR-0035) and check that it signs.
+/// the external signer that holds it (`[issuer.vault]`, ADR-0035, or `[issuer.gcp_kms]`,
+/// ADR-0041) and check that it signs.
 fn load_issuer(
     config: &Config,
     limiter: &Arc<Limiter>,
@@ -1784,10 +1870,11 @@ fn load_issuer(
 ) -> anyhow::Result<Issuer> {
     let ic = issuer_config(config)?;
     check_key_source(&config.issuer)?;
-    let mut issuer = match (&config.issuer.vault, &config.issuer.private_key_pem_path) {
-        (Some(vault), _) => {
-            external_issuer(ic, vault, crate::tenant::DEFAULT_TENANT, limiter, metrics)?
-        }
+    let tenancy = config.tenancy.as_ref().is_some_and(|t| t.enabled);
+    crate::external_signer::gcp_kms::check_tenancy(&config.issuer, tenancy)?;
+    let external = crate::external_signer::ExternalKey::of(&config.issuer);
+    let mut issuer = match (external, &config.issuer.private_key_pem_path) {
+        (Some(key), _) => key.issuer(ic, crate::tenant::DEFAULT_TENANT, limiter, metrics)?,
         (None, Some(path)) if path.exists() => {
             let pem = std::fs::read_to_string(path)
                 .with_context(|| format!("reading issuer key {}", path.display()))?;
@@ -1828,8 +1915,9 @@ fn load_issuer(
 ///
 /// # Errors
 ///
-/// When both `private_key_pem_path` and `[issuer.vault]` are set.
+/// When more than one of `private_key_pem_path`, `[issuer.vault]` and `[issuer.gcp_kms]` is set.
 pub(crate) fn check_key_source(issuer: &crate::config::IssuerSection) -> anyhow::Result<()> {
+    crate::external_signer::gcp_kms::check_only_source(issuer)?;
     if issuer.vault.is_some() && issuer.private_key_pem_path.is_some() {
         anyhow::bail!(
             "[issuer] sets both private_key_pem_path and [issuer.vault]: the signing key is either in a file or held by Vault. To move from the file to Vault, remove private_key_pem_path and list the file in previous_key_paths so that tokens it signed keep verifying"
@@ -1852,44 +1940,57 @@ pub(crate) fn external_issuer(
     limiter: &Arc<Limiter>,
     metrics: &Arc<Metrics>,
 ) -> anyhow::Result<Issuer> {
-    let signer = Arc::new(crate::external_signer::vault::connect(
+    let signer = crate::external_signer::vault::connect(
         vault,
         tenant,
         limiter,
         &|var| std::env::var_os(var),
         Some(Arc::clone(metrics)),
-    )?);
-    let mut issuer = Issuer::with_external_signer(ic, signer.clone()).with_context(|| {
-        format!(
-            "[issuer.vault]: the public key of {} version {}",
-            signer.label(),
-            signer.signing_version().version
-        )
-    })?;
+    )?;
+    let named = |label: &str, version: &u64| format!("{label} version {version}");
+    issuer_of_signer(ic, signer, "[issuer.vault]", "Vault", named)
+}
+
+/// The issuer whose key `signer` holds: trust the key's other versions, and run the self-test.
+/// `at` is the config section, `holder` who has the key, and `named` a version of the key from
+/// its label and the version, for the messages.
+///
+/// # Errors
+///
+/// When a public key is refused, and when the self-test fails.
+pub(crate) fn issuer_of_signer<B: crate::external_signer::Backend>(
+    ic: IssuerConfig,
+    signer: crate::external_signer::Signer<B>,
+    at: &str,
+    holder: &str,
+    named: impl Fn(&str, &B::Version) -> String,
+) -> anyhow::Result<Issuer> {
+    let signer = Arc::new(signer);
+    let signing = &signer.signing_version().version;
+    let mut issuer = Issuer::with_external_signer(ic, signer.clone())
+        .with_context(|| format!("{at}: the public key of {}", named(signer.label(), signing)))?;
     for v in signer.other_versions() {
         issuer
             .trust_previous_public_key(v.public_key)
             .with_context(|| {
                 format!(
-                    "[issuer.vault]: the public key of {} version {}",
-                    signer.label(),
-                    v.version
+                    "{at}: the public key of {}",
+                    named(signer.label(), &v.version)
                 )
             })?;
     }
     issuer.self_test().with_context(|| {
         format!(
-            "[issuer.vault]: the self-test signature of {} version {} failed",
-            signer.label(),
-            signer.signing_version().version
+            "{at}: the self-test signature of {} failed",
+            named(signer.label(), signing)
         )
     })?;
     signer.connected();
     tracing::info!(
         key = %signer.label(),
-        version = signer.signing_version().version,
-        other_versions = ?signer.other_versions().iter().map(|v| v.version).collect::<Vec<_>>(),
-        "the issuer key is held by Vault; the self-test signature verified"
+        version = signing,
+        other_versions = ?signer.other_versions().iter().map(|v| &v.version).collect::<Vec<_>>(),
+        "the issuer key is held by {holder}; the self-test signature verified"
     );
     Ok(issuer)
 }
@@ -1899,17 +2000,33 @@ pub(crate) fn external_issuer(
 /// would then report them as signed by an unknown key. The keys come from Vault and
 /// `expected_kids`, so a version trimmed in Vault, or left out of `expected_kids`, would drop
 /// one without anyone asking; a keys reload refuses the same (`keys_reload_drops_audit_key`).
+/// With Google Cloud KMS they come from the versions the config names, so there it is a version
+/// left out of `verify_versions`.
 /// A key file is not checked here, as before external signers.
 fn check_external_audit_kids(keys: &IssuerKeys, audit: &dyn AuditLog) -> anyhow::Result<()> {
-    if keys.issuer.signer_backend().is_none() {
+    let Some(backend) = keys.issuer.signer_backend() else {
         return Ok(());
-    }
+    };
     let trusted = keys.kids();
     let missing: Vec<String> = audit
         .signing_kids()?
         .into_iter()
         .filter(|k| !trusted.contains(k))
         .collect();
+    if !missing.is_empty() && backend == crate::external_signer::gcp_kms::BACKEND {
+        anyhow::bail!(
+            "[issuer.gcp_kms]: the audit log holds checkpoints or anchors signed by kid {}, \
+             which is not among the verifying keys (key_version, verify_versions and \
+             previous_key_paths), so `audit verify` would fail. Name the version in \
+             verify_versions and its kid in expected_kids, or put the key's public file in \
+             previous_key_paths",
+            missing
+                .iter()
+                .map(|k| format!("`{k}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
     if !missing.is_empty() {
         anyhow::bail!(
             "[issuer.vault]: the audit log holds checkpoints or anchors signed by kid {}, which \
@@ -3537,6 +3654,10 @@ fn open_storage(
         "audit store opened (WAL)"
     );
     let leases = server_store(leases);
+    #[cfg(test)]
+    if let Some(see) = AUDIT_FOR_TESTS.take() {
+        see(&audit);
+    }
     let audit: Arc<dyn AuditStore> = audit;
     let recorded = two_step(&audit, &leases);
     Ok((audit, leases, recorded, release, leadership))
@@ -3557,11 +3678,20 @@ fn server_store(leases: SqliteLeaseStore) -> Arc<dyn ServerStore> {
 pub(crate) type ShareStore =
     Box<dyn FnOnce(SqliteLeaseStore, attenuo_core::TenantId) -> Arc<dyn ServerStore>>;
 
+/// Tests: see [`AUDIT_FOR_TESTS`].
+#[cfg(test)]
+pub(crate) type SeeAudit = Box<dyn FnOnce(&Arc<SqliteAudit>)>;
+
 #[cfg(test)]
 thread_local! {
     /// Tests: how the next lease store opened on this thread is shared, so that a test can
     /// seal its values: `[encryption]` is refused at start (`crate::encryption::store_tests`).
     pub(crate) static SHARE_FOR_TESTS: std::cell::Cell<Option<ShareStore>> =
+        const { std::cell::Cell::new(None) };
+
+    /// Tests: given the next SQLite audit log this thread opens for a server, so that a test
+    /// can seal its records.
+    pub(crate) static AUDIT_FOR_TESTS: std::cell::Cell<Option<SeeAudit>> =
         const { std::cell::Cell::new(None) };
 }
 

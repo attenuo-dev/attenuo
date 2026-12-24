@@ -11,7 +11,8 @@ use attenuo_audit::value_seal::ValueSealing;
 use attenuo_audit::{
     AccountBounds, AccountCreate, AccountRule, AccountUpdate, AuditError, ConsoleAccountStore,
     ConsoleRevoke, ConsoleSession, ConsoleSessionStore, GroupChange, GroupCreate, JoinSettings,
-    MemberOp, NewAccount, NewGroup, SessionPut, StepUp, StepUpRequest, StepUpUndo, UnknownAccounts,
+    MemberOp, NewAccount, NewGroup, SealingFault, SessionPut, StepUp, StepUpRequest, StepUpUndo,
+    UnknownAccounts,
 };
 use attenuo_core::tenant::{DEFAULT_TENANT, PLATFORM};
 use attenuo_core::TenantId;
@@ -102,6 +103,16 @@ fn revoke(s: &dyn ConsoleSessionStore, m: Mark) -> Result<ConsoleRevoke, AuditEr
     s.console_revoke_subject(&of.issuer, &of.subject, &LIMITS, NOW)
 }
 
+/// What the end of an account's sessions ended before it failed, and why it failed.
+fn ended_in_part(
+    got: Result<ConsoleRevoke, AuditError>,
+) -> (ConsoleRevoke, Result<(), AuditError>) {
+    match got {
+        Err(AuditError::SessionsEndedInPart { ended, error }) => (ended, Err(*error)),
+        other => panic!("not an end in part: {other:?}"),
+    }
+}
+
 /// Every cell and clear column of the mark's session that a step-up or a touch writes.
 fn row(bed: &Bed<'_>, m: Mark) -> String {
     let issuer = m.session().issuer;
@@ -158,6 +169,11 @@ on_both!(
     an_ended_session_is_found_and_deleted_with_no_key,
     ending_the_sessions_of_an_account_fails_when_they_cannot_all_be_found,
     index_keys_that_keep_changing_fail_the_end_of_the_sessions,
+    one_index_key_that_cannot_be_used_does_not_stop_the_end_of_the_sessions,
+    a_session_whose_own_cell_is_refused_is_ended_with_an_account,
+    a_session_whose_data_key_cannot_be_had_stays_and_is_no_success,
+    a_session_that_changed_after_it_was_opened_is_looked_at_again,
+    a_session_is_deleted_by_its_id_with_no_key,
     the_sessions_of_an_account_are_found_under_every_index_key,
     the_cap_of_an_account_holds_when_a_key_is_made_beside_a_sign_in,
     the_cap_checked_again_never_ends_the_new_session,
@@ -352,7 +368,9 @@ fn ending_the_sessions_of_an_account_fails_when_they_cannot_all_be_found(f: &dyn
         A.session().issuer
     ));
     let (got, log) = logged(|| revoke(s, A));
+    let (ended, got) = ended_in_part(got);
     assert!(is_unavailable(&got), "{got:?}");
+    assert_eq!((ended.sessions, ended.sign_ins), (1, 1));
     assert_eq!(bed.count("console_sessions"), "1");
     assert_eq!(bed.count("console_logins"), "0");
     let line = log.lines().find(|l| l.contains("did not finish"));
@@ -375,9 +393,229 @@ fn index_keys_that_keep_changing_fail_the_end_of_the_sessions(f: &dyn Factory) {
         }
         Ok(())
     });
-    let got = revoke(sessions(&bed.db), A);
-    assert!(got.is_err(), "{got:?}");
+    let (ended, got) = ended_in_part(revoke(sessions(&bed.db), A));
+    assert!(is_unavailable(&got), "{got:?}");
+    assert_eq!(ended.sessions, 1);
     assert_eq!(bed.count("console_sessions"), "0");
+}
+
+/// The mark's session with the id `n`, at the issuer of `A`. Its role names it in the rows.
+fn numbered(m: Mark, n: u8) -> ConsoleSession {
+    ConsoleSession {
+        issuer: A.session().issuer,
+        role: format!("s-{n}"),
+        ..another(m, n)
+    }
+}
+
+/// Which of the [`numbered`] sessions are stored.
+fn stored_numbers(bed: &Bed<'_>) -> Vec<u8> {
+    let stored = |n: &u8| {
+        let of = format!("SELECT role FROM console_sessions WHERE role = 's-{n}'");
+        !bed.text(&of).is_empty()
+    };
+    (0..30).filter(stored).collect()
+}
+
+fn put_new(s: &dyn ConsoleSessionStore, session: &ConsoleSession) {
+    let got = s.console_create_session(session, &LIMITS, NOW);
+    assert_eq!(got.unwrap(), SessionPut::Created { ended: 0 });
+}
+
+/// The sessions 1 to 3 of `A`, 11 and 12 of another account of its issuer, and 21 of the subject
+/// of `A` at another issuer. 3 and 12 are under the platform's second index key, the others
+/// under its first.
+fn under_two_keys(bed: &Bed<'_>) {
+    let s = sessions(&bed.db);
+    for session in [numbered(A, 1), numbered(A, 2), numbered(B, 11)] {
+        put_new(s, &session);
+    }
+    let elsewhere = ConsoleSession {
+        issuer: B.session().issuer,
+        ..numbered(A, 21)
+    };
+    put_new(s, &elsewhere);
+    bed.keys.sealer(PLATFORM).rotate_index();
+    put_new(s, &numbered(A, 3));
+    put_new(s, &numbered(B, 12));
+}
+
+/// The platform's first index key cannot be used, for `fault`, or can again.
+fn first_key(bed: &Bed<'_>, fault: Option<SealingFault>) {
+    bed.keys.sealer(PLATFORM).break_index("ix-1", fault);
+}
+
+/// With one of the platform's index keys out of use, for now or for good, the sessions of an
+/// account are all ended, those under that key too, and no other session is. So it is while
+/// clear rows are read and after.
+fn one_index_key_that_cannot_be_used_does_not_stop_the_end_of_the_sessions(f: &dyn Factory) {
+    for (fault, all_sealed) in [
+        (SealingFault::Unavailable, false),
+        (SealingFault::Withdrawn, true),
+        (SealingFault::Refused, true),
+    ] {
+        let bed = Bed::new(f);
+        if all_sealed {
+            bed.all_sealed();
+        }
+        let s = sessions(&bed.db);
+        under_two_keys(&bed);
+        let state = taken_sign_in(s, 5);
+        first_key(&bed, Some(fault));
+        let (done, log) = logged(|| revoke(s, A).unwrap());
+        assert_eq!((done.sessions, done.sign_ins), (3, 1), "{fault:?}");
+        assert_eq!(stored_numbers(&bed), [11, 12, 21], "{fault:?}");
+        assert!(log.contains("cannot be used"), "{log}");
+        assert!(!log.contains("MARK-"), "{log}");
+        first_key(&bed, None);
+        let late = s.console_finish_sign_in(&state, &numbered(A, 4), None, &LIMITS, NOW);
+        assert_eq!(late.unwrap(), SessionPut::SignInGone, "{fault:?}");
+        for n in [11, 12, 21] {
+            let left = s.console_peek_session(&[n; 32], &LIMITS, NOW);
+            assert!(left.unwrap().is_some(), "{fault:?}, {n}");
+        }
+    }
+}
+
+/// While an index key cannot be used, a session of the issuer whose own cell is refused cannot
+/// be told from one of the account, and nobody can use it: it is ended too, and the log says so
+/// and names no account. One of another issuer is left, and so is one whose cell is in order.
+fn a_session_whose_own_cell_is_refused_is_ended_with_an_account(f: &dyn Factory) {
+    let bed = Bed::new(f);
+    let s = sessions(&bed.db);
+    under_two_keys(&bed);
+    let own = bed.text("SELECT display FROM console_sessions WHERE role = 's-12'");
+    // The cell of another row, and one that is clear beside a tag.
+    for (n, text) in [(11, own.as_str()), (21, own.as_str()), (12, "a name")] {
+        let set = "UPDATE console_sessions SET display = ";
+        let sql = format!("{set}'{text}' WHERE role = 's-{n}'");
+        bed.f.exec(&bed.db, &sql);
+    }
+    put_new(s, &numbered(B, 13));
+    first_key(&bed, Some(SealingFault::Unavailable));
+    let (done, log) = logged(|| revoke(s, A).unwrap());
+    assert_eq!(done.sessions, 5);
+    assert_eq!(stored_numbers(&bed), [13, 21]);
+    let line = log.lines().find(|l| l.contains("are refused"));
+    let line = line.unwrap_or_else(|| panic!("nothing is logged: {log}"));
+    assert!(line.contains("ended=2"), "{line}");
+    assert!(line.contains(&"0b".repeat(32)), "{line}");
+    assert!(!log.contains("MARK-"), "{log}");
+}
+
+/// A session whose own cell cannot be opened for now may be one of the account. It stays, every
+/// other one is ended, and the answer is an error that says how many: the call is to be made
+/// again. A session that has ended needs no key: it is deleted, and is not counted.
+fn a_session_whose_data_key_cannot_be_had_stays_and_is_no_success(f: &dyn Factory) {
+    let bed = Bed::new(f);
+    let s = sessions(&bed.db);
+    under_two_keys(&bed);
+    let over = ConsoleSession {
+        expires_at: NOW + 1,
+        ..numbered(B, 0)
+    };
+    put_new(s, &over);
+    let of = A.session();
+    let revoke = || s.console_revoke_subject(&of.issuer, &of.subject, &LIMITS, NOW + 1);
+    first_key(&bed, Some(SealingFault::Unavailable));
+    // The first session that is opened, in the order of the ids: 1.
+    let opens = AtomicUsize::new(0);
+    bed.keys.on_call(move |_, call| match call {
+        Call::Open(..) if opens.fetch_add(1, Ordering::SeqCst) == 0 => {
+            Err(unavailable("no answer"))
+        }
+        _ => Ok(()),
+    });
+    let (got, log) = logged(revoke);
+    let (ended, got) = ended_in_part(got);
+    assert!(is_unavailable(&got), "{got:?}");
+    assert_eq!(ended.sessions, 2);
+    assert_eq!(stored_numbers(&bed), [1, 11, 12, 21]);
+    let line = log.lines().find(|l| l.contains("did not finish"));
+    assert!(line.is_some_and(|l| l.contains("ended=2")), "{log}");
+    bed.keys.no_hook();
+    assert_eq!(revoke().unwrap().sessions, 1);
+    assert_eq!(stored_numbers(&bed), [11, 12, 21]);
+}
+
+/// Another process changes a session of the account after it was opened and before it is
+/// deleted, which it can do since no lock is held while a session is opened. One that was stepped
+/// up is ended all the same. One that was made anew is opened again, and ended when it is still
+/// the account's; a session of another account is left. When it is another one each time, it is
+/// not known whose it is, and that is an error.
+fn a_session_that_changed_after_it_was_opened_is_looked_at_again(f: &dyn Factory) {
+    type Change = fn(&dyn ConsoleSessionStore);
+    // The first index key cannot be used, but by the other process. How often it does `change`.
+    let race = |times: usize, change: Change| {
+        let bed = Bed::new(f);
+        A.sign_in(&bed.db);
+        first_key(&bed, Some(SealingFault::Refused));
+        let sealer = bed.keys.sealer(PLATFORM);
+        beside(&bed, opens_display, times, move |s, _| {
+            sealer.break_index("ix-1", None);
+            change(s);
+            sealer.break_index("ix-1", Some(SealingFault::Refused));
+        });
+        let got = revoke(sessions(&bed.db), A);
+        bed.keys.no_hook();
+        (bed, got)
+    };
+    fn end(s: &dyn ConsoleSessionStore) {
+        assert!(s.console_delete_session(&A.session().id_sha256).unwrap());
+    }
+    fn renew(s: &dyn ConsoleSessionStore, m: Mark) {
+        end(s);
+        let of = A.session();
+        let new = ConsoleSession {
+            id_sha256: of.id_sha256,
+            issuer: of.issuer,
+            ..m.session()
+        };
+        put_new(s, &new);
+    }
+    let stepped_up: Change = |s| {
+        raised(Raise::new(A, claims(A, "theirs")).raise(s, 40));
+    };
+    for change in [stepped_up, |s| renew(s, A)] {
+        let (bed, got) = race(1, change);
+        assert_eq!(got.unwrap().sessions, 1);
+        assert_eq!(bed.count("console_sessions"), "0");
+    }
+
+    let (bed, got) = race(1, end);
+    assert_eq!(got.unwrap().sessions, 0);
+    assert_eq!(bed.count("console_sessions"), "0");
+
+    let (bed, got) = race(1, |s| renew(s, B));
+    assert_eq!(got.unwrap().sessions, 0);
+    first_key(&bed, None);
+    let left = live(sessions(&bed.db), A).expect("another's");
+    assert_eq!(left.subject, B.session().subject);
+
+    let (bed, got) = race(usize::MAX, |s| renew(s, A));
+    let (ended, got) = ended_in_part(got);
+    assert!(matches!(got, Err(AuditError::Storage(_))), "{got:?}");
+    assert_eq!(ended.sessions, 0);
+    assert_eq!(bed.count("console_sessions"), "1");
+    assert_eq!(revoke(sessions(&bed.db), A).unwrap().sessions, 1);
+}
+
+/// Each delete of a session by its id, as a logout makes it, uses no key: also when none can be
+/// had, and whatever is stored of the session.
+fn a_session_is_deleted_by_its_id_with_no_key(f: &dyn Factory) {
+    let bed = Bed::new(f);
+    let s = sessions(&bed.db);
+    A.sign_in(&bed.db);
+    B.sign_in(&bed.db);
+    let broken = "UPDATE console_sessions SET display = 'x', claims = 'x', subject = 'x'";
+    bed.f.exec(&bed.db, broken);
+    go_down(&bed);
+    let calls = bed.keys.calls();
+    let id = A.session().id_sha256;
+    assert!(s.console_delete_session(&id).unwrap());
+    assert!(!s.console_delete_session(&id).unwrap());
+    assert_eq!(bed.count("console_sessions"), "1");
+    assert_eq!(bed.keys.calls(), calls, "a key was asked for");
 }
 
 /// The sessions of one account under several index keys, and one stored before the platform

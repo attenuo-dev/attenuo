@@ -57,11 +57,11 @@ use crate::checkpoint::{
     Start,
 };
 use crate::error::AuditError;
-use crate::postgres::digest::{Digester, TableDigest, Value};
 use crate::postgres::pool::Deadline;
 use crate::postgres::Tx;
 use crate::prune::StoredAnchor;
 use crate::sqlite::import_source::{Source, SourceChain};
+use crate::store_copy::digest::{Digester, TableDigest, Value};
 
 /// The largest JWK Set file read.
 const JWKS_FILE_MAX: u64 = 1024 * 1024;
@@ -632,11 +632,6 @@ const HEAD_INSERT: &str = "INSERT INTO tenant_audit_heads (tenant, seq, entry_ha
 const HEAD_MOVE: &str = "UPDATE tenant_audit_heads SET seq = $2, entry_hash = $3 \
      WHERE tenant = $1";
 
-/// The deferred head checks of the tenant tables, run at once and deferred again.
-const HEAD_CHECKS_NOW: &str =
-    "SET CONSTRAINTS tenant_audit_head_covers, tenant_audit_heads_name_the_top IMMEDIATE; \
-     SET CONSTRAINTS tenant_audit_head_covers, tenant_audit_heads_name_the_top DEFERRED";
-
 /// The insert of a tenant's name; Postgres reads the RFC 3339 text as its instant.
 const NAME_INSERT: &str = "INSERT INTO tenant_names (tenant, state, changed_at, record_id) \
      VALUES ($1, $2, $3::text::timestamptz, $4)";
@@ -679,7 +674,7 @@ impl ChainWriter<'_> {
             if let Some((seq, hash)) = last {
                 tx.execute(HEAD_MOVE, &[&tenant, seq, hash])?;
             }
-            tx.batch(HEAD_CHECKS_NOW)?;
+            tx.batch(crate::postgres::tenant_chain::HEAD_CHECKS_NOW)?;
             *bytes += batch.bytes as u64;
             *batch = Batch::new(&AUDIT);
         }

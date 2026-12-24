@@ -1647,6 +1647,8 @@ fn only_the_tests_constructors_start_without_the_store_rules() {
         (
             "Shipped",
             vec![
+                "from_config_accepting_scim_for_tests",
+                "from_config_on_postgres_accepting_scim_for_tests",
                 "from_config_on_postgres_with_chain_keys",
                 "from_config_with",
                 "from_config_with_clock",

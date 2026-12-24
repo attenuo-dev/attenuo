@@ -35,8 +35,13 @@ pub(crate) fn key_secret(
     path: Option<&Path>,
 ) -> anyhow::Result<Zeroizing<Vec<u8>>> {
     match (issuer.signs_deterministically(), path) {
-        (true, None) => Ok(Zeroizing::new(issuer.secret_material().context(
-            "[issuer.vault]: the key's secret material could not be signed",
+        (true, None) => Ok(Zeroizing::new(issuer.secret_material().with_context(
+            || {
+                format!(
+                    "{}: the key's secret material could not be signed",
+                    super::section_of(issuer.signer_backend())
+                )
+            },
         )?)),
         (true, Some(_)) => anyhow::bail!(
             "secret_material_path is set, but the issuer's key gives its own secret material \

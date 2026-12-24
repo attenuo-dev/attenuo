@@ -25,7 +25,9 @@ type Replace = readonly [string, string];
 const GOLDEN = fileURLToPath(new URL("../../../testdata/sealed-logs", import.meta.url));
 const read = (file: string): string => readFileSync(join(GOLDEN, file), "utf8");
 // Without the shared files this file fails to load: a skip would hide that nothing was checked.
-const CASES: Obj[] = JSON.parse(read("verdicts.json")).cases;
+const VERDICTS: { cases: Obj[]; sets: Obj[] } = JSON.parse(read("verdicts.json"));
+const CASES = VERDICTS.cases;
+const SETS = VERDICTS.sets;
 const RULE: { cases: Obj[]; entries: Obj[] } = JSON.parse(read("clear-after-sealed.json"));
 const JWKS: { keys: unknown[] } = JSON.parse(read("jwks.json"));
 
@@ -65,7 +67,8 @@ function asRust(r: ExportReport): Obj {
 
 describe("the shared verdicts", () => {
   it("the shared files hold every case", () => {
-    expect(CASES.length).toBeGreaterThan(40);
+    expect(CASES.length).toBeGreaterThan(60);
+    expect(SETS.length).toBeGreaterThan(6);
     expect(RULE.cases.length).toBeGreaterThan(60);
   });
 
@@ -96,7 +99,13 @@ describe("the shared verdicts", () => {
         expect(e).toBeInstanceOf(ExportError);
         // A `null` member is refused by its type here, and by its spelling in Rust.
         const want = c.error as string;
-        if (want.includes("not a sealed envelope: ") || want.includes("unknown sealed format")) {
+        const same = [
+          "not a sealed envelope: ",
+          "unknown sealed format",
+          "is sealed, and a file of format",
+          "without a `chain` member is of the default chain",
+        ];
+        if (same.some((x) => want.includes(x))) {
           const why = want.replace("invalid audit export: ", "");
           expect((e as Error).message.endsWith(why)).toBe(true);
         }
@@ -105,6 +114,21 @@ describe("the shared verdicts", () => {
       const got = await run;
       expect(asRust(got)).toEqual(c.report);
       expect(got.chain?.tenant ?? null).toBe(c.chain);
+    },
+  );
+
+  it.each(SETS.map((s) => [s.name as string, s] as const))(
+    "each shared set of files is judged as in rust: %s",
+    async (_, s) => {
+      const texts = (s.files as Obj[]).map((f) =>
+        lines(f.file as string, f.replace as Replace[], f.drop_lines as number[]),
+      );
+      const got = await verifyExports(texts, { checkpointPublicKeys: JWKS });
+      const reports = got.files.map((f) => ({ ok: f.ok, first_bad_seq: f.firstBadSeq ?? null }));
+      expect(reports).toEqual(s.reports);
+      expect(got.links).toEqual(s.links);
+      const links = s.links as Obj[];
+      expect(got.ok).toBe(reports.every((f) => f.ok) && links.length === 0);
     },
   );
 });

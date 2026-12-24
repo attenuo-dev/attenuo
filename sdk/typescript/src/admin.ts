@@ -267,9 +267,9 @@ export interface KeysReload {
   /** The id of the `admin.keys.reload` audit record, undefined when it was not written. */
   auditId: string | undefined;
   /**
-   * The limit of `[issuer.vault] max_signatures_per_second` now in force, when the reload changed
-   * it; undefined for no limit. Both limits are undefined when it did not change, and from a
-   * server that does not send them.
+   * The `max_signatures_per_second` of `[issuer.vault]` or `[issuer.gcp_kms]` now in force, when
+   * the reload changed it; undefined for no limit. Both limits are undefined when it did not
+   * change, and from a server that does not send them.
    */
   maxSignaturesPerSecond?: number | undefined;
   /** The limit in force before, when the reload changed it; undefined for no limit. */

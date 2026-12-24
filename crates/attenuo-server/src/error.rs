@@ -350,6 +350,7 @@ impl IntoResponse for ApiError {
 /// | `Sealing` of kind `Unavailable` (the keys of sealed values cannot be had now) | 503 | `temporarily_unavailable`, code `encryption_key_unavailable`, a fixed detail, `Retry-After: 5` |
 /// | `Sealing` of another kind | 500 | `server_error`, no detail |
 /// | `RevokedInPart` (a revocation failed after it revoked leases, or may have) | as the error it holds | as that error; for a `Sealing` one the detail is [`REVOKED_IN_PART_DETAIL`] |
+/// | `SessionsEndedInPart` (the end of an account's console sessions failed after it began) | as the error it holds | as that error; its one route has a detail of its own (`crate::console_oidc`) |
 ///
 /// A route whose answer depends on more than the variant keeps its own arm before falling back
 /// to this: `POST /token/renew` refuses a revoked or unknown own lease as `invalid_grant` with
@@ -503,6 +504,7 @@ impl From<attenuo_audit::AuditError> for ApiError {
                 }
                 answer
             }
+            E::SessionsEndedInPart { error, .. } => ApiError::from(*error),
             // Listed one by one so that a new variant needs a decision here.
             e @ (E::Database(_)
             | E::Serde(_)
@@ -621,11 +623,13 @@ pub const AUDIT_OUTCOME_UNKNOWN_DETAIL: &str = "the audit store could not say wh
      applied and nothing it charged was given back (see the server log)";
 
 /// `code` of an answer refused because the external signer that holds the issuer key
-/// (`[issuer.vault]`, ADR-0035) gave no usable signature: nothing was signed or written.
+/// (`[issuer.vault]`, `[issuer.gcp_kms]`) gave no usable signature: nothing was signed or
+/// written.
 pub const SIGNER_UNAVAILABLE: &str = "signer_unavailable";
 
 /// `code` of an answer refused because what was to be signed is longer than the external
-/// signer that holds the issuer key signs. It is refused before the signer is asked.
+/// signer that holds the issuer key signs. It is refused before the signer is asked when the
+/// limit is known, and by the signer otherwise.
 pub const SIGNER_MESSAGE_TOO_LARGE: &str = "signer_message_too_large";
 
 /// The code of a tenant at its quota of live leases or pending approvals (`429`, ADR-0039
@@ -653,7 +657,7 @@ fn token_too_large_to_sign() -> ApiError {
 }
 
 /// `503 temporarily_unavailable`, `code` [`SIGNER_UNAVAILABLE`], with `Retry-After: 1`: the
-/// external signer gave no usable signature. The cause (its category and Vault's words, never
+/// external signer gave no usable signature. The cause (its category and the signer's words, never
 /// a credential) is logged; the body says only that signing failed and to retry. An audit
 /// message too long for the signer is a server fault that no retry mends: `500
 /// server_error`, `code` [`SIGNER_MESSAGE_TOO_LARGE`].
@@ -1257,6 +1261,13 @@ mod tests {
                 kind: attenuo_audit::SealingFault::Refused,
                 detail: "index key `ix-7`".into(),
             })),
+            E::SessionsEndedInPart {
+                ended: attenuo_audit::ConsoleRevoke::default(),
+                error: Box::new(E::Sealing {
+                    kind: attenuo_audit::SealingFault::Refused,
+                    detail: "index key `ix-7`".into(),
+                }),
+            },
         ]
     }
 
@@ -1437,6 +1448,8 @@ mod tests {
                 // As the error it holds, with a fixed detail for a key (below, and
                 // `a_revocation_by_user_that_fails_for_a_key_says_what_was_revoked`).
                 E::RevokedInPart(_) => (40, true),
+                // As the error it holds.
+                E::SessionsEndedInPart { .. } => (41, true),
             }
         }
         let all = one_of_each_audit_error();

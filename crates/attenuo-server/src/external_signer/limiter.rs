@@ -1,9 +1,10 @@
 //! The limit on how many signatures a key service is asked for (ADR-0041 section 3): one
 //! token bucket, shared by every signer that holds a [`Share`] of the same [`Limiter`].
 //!
-//! The server has one limiter for its connection to the key service, made at its start and
+//! The server has one limiter, whatever key service holds its keys, made at its start and
 //! kept until it ends: the signers come and go with the reloads, the limiter stays, so a
-//! reload hands out no new full bucket and takes no tenant's credit. The limit itself can
+//! reload hands out no new full bucket and takes no tenant's credit, also one that moves the
+//! key from `[issuer.vault]` to `[issuer.gcp_kms]` or back. The limit itself can
 //! change ([`Limiter::set_rate`]), and can be absent: every signer has a share either way, so
 //! a limit set by a reload holds for the signers that are already there.
 //!
@@ -274,16 +275,17 @@ struct Tenant {
 }
 
 impl Limiter {
-    /// The limiter of the connection of `vault` (`[issuer.vault]`), full; with no section, or
-    /// one that sets no `max_signatures_per_second`, no limit until [`Self::set_rate`] sets one.
-    pub(crate) fn of(vault: Option<&crate::config::VaultSignerSection>) -> Arc<Self> {
+    /// The limiter of a server that starts with the `max_signatures_per_second` of its external
+    /// signer ([`super::ExternalKey::max_signatures_per_second`]), full; with `None`, no limit
+    /// until [`Self::set_rate`] sets one.
+    pub(crate) fn of(rate: Option<u32>) -> Arc<Self> {
         #[cfg(test)]
         let time = TEST_TIME
             .with(|t| t.borrow().clone())
             .map_or(Arc::new(SystemTime) as Arc<dyn Time>, |t| t);
         #[cfg(not(test))]
         let time = Arc::new(SystemTime);
-        Self::with(vault.and_then(|v| v.max_signatures_per_second), time)
+        Self::with(rate, time)
     }
 
     /// A full bucket of `rate` slots a second. `rate` below [`MIN_RATE`] is the caller's to

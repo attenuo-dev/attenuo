@@ -242,6 +242,17 @@ No health probes (a probe `Sign` costs quota and fills the KMS log). `/readyz` k
 - `getPublicKey`: `algorithm` `EC_SIGN_ED25519`, `name` equal to the version, `pemCrc32c` correct, exactly the Ed25519 SPKI ([getPublicKey](https://docs.cloud.google.com/kms/docs/reference/rest/v1/projects.locations.keyRings.cryptoKeys.cryptoKeyVersions/getPublicKey)). `protectionLevel` logged; `protection_level` optionally pinned.
 - `asymmetricSign` with `data` and `dataCrc32c`; `verifiedDataCrc32c` must be true, `name` equal to the version, `signatureCrc32c` matching ([asymmetricSign](https://docs.cloud.google.com/kms/docs/reference/rest/v1/projects.locations.keyRings.cryptoKeys.cryptoKeyVersions/asymmetricSign)). CRC32C by hand with RFC 3720 vectors.
 
+### Amendment: the Google Cloud KMS backend as built
+
+Built in direct mode ([plan](../design/kms-signer-plan.md), PR 8). Where it differs from the text above, or where that left something open:
+
+- `token_signing` is required and takes `"direct"` only. `"delegated"` is refused with a message that it comes later, and there is no default until then, so that no file changes its meaning. There is no `audit_key` yet (plan PR 4) and no key for a secret from a file (section 5): a version that does not sign deterministically refuses the start.
+- `max_signatures_per_second` and `credentials` are required. `verify_versions` is held to the pins like the signing version: a version that is not in `expected_kids`, or whose public key cannot be read, refuses the start and the reload. Google gives no public key of a version that is disabled or destroyed, so the runbook moves an old version's public key to `previous_key_paths` before the version is disabled.
+- **Only a `401` gets a new access token**, not a `403`. Google answers `401` `UNAUTHENTICATED` for a token it does not take and `403` `PERMISSION_DENIED` for a right the account does not have, which no new token changes. When the metadata server hands the refused token out again, Google is not asked again.
+- **Damage on the way** (a wrong `signatureCrc32c` or `pemCrc32c`, or `verifiedDataCrc32c` not true) counts as `unavailable`, so it is retried within `max_attempts`, which is one retry by default; each try takes a slot of the limiter. A checksum that is missing is a `bad_response` and is not retried.
+- **The size of a message.** Google names no limit for Ed25519. HTTP `413`, or `INVALID_ARGUMENT` for a message longer than every one signed since the start or the last keys reload, is `signer_message_too_large`. It opens no window, and as the probe of an open one it closes it, since the service answered. The core got this case, since only the service can tell here.
+- A redirect is a `bad_response`. The status word of Google's error is shown when it is one of the documented ones, and nothing else of an answer is.
+
 **PKCS#11** (`[issuer.pkcs11]`, cargo feature `pkcs11`, off by default, Linux only):
 
 - The vendor library is code loaded into the process. attenuo opens `module_path` once, checks the open file (regular, owned by root or the server's user, not writable by others), hashes it **from that descriptor** against `module_sha256`, and loads **that descriptor** (`/proc/self/fd/<n>`), so the file checked is the file loaded. A check by path followed by a load by path is refused as a design. Other platforms have no portable way to do this, hence Linux only.
@@ -301,11 +312,11 @@ web_identity_token_path = "/var/run/secrets/eks.amazonaws.com/serviceaccount/tok
 [issuer.gcp_kms]
 key             = "projects/<p>/locations/<l>/keyRings/<r>/cryptoKeys/<k>"
 key_version     = 1
-audit_key       = "projects/<p>/locations/<l>/keyRings/<r>/cryptoKeys/<audit>"   # optional
+audit_key       = "projects/<p>/locations/<l>/keyRings/<r>/cryptoKeys/<audit>"   # optional; not built yet
 audit_key_version = 1
 verify_versions = []
 expected_kids   = ["<kid>"]
-token_signing   = "delegated"                # or "direct"
+token_signing   = "delegated"                # or "direct", the only value built yet
 max_signatures_per_second = 50
 credentials     = "metadata"
 
@@ -352,15 +363,14 @@ Not covered, plainly:
 - **Disabling or deleting a KMS key** stops certification and the audit chain, and stops every tool call once the log reaches its bound.
 - **GCP Ed25519 keys are software-protected.** **PKCS#11 loads vendor code.**
 
-What the KMS logs add: one entry per KMS signature, so with a separate audit key the count of `Sign` calls equals the count of checkpoints and anchors, and with delegated keys every token key's certification is visible. Whether GCP logs `asymmetricSign` without data access logging turned on is unverified (below).
+What the KMS logs add: one entry per KMS signature, so with a separate audit key the count of `Sign` calls equals the count of checkpoints and anchors, and with delegated keys every token key's certification is visible. GCP logs `asymmetricSign` and `getPublicKey` as Data Access entries, which are off by default ([Cloud KMS](https://docs.cloud.google.com/kms/docs/audit-logging), [Cloud Logging](https://docs.cloud.google.com/logging/docs/audit); read on 2026-12-23), so there the count exists only once the operator has turned them on.
 
 ## 10. Unverified facts that can overturn a decision
 
 | Fact | Threatens |
 | --- | --- |
 | Determinism of AWS `ED25519_SHA_512`, GCP `EC_SIGN_ED25519`, each HSM's `CKM_EDDSA` | The self-test and `secret_material` as designed; the fallback is ready |
-| GCP `asymmetricSign` size limit | `token_signing = "direct"` on GCP |
-| Whether GCP logs `asymmetricSign` by default or needs data access audit logs | The claim that every KMS signature is logged on GCP; the guide's setup steps |
+| GCP `asymmetricSign` size limit (on 2026-12-23 the API reference named none for `EC_SIGN_ED25519`) | `token_signing = "direct"` on GCP |
 | AWS Ed25519 `Sign` counted under the ECC quota of 1,000 per second (our reading of [request quotas](https://docs.aws.amazon.com/kms/latest/developerguide/requests-per-second.html)), and its latency | The limiter defaults; what direct mode with ES256 can carry on AWS |
 | That `CKM_CLOUDHSM_EDDSA` signs attenuo's messages as its page says (not tried; the page was read as of 2026-12-06) | CloudHSM as the strict route on AWS until ES256 |
 | GCP quotas: since 2026-02-16 (in force now) software usage is 6,000,000 tokens per minute per project and Region, 100 tokens per software `asymmetricSign` ([quotas](https://docs.cloud.google.com/kms/quotas)): verified; the per-Region scope for our projects is not | The limiter defaults on GCP |

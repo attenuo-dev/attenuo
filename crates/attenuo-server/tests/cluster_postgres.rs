@@ -260,6 +260,18 @@ impl Db {
 
     /// [`node`](Self::node) with a lease of `ttl` and a self-fence `margin` before its end.
     async fn node_with(&self, name: &str, ttl: Duration, margin: Duration) -> Node {
+        self.node_on(name, ttl, margin, attenuo_core::clock::system_clock())
+            .await
+    }
+
+    /// [`node_with`](Self::node_with) on `clock`.
+    async fn node_on(
+        &self,
+        name: &str,
+        ttl: Duration,
+        margin: Duration,
+        clock: Arc<dyn attenuo_core::Clock>,
+    ) -> Node {
         let cfg = Config::load(&self.path("attenuo.toml")).unwrap();
         let mut leader = LeaderConfig::new(name);
         leader.ttl = ttl;
@@ -270,11 +282,7 @@ impl Db {
         let chain_keys = self.tenant_keys();
         let state = tokio::task::spawn_blocking(move || {
             AppState::from_config_on_postgres_with_chain_keys(
-                &build,
-                attenuo_core::clock::system_clock(),
-                &pg,
-                leader,
-                chain_keys,
+                &build, clock, &pg, leader, chain_keys,
             )
             .map(Arc::new)
         })
@@ -5493,6 +5501,44 @@ async fn a_reload_whose_record_fails_leaves_no_digests_in_force_and_no_key_ceili
     unrefuse(&db, "audit");
 }
 
+/// A defensive reload goes on without its record, with its digests in force alone. When the
+/// commit of those gets no answer it is refused and changes nothing, and the digests of what
+/// stays in force are recorded again at once: a node with the same files is not refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_defensive_reload_whose_digests_get_no_answer_leaves_the_old_ones_in_force() {
+    let Some(db) =
+        Db::new("a_defensive_reload_whose_digests_get_no_answer_leaves_the_old_ones_in_force")
+            .await
+    else {
+        return;
+    };
+    write_with_agents(&db, &Files::default(), &["agent-a", "agent-b"]);
+    let a = db.node("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let before = newest_in_force(&db).await.unwrap();
+    write_with_agents(&db, &Files::default(), &["agent-a"]);
+    refuse(&db, "audit", "NEW.tool = 'admin.agents.reload'");
+    let store = a.state().leadership.cluster_store().unwrap();
+    store
+        .store_for_tests()
+        .fail_next_write_commit(attenuo_audit::postgres::CommitFault::ErrorAfterCommit);
+    let (status, v) = reload(&a, "/admin/agents/reload", &json!({})).await;
+    assert_eq!(
+        (status, code_of(&v)),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("cluster_in_force_unrecorded")
+        ),
+        "{v}"
+    );
+    unrefuse(&db, "audit");
+    // The one whose answer was lost, then the one that puts the digests right.
+    let after = newest_in_force(&db).await.unwrap();
+    assert_eq!(after.seq, before.seq + 2);
+    assert_eq!(after.digests, before.digests);
+}
+
 /// The root mint's own admin record (`admin.root_token`) is not in the unit of the lease and
 /// its issuance record (`token.root`): a unit's records go in whole, and a log whose bound of
 /// unsigned entries is one (`[audit] checkpoint_every = 1`) takes one record per commit. It
@@ -7621,4 +7667,117 @@ async fn a_registered_tenant_whose_chain_the_database_lost_is_a_rollback() {
             .load(std::sync::atomic::Ordering::Relaxed),
         0
     );
+}
+
+/// A log whose records are stored sealed, on Postgres: its export and its archives name the
+/// format of one, whatever a filter leaves, and a run whose prune failed after its archive was
+/// written leaves a file that the next run checks against the log and uses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sealed_logs_export_and_archive_name_its_format() {
+    use attenuo_server::auto_prune::{archive_file_name, OUTCOME_FAILED, OUTCOME_PRUNED};
+    use common::sealed;
+
+    let Some(mut db) = Db::new("a_sealed_logs_export_and_archive_name_its_format").await else {
+        return;
+    };
+    let (hook, _receiver, url) = Hook::start().await;
+    hook.accept();
+    let archive = db.path("archive");
+    std::fs::create_dir(&archive).unwrap();
+    let extra = format!(
+        "[audit.sink]\nkind = \"webhook\"\nurl = {url:?}\nreference_url = {url:?}\n\
+         initial_backoff_ms = 20\nmax_backoff_seconds = 1\n\n\
+         [audit.retention]\nprune = \"auto\"\nkeep_seconds = 7776000\n\
+         interval_seconds = 86400\narchive_dir = {:?}\n",
+        archive.display().to_string()
+    );
+    db.write_config(&Files {
+        extra: &extra,
+        ..Files::default()
+    });
+    checkpoint_every(&db, 10);
+    db.config.rollback_reference = attenuo_audit::RollbackReference::Required;
+    db.admin.execute_batch(sealed::RAISE_GATE).unwrap();
+    attenuo_audit::read_as_sealed_build_for_tests(&db.config.schema);
+    let clock = attenuo_core::clock::ManualClock::new();
+    let node = db.node_on("a", TTL, MARGIN, clock.clone()).await;
+    node.tick().await;
+    assert!(node.ready().await.is_some());
+    let export = |query: String| {
+        let request = node
+            .client
+            .get(node.main.url(&format!("/admin/audit/export{query}")))
+            .bearer_auth(ADMIN);
+        async move {
+            let r = request.send().await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            r.text().await.unwrap()
+        }
+    };
+
+    // What the node wrote as it started is in the clear.
+    let state = node.state.clone().unwrap();
+    let log = state.unscoped_audit();
+    // In the scope of the server's own threads, which act while the node serves.
+    let serving = attenuo_audit::FenceScope::Serving;
+    let _keys = serving.run(|| sealed::seal(&state));
+    let append = || {
+        let mut r = a_tenant_record();
+        r.at = state.now();
+        assert!(serving.run(|| log.append(r).unwrap()).is_sealed());
+    };
+    let clear = serving.run(|| log.head().unwrap().unwrap().seq);
+    (0..25).for_each(|_| append());
+    clock.advance(Duration::from_secs(200 * 86_400));
+    append();
+    for (query, format) in [
+        (String::new(), attenuo_audit::EXPORT_FORMAT_V4),
+        (format!("?to={clear}"), attenuo_audit::EXPORT_FORMAT),
+        (
+            "?chain_id=nobody".to_owned(),
+            attenuo_audit::EXPORT_FORMAT_V4,
+        ),
+    ] {
+        let header = sealed::header(&export(query.clone()).await);
+        assert_eq!(header["format"], format, "{query}");
+        assert!(header.get("chain").is_none(), "{header}");
+    }
+
+    let last = serving.run(|| log.head().unwrap().unwrap().seq) / 10 * 10;
+    assert!(eventually(|| delivered_in_db(&db) >= last).await);
+    // As the timer runs one: in the term the node serves.
+    let (term, epoch) = state.leadership.serving().unwrap();
+    let served = attenuo_server::cluster::Scope::Term { term, epoch };
+    let prune =
+        || attenuo_server::cluster::scoped(Some(served), attenuo_server::auto_prune_once(&state));
+    log.postgres().fail_prune_at_step(3);
+    let run = prune().await;
+    assert_eq!(
+        (run.outcome, run.reason),
+        (OUTCOME_FAILED, "error"),
+        "{run:?}"
+    );
+    let through = run.through.unwrap_or_else(|| panic!("{run:?}"));
+    let name = archive_file_name(1, through);
+    let file = std::fs::read_to_string(archive.join(&name)).unwrap();
+    let header = sealed::header(&file);
+    assert_eq!(header["format"], attenuo_audit::EXPORT_FORMAT_V4);
+    log.postgres().fail_prune_at_step(0);
+    // The failed prune wrote the records of the keys again, with the time of the test keys.
+    append();
+    let run = prune().await;
+    assert_eq!(
+        (run.outcome, run.archive.as_deref()),
+        (OUTCOME_PRUNED, Some(name.as_str())),
+        "{run:?}"
+    );
+    let anchor = serving.run(|| log.newest_anchor().unwrap().unwrap().anchor);
+    let kept = std::fs::read_to_string(archive.join(&name)).unwrap();
+    assert_eq!(kept, file);
+    assert_eq!(
+        anchor.archive_sha256,
+        Some(common::sha256_hex(&file)),
+        "the anchor names the file of the first run"
+    );
+    drop(state);
 }

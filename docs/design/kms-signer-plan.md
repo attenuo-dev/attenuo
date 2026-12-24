@@ -160,12 +160,12 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
 
 - **Scope.** The limiter of PR 2b shared by the default tenant, the platform chain and every tenant (`[tenancy.vault]`); the reads of files that the reloads of tenants make under their common lock, each with a time limit; the same for the reads of tenants' keys; `[limits] tenant_reloads_per_minute`. `[tenancy] enabled = true` stays refused at a real start.
 - **As built, the limit.**
-  1. **One `Limiter` for each server** (`AppState::signature_limiter`), made at the start from `[issuer.vault]` before any signer and never replaced. The rate is a value inside it, and may be none. So a signer that a request still holds, the one that replaces it and those of the tenants, whose connection settings are the ones of the start, all go by the rate in force. The alternative, a new limiter at each change, would leave the signers that are there on the old one.
-  2. **Every signer of a Vault key takes a share by name** (`default`, `platform`, or the tenant's), also when there is no limit, so that a limit added later holds for it. Two signers of one name have one part.
+  1. **One `Limiter` for each server** (`AppState::signature_limiter`), made at the start from `[issuer.vault]` or `[issuer.gcp_kms]` before any signer and never replaced, also when a keys reload moves the key from one key service to another. The rate is a value inside it, and may be none. So a signer that a request still holds, the one that replaces it and those of the tenants, whose connection settings are the ones of the start, all go by the rate in force. The alternative, a new limiter at each change, would leave the signers that are there on the old one.
+  2. **Every signer of a key at a key service takes a share by name** (`default`, `platform`, or the tenant's), also when there is no limit, so that a limit added later holds for it. Two signers of one name have one part.
   3. **A change of the rate adds no slots** (`Limiter::set_rate`). What came in before it came in at the old rate, and what is there is held to a second's worth of the new one, so no span of time gets more than the higher of the two rates allows. A limit where there was none starts full, as at a start. The change is made in the same step as the swap of the default tenant's keys (`change_memory`), so a refused reload changes nothing, and a failed takeover puts the rate back with the keys.
   4. **Who has a part follows the keys in force, not the signers in memory** (`AppState::signers_changed`, after each change of the tenants served or of the default tenant's keys). A tenant that is removed, disabled or left with no keys has none from that reload on, though a request may still hold its signer. Tenants with key files never have one. The platform chain signs only its checkpoints and anchors, which use the part of the audit log, so it does not count in the division.
   5. **A limit that is too low warns and refuses nothing.** Too low means that less than one signature a second is left for each tenant. Every enabled tenant whose key is in Vault counts here, those without keys now too: a tenant that got none for lack of slots must not make the limit look high enough. The reserve of the audit log holds all the same and the tenants compete for the rest, while a refusal would stop a server, or keep a new tenant out, over a number that may do for the load there is. The log says it when it begins and when it ends; the answers of the keys reload and of the tenants reload have it in `warnings`, with the lowest limit that is enough and with what it means for a takeover.
-  6. **A keys reload whose file has no `[issuer.vault]`** leaves the limit as it is: the tenants still sign through the connection of the start.
+  6. **A keys reload whose file has neither `[issuer.vault]` nor `[issuer.gcp_kms]`** leaves the limit as it is: the tenants still sign through the connection of the start. One that moves the key from Vault to Google Cloud KMS or back puts the limit of the new section in force with the new key, as any change of it (3); the services have quotas of their own, and one limit for both errs on the safe side for the moment in which a request still holds the old signer.
   7. **The platform's own signer never waits for its self-test** (`Share::connecting` of `default` and `platform`: a start, a takeover, a keys reload by an admin). The reload may be what raises a limit that is too low, or what replaces a key that must go, so it cannot depend on what the audit log asks for. A slot that is not there is owed, and the next ones that come in pay for it before anyone gets another. Trying the new key at the higher of the two rates was the alternative; it does nothing for a rotation at the same limit. The debt is at most the two signatures of a self-test, and that line comes back at half the rate. So:
      - in any `t` seconds at most `rate` x (1 + `t`) + 2 requests are sent;
      - after one reload an audit signature waits for at most three slots, 0.6 s at the lowest limit of 5; with reloads sent one after another without end they take at most half of what comes in, and it waits at most 1.2 s;
@@ -229,6 +229,11 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
   | A keys reload leaves the rate as it was | `a_keys_reload_changes_the_limit_for_every_tenant`, `a_limit_too_low_for_the_tenants_is_said_and_stops_nobody` |
   | A keys reload changes the rate before its checks | `a_keys_reload_changes_the_limit_for_every_tenant`, `a_default_tenant_with_a_key_file_leaves_the_limit_to_the_tenants` |
   | A file without `[issuer.vault]` takes the limit away | `a_default_tenant_with_a_key_file_leaves_the_limit_to_the_tenants` |
+  | The signer for Google has a limiter of its own | `one_limiter_holds_over_a_move_to_google_and_back`, `the_audit_log_keeps_its_part_with_the_key_at_google`, `the_first_limit_comes_with_the_move_from_a_file` |
+  | It signs its self-test as any token | `one_limiter_holds_over_a_move_to_google_and_back`, `the_audit_log_keeps_its_part_with_the_key_at_google` |
+  | Its share has the name of the key at Google, not that of the default tenant | `the_audit_log_keeps_its_part_with_the_key_at_google` |
+  | A keys reload takes no limit from `[issuer.gcp_kms]` | `one_limiter_holds_over_a_move_to_google_and_back`, `the_first_limit_comes_with_the_move_from_a_file` |
+  | A start takes no limit from `[issuer.gcp_kms]` | `the_audit_log_keeps_its_part_with_the_key_at_google` |
   | A failed takeover keeps the new rate | `a_failed_takeover_puts_the_signature_limit_back` |
   | A changed rate fills the bucket | `a_changed_rate_hands_out_no_slots`, `no_change_of_the_rate_gives_a_burst_above_the_higher_one` and three more |
   | A bucket keeps more than a second of the limit in force | `a_changed_rate_hands_out_no_slots` and seven more |
@@ -389,7 +394,7 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
   12. **SQLite's insert asks first** whether the `kid` is there. The trigger that refuses a second insert of a row, which `INSERT OR REPLACE` needs, runs before `ON CONFLICT` would.
   13. **`attenuo store import`** copies the rows, all of them, and refuses a file with a row that does not check (`bad_value`) before it writes anything. It also refuses a target that holds rows.
   14. **`READER_VERSION` is not changed.** It is the format of the audit records, and the table changes none. `compatible_from` is 23 on Postgres, because the start-up check of an older build refuses a login with grants on a table it does not know.
-  15. **To decide before a server writes rows: `attenuo tenant import`.** It copies the tables it lists and does not look at this one, so the rows of a single-tenant store stay behind without a word. To copy them would be wrong too, because the certificates name the tenant `default` and the issuer of the old store. After such a move the certificates that the imported audit records name are only in the old file. 3c, or a step before it, has to refuse such a source or to say what is left behind. This step does not change that command. A tenant of a Postgres store that holds rows of this table is refused as a target already.
+  15. **`attenuo tenant import` refuses a source with rows here** (`delegated_keys`, exit 2, nothing written; `a_source_with_delegated_keys_is_refused`). To copy them would be wrong, because the certificates name the tenant `default` and the issuer of the old store, and to leave them behind without a word would lose the certificates that the imported audit records name. Before a server writes rows, a later step decides what an import does with such a store. A tenant of a Postgres store that holds rows of this table is refused as a target already.
   16. **To decide: the removal of a tenant.** Section 6 of [ADR-0043](../decisions/0043-removing-a-tenants-data.md) lists the tables a removal empties and the ones it keeps, and does not name this one. The certificates belong with the audit log that names them. The list test that ADR asks for will fail until the table is in one of the two lists.
   17. Each mutation was applied, the tests run, and the change reverted. Tests with no file named are cases of the conformance suite (`tests/conformance/cases/delegated_keys.rs`), which run on each store; a mutation of a store's code was made in each store that has it.
 
@@ -544,6 +549,68 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
 - **Tests.** The backend suite, with wrong `name`, wrong CRC (one retry), `verifiedDataCrc32c` false, a protection level that does not match its pin, an endpoint outside the allowed hosts.
 - **Mutations.** Standard 1 to 8; skip the `name` check; ignore `verifiedDataCrc32c`.
 - **Must not break.** The Vault and AWS suites.
+- **As built (direct mode).** `[issuer.gcp_kms]` with `token_signing = "direct"`: `external_signer/gcp_kms.rs` (the section's checks, `getPublicKey`, `asymmetricSign`, the errors), `external_signer/crc32c.rs` (by hand, with the vectors of RFC 3720), `config/gcp_kms.rs`; `external_signer/mod.rs` picks the one external signer of a config. Start, keys reload, `/readyz` (`checks.signer_credentials` too), the metrics and the cluster report take it as they take Vault. Tests: `tests/gcp_kms_signer.rs`, a whole server against `tests/fake_gcp_kms/` (metadata server and Cloud KMS over HTTP on loopback, run-time keys), and the unit tests of the files above.
+
+  **Left.** `token_signing = "delegated"` (PR 3c) and `audit_key` (PR 4), both refused; tenants' keys (PR 9b; the section is refused with tenancy on, so `check_egress` has nothing to check yet, and `tenancy/held.rs` refuses it where it will have to read its `expected_kids`); ES256, the only way to an HSM at Google (ADR-0047 step 13d); federation from outside Google Cloud; a secret from a file for a version that does not sign deterministically (the core has it, no config key names it, so such a version refuses the start); the live run. `scripts/live-gcp-kms-smoke.sh` is written for it and nobody has run it. PR 0's probe has not been run either.
+
+  Where the ADR left a detail open (the [amendment](../decisions/0041-cloud-kms-and-hsm-signers.md#amendment-the-google-cloud-kms-backend-as-built) has the decisions):
+  1. The core has two changes. An error of the kind `MessageTooLarge` that the backend reports opens no window and does not show as a failure on `/readyz`; as the probe of an open window it closes it, since the service answered. It is counted in `signer_requests_total{result="message_too_large"}`. Until now only `max_message` could give this error, before the service was asked, and that is not counted. And a version needs `Debug`.
+  2. A checksum that does not fit is `Unavailable`, so the one retry for it is the core's own, within the bound and the limiter.
+  3. An attempt ends 25 ms before the core stops waiting, so the message says what was waited for, the metadata server or Google.
+  4. A refused access token is kept until the core asks for a new one. When the metadata server gives the same token again, Google is not asked again.
+  5. The config holds no address for the metadata server, and a test cannot give one there. The tests name their fake through `cloud::gcp::testing`, in their own process, for a loopback `endpoint`. No setting leads there.
+  6. `endpoint` takes a host under `googleapis.com` and no path. There is no `ca_pem_path`: the public roots are used.
+  7. The signer takes a share of the server's one limiter by the name `default`, as PR 2c gives it to the one for Vault: its self-test is always sent, and a reload that changes `max_signatures_per_second` names both limits.
+
+  **Facts, read in Google's documentation on 2026-12-23** and never tried: the paths and members of [`getPublicKey` and `asymmetricSign`](https://cloudkms.googleapis.com/$discovery/rest?version=v1) (discovery document, revision 20261210), with the advice to retry a limited number of times when a checksum does not fit; `EC_SIGN_ED25519` is Ed25519 over the message itself, has software protection only, and is marked "Not recommended" because of quantum computers, as P-256 is ([algorithms](https://docs.cloud.google.com/kms/docs/algorithms)); no size limit is named for it; the public key can be read of an enabled version only ([key states](https://docs.cloud.google.com/kms/docs/key-states)); 6,000,000 tokens a minute for software keys and 100 for each operation, `RESOURCE_EXHAUSTED` with HTTP 429 beyond, also for bursts ([quotas](https://docs.cloud.google.com/kms/quotas)); the two permissions, and the predefined roles that have them ([roles](https://docs.cloud.google.com/kms/docs/reference/permissions-and-roles)); `AsymmetricSign` and `GetPublicKey` are Data Access entries of the type `DATA_READ`, which are off by default. **Not found there:** that two signatures of one message are equal, what a message that is too long is answered with, what is answered for a disabled version, whether a `429` has `Retry-After`. The price page was read in a copy of 2026-10-26 only.
+
+  Mutations, each applied, seen to fail the test named, and reverted:
+
+  | Mutation | Test that fails |
+  |---|---|
+  | Take a signature that does not verify (standard 1) | `a_refusal_and_a_bad_signature_are_not_asked_again` and `an_answer_that_is_not_what_was_asked_for_is_never_used` |
+  | Sign with a version whose `kid` is not in `expected_kids` (standard 2) | `only_expected_kids_are_pinned` and 2 more |
+  | Publish a verify-only version whose `kid` is not in `expected_kids` (standard 2) | `a_start_refuses_a_key_it_cannot_trust` |
+  | Take a key of another algorithm (standard 3) | `a_start_refuses_a_key_it_cannot_trust` |
+  | Take the last 32 bytes of any public key (standard 3) | `a_public_key_is_the_spki_of_an_ed25519_key` and `a_start_refuses_a_key_it_cannot_trust` |
+  | Retry a `bad_response` (standard 4) | `a_refusal_and_a_bad_signature_are_not_asked_again` and `an_answer_that_is_not_what_was_asked_for_is_never_used` |
+  | Retry a `429` (standard 4) | `a_refusal_and_a_bad_signature_are_not_asked_again` and 2 more |
+  | One fail-fast window for both classes (standard 5) | `a_failing_class_leaves_the_other_one_signing` and 5 more |
+  | Wait past the bound (standard 6) | `the_limiters_wait_is_part_of_the_bound` |
+  | A token waits for the limiter (standard 6) | `a_retry_takes_a_slot` and 11 more |
+  | An attempt does not end by its own time (standard 6) | `an_attempt_ends_before_the_time_it_was_given` |
+  | Follow a redirect (standard 7) | `a_start_says_who_did_not_answer` and `an_answer_that_is_not_what_was_asked_for_is_never_used` |
+  | Send the access token in plain HTTP to any host (standard 7) | `the_endpoint_is_googles_or_on_this_host` and `a_section_that_cannot_work_is_refused_before_anything_is_sent` |
+  | Send the access token to any `https://` host (standard 7) | `the_endpoint_is_googles_or_on_this_host` and `a_section_that_cannot_work_is_refused_before_anything_is_sent` |
+  | Log the access token (standard 8) | `no_access_token_and_no_answer_reaches_an_output` |
+  | Show Google's answer in an error (standard 8) | `a_message_google_refuses_for_its_size_is_the_callers_to_change` and 7 more |
+  | Show the access token in `Debug` (standard 8) | `debug_of_the_signer_holds_no_access_token` |
+  | Skip the `name` check | `a_signature_is_taken_from_a_right_answer_only` and 2 more |
+  | Ignore `verifiedDataCrc32c` | `a_signature_is_taken_from_a_right_answer_only` and `an_answer_that_is_not_what_was_asked_for_is_never_used` |
+  | Ignore `signatureCrc32c` | `a_signature_is_taken_from_a_right_answer_only` and `an_answer_that_is_not_what_was_asked_for_is_never_used` |
+  | Ignore `pemCrc32c` | `a_start_refuses_a_key_it_cannot_trust` |
+  | Take an answer without its checksum | `a_signature_is_taken_from_a_right_answer_only` and 2 more |
+  | Send a wrong `dataCrc32c` | `a_missing_permission_asks_for_no_new_access_token` and 17 more |
+  | Keep a refused access token | `a_refused_access_token_is_replaced_once` and 2 more |
+  | Get a new access token on a `403` | `an_answer_that_is_not_what_was_asked_for_is_never_used` |
+  | Take a later refusal as one of the access token | `a_missing_permission_asks_for_no_new_access_token` |
+  | Ask again with the token that was refused | `a_refused_access_token_is_replaced_once` |
+  | Take a refusal for size as any other | `a_message_google_refuses_for_its_size_is_the_callers_to_change` |
+  | Open the window on a refusal for size | `a_message_the_service_refuses_for_its_size_opens_no_window` and `a_message_google_refuses_for_its_size_is_the_callers_to_change` |
+  | Leave the window open when the probe is refused for its size | `a_probe_refused_for_its_size_closes_the_window` |
+  | Take an `INVALID_ARGUMENT` before the first signature as a refusal for size | `only_a_message_longer_than_those_signed_is_too_long` |
+  | Do not warn of a pin no version has | `a_pin_that_no_version_has_is_named_in_the_log` |
+  | Show the better of two access tokens' states during a reload | `the_worse_of_two_access_tokens_is_shown` |
+  | Take every `INVALID_ARGUMENT` as a refusal for size | `a_message_google_refuses_for_its_size_is_the_callers_to_change` and `an_answer_that_is_not_what_was_asked_for_is_never_used` |
+  | Ignore the `protection_level` pin | `a_start_refuses_a_key_it_cannot_trust` |
+  | Take the section with tenancy on | `not_with_tenancy` |
+  | Take a weak public key | `a_start_refuses_a_key_it_cannot_trust` |
+  | Take `token_signing = "delegated"` | `a_section_that_cannot_work_is_refused_before_anything_is_sent` |
+  | Take `[issuer.vault]` beside the section | `a_section_that_cannot_work_is_refused_before_anything_is_sent` |
+  | Take `private_key_pem_path` beside the section | `a_section_that_cannot_work_is_refused_before_anything_is_sent` |
+  | Do not show the access token's state on `/readyz` | `an_access_token_that_expires_is_not_sent` and 5 more |
+  | Take a `429` as `unavailable` | `every_refusal_has_its_kind_and_quotes_nothing` and `a_used_up_quota_is_not_asked_again` |
+  | Start when a checkpoint's key is missing | `a_rotation_goes_in_force_by_keys_reloads` |
 
 ### PR 9a. Tenant keys on AWS. Security review.
 

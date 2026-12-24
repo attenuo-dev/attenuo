@@ -361,7 +361,7 @@ describe("the header", () => {
   });
 
   it("an unknown format is refused", async () => {
-    for (const unknown of ["attenuo-audit-export-v4", "attenuo-audit-export-v30", ""]) {
+    for (const unknown of ["attenuo-audit-export-v5", "attenuo-audit-export-v30", ""]) {
       await refused(
         tenant("tenant.jsonl", [EXPORT_FORMAT_V3, unknown]),
         "unsupported export format",
