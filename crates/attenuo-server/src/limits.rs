@@ -39,7 +39,10 @@
 //! revokes of a tenant go through however many of its other admin calls run, and a request the
 //! gate refuses never holds a kept place. This is the same on every listener. On the main
 //! listener such a request also needs a place of the tenants' total and of the global cap, from
-//! its arrival, as every request there.
+//! its arrival, as every request of a tenant there. A request to these routes that must wait for
+//! its tenant's state to be built (its caller is not known yet) takes one of
+//! [`REVOKES_WAITING`] places of the tenant for that wait alone, so the revokes of one tenant
+//! cannot fill the tenants' total then; one more is answered the same `503`.
 //!
 //! **Deadlines** ([`deadlines`]). Every request body must arrive within
 //! `request_body_timeout_seconds` of its headers. Every route except the proxy
@@ -263,6 +266,9 @@ pub(crate) struct TenantShare {
     /// The places kept for the tenant's revokes ([`REVOKE_PLACES`], whatever the caps), taken
     /// by [`revoke_place`] alone, once the admin gate let the caller in.
     revoke: Arc<Permits>,
+    /// How many requests to the tenant's revoke routes may wait for its state to be built
+    /// ([`REVOKES_WAITING`], whatever the caps), taken by [`Limits::revoke_waits`].
+    revokes_waiting: Arc<Permits>,
     /// The keys each of the tenant's rate tables tracks.
     rate_keys: std::sync::atomic::AtomicUsize,
     /// Whether the platform serves the tenant now. A share no longer served is kept only
@@ -288,6 +294,7 @@ impl TenantShare {
             in_flight: Arc::new(Permits::new(max_in_flight)),
             admin: Arc::new(Permits::new(admin_share(max_in_flight as u64))),
             revoke: Arc::new(Permits::new(REVOKE_PLACES)),
+            revokes_waiting: Arc::new(Permits::new(REVOKES_WAITING)),
             rate_keys: std::sync::atomic::AtomicUsize::new(rate_keys),
             served: std::sync::atomic::AtomicBool::new(true),
         }
@@ -298,6 +305,7 @@ impl TenantShare {
             in_flight: Arc::new(Permits::new(to_usize(caps.max_in_flight))),
             admin: Arc::new(Permits::new(admin_share(caps.max_in_flight))),
             revoke: Arc::new(Permits::new(REVOKE_PLACES)),
+            revokes_waiting: Arc::new(Permits::new(REVOKES_WAITING)),
             rate_keys: std::sync::atomic::AtomicUsize::new(to_usize(caps.rate_limit_max_keys)),
             served: std::sync::atomic::AtomicBool::new(true),
         }
@@ -314,7 +322,14 @@ impl TenantShare {
 
     /// Whether no request holds a permit of it.
     fn idle(&self) -> bool {
-        [&self.in_flight, &self.admin, &self.revoke]
+        let Self {
+            in_flight,
+            admin,
+            revoke,
+            revokes_waiting,
+            ..
+        } = self;
+        [in_flight, admin, revoke, revokes_waiting]
             .iter()
             .all(|places| places.in_use() == 0)
     }
@@ -322,6 +337,10 @@ impl TenantShare {
 
 /// How many places each tenant has for its revokes alone ([`revoke_place`]).
 pub(crate) const REVOKE_PLACES: usize = 2;
+
+/// How many requests to one tenant's revoke routes may wait at once for its state to be built
+/// ([`Limits::revoke_waits`]). Their callers are not known yet.
+pub(crate) const REVOKES_WAITING: usize = 8;
 
 /// The share of a tenant's admin routes: one eighth of its in-flight share, at least 4 and at
 /// most 16. The admin routes have no request deadline, so a long verify holds its place.
@@ -798,9 +817,18 @@ impl Limits {
         Some(take(&share))
     }
 
+    /// A place for a request to a revoke route of `tenant` that is about to wait for the
+    /// tenant's state to be built, held for that wait. Such a request has taken no place of the
+    /// tenant's own ([`take_share`](Self::take_share), [`admin_place`]), and its caller is not
+    /// known yet. `Ok(None)` for a tenant no longer served; `Err` when as many wait as may.
+    pub(crate) fn revoke_waits(&self, tenant: &str) -> Result<Option<Held>, ()> {
+        self.with_share(tenant, |share| share.revokes_waiting.try_take().ok_or(()))
+            .transpose()
+    }
+
     /// Count a request refused for one of `tenant`'s limits, log `why` at debug, and give the
     /// answer: the same for each of them ([`overloaded`]).
-    fn refuse_of(&self, tenant: &str, why: &'static str, req: &Request) -> Response {
+    pub(crate) fn refuse_of(&self, tenant: &str, why: &'static str, req: &Request) -> Response {
         self.metrics.request_shed();
         self.metrics.tenant_request_shed(tenant);
         tracing::debug!(tenant, "request refused: {why}");
@@ -818,6 +846,12 @@ impl Limits {
     #[cfg(test)]
     pub(crate) fn revokes_of(&self, tenant: &str) -> Option<usize> {
         Some(self.share_of(tenant)?.revoke.in_use())
+    }
+
+    /// Tests: how many of `tenant`'s revokes wait for its state to be built.
+    #[cfg(test)]
+    pub(crate) fn revokes_waiting_of(&self, tenant: &str) -> Option<usize> {
+        Some(self.share_of(tenant)?.revokes_waiting.in_use())
     }
 
     /// Tests: every free place of `tenant`'s admin share, held while the returned value lives.
@@ -1559,7 +1593,7 @@ pub(crate) const TENANT_REVOKE_ROUTES: &[&str] = &[
 /// Whether `req` matched a route that revokes leases inside a tenant. Decided from the route,
 /// as [`is_mcp_route`], never from a path prefix: a request that matched another route or none
 /// is not one.
-fn is_tenant_revoke(req: &Request) -> bool {
+pub(crate) fn is_tenant_revoke(req: &Request) -> bool {
     req.extensions()
         .get::<axum::extract::MatchedPath>()
         .is_some_and(|matched| TENANT_REVOKE_ROUTES.contains(&matched.as_str()))
@@ -2978,6 +3012,12 @@ mod tests {
         // The tenants' total of 16 is 14, and alpha is the only tenant served.
         assert_eq!(held.len(), 14);
         assert_eq!(l.tenants_with_shares(), ["alpha"]);
+        assert_eq!(l.take_revokes_of("alpha").len(), REVOKE_PLACES);
+        let waits: Vec<_> = (0..=REVOKES_WAITING)
+            .map_while(|_| l.revoke_waits("alpha").ok())
+            .collect();
+        assert_eq!(waits.len(), REVOKES_WAITING);
+        drop(waits);
         assert!(l.take_all_of("beta").is_empty());
         assert!(!l.has_share("/t/beta/token"));
         drop(held);
@@ -3048,6 +3088,24 @@ mod tests {
             3,
             "the default the platform set"
         );
+    }
+
+    /// A tenant removed while a revoke waits for its state keeps its share, so that served again
+    /// it has no second count beside the place still held.
+    #[test]
+    fn a_tenants_share_is_kept_while_a_revoke_waits_for_its_state() {
+        let (l, _) = limits(|l| l.max_in_flight = 16);
+        let alpha = [("alpha".to_owned(), caps(3, 10))];
+        l.serve_shares(&alpha);
+        let one = l.revoke_waits("alpha").unwrap().unwrap();
+        l.serve_shares(&[]);
+        assert!(l.revoke_waits("alpha").unwrap().is_none(), "not served");
+        l.serve_shares(&alpha);
+        assert_eq!(l.revokes_waiting_of("alpha"), Some(1), "a second count");
+        l.serve_shares(&[]);
+        drop(one);
+        l.serve_shares(&[]);
+        assert!(l.shares.lock().unwrap().is_empty());
     }
 
     /// A smaller share takes effect without letting old and new add up: the permits held

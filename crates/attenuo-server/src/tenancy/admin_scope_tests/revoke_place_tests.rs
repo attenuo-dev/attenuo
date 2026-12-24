@@ -11,7 +11,7 @@ use attenuo_core::LeaseId;
 use axum::response::Response;
 
 use super::*;
-use crate::limits::REVOKE_PLACES;
+use crate::limits::{REVOKES_WAITING, REVOKE_PLACES};
 
 const BY_SELECTOR: &str = "/admin/leases/revoke";
 
@@ -181,7 +181,8 @@ impl UnderWay {
             .send(Ok(self.body.to_string().into_bytes()))
             .unwrap();
         drop(self.end);
-        let answer = self.answer.await.unwrap();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(20), self.answer).await;
+        let answer = ended.expect("the revoke never ends").unwrap();
         let status = answer.status();
         let body = json_of(answer).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -542,6 +543,139 @@ async fn a_tenant_served_again_has_the_kept_places_it_had() {
     one.answer.abort();
     assert!(one.answer.await.unwrap_err().is_cancelled());
     assert_eq!(s.in_use(), (0, 0));
+}
+
+/// While alpha's state is built, at most [`REVOKES_WAITING`] requests to its revoke routes wait
+/// for it, on all listeners together, whoever sent them, and the next is `503 overloaded`. So
+/// they leave the tenants' total to the others: with 28 requests sent for alpha and a total of
+/// 14, beta's revokes go through on every listener. A full admin share or kept places in use do
+/// not keep a revoke from waiting, and one that waited revokes. The places come back when the
+/// state is there, and when a caller goes away.
+#[tokio::test]
+async fn the_revokes_that_wait_for_a_tenants_state_are_few() {
+    let mut f = Fixture::new();
+    // The tenants' total is 14, more than may wait.
+    f.config.limits.max_in_flight = 16;
+    let (listeners, state) = three_listeners(&mut f, false);
+    let limits = &state.limits;
+    let beta = tenant(&state, "beta").await;
+    // A lease of alpha, whose state is to be built again after a change of its file.
+    let alpha = tenant(&state, "alpha").await;
+    let lease = lease_of(&state, &alpha);
+    let file = f.tenant_file("alpha");
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, format!("display_name = \"Alpha\"\n{text}")).unwrap();
+    let reload = "/admin/tenants/reload";
+    let (status, body) = post(&listeners[1], reload, &legacy(), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Alpha's build starts and does not end before the test says so.
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(wait);
+    *state.tenants().build_hook.lock().unwrap() = Some(Arc::new(move |at: &str| {
+        if at == "alpha" {
+            let _ = wait.lock().unwrap().recv();
+        }
+    }));
+    let held = (
+        limits.take_admin_share_of("alpha"),
+        limits.take_revokes_of("alpha"),
+    );
+    let send_one = |n: usize, token: Option<String>| {
+        let (path, body) = revoke_of("alpha", REVOKES[n % 2], &lease);
+        let app = listeners[n % 3].clone();
+        tokio::spawn(async move { send(&app, "POST", &path, token.as_deref(), Some(body)).await })
+    };
+    let waiting = |n: usize| async move {
+        let reached = async {
+            while limits.revokes_waiting_of("alpha") != Some(n) {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(20), reached)
+            .await
+            .unwrap_or_else(|_| panic!("{n} never wait"));
+    };
+    let mut sent = Vec::new();
+    for n in 0..REVOKES_WAITING {
+        // The first is an operator's, the others have no credential.
+        sent.push(send_one(
+            n,
+            (n == 0).then(|| tenant_op("alpha", "operator")),
+        ));
+        waiting(n + 1).await;
+    }
+    // More than the total, all on the main listener, which alone counts in it.
+    for n in 0..20 {
+        let one = send_one(3 * n, None);
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(20), one).await;
+        let (status, body) = answer.expect("more wait than may").unwrap();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["code"], "overloaded", "{body}");
+    }
+    for app in &listeners {
+        for route in REVOKES {
+            let lease = lease_of(&state, &beta);
+            let (path, body) = revoke_of("beta", route, &lease);
+            let (status, body) = post(app, &path, &tenant_op("beta", "operator"), body).await;
+            assert_eq!(status, StatusCode::OK, "{route}: {body}");
+            assert!(!is_active(&state, &beta, &lease), "{route}");
+        }
+    }
+    // A caller that goes away gives its place to the next.
+    let last = sent.pop().unwrap();
+    last.abort();
+    assert!(last.await.unwrap_err().is_cancelled());
+    waiting(REVOKES_WAITING - 1).await;
+    sent.push(send_one(1, None));
+    waiting(REVOKES_WAITING).await;
+
+    drop(held);
+    drop(go);
+    let mut answers = Vec::new();
+    for one in sent {
+        answers.push(one.await.unwrap());
+    }
+    let alpha = tenant(&state, "alpha").await;
+    let (status, body) = answers.remove(0);
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!is_active(&state, &alpha, &lease), "{body}");
+    for (status, body) in answers {
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    }
+    assert_eq!(limits.revokes_waiting_of("alpha"), Some(0));
+    // The state is there: nobody waits, and a revoke needs no such place.
+    let full: Vec<_> = std::iter::from_fn(|| limits.revoke_waits("alpha").ok()).collect();
+    assert_eq!(full.len(), REVOKES_WAITING);
+    for (n, app) in listeners.iter().enumerate() {
+        let lease = lease_of(&state, &alpha);
+        let (path, body) = revoke_of("alpha", REVOKES[n % 2], &lease);
+        let (status, body) = post(app, &path, &tenant_op("alpha", "operator"), body).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!is_active(&state, &alpha, &lease), "{body}");
+    }
+}
+
+/// A revoke that was let in while its tenant stops being served goes on without a place: it is
+/// not refused for a share that is gone.
+#[tokio::test]
+async fn a_revoke_of_a_tenant_no_longer_served_goes_on_without_a_place() {
+    let s = Server::new(false).await;
+    let metrics = Arc::clone(&s.state.metrics);
+    // Limits that serve no tenant.
+    let none = Arc::new(crate::limits::Limits::new(&s.f.config.limits, metrics));
+    let app = axum::Router::new()
+        .route("/", axum::routing::post(|| async { "revoked" }))
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&none),
+            crate::limits::revoke_place,
+        ));
+    let mut request = Request::post("/").body(Body::empty()).unwrap();
+    request
+        .extensions_mut()
+        .insert(crate::tenant::RoutedTenant(Arc::clone(&s.alpha)));
+    let answer = app.oneshot(request).await.unwrap();
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert!(none.tenants_with_shares().is_empty());
 }
 
 /// On the main listener a tenant's revoke takes, from its arrival, one place of the tenants'
