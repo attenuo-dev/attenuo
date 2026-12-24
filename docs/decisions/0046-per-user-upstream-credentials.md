@@ -1,7 +1,7 @@
 ---
 status: proposed
-date: 2026-12-22
-decision-makers: []
+date: 2026-12-24
+decision-makers: [7Mudit]
 consulted: []
 informed: []
 ---
@@ -157,6 +157,8 @@ The setting exists because of `sub` at Entra ID. There, `sub` is different for e
 
 ### 4. When the token is fetched
 
+The order below, and that nothing is sent without the user's token, hold for both steps. The memory, the limits and the reload rules are those of the first step. Section 8 says what differs for a connection.
+
 The order for a `POST` is:
 
 1. Authentication, the resource check, the gate (section 2), the session check: as today.
@@ -207,6 +209,10 @@ An allowed call whose token cannot be had was still decided and recorded as allo
 | The signer is not available, or no delegated key may sign now | `503` with `Retry-After`, `signer_unavailable` | As for a token ([ADR-0035](0035-external-signer.md)). The code has no JSON-RPC form yet and gets one. |
 | The statement is longer than the signer signs | `502`, `-32005`, `upstream_credential_unavailable` | An operator has to act: asking again does not help. An error log names the upstream, at most once a minute. The statement grows with the names of the agents and with `assertion_audience`. A delegated key has no such limit. |
 | The upstream answers `401` | `502`, `upstream_auth_refused`, as today | The token is also dropped from memory, so a later call fetches a new one, within the limits of section 4. Only the token that request carried is dropped, not a newer one. The call is **not** sent again: a tool call may have had an effect before the `401`. |
+| The user has no connection to the tool, or one that needs a new sign-in (second step) | `200` with `-32042` and the page's address when the client opens URLs, else `-32005`, `upstream_sign_in_required` with the address in the text | Section 8. `403` when the client sent no request that can have an answer. |
+| The keys that open the stored login cannot be had (second step) | `503` with `Retry-After`, `encryption_key_unavailable` | Mostly the call is denied with that reason before a token is asked for (ADR-0040 section 4). |
+
+For the second step, read "the tool" for "the broker" in this table. Two rows differ: `invalid_grant` ends the connection and gives the row about the sign-in, and there is no statement and no signer.
 
 The broker's `error_description` is not shown to the agent. It goes to the log, cut and escaped, because it is text from outside, and not at all when it contains the client secret, as it is or in Base64, or 16 characters in a row of the assertion's signature. An `error` code that is not a registered one is cut and escaped too. None of these answers is a `401`: the agent's attenuo token is fine, and an MCP client would start a new sign-in on a `401`.
 
@@ -226,6 +232,8 @@ So there are two lists. One holds the tokens to send (section 4). The other hold
 
 The last four end the search for as long as they hold. When one is taken back, the search goes on for the tokens that have not expired. After any of the five the old tokens should be ended at the broker.
 
+**A connection of the second step** is searched for in the same way, with these differences. Its tokens are listed by provider and user, and an answer is searched for those of the upstream's provider. A token that never ends stays in the list for as long as the connection is there, and for one hour after. The refresh token is not searched for, since no upstream ever gets it. The search ends when the tenant is disabled or removed, the provider's entry has another `name`, the upstream names another provider or another `kind`, or the `user_key_claim` changes.
+
 The token a request carried, and every token still in the first list, are always searched for. The second list has a limit only for older ones: 64 per user and upstream, and 50,000 tokens or 64 MiB in all for each tenant. When one is reached the oldest of them goes, is no longer searched for, and a warning says so, at most once a minute. An answer is searched for all tokens in one pass, however many there are. (A list of up to four is searched for one after the other, which is as quick. A list of tokens that end with one short text over and over, as no signed or random token does, may be searched for that way too, which takes longer.) After a restart or a takeover both lists are empty, so an answer is no longer searched for the tokens from before. The limits ADR-0030 states stay too: a copy in another encoding passes.
 
 An upstream that gives one user's token to another user is not caught. It is the same as an upstream that shows one user another's data.
@@ -234,18 +242,180 @@ An upstream that gives one user's token to another user is not caught. It is the
 
 An allowed call to such an upstream has `"upstream_credential": "user_exchange"` (later `"user_connection"`). The member exists since ADR-0030 and holds a string, so no record changes its form and older readers still verify. The record already names the user's `sub` and the agents. It does not name the user key: with `user_key_claim = "oid"`, matching a record to the upstream's own log takes a look at the identity provider. It says nothing about the token itself, and it does not show that a token could not be had. That is in the log and in a new counter, `upstream_user_tokens_total`, labelled by upstream and by a fixed list of outcomes, never by user. The series of a tenant other than the default have a `tenant` label too.
 
+The second step adds records of its own, for a connection that was made or ended. They are in section 8.
+
 ### 8. The second step: the user signs in once
 
-This part is decided in outline. The plan holds its open points, and it gets an amendment here before it is built.
+This section is the decision for the second step. No server can use it yet. Its settings are refused at start until the last part of the [plan](../design/per-user-credentials-plan.md) turns them on, and that part needs `[encryption]`, which is refused at start today. The plan says which parts are done, and it has the details of the build: formats, limits, tests. Names of settings, routes, codes and records are proposals until then.
 
-- **Pages.** `[connect]` turns on pages under `/connect` on the main listener, off by default. The user signs in with the company's identity provider, sees which tools are connected, connects one, or disconnects it.
-- **The connection belongs to whoever signed in on the page.** A link that attenuo gives an agent holds no user name and no secret, only the tool's name. If Alice sends her link to Bob, Bob signs in as Bob and connects Bob's own account to Bob. Nothing of Bob's reaches Alice. The page always shows who is signed in, so a shared browser is noticed. The [MCP specification](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation) asks for more: that the user who started the request is the one who completes it. How the page tells a user who came with another user's link is an open point of the plan.
-- **The flow.** Authorization code with PKCE (S256) and a client registered in advance at the tool. `state` works once, lives 10 minutes and is bound to the browser by a `__Host-` cookie, as in the console sign-in. A page of attenuo asks for consent, with a CSRF token, before the user is sent to the tool. `iss` in the answer is checked when the provider sends it (RFC 9207).
-- **What the agent is told.** A call by a user with no connection gets the MCP error `-32042` with the page's URL and an `elicitationId`, if the client said it can open URLs, and otherwise a plain error that names the URL. The proxy has to remember per session what the client said, which it does not do today.
-- **What is stored.** The refresh token, sealed (ADR-0040), keyed by tenant, issuer, user key and provider. An access token that does not expire is stored the same way, because the tool gives nothing else. Other access tokens stay in memory. **`[connect]` needs `[encryption]`: the server refuses to store such a token in clear.**
-- **Refresh.** Many tools replace the refresh token on each use. So one refresh runs at a time for one connection, only on the leader, and the new token is stored before the new access token is used. A crash between the two costs the user a new sign-in, never a wrong token.
-- **Ending it.** Disconnecting deletes the row first and then asks the tool to revoke (RFC 7009) when it can. An operator can list and delete a user's connections, never read a token.
-- **Later: the company's own provider as a source.** With a stored refresh token of the company's identity provider, attenuo could use Entra's on-behalf-of flow, or ask Okta for an ID-JAG that tools such as Slack accept. The user would then sign in once for all tools. It uses the same storage. It needs its own decision and real test tenants.
+In short: `[connect]` turns on pages under `/connect` on the main listener, off by default. The user signs in there with the company's identity provider, sees the tools and their state, and connects or disconnects one. attenuo keeps the refresh token, sealed. For each call it gets a short-lived access token with it. An upstream with `kind = "user_connection"` is called with that token.
+
+#### The link and who may use it
+
+**A connection belongs to whoever signed in on the page.** The link that attenuo gives an agent never says whose connection it is. If Alice sends her link to Bob, nothing of Bob's reaches Alice. The link can stop a flow. It cannot choose a user.
+
+The MCP specification of 2025-11-25 ([read in its source repository](https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/main/docs/specification/2025-11-25/client/elicitation.mdx)) asks for more: "the server **MUST** ensure that the user who started the elicitation request (the end-user who is accessing the server via the MCP client) is the same user who completes the authorization flow." So the link carries an `elicitationId`, `<public_url>/connect/to/<provider>?e=<elicitationId>`, and the page checks it.
+
+**`elicitationId` is a short note with a keyed checksum.** It holds random bytes, the time it ends (15 minutes after it was made) and two HMAC values. One covers the tenant, the provider, the issuer and the user key. The other covers everything else in the note, with the tenant and the provider. The note shows nobody's name and opens nothing. The key is made when the process starts and is never stored. So nothing has to be kept for a link: there is no table, no limit to fill, and nothing to clean up. After a restart or a takeover, older links end, and the agent's next call gets a new one.
+
+After the sign-in, the page works out the user's HMAC again for the user who is signed in, and compares:
+
+| The link | The page |
+| --- | --- |
+| is good and fits the signed-in user | shows the consent page |
+| is damaged, has ended, or was made before a restart or a takeover | says that the link is no longer valid and who is signed in. It starts nothing. The user can go to the list of tools, or start again from the agent. |
+| is good but was made for another user | says that it was made for someone else, and who is signed in. It never says who the other user is. It starts nothing, and offers to sign in as someone else. |
+| has no `e` | is what the user gets who came without a link: the consent page |
+
+Someone may remove `e` from a link. Bob then connects Bob's own account to Bob, which he may do at any time. The attack that the specification describes needs Bob's token to end up with Alice, and no path leads there.
+
+The specification also says to bind the request to the client. The error with the link is the answer to one request of one client. No later message from a client carries the id, so there is nothing more to compare. The notification `notifications/elicitation/complete` is a MAY there. It is not sent: the revision of 2026-07-28 [removes it](https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/main/docs/specification/2026-07-28/changelog.mdx), and most often there is no session yet to send it on. The client tries again.
+
+#### What the agent is told
+
+**The first request that fails is `initialize`.** The upstream wants a token for that one too, so a user with no connection has no MCP session yet. The proxy therefore reads from the `initialize` request itself whether the client can open URLs (`params.capabilities.elicitation.url`). It does so before it removes that member for an upstream without `allow_elicitation`. When a session begins, one bit is kept with its binding, for a connection that ends later. The bit goes with the binding.
+
+| A user without a usable connection sends | The agent gets |
+| --- | --- |
+| a request, and the client said that it opens URLs | `200` with the JSON-RPC error `-32042` for that id, and one entry in `data.elicitations` |
+| a request, and the client did not say so, or there is no session to know it by | `200` with `-32005` for that id, `data.reason` `upstream_sign_in_required`, and the page's address in `data.url` and in the text |
+| only notifications, or a `GET` or `DELETE` | `403`, `-32005`, `upstream_sign_in_required` |
+
+An empty `elicitation: {}` means forms only in the specification, so it does not count as opening URLs. The status is `200` because these are answers to a JSON-RPC request, as a denial is. There is a second reason: the official TypeScript client ([version 1, source](https://raw.githubusercontent.com/modelcontextprotocol/typescript-sdk/v1.x/src/client/streamableHttp.ts)) turns every other status into a transport error, and the caller never sees the code. In a batch each request that was to be sent gets its own error. As in section 4, a call that was decided counts against its budget although it is not sent.
+
+When the proxy speaks the revision of 2026-07-28, the same case becomes an `InputRequiredResult`. The page and the link stay as they are.
+
+#### Who the user of the page is
+
+A run's user is an issuer and a user key (section 2). The page's user is made in the same way, by the same function, from the ID token of the page's own sign-in: the issuer of the same `[[idps]]` entry, byte for byte, and that entry's `user_key_claim`. Names shown on the page decide nothing.
+
+- **`sub` at Entra ID differs for each application** ([its claims reference, read in the source repository](https://raw.githubusercontent.com/MicrosoftDocs/entra-docs/main/docs/identity-platform/id-token-claims-reference.md)). The page is one application and the agent's client is another, so with `sub` the page would store Alice under a name that none of her runs has. `user_key_claim = "oid"` is needed there, and the page has to ask for the scope `profile` to get it. The server refuses to start without that scope. A provider whose metadata offers pairwise `sub` values only is refused at the first sign-in when the claim is `sub`, with an error log that names the setting.
+- **Several identity providers.** `[[connect.sign_in]]` is a list with one entry for each. The page asks which one when there is more than one. The issuer is stored beside the user key, so user `1001` of two providers stays two users. A broker cannot tell them apart and gets one provider only (section 2). An upstream with a connection can serve users of all that are listed.
+- **Workloads and the development mint** are kept out as in section 2.
+- **A user who was disabled at the company's provider** gets no new run and no new sign-in on the page. A page session lives for an hour at most. A run that is under way goes on until its lease ends or is revoked, and can use the connection until then. The row stays, sealed, until someone deletes it. It is of no use without a run of that user. SCIM (ADR-0045) is about console operators and does not touch connections.
+
+#### The flow
+
+Authorization code with PKCE (S256) and a client that was registered at the tool in advance. `state` works once and lives 10 minutes. The verifier is derived from a secret that only the browser's cookie holds, as in the console sign-in. A tool that refuses the PKCE parameters gets `pkce = false` in its entry, with a warning at start.
+
+- **Consent first.** A page of attenuo names the signed-in user, the tool and its host, the scopes and the upstreams that will get the token. It says that every agent the user starts can use the connection within the policy. The button is a form `POST` with a CSRF token and a check of `Origin`. `state` is made there and not before, so opening a link starts nothing at a tool.
+- **The callback needs the browser that started.** The flow's cookie has to be there, and the page session that began the flow. Without this, someone could finish a flow with their own account at the tool in another user's browser, and that user's agents would then work in the wrong account.
+- **Two tools cannot be mixed up.** [RFC 9700](https://www.rfc-editor.org/rfc/rfc9700.html#section-4.4.2) requires a defence and names two. Both are used. Each provider of each tenant has its own redirect address, and an answer at another one's address is refused. And `iss` in the answer (RFC 9207) is compared byte for byte with `issuer` of the entry. When the entry has no `issuer`, an answer with `iss` is refused, and the log names the setting.
+- **The redirect address** comes from `[server] public_url`, never from a header of the request. `public_url` has to be `https://` or on loopback.
+- **From the moment the code is redeemed the work runs to its end**, also when the browser goes away. The sealing keys are asked for before the code is redeemed. The page session is looked at once more before the row is stored. The page says "connected" only when the row and its record are written. When the record cannot be written, the row is deleted again, and the user has no connection to that tool.
+
+#### Cookies, pages and tenants
+
+- **Two cookies**, one for the page session and one for the flow, both `__Host-`, `HttpOnly`, `Secure` and `SameSite=Lax`. `Strict` would not work: the user comes from an agent's window and comes back from the tool. Only the handlers of these pages read them. A cookie has no effect on `/mcp`, `/token` or `/admin`, and an `Authorization` header has none on `/connect`.
+- **No scripts.** The pages are plain HTML forms. Each answer, errors included, forbids framing, caching, referrers and any content from elsewhere.
+- **Tenants** have the pages under `/t/<name>/connect`, with their own providers, secrets, egress rule, memory and audit chain. A `__Host-` cookie always has the path `/` ([RFC 6265bis draft, source](https://raw.githubusercontent.com/httpwg/http-extensions/main/draft-ietf-httpbis-rfc6265bis.md)), so the browser sends it to every tenant. The cookie's name therefore holds the tenant, and the server's record of the session names its tenant too. The record is what decides.
+- **All tenants' pages share one origin.** This is why there are no scripts, why text of a tenant is always escaped, and why no `POST` works without the token of its own session. Tenants who must not share an origin need a host name each. The guide will say so.
+
+#### Where the state lives
+
+Page sessions and unfinished flows are in the leader's memory, with a limit in all, for each tenant and for each user. A page session ends after 15 minutes without use and after 1 hour in any case. After a restart or a takeover the user signs in again. That is usually one click, because the company's provider still knows them. No limit goes by the client's address alone, because behind a company's reverse proxy all users have one address. A standby answers `503 not_leader`, as for every route that only the leader serves.
+
+The database has the connections and nothing else: one row for each tenant, provider and user, the user and the credential sealed (ADR-0040). **`[connect]` needs `[encryption]`.** The server refuses to start without it, and a tenant's `[connect]` needs that tenant's keys. A login is never stored in clear.
+
+#### Settings and tools
+
+```toml
+[connect]
+enabled = true
+# max_connection_days = 180
+
+[[connect.sign_in]]
+idp = "https://idp.example.com"          # the issuer of one [[idps]] entry
+client_id = "attenuo-connect"
+client_secret_path = "/run/secrets/connect-idp"
+
+[[upstream_providers]]
+name = "github"
+kind = "github"                          # "oauth" (default), "github" or "slack"
+client_id = "..."
+client_secret_path = "/run/secrets/github-app"
+
+[[upstream_providers]]
+name = "tracker"
+authorize_url = "https://auth.example.com/authorize"
+token_url = "https://auth.example.com/oauth/token"
+# revoke_url, issuer, iss_required, resource, client_auth, pkce, ca_pem_path, allow_non_expiring
+scopes = ["read:work", "offline_access"]
+extra_authorize_params = { prompt = "consent" }
+
+[upstreams.credential]
+kind = "user_connection"
+provider = "github"
+```
+
+**A named kind only where the words on the wire differ**, and not one for each vendor. The other tools are entries of the kind `oauth`.
+
+| Tool | What is special (from its source repositories, read on 2026-12-24) | Kind |
+| --- | --- | --- |
+| GitHub | An access token lives 8 hours, and [one refresh ends the old refresh token and the old access token](https://raw.githubusercontent.com/github/docs/main/content/apps/creating-github-apps/authenticating-with-a-github-app/refreshing-user-access-tokens.md). GitHub Apps and [OAuth Apps](https://raw.githubusercontent.com/github/docs/main/content/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps.md) give such a token when the scope `offline_access` is asked for, so attenuo always asks for it. An older GitHub Enterprise Server may ignore it and give a token that does not end. A refused refresh token is `bad_refresh_token`. | `github`, with `base_url` for GitHub Enterprise Server |
+| Slack | The user's scopes go in `user_scope`, separated by commas. The user's token is [inside `authed_user`](https://raw.githubusercontent.com/slackapi/python-slack-sdk/main/docs/english/oauth.md) at the sign-in and [at the top of the answer](https://raw.githubusercontent.com/slackapi/python-slack-sdk/main/slack_sdk/oauth/token_rotation/rotator.py) at a refresh. | `slack` |
+| Google | [A refresh token](https://raw.githubusercontent.com/googleapis/google-auth-library-nodejs/main/README.md) needs `access_type=offline`, and `prompt=consent` to get one each time. | `oauth`, with both as extra parameters |
+| Entra ID | [Each use gives a new refresh token](https://raw.githubusercontent.com/MicrosoftDocs/entra-docs/main/docs/identity-platform/refresh-tokens.md), and the old ones are not revoked. Needs `offline_access`. | `oauth` |
+| Okta | With rotation, [a used refresh token that comes again](https://raw.githubusercontent.com/okta/okta-developer-docs/master/packages/%40okta/vuepress-site/docs/guides/refresh-tokens/main/index.md) ends the newest one too, after a grace period of 0 to 60 seconds. | `oauth` |
+| Atlassian | Not checked. | expected to be `oauth` |
+
+- **The addresses are in the file and are not discovered.** The refresh token and the client secret go to `token_url`, so a document from outside must not decide where that is. An upstream that names its own authorization server (RFC 9728) could send users to a sign-in page of its choice.
+- **One provider for several upstreams** is allowed only when their URLs have one origin. All of them get the same token. A second host could use it at the first. An upstream elsewhere needs an entry of its own, and with it the user's own consent.
+- **A login that ends within hours is refused at once.** When the tool gives an `expires_in` and no refresh token, the callback fails with a page that says what to ask for.
+- **A token that never ends** is refused, unless the entry has `allow_non_expiring = true` (owner decision 5). It is then stored like a refresh token.
+- **`resource`** (RFC 8707) is sent when the entry has it. Not every tool takes it, so it is not a default.
+
+#### Use and refresh
+
+**One refresh at a time for one connection, only on the leader.** Two agents of one user share the connection, so the memory of access tokens goes by provider and user here, and not by agents as in section 4. Refresh, disconnect, delete and a new sign-in take turns for one connection.
+
+**The order of a refresh:**
+
+1. Read the row.
+2. Ask the store whether it could seal and store a new token now.
+3. Check that this node still leads, and ask the tool.
+4. Store the new refresh token.
+5. Only then use the new access token.
+
+The question to the store comes first because asking the tool spends the old refresh token. When the keys cannot be had, the tool is not asked, and the login is not lost.
+
+- The new token is stored only over the version of the row that was read. If somebody else changed the row, it is read again. When it still holds the token that was used, only its seal or its version changed, and the new token is stored after all. When it already holds the new token, an earlier try had worked. When the row is gone, the user disconnected: the new token is dropped and the tool is asked to revoke it. In every other case it is dropped too, and the refresh begins again, once.
+- When the store fails after the tool has answered, the new token is held in memory and stored again for up to 60 seconds. It is not used before that.
+- **A crash between the tool's answer and the store** loses the new token. The next refresh sends the old one. Entra ID still takes it, Okta takes it within the grace period, and at GitHub the user has to sign in again. A mark "refresh running" in the row would cost a write for each refresh and could only say "perhaps spent".
+- **At a takeover** the old leader's request to the tool can still be running when the new leader begins. The old one can store nothing, because the database refuses its write. Both may have sent the same refresh token, and at a tool that detects reuse the user may have to sign in again. No wrong token is ever used.
+
+**Only a clear answer ends a connection.** `invalid_grant` and the codes that mean the same mark the row "sign-in needed" and drop its token. A refusal of attenuo's own client, an answer that cannot be read, `5xx`, `429` and silence leave the row as it is. Otherwise one bad hour at the tool would sign everybody out.
+
+An access token is used until 30 seconds before its end, and is not refreshed early: at GitHub a refresh ends the token that a running request may still carry. A listen stream ends with its token, or after an hour when the token has no end. After a `401` from the upstream the token is dropped and the call is not sent again, as in section 5. A token that never ends cannot be refreshed, so its connection is marked after a second `401` that comes at least 10 seconds after the first.
+
+#### Ending a connection
+
+- **On the page.** The connection is closed in memory first, so the next call is refused. Then the row is deleted, the record written and the page answered. After that attenuo asks the tool once to revoke (RFC 7009, with the refresh token). The row does not wait for the tool. Without a `revoke_url` the page says where the user can end it.
+- **By an operator** (plan PR 8). An operator can list connections and delete those of a user or of a tool, and never sees a token.
+- **By age.** A connection ends `max_connection_days` after its sign-in, 180 by default (owner decision 7). It then ends as if the user had disconnected. The age is looked at when a connection is used, and the leader looks through all rows once a day, so the token of a user who never comes back does not stay.
+- **A new sign-in** replaces the older connection. The older login is not ended at the tool, because it is not known which tools would end the new one with it.
+- **Revoking a run never ends a connection**, and neither does revoking all of a user's runs (owner decision 6). Offboarding is three steps: disable the user at the company's provider, revoke the user's runs, delete the user's connections. The last one also ends the user's page sessions and unfinished flows, so nothing is stored after it.
+
+**When the sealing keys cannot be had**, a call that the policy allows is denied with `encryption_key_unavailable` before a token is asked for (ADR-0040 section 4). When they go between the decision and the token, the answer is `503` with the same code, and nothing is sent or spent. The pages answer `503`, also for a disconnect, because attenuo cannot tell then which row is the user's. An operator's delete by id or by tool needs no key.
+
+#### Settings that changed
+
+A digest of what the token was given for is stored, sealed, beside it: the kind, client id, addresses, issuer, scopes, `resource` and the claim that names the user. When it differs from the file, **the stored token is sent nowhere**, and the connection needs a new sign-in. The case that matters is an entry that now points to another host: the tokens of all users must not go there. The rule holds for wider and for narrower scopes too, because one rule is easier to check than three. A new client secret or CA file changes nothing. The rows of a provider that is no longer in the file are not used, and an operator can delete them. After a tenants reload the access tokens of a changed provider are no longer sent, by the rules of section 4.
+
+#### Records
+
+| Record | When | If it cannot be written |
+| --- | --- | --- |
+| `connect.connected` | after the row was stored | the row is deleted again, and the page reports an error |
+| `connect.disconnected` | after the user's delete | the delete stands, and is logged and counted |
+| `connect.ended` | the tool refused the login, the settings changed, or it was too old | as above |
+| `connect.refused` | a user who signed in with success had the flow refused: a link of another user, another session, no user key | as above |
+
+They are in the chain of the tenant and name the user, the provider and the connection's id, and for an end the reason and whether the tool was asked to revoke. A record names the user key when it is not the `sub`, since a connection is found by it. A sign-in on the page makes no record: it gives no right by itself. What anybody can cause without a good ID token is never a record. No token, code, `state` or cookie is in a record, log line, metric, trace, error or page, whole, in part or as a digest. An `elicitationId` is only in the answer that gives the link, and in the link.
+
+#### Later: the company's own provider as a source
+
+With a stored refresh token of the company's identity provider, attenuo could use Entra's on-behalf-of flow, or ask Okta for an ID-JAG that tools such as Slack accept. The user would then sign in once for all tools. It uses the same storage. It needs its own decision and real test tenants.
 
 ### Consequences
 
@@ -257,8 +427,12 @@ This part is decided in outline. The plan holds its open points, and it gets an 
 - Bad, because with delegated token keys (ADR-0041) the server's memory holds both: the key that signs the statements, and the broker client secret. Who copies that memory can get tokens for any user from another machine, for as long as the broker trusts the key. attenuo's proxies refuse a token made with such a key, because its lease is not in the store, but a broker has no such check. With a signer that signs each statement, this takes access to the signer for as long as it goes on.
 - Bad, because a call can now fail for one more reason, and every upstream call depends on the broker once the memory runs out.
 - Bad, because the operator of the broker has to link users to attenuo's issuer (Keycloak) or write code that maps them (Auth0).
+- Good, because the second step works with hosted tools that no company broker covers, and the user sees and ends each connection on one page.
+- Bad, because with the second step attenuo holds a login of every user at every connected tool. They are sealed, but who has the database and the keys has them all.
+- Bad, because the main listener then also serves pages for people, with cookies, next to the API.
+- Bad, because the second step cannot be used without `[encryption]`, and an outage of its keys stops the calls.
 - Neutral, because each new token costs one signature. With an external signer that is one call to it per user, upstream, agent chain and `max_cache_seconds`. In the terms of [ADR-0041](0041-cloud-kms-and-hsm-signers.md) it is a token signature, so with delegated token keys it is made in memory and the signer is not called.
-- Neutral, because the public Rust API of `attenuo-proxy` changes: a credential can be a source that is asked per request.
+- Neutral, because the public Rust API of `attenuo-proxy` changes: a credential can be a source that is asked per request. The second step adds one more error of a source, with the address of the page.
 
 ### What this does not cover
 
@@ -269,6 +443,10 @@ This part is decided in outline. The plan holds its open points, and it gets an 
 - A clock that is wrong. Brokers may allow no difference (Keycloak's default is 0 seconds), so the guide says to allow a few seconds there. With 0, an assertion from a clock 5 seconds ahead is refused, for every user.
 - `private_key_jwt` as attenuo's client authentication at a broker. It can be added with a key of its own.
 - MCP revision 2026-07-28, where an upstream asks for a URL in another way. The proxy does not speak it yet.
+- Tools that only take clients which register themselves (RFC 7591) or which are named by a metadata document. The second step needs a client that was registered in advance.
+- Two leaders for a moment. At a takeover both can send the same refresh token to a tool (section 8). The cost is a new sign-in, never a wrong token.
+- What a user can do at a tool with their own login outside attenuo.
+- A database that is put back to an older state. Connections that were ended since come back with it, with older tokens. Whether the tool still takes those is up to the tool.
 
 ### Confirmation
 
@@ -278,6 +456,13 @@ Each step gets its own reading by someone who did not build it, the tests and th
 - a denied call, a token of another issuer and a run revoked while the broker is slow send nothing to the upstream, and the first two send nothing to the broker;
 - every verifier in the repository, the SDKs included, refuses the assertion, and a broker that checks `aud` refuses every attenuo token;
 - no token, assertion or client secret in the logs, errors, metrics, traces, audit records, `Debug` output or admin answers of the whole suite.
+
+For the second step, besides:
+
+- a link opened by another user, a changed link, and a callback in another browser or at another provider's address connect nothing for anybody;
+- fifty calls at the end of a token's life make one refresh, and a stop at each point between the tool's answer and the store never leads to a token that was used and not stored;
+- an entry that points to another host sends no stored token there;
+- the pages are tried in a real browser.
 
 ## Pros and Cons of the Options
 
@@ -298,6 +483,18 @@ Each step gets its own reading by someone who did not build it, the tests and th
 - Good, because it works with any tool that has OAuth.
 - Bad, because attenuo then holds long-lived tokens of every user, needs pages for people, and has to manage refresh and revocation.
 
+Refused inside this option:
+
+- **Take the user from the link.** Whoever sends a link could then choose whose connection it makes.
+- **Go on with a warning when the link is another user's.** The specification says MUST.
+- **Keep a list of the links that were given out**, in memory or in a table. The list needs a limit, and one agent in a loop could push out the links of others. The table needs a write for each call that fails.
+- **Sign the link with a key that outlives the process**, such as the tenant's index key. It would save a click after a takeover, and that key would get one more use and rules for its rotation.
+- **Page sessions and flows in the table of the console's sign-ins.** Its limits are made for operators. A crowd of users could push an operator's sign-in out.
+- **`__Secure-` cookies with a tenant's path.** A subdomain could set one, and a path is no wall between pages of one origin.
+- **Discover a tool's addresses** (RFC 8414, RFC 9728). A document from outside would decide where refresh tokens go.
+- **A mark "refresh running" in the row.** Trying the token gives the exact answer.
+- **A named kind for each vendor.** Most differ in settings only.
+
 ### E. An outside token vault
 
 - Good, because attenuo would hold nothing.
@@ -311,17 +508,28 @@ Each step gets its own reading by someone who did not build it, the tests and th
 
 ### Owner decisions
 
-Each has a recommended answer. They are about the second step. The first step already follows the recommended answer to question 2: a user the broker refuses gets an error.
+They are about the second step. On 2026-12-24 the owner decided 1, 2 and 3 as recommended. 4 is open. 5, 6 and 7 came with section 8 and are open too: the build follows the recommended answer until the owner says otherwise. The first step already follows the answer to 2: a user the broker refuses gets an error.
 
-1. **May attenuo store users' logins only when encryption is on?** Example: a company turns on GitHub sign-in but has no `[encryption]` section. *Recommended: yes, refuse to start and say what to add. A local key file is enough.* The other way is quicker to try, but one copied database file would then hold every user's GitHub login.
-2. **When a user has no login for a tool, should the call fail?** Example: Bob never connected GitHub, and his agent tries to open an issue. *Recommended: yes, fail and tell him where to connect.* The other way sends it with a shared account. Then Bob could do things there that he has no right to do.
-3. **Should the sign-in pages be on attenuo's main address?** Example: `https://attenuo.example.com/connect`. *Recommended: yes, off until turned on.* A separate address keeps browsers away from the API, but it is one more name and certificate for each company to set up.
-4. **Do we test with real Okta, Entra ID, GitHub and Slack accounts before calling this ready?** *Recommended: yes.* They are free test accounts, but the owner has to create them. Until then the docs say "tested against fakes and a local Keycloak".
+1. **May attenuo store users' logins only when encryption is on?** Example: a company turns on GitHub sign-in but has no `[encryption]` section. Decided: **yes, only with encryption.** The server refuses to start and says what to add. A local key file is enough. The other way is quicker to try, but one copied database file would then hold every user's GitHub login.
+2. **When a user has no login for a tool, should the call fail?** Example: Bob never connected GitHub, and his agent tries to open an issue. Decided: **yes, he gets an error that says where to connect, and never a shared account.** With a shared account Bob could do things there that he has no right to do.
+3. **Should the sign-in pages be on attenuo's main address?** Example: `https://attenuo.example.com/connect`. Decided: **yes, and off until turned on.** A separate address keeps browsers away from the API, but it is one more name and certificate for each company to set up.
+4. **Open. Do we test with real Okta, Entra ID, GitHub and Slack accounts before calling this ready?** *Recommended: yes.* They are free test accounts, but the owner has to create them. Until then the docs say "tested against fakes and a local Keycloak".
+5. **Open. May attenuo keep a tool's login that never ends by itself?** Example: a company's older tool gives one token at the sign-in, and it works until somebody revokes it. *Recommended, and the default: only when the operator writes `allow_non_expiring = true` for that tool.* The guide says to turn on tokens that end where the tool has them. The other way is less to set up, but nobody would notice that such a token is kept.
+6. **Open. When an admin revokes everything a user is running, are the user's logins deleted too?** Example: Alice's agent goes wild and the admin stops all of her runs. Alice has not left, and she works on tomorrow. *Recommended, and the default: no. These are two actions, and the guide for offboarding lists both.* The other way makes Alice connect every tool again after each such stop.
+7. **Open. Does a login end after some time, although it still works?** Example: Alice connected GitHub two years ago and has changed teams since. Nobody has looked at it. *Recommended, and the default: yes, `max_connection_days`, 180 days, counted from the sign-in.* Then she connects again with a few clicks. Without it, old logins pile up.
 
 ### Facts not verified
 
 - That `sub` at Entra ID is different per application and `oid` is not, and that `oid` comes only with the `profile` scope: from its token claims reference, not tested.
 - The Auth0 plans that include custom token exchange.
-- The entries of the table above come from documents, not from calls, except Keycloak's.
+- The entries of the table of providers come from documents, not from calls, except Keycloak's.
+- **Nothing in section 8 was tried at a real tool or in a browser.** The published pages of the MCP specification, GitHub, Entra ID, Okta, Slack, Google and Atlassian could not be opened when it was written. For the first four the same text was read in their public source repositories on 2026-12-24, and the published page may differ. For Slack and Google only their client libraries were read. For Atlassian nothing was.
+- Whether MCP clients act on `-32042` in the answer to `initialize`. The specification allows the error for any request and does not speak of this one.
+- That Entra ID's metadata lists pairwise `sub` values only, and that it has no address for RFC 7009.
+- That Slack answers an error with status `200` and `ok: false`, that its token lives 12 hours, and that its refresh token works once.
+- The form of GitHub's call that ends one token. Its documentation names the call.
+- Which tools end an older login when the same user signs in again, or end the newer one when the older is revoked.
+- That some browsers apply `form-action` to a redirect that follows a form. So the answer to the consent form is a page with a link and not a redirect.
+- That browsers accept `Secure` cookies from `http://` on a loopback host. It matters for trying the pages locally only.
 
 **Verified on 2026-12-22** with Keycloak 26.8.2 in dev mode, by `scripts/live-keycloak-exchange-probe.sh`: it accepts Ed25519 and the header `typ` `attenuo-user+jwt`, ignores `sub_id` and `act`, returns no refresh token, and gives each linked user their own token. It answers `invalid_grant` for a used `jti`, a missing `jti`, a user who is not linked or is disabled, another key, a wrong or second `aud`, and an expired assertion.

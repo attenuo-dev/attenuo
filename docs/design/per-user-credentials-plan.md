@@ -22,9 +22,12 @@ New names (config keys, codes, metrics, tables) are proposals until the PR that 
 | Signing | `Issuer` (`crates/attenuo-token/src/issuer.rs`) | one more token form, `attenuo-user+jwt` | 2a |
 | Fetch clients | `crates/attenuo-server/src/idp/jwks.rs`: URL rules, backoff, one fetch at a time | the same URL rules for a token endpoint; its own rules for pauses (ADR section 4) | 2b |
 | Secrets from the config | `crates/attenuo-server/src/upstream_credentials.rs` | the broker's client secret | 2a |
-| Audit member `upstream_credential` | `"bearer"`, `"header"` | also `"user_exchange"`, later `"user_connection"` | 2b, 7 |
+| Audit member `upstream_credential` | `"bearer"`, `"header"` | also `"user_exchange"`, later `"user_connection"` | 2b, 7c |
 | Tenants | tenant files, `tenancy/egress.rs`, `tenancy/proxy.rs` | `[[token_brokers]]` in a tenant's file | 3 |
-| OIDC code flow, cookies, CSRF | `crates/attenuo-server/src/console_oidc/` | shared parts used by the sign-in pages | 6 |
+| OIDC code flow, cookies, CSRF | `crates/attenuo-server/src/console_oidc/` | shared parts used by the sign-in pages | 6a, 6d |
+| MCP sessions | `SessionRegistry` (`crates/attenuo-proxy/src/session.rs`) | one bit more for each binding: the client opens URLs | 7a |
+| Requests to a token endpoint | `crates/attenuo-server/src/user_exchange/broker.rs` | the HTTP parts shared with the client of a tool | 6c |
+| The list of tokens to search for | `crates/attenuo-server/src/user_exchange/memory.rs` | a module that both sources use | 7b |
 | Store | nothing about user tokens | one table, sealed | 5 |
 
 ## 2. Rules for every PR
@@ -56,12 +59,17 @@ PR 0 (try Keycloak) --> PR 2a (config, assertion) --+
 PR 1 (source per request) --------------------------+--> PR 2b (exchange, memory) --+--> PR 3 (tenants)
                                                                                     +--> PR 4 (local Keycloak run)
 Step 2, the user signs in once:
-owner decisions 1 to 3 + encryption at rest usable --> PR 5 (table) --> PR 6 (pages) --> PR 7 (use, refresh) --> PR 8 (operator tools)
+PR 5 (table), PR 6a (shared sign-in code), PR 6b (settings), PR 7a (what the proxy tells the agent): in any order
+PR 6b ------------------> PR 6c (client of a tool)
+PR 5, PR 6a, PR 6b -----> PR 6d (pages, sign-in on them)
+PR 5, PR 6c ------------> PR 7b (use and refresh)
+PR 6c, PR 6d, PR 7b ----> PR 6e (connect, disconnect)
+PR 6e, PR 7a, encryption at rest can be turned on --> PR 7c (turn it on) --> PR 8 (operator tools)
 Later:
 PR 9 (the company's provider as a source): its own decision
 ```
 
-Step 1 waits for nothing but the ADR. It already follows the recommended answer to owner question 2 (no fallback to a shared credential). PR 3 is built when tenants can be turned on. Step 2 waits for the sealed-value step of the [encryption plan](byok-plan.md) (PR 6 there) and for the step that lets an operator turn `[encryption]` on.
+Step 1 waits for nothing but the ADR. It already follows the answer to owner question 2 (no fallback to a shared credential). PR 3 is built when tenants can be turned on. Step 2 needs the sealed-value step of the [encryption plan](byok-plan.md) (PR 6 there). Only its last part, PR 7c, waits for the step that lets an operator turn `[encryption]` on. Owner decisions 1 to 3 are made. The parts follow the recommended answers to 5, 6 and 7, and each of these is one setting or one rule that can still change. PR 6d and PR 7b can be built side by side.
 
 ### PR 0. Two questions to a local Keycloak
 
@@ -609,26 +617,128 @@ Step 1 waits for nothing but the ADR. It already follows the recommended answer 
 - **Mutations.** Leave the row id, or the tenant, out of the sealing context. Replace without the condition. Read without the tenant.
 - **Must not break.** Migration from every earlier schema. Key rotation and the shred of the encryption plan cover the new table.
 
-### PR 6. The sign-in pages. Security-marked.
+### PR 6 and PR 7. The user signs in, and the login is used
 
-- **Scope.** `[connect]` and `[[upstream_providers]]`, refused at start until PR 7. Pages under `/connect` on the main listener: sign in at the company's provider, list, consent, start, callback, disconnect. The shared parts of the console sign-in move to one module. Only these handlers read a cookie. The page shows who is signed in.
-- **Open points, settled in the ADR first.** How a user who came with another user's link is told so, since the MCP specification wants the one who started the request to complete it. What `elicitationId` holds and how long it lives.
-- **Tests.** One negative test each: a callback in another browser, with a used, old or foreign `state`, with another `iss`; a start with no consent or no CSRF token; a redirect address that is not registered; a page in a frame; a link opened by another user connects that user's own account and nobody else's; a cookie on `/mcp`, `/token` and `/admin` has no effect; an attenuo agent token on `/connect` has no effect. No token or code in a URL that attenuo makes, in a page, a log or a record.
-- **Mutations.** Take the user from the link. Set `state` before consent. Allow a second use of `state`. Leave out PKCE. Compare `iss` loosely.
+They are cut into eight parts. The decisions and their reasons are in [ADR-0046 section 8](../decisions/0046-per-user-upstream-credentials.md#8-the-second-step-the-user-signs-in-once). The entries below hold the details of the build. Until PR 7c every setting of the second step is refused at start, and the pages are mounted by tests only.
+
+### PR 6a. The shared sign-in code. Security-marked.
+
+- **Scope.** A move with no new behaviour, from `console_oidc/mod.rs` to `crates/attenuo-server/src/oidc_client/`: random values, reading and building a cookie, the values derived from the login secret (the caller gives the labels), discovery with its checks, the authorization URL, redeeming a code, and the bounded log lines. The refusals and their codes stay with the console.
+- **Tests.** The console sign-in suite. A fixed input and output for the values that the console derives, so that a sign-in under way survives an update of the server. A cookie that is there twice is refused.
+- **Mutations.** Another label. A cookie that is there twice is accepted. A discovery document of another issuer is accepted.
 - **Must not break.** The console sign-in suite, with no edits.
+- **After.** Nothing.
 
-### PR 7. Use and refresh. Security-marked.
+### PR 6b. The settings. Security-marked.
 
-- **Scope.** `kind = "user_connection"`; both sections accepted, as experimental, and only with `[encryption]`. Lazy refresh, one at a time per connection, on the leader. The `-32042` answer with its `elicitationId`, and the plain one. New state per session: whether the client said it can open URLs. Records for connect and disconnect, and `upstream_credential: "user_connection"`.
-- **Tests.** Two calls at the moment of expiry make one refresh. A crash, by a hook, after the provider answered and before the store wrote: the user is asked to sign in again, and no wrong token is used. A takeover during a refresh. `invalid_grant` marks the connection as ended; a `5xx` does not. A client that did not say it can open URLs never gets `-32042`. A disconnect during a call: the next call is refused. A start without `[encryption]` is refused.
-- **Mutations.** Standard 1 to 9. Use the new access token before the refresh token is stored. Refresh on a standby. Mark a connection as ended on a `5xx`.
-- **Must not break.** Step 1.
+- **Scope.** `config/connect.rs` (`[connect]`, `[[connect.sign_in]]`), `config/upstream_providers.rs` (`[[upstream_providers]]`), and `kind = "user_connection"` with `provider`, for the server's own file and a tenant's. All start checks, the digests that nodes compare, and the configuration reference. Still refused at start. The checks:
+  - Names follow the rule of the brokers, and no two are alike. At most 32 providers.
+  - Every URL is `https://` or on loopback, with no user information and no fragment. `public_url` is set.
+  - Secret files follow the rules of ADR-0030, and a tenant's come from its own directory.
+  - `extra_authorize_params` sets none of `client_id`, `redirect_uri`, `response_type`, `response_mode`, `scope`, `state`, `nonce`, `code_challenge`, `code_challenge_method`, `resource`, `iss`, `request`, `request_uri` and `login_hint`.
+  - No `client_id` is the `[issuer] audience`.
+  - Each `idp` is the issuer of an `[[idps]]` entry and of no `[[wag_issuers]]` entry. With `[dev] allow_root_mint = true` the kind is refused.
+  - The scopes of a sign-in hold `openid`, and `profile` when that provider's `user_key_claim` is `oid`.
+  - `[encryption]` is on, and for a tenant its own keys.
+  - An upstream with this kind needs `[connect]`. Upstreams that share a provider have URLs of one origin. A provider that no upstream uses is a warning.
+  - `max_connection_days` is 1 to 3650, 180 by default.
+- **Tests.** Each rule refused alone, in both kinds of file, with a message that names the key and never a secret. A file without the new sections gives the same digests as before.
+- **Mutations.** `extra_authorize_params` may set `redirect_uri`. No `[encryption]` is accepted. The issuer of a workload is accepted. Two hosts for one provider are accepted. `oid` without `profile` is accepted.
+- **Must not break.** `[[token_brokers]]` and its checks. The digests of a cluster that has none of the new sections.
+- **After.** Nothing.
+
+### PR 6c. The client of a tool. Security-marked.
+
+- **Scope.** `upstream_provider/{mod,oauth,github,slack}.rs`: the authorization URL, redeeming a code, refresh and revoke, and reading each answer and error. The first commit moves the HTTP parts that the brokers need too out of `user_exchange/broker.rs` into `token_endpoint.rs`. The fetch rules are those of the brokers: no redirects, bounded answers, the tenant's egress rule before each connection, 10 seconds for a request.
+  - `github` always asks for `offline_access`, reads `bad_refresh_token` as a refused login, and ends one token with GitHub's own call and not with RFC 7009. It ends that token and not the user's whole grant, because another tenant may use the same App.
+  - `slack` sends `user_scope`, reads the user's token inside `authed_user` at the sign-in and at the top at a refresh, and refuses a token that is not of type `user`.
+  - An answer to a refresh with no new refresh token keeps the old one (RFC 6749 section 6).
+- **Before it is built,** someone reads the published pages that could not be opened for the ADR: Atlassian's and Slack's on refresh, GitHub's REST page on ending a token, Google's for web servers, and OpenID Connect Discovery for `subject_types_supported`.
+- **Tests.** A fake tool of each kind. Answers that are too large, redirects, a `200` with an error in it, no refresh token, a token that never ends with and without `allow_non_expiring`, another token type. The secret and the tokens searched for in the log.
+- **Mutations.** Follow a redirect. Read `5xx` as a refused login. Read Slack's token from the wrong level. Keep the old refresh token when a new one came. Put the client secret in a log line. Skip the egress rule.
+- **Must not break.** The brokers' suite, message for message.
+- **After.** PR 6b, for the types.
+
+### PR 6d. The pages and the sign-in on them. Security-marked.
+
+- **Scope.** `connect/{mod,pages,sessions,signed_in}.rs`: `GET /connect` (the tools and their state, or the choice of a sign-in), `GET /connect/sign-in`, `GET /connect/signed-in` (the callback), `POST /connect/sign-out`, and the style sheet. Page sessions and unfinished sign-ins in memory. The user from the ID token, by the same function that the proxy uses for a run. The routes go on the list of leader-only routes.
+  - **Headers of every answer:** `Content-Security-Policy: default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `Cross-Origin-Opener-Policy: same-origin`, `Cache-Control: no-store`.
+  - **Every `POST`:** the CSRF token of the session, compared in constant time; `Origin` is that of `public_url`; `Sec-Fetch-Site`, when sent, is `same-origin`; the content type of a form; at most 4 KiB.
+  - **ID token:** its `aud` is the `client_id` of the `[[connect.sign_in]]` entry. The keys and algorithms are those of the `[[idps]]` entry. `iss` in the answer is required when the provider's metadata says that it sends it.
+  - **Limits:**
+
+    | What | Limit | When it is reached |
+    |---|---|---|
+    | unfinished sign-ins | 10,000 in all, 2,000 for a tenant | the oldest of the address with the most goes, as in the console |
+    | page sessions | 10,000 in all, 2,000 for a tenant, 4 for a user | the user's least used one goes; at the total, `503` |
+    | life of a page session | 15 minutes without use, 1 hour in all | sign in again |
+    | query of a callback | 8 KiB, and 4 KiB for the `code` | `400` |
+
+  - Who opens thousands of sign-ins within ten minutes can make others start theirs again. Nobody who is signed in is affected.
+- **Tests.** A cookie of another tenant. A cookie on `/mcp`, `/token` and `/admin`, and a bearer token on `/connect`, have no effect. Two providers with the same `sub`. A provider with pairwise subjects only. The end of a session by time without use and in all. Each limit with one entry too many. Every header on every answer, errors included. A name full of HTML. A standby.
+- **Mutations.** Leave the tenant out of the lookup of a session. Leave the issuer out of the user. Do not check `Origin`. Do not check the CSRF token. Take the user key from `sub` always. Leave one header off the error pages.
+- **Must not break.** The main listener's other routes. The console, also on the same host.
+- **After.** PR 6a, PR 6b, and the method of PR 5 that lists one user's connections without a credential.
+
+### PR 6e. Connect and disconnect. Security-marked.
+
+- **Scope.** `connect/{link,flow}.rs`: `GET /connect/to/{provider}` (the link and the consent page), `POST` to the same path (makes `state`, sets the flow's cookie, answers a page that goes on to the tool), `GET /connect/callback/{provider}`, `POST /connect/disconnect/{provider}`, and the four `connect.*` records.
+  - **`elicitationId`** is the base64url of a format byte, 16 random bytes, the end time in 8 bytes, the user tag and the outer tag: 76 characters. Both tags are HMAC-SHA-256, cut to 16 bytes, over canonical JSON. The user tag is over tenant, provider, issuer, user key, random bytes and end time. The outer tag is over tenant, provider and all bytes before it. The key is 32 random bytes of the process. Tags are compared in constant time. The `POST` needs no `e`: its CSRF token belongs to the page session that was shown the consent page. When the user has to sign in first, the server keeps the provider and the note with the unfinished sign-in, and checks it once the user is known.
+  - **The verifier** is derived from the 32-byte secret in the flow's cookie, under a label of its own. The server keeps SHA-256 values only. A flow lives 10 minutes, a user has at most 4 at once, and at most 16 codes are redeemed at once at one tool.
+  - **The callback's order:** take `state` (once, whatever comes after); compare the provider, the cookie and the page session; compare `iss`; ask the store whether it is ready to store; redeem; look at the page session once more, holding the place of the connection; store; write the record; answer with a redirect to `/connect`, so that the code leaves the address bar.
+  - **Disconnect:** close the connection in memory; wait up to 12 seconds for a refresh that runs; read the credential; delete the row; write the record; answer; ask the tool to revoke, once, for at most 10 seconds. A credential that does not open does not stop the delete. When the row cannot be deleted, the page says that it is still there.
+  - **The place of a connection** and the closing in memory are those of PR 7b.
+- **Tests.** One negative test each: a callback in another browser; with a used, old or foreign `state`; with another `iss`, and with one that no `issuer` is set for; at another provider's address; after a restart; a start with no consent or no CSRF token. Each row of the ADR's table of links, and a changed byte in each part of `e`. A link opened by another user connects nothing. A link without `e` connects that user's own account and nobody else's. The keys go before the code is redeemed: the tool is not asked. A record that cannot be written leaves no row. A user who is removed while the callback runs gets no row. No token, code, `state` or `e` in a page, a log or a record, and none but the link itself in a URL that attenuo makes, apart from what the flow sends to the tool.
+- **Mutations.** Take the user from the link. Leave each part out of each tag. Go on when the link does not fit. Make `state` before the consent. Allow a second use of `state`. Leave out PKCE. Compare `iss` without its last slash. Do not compare the page session with the one that began. Write the record before the row.
+- **Must not break.** PR 6d. The table's rules of PR 5.
+- **After.** PR 6c, PR 6d and PR 7b.
+
+### PR 7a. What the proxy tells the agent. Security-marked.
+
+- **Scope.** One more error of a credential source, which carries the page's address, the `elicitationId` and the text. The three answers of the ADR's table. Reading `elicitation.url` from a single `initialize` before the member is removed, and one bit in `SessionRegistry` with the binding. Files: `user_credential.rs`, `session.rs`, `proxy.rs`, `proxy/upstream.rs` of `attenuo-proxy`. The code in `ERROR_CODES` and the docs table. The only source with this error is one for tests. `UserCredentialError` can no longer be `Copy`: a change of the Rust API.
+  - A request with a session id that the proxy does not know gets `404` before all this, as today. An upstream without session ids gets the plain error for every request but `initialize`.
+  - In a batch, the answers the proxy already has are kept, and each request that was to be sent gets this error with its own id.
+- **Tests.** `initialize` with `elicitation.url`, with `{}` and with none. The same user later in that session. No session ids. A batch with an allowed call, a denied one and a notification. `GET` and `DELETE`. An upstream with and without `allow_elicitation`. The ids can be used again after the error. The decision ids are in the header.
+- **Mutations.** `-32042` for `{}`. Read the member after it was removed. Keep the bit after the session ended. Answer `502` and not `200`. Answer with the id of another request. Leave out the denied call's answer.
+- **Must not break.** The answers of step 1, message for message. An upstream's own `-32042` is still judged by `allow_elicitation`.
+- **After.** Nothing.
+
+### PR 7b. Connections and refresh. Security-marked.
+
+- **Scope.** `user_connection/{mod,memory,refresh,source}.rs`. The first commit moves the list of tokens to search for out of `user_exchange/memory.rs` into a module that both sources use. The memory has one entry for each provider, issuer and user key of a tenant, with one place that refresh, disconnect, delete and a new sign-in take in turn. A refresh is a task of its own that goes on when its caller goes away.
+  - **Order:** take the place; read the row and its age; compare the digest of the settings; ask the store whether it is ready to store; look whether this node leads, right before the connection is begun; ask the tool; store by id and version; keep the access token and give it out.
+  - **What the store says:** *done*, go on. *Changed*, read again: with the token that was used still there, store with the new version; with the new token there, an earlier try had worked; else drop the new token and begin again, once. *Gone*, drop it, ask the tool to revoke it, and answer that a sign-in is needed. *Fault*, try again for up to 60 seconds, with `503` for the calls and an error in the log when it is lost. A fault that came with the answer to a commit does not say that nothing was written, so the row is read before the next try. The step of the encryption plan that seals rows again raises the version, and is the reason for the first case.
+  - **What the tool says:**
+
+    | Answer to a refresh | The row | The agent gets |
+    |---|---|---|
+    | `invalid_grant`, `interaction_required`, `login_required`, `consent_required`, GitHub's `bad_refresh_token`, Slack's codes for a refused token | read again, and marked by id and version when it is unchanged | that a sign-in is needed |
+    | `invalid_client`, `unauthorized_client`, `invalid_scope`, `unsupported_grant_type`, a redirect, an answer that cannot be read, another `4xx` | stays; an error log, once a minute for each provider | `502 upstream_credential_unavailable` |
+    | `5xx`, `429` | stays, and rests as in step 1 | `503` |
+    | no connection | stays, and the provider is paused for 5 seconds | `503` |
+    | no answer in time, or closed without one | stays; one more try after 2 seconds, which is inside a grace period, then the usual rest | `503` |
+
+  - **Waits:** 64 requests at once at one provider, up to 5 seconds for one of them, then up to 10 for the tool. An access token with no `expires_in` but with a refresh token is used for one hour. After a `401` there is at most one refresh in 10 seconds.
+  - **What is kept beside the token, sealed:** its kind, the digest of the settings, the scopes, and when the refresh token ends. Nothing secret goes there.
+- **Tests.** Fifty calls of five agents at the end of a token make one refresh. Two users, two tenants, two providers: no token crosses. Hooks for a stop after the tool's answer, a store that fails, keys that go at each step, a row that is sealed again, a disconnect at each step, and a takeover on Postgres. Each row of the table above. A provider that now has another `token_url` gets no stored token. A connection past its age is not used. A token that never ends: a stream ends after an hour, and a second `401` marks the row.
+- **Mutations.** Standard 1 to 9, with the provider in place of the upstream and no agents in the key. Use the access token before the store. Leave out the question to the store. Refresh on a node that does not lead. Put the agents in the key. Mark on a `5xx`. Mark without the version. Drop the new token when only the version changed. Leave out the digest. Do not feed the list to search for.
+- **Must not break.** The suites of `user_exchange`, with no edits but the moved paths.
+- **After.** PR 5 and PR 6c. It uses three methods that the pages do not need alone: read one by id, ready to store, and marking that tells *changed* and *gone* apart.
+
+### PR 7c. Turn it on. Security-marked.
+
+- **Scope.** The settings are accepted, as experimental and only with `[encryption]`. The source, the pages and the proxy are put together, for the server's own file and for tenants, with the reload rules of ADR sections 4 and 8. The daily look for connections that are too old: the leader lists the rows and ends those past `max_connection_days`. `upstream_credential: "user_connection"`. Metrics: the outcome `sign_in_needed` in `upstream_user_tokens_total`; `connect_flows_total`, `connect_refreshes_total` and `connect_revocations_total` by provider and outcome; gauges for page sessions and unfinished flows. None is by user. A guide with the setup of each tool, the redirect addresses to register, offboarding, what a takeover can cost, and what it means when every link is "made for someone else" (the claim is wrong).
+- **Tests.** 5,000 mixed calls of two users, two tenants and two providers at once, with a reload in the middle: each call carries its own user's token. All logs, records, metrics and pages of that run searched for every token, code, `state` and `e`. A start without `[encryption]` is refused. A connection of 181 days is ended although nobody uses it. The pages by hand in two real browsers, and with one MCP client that opens URLs, also for the refused `initialize`.
+- **Mutations.** Standard 1 for the tenant. Accept the settings without `[encryption]`. A reload keeps the access tokens of a provider that changed. The daily look runs on a standby, or goes by the last change and not by the sign-in.
+- **Must not break.** Step 1. A server without the new settings: the same routes, metrics and records.
+- **After.** PR 6e, PR 7a, and the step of the encryption plan that lets an operator turn `[encryption]` on.
 
 ### PR 8. Operator tools
 
-- **Scope.** Admin routes, `attenuo` commands and a console view to list connections (user, tool, state, times) and to delete those of one user or one tool. Never a value. The offboarding guide gets a line. The docs of both steps are finished, and the ADR can be accepted when the owner agrees.
-- **Tests.** Each role of the admin API against each route. A list never holds a token, its length or its hash.
+- **Scope.** Admin routes, `attenuo` commands and a console view to list connections (user, tool, state, times) and to delete those of one user or one tool. Never a value. Deleting all of a user's connections also ends the user's page sessions and unfinished flows, under the same places as PR 7b, so that nothing is stored after it. A delete writes `admin.connections.delete`. Deleting by id or by tool needs no sealing key, so this step decides how such a delete is recorded while the keys are out: only a denial and a revocation of leases have a record with a header alone. It also decides whether one call may revoke a user's runs and delete the connections when asked to. The offboarding guide gets a line. The docs of both steps are finished, and the ADR can be accepted when the owner agrees.
+- **Tests.** Each role of the admin API against each route. A list never holds a token, its length or its hash. A callback that is under way while the user is deleted stores nothing.
 - **Must not break.** The admin API's existing routes.
+- **After.** PR 7c for the whole. The store's part and the routes can be built once PR 6e is there.
 
 ### PR 9. Later: the company's provider as a source
 
@@ -641,5 +751,7 @@ Entra's on-behalf-of flow and Okta's ID-JAG both start from a token the user's o
 | One user's token is used for another | One place builds the memory key. The concurrency test runs in CI on each PR. Standard mutation 1. |
 | A broker accepts an agent's own attenuo token as the statement of a user | Different `aud` and `typ`, client authentication, and the guide's list of checks. |
 | Keycloak refuses what attenuo signs | PR 0 asks before the assertion is built. |
+| A tool answers in another way than its documents say | PR 6c is built against fakes, after the pages it depends on were read. Owner question 4 asks for test accounts. Until then the guide says what was tried. |
+| MCP clients do not act on `-32042` in the answer to `initialize` | The plain error names the address too, and the user can open `/connect` without a link. PR 7c tries one client. |
 | Step 2 is held up by encryption at rest | Step 1 is useful alone for companies with Keycloak, Auth0 or their own broker. |
-| The step is built and nobody uses it | Step 2 is the part most tools need. Ask at least one outside team before PR 6. |
+| The step is built and nobody uses it | Step 2 is the part most tools need. Ask at least one outside team before PR 6d. |
