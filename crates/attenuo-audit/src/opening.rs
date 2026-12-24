@@ -792,7 +792,19 @@ pub(crate) mod tests {
             }
             assert_eq!(sealed_by_head(&mut held), own_key, "denials only");
             held.entries.remove(&9);
-            assert!(sealed_by_head(&mut held), "one gone");
+            // The sealed rows of the source tell it, and so do the records of its keys.
+            let mut sealed = held.clone();
+            sealed.entries.retain(|seq, _| *seq > 2);
+            assert!(sealed_by_head(&mut sealed), "no record of a key");
+            let import = held.entries[&(SOURCE + 1)].0.record.clone();
+            replaced(&mut held, SOURCE, denial(Uuid::new_v4()));
+            replaced(&mut held, SOURCE + 1, import);
+            held.entries.retain(|seq, _| !(3..SOURCE).contains(seq));
+            assert!(held
+                .entries
+                .range(..=SOURCE)
+                .all(|(_, (e, _))| !e.is_sealed()));
+            assert!(sealed_by_head(&mut held), "no sealed row");
         }
     }
 
