@@ -124,9 +124,12 @@ impl Bed {
     }
 
     async fn start(&self) -> Server {
-        let config = self.config("", "");
-        let state = Arc::new(self.state(&config).unwrap());
-        let router = attenuo_server::router(state.clone(), Vec::new(), &config);
+        self.start_with(&self.config("", "")).await
+    }
+
+    async fn start_with(&self, config: &Config) -> Server {
+        let state = Arc::new(self.state(config).unwrap());
+        let router = attenuo_server::router(state.clone(), Vec::new(), config);
         let http = spawn_router(router).await.unwrap();
         Server { http, state }
     }
@@ -609,6 +612,33 @@ async fn a_withdrawal_stands_while_the_audit_log_fails() {
     bed.sql("DROP TRIGGER broken;");
     bed.listed(&server, 1).await;
     bed.token(&server).await;
+}
+
+/// The key service is away for so long that the audit log takes no ordinary record without a
+/// checkpoint any more. The withdrawal is recorded all the same, in the checkpoint slack.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_withdrawal_is_recorded_past_the_bound_of_unsigned_records() {
+    let bed = Bed::new();
+    bed.config("", "");
+    let file = bed.dir.path().join("attenuo.toml");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let text = text.replace("checkpoint_every = 1000", "checkpoint_every = 2");
+    std::fs::write(&file, text).unwrap();
+    let server = bed.start_with(&Config::load(&file).unwrap()).await;
+    bed.vault.set_mode(Mode::Down);
+    let mut minted = 0;
+    while bed.mint(&server).await.0 == StatusCode::OK {
+        minted += 1;
+        assert!(minted < 20, "the log has a bound");
+    }
+    let (status, body) = bed.reload(&server, &withdraw()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["withdrawal"]["audit_id"].is_string(), "{body}");
+    assert_eq!(
+        body["withdrawal"]["withdrawn"].as_array().unwrap().len(),
+        1,
+        "{body}"
+    );
 }
 
 /// The store does not take the withdrawal: `503`, no key is trusted on this server from then

@@ -8068,3 +8068,44 @@ async fn a_key_service_that_certifies_nothing_fails_no_takeover() {
     assert_ne!(signed_with(&new), signed_with(&old));
     assert_eq!(b.listed().await.len(), 2);
 }
+
+/// The rows of the keys cannot be read for longer than a takeover waits for them. The node serves
+/// after 10 s without them, and goes on reading: then it takes the tokens of the old leader and
+/// signs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_waits_for_the_token_keys_for_a_short_time_only() {
+    let name = "a_takeover_waits_for_the_token_keys_for_a_short_time_only";
+    let Some(mut db) = Db::new(name).await else {
+        return;
+    };
+    let held = Duration::from_secs(20);
+    for timeout in [
+        &mut db.config.lock_timeout,
+        &mut db.config.statement_timeout,
+        &mut db.config.transaction_timeout,
+        &mut db.config.io_timeout,
+    ] {
+        *timeout = 2 * held;
+    }
+    let clock = MovedClock::by(0);
+    let (a, b) = db.delegating_pair(&clock, &clock).await;
+    let old = a.mint_root().await;
+    db.admin
+        .execute_batch("BEGIN; LOCK TABLE delegated_keys IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    let start = Instant::now();
+    fail_over(&a, &b, 2).await;
+    assert!(start.elapsed() < held, "{:?}", start.elapsed());
+    assert!(b.listed().await.is_empty());
+    let (status, v) = b.mint().await;
+    assert_eq!(
+        (status, code_of(&v)),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("signer_unavailable")),
+        "{v}"
+    );
+    db.admin.execute_batch("COMMIT").unwrap();
+    let new = b.signs().await;
+    assert_ne!(signed_with(&new), signed_with(&old));
+    assert!(b.takes(&old).await);
+    assert_eq!(b.listed().await.len(), 2);
+}

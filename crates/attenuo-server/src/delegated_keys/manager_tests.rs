@@ -1363,6 +1363,24 @@ fn a_reload_without_the_rows_keeps_the_keys_it_knows() {
     assert!(node.listed().is_empty());
 }
 
+/// A server that could not read the rows at its start does not know the keys in force. A reload
+/// that cannot read them either does not make it forget that: it makes no key until it could.
+#[test]
+fn a_reload_does_not_count_rows_that_were_never_read_as_read() {
+    let bed = Bed::new();
+    let one = bed.start().signer().unwrap();
+    bed.damaged_row(T + 60);
+    let node = bed.start();
+    assert_eq!(node.signer(), None);
+    assert!(node.reload(&bed.authority, &[]).unwrap());
+    node.step(T + 30);
+    assert_eq!((node.signer(), bed.records().len()), (None, 1));
+    // The damaged row is past its time.
+    node.step(T + 120);
+    assert!(node.signer().is_some());
+    assert!(node.listed().contains(&one));
+}
+
 /// A key that is certified while a reload or a withdrawal goes in force is thrown away, also
 /// when the issuer key is the same, and the next step makes one. It is no failure.
 #[test]
@@ -1747,10 +1765,12 @@ fn the_next_key_in_turn_never_waits_for_room() {
     let bed = Bed::new();
     let node = bed.start();
     let one = node.signer().unwrap();
+    // Made as by starts over and over, the last of them a moment ago.
     for i in 0..200 {
-        let (_, c) = certified(&bed.authority.issuer(), T, T + LIFETIME + i);
+        let (_, c) = certified(&bed.authority.issuer(), ASK - 230 + i, T + 2 * LIFETIME);
         bed.insert(&c);
     }
+    bed.set(ASK);
     node.reload(&bed.authority, &[]).unwrap();
     assert_eq!(node.listed().len(), 201);
     node.step(ASK);
@@ -1783,16 +1803,22 @@ fn kid_signed(message: &[u8]) -> String {
 }
 
 /// The store has a row of the new key's `kid` when it is asked to write one. With the very
-/// certificate it is the row that was to be written, as after an answer that got lost, and the
-/// key is used. With another one the key is refused, and the refusal is recorded.
+/// certificate it is the row that was to be written, as after an answer that got lost or a commit
+/// that ended in an error, and the key is used. With another certificate, or once the row is
+/// withdrawn, the key is refused, and the refusal is recorded.
 #[test]
 fn a_row_that_is_there_already_is_read_back_and_compared() {
-    for same in [true, false] {
+    for (case, used) in [
+        ("it was there", true),
+        ("an error", true),
+        ("another", false),
+        ("withdrawn", false),
+    ] {
         let bed = Bed::new();
         let node = bed.start();
         let one = node.signer().unwrap();
         // The next insert is made twice: the store writes the row and then answers that it was
-        // there; or another certificate comes first.
+        // there, or with an error; or another certificate comes first.
         let other = certified(&bed.authority.issuer(), T, T + 60).1;
         let (leases, clock) = (bed.leases.clone(), bed.clock.clone());
         let authority = bed.authority.clone();
@@ -1811,16 +1837,27 @@ fn a_row_that_is_there_already_is_read_back_and_compared() {
                 .into();
             members["certified_by"] = authority.issuer().key_id().into();
             let mut c: KeyCertificate = serde_json::from_value(members).unwrap();
-            if !same {
+            if case == "another" {
                 c.x.clone_from(&other.x);
             }
             let default = TenantId::default_tenant();
             let row = DelegatedKeyRow::new(&default, &c, None, clock.now_utc()).unwrap();
             assert!(leases.insert_delegated_key(&default, &row).unwrap());
+            match case {
+                "an error" => leases
+                    .with_connection(|c| Ok(c.execute_batch("PRAGMA query_only = ON")?))
+                    .unwrap(),
+                "withdrawn" => {
+                    let kids = leases.withdraw_delegated_keys(&default, clock.now_utc());
+                    assert_eq!(kids.unwrap().len(), 2);
+                }
+                _ => {}
+            }
         });
         let ((), log) = logged(|| node.step(ASK));
+        bed.sql(Table::Rows, "PRAGMA query_only = OFF");
         let kid = made.lock().unwrap().clone();
-        assert_eq!(node.listed().contains(&kid), same, "{log}");
+        assert_eq!(node.listed().contains(&kid), used, "{case}: {log}");
         assert_eq!(node.signer().unwrap(), one);
         let denied: Vec<_> = bed
             .all_records()
@@ -1828,7 +1865,7 @@ fn a_row_that_is_there_already_is_read_back_and_compared() {
             .filter(|r| r.decision == Decision::Deny)
             .map(|r| (r.tool, r.reason, r.originating_subject))
             .collect();
-        if same {
+        if used {
             assert!(denied.is_empty());
             assert!(log.contains("there already"), "{log}");
             node.step(CHANGE);
@@ -1929,6 +1966,22 @@ fn a_new_leader_lists_the_old_keys_and_the_old_leader_signs_nothing_more() {
         "its old private half is gone"
     );
     assert_eq!(a.node.listed(), sorted(vec![one, two, three]));
+}
+
+/// A node loses the lead and has it back before its thread looks: the key of the ended term is
+/// forgotten all the same, and one that names the new epoch signs.
+#[test]
+fn a_node_that_leads_again_at_once_begins_anew() {
+    let bed = Bed::new();
+    let a = Leader::new(&bed);
+    a.lead(1);
+    let one = a.node.signer().unwrap();
+    a.leads.set_serving(None);
+    a.lead(2);
+    let two = a.node.signer().unwrap();
+    assert_ne!(two, one);
+    assert_eq!(a.node.certificate(&two).node, "leader-2");
+    assert_eq!(a.node.listed(), sorted(vec![one, two]));
 }
 
 /// The clock of the new leader is behind: the keys of the old one, whose first use is still ahead
