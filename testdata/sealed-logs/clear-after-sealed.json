@@ -2061,7 +2061,7 @@
       "seq": 2
     },
     {
-      "entry_hash": "8687e2143cd6213b25408dbb225783e9ca1f337a0ed64890b565a05cdedc642e",
+      "entry_hash": "aee862294d551ca321ed083ca3670dd26e08a9cc2976edfebf2ecff90a9dce21",
       "prev_hash": "bf9eb5e51fb9fc47b2946e2a3150976e38db9dc1eb01eabe57cd48cc7fdbda7a",
       "record": {
         "agents": [
@@ -2070,10 +2070,10 @@
         ],
         "at": "2026-12-10T09:00:03Z",
         "chain_id": "l1",
-        "ct": "3I6jWGERfZuBtaceST1j3iCoqn9JxfpXq2og4YYCvwOFmMIJKKh5OY2NXuOBV3BZaqBJva22EJQjzimwvzGo2kbTzOZ-xaEl7rhp39z4d-YAkHvEAR5R1JHQD9HIqSN6JZx0dXj_hiSfZNOOfp5EuQPWPG8vea1Jc8HkU54aoiaXXyJ8uzRzOrF28CczT_nknySU2s952gxcmamzpzuHZMirmZ_1pomIB_5qvsV1e73xbSrL_yALpJWEqUfKXsrkdEFI1V4UZfkLu_8ftYZKveLvujFVb3h93oVz9giy9VvYZDPFHpjt0NFPULggx5ELh8ll3U5VvlWWQemJ4bueXq5mH-5ftzRd5MEAz6RchdeSplMWbFgj4eyZOuHXu_RANHQSJkdl2nJfKxMtXWLonXlLBH9v2VozQqhkfDnFuMLebcKDBor79D7NzUkT7OV0_Go7lFYGKUE74wwd2NTrejK246fWevdWdvGoDK_s4U23fa3iVK6IqqmzyecAseJtP2HZpKLvrctKzd24q8s1mNCTdeoLfRrJ1idmiElca5ZCaXGFZGSHEzbk-dpgFggz4YleLxDQ3DZpgEwF08YNTw1PfxJhDT_-LP-hkm9zlCVsmwhUHZQTM2ZrPc_QmnqqHDigEDzLo01EAhSUFbTOOhYmQzXYE9sF_NQN4Nre-dT4kFajGDjbfpobbFq_u5BMZjCRWHM",
+        "ct": "3I6jWGERfZuBtaceST1j3iCoqn9JxfpXq2og4YYCvwOFmMIJKKh5OY2NXuOBV3BZaqBJva22EJQjzimwvzGo2kbTzOZ-xaEl7rhp39z4d-YAkHvEAR5R1JHQD9HIqSN6JZx0dXj_hiSfZNOOfp5EuQPWPG8vea1Jc8HkU54aoiaXXyJ8uzRzOrF28CczT_nknySU2s952gxcmamzpzuHZMirmZ_1pomIB_5qvsV1e73xbSrL_yALpJWEqUfKXsrkdEFI1V4UZfkLu_8ftYZKveLvujFVb3h93oVz9giy9VvYZDPFHpjt0NFPULggx5ELh8ll3U5VvlWWQemJ4bueXq5mH-5ftzRd5MEAz6RchdeSplMWbFgj4eyZOuHXu_RANHQSJkdl2nJfKxMtXWLonXlLBH9v2VozQqhkfDnFuMLebcKDBor79DjJzUkT7OV0_Go7lFYGKUE74wwd2NTrejK246fWevdWdvGoDK_s4U23fa3iVK6IqqmzyecAseJtP2HZpKLvrctKzd24q8s1mNCTdeoLfRrJ1idmiElca5ZCaXGFZGSHEzbk-dpgFggz4YleLxDQ3DZpgEwF08YNTw1PfxJhDT_-LP-hkm9zlCVsmwhUHZQTM2ZrPc_QmnqqHDigEDzLo01EAhSUFbTOOhYmQzXYE9sF_NQN4Nre-dT4kFajGJSZtuk3DgUcpi7icCTRMM8",
         "decision": "deny",
         "dek": "default-d1",
-        "id": "00000000-0000-4000-8000-000000000003",
+        "id": "00000000-0000-4000-8000-000000000067",
         "ix": "default-i1",
         "kind": "decision",
         "leases": [

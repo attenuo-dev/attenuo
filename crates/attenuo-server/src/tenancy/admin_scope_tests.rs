@@ -3557,6 +3557,101 @@ async fn a_tenants_export_names_its_chain_and_the_defaults_does_not() {
     assert!(!first_line.contains("\"chain\""), "{first_line}");
 }
 
+/// The export of a chain is in format v4 when its range holds an entry stored sealed: the
+/// default tenant's with no `chain` member still, another tenant's with it. The range decides,
+/// not the filter, and a range with none stays as it was.
+#[tokio::test]
+async fn an_exports_format_says_whether_its_range_is_sealed() {
+    use attenuo_audit::record_seal::testing::TestRecordSealing;
+    use attenuo_audit::{EXPORT_FORMAT, EXPORT_FORMAT_V3, EXPORT_FORMAT_V4};
+
+    let f = Fixture::new();
+    let (app, state) = enabled_server(&f, &f.config, None);
+    tenant(&state, "alpha").await;
+    let alpha = attenuo_core::TenantId::parse("alpha").unwrap();
+    let default = attenuo_core::TenantId::default_tenant();
+    let log = state.unscoped_audit();
+    let append = |alphas: bool| {
+        let mut r = attenuo_audit::sealed_log::header_only_denial(
+            attenuo_core::RecordKind::Decision,
+            None,
+            Vec::new(),
+            uuid::Uuid::new_v4(),
+            time::OffsetDateTime::now_utc(),
+        );
+        r.tool = "send".into();
+        let options = attenuo_audit::ChainOptions {
+            synced: false,
+            slack: false,
+        };
+        match alphas {
+            true => log.chain_append(&alpha, r, options),
+            false => log.append(r),
+        }
+        .unwrap()
+    };
+    let heads = [false, true].map(|alphas| append(alphas).seq);
+
+    // From here on the records of both are sealed.
+    let db = std::fs::canonicalize(f._tmp.path().join("store/audit.db")).unwrap();
+    attenuo_audit::read_as_sealed_build_for_tests(&db.to_string_lossy());
+    let own: &attenuo_audit::SqliteAudit = (**log).as_any().downcast_ref().unwrap();
+    let gate = "UPDATE audit_meta SET value = '3' WHERE key = 'min_reader_version'";
+    own.with_connection(|c| Ok(c.execute_batch(gate)?)).unwrap();
+    let rows = (**state.unscoped_leases()).as_any();
+    let rows: &attenuo_audit::SqliteLeaseStore = rows.downcast_ref().unwrap();
+    let tenants = [default, alpha.clone()];
+    let none = std::sync::Weak::<attenuo_audit::SqliteAudit>::new();
+    let sealing = TestRecordSealing::new(&tenants, rows, none);
+    for t in &tenants {
+        let skip = &sealing.sealer(t).skip_records;
+        skip.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    own.set_record_sealing(sealing).unwrap();
+    for (alphas, head) in [false, true].into_iter().zip(heads) {
+        let e = append(alphas);
+        assert!(e.is_sealed() && e.seq == head + 1);
+    }
+
+    let chains = [
+        ("/admin/audit/export", legacy(), EXPORT_FORMAT),
+        (
+            "/t/alpha/admin/audit/export",
+            tenant_op("alpha", "viewer"),
+            EXPORT_FORMAT_V3,
+        ),
+    ];
+    for ((path, token, clear), head) in chains.into_iter().zip(heads) {
+        for (query, format, lines) in [
+            (String::new(), EXPORT_FORMAT_V4, None),
+            (format!("?to={head}"), clear, None),
+            (format!("?from={}", head + 1), EXPORT_FORMAT_V4, None),
+            // Nothing matches; the range holds a sealed entry all the same.
+            ("?chain_id=nobody".to_owned(), EXPORT_FORMAT_V4, Some(0)),
+            (format!("?chain_id=nobody&to={head}"), clear, Some(0)),
+        ] {
+            let (status, text) = get_text(&app, &format!("{path}{query}"), &token).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            let export = attenuo_audit::parse_export(&text).unwrap();
+            let header = export.header.as_ref().unwrap();
+            assert_eq!(header.format, format, "{path}{query}");
+            assert_eq!(
+                header.chain.is_some(),
+                path.starts_with("/t/"),
+                "{path}{query}"
+            );
+            assert_eq!(
+                export.entries.iter().any(|e| e.is_sealed()),
+                format == EXPORT_FORMAT_V4 && lines.is_none(),
+                "{path}{query}"
+            );
+            if let Some(n) = lines {
+                assert_eq!(export.entries.len(), n, "{path}{query}");
+            }
+        }
+    }
+}
+
 /// A platform key rotation that passed its checks is applied even when its record cannot be
 /// written, as every keys reload is (a failing signer is put right this way): the answer
 /// carries no `audit_id`.

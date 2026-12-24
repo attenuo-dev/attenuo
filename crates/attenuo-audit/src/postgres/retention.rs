@@ -413,8 +413,10 @@ impl AuditRetention for PostgresAudit {
             )));
         }
         let header_anchor = anchor.filter(|a| from == a.through_seq + 1);
-        let header =
-            crate::ExportHeader::new(from, through, exported_at).with_anchor(header_anchor);
+        // The format goes by the rows of the range, so the archive made again is the same bytes.
+        let header = crate::ExportHeader::new(from, through, exported_at)
+            .with_sealed(crate::AuditLog::holds_sealed(self, from, through)?)
+            .with_anchor(header_anchor);
         out.write_all(crate::header_line(&header).as_bytes())
             .map_err(io)?;
         let all = crate::RecordFilter::default();
@@ -435,6 +437,7 @@ impl AuditRetention for PostgresAudit {
             let Some(last) = page.last().map(|e| e.seq) else {
                 return Err(super::trust::missing(next, floor.unwrap_or(0)));
             };
+            header.admits(&page)?;
             let mut text = String::new();
             for e in page.iter().filter(|e| e.seq <= through) {
                 text.push_str(&crate::entry_line(e));

@@ -119,7 +119,7 @@ pub use export::{
     chain_of_export, checkpoint_line, entry_line, header_line, link_exports, parse_export,
     to_json_form, verify_export, verify_export_file, verify_export_file_in, verify_export_in,
     verify_export_with, Export, ExportChain, ExportFileReport, ExportHeader, ExportReport,
-    LinkProblem, RecordFilter, VerifyOptions, EXPORT_FORMAT, EXPORT_FORMAT_V3,
+    LinkProblem, RecordFilter, VerifyOptions, EXPORT_FORMAT, EXPORT_FORMAT_V3, EXPORT_FORMAT_V4,
 };
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]

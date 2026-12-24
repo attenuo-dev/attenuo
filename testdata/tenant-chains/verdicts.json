@@ -922,7 +922,7 @@
       "allow_unsigned_tail": false,
       "chain": "acme",
       "drop_lines": [],
-      "error": "invalid audit export: unsupported export format `attenuo-audit-export-v4` (expected `attenuo-audit-export-v2` or `attenuo-audit-export-v3`)",
+      "error": "invalid audit export: unsupported export format `attenuo-audit-export-v5` (expected `attenuo-audit-export-v2`, `attenuo-audit-export-v3` or `attenuo-audit-export-v4`)",
       "file": "tenant.jsonl",
       "imported_through": null,
       "keys": [
@@ -932,7 +932,7 @@
       "replace": [
         [
           "attenuo-audit-export-v3",
-          "attenuo-audit-export-v4"
+          "attenuo-audit-export-v5"
         ]
       ],
       "report": null,

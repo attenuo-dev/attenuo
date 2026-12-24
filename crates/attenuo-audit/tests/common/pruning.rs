@@ -27,7 +27,7 @@ fn archive() -> Option<String> {
 }
 
 impl<L: AuditLog + AuditRetention + AuditChainsIn + ChainKeyRecords + 'static> Sealed<L> {
-    fn pruned_by<R>(&self, t: &TenantId, f: impl FnOnce(&dyn AuditRetention) -> R) -> R {
+    pub fn pruned_by<R>(&self, t: &TenantId, f: impl FnOnce(&dyn AuditRetention) -> R) -> R {
         if t.is_default() {
             f(&*self.log)
         } else {
@@ -61,7 +61,7 @@ impl<L: AuditLog + AuditRetention + AuditChainsIn + ChainKeyRecords + 'static> S
     }
 
     /// Delete what the last prune of `t`'s chain took.
-    fn finish(&self, t: &TenantId) {
+    pub fn finish(&self, t: &TenantId) {
         while !self.pruned_by(t, |log| log.prune_step(3).unwrap()).done {}
     }
 
