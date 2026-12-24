@@ -1109,6 +1109,22 @@ mod tests {
         assert_eq!(l.slots(), 1);
     }
 
+    /// The part kept for the audit log is that of the higher limit from the change on, and it
+    /// fills first: tokens wait for a fifth of a second for it, however far the limit was raised.
+    #[test]
+    fn a_raised_limit_gives_tokens_after_a_fifth_of_a_second() {
+        for to in [10, 50, 1_000, 100_000] {
+            let (l, time) = limiter(5);
+            let s = l.share("a");
+            drain(&s, Audit);
+            l.set_rate(Some(to));
+            time.advance(Duration::from_millis(200));
+            assert_eq!(drain(&s, Token), 0, "to {to}");
+            time.advance(Duration::from_millis(100));
+            assert_eq!(drain(&s, Token), usize::try_from(to / 10).unwrap());
+        }
+    }
+
     /// Whatever the limit is changed to and when, no span of time gets more than the higher of
     /// the limits in it allows.
     #[test]
