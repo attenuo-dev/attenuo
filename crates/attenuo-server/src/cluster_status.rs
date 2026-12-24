@@ -3861,8 +3861,8 @@ fn ceiling_refused(kid: &str, e: &attenuo_audit::AuditError) -> ApiError {
 /// there already for that key and signer is kept. When it is lower than the one wanted (the
 /// ceiling of an earlier drop), that is logged and counted: a node that starts or takes over
 /// goes by the rows, so it trusts the key for less than this one. A higher one takes nothing
-/// away. A row there that the signer did not make (a planted one) never gets here: the store
-/// refuses it, naming the key and the signer, and the keys reload with it.
+/// away. A row there that the signer did not make (a planted one) never gets here: the store logs
+/// it, and with no row that answers it refuses the ceiling, and the keys reload with it.
 #[cfg(feature = "postgres")]
 fn note_ceiling(
     counters: &crate::cluster::ClusterCounters,

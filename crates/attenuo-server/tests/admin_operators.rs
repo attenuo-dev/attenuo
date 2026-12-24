@@ -188,12 +188,13 @@ async fn every_route_answers_each_role_as_the_table_says_console_listener() {
         .unwrap();
     // The console never mounts the root mint, the prune itself or the anchors; of the audit
     // retention routes it mounts the plan only (a read, role `admin`). Nor the cluster view,
-    // which is served on the main and admin listeners only.
+    // or the encryption keys' bundle, which are served on the main and admin listeners only.
     let on_console = |p: &str| {
         p != "/admin/root-token"
             && p != "/admin/audit/prune"
             && p != "/admin/audit/anchors"
             && p != "/admin/cluster"
+            && p != "/admin/encryption/keys"
             && !tenancy_only(p)
     };
     check_every_route(&console.url(""), |_, p| on_console(p)).await;
@@ -203,6 +204,7 @@ async fn every_route_answers_each_role_as_the_table_says_console_listener() {
         ("POST", "/admin/audit/prune"),
         ("GET", "/admin/audit/anchors"),
         ("GET", "/admin/cluster"),
+        ("GET", "/admin/encryption/keys"),
     ] {
         for token in [None, Some(LEGACY), Some("vera-token")] {
             let (status, body) = send(&client, &console.url(""), method, path, token).await;

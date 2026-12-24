@@ -1610,6 +1610,29 @@ impl AuditChainsIn for SqliteAudit {
         Ok(meta)
     }
 
+    /// Each through `tenant_audit_admin_idx`.
+    fn chains_newest_admin(
+        &self,
+        tenants: &[TenantId],
+        tool: &str,
+        limit: usize,
+    ) -> Result<Vec<Vec<AuditEntry>>, AuditError> {
+        let batch = i64::try_from(limit).unwrap_or(i64::MAX);
+        let newest = |tenant: &TenantId| {
+            let chain = tenant_chain(tenant)?;
+            let forms = self.inner.sealing.stored_as(&chain, TagField::Tool, tool)?;
+            crate::chains::newest_admin(&forms, limit, |form| {
+                let conn = self.read_conn()?;
+                let rows = query_entries(&conn, NEWEST_ADMIN, &[&tenant.as_str(), &form, &batch])?;
+                match rows.is_empty() {
+                    true => Ok(rows),
+                    false => own_entries(&stored_chain(&conn, tenant)?, rows),
+                }
+            })
+        };
+        tenants.iter().map(newest).collect()
+    }
+
     /// As the default chain's (`log.rs`), on `tenant_audit` with the tenant bound as `?1` and
     /// `tenant_retained!` in place of the default chain's floor. The seq range is the primary
     /// key `(tenant, seq)`; the columns narrow it with `=` and escaped `LIKE`s only, and every
@@ -1859,9 +1882,22 @@ const FIRST_AFTER: &str = concat!(
     tenant_retained!(),
     " ORDER BY seq LIMIT 1"
 );
+/// The allowed administrative records whose stored tool is `?2`, read by `tenant_audit_admin_idx`:
+/// its conditions stand here word for word, so the statement can use it. The index is named
+/// because SQLite, with no statistics of the table, takes the primary key for the bound on
+/// `seq`, which reads every record of the chain.
+pub(super) const NEWEST_ADMIN: &str = concat!(
+    "SELECT ",
+    tenant_columns!(),
+    " FROM tenant_audit INDEXED BY tenant_audit_admin_idx WHERE tenant = ?1 AND tool = ?2 \
+     AND kind = 'admin' AND decision = 'allow' AND ",
+    tenant_retained!(),
+    " ORDER BY seq DESC LIMIT ?3"
+);
 /// Every read statement of a tenant's chain above, for the tests.
 #[cfg(test)]
-pub(super) const READ_STATEMENTS: [&str; 5] = [
+pub(super) const READ_STATEMENTS: [&str; 6] = [
+    NEWEST_ADMIN,
     MATCHING_ASC,
     MATCHING_DESC,
     BY_RECORD_ID,

@@ -48,7 +48,7 @@ use crate::log::ENTRY_HASH_VERSION;
 
 /// The schema version this build writes and reads: the number of the last migration in the
 /// crate's list. A file above it is refused ([`AuditError::SchemaTooNew`]).
-pub const SCHEMA_VERSION: u32 = 25;
+pub const SCHEMA_VERSION: u32 = 26;
 
 /// One step of the schema: from version `version - 1` to `version`.
 pub(crate) struct Migration {
@@ -283,6 +283,12 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         version: 25,
         description: "nothing: on Postgres the step adds the entries of the digests in force of \
                       a cluster, which SQLite does not record",
+        apply: |_| Ok(()),
+    },
+    Migration {
+        version: 26,
+        description: "nothing: on Postgres the step makes room for a second ceiling of a key that \
+                      was dropped twice, and SQLite stores no key ceilings",
         apply: |_| Ok(()),
     },
 ];
@@ -1393,8 +1399,8 @@ fn v23_delegated_keys(conn: &Connection) -> Result<(), AuditError> {
 /// tool, for the read of the last one that retired a tenant's name or served it again
 /// ([`crate::names`]): most chains have none, and without the index a read finds that out only
 /// at the end of the chain. The tool is that of the column, which in a sealed chain is a keyed
-/// tag. An append of any other record does not touch the index. No statement
-/// is sure to use it yet; one that shall must name both conditions as they stand here.
+/// tag. An append of any other record does not touch the index. A statement
+/// that shall use it names both conditions as they stand here, and the index.
 fn v24_admin_index(conn: &Connection) -> Result<(), AuditError> {
     conn.execute_batch(
         "CREATE INDEX tenant_audit_admin_idx ON tenant_audit(tenant, tool, seq)
