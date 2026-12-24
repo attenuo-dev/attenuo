@@ -695,6 +695,35 @@ impl CheckpointTrust {
         }
     }
 
+    /// Whether `cp`, read back from outside the store, is a checkpoint of the default chain that
+    /// this trust vouches for, by the rule for the stored ones: its key is trusted for every
+    /// seq, or under a ceiling of that chain at or above its seq. `Ok(true)` when the key is
+    /// under a ceiling: the keys file dropped it, so whoever holds it may have made `cp` since,
+    /// and `cp` alone is no proof of what the chain held.
+    ///
+    /// # Errors
+    ///
+    /// The reason as text, as [`CheckpointKeys::verify_in`].
+    pub fn verify_default(&self, cp: &Checkpoint) -> Result<bool, String> {
+        let chain = crate::chain::ChainRef::default_chain();
+        let why = match self.uncapped_keys().verify_in(&chain, cp) {
+            Ok(()) => return Ok(false),
+            Err(why) => why,
+        };
+        let capped =
+            self.ceilings_of.is_none() && self.ceilings.get(&cp.kid).is_some_and(|&c| cp.seq <= c);
+        let Some(key) = self.keys.get(&cp.kid).filter(|_| capped) else {
+            return Err(why);
+        };
+        CheckpointKeys {
+            keys: BTreeMap::from([(cp.kid.clone(), key.clone())]),
+            source: BTreeSet::new(),
+            imported_through: None,
+        }
+        .verify_in(&chain, cp)
+        .map(|()| true)
+    }
+
     /// The `kid`s trusted: for every row, under a ceiling, or as a source's key.
     pub fn kids(&self) -> impl Iterator<Item = &str> {
         self.keys

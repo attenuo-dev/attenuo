@@ -3638,7 +3638,6 @@ fn open_postgres(
     let start_check = crate::rollback::FullCheck::new(
         Arc::clone(&audit),
         reference,
-        checkpoint_keys.clone(),
         pg.rollback_reference == attenuo_audit::RollbackReference::Required,
         facts,
         // The tenants registered from files, with tenancy on: a chain the database lost has
