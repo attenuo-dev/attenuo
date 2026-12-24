@@ -1,11 +1,11 @@
 # SAML and SCIM for console operators: plan
 
-- Status: proposed, with [ADR-0045](../decisions/0045-saml-and-scim-for-console-operators.md). The owner's answers are recorded there (2026-12-22). PR 1, the bridge guide, is merged. PR 2, the store part of the SCIM endpoint, is built. PR 3, the config and the login rule, PR 4, the calls for accounts, and PR 5, the calls for groups, are built. A start accepts `[admin_ui.scim]`, as experimental. PR 6 is to be built next.
+- Status: proposed, with [ADR-0045](../decisions/0045-saml-and-scim-for-console-operators.md). The owner's answers are recorded there (2026-12-22). PR 1, the bridge guide, is merged. PR 2, the store part of the SCIM endpoint, is built. PR 3, the config and the login rule, PR 4, the calls for accounts, and PR 5, the calls for groups, are built. A start accepts `[admin_ui.scim]`, as experimental. The documents of PR 6 are written. No provider was tried: that part of PR 6 waits for test accounts.
 - Date: 2026-12-22. Base: schema 21.
 - Shape: no SAML in attenuo, a tested bridge guide instead; a small SCIM endpoint that can block a console account and end its sessions, lift that block, or end the sessions of a person who leaves a group, and can never give a role; off by default.
 - Builds on: [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) section 9 and PR 14 to PR 16 of the [multi-tenancy plan](multi-tenancy-plan.md) (console sign-in, sessions, step-up, revocation).
 
-The plan follows the owner's answers. The facts about SCIM that PR 2 and PR 4 rely on were checked against RFC 7643 and RFC 7644, and the ADR lists them with their sections. It also lists what it says about IdPs from notes of their pages, and what is from memory, both not checked: each PR checks the facts it relies on. New names (config keys, tables, codes, routes) were proposals; the references have those that were built.
+The plan follows the owner's answers. The facts about SCIM that PR 2 and PR 4 rely on were checked against RFC 7643 and RFC 7644, and the ADR lists them with their sections. It also lists what Entra ID and Keycloak do, from their own pages, and what is from memory and not checked: each PR checks the facts it relies on. New names (config keys, tables, codes, routes) were proposals; the references have those that were built.
 
 ## 1. What each step touches
 
@@ -50,7 +50,7 @@ None of these needs tenancy step 13c-8 of the [tenancy design](tenancy-enable-an
 - **As built.** [The guide](../guides/console-saml-bridge.md), [the checklist](../guides/admin-console.md#when-a-person-leaves) and `scripts/live-saml-bridge-smoke.sh`, run with Keycloak 26.8.2 on 2026-12-22. What differs from the scope above:
   1. The bridge's own session is not made short. Its reuse is turned off (the `Cookie` step of the browser flow), so every sign-in goes to the SAML IdP. The script shows both: with the step on, a disabled user gets a new session; with it off, they are refused.
   2. Step-up does reach the SAML IdP: Keycloak turns `prompt=login` into `ForceAuthn`, also with "Force authentication" off.
-  3. The company's user id is not passed on as a claim. Nothing can use it before the config is accepted. PR 6 adds it to the guide with `join_claim`.
+  3. The company's user id is not passed on as a claim. Nothing could use it before the config was accepted. PR 6 added it to the guide, with `join_claim`; the script does not run that part.
   4. The mutation: `GROUP_SYNC=IMPORT` makes check 4 of the script fail.
   5. The script also checks that a response signed with another key is refused.
 
@@ -621,6 +621,14 @@ None of these needs tenancy step 13c-8 of the [tenancy design](tenancy-enable-an
 - **Scope.** The threat model (a stolen SCIM token, an open port, a wrong `join_claim`, a restore or a lossy failover and the steps after it), the upgrading guide, and a setup page per IdP with the day-one test. The admin console guide says that no person may be able to set the value of `join_claim` for themselves. The notes from the vendors' pages in the ADR are read again at the pages and get their links.
 - **Tests.** The docs' config shapes are parsed by the real server. Then, by hand, each IdP the owner has a test tenant for: create, look up, deactivate, activate, delete, wrong token, a person taken out of a group (does the next ID token have the new groups?), and how long a change takes.
 - **Must not break.** An IdP that was not tried is marked **untested**. The experimental mark stays until at least one commercial IdP was tried for sign-in and for SCIM.
+- **As built: the documents.** The [guide](../guides/console-scim.md), a page each for [Okta](../guides/console-scim/okta.md), [Microsoft Entra ID](../guides/console-scim/entra-id.md) and [another provider](../guides/console-scim/other-provider.md), the threat model, and parts in the guides for the bridge, upgrades, backups and high availability. What differs from the scope above, or is left:
+  1. Keycloak has no page: its SCIM support is a server, and its documentation describes no client.
+  2. The notes in the ADR on Entra ID and Keycloak have links now. What is said about Okta is not checked, and marked so.
+  3. Microsoft writes that its service accepts TLS 1.2 only, and the listener speaks TLS 1.3 only. So Entra ID needs a TLS proxy in front. The guide, the page and the config reference say so.
+  4. No provider was tried. The tests by hand are left, and the first of the tests above too: the examples in the guide have only keys that the server reads, but no test starts a server with them. A test starts from the example config, which has the same values.
+  5. The guide has one order for the first setup, and the page of each provider says which of its steps it is. In that order one small group is sent before the day-one test, because the test takes a person out of a group. A call from outside shows that the address, the certificate and the token are right before anyone opens the provider's admin pages. It was not run against a server.
+  6. The [high availability guide](../guides/high-availability.md#changing-the-identity-providers-token) has the steps for a new token on every node, and what a node shows between them. The guide and the HTTP reference name the settings and the tokens in the digest of the cluster. The texts on the callback and the step-up say what the account check adds.
+  7. The guide has a part for the person on call, [When a call fails](../guides/console-scim.md#when-a-call-fails): each answer that is about the server, with what to do, the order in which waiting calls are made, and what `scim_store_calls` shows. The ways back say what to do on a Postgres cluster, where a restart alone leaves no node that serves.
 
 ## 4. What depends on tenancy
 

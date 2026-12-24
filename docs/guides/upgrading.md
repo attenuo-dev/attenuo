@@ -91,7 +91,7 @@ The CHANGELOG's Unreleased section is the full record. The list below has one li
 
 ### Every BREAKING change since 0.6.0
 
-- **Database, schema 22** (the accounts and groups of console operators, for the experimental `[admin_ui.scim]`): back up first, as for 21. Four empty tables are added, and three columns on the two tables of console sign-in. No row is rewritten, sessions and sign-ins in progress go on, and nothing changes for a running server. Nodes of an older build refuse schema 22 when they open the store or take the lead, so on Postgres the two versions do not run side by side: stop every node of the older build first, then run `attenuo store migrate` with the new CLI, then start the new servers. `attenuo store import` needs a source at the schema of the new version, 24. It refuses an older file (`schema_version`) and leaves it as it is: start the new server on the file once, stop it, then import. It copies the new tables, so a person who was blocked stays blocked.
+- **Database, schema 22** (the accounts and groups of console operators, for [SCIM](#before-you-turn-on-scim-for-the-console)): back up first, as for 21. Four empty tables are added, and three columns on the two tables of console sign-in. No row is rewritten, sessions and sign-ins in progress go on, and nothing changes for a running server. Nodes of an older build refuse schema 22 when they open the store or take the lead, so on Postgres the two versions do not run side by side: stop every node of the older build first, then run `attenuo store migrate` with the new CLI, then start the new servers. `attenuo store import` needs a source at the schema of the new version, 24. It refuses an older file (`schema_version`) and leaves it as it is: start the new server on the file once, stop it, then import. It copies the new tables, so a person who was blocked stays blocked.
 - **Database, schema 23** (the certificates of delegated token keys, which no server makes yet): back up first, as for 21 and 22. One empty table is added, `delegated_keys`. No other table is read or changed, and nothing changes for a running server. Nodes of an older build refuse schema 23 when they open the store or take the lead, and `attenuo store import` refuses an older source, so do what the line above says: on Postgres stop every node of the older build, run `attenuo store migrate` with the new CLI, then start the new servers.
 - **Database, schema 24** (indexes for many tenants): back up first, as for 21. The step makes indexes and rewrites no row. On the experimental Postgres store it reads two tables once: `tenant_audit`, which is empty while tenancy cannot be turned on, and `checkpoint_deliveries`, one row for each checkpoint sent to `[audit.sink]`. Until it commits, no process can write to them, and at its end none can read the second. With 1,000,000 deliveries that part took 2 to 3 seconds. With 10,000,000 records of tenants (13 GB) the whole step took 11 seconds on a fast disk with nothing cached, and 5 with the table in memory. A disk that gives 200 MB a second needs over a minute to read such a table. A tenant's record written in that time waits, or fails after its own time limit, so no server should run: as for schema 22, stop every node of the older build first, then run `attenuo store migrate` with the new CLI, then start the new servers. `attenuo store import` refuses an older source, as for schema 22.
 - Rust API: a store implemented outside this repository must implement the new trait `attenuo_audit::ConsoleAccountStore`, and `console_revoke_all` and `console_apply_join_settings` of `ConsoleSessionStore` (run the conformance suite against it). Pass `None` as the new account rule of `console_finish_sign_in` and `console_step_up_session` to keep what they did, set `external_id` and `client_id` (`None`) where you build an `attenuo_audit::ConsoleSession`, and add the new variants to a `match` on `SessionPut` or `StepUp`. Config files, policies and the HTTP API need no change for this.
@@ -123,6 +123,31 @@ The CHANGELOG's Unreleased section is the full record. The list below has one li
 - Rust API: remove your calls of `attenuo_server::tenancy::merge` and `attenuo_server::tenancy::refuse_platform_tokens`. They are not public any more, and nothing takes their place: the server does both by itself.
 - Rust API: remove the third argument, `keys`, where you call `attenuo_server::rollback::FullCheck::new`. Trust those keys on the audit store you pass instead (`with_checkpointing`, `trust_checkpoint_keys`). Config files and the HTTP API need no change for this.
 - Policy: a policy nested more than 256 levels deep is refused at start, at a reload, and by `attenuo policy lint` and `attenuo policy test`. This holds for the platform guard too, and a type of a schema file (`schema_path`) may have at most 64 levels, and one with a name at most 1,000 attributes. Each term of a chain of `&&`, `||` or `+` is a level, so a list of more than about 250 comparisons is refused: write `["a", "b"].contains(x)`. Before you upgrade, run `attenuo policy lint <policies.cedar> --config <server.toml>` of the new version on your policy file, and once more on the guard file.
+
+### Before you turn on SCIM for the console
+
+`[admin_ui.scim]` is new, experimental and off by default. Without the section nothing changes, and you need nothing from this part. With it, your identity provider can end the console access of a person: see [End console access from your identity provider](console-scim.md).
+
+**Do the upgrade first, and turn the section on later**, on another day if you can. The way back is easy for the second step and hard for the first.
+
+1. Upgrade as above, with the backup of the stopped server. Check that the console works as before.
+2. Make sure that you have an admin token that works. SCIM never touches admin tokens.
+3. Back up the database again.
+4. Set up the section, the listener and the identity provider in [this order](console-scim.md#turn-it-on-without-locking-everyone-out). The first start with the section ends every console session.
+5. Do the [day-one test](console-scim.md#the-day-one-test).
+
+On Postgres, every node needs the new version and the same section. Turning it on changes the digests in force, so a rolling restart alone does not work: no node would take the lead. Follow [Changing console sign-in](high-availability.md#changing-console-sign-in). The gateway stops for a short time on the way.
+
+**What 0.6.0 does with it.**
+
+- **The config:** 0.6.0 does not know the key and refuses to start with `[admin_ui.scim]` in the file.
+- **The database:** 0.6.0 refuses a store of schema 22, with accounts in it or without, before it reads or writes anything. On Postgres it refuses at the start and when it would take the lead. So an old binary can never run on the store and let blocked people in.
+- **The route that signs everyone out:** 0.6.0 does not know `{"all": true}` for `POST /admin/console/sessions/revoke`. Scripts that send it need the new version.
+
+**The way back.**
+
+- **Only SCIM off:** remove `[admin_ui.scim]` and restart the new version. On Postgres, also with one server, do not just restart: attenuo would serve nothing until you accept the change. Follow [Changing console sign-in](high-availability.md#changing-console-sign-in). No restore is needed. Every console session ends, and accounts are no longer looked at, so a person who was blocked only by SCIM can sign in again. Switch these people off at the identity provider first ([Turn it off](console-scim.md#turn-it-off)).
+- **Back to 0.6.0:** remove the section, and restore the backup from before the upgrade. That backup has no accounts, so the same is true for blocked people. A console session in it works again only if it was last used within `session_idle_minutes` (15 by default). 0.6.0 can end the sessions of one person, with the revocation by `sub`. Read [what else a restore brings back](backup-restore.md#what-a-restore-of-an-older-backup-means).
 
 ## Upgrading from 0.5.0 to 0.6.0
 
