@@ -33,10 +33,11 @@ The principal is an `Agent`, and an agent is `in` the originating `User` and in 
 
 `resource` carries `readonly`, `sensitive`, `destructive` and `outbound`, taken from the catalog (below). `principal.chain_depth` is the 1-based position of the agent in the chain.
 
-Four things trip people up:
+Five things trip people up:
 
 - **Null and missing values.** Cedar has no `null`. Null arguments are dropped, and optional attributes must be guarded: `context.input has repo && context.input.repo like "acme/*"`. A policy that reads a missing attribute raises an evaluation error, and attenuo then denies the call with `policy_error` rather than trusting a half-evaluated set.
 - **Action names are exact.** `Action::"github/read_*"` is not valid. To say "every read-only tool", tag tools in the catalog and test `resource.readonly`.
+- **Nesting has a bound.** A policy may be nested at most 256 levels deep. Brackets inside brackets, a `!`, an `if` and an attribute access each add a level, and so does each term of a chain of `&&`, `||` or `+`. A deeper policy is refused at load, at a reload and by `attenuo policy lint`, with its depth in the message. To compare with many values, write `["a", "b"].contains(x)` and not `x == "a" || x == "b"`: a set may have any number of members.
 - **Actions name their server.** `Action::"read_file"` on its own (a *bare* action, the form before 2026-10-23) is rejected: it fails validation, and `attenuo policy lint` reports it as `error[actions]` with the line to fix. See [Migrating from bare actions](#migrating-from-bare-actions).
 - **Give every policy an `@id`.** That id is what appears in audit records and in test reports. Without it Cedar names policies `policy0`, `policy1`, ... by position, which changes when you reorder the file.
 
@@ -120,7 +121,7 @@ The schema has two parts: a base that declares the entity types (`User`, `Agent`
 schema_path = "config/base.cedarschema"
 ```
 
-`attenuo policy test --schema-file F` and `attenuo policy lint --schema-file F` take the same file (and both read `schema_path` from the config they are given). The file must keep what attenuo builds every request from: the four entity types with every attribute of the default, each required and of the same type, `Agent in [User, Agent]` and `Tool in [Server]`. Start from the default and add to it. A file that drops or changes any of that is refused, by the server at start and by the CLI before any case runs, with the missing part named, for example `custom base schema: it does not declare the entity type(s) Server`. Leave actions out: they are generated, and a declared one with a generated name (`invoke`, `<server>/<tool>`) fails to parse.
+`attenuo policy test --schema-file F` and `attenuo policy lint --schema-file F` take the same file (and both read `schema_path` from the config they are given). The file must keep what attenuo builds every request from: the four entity types with every attribute of the default, each required and of the same type, `Agent in [User, Agent]` and `Tool in [Server]`. Start from the default and add to it. A type may have at most 64 levels: a record or a `Set` inside another is a level, and a type used by its name has the levels of its declaration. A type with a name may have at most 1,000 attributes. A file that drops or changes any of that is refused, by the server at start and by the CLI before any case runs, with the missing part named, for example `custom base schema: it does not declare the entity type(s) Server`. Leave actions out: they are generated, and a declared one with a generated name (`invoke`, `<server>/<tool>`) fails to parse.
 
 The request data does not change: attenuo fills only the default attributes. Declare anything you add as optional (`owner?: String`) and guard it with `has`; a required attribute that is never filled makes every policy that reads it fail at evaluation, and the call is denied with `policy_error`.
 

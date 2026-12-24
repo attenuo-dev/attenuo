@@ -115,6 +115,7 @@ The CHANGELOG's Unreleased section is the full record. The list below has one li
 - Rust API: `attenuo_server::AppState::from_config_on_postgres_with_chain_keys`, a function for tests, is gone. Call `AppState::from_config_on_postgres`. Config files, policies and the HTTP API need no change for this.
 - Rust API: set `gcp_kms` to `None` where `attenuo_server::config::IssuerSection` or `attenuo_server::issuer_keys::KeyPaths` is built with a struct literal, or keep `..Default::default()` for the first. Config files need no change for this.
 - Rust API: set `scim` to `None` where you build `attenuo_server::config::AdminUiSection` with a struct literal. Add an arm for `AccountUnknown`, `AccountInactive` and `SignInAgain` to a `match` on `attenuo_server::console_oidc::SessionStoreError`, and pass `None` as the new `external_id` of `Sessions::step_up`.
+- Policy: a policy nested more than 256 levels deep is refused at start, at a reload, and by `attenuo policy lint` and `attenuo policy test`. This holds for the platform guard too, and a type of a schema file (`schema_path`) may have at most 64 levels, and one with a name at most 1,000 attributes. Each term of a chain of `&&`, `||` or `+` is a level, so a list of more than about 250 comparisons is refused: write `["a", "b"].contains(x)`. Before you upgrade, run `attenuo policy lint <policies.cedar> --config <server.toml>` of the new version on your policy file, and once more on the guard file.
 
 ## Upgrading from 0.5.0 to 0.6.0
 
