@@ -361,6 +361,11 @@ pub const SKIPS: &[Skip] = &[
     },
     Skip {
         backend: "memory",
+        case: "tenancy_the_default_chains_record_is_written_at_the_bound",
+        reason: NO_TENANCY_MARKER,
+    },
+    Skip {
+        backend: "memory",
         case: "tenancy_a_prune_past_the_records_keeps_the_store_enabled",
         reason: NO_TENANCY_MARKER,
     },
@@ -393,6 +398,11 @@ pub const SKIPS: &[Skip] = &[
         backend: "memory",
         case: "tenancy_the_platform_chain_is_not_pruned",
         reason: NO_TENANCY_MARKER,
+    },
+    Skip {
+        backend: "memory",
+        case: "names_the_record_of_a_retire_is_written_at_the_bound",
+        reason: NO_SIGNED_LOG,
     },
     Skip {
         backend: "memory",
@@ -634,7 +644,7 @@ fn skip_counts_per_backend() {
     assert_eq!(
         counts,
         [
-            ("memory", 82),
+            ("memory", 84),
             ("sqlite", 3),
             ("sqlite-memory", 17),
             ("postgres", 0)
@@ -642,7 +652,7 @@ fn skip_counts_per_backend() {
         "cases run: {} per backend",
         CASES.len()
     );
-    assert_eq!(SKIPS.len(), 102);
+    assert_eq!(SKIPS.len(), 104);
 }
 
 /// How many second-tenant runs each backend refuses; every entry names a case, on backends

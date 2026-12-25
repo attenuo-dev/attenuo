@@ -3456,6 +3456,45 @@ async fn a_takeover_finishes_turning_tenancy_on_before_its_promotion() {
     assert!(err.contains(crate::rollback::ROLLBACK_DETECTED), "{err}");
 }
 
+/// A takeover finishes turning tenancy on when the default chain is past its bound of unsigned
+/// entries: the last server stopped before its signer had covered its records, and the new
+/// leader's keys are not in force yet, so no checkpoint can shorten the tail. The node leads,
+/// and its signer then covers them all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_finishes_the_step_past_the_bound_of_unsigned_entries() {
+    let Some(db) = Db::new("a_takeover_finishes_the_step_past_the_bound_of_unsigned_entries").await
+    else {
+        return;
+    };
+    let older = db.start_as("older", "", false, false).await.unwrap();
+    assert_eq!(older.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(older.ready().await, Some(1));
+    drop(older);
+    db.run_out();
+    db.set_in_config("audit", "checkpoint_every", 1);
+    let head = db.count("SELECT max(seq) FROM audit");
+    assert!(head >= 1);
+    assert_eq!(db.count("SELECT count(*) FROM checkpoints"), 0);
+    db.enable_now().await;
+    let a = db.start_with("a", "", false).await.expect("a starts");
+    assert_eq!(tenancy_of(&a), "pending");
+    first_lead_with_tenancy(&a, 2).await;
+    let step = format!(
+        "SELECT seq FROM audit WHERE tool = '{}'",
+        attenuo_audit::enable::ENABLE_TOOL
+    );
+    assert_eq!(
+        db.count(&step),
+        head + 1,
+        "the first record of the takeover"
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while db.count("SELECT coalesce(max(seq), 0) FROM checkpoints") <= head {
+        assert!(Instant::now() < deadline, "the signer covers the step");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// One run of the checkpoint timer on `node`, in the term it serves; then the platform chain's
 /// head and its checkpoints, newest first.
 async fn timer_run(node: &Node) -> (attenuo_audit::AuditEntry, Vec<attenuo_audit::Checkpoint>) {
@@ -8097,6 +8136,60 @@ async fn a_takeover_after_a_retire_with_no_reload_leads() {
         .tenants()
         .routable(&attenuo_core::TenantId::parse("beta").unwrap())
         .is_some());
+}
+
+/// A disabled tenant is retired with `checkpoint_every = 1`, its whole chain signed: with no
+/// keys the chain trusts no checkpoint, so each of its entries counts as unsigned and nothing
+/// shortens it. The retire is answered and recorded in both chains.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disabled_tenant_is_retired_past_the_bound_of_unsigned_entries() {
+    let Some(db) = Db::new("a_disabled_tenant_is_retired_past_the_bound_of_unsigned_entries").await
+    else {
+        return;
+    };
+    db.set_in_config("audit", "checkpoint_every", 1);
+    db.write_tenant("acme", "");
+    db.write_key("acme", &new_key());
+    let a = db.start_with("a", "", false).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert!(a.eventually_serving().await.is_some());
+    let state = Arc::clone(a.state());
+    let (term, epoch) = state.leadership.serving().expect("the node serves");
+    crate::cluster::scoped(
+        Some(crate::cluster::Scope::Term { term, epoch }),
+        state.blocking(|s| {
+            let acme = attenuo_core::TenantId::parse("acme").unwrap();
+            let chain = s.stores_of(acme).audit;
+            for i in 0..3 {
+                let record = crate::routes::admin_record(
+                    &crate::takeover::who(),
+                    "admin.test.activity",
+                    attenuo_core::Decision::Allow,
+                    crate::routes::REASON_ADMIN_ACTION,
+                    Vec::new(),
+                    json!({ "i": i }),
+                    s.now(),
+                );
+                attenuo_audit::AuditSink::append(&*chain, record).unwrap();
+            }
+        }),
+    )
+    .await;
+    db.write_tenant("acme", "enabled = false\n");
+    reload_tenants_on(&a).await.unwrap();
+    assert_eq!(chain_signer(&a, "acme"), None);
+    if let Err(e) = retire_on(&a, "acme").await {
+        panic!("{}: {}", e.code, e.detail);
+    }
+    let why = last_error_on(&a, "acme").expect("retired");
+    assert!(why.contains("tenant_name_retired"), "{why}");
+    for chain in ["acme", "platform"] {
+        let records = format!(
+            "SELECT count(*) FROM tenant_audit WHERE tenant = '{chain}' AND tool = '{}'",
+            attenuo_audit::TOOL_TENANT_RETIRED
+        );
+        assert_eq!(db.count(&records), 1, "{chain}");
+    }
 }
 
 /// `tenant`'s `last_error` on `node`.

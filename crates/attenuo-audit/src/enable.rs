@@ -869,6 +869,33 @@ pub fn enable_record(
     info: TenancyInfo,
     now: OffsetDateTime,
 ) -> DecisionRecord {
+    record_by(marker.subject(), id, info, now)
+}
+
+/// Whether `record` is one of the two records that turn tenancy on, as [`enable_record`] makes
+/// it for some marker and as its chain stamps it: allowed, of server [`ENABLE_SERVER`], tool
+/// [`ENABLE_TOOL`], kind `admin`, reason [`ENABLE_REASON`], by a name [`check_operator`] takes
+/// under [`ENABLE_SUBJECT_PREFIX`], every other member as [`enable_record`] sets it; the first
+/// step's on the platform chain and the second's on the default chain. Whether it is a record
+/// the store's marker names is for [`judge`].
+pub(crate) fn is_tenancy_record(record: &DecisionRecord) -> bool {
+    let operator = record
+        .originating_subject
+        .strip_prefix(ENABLE_SUBJECT_PREFIX);
+    let (Some(info), Some(operator)) = (&record.tenancy, operator) else {
+        return false;
+    };
+    let subject = record.originating_subject.clone();
+    let mut rebuilt = record_by(subject, record.id, info.clone(), record.at);
+    rebuilt.tenant = match info.step {
+        TenancyStep::PlatformStart => Some(attenuo_core::tenant::PLATFORM.to_owned()),
+        TenancyStep::DefaultMark => None,
+    };
+    check_operator(operator).is_ok() && rebuilt == *record
+}
+
+/// [`enable_record`] by `subject`.
+fn record_by(subject: String, id: Uuid, info: TenancyInfo, now: OffsetDateTime) -> DecisionRecord {
     let arguments = serde_json::json!({ "step": info.step.as_str() });
     let call = ToolCall::new(ENABLE_SERVER, ENABLE_TOOL, arguments);
     DecisionRecord {
@@ -878,7 +905,7 @@ pub fn enable_record(
         chain_id: None,
         decision: Decision::Allow,
         reason: ENABLE_REASON.to_owned(),
-        originating_subject: marker.subject(),
+        originating_subject: subject,
         agents: Vec::new(),
         chain_depth: 0,
         chain_digest: attenuo_core::digest::sha256_json(&serde_json::Value::Null),

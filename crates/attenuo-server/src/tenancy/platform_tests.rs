@@ -651,6 +651,43 @@ fn a_tenant_cannot_sign_with_the_platform_key_at_a_start() {
     );
 }
 
+/// A step that stops on a fault of the store is refused with what failed: the step, and not
+/// the read of the store's state.
+#[test]
+fn a_step_that_fails_says_that_it_could_not_be_finished() {
+    let (f, place) = Fixture::new().pending();
+    hooks::set(&place, Box::new(|_, _| Err(AuditError::NoCheckpointSigner)));
+    let e = refused_with(
+        f.start(),
+        "the step that turns tenancy on for this store could not be finished",
+    );
+    assert!(!e.contains("could not be read"), "{e}");
+}
+
+/// The first start finishes the step on a store whose default chain is past its bound of
+/// unsigned entries, as one is whose `checkpoint_every` was lowered.
+#[test]
+fn a_start_finishes_the_step_past_the_bound_of_unsigned_entries() {
+    let (mut f, _) = Fixture::new().pending();
+    let before = f.store();
+    for i in 0..5 {
+        let record = crate::routes::admin_record(
+            &crate::takeover::who(),
+            "admin.test.activity",
+            attenuo_core::Decision::Allow,
+            crate::routes::REASON_ADMIN_ACTION,
+            Vec::new(),
+            serde_json::json!({ "i": i }),
+            time::OffsetDateTime::now_utc(),
+        );
+        before.append(record).unwrap();
+    }
+    drop(before);
+    f.config.audit.checkpoint_every = 1;
+    drop(f.start().unwrap());
+    assert_eq!(f.written(), ("enabled", Some(1), 1, 1));
+}
+
 /// The platform key rotated between the two records (the key the first record names moved to
 /// `previous/`, a new signing key in its place): the next start finishes the step, and the
 /// default chain's record names the key the first record names.

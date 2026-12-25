@@ -462,9 +462,15 @@ fn refused(code: &'static str, detail: impl std::fmt::Display) -> anyhow::Error 
 
 /// A refusal of the store's tenancy state keeps its code in front.
 fn state_error(e: AuditError) -> anyhow::Error {
+    coded(e, "the store's tenancy state could not be read")
+}
+
+/// `e` with its code in front when it is a refusal of the tenancy rules, and with `what` when
+/// it is a fault of the store.
+fn coded(e: AuditError, what: &'static str) -> anyhow::Error {
     match e {
         AuditError::Tenancy { code, detail } => refused(code, detail),
-        other => anyhow::Error::new(other).context("the store's tenancy state could not be read"),
+        other => anyhow::Error::new(other).context(what),
     }
 }
 
@@ -806,8 +812,14 @@ pub(crate) fn complete(
         let _ = (point, &store);
         Ok(())
     };
-    let out = attenuo_audit::complete_enable(&**audit, kid, now, checkpoints, &mut hook)
-        .map_err(state_error)?;
+    let out = attenuo_audit::complete_enable(&**audit, kid, now, checkpoints, &mut hook).map_err(
+        |e| {
+            coded(
+                e,
+                "the step that turns tenancy on for this store could not be finished",
+            )
+        },
+    )?;
     if out.wrote_platform || out.wrote_default {
         tracing::info!(
             platform_record = out.wrote_platform,

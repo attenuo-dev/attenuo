@@ -346,7 +346,7 @@ mod format_gate_tests {
     use super::*;
     use crate::chain_engine::{append_in, Bound, Item};
 
-    fn plain(i: u128) -> DecisionRecord {
+    pub(super) fn plain(i: u128) -> DecisionRecord {
         let chain = attenuo_core::DelegationChain {
             originating_user: attenuo_core::OriginatingUser {
                 subject: "urn:attenuo:admin".into(),
@@ -370,7 +370,7 @@ mod format_gate_tests {
         r
     }
 
-    fn with_tenancy(i: u128) -> DecisionRecord {
+    pub(super) fn with_tenancy(i: u128) -> DecisionRecord {
         let mut r = plain(i);
         r.tenancy = Some(TenancyInfo {
             step: TenancyStep::PlatformStart,
@@ -463,5 +463,171 @@ mod format_gate_tests {
         )
         .unwrap();
         assert_eq!(appended.head, 2);
+    }
+}
+
+/// The records [`held_to_no_bound`](super::held_to_no_bound).
+#[cfg(test)]
+mod held_to_no_bound_tests {
+    use attenuo_core::{Decision, DecisionRecord, RecordKind, TenancyInfo, TenancyStep};
+    use time::OffsetDateTime;
+
+    use super::format_gate_tests::{plain, with_tenancy};
+    use super::*;
+
+    /// A record as a tenant's chain, or the default one (`None`), stamps it.
+    fn on(tenant: Option<&str>, mut r: DecisionRecord) -> DecisionRecord {
+        r.tenant = tenant.map(str::to_owned);
+        r
+    }
+
+    /// The record of `step` as the server writes it, on the chain it goes to.
+    fn turned_on(i: u128, step: TenancyStep) -> DecisionRecord {
+        let marker = crate::TenancyMarker::new("ops", OffsetDateTime::UNIX_EPOCH).unwrap();
+        let info = TenancyInfo {
+            step,
+            ..with_tenancy(0).tenancy.unwrap()
+        };
+        let id = uuid::Uuid::from_u128(i);
+        let r = crate::enable::enable_record(&marker, id, info, OffsetDateTime::UNIX_EPOCH);
+        on(
+            (step == TenancyStep::PlatformStart).then_some("platform"),
+            r,
+        )
+    }
+
+    /// The record of a retire on the chain of acme.
+    fn retired(i: u128) -> DecisionRecord {
+        let mut r = plain(i);
+        r.tool = crate::TOOL_TENANT_RETIRED.into();
+        on(Some("acme"), r)
+    }
+
+    /// A chain with `n` entries and no checkpoint, in a store that takes every format.
+    fn unsigned(n: u128) -> MemoryChain {
+        let mut chain = MemoryChain {
+            min_reader_version: Some(2),
+            ..MemoryChain::default()
+        };
+        let fill = (1..=n).map(|i| Item::from(plain(1000 + i))).collect();
+        assert!(append_in(&mut chain, fill, None, Bound::Ordinary).is_ok());
+        chain
+    }
+
+    /// Each append of `records` with a signer that never answers, a checkpoint owed every 4
+    /// entries: whether each was written.
+    fn written(chain: &mut MemoryChain, records: &[DecisionRecord], slack: bool) -> Vec<bool> {
+        let n = records.len();
+        append_batch(
+            records.iter().cloned().map(Item::from).collect(),
+            &vec![slack; n],
+            |records, slack| {
+                let done = append_in(chain, records, Some(4), Bound::of(slack))?;
+                Ok((done.entries, done.rest))
+            },
+            || Err(AuditError::Storage("no signature".into())),
+        )
+        .into_iter()
+        .map(|r| match r {
+            Ok(_) => true,
+            Err(AuditError::Storage(e)) if e == "no signature" => false,
+            Err(e) => panic!("{e}"),
+        })
+        .collect()
+    }
+
+    /// The records that turn tenancy on and the record of a retire are written at the bound of
+    /// unsigned entries and far past it, with the slack asked for or not; an ordinary record is
+    /// refused there before them and after them.
+    #[test]
+    fn a_record_held_to_no_bound_is_written_whatever_the_tail() {
+        let at = u128::from(crate::ordinary_tail_limit(4)) - 1;
+        for tail in [at, at + 1, 100] {
+            for record in [
+                turned_on(1, TenancyStep::PlatformStart),
+                turned_on(1, TenancyStep::DefaultMark),
+                retired(1),
+            ] {
+                for slack in [false, true] {
+                    let mut chain = unsigned(tail);
+                    assert_eq!(written(&mut chain, &[plain(2)], false), [false], "{tail}");
+                    let own = std::slice::from_ref(&record);
+                    assert_eq!(written(&mut chain, own, slack), [true], "{tail}");
+                    assert_eq!(written(&mut chain, &[plain(3)], false), [false], "{tail}");
+                    assert_eq!(chain.entries.len() as u128, tail + 1);
+                }
+            }
+        }
+    }
+
+    /// A record that differs from one held to no bound in one member the rule names is held to
+    /// the ordinary bound: written one short of it, refused at it.
+    #[test]
+    fn a_record_that_only_looks_like_one_held_to_no_bound_is_held_to_it() {
+        type Edit = fn(&mut DecisionRecord);
+        let of_a_retire: [(&str, Edit); 9] = [
+            ("deny", |r| r.decision = Decision::Deny),
+            ("an agent", |r| r.originating_subject = "alice".into()),
+            ("a near operator", |r| {
+                r.originating_subject = "urn:attenuo:administrator".into();
+            }),
+            ("reason", |r| r.reason = "other".into()),
+            ("server", |r| r.server = "github".into()),
+            ("kind", |r| r.kind = RecordKind::Decision),
+            ("tool", |r| r.tool = "tenant.retire".into()),
+            ("the platform chain", |r| r.tenant = Some("platform".into())),
+            ("the default chain", |r| r.tenant = None),
+        ];
+        let of_a_step: [(&str, Edit); 10] = [
+            ("deny", |r| r.decision = Decision::Deny),
+            ("reason", |r| r.reason = "other".into()),
+            ("server", |r| r.server = "github".into()),
+            ("kind", |r| r.kind = RecordKind::Decision),
+            ("tool", |r| r.tool = "tenancy.enabled".into()),
+            ("subject", |r| {
+                r.originating_subject = "urn:attenuo:admin".into();
+            }),
+            ("operator", |r| {
+                r.originating_subject = "urn:attenuo:cli:An Operator".into();
+            }),
+            ("no member", |r| r.tenancy = None),
+            ("another member", |r| r.session_id = Some("s".into())),
+            ("chain", |r| r.tenant = Some("acme".into())),
+        ];
+        let step = turned_on(1, TenancyStep::DefaultMark);
+        let cases = (of_a_retire.map(|(what, edit)| (what, edit, retired(1))))
+            .into_iter()
+            .chain(of_a_step.map(|(what, edit)| (what, edit, step.clone())));
+        let at = u128::from(crate::ordinary_tail_limit(4)) - 1;
+        for (what, edit, mut record) in cases {
+            assert!(crate::held_to_no_bound(&record));
+            edit(&mut record);
+            assert!(!crate::held_to_no_bound(&record), "{what}");
+            let own = std::slice::from_ref(&record);
+            assert_eq!(written(&mut unsigned(at - 1), own, false), [true], "{what}");
+            assert_eq!(written(&mut unsigned(at), own, true), [false], "{what}");
+        }
+    }
+
+    /// In a batch with other records, one held to no bound is written wherever it stands, and
+    /// the ordinary ones stop at the bound, also when it is the only record left over.
+    #[test]
+    fn a_record_held_to_no_bound_is_written_out_of_a_mixed_batch() {
+        let at = u128::from(crate::ordinary_tail_limit(4)) - 1;
+        let own = || retired(1);
+        for (free, batch, expected) in [
+            (0, vec![own(), plain(2)], vec![true, false]),
+            (0, vec![plain(2), own()], vec![false, true]),
+            (0, vec![plain(2), own(), plain(3)], vec![false, true, false]),
+            (1, vec![plain(2), own()], vec![true, true]),
+            (1, vec![own(), plain(2)], vec![true, false]),
+            (1, vec![plain(2), plain(3), own()], vec![true, false, true]),
+            (2, vec![plain(2), own(), plain(3)], vec![true, true, false]),
+        ] {
+            let mut chain = unsigned(at - free);
+            assert_eq!(written(&mut chain, &batch, false), expected, "{free}");
+            let seqs: Vec<u64> = chain.entries.keys().copied().collect();
+            assert_eq!(seqs, (1..=seqs.len() as u64).collect::<Vec<_>>());
+        }
     }
 }

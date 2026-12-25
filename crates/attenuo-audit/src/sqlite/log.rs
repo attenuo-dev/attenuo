@@ -276,7 +276,7 @@ impl Checkpointing {
 pub const MAX_BATCH: usize = 256;
 
 pub use crate::chain_engine::{
-    checkpoint_slack, ordinary_tail_limit, slack_eligible, slack_tail_limit,
+    checkpoint_slack, held_to_no_bound, ordinary_tail_limit, slack_eligible, slack_tail_limit,
     ACCOUNT_DEACTIVATE_TOOL, ACCOUNT_DELETE_TOOL, ACCOUNT_REFUSED_CALL, CHECKPOINT_SLACK_MAX,
     GROUP_CHANGE_TOOL, GROUP_DELETE_TOOL, PROMOTE_NO_DRIFT, PROMOTE_TOOL, SIGNING_BUDGET,
     SLACK_TOOLS,
@@ -314,7 +314,8 @@ pub struct SignerStats {
     /// `head - newest checkpoint`: entries no checkpoint covers yet, as of the last commit or
     /// checkpoint of this store. With a healthy signer it stays near `checkpoint_every`; it
     /// reaches the bound ([`ordinary_tail_limit`], [`slack_tail_limit`]) only while the signer
-    /// cannot sign.
+    /// cannot sign, and goes past it only by the records [`held_to_no_bound`] and those of an
+    /// acknowledgement.
     pub unsigned_tail: u64,
     /// No checkpoint is signed now: the signer's last pass failed (it is tried again every
     /// second), its thread did not start, or it is latched (`latched_at`).

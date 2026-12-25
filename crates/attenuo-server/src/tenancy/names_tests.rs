@@ -682,6 +682,32 @@ async fn a_confirmation_does_not_serve_other_files() {
     assert_eq!(s.row("acme"), Some(NameState::Retired));
 }
 
+/// A disabled tenant is retired when its chain is past its bound of unsigned entries: the chain
+/// has no keys while the tenant is disabled, so nothing can shorten it. Both chains get the
+/// record, and the name is refused from then on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disabled_tenant_is_retired_past_the_bound_of_unsigned_entries() {
+    let mut f = Fixture::new();
+    f.config.audit.checkpoint_every = 1000;
+    f.tenant("acme", true);
+    let s = f.start();
+    s.activity("acme", 3);
+    drop(s);
+    f.tenant("acme", false);
+    f.config.audit.checkpoint_every = 1;
+    let s = f.start();
+    assert_eq!(s.chain_kid("acme"), None);
+    let (status, body) = s.retire("acme").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(s.row("acme"), Some(NameState::Retired));
+    let mine = s.records_in(&tenant_id("acme"), TOOL_TENANT_RETIRED);
+    assert_eq!(mine.len(), 1);
+    assert_eq!(
+        s.records_in(&TenantId::platform(), TOOL_TENANT_RETIRED),
+        mine
+    );
+}
+
 /// A retired name is served again only with the current confirmation, by a tenants reload:
 /// a wrong one is refused, a current one at a start waits for the reload, and one that went
 /// stale (the old chain grew) is refused. Then `tenant.name_reused` is in both chains, one id,
