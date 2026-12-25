@@ -346,12 +346,12 @@ pub(crate) enum StoreCmd {
     /// transaction, rows as stored, nothing hashed or signed again; read it all back, compare each
     /// table's digest and verify the copy with the same keys; then commit and mark it `done`. The
     /// file is never written to. With `--dry-run` it does every step and rolls back: the schema is
-    /// left as it was, and the time it took is an estimate of the downtime. A copy made by
-    /// `audit backup` is taken by a dry run only, until a server ended the old access in it or
-    /// `audit restore-mark --keep-access` had it kept. Exits 0 when the copy
-    /// is committed (or the dry run passed), 2 when a check refused and nothing was written, 3 when
-    /// the copy failed after the schema was marked (run it again, or drop the schema and migrate it
-    /// again), 4 when the copy's commit was not confirmed (it may be in the schema: read the
+    /// left as it was, and the time it took is an estimate of the downtime. A copy as
+    /// `audit backup` made it is taken by a dry run only, until a server ended the old access in it
+    /// or `audit restore-mark --keep-access` had it kept. Exits 0 when the copy is committed (or
+    /// the dry run passed), 2 when a check refused and nothing was written, 3 when the copy failed
+    /// after the schema was marked (run it again, or drop the schema and migrate it again), 4 when
+    /// the copy's commit was not confirmed (it may be in the schema: read the
     /// marker before anything else), 1 on an error.
     Import(StoreImportArgs),
     /// Raise the schema's `min_reader_version`.
@@ -488,7 +488,7 @@ pub(crate) struct StoreImportArgs {
     #[arg(long, value_name = "PATH")]
     pub config: Option<std::path::PathBuf>,
     /// Do every step and every check, then roll the copy back. Changes nothing. It takes a copy
-    /// made by `audit backup`, which a real import refuses, and says so.
+    /// as `audit backup` made it, which a real import refuses, and says so.
     #[arg(long)]
     pub dry_run: bool,
     /// Rows per insert statement.
@@ -1892,10 +1892,10 @@ pub(crate) enum AuditCmd {
     /// an older attenuo. `--keep-access` has the next server keep the leases and sessions of a
     /// marked file: only for a copy taken after the server stopped for good, so that nothing
     /// was written after it. The next server writes an audit record either way. `store import`
-    /// refuses a marked file until a server ended the access or it was kept. This command refuses
-    /// while a server holds the file (its `<db>.lock`), and changes nothing but the mark.
-    /// Exits 0 when it did what was asked, 2 when `--keep-access` found nothing to keep or the
-    /// file is in use, 1 on an error.
+    /// refuses a marked file until a server ended the access and recorded that, or it was kept.
+    /// This command refuses while a server holds the file (its `<db>.lock`), and changes nothing
+    /// but the mark. Exits 0 when it did what was asked, 2 when `--keep-access` found nothing to
+    /// keep or the file is in use, 1 on an error.
     RestoreMark {
         /// The database file: the server's `[audit] sqlite_path`.
         #[arg(long, value_name = "PATH")]

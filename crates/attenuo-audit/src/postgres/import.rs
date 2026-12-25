@@ -18,9 +18,10 @@
 //!    source with customer-held encryption keys are checked here too, against its chains and
 //!    the KEK of the target's config, with the source's fence and snapshot held and nothing of
 //!    the target (`import/keys.rs`). A build that does not read sealed
-//!    records, as every shipped one today, refuses such a source instead. A source with the
-//!    mark of a backup is refused before all of this, unless its access was kept or this is a
-//!    dry run: nothing ends the access in the target.
+//!    records, as every shipped one today, refuses such a source instead. Before the
+//!    source is verified, one with the mark of a backup is refused, unless its access was kept:
+//!    nothing ends the access in the target. A dry run takes a copy as `audit backup` made it,
+//!    and refuses the other marks as a real import does.
 //! 2. The target: the schema is at this build's version exactly, its triggers are all there
 //!    and enabled, its record format is this build's, and it is empty: no row in any table but
 //!    those the migration made, no leader ever (epoch 0), the generated budget keys. A table
