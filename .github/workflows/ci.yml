@@ -647,7 +647,8 @@ jobs:
           cargo build --locked -p attenuo-server -p attenuo-cli
           cargo build --locked -p attenuo-proxy --features testing --example fake_mcp
           echo "BIN_DIR=$PWD/target/debug" >> "$GITHUB_ENV"
-      - run: bash scripts/upgrade-smoke.sh
+      # The drill must still see the migration when the caller suppresses info logs.
+      - run: RUST_LOG=error bash scripts/upgrade-smoke.sh
       - run: bash scripts/old-sdk-smoke.sh python
         if: ${{ !cancelled() }}
       - run: bash scripts/old-sdk-smoke.sh typescript
