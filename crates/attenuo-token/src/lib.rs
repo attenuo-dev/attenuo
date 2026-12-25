@@ -27,7 +27,8 @@
 //!
 //! An issuer may sign its tokens with a short-lived key made in memory that the issuer key
 //! certified, so that a key service signs only the audit log and one certificate for each such
-//! key ([`delegation`], ADR-0041).
+//! key ([`delegation`], ADR-0041). It may sign the audit log with a key that is for nothing else
+//! ([`Issuer::with_audit_key`]).
 //!
 //! [`ExchangeRequest`] and [`ExchangeResponse`] give the JSON shapes for an HTTP token-exchange
 //! endpoint.
