@@ -15,15 +15,15 @@
 //!
 //! - The tenant's directory is opened once for each operation: a load, a build of the tenant's
 //!   state, one write of a state file. Everything in it is reached beneath that open handle, one
-//!   component at a time ([`crate::tenancy::beneath`]).
+//!   component at a time (`tenancy::beneath`).
 //! - A path is resolved to its *place*, a path below the directory with no link in it. The
 //!   loaded config holds the place, under the directory's own path, as the file's name.
 //! - A file is opened by its place, and a link met there at any component is refused. Its bytes,
 //!   its owner, its mode and its digest are those of the one open handle
 //!   ([`TenantDir::read_file`]), and what is made of the file later is made of those bytes
-//!   ([`crate::tenancy::files`]).
+//!   (`tenancy::files`).
 //! - A file the server writes is written the same way: its directory is opened by its place for
-//!   each write, and the file is made and renamed in the open directory ([`WrittenPlace`]).
+//!   each write, and the file is made and renamed in the open directory (`WrittenPlace`).
 //!
 //! What a change of the tree can do is give another file of the same tenant, or an error.
 //! [`TenantDir::recheck`] and the digests then say whether the files belong together: every path
