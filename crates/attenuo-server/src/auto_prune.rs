@@ -19,8 +19,8 @@
 //!    plus the monotonic time since, so inside one process a wall clock that jumps ahead never
 //!    makes more old enough than the real time that passed, with or without new entries. Every
 //!    guard of a manual prune applies: a signed checkpoint at the boundary, no live run below it,
-//!    and `[audit.sink]` caught up (not degraded, a checkpoint at or past the boundary delivered
-//!    since start, the anchor of the prune before delivered). Nothing allowed: the run is
+//!    and `[audit.sink]` caught up (not degraded, a checkpoint at or past the boundary known to
+//!    be delivered, the anchor of the prune before delivered). Nothing allowed: the run is
 //!    `skipped`, with the guard that stopped it as the reason. A plan of more than
 //!    `max_entries_per_run` entries is planned again with that limit, so a large old log is pruned
 //!    in several runs; when no checkpoint falls inside the limit, the smallest allowed checkpoint

@@ -3,6 +3,7 @@
 //! export then verifies on its own); the shipped copies still catch it.
 
 mod common;
+mod logs;
 
 use attenuo_audit::{
     checkpoint_line, cross_check, entry_line, header_line, parse_export, parse_shipped,
@@ -254,8 +255,8 @@ fn the_cross_checks_take_the_default_chain_only() {
 type Owed = (Vec<u64>, Option<(u64, Option<String>)>);
 
 /// What a SQLite log holds for the sink: the newest checkpoint of each chain that verifies,
-/// each time it is asked (no delivery of one is recorded), and each anchor that verifies. The
-/// default chain is judged under the keys given, a tenant's under its own.
+/// each time it is asked (this log is given no sink, so it notes no delivery), and each anchor
+/// that verifies. The default chain is judged under the keys given, a tenant's under its own.
 #[test]
 fn a_sqlite_log_answers_the_newest_checkpoint_of_each_chain() {
     use attenuo_audit::{
@@ -330,4 +331,350 @@ fn a_sqlite_log_answers_the_newest_checkpoint_of_each_chain() {
     a.chain_apply_trust(&acme, CheckpointTrust::default())
         .unwrap();
     assert_eq!(read(&keys(&iss))[1], (vec![], None));
+}
+
+/// A log in a file with the default chain and the chains of `acme` and `beta`, each with
+/// checkpoints at 2, 4 and 6 that no delivery is known of.
+struct Noted {
+    _dir: tempfile::TempDir,
+    path: std::path::PathBuf,
+    issuer: Issuer,
+    own: [Issuer; 2],
+    chains: [attenuo_core::TenantId; 3],
+}
+
+const PLAIN: attenuo_audit::ChainOptions = attenuo_audit::ChainOptions {
+    slack: false,
+    synced: false,
+};
+
+impl Noted {
+    fn new() -> Self {
+        use attenuo_core::TenantId;
+        let dir = tempfile::tempdir().unwrap();
+        let of = Self {
+            path: dir.path().join("log.sqlite"),
+            _dir: dir,
+            issuer: issuer(),
+            own: [issuer(), issuer()],
+            chains: [
+                TenantId::default_tenant(),
+                TenantId::parse("acme").unwrap(),
+                TenantId::parse("beta").unwrap(),
+            ],
+        };
+        let log = of.open(None);
+        for i in 0..3 {
+            of.grow(&log, i);
+        }
+        of
+    }
+
+    /// The log, as a server whose sink has the id `sink` opens it.
+    fn open(&self, sink: Option<&str>) -> SqliteAudit {
+        use attenuo_audit::AuditChainsIn as _;
+        let mut log = SqliteAudit::open(&self.path)
+            .unwrap()
+            .with_checkpointing(self.issuer.detached_signer(), 1_000);
+        if let Some(sink) = sink {
+            log = log.with_delivery_sink(sink);
+        }
+        log.chains_require_own_keys();
+        for (chain, own) in self.chains[1..].iter().zip(&self.own) {
+            log.chain_set_signer(chain, Some(own.detached_signer()))
+                .unwrap();
+        }
+        log
+    }
+
+    /// Two more records on each chain, and a checkpoint.
+    fn grow(&self, log: &SqliteAudit, i: usize) {
+        use attenuo_audit::AuditChainsIn as _;
+        let now = time::OffsetDateTime::now_utc();
+        for n in [2 * i, 2 * i + 1] {
+            log.append(record(n)).unwrap();
+            for chain in &self.chains[1..] {
+                log.chain_append(chain, record(n), PLAIN).unwrap();
+            }
+        }
+        log.checkpoint_signed(now).unwrap();
+        for chain in &self.chains[1..] {
+            log.chain_checkpoint_signed(chain, now).unwrap();
+        }
+    }
+
+    /// The hash that the checkpoint at `seq` signs, on the chain at `at`.
+    fn hash(&self, log: &SqliteAudit, at: usize, seq: u64) -> String {
+        use attenuo_audit::AuditChainsIn as _;
+        let found = match at {
+            0 => log.checkpoints_before(seq + 1, 1),
+            _ => log.chain_checkpoints_before(&self.chains[at], seq + 1, 1),
+        };
+        let cp = found.unwrap().remove(0);
+        assert_eq!(cp.seq, seq);
+        cp.head_hash
+    }
+
+    fn deliver(&self, log: &SqliteAudit, at: usize, seq: u64) {
+        use attenuo_audit::AuditChainsIn as _;
+        let hash = self.hash(log, at, seq);
+        let now = time::OffsetDateTime::now_utc();
+        log.chain_note_delivered(&self.chains[at], seq, &hash, now)
+            .unwrap();
+    }
+
+    /// Of each chain, the seq of the checkpoint owed and how far the sink is noted to be.
+    fn owed(&self, log: &SqliteAudit) -> [(Option<u64>, Option<u64>); 3] {
+        use attenuo_audit::AuditChainsIn as _;
+        let read = log.chains_owed(&self.chains, &keys(&self.issuer)).unwrap();
+        let of: Vec<_> = read
+            .into_iter()
+            .map(|o| {
+                let o = o.unwrap();
+                (o.checkpoint.map(|cp| cp.seq), o.delivered)
+            })
+            .collect();
+        of.try_into().unwrap()
+    }
+}
+
+fn sql(log: &SqliteAudit, text: &str) {
+    log.with_connection(|c| Ok(c.execute_batch(text)?)).unwrap();
+}
+
+/// What the sink took is noted in the file: a log opened on it again owes nothing until a newer
+/// checkpoint is signed. The note only moves forward, whatever order the deliveries end in, and
+/// it is that of one chain and one sink.
+#[test]
+fn a_noted_delivery_outlives_the_process_and_only_moves_forward() {
+    let of = Noted::new();
+    let log = of.open(Some("one"));
+    assert_eq!(of.owed(&log), [(Some(6), None); 3]);
+    of.deliver(&log, 0, 4);
+    assert_eq!(
+        of.owed(&log),
+        [(Some(6), Some(4)), (Some(6), None), (Some(6), None)]
+    );
+    of.deliver(&log, 0, 2);
+    assert_eq!(of.owed(&log)[0], (Some(6), Some(4)));
+    of.deliver(&log, 0, 6);
+    of.deliver(&log, 1, 6);
+    of.deliver(&log, 1, 4);
+    of.deliver(&log, 2, 6);
+    assert_eq!(of.owed(&log), [(None, Some(6)); 3]);
+    drop(log);
+
+    let log = of.open(Some("one"));
+    assert_eq!(of.owed(&log), [(None, Some(6)); 3]);
+    of.grow(&log, 3);
+    assert_eq!(of.owed(&log), [(Some(8), Some(6)); 3]);
+    drop(log);
+
+    // Another sink took nothing yet, and what it takes moves no note of the first.
+    let log = of.open(Some("two"));
+    assert_eq!(of.owed(&log), [(Some(8), None); 3]);
+    of.deliver(&log, 1, 8);
+    assert_eq!(
+        of.owed(&log),
+        [(Some(8), None), (None, Some(8)), (Some(8), None)]
+    );
+    drop(log);
+    assert_eq!(of.owed(&of.open(Some("one"))), [(Some(8), Some(6)); 3]);
+
+    // With no sink nothing is noted, and nothing noted is read.
+    let log = of.open(None);
+    of.deliver(&log, 0, 8);
+    assert_eq!(of.owed(&log), [(Some(8), None); 3]);
+    drop(log);
+    assert_eq!(of.owed(&of.open(Some("one")))[0], (Some(8), Some(6)));
+}
+
+/// A note that does not read, or does not name a checkpoint the chain holds, with its hash, that
+/// verifies, counts for nothing: the newest checkpoint is owed, one line of the log says so, and
+/// the next delivery takes its place, also one of a lower seq. The log itself verifies as before.
+#[test]
+fn a_note_that_fits_no_checkpoint_counts_for_nothing() {
+    use attenuo_audit::AuditChainsIn as _;
+    for at in 0..3 {
+        let name = ["default", "acme", "beta"][at];
+        for case in [
+            "another hash",
+            "the hash of another chain",
+            "above the head",
+            "between two checkpoints",
+            "the hash of another checkpoint",
+            "a hash that is no text",
+            "a seq that is no number",
+        ] {
+            let of = Noted::new();
+            let log = of.open(Some("one"));
+            let change = match case {
+                "another hash" => format!("head_hash = '{}'", "ab".repeat(32)),
+                "the hash of another chain" => {
+                    format!("head_hash = '{}'", of.hash(&log, (at + 1) % 3, 6))
+                }
+                "above the head" => "seq = 600".into(),
+                "between two checkpoints" => "seq = 5".into(),
+                "a hash that is no text" => {
+                    format!("head_hash = CAST(x'{}' AS TEXT)", "ff".repeat(64))
+                }
+                "a seq that is no number" => "seq = 'six'".into(),
+                _ => "seq = 4".into(),
+            };
+            of.deliver(&log, at, 6);
+            assert_eq!(of.owed(&log)[at], (None, Some(6)));
+            sql(
+                &log,
+                &format!(
+                    "PRAGMA ignore_check_constraints = ON; \
+                     UPDATE sink_notes SET {change} WHERE tenant = '{name}'; \
+                     PRAGMA ignore_check_constraints = OFF;"
+                ),
+            );
+            drop(log);
+            let log = of.open(Some("one"));
+            let (owed, said) = logs::logged(|| [of.owed(&log), of.owed(&log)]);
+            assert_eq!(owed.map(|o| o[at]), [(Some(6), None); 2], "{name}: {case}");
+            let line = format!("the note of what was delivered of the chain \"{name}\"");
+            assert_eq!(said.matches(&line).count(), 1, "{case}: {said}");
+            assert!(log.verify_chain_signed(&keys(&of.issuer)).unwrap().ok);
+            for chain in &of.chains[1..] {
+                assert!(log.chain_verify(chain).unwrap().ok);
+            }
+            of.deliver(&log, at, 2);
+            assert_eq!(of.owed(&log)[at], (Some(6), Some(2)), "{name}: {case}");
+        }
+
+        // The note fits, and the checkpoint it names does not verify: the newest one that does is
+        // owed, and a delivery of an earlier one takes the note's place.
+        let of = Noted::new();
+        let log = of.open(Some("one"));
+        of.deliver(&log, at, 6);
+        spoil(
+            &log,
+            at,
+            "(SELECT signature FROM {t} WHERE seq = 4 AND {f})",
+        );
+        let (owed, said) = logs::logged(|| [of.owed(&log)[at], of.owed(&log)[at]]);
+        assert_eq!(owed, [(Some(4), None); 2], "{name}");
+        assert_eq!(said.matches("names the checkpoint at seq 6").count(), 1);
+        of.deliver(&log, at, 4);
+        assert_eq!(of.owed(&log)[at], (None, Some(4)), "{name}");
+        // The new note moves forward only, as any other.
+        of.deliver(&log, at, 2);
+        assert_eq!(of.owed(&log)[at], (None, Some(4)), "{name}");
+    }
+}
+
+/// A note that counts for nothing under one set of keys and counts again under the next, as after
+/// a reload of the keys, moves forward only from then on.
+#[test]
+fn a_note_that_counts_again_does_not_move_back() {
+    use attenuo_audit::AuditChainsIn as _;
+    let of = Noted::new();
+    let log = of.open(Some("one"));
+    of.deliver(&log, 0, 4);
+    let (read, said) = logs::logged(|| log.chains_owed(&of.chains[..1], &keys(&issuer())));
+    let read = read.unwrap().remove(0).unwrap();
+    assert_eq!(read.delivered, None);
+    assert_eq!(said.matches("does not verify under the keys").count(), 1);
+    assert_eq!(of.owed(&log)[0], (Some(6), Some(4)));
+    of.deliver(&log, 0, 2);
+    assert_eq!(of.owed(&log)[0], (Some(6), Some(4)));
+}
+
+/// A note that was written after another one was read and counted for nothing is not moved back
+/// for it.
+#[test]
+fn only_the_note_that_counted_for_nothing_is_replaced() {
+    let of = Noted::new();
+    let log = of.open(Some("one"));
+    of.deliver(&log, 0, 6);
+    let good = format!("seq = 6, head_hash = '{}'", of.hash(&log, 0, 6));
+    for wrong in [
+        "seq = 5".into(),
+        format!("head_hash = '{}'", "ab".repeat(32)),
+    ] {
+        sql(&log, &format!("UPDATE sink_notes SET {wrong}"));
+        assert_eq!(of.owed(&log)[0], (Some(6), None), "{wrong}");
+        sql(&log, &format!("UPDATE sink_notes SET {good}"));
+        of.deliver(&log, 0, 2);
+        assert_eq!(of.owed(&log)[0], (None, Some(6)), "{wrong}");
+    }
+}
+
+/// Put `signature` (SQL, with `{t}` the table and `{f}` the filter of its rows) on the checkpoint
+/// at 6 of the chain at `at`.
+fn spoil(log: &SqliteAudit, at: usize, signature: &str) {
+    let (t, f) = match at {
+        0 => ("checkpoints", "1"),
+        1 => ("tenant_checkpoints", "tenant = 'acme'"),
+        _ => ("tenant_checkpoints", "tenant = 'beta'"),
+    };
+    let signature = signature.replace("{t}", t).replace("{f}", f);
+    sql(
+        log,
+        &format!(
+            "DROP TRIGGER IF EXISTS {t}_no_update; \
+             UPDATE {t} SET signature = {signature} WHERE seq = 6 AND {f}"
+        ),
+    );
+}
+
+/// A note of an old checkpoint whose row does not read counts for nothing, and does not keep the
+/// chain from what it is owed.
+#[test]
+fn a_note_of_a_checkpoint_that_does_not_read_holds_up_no_chain() {
+    let of = Noted::new();
+    let log = of.open(Some("one"));
+    // The read of what is owed takes the newest checkpoints a page at a time: the one at 6 is not
+    // on the first.
+    for i in 3..73 {
+        of.grow(&log, i);
+    }
+    for at in 0..3 {
+        of.deliver(&log, at, 6);
+        spoil(&log, at, "CAST(x'ff' AS TEXT)");
+    }
+    assert_eq!(of.owed(&log), [(Some(146), None); 3]);
+}
+
+/// A note of a checkpoint that a prune took is no fault: nothing is said, and the newest one is
+/// owed.
+#[test]
+fn a_note_below_a_prune_is_passed_over_in_silence() {
+    use attenuo_audit::{AuditRetention as _, PruneLimits, PRUNE_TOOL};
+    let of = Noted::new();
+    let log = of.open(Some("one"));
+    of.deliver(&log, 0, 4);
+    let limits = PruneLimits {
+        min_age: Duration::ZERO,
+        sink: None,
+        now: time::OffsetDateTime::now_utc(),
+    };
+    let pruned = |arguments: &Value| {
+        let call = attenuo_core::ToolCall::new("attenuo", PRUNE_TOOL, arguments.clone());
+        let mut record = record(0).with_kind(attenuo_core::RecordKind::Admin);
+        record.arguments_digest = call.arguments_digest();
+        record.tool = call.tool;
+        record.server = "attenuo".into();
+        record
+    };
+    log.prune_through_expecting(6, None, &Default::default(), &limits, &pruned)
+        .unwrap();
+    while !log.prune_step(100).unwrap().done {}
+    log.settle_checkpoints().unwrap();
+    let (owed, said) = logs::logged(|| of.owed(&log)[0]);
+    assert_eq!(owed, (Some(7), None));
+    assert!(!said.contains("the note of what was delivered"), "{said}");
+
+    // An anchor that does not read cannot tell of the prune. The chain is answered all the same.
+    log.mark_anchor_shipped(6, time::OffsetDateTime::now_utc())
+        .unwrap();
+    sql(&log, "UPDATE audit_anchors SET at = CAST(x'ff' AS TEXT)");
+    let (owed, said) = logs::logged(|| of.owed(&log)[0]);
+    assert_eq!(owed, (Some(7), None));
+    assert_eq!(said.matches("prune anchor does not read").count(), 1);
+    of.deliver(&log, 0, 7);
+    assert_eq!(of.owed(&log)[0], (None, Some(7)));
 }

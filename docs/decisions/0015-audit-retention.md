@@ -1,5 +1,5 @@
 ---
-status: accepted (2026-11-22)
+status: accepted (2026-11-22, amended 2026-12-24, see [More Information](#more-information))
 date: 2026-11-13
 decision-makers: []
 consulted: []
@@ -96,3 +96,7 @@ The decision above stands and is kept as written. Phase 2, automatic retention b
 - **Confirmation.** `crates/attenuo-server/tests/audit_auto_prune.rs`, `an_automatic_prune_and_a_restart_keep_the_files_verifiable_as_one_log` and `two_automatic_prunes_with_archive_dir_leave_files_that_verify_as_one_log` in `crates/attenuo-cli/tests/audit_prune.rs`, and `the_prefix_verify_sees_the_prefix_only` and `an_export_written_by_the_store_verifies_from_the_file` in `crates/attenuo-audit/tests/retention.rs`. The details are in the design note's [As built](../design/audit-retention.md#11-as-built), phase 2.
 
 Not done: shrinking the file in the running server. (Update 2026-11-22: `attenuo audit compact` shrinks it offline, with the server stopped; see the design note's [As built](../design/audit-retention.md#11-as-built), "Compacting".)
+
+### Update 2026-12-24: which deliveries count
+
+The decision stands. A checkpoint now counts as delivered also when it was delivered before the server started. A SQLite file has a note of the newest checkpoint that the sink took, and the Postgres store has signed rows. The note is not signed: it counts only while it names a checkpoint that the log holds and that verifies ([tenancy design](../design/tenancy-enable-and-import.md), section 4.19). So an idle log can be pruned after a restart with nothing sent again.

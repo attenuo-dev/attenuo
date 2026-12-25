@@ -559,7 +559,7 @@ fn migration_22_adds_the_accounts_and_groups() {
             ))
         })
         .unwrap();
-    assert_eq!(steps, "22 23 24 25 26");
+    assert_eq!(steps, "22 23 24 25 26 27");
     assert_eq!(files(), before, "a table was rewritten");
     for t in [
         "console_accounts",

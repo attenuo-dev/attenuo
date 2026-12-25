@@ -28,7 +28,7 @@ use crate::error::AuditError;
 
 /// The schema version this build writes and reads on Postgres: the last step of
 /// `MIGRATIONS`, equal to [`SCHEMA_VERSION`](crate::SCHEMA_VERSION) of SQLite.
-pub const POSTGRES_SCHEMA_VERSION: u32 = 26;
+pub const POSTGRES_SCHEMA_VERSION: u32 = 27;
 
 /// One step of the schema.
 pub(crate) struct Migration {
@@ -2209,6 +2209,14 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         compatible_from: 26,
         sql: V26,
     },
+    Migration {
+        version: crate::chains::SINK_NOTES_STEP,
+        description: "nothing: on SQLite the step adds the notes of what the checkpoint sink \
+                      took, which Postgres keeps in `checkpoint_deliveries`",
+        // As for version 24: a build of version 26 would run on this schema as it is.
+        compatible_from: crate::chains::SINK_NOTES_STEP,
+        sql: "-- nothing\n",
+    },
 ];
 
 const _: () = assert!(
@@ -3486,11 +3494,11 @@ mod tests {
 
     /// A build of the version before does not run on version 22, where it would let a person
     /// sign in whose account is blocked, nor on 23 to 26, which hold a table or an index it does
-    /// not know: it refuses the schema (`SchemaTooNew`), at open and at a takeover. This build
-    /// runs on each.
+    /// not know, nor on 27, which has the number alone: it refuses the schema (`SchemaTooNew`),
+    /// at open and at a takeover. This build runs on each.
     #[test]
-    fn a_build_of_the_version_before_does_not_run_on_versions_22_to_26() {
-        for version in [22, 23, 24, 25, 26] {
+    fn a_build_of_the_version_before_does_not_run_on_versions_22_to_27() {
+        for version in [22, 23, 24, 25, 26, 27] {
             let step = MIGRATIONS.iter().find(|m| m.version == version).unwrap();
             assert!(!runs_on(version - 1, step.version, step.compatible_from));
             assert!(runs_on(version, step.version, step.compatible_from));
