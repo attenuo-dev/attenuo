@@ -168,7 +168,7 @@ Now delegate less to a sub-agent. The `coder` agent gets one tool:
 
 ```sh
 CODER=$(ATTENUO_TOKEN="$ROOT" ATTENUO_CLIENT_SECRET="$CODER_SECRET" attenuo token exchange --actor coder --cap github:read_file --print token)
-attenuo token inspect "$CODER" --verify
+printf '%s\n' "$CODER" | attenuo token inspect - --verify
 ```
 
 ```text
