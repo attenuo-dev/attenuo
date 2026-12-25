@@ -1,8 +1,8 @@
 //! Output labelling at the proxy (ADR-0009), and which upstream responses reach the client.
 //!
-//! Every response the upstream gives to an allowed mediated call (`tools/call`,
-//! `resources/read`, `prompts/get`, `completion/complete`), JSON-RPC errors included, is
-//! handed to [`Authorizer::record_result`] before it is relayed. The server's authorizer
+//! Every response the upstream gives to an allowed call, JSON-RPC errors included, is handed
+//! to [`Authorizer::record_result`] before it is relayed. A call here is a request of any
+//! method that got a decision ([`is_labelled_method`]). The server's authorizer
 //! appends a `tool_result` audit record and, for an untrusted result, labels the delegation
 //! run. When that fails, the response is replaced by a JSON-RPC error with reason
 //! `label_error`: the call ran upstream, but its result never reaches the agent.
@@ -16,22 +16,26 @@
 //! method. When that fails, the message is withheld: dropped from its batch or its event, never
 //! relayed unrecorded.
 //!
+//! A response with a null or missing id answers no request the proxy awaits, so it is handled
+//! as such a message too (`answers_nothing`): the whole message is recorded under
+//! [`attenuo_core::OTHER_METHOD`] before it is relayed, and withheld when that fails.
+//!
 //! A client routes a response by its id, whatever body or stream it arrives in, and some
 //! clients match ids loosely (a JavaScript client reads `1.0` as `1`). So the proxy relays a
 //! response (a message with a `result` or an `error`, or with an `id` and no string `method`,
 //! `response_shaped`) only when `BodyAnswers::admit` lets it: its id is exactly, as a JSON
-//! value, the id of a request awaited in its scope when the message is read, and it takes
-//! that request's entry under one lock (`AwaitedResults::take_any`); an answer in the body of
-//! the `POST` that sent the request takes that `POST`'s own entry and no other
+//! value, the id of a request awaited in its scope when the message is read, and it takes that
+//! request's entry under one lock (`AwaitedResults::take_any`); an answer in the body of the
+//! `POST` that sent the request takes that `POST`'s own entry and no other
 //! (`AwaitedResults::take_own`). So two answers to one id cannot both pass. Every other
 //! response is dropped, logged and counted ([`Authorizer::observe_dropped_responses`]): a
 //! look-alike id, a second answer, an answer read before its request was remembered, one to a
 //! request the proxy refused, and a message with a string `method` and a `result` or an
-//! `error`. An error with a null id passes; a result with none does not. This holds in every
-//! `POST` body (a JSON body once it is whole, each SSE event as it passes), on the `GET`
-//! listen stream, and in a JSON or SSE answer to a `DELETE` and an error answer to a `GET`,
-//! which answer no request. A `POST` whose client sent no request gets no body: the client
-//! reads none.
+//! `error`. An error with a null id passes, once recorded as above; a result with none does
+//! not. This holds in every `POST` body (a JSON body once it is whole, each SSE event as it
+//! passes), on the `GET` listen stream, and in a JSON or SSE answer to a `DELETE` and an error
+//! answer to a `GET`, which answer no request. A `POST` whose client sent no request gets no
+//! body: the client reads none.
 //!
 //! What a response claims is recorded or filtered: an answer to an allowed call is labelled
 //! with that call's chain and `decision_id`, and an answer to a list request is filtered as
@@ -136,13 +140,12 @@ use crate::filter::{same_id, ListKind};
 use crate::jsonrpc::{self, denied_response, id_of};
 use crate::proxy::upstream_requests::UpstreamRequests;
 
-/// The methods whose responses are labelled.
-pub const LABELLED_METHODS: &[&str] = &[
-    jsonrpc::METHOD_TOOLS_CALL,
-    jsonrpc::METHOD_RESOURCES_READ,
-    jsonrpc::METHOD_PROMPTS_GET,
-    jsonrpc::METHOD_COMPLETION_COMPLETE,
-];
+/// Is the answer to an allowed request of `method` labelled? It is for every method that gets
+/// a decision: all but those forwarded after a lease check only
+/// ([`jsonrpc::is_passthrough_method`]).
+pub fn is_labelled_method(method: &str) -> bool {
+    !jsonrpc::is_passthrough_method(method)
+}
 
 /// An allowed call whose response must be labelled before it is relayed.
 #[derive(Debug, Clone)]
@@ -1503,9 +1506,10 @@ impl BodyAnswers {
     /// may when its id is exactly that of one of the `POST`'s own requests not answered yet
     /// and it takes that request's entry, or of a request awaited in the session now, whose
     /// entry it takes: a second answer to one id is dropped. What it took is kept for it. An
-    /// error with a null id passes (the proxy's own refusals have one; the stream-end shape is
-    /// disowned elsewhere); a result with none, and a message that is both a request and a
-    /// response, never do.
+    /// error with a null id, or none, passes: it answers no request, so the [`Labeller`]
+    /// records it as a message the upstream sent on its own ([`answers_nothing`]), and the
+    /// stream-end shape is disowned elsewhere. A result with none, and a message that is both a
+    /// request and a response, never pass.
     pub(crate) fn admit(&self, msg: &Value) -> bool {
         if !in_envelope(msg) {
             return false;
@@ -1728,13 +1732,21 @@ fn result_part(msg: &Value) -> (&Value, bool) {
     }
 }
 
+/// Is `msg` a response that names no request: no string `method`, and an `id` that is `null` or
+/// missing? No entry is ever awaited under such an id, so it is the answer to no call, yet a
+/// client may take it for the answer to the one request it waits for. The proxy records it as
+/// it records a message the upstream sent on its own.
+fn answers_nothing(msg: &Value) -> bool {
+    msg.is_object() && jsonrpc::method_of(msg).is_none() && msg.get("id").is_none_or(Value::is_null)
+}
+
 /// What the value of a message the upstream sent on its own is, as it is recorded and
 /// fingerprinted: its `params` (`null` without) when nothing else in it is text the upstream
-/// chose, else the whole message. So the whole message is recorded when it has a string `id`,
-/// a method that is neither an MCP method name nor one of
-/// [`attenuo_core::names::SERVER_TO_CLIENT_METHODS`], or any other member than `jsonrpc`,
-/// `id`, `method` and `params` (none is left once it was stripped to the envelope): nothing a
-/// client may read in it goes unrecorded.
+/// chose, else the whole message. So the whole message is recorded when it is a response
+/// ([`answers_nothing`]), when it has a string `id`, a method that is neither an MCP method
+/// name nor one of [`attenuo_core::names::SERVER_TO_CLIENT_METHODS`], or any other member than
+/// `jsonrpc`, `id`, `method` and `params` (none is left once it was stripped to the envelope):
+/// nothing a client may read in it goes unrecorded.
 fn message_part(msg: &Value) -> &Value {
     let Some(o) = msg.as_object() else {
         return msg;
@@ -1866,8 +1878,8 @@ impl Changes {
 /// Labels the responses to allowed calls in one body: each as the call its [`BodyAnswers`]
 /// admitted it for (one of the `POST`'s own, an earlier call of the scope, or one on the
 /// listen stream), and no other. With a [`MessageOrigin`], it also records every request and
-/// notification the upstream sends on its own in the body, before it is relayed, and withholds
-/// one that cannot be recorded.
+/// notification the upstream sends on its own in the body, and every response with a null or
+/// missing id, before it is relayed, and withholds one that cannot be recorded.
 #[derive(Clone)]
 pub(crate) struct Labeller {
     authorizer: Arc<dyn Authorizer>,
@@ -1895,6 +1907,11 @@ impl Labeller {
     /// Is `msg` a message the upstream sent on its own (a string `method`), to be recorded?
     fn is_upstream_message(&self, msg: &Value) -> bool {
         self.origin.is_some() && jsonrpc::method_of(msg).is_some()
+    }
+
+    /// Is `msg` a response with a null or missing id ([`answers_nothing`]), to be recorded?
+    fn is_unmatched_response(&self, msg: &Value) -> bool {
+        self.origin.is_some() && answers_nothing(msg)
     }
 
     /// Refuse `msg`, a message the upstream sent on its own, when it is a request of a kind
@@ -1928,12 +1945,15 @@ impl Labeller {
         }
     }
 
-    /// Record `msg`, a request or notification the upstream sent on its own. When that fails,
-    /// `msg` becomes `null`: it is withheld, never relayed unrecorded. Returns whether it was.
+    /// Record `msg`, a request or notification the upstream sent on its own, or a response with
+    /// a null or missing id, which has no method and is recorded under
+    /// [`attenuo_core::OTHER_METHOD`]. When that fails, `msg` becomes `null`: it is withheld,
+    /// never relayed unrecorded. Returns whether it was.
     async fn record_message(&self, msg: &mut Value) -> bool {
-        let (Some(origin), Some(method)) = (&self.origin, jsonrpc::method_of(msg)) else {
+        let Some(origin) = &self.origin else {
             return false;
         };
+        let method = jsonrpc::method_of(msg).unwrap_or(attenuo_core::OTHER_METHOD);
         if carries_nothing(msg) {
             return false;
         }
@@ -1999,11 +2019,14 @@ impl Labeller {
         self.origin.is_some() || self.answers.has_own_calls() || self.answers.any_claimed_call()
     }
 
-    /// Does `body` (a message or a batch) hold a response to a call, or a message the upstream
-    /// sent on its own?
+    /// Does `body` (a message or a batch) hold a response to a call, a message the upstream
+    /// sent on its own, or a response with a null or missing id?
     fn answers_any(&self, body: &Value) -> bool {
         let labelled = |m: &Value| {
-            self.is_upstream_message(m) || self.matches(m) || self.refuses_url_elicitation(m)
+            self.is_upstream_message(m)
+                || self.is_unmatched_response(m)
+                || self.matches(m)
+                || self.refuses_url_elicitation(m)
         };
         match body {
             Value::Array(items) => items.iter().any(labelled),
@@ -2012,10 +2035,11 @@ impl Labeller {
     }
 
     /// Record one message if it answers a call; replace it with a `label_error` denial when
-    /// that fails. A message the upstream sent on its own is recorded as such, and becomes
-    /// `null` when that fails. An error answer asking for URL elicitation that the upstream
-    /// may not send is replaced by the proxy's refusal, after it is recorded as the answer of
-    /// the call it answers, if any. Returns what became of it.
+    /// that fails. A message the upstream sent on its own, and a response with a null or
+    /// missing id, is recorded as such, and becomes `null` when that fails. An error answer
+    /// asking for URL elicitation that the upstream may not send is replaced by the proxy's
+    /// refusal, after it is recorded as the answer of the call it answers, if any. Returns
+    /// what became of it.
     async fn label_message(&self, msg: &mut Value) -> Labelled {
         if self.is_upstream_message(msg) {
             if self.refuse_request(msg).await {
@@ -2031,6 +2055,9 @@ impl Labeller {
             if refuse {
                 self.refuse_url_elicitation(msg).await;
                 return Labelled::Refused;
+            }
+            if self.is_unmatched_response(msg) && self.record_message(msg).await {
+                return Labelled::Withheld;
             }
             return Labelled::Kept;
         };
@@ -2109,11 +2136,11 @@ impl Labeller {
         changes
     }
 
-    /// Label the events of an SSE chunk that holds whole events. An event whose data answers
-    /// a pending call, or holds a message the upstream sent on its own, is recorded; if any of
-    /// its messages had to be replaced or withheld it is emitted again as one `message` event
-    /// with the new data (not at all when none is left), otherwise byte for byte. An event with
-    /// data the proxy cannot parse is dropped (SR-79).
+    /// Label the events of an SSE chunk that holds whole events. An event whose data answers a
+    /// pending call, or holds a message the upstream sent on its own or a response with a null
+    /// or missing id, is recorded; if any of its messages had to be replaced or withheld it is
+    /// emitted again as one `message` event with the new data (not at all when none is left),
+    /// otherwise byte for byte. An event with data the proxy cannot parse is dropped (SR-79).
     pub(crate) async fn label_events(&self, chunk: &[u8]) -> Vec<u8> {
         if !self.may_answer() {
             return chunk.to_vec();

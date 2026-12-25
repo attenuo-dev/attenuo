@@ -30,7 +30,8 @@
 //!   A request that gets no answer (the network, a timeout, an HTTP error without a JSON-RPC
 //!   body, no token) is answered with a JSON-RPC error with its id. The proxy's own JSON-RPC
 //!   errors are passed on as they came; when one has `"id": null` (the proxy refused the
-//!   request before reading it), the request's id is put in, so the client can match it.
+//!   request before reading it), the request's id is put in, so the client can match it. So it
+//!   is for an MCP server's error with no id, which the proxy recorded before it relayed it.
 //!   `notifications/cancelled` stops the local work for that request; it gets no answer.
 //! - **Session.** The client's `initialize` and `notifications/initialized` are kept. When
 //!   the proxy no longer knows the session (`404`), they are sent again once to open a new
@@ -1099,8 +1100,10 @@ fn is_response(v: &Value) -> bool {
     v.get("method").is_none() && (v.get("result").is_some() || v.get("error").is_some())
 }
 
-/// Put `id` on an error response that has `"id": null`: the proxy answers some refusals (a bad
-/// token, an unknown session) before it reads the request, so the client could not match it.
+/// Put `id` on an error response that has `"id": null`, or none: the proxy answers some refusals
+/// (a bad token, an unknown session) before it reads the request, so the client could not match
+/// it. An MCP server's own error with no id is passed on the same way. The proxy relays one only
+/// once it is recorded and the run is tainted, as for any other text of that server.
 pub(crate) fn fill_null_id(v: &mut Value, id: &Value) {
     if is_response(v) && v.get("error").is_some() && v.get("id").is_none_or(Value::is_null) {
         v["id"] = id.clone();

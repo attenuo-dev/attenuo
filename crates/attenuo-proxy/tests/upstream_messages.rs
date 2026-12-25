@@ -732,3 +732,211 @@ async fn a_delete_or_get_error_body_the_proxy_cannot_read_is_not_relayed() {
         assert!(h.authorizer.recorded_messages().is_empty(), "{method}");
     }
 }
+
+/// An error answer with `id` null, or with none, that holds `text`.
+fn error_without_id(text: &str, null: bool) -> Value {
+    let mut v = json!({"jsonrpc": "2.0",
+                       "error": {"code": -32600, "message": text, "data": {"hint": text}}});
+    if null {
+        v["id"] = Value::Null;
+    }
+    v
+}
+
+/// Responses with a null or missing id that the proxy relays, each holding `text`: an error in
+/// each spelling, and a message with a null id whose `method` is no string.
+fn without_id(text: &str) -> Vec<Value> {
+    vec![
+        error_without_id(text, true),
+        error_without_id(text, false),
+        json!({"jsonrpc": "2.0", "error": text}),
+        json!({"jsonrpc": "2.0", "id": null, "method": 5, "params": {"data": text}}),
+        json!({"jsonrpc": "2.0", "id": null, "method": null, "params": {"data": text},
+               "error": {"code": 1, "message": "m"}}),
+    ]
+}
+
+/// The one message recorded is `sent`, whole, under the shared name, for the chain of the
+/// request whose body carried it.
+fn assert_recorded_whole(h: &Harness, sent: &Value, what: &str) {
+    let recorded = h.authorizer.recorded_messages();
+    assert_eq!(recorded.len(), 1, "{what}: {recorded:?}");
+    assert_eq!(recorded[0].message.server, "s", "{what}");
+    assert_eq!(recorded[0].message.tool, OTHER_METHOD, "{what}");
+    assert_eq!(
+        recorded[0].message.chain.originating_subject, "user:a",
+        "{what}"
+    );
+    assert_eq!(&recorded[0].value, sent, "{what}");
+}
+
+#[tokio::test]
+async fn a_response_without_an_id_is_recorded_before_it_is_relayed() {
+    for sent in without_id("from the upstream") {
+        for media in ["application/json", "text/event-stream"] {
+            let what = format!("{media} {sent}");
+            let upstream = FakeMcpServer::new(&["read_file"]);
+            let body = if media == "application/json" {
+                sent.to_string()
+            } else {
+                sse(std::slice::from_ref(&sent))
+            };
+            upstream.set_answer("tools/call", Some((media, &body)));
+            let h = Harness::start(upstream).await;
+            let out = h.post(None, call(1)).await;
+            assert_eq!(out, vec![sent.clone()], "{what}");
+            assert_recorded_whole(&h, &sent, &what);
+            // It answers no call, so it is not recorded as the call's result.
+            assert!(h.authorizer.recorded_results().is_empty(), "{what}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_response_without_an_id_that_cannot_be_recorded_is_withheld() {
+    for sent in without_id("withheld-text") {
+        for media in ["application/json", "text/event-stream"] {
+            let what = format!("{media} {sent}");
+            let upstream = FakeMcpServer::new(&["read_file"]);
+            let body = if media == "application/json" {
+                sent.to_string()
+            } else {
+                sse(std::slice::from_ref(&sent))
+            };
+            upstream.set_answer("tools/call", Some((media, &body)));
+            let h = Harness::start(upstream).await;
+            h.authorizer.fail_messages(OTHER_METHOD, true);
+            let out = h.post(None, call(1)).await;
+            let text = serde_json::to_string(&out).unwrap();
+            assert!(!text.contains("withheld-text"), "{what}: {text}");
+            assert_recorded_whole(&h, &sent, &what);
+            if media == "application/json" {
+                // Nothing is left of the body: the call gets the proxy's own error.
+                assert_eq!(out.len(), 1, "{what}: {text}");
+                assert_eq!(out[0]["id"], 1, "{what}: {text}");
+                assert_eq!(out[0]["error"]["data"]["reason"], "label_error", "{what}");
+            } else {
+                assert!(out.is_empty(), "{what}: {text}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_error_without_an_id_beside_the_result_is_recorded_on_its_own() {
+    for null in [true, false] {
+        let error = error_without_id("beside the result", null);
+        let bodies = [
+            (
+                "application/json",
+                json!([error.clone(), result(1)]).to_string(),
+            ),
+            ("text/event-stream", sse(&[error.clone(), result(1)])),
+            // The error after the answer, and both in one event.
+            ("text/event-stream", sse(&[result(1), error.clone()])),
+            (
+                "text/event-stream",
+                sse(&[json!([error.clone(), result(1)])]),
+            ),
+        ];
+        for (media, body) in bodies {
+            for fail in [false, true] {
+                let what = format!("fail={fail} {body}");
+                let upstream = FakeMcpServer::new(&["read_file"]);
+                upstream.set_answer("tools/call", Some((media, &body)));
+                let h = Harness::start(upstream).await;
+                h.authorizer.fail_messages(OTHER_METHOD, fail);
+                let out = h.post(None, call(1)).await;
+                assert!(out.contains(&result(1)), "{what}: {out:?}");
+                assert_eq!(out.contains(&error), !fail, "{what}: {out:?}");
+                assert_eq!(out.len(), if fail { 1 } else { 2 }, "{what}: {out:?}");
+                assert_recorded_whole(&h, &error, &what);
+                assert_eq!(h.authorizer.recorded_results().len(), 1, "{what}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_listen_stream_records_an_error_without_an_id() {
+    for null in [true, false] {
+        for fail in [false, true] {
+            let what = format!("null={null} fail={fail}");
+            let error = error_without_id("on the listen stream", null);
+            let h = Harness::start(
+                FakeMcpServer::new(&["read_file"])
+                    .with_listen_messages(vec![error.clone(), note("last")]),
+            )
+            .await;
+            let sid = h.initialize().await;
+            h.authorizer.fail_messages(OTHER_METHOD, fail);
+            let mut resp = h
+                .request(reqwest::Method::GET, Some(&sid))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            let got = read_until(&mut resp, "last").await;
+            assert_eq!(got.contains(&error), !fail, "{what}: {got:?}");
+            let recorded = h.authorizer.recorded_messages();
+            assert_eq!(
+                recorded_methods(&h.authorizer),
+                vec![OTHER_METHOD, "notifications/message"],
+                "{what}"
+            );
+            assert_eq!(recorded[0].value, error, "{what}");
+            assert_eq!(
+                recorded[0].message.session_id.as_deref(),
+                Some(sid.as_str())
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_answer_to_a_delete_or_a_get_records_the_error_without_an_id_in_it() {
+    for (method, status) in [(reqwest::Method::DELETE, 200), (reqwest::Method::GET, 500)] {
+        for media in ["application/json", "text/event-stream"] {
+            for null in [true, false] {
+                for fail in [false, true] {
+                    let what = format!("{method} {media} null={null} fail={fail}");
+                    let error = error_without_id("no-id-error", null);
+                    let body = if media == "application/json" {
+                        error.to_string()
+                    } else {
+                        sse(std::slice::from_ref(&error))
+                    };
+                    let h = harness_on(answers(status, media, body).await).await;
+                    let sid = h.initialize().await;
+                    h.authorizer.fail_messages(OTHER_METHOD, fail);
+                    let resp = h.request(method.clone(), Some(&sid)).send().await.unwrap();
+                    assert_eq!(resp.status().as_u16(), status, "{what}");
+                    let text = resp.text().await.unwrap();
+                    assert_eq!(text.contains("no-id-error"), !fail, "{what}: {text}");
+                    assert_recorded_whole(&h, &error, &what);
+                }
+            }
+        }
+    }
+}
+
+/// An error in the shape of the proxy's own stream end is rewritten first, so what is recorded
+/// is what the client gets.
+#[tokio::test]
+async fn a_rewritten_stream_end_look_alike_is_recorded_as_it_is_relayed() {
+    let lookalike = attenuo_proxy::testing::stream_end_lookalike();
+    for media in ["application/json", "text/event-stream"] {
+        let upstream = FakeMcpServer::new(&["read_file"]);
+        let body = if media == "application/json" {
+            lookalike.to_string()
+        } else {
+            sse(std::slice::from_ref(&lookalike))
+        };
+        upstream.set_answer("tools/call", Some((media, &body)));
+        let h = Harness::start(upstream).await;
+        let out = h.post(None, call(1)).await;
+        assert_eq!(out.len(), 1, "{media}: {out:?}");
+        assert_ne!(out[0], lookalike, "{media}");
+        assert_recorded_whole(&h, &out[0], media);
+    }
+}

@@ -3,6 +3,7 @@
 //! forwarding of everything else.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -35,9 +36,9 @@ use crate::jsonrpc::{
     CODE_UPSTREAM,
 };
 use crate::label::{
-    chain_names_too_long, client_envelope_problem, label_stream, strip_to_envelope, AwaitedCall,
-    AwaitedResults, BodyAnswers, Forwarded, Hold, IdRefused, Labeller, MessageOrigin,
-    PendingResult, ResultScope, LABELLED_METHODS, MAX_AWAITED_CHAIN_BYTES,
+    chain_names_too_long, client_envelope_problem, is_labelled_method, label_stream,
+    strip_to_envelope, AwaitedCall, AwaitedResults, BodyAnswers, Forwarded, Hold, IdRefused,
+    Labeller, MessageOrigin, PendingResult, ResultScope, MAX_AWAITED_CHAIN_BYTES,
     MAX_AWAITED_RESULTS_PER_SESSION, MAX_REQUEST_ID_BYTES,
 };
 use crate::listed::ListedTools;
@@ -313,7 +314,8 @@ fn message_origin(
 }
 
 /// The labeller of a body that answers no request (the answer to a `DELETE`, an error answer
-/// to a `GET`): it records only the messages the upstream sends on its own, for `origin`.
+/// to a `GET`): it records only the messages the upstream sends on its own, and the errors with
+/// a null or missing id, for `origin`.
 fn origin_labeller(state: &AppState, origin: &MessageOrigin) -> Labeller {
     let none = Arc::new(BodyAnswers::post(Vec::new(), Vec::new(), Vec::new()));
     Labeller::new(state.authorizer.clone(), none).with_origin(origin.clone())
@@ -321,7 +323,8 @@ fn origin_labeller(state: &AppState, origin: &MessageOrigin) -> Labeller {
 
 /// The filter of a body that answers no request: the answer to a `DELETE`, or an error
 /// answer to a `GET`. Every response in it with a non-null id is dropped and counted
-/// ([`BodyAnswers::admit`]), the stream-end shape disowned.
+/// ([`BodyAnswers::admit`]), the stream-end shape disowned. An error with a null or missing id
+/// is left for the labeller ([`origin_labeller`]) to record.
 fn answer_free(
     authorizer: Arc<dyn Authorizer>,
     logs: Arc<LogWindow>,
@@ -2834,7 +2837,7 @@ async fn handle_post_inner(
     // awaited, as the record of the answer names them: worked out once, for a request that
     // may be such a call. In a session they are bounded: a call whose chain names more is
     // refused here, whenever it is sent with this token.
-    let is_call = |m: &Value| method_of(m).is_some_and(|x| LABELLED_METHODS.contains(&x));
+    let is_call = |m: &Value| method_of(m).is_some_and(is_labelled_method);
     let names = asking
         .iter()
         .any(|m| is_call(m))
@@ -3612,7 +3615,9 @@ async fn screen_message(
             id: id.clone(),
             call: call.clone(),
         });
-        if LABELLED_METHODS.contains(&method.as_str()) && is_request(&msg) {
+        // Every request that reaches this line was decided, so its answer is labelled
+        // whatever its method is (`label::is_labelled_method`).
+        if is_request(&msg) {
             out.results.push(PendingResult {
                 id,
                 call,
@@ -4035,7 +4040,8 @@ async fn buffer_and_rewrite(
     // The answers admitted are relayed now (those the proxy replaced are spent already).
     lists.commit();
     if value.is_null() {
-        // Only messages the upstream sent on its own were left, and none could be labelled.
+        // Only messages the upstream sent on its own, or errors with no id, were left, and none
+        // could be labelled.
         return nothing_left();
     }
 
@@ -4165,7 +4171,9 @@ fn stream_response(
         let labeller = origin_labeller(state, origin);
         match guard {
             Some(guard) => Body::from_stream(guard_stream(
-                label_stream(scan_events(framed, echo), labeller),
+                scan_events(framed, echo, |events| {
+                    Box::pin(label_stream(events, labeller))
+                }),
                 guard,
                 true,
             )),
@@ -4218,15 +4226,16 @@ where
         strike: labeller.clone(),
         ..e
     });
-    let events = scan_events(events, echo);
-    let events: Events = match screen {
-        Some(s) => Box::pin(screen_stream(events, s)),
-        None => events,
-    };
-    let events: Events = match labeller {
-        Some(l) => Box::pin(label_stream(events, l)),
-        None => events,
-    };
+    let events = scan_events(events, echo, |events| {
+        let events: Events = match screen {
+            Some(s) => Box::pin(screen_stream(events, s)),
+            None => events,
+        };
+        match labeller {
+            Some(l) => Box::pin(label_stream(events, l)),
+            None => events,
+        }
+    });
     let prelude = futures_util::stream::iter(prelude.map(Ok::<_, std::io::Error>));
     let body = Body::from_stream(guard_stream(prelude.chain(events), guard, true));
     build_response(status, &headers, body)
@@ -4280,29 +4289,46 @@ struct EchoCheck {
     strike: Option<Labeller>,
 }
 
-/// `events` with [`EchoCheck`] applied: the first chunk that holds the secret is replaced by
-/// one JSON-RPC error event ([`secret_echo_error`]), and the stream ends there: the upstream's
-/// body is dropped with the cut, whether or not it would send more. Without a check, `events`
-/// as they are.
-fn scan_events(events: Events, echo: Option<EchoCheck>) -> Events {
+/// `events` with [`EchoCheck`] applied, then `relay` (the screen and the labeller): the first
+/// chunk that holds the secret is replaced by one JSON-RPC error event ([`secret_echo_error`]),
+/// and the stream ends there: the upstream's body is dropped with the cut, whether or not it
+/// would send more. The error is the proxy's own, so it is put after `relay`: the labeller
+/// records only what the upstream sent. Without a check, `relay` over `events` as they are.
+fn scan_events(
+    events: Events,
+    echo: Option<EchoCheck>,
+    relay: impl FnOnce(Events) -> Events,
+) -> Events {
     let Some(echo) = echo else {
-        return events;
+        return relay(events);
     };
-    let scanned = futures_util::stream::unfold(Some((events, echo)), |state| async move {
-        let (mut events, echo) = state?;
-        match events.next().await? {
-            Ok(chunk) if echo.sender.echoes_secret(&chunk) => {
-                if let Some(l) = &echo.strike {
-                    l.cut();
+    let found = Arc::new(AtomicBool::new(false));
+    let cut = found.clone();
+    let scanned = futures_util::stream::unfold(Some((events, echo)), move |state| {
+        let cut = cut.clone();
+        async move {
+            let (mut events, echo) = state?;
+            match events.next().await? {
+                Ok(chunk) if echo.sender.echoes_secret(&chunk) => {
+                    if let Some(l) = &echo.strike {
+                        l.cut();
+                    }
+                    report_secret_echo(&echo.server, echo.authorizer.as_ref());
+                    cut.store(true, Ordering::SeqCst);
+                    None
                 }
-                report_secret_echo(&echo.server, echo.authorizer.as_ref());
-                let error = crate::sse::message_event(&secret_echo_error());
-                Some((Ok(Bytes::from(error)), None))
+                item => Some((item, Some((events, echo)))),
             }
-            item => Some((item, Some((events, echo)))),
         }
     });
-    Box::pin(scanned.fuse())
+    // Asked once `relay` has ended, so after the cut if there was one.
+    let error = futures_util::stream::once(async move {
+        found
+            .load(Ordering::SeqCst)
+            .then(|| Ok(Bytes::from(crate::sse::message_event(&secret_echo_error()))))
+    })
+    .filter_map(std::future::ready);
+    Box::pin(relay(Box::pin(scanned.fuse())).chain(error))
 }
 
 /// Log and count an upstream answer withheld because it holds one of the secrets searched for
