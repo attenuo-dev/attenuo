@@ -39,9 +39,9 @@
 //! queue, between the checkpoint before the prune record and the one after it, as a
 //! [`ShippedAnchor`] envelope ([`Shipped::Anchor`]): one more webhook `POST`, file line or S3
 //! object (`<prefix>anchor-<through_seq, 20 digits>-<first 16 hex of anchor_sha256>.json`).
-//! [`SinkHandle::delivered_through`] is the highest checkpoint seq delivered since start,
-//! which the prune's "sink caught up" guard reads. An anchor is never dropped from a full
-//! queue ([`QueueItem::keep`]) and, like a checkpoint, never given up: a receiver that refuses
+//! [`SinkHandle::delivered_through`] is the highest checkpoint seq known to be delivered (since
+//! start, or noted before it), which the prune's "sink caught up" guard reads. An anchor is
+//! never dropped from a full queue ([`QueueItem::keep`]) and, like a checkpoint, never given up: a receiver that refuses
 //! it holds every later checkpoint behind it, and the sink goes degraded. Each delivery is
 //! told to [`CheckpointSink::on_anchor_delivered`] (the server records the anchor's
 //! `shipped_at`), and the server queues again at start-up any anchor not delivered yet.
@@ -975,7 +975,7 @@ impl<T: QueueItem> Queue<T> {
         owner: QueueOwner,
     ) -> anyhow::Result<Self> {
         let q = Self::unstarted(limits, role, metrics, settle, owner);
-        q.start_thread(deliver)?;
+        q.start_thread(deliver, None)?;
         Ok(q)
     }
 
@@ -1011,12 +1011,17 @@ impl<T: QueueItem> Queue<T> {
 
     /// Start the delivery thread, delivering with `deliver`. Does nothing when it runs, or
     /// when it ended after a stop; one that ended on its own (a panic) is started again, and
-    /// the item it had in flight is lost.
+    /// the item it had in flight is lost. The thread delivers on `on`, or on a runtime of its
+    /// own.
     ///
     /// # Errors
     ///
     /// When the thread cannot be spawned; the queue keeps its items.
-    pub(crate) fn start_thread(&self, deliver: Box<dyn Deliver<T>>) -> anyhow::Result<()> {
+    fn start_thread(
+        &self,
+        deliver: Box<dyn Deliver<T>>,
+        on: Option<Arc<LanesRuntime>>,
+    ) -> anyhow::Result<()> {
         let mut slot = self.thread.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(t) = slot.as_ref() {
             let mut st = self
@@ -1047,8 +1052,8 @@ impl<T: QueueItem> Queue<T> {
                 tracing::dispatcher::with_default(&dispatch, || {
                     let _span = span.entered();
                     match job {
-                        Some(job) => job.run(|| run(worker, deliver)),
-                        None => run(worker, deliver),
+                        Some(job) => job.run(|| run(worker, deliver, on)),
+                        None => run(worker, deliver, on),
                     }
                 });
             })?;
@@ -1099,7 +1104,7 @@ impl<T: QueueItem> Queue<T> {
         if let Some(t) = thread {
             if !join_by(t, until) {
                 tracing::warn!(
-                    "{} a delivery is still in flight at the end of the shutdown's grace: not \
+                    "{} a delivery is still in flight or waits for its turn at the end of the shutdown's grace: not \
                      waited for (it ends by its own timeout)",
                     self.handle.shared.role.section()
                 );
@@ -1188,9 +1193,132 @@ pub struct SinkHandle {
     anchors: Arc<AnchorTracking>,
 }
 
-/// Makes a deliverer for one lane of the sink. Each lane has its own: an HTTP client keeps
-/// its connections on the runtime that opened them, and each lane's thread runs its own.
+/// Makes a deliverer for one lane of the sink. The lanes of a webhook or S3 sink share one
+/// HTTP client ([`LanesClient`]).
 type MakeDeliver = Arc<dyn Fn() -> anyhow::Result<Box<dyn Deliver>> + Send + Sync>;
+
+/// Most deliveries the lanes have in flight at once. A lane has one at a time, so one chain
+/// takes one place at most. It gives the place back when the delivery failed, or was made and
+/// recorded; a request ends at the sink's timeout at the latest.
+const LANE_PLACES: usize = 256;
+
+/// Most connections the lanes' client opens at once, and most it keeps for a later request.
+/// The places alone do not bound the open ones: a request takes a connection that comes free
+/// before its own is open, and its own is opened to the end, and kept if there is room. So
+/// the lanes have at most about [`LANE_PLACES`] and twice this number of connections open.
+const LANE_CONNECTS: usize = 64;
+
+/// What every lane delivers on: one runtime, made when the first lane needs it, and the places
+/// of their deliveries. The connections of the client the lanes share are kept on the runtime,
+/// so a lane costs a thread and a connection while it delivers, and no runtime of its own
+/// (four open files each). The default chain's queue has its own runtime and client and needs
+/// no place: the lanes cannot hold it up.
+struct LanesRuntime {
+    rt: Mutex<Option<tokio::runtime::Runtime>>,
+    places: tokio::sync::Semaphore,
+}
+
+impl Default for LanesRuntime {
+    fn default() -> Self {
+        Self {
+            rt: Mutex::new(None),
+            places: tokio::sync::Semaphore::new(LANE_PLACES),
+        }
+    }
+}
+
+impl LanesRuntime {
+    /// # Errors
+    ///
+    /// When the runtime cannot be built; the next call tries again. When the system refuses
+    /// its thread Tokio panics instead: that ends the lane's thread, which is started again
+    /// as after any panic, with its items ([`Lanes::try_start`]).
+    fn handle(&self) -> std::io::Result<tokio::runtime::Handle> {
+        let mut slot = self.rt.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rt) = slot.as_ref() {
+            return Ok(rt.handle().clone());
+        }
+        // One worker thread: it waits for the sockets and moves the bytes. Each delivery runs
+        // on its lane's thread. The other threads look up the receiver's name, one for each
+        // delivery that opens a connection, and end ten seconds after their last lookup.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(LANE_PLACES)
+            .thread_name("attenuo-lanes")
+            .enable_all()
+            .build()?;
+        Ok(slot.insert(rt).handle().clone())
+    }
+
+    /// Wait for a place, in the order the lanes asked. `None` once `over` says that the
+    /// delivery is not to be made any more, which is asked once the place is there, and until
+    /// then every [`GATE_POLL`] and at `stop_at`.
+    async fn place(
+        &self,
+        stop_at: impl Fn() -> Option<Instant>,
+        over: impl Fn() -> bool,
+    ) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        // One wait, polled again: a new one would go to the end of the line.
+        let mut wait = std::pin::pin!(self.places.acquire());
+        loop {
+            let left = stop_at().map(|t| t.saturating_duration_since(Instant::now()));
+            let look = left.map_or(GATE_POLL, |d| d.min(GATE_POLL));
+            let got = tokio::time::timeout(look, &mut wait).await;
+            if over() {
+                return None;
+            }
+            // The places are never closed.
+            if let Ok(place) = got {
+                return place.ok();
+            }
+        }
+    }
+}
+
+impl Drop for LanesRuntime {
+    /// Waits for nothing: the last holder may be a thread of an async runtime, which must not
+    /// block.
+    fn drop(&mut self) {
+        let slot = self.rt.get_mut().unwrap_or_else(|e| e.into_inner());
+        if let Some(rt) = slot.take() {
+            rt.shutdown_background();
+        }
+    }
+}
+
+/// The HTTP client the lanes share, made at the first delivery of a lane.
+struct LanesClient {
+    timeout: Duration,
+    roots: Vec<reqwest::Certificate>,
+    built: Mutex<Option<reqwest::Client>>,
+}
+
+impl LanesClient {
+    fn new(timeout: Duration, roots: &[reqwest::Certificate]) -> Self {
+        Self {
+            timeout,
+            roots: roots.to_vec(),
+            built: Mutex::new(None),
+        }
+    }
+
+    /// # Errors
+    ///
+    /// When the client cannot be built; the next call tries again.
+    fn get(&self) -> reqwest::Result<reqwest::Client> {
+        let mut slot = self.built.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = slot.as_ref() {
+            return Ok(c.clone());
+        }
+        let c = client_builder(self.timeout, &self.roots)
+            .pool_max_idle_per_host(LANE_CONNECTS)
+            .connector_layer(tower::limit::ConcurrencyLimitLayer::new(LANE_CONNECTS))
+            // A connect whose request went on without it has no other end.
+            .connect_timeout(self.timeout)
+            .build()?;
+        Ok(slot.insert(c).clone())
+    }
+}
 
 /// How long a lane whose tenant is no longer served goes on delivering what it holds
 /// ([`CheckpointSink::retire_lane`]).
@@ -1248,12 +1376,13 @@ struct LaneSet {
 /// never by a status read.
 ///
 /// A prune's anchor is never dropped from a lane (ADR-0015), so a lane can hold more than its
-/// capacity only in anchors. What bounds them: a lane that has not delivered since the start
-/// has delivered no checkpoint of its chain, and a prune of that chain needs one at or past
-/// its boundary delivered since the start and the anchor of the last prune delivered, so no
-/// prune of the chain passes and no new anchor is made while its lane cannot deliver.
+/// capacity only in anchors. What bounds them: a prune of the chain needs a checkpoint at or
+/// past its boundary known to be delivered, and the anchor of the last prune delivered. So while
+/// its lane cannot deliver, at most one more prune of the chain passes, and one anchor is made.
 struct Lanes {
     make: MakeDeliver,
+    /// What their threads deliver on.
+    runtime: Arc<LanesRuntime>,
     limits: SinkLimits,
     metrics: Arc<Metrics>,
     delivered_through: Arc<AtomicU64>,
@@ -1394,7 +1523,7 @@ impl Lanes {
             anchors: self.anchors.clone(),
             on_delivered: self.on_delivered.clone(),
         });
-        match lane.queue.start_thread(deliver) {
+        match lane.queue.start_thread(deliver, Some(self.runtime.clone())) {
             Ok(()) => {
                 lane.delivered_at_start = lane.queue.handle.delivered();
                 if died {
@@ -1571,8 +1700,9 @@ impl Lanes {
     }
 }
 
-/// The highest checkpoint seq delivered since start of each tenant chain other than the
-/// default (plan PR 5, part 5c): a tenant's prune waits for its own chain's checkpoints.
+/// The highest checkpoint seq known to be delivered ([`SinkHandle::delivered_through`]) of each
+/// tenant chain other than the default (plan PR 5, part 5c): a tenant's prune waits for its own
+/// chain's checkpoints.
 #[derive(Debug, Default)]
 struct TenantsDelivered(Mutex<std::collections::BTreeMap<String, u64>>);
 
@@ -1716,9 +1846,7 @@ impl SinkHandle {
         if let Shipped::Anchor(a) = item {
             self.anchors.delivered(&a.anchor);
         }
-        if let Some(f) = self.lanes.on_delivered.0.get() {
-            f(item);
-        }
+        self.lanes.on_delivered.run(item);
     }
 
     /// Whether the item `mark` of the chain of `tenant` (`None`: the default chain), queued in
@@ -1750,12 +1878,23 @@ impl SinkHandle {
             .contains(&(tenant.map(str::to_string), through_seq))
     }
 
-    /// The highest checkpoint seq delivered since start; `None` before the first. The prune's
-    /// "sink caught up" guard reads it (ADR-0015).
+    /// The highest checkpoint seq delivered since start, or noted as delivered before it
+    /// (`noted_through`); `None` before the first. The prune's "sink
+    /// caught up" guard reads it (ADR-0015).
     pub fn delivered_through(&self) -> Option<u64> {
         match self.delivered_through.load(Ordering::Acquire) {
             0 => None,
             n => Some(n),
+        }
+    }
+
+    /// The store has a note that this sink took the checkpoint at `seq` of the chain of `tenant`
+    /// ([`attenuo_audit::ChainOwed::delivered`]): the count goes on from there.
+    pub(crate) fn noted_through(&self, tenant: &attenuo_core::TenantId, seq: u64) {
+        if tenant.is_default() {
+            self.delivered_through.fetch_max(seq, Ordering::AcqRel);
+        } else {
+            self.tenants_delivered.note(tenant.as_str(), seq);
         }
     }
 
@@ -1808,12 +1947,29 @@ type ItemDelivered = Box<dyn Fn(&Shipped) + Send + Sync>;
 
 /// The hook [`CheckpointSink::on_delivered`] sets, once.
 #[derive(Default)]
-struct DeliveredHook(std::sync::OnceLock<ItemDelivered>);
+struct DeliveredHook {
+    set: std::sync::OnceLock<ItemDelivered>,
+    /// Runs in the place of `set`, for a test of a server that set its own.
+    #[cfg(test)]
+    instead: std::sync::OnceLock<ItemDelivered>,
+}
+
+impl DeliveredHook {
+    fn run(&self, item: &Shipped) {
+        #[cfg(test)]
+        if let Some(f) = self.instead.get() {
+            return f(item);
+        }
+        if let Some(f) = self.set.get() {
+            f(item);
+        }
+    }
+}
 
 impl std::fmt::Debug for DeliveredHook {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DeliveredHook")
-            .field("set", &self.0.get().is_some())
+            .field("set", &self.set.get().is_some())
             .finish()
     }
 }
@@ -1914,9 +2070,7 @@ impl Deliver for Tracked {
             },
             Shipped::Anchor(a) => self.anchors.delivered(&a.anchor),
         }
-        if let Some(f) = self.on_delivered.0.get() {
-            f(item);
-        }
+        self.on_delivered.run(item);
         Ok(())
     }
 }
@@ -1939,34 +2093,59 @@ impl CheckpointSink {
         cfg.validate()?;
         let timeout = Duration::from_secs(cfg.timeout_seconds);
         let roots = sink_roots(cfg)?;
-        // Each lane gets a deliverer of its own, with its own HTTP client, from what was read
-        // once here: the token, the credentials and the CA certificates are not read again.
-        let make: MakeDeliver = match cfg.kind {
+        // The default chain's deliverer is made now. The lanes' are made later, with one HTTP
+        // client for all of them, from what was read once here: the token, the credentials and
+        // the CA certificates are not read again.
+        let client = LanesClient::new(timeout, &roots);
+        let (first, make): (Box<dyn Deliver>, MakeDeliver) = match cfg.kind {
             SinkKind::Webhook => {
                 let url = cfg.url.clone().unwrap_or_default();
                 let bearer = cfg
                     .bearer_token
                     .clone()
                     .or_else(|| std::env::var(SINK_TOKEN_ENV).ok().filter(|t| !t.is_empty()));
-                Arc::new(move || {
-                    Ok(Box::new(WebhookDeliver::new(
-                        url.clone(),
-                        bearer.clone(),
-                        timeout,
-                        &roots,
-                    )?) as Box<dyn Deliver>)
-                })
+                let first = WebhookDeliver::new(url, bearer, timeout, &roots)?;
+                let lanes = first.clone();
+                (
+                    Box::new(first),
+                    Arc::new(move || {
+                        Ok(Box::new(WebhookDeliver {
+                            client: client.get()?,
+                            ..lanes.clone()
+                        }) as Box<dyn Deliver>)
+                    }),
+                )
             }
             SinkKind::File => {
                 let path = cfg.path.clone().unwrap_or_default();
-                Arc::new(move || Ok(Box::new(FileDeliver::new(path.clone())?) as Box<dyn Deliver>))
+                (
+                    Box::new(FileDeliver::new(path.clone())?),
+                    Arc::new(move || {
+                        Ok(Box::new(FileDeliver::new(path.clone())?) as Box<dyn Deliver>)
+                    }),
+                )
             }
             SinkKind::S3 => {
                 let first = S3Deliver::from_config(cfg, timeout, &roots)?;
-                Arc::new(move || Ok(Box::new(first.again(timeout, &roots)?) as Box<dyn Deliver>))
+                let lanes = first.clone();
+                (
+                    Box::new(first),
+                    Arc::new(move || {
+                        Ok(Box::new(S3Deliver {
+                            client: client.get()?,
+                            ..lanes.clone()
+                        }) as Box<dyn Deliver>)
+                    }),
+                )
             }
         };
-        let mut sink = Self::with_lanes(make, SinkLimits::from_config(cfg), public_url, metrics)?;
+        let mut sink = Self::with_lanes(
+            first,
+            make,
+            SinkLimits::from_config(cfg),
+            public_url,
+            metrics,
+        )?;
         sink.kind = cfg.kind;
         tracing::info!(kind = %cfg.kind, capacity = cfg.queue_capacity, "[audit.sink] shipping checkpoints off the host");
         Ok(sink)
@@ -1985,6 +2164,7 @@ impl CheckpointSink {
     ) -> anyhow::Result<Self> {
         let shared: Arc<dyn Deliver> = Arc::from(deliver);
         Self::with_lanes(
+            Box::new(SharedDeliver(shared.clone())),
             Arc::new(move || Ok(Box::new(SharedDeliver(shared.clone())) as Box<dyn Deliver>)),
             limits,
             public_url,
@@ -1992,9 +2172,10 @@ impl CheckpointSink {
         )
     }
 
-    /// Start with the deliverers `make` makes: one for the default chain's queue now, and
-    /// one for each tenant chain's lane when it starts ([`Lanes`]).
+    /// Start with `first` for the default chain's queue, and the deliverers `make` makes for
+    /// each tenant chain's lane when it starts ([`Lanes`]).
     fn with_lanes(
+        first: Box<dyn Deliver>,
         make: MakeDeliver,
         limits: SinkLimits,
         public_url: Option<String>,
@@ -2005,7 +2186,7 @@ impl CheckpointSink {
         let anchors = Arc::new(AnchorTracking::default());
         let on_delivered = Arc::new(DeliveredHook::default());
         let deliver = Box::new(Tracked {
-            inner: make()?,
+            inner: first,
             delivered_through: delivered_through.clone(),
             tenants_delivered: tenants_delivered.clone(),
             anchors: anchors.clone(),
@@ -2013,6 +2194,7 @@ impl CheckpointSink {
         });
         let lanes = Arc::new(Lanes {
             make,
+            runtime: Arc::default(),
             limits,
             metrics: metrics.clone(),
             delivered_through: delivered_through.clone(),
@@ -2088,7 +2270,13 @@ impl CheckpointSink {
     /// Postgres the server records the delivery in `checkpoint_deliveries`, ADR-0037 section
     /// 7). Set once; a second call is ignored. `f` blocks the delivery thread while it runs.
     pub fn on_delivered(&self, f: impl Fn(&Shipped) + Send + Sync + 'static) {
-        let _ = self.on_delivered.0.set(Box::new(f));
+        let _ = self.on_delivered.set.set(Box::new(f));
+    }
+
+    /// Run `f` in the place of the hook that [`on_delivered`](Self::on_delivered) set.
+    #[cfg(test)]
+    pub(crate) fn on_delivered_instead(&self, f: impl Fn(&Shipped) + Send + Sync + 'static) {
+        let _ = self.on_delivered.instead.set(Box::new(f));
     }
 
     /// The anchor through `through_seq` is queued and not yet delivered.
@@ -2096,7 +2284,7 @@ impl CheckpointSink {
         self.handle().anchor_pending(through_seq)
     }
 
-    /// The highest checkpoint seq delivered since start ([`SinkHandle::delivered_through`]).
+    /// The highest checkpoint seq known to be delivered ([`SinkHandle::delivered_through`]).
     pub fn delivered_through(&self) -> Option<u64> {
         match self.delivered_through.load(Ordering::Acquire) {
             0 => None,
@@ -2169,11 +2357,42 @@ fn refill_room(capacity: usize) -> usize {
 /// not (or while an item waits for its retry).
 const GATE_POLL: Duration = Duration::from_millis(100);
 
-/// The delivery thread.
-fn run<T: QueueItem>(shared: Arc<Shared<T>>, deliver: Box<dyn Deliver<T>>) {
+/// What a delivery thread runs its deliveries on.
+enum DeliveryRuntime {
+    /// A runtime of its own.
+    Own(tokio::runtime::Runtime),
+    /// The one the lanes share, which outlives the thread ([`LanesRuntime`]).
+    Shared(tokio::runtime::Handle),
+}
+
+impl DeliveryRuntime {
+    fn new(on: Option<&LanesRuntime>) -> std::io::Result<Self> {
+        match on {
+            Some(lanes) => lanes.handle().map(Self::Shared),
+            None => tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map(Self::Own),
+        }
+    }
+
+    fn block_on<F: std::future::Future>(&self, f: F) -> F::Output {
+        match self {
+            Self::Own(rt) => rt.block_on(f),
+            Self::Shared(rt) => rt.block_on(f),
+        }
+    }
+}
+
+/// The delivery thread. It delivers on `on`, or on a runtime of its own.
+fn run<T: QueueItem>(
+    shared: Arc<Shared<T>>,
+    deliver: Box<dyn Deliver<T>>,
+    on: Option<Arc<LanesRuntime>>,
+) {
     let section = shared.role.section();
     let mut jitter = Jitter::new();
-    let Some(rt) = runtime(&shared, &mut jitter) else {
+    let Some(rt) = runtime(&shared, &mut jitter, on.as_deref()) else {
         return;
     };
     loop {
@@ -2185,23 +2404,43 @@ fn run<T: QueueItem>(shared: Arc<Shared<T>>, deliver: Box<dyn Deliver<T>>) {
         let gate = shared.gate.get();
         let mut attempt = item.item.attempts();
         loop {
+            // A lane waits for its place first, so that what is checked below still holds
+            // when the request goes out. The wait is no attempt: it counts no failure and
+            // makes no later one wait longer.
+            let stop_at = || {
+                let st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.stop_at
+            };
+            let stopped = || stop_at().is_some_and(|t| Instant::now() >= t);
+            let ended = || matches!((gate, term), (Some(g), Some(t)) if !g.still(t));
+            let place = on
+                .as_deref()
+                .map(|lanes| rt.block_on(lanes.place(stop_at, || ended() || stopped())));
             // A gated item is delivered only while its term is served: the node that queued
             // it may have lost the lead, and the next leader delivers what is owed.
-            if let (Some(g), Some(t)) = (gate, term) {
-                if !g.still(t) {
-                    tracing::info!(
-                        item = %item.item.log_id(),
-                        "{section} the term this item was queued in is over: not delivered by \
-                         this node (the leader delivers what is owed)"
-                    );
-                    let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.in_flight = None;
-                    shared.gauges(&st);
-                    break;
-                }
+            if ended() {
+                tracing::info!(
+                    item = %item.item.log_id(),
+                    "{section} the term this item was queued in is over: not delivered by \
+                     this node (the leader delivers what is owed)"
+                );
+                let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.in_flight = None;
+                shared.gauges(&st);
+                break;
+            }
+            if matches!(place, Some(None)) {
+                let st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                tracing::error!(
+                    item = %item.item.log_id(),
+                    undelivered = st.queue.len() + 1,
+                    "{section} stopping with items not delivered"
+                );
+                return;
             }
             let result =
                 crate::cluster::Scope::run(scope, || rt.block_on(deliver.deliver(&item.item)));
+            drop(place);
             // Tell the hook first, outside the lock: it may write to disk.
             let wait = crate::cluster::Scope::run(scope, || match &result {
                 Ok(()) => {
@@ -2305,14 +2544,12 @@ fn run<T: QueueItem>(shared: Arc<Shared<T>>, deliver: Box<dyn Deliver<T>>) {
 fn runtime<T: QueueItem>(
     shared: &Shared<T>,
     jitter: &mut Jitter,
-) -> Option<tokio::runtime::Runtime> {
+    on: Option<&LanesRuntime>,
+) -> Option<DeliveryRuntime> {
     let section = shared.role.section();
     let mut attempt: u32 = 0;
     loop {
-        let e = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
+        let e = match DeliveryRuntime::new(on) {
             Ok(rt) => {
                 if attempt > 0 {
                     let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2571,15 +2808,20 @@ fn sink_client(
     timeout: Duration,
     extra_roots: &[reqwest::Certificate],
 ) -> reqwest::Result<reqwest::Client> {
-    extra_roots
-        .iter()
-        .fold(
-            reqwest::Client::builder()
-                .timeout(timeout)
-                .redirect(reqwest::redirect::Policy::none()),
-            |b, c| b.add_root_certificate(c.clone()),
-        )
-        .build()
+    client_builder(timeout, extra_roots).build()
+}
+
+/// [`sink_client`], before it is built.
+fn client_builder(
+    timeout: Duration,
+    extra_roots: &[reqwest::Certificate],
+) -> reqwest::ClientBuilder {
+    extra_roots.iter().fold(
+        reqwest::Client::builder()
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none()),
+        |b, c| b.add_root_certificate(c.clone()),
+    )
 }
 
 /// A failed request as the sink logs it: reqwest's error without the URL (its query may hold
@@ -2593,7 +2835,7 @@ fn request_failed(e: reqwest::Error) -> String {
 }
 
 /// `POST` the shipped checkpoint as JSON.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct WebhookDeliver {
     client: reqwest::Client,
     url: String,
@@ -2729,7 +2971,7 @@ impl Deliver for FileDeliver {
 
 /// `PUT` each checkpoint as `<endpoint>/<bucket>/<prefix><seq>-<sha16>.json`, signed with
 /// AWS Signature Version 4.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct S3Deliver {
     client: reqwest::Client,
     endpoint: String,
@@ -2811,22 +3053,6 @@ impl S3Deliver {
             region,
             prefix,
             creds,
-        })
-    }
-
-    /// The same deliverer with an HTTP client of its own (one lane's, [`Lanes`]).
-    fn again(
-        &self,
-        timeout: Duration,
-        extra_roots: &[reqwest::Certificate],
-    ) -> anyhow::Result<Self> {
-        Ok(Self {
-            client: sink_client(timeout, extra_roots)?,
-            endpoint: self.endpoint.clone(),
-            bucket: self.bucket.clone(),
-            region: self.region.clone(),
-            prefix: self.prefix.clone(),
-            creds: self.creds.clone(),
         })
     }
 
@@ -3591,6 +3817,7 @@ mod tests {
     ) -> CheckpointSink {
         let (fake, fail) = (fake.clone(), lanes_fail.clone());
         CheckpointSink::with_lanes(
+            Box::new(FakeRef(fake.clone())),
             Arc::new(move || {
                 if fail.load(Ordering::SeqCst) {
                     anyhow::bail!("no client for this test");
@@ -3638,6 +3865,239 @@ mod tests {
         wait_until(|| fake.of("acme").len() == 2);
         assert_eq!(fake.of("acme"), [101, 102]);
         wait_until(|| sink.degraded_lanes().is_empty());
+        sink.shutdown(Duration::from_secs(1));
+    }
+
+    /// The lanes of a webhook sink share one client on one runtime: chains that deliver one
+    /// after another use the connection of the one before, where a client of its own opened
+    /// one for each chain.
+    #[test]
+    fn the_lanes_of_a_sink_share_their_connections() {
+        const CHAINS: usize = 20;
+        let opened = Arc::new(AtomicUsize::new(0));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let count = opened.clone();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let conn = conn.unwrap();
+                count.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || answer_ok(&conn));
+            }
+        });
+        let cfg: SinkSection =
+            toml::from_str(&format!("kind = \"webhook\"\nurl = \"{url}\"")).unwrap();
+        let sink = CheckpointSink::start(&cfg, None, Metrics::new()).unwrap();
+        let h = sink.handle();
+        for i in 0..CHAINS {
+            let tenant = format!("t{i}");
+            h.push(&Checkpoint {
+                tenant: Some(tenant.clone()),
+                ..cp(7)
+            });
+            wait_until(|| h.delivered_through_in(Some(&tenant)) == Some(7));
+        }
+        // A connection is free again a moment after its answer was read, so now and then the
+        // next chain opens another one.
+        let opened = opened.load(Ordering::SeqCst);
+        assert!(
+            opened < CHAINS / 2,
+            "{opened} connections for {CHAINS} chains"
+        );
+        assert_eq!(sink.lane_tenants().len(), CHAINS);
+        sink.shutdown(Duration::from_secs(1));
+    }
+
+    /// The last holder of the lanes' runtime may be a task of the server's own runtime, where
+    /// a runtime that waits for its threads must not be dropped.
+    #[tokio::test]
+    async fn a_sink_with_lanes_can_be_dropped_in_a_task() {
+        let fake = Arc::new(Fake::default());
+        let sink = CheckpointSink::with_deliver(
+            Box::new(FakeRef(fake.clone())),
+            limits(16, Duration::from_secs(60)),
+            None,
+            Metrics::new(),
+        )
+        .unwrap();
+        let sink = tokio::task::spawn_blocking(move || {
+            sink.handle().push(&Checkpoint {
+                tenant: Some("acme".into()),
+                ..cp(7)
+            });
+            wait_until(|| fake.of("acme") == [7]);
+            // The lane's thread has ended after this and holds the runtime no more.
+            sink.shutdown(Duration::from_secs(5));
+            sink
+        })
+        .await
+        .unwrap();
+        assert!(sink.lanes.runtime.rt.lock().unwrap().is_some());
+        assert_eq!(Arc::strong_count(&sink.lanes.runtime), 1);
+        drop(sink);
+    }
+
+    /// Answer each request on `conn` with 200, until the other side closes it.
+    fn answer_ok(conn: &std::net::TcpStream) {
+        use std::io::{BufRead, Read};
+        let mut r = std::io::BufReader::new(conn);
+        loop {
+            let (mut line, mut length) = (String::new(), 0);
+            loop {
+                line.clear();
+                if r.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+                let l = line.to_ascii_lowercase();
+                if let Some(n) = l.strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            r.read_exact(&mut vec![0; length]).unwrap();
+            let mut w = conn;
+            w.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                .unwrap();
+        }
+    }
+
+    /// At most [`LANE_PLACES`] lanes deliver at once. The others wait, which counts no failure,
+    /// and the default chain needs no place. A lane that is stopped while it waits sends
+    /// nothing, also when a place comes free later.
+    #[test]
+    fn the_lanes_deliver_a_bounded_number_at_once() {
+        const CHAINS: usize = LANE_PLACES + 20;
+        /// Holds each delivery of a tenant's chain until `open`.
+        struct Held {
+            fake: Arc<Fake>,
+            open: tokio::sync::watch::Receiver<bool>,
+            now: AtomicUsize,
+            most: AtomicUsize,
+        }
+        #[async_trait]
+        impl Deliver for Held {
+            async fn deliver(&self, s: &Shipped) -> Result<(), String> {
+                if s.tenant().is_some() {
+                    let n = self.now.fetch_add(1, Ordering::SeqCst) + 1;
+                    self.most.fetch_max(n, Ordering::SeqCst);
+                    let mut open = self.open.clone();
+                    open.wait_for(|o| *o).await.unwrap();
+                    self.now.fetch_sub(1, Ordering::SeqCst);
+                }
+                FakeRef(self.fake.clone()).deliver(s).await
+            }
+        }
+        let fake = Arc::new(Fake::default());
+        let (open, held) = tokio::sync::watch::channel(false);
+        let held = Arc::new(Held {
+            fake: fake.clone(),
+            open: held,
+            now: AtomicUsize::new(0),
+            most: AtomicUsize::new(0),
+        });
+        let metrics = Metrics::new();
+        let shared: Arc<dyn Deliver> = held.clone();
+        let sink = CheckpointSink::with_lanes(
+            Box::new(SharedDeliver(shared.clone())),
+            Arc::new(move || Ok(Box::new(SharedDeliver(shared.clone())) as Box<dyn Deliver>)),
+            limits(16, Duration::from_secs(60)),
+            None,
+            metrics.clone(),
+        )
+        .unwrap();
+        let h = sink.handle();
+        let push = |i: usize| {
+            h.push(&Checkpoint {
+                tenant: Some(format!("t{i}")),
+                ..cp(7)
+            });
+        };
+        (0..LANE_PLACES).for_each(push);
+        wait_until(|| held.now.load(Ordering::SeqCst) == LANE_PLACES);
+        (LANE_PLACES..CHAINS).for_each(push);
+        // The lanes with no place have their item in hand.
+        wait_until(|| {
+            let set = sink.lanes.lock();
+            set.lanes.values().all(|l| {
+                l.queue
+                    .handle
+                    .shared
+                    .state
+                    .lock()
+                    .unwrap()
+                    .in_flight
+                    .is_some()
+            })
+        });
+        h.push(&cp(1));
+        wait_until(|| fake.of("") == [1]);
+        // One that is stopped while it waits ends at once.
+        let stopped = {
+            let mut set = sink.lanes.lock();
+            let lane = set.lanes.remove(&format!("t{}", CHAINS - 1)).unwrap();
+            lane.queue.stop_now();
+            lane.queue
+        };
+        wait_until(|| stopped.thread_ended());
+        open.send(true).unwrap();
+        wait_until(|| (0..CHAINS - 1).all(|i| fake.of(&format!("t{i}")) == [7]));
+        assert!(fake.of(&format!("t{}", CHAINS - 1)).is_empty());
+        assert_eq!(held.most.load(Ordering::SeqCst), LANE_PLACES);
+        assert!(sink.degraded_lanes().is_empty());
+        assert!(
+            metrics
+                .render()
+                .contains("attenuo_audit_sink_failures_total 0"),
+            "a wait for a place is no failure"
+        );
+        sink.shutdown(Duration::from_secs(1));
+    }
+
+    /// A lane whose term ends while it waits for its place does not send that term's item, also
+    /// when the place comes free later: the leader of the next term ships what is owed.
+    #[test]
+    fn a_lane_sends_nothing_whose_term_ended_while_it_waited_for_its_place() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let l = Arc::new(crate::cluster::Leadership::manual(Some(1)));
+        rt.block_on(l.ensure_ready());
+        let fake = Arc::new(Fake::default());
+        let sink = CheckpointSink::with_deliver(
+            Box::new(FakeRef(fake.clone())),
+            limits(16, Duration::from_secs(60)),
+            None,
+            Metrics::new(),
+        )
+        .unwrap();
+        sink.gate(crate::cluster::Workers::of(&l));
+        let h = sink.handle();
+        let of = |seq: u64| Checkpoint {
+            tenant: Some("acme".into()),
+            ..cp(seq)
+        };
+        let lanes = sink.lanes.runtime.clone();
+        let all = u32::try_from(LANE_PLACES).unwrap();
+        let taken = lanes.places.try_acquire_many(all).unwrap();
+        h.push(&of(1));
+        let in_hand = || {
+            let set = sink.lanes.lock();
+            let st = set.lanes["acme"].queue.handle.shared.state.lock().unwrap();
+            st.in_flight.is_some()
+        };
+        wait_until(in_hand);
+        l.set_serving(None);
+        wait_until(|| !in_hand());
+        drop(taken);
+        l.set_serving(Some(1));
+        rt.block_on(l.ensure_ready());
+        h.push(&of(2));
+        wait_until(|| !fake.of("acme").is_empty());
+        assert_eq!(fake.of("acme"), [2]);
+        wait_until(|| lanes.places.available_permits() == LANE_PLACES);
         sink.shutdown(Duration::from_secs(1));
     }
 
@@ -3738,6 +4198,7 @@ mod tests {
             std::sync::atomic::AtomicBool::new(false),
         ));
         let sink = CheckpointSink::with_lanes(
+            Box::new(SharedDeliver(shared.clone())),
             Arc::new(move || Ok(Box::new(SharedDeliver(shared.clone())) as Box<dyn Deliver>)),
             limits(16, Duration::from_secs(60)),
             None,
@@ -3845,6 +4306,7 @@ mod tests {
             max: Duration::from_secs(3600),
         };
         let sink = CheckpointSink::with_lanes(
+            Box::new(Panics),
             Arc::new(move || {
                 count.fetch_add(1, Ordering::SeqCst);
                 Ok(Box::new(Panics) as Box<dyn Deliver>)
@@ -3854,9 +4316,7 @@ mod tests {
             Metrics::new(),
         )
         .unwrap();
-        // The default chain's deliverer is made at the start: only the lane's count here.
-        let base = made.load(Ordering::SeqCst);
-        let lane_made = || made.load(Ordering::SeqCst) - base;
+        let lane_made = || made.load(Ordering::SeqCst);
         let of = |seq: u64| {
             Shipped::Checkpoint(ShippedCheckpoint::new(
                 &Checkpoint {

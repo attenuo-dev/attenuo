@@ -1429,3 +1429,38 @@ pub fn each_prune_anchor_is_owed_until_it_is_shipped(f: &dyn Factory) {
     log.mark_anchor_shipped(4, now()).unwrap();
     assert_eq!(owed(), vec![Vec::<u64>::new(); 2], "{name}");
 }
+
+/// A store that was given no sink keeps no note of a delivery: it takes the call, and the
+/// checkpoint stays owed, on the default chain as on a tenant's.
+pub fn a_delivery_told_to_a_store_without_a_sink_changes_nothing(f: &dyn Factory) {
+    let (_switch, issuer, db) = signed(f, 2);
+    let log = db.raw_audit();
+    let name = f.name();
+    let a = tenant("chain-a");
+    let (_own_switch, own) = switched_issuer();
+    log.chain_set_signer(&a, Some(own.detached_signer()))
+        .unwrap();
+    for i in 0..2 {
+        log.chain_append(&a, record(i), PLAIN).unwrap();
+        log.append(record(20 + i)).unwrap();
+    }
+    log.chain_settle_checkpoints(&a).unwrap();
+    log.settle_checkpoints().unwrap();
+    let both = [TenantId::default_tenant(), a];
+    let owed = || -> Vec<(u64, String, Option<u64>)> {
+        let read = log.chains_owed(&both, &keys(&issuer)).unwrap();
+        read.into_iter()
+            .map(|o| {
+                let o = o.unwrap();
+                let cp = o.checkpoint.unwrap();
+                (cp.seq, cp.head_hash, o.delivered)
+            })
+            .collect()
+    };
+    let before = owed();
+    for (chain, (seq, hash, delivered)) in both.iter().zip(&before) {
+        assert_eq!((*seq, *delivered), (2, None), "{name}");
+        log.chain_note_delivered(chain, *seq, hash, now()).unwrap();
+    }
+    assert_eq!(owed(), before, "{name}");
+}

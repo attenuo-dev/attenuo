@@ -1094,6 +1094,7 @@ impl SqliteAudit {
             own = self.chain_trust(tenant).uncapped_keys();
             (&own, stored_chain(&*self.read_conn()?, tenant)?)
         };
+        let delivered = self.noted_delivery(&chain, keys)?;
         // The row of an imported section names no tenant: it is not the tenant's to ship.
         let names = |of: &Option<String>| of.is_some() != chain.is_default();
         let mut before = u64::MAX;
@@ -1127,7 +1128,8 @@ impl SqliteAudit {
         });
         Ok(crate::ChainOwed {
             anchors,
-            checkpoint,
+            checkpoint: checkpoint.filter(|cp| delivered.is_none_or(|d| d < cp.seq)),
+            delivered,
         })
     }
 }
@@ -1164,6 +1166,8 @@ impl SqliteAudit {
     }
 
     /// Put what the chain of `tenant` holds now into `holders`, after a change of its keys.
+    /// Nothing to do for a chain with no entry among the chains' keys: no step of a change
+    /// removes one, so such a chain held no key before the change either.
     fn renew(&self, holders: &mut KeyHolders, tenant: &TenantId) {
         let keys = &self.inner.chain_keys;
         if let Some(trust) = keys.given_trust(tenant) {
@@ -1535,6 +1539,16 @@ impl AuditChainsIn for SqliteAudit {
             .iter()
             .map(|t| self.owed_of(t, store_keys))
             .collect())
+    }
+
+    fn chain_note_delivered(
+        &self,
+        tenant: &TenantId,
+        seq: u64,
+        head_hash: &str,
+        at: OffsetDateTime,
+    ) -> Result<(), AuditError> {
+        self.note_delivered(&ChainRef::of(tenant), seq, head_hash, at)
     }
 
     fn chain_retention<'a>(
