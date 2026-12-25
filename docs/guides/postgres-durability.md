@@ -122,6 +122,8 @@ If it happens again, measure how long one read of the sink takes, and look for a
 4. Re-apply the revocations acknowledged in the lost window (operators' logs, `lease.revoked` notices, OTel spans), or revoke every lease issued before the split by selector.
 5. Start one node. It runs the full check at start and refuses to start while the database is behind the sink.
 
+When the text says that an audit row is gone and no trusted prune anchor covers it, first check that the key which signed the newest prune anchor of that chain is among the chain's keys. A prune removes rows and leaves an anchor for them, and the anchor counts only under a key the node trusts for that chain.
+
 Continuing from a database that is behind the sink needs a declared break in the chain (the fork acknowledgement of ADR-0037, `audit.fork_ack`). It is not built yet: until it is, the full check keeps refusing such a database. Restore a backup that is at or past the sink's newest checkpoint, or move the sink's newer checkpoints aside on purpose (and keep them) before you start.
 
 ## Limits
