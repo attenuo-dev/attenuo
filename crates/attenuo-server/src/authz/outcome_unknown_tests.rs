@@ -85,6 +85,7 @@ when { !context.approval.present };"#,
         LeaseId::new("l1"),
     )
     .unwrap();
+    let chain = super::bind_hops(&*leases, chain);
     let call = ToolCall::new("bank", "send", json!({"to": "x"}));
     let ctx = CallContext {
         token_presented: true,
@@ -294,6 +295,7 @@ fn a_follow_up_deny_whose_outcome_is_unknown_still_refuses_the_call() {
             LeaseId::new("l1"),
         )
         .unwrap();
+        let chain = super::bind_hops(&*leases, chain);
         let d = p.decide(&chain, &ToolCall::new("bank", "balance", json!({})), now);
         assert!(!d.is_allow(), "{fault:?}: {d:#?}");
         assert_eq!(d.reason, REASON_LEASE_REVOKED, "{fault:?}");

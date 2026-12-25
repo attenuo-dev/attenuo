@@ -88,6 +88,7 @@ when { !context.approval.present };"#,
         LeaseId::new("l1"),
     )
     .unwrap();
+    let chain = super::bind_hops(&*leases, chain);
     let call = ToolCall::new("bank", "send", json!({"to": "x"}));
     let ctx = CallContext {
         token_presented: true,
@@ -167,6 +168,7 @@ when { !context.approval.present };"#,
         LeaseId::new("l1"),
     )
     .unwrap();
+    let chain = super::bind_hops(&*leases, chain);
     let call = ToolCall::new("bank", "send", json!({"to": "x"}));
     let ctx = CallContext {
         token_presented: true,
@@ -255,6 +257,7 @@ when { !context.approval.present };"#,
         LeaseId::new("l1"),
     )
     .unwrap();
+    let chain = super::bind_hops(&*leases, chain);
     let call = ToolCall::new("bank", "send", json!({"to": "x"}));
     let ctx = CallContext {
         token_presented: true,

@@ -51,7 +51,11 @@ fn a_decision_with_a_sealed_record_names_its_policies() {
         .with_policies_str(r#"@id("open") permit(principal, action, resource);"#)
         .build()
         .unwrap();
-    let p = Pipeline::new(Arc::new(SharedPolicy::new(engine)), leases, audit.clone());
+    let p = Pipeline::new(
+        Arc::new(SharedPolicy::new(engine)),
+        leases.clone(),
+        audit.clone(),
+    );
     let chain = DelegationChain::root(
         OriginatingUser {
             subject: "alice".into(),
@@ -66,6 +70,7 @@ fn a_decision_with_a_sealed_record_names_its_policies() {
         LeaseId::new("l1"),
     )
     .unwrap();
+    let chain = super::bind_hops(&*leases, chain);
     let ctx = CallContext {
         token_presented: true,
         ..CallContext::default()

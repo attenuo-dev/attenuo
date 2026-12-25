@@ -10,8 +10,8 @@
 //! ([`HmacSlot::clear`]). Sealed ones are opened at the first operation that needs one
 //! ([`HmacSlot::get`]) and held for the life of the store, so a server starts while the key
 //! service is down, and works once the keys can be had. A server asks for them at its start and
-//! at each takeover, before an operation does ([`RunLimitKeys`]). Opening can call the key service and
-//! read the store: like every call of a [`TenantSealer`](crate::value_seal::TenantSealer) it is
+//! at each takeover, before an operation does ([`RunLimitKeys`]). Opening can call the key service
+//! and read the store: like every call of a [`TenantSealer`](crate::value_seal::TenantSealer) it is
 //! made with no lock of the store held and no transaction open.
 
 use std::collections::BTreeMap;
@@ -67,7 +67,10 @@ impl StoredForm {
         <[ValueEnvelope; 3]>::try_from(sealed)
             .map(Self::Sealed)
             .map_err(|_| {
-                refused("some of the keys are sealed and some are not: the store was changed outside attenuo")
+                refused(
+                    "some of the keys are sealed and some are not: the store was changed outside \
+                     attenuo",
+                )
             })
     }
 }

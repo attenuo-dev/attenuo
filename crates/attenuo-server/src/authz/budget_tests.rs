@@ -52,6 +52,10 @@ when { context.input has amount && context.input.amount > 1000 };
 "#;
 
 fn chain(limits: Limits, now: OffsetDateTime) -> DelegationChain {
+    chain_on("l1", limits, now)
+}
+
+fn chain_on(lease: &str, limits: Limits, now: OffsetDateTime) -> DelegationChain {
     DelegationChain::root(
         OriginatingUser {
             subject: "alice".into(),
@@ -63,9 +67,18 @@ fn chain(limits: Limits, now: OffsetDateTime) -> DelegationChain {
         CapabilitySet::from_iter([Capability::new("bank", "send").with_limits(limits)]),
         now,
         Duration::hours(1),
-        LeaseId::new("l1"),
+        LeaseId::new(lease),
     )
     .unwrap()
+}
+
+/// The chain with `limits` on lease `l1`, which `p`'s store holds and now binds to it.
+fn issued(p: &Pipeline, limits: Limits, now: OffsetDateTime) -> DelegationChain {
+    issued_on(p, "l1", limits, now)
+}
+
+fn issued_on(p: &Pipeline, lease: &str, limits: Limits, now: OffsetDateTime) -> DelegationChain {
+    super::bind_hops(&*p.leases, chain_on(lease, limits, now))
 }
 
 fn pipeline(leases: Arc<dyn TenantLeaseStore>, audit: Arc<dyn AuditSink>) -> Pipeline {
@@ -123,7 +136,11 @@ fn charges_allowed_calls_and_records_what_was_left() {
         .unwrap();
     let audit = Arc::new(MemoryAudit::new());
     let p = pipeline(leases, audit.clone());
-    let c = chain(Limits::default().with_calls(2).with_sum("amount", 50), now);
+    let c = issued(
+        &p,
+        Limits::default().with_calls(2).with_sum("amount", 50),
+        now,
+    );
 
     let d = p.decide(&c, &send(json!(40)), now);
     assert!(d.is_allow(), "{d:?}");
@@ -174,7 +191,7 @@ fn denied_call_is_not_charged() {
         .register(&LeaseId::new("l1"), None, now + Duration::hours(1))
         .unwrap();
     let p = pipeline(leases.clone(), Arc::new(MemoryAudit::new()));
-    let c = chain(Limits::default().with_calls(1), now);
+    let c = issued(&p, Limits::default().with_calls(1), now);
     // Cedar forbids it: nothing is spent, so the next permitted call still has its budget.
     let d = p.decide(&c, &send(json!(5000)), now);
     assert_eq!(d.reason, attenuo_policy::REASON_POLICY_DENY);
@@ -194,7 +211,7 @@ fn negative_or_string_amount_is_refused() {
         .register(&LeaseId::new("l1"), None, now + Duration::hours(1))
         .unwrap();
     let p = pipeline(leases, Arc::new(MemoryAudit::new()));
-    let c = chain(Limits::default().with_sum("amount", 5000), now);
+    let c = issued(&p, Limits::default().with_sum("amount", 5000), now);
     for amount in [json!("1500"), json!(-1200), json!(1.5)] {
         let d = p.decide(&c, &send(amount.clone()), now);
         assert_eq!(d.reason, REASON_LIMIT_ARG_INVALID, "{amount}");
@@ -211,7 +228,7 @@ fn charge_and_audit_append_commit_together() {
         .unwrap();
     let audit = Arc::new(FlakyAudit::default());
     let p = pipeline(leases.clone(), audit.clone());
-    let c = chain(Limits::default().with_calls(1), now);
+    let c = issued(&p, Limits::default().with_calls(1), now);
     audit.fail.store(true, Ordering::SeqCst);
     let d = p.decide(&c, &send(json!(1)), now);
     assert_eq!(d.reason, REASON_AUDIT_ERROR);
@@ -289,8 +306,8 @@ impl AuditSink for SpyAudit {
     }
 }
 
-/// A log and a lease store at `durability`, the lease store in the log's file or, with
-/// `apart`, in a file of its own.
+/// A log and a lease store (with the leases `l1` to `l3`) at `durability`, the lease store in the
+/// log's file or, with `apart`, in a file of its own.
 fn file_stores(
     dir: &tempfile::TempDir,
     durability: Durability,
@@ -305,9 +322,11 @@ fn file_stores(
         path
     };
     let leases = SqliteLeaseStore::open_with(lease_path, durability).unwrap();
-    leases
-        .register(&LeaseId::new("l1"), None, now + Duration::hours(1))
-        .unwrap();
+    for lease in ["l1", "l2", "l3"] {
+        leases
+            .register(&LeaseId::new(lease), None, now + Duration::hours(1))
+            .unwrap();
+    }
     (Arc::new(leases), Arc::new(SpyAudit::new(audit)))
 }
 
@@ -322,16 +341,16 @@ fn sum_charge_is_synced_by_the_decision_append_on_a_shared_file() {
     let p = pipeline(leases.clone(), audit.clone());
     assert!(p.charge_sync_on_append);
 
-    let sum = chain(Limits::default().with_sum("amount", 50), now);
+    let sum = issued(&p, Limits::default().with_sum("amount", 50), now);
     let d = p.decide(&sum, &send(json!(40)), now);
     assert!(d.is_allow(), "{d:?}");
     assert_eq!(audit.take_calls(), ["append_synced"]);
     // Over the limit: nothing charged, nothing to sync.
     let d = p.decide(&sum, &send(json!(20)), now);
     assert_eq!(d.reason, REASON_BUDGET_EXHAUSTED);
-    let calls = chain(Limits::default().with_calls(5), now);
+    let calls = issued_on(&p, "l2", Limits::default().with_calls(5), now);
     assert!(p.decide(&calls, &send(json!(1)), now).is_allow());
-    let free = chain(Limits::default(), now);
+    let free = issued_on(&p, "l3", Limits::default(), now);
     assert!(p.decide(&free, &send(json!(1)), now).is_allow());
     assert_eq!(audit.take_calls(), ["append", "append", "append"]);
     // The first decision's record carries what it charged.
@@ -353,7 +372,7 @@ fn sum_charge_syncs_itself_when_the_append_cannot_cover_it() {
         let (leases, audit) = file_stores(&dir, durability, apart, now);
         let p = pipeline(leases, audit.clone());
         assert_eq!(p.charge_sync_on_append, defers, "{durability}");
-        let sum = chain(Limits::default().with_sum("amount", 50), now);
+        let sum = issued(&p, Limits::default().with_sum("amount", 50), now);
         assert!(p.decide(&sum, &send(json!(40)), now).is_allow());
         assert_eq!(audit.take_calls(), ["append"], "{durability} apart={apart}");
     }
@@ -367,7 +386,7 @@ fn deferred_sum_charge_is_refunded_when_the_synced_append_fails() {
     let dir = tempfile::tempdir().unwrap();
     let (leases, audit) = file_stores(&dir, Durability::Normal, false, now);
     let p = pipeline(leases.clone(), audit.clone());
-    let c = chain(Limits::default().with_sum("amount", 50), now);
+    let c = issued(&p, Limits::default().with_sum("amount", 50), now);
     audit.fail.store(true, Ordering::SeqCst);
     let d = p.decide(&c, &send(json!(50)), now);
     assert_eq!(d.reason, REASON_AUDIT_ERROR);
@@ -384,15 +403,17 @@ fn deferred_sum_charge_is_refunded_when_the_synced_append_fails() {
 fn unreadable_counters_deny() {
     let now = OffsetDateTime::now_utc();
     let leases = Arc::new(SqliteLeaseStore::open_in_memory().unwrap());
-    leases
-        .register(&LeaseId::new("l1"), None, now + Duration::hours(1))
-        .unwrap();
+    for lease in ["l1", "l3"] {
+        leases
+            .register(&LeaseId::new(lease), None, now + Duration::hours(1))
+            .unwrap();
+    }
     leases
         .with_connection(|c| Ok(c.execute_batch("DROP TABLE budget_counters")?))
         .unwrap();
     let p = pipeline(leases, Arc::new(MemoryAudit::new()));
     let d = p.decide(
-        &chain(Limits::default().with_calls(5), now),
+        &issued(&p, Limits::default().with_calls(5), now),
         &send(json!(1)),
         now,
     );
@@ -403,7 +424,7 @@ fn unreadable_counters_deny() {
     );
     // A call no limit applies to is not refused: its tool is destructive, so the policy
     // sees the worst-case run usage and decides (this one permits everything).
-    let free = chain(Limits::default(), now);
+    let free = issued_on(&p, "l3", Limits::default(), now);
     let d = p.decide(&free, &send(json!(1)), now);
     assert!(d.is_allow(), "{d:?}");
     assert_eq!(d.usage, Some(UNREADABLE_USAGE));
@@ -425,7 +446,8 @@ fn stated_counters_give_the_view_a_store_holding_them_gives() {
         .register(&LeaseId::new("l1"), None, now + Duration::hours(1))
         .unwrap();
     let p = pipeline(leases, Arc::new(MemoryAudit::new()));
-    let c = chain(
+    let c = issued(
+        &p,
         Limits::default()
             .with_calls(3)
             .with_sum("amount", 50)
@@ -598,7 +620,7 @@ fn a_stuck_audit_writer_denies_within_the_append_timeout() {
             .with_append_limits(16, std::time::Duration::from_millis(200)),
     );
     let p = pipeline(leases, audit.clone());
-    let c = chain(Limits::default(), now);
+    let c = issued(&p, Limits::default(), now);
     let (held_tx, held_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let holder = {
@@ -646,7 +668,7 @@ fn a_limited_argument_in_another_case_is_refused_and_not_charged() {
             .unwrap();
         let audit = Arc::new(MemoryAudit::new());
         let p = pipeline(leases, audit.clone());
-        let c = chain(limits.clone(), now);
+        let c = issued(&p, limits.clone(), now);
         let mut args = json!({"to": "emma", "amount": 40});
         let v = args.as_object_mut().unwrap().remove(arg).unwrap();
         let without = ToolCall::new("bank", "send", args.clone());

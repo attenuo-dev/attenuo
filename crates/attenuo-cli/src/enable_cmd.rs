@@ -16,6 +16,9 @@ use attenuo_audit::enable::{
     REFUSED_NETWORK_FILESYSTEM, REFUSED_NOT_OWNER, REFUSED_PRUNE_UNFINISHED,
     REFUSED_SCHEMA_NOT_CURRENT, REFUSED_TENANT_ROWS,
 };
+use attenuo_audit::enable_encryption::{
+    REFUSED_CONSOLE_ACCOUNTS, REFUSED_PENDING_RECORDS, REFUSED_TENANCY,
+};
 use attenuo_audit::{
     AuditError, EnableCommand, EnableCommandError, EnableReport, TenancyMarker, TenancyProgress,
     TenancyState,
@@ -28,7 +31,7 @@ use crate::{print_json, render, Outcome};
 
 /// The refusal of a real run without `--acknowledge-no-way-back`, made before the store is
 /// opened.
-const NOT_ACKNOWLEDGED: &str = "not_acknowledged";
+pub(crate) const NOT_ACKNOWLEDGED: &str = "not_acknowledged";
 
 /// `store enable-tenancy` with `args`: run it and print its answer.
 pub(crate) fn run(args: &EnableTenancyArgs, json: bool) -> Result<Outcome> {
@@ -144,7 +147,7 @@ fn failed(store: &AnyStore, e: EnableCommandError) -> Result<Answer> {
 }
 
 /// The store's error, its text escaped and cut: it may quote the store.
-fn because(e: AuditError) -> anyhow::Error {
+pub(crate) fn because(e: AuditError) -> anyhow::Error {
     anyhow::anyhow!("{}", shown(&e.to_string()))
 }
 
@@ -208,13 +211,16 @@ fn checks_passed(store: &AnyStore, marked_before: bool) -> Vec<&'static str> {
 }
 
 /// What a check that passed says, in words.
-fn check_in_words<'a>(store: &AnyStore, code: &'a str) -> &'a str {
+pub(crate) fn check_in_words<'a>(store: &AnyStore, code: &'a str) -> &'a str {
     match code {
         // A standby holds nothing a check could see.
         REFUSED_IN_USE if matches!(store, AnyStore::Postgres(_)) => {
             "no node leads it, and no other store command runs on it"
         }
         REFUSED_IN_USE => "no server runs on it",
+        REFUSED_TENANCY => "tenancy is off for it",
+        REFUSED_CONSOLE_ACCOUNTS => "it holds no console accounts or groups",
+        REFUSED_PENDING_RECORDS => "every record that waits for its audit log can go into it",
         REFUSED_NETWORK_FILESYSTEM => "it is not known to be on a network filesystem",
         REFUSED_PRUNE_UNFINISHED => "no prune of it stopped halfway",
         REFUSED_SCHEMA_NOT_CURRENT => "its schema is this build's",
@@ -450,4 +456,4 @@ pub(crate) fn shown(text: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

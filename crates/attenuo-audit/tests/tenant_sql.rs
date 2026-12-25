@@ -529,6 +529,16 @@ fn no_postgres_upsert_on_a_tenant_table_updates_on_conflict() {
 /// [`platform_scope_is_named_only_where_listed`].
 const PLATFORM_SCOPE: &[(&str, &str, usize, &str)] = &[
     (
+        "attenuo-audit/src/postgres/chain_key_reads.rs",
+        "platform_snapshot",
+        1,
+        "what up to 256 tenant chains need to be given their keys, with no fence because a \
+         standby and a node taking over give them too: each chain's form, the names of the \
+         keys of its imported section, its stored key ceilings, and the newest checkpoint and \
+         anchor that name each key under one. Each row is read for the chain asked for, by its \
+         tenant, a signature is checked for that chain, and no row is written",
+    ),
+    (
         "attenuo-audit/src/postgres/deliveries/owed.rs",
         "platform_fenced_snapshot",
         1,

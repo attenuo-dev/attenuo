@@ -37,6 +37,7 @@ const PROXY_401_REASONS = [
   "lease_revoked",
   "lease_expired",
   "lease_unknown",
+  "chain_not_issued",
   "dpop_required",
   "invalid_dpop_proof",
   "use_dpop_nonce",

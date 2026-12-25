@@ -100,17 +100,21 @@ pub enum RateLimitedBy {
     AdminFailedAuth = 4,
     /// `tenant_reloads_per_minute`, a tenant's own keys and policy reloads.
     TenantReload = 5,
+    /// The fixed bound on the key bundles of a tenant (`GET /admin/encryption/keys`), no key of
+    /// `[limits]`. Its series are written from its first refusal on.
+    KeyBundle = 6,
 }
 
 impl RateLimitedBy {
     /// Every limit, in index order.
-    pub const ALL: [RateLimitedBy; 6] = [
+    pub const ALL: [RateLimitedBy; 7] = [
         RateLimitedBy::Token,
         RateLimitedBy::TokenUnauthenticated,
         RateLimitedBy::Mcp,
         RateLimitedBy::AuthzenSearch,
         RateLimitedBy::AdminFailedAuth,
         RateLimitedBy::TenantReload,
+        RateLimitedBy::KeyBundle,
     ];
 
     /// The label value.
@@ -122,7 +126,14 @@ impl RateLimitedBy {
             RateLimitedBy::AuthzenSearch => "authzen_search",
             RateLimitedBy::AdminFailedAuth => "admin_failed_auth",
             RateLimitedBy::TenantReload => "tenant_reload",
+            RateLimitedBy::KeyBundle => "key_bundle",
         }
+    }
+
+    /// Whether the series of this limit, now at `counts`, are written. Those of the key bundles
+    /// are not before the first refusal: no server without encryption keys has a use for them.
+    fn written(self, counts: &[AtomicU64; 2]) -> bool {
+        self != RateLimitedBy::KeyBundle || counts.iter().any(|n| n.load(Ordering::Relaxed) > 0)
     }
 }
 
@@ -1064,7 +1075,11 @@ impl Metrics {
                 RateLimitedBy::Mcp,
                 RateLimitedBy::AuthzenSearch,
                 RateLimitedBy::TenantReload,
+                RateLimitedBy::KeyBundle,
             ] {
+                if !by.written(&c.rate_limited[by as usize]) {
+                    continue;
+                }
                 for (cause, n) in ["limit", "table_full"]
                     .iter()
                     .zip(&c.rate_limited[by as usize])
@@ -2226,6 +2241,9 @@ impl Metrics {
             "counter",
         );
         for by in RateLimitedBy::ALL {
+            if !by.written(&self.rate_limited[by as usize]) {
+                continue;
+            }
             for (cause, c) in ["limit", "table_full"]
                 .iter()
                 .zip(&self.rate_limited[by as usize])

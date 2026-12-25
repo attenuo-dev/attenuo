@@ -83,6 +83,8 @@ pub enum StreamEndCause {
     LeaseExpired,
     /// The re-check found a lease of the chain unknown to the store (recorded).
     LeaseUnknown,
+    /// The re-check found that the chain is not the one its leases were issued for (recorded).
+    ChainNotIssued,
     /// The lease store could not answer; the chain counts as inactive (recorded).
     LeaseError,
     /// Any other lease reason from a custom authorizer (recorded).
@@ -106,11 +108,12 @@ pub enum StreamEndCause {
 
 impl StreamEndCause {
     /// Every cause, in label order.
-    pub const ALL: [StreamEndCause; 12] = [
+    pub const ALL: [StreamEndCause; 13] = [
         StreamEndCause::TokenExpired,
         StreamEndCause::LeaseRevoked,
         StreamEndCause::LeaseExpired,
         StreamEndCause::LeaseUnknown,
+        StreamEndCause::ChainNotIssued,
         StreamEndCause::LeaseError,
         StreamEndCause::LeaseOther,
         StreamEndCause::RecheckUnavailable,
@@ -124,11 +127,12 @@ impl StreamEndCause {
     /// The causes whose end is a `stream.end` record: the `reason` label values of the
     /// server's `audit_records_suppressed_total`. They lead [`StreamEndCause::ALL`], so their
     /// [`index`](StreamEndCause::index) is also their position here.
-    pub const RECORDED: [StreamEndCause; 6] = [
+    pub const RECORDED: [StreamEndCause; 7] = [
         StreamEndCause::TokenExpired,
         StreamEndCause::LeaseRevoked,
         StreamEndCause::LeaseExpired,
         StreamEndCause::LeaseUnknown,
+        StreamEndCause::ChainNotIssued,
         StreamEndCause::LeaseError,
         StreamEndCause::LeaseOther,
     ];
@@ -141,6 +145,7 @@ impl StreamEndCause {
             StreamEndCause::LeaseRevoked => "lease_revoked",
             StreamEndCause::LeaseExpired => "lease_expired",
             StreamEndCause::LeaseUnknown => "lease_unknown",
+            StreamEndCause::ChainNotIssued => "chain_not_issued",
             StreamEndCause::LeaseError => "lease_error",
             StreamEndCause::LeaseOther => "lease_other",
             StreamEndCause::RecheckUnavailable => "recheck_unavailable",
@@ -165,6 +170,7 @@ impl StreamEndCause {
             "lease_revoked" => StreamEndCause::LeaseRevoked,
             "lease_expired" => StreamEndCause::LeaseExpired,
             "lease_unknown" => StreamEndCause::LeaseUnknown,
+            "chain_not_issued" => StreamEndCause::ChainNotIssued,
             "lease_error" => StreamEndCause::LeaseError,
             _ => StreamEndCause::LeaseOther,
         }
@@ -1325,6 +1331,7 @@ mod tests {
             "lease_revoked",
             "lease_expired",
             "lease_unknown",
+            "chain_not_issued",
             "lease_error",
         ] {
             assert_eq!(StreamEndCause::of_lease_reason(reason).as_str(), reason);
