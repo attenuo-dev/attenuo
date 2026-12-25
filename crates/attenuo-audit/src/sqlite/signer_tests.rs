@@ -1883,7 +1883,7 @@ fn a_panicking_hook_does_not_skip_the_later_hooks_of_its_pass() {
 }
 
 /// The text the code under `f` logged on this thread, at every level.
-fn logged<R>(f: impl FnOnce() -> R) -> (R, String) {
+pub(crate) fn logged<R>(f: impl FnOnce() -> R) -> (R, String) {
     #[derive(Clone)]
     struct Buf(Arc<Mutex<Vec<u8>>>);
     impl std::io::Write for Buf {
@@ -2918,4 +2918,126 @@ fn a_pass_stores_nothing_after_a_foreign_append_while_it_signed() {
             found: 4
         })
     );
+}
+
+/// A log whose tenant `acme` is encrypted, with a checkpoint every five entries.
+#[cfg(feature = "testing")]
+struct SealedAcme {
+    acme: attenuo_core::TenantId,
+    log: Arc<SqliteAudit>,
+    sealer: Arc<crate::record_seal::testing::TestRecordSealer>,
+    /// Dropped last: the log writes to it until it is closed.
+    _dir: tempfile::TempDir,
+}
+
+#[cfg(feature = "testing")]
+impl SealedAcme {
+    fn new(h: &Handles) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.sqlite");
+        drop(SqliteAudit::open(&path).unwrap());
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("UPDATE audit_meta SET value = '3' WHERE key = 'min_reader_version'")
+            .unwrap();
+        crate::read_as_sealed_build_for_tests(&path.to_string_lossy());
+        let log = SqliteAudit::open(&path).unwrap();
+        let log = Arc::new(log.with_checkpointing(h.issuer.detached_signer(), 5));
+        let acme = attenuo_core::TenantId::parse("acme").unwrap();
+        let rows = SqliteLeaseStore::open(&path).unwrap();
+        let weak = Arc::downgrade(&log);
+        let own = std::slice::from_ref(&acme);
+        let sealing = crate::record_seal::testing::TestRecordSealing::new(own, &rows, weak);
+        let sealer = sealing.sealer(&acme).clone();
+        log.set_record_sealing(sealing).unwrap();
+        Self {
+            acme,
+            log,
+            sealer,
+            _dir: dir,
+        }
+    }
+
+    fn append(&self, i: i64) -> u64 {
+        use crate::chains::AuditChainsIn as _;
+        let options = crate::pending::ChainOptions::default();
+        let appended = self.log.chain_append(&self.acme, record(i), options);
+        appended.unwrap().seq
+    }
+
+    fn ask(&self) -> Result<Checkpoint, AuditError> {
+        use crate::chains::AuditChainsIn as _;
+        (self.log).chain_checkpoint_signed(&self.acme, datetime!(2026-12-25 00:00 UTC))
+    }
+}
+
+/// A chain whose thread waits for a key is answered for another reason, here a signer that is
+/// down, and is asked for again: no pass runs at once for it, over and over.
+#[cfg(feature = "testing")]
+#[test]
+fn a_chain_that_waits_for_its_keys_does_not_keep_the_passes_running() {
+    use attenuo_token::SignerErrorKind::{Timeout, Unavailable};
+    let h = Handles::new(Gate::Down);
+    let s = SealedAcme::new(&h);
+    let failed = |r: Result<Checkpoint, AuditError>, kind| {
+        let is = matches!(&r, Err(AuditError::Signer(e)) if e.kind == kind);
+        assert!(is, "{r:?}");
+    };
+    // Two entries of the keys and four: the boundary is opened, and not signed.
+    for i in 0..4 {
+        s.append(i);
+    }
+    failed(s.ask(), Unavailable);
+    s.sealer.hang(true);
+    s.append(4);
+    // The head has to be asked for. The boundary fails, now or in the pass before.
+    s.ask().unwrap_err();
+    h.set(Gate::Good);
+    let before = s.log.inner.signer.passes();
+    let late = s.ask();
+    let ran = s.log.inner.signer.passes() - before;
+    failed(late, Timeout);
+    assert!(ran < 20, "{ran} passes while the chain waits");
+    s.sealer.hang(false);
+    assert_eq!(s.ask().unwrap().seq, 7);
+}
+
+/// A chain waits for the keys of its head while a checkpoint below it is signed, and that one
+/// cannot be stored: the caller is told, and is not left to wait for the keys.
+#[cfg(feature = "testing")]
+#[test]
+fn a_chain_that_waits_for_its_keys_says_that_its_checkpoint_was_not_stored() {
+    let s = SealedAcme::new(&Handles::new(Gate::Good));
+    let signer = &s.log.inner.signer;
+    let own = std::slice::from_ref(&s.acme);
+    let at = Some(datetime!(2026-12-25 00:00 UTC));
+    let wait = |what: &str, done: &mut dyn FnMut() -> bool| {
+        let began = Instant::now();
+        while !done() {
+            assert!(began.elapsed() < Duration::from_secs(30), "{what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    s.sealer.hang(true);
+    let head = s.append(0);
+    signer.ask_chains(own, at);
+    signer.wake();
+    wait("the thread", &mut || !signer.waits.running().is_empty());
+    s.append(1);
+    let refuse = format!(
+        "CREATE TRIGGER no_checkpoint BEFORE INSERT ON tenant_checkpoints WHEN NEW.seq = {head} \
+         BEGIN SELECT RAISE(ABORT, 'refused on purpose'); END;"
+    );
+    (s.log)
+        .with_connection(|c| Ok(c.execute_batch(&refuse)?))
+        .unwrap();
+    let want = signer.ask_chains(own, at);
+    s.sealer.hang(false);
+    let mut answer = None;
+    wait("the answer", &mut || {
+        answer = signer.chain_answer(&s.acme, want);
+        answer.is_some()
+    });
+    let e = answer.unwrap().unwrap_err().to_audit();
+    assert!(e.to_string().contains("refused on purpose"), "{e}");
 }

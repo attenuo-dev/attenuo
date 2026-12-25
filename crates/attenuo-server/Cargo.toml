@@ -108,6 +108,8 @@ if-addrs = { workspace = true }
 rustix = { workspace = true, features = ["process"] }
 
 [dev-dependencies]
+# Signatures and RSA keys of the token tests, made without `jsonwebtoken`.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "alloc"] }
 # A plain `reqwest::Client` in a test, with the provider the client brings itself; attenuo's own
 # clients are made with attenuo-tls's.
 reqwest = { workspace = true, features = ["rustls-tls"] }

@@ -557,6 +557,16 @@ pub trait AuditTenancy: Send + Sync {
     /// A store fault.
     fn tenancy_facts(&self) -> Result<TenancyFacts, AuditError>;
 
+    /// The key under which the server shows what it knows of the tenants' secret files
+    /// ([`TenantFileKey`](crate::TenantFileKey)): the store's own, the same on every handle and
+    /// node of one store. The memory store makes one for its lifetime.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Storage`] when the stored key is not in clear hex (a store with
+    /// customer-held keys has it sealed); a store fault.
+    fn tenant_file_key(&self) -> Result<crate::TenantFileKey, AuditError>;
+
     /// The rows of an import into `tenant`, read in one snapshot: the oldest row the chain
     /// keeps at or above `first_own`, the first seq of its own section, and the platform chain's
     /// row whose record has the id `twin`. When the oldest own row kept is a later one, also

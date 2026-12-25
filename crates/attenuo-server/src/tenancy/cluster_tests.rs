@@ -280,7 +280,7 @@ impl Db {
         with.server.public_url = Some("https://attenuo.example".into());
         with.tenancy = Some(TenancySection {
             enabled: true,
-            directory: Some(self.tenants()),
+            directory: Some(keys.directory.clone().unwrap_or_else(|| self.tenants())),
             egress_allow: [vec!["10.0.0.0/8".into()], keys.egress_allow.clone()].concat(),
             max_live_leases: Some(1000),
             ..keys
@@ -454,8 +454,8 @@ async fn a_takeover_with_other_tenant_files_is_refused() {
         .spec
         .as_ref()
         .unwrap()
-        .digest
-        .clone();
+        .shown(a.state().tenant_file_key().unwrap())
+        .digest();
     assert_eq!(in_force["tenant:acme"], json!(acme), "{in_force}");
     assert!(in_force.get("tenant:beta").is_some(), "{in_force}");
 
@@ -517,7 +517,12 @@ async fn a_takeover_with_other_tenant_files_is_refused() {
         .unwrap();
     assert!(b.eventually_serving().await.is_some());
     let others = b.state().tenants().others();
-    assert_ne!(others.entries["acme"].spec.as_ref().unwrap().digest, acme);
+    let shown = others.entries["acme"]
+        .spec
+        .as_ref()
+        .unwrap()
+        .shown(b.state().tenant_file_key().unwrap());
+    assert_ne!(shown.digest(), acme);
     assert_eq!(
         others.entries["acme"]
             .spec
@@ -528,6 +533,219 @@ async fn a_takeover_with_other_tenant_files_is_refused() {
             .as_deref(),
         Some("Acme Corp")
     );
+}
+
+/// The secret file of [`Db::write_tenant_with_secret`], in the tenant's directory.
+const SECRET_FILE: &str = "secrets/approvals";
+
+impl Db {
+    /// `acme` with one file that holds a secret, `secret`.
+    fn write_tenant_with_secret(&self, secret: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        self.write_tenant(
+            "acme",
+            &format!(
+                "[approvals.notify]\nurl = \"https://127.0.0.1:9/approvals\"\n\
+                 secret_path = \"{SECRET_FILE}\"\n"
+            ),
+        );
+        let path = self.tenants().join("acme").join(SECRET_FILE);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, secret).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    /// A node whose tenants may name this host, where nothing answers.
+    async fn node_with_loopback(&self, name: &str) -> Node {
+        let section = TenancySection {
+            keys_directory: Some(self.keys()),
+            egress_allow: vec!["127.0.0.1/32".into()],
+            ..TenancySection::default()
+        };
+        self.node_in(name, section).await
+    }
+
+    /// Every row of every table of the schema, as text, by table.
+    fn rows(&self) -> Vec<(String, String)> {
+        let read = |sql: &str| self.admin.with_raw_tx(|tx| tx.value_text(sql)).unwrap();
+        let schema = &self.config.schema;
+        let tables = read(&format!(
+            "SELECT string_agg(tablename, ',' ORDER BY tablename) FROM pg_tables \
+             WHERE schemaname = '{schema}'"
+        ));
+        let rows = |table: &str| {
+            read(&format!(
+                "SELECT coalesce(string_agg(t::text, chr(10)), '') FROM {schema}.{table} t"
+            ))
+        };
+        tables.split(',').map(|t| (t.to_owned(), rows(t))).collect()
+    }
+}
+
+/// The digest of `acme` in `node`'s memory, as the answers of the admin API show it.
+fn acme_shown_by(node: &Node) -> super::digests::Shown {
+    let others = node.state().tenants().others();
+    let spec = others.entries["acme"].spec.as_ref().unwrap();
+    spec.shown(node.state().tenant_file_key().unwrap())
+}
+
+/// Two nodes on one store show the same values of a tenant's secret file, so the same files make
+/// no drift, and no table of the store holds the SHA-256 of that file, nor the tenant's digest
+/// over it. A standby whose secret file differs shows the drift by the tenant's name and is
+/// refused the takeover, with the same acceptance as for any file. Another store shows the same
+/// file otherwise.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_with_another_secret_file_is_refused_and_the_store_holds_no_sha256_of_one() {
+    use base64::Engine as _;
+    use sha2::{Digest as _, Sha256};
+    let test =
+        "a_takeover_with_another_secret_file_is_refused_and_the_store_holds_no_sha256_of_one";
+    let Some(db) = Db::new(test).await else {
+        return;
+    };
+    let secrets = ["approvals-secret-".repeat(3), "another-secret-".repeat(3)];
+    db.write_tenant_with_secret(&secrets[0]);
+    let a = db.node_with_loopback("a").await;
+    let b = db.node_with_loopback("b").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+    let acme = acme_shown_by(&a);
+    assert_eq!(acme.files_json()[1]["name"], SECRET_FILE);
+    assert_eq!(acme, acme_shown_by(&b));
+    assert_eq!(in_force_on(&db).await["tenant:acme"], json!(acme.digest()));
+    let report = db.report_of(&b).await;
+    assert_eq!(report["drift"], json!([]), "{report}");
+
+    let toml = std::fs::read(db.tenants().join("acme").join(super::spec::TENANT_FILE)).unwrap();
+    let toml = hex::encode(Sha256::digest(toml));
+    let mut plain: Vec<[u8; 32]> = Vec::new();
+    for secret in &secrets {
+        let sha = Sha256::digest(secret);
+        plain.push(sha.into());
+        for (label, kind) in [("attenuo-tenant-v1", ""), ("attenuo-tenant-v2", "sha256 ")] {
+            let text = format!(
+                "{label}\n11:tenant.toml {kind}{toml}\n{}:{SECRET_FILE} {kind}{}\n",
+                SECRET_FILE.len(),
+                hex::encode(sha)
+            );
+            plain.push(Sha256::digest(text).into());
+        }
+    }
+    let assert_none_stored = |acme: &str| {
+        let rows = db.rows();
+        for table in ["cluster_in_force_entries", "cluster_nodes"] {
+            assert!(
+                rows.iter().any(|(t, r)| t == table && !r.is_empty()),
+                "{table}"
+            );
+        }
+        assert!(rows.iter().any(|(_, r)| r.contains(acme)), "{acme}");
+        for (table, rows) in rows {
+            for sha in &plain {
+                use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
+                let forms = [
+                    hex::encode(sha),
+                    STANDARD_NO_PAD.encode(sha),
+                    URL_SAFE_NO_PAD.encode(sha),
+                ];
+                assert!(!forms.iter().any(|f| rows.contains(f)), "{table}");
+            }
+        }
+    };
+    assert_none_stored(&acme.digest());
+
+    // A tenants reload records what the leader then has in memory.
+    db.write_tenant_with_secret(&"a-third-secret-".repeat(3));
+    let body = reload_tenants_on(&a).await.unwrap();
+    assert_eq!(body["changes"]["changed"], json!(["acme"]), "{body}");
+    let reloaded = acme_shown_by(&a);
+    assert_ne!(reloaded, acme);
+    assert_eq!(
+        in_force_on(&db).await["tenant:acme"],
+        json!(reloaded.digest())
+    );
+    let report = db.report_of(&b).await;
+    assert_eq!(report["drift"], json!([]), "{report}");
+
+    // Only the secret file changes, and on the standby's disk only.
+    db.write_tenant_with_secret(&secrets[1]);
+    let report = db.report_of(&b).await;
+    assert_eq!(report["drift"], json!(["tenant:acme"]), "{report}");
+    drop(a);
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(b.ready().await, None, "a node with another secret served");
+    let refused = b.state().leadership.refused_override().unwrap();
+    b.state()
+        .leadership
+        .accept_cluster_digests(&refused.value())
+        .unwrap();
+    assert!(b.eventually_serving().await.is_some());
+    let changed = acme_shown_by(&b);
+    assert_ne!(changed, acme);
+    assert_eq!(
+        in_force_on(&db).await["tenant:acme"],
+        json!(changed.digest())
+    );
+    db.report_of(&b).await;
+    assert_none_stored(&changed.digest());
+
+    // The same files on another store.
+    let other = Db::new(test).await.unwrap();
+    other.write_tenant_with_secret(&secrets[1]);
+    let c = other.node_with_loopback("c").await;
+    let shown = acme_shown_by(&c);
+    assert_eq!(shown.files_json()[0], changed.files_json()[0]);
+    assert_ne!(shown.files_json()[1], changed.files_json()[1]);
+    assert_ne!(shown.digest(), changed.digest());
+}
+
+/// Two nodes, each with its tenants' files in a mounted volume of its own whose directory has
+/// another name, show no drift, and one takes over from the other with nothing accepted. A
+/// secret that differs is a drift.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nodes_with_the_same_files_in_volumes_of_their_own_take_over() {
+    use std::os::unix::fs::symlink;
+    let test = "nodes_with_the_same_files_in_volumes_of_their_own_take_over";
+    let Some(db) = Db::new(test).await else {
+        return;
+    };
+    db.write_tenant_with_secret(&"approvals-secret-".repeat(3));
+    let mut nodes = Vec::new();
+    for (pod, stamp) in [("a", "..2026_12_24.1"), ("b", "..2026_12_25.2")] {
+        let directory = db.dir.path().join(pod);
+        let secrets = directory.join("acme/secrets");
+        std::fs::create_dir_all(secrets.join(stamp)).unwrap();
+        let toml = std::path::Path::new("acme").join(super::spec::TENANT_FILE);
+        std::fs::copy(db.tenants().join(&toml), directory.join(&toml)).unwrap();
+        let secret = db.tenants().join("acme").join(SECRET_FILE);
+        std::fs::copy(secret, secrets.join(stamp).join("approvals")).unwrap();
+        symlink(stamp, secrets.join("..data")).unwrap();
+        symlink("..data/approvals", secrets.join("approvals")).unwrap();
+        let section = TenancySection {
+            directory: Some(std::fs::canonicalize(&directory).unwrap()),
+            keys_directory: Some(db.keys()),
+            egress_allow: vec!["127.0.0.1/32".into()],
+            ..TenancySection::default()
+        };
+        nodes.push((db.node_in(pod, section).await, secrets));
+    }
+    let [(a, _), (b, secrets)] = <[_; 2]>::try_from(nodes).ok().unwrap();
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+    assert_eq!(acme_shown_by(&a), acme_shown_by(&b));
+    assert_eq!(db.report_of(&b).await["drift"], json!([]));
+    let own = secrets.join("approvals");
+    let same = std::fs::read(&own).unwrap();
+    std::fs::write(&own, "another-secret-".repeat(3)).unwrap();
+    assert_eq!(db.report_of(&b).await["drift"], json!(["tenant:acme"]));
+    std::fs::write(&own, same).unwrap();
+    drop(a);
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(b.ready().await, Some(2), "nothing has to be accepted");
 }
 
 /// The platform guard is a digest of its own (`guard`, plan PR 9): the leader records the

@@ -1127,6 +1127,40 @@ fn an_unpruned_store_round_trips() {
     assert!(pg.verify_chain_signed(&keys(&issuer)).unwrap().ok);
 }
 
+/// What a store shows of a tenant's secret file is the same from every handle on it, and an
+/// import brings it: a store in SQLite and the schema it was copied into show the same.
+#[test]
+fn an_import_keeps_what_is_shown_of_a_secret_file() {
+    let Some((config, issuer, dir)) = setup("an_import_keeps_what_is_shown_of_a_secret_file")
+    else {
+        return;
+    };
+    let shown = |s: &dyn attenuo_audit::AuditTenancy| {
+        let tenant = TenantId::parse("acme").unwrap();
+        s.tenant_file_key()
+            .unwrap()
+            .shown(&tenant, "token", &[7; 32])
+    };
+    let of_target = |config: &PostgresConfig| {
+        let handles = [(); 2].map(|()| PostgresAudit::open(config, &Fence::new()).unwrap());
+        let [a, b] = handles.each_ref().map(|h| shown(h));
+        assert_eq!(a, b);
+        a
+    };
+    let path = populated(dir.path(), &issuer, 40, 0);
+    let source = shown(&SqliteAudit::open(&path).unwrap());
+    let target = Target::new(&config);
+    assert_ne!(of_target(&target.config), source);
+    import_sqlite(
+        &path,
+        &target.config,
+        &keys(&issuer),
+        ImportOptions::default(),
+    )
+    .expect("import");
+    assert_eq!(of_target(&target.config), source);
+}
+
 /// A dry run does every step and check, and leaves the target as it was: no row, no marker;
 /// a real import into it follows.
 #[test]

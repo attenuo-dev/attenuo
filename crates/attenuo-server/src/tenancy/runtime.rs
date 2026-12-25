@@ -284,7 +284,8 @@ fn build_checked(
             .policy
             .policies_path
             .as_deref()
-            .map(|p| crate::tenancy::policy_reload::relative_name(tenancy, &spec.id, p)),
+            .and_then(|p| spec.name_of(p))
+            .map(str::to_owned),
         loaded_policies,
         client_rules,
         root_grants: c.root_grants.clone(),

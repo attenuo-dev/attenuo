@@ -61,6 +61,7 @@ use time::OffsetDateTime;
 use crate::config::ReuseName;
 use crate::error::ApiError;
 use crate::operators::AdminIdentity;
+use crate::routes::admin::constant_time_eq;
 use crate::state::AppState;
 use crate::tenancy::spec::TenantSpec;
 
@@ -511,13 +512,13 @@ impl Guard<'_> {
         let counts = self
             .read(|| self.audit.tenant_name_counts(tenant, self.now))
             .map_err(|e| format!("the rows of tenant `{tenant}` cannot be counted: {e}"))?;
-        let digest = counts.digest(tenant, binding(dir, retired_by));
+        let digest = self.confirmation(tenant, dir, retired_by, &counts)?;
         let Some(entry) = entry else {
             return self
                 .retired_reason(tenant, dir, retired_by, Some((&counts, &digest)))
                 .map(Some);
         };
-        if entry.confirm != digest {
+        if !constant_time_eq(entry.confirm.as_bytes(), digest.as_bytes()) {
             let base = self.retired_reason(tenant, dir, retired_by, Some((&counts, &digest)))?;
             return Ok(Some(format!(
                 "{base}; the confirm listed in [tenancy] reuse_names is not the digest of the \
@@ -621,6 +622,33 @@ impl Guard<'_> {
         Ok(None)
     }
 
+    /// The digest that confirms serving the retired name of `dir` again: of the `counts`, the
+    /// retire its row names and what is shown of its files under the key of the guard's store
+    /// ([`crate::tenancy::digests`]; `""` when they do not load). Every guard has an open store,
+    /// at a start too, so the key is always there; it is the store's own, so the digest is the
+    /// same after a restart.
+    fn confirmation(
+        &self,
+        tenant: &TenantId,
+        dir: &Dir<'_>,
+        retired_by: &str,
+        counts: &NameCounts,
+    ) -> Result<String, String> {
+        let files = match dir.spec {
+            None => String::new(),
+            Some(spec) => {
+                let key = attenuo_audit::key_step(|| self.audit.tenant_file_key())
+                    .map_err(|e| format!("the store's key for the tenants' files: {e}"))?;
+                spec.shown(&key).digest()
+            }
+        };
+        let bound = attenuo_audit::ConfirmBinding {
+            retired_by,
+            files: &files,
+        };
+        Ok(counts.digest(tenant, bound))
+    }
+
     /// The text of a retired name's refusal: with the counts and their digest when known.
     fn retired_reason(
         &self,
@@ -636,7 +664,7 @@ impl Guard<'_> {
                 let c = self
                     .read(|| self.audit.tenant_name_counts(tenant, self.now))
                     .map_err(|e| format!("the rows of tenant `{tenant}` cannot be counted: {e}"))?;
-                let d = c.digest(tenant, binding(dir, retired_by));
+                let d = self.confirmation(tenant, dir, retired_by, &c)?;
                 owned = (c, d);
                 (&owned.0, owned.1.as_str())
             }
@@ -798,15 +826,6 @@ fn twin_in(
             && e.record.kind == RecordKind::Admin
             && e.record.decision == Decision::Allow
     }))
-}
-
-/// What a confirmation for `dir` binds beside the counts: the retire its row names and the
-/// digest of its files (`""` when they do not load).
-fn binding<'a>(dir: &Dir<'a>, retired_by: &'a str) -> attenuo_audit::ConfirmBinding<'a> {
-    attenuo_audit::ConfirmBinding {
-        retired_by,
-        files: dir.spec.map_or("", |s| s.digest.as_str()),
-    }
 }
 
 /// The counts as text, for a refusal.

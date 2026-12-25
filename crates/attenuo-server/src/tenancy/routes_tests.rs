@@ -2360,7 +2360,7 @@ async fn every_file_a_build_reads_is_the_checked_one() {
         .chain(["upstream.secret", "policies.cedar"])
     {
         assert!(
-            spec_files.iter().any(|(n, _)| n == name),
+            spec_files.iter().any(|f| f.name == name),
             "{name} is digested"
         );
     }
@@ -2381,13 +2381,13 @@ async fn every_file_a_build_reads_is_the_checked_one() {
             std::fs::create_dir(&dir).unwrap();
             std::fs::write(dir.join("state.json"), "no state").unwrap();
         }
-        let loaded = read.check(&cx).map(|l| l.spec.digest);
+        let loaded = read.check(&cx).map(|l| l.spec.files);
         let built = crate::tenancy::runtime::build(&state, &spec, &keys, checked).map(drop);
         if another {
             std::fs::remove_dir_all(&dir).unwrap();
         }
         std::fs::rename(&away, &dir).unwrap();
-        assert_eq!(loaded.unwrap(), spec.digest);
+        assert_eq!(loaded.unwrap(), spec.files);
         built.unwrap();
     }
 

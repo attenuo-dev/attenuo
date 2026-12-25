@@ -431,7 +431,6 @@ impl Issuer {
                 listed: Vec::new(),
                 withdrawn: self.delegation.withdrawn.clone(),
             },
-            encoding_key: self.encoding_key.clone(),
             config: self.config.clone(),
         }
     }

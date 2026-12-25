@@ -199,12 +199,11 @@ fn a_tenant_file_with_every_allowed_section_loads() {
         Some(f.root("acme").join("policy.cedar").as_path())
     );
     // The digest covers the file and every file it names, the file first.
-    let names: Vec<&str> = spec.files.iter().map(|(n, _)| n.as_str()).collect();
+    let names: Vec<&str> = spec.files.iter().map(|f| f.name.as_str()).collect();
     assert_eq!(
         names,
         ["tenant.toml", "policy.cedar", "secrets/upstream.secret"]
     );
-    assert_eq!(spec.digest, spec::digest(&spec.files));
     // The caps: the platform's, lowered by the file.
     assert_eq!(spec.caps.max_in_flight, 4);
     assert_eq!(spec.caps.max_live_leases, Some(10));
@@ -214,7 +213,7 @@ fn a_tenant_file_with_every_allowed_section_loads() {
         "policy.cedar",
         "forbid(principal, action, resource);",
     );
-    assert_ne!(f.load("acme").unwrap().digest, spec.digest);
+    assert_ne!(f.load("acme").unwrap().files, spec.files);
 }
 
 /// The tenants reload checks a tenant's sections from the very bytes it digests: a file
@@ -224,7 +223,7 @@ fn a_tenant_file_with_every_allowed_section_loads() {
 fn a_reload_checks_the_bytes_it_digests() {
     let f = Fixture::new();
     full_tenant(&f, "acme");
-    let before = f.load("acme").unwrap().digest;
+    let before = f.load("acme").unwrap().files;
     let policy = f.root("acme").join("policy.cedar");
     let swap = policy.clone();
     spec::AFTER_DIGEST.with(|h| {
@@ -239,7 +238,7 @@ fn a_reload_checks_the_bytes_it_digests() {
         "this is not a policy"
     );
     // Checked and digested from the bytes read before the swap.
-    assert_eq!(loaded.unwrap().digest, before);
+    assert_eq!(loaded.unwrap().files, before);
     // The next reload reads the new bytes, and refuses them.
     let e = f.refused("acme");
     assert!(e.contains("polic"), "{e}");
@@ -500,8 +499,8 @@ fn a_tenants_console_roles_are_in_its_digest() {
         );
         let spec = f.load("acme").unwrap();
         assert_eq!(spec.file.console_roles.len(), 1);
-        assert_eq!(spec::files_digest(&f.dir, &id).unwrap(), spec.digest);
-        seen.push(spec.digest);
+        assert_eq!(spec::file_digests(&f.dir, &id).unwrap(), spec.files);
+        seen.push(spec.files);
     }
     assert_ne!(seen[0], seen[1]);
 }
@@ -1031,7 +1030,7 @@ fn a_refused_tenant_keeps_its_old_state() {
     let (first, changes) = merge(&Tenants::default(), f.compared(), now);
     assert_eq!(changes.added, ["acme", "beta"]);
     assert!(changes.complete());
-    let beta_digest = first.entries["beta"].spec.as_ref().unwrap().digest.clone();
+    let beta_digest = first.entries["beta"].spec.as_ref().unwrap().files.clone();
 
     // Break beta, change acme, add gamma.
     f.write("beta", "[server]\nlisten = \"0.0.0.0:1\"\n");
@@ -1052,7 +1051,7 @@ fn a_refused_tenant_keeps_its_old_state() {
         .contains("[server] is platform-only"));
     let beta = &second.entries["beta"];
     assert_eq!(
-        beta.spec.as_ref().unwrap().digest,
+        beta.spec.as_ref().unwrap().files,
         beta_digest,
         "the old state stays"
     );
@@ -1194,7 +1193,7 @@ async fn a_reload_refuses_a_published_example_secret_and_keeps_the_earlier_files
         assert_eq!(refused["kept_previous"], true, "{body}");
         let why = refused["reason"].as_str().unwrap();
         assert!(why.contains("published example secret"), "{why}");
-        assert_eq!(spec().digest, before.digest, "{section}");
+        assert_eq!(spec().files, before.files, "{section}");
         assert!(spec().enabled);
         assert_eq!(spec().file.agents[0].id, "coder");
     }
@@ -1270,7 +1269,12 @@ async fn the_reload_route_keeps_the_others_and_names_the_failed_tenant() {
     // What the registry holds is what was answered.
     let others = state.tenants().others();
     assert_eq!(
-        others.entries["beta"].spec.as_ref().unwrap().digest,
+        others.entries["beta"]
+            .spec
+            .as_ref()
+            .unwrap()
+            .shown(state.tenant_file_key().unwrap())
+            .digest(),
         beta_digest
     );
     // Requests still resolve to the default tenant only.
@@ -1416,7 +1420,9 @@ fn tenancy_on_in_a_real_config_refuses_start() {
 }
 
 /// A path in a tenant file is never followed through a link it wrote: what the loaded config
-/// holds is the canonical file that was checked.
+/// holds is the canonical file that was checked, while its name is the one written. The same
+/// content at another place is the same file by its digest, and a build refuses it until the
+/// tenant is loaded again.
 #[cfg(unix)]
 #[test]
 fn the_loaded_config_holds_the_checked_path() {
@@ -1427,7 +1433,17 @@ fn the_loaded_config_holds_the_checked_path() {
     let spec = f.load("acme").unwrap();
     let p: &Path = spec.file.policy.policies_path.as_deref().unwrap();
     assert_eq!(p, f.root("acme").join("real/policy.cedar"));
-    assert_eq!(spec.files[1].0, "real/policy.cedar");
+    assert_eq!(spec.files.iter().nth(1).unwrap().name, "via/policy.cedar");
+
+    f.file("acme", "other/policy.cedar", POLICY);
+    std::fs::remove_file(f.root("acme").join("via")).unwrap();
+    std::os::unix::fs::symlink(f.root("acme").join("other"), f.root("acme").join("via")).unwrap();
+    let why = spec::read_checked(&f.dir, &spec).err().unwrap().to_string();
+    assert!(why.contains("resolves elsewhere"), "{why}");
+    let again = f.load("acme").unwrap();
+    assert_eq!(again.files, spec.files);
+    assert!(!again.same_places(&spec));
+    assert!(spec::read_checked(&f.dir, &again).is_ok());
 }
 
 /// Each loaded tenant has a digest next to the sets (`tenant:<name>`), in memory and on disk:
@@ -1442,9 +1458,10 @@ async fn the_digests_name_each_loaded_tenant() {
     let memory = crate::cluster_status::in_memory(&state);
     let others = state.tenants().others();
     for name in ["acme", "beta"] {
+        let spec = others.entries[name].spec.as_ref().unwrap();
         assert_eq!(
             memory.0.get(&format!("tenant:{name}")),
-            Some(&others.entries[name].spec.as_ref().unwrap().digest),
+            Some(&spec.shown(state.tenant_file_key().unwrap()).digest()),
             "{memory:?}"
         );
     }
@@ -1487,11 +1504,13 @@ async fn the_digests_name_each_loaded_tenant() {
     let why = &disk.tenant_errors["beta"];
     assert!(why.contains("tenant `beta`"), "{why}");
     assert!(!why.contains(&f.dir.display().to_string()), "{why}");
+    let id = attenuo_core::TenantId::parse("gamma").unwrap();
+    let files = spec::file_digests(&f.dir, &id).unwrap();
     let gamma = &disk.digests.0["tenant:gamma"];
     assert_ne!(gamma, crate::cluster_status::UNREADABLE);
     assert_eq!(
         gamma,
-        &spec::files_digest(&f.dir, &attenuo_core::TenantId::parse("gamma").unwrap()).unwrap()
+        &files.shown(state.tenant_file_key().unwrap(), &id).digest()
     );
 
     // The report's digest of unchanged files is the load's: after the takeover's reload
@@ -1609,20 +1628,20 @@ fn a_tenant_url_at_one_of_the_servers_own_listeners_is_refused_at_load() {
 /// a tenants reload's load still gives the reason to the platform.
 #[test]
 fn a_load_for_a_tenant_route_uses_the_checked_file_and_names_no_egress_reason() {
-    use sha2::Digest as _;
+    use crate::tenancy::digests::ContentSha256;
     let f = Fixture::new();
     full_tenant(&f, "acme");
     let t = f.tenancy();
     let id = attenuo_core::TenantId::parse("acme").unwrap();
     let now = time::OffsetDateTime::now_utc();
     let path = f.root("acme").join(spec::TENANT_FILE);
-    let sha = |p: &Path| hex::encode(sha2::Sha256::digest(std::fs::read(p).unwrap()));
+    let sha = |p: &Path| ContentSha256::of(&std::fs::read(p).unwrap());
     t.read_for_tenant_route(&id, now, None, &sha(&path))
         .map(drop)
         .unwrap();
     // Another `tenant.toml` than the one checked: only that, whatever it holds.
     assert_eq!(
-        t.read_for_tenant_route(&id, now, None, &"0".repeat(64))
+        t.read_for_tenant_route(&id, now, None, &ContentSha256::of(b"another"))
             .map(drop)
             .unwrap_err(),
         spec::RouteLoadError::FilesChanged
@@ -2042,9 +2061,9 @@ fn a_policy_file_that_is_another_file_of_the_tenant_too_is_refused() {
         with("own");
         let read = spec::file_digests(&f.dir, &id).unwrap_or_else(|e| panic!("{field}: {e}"));
         assert_eq!(
-            read[1..]
-                .iter()
-                .filter(|(n, _)| n == "policy.cedar")
+            read.iter()
+                .skip(1)
+                .filter(|f| f.name == "policy.cedar")
                 .count(),
             1
         );

@@ -376,6 +376,7 @@ macro_rules! with_cases {
             // The store's tenancy state and the marker of `attenuo store enable-tenancy`
             // (ADR-0039 section 7).
             tenancy_a_new_store_is_not_enabled => cases::tenancy::a_new_store_is_not_enabled, [];
+            tenancy_a_store_shows_a_secret_file_its_own_way => cases::tenancy::a_store_shows_a_secret_file_its_own_way, [];
             tenancy_the_marker_is_written_once => cases::tenancy::the_marker_is_written_once, [SignedLog];
             tenancy_a_tenant_chain_without_a_marker_is_refused => cases::tenancy::a_tenant_chain_without_a_marker_is_refused, [SignedLog];
             tenancy_the_step_writes_both_records_once => cases::tenancy::the_step_writes_both_records_once, [SignedLog];

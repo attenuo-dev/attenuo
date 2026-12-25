@@ -610,6 +610,10 @@ impl<F: Factory + ?Sized> Factory for &F {
         (**self).plant_bad_delegated_key(db, from, kid);
     }
 
+    fn value(&self, db: &Db, sql: &str) -> Option<String> {
+        (**self).value(db, sql)
+    }
+
     fn tenant_run(&self) -> bool {
         (**self).tenant_run()
     }
@@ -650,6 +654,10 @@ impl<F: Factory> Factory for OtherTenant<F> {
 
     fn plant_bad_delegated_key(&self, db: &Db, from: &str, kid: &str) {
         self.0.plant_bad_delegated_key(db, from, kid);
+    }
+
+    fn value(&self, db: &Db, sql: &str) -> Option<String> {
+        self.0.value(db, sql)
     }
 
     fn tenant_run(&self) -> bool {
@@ -714,6 +722,10 @@ impl<F: Factory> Factory for Sealed<F> {
 
     fn plant_bad_delegated_key(&self, db: &Db, from: &str, kid: &str) {
         self.0.plant_bad_delegated_key(db, from, kid);
+    }
+
+    fn value(&self, db: &Db, sql: &str) -> Option<String> {
+        self.0.value(db, sql)
     }
 
     fn tenant_run(&self) -> bool {

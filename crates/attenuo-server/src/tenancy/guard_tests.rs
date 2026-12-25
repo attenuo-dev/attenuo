@@ -189,7 +189,7 @@ async fn built(state: &Arc<AppState>, name: &str) -> Option<Arc<TenantState>> {
     crate::tenancy::routes::resolve(state, &id).await
 }
 
-async fn tenant(state: &Arc<AppState>, name: &str) -> Arc<TenantState> {
+pub(crate) async fn tenant(state: &Arc<AppState>, name: &str) -> Arc<TenantState> {
     built(state, name)
         .await
         .unwrap_or_else(|| panic!("`{name}` has routes"))
@@ -197,7 +197,7 @@ async fn tenant(state: &Arc<AppState>, name: &str) -> Arc<TenantState> {
 
 /// A root token of `t` for `alice` (every tool of `github`), registered as
 /// `POST /admin/root-token` registers one.
-fn mint_root(state: &AppState, t: &TenantState) -> String {
+pub(crate) fn mint_root(state: &AppState, t: &TenantState) -> String {
     let now = state.now();
     let keys = t.keys();
     let issued = keys
@@ -729,8 +729,8 @@ async fn a_tenants_policy_reload_changes_no_other_tenant() {
         .spec
         .as_ref()
         .unwrap()
-        .digest
-        .clone();
+        .shown(state.tenant_file_key().unwrap())
+        .digest();
 
     // Both tenants' files now forbid read_file; only alpha is reloaded.
     let forbid_read = |name: &str| {
@@ -796,16 +796,17 @@ async fn a_tenants_policy_reload_changes_no_other_tenant() {
         .spec
         .clone()
         .unwrap();
+    let digest = spec.shown(state.tenant_file_key().unwrap()).digest();
     let args = json!({
         "tenant": "alpha",
         "path": "policies.cedar",
         "sha256": sha256_hex(&forbid_read("alpha")),
-        "digest": spec.digest,
+        "digest": digest,
         "previous_digest": first_digest,
         "changed": true,
         "policy_ids": ["ask", "no-read", "own"],
     });
-    assert_ne!(spec.digest, first_digest);
+    assert_ne!(digest, first_digest);
     assert_eq!(
         r.arguments_digest,
         args_digest(crate::tenancy::policy_reload::TOOL, args),
@@ -2163,6 +2164,28 @@ async fn a_tenant_file_swapped_in_during_a_policy_reload_gets_no_reason() {
     assert!(Arc::ptr_eq(&alpha, &tenant(&state, "alpha").await));
 }
 
+/// A policy file that changed again between the reload's first read and its load is not put in
+/// force: the answer and the record would name another one.
+#[tokio::test]
+async fn a_policy_file_swapped_in_during_its_reload_is_not_put_in_force() {
+    let f = Fixture::new(Some(GUARD));
+    let (_, state) = f.server();
+    let alpha = tenant(&state, "alpha").await;
+    let path = f.policy_file("alpha");
+    let next = |n: u32| format!("{}// change {n}\n", policy("alpha"));
+    let swapped = next(2);
+    *state.tenancy().unwrap().before_policy_load.lock().unwrap() =
+        Some(Arc::new(move |tenant: &str| {
+            if tenant == "alpha" {
+                std::fs::write(&path, &swapped).unwrap();
+            }
+        }));
+    std::fs::write(f.policy_file("alpha"), next(1)).unwrap();
+    let err = reload_tenant(&state, "alpha").await.unwrap_err();
+    assert_eq!(err.stable_code(), "tenant_files_changed", "{}", err.detail);
+    assert!(Arc::ptr_eq(&alpha, &tenant(&state, "alpha").await));
+}
+
 /// A file other than `tenant.toml` swapped during a policy reload so that the load fails: the
 /// reload checks the files again before it gives any reason, and answers
 /// `tenant_files_changed`.
@@ -3491,7 +3514,7 @@ async fn a_build_of_policies_is_in_no_read() {
 async fn a_takeover_tried_again_goes_on_from_the_checks_of_the_first_try() {
     let digest = |state: &AppState, name: &str| {
         let entries = &state.tenants().others().entries;
-        entries[name].spec.as_ref().unwrap().digest.clone()
+        entries[name].spec.as_ref().unwrap().files.clone()
     };
     for (between, more) in [("nothing", 0), ("one byte of a file", 1), ("the guard", 2)] {
         let f = Fixture::new(Some(GUARD));
@@ -3646,7 +3669,7 @@ async fn reuse_and_a_build_of_everything_end_in_the_same_state() {
                         ));
                     }
                     let spec = state.tenants().others().entries[name].spec.clone();
-                    decided.push(Some((spec.unwrap().digest.clone(), all)));
+                    decided.push(Some((spec.unwrap().files.clone(), all)));
                 }
                 assert_eq!(decided[0], decided[1], "seed {seed}, step {step}, {name}");
                 seen.insert(("served", decided[0].is_some().to_string()));
@@ -3697,7 +3720,7 @@ async fn reached(what: &str, done: impl Fn() -> bool) {
 fn digest_in_force(state: &AppState, tenant: &str) -> String {
     let others = state.tenants().others();
     let spec = others.entries[tenant].spec.as_ref().unwrap();
-    spec.digest.clone()
+    spec.shown(state.tenant_file_key().unwrap()).digest()
 }
 
 /// The policy reload of a tenant passes while the one of another tenant waits for a file that

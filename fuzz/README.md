@@ -37,8 +37,8 @@ cargo +nightly fuzz run dpop_proof -- -max_total_time=120
 ```
 
 `-s none` turns off AddressSanitizer: faster, and much smaller builds (useful on a small
-disk). The code under test is safe Rust, so ASan mostly adds value for `ring`'s C and
-assembly. Debug assertions, and so integer-overflow checks, stay on either way.
+disk). The code under test is safe Rust, so ASan mostly adds value for the C and
+assembly of `ring` and `aws-lc-rs`. Debug assertions, and so integer-overflow checks, stay on either way.
 
 Corpora grow in `fuzz/corpus/<target>/` and crashes land in `fuzz/artifacts/<target>/`; both
 are ignored by git. To replay or shrink a crash:
