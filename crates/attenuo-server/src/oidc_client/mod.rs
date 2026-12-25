@@ -1,21 +1,25 @@
 //! The parts of a sign-in at an OpenID Connect provider that do not depend on who signs in: the
-//! provider's discovery document with its checks, the redemption of a code, random values,
-//! reading a cookie, and the bounded log lines about a provider that fails. The console's
-//! sign-in ([`crate::console_oidc`]) uses them.
+//! provider's discovery document with its checks, the authorization URL, the redemption of a
+//! code, random values, the values made from the login secret, cookies, and the bounded log
+//! lines about a provider that fails. The console's sign-in ([`crate::console_oidc`]) uses them.
+//! The refusals and their codes, the labels and the names of the cookies are the caller's.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::http::{header, HeaderMap};
+use attenuo_core::log_limit::LogLimit;
+use axum::http::{header, HeaderMap, HeaderValue};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use crate::console_oidc::{idp_warn, ConsoleOidc, Refusal};
 use crate::idp::jwks;
 
+/// The target of these log lines. It is the path of the module this code was first in, kept
+/// because the target is part of every line and operators filter on it with `RUST_LOG`.
+const LOG_TARGET: &str = "attenuo_server::console_oidc";
 /// How long the discovery document is kept.
 const DISCOVERY_TTL: Duration = Duration::from_secs(300);
 /// Largest token endpoint answer read.
@@ -29,8 +33,34 @@ pub(crate) struct Discovery {
     pub(crate) end_session_endpoint: Option<String>,
 }
 
-impl ConsoleOidc {
-    pub(crate) async fn discovery(&self) -> Result<Arc<Discovery>, Refusal> {
+/// Why the provider gave no answer that can be used. The log says what was wrong; the caller
+/// answers with a refusal of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProviderFault {
+    /// The provider cannot be reached, or its discovery document is refused.
+    Unavailable,
+    /// The token endpoint refused the code (used, expired, wrong verifier) or sent no ID token.
+    CodeRefused,
+}
+
+/// A client registered at an OpenID Connect provider, and what was fetched from the provider.
+pub(crate) struct OidcClient {
+    /// What signs in, as every log line begins: `console sign-in`.
+    pub(crate) flow: &'static str,
+    /// The bound on the lines about a provider that fails ([`idp_warn_at`]).
+    pub(crate) log: &'static LogLimit,
+    pub(crate) issuer: String,
+    pub(crate) client_id: String,
+    pub(crate) client_secret: Zeroizing<String>,
+    pub(crate) redirect_uri: String,
+    pub(crate) scopes: Vec<String>,
+    pub(crate) http: reqwest::Client,
+    /// The discovery document as last fetched, `None` before the first sign-in.
+    pub(crate) discovery: Mutex<Option<(Arc<Discovery>, Instant)>>,
+}
+
+impl OidcClient {
+    pub(crate) async fn discovery(&self) -> Result<Arc<Discovery>, ProviderFault> {
         if let Some((d, at)) = self
             .discovery
             .lock()
@@ -43,27 +73,17 @@ impl ConsoleOidc {
         }
         let url = format!(
             "{}/.well-known/openid-configuration",
-            self.section.issuer.trim_end_matches('/')
+            self.issuer.trim_end_matches('/')
         );
         let doc = jwks::fetch_json(&self.http, &url, jwks::MAX_JWKS_BYTES)
             .await
             .map_err(|e| {
-                idp_warn(
-                    "discovery",
-                    &self.section.issuer,
-                    &e,
-                    "console sign-in: the provider's discovery failed",
-                );
-                Refusal::IdpUnavailable
+                self.warn("discovery", &e, "the provider's discovery failed");
+                ProviderFault::Unavailable
             })?;
         let d = Arc::new(self.read_discovery(&doc).map_err(|e| {
-            idp_warn(
-                "discovery_refused",
-                &self.section.issuer,
-                &e,
-                "console sign-in: the discovery document is refused",
-            );
-            Refusal::IdpUnavailable
+            self.warn("discovery_refused", &e, "the discovery document is refused");
+            ProviderFault::Unavailable
         })?);
         *self.discovery.lock().unwrap_or_else(|p| p.into_inner()) =
             Some((d.clone(), Instant::now()));
@@ -73,10 +93,10 @@ impl ConsoleOidc {
     /// The discovery document's endpoints, if it names the configured issuer exactly and
     /// every endpoint is `https` (or plain `http` on loopback when the issuer itself is).
     fn read_discovery(&self, doc: &Value) -> Result<Discovery, String> {
-        if doc.get("issuer").and_then(Value::as_str) != Some(self.section.issuer.as_str()) {
+        if doc.get("issuer").and_then(Value::as_str) != Some(self.issuer.as_str()) {
             return Err("the discovery document names a different issuer".into());
         }
-        let issuer_http = self.section.issuer.starts_with("http://");
+        let issuer_http = self.issuer.starts_with("http://");
         let endpoint = |key: &str| -> Result<Option<String>, String> {
             let Some(v) = doc.get(key) else {
                 return Ok(None);
@@ -96,6 +116,36 @@ impl ConsoleOidc {
         })
     }
 
+    /// The provider's authorization URL for a sign-in with `state` and `nonce`, and the S256
+    /// challenge of the PKCE `verifier` (RFC 7636), with the parameters `more` at its end.
+    pub(crate) fn authorization_url(
+        &self,
+        d: &Discovery,
+        state: &str,
+        nonce: &str,
+        verifier: &str,
+        more: &[(&str, &str)],
+    ) -> Result<String, ProviderFault> {
+        let challenge = b64(&sha256(verifier.as_bytes()));
+        let mut url = reqwest::Url::parse(&d.authorization_endpoint)
+            .map_err(|_| ProviderFault::Unavailable)?;
+        {
+            let mut q = url.query_pairs_mut();
+            q.append_pair("response_type", "code")
+                .append_pair("client_id", &self.client_id)
+                .append_pair("redirect_uri", &self.redirect_uri)
+                .append_pair("scope", &self.scopes.join(" "))
+                .append_pair("state", state)
+                .append_pair("nonce", nonce)
+                .append_pair("code_challenge", &challenge)
+                .append_pair("code_challenge_method", "S256");
+            for (name, value) in more {
+                q.append_pair(name, value);
+            }
+        }
+        Ok(url.to_string())
+    }
+
     /// Redeem `code` at the token endpoint with `client_secret_basic` (RFC 6749 section
     /// 2.3.1: the id and the secret are form-encoded first) and the PKCE verifier; the ID
     /// token of the answer.
@@ -104,30 +154,25 @@ impl ConsoleOidc {
         d: &Discovery,
         code: &str,
         verifier: &str,
-    ) -> Result<String, Refusal> {
+    ) -> Result<String, ProviderFault> {
         let enc = |s: &str| form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
         let secret = Zeroizing::new(enc(&self.client_secret));
         let sent = self
             .http
             .post(&d.token_endpoint)
-            .basic_auth(enc(&self.section.client_id), Some(secret.as_str()))
+            .basic_auth(enc(&self.client_id), Some(secret.as_str()))
             .header(header::ACCEPT, "application/json")
             .form(&[
                 ("grant_type", "authorization_code"),
                 ("code", code),
-                ("redirect_uri", self.section.redirect_uri.as_str()),
+                ("redirect_uri", self.redirect_uri.as_str()),
                 ("code_verifier", verifier),
             ])
             .send()
             .await;
         let unavailable = |detail: String| {
-            idp_warn(
-                "token_endpoint",
-                &self.section.issuer,
-                &detail,
-                "console sign-in: the token endpoint failed",
-            );
-            Refusal::IdpUnavailable
+            self.warn("token_endpoint", &detail, "the token endpoint failed");
+            ProviderFault::Unavailable
         };
         let mut resp = sent.map_err(|e| unavailable(jwks::error_chain(&e.without_url())))?;
         if resp.status().is_redirection() {
@@ -159,16 +204,29 @@ impl ConsoleOidc {
                 .chars()
                 .take(64)
                 .collect();
-            tracing::info!(%status, error = ?error, "console sign-in: the token endpoint refused the code");
-            return Err(Refusal::CodeRefused);
+            tracing::info!(target: LOG_TARGET, %status, error = ?error, "{}: the token endpoint refused the code", self.flow);
+            return Err(ProviderFault::CodeRefused);
         }
         doc.get("id_token")
             .and_then(Value::as_str)
             .map(str::to_owned)
             .ok_or_else(|| {
-                tracing::info!("console sign-in: the token endpoint answered no id_token");
-                Refusal::CodeRefused
+                tracing::info!(target: LOG_TARGET, "{}: the token endpoint answered no id_token", self.flow);
+                ProviderFault::CodeRefused
             })
+    }
+
+    /// [`idp_warn_at`] now, for this client.
+    fn warn(&self, what: &'static str, detail: &dyn std::fmt::Debug, message: &'static str) {
+        let message = format!("{}: {message}", self.flow);
+        idp_warn_at(
+            self.log,
+            Instant::now(),
+            what,
+            &self.issuer,
+            detail,
+            &message,
+        );
     }
 }
 
@@ -188,6 +246,33 @@ pub(crate) fn b64(b: &[u8]) -> String {
 
 pub(crate) fn sha256(b: &[u8]) -> [u8; 32] {
     Sha256::digest(b).into()
+}
+
+/// A value of a sign-in made from its `login_secret`: the SHA-256 of `label` and the secret,
+/// base64url (43 characters). One way, and another value under each label; the caller gives a
+/// label of its own to each value it needs.
+pub(crate) fn derived_value(label: &[u8], login_secret: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(label);
+    h.update(login_secret.as_bytes());
+    b64(&h.finalize())
+}
+
+/// `Set-Cookie` of the cookie `name`: `HttpOnly; Secure; Path=/` with this `SameSite`, and no
+/// expiry. `value` has only characters that a cookie may have, as base64url does.
+pub(crate) fn set_cookie(name: &str, value: &str, same_site: &'static str) -> HeaderValue {
+    HeaderValue::from_str(&format!(
+        "{name}={value}; HttpOnly; Secure; SameSite={same_site}; Path=/"
+    ))
+    .expect("base64url is a valid header value")
+}
+
+/// `Set-Cookie` that removes the cookie `name` that [`set_cookie`] set.
+pub(crate) fn clear_cookie(name: &str, same_site: &'static str) -> HeaderValue {
+    HeaderValue::from_str(&format!(
+        "{name}=; HttpOnly; Secure; SameSite={same_site}; Path=/; Max-Age=0"
+    ))
+    .expect("static text")
 }
 
 /// The value of the cookie `name` in the `Cookie` headers, when it is there exactly once.
@@ -217,20 +302,24 @@ pub(crate) fn cookie_bytes(value: &str) -> Option<[u8; 32]> {
     v.try_into().ok()
 }
 
-/// [`idp_warn`] with `limit` at `now`. The key is `what` and the issuer of the configuration,
+/// Log that the identity provider `issuer` failed (`what`, a fixed key) with `detail`: a warn
+/// line when `limit` allows one at `now`, with the count left out, else a line at debug.
+/// The key is `what` and the issuer of the configuration,
 /// so one provider's outage does not hide another's, and the keys are few.
 pub(crate) fn idp_warn_at(
-    limit: &attenuo_core::log_limit::LogLimit,
+    limit: &LogLimit,
     now: Instant,
     what: &'static str,
     issuer: &str,
     detail: &dyn std::fmt::Debug,
-    message: &'static str,
+    message: &str,
 ) {
     match limit.allow_at(&format!("{what}\0{issuer}"), now) {
         Some(suppressed) => {
-            tracing::warn!(issuer = ?issuer, detail = ?detail, suppressed, "{message}");
+            tracing::warn!(target: LOG_TARGET, issuer = ?issuer, detail = ?detail, suppressed, "{message}");
         }
-        None => tracing::debug!(issuer = ?issuer, detail = ?detail, "{message}"),
+        None => {
+            tracing::debug!(target: LOG_TARGET, issuer = ?issuer, detail = ?detail, "{message}")
+        }
     }
 }
