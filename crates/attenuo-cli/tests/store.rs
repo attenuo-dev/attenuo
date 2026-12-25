@@ -484,7 +484,8 @@ async fn a_real_servers_store_is_imported() {
     let t = assert_exit(&out, 2);
     assert!(t.contains("import refused: not_empty"), "{t}");
 
-    // activate-format: the same version is no change; a higher one is refused.
+    // activate-format: the same version is no change. The one tenancy needs is refused for a
+    // schema tenancy was not turned on for, and so is one this build does not read.
     let t = assert_exit(
         &store(&pg, false, "activate-format", &["--reader-version", "1"]).await,
         0,
@@ -492,6 +493,11 @@ async fn a_real_servers_store_is_imported() {
     assert!(t.contains("nothing changed"), "{t}");
     let t = assert_exit(
         &store(&pg, false, "activate-format", &["--reader-version", "2"]).await,
+        1,
+    );
+    assert!(t.contains("run `attenuo store enable-tenancy`"), "{t}");
+    let t = assert_exit(
+        &store(&pg, false, "activate-format", &["--reader-version", "3"]).await,
         1,
     );
     assert!(t.contains("activates a format"), "{t}");

@@ -100,7 +100,8 @@ fn tenant_import_makes_its_checks_and_changes_nothing() {
 
 /// A Postgres target needs a build with Postgres support. A build without it says so and exits
 /// 1, once the keys and the config were read and before any connection. A build with it goes on
-/// to connect.
+/// to the source, which it checks before it connects, and refuses this one: nothing in it is
+/// signed.
 #[test]
 fn tenant_import_into_a_url_needs_postgres_support() {
     let dir = tempfile::tempdir().unwrap();
@@ -145,10 +146,16 @@ fn tenant_import_into_a_url_needs_postgres_support() {
         import_args(&mut cmd, dir.path(), &source);
         let out = cmd.args(["--url", url]).output().unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(1), "{out:?}");
         let says = err.contains("built without Postgres support")
             && err.contains("`attenuo tenant import --url` is not available");
-        assert_eq!(says, cfg!(not(feature = "postgres")), "{err}");
+        if cfg!(feature = "postgres") {
+            assert_eq!(out.status.code(), Some(2), "{out:?}");
+            let all = err + String::from_utf8_lossy(&out.stdout);
+            assert!(!says && all.contains("source_unverified"), "{all}");
+        } else {
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            assert!(says, "{err}");
+        }
     }
 }
 

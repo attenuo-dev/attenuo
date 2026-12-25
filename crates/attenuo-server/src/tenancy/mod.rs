@@ -25,7 +25,7 @@
 //!
 //! **When it is on.** With `[tenancy] enabled = true`, on a store that `attenuo store
 //! enable-tenancy` turned tenancy on for: each without the other refuses the start
-//! ([`platform`]). The command writes the store's marker and cannot be undone.
+//! (`platform`). The command writes the store's marker and cannot be undone.
 
 pub(crate) mod access;
 pub(crate) mod admin;
