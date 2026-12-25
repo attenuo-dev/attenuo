@@ -182,7 +182,7 @@ async fn tenant(state: &Arc<AppState>, name: &str) -> Arc<TenantState> {
 
 /// A root token of `t` for `alice` (agent `planner`, every tool of `github`), registered in
 /// the tenant's store as `POST /admin/root-token` registers one.
-fn mint_root(state: &AppState, t: &TenantState) -> (String, LeaseId) {
+pub(crate) fn mint_root(state: &AppState, t: &TenantState) -> (String, LeaseId) {
     mint_bound_root(state, t, None)
 }
 

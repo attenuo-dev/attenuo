@@ -351,29 +351,7 @@ pub(crate) enum StoreCmd {
     /// the copy failed after the schema was marked (run it again, or drop the schema and migrate it
     /// again), 4 when the copy's commit was not confirmed (it may be in the schema: read the
     /// marker before anything else), 1 on an error.
-    Import {
-        #[command(flatten)]
-        pg: PostgresArgs,
-        /// The stopped server's SQLite file: its `[audit] sqlite_path`.
-        #[arg(long, value_name = "PATH")]
-        from: std::path::PathBuf,
-        /// JWKS file with every key that signed the log's checkpoints and anchors (the server's
-        /// `/.well-known/jwks.json`, with the keys a rotation retired).
-        #[arg(long, value_name = "PATH")]
-        jwks: std::path::PathBuf,
-        /// Directory of the JWK Sets of the chains other than the default, for a store with
-        /// tenancy on: `<tenant>.json` and `platform.json` (each chain's public keys, retired
-        /// ones too), and `<tenant>.source.json` (the source store's keys of a tenant's
-        /// imported chain). A store with such a chain is refused without it.
-        #[arg(long, value_name = "DIR")]
-        jwks_dir: Option<std::path::PathBuf>,
-        /// Do every step and every check, then roll the copy back. Changes nothing.
-        #[arg(long)]
-        dry_run: bool,
-        /// Rows per insert statement.
-        #[arg(long, value_name = "N", default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..=10_000))]
-        batch_rows: u64,
-    },
+    Import(StoreImportArgs),
     /// Raise the schema's `min_reader_version`.
     ///
     /// The oldest record format a node must read to run on it (ADR-0037 section 9). Do this only
@@ -409,6 +387,39 @@ pub(crate) enum StoreCmd {
     /// the next one. There is no way back but a backup made before, and without the key what is
     /// sealed cannot be read.
     EnableEncryption(EnableEncryptionArgs),
+}
+
+/// `attenuo store import`.
+#[derive(Debug, Args)]
+pub(crate) struct StoreImportArgs {
+    #[command(flatten)]
+    pub pg: PostgresArgs,
+    /// The stopped server's SQLite file: its `[audit] sqlite_path`.
+    #[arg(long, value_name = "PATH")]
+    pub from: std::path::PathBuf,
+    /// JWKS file with every key that signed the log's checkpoints and anchors (the server's
+    /// `/.well-known/jwks.json`, with the keys a rotation retired).
+    #[arg(long, value_name = "PATH")]
+    pub jwks: std::path::PathBuf,
+    /// Directory of the JWK Sets of the chains other than the default, for a store with
+    /// tenancy on: `<tenant>.json` and `platform.json` (each chain's public keys, retired
+    /// ones too), and `<tenant>.source.json` (the source store's keys of a tenant's
+    /// imported chain). A store with such a chain is refused without it.
+    #[arg(long, value_name = "DIR")]
+    pub jwks_dir: Option<std::path::PathBuf>,
+    /// The config file of the servers that will use the schema. Give it when they have an
+    /// `[encryption]` section: the file's encryption keys are checked with the key the section
+    /// names, before anything is copied. Run the command as the servers' account, from the
+    /// directory they start in and with their `ATTENUO__` variables. A config with that section
+    /// is refused in this release, as a server refuses to start with it.
+    #[arg(long, value_name = "PATH")]
+    pub config: Option<std::path::PathBuf>,
+    /// Do every step and every check, then roll the copy back. Changes nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Rows per insert statement.
+    #[arg(long, value_name = "N", default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..=10_000))]
+    pub batch_rows: u64,
 }
 
 /// `attenuo store enable-encryption`.

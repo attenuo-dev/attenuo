@@ -11,6 +11,8 @@
 use super::scim_tests::{digest, file};
 use super::*;
 
+mod revoke_place_tests;
+
 /// The tenants' policy, with an id of the tenant's own.
 fn tenant_files(name: &str, console_roles: &str) -> String {
     format!(

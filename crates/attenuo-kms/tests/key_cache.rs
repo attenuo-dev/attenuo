@@ -513,6 +513,37 @@ fn a_good_call_after_an_outage_restores() {
     assert_eq!(f.cache.failing("acme"), None);
 }
 
+/// What is left of a pause is told for its tenant alone.
+#[test]
+fn what_is_left_of_a_pause_is_told() {
+    let f = Fixture::new();
+    let (acme, other) = (f.key("acme", "k"), f.key("other", "k"));
+    f.ok(&other);
+    let left = |tenant| f.cache.pause_left(tenant);
+    assert_eq!(left("acme"), None);
+    f.kms.fail_all(Some(WrapErrorKind::Unavailable));
+    f.get(&acme).unwrap_err();
+    assert_eq!(left("acme"), Some(RETRY_PAUSE));
+    assert_eq!(left("other"), None);
+    f.clock.advance(Duration::from_secs(2));
+    f.get(&acme).unwrap_err();
+    assert_eq!(left("acme"), Some(RETRY_PAUSE - Duration::from_secs(2)));
+    f.clock.advance(RETRY_PAUSE);
+    assert_eq!(left("acme"), Some(Duration::ZERO));
+    f.kms.fail_all(None);
+    f.ok(&acme);
+    assert_eq!(left("acme"), None);
+
+    // A row that got no valid answer is left alone as long, and it alone.
+    let broken = f.key("acme", "k2");
+    f.kms.fail_all(Some(WrapErrorKind::BadResponse));
+    f.get(&broken).unwrap_err();
+    f.clock.advance(Duration::from_secs(1));
+    assert_eq!(left("acme"), Some(RETRY_PAUSE - Duration::from_secs(1)));
+    f.clock.advance(RETRY_PAUSE);
+    assert_eq!(left("acme"), None);
+}
+
 #[test]
 fn the_size_bound_is_per_tenant() {
     let f = Fixture::with(CacheConfig::new(300, 900, 3).unwrap());
