@@ -3557,7 +3557,8 @@ mod tests {
         called - code.matches(NO_LOCK).count()
     }
 
-    /// [`takers_of_the_reload_lock`] sees each way to write a taker.
+    /// [`takers_of_the_reload_lock`] sees each of these ways to write a taker. It does not see a
+    /// call through a renamed import of the type.
     #[test]
     fn a_taker_of_the_reload_lock_is_seen_by_any_name() {
         for (code, takers) in [

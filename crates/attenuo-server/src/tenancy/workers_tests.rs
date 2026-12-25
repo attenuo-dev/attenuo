@@ -1976,6 +1976,9 @@ async fn a_secret_that_becomes_the_policy_file_is_refused_by_each_reload() {
         .await
         .unwrap_err();
     assert_eq!(e.stable_code(), "tenant_files_changed", "{}", e.detail);
+    // The code alone would come for the secret file that changed.
+    let own_file = "a tenant's policy file must be a file of its own";
+    assert!(e.detail.contains(own_file), "{}", e.detail);
     let answer = crate::tenancy::admin::reload_tenants(
         axum::extract::State(Arc::clone(&state)),
         axum::Extension(AdminIdentity::legacy()),
@@ -1984,10 +1987,7 @@ async fn a_secret_that_becomes_the_policy_file_is_refused_by_each_reload() {
     .unwrap()
     .0;
     let refused = answer["changes"]["refused"].to_string();
-    assert!(
-        refused.contains("a tenant's policy file must be a file of its own"),
-        "{answer}"
-    );
+    assert!(refused.contains(own_file), "{answer}");
     assert_eq!(digest(&state), before);
     assert!(Arc::ptr_eq(&running, &notifier(&state)));
 
