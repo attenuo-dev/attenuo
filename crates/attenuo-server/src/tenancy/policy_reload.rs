@@ -20,7 +20,8 @@
 //!
 //! **What it changes.** Only the tenant's entry in the registry: its spec, with the new digest.
 //! The next request of the tenant builds its state again from that spec (its holds kept, as for
-//! any rebuild: `TenantRegistry::quarantine_of`), with the guard in force. No other tenant's
+//! any rebuild: `TenantRegistry::quarantine_of`), with the guard in force; the state built from
+//! the old spec is let go at the swap ([`crate::tenancy::drop_out_of_force`]). No other tenant's
 //! entry, state or decisions change, nor the default tenant's. A reload that is refused changes
 //! nothing and keeps the old spec, and so the old engine.
 //!
@@ -531,6 +532,11 @@ async fn reload_policies(
                     // otherwise end the platform's access at will with a reload of their own.
                     s.tenants().replace_others(c, next);
                 })?;
+                // The state built from the spec this replaces goes now, not at the tenant's next
+                // request. This look reads no file and has the registry's locks of the built
+                // states and the builds for a moment each, so no other tenant holds it up. It
+                // comes before the record below, which waits for the store.
+                crate::tenancy::drop_out_of_force(s);
                 // No `forget_unserved`: the tenant's other files are the ones in force, and the
                 // policy file is none of them (`spec::check_paths` refuses a tenant that names
                 // it twice). So its caps, its keys, its users' token settings and its notifiers

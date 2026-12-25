@@ -89,7 +89,8 @@ pub enum StreamEndCause {
     LeaseError,
     /// Any other lease reason from a custom authorizer (recorded).
     LeaseOther,
-    /// The re-check could not run (a server-side limit); not recorded.
+    /// The re-check could not run: a server-side limit, or the client did not read and the server
+    /// closed the stream ([`closing_unread`]); not recorded.
     RecheckUnavailable,
     /// The re-check failed for a reason that is not a lease or token judgement; not recorded.
     RecheckFailed,
@@ -675,13 +676,38 @@ impl State {
     }
 }
 
+std::thread_local! {
+    static CLOSING_UNREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `close`, which drops the bodies of streams that are still open, because the server closes
+/// them and not because their clients went away: a stream is re-checked only while its client reads
+/// it, so one that nobody reads has to be closed from outside. Each stream dropped in it, on this
+/// thread, is logged as closed by the server and counted as
+/// [`StreamEndCause::RecheckUnavailable`].
+pub fn closing_unread<R>(close: impl FnOnce() -> R) -> R {
+    struct Before(bool);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            CLOSING_UNREAD.with(|c| c.set(self.0));
+        }
+    }
+    let _before = Before(CLOSING_UNREAD.with(|c| c.replace(true)));
+    close()
+}
+
 impl Drop for State {
     /// The state is dropped exactly once, however the stream ended, so a listen stream is
-    /// counted here ([`Authorizer::observe_stream_end`]). Dropped before it ended: the client
-    /// went away (or the server shut down). Not a decision, so a log line, not an audit
-    /// record.
+    /// counted here ([`Authorizer::observe_stream_end`]). Dropped before it ended: the server
+    /// closed it ([`closing_unread`]), or the client went away (or the server shut down). Not a
+    /// decision, so a log line, not an audit record.
     fn drop(&mut self) {
         if !self.done {
+            let by_server = CLOSING_UNREAD.with(std::cell::Cell::get);
+            if by_server {
+                self.cause = Some(StreamEndCause::RecheckUnavailable);
+            }
+            let by = if by_server { "server" } else { "client" };
             let (server, session) = self.log_fields();
             tracing::info!(
                 server = ?server,
@@ -692,7 +718,7 @@ impl Drop for State {
                     .authorizer
                     .subject_log()
                     .show(&self.guard.chain.originating_user.subject),
-                "response stream closed by the client"
+                "response stream closed by the {by}"
             );
         }
         if self.guard.listen.is_some() {
@@ -1248,6 +1274,24 @@ mod tests {
         drop(guard_stream(ticking(), listen_guard(&auth, &chain), true));
         assert_eq!(take(&auth), vec![StreamEndCause::ClientDisconnect; 2]);
 
+        // The server closes one that is not read, and nothing that is dropped after it counts so.
+        // One that ended before was counted then.
+        let open = guard_stream(ticking(), listen_guard(&auth, &chain), true);
+        let mut ended = Box::pin(guard_stream(
+            futures_util::stream::empty(),
+            listen_guard(&auth, &chain),
+            true,
+        ));
+        assert!(ended.next().await.is_none());
+        closing_unread(|| drop((open, ended)));
+        drop(guard_stream(ticking(), listen_guard(&auth, &chain), true));
+        let causes = [
+            StreamEndCause::UpstreamEof,
+            StreamEndCause::RecheckUnavailable,
+            StreamEndCause::ClientDisconnect,
+        ];
+        assert_eq!(take(&auth), causes);
+
         // The re-check cuts it: the chain's token expired, or its lease expired.
         let mut expired = chain.clone();
         expired.hops[0].expires_at = OffsetDateTime::now_utc() - time::Duration::seconds(1);
@@ -1256,6 +1300,56 @@ mod tests {
         auth.expire_lease("a");
         final_event(listen_guard(&auth, &chain)).await;
         assert_eq!(take(&auth), vec![StreamEndCause::LeaseExpired]);
+    }
+
+    /// The log says who closed a stream that was still open: the server when it closes one that
+    /// nobody reads, and the client otherwise, also after that. One that ended has no such line.
+    #[tokio::test]
+    async fn the_log_says_who_closed_a_stream() {
+        #[derive(Clone, Default)]
+        struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        // A dispatcher that lives as long as the process keeps tracing's cached interest in
+        // this test's events (as in the tests of `http_trace.rs`).
+        static KEEP: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        KEEP.get_or_init(|| tracing::Dispatch::new(tracing_subscriber::registry()));
+        let buf = Buf::default();
+        let w = buf.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(move || w.clone())
+            .with_ansi(false)
+            .finish();
+        let _log = tracing::subscriber::set_default(sub);
+
+        let chain = test_chain("user:a", "agent:a", [Capability::new("s", "*")]);
+        let auth = Arc::new(StaticAuthorizer::new().with_chain("a", chain.clone()));
+        let open = || guard_stream(ticking(), listen_guard(&auth, &chain), true);
+        let nothing = futures_util::stream::empty();
+        let mut ended = Box::pin(guard_stream(nothing, listen_guard(&auth, &chain), true));
+        assert!(ended.next().await.is_none());
+        drop(open());
+        closing_unread(|| drop((open(), ended)));
+        drop(open());
+
+        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let by: Vec<&str> = text
+            .lines()
+            .filter_map(|l| {
+                l.split_once("response stream closed by the ")?
+                    .1
+                    .split(' ')
+                    .next()
+            })
+            .collect();
+        assert_eq!(by, ["client", "server", "client"], "{text}");
     }
 
     /// The end of the credential comes on time however rarely the lease is checked, as a clean

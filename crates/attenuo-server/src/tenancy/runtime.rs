@@ -55,6 +55,9 @@
 //! panic) leaves the tenant without routes: it answers `404 tenant_unknown`, the failure is
 //! logged and counted (`tenant_builds_failed_total`), and the build is tried again after 5 s,
 //! doubling to 60 s, or at the first request after a tenants or keys reload.
+//!
+//! **When it goes.** With the change that takes it out of force, not with the next request
+//! (`crate::tenancy::taken_out`).
 
 use std::sync::Arc;
 
