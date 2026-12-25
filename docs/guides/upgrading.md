@@ -2,11 +2,11 @@
 
 This page says what attenuo versions promise, how an upgrade changes the database, why there is no downgrade, and the steps of an upgrade. The rules for each API surface are in [API compatibility](../reference/api-compatibility.md). Each release's own steps are in its release notes under `docs/release/`.
 
-`scripts/upgrade-smoke.sh` runs an upgrade from the last release to the current checkout and then tries to go back. The results for this page are in [What was checked](#what-was-checked).
+`scripts/upgrade-smoke.sh` runs an upgrade from the latest published release to the current checkout and then tries to go back. CI runs it on every change to the code. The results for this page are in [What was checked](#what-was-checked).
 
 ## What versions promise
 
-attenuo is pre-alpha. Versions follow SemVer 2.0, and **before 1.0 a minor release (0.2 to 0.3) may break** the config, the token format, the database layout, the CLI and the SDKs. A patch release (0.2.0 to 0.2.1) is meant to fix things without breaking them: 0.2.1 reads the same database and config as 0.2.0. These are intentions checked in review. No test compares one release's wire format with the next.
+attenuo is pre-alpha. Versions follow SemVer 2.0, and **before 1.0 a minor release (0.2 to 0.3) may break** the config, the token format, the database layout, the CLI and the SDKs. A patch release (0.2.0 to 0.2.1) is meant to fix things without breaking them: 0.2.1 reads the same database and config as 0.2.0. These are intentions checked in review. CI runs two checks against the latest release: `scripts/upgrade-smoke.sh` opens a database the released server wrote, and `scripts/old-sdk-smoke.sh` runs the released Python and TypeScript SDKs, with their own tests and configs, against the new server. They show what those tests use, not the whole wire format.
 
 What that means in practice:
 
@@ -56,7 +56,7 @@ Caused by:
 
 The file is left as it was. To go back, restore the backup you took before the upgrade ([Backup and restore](backup-restore.md)). Everything that happened after the upgrade is not in that backup: decisions, revocations, approvals and run-limit charges. Read [what a restore of an older backup means](backup-restore.md#what-a-restore-of-an-older-backup-means) before you do it.
 
-Tests: `a_file_from_a_newer_build_is_refused_and_left_alone` (`crates/attenuo-audit/tests/migrations.rs`) and `a_database_from_a_newer_build_refuses_to_start` (`crates/attenuo-server/src/state.rs`) check the refusal. `scripts/upgrade-smoke.sh` checks it with the released 0.2.1 binary.
+Tests: `a_file_from_a_newer_build_is_refused_and_left_alone` (`crates/attenuo-audit/tests/migrations.rs`) and `a_database_from_a_newer_build_refuses_to_start` (`crates/attenuo-server/src/state.rs`) check the refusal. `scripts/upgrade-smoke.sh` checks it with the binary of the latest release.
 
 ## Rolling or stop-start
 
