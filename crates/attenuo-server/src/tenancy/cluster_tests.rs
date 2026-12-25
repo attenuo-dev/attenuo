@@ -1919,6 +1919,22 @@ async fn a_real_start_judges_each_tenants_chain_under_its_own_keys() {
     assert_eq!(chain_signer(&c, "beta"), Some(kb.key_id()));
 }
 
+/// Wait for a pass of the checkpoint signer of `node`, the leader, that starts after this call.
+async fn a_pass_of_the_signer(node: &Node) {
+    let state = Arc::clone(node.state());
+    let (term, epoch) = state.leadership.serving().expect("the node serves");
+    crate::cluster::scoped(
+        Some(crate::cluster::Scope::Term { term, epoch }),
+        async move {
+            state
+                .blocking(|s| s.unscoped_audit().settle_checkpoints())
+                .await
+                .unwrap();
+        },
+    )
+    .await;
+}
+
 /// Three records in the chain of each of `tenants` (`default` too, which has no record of its
 /// own at a start with tenancy) on the leader `node`, and a checkpoint of each head: what each
 /// checkpoint's signing gave.
@@ -13588,8 +13604,8 @@ async fn the_report_records_the_policy_reloads_that_a_failed_record_stood_for() 
 /// takes, so with the load of the machine. Each may send what its rounds in that time cost, a
 /// cost that does not depend on the number of tenants. The claim of the lease, which the
 /// lease's thread sends, is counted on its own, with the renewals paused. The signer of a new
-/// leader looks at each chain once, in the background and after the node serves: on a slow
-/// machine a part of that falls into the time of the takeover, so it has a bound for each chain.
+/// leader looks at each chain once, in the background and after the node serves: it is counted
+/// until it has gone through them all.
 ///
 /// What this does not show: a statement for each tenant that the lease's thread sends once in a
 /// start, and not in each round. The bound of its rounds has room for 300 of them.
@@ -13605,6 +13621,8 @@ async fn a_start_and_a_takeover_send_no_statement_for_each_tenant() {
         ("attenuo-dpop-liveness", Duration::from_secs(5), 6),
         (LEASE, Duration::from_millis(200), 12),
     ];
+    /// The passes of the signer the test waits for after the takeover.
+    const PASSES: u64 = 4;
     type ByThread = std::collections::BTreeMap<String, u64>;
     /// What each thread of `ON_A_TIMER` sent since `before`, the signer, and all others.
     fn since(before: &ByThread, now: &ByThread) -> ([u64; 3], u64, u64) {
@@ -13670,14 +13688,22 @@ async fn a_start_and_a_takeover_send_no_statement_for_each_tenant() {
         let now = count();
         let took = began.elapsed();
         let (timers, ..) = since(&claimed, &now);
-        let (_, signer, takeover) = since(&before, &now);
+        let (_, _, takeover) = since(&before, &now);
+        // Each waits for a pass that starts after it is asked for: more passes than there are
+        // pages of chains.
+        for _ in 0..PASSES {
+            a_pass_of_the_signer(&b).await;
+        }
+        let (_, signer, _) = since(&before, &count());
         println!(
             "{tenants} tenants, {took:?}: claim {claim}, takeover {takeover}, {timers:?}, \
              signer {signer}"
         );
         within_their_rounds("takeover", timers, took);
+        // A pass is about 11 statements and a page of chains 7 more. A chain read by itself
+        // is 7, so a pass that reads 32 of them so is more than 200.
         assert!(
-            signer <= 10 * (tenants + 2),
+            signer > 0 && signer < 50 * PASSES,
             "{tenants} tenants, takeover: the signer sent {signer}"
         );
         sent.push((start, claim, takeover));

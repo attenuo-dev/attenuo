@@ -42,7 +42,7 @@ pub(crate) enum ExternalKey {
 
 impl ExternalKey {
     /// The external signer `issuer` names, if any. That it names one alone is
-    /// [`crate::state::check_key_source`]'s business.
+    /// [`crate::issuer_load::check_key_source`]'s business.
     pub(crate) fn of(issuer: &IssuerSection) -> Option<Self> {
         match (&issuer.vault, &issuer.gcp_kms, &issuer.pkcs11) {
             (Some(vault), _, _) => Some(Self::Vault(Box::new(vault.clone()))),
@@ -86,7 +86,7 @@ impl ExternalKey {
     ) -> anyhow::Result<Issuer> {
         match self {
             Self::Vault(vault) => {
-                crate::state::external_issuer(config, vault, tenant, limiter, metrics, false)
+                crate::issuer_load::external_issuer(config, vault, tenant, limiter, metrics, false)
             }
             Self::GcpKms(kms) => gcp_kms::issuer(config, kms, tenant, limiter, metrics),
             Self::Pkcs11(hsm) => pkcs11::issuer(config, hsm, tenant, limiter, metrics),

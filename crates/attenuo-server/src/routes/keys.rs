@@ -18,7 +18,7 @@ use super::Slack;
 use crate::delegated_keys::{AdoptError, NOT_WITHDRAWN, WITHDRAW_TOOL};
 use crate::error::ApiError;
 use crate::external_signer::ExternalKey;
-use crate::issuer_keys::{IssuerKeys, KeyFileError, KeyPaths};
+use crate::issuer_keys::{IssuerKeys, KeyFileError, KeyPaths, RetiredKeyFiles};
 use crate::operators::AdminIdentity;
 use crate::reload_reads::{of_file, CHECK_LIMIT, READ_LIMIT};
 use crate::state::AppState;
@@ -79,19 +79,36 @@ fn name_limits(named: &mut Value, new: Option<Option<u32>>, before: Option<u32>)
     }
 }
 
+/// Name in `named` (the answer or the record of a keys reload) which of its `verifying_kids` are
+/// for the audit log only, `None` when there were none before it and are none after.
+fn name_audit_only(named: &mut Value, audit_only: Option<&[String]>) {
+    if let Some(kids) = audit_only {
+        named["audit_only_kids"] = json!(kids);
+    }
+}
+
+/// The kids of `all` that verify no token.
+fn audit_only_of(all: &[String], token: &[String]) -> Vec<String> {
+    let only = all.iter().filter(|k| !token.contains(k));
+    only.cloned().collect()
+}
+
 /// `POST /admin/keys/reload`: re-read `[issuer] private_key_pem_path` (or `[issuer.vault]`,
-/// `[issuer.gcp_kms]` or `[issuer.pkcs11]`) and `previous_key_paths` from the config file the
-/// server was started with (the paths as the file on disk gives them now), read those key files
-/// (or connect to the external signer again, read its keys and run the self-test), and put the
-/// new signing key and the new verifying keys in force in one step. Tokens signed by a key that is still among the
-/// verifying keys keep verifying; new tokens, approval tokens, audit checkpoints and prune
-/// anchors are signed with the new key; the JWKS lists the new set. The other settings of
-/// `[issuer]` (`issuer`, `audience`, the lifetimes) stay as they are; a section of the file that
-/// differs from the one in force is named in `restart_needed` and is not applied.
+/// `[issuer.gcp_kms]` or `[issuer.pkcs11]`), `previous_key_paths` and `previous_audit_key_paths`
+/// from the config file the server was started with (the paths as the file on disk gives them
+/// now), read those key files (or connect to the external signer again, read its keys and run
+/// the self-test), and put the new signing key and the new verifying keys in force in one step.
+/// Tokens signed by a key that is still among those that verify tokens keep verifying; new
+/// tokens, approval tokens, audit checkpoints and prune anchors are signed with the new key; the
+/// JWKS lists the keys that verify tokens. The other settings of `[issuer]` (`issuer`,
+/// `audience`, the lifetimes) stay as they are; a section of the file that differs from the one
+/// in force is named in `restart_needed` and is not applied.
 ///
 /// Answers the `kid`s only, never a key or a file's content: `signing_kid` and
-/// `previous_signing_kid`, `changed` (whether the signing key or the verifying set differs),
-/// `verifying_kids` (the signing key first), the kids `added` to and `removed` from the
+/// `previous_signing_kid`, `changed` (whether the signing key or the verifying set differs, or what
+/// a key of it verifies), `verifying_kids` (the signing key first, those for the audit log only
+/// last), `audit_only_kids` (those for the audit log only, which verify no token; left out when
+/// there are none now and were none before), the kids `added` to and `removed` from the
 /// verifying set, `audit_signing_kid`, `kept_until_restart` (what stays keyed by the startup
 /// key: DPoP nonces, subject digests), `restart_needed`, `warnings`, and the id of the audit
 /// record. When it changed the limit of signatures (`max_signatures_per_second` of the section
@@ -207,7 +224,7 @@ async fn name_token_key(state: &Arc<AppState>, tenant: &TenantCtx, answer: &mut 
 /// force, unchanged, and the refusal.
 fn nothing_reloaded(state: &AppState, tenant: &TenantCtx, refusal: &ApiError) -> Value {
     let keys = tenant.keys();
-    let (kid, kids) = (keys.issuer.key_id(), keys.kids());
+    let (kid, kids) = (keys.issuer.key_id(), keys.all_kids());
     let detail = &refusal.detail;
     tracing::warn!(
         code = refusal.stable_code(),
@@ -219,7 +236,8 @@ fn nothing_reloaded(state: &AppState, tenant: &TenantCtx, refusal: &ApiError) ->
     } else {
         &state.startup_key_uses
     };
-    json!({
+    let audit_only = audit_only_of(&kids, &keys.token_config_kids());
+    let mut answer = json!({
         "signing_kid": kid,
         "previous_signing_kid": kid,
         "changed": false,
@@ -232,7 +250,12 @@ fn nothing_reloaded(state: &AppState, tenant: &TenantCtx, refusal: &ApiError) ->
         "warnings": [],
         "audit_id": null,
         "refused": { "error": refusal.stable_code(), "detail": detail },
-    })
+    });
+    name_audit_only(
+        &mut answer,
+        (!audit_only.is_empty()).then_some(audit_only.as_slice()),
+    );
+    answer
 }
 
 /// The reload of [`reload_keys`]: its answer, or its refusal, which changed nothing.
@@ -339,12 +362,13 @@ async fn reload_from_file(
     }
 
     let current = tenant.keys();
+    let retired = RetiredKeyFiles::of(&file.issuer);
     // The files a keys reload reads, by name: an error about their reading says which.
     let key_files = file
         .issuer
         .private_key_pem_path
         .iter()
-        .chain(&file.issuer.previous_key_paths)
+        .chain(retired.paths())
         .map(|p| p.display().to_string())
         .collect::<Vec<_>>()
         .join(", ");
@@ -386,16 +410,15 @@ async fn reload_from_file(
         }
         Source::File(path) => Signing::File(config, path),
     };
-    let previous = file.issuer.previous_key_paths.clone();
     let read = state
         .reload_reads
         .within(&key_files, READ_LIMIT, async move {
             match signing {
                 Signing::External(issuer) => {
-                    crate::issuer_keys::read_previous_key_files(*issuer, &previous).await
+                    crate::issuer_keys::read_previous_key_files(*issuer, &retired).await
                 }
                 Signing::File(config, path) => {
-                    crate::issuer_keys::read_key_files(config, &path, &previous).await
+                    crate::issuer_keys::read_key_files(config, &path, &retired).await
                 }
             }
         })
@@ -424,7 +447,7 @@ async fn reload_from_file(
                 KeyFileError::Invalid { .. } => {
                     ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "key_file_invalid", detail)
                 }
-                KeyFileError::Duplicate { .. } => {
+                KeyFileError::Duplicate { .. } | KeyFileError::AuditKeyInUse { .. } => {
                     ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "key_duplicate", detail)
                 }
             };
@@ -437,17 +460,28 @@ async fn reload_from_file(
         // The lifetimes in force stay: a reload changes keys, not `[issuer]` lifetimes.
         .with_max_ttl(current.max_ttl());
     let (old_signing, new_signing) = (current.issuer.key_id(), new.issuer.key_id());
-    let (old_kids, new_kids) = (current.kids(), new.kids());
+    // Every key, whatever it is for, and by what each verifies: a token, or the audit log.
+    let (old_kids, new_kids) = (current.all_kids(), new.all_kids());
+    let (old_token_kids, new_token_kids) = (current.token_config_kids(), new.token_config_kids());
+    let new_audit_kids = new.audit_kids();
+    let audit_only = audit_only_of(&new_kids, &new_token_kids);
+    let had_audit_only = !audit_only_of(&old_kids, &old_token_kids).is_empty();
+    let audit_only = (had_audit_only || !audit_only.is_empty()).then_some(audit_only);
     let kid_args = || {
-        json!({
+        let mut args = json!({
             "signing_kid": new_signing,
             "previous_signing_kid": old_signing,
             "verifying_kids": new_kids,
-        })
+        });
+        name_audit_only(&mut args, audit_only.as_deref());
+        args
     };
 
     // Every live token signed by the current key would stop verifying at once.
-    if new_signing != old_signing && !new_kids.contains(&old_signing) && !opts.allow_drop_current {
+    if new_signing != old_signing
+        && !new_token_kids.contains(&old_signing)
+        && !opts.allow_drop_current
+    {
         let refusal = ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "keys_reload_drops_current",
@@ -472,6 +506,10 @@ async fn reload_from_file(
         .await);
     }
 
+    // Without keys for the audit log only, the texts below are those of before there were any.
+    let audit_list = [current.paths(), new.paths()]
+        .iter()
+        .any(|p| !p.previous_audit.is_empty());
     // Keys that signed what the audit log holds, and the key that signs it now.
     let audit_kids = tenant
         .blocking(state, move |_, tenant| {
@@ -482,18 +520,23 @@ async fn reload_from_file(
         .await?;
     let dropped_audit: Vec<String> = audit_kids
         .into_iter()
-        .filter(|k| !new_kids.contains(k))
+        .filter(|k| !new_audit_kids.contains(k))
         .collect();
     if !dropped_audit.is_empty() && !opts.allow_drop_audit_key {
         let mut args = kid_args();
         args["dropped_audit_kids"] = json!(dropped_audit);
+        let lists = if audit_list {
+            "previous_audit_key_paths (or previous_key_paths, while tokens it signed are alive)"
+        } else {
+            "previous_key_paths"
+        };
         let refusal = ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "keys_reload_drops_audit_key",
             format!(
                 "the new verifying keys leave out kid {}, which signed audit checkpoints or \
                  anchors the log holds (or signs them now): `audit verify` would report them as \
-                 signed by an unknown key. Keep its file in [issuer] previous_key_paths, or send \
+                 signed by an unknown key. Keep its file in [issuer] {lists}, or send \
                  {{\"allow_drop_audit_key\": true}} (attenuo admin key reload \
                  --allow-drop-audit-key) to drop it; {unchanged}",
                 backquoted(&dropped_audit)
@@ -504,15 +547,21 @@ async fn reload_from_file(
         );
     }
 
-    let changed = new_kids != old_kids;
+    // A key that moves from one list to the other changes what is trusted, though the same keys
+    // are known.
+    let changed = new_kids != old_kids
+        || new_token_kids != old_token_kids
+        || new_audit_kids != current.audit_kids();
     let added: Vec<&String> = new_kids.iter().filter(|k| !old_kids.contains(k)).collect();
     let removed: Vec<&String> = old_kids.iter().filter(|k| !new_kids.contains(k)).collect();
-    let mut warnings: Vec<String> = removed
+    // Also of a key that is for the audit log only from now on, which is not `removed`.
+    let mut warnings: Vec<String> = old_token_kids
         .iter()
+        .filter(|kid| !new_token_kids.contains(kid))
         .map(|kid| {
             // A child token's `ou_sig` is checked under the key its `ou_kid` names, so a
             // token signed by a kept key but rooted under this one stops verifying too.
-            if **kid == old_signing {
+            if *kid == old_signing {
                 format!(
                     "tokens signed by kid `{kid}`, or rooted under it (ou_kid), no longer \
                      verify: their agents must get new ones"
@@ -525,6 +574,15 @@ async fn reload_from_file(
             }
         })
         .collect();
+    // The other way: a known key that verified no token before. Whether it signed any before it
+    // was for the log only is not known here.
+    let again = |k: &&String| old_kids.contains(k) && !old_token_kids.contains(k);
+    for kid in new_token_kids.iter().filter(again) {
+        warnings.push(format!(
+            "kid `{kid}` was for the audit log only and verifies tokens from now on: also those \
+             it signed before, if any, until they expire"
+        ));
+    }
     // A key path set by the environment wins over the file at a reload as at startup, so an
     // edit of that line in the file does nothing.
     for o in env_set
@@ -546,8 +604,9 @@ async fn reload_from_file(
     }
     if !dropped_audit.is_empty() {
         warnings.push(format!(
-            "audit checkpoints and anchors signed by kid {} no longer verify against the JWKS",
-            backquoted(&dropped_audit)
+            "audit checkpoints and anchors signed by kid {} no longer verify against the {}",
+            backquoted(&dropped_audit),
+            if audit_list { "audit keys" } else { "JWKS" }
         ));
     }
     // An issuer held by a key service or an HSM was connected again for this reload: a new token file,
@@ -579,6 +638,7 @@ async fn reload_from_file(
         "removed": removed,
         "restart_needed": restart_needed,
     });
+    name_audit_only(&mut args, audit_only.as_deref());
     name_limits(&mut args, new_limit, limit_before);
     // The reload stands even if it cannot be recorded: it is how a failing signer is put
     // right, and it uses the audit log's checkpoint slack ([`audit_taken_action`]) when it put
@@ -604,6 +664,7 @@ async fn reload_from_file(
     let new_kid_set: BTreeSet<String> = new_kids.iter().cloned().collect();
     let who_refused = who.clone();
     let shared_args = kid_args();
+    let logged_audit_only = audit_only.clone();
     let done = tenant
         .blocking(state, move |state, tenant| {
             let _reloading = reloading;
@@ -656,12 +717,12 @@ async fn reload_from_file(
             let mut adopting = state.delegated_keys().adopting();
             let new = match adopting.keys(new) {
                 Ok(new) => new,
-                Err(AdoptError::Delegated(kid)) => {
+                Err(AdoptError::Delegated(kid, list)) => {
                     return Ok(Err(ApiError::new(
                         StatusCode::UNPROCESSABLE_ENTITY,
                         "key_file_delegated",
                         format!(
-                            "[issuer] previous_key_paths lists the key `{kid}`, which was a \
+                            "[issuer] {list} lists the key `{kid}`, which was a \
                              delegated token key of this server: such a key is trusted for the \
                              time of its certificate only, and never for the audit log. Take \
                              its file out of the list; {unchanged}"
@@ -782,6 +843,9 @@ async fn reload_from_file(
                 restart_needed = ?restart,
                 "issuer keys reloaded"
             );
+            if let Some(kids) = &logged_audit_only {
+                tracing::info!(audit_only_kids = ?kids, "the keys for the audit log only");
+            }
             if let Some(limit) = new_limit {
                 let shown = |l: Option<u32>| l.map_or("none".to_owned(), |l| l.to_string());
                 tracing::info!(
@@ -831,6 +895,7 @@ async fn reload_from_file(
         "warnings": warnings,
         "audit_id": audit_id,
     });
+    name_audit_only(&mut answer, audit_only.as_deref());
     name_limits(&mut answer, new_limit, limit_before);
     Ok(answer)
 }
@@ -862,7 +927,7 @@ pub(crate) fn check_source(
     state: &AppState,
     issuer: &crate::config::IssuerSection,
 ) -> anyhow::Result<()> {
-    crate::state::check_key_source(issuer)?;
+    crate::issuer_load::check_key_source(issuer)?;
     crate::external_signer::check_tenancy(issuer, state.tenancy().is_some())
 }
 
@@ -876,9 +941,10 @@ enum Source {
 
 /// The `[issuer]` keys that name key files, as an [`crate::config::EnvOverride`] names them.
 /// (`[issuer.vault]` keys can be set from the environment too; they are not key files.)
-const KEY_PATH_KEYS: [&str; 2] = [
+const KEY_PATH_KEYS: [&str; 3] = [
     "[issuer] private_key_pem_path",
     "[issuer] previous_key_paths",
+    "[issuer] previous_audit_key_paths",
 ];
 
 /// `` `a`, `b` `` for a refusal's text.
@@ -1155,7 +1221,7 @@ mod tests {
     #[tokio::test]
     async fn a_key_file_that_cannot_be_read_in_time_ends_the_reload() {
         let server = Server::start();
-        let kids = server.state.tenants().default_tenant().keys().kids();
+        let kids = server.state.tenants().default_tenant().keys().all_kids();
         let fifo = Fifo::at(server.dir.path().join("fifo"));
         let at = fifo.0.display().to_string();
         let own = server.dir.path().join("k.pem").display().to_string();
@@ -1182,6 +1248,11 @@ mod tests {
                 at.as_str(),
             ),
             (
+                format!("{}previous_audit_key_paths = [\"{at}\"]\n", server.base),
+                "key_file_unreadable",
+                at.as_str(),
+            ),
+            (
                 server.base.replace(&signing_line, "") + &vault,
                 "keys_signer_failed",
                 "[issuer.vault]",
@@ -1200,6 +1271,9 @@ mod tests {
         server.usual_time();
         let (status, body) = server.reload("keys").await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(server.state.tenants().default_tenant().keys().kids(), kids);
+        assert_eq!(
+            server.state.tenants().default_tenant().keys().all_kids(),
+            kids
+        );
     }
 }

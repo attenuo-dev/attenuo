@@ -1496,7 +1496,7 @@ impl Clients {
             return Ok(Authenticated {
                 id: v.client,
                 method: ClientMethod::PrivateKeyJwt,
-                replay: Some((v.replay_key, v.replay_until)),
+                replay: Some((v.used, v.replay_until)),
                 client_cert: None,
                 cert_registered: None,
                 spiffe_bundle: None,
@@ -2105,11 +2105,11 @@ impl Clients {
         };
         Ok(VerifiedAssertion {
             client: client.id.clone(),
-            replay_key: format!(
-                "client-assertion\n{}\n{}\n{jti}",
-                self.kind.replay_namespace(),
-                client.id
-            ),
+            used: UsedAssertion {
+                kind: self.kind,
+                client: client.id.clone(),
+                jti: jti.to_owned(),
+            },
             replay_until: exp.saturating_add(skew),
         })
     }
@@ -3457,10 +3457,47 @@ fn allowed_alg(alg: Algorithm) -> bool {
 pub(crate) struct VerifiedAssertion {
     /// The client id (`sub`).
     pub(crate) client: String,
-    /// The replay store key: client kind, client id and `jti`, under a prefix of its own.
-    pub(crate) replay_key: String,
+    /// What the assertion is used once by.
+    pub(crate) used: UsedAssertion,
     /// `exp` plus the skew: the last instant the assertion could be accepted.
     pub(crate) replay_until: i64,
+}
+
+/// What a client assertion is used once by: the client's kind and id, and the `jti`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UsedAssertion {
+    kind: ClientKind,
+    client: String,
+    jti: String,
+}
+
+impl UsedAssertion {
+    /// The replay store key of the assertion at `tenant`, whose client list verified it. The
+    /// store keeps a key once for all tenants. The default tenant's key is `client-assertion`,
+    /// the client's kind, its id and the `jti`, each after a line break, as before tenants, so
+    /// that markers already stored keep counting. The key of any other tenant names the
+    /// tenant, so that clients with the same id in two tenants may send the same `jti`.
+    ///
+    /// The assertion is still valid at one tenant only, and there it is used once for each list
+    /// of clients, as before (the kind is part of the key). Its `aud` must be the issuer URL of the tenant: those of two tenants differ by the
+    /// tenant's name, and with tenancy on a start refuses an `[issuer] issuer`, the default
+    /// tenant's, that lies under the tenants' prefix
+    /// ([`crate::config::TenancySection::check_enabled`]).
+    ///
+    /// No key of a tenant is a key of the default tenant or of another kind of credential,
+    /// whatever the id and the `jti` hold. The first line of a key is a text of this server's
+    /// own, and this one is used here only; an id or a `jti` with a line break comes after it.
+    /// The rest is a JSON array, which writes a line break or a quote as an escape, so two keys
+    /// are equal only when the tenant, the kind, the id and the `jti` all are.
+    pub(crate) fn replay_key(&self, tenant: &attenuo_core::TenantId) -> String {
+        let (kind, client, jti) = (self.kind.replay_namespace(), &self.client, &self.jti);
+        if tenant.is_default() {
+            format!("client-assertion\n{kind}\n{client}\n{jti}")
+        } else {
+            let of_tenant = serde_json::json!([tenant.as_str(), kind, client, jti]);
+            format!("tenant-client-assertion\n{of_tenant}")
+        }
+    }
 }
 
 /// A client whose credential has been checked. An assertion is used up only by
@@ -3470,7 +3507,9 @@ pub(crate) struct VerifiedAssertion {
 pub(crate) struct Authenticated {
     id: String,
     method: ClientMethod,
-    replay: Option<(String, i64)>,
+    /// The client assertion and the last instant it could be accepted; `None` for any other
+    /// method.
+    replay: Option<(UsedAssertion, i64)>,
     /// The TLS client certificate that authenticated the client, for
     /// [`ClientMethod::SelfSignedTls`] and [`ClientMethod::Tls`] only.
     client_cert: Option<ClientCertificate>,
@@ -3559,9 +3598,17 @@ impl Authenticated {
         Ok(())
     }
 
-    /// The replay-store key of the client's assertion; `None` for any other method.
-    pub(crate) fn replay_key(&self) -> Option<&str> {
-        self.replay.as_ref().map(|(key, _)| key.as_str())
+    /// Whether the client authenticated with an assertion, which is used once.
+    pub(crate) fn has_assertion(&self) -> bool {
+        self.replay.is_some()
+    }
+
+    /// The replay-store key of the client's assertion at `tenant`
+    /// ([`UsedAssertion::replay_key`]); `None` for any other method.
+    pub(crate) fn replay_key(&self, tenant: &attenuo_core::TenantId) -> Option<String> {
+        self.replay
+            .as_ref()
+            .map(|(used, _)| used.replay_key(tenant))
     }
 
     /// Record the assertion's `jti` as used (nothing for a secret) and return the client id.
@@ -3578,9 +3625,9 @@ impl Authenticated {
         tenant: &attenuo_core::TenantId,
         now: OffsetDateTime,
     ) -> Result<String, ApiError> {
-        if let Some((key, until)) = &self.replay {
+        if let Some((used, until)) = &self.replay {
             replay
-                .use_once(tenant, key, *until, now)
+                .use_once(tenant, &used.replay_key(tenant), *until, now)
                 .map_err(|r| match r {
                     ReplayRefusal::Replayed => ApiError::from(AssertionError::Replayed),
                     ReplayRefusal::Full | ReplayRefusal::Unavailable => ApiError::from(r),
@@ -6480,7 +6527,10 @@ mod tests {
         for s in [&old, &new] {
             let v = verify(&c, &s.sign(&claims("coder")), Some("coder")).unwrap();
             assert_eq!(v.client, "coder");
-            assert_eq!(v.replay_key, "client-assertion\nagent\ncoder\nj-1");
+            assert_eq!(
+                v.used.replay_key(&attenuo_core::TenantId::default_tenant()),
+                "client-assertion\nagent\ncoder\nj-1"
+            );
             assert_eq!(v.replay_until, 1_000_120);
         }
         // No kid: tried only because the entry has exactly one key.
@@ -7013,10 +7063,105 @@ mod tests {
         let agents = Clients::agents(std::slice::from_ref(&entry), policy()).unwrap();
         let peps = Clients::peps(&[entry], policy()).unwrap();
         let a = Signer { key, kid: None }.sign(&claims("gw"));
-        let ka = verify(&agents, &a, None).unwrap().replay_key;
-        let kp = verify(&peps, &a, None).unwrap().replay_key;
+        let default = attenuo_core::TenantId::default_tenant();
+        let ka = verify(&agents, &a, None).unwrap().used.replay_key(&default);
+        let kp = verify(&peps, &a, None).unwrap().used.replay_key(&default);
         assert_ne!(ka, kp);
         assert!(ka.starts_with("client-assertion\n") && kp.starts_with("client-assertion\n"));
+    }
+
+    fn used(kind: ClientKind, client: &str, jti: &str) -> UsedAssertion {
+        UsedAssertion {
+            kind,
+            client: client.into(),
+            jti: jti.into(),
+        }
+    }
+
+    /// The exact bytes: markers stored by a build before tenants keep counting.
+    #[test]
+    fn the_default_tenants_assertion_key_is_the_one_from_before_tenants() {
+        let default = attenuo_core::TenantId::default_tenant();
+        for (kind, client, jti, key) in [
+            (
+                ClientKind::Agent,
+                "coder",
+                "j-1",
+                "client-assertion\nagent\ncoder\nj-1",
+            ),
+            (
+                ClientKind::Pep,
+                "gw",
+                "j-1",
+                "client-assertion\npep\ngw\nj-1",
+            ),
+            (
+                ClientKind::Agent,
+                "a\nb",
+                "c\"\nd",
+                "client-assertion\nagent\na\nb\nc\"\nd",
+            ),
+        ] {
+            assert_eq!(used(kind, client, jti).replay_key(&default), key);
+        }
+    }
+
+    /// Ids and `jti`s that hold line breaks, quotes, commas, names of tenants and kinds, or
+    /// whole keys: the key of a tenant is never one of the default tenant, and is its own for
+    /// each tenant, kind, id and `jti`.
+    #[test]
+    fn a_tenants_assertion_key_is_no_other_key() {
+        use std::collections::BTreeSet;
+        let default = attenuo_core::TenantId::default_tenant();
+        let tenants =
+            ["agent", "pep", "alpha", "beta"].map(|t| attenuo_core::TenantId::parse(t).unwrap());
+        let mut texts: Vec<String> = [
+            "coder",
+            "agent",
+            "pep",
+            "alpha",
+            "a",
+            "a\nb",
+            "b",
+            "b\na",
+            "\n",
+            "\\n",
+            "\"",
+            "\",\"",
+            "\"]",
+            "tenant-client-assertion",
+            "client-assertion",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        for tenant in tenants.iter().chain([&default]) {
+            texts.push(used(ClientKind::Agent, "a", "b").replay_key(tenant));
+        }
+        let (mut of_tenants, mut of_default) = (BTreeSet::new(), BTreeSet::new());
+        let mut made = 0;
+        for kind in [ClientKind::Agent, ClientKind::Pep] {
+            for client in &texts {
+                for jti in &texts {
+                    let used = used(kind, client, jti);
+                    of_default.insert(used.replay_key(&default));
+                    for tenant in &tenants {
+                        of_tenants.insert(used.replay_key(tenant));
+                        made += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(of_tenants.len(), made);
+        assert!(of_tenants.is_disjoint(&of_default));
+        // The first line tells a tenant's key from that of every other kind of credential.
+        for key in &of_tenants {
+            assert_eq!(key.split('\n').next(), Some("tenant-client-assertion"));
+            assert_eq!(key.matches('\n').count(), 1, "{key}");
+        }
+        assert_eq!(
+            used(ClientKind::Agent, "coder", "j-1").replay_key(&tenants[2]),
+            "tenant-client-assertion\n[\"alpha\",\"agent\",\"coder\",\"j-1\"]"
+        );
     }
 
     #[test]

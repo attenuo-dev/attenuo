@@ -622,7 +622,7 @@ fn pin_key(
             others = ?keys.missing(),
             "{SECTION}: expected_kids lists kids that the HSM's key does not have; tokens and \
              audit checkpoints of another key verify only when previous_key_paths names its \
-             public file"
+             public file, and with previous_audit_key_paths its checkpoints alone"
         );
     }
     Ok(keys)

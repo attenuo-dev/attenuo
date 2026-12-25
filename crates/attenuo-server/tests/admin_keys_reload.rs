@@ -13,7 +13,9 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use attenuo_audit::{parse_export, verify_export, CheckpointKeys};
+use attenuo_audit::{
+    parse_export, verify_export, verify_export_with, CheckpointKeys, VerifyOptions,
+};
 use attenuo_core::{Decision, DecisionRecord, RecordKind, ToolCall};
 use attenuo_proxy::testing::{spawn_router, Spawned};
 use attenuo_server::operators::token_sha256_hex;
@@ -484,7 +486,11 @@ async fn dropping_the_current_key_needs_allow_drop_current() {
     // k1 also signs the audit log: that needs its own flag.
     let v = h.refused(json!({"allow_drop_current": true})).await;
     assert_eq!(v["code"], "keys_reload_drops_audit_key", "{v}");
-    assert!(v["detail"].as_str().unwrap().contains(&k.k1), "{v}");
+    let detail = v["detail"].as_str().unwrap();
+    assert!(detail.contains(&k.k1), "{detail}");
+    // A config that has no list for the audit log only reads no word of one.
+    let place = "Keep its file in [issuer] previous_key_paths, or send";
+    assert!(detail.contains(place), "{detail}");
 
     let v = h
         .reload_body(json!({"allow_drop_current": true, "allow_drop_audit_key": true}))
@@ -500,7 +506,10 @@ async fn dropping_the_current_key_needs_allow_drop_current() {
         "{warnings}"
     );
     assert!(
-        warnings.contains("audit checkpoints and anchors"),
+        warnings.contains(&format!(
+            "audit checkpoints and anchors signed by kid `{}` no longer verify against the JWKS",
+            k.k1
+        )),
         "{warnings}"
     );
     assert_eq!(h.jwks_kids().await, std::slice::from_ref(&k.k3));
@@ -1393,6 +1402,378 @@ async fn an_agents_reload_says_when_the_key_files_differ() {
     let v = h.reload().await;
     assert_eq!(v["changed"], false, "{v}");
     assert_eq!(agents_reload().await["warnings"], json!([]));
+
+    // The list for the audit log has words of its own.
+    let list = audit_list(&h, &["k3.pem"]);
+    h.write(&File {
+        signing: Some("k2-copy.pem"),
+        previous: &["k1.pem"],
+        issuer_lines: &list,
+        ..File::default()
+    });
+    let v = agents_reload().await;
+    assert!(
+        v["warnings"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("the file's [issuer] previous_audit_key_paths differs"),
+        "{v}"
+    );
+    assert_eq!(v["warnings"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(v["restart_needed"], json!([]), "{v}");
+    h.reload().await;
+    assert_eq!(agents_reload().await["warnings"], json!([]));
+}
+
+/// `[issuer] previous_audit_key_paths` with `files` of the directory.
+fn audit_list(h: &Harness, files: &[&str]) -> String {
+    let files: Vec<String> = files
+        .iter()
+        .map(|f| format!("{:?}", h.dir.path().join(f).display().to_string()))
+        .collect();
+    format!("previous_audit_key_paths = [{}]", files.join(", "))
+}
+
+const AUDIT_KEYS: &str = "/.well-known/attenuo-audit-keys.json";
+
+/// A token for `coder`'s user that the key file `file` of the directory signs, as whoever holds
+/// that file could make one.
+fn forged(h: &Harness, file: &str) -> String {
+    let pem = std::fs::read_to_string(h.dir.path().join(file)).unwrap();
+    let issuer = Issuer::from_pem(new_key().config().clone(), &pem).unwrap();
+    let now = time::OffsetDateTime::now_utc();
+    let user = attenuo_core::OriginatingUser {
+        subject: "alice".into(),
+        issuer: "https://idp.test".into(),
+        authenticated_at: now,
+        attributes: Default::default(),
+    };
+    let all = [attenuo_core::Capability::new("github", "*")];
+    let caps = attenuo_core::CapabilitySet::from_iter(all);
+    let agent = attenuo_core::AgentId::new("planner");
+    let token = issuer.issue_root(user, agent, caps, None, now);
+    token.unwrap().token
+}
+
+/// A key that signed the log and moves from `previous_key_paths` to `previous_audit_key_paths`:
+/// its checkpoints still verify, on the server and with the published document, and no token of it
+/// does. It leaves the JWKS, and a reload may not drop it while the log needs it.
+#[tokio::test]
+async fn a_key_for_the_audit_log_only_verifies_the_log_and_no_token() {
+    let h = Harness::start().await;
+    let k = &h.keys;
+    let old = h.root().await;
+    h.state.unscoped_audit().settle_checkpoints().unwrap();
+    assert_eq!(h.get("/admin/audit/checkpoint").await["kid"], k.k1.as_str());
+    h.write(&File {
+        signing: Some("k2.pem"),
+        previous: &["k1.pub"],
+        ..File::default()
+    });
+    h.reload().await;
+    assert_eq!(h.exchange(&old).await.0, StatusCode::OK);
+    let fresh = h.root().await;
+
+    let list = audit_list(&h, &["k1.pub"]);
+    let moved = File {
+        signing: Some("k2.pem"),
+        issuer_lines: &list,
+        ..File::default()
+    };
+    h.write(&moved);
+    // No flag is needed: the log keeps its key, and k1 is not the signing key any more.
+    let v = h.reload().await;
+    assert_eq!(v["changed"], true, "{v}");
+    assert_eq!(v["verifying_kids"], json!([k.k2, k.k1]), "{v}");
+    assert_eq!([&v["added"], &v["removed"]], [&json!([]), &json!([])]);
+    let warning = format!(
+        "tokens signed by the retired kid `{}`, or rooted under it (ou_kid), no longer verify",
+        k.k1
+    );
+    assert_eq!(v["warnings"], json!([warning]), "{v}");
+    assert_eq!(v["audit_only_kids"], json!([k.k1]), "{v}");
+
+    // Not in the JWKS, and no token of it is taken, one of before and one made now.
+    assert_eq!(h.jwks_kids().await, std::slice::from_ref(&k.k2));
+    for token in [&old, &forged(&h, "k1.pem")] {
+        let (status, v) = h.exchange(token).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let unknown = format!("token was signed with an unknown key id `{}`", k.k1);
+        assert_eq!(v["detail"], unknown, "{v}");
+    }
+    // A token made the same way with a token key gets past its signature: it has no lease.
+    let (_, v) = h.exchange(&forged(&h, "k2.pem")).await;
+    assert_eq!(v["code"], "lease_unknown", "{v}");
+    assert_eq!(h.exchange(&fresh).await.0, StatusCode::OK);
+    // The log verifies with it, as the server has it and with the document alone.
+    assert_eq!(h.get("/admin/audit/verify").await["ok"], true);
+    let document = h.get(AUDIT_KEYS).await;
+    assert_eq!(kids_of(&document), [k.k2.clone(), k.k1.clone()]);
+    let export = h
+        .client
+        .get(h.url("/admin/audit/export"))
+        .bearer_auth(LEGACY)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let export = parse_export(&export).unwrap();
+    let with = |set: &Value| {
+        let keys = CheckpointKeys::from_jwks(set).unwrap();
+        let tail = VerifyOptions {
+            allow_unsigned_tail: true,
+        };
+        verify_export_with(&export, &keys, tail).unwrap().report
+    };
+    assert!(with(&document).ok, "{:?}", with(&document));
+    let by_the_jwks = with(&h.jwks().await);
+    assert!(!by_the_jwks.ok, "the JWKS lacks the key");
+    assert!(!by_the_jwks.bad_checkpoints.is_empty());
+
+    // A restart on this config trusts the same.
+    let started = Config::load(&h.dir.path().join("attenuo.toml")).unwrap();
+    let again = attenuo_server::issuer_keys::KeyPaths::of(&started.issuer);
+    let keys = h.state.tenants().default_tenant().keys();
+    assert_eq!(keys.paths(), &again);
+
+    // To drop it is refused while the log has checkpoints of it, and says where it belongs.
+    h.write(&File {
+        signing: Some("k2.pem"),
+        ..File::default()
+    });
+    let v = h.refused(json!({})).await;
+    assert_eq!(v["code"], "keys_reload_drops_audit_key", "{v}");
+    let detail = v["detail"].as_str().unwrap();
+    assert!(
+        detail.contains(&k.k1) && detail.contains("previous_audit_key_paths"),
+        "{detail}"
+    );
+    assert_eq!(kids_of(&h.get(AUDIT_KEYS).await), kids_of(&document));
+    let v = h.reload_body(json!({"allow_drop_audit_key": true})).await;
+    assert_eq!(v["removed"], json!([k.k1]), "{v}");
+    let gone = format!(
+        "audit checkpoints and anchors signed by kid `{}` no longer verify against the audit keys",
+        k.k1
+    );
+    assert_eq!(v["warnings"], json!([gone]), "no word of tokens: {v}");
+    assert_eq!(
+        kids_of(&h.get(AUDIT_KEYS).await),
+        std::slice::from_ref(&k.k2)
+    );
+}
+
+/// A key that moves back from the list for the audit log verifies tokens again. The answer says so,
+/// and the records of the move there and of the move back differ.
+#[tokio::test]
+async fn a_key_that_moves_back_to_the_token_keys_is_named() {
+    let h = Harness::start().await;
+    let k = &h.keys;
+    let old = h.root().await;
+    let for_tokens = File {
+        signing: Some("k2.pem"),
+        previous: &["k1.pub"],
+        ..File::default()
+    };
+    h.write(&for_tokens);
+    let v = h.reload().await;
+    assert_eq!(v["audit_only_kids"], Value::Null, "left out: {v}");
+    let list = audit_list(&h, &["k1.pub"]);
+    let for_the_log = File {
+        signing: Some("k2.pem"),
+        issuer_lines: &list,
+        ..File::default()
+    };
+    h.write(&for_the_log);
+    assert_eq!(h.reload().await["audit_only_kids"], json!([k.k1]));
+    assert_ne!(h.exchange(&old).await.0, StatusCode::OK);
+
+    h.write(&for_tokens);
+    let v = h.reload().await;
+    assert_eq!(v["changed"], true, "{v}");
+    assert_eq!([&v["added"], &v["removed"]], [&json!([]), &json!([])]);
+    assert_eq!(v["audit_only_kids"], json!([]), "{v}");
+    let warning = format!(
+        "kid `{}` was for the audit log only and verifies tokens from now on: also those it \
+         signed before, if any, until they expire",
+        k.k1
+    );
+    assert_eq!(v["warnings"], json!([warning]), "{v}");
+    assert_eq!(h.exchange(&old).await.0, StatusCode::OK);
+
+    let records = h.records(TOOL).await;
+    let [_, there, back] = &records[..] else {
+        panic!("not three records: {records:?}");
+    };
+    assert_ne!(there["arguments_digest"], back["arguments_digest"]);
+    // Nothing of it is left for a set that has no such key before or after.
+    let v = h.reload().await;
+    assert_eq!(v["audit_only_kids"], Value::Null, "{v}");
+}
+
+/// The current signing key moved straight to the list for the audit log is a dropped signing key:
+/// its tokens would end at once. A key may be listed ahead of its use.
+#[tokio::test]
+async fn the_signing_key_does_not_move_to_the_audit_list_unasked() {
+    let h = Harness::start().await;
+    let k = &h.keys;
+    let old = h.root().await;
+    let list = audit_list(&h, &["k1.pub"]);
+    let next = File {
+        signing: Some("k2.pem"),
+        issuer_lines: &list,
+        ..File::default()
+    };
+    h.write(&next);
+    let v = h.refused(json!({})).await;
+    assert_eq!(v["code"], "keys_reload_drops_current", "{v}");
+    assert_eq!(h.exchange(&old).await.0, StatusCode::OK);
+    // Asked for, it goes, and the log keeps it without the other flag.
+    let v = h.reload_body(json!({"allow_drop_current": true})).await;
+    let warning = format!(
+        "tokens signed by kid `{}`, or rooted under it (ou_kid), no longer verify: their agents \
+         must get new ones",
+        k.k1
+    );
+    assert_eq!(v["warnings"], json!([warning]), "{v}");
+    assert_ne!(h.exchange(&old).await.0, StatusCode::OK);
+    assert_eq!(h.get("/admin/audit/verify").await["ok"], true);
+
+    // The next key of the log, before it signs anything.
+    let list = audit_list(&h, &["k1.pub", "k3.pem"]);
+    h.write(&File {
+        signing: Some("k2.pem"),
+        issuer_lines: &list,
+        ..File::default()
+    });
+    let v = h.reload().await;
+    assert_eq!(v["added"], json!([k.k3]), "{v}");
+    assert_eq!(v["warnings"], json!([]), "{v}");
+    let document = h.get(AUDIT_KEYS).await;
+    assert_eq!(
+        kids_of(&document),
+        [k.k2.clone(), k.k1.clone(), k.k3.clone()]
+    );
+    assert_eq!(h.jwks_kids().await, std::slice::from_ref(&k.k2));
+
+    // It signs now. The answer does not say that tokens of before came back: there are none.
+    let list = audit_list(&h, &["k1.pub"]);
+    h.write(&File {
+        signing: Some("k3.pem"),
+        previous: &["k2.pem"],
+        issuer_lines: &list,
+        ..File::default()
+    });
+    let v = h.reload().await;
+    let warning = format!(
+        "kid `{}` was for the audit log only and verifies tokens from now on: also those it \
+         signed before, if any, until they expire",
+        k.k3
+    );
+    assert_eq!(v["warnings"], json!([warning]), "{v}");
+    assert_eq!(v["audit_only_kids"], json!([k.k1]), "{v}");
+
+    // A withdrawal whose reload is refused answers with the keys in force, this one too.
+    h.write(&File {
+        signing: Some("gone.pem"),
+        ..File::default()
+    });
+    let v = h
+        .reload_body(json!({"withdraw_delegated_keys": true}))
+        .await;
+    assert_eq!(v["refused"]["error"], "key_file_unreadable", "{v}");
+    assert_eq!(v["audit_only_kids"], json!([k.k1]), "{v}");
+}
+
+/// What a file of the audit list is refused for, at a reload and at a start alike. The signing key
+/// may be in it, where it adds nothing.
+#[tokio::test]
+async fn a_bad_audit_list_is_refused_at_a_reload_and_at_a_start() {
+    let h = Harness::start().await;
+    let k = &h.keys;
+    let dir = h.dir.path();
+    std::fs::write(dir.join("garbage.pem"), "not a key: s3cr3t\n").unwrap();
+    std::fs::write(dir.join("p256.pem"), p256_pem()).unwrap();
+    let cases: [(&[&str], &[&str], &str, &str); 6] = [
+        (&["k2.pem"], &["k2.pem"], "key_duplicate", "k2.pem"),
+        (&[], &["k2.pem", "k2.pem"], "key_duplicate", "k2.pem"),
+        (&[], &["k1.pem", "k1.pub"], "key_duplicate", "k1.pub"),
+        (&[], &["gone.pem"], "key_file_unreadable", "gone.pem"),
+        (&[], &["garbage.pem"], "key_file_invalid", "garbage.pem"),
+        (&[], &["p256.pem"], "key_file_invalid", "type or curve"),
+    ];
+    for (previous, audit, code, needle) in cases {
+        let list = audit_list(&h, audit);
+        h.write(&File {
+            previous,
+            issuer_lines: &list,
+            ..File::default()
+        });
+        let v = h.refused(json!({})).await;
+        assert_eq!(v["code"], code, "{previous:?} {audit:?}: {v}");
+        let detail = v["detail"].as_str().unwrap();
+        assert!(detail.contains(needle), "{detail}");
+        let config = Config::load(&dir.join("attenuo.toml")).unwrap();
+        let refused = attenuo_server::build(&config).map(|_| ());
+        let e = format!("{:#}", refused.expect_err("a start"));
+        assert!(e.contains("previous_audit_key_paths"), "{e}");
+        assert!(
+            e.contains(needle) && !e.contains("s3cr3t") && !detail.contains("s3cr3t"),
+            "{e}"
+        );
+    }
+    let list = audit_list(&h, &["k1.pub"]);
+    h.write(&File {
+        issuer_lines: &list,
+        ..File::default()
+    });
+    let v = h.reload().await;
+    assert_eq!(v["changed"], false, "{v}");
+    assert_eq!(v["verifying_kids"], json!([k.k1]), "{v}");
+    let document = h.get(AUDIT_KEYS).await;
+    assert_eq!(kids_of(&document), std::slice::from_ref(&k.k1));
+    assert_eq!(h.jwks_kids().await, std::slice::from_ref(&k.k1));
+}
+
+/// The document of a server without the setting: the keys of the JWKS, which stays as it was to
+/// the byte, and a time to keep it. It needs no credential.
+#[tokio::test]
+async fn without_the_setting_the_document_has_the_keys_of_the_jwks() {
+    let h = Harness::start().await;
+    h.write(&File {
+        signing: Some("k2.pem"),
+        previous: &["k1.pub"],
+        ..File::default()
+    });
+    h.reload().await;
+    let get = |path| h.client.get(h.url(path)).send();
+    let jwks = get("/.well-known/jwks.json").await.unwrap();
+    assert!(!jwks.headers().contains_key("cache-control"));
+    let jwk = |file: &str, kid: &str| {
+        let pem = std::fs::read_to_string(h.dir.path().join(file)).unwrap();
+        let key = Issuer::from_pem(new_key().config().clone(), &pem).unwrap();
+        let raw = key.detached_signer().public_key();
+        let x = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
+        format!(
+            "{{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"alg\":\"EdDSA\",\"use\":\"sig\",\
+             \"kid\":\"{kid}\",\"x\":\"{x}\"}}"
+        )
+    };
+    let keys = format!(
+        "[{},{}]",
+        jwk("k2.pem", &h.keys.k2),
+        jwk("k1.pem", &h.keys.k1)
+    );
+    assert_eq!(jwks.text().await.unwrap(), format!("{{\"keys\":{keys}}}"));
+    let document = get(AUDIT_KEYS).await.unwrap();
+    assert_eq!(document.status(), StatusCode::OK);
+    assert_eq!(document.headers()["cache-control"], "public, max-age=300");
+    assert_eq!(document.headers()["content-type"], "application/json");
+    assert_eq!(
+        document.text().await.unwrap(),
+        format!("{{\"format\":\"attenuo-audit-keys-v1\",\"keys\":{keys},\"authorities\":[]}}")
+    );
 }
 
 /// Cedar policy of the end-to-end test: ask before a destructive call once the run has read

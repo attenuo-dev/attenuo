@@ -561,6 +561,7 @@ fn a_tenant_file_naming_a_key_location_is_refused() {
     for (toml, needle) in [
         ("[issuer]\nprivate_key_pem_path = \"key.pem\"\n", "cannot say where its signing key is"),
         ("[issuer]\nprevious_key_paths = [\"key.pem\"]\n", "cannot say where its signing key is"),
+        ("[issuer]\nprevious_audit_key_paths = [\"key.pem\"]\n", "cannot say where its signing key is"),
         (
             "[issuer.vault]\naddress = \"https://vault.example\"\nkey = \"k\"\nkey_version = 1\nexpected_kids = []\n",
             "cannot say where its signing key is",

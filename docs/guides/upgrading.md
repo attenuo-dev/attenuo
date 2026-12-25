@@ -2,11 +2,11 @@
 
 This page says what attenuo versions promise, how an upgrade changes the database, why there is no downgrade, and the steps of an upgrade. The rules for each API surface are in [API compatibility](../reference/api-compatibility.md). Each release's own steps are in its release notes under `docs/release/`.
 
-`scripts/upgrade-smoke.sh` runs an upgrade from the last release to the current checkout and then tries to go back. The results for this page are in [What was checked](#what-was-checked).
+`scripts/upgrade-smoke.sh` runs an upgrade from the latest published release to the current checkout and then tries to go back. CI runs it on every change to the code. The results for this page are in [What was checked](#what-was-checked).
 
 ## What versions promise
 
-attenuo is pre-alpha. Versions follow SemVer 2.0, and **before 1.0 a minor release (0.2 to 0.3) may break** the config, the token format, the database layout, the CLI and the SDKs. A patch release (0.2.0 to 0.2.1) is meant to fix things without breaking them: 0.2.1 reads the same database and config as 0.2.0. These are intentions checked in review. No test compares one release's wire format with the next.
+attenuo is pre-alpha. Versions follow SemVer 2.0, and **before 1.0 a minor release (0.2 to 0.3) may break** the config, the token format, the database layout, the CLI and the SDKs. A patch release (0.2.0 to 0.2.1) is meant to fix things without breaking them: 0.2.1 reads the same database and config as 0.2.0. These are intentions checked in review. CI runs two checks against the latest release: `scripts/upgrade-smoke.sh` opens a database the released server wrote, and `scripts/old-sdk-smoke.sh` runs the released Python and TypeScript SDKs, with their own tests and configs, against the new server. They show what those tests use, not the whole wire format.
 
 What that means in practice:
 
@@ -56,7 +56,7 @@ Caused by:
 
 The file is left as it was. To go back, restore the backup you took before the upgrade ([Backup and restore](backup-restore.md)). Everything that happened after the upgrade is not in that backup: decisions, revocations, approvals and run-limit charges. Read [what a restore of an older backup means](backup-restore.md#what-a-restore-of-an-older-backup-means) before you do it.
 
-Tests: `a_file_from_a_newer_build_is_refused_and_left_alone` (`crates/attenuo-audit/tests/migrations.rs`) and `a_database_from_a_newer_build_refuses_to_start` (`crates/attenuo-server/src/state.rs`) check the refusal. `scripts/upgrade-smoke.sh` checks it with the released 0.2.1 binary.
+Tests: `a_file_from_a_newer_build_is_refused_and_left_alone` (`crates/attenuo-audit/tests/migrations.rs`) and `a_database_from_a_newer_build_refuses_to_start` (`crates/attenuo-server/src/state.rs`) check the refusal. `scripts/upgrade-smoke.sh` checks it with the binary of the latest release.
 
 ## Rolling or stop-start
 
@@ -143,6 +143,7 @@ The CHANGELOG's Unreleased section is the full record. The list below has one li
 - Rust API: remove your calls of `attenuo_server::tenancy::merge` and `attenuo_server::tenancy::refuse_platform_tokens`. They are not public any more, and nothing takes their place: the server does both by itself.
 - Rust API: remove the third argument, `keys`, where you call `attenuo_server::rollback::FullCheck::new`. Trust those keys on the audit store you pass instead (`with_checkpointing`, `trust_checkpoint_keys`). Config files and the HTTP API need no change for this.
 - Rust API: a lease store implemented outside this repository must fill the new field `bindings` of `attenuo_audit::LeaseStatus` in `check_all`, with what `bind` recorded for each lease asked about, in that order (run the conformance suite against it). A lease with `None` there is refused as `chain_not_issued`. Add an arm for `ChainNotIssued` to an exhaustive `match` on `attenuo_proxy::StreamEndCause`. Config files and the HTTP API need no change for this.
+- Rust API: code that builds `attenuo_server::config::IssuerSection` or `attenuo_server::issuer_keys::KeyPaths` with a struct literal must set the new fields `previous_audit_key_paths` and `previous_audit` (empty for the old behaviour). In place of `IssuerKeys::kids` call `audit_kids` for the keys that verify the audit log, `token_config_kids` for those the config trusts for tokens, or `all_kids` for every key of the issuer. `read_key_files`, `read_key_files_blocking` and `read_previous_key_files` take a `RetiredKeyFiles`. Add an arm for `AuditKeyInUse` to an exhaustive `match` on `KeyFileError`. Config files need no change for this.
 - Policy: a policy nested more than 256 levels deep is refused at start, at a reload, and by `attenuo policy lint` and `attenuo policy test`. This holds for the platform guard too, and a type of a schema file (`schema_path`) may have at most 64 levels, and one with a name at most 1,000 attributes. Each term of a chain of `&&`, `||` or `+` is a level, so a list of more than about 250 comparisons is refused: write `["a", "b"].contains(x)`. Before you upgrade, run `attenuo policy lint <policies.cedar> --config <server.toml>` of the new version on your policy file, and once more on the guard file.
 - **TLS, RSA keys just below 2048 bits**: a certificate with an RSA key of 2041 to 2047 bits is refused, also when it is a CA's. It was accepted until now. `openssl x509 -noout -text -in <file>` shows the size. Replace such a certificate before you upgrade: your own, those of clients and CAs that attenuo trusts, and those of the servers it connects to.
 - **Signing keys, RSA just below 2048 bits**: an RSA key of 2041 to 2047 bits no longer verifies a client assertion, an identity provider's token or an actor token. With such a key in an inline `jwks`, or with an Ed25519 key there whose `x` is not 32 bytes, the server does not start. Replace it before you upgrade; ask the identity provider if the key is theirs.
