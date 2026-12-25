@@ -536,7 +536,14 @@ mod held_to_no_bound_tests {
         .collect()
     }
 
-    /// The records that turn tenancy on and the record of a retire are written at the bound of
+    /// The record of a retired name served again on the chain of acme.
+    fn reused(i: u128) -> DecisionRecord {
+        let mut r = retired(i);
+        r.tool = crate::TOOL_TENANT_NAME_REUSED.into();
+        r
+    }
+
+    /// The records that turn tenancy on, of a retire and of a reuse are written at the bound of
     /// unsigned entries and far past it, with the slack asked for or not; an ordinary record is
     /// refused there before them and after them.
     #[test]
@@ -547,6 +554,7 @@ mod held_to_no_bound_tests {
                 turned_on(1, TenancyStep::PlatformStart),
                 turned_on(1, TenancyStep::DefaultMark),
                 retired(1),
+                reused(1),
             ] {
                 for slack in [false, true] {
                     let mut chain = unsigned(tail);
@@ -597,6 +605,7 @@ mod held_to_no_bound_tests {
         let step = turned_on(1, TenancyStep::DefaultMark);
         let cases = (of_a_retire.map(|(what, edit)| (what, edit, retired(1))))
             .into_iter()
+            .chain(of_a_retire.map(|(what, edit)| (what, edit, reused(1))))
             .chain(of_a_step.map(|(what, edit)| (what, edit, step.clone())));
         let at = u128::from(crate::ordinary_tail_limit(4)) - 1;
         for (what, edit, mut record) in cases {

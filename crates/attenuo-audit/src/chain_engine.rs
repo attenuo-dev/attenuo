@@ -204,13 +204,17 @@ fn allowed_by_operator(record: &DecisionRecord) -> bool {
 ///   [`TOOL_TENANT_RETIRED`](crate::TOOL_TENANT_RETIRED), reason `admin_action`, made by an
 ///   operator as [`slack_eligible`] has it. A tenant is retired while it is disabled, and the
 ///   chain of a disabled tenant has no keys. The `deny` that follows a failed retire is an
-///   ordinary record, and so is the platform chain's record of the retire.
+///   ordinary record, and so is the platform chain's record of the retire;
+/// - in the same form, the allowed record of a retired name served again
+///   ([`TOOL_TENANT_NAME_REUSED`](crate::TOOL_TENANT_NAME_REUSED)) on the tenant's own chain. It
+///   is due before the tenants reload that serves the name gives the chain its keys.
 ///
 /// No agent and no unauthenticated caller can cause one. Each is one entry past whatever the
 /// tail was: the records that turn tenancy on are written once in the life of a store, one on
 /// each of the two chains. The record of a retire is written once for each retire an operator
 /// asks for: one for each time the name is served, and one more for each try that failed after
-/// it. So the worst case is `slack_tail_limit(every) - 1` entries and one for each of these,
+/// it. The record of a reuse is written once for each confirmation an operator gives, since one
+/// that was written changes the chain and makes its confirmation stale. So the worst case is `slack_tail_limit(every) - 1` entries and one for each of these,
 /// with no fixed number for the tries. The next checkpoint covers them all.
 ///
 /// A check on the record itself, so that every store holds it to the same and no caller
@@ -224,7 +228,8 @@ pub fn held_to_no_bound(record: &DecisionRecord) -> bool {
         || (of_tenant
             && allowed_by_operator(record)
             && record.kind == attenuo_core::RecordKind::Admin
-            && record.tool == crate::TOOL_TENANT_RETIRED
+            && [crate::TOOL_TENANT_RETIRED, crate::TOOL_TENANT_NAME_REUSED]
+                .contains(&record.tool.as_str())
             && record.reason == ADMIN_ACTION)
 }
 

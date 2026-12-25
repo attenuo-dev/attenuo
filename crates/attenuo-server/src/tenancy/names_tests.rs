@@ -785,6 +785,36 @@ async fn reuse_names_needs_the_current_confirmation() {
     assert!(s.serves("acme"));
 }
 
+/// A confirmed reuse is served with `checkpoint_every = 1`: the record of the retire is the one
+/// unsigned entry the old chain's bound takes, and the record of the reuse goes to the chain
+/// before it has its keys. Under them the signer then covers both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_is_reused_past_the_bound_of_unsigned_entries() {
+    let mut f = Fixture::new();
+    f.config.audit.checkpoint_every = 1;
+    f.tenant("acme", true);
+    let s = f.start();
+    s.activity("acme", 2);
+    s.signed("acme");
+    f.tenant("acme", false);
+    s.reload().await;
+    let (status, body) = s.retire("acme").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    drop(s);
+    f.tenant("acme", true);
+    let confirm = confirm_in(&f.start().last_error("acme").unwrap());
+    f.reuse(&[("acme", &confirm)]);
+    let s = f.start();
+    s.reload().await;
+    assert!(s.serves("acme"));
+    let acme = tenant_id("acme");
+    assert_eq!(s.records_in(&acme, TOOL_TENANT_NAME_REUSED).len(), 1);
+    let audit = s.state.unscoped_audit();
+    let head = audit.chain_head(&acme).unwrap().unwrap().seq;
+    let cp = audit.chain_checkpoint_signed(&acme, s.state.now()).unwrap();
+    assert!(cp.seq >= head);
+}
+
 /// While a takeover holds its records back, a confirmed reuse waits: the name is refused, no
 /// record is written and the row stays retired. The next tenants reload serves it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

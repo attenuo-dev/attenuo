@@ -448,7 +448,7 @@ Limits:
 Availability:
 
 20. **No node leads without the platform key.** A node that cannot read it does not start or take over, so a cluster in which no node can read it has no leader. The text above does not say it (section 3.3, Q6).
-21. **Three records are held to no bound of unsigned entries.** Section 6 point 8 stops each chain's ordinary records at the bound when its signer is down. The two records that turn tenancy on, and the allowed `tenant.retired` record in a tenant's own chain, are written whatever the tail. Their chain can have no signer when they are due: a takeover writes the default chain's before the new leader's keys are in force, and a disabled tenant's chain has no keys. Held to the bound, the first left a cluster with no leader and the second a tenant that could not be retired. Each adds one entry to the tail (sections 3.4 and 4.4).
+21. **A few records are held to no bound of unsigned entries.** Section 6 point 8 stops each chain's ordinary records at the bound when its signer is down. The two records that turn tenancy on, and the allowed `tenant.retired` and `tenant.name_reused` records in a tenant's own chain, are written whatever the tail. Their chain can have no signer when they are due: a takeover writes the default chain's before the new leader's keys are in force, a disabled tenant's chain has no keys, and a retired name's chain gets its keys after the record of its reuse. Held to the bound, the first left a cluster with no leader, the second a tenant that could not be retired, and the last a name that could not be served again. Each adds one entry to the tail (sections 3.4 and 4.4).
 
 ### Facts used from memory, not verified
 
