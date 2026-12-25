@@ -8436,9 +8436,18 @@ async fn the_accept_value_shown_after_a_refused_takeover_is_the_one_it_printed()
     let body = ends(route_of(&b)).await;
     assert_eq!(body["files"]["unsettled"], json!(["tenant:acme"]), "{body}");
     assert_eq!(body["in_force"]["accept_value"], json!(printed), "{body}");
-    let accepted = b.state().leadership.accept_cluster_digests(&printed);
+    // acme put right: its files are as any others again, and the value is that of the files.
+    std::fs::write(db.tenants().join("acme/policies.cedar"), "").unwrap();
+    let body = ends(route_of(&b)).await;
+    assert!(body["files"].get("unsettled").is_none(), "{body}");
+    let of_files = body["in_force"]["accept_value"].as_str().unwrap();
+    assert_ne!(of_files, printed);
+    let accepted = b.state().leadership.accept_cluster_digests(of_files);
     accepted.unwrap();
     lead(&b).await;
+    let body = ends(route_of(&b)).await;
+    assert!(body["files"].get("unsettled").is_none(), "{body}");
+    assert_eq!(body["drift"], json!([]), "{body}");
 }
 
 /// The keys of a tenant that a takeover does not have as its files give them: refused as another
@@ -8481,6 +8490,26 @@ async fn no_accept_value_is_shown_for_keys_a_takeover_does_not_load() {
         assert_eq!(value(&body), Value::Null, "{missing}: {body}");
         let row = ends(db.report_of(&b)).await;
         assert_eq!(row["files"]["unsettled"], unsettled, "{missing}: {row}");
+        // With the key files changed, a takeover may take them: the value is that of the files.
+        let file = if missing {
+            db.write_key("beta", &beta);
+            db.keys().join("beta").join(super::keys::SIGNING_FILE)
+        } else {
+            let previous = db.keys().join("beta").join(super::keys::PREVIOUS_DIR);
+            std::fs::remove_file(previous.join("1.pem")).unwrap();
+            previous.join("1.pem")
+        };
+        let body = ends(route_of(&b)).await;
+        assert!(
+            body["files"].get("unsettled").is_none(),
+            "{missing}: {body}"
+        );
+        assert!(value(&body).is_string(), "{missing}: {body}");
+        if missing {
+            std::fs::remove_file(file).unwrap();
+        } else {
+            std::fs::write(file, acme.private_key_pem()).unwrap();
+        }
 
         db.write_tenant("acme", "display_name = \"Other\"\n");
         drop(a);

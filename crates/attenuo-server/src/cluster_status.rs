@@ -1483,6 +1483,10 @@ pub(crate) async fn on_disk(state: &Arc<AppState>) -> Result<OnDisk, String> {
     let mut d = in_memory(state);
     // The files name no last keys of a tenant that is off: only the record in force does.
     d.drop_kept();
+    // What the last load refused, taken before the files are read: they are then as that load
+    // read them, or newer.
+    let takeover = state.leadership.refusals().takeover.clone();
+    let refused = takeover.unwrap_or_else(|| LoadRefusals::in_memory(state));
     let (policies, config, tenants, tls_certificate) = tokio::join!(
         policies_on_disk(state),
         config_on_disk(state),
@@ -1514,11 +1518,10 @@ pub(crate) async fn on_disk(state: &Arc<AppState>) -> Result<OnDisk, String> {
     if let Some(tenants) = tenants {
         let (source, enabled) = (Arc::clone(&tenants.tenancy), tenants.enabled());
         tenants.put_in(&mut on_disk, state.tenant_file_key());
-        // A refused takeover put back what was in memory before it, without what it refused.
-        let mut refused = LoadRefusals::in_memory(state);
-        refused.extend(state.leadership.refused_at_takeover());
         let (source, files) = (source.key_source(), &on_disk.digests);
-        on_disk.unsettled = not_settled(source, &refused, &enabled, files, &in_memory(state));
+        let seen = state.leadership.refusals().seen(&refused, files);
+        let memory = in_memory(state);
+        on_disk.unsettled = not_settled(source, &refused, &enabled, files, &memory, &seen);
     }
     // The `tls` set is the settings read at start-up (a reload changes none of them); the
     // certificate is read, as a reload would, to report it and to find a file it would refuse.
@@ -1535,8 +1538,10 @@ pub(crate) async fn on_disk(state: &Arc<AppState>) -> Result<OnDisk, String> {
 
 /// The tenants, by name, that a load refused: what a takeover that reads the same files refuses
 /// too, so that what it compares for them is not what their files say.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct LoadRefusals {
+    /// When the load read the tenants directory: another load has another time.
+    at: Option<time::OffsetDateTime>,
     /// Refused their files: the load kept what was in memory, or nothing.
     files: std::collections::BTreeSet<String>,
     /// Refused their keys as another's, so with none ([`tenant_keys_digest`]: [`NOKEY`] for a
@@ -1558,6 +1563,7 @@ impl LoadRefusals {
             has_key(source, name) && tenant_keys_digest(source, name, entry) == NOKEY
         });
         Self {
+            at: tenants.scanned_at,
             files: files.map(|(name, _)| name.clone()).collect(),
             keys: keys.map(|(name, _)| name.clone()).collect(),
         }
@@ -1570,36 +1576,77 @@ impl LoadRefusals {
             Self::of(tenancy.key_source(), &tenants, &keyring)
         })
     }
+}
 
-    fn extend(&mut self, other: Self) {
-        self.files.extend(other.files);
-        self.keys.extend(other.keys);
+/// What a node keeps of refusals for its report (`Leadership::refusals`).
+#[derive(Debug, Default)]
+pub(crate) struct Refusals {
+    /// The value that would have accepted this node's files at its last refused takeover
+    /// (`<combined>@<epoch>.<seq>`, as its log line printed it).
+    pub(crate) value: Option<DigestOverride>,
+    /// What the load of that takeover refused. The takeover put back what was in memory before
+    /// it, which does not say so.
+    pub(crate) takeover: Option<LoadRefusals>,
+    /// The digests of the tenants' files and keys, and of the platform key, as the first report
+    /// after a load that refused some found them, with what it refused.
+    seen: (LoadRefusals, BTreeMap<String, String>),
+}
+
+impl Refusals {
+    /// The digests `files` had at the first report after the load that refused `load`. A digest
+    /// not read then is the one of the first report that read it.
+    fn seen(&mut self, load: &LoadRefusals, files: &Digests) -> BTreeMap<String, String> {
+        if self.seen.0 != *load {
+            self.seen = (load.clone(), BTreeMap::new());
+        }
+        for (set, digest) in &files.0 {
+            let of_a_load = set.starts_with(TENANT_PREFIX) || is_a_chains_key(set);
+            if of_a_load && digest != UNCHECKED && !self.seen.1.contains_key(set) {
+                self.seen.1.insert(set.clone(), digest.clone());
+            }
+        }
+        self.seen.1.clone()
     }
 }
 
+/// Whether `set` is the keys of a tenant or of the platform chain.
+fn is_a_chains_key(set: &str) -> bool {
+    set == PLATFORM_KEYS || set.starts_with(TENANT_KEYS_PREFIX)
+}
+
 /// The sets of `files` that a takeover may load otherwise ([`OnDisk::unsettled`]), after a load
-/// that refused `refused` and left `memory`. `enabled` are the tenants the files enable.
+/// that refused `refused` and left `memory`. `enabled` are the tenants the files enable, and
+/// `seen` the digests of the files that load refused ([`Refusals::seen`]): files that changed
+/// since are as any others, which a takeover is expected to take.
 ///
 /// - `tenant:<name>` of a tenant whose files were refused, unless their digest is the one in
 ///   `memory`. A takeover that refuses them again keeps what is in memory, and one that takes
 ///   them has their digest. With nothing in memory a refusal gives the tenant no keys either:
 ///   `tenant-keys:<name>` too.
 /// - `tenant-keys:<name>` of an enabled tenant whose keys were refused as another's, or that has
-///   no signing key file (a takeover makes none: the tenant is held to the keys in force).
+///   no signing key file (a takeover makes none: the tenant is held to the keys in force). Keys
+///   refused as another's may be put right in the other's files, so a change of any counts.
 fn not_settled(
     source: &crate::tenancy::keys::KeySource,
     refused: &LoadRefusals,
     enabled: &[String],
     files: &Digests,
     memory: &Digests,
+    seen: &BTreeMap<String, String>,
 ) -> std::collections::BTreeSet<String> {
+    let changed = |set: &str| match files.of(set) {
+        Some(UNCHECKED) => false,
+        now => seen.get(set).is_some_and(|then| now != Some(then)),
+    };
+    let mut keys = seen.keys().filter(|set| is_a_chains_key(set));
+    let keys_changed = keys.any(|set| changed(set));
     let mut sets = std::collections::BTreeSet::new();
     for name in &refused.files {
         let set = format!("{TENANT_PREFIX}{name}");
         let (Some(file), held) = (files.of(&set), memory.of(&set)) else {
             continue;
         };
-        if same_digest(Some(file), held) {
+        if same_digest(Some(file), held) || changed(&set) {
             continue;
         }
         let keys = format!("{TENANT_KEYS_PREFIX}{name}");
@@ -1610,7 +1657,8 @@ fn not_settled(
     }
     for name in enabled.iter().filter(|name| has_key(source, name)) {
         let set = format!("{TENANT_KEYS_PREFIX}{name}");
-        if refused.keys.contains(name) || files.of(&set) == Some(NOKEY) {
+        let refused = refused.keys.contains(name) && !keys_changed;
+        if refused || files.of(&set) == Some(NOKEY) {
             sets.insert(set);
         }
     }
@@ -2836,7 +2884,7 @@ async fn promote_on_postgres(
             config = memory.of(CONFIG),
             in_force_config = old_digests.as_ref().and_then(|d| d.of(CONFIG)),
             "takeover: the settings that only a start reads (the digest `config`) differ between \
-             this node's config and the last leader's; this node leads with its own"
+             this node's config and the last leader's; this node would lead with its own"
         );
     }
     let no_drift = found.is_some() && differs.is_empty() && config_differs != Some(true);
@@ -5575,11 +5623,12 @@ mod tests {
     /// A tenant whose files a load refused counts while they are not those in memory, with its
     /// keys when nothing of it is in memory: with the same files, or none on disk, what a
     /// takeover has of it is known. The keys of an enabled tenant count when they were refused
-    /// as another's or have no signing key file.
+    /// as another's or have no signing key file. Files that changed since do not count.
     #[test]
     fn what_a_takeover_may_load_otherwise_is_not_settled() {
         let sets = |names: &[&str]| -> Vec<String> { names.iter().map(|&n| n.into()).collect() };
         let refused = LoadRefusals {
+            at: None,
             files: ["changed", "gone", "never", "same"]
                 .map(str::to_owned)
                 .into(),
@@ -5606,17 +5655,49 @@ mod tests {
         ]);
         let source = crate::tenancy::keys::KeySource::Directory("keys".into());
         let on = sets(&["changed", "loaded", "missing", "never", "same", "shared"]);
-        let found = not_settled(&source, &refused, &on, &files, &memory);
-        assert_eq!(
-            found.into_iter().collect::<Vec<_>>(),
-            [
-                "tenant-keys:missing",
-                "tenant-keys:never",
-                "tenant-keys:shared",
-                "tenant:changed",
-                "tenant:never"
-            ]
-        );
+        let mut kept = Refusals::default();
+        let mut found = |load: &LoadRefusals, files: &Digests| -> Vec<String> {
+            let seen = kept.seen(load, files);
+            let sets = not_settled(&source, load, &on, files, &memory, &seen);
+            sets.into_iter().collect()
+        };
+        let all = [
+            "tenant-keys:missing",
+            "tenant-keys:never",
+            "tenant-keys:shared",
+            "tenant:changed",
+            "tenant:never",
+        ];
+        let with = |changes: &[(&str, &str)]| {
+            let mut files = files.clone();
+            files.set(PLATFORM_KEYS, "p".to_owned());
+            for (set, digest) in changes {
+                files.set(set, (*digest).to_owned());
+            }
+            files
+        };
+        assert_eq!(found(&refused, &with(&[])), all);
+        assert_eq!(found(&refused, &with(&[])), all);
+        // Not read this time, so not known to have changed.
+        let late = with(&[
+            ("tenant:changed", UNCHECKED),
+            ("tenant-keys:loaded", UNCHECKED),
+        ]);
+        assert_eq!(found(&refused, &late), all);
+        // Files changed since that load are as any others: a tenant's own, and for keys refused
+        // as another's any key files. A key file that is missing still is.
+        let own = with(&[("tenant:never", "3")]);
+        assert_eq!(found(&refused, &own), [all[0], all[2], all[3]]);
+        for set in ["tenant-keys:loaded", PLATFORM_KEYS] {
+            let keys = with(&[(set, "k2")]);
+            assert_eq!(found(&refused, &keys), [all[0], all[1], all[3], all[4]]);
+        }
+        // Another load read the files as they are now.
+        let again = LoadRefusals {
+            at: Some(time::OffsetDateTime::UNIX_EPOCH),
+            ..refused.clone()
+        };
+        assert_eq!(found(&again, &own), all);
     }
 
     /// The warning of a node that would not take over names no set that a takeover may load

@@ -481,7 +481,7 @@ fn admin_ui_table(section: &AdminUiSection) -> Table {
         listen: _,
         allow_public: _,
         tls: _,
-        // In the `console_roles` digest, which has `allow_write` too, but only with sign-in on.
+        // What decides who gets a role is in the `console_roles` digest, which has `allow_write` too, but only with sign-in on.
         oidc: _,
         scim: _,
     } = section;

@@ -385,13 +385,9 @@ pub struct Leadership {
     /// The files an operator accepted over one record of the digests in force
     /// ([`accept_cluster_digests`](Self::accept_cluster_digests)).
     accepted_digests: std::sync::Mutex<Option<crate::cluster_status::DigestOverride>>,
-    /// The value that would have accepted this node's files at its last refused takeover
-    /// (`<combined>@<epoch>.<seq>`, as its log line printed it), and the tenants that takeover
-    /// was refused the files or the keys of, for `GET /admin/cluster`.
-    refused_takeover: std::sync::Mutex<(
-        Option<crate::cluster_status::DigestOverride>,
-        crate::cluster_status::LoadRefusals,
-    )>,
+    /// The last refused takeover of this node, and what a load refused, for
+    /// `GET /admin/cluster`.
+    refusals: std::sync::Mutex<crate::cluster_status::Refusals>,
     /// The records of the takeover attempt that runs, held back until its promotion record
     /// is written ([`crate::cluster_status::hold`]).
     pub(crate) held_records: crate::cluster_status::HeldRecords,
@@ -458,7 +454,7 @@ impl Leadership {
             in_force_ahead: std::sync::Mutex::default(),
             kept_keys: std::sync::Mutex::default(),
             accepted_digests: std::sync::Mutex::new(None),
-            refused_takeover: std::sync::Mutex::default(),
+            refusals: std::sync::Mutex::default(),
             held_records: std::sync::Mutex::new(None),
             #[cfg(feature = "postgres")]
             cluster_store: std::sync::OnceLock::new(),
@@ -513,6 +509,13 @@ impl Leadership {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
+    /// What this node keeps of refusals for its report. Held for one statement at a time.
+    pub(crate) fn refusals(&self) -> std::sync::MutexGuard<'_, crate::cluster_status::Refusals> {
+        self.refusals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Keep the value that would have accepted the files of a refused takeover, and what its
     /// load refused.
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
@@ -521,35 +524,24 @@ impl Leadership {
         value: Option<crate::cluster_status::DigestOverride>,
         load: crate::cluster_status::LoadRefusals,
     ) {
-        *self
-            .refused_takeover
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = (value, load);
+        let mut refusals = self.refusals();
+        refusals.value = value;
+        refusals.takeover = Some(load);
     }
 
-    /// A takeover went ahead: nothing is left of a refused one.
+    /// A takeover went ahead: nothing is left of a refused one, and what is in memory is what
+    /// its load left.
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub(crate) fn forget_refused_takeover(&self) {
-        self.note_refused_takeover(None, crate::cluster_status::LoadRefusals::default());
-    }
-
-    /// What the load of this node's last refused takeover refused.
-    pub(crate) fn refused_at_takeover(&self) -> crate::cluster_status::LoadRefusals {
-        self.refused_takeover
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .1
-            .clone()
+        let mut refusals = self.refusals();
+        refusals.value = None;
+        refusals.takeover = None;
     }
 
     /// The value that would have accepted the files of this node's last refused takeover.
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub(crate) fn refused_override(&self) -> Option<crate::cluster_status::DigestOverride> {
-        self.refused_takeover
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .0
-            .clone()
+        self.refusals().value.clone()
     }
 
     /// Tests: a node whose role the test sets with [`set_serving`](Self::set_serving), starting
