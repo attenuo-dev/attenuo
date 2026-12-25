@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Tests of two rules of the release workflows, which run only at a release:
+"""Tests of three rules of the release workflows, which run only at a release:
 
 - the jobs whose files or image are published, or that publish them, use no Actions cache, so
   nothing that another workflow run saved goes into a published file or image;
+- every image that takes part in the build of the release image is named by its digest;
 - `python-publish` of release-packages.yml uploads only the files `python-build` built: the
   shell steps that write and compare the sha256 of each file are run here as they stand in the
   workflow.
@@ -19,7 +20,8 @@ import tempfile
 import textwrap
 import unittest
 
-WORKFLOWS = pathlib.Path(__file__).resolve().parent.parent / ".github" / "workflows"
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+WORKFLOWS = ROOT / ".github" / "workflows"
 RELEASE = "release.yml"
 PACKAGES = "release-packages.yml"
 
@@ -153,6 +155,64 @@ class NoCache(unittest.TestCase):
         self.assertEqual(set(jobs(RELEASE)), known)
         known = {job for name, job in PUBLISHING if name == PACKAGES}
         self.assertEqual(set(jobs(PACKAGES)), known | {"python", "typescript"})
+
+
+class PinnedImages(unittest.TestCase):
+    """An image named by a tag alone is whatever the registry has under it that day."""
+
+    PINNED = r"[\w./-]+:[\w.-]+@sha256:[0-9a-f]{64}"
+
+    def test_the_images_of_the_setup_steps(self):
+        used_by = [action(step) for step in steps(jobs(RELEASE)["image"])]
+        image = dict(zip(used_by, steps(jobs(RELEASE)["image"])))
+        for used, key, options in [
+            (
+                "docker/setup-qemu-action",
+                "image: docker.io/tonistiigi/binfmt",
+                {"image", "cache-image"},
+            ),
+            (
+                "docker/setup-buildx-action",
+                "driver-opts: image=docker.io/moby/buildkit",
+                {"driver-opts", "cache-binary"},
+            ),
+        ]:
+            with self.subTest(used):
+                self.assertEqual(used_by.count(used), 1)
+                # Another option, such as `append` or `driver`, can bring in another builder.
+                self.assertEqual(
+                    set(re.findall(r"(?m)^ {10}([^\s#][^:]*):", image[used])), options
+                )
+                found = re.findall(rf"(?m)^          {key.split(' ')[0]} (.*)$", image[used])
+                self.assertEqual(len(found), 1)
+                self.assertTrue(f"{key.split(' ')[0]} {found[0]}".startswith(f"{key}:"))
+                self.assertRegex(found[0].removeprefix("image="), rf"\A{self.PINNED}\Z")
+
+    def test_the_build_step_names_no_other_image(self):
+        """An option such as `build-args`, `build-contexts`, `sbom` or `file` can bring in
+        another image, frontend or Dockerfile: check what it names before you add it here."""
+        job = jobs(RELEASE)["image"]
+        self.assertNotRegex(job, r"(?m)^    (container|services):")
+        (build,) = [s for s in steps(job) if action(s) == "docker/build-push-action"]
+        self.assertEqual(
+            re.findall(r"(?m)^ {10}([^\s#][^:]*):", build),
+            ["context", "target", "platforms", "push", "tags", "labels"],
+        )
+
+    def test_the_images_of_the_dockerfile(self):
+        text = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+        # The first line names the frontend; anywhere else it would be a comment.
+        self.assertRegex(text.splitlines()[0], rf"\A# syntax={self.PINNED}\Z")
+        stages = set()
+        for line in re.findall(r"(?mi)^\s*FROM\s+(.*)$", text):
+            image, _, stage = line.partition(" AS ")
+            with self.subTest(line):
+                if image not in stages:
+                    self.assertRegex(image, rf"\A{self.PINNED}\Z")
+            stages.add(stage)
+        # What a stage copies comes from the build context or from a stage above.
+        for source in re.findall(r"(?i)\bfrom=([^\s,]+)", text):
+            self.assertIn(source, stages)
 
 
 class BuiltFiles(unittest.TestCase):
