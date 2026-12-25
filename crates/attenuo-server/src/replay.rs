@@ -30,7 +30,9 @@
 //! authenticated agents.
 //!
 //! **Each tenant's share** (ADR-0039 section 8, "Replay markers"; plan PR 11). The key of a
-//! marker is global: a credential is used once anywhere. With tenancy on, each tenant other
+//! marker is global: a credential is used once anywhere. A client assertion is valid at one
+//! tenant only, and its key names that tenant when it is not the default
+//! (`clientauth::UsedAssertion::replay_key`). With tenancy on, each tenant other
 //! than the default also has a share of the capacity (`[tenancy] replay_capacity`): the live
 //! markers it recorded are counted here, in memory, and one more that would take it past its
 //! share (by default an even part of the tenants' total, `TenantCaps::in_force`), or take
