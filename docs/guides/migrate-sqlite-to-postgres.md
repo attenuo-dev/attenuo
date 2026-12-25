@@ -50,7 +50,7 @@ attenuo audit backup --db /var/lib/attenuo/attenuo.sqlite --out /tmp/attenuo-reh
 attenuo store import $PG --from /tmp/attenuo-rehearsal.sqlite --jwks jwks.json --dry-run
 ```
 
-A dry run does every step and every check, then rolls the copy back: the schema is left empty, with no marker. What it prints:
+A dry run does every step and every check, then rolls the copy back: the schema is left empty, with no marker. It takes this backup, which a real import refuses ([why](#importing-a-backup-in-place-of-the-file)), and prints a `warning:` line about that. What else it prints:
 
 - `copied: ... in N ms`: the time the copy and its check took. The server is stopped for about the time of step 4, so this is your downtime estimate.
 - `verified:` the entries, checkpoints and anchors of the log, the same on both sides.
@@ -112,7 +112,7 @@ If the connection drops at the very end, while Postgres commits the copy, or Pos
 There is no tool to copy Postgres back into SQLite. Going back means starting the server on the SQLite file again:
 
 1. Stop every server on Postgres.
-2. Start the server with its old config, on the file you imported from (or the backup of step 3). The file is exactly as it was when you stopped the server. Before the start, run `attenuo audit restore-mark --db <file> --end-access` (not in any release yet), so that no lease revoked on Postgres comes back: the server then revokes every lease in the file, and agents log in again. The backup of step 3 has [that mark](backup-restore.md#the-mark-of-a-backup) already.
+2. Start the server with its old config, on the file you imported from (or the backup of step 3). The file is exactly as it was when you stopped the server. Before the start, run `attenuo audit restore-mark --db <file> --end-access` (not in any release yet), whichever of the two files it is, so that no lease revoked on Postgres comes back: the server then revokes every lease in the file, and agents log in again. The backup of step 3 has [that mark](backup-restore.md#the-mark-of-a-backup) already, unless you ran `--keep-access` on it. Setting it again does no harm.
 3. Everything written to Postgres after the import is not in the file: audit entries, revocations, approvals, counters. Export the Postgres audit log first (`attenuo audit export`) if you need to keep those entries. Without the mark, revoke again any lease revoked only on Postgres.
 
 The older the switch, the more is lost going back. Decide soon after the import.

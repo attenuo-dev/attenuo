@@ -18,7 +18,9 @@
 //!    source with customer-held encryption keys are checked here too, against its chains and
 //!    the KEK of the target's config, with the source's fence and snapshot held and nothing of
 //!    the target (`import/keys.rs`). A build that does not read sealed
-//!    records, as every shipped one today, refuses such a source instead.
+//!    records, as every shipped one today, refuses such a source instead. A source with the
+//!    mark of a backup is refused before all of this, unless its access was kept or this is a
+//!    dry run: nothing ends the access in the target.
 //! 2. The target: the schema is at this build's version exactly, its triggers are all there
 //!    and enabled, its record format is this build's, and it is empty: no row in any table but
 //!    those the migration made, no leader ever (epoch 0), the generated budget keys. A table
@@ -253,7 +255,9 @@ impl ImportOptions {
     }
 
     /// Do every step and every check, then roll the copy back: the target is not changed
-    /// (no marker either), and the report's time is how long the copy took.
+    /// (no marker either), and the report's time is how long the copy took. One refusal of a real
+    /// import is only reported ([`ImportReport::real_import_is_refused`]): a backup whose access
+    /// was not ended is taken, so that a move can be rehearsed with one.
     pub fn dry_run(mut self, on: bool) -> Self {
         self.dry_run = on;
         self
@@ -397,6 +401,13 @@ pub struct ImportReport {
 }
 
 impl ImportReport {
+    /// Whether this was a dry run of a file that a real import refuses (`restored`): a copy
+    /// made by `audit backup` whose access no server ended and no operator had kept.
+    #[must_use]
+    pub fn real_import_is_refused(&self) -> bool {
+        self.not_copied.contains(&BACKUP_REHEARSED)
+    }
+
     /// What the output ends with for a store with imported tenants: the exact config lines that
     /// pin their markers, after a line that says what they are for. Nothing for a store with
     /// none. The markers are copied byte for byte, so the lines are the ones the config has.

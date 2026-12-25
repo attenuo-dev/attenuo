@@ -5121,8 +5121,8 @@ mod tests {
     }
 
     /// A start that cannot end the access of a restored backup is refused, and changes nothing:
-    /// the last write fails here, so the leases it had revoked by then are live again, and the
-    /// mark is still there for the next start.
+    /// its last write fails here, so what it had ended by then is back, and the mark is still
+    /// there for the next start.
     #[test]
     fn a_start_that_cannot_end_the_restored_access_is_refused() {
         use attenuo_audit::BackupMarkAsk::{EndAccess, Show};
@@ -5137,29 +5137,43 @@ mod tests {
         };
         sql("INSERT INTO leases (tenant, id, expires_at) \
                VALUES ('default', 'l', '2100-01-01T00:00:00Z'); \
+             INSERT INTO run_spans (chain_id, hash, seq, tenant) \
+               VALUES ('l', x'01', 1, 'default'); \
+             INSERT INTO run_span_counts (chain_id, spans, tenant) VALUES ('l', 1, 'default'); \
              INSERT INTO console_sessions (id_sha256, issuer, subject, display, claims, role, \
                csrf_sha256, created_at, last_seen, expires_at) \
-               VALUES (zeroblob(32), 'i', 's', 'd', '{}', 'viewer', zeroblob(32), 1, 1, 2); \
-             CREATE TRIGGER kept BEFORE DELETE ON console_sessions \
-               BEGIN SELECT RAISE(ABORT, 'no delete here'); END;");
+               VALUES (zeroblob(32), 'i', 's', 'd', '{}', 'viewer', zeroblob(32), 1, 1, 2);");
         let marked = attenuo_audit::backup_mark(&db, EndAccess).unwrap().mark;
-        let live = || -> i64 {
+        // The new mark is the last write of the ending.
+        sql(
+            "CREATE TRIGGER kept BEFORE UPDATE ON audit_meta WHEN NEW.key = 'backup_copy' \
+             BEGIN SELECT RAISE(ABORT, 'no new mark'); END;",
+        );
+        // The live leases, the spans and the sessions.
+        let left = || -> [i64; 3] {
             let c = rusqlite::Connection::open(&db).unwrap();
-            let live = "SELECT count(*) FROM leases WHERE revoked_at IS NULL";
-            c.query_row(live, [], |r| r.get(0)).unwrap()
+            [
+                "leases WHERE revoked_at IS NULL",
+                "run_spans",
+                "console_sessions",
+            ]
+            .map(|t| {
+                let count = format!("SELECT count(*) FROM {t}");
+                c.query_row(&count, [], |r| r.get(0)).unwrap()
+            })
         };
 
         let err = crate::build(&cfg).err().expect("the start is refused");
         let text = format!("{err:#}");
         assert!(text.contains("ending the access"), "{text}");
-        assert!(text.contains("no delete here"), "{text}");
-        assert_eq!(live(), 1);
-        let left = attenuo_audit::backup_mark(&db, Show).unwrap().mark;
-        assert!(left.is_some() && left == marked, "{left:?}");
+        assert!(text.contains("no new mark"), "{text}");
+        assert_eq!(left(), [1, 1, 1]);
+        let mark = attenuo_audit::backup_mark(&db, Show).unwrap().mark;
+        assert!(mark.is_some() && mark == marked, "{mark:?}");
 
         sql("DROP TRIGGER kept");
         drop(crate::build(&cfg).unwrap());
-        assert_eq!(live(), 0);
+        assert_eq!(left(), [0, 0, 0]);
         assert_eq!(attenuo_audit::backup_mark(&db, Show).unwrap().mark, None);
     }
 

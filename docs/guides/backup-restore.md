@@ -112,7 +112,7 @@ None of these copies has a [mark](#the-mark-of-a-backup). Set one when you resto
 1. **Stop the server** and wait until it has exited. In Kubernetes: `kubectl -n attenuo scale deploy/attenuo --replicas=0`, and wait for the pod to go.
 2. **Move the current files aside, and keep the old server from coming back.** Move `attenuo.sqlite`, `-wal` and `-shm` to a directory that no config names. Do not delete them: they are evidence of what happened after the backup. Stop the old server for good before the new one starts: `systemctl disable --now`, or scale its Deployment to 0 and keep it there, and make sure no other host or pod mounts the old volume. An old server that restarts on the old files would serve the newer state next to the restored one.
 3. **Put the backup in place** at `sqlite_path`, owned by the server's user, mode `0600`. Make sure no `-wal` or `-shm` file is left next to it. SQLite applies a `-wal` it finds on top of the file: in a test with SQLite, a stale WAL left next to a restored file was replayed onto it, so the "restored" file held the newer state, not the backup.
-4. **Check the mark** (not in any release yet). A file that `attenuo audit backup` made is marked, and there is nothing to do. For any other copy, run this before the first start:
+4. **Check the mark** (not in any release yet). A file that `attenuo audit backup` made is marked, and there is nothing to do, unless somebody ran `--keep-access` on it. For that file and for any other copy, run this before the first start:
 
    ```sh
    attenuo audit restore-mark --db /var/lib/attenuo/attenuo.sqlite --end-access

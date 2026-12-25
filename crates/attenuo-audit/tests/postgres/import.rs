@@ -703,10 +703,12 @@ fn a_backup_is_imported_only_when_its_access_is_kept() {
     assert_eq!(target.int(pending), 0);
     let rehearsal = import(true).expect("a dry run");
     assert!(note(&rehearsal).contains("only a dry run"), "{rehearsal:?}");
+    assert!(rehearsal.real_import_is_refused());
 
     attenuo_audit::backup_mark(&copy, attenuo_audit::BackupMarkAsk::KeepAccess).expect("keep");
     let report = import(false).expect("import");
     assert!(note(&report).contains("copied as they are"), "{report:?}");
+    assert!(!report.real_import_is_refused());
     assert!(target.int("SELECT count(*) FROM leases") > 0);
     let mark = attenuo_audit::BACKUP_MARK_KEY;
     let kept = format!("SELECT count(*) FROM audit_meta WHERE key = '{mark}'");

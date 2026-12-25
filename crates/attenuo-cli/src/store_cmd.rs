@@ -384,6 +384,13 @@ mod imp {
                  schema {} was not changed",
                 r.schema
             ));
+            if r.real_import_is_refused() {
+                out.push(
+                    "warning: a real import refuses this file (`restored`), because it is a \
+                     backup whose old access was not ended"
+                        .to_owned(),
+                );
+            }
         } else {
             out.push(format!(
                 "imported {} into the schema {}",
