@@ -547,6 +547,11 @@ impl SealingSlot {
         self.sealing.get()?.tenant(&tenant_of(chain))
     }
 
+    /// Whether [`Self::item`] asks for keys for `record`, and so may wait for a key service.
+    pub(crate) fn needs_keys(&self, chain: &ChainRef, record: &DecisionRecord) -> bool {
+        !stays_clear(record) && self.seals(chain)
+    }
+
     /// Whether the records of `chain` are sealed as they are written.
     pub(crate) fn seals(&self, chain: &ChainRef) -> bool {
         self.sealer(chain).is_some()

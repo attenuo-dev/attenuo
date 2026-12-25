@@ -16,7 +16,8 @@ use attenuo_audit::{
 use attenuo_core::TenantId;
 use common::sealed::{
     a_failed_commit_of_a_sealed_record_is_told_apart,
-    a_record_that_cannot_be_sealed_is_not_written, acme, an_entry_gives_its_record,
+    a_record_that_cannot_be_sealed_is_not_written,
+    a_slow_key_service_holds_no_place_of_other_tenants, acme, an_entry_gives_its_record,
     an_outage_is_recorded_in_the_clear, chains_link_under_load,
     denials_and_revocations_are_recorded_without_keys, encrypted, globex,
     records_are_sealed_after_their_keys, revocation, sealing_of,
@@ -72,6 +73,11 @@ fn denials_and_revocations_are_written_while_the_keys_cannot_be_used() {
 #[test]
 fn nothing_is_written_for_a_record_that_cannot_be_sealed() {
     on_file(a_record_that_cannot_be_sealed_is_not_written);
+}
+
+#[test]
+fn a_slow_key_service_leaves_the_others_their_places() {
+    on_file(a_slow_key_service_holds_no_place_of_other_tenants);
 }
 
 #[test]
@@ -422,6 +428,39 @@ fn an_acknowledgement_is_sealed_with_the_next_append() {
     for t in &chains {
         s.verifies(t);
     }
+}
+
+/// The append that writes the waiting acknowledgements gets their chains' keys ready, a tenant's
+/// whose own records are in the clear too: it holds no place of the tenants' total meanwhile.
+#[test]
+fn an_append_that_waits_for_the_keys_of_acknowledgements_leaves_the_others_their_places() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.sqlite");
+    let chains = [dt(), acme()];
+    {
+        let clear = SqliteAudit::open(&path).unwrap();
+        clear.append(record(0)).unwrap();
+        clear.chain_append(&acme(), record(0), PLAIN).unwrap();
+    }
+    for t in &chains {
+        plant_latch(&path, t);
+        single_writer_latch(&path, SingleWriterAck::Head(1)).unwrap();
+    }
+    let s = sealed_as(&path, |log| log.with_single_writer().unwrap());
+    let shares = s.log.chain_shares();
+    shares.set(&globex(), 1);
+    shares.set_tenants_total(1);
+    let (tell, told) = std::sync::mpsc::channel();
+    let log = Arc::downgrade(&s.log);
+    s.sealing.sealer(&acme()).within_prepare(move || {
+        let log = log.upgrade().unwrap();
+        let shares = log.chain_shares();
+        let own = shares.get(&globex()).unwrap().held();
+        tell.send((own, shares.tenants_held())).unwrap();
+    });
+    s.append(&globex(), record(1), PLAIN).unwrap();
+    assert_eq!(told.try_recv(), Ok((1, 0)));
+    assert_eq!(shares.tenants_held(), 0);
 }
 
 /// A chain whose acknowledgement waits takes no header-only record either: the acknowledgement

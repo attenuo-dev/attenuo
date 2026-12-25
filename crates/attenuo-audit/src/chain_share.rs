@@ -18,6 +18,12 @@
 //! chain with no cap (the default chain, a tenant the server never set one for) is not limited
 //! by a share, only by the writer's own bounds.
 //!
+//! An append to a sealed chain gets its keys ready first, which can wait for the tenant's key
+//! service. While it does it holds its place in its own chain's share, and one among the
+//! appends of all tenants that wait for keys, a count of its own with the same cap; it takes a
+//! place of the total only when it has its keys. So a key service that hangs takes nothing from
+//! the tenants whose records are in the clear, and holds at most as many threads as the total.
+//!
 //! A revocation is never refused for its share: an append that may use the slack at the
 //! chain's bound ([`ChainOptions::slack`](crate::ChainOptions)) is let through, as the bound
 //! lets it through, so that a tenant's flood cannot hold off a revocation of its leases. Such
@@ -376,6 +382,8 @@ pub struct ChainShares {
     by_tenant: Mutex<BTreeMap<TenantId, Arc<ChainShare>>>,
     /// The places of all tenants' chains together.
     total: Arc<Places>,
+    /// The places of all tenants' appends that get their keys ready, with the cap of `total`.
+    for_keys: Arc<Places>,
     /// The cap a tenant's chain gets when it has no share yet ([`ChainShares::set_default_cap`]);
     /// `usize::MAX`: none, such a chain is not limited.
     default_cap: AtomicUsize,
@@ -388,6 +396,7 @@ impl Default for ChainShares {
         Self {
             by_tenant: Mutex::new(BTreeMap::new()),
             total: Arc::new(Places::new(usize::MAX)),
+            for_keys: Arc::new(Places::new(usize::MAX)),
             default_cap: AtomicUsize::new(usize::MAX),
             jobs: Arc::default(),
         }
@@ -470,11 +479,13 @@ impl ChainShare {
     }
 }
 
-/// One place of a chain's share and of the tenants' total, given back when dropped.
+/// One place of a chain's share and of the tenants' total, given back when dropped. While an
+/// append waits for its keys, the second is one of those that wait and not of the total.
 #[derive(Debug)]
 pub struct ShareHold {
     share: Arc<ChainShare>,
-    total: Arc<Places>,
+    /// The total, or the count of those that wait for keys.
+    among: Arc<Places>,
 }
 
 impl ShareHold {
@@ -482,12 +493,23 @@ impl ShareHold {
     pub fn share(&self) -> &ChainShare {
         &self.share
     }
+
+    /// Give the place among all tenants back and take one of `places`; the chain's own is kept.
+    /// Refused as [`ChainShares::hold`] when they are all held.
+    fn moved_to(mut self, places: &Arc<Places>) -> Result<Self, AuditError> {
+        if !places.try_take() {
+            self.share.refused.fetch_add(1, Ordering::Relaxed);
+            return Err(AuditError::Overloaded(SHARE_FULL));
+        }
+        std::mem::replace(&mut self.among, Arc::clone(places)).give_back();
+        Ok(self)
+    }
 }
 
 impl Drop for ShareHold {
     fn drop(&mut self) {
         // Each hold took one place of each once, so neither goes below zero.
-        self.total.give_back();
+        self.among.give_back();
         self.share.places.give_back();
     }
 }
@@ -515,6 +537,7 @@ impl ChainShares {
     /// stay held; no new one is given until the count is below it.
     pub fn set_tenants_total(&self, cap: usize) {
         self.total.cap.store(cap.max(1), Ordering::Release);
+        self.for_keys.cap.store(cap.max(1), Ordering::Release);
     }
 
     /// Set the cap a tenant's chain gets while the platform has set it none (a tenant served
@@ -584,6 +607,40 @@ impl ChainShares {
     /// [`AuditError::Overloaded`] ([`SHARE_FULL`]) when the chain's cap of appends, or the
     /// tenants' total, hold it already.
     pub fn hold(&self, chain: &ChainRef, slack: bool) -> Result<Option<ShareHold>, AuditError> {
+        self.hold_among(&self.total, chain, slack)
+    }
+
+    /// [`hold`](Self::hold) for one append whose keys `get_keys` gets ready, which can wait for a
+    /// key service when `asks` says so: a place of the total is taken after it then. What it gives
+    /// is given back with the place.
+    ///
+    /// # Errors
+    ///
+    /// As [`hold`](Self::hold), and [`AuditError::Overloaded`] too when all tenants' appends that
+    /// wait for keys are at the cap of the total; the errors of `get_keys`.
+    pub(crate) fn hold_with_keys<T>(
+        &self,
+        chain: &ChainRef,
+        slack: bool,
+        asks: bool,
+        get_keys: impl FnOnce() -> Result<T, AuditError>,
+    ) -> Result<(Option<ShareHold>, T), AuditError> {
+        let first = if asks { &self.for_keys } else { &self.total };
+        let held = self.hold_among(first, chain, slack)?;
+        let keys = get_keys()?;
+        let held = match held {
+            Some(held) if asks => Some(held.moved_to(&self.total)?),
+            held => held,
+        };
+        Ok((held, keys))
+    }
+
+    fn hold_among(
+        &self,
+        among: &Arc<Places>,
+        chain: &ChainRef,
+        slack: bool,
+    ) -> Result<Option<ShareHold>, AuditError> {
         if slack {
             return Ok(None);
         }
@@ -612,12 +669,12 @@ impl ChainShares {
             hook(self);
         }
         // The tenant's own place first, so that a tenant at its share takes nothing of the
-        // total; then the total, giving the own place back when that is full.
+        // others; then the one among all tenants, giving the own place back when that is full.
         if !share.places.try_take() {
             share.refused.fetch_add(1, Ordering::Relaxed);
             return Err(AuditError::Overloaded(SHARE_FULL));
         }
-        if !self.total.try_take() {
+        if !among.try_take() {
             share.places.give_back();
             share.refused.fetch_add(1, Ordering::Relaxed);
             return Err(AuditError::Overloaded(SHARE_FULL));
@@ -625,7 +682,7 @@ impl ChainShares {
         drop(map);
         Ok(Some(ShareHold {
             share,
-            total: Arc::clone(&self.total),
+            among: Arc::clone(among),
         }))
     }
 
@@ -798,6 +855,52 @@ mod tests {
 
     fn t(name: &str) -> TenantId {
         TenantId::parse(name).unwrap()
+    }
+
+    /// Appends that wait for their keys have a count of their own beside the total: at its cap
+    /// one more of them is refused, and one that needs no keys is not. Each place is given back,
+    /// also when the keys cannot be had.
+    #[test]
+    fn appends_that_wait_for_keys_are_counted_apart() {
+        let shares = ChainShares::default();
+        let [a, b, c] = ["a-1", "b-1", "c-1"].map(|n| ChainRef::of(&t(n)));
+        for chain in [&a, &b, &c] {
+            shares.set(chain.tenant().unwrap(), 2);
+        }
+        shares.set_tenants_total(2);
+        let full = |r: Result<(), AuditError>| matches!(r, Err(AuditError::Overloaded(m)) if m == SHARE_FULL);
+        let append = |chain: &ChainRef, sealed: bool, within: &dyn Fn()| {
+            let keys = || {
+                within();
+                Ok(())
+            };
+            shares.hold_with_keys(chain, false, sealed, keys).map(drop)
+        };
+        append(&a, true, &|| {
+            append(&a, true, &|| {
+                assert_eq!(shares.tenants_held(), 0);
+                assert!(full(append(&b, true, &|| panic!(
+                    "its keys are not asked for"
+                ))));
+                append(&c, false, &|| assert_eq!(shares.tenants_held(), 1)).unwrap();
+                assert!(full(append(&a, false, &|| ())), "its own share is full");
+            })
+            .unwrap();
+            assert_eq!(shares.tenants_held(), 0);
+        })
+        .unwrap();
+        append(&b, true, &|| ()).unwrap();
+
+        let e = AuditError::Storage("no keys".into());
+        let failed = shares.hold_with_keys(&a, false, true, || Err::<(), _>(e));
+        assert!(matches!(failed, Err(AuditError::Storage(_))));
+        let (held, ()) = shares.hold_with_keys(&a, false, true, || Ok(())).unwrap();
+        assert_eq!(shares.tenants_held(), 1);
+        assert_eq!(shares.for_keys.held.load(Ordering::Acquire), 0);
+        drop(held);
+        assert_eq!(shares.tenants_held(), 0);
+        assert_eq!(shares.for_keys.held.load(Ordering::Acquire), 0);
+        assert_eq!(shares.get(a.tenant().unwrap()).unwrap().held(), 0);
     }
 
     /// Once a step of a pass ended as load, each later one of the pass is made once, on another
