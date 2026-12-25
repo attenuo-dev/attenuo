@@ -58,12 +58,16 @@ def refuses_with(error: type[AttenuoError]) -> Iterator[None]:
 
 def clock(now: float | None) -> float:
     """The time to compare with, ``now`` or the clock's. Raises :class:`TypeError` for a ``now``
-    that is no number: that is a mistake of the caller, so it is found before a token is read."""
+    that is not a finite number: that is a mistake of the caller, so it is found before a token is
+    read."""
     if now is None:
         return time.time()
-    current = float(now + 0)
-    if math.isnan(current):  # no time is before or after it
-        raise TypeError("now is not a number")
+    try:
+        current = float(now + 0)
+    except ArithmeticError:  # an integer too large for a float, or a signaling NaN
+        current = math.nan
+    if not math.isfinite(current):  # no time is before or after NaN
+        raise TypeError("now is not a finite number")
     return current
 
 

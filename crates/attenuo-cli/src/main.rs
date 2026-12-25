@@ -104,6 +104,9 @@ async fn main() -> ExitCode {
     for line in secrets::argv_warnings(std::env::args_os()) {
         errln!("{line}");
     }
+    if let Some(command) = cli.token_argument() {
+        errln!("{}", secrets::token_argument_warning(command));
+    }
     for line in cli.resolve_deprecated() {
         errln!("{line}");
     }
@@ -1487,6 +1490,9 @@ async fn approval_verify(
     let (header, claims) = jwt::decode_approval_unverified(&token)?;
     let jwks: Value = match args.jwks.as_deref() {
         Some(u) if u.starts_with("http://") || u.starts_with("https://") => {
+            if client::cleartext_to_remote(u) {
+                errln!("{}", client::cleartext_warning("--jwks"));
+            }
             // `--tls-ca-cert` applies, and the client certificate only for a URL on the
             // origin of `--server`. Without a valid `--server`, no certificate at all.
             let http = match client.as_ref() {

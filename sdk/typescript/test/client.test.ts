@@ -947,6 +947,19 @@ describe("closeSession (K-5)", () => {
     expect(gateway).toMatchObject({ status: 502 });
   });
 
+  it("sends a server name as one path segment, and refuses an empty or a dot name", async () => {
+    const { fetch, calls } = mockFetch(() => rpcOk({ content: [], tools: [] }));
+    const ob = new AttenuoClient(URL_, { fetch, token: "TOK" });
+    for (const name of ["", ".", ".."]) {
+      await expect(ob.callTool(undefined, name, "t")).rejects.toBeInstanceOf(TypeError);
+      await expect(ob.listTools(undefined, name)).rejects.toBeInstanceOf(TypeError);
+      expect(() => ob.callToolStream(undefined, name, "t")).toThrow(TypeError);
+    }
+    expect(calls).toHaveLength(0);
+    await ob.callTool(undefined, "../token/renew", "t");
+    expect(calls[0]?.url.href).toBe(`${URL_}/mcp/..%2Ftoken%2Frenew`);
+  });
+
   it("refuses an empty session id or a dot server, and signs a DELETE with DPoP", async () => {
     const { fetch, calls } = mockFetch(() => new Response(null, { status: 200 }));
     const ob = new AttenuoClient(URL_, { fetch, dpopKey: await DpopKey.generate() });

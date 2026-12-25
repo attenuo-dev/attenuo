@@ -337,7 +337,7 @@ ok "without the mappers, the ID token has no roles, realm_access, groups or amr 
 [ "$(hop0 "$OTHER" | jq_py 'd.get("code")')" = credential_audience_mismatch ] \
   || fail "a token for other-app was not refused"
 ok "an ID token for other-app: credential_audience_mismatch"
-"$CLI" token inspect "$ROOT_TOKEN" --verify | tee "$WORK/inspect.txt"
+printf '%s\n' "$ROOT_TOKEN" | "$CLI" token inspect - --verify | tee "$WORK/inspect.txt"
 grep -q "issuer $REALM" "$WORK/inspect.txt" || fail "issuer not in the user block"
 grep -q 'email="alice@example.com"' "$WORK/inspect.txt" || fail "email attribute"
 grep -q 'mfa=false' "$WORK/inspect.txt" || fail "mfa should be false without amr"
@@ -400,7 +400,7 @@ cli_hop0() {  # the CLI's hop 0 of $CLI_ID_TOKEN, the secret on stdin
 }
 CLI_ROOT="$(cli_hop0 | jq_py 'd.get("access_token", "")')"
 [ -n "$CLI_ROOT" ] || fail "hop 0 with the CLI refused"
-"$CLI" token inspect "$CLI_ROOT" --verify > "$WORK/inspect-cli.txt"
+printf '%s\n' "$CLI_ROOT" | "$CLI" token inspect - --verify > "$WORK/inspect-cli.txt"
 grep -q "issuer $REALM" "$WORK/inspect-cli.txt" || fail "CLI root token: issuer not in the user block"
 grep -q '"github-reader"' "$WORK/inspect-cli.txt" || fail "CLI root token: roles attribute"
 ok "CLI: root token for planner, verified, issuer $REALM, roles github-reader"
