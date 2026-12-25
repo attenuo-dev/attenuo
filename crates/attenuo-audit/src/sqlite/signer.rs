@@ -1090,8 +1090,9 @@ impl Inner {
     ) -> ChainsDone {
         let state = &self.signer;
         let answer = |results: Vec<(TenantId, Option<u64>, Result<(), PassError>)>| {
-            // What was opened of a chain that waits for more keys may have failed after that: then
-            // no earlier pass found what is signed now, and the failure is the chain's one answer.
+            // A chain that waits for more keys says that what an earlier pass found owed is signed
+            // now. That is not so when it was opened but not signed or stored: the failure is the
+            // chain's one answer then.
             let waits = |r: &_| matches!(r, Err(PassError::WaitsForKeys { .. }));
             let failed = results.iter().filter(|(_, _, r)| r.is_err() && !waits(r));
             let failed: BTreeSet<TenantId> = failed.map(|(t, _, _)| t.clone()).collect();
