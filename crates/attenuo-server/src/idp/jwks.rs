@@ -157,7 +157,7 @@ pub(crate) fn read_ca_pem_ders_and_digest(
     use sha2::{Digest, Sha256};
     let pem = read_ca_file(path)?;
     // The same checks and messages as for a `ca_pem_path`.
-    ca_pem_certs(&pem)?;
+    attenuo_kms::ca_file::certificates(&pem)?;
     let ders = rustls::pki_types::CertificateDer::pem_slice_iter(&pem)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("not a PEM certificate file ({e})"))?;
@@ -172,63 +172,23 @@ pub(crate) fn read_ca_pem_ders_and_digest(
 /// A message, without the path (callers name it), when the file cannot be read, is not PEM,
 /// or holds no certificate.
 pub(crate) fn read_ca_pem(path: &std::path::Path) -> Result<Vec<reqwest::Certificate>, String> {
-    ca_pem_certs(&read_ca_file(path)?)
+    attenuo_kms::ca_file::certificates(&read_ca_file(path)?)
 }
 
-/// Largest `ca_pem_path` file read: 1 MiB. A file needs only the CAs of its own setting, but a
-/// whole system bundle (about 250 KiB) still fits, so a file that worked before this limit
-/// keeps working.
-pub(crate) const MAX_CA_FILE_BYTES: u64 = 1024 * 1024;
+pub(crate) use attenuo_kms::ca_file::MAX_CA_FILE_BYTES;
 
-/// The bytes of a `ca_pem_path` file: a regular file of at most [`MAX_CA_FILE_BYTES`],
-/// checked before reading and again while reading, in case it grows in between.
+/// The bytes of a `ca_pem_path` file ([`attenuo_kms::ca_file::read`]).
 ///
 /// # Errors
 ///
 /// A message, without the path (callers name it).
 fn read_ca_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
-    use std::io::Read;
-    let unreadable = |e: std::io::Error| format!("cannot read the file ({e})");
-    let too_big = || {
-        format!(
-            "the file is larger than {} MiB; keep only the CA certificates this setting needs",
-            MAX_CA_FILE_BYTES / (1024 * 1024)
-        )
-    };
     // A tenant's state being built: the bytes its tenants reload checked
     // (`crate::tenancy::files`).
     if let Some(checked) = crate::tenancy::files::checked(path, MAX_CA_FILE_BYTES) {
         return checked;
     }
-    let file = std::fs::File::open(path).map_err(unreadable)?;
-    let meta = file.metadata().map_err(unreadable)?;
-    if !meta.is_file() {
-        return Err("not a regular file".into());
-    }
-    if meta.len() > MAX_CA_FILE_BYTES {
-        return Err(too_big());
-    }
-    let mut pem = Vec::new();
-    file.take(MAX_CA_FILE_BYTES + 1)
-        .read_to_end(&mut pem)
-        .map_err(unreadable)?;
-    if pem.len() as u64 > MAX_CA_FILE_BYTES {
-        return Err(too_big());
-    }
-    Ok(pem)
-}
-
-/// [`read_ca_pem`] of the bytes of the file.
-fn ca_pem_certs(pem: &[u8]) -> Result<Vec<reqwest::Certificate>, String> {
-    if pem.iter().all(u8::is_ascii_whitespace) {
-        return Err("the file is empty; it must hold PEM CA certificates".into());
-    }
-    let certs = reqwest::Certificate::from_pem_bundle(pem)
-        .map_err(|e| format!("not a PEM certificate file ({e})"))?;
-    if certs.is_empty() {
-        return Err("no PEM certificate (-----BEGIN CERTIFICATE-----) in the file".into());
-    }
-    Ok(certs)
+    attenuo_kms::ca_file::read(path)
 }
 
 /// The key-fetch client of one entry: `shared` (built-in roots only) when it names no
@@ -262,7 +222,7 @@ pub(crate) fn entry_client_and_ca_digest(
     };
     let fail = |e: String| format!("ca_pem_path {:?}: {e}", path.display().to_string());
     let pem = read_ca_file(path).map_err(fail)?;
-    let roots = ca_pem_certs(&pem).map_err(fail)?;
+    let roots = attenuo_kms::ca_file::certificates(&pem).map_err(fail)?;
     let client = fetch_client(timeout, &roots).map_err(|e| {
         fail(format!(
             "a certificate cannot be used as a trust anchor ({})",
@@ -1789,6 +1749,24 @@ mod tests {
         assert!(read_ca_pem(&path).unwrap_err().contains("empty"));
         let e = read_ca_pem(dir.path()).unwrap_err();
         assert!(e.contains("not a regular file"), "{e}");
+    }
+
+    /// While a tenant's state is built, a CA file is the bytes that its reload checked, and a
+    /// file that is not among them is not read from the disk.
+    #[test]
+    fn a_tenants_ca_file_is_the_one_its_reload_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ca.pem");
+        std::fs::write(&path, "on disk, and no certificate").unwrap();
+        let mut files = crate::tenancy::files::CheckedFiles::default();
+        files.insert_bytes(path.clone(), b" ", 0, 0o100_644);
+        crate::tenancy::files::with_checked(Arc::new(files), || {
+            assert!(read_ca_pem(&path).unwrap_err().contains("empty"));
+            let e = read_ca_pem(&dir.path().join("other.pem")).unwrap_err();
+            assert!(e.contains("not among the tenant's checked files"), "{e}");
+        });
+        let e = read_ca_pem(&path).unwrap_err();
+        assert!(e.contains("no PEM certificate"), "{e}");
     }
 
     #[test]

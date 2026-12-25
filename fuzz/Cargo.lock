@@ -166,6 +166,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "attenuo-encryption"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "attenuo-audit",
+ "attenuo-core",
+ "attenuo-kms",
+ "serde",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
 name = "attenuo-fuzz"
 version = "0.0.0"
 dependencies = [
@@ -259,6 +272,7 @@ dependencies = [
  "async-trait",
  "attenuo-audit",
  "attenuo-core",
+ "attenuo-encryption",
  "attenuo-kms",
  "attenuo-policy",
  "attenuo-proxy",

@@ -6,7 +6,7 @@ All decisions go through one pipeline, `authz::Pipeline::decide`. The crate buil
 
 ## In the workspace
 
-It depends on `attenuo-core`, `attenuo-token`, `attenuo-policy`, `attenuo-audit` and `attenuo-proxy`. The workspace layout and the dependency rules between crates are in [ADR-0004](https://github.com/attenuo-dev/attenuo/blob/main/docs/decisions/0004-rust-workspace-layout.md).
+It depends on `attenuo-core`, `attenuo-token`, `attenuo-policy`, `attenuo-audit`, `attenuo-proxy`, `attenuo-kms` and `attenuo-encryption`. The workspace layout and the dependency rules between crates are in [ADR-0004](https://github.com/attenuo-dev/attenuo/blob/main/docs/decisions/0004-rust-workspace-layout.md).
 
 The API is not stable before 1.0; see [API compatibility](https://github.com/attenuo-dev/attenuo/blob/main/docs/reference/api-compatibility.md).
 

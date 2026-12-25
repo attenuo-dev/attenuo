@@ -37,7 +37,7 @@ use common::pruning::{
     a_prune_over_a_foreign_entry_latches, a_prune_the_guards_answer_asks_for_no_key,
     a_sealed_chain_is_pruned, a_sealed_chain_is_pruned_under_load,
     a_signer_goes_on_after_the_prune_of_another_handle, prunes_on_a_chain_with_no_signer,
-    the_records_of_an_outage_vouch_for_no_key,
+    the_record_of_a_rewrap_vouches_for_no_key, the_records_of_an_outage_vouch_for_no_key,
 };
 use common::record;
 use common::sealed::{encrypted, sealing_of, Sealed, PLAIN};
@@ -226,6 +226,11 @@ fn a_sealed_entry_under_many_clear_ones_is_found() {
             assert!(!holds(4, head) && !holds(1, 2) && !holds(4, 20), "{t}");
         }
     });
+}
+
+#[test]
+fn the_record_of_a_rewrap_is_read_apart() {
+    on_file(|s, _, _| the_record_of_a_rewrap_vouches_for_no_key(s));
 }
 
 #[test]

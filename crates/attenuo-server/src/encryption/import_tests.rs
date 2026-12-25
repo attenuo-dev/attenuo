@@ -32,12 +32,24 @@ use serde_json::json;
 use time::{Duration, OffsetDateTime};
 
 use super::chain_keys::ChainKeys;
-use super::import_check::{key_check, testing::write_key, KekCheck};
 use super::ring::{KeyRing, NodeClaim, RingConfig, RingParts};
 use super::ring_tests::{record, Kek, ACME};
 use super::sealer::RingSealer;
-use super::wrapper::build_wrapper;
 use crate::config::EncryptionSection;
+use attenuo_encryption::build_wrapper;
+use attenuo_encryption::{key_check, KekCheck};
+
+/// Write a key file of 32 bytes of `byte` at `path`, that only its owner may read.
+fn write_key(path: &Path, byte: u8) {
+    use base64::Engine as _;
+    let text = base64::engine::general_purpose::STANDARD.encode([byte; 32]);
+    std::fs::write(path, text).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
 
 fn section(key: &Path) -> EncryptionSection {
     toml::from_str(&format!("backend = \"file\"\nkey_path = {key:?}")).unwrap()

@@ -4,6 +4,9 @@
 //! ([`crate::config::EncryptionSection::refuse_at_start`]) until plan PR 7 turns sealing on.
 //! Only the tests start a server that has it.
 //!
+//! The section, the key it names (the KEK) and the check of a stored key with it are in
+//! `attenuo-encryption`, which the offline commands use without a server.
+//!
 //! The parts:
 //!
 //! - [`ring::KeyRing`]: one tenant's keys. It makes a data key (DEK) at the first seal of the
@@ -22,10 +25,6 @@
 //!   the tenant's ring. It has the records of the ring's keys written to the chain first,
 //!   through a [`sealer::KeyRecorder`].
 //! - `record_sealer`: the same sealer as the audit log uses it, for whole records.
-//! - [`wrapper`]: the key of `[encryption]` (the KEK), opened now for a command, or at its first
-//!   use for a server that starts without it.
-//! - [`import_check`]: the check of a stored key with a KEK, for a store that is imported and
-//!   for an auditor who opens exports offline.
 //! - [`service::Encryption`]: the keys of one running server, what its stores seal with: a ring
 //!   for each term, the platform's rows, and the timer's work.
 //! - [`measure`]: the metrics.
@@ -38,7 +37,6 @@
 //! - [`of_server`]: what a server keeps of all this while it runs.
 
 pub mod chain_keys;
-pub mod import_check;
 pub mod measure;
 pub mod of_server;
 pub mod offline;
@@ -49,7 +47,6 @@ mod run_limits;
 pub mod sealer;
 pub mod service;
 pub mod start;
-pub mod wrapper;
 
 // Postgres only: the file says so (`#![cfg(feature = "postgres")]`).
 #[cfg(test)]

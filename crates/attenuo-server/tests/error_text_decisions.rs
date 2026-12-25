@@ -1,11 +1,12 @@
-//! No refusal is classified by its words: the server and the proxy never choose an HTTP status,
-//! an error class, a code, a retry or a security decision by matching the text of an error
+//! No refusal is classified by its words: the server, the proxy and the code that opens the key of
+//! `[encryption]` never choose an HTTP status, an error class, a code, a retry or a security decision by matching the text of an error
 //! (its message, `detail` or `description`). They match on a typed value instead (an enum
 //! variant, or a code carried on the error), so rewording a message cannot change what a
 //! client is told.
 //!
 //! This is a source scan, like `error_codes.rs`. It flags, in the non-test sources of
-//! `crates/attenuo-server/src` and `crates/attenuo-proxy/src`, a string comparison
+//! `crates/attenuo-server/src`, `crates/attenuo-proxy/src` and `crates/attenuo-encryption/src`, a
+//! string comparison
 //! (`.contains("`, `.starts_with("`, `.ends_with("`, `== Some("`, `!= Some("`, `== "`,
 //! `!= "`) whose receiver names an error's text: `msg`, `message`, `detail`, `description`,
 //! `e`, `err`, `error`, `text` or anything ending in `.to_string()`, and a `match` on such a
@@ -207,13 +208,14 @@ fn the_scan_finds_what_it_is_meant_to_find() {
     }
 }
 
-/// The server and the proxy decide nothing on an error's words, outside [`ALLOWED`].
+/// The server, the proxy and the code that opens the key of `[encryption]` decide nothing on an
+/// error's words, outside [`ALLOWED`].
 #[test]
 fn no_decision_is_made_on_error_text() {
     let root = workspace().join("crates");
     let mut found = Vec::new();
     let mut allowed_seen = vec![false; ALLOWED.len()];
-    for krate in ["attenuo-server", "attenuo-proxy"] {
+    for krate in ["attenuo-server", "attenuo-proxy", "attenuo-encryption"] {
         for (path, text) in sources(&root.join(krate).join("src")) {
             let file = path
                 .strip_prefix(&root)

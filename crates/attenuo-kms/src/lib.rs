@@ -28,6 +28,8 @@
 //!   answer that is not valid pauses only the wrapped key it was for.
 //! - [`vault::VaultWrapper`]: the `vault` backend. The KEK is a Transit key in HashiCorp Vault
 //!   (1.13 or later) and never leaves it. [`vault::VaultClient`] is the HTTP client under it.
+//! - [`ca_file`]: the CA certificates of a `ca_pem_path` file, for a service whose certificate no
+//!   public CA signed.
 //! - [`process::mark_not_dumpable`]: on Linux, keeps the process's memory out of core dumps
 //!   and away from debuggers of the same account. The program calls it once at start.
 //!
@@ -52,6 +54,7 @@
 )]
 
 mod blocking;
+pub mod ca_file;
 mod cache;
 mod clock;
 mod file;

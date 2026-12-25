@@ -12,7 +12,9 @@ use super::*;
 use crate::export::ExportHeader;
 use crate::key_rows::KeyRowState;
 use crate::seal::SealingDek;
-use crate::sealed_log::{header_only_denial, key_record, INDEX_KEY_CREATED_TOOL, KEY_STATE_TOOLS};
+use crate::sealed_log::{
+    header_only_denial, key_record, INDEX_KEY_CREATED_TOOL, KEY_STATE_TOOLS, REWRAP_TOOL,
+};
 
 const LONG: Duration = Duration::from_secs(60);
 const AT: OffsetDateTime = datetime!(2026-12-23 09:00 UTC);
@@ -516,9 +518,10 @@ fn a_record_that_is_no_key_record_of_this_chain_vouches_for_nothing() {
     replace(&mut fx, of_index);
     fx.second_file_fails(NotOpened::NoKeyRecord, "dek-2", &TWO);
 
-    // The records about an outage name a key with all that its own record says. The index key's
+    // The records about an outage, or that the keys were wrapped again, name a key with all that
+    // its own record says. The index key's
     // own record is gone, so nothing opens, and no seq is told as that of its record.
-    for tool in KEY_STATE_TOOLS {
+    for tool in KEY_STATE_TOOLS.into_iter().chain([REWRAP_TOOL]) {
         let mut fx = Fx::new();
         let recorded = fx.rows[0].commitment.clone();
         let chain = ChainRef::of(&acme());
@@ -538,11 +541,12 @@ fn a_record_that_is_no_key_record_of_this_chain_vouches_for_nothing() {
     }
 }
 
-/// What a record about an outage says of a key is for the signer to compare. Here it takes
+/// What a record about an outage, or that the keys were wrapped again, says of a key is for the
+/// signer to compare. Here it takes
 /// nothing from the entries of the key, whose own record is in the files.
 #[test]
-fn a_record_about_an_outage_is_not_held_against_the_key() {
-    for tool in KEY_STATE_TOOLS {
+fn a_record_that_vouches_for_no_key_is_not_held_against_it() {
+    for tool in KEY_STATE_TOOLS.into_iter().chain([REWRAP_TOOL]) {
         let mut fx = Fx::new();
         for id in ["ix-1", "dek-2"] {
             fx.clear(1, tool, id, &"0".repeat(64));

@@ -220,9 +220,7 @@ use zeroize::Zeroizing;
 /// again.
 const ATTEMPTS: usize = 2;
 
-/// The cache entries the ring keeps beside its opened keys: the active DEK, the spare and the
-/// index key it seals with.
-pub const RESERVED_KEYS: usize = 3;
+pub use attenuo_encryption::section::RESERVED_KEYS;
 
 /// How far ahead of this node's clock a key row may be dated and still be counted: a row
 /// dated further ahead is not taken as an index key to seal with, nor as this node's recent

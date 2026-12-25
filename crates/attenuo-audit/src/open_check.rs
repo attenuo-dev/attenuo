@@ -36,9 +36,9 @@
 //! **Key records that disagree** make the answer not ok even when no entry of the files uses
 //! the key ([`OpenReport::records_disagree`]): the signer signs over no such record
 //! (`key_record_agrees`, the same function). Compared here are the records of a key taken into
-//! use. The records about an outage ([`crate::sealed_log::KEY_STATE_TOOLS`]) name a key too and
-//! vouch for none. The signer holds them to the key's own records before it signs; this check
-//! leaves them out.
+//! use. The records about an outage ([`crate::sealed_log::KEY_STATE_TOOLS`]) and that the keys were
+//! wrapped again ([`crate::sealed_log::REWRAP_TOOL`]) name a key too and vouch for none. The
+//! signer holds them to the key's own records before it signs; this check leaves them out.
 //!
 //! **What comes out** is counts, seqs and key ids ([`OpenReport`]). An opened record is dropped
 //! before the next one is opened; nothing of it leaves this module.
