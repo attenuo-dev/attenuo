@@ -32,8 +32,9 @@ attenuo-policy = { workspace = true }
 # `audit verify --open`: the key wrapper of the KEK that the auditor's `[encryption]` section
 # names (ADR-0040, ADR-0004).
 attenuo-kms = { workspace = true }
-# `tenant import --config`, and that section: the server's own reading of its config and of the
-# keys it names, so the commands do not read them another way. No server runs in this program.
+# `tenant import --config`, `store enable-encryption`, and that section: the server's own reading
+# of its config and of the keys it names, so the commands do not read them another way, and its
+# key ring, which makes a store's first keys. No server runs in this program.
 attenuo-server = { workspace = true }
 anyhow = { workspace = true }
 # The HTTP side of `stdio-bridge`; already in the workspace through the server and the proxy.
@@ -49,6 +50,7 @@ sha2 = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true }
 toml = { workspace = true }
+uuid = { workspace = true }
 # `--tls-ca-cert`, `--tls-client-cert`, `--tls-client-key`: reading the PEM sections (to check
 # each file before any request, without showing a parser message) and zeroing the CLI's own
 # buffers for the key.
@@ -78,5 +80,3 @@ attenuo-proxy = { workspace = true, features = ["testing"] }
 rcgen = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
-# The fake Vault of the server's tests (`tests/fake_vault`) makes its token with it.
-uuid = { workspace = true }

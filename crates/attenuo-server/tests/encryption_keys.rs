@@ -356,14 +356,51 @@ async fn the_record_of_a_bundle_is_synced_and_other_admin_records_are_not() {
     assert_eq!(seen, want);
 }
 
-/// Many calls at once: as many records as bundles given out.
+/// Many calls at once: each gets a bundle or is told to come back, since one is there at a time,
+/// and there are as many records as bundles given out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn calls_at_once_each_have_their_record() {
     let h = Harness::start().await;
     h.one_key();
     let answers = futures_util::future::join_all((0..8).map(|_| h.get())).await;
-    let given = answers.iter().filter(|a| a.status() == StatusCode::OK);
-    assert_eq!((given.count(), h.exports().len()), (8, 8));
+    let mut given = 0;
+    for answer in answers {
+        let status = answer.status();
+        let body = answer.text().await.unwrap();
+        if status == StatusCode::OK {
+            KeyBundle::parse(&body).unwrap();
+            given += 1;
+            continue;
+        }
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        no_bundle(&body);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["code"], "overloaded", "{v}");
+    }
+    assert!(given > 0);
+    assert_eq!(h.exports().len(), given);
+}
+
+/// One call after another: ten of them in a minute, each finding the place of the one before
+/// free, and the next one is refused with no record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ten_bundles_in_a_minute_and_no_more() {
+    let h = Harness::start().await;
+    h.one_key();
+    for n in 0..10 {
+        let answer = h.get().await;
+        assert_eq!(answer.status(), StatusCode::OK, "{n}");
+        KeyBundle::parse(&answer.text().await.unwrap()).unwrap();
+    }
+    let answer = h.get().await;
+    assert_eq!(answer.status(), StatusCode::TOO_MANY_REQUESTS);
+    let retry = answer.headers()["retry-after"].to_str().unwrap().to_owned();
+    assert!((1..=60).contains(&retry.parse::<u64>().unwrap()), "{retry}");
+    let body = answer.text().await.unwrap();
+    no_bundle(&body);
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["code"], "rate_limited", "{v}");
+    assert_eq!(h.exports().len(), 10);
 }
 
 /// A tenant with no key rows, which is every tenant of a released server.

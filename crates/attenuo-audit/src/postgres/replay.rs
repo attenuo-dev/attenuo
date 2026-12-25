@@ -16,6 +16,8 @@
 //! markers, and the upsert stays one statement (not `Tx::upsert`, which is for tables where a
 //! row of another tenant must stay out of reach). The column is a label for the count only.
 
+use std::collections::BTreeMap;
+
 use sha2::{Digest, Sha256};
 
 use attenuo_core::TenantId;
@@ -112,6 +114,34 @@ impl ReplayStore for PostgresLeaseStore {
             }
             Ok(out)
         })
+    }
+
+    /// One fenced read for all of them.
+    fn live_markers_of_each(
+        &self,
+        tenants: &[TenantId],
+        now: i64,
+    ) -> Result<Vec<Vec<(i64, usize)>>, AuditError> {
+        let names: Vec<&str> = tenants.iter().map(TenantId::as_str).collect();
+        let rows = self.fenced_snapshot(|tx| {
+            tx.query(
+                "SELECT tenant, expires_at, count(*) FROM used_credentials \
+                 WHERE tenant = ANY($1) AND expires_at > $2 GROUP BY tenant, expires_at",
+                &[&names, &now],
+            )
+        })?;
+        let mut by_tenant: BTreeMap<String, Vec<(i64, usize)>> = BTreeMap::new();
+        for r in &rows {
+            let (tenant, exp, n): (String, i64, i64) = (get(r, 0)?, get(r, 1)?, get(r, 2)?);
+            by_tenant
+                .entry(tenant)
+                .or_default()
+                .push((exp, usize::try_from(n).unwrap_or(0)));
+        }
+        Ok(names
+            .iter()
+            .map(|t| by_tenant.get(*t).cloned().unwrap_or_default())
+            .collect())
     }
 }
 

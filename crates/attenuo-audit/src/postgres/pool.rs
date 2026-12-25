@@ -494,6 +494,9 @@ pub(crate) struct PgConn {
     pub(crate) server_version: u32,
     /// `WARNING` notices the server sent, counted by the connection task.
     warnings: Arc<AtomicU64>,
+    /// The statements sent to its schema ([`statements_of_schema`]).
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) sent: Arc<SentByThread>,
 }
 
 impl std::fmt::Debug for PgConn {
@@ -526,7 +529,48 @@ pub fn statements_of_this_thread() -> u64 {
     STATEMENTS.with(std::cell::Cell::get)
 }
 
+/// The statements sent to one schema, by the name of the thread that sent them.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) type SentByThread = Mutex<std::collections::BTreeMap<String, u64>>;
+
+/// Tests: how many statements the connections of this process sent to `schema` so far, by the
+/// name of the thread that sent them (empty for a thread with no name), counted as
+/// [`statements_of_this_thread`] counts them. By name, so that a test can leave out the threads
+/// that send on a timer: how much those send says how long a step took, not what it costs.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn statements_of_schema(schema: &str) -> std::collections::BTreeMap<String, u64> {
+    sent_to(schema)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// The count of the statements sent to `schema`, which each connection to it adds to.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn sent_to(schema: &str) -> Arc<SentByThread> {
+    static SENT: Mutex<Option<HashMap<String, Arc<SentByThread>>>> = Mutex::new(None);
+    let mut sent = SENT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let of_schemas = sent.get_or_insert_default();
+    Arc::clone(of_schemas.entry(schema.to_owned()).or_default())
+}
+
 impl PgConn {
+    #[cfg(any(test, feature = "testing"))]
+    fn count_statement(&self) {
+        STATEMENTS.with(|n| n.set(n.get() + 1));
+        let thread = std::thread::current();
+        let mut sent = self
+            .sent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *sent
+            .entry(thread.name().unwrap_or_default().to_owned())
+            .or_default() += 1;
+    }
+
     fn client(&self) -> &tokio_postgres::Client {
         self.client.as_ref().expect("a client until dropped")
     }
@@ -611,7 +655,7 @@ impl PgConn {
     /// Run `sql` (one or more statements, no parameters) with the simple protocol.
     pub(crate) fn batch(&mut self, sql: &str, deadline: Deadline) -> Result<(), AuditError> {
         #[cfg(any(test, feature = "testing"))]
-        STATEMENTS.with(|n| n.set(n.get() + 1));
+        self.count_statement();
         let (rt, client, broken) = self.parts();
         Self::wait(rt, broken, deadline, client.batch_execute(sql))
     }
@@ -624,7 +668,7 @@ impl PgConn {
         deadline: Deadline,
     ) -> Result<Vec<Row>, AuditError> {
         #[cfg(any(test, feature = "testing"))]
-        STATEMENTS.with(|n| n.set(n.get() + 1));
+        self.count_statement();
         let stmt = self.statement(sql, deadline)?;
         let (rt, client, broken) = self.parts();
         Self::wait(rt, broken, deadline, client.query(&stmt, params))
@@ -638,7 +682,7 @@ impl PgConn {
         deadline: Deadline,
     ) -> Result<u64, AuditError> {
         #[cfg(any(test, feature = "testing"))]
-        STATEMENTS.with(|n| n.set(n.get() + 1));
+        self.count_statement();
         let stmt = self.statement(sql, deadline)?;
         let (rt, client, broken) = self.parts();
         Self::wait(rt, broken, deadline, client.execute(&stmt, params))
@@ -699,6 +743,8 @@ impl PgConn {
             broken: false,
             server_version: 0,
             warnings,
+            #[cfg(any(test, feature = "testing"))]
+            sent: Arc::default(),
         })
     }
 

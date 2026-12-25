@@ -2191,6 +2191,11 @@ async fn a_failing_takeover_backs_off() {
     let failed = || b.counters().takeover_reloads[1].load(std::sync::atomic::Ordering::Relaxed);
     assert_eq!(failed(), 1);
     assert!(b.state().leadership.backing_off());
+    // Its first wait is 1 s, which a slow database alone can take: this one lasts for all that
+    // follows.
+    b.state()
+        .leadership
+        .set_reload_wait(Duration::from_secs(300));
     assert!(eventually(|| b.state().leadership.state().role == Role::Standby).await);
     // Within the wait: ticks do not take the lease, requests start no reload.
     for _ in 0..20 {
@@ -2210,6 +2215,9 @@ async fn a_failing_takeover_backs_off() {
     assert!(b.state().leadership.backing_off());
     // After the wait it takes the lease and tries once more; fixed, it serves.
     db.write_policy("permit(principal, action, resource);");
+    b.state()
+        .leadership
+        .set_reload_wait(attenuo_server::cluster::FIRST_RELOAD_BACKOFF);
     b.state().leadership.pause_ticks(false);
     eventually_serving(&b)
         .await

@@ -133,6 +133,23 @@ pub trait ReplayStore: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// [`live_markers_of`](Self::live_markers_of) each of `tenants`, in their order: what a
+    /// process counts of every share at once. By default, asked one by one.
+    ///
+    /// # Errors
+    ///
+    /// As [`live_markers_of`](Self::live_markers_of), for all of them.
+    fn live_markers_of_each(
+        &self,
+        tenants: &[attenuo_core::TenantId],
+        now: i64,
+    ) -> Result<Vec<Vec<(i64, usize)>>, AuditError> {
+        tenants
+            .iter()
+            .map(|t| self.live_markers_of(t, now))
+            .collect()
+    }
+
     /// [`is_used`](Self::is_used) on behalf of `tenant`'s request, counted as
     /// [`use_all_once_for`](Self::use_all_once_for) is. By default, `is_used`.
     ///

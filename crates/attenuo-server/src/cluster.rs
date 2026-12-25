@@ -816,6 +816,18 @@ impl Leadership {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = limit;
     }
 
+    /// Tests: the wait after failed takeover reloads that runs now ends `left` from now.
+    #[doc(hidden)]
+    pub fn set_reload_wait(&self, left: Duration) {
+        let mut backoff = self
+            .backoff
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(until) = backoff.until.as_mut() {
+            *until = tokio::time::Instant::now() + left;
+        }
+    }
+
     /// Whether the node waits after failed takeover reloads now.
     pub fn backing_off(&self) -> bool {
         self.backoff
@@ -3627,6 +3639,7 @@ mod tests {
             ".replace_guard(",
             "chain_set_signer(",
             "chain_apply_trust(",
+            "chains_give_keys(",
             "hold_memory(",
         ];
         // (file, mutator, how many, why it may run)
@@ -3711,6 +3724,13 @@ mod tests {
                 2,
                 "give_chain_key and close_chain_on, as chain_set_signer above",
             ),
+            (
+                "state.rs",
+                "chains_give_keys(",
+                2,
+                "install_chain_keys_on: the chains closed, then the chains given keys, as \
+                 chain_set_signer above",
+            ),
             ("state.rs", ".replace_others(", 1, INSTALL),
             ("state.rs", "Changing::unshared(", 1, INSTALL),
             (
@@ -3748,6 +3768,7 @@ mod tests {
         const FIELDS: &[(&str, usize, &str)] = &[
             ("approval_tokens.rs", 1, "approval tokens already signed, each tied to the keys generation and the grant it was signed from: read only after the approval's state was read from the store"),
             ("routes/authzen.rs", 1, "one request's own state"),
+            ("routes/encryption_keys.rs", 1, "what is still to be sent of one key bundle, which a clock lets go of: one answer's own state"),
             ("routes/shown_entry.rs", 1, "with tenancy on, how many reads of the audit log of each tenant may ask for keys at once: places taken and given back, which decide no call"),
             ("authz/authorizer.rs", 1, "verified chains, keyed by the keys generation they were verified under: a reload starts a new one"),
             ("authz/pipeline.rs", 4, "the run and user locks, and test hooks"),
@@ -3793,7 +3814,7 @@ mod tests {
             ("console_scim.rs", 1, "the identity provider's tokens in force: changed through change_memory, by the operators reload"),
             ("in_force.rs", 1, "the cell of a set in force: written only with the Changing proof that change_memory and put_back_memory make"),
             ("issuer_keys.rs", 3, "the keys in force (changed through change_memory) and their generation counter"),
-            ("limits.rs", 19, "the size of the share a tenant served before its own is set gets (set from the tenants in force after each change of them); the two fields a share made for a tenant served before its caps were set starts with (its table size and that it is served); rate windows and in-flight counts, each tenant's rate tables (made at its first request, kept while the tenant is served), each served tenant's share of the in-flight cap, admin share and table size (set from the tenants in force after each change of them, kept while a request still holds a place), the size of each in-flight count and the places it still owes after a shrink, the check of the tenants served, set once at start; and how many opened copies of each chain are being written, which only refuses one more: a count made late refuses more, never less"),
+            ("limits.rs", 18, "the size of the share a tenant served before its own is set gets (set from the tenants in force after each change of them); the two fields a share made for a tenant served before its caps were set starts with (its table size and that it is served); rate windows and in-flight counts, each tenant's rate tables (made at its first request, kept while the tenant is served), each served tenant's share of the in-flight cap, admin share and table size (set from the tenants in force after each change of them, kept while a request still holds a place), the size of each in-flight count and the places it still owes after a shrink, the check of the tenants served, set once at start; and how many opened copies, and how many key bundles, of each chain hold a place, which only refuses one more: a count made late refuses more, never less"),
             ("metrics.rs", 156, "metrics, read by no decision (the access tokens of the external signers in use, for /readyz, the keys of [encryption], the metrics of the identity provider's listener and the counters of users' tokens, each set once at start, and those of each tenant with the upstreams they count, which follow the tenants in force, the tenants' notifier, export and egress series, each tenant's session share gauges, whether the tenancy digest sets are written, the store's tenancy state as last read (set once at a start with tenancy on), the count of directories refused for a retired name, the failed sign-in counters, the count of malformed client messages, the finished TLS handshakes by key exchange and the counts of sealed records a sink sent unopened among them)"),
             ("reload_reads.rs", 2, "the reads of the reloads that have not ended, which only refuse one more read; and the limit its tests set"),
             ("replay.rs", 4, "the cap of the share a tenant served before its own is set gets (set from the tenants in force after each change of them); the check of the tenants served, set once at start (a tenant served before its share is set gets a default one, never none); each served tenant's count of live replay markers and its generation (set from the tenants in force after each change of them, read again from the store at each seeding): a count made late refuses more, never less"),
@@ -3805,7 +3826,7 @@ mod tests {
                  POST /admin/tenants/{tenant}/access (added through change_memory after both \
                  records were written; each ends by itself after its hour)",
             ),
-            ("sink.rs", 17, "the delivery thread's state: each item names its term (Workers), a new term drops what an earlier one queued and ships what the log says is owed; the gate and the rebuild are set once; the lanes of the tenants' chains, each a queue of its own gated as the sink is, with its start tries and the lanes stopped and not yet joined; a lane's deliverer, built once on its own thread; and the test deliverer's records"),
+            ("sink.rs", 19, "the runtime and the HTTP client the lanes of the tenants' chains share, each made once; the delivery thread's state: each item names its term (Workers), a new term drops what an earlier one queued and ships what the log says is owed; the gate and the rebuild are set once; the lanes of the tenants' chains, each a queue of its own gated as the sink is, with its start tries and the lanes stopped and not yet joined; a lane's deliverer, built once on its own thread; and the test deliverer's records"),
             ("state.rs", 7, "the operators' reload lock; the lock that puts the tenants' shares in force one change at a time, so an older set of tenants is never set last; and what a start with tenancy on read before the stores opened (TenancyAtStart: the tenants, which the name guard changes once the store is open, the tenants' first keys, the keyring installed on the store, the platform key read and the kids put on the platform chain), held by the start alone before any state serves and consumed by install_tenancy"),
             ("rollback.rs", 14, "the full check's view of the tenants registered now, set once by install_tenancy before the state serves; it reads the registry in force and changes nothing; how a reconnect holds a tenant, set once by takeover::install, which only takes keys away (Leadership::hold_memory); and the tenants the last start or takeover run held, taken by the start (which takes their keys away before the state serves) or by the takeover's re-read of the keys (which judges them before their keys go in force, under the takeover's change_memory); and what reads the platform chain's key for a node that holds none, set once by takeover::install with tenancy on, which installs a key only where none is, held to the rules of a start, before the chain is judged; what reads the platform chain's keys again when those the node holds do not verify the sink's newest checkpoint, set once by takeover::install with tenancy on, which puts no key in force; what reads the `[issuer]` keys again when those the node holds do not verify what the default chain's check read, set once by takeover::install, which puts no key in force either; what is told whether a run could judge the platform chain, set once by takeover::install with tenancy on, which only readiness shows; the chains the sink showed a checkpoint of that did not verify, which only keep a run or a judgement from passing them, and the count of them, which only keeps an older answer from ending one; the count of runs begun and, for each tenant, the last one that had begun when its chain was judged last, which only keep a tenant's keys from going in force; and a test hook called after a run read whether the database holds the platform chain (cfg(test))"),
             ("telemetry.rs", 6, "the tracing exporter's state"),
