@@ -49,9 +49,8 @@
 //! tenant that accepts it can take it once more.
 //!
 //! **Each tenant's share** (ADR-0039 section 8, "Replay markers"; plan PR 11). With tenancy
-//! on, each tenant other
-//! than the default also has a share of the capacity (`[tenancy] replay_capacity`): the live
-//! markers it recorded are counted here, in memory, and one more that would take it past its
+//! on, each tenant other than the default also has a share of the capacity (`[tenancy]
+//! replay_capacity`): the live markers it recorded are counted here, in memory, and one more that would take it past its
 //! share (by default an even part of the tenants' total, `TenantCaps::in_force`), or take
 //! the tenants together past what they may use together
 //! ([`crate::config::tenants_total`]: the capacity less a reserve of one eighth), is refused
