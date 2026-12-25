@@ -3002,44 +3002,57 @@ fn a_chain_that_waits_for_its_keys_does_not_keep_the_passes_running() {
     assert_eq!(s.ask().unwrap().seq, 7);
 }
 
-/// A chain waits for the keys of its head while a checkpoint below it is signed, and that one
-/// cannot be stored: the caller is told, and is not left to wait for the keys.
+/// A chain waits for the keys of its head while a checkpoint below it is to be signed, and that one
+/// fails, at the key or in the store. The caller who asked for it and the one who asked for the
+/// head since are told, and the second is not left to wait for the keys.
 #[cfg(feature = "testing")]
 #[test]
 fn a_chain_that_waits_for_its_keys_says_that_its_checkpoint_was_not_stored() {
-    let s = SealedAcme::new(&Handles::new(Gate::Good));
-    let signer = &s.log.inner.signer;
-    let own = std::slice::from_ref(&s.acme);
-    let at = Some(datetime!(2026-12-25 00:00 UTC));
-    let wait = |what: &str, done: &mut dyn FnMut() -> bool| {
-        let began = Instant::now();
-        while !done() {
-            assert!(began.elapsed() < Duration::from_secs(30), "{what}");
-            std::thread::sleep(Duration::from_millis(1));
+    for key_down in [false, true] {
+        let h = Handles::new(Gate::Good);
+        let s = SealedAcme::new(&h);
+        let signer = &s.log.inner.signer;
+        let own = std::slice::from_ref(&s.acme);
+        let at = Some(datetime!(2026-12-25 00:00 UTC));
+        let wait = |what: &str, done: &mut dyn FnMut() -> bool| {
+            let began = Instant::now();
+            while !done() {
+                assert!(began.elapsed() < Duration::from_secs(30), "{what}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        s.sealer.hang(true);
+        let head = s.append(0);
+        let first = signer.ask_chains(own, at);
+        signer.wake();
+        wait("the thread", &mut || !signer.waits.running().is_empty());
+        s.append(1);
+        let why = if key_down {
+            h.set(Gate::Down);
+            "switched off"
+        } else {
+            let refuse = format!(
+                "CREATE TRIGGER no_checkpoint BEFORE INSERT ON tenant_checkpoints \
+                 WHEN NEW.seq = {head} \
+                 BEGIN SELECT RAISE(ABORT, 'refused on purpose'); END;"
+            );
+            (s.log)
+                .with_connection(|c| Ok(c.execute_batch(&refuse)?))
+                .unwrap();
+            "refused on purpose"
+        };
+        let second = signer.ask_chains(own, at);
+        s.sealer.hang(false);
+        for want in [first, second] {
+            let mut answer = None;
+            wait("the answer", &mut || {
+                answer = signer.chain_answer(&s.acme, want);
+                answer.is_some()
+            });
+            let e = answer.unwrap().unwrap_err().to_audit().to_string();
+            assert!(e.contains(why), "{e}");
         }
-    };
-    s.sealer.hang(true);
-    let head = s.append(0);
-    signer.ask_chains(own, at);
-    signer.wake();
-    wait("the thread", &mut || !signer.waits.running().is_empty());
-    s.append(1);
-    let refuse = format!(
-        "CREATE TRIGGER no_checkpoint BEFORE INSERT ON tenant_checkpoints WHEN NEW.seq = {head} \
-         BEGIN SELECT RAISE(ABORT, 'refused on purpose'); END;"
-    );
-    (s.log)
-        .with_connection(|c| Ok(c.execute_batch(&refuse)?))
-        .unwrap();
-    let want = signer.ask_chains(own, at);
-    s.sealer.hang(false);
-    let mut answer = None;
-    wait("the answer", &mut || {
-        answer = signer.chain_answer(&s.acme, want);
-        answer.is_some()
-    });
-    let e = answer.unwrap().unwrap_err().to_audit();
-    assert!(e.to_string().contains("refused on purpose"), "{e}");
+    }
 }
 
 /// One caller waits for two chains, as the timer does. The pass for the first fails, and before
@@ -3077,7 +3090,11 @@ fn a_caller_of_two_chains_keeps_the_failure_of_the_first() {
         s.sealer.hang(false);
         caller.join().unwrap()
     });
-    assert!(matches!(&told, Err(AuditError::Signer(_))), "{told:?}");
+    let down = attenuo_token::SignerErrorKind::Unavailable;
+    assert!(
+        matches!(&told, Err(AuditError::Signer(e)) if e.kind == down),
+        "{told:?}"
+    );
     let stored = |t| s.log.chain_checkpoint_covering(t, 1).unwrap();
     assert!(stored(&beta).is_none() && stored(&s.acme).is_some());
 }

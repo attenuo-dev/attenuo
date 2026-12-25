@@ -834,8 +834,8 @@ mod tests {
         b.turn_away(6, &a, "unread".into());
         b.ask(&a, 7, None);
         b.served(7, &a, Some(3), Err("again".into()));
-        b.served(8, &a, Some(3), Ok(()));
         b.lost_their_keys(std::slice::from_ref(&a), &"no key".into());
+        b.served(8, &a, Some(3), Ok(()));
         for (want, answer) in [
             (2, failed("down")),
             (4, Some(Ok(()))),
