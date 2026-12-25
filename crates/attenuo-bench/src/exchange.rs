@@ -660,7 +660,7 @@ async fn start_server_once(
         .child
         .id()
         .ok_or_else(|| anyhow!("server has no pid"))?;
-    let http = reqwest::Client::builder()
+    let http = attenuo_tls::http_client_builder()
         .pool_max_idle_per_host(512)
         .timeout(Duration::from_secs(30))
         .build()?;

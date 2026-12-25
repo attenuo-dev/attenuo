@@ -10,7 +10,7 @@
 //! the like are never read. Client authentication ([`crate::clientauth`]) decides per request
 //! whether it authenticates anyone, the same way for both sources.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -245,12 +245,10 @@ impl ClientCertificate {
     }
 }
 
-/// The `ring` provider, the listener's, made once.
+/// The TLS provider of attenuo's own connections ([`attenuo_tls::provider`]). The listeners use
+/// it with their `key_exchange`; here only its certificate checks and its default groups count.
 pub(crate) fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
-    PROVIDER
-        .get_or_init(|| Arc::new(crate::tls::ring_provider()))
-        .clone()
+    attenuo_tls::provider(attenuo_tls::KeyExchange::PreferPostQuantum)
 }
 
 #[cfg(test)]

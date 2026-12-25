@@ -45,6 +45,10 @@ listen = "127.0.0.1:8080"
 # # or [server.forwarded_client_cert] below.
 # # There is no "required".
 # client_certificates = "off"
+# # Which key exchange a client may use. "prefer_post_quantum" (the default) also lets clients
+# # without X25519MLKEM768 in; "require_post_quantum" refuses them. See
+# # docs/guides/deploying.md#quantum-safe-key-exchange first.
+# key_exchange = "prefer_post_quantum"
 
 # Client certificates forwarded by a reverse proxy that ends TLS (RFC 9440 Client-Cert and
 # Client-Cert-Chain headers), on a listener of its own, off by default. DANGER: anyone who can

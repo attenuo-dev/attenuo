@@ -12,11 +12,12 @@ mod common;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use attenuo_server::config::ServerTlsSection;
+use attenuo_server::config::{KeyExchange, ServerTlsSection};
 use attenuo_server::Config;
 use common::tls::Ca;
 use common::Running;
 use reqwest::StatusCode;
+use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519, X25519MLKEM768};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -33,6 +34,7 @@ fn tls_config(dir: &std::path::Path, ca: &Ca, header_read_timeout: u64) -> Confi
         cert_pem_path: cert,
         key_pem_path: key,
         client_certificates: Default::default(),
+        key_exchange: Default::default(),
     });
     cfg
 }
@@ -103,6 +105,91 @@ async fn get_on<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 return text;
             }
         }
+    }
+}
+
+/// A raw TLS 1.3 connection to `addr` from a client that knows only `groups`.
+async fn connect_with(
+    ca: &Ca,
+    addr: std::net::SocketAddr,
+    groups: &[&'static dyn rustls::crypto::SupportedKxGroup],
+) -> std::io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
+    let config = ca.rustls_client_of(groups);
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let tcp = tokio::net::TcpStream::connect(addr).await?;
+    let name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
+    connector.connect(name, tcp).await
+}
+
+/// The value of the metric `series` (its name without the prefix, and its labels).
+fn metric(state: &attenuo_server::AppState, series: &str) -> u64 {
+    let text = state.metrics.render();
+    let line = text
+        .lines()
+        .find_map(|l| l.strip_prefix(&format!("attenuo_{series} ")))
+        .unwrap_or_else(|| panic!("{series}: {text}"));
+    line.parse().unwrap()
+}
+
+/// ADR-0048: without a setting, a client that knows `X25519MLKEM768` gets it and one that does
+/// not connects with an older group, and the metric tells them apart.
+#[tokio::test]
+async fn the_key_exchange_is_post_quantum_when_the_client_knows_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = Ca::new("kx-ca");
+    let (srv, state) = start(tls_config(dir.path(), &ca, 10)).await;
+    for (n, (groups, label)) in [
+        (&[X25519, X25519MLKEM768][..], "x25519mlkem768"),
+        (&[X25519], "x25519"),
+        (&[SECP256R1], "secp256r1"),
+        (&[SECP384R1], "secp384r1"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut tls = connect_with(&ca, srv.addr(), groups).await.unwrap();
+        let answer = get_on(&mut tls, "/healthz").await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{label}: {answer}");
+        let series = format!("tls_handshakes_total{{key_exchange=\"{label}\"}}");
+        assert_eq!(metric(&state, &series), 1, "{label}, connection {n}");
+    }
+    let other = "tls_handshakes_total{key_exchange=\"other\"}";
+    assert_eq!(metric(&state, other), 0);
+    let refused = "tls_handshake_failures_total{reason=\"key_exchange\"}";
+    assert_eq!(metric(&state, refused), 0);
+}
+
+/// `key_exchange = "require_post_quantum"`: a client without `X25519MLKEM768` is refused in
+/// the handshake and counted under its own reason, also after a reload of the certificate.
+#[tokio::test]
+async fn require_post_quantum_refuses_an_older_client() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = Ca::new("kx-require-ca");
+    let mut cfg = tls_config(dir.path(), &ca, 10);
+    cfg.server.tls.as_mut().unwrap().key_exchange = KeyExchange::RequirePostQuantum;
+    let (srv, state) = start(cfg).await;
+    let refused = "tls_handshake_failures_total{reason=\"key_exchange\"}";
+    for round in 1..=2 {
+        for old in [&[X25519][..], &[SECP256R1, SECP384R1]] {
+            assert!(connect_with(&ca, srv.addr(), old).await.is_err());
+        }
+        assert_eq!(metric(&state, refused), 2 * round);
+        let mut tls = connect_with(&ca, srv.addr(), &[X25519, X25519MLKEM768])
+            .await
+            .unwrap();
+        let answer = get_on(&mut tls, "/healthz").await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        let done = attenuo_tls::http_client_builder()
+            .tls_built_in_root_certs(false)
+            .add_root_certificate(ca.reqwest_root())
+            .build()
+            .unwrap()
+            .post(format!("https://{}/admin/tls/reload", srv.addr()))
+            .bearer_auth(ADMIN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(done.status(), StatusCode::OK);
     }
 }
 

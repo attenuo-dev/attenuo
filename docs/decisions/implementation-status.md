@@ -9,9 +9,9 @@ State of `main` on 2026-12-22, just after 0.6.0. The answers come from reading t
 | [Built, with a condition the ADR sets for itself](#built-with-a-condition-the-adr-sets-for-itself) | 0034, 0035, 0036 | 3 |
 | [Built as an experimental feature](#built-as-an-experimental-feature) | 0042, 0045 | 2 |
 | [Partly built](#partly-built) | 0037, 0039, 0040, 0046 | 4 |
-| [Not built](#not-built) | 0041, 0043, 0044, 0048 | 4 |
+| [Not built](#not-built) | 0041, 0043, 0044 | 3 |
 
-The 20 ADRs that were built in full (0013, 0014, 0016 to 0033) were accepted on 2026-12-22 and are no longer listed. [ADR-0047](0047-tokens-signed-with-es256.md) was accepted on 2026-12-24 with only its first step built: the Rust verifier, the CLI and both SDKs accept ES256 tokens by a P-256 key they trust, and no server signs with one. The [KMS plan](../design/kms-signer-plan.md) says what follows (PR 13).
+The 20 ADRs that were built in full (0013, 0014, 0016 to 0033) were accepted on 2026-12-22 and are no longer listed. [ADR-0047](0047-tokens-signed-with-es256.md) was accepted on 2026-12-24 with only its first step built: the Rust verifier, the CLI and both SDKs accept ES256 tokens by a P-256 key they trust, and no server signs with one. The [KMS plan](../design/kms-signer-plan.md) says what follows (PR 13). [ADR-0048](0048-post-quantum-cryptography.md) was accepted on the same day with only its first step built, and in no release yet: TLS connections prefer a post-quantum key exchange. No signature attenuo makes or accepts is post-quantum.
 
 ## Built, with a condition the ADR sets for itself
 
@@ -46,7 +46,6 @@ The code is complete, but each of these ADRs says that facts written from memory
 | [0041](0041-cloud-kms-and-hsm-signers.md) | Cloud KMS and HSM signers | `[issuer.gcp_kms]` signs with a key in Google Cloud KMS on main, in no release yet: direct signing only, not with tenancy, and never run against Google. There is no `[issuer.aws_kms]` section and no HSM. The [plan](../design/kms-signer-plan.md) says which steps are merged. The ADR asks for a probe and a measurement before it is accepted. |
 | [0043](0043-removing-a-tenants-data.md) | Removing a tenant's data | Design only. The owner's answers were recorded on 2026-12-22. It waits for tenancy to be on. The [plan](../design/tenant-removal-plan.md) has the steps. |
 | [0044](0044-usage-counts-per-tenant.md) | Usage counts per tenant | Design only. The owner's answers were recorded on 2026-12-22. It waits until tenancy is on and a hosted version or a user needs the counts. The [plan](../design/usage-counts-plan.md) has the steps. |
-| [0048](0048-post-quantum-cryptography.md) | Post-quantum cryptography | Design only. TLS has no post-quantum key exchange, and every signature attenuo makes is Ed25519. Its verifiers also accept ES256 ([ADR-0047](0047-tokens-signed-with-es256.md)). Neither is post-quantum. |
 
 ## Keeping this page
 

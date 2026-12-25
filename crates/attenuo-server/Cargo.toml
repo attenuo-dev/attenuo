@@ -43,6 +43,9 @@ postgres = ["attenuo-audit/postgres"]
 
 [dependencies]
 attenuo-core = { workspace = true }
+# The TLS provider with a post-quantum key exchange (ADR-0048), and the builder of every HTTP
+# client.
+attenuo-tls = { workspace = true, features = ["http"] }
 attenuo-token = { workspace = true }
 attenuo-policy = { workspace = true }
 attenuo-audit = { workspace = true }
@@ -65,8 +68,8 @@ hyper-util = { workspace = true, features = ["tokio", "server", "http1", "client
 jsonwebtoken = { workspace = true }
 reqwest = { workspace = true }
 ring = { workspace = true }
-# `[server.tls]`: the main listener's TLS (`src/tls.rs`, `src/listen.rs`). The versions and the
-# `ring` provider reqwest already brings in.
+# `[server.tls]`: the main listener's TLS (`src/tls.rs`, `src/listen.rs`). The versions
+# reqwest already brings in; the provider is attenuo-tls's.
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 # RFC 8705 `tls_client_auth`: a client certificate's path to its entry's CAs and its names
@@ -104,6 +107,9 @@ if-addrs = { workspace = true }
 rustix = { workspace = true, features = ["process"] }
 
 [dev-dependencies]
+# A plain `reqwest::Client` in a test, with the provider the client brings itself; attenuo's own
+# clients are made with attenuo-tls's.
+reqwest = { workspace = true, features = ["rustls-tls"] }
 criterion = { workspace = true }
 # `SqliteLeaseStore::write_turns`, for the write count of the `allowed_call` bench and tests.
 attenuo-audit = { workspace = true, features = ["testing"] }

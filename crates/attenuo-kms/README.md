@@ -17,6 +17,6 @@ The server's external signer (`[issuer.vault]`) uses the Vault client. The serve
 
 ## In the workspace
 
-Of the workspace's crates it depends on `attenuo-core` only (canonical JSON and tenant names). `attenuo-encryption`, the server and the CLI depend on it. The workspace layout and the dependency rules between crates are in [ADR-0004](https://github.com/attenuo-dev/attenuo/blob/main/docs/decisions/0004-rust-workspace-layout.md); the design is [ADR-0040](https://github.com/attenuo-dev/attenuo/blob/main/docs/decisions/0040-customer-held-encryption-keys.md).
+Of the workspace's crates it depends on `attenuo-core` (canonical JSON and tenant names) and `attenuo-tls` (HTTP clients) only. `attenuo-encryption`, the server and the CLI depend on it. The workspace layout and the dependency rules between crates are in [ADR-0004](https://github.com/attenuo-dev/attenuo/blob/main/docs/decisions/0004-rust-workspace-layout.md); the design is [ADR-0040](https://github.com/attenuo-dev/attenuo/blob/main/docs/decisions/0040-customer-held-encryption-keys.md).
 
 The API is not stable before 1.0; see [API compatibility](https://github.com/attenuo-dev/attenuo/blob/main/docs/reference/api-compatibility.md).

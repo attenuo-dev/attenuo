@@ -399,6 +399,8 @@ jobs:
     env:
       # release.yml sets none, so a warning does not stop a release build.
       RUSTFLAGS: ""
+      # As in release.yml: build the AWS-LC that Cargo.lock pins, never one of the runner.
+      AWS_LC_SYS_USE_SYSTEM: 0
     strategy:
       fail-fast: false
       matrix:

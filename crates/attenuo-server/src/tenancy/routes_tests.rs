@@ -2453,6 +2453,7 @@ pub(crate) fn listener_with_client_certificates(config: &mut Config, dir: &std::
         cert_pem_path: tls_dir.join("cert.pem"),
         key_pem_path: tls_dir.join("key.pem"),
         client_certificates: crate::config::ClientCertificates::Optional,
+        key_exchange: crate::config::KeyExchange::default(),
     });
 }
 

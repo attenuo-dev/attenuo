@@ -299,7 +299,8 @@ impl FakeVault {
 
 fn acceptor(ca: &super::common::tls::Ca) -> tokio_rustls::TlsAcceptor {
     let (cert, der) = ca.leaf(&["127.0.0.1"]);
-    let provider = Arc::new(ring_provider());
+    // Post-quantum only: whoever connects here has to offer it (ADR-0048).
+    let provider = attenuo_tls::provider(attenuo_tls::KeyExchange::RequirePostQuantum);
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -598,11 +599,4 @@ fn answer(
     st.wrap
         .answer(&st.mount, method, path, &st.token, body)
         .unwrap_or_else(|| (404, json!({"errors": []})))
-}
-
-/// The *ring* crypto provider, as the server builds its TLS with. rustls deprecates the
-/// constructor (no post-quantum key exchange); attenuo builds rustls with `ring` only.
-#[allow(deprecated)]
-fn ring_provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::ring::default_provider()
 }

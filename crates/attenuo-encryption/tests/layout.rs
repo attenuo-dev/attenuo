@@ -53,8 +53,9 @@ fn the_crate_is_built_on_no_part_of_the_server() {
             }
         }
     }
-    // `attenuo-audit` checks the signatures of checkpoints with `attenuo-token`.
+    // `attenuo-audit` checks the signatures of checkpoints with `attenuo-token`; `attenuo-kms`
+    // makes its HTTP client with `attenuo-tls`.
     let mut want = want;
-    want.insert("attenuo-token".to_owned());
+    want.extend(["attenuo-tls", "attenuo-token"].map(str::to_owned));
     assert_eq!(all, want, "through its dependencies");
 }

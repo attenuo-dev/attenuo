@@ -4979,6 +4979,7 @@ mod tests {
             cert_pem_path: "c".into(),
             key_pem_path: "k".into(),
             client_certificates: crate::config::ClientCertificates::Off,
+            key_exchange: crate::config::KeyExchange::default(),
         });
         let tls_off = ClientRules::from_config(&config);
         assert!(tls_off
@@ -5280,6 +5281,7 @@ mod tests {
             cert_pem_path: "c".into(),
             key_pem_path: "k".into(),
             client_certificates: crate::config::ClientCertificates::Optional,
+            key_exchange: crate::config::KeyExchange::default(),
         });
         config
     }
@@ -6267,6 +6269,7 @@ mod tests {
             cert_pem_path: "c".into(),
             key_pem_path: "k".into(),
             client_certificates: crate::config::ClientCertificates::Off,
+            key_exchange: crate::config::KeyExchange::default(),
         });
         assert!(ClientRules::from_config(&config)
             .check(&agent, &pep, OffsetDateTime::now_utc())

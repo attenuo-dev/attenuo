@@ -23,7 +23,7 @@
 //!
 //! The signature of the handshake is checked by rustls's own functions
 //! ([`rustls::crypto::verify_tls12_signature`], [`rustls::crypto::verify_tls13_signature`]),
-//! with the algorithms of the server's `ring` provider. TLS session resumption is off, and no
+//! with the algorithms of the server's TLS provider. TLS session resumption is off, and no
 //! connection is kept between fetches ([`crate::idp::jwks::fetch_client_with_tls`]): every
 //! fetch makes a full handshake, checked against the bundle held at that time. Every date is
 //! the server's clock.
@@ -1192,8 +1192,16 @@ mod tests {
         }
     }
 
+    /// Post-quantum only: whoever connects here has to offer it (ADR-0048).
     fn server_config(id: Identity) -> Arc<rustls::ServerConfig> {
-        let provider = Arc::new(crate::tls::ring_provider());
+        let provider = attenuo_tls::provider(attenuo_tls::KeyExchange::RequirePostQuantum);
+        server_config_with(provider, id)
+    }
+
+    fn server_config_with(
+        provider: Arc<rustls::crypto::CryptoProvider>,
+        id: Identity,
+    ) -> Arc<rustls::ServerConfig> {
         Arc::new(
             rustls::ServerConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
@@ -1446,8 +1454,13 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert!(names.iter().all(|n| !n.ends_with(".tmp")), "{names:?}");
-        // TLS 1.2 too: the handshake signature is checked by rustls's own function.
+        // TLS 1.2 too: the handshake signature is checked by rustls's own function. That
+        // version has no post-quantum key exchange, so this endpoint takes the older groups.
         let provider = crate::client_cert::provider();
+        endpoint.set_config(
+            server_config_with(provider.clone(), root.svid(|_| {})),
+            &doc(&[&root], 1),
+        );
         let verifier = Arc::new(SvidVerifier {
             id: ENDPOINT_ID.into(),
             trust: s.inner.endpoint.as_ref().unwrap().trust.clone(),
@@ -1491,7 +1504,7 @@ mod tests {
         chain: Vec<CertificateDer<'static>>,
         key: &rustls::pki_types::PrivateKeyDer<'static>,
     ) -> Arc<rustls::ServerConfig> {
-        let provider = Arc::new(crate::tls::ring_provider());
+        let provider = crate::client_cert::provider();
         let signer = provider
             .key_provider
             .load_private_key(key.clone_key())
