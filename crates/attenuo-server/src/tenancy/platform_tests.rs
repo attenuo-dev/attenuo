@@ -334,6 +334,35 @@ fn an_enabled_store_is_backed_up_and_compacted() {
     drop(f.start().unwrap());
 }
 
+/// A start on a restored backup of an enabled store writes its record in the platform chain,
+/// and none in the default chain.
+#[test]
+fn a_restored_enabled_store_is_recorded_in_the_platform_chain() {
+    let (f, _) = Fixture::new().pending();
+    drop(f.start().unwrap());
+    let copy = f.root.join("copy.sqlite");
+    attenuo_audit::backup(&f.db(), &copy).unwrap();
+    for beside in ["audit.db-wal", "audit.db-shm"] {
+        let _ = std::fs::remove_file(f.root.join("store").join(beside));
+    }
+    std::fs::copy(&copy, f.db()).unwrap();
+    let before = f.written();
+    let state = f.start().unwrap();
+    let log = state.unscoped_audit();
+    let head = log.chain_head(&TenantId::platform()).unwrap().unwrap();
+    assert_eq!(head.record.tool, crate::restored::RESTORE_TOOL);
+    assert_eq!(head.record.reason, crate::restored::ACCESS_ENDED);
+    let default = log.range(1, 100).unwrap();
+    assert!(default
+        .iter()
+        .all(|e| e.record.tool != crate::restored::RESTORE_TOOL));
+    drop(state);
+    let one_more = before.1.map(|seq| seq + 1);
+    assert_eq!(f.written().1, one_more);
+    drop(f.start().unwrap());
+    assert_eq!(f.written().1, one_more, "recorded once");
+}
+
 /// The checkpoint timer signs the platform chain's head when it moved, with the platform's
 /// key, and leaves it when it did not.
 #[test]

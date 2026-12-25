@@ -230,22 +230,29 @@ fn end_everything(
     now: i64,
 ) -> Result<ConsoleRevoke, AuditError> {
     let (idle, step) = limits.cutoffs(now);
-    let sign_ins = tx.execute("DELETE FROM console_logins", [])?;
-    tx.execute(
-        "UPDATE console_groups SET incomplete = 1 WHERE incomplete = 0",
-        [],
-    )?;
     let live = count(
         tx,
         "SELECT count(*) FROM console_sessions WHERE expires_at > ?1 AND last_seen > ?2 \
          AND last_seen <= ?3",
         params![now, idle, step],
     )?;
-    tx.execute("DELETE FROM console_sessions", [])?;
+    let (_, sign_ins) = delete_everything(tx)?;
     Ok(ConsoleRevoke {
         sessions: usize::try_from(live).unwrap_or(0),
         sign_ins,
     })
+}
+
+/// The writes of [`end_everything`]: how many sessions, those that had run out included, and
+/// how many sign-ins were deleted.
+pub(super) fn delete_everything(tx: &Transaction<'_>) -> Result<(usize, usize), AuditError> {
+    let sign_ins = tx.execute("DELETE FROM console_logins", [])?;
+    tx.execute(
+        "UPDATE console_groups SET incomplete = 1 WHERE incomplete = 0",
+        [],
+    )?;
+    let sessions = tx.execute("DELETE FROM console_sessions", [])?;
+    Ok((sessions, sign_ins))
 }
 
 /// The create of [`ConsoleSessionStore::console_create_session`] in `tx`, not committed.

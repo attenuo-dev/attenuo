@@ -55,6 +55,12 @@ const KNOWN: &[(&str, &str, Kind, &str)] = &[
         Kind::Writer,
         "the registry prune's delete (a table name in its list)",
     ),
+    (
+        "attenuo-audit/src/sqlite/restored.rs",
+        "DELETE FROM run_spans",
+        Kind::Writer,
+        "end_restored_access (every run's; it deletes every count too)",
+    ),
     // Reads.
     (
         "attenuo-audit/src/sqlite/span_counts.rs",
@@ -350,8 +356,9 @@ fn every_sql_that_names_run_spans_is_known() {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
     let writers = KNOWN.iter().filter(|e| e.2 == Kind::Writer).count();
     assert_eq!(
-        writers, 9,
+        writers, 10,
         "add_spans (two statements), revoke_subtree and the prune, on SQLite and on Postgres; \
+         the end of a restored backup's access; \
          the import's copy"
     );
 }

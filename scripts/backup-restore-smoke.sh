@@ -14,12 +14,15 @@
 #  5. Stops the server, restores the backup and the issuer key into a new directory (no
 #     `-wal` or `-shm` there) and starts a server on it.
 #  6. Checks: `audit verify` passes; the JWKS has the same key id; the log holds exactly the
-#     entries of the backup plus what the new server wrote; alice's token still works; bob's
-#     revoked lease is live again (the rollback the guide warns about), until it is revoked
-#     again; carol's token, minted after the backup, is refused with lease_unknown; the
-#     offline verify of an export against the checkpoints the first server shipped fails
-#     with `RE-SIGNED after shipping` (exit 2), and passes against that file cut at the
+#     entries of the backup plus what the new server wrote, first the record of the restore;
+#     the tokens of alice and bob, from before the backup, are refused with lease_revoked;
+#     carol's token, minted after the backup, is refused with lease_unknown; a new token
+#     works; the offline verify of an export against the checkpoints the first server shipped
+#     fails with `RE-SIGNED after shipping` (exit 2), and passes against that file cut at the
 #     backup's head plus what the new server shipped.
+#  7. Restores the backup once more, this time with `audit restore-mark --keep-access`: alice's
+#     token works, and bob's revoked lease is live again (what the mark is there to prevent),
+#     until it is revoked again.
 #
 # Needs cargo, curl, jq, openssl and python3. Builds debug binaries unless BIN_DIR names a
 # directory that holds attenuo-server, attenuo and fake_mcp. KEEP=1 keeps the temp dir.
@@ -186,6 +189,7 @@ expect_call() {
 
 A="$WORK/a"
 B="$WORK/b"
+C="$WORK/c"
 write_config "$A"
 
 say "start the first server"
@@ -257,12 +261,16 @@ HASH_AT_BACKUP="$(admin --json audit show "$BACKUP_ENTRIES" | jq -r '.entry.entr
 echo "entry $BACKUP_ENTRIES is the backup's head; the log has $ENTRIES_AFTER entries now"
 [ "$ENTRIES_AFTER" -lt "$ENTRIES_BEFORE_STOP" ] || fail "the restored log is not shorter than the old one"
 
-expect_call "alice after the restore" "$ALICE" ALLOWED
-expect_call "bob after the restore (rollback)" "$BOB" ALLOWED
-echo "   bob's revocation came after the backup, so it is gone: revoke again"
-admin lease revoke "$BOB_LEASE" --reason "revoked again after the restore"
-expect_call "bob after revoking again" "$BOB" "DENIED  lease_revoked"
+RESTORED="$(admin --json audit show "$((BACKUP_ENTRIES + 1))" | jq -r '.entry.record.tool // .record.tool')"
+[ "$RESTORED" = admin.store.restored ] || fail "the entry after the backup's head is $RESTORED"
+echo "entry $((BACKUP_ENTRIES + 1)) records the restore"
+grep -q "this database is a restored backup" "$WORK/server-b.log" || fail "the start log does not name the restore"
+
+expect_call "alice after the restore" "$ALICE" "DENIED  lease_revoked"
+expect_call "bob after the restore" "$BOB" "DENIED  lease_revoked"
 expect_call "carol after the restore" "$CAROL" "DENIED  lease_unknown"
+read -r DAVE _ <<<"$(mint dave)"
+expect_call "dave, a new login" "$DAVE" ALLOWED
 
 say "offline verify of an export against the checkpoints the first server shipped"
 admin audit export --out "$WORK/export.jsonl"
@@ -278,6 +286,22 @@ jq -c --argjson n "$BACKUP_ENTRIES" 'select(.checkpoint.seq <= $n)' "$A/shipped.
 cat "$B/shipped.jsonl" >>"$WORK/shipped-baseline.jsonl"
 cli audit verify --file "$WORK/export.jsonl" --jwks "$WORK/jwks.json" --allow-unsigned-tail \
   --checkpoints "$WORK/shipped-baseline.jsonl" || fail "the split shipped file does not verify"
+
+stop_server
+
+say "the same backup, told to keep its access"
+write_config "$C"
+cp "$A/data/issuer.pem" "$C/data/issuer.pem"
+chmod 600 "$C/data/issuer.pem"
+cp "$WORK/backups/attenuo.sqlite" "$C/data/attenuo.sqlite"
+chmod 600 "$C/data/attenuo.sqlite"
+cli audit restore-mark --db "$C/data/attenuo.sqlite" --keep-access
+start_server "$C" c
+expect_call "alice, access kept" "$ALICE" ALLOWED
+expect_call "bob, access kept (rollback)" "$BOB" ALLOWED
+echo "   bob's revocation came after the backup, so it is gone: revoke again"
+admin lease revoke "$BOB_LEASE" --reason "revoked again after the restore"
+expect_call "bob after revoking again" "$BOB" "DENIED  lease_revoked"
 
 say "a file from a newer schema is refused by the backup"
 cp "$WORK/backups/attenuo.sqlite" "$WORK/newer.sqlite"

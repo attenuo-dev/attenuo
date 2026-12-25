@@ -29,7 +29,10 @@
 //!    hash at that seq, the anchor rules after a prune); signatures are checked only by
 //!    `audit verify`, which has the keys. Check that every run's span count
 //!    (`run_span_counts`) equals the rows of its span index.
-//! 5. Flush the copy to disk, give it mode 0600 (it holds what the database holds), and put it
+//! 5. Mark the copy as a backup ([`restored`](super::restored)), so that the first server on it
+//!    knows that it is a restored one. This is the one row in which the copy differs from the
+//!    snapshot; the record of step 4 is from before it.
+//! 6. Flush the copy to disk, give it mode 0600 (it holds what the database holds), and put it
 //!    at `out` without replacing anything there.
 //!
 //! The read transaction keeps the server's WAL checkpoints from passing it, so the `-wal`
@@ -72,7 +75,8 @@ pub struct BackupReport {
     /// The newest signed checkpoint in the copy, if any that reads: `(seq, head_hash)`. Compare it with
     /// the checkpoints shipped off the host.
     pub newest_checkpoint: Option<(u64, String)>,
-    /// The state of the copy: the snapshot of the source taken in one read transaction.
+    /// The state of the copy, from before it was marked as one: the snapshot of the source
+    /// taken in one read transaction.
     pub state: CompactState,
     /// Stored checkpoints and anchors, of every chain, that do not fit the entries, checked
     /// without keys (see the module documentation). Empty when they all fit.
@@ -285,7 +289,7 @@ pub fn backup_with_timeout(
     })
 }
 
-/// Steps 3 and 4: the snapshot's record, the copy into `tmp` and the checks on it.
+/// Steps 3 to 5: the snapshot's record, the copy into `tmp`, the checks on it and its mark.
 type Checked = (
     CompactState,
     Option<(u64, String)>,
@@ -305,6 +309,8 @@ fn copy_and_check(src: &Connection, tmp: &Path) -> Result<Checked, BackupError> 
     // copied; the backup step reuses a read transaction already open on its source
     // connection, so both see the same snapshot. The full record (every row of every table,
     // the chain walk) is made on the copy afterwards, outside the transaction.
+    // The time of the mark: what happens from here on may be missing from the copy.
+    let taken_at = time::OffsetDateTime::now_utc();
     src.execute_batch("BEGIN DEFERRED")?;
     let snapshot = (|| -> Result<Marker, BackupError> {
         #[allow(unused_mut)]
@@ -373,6 +379,9 @@ fn copy_and_check(src: &Connection, tmp: &Path) -> Result<Checked, BackupError> 
         .next()
         .transpose()?
         .and_then(Result::ok);
+    // Last: the record above is the snapshot's, and the mark is the copy's alone.
+    let head = before.head_seq.zip(before.head_hash.as_deref());
+    super::restored::mark_copy(&dst, head, taken_at)?;
     dst.close().map_err(|(_, e)| BackupError::from(e))?;
     Ok((
         before,

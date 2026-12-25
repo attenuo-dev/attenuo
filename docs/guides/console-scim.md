@@ -315,7 +315,7 @@ A group with `incomplete: true` may lack a member whom the IdP counts in. attenu
 - when a refused call wanted a member who is not stored afterwards;
 - when attenuo could not read whom a call adds or keeps, for example an `add` or a `replace` of `members` that has no `value`, or a field whose name cannot be read;
 - when the IdP sends the whole group and leaves the list of members out;
-- on every group, when a start ends all sessions (you turn SCIM on or off, or [change the claim](#change-the-claim-later)), and at a [revocation of all sessions](admin-console.md#change-who-has-which-role).
+- on every group, when a start ends all sessions (you turn SCIM on or off, or [change the claim](#change-the-claim-later)), at a [revocation of all sessions](admin-console.md#change-who-has-which-role), and at the first start on [a restored backup](backup-restore.md#the-mark-of-a-backup).
 
 A person whom a call only takes out never sets the mark. It blocks nobody. While it is set, a rename or a delete of the group signs out every person, not only its members, because attenuo cannot be sure who was in it.
 
@@ -424,13 +424,13 @@ When the IdP is back, check that it sends what it missed. Some IdPs slow down or
 
 ## After a restore or a failover that lost data
 
-A backup is older than the last changes. After a restore, a person who was blocked yesterday can be `active` again. A session that had ended can be back too ([when](backup-restore.md#what-a-restore-of-an-older-backup-means)). The same is true after a Postgres failover that lost the last commits. The IdP does not know about it and has no reason to send its old changes again.
+A backup is older than the last changes. After a restore, a person who was blocked yesterday can be `active` again. A session that had ended can be back too, unless the restored file had [the mark of a backup](backup-restore.md#the-mark-of-a-backup): then the server ended all of them at its start. The mark does nothing about blocked accounts. The same is true after a Postgres failover that lost the last commits. The IdP does not know about it and has no reason to send its old changes again.
 
 Keep the console closed until you have done these three steps. Close it at the proxy or the tunnel, not in the config: the section needs the console.
 
 1. **Make the IdP look everything up again**, not only what changed. On some IdPs this is another button than the usual sync. See the page for [Entra ID](console-scim/entra-id.md#after-a-restore), [Okta](console-scim/okta.md#after-a-restore), [authentik](console-scim/authentik.md#after-a-restore) or [another provider](console-scim/other-provider.md#after-a-restore). If the IdP still gets 404 for a person or a group, delete that one by hand, if it is there under another `id`, and let the IdP create it.
 2. **Compare.** Every account that is `active` in `GET /admin/console/accounts` must be assigned at the IdP today. If one is not, delete it by hand ([`DELETE`](#before-you-give-a-user-name-to-somebody-else)). Read [all pages](#what-an-admin-sees) of the list. The oldest accounts come first, so a comparison of the first page alone misses the newest ones. Then compare the members of the groups that you send. If a group has someone whom the IdP does not have in it, send the whole list [by hand](#incomplete-groups). Do not delete the account for that: it would block a person who only left a group.
-3. **End every session**, those that came back and those that somebody opened since:
+3. **End every session**, those that came back and those that somebody opened since. Do this also after the server ended the old ones, because a person who is `active` again could have signed in:
 
    ```sh
    curl -sS -X POST "$ATTENUO_SERVER/admin/console/sessions/revoke" \

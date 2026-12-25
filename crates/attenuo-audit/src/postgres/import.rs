@@ -432,6 +432,11 @@ const NOT_COPIED: &[&str] = &[
      operators sign in to the console again after the import",
 ];
 
+/// What a source that is a backup leaves open: no server ends the access in the target.
+const BACKUP_MARK: &str = "the mark of a backup: the file is a copy made by `attenuo audit \
+     backup`, and its leases were copied as they are. A lease revoked after the backup was taken \
+     is live in the target: revoke it again";
+
 /// What a store without key rows leaves open when the target's config has
 /// `[encryption]`: the copy is as clear as the source, which the section does not change.
 const NOT_SEALED: &str = "encryption: the source holds no encryption keys, so everything was \
@@ -442,8 +447,15 @@ fn not_copied(source: &Source, options: &ImportOptions) -> Result<Vec<&'static s
     // Key rows are asked for, and not a row of any of the three tables: a sealing time or a
     // forget marker seals nothing.
     let clear = options.key_check.is_some() && keys::count(source)? == 0;
-    let more = clear.then_some(NOT_SEALED);
-    Ok(NOT_COPIED.iter().copied().chain(more).collect())
+    let more = [
+        source.backup_mark.then_some(BACKUP_MARK),
+        clear.then_some(NOT_SEALED),
+    ];
+    Ok(NOT_COPIED
+        .iter()
+        .copied()
+        .chain(more.into_iter().flatten())
+        .collect())
 }
 
 /// The SQL of the inserts and the digest reads of [`TABLES`], made once.

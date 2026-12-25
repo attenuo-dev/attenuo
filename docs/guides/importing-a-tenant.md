@@ -146,6 +146,7 @@ It exits 2 and has written nothing. The [CLI reference](../reference/cli.md#refu
 | `encryption` | The source has encrypted values. This build cannot import them. |
 | `network_filesystem` | Copy the file to a local disk. |
 | `in_use` | Stop the server that runs on the source or on the target. On Postgres it can also be another store command, or a pooler that kept the lock of an earlier run. |
+| `restored` | The source is marked as a restored backup whose access is to be ended, or a server ended the access in it and could not record that yet. Start the source's server on it once, so that it does that, and stop it. (A copy that `attenuo audit backup` made is taken: the import refuses live leases in any case.) |
 | `latched` | Another process wrote to the source or to a SQLite target. Follow [When another process writes to the audit log](deploying.md#when-another-process-writes-to-the-audit-log) to its end: after the acknowledgement, start that store's server once and stop it. |
 | `source_has_tenants` | The source has tenants of its own. Only a server without tenants can be imported. |
 | `delegated_keys` | The source holds a certificate of a delegated token key. Name a new file for it with `--delegated-keys-out` and keep that file with the audit log of the source: the certificates are not copied. No server of this build writes one. |
@@ -181,7 +182,7 @@ A held tenant has no routes, so its own keys reload answers `404 tenant_unknown`
 
 ## Known limits
 
-- **There is no way back** but the backup of step 2. When you restore it, take the two config lines out again: no server starts with lines for an import that its store does not have.
+- **There is no way back** but the backup of step 2. On SQLite a restore of it also [ends every login](backup-restore.md#the-mark-of-a-backup) of the target. When you restore it, take the two config lines out again: no server starts with lines for an import that its store does not have.
 - **The source must be a SQLite file.** A source on Postgres cannot be imported.
 - **A server reads the two config lines at its start only.** An import means a restart of every node.
 - **On Postgres the command sees neither a standby nor the key files of another node.**

@@ -43,6 +43,7 @@ mod render;
 #[cfg(feature = "postgres")]
 mod replaced_keys_cmd;
 mod resource;
+mod restore_mark_cmd;
 mod rewrap_cmd;
 mod secrets;
 mod single_writer_cmd;
@@ -752,6 +753,12 @@ async fn run(cli: Cli) -> Result<Outcome> {
             acknowledge_unreadable,
             json,
         ),
+        // Offline: works on the file, talks to no server.
+        Command::Audit(AuditCmd::RestoreMark {
+            db,
+            end_access,
+            keep_access,
+        }) => restore_mark_cmd::audit_restore_mark(&db, end_access, keep_access, json),
         Command::Audit(AuditCmd::Export {
             from,
             to,

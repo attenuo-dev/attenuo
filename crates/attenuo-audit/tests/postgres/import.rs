@@ -669,6 +669,35 @@ fn note_newest_delivered(path: &Path) {
     .unwrap();
 }
 
+/// A backup is imported like the file it copies: its mark stays behind, and the report says
+/// that the leases came over as they were.
+#[test]
+fn a_backup_is_imported_and_the_report_says_so() {
+    let Some((config, issuer, dir)) = setup("a_backup_is_imported_and_the_report_says_so") else {
+        return;
+    };
+    let path = populated(dir.path(), &issuer, ENTRIES, THROUGH);
+    let copy = dir.path().join("copy.db");
+    attenuo_audit::backup(&path, &copy).expect("backup");
+    let target = Target::new(&config);
+    let report = import_sqlite(
+        &copy,
+        &target.config,
+        &keys(&issuer),
+        ImportOptions::default(),
+    )
+    .expect("import");
+    let note = "the mark of a backup";
+    assert!(
+        report.not_copied.iter().any(|n| n.starts_with(note)),
+        "{:?}",
+        report.not_copied
+    );
+    let mark = attenuo_audit::BACKUP_MARK_KEY;
+    let kept = format!("SELECT count(*) FROM audit_meta WHERE key = '{mark}'");
+    assert_eq!(target.int(&kept), 0);
+}
+
 /// The plan's round trip: a pruned store with approvals, counters and markers is copied,
 /// verifies on Postgres with the same report, every table's digest matches, and the copy is
 /// a working store: a node leads it, its log verifies and takes the next entry, a new
@@ -1689,6 +1718,11 @@ fn a_source_this_build_cannot_read_is_refused() {
         "latched.db",
         Some("INSERT INTO audit_meta (key, value) VALUES ('single_writer_latch', '{}')"),
         "latched",
+    );
+    try_copy(
+        "restored.db",
+        Some("INSERT INTO audit_meta (key, value) VALUES ('backup_copy', '{\"access\":\"end\",\"by_operator\":true}')"),
+        "restored",
     );
     try_copy(
         "real.db",

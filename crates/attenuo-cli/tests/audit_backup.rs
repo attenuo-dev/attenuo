@@ -1,8 +1,10 @@
 //! `attenuo audit backup` on a real server's file: a copy taken while the server runs and
 //! another thread keeps appending, which is one file, owner only, and matches the snapshot; a
 //! second backup to the same path refused; a server started on the restored copy that has the
-//! backup's head, passes `audit verify`, and has the lease state of the backup (a revocation
-//! made after it is gone). Then the refusals: a file from a newer schema, and a missing file.
+//! backup's head, passes `audit verify`, and has revoked every lease of the backup, once (a
+//! revocation made after it is not in it). `attenuo audit restore-mark`: a copy without a mark
+//! gets one, and a copy that lost nothing keeps its leases. Then the refusals: a file from a
+//! newer schema, and a missing file.
 
 // Configs are built field by field from `Config::default()`, as in the server tests.
 #![allow(clippy::field_reassign_with_default)]
@@ -218,33 +220,187 @@ async fn a_backup_of_a_running_server_restores_into_a_server_that_verifies() {
     )
     .unwrap();
     let (server, state) = start(restored.path()).await;
-    let head = state.unscoped_audit().head().unwrap().unwrap();
-    assert_eq!(head.seq, entries);
-    assert_eq!(Some(head.entry_hash.as_str()), report["head_hash"].as_str());
+    // The backup's head, then one record of the restore.
+    let log = state.unscoped_audit().range(entries, 10).unwrap();
+    assert_eq!(log.len(), 2, "{log:?}");
+    assert_eq!(
+        Some(log[0].entry_hash.as_str()),
+        report["head_hash"].as_str()
+    );
+    assert_eq!(log[1].record.tool, "admin.store.restored");
+    assert_eq!(log[1].record.reason, "restored_access_ended");
+    assert_eq!(log[1].record.originating_subject, "urn:attenuo:restore");
     let mut c = attenuo();
     c.env("ATTENUO_ADMIN_TOKEN", ADMIN)
         .args(["--server", &server.url(""), "audit", "verify"]);
     let t = assert_exit(&run(c).await, 0);
+    let now_entries = entries + 1;
     assert!(
-        t.contains(&format!("audit chain OK: {entries} entries verified")),
+        t.contains(&format!("audit chain OK: {now_entries} entries verified")),
         "{t}"
     );
-    // The revocation made after the backup is not in it: both leases are live again.
-    let later = OffsetDateTime::now_utc();
-    assert!(state
-        .tenants()
-        .default_tenant()
-        .stores
-        .leases
-        .is_active(&root, later)
-        .unwrap());
-    assert!(state
-        .tenants()
-        .default_tenant()
-        .stores
-        .leases
-        .is_active(&child, later)
-        .unwrap());
+    // The revocation made after the backup is not in it, so the server revoked both leases.
+    assert_eq!(live(&state, &[&root, &child]), [false, false]);
+    // A lease made since stays: the next start ends nothing and records nothing.
+    let new = LeaseId::new("l3");
+    register(&state, &new);
+    stop(server, state).await;
+    let (server, state) = start(restored.path()).await;
+    assert_eq!(live(&state, &[&root, &child, &new]), [false, false, true]);
+    assert_eq!(
+        state.unscoped_audit().head().unwrap().unwrap().seq,
+        now_entries
+    );
+    stop(server, state).await;
+}
+
+fn register(state: &AppState, lease: &LeaseId) {
+    let until = OffsetDateTime::now_utc() + Duration::hours(1);
+    let leases = &state.tenants().default_tenant().stores.leases;
+    leases.register(lease, None, until).unwrap();
+}
+
+fn live(state: &AppState, leases: &[&LeaseId]) -> Vec<bool> {
+    let now = OffsetDateTime::now_utc();
+    let store = &state.tenants().default_tenant().stores.leases;
+    leases
+        .iter()
+        .map(|l| store.is_active(l, now).unwrap())
+        .collect()
+}
+
+/// `attenuo [--json] audit restore-mark --db <db> <args>`.
+async fn restore_mark(db: &Path, args: &[&str], json: bool) -> Output {
+    let mut c = attenuo();
+    if json {
+        c.arg("--json");
+    }
+    c.args(["audit", "restore-mark", "--db"]).arg(db).args(args);
+    run(c).await
+}
+
+/// The reasons of the restore records in the log, oldest first.
+fn restores(state: &AppState) -> Vec<String> {
+    let log = state.unscoped_audit().range(1, 1000).unwrap();
+    log.into_iter()
+        .filter(|e| e.record.tool == "admin.store.restored")
+        .map(|e| e.record.reason)
+        .collect()
+}
+
+/// A server whose file was copied by hand: no mark, so the leases stay, until an operator sets
+/// the mark. The command refuses while the server runs.
+#[tokio::test]
+async fn an_operator_marks_a_copy_made_by_another_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("audit.sqlite");
+    let lease = LeaseId::new("l1");
+    let (server, state) = start(dir.path()).await;
+    register(&state, &lease);
+    let t = assert_exit(&restore_mark(&db, &["--end-access"], false).await, 2);
+    assert!(t.contains("refused: in_use: "), "{t}");
+    stop(server, state).await;
+
+    let out = restore_mark(&db, &[], true).await;
+    assert_exit(&out, 0);
+    assert_eq!(json_of(&out)["access"], "no_mark");
+    assert_eq!(json_of(&out)["changed"], false);
+    let (server, state) = start(dir.path()).await;
+    assert_eq!(live(&state, &[&lease]), [true]);
+    assert!(restores(&state).is_empty());
+    stop(server, state).await;
+
+    let out = restore_mark(&db, &["--end-access"], true).await;
+    assert_exit(&out, 0);
+    assert_eq!(json_of(&out)["access"], "end");
+    assert_eq!(json_of(&out)["changed"], true);
+    let (server, state) = start(dir.path()).await;
+    assert_eq!(live(&state, &[&lease]), [false]);
+    assert_eq!(restores(&state), ["restored_access_ended"]);
+    stop(server, state).await;
+    let out = restore_mark(&db, &[], true).await;
+    assert_eq!(json_of(&out)["access"], "no_mark", "the mark is used up");
+}
+
+/// A backup of a stopped server, moved to another place: the operator keeps its leases, and the
+/// server records that. With nothing to keep, the command refuses.
+#[tokio::test]
+async fn an_operator_keeps_the_access_of_a_copy_that_lost_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("audit.sqlite");
+    let lease = LeaseId::new("l1");
+    let (server, state) = start(dir.path()).await;
+    register(&state, &lease);
+    stop(server, state).await;
+    let t = assert_exit(&restore_mark(&db, &["--keep-access"], false).await, 2);
+    assert!(t.contains("refused: nothing_to_keep: "), "{t}");
+
+    let moved = tempfile::tempdir().unwrap();
+    let copy = moved.path().join("audit.sqlite");
+    assert_exit(&backup(&db, &copy, false).await, 0);
+    let t = assert_exit(&restore_mark(&copy, &[], false).await, 0);
+    assert!(t.contains("RESTORED BACKUP"), "{t}");
+    assert!(t.contains("the next server revokes every lease"), "{t}");
+    let t = assert_exit(&restore_mark(&copy, &["--keep-access"], false).await, 0);
+    assert!(t.contains("the next server keeps the leases"), "{t}");
+    let (server, state) = start(moved.path()).await;
+    assert_eq!(live(&state, &[&lease]), [true]);
+    assert_eq!(restores(&state), ["restored_access_kept"]);
+    stop(server, state).await;
+    let (server, state) = start(moved.path()).await;
+    assert_eq!(restores(&state).len(), 1, "recorded once");
+    stop(server, state).await;
+}
+
+/// A backup of a latched file: its log takes no record, so the server starts with the access
+/// ended and the record owed. It is written, and nothing ended again, once the latch is
+/// acknowledged.
+#[tokio::test]
+async fn a_restore_the_log_cannot_record_yet_ends_the_access_all_the_same() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("audit.sqlite");
+    let lease = LeaseId::new("l1");
+    let (server, state) = start(dir.path()).await;
+    register(&state, &lease);
+    state
+        .unscoped_audit()
+        .append(audit_common::record(0))
+        .unwrap();
+    stop(server, state).await;
+    let marker = serde_json::json!({
+        "expected_seq": 0, "expected_hash": "0", "found_seq": 1, "found_hash": "1", "at": "now"
+    });
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "INSERT INTO audit_meta (key, value) VALUES ('single_writer_latch', ?1)",
+            [marker.to_string()],
+        )
+        .unwrap();
+    assert_exit(&restore_mark(&db, &["--end-access"], false).await, 0);
+
+    let (server, state) = start(dir.path()).await;
+    assert_eq!(live(&state, &[&lease]), [false]);
+    assert!(restores(&state).is_empty());
+    let new = LeaseId::new("l2");
+    register(&state, &new);
+    stop(server, state).await;
+    let out = restore_mark(&db, &[], true).await;
+    assert_eq!(json_of(&out)["access"], "ended");
+    assert_eq!(json_of(&out)["ended"]["leases"], 1);
+    let t = assert_exit(&restore_mark(&db, &["--keep-access"], false).await, 2);
+    assert!(
+        t.contains("has ended the access in this file already"),
+        "{t}"
+    );
+
+    let mut c = attenuo();
+    c.args(["audit", "single-writer", "--db"]).arg(&db);
+    c.args(["--acknowledge-head-seq", "1"]);
+    assert_exit(&run(c).await, 0);
+    let (server, state) = start(dir.path()).await;
+    assert_eq!(restores(&state), ["restored_access_ended"]);
+    assert_eq!(live(&state, &[&lease, &new]), [false, true]);
     stop(server, state).await;
 }
 

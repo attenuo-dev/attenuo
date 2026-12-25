@@ -152,6 +152,7 @@ The CHANGELOG's Unreleased section is the full record. The list below has one li
 - Rust API: use version 12 of `jsonwebtoken` where you turn its error into an `attenuo_token::TokenError`. A program that embeds `attenuo-server` and has the feature `rust_crypto` of `jsonwebtoken` on, also through another dependency, must call `jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default()` at its start. With both features on, `jsonwebtoken` picks no provider and panics at the first token.
 - Policy: a policy with more than four `is .. in` inside each other's left side, as in `(if principal is Agent in .. then .. else ..) is Agent in ..`, is refused at start, at a reload, and by `attenuo policy lint` and `attenuo policy test`. Any number may stand beside each other. The same `attenuo policy lint` command names the line.
 - Policy: a schema larger than [the size limit](writing-policies.md#how-large-a-schema-may-be) is refused at start. A catalog of 1,000 tools with 50 inputs each is within it when the inputs are strings, integers or booleans and have at most about 9,900 different names in all. The same `attenuo policy lint` command finds one that is not.
+- **A restored backup ends every login** (SQLite): the first server started on a copy that this version's `attenuo audit backup` made revokes every lease in it and ends every console session, so every agent logs in again. If you move a server to another host with a backup, and stopped the server before you took it, run `attenuo audit restore-mark --db <file> --keep-access` before the start to keep them ([The mark of a backup](backup-restore.md#the-mark-of-a-backup)). Backups made by 0.6.0 or older have no mark: set it with `--end-access` when you restore one.
 
 ### Before you turn tenancy on
 
@@ -434,7 +435,7 @@ Code that builds these structs literally, matches these enums exhaustively, or i
 
 **Kubernetes (Helm).** `helm upgrade` with the new chart from the release checkout. The chart's `Recreate` strategy stops the old pod first. Take the backup before (`kubectl exec ... attenuo audit backup`, see [Backup and restore](backup-restore.md#while-the-server-runs-attenuo-audit-backup)).
 
-**Going back.** Stop the new server, put the backup in place (no `-wal` or `-shm` left next to it), start the old binary, and handle what the restore rolled back ([what to do](backup-restore.md#what-to-do-about-it)).
+**Going back.** Stop the new server, put the backup in place (no `-wal` or `-shm` left next to it), start the old binary, and handle what the restore rolled back ([what to do](backup-restore.md#when-the-server-does-not-end-the-old-access)).
 
 ## What was checked
 

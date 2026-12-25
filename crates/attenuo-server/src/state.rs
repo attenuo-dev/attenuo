@@ -4056,6 +4056,20 @@ fn open_storage(
     );
     // Before the server serves: it says at once when they do not open.
     encryption.watch_run_limits(vec![leases.run_limit_keys()])?;
+    // Before the server serves, and once the log takes records: a restored backup brings back
+    // access that was ended after it was taken (`crate::restored`).
+    let now = OffsetDateTime::now_utc();
+    if let Some(start) = leases
+        .end_restored_access(now)
+        .with_context(|| format!("ending the access in the restored backup {path}"))?
+    {
+        let platform = at_start
+            .is_some_and(|t| t.platform.is_enabled())
+            .then(TenantId::platform);
+        crate::restored::record_at_start(path, &*audit, &start, platform.as_ref(), now, || {
+            leases.forget_backup_mark()
+        });
+    }
     let leases = server_store(leases);
     #[cfg(test)]
     if let Some(see) = AUDIT_FOR_TESTS.take() {

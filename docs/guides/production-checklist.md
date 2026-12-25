@@ -35,7 +35,7 @@ Only if you chose `[store] backend = "postgres"` ([High availability](high-avail
 - [ ] Backups run on a schedule (`attenuo audit backup`, or stop and copy on 0.2.1), and are kept encrypted, owner only. ([Backup and restore](backup-restore.md))
 - [ ] With `[[audit.export]]`, you know the backup holds the export cursors and each sink's blind key (`attenuo audit backup` lists the `audit_export_cursors` row count, and `--json` lists the table), and that a restore makes the sinks send again from the backup's cursors. ([Audit export after a restore](backup-restore.md#audit-export-after-a-restore))
 - [ ] A restore has been practised: `scripts/backup-restore-smoke.sh`, then once on your own setup.
-- [ ] Your runbook says what to do after restoring an older backup: wait out the old tokens, re-apply revocations, or replace the issuer key. ([What to do about it](backup-restore.md#what-to-do-about-it))
+- [ ] Your runbook says what to do after restoring an older backup: check that the server revoked the old leases (on SQLite, not in any release yet), or, where it does not do that, wait out the old tokens, re-apply revocations or replace the issuer key. ([What to do about it](backup-restore.md#what-to-do-about-it), [when the server does not do it](backup-restore.md#when-the-server-does-not-end-the-old-access))
 
 ## Upgrades
 
