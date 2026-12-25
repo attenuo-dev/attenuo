@@ -1,6 +1,6 @@
 # Importing a tenant
 
-> **Not in this release.** This release refuses `[tenancy] enabled = true` at start (`[tenancy] enabled = true is not accepted yet`), and `attenuo store enable-tenancy` and `attenuo tenant import` answer `not_available`, change nothing and exit 2. This guide says how the steps will go in the release that accepts them. Read it to plan. Do not try the steps on a store you need.
+> **Experimental.** Multi-tenancy is off unless you configure it. It is on the main branch and not in a release yet: 0.6.0 and older do not have it. attenuo is pre-alpha, so this may still change. An import cannot be undone either. Try the steps on a copy first.
 
 This guide is for an operator who runs a server with tenancy on, and wants to bring in another attenuo server as one of its tenants. The other server (the source) has one deployment in one SQLite file. The server with tenancy on (the target) is on SQLite or on Postgres. If tenancy is not on yet, follow [Turning tenancy on](turning-tenancy-on.md) first.
 
@@ -21,7 +21,7 @@ This guide is for an operator who runs a server with tenancy on, and wants to br
 - **A maintenance window for both.** The source's server and every server of the target are stopped during the import. On Postgres the command sees a node that leads. **It does not see a standby.** Stop the standbys yourself.
 - **The name.** 1 to 40 characters of `a-z`, `0-9` and `-`, starting with a letter. It cannot be `default`, `platform`, or a name that starts with `attenuo`, and not a name that was retired.
 - **Do not make the tenant's directory before the import.** A server that has once seen a directory with this name, at a start or a tenants reload, has taken the name, even when the tenant did not load. The import then answers `tenant_exists`, and you need another name.
-- **The source is on the same release as the target.** Start the new release's server on it once.
+- **The source is at the same schema as the target.** Start the server of the target's build on it once.
 - **No live lease and no open approval in the source.** The command refuses both.
 
 In the examples the source's file is `/backup/single.sqlite`, the tenant is `gamma`, and the paths of the target are those of [Turning tenancy on](turning-tenancy-on.md).
@@ -141,13 +141,14 @@ It exits 2 and has written nothing. The [CLI reference](../reference/cli.md#refu
 | `config_mismatch` | The config belongs to another deployment: its platform key is not this store's. Use the target's own config. |
 | `keys_unreadable` | A key file is missing or cannot be read. The message says whose. Run the command as the server's account, on the server's machine. If it names a tenant that has no key yet, start the server once with that tenant and stop it. If no such tenant was ever served, remove its empty key directory. |
 | `not_a_file`, `not_attenuo`, `integrity`, `unknown_schema`, `bad_value` | The source is damaged, or attenuo did not write it. Take another copy with `attenuo audit backup`. |
-| `schema_version` | Start this release's server on the source once and stop it. |
-| `encryption` | The source has encrypted values. This release cannot import them. |
+| `schema_version` | Start this build's server on the source once and stop it. |
+| `opened_copy` | The file is an opened copy from `attenuo audit export --open`, not a store. Give the source's own SQLite file. |
+| `encryption` | The source has encrypted values. This build cannot import them. |
 | `network_filesystem` | Copy the file to a local disk. |
 | `in_use` | Stop the server that runs on the source or on the target. On Postgres it can also be another store command, or a pooler that kept the lock of an earlier run. |
 | `latched` | Another process wrote to the source or to a SQLite target. Follow [When another process writes to the audit log](deploying.md#when-another-process-writes-to-the-audit-log) to its end: after the acknowledgement, start that store's server once and stop it. |
 | `source_has_tenants` | The source has tenants of its own. Only a server without tenants can be imported. |
-| `delegated_keys` | The source holds a certificate of a delegated token key. It cannot be imported. No server of this release writes one. |
+| `delegated_keys` | The source holds a certificate of a delegated token key. It cannot be imported. No server of this build writes one. |
 | `live_leases` | Start the source, revoke the leases or let them expire, wait one checkpoint interval, stop it. |
 | `pending_approvals` | Start the source, decide the approvals or let them expire, wait one checkpoint interval, stop it. |
 | `too_large` | A table has more rows than `--max-rows` (50,000,000 by default). Raise it. If the message is about the number of keys, the source cannot be imported. |
@@ -155,7 +156,7 @@ It exits 2 and has written nothing. The [CLI reference](../reference/cli.md#refu
 | `future_record` | A record is dated after this machine's clock. Check the clocks of both machines. |
 | `source_unverified` | The audit log does not verify. Most often the newest record has no checkpoint yet: start the source, wait one checkpoint interval, stop it. An empty log cannot be imported. If neither is the case, run `attenuo audit verify` on the source and find out why. |
 | `target_not_enabled` | Turn tenancy on first, and start the server once ([Turning tenancy on](turning-tenancy-on.md)). |
-| `schema_not_current` | SQLite: start this release's server on the target once. Postgres: run `attenuo store migrate`. |
+| `schema_not_current` | SQLite: start this build's server on the target once. Postgres: run `attenuo store migrate`. |
 | `not_owner` | Postgres: log in as the schema's owner, `attenuo_migrate`. |
 | `session_moved` | Postgres: connect to the database directly, or through a pooler in session mode. |
 | `tenant_exists` | The name is taken: the target has records of it, or a server has seen a directory with this name. Take another name. |

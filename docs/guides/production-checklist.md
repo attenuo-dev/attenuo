@@ -49,4 +49,4 @@ Only if you chose `[store] backend = "postgres"` ([High availability](high-avail
 - [ ] `attenuo audit verify` on a schedule, and an offline verify of an export against the shipped checkpoints.
 - [ ] The checkpoint `seq` only grows.
 - [ ] Old issuer keys stay in `[issuer] previous_key_paths` while you keep checkpoints they signed.
-- [ ] With Vault or Google Cloud KMS: alert on `signer_requests_total` results other than `ok` (with Google see [which](deploying.md#when-google-is-down)), on `signer_rate_limited_total{class="audit"}` when `max_signatures_per_second` is set (one limit for the server, and with tenancy on, which is not available yet, for its tenants too), and on `admin_actions_unaudited_total`. ([When Vault is down](deploying.md#when-vault-is-down))
+- [ ] With Vault or Google Cloud KMS: alert on `signer_requests_total` results other than `ok` (with Google see [which](deploying.md#when-google-is-down)), on `signer_rate_limited_total{class="audit"}` when `max_signatures_per_second` is set (one limit for the server, and with tenancy on for its tenants too), and on `admin_actions_unaudited_total`. ([When Vault is down](deploying.md#when-vault-is-down))

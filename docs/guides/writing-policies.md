@@ -437,7 +437,7 @@ If you cannot rewrite the policies before upgrading, `[policy] legacy_bare_actio
 
 ## The platform guard (tenancy)
 
-This section is for a deployment with many tenants ([`[tenancy]`](../reference/config.md#tenancy), [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) section 5). This release still refuses `[tenancy] enabled = true` at start, so it describes what is built and tested, not what a running server does yet. With tenancy off nothing here applies, and your policies decide as before.
+This section is for a deployment with many tenants ([`[tenancy]`](../reference/config.md#tenancy), [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) section 5). Multi-tenancy is experimental, off unless you configure it, on main and not in a release yet ([Turning tenancy on](turning-tenancy-on.md)). With tenancy off nothing here applies, and your policies decide as before.
 
 Each tenant has its own policy set, from its own `tenant.toml`. The platform operator may add one more file, `[tenancy] guard_policies`: the **platform guard**. It applies to every tenant's calls, the default tenant's included, and it can only take away.
 
