@@ -30,7 +30,7 @@
 //! 5. `sub` is mapped to an agent id by `subject_to_agent`.
 //!
 //! The caller then checks that the agent equals the request's `actor`, uses the token once
-//! ([`VerifiedActor::replay_keys`]) and caps the new token's expiry at the actor token's `exp`.
+//! ([`VerifiedActor::markers`]) and caps the new token's expiry at the actor token's `exp`.
 //!
 //! Every rejection is `400 invalid_request` (RFC 8693 §2.2.2) with a stable `error_description`
 //! sub-code starting `actor_token_`, except `jwks_unavailable` (`503 temporarily_unavailable`).
@@ -50,7 +50,7 @@ use crate::config::{ActorTrustConfig, SubjectToAgent};
 use crate::error::ApiError;
 use crate::idp::jwks::{JwksCache, JwksError};
 use crate::idp::{numeric_date, optional_numeric_date, NotANumericDate};
-use crate::replay::UsedAt;
+use crate::replay::{Marker, UsedAt};
 
 /// RFC 8693 §3 token type the `actor_token_type` must name.
 pub(crate) const ACTOR_TOKEN_TYPE: &str = attenuo_token::JWT_TOKEN_TYPE_URN;
@@ -208,23 +208,19 @@ pub struct VerifiedActor {
 }
 
 impl VerifiedActor {
-    /// The keys under which the token is used once at `at`, all recorded together
+    /// The markers with which the token is used once at `at`, all recorded together
     /// (`crate::replay`): it may be valid at two tenants, so it has a second one with tenancy
     /// on.
-    pub fn replay_keys(&self, token: &str, at: UsedAt<'_>) -> Vec<String> {
+    pub(crate) fn markers(&self, token: &str, at: UsedAt<'_>) -> Vec<Marker> {
         let used = crate::replay::Credential {
             kind: "actor",
             issuer: &self.trust,
             jti: self.jti.as_deref(),
             jws: token,
+            expires_at: self.expires_at,
+            clock_skew_seconds: self.clock_skew_seconds,
         };
-        used.keys_at(at)
-    }
-
-    /// Until when the replay entry must live: `exp` plus the skew.
-    pub fn replay_until(&self) -> i64 {
-        self.expires_at
-            .saturating_add(i64::try_from(self.clock_skew_seconds).unwrap_or(i64::MAX))
+        used.markers_at(at)
     }
 }
 
@@ -1042,26 +1038,28 @@ mod tests {
         // SHA-256 of `h.p`.
         let digest =
             "actor-sha256\n51d8565d6e5e78f1d0ca89a5b420e30f5b1c6bb75f5453abe42f6c448fac999b";
-        let first = "actor\nspiffe://example.org\nj";
+        let marker = |key: &str, until: i64| (key.to_owned(), until);
+        let first = marker("actor\nspiffe://example.org\nj", 15);
+        let acmes = "tenant-actor\n[\"acme\",\"spiffe://example.org\",\"j\"]";
         let token = v(Some("j"));
-        assert_eq!(token.replay_keys("h.p.s", at(&default, false)), [first]);
+        assert_eq!(token.markers("h.p.s", at(&default, false)), [first.clone()]);
         assert_eq!(
-            token.replay_keys("h.p.s", at(&default, true)),
-            [first, digest]
+            token.markers("h.p.s", at(&default, true)),
+            [first, marker(digest, 610)]
         );
         assert_eq!(
-            token.replay_keys("h.p.another-signature", at(&acme, true)),
-            [
-                "tenant-actor\n[\"acme\",\"spiffe://example.org\",\"j\"]",
-                digest
-            ]
+            token.markers("h.p.another-signature", at(&acme, true)),
+            [marker(acmes, 15), marker(digest, 610)]
         );
-        for (tenant, tenancy) in [(&default, false), (&default, true), (&acme, true)] {
+        for (tenant, tenancy, until) in [
+            (&default, false, 15),
+            (&default, true, 610),
+            (&acme, true, 610),
+        ] {
             let at = at(tenant, tenancy);
-            assert_eq!(v(None).replay_keys("h.p.s1", at), [digest]);
-            assert_eq!(v(None).replay_keys("h.p.s2", at), [digest]);
-            assert_ne!(v(None).replay_keys("h.q.s", at), [digest]);
+            assert_eq!(v(None).markers("h.p.s1", at), [marker(digest, until)]);
+            assert_eq!(v(None).markers("h.p.s2", at), [marker(digest, until)]);
+            assert_ne!(v(None).markers("h.q.s", at), [marker(digest, until)]);
         }
-        assert_eq!(v(None).replay_until(), 15);
     }
 }

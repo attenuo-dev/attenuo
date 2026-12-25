@@ -85,7 +85,7 @@ use time::OffsetDateTime;
 
 use crate::config::{IdpConfig, IdpCredential};
 use crate::error::ApiError;
-use crate::replay::UsedAt;
+use crate::replay::{Marker, UsedAt};
 use jwks::{JwksCache, JwksError};
 
 /// RFC 8693 §3 token type of an OIDC ID token.
@@ -351,20 +351,22 @@ pub struct VerifiedAssertion {
 }
 
 impl VerifiedAssertion {
-    /// The keys under which the credential is used once at `at`, all recorded together
+    /// The markers with which the credential is used once at `at`, all recorded together
     /// (`crate::replay`): an ID-JAG names one tenant's issuer URL as its audience and has one;
     /// an ID token may be valid at two tenants and has a second one with tenancy on.
-    pub fn replay_keys(&self, credential: &str, at: UsedAt<'_>) -> Vec<String> {
+    pub(crate) fn markers(&self, credential: &str, at: UsedAt<'_>) -> Vec<Marker> {
         let jti = self.claims.get("jti").and_then(Value::as_str);
         let used = crate::replay::Credential {
             kind: "idp",
             issuer: &self.issuer,
             jti: jti.filter(|j| !j.is_empty()),
             jws: credential,
+            expires_at: self.expires_at,
+            clock_skew_seconds: self.clock_skew_seconds,
         };
         match self.kind {
-            CredentialKind::IdToken => used.keys_at(at),
-            CredentialKind::IdJag => vec![used.key_at(at.tenant)],
+            CredentialKind::IdToken => used.markers_at(at),
+            CredentialKind::IdJag => vec![used.marker_at(at.tenant)],
         }
     }
 }
@@ -1752,38 +1754,56 @@ mod tests {
             subject: "alice".into(),
             claims: claims.as_object().unwrap().clone(),
             attribute_claims: vec![],
-            expires_at: 0,
-            clock_skew_seconds: 0,
+            expires_at: 1_000,
+            clock_skew_seconds: 60,
         };
         let (default, acme) = (TenantId::default_tenant(), TenantId::parse("acme").unwrap());
         let at = |tenant, tenancy| UsedAt { tenant, tenancy };
         // SHA-256 of `h.p`.
-        let digest = "idp-sha256\n51d8565d6e5e78f1d0ca89a5b420e30f5b1c6bb75f5453abe42f6c448fac999b";
-        let first = "idp\nhttps://idp\nj1";
-        let acmes = "tenant-idp\n[\"acme\",\"https://idp\",\"j1\"]";
+        let digest_key =
+            "idp-sha256\n51d8565d6e5e78f1d0ca89a5b420e30f5b1c6bb75f5453abe42f6c448fac999b";
+        let first_key = "idp\nhttps://idp\nj1";
+        let acmes_key = "tenant-idp\n[\"acme\",\"https://idp\",\"j1\"]";
+
+        // The entry's own marker is kept for its skew, the one every tenant looks at for 10 minutes
+        // at least.
+        let marker = |key: &str, until: i64| (key.to_owned(), until);
+        let (first, acmes) = (marker(first_key, 1_060), marker(acmes_key, 1_060));
+        let (shared, digest) = (marker(digest_key, 1_600), marker(digest_key, 1_060));
 
         let id_token = v(CredentialKind::IdToken, json!({"jti": "j1"}));
-        assert_eq!(id_token.replay_keys("h.p.s", at(&default, false)), [first]);
         assert_eq!(
-            id_token.replay_keys("h.p.s", at(&default, true)),
-            [first, digest]
+            id_token.markers("h.p.s", at(&default, false)),
+            [first.clone()]
         );
         assert_eq!(
-            id_token.replay_keys(" h.p.another-signature ", at(&acme, true)),
-            [acmes, digest]
+            id_token.markers("h.p.s", at(&default, true)),
+            [first.clone(), shared.clone()]
+        );
+        assert_eq!(
+            id_token.markers(" h.p.another-signature ", at(&acme, true)),
+            [acmes.clone(), shared.clone()]
         );
         let id_jag = v(CredentialKind::IdJag, json!({"jti": "j1"}));
-        assert_eq!(id_jag.replay_keys("h.p.s", at(&default, true)), [first]);
-        assert_eq!(id_jag.replay_keys("h.p.s", at(&acme, true)), [acmes]);
+        assert_eq!(id_jag.markers("h.p.s", at(&default, true)), [first]);
+        assert_eq!(id_jag.markers("h.p.s", at(&acme, true)), [acmes]);
         // SR-29: without a `jti`, what the signature covers and nothing else.
         for claims in [json!({}), json!({"jti": ""})] {
             let no_jti = v(CredentialKind::IdToken, claims);
             for (tenant, tenancy) in [(&default, false), (&default, true), (&acme, true)] {
+                let same = if tenancy { &shared } else { &digest };
                 for jws in ["h.p.sig-one", "h.p.sig-two"] {
-                    assert_eq!(no_jti.replay_keys(jws, at(tenant, tenancy)), [digest]);
+                    assert_eq!(no_jti.markers(jws, at(tenant, tenancy)), [same.clone()]);
                 }
-                assert_ne!(no_jti.replay_keys("h.q.s", at(tenant, tenancy)), [digest]);
+                let other = no_jti.markers("h.q.s", at(tenant, tenancy));
+                assert_ne!(other[0].0, digest_key);
             }
         }
+        // An entry with more skew keeps both for it.
+        let mut patient = id_token;
+        patient.clock_skew_seconds = 900;
+        let markers = patient.markers("h.p.s", at(&acme, true));
+        let until: Vec<i64> = markers.into_iter().map(|m| m.1).collect();
+        assert_eq!(until, [1_900, 1_900]);
     }
 }

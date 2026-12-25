@@ -120,6 +120,15 @@ struct Served {
 /// A server whose tenants `alpha` and `beta` and whose default tenant trust one issuer, with
 /// `limits` in `alpha`'s file.
 async fn served(limits: &str) -> Served {
+    served_on(limits, attenuo_core::clock::ManualClock::new(), |t| t).await
+}
+
+/// [`served`] on `clock`, with `alpha`'s sections for the issuer as `edit` leaves them.
+async fn served_on(
+    limits: &str,
+    clock: Arc<attenuo_core::clock::ManualClock>,
+    edit: impl Fn(String) -> String,
+) -> Served {
     let issuer = Issuer::start().await;
     let mut f = Fixture::new();
     // The store is a file, as in a deployment.
@@ -127,7 +136,9 @@ async fn served(limits: &str) -> Served {
     if let Some(t) = f.config.tenancy.as_mut() {
         t.egress_allow.push("127.0.0.1/32".into());
     }
-    f.edit_tenant("alpha", |t| format!("{t}{}{limits}", issuer.sections()));
+    f.edit_tenant("alpha", |t| {
+        format!("{t}{}{limits}", edit(issuer.sections()))
+    });
     f.edit_tenant("beta", |t| format!("{t}{}", issuer.sections()));
     // The fixture's policies ask for an approval at `alpha` and the default tenant only.
     let policies = f.tenant_dir("beta").join("policies.cedar");
@@ -142,7 +153,7 @@ async fn served(limits: &str) -> Served {
     f.config.idps.extend(trust.idps);
     f.config.actor_trust.extend(trust.actor_trust);
     f.config.root_grants.extend(trust.root_grants);
-    let (app, state) = f.server();
+    let (app, state) = f.server_on(clock as Arc<dyn attenuo_core::Clock>);
     Served {
         _f: f,
         app,
@@ -318,6 +329,31 @@ async fn both_markers_count_against_the_share_of_the_tenant_that_took_the_token(
     let replayed = Some("replayed".to_owned());
     assert_eq!(present("alpha", refused).await, replayed);
     assert_eq!(present("alpha", token("d")).await, full);
+}
+
+/// A tenant whose entry allows more clock skew does not take a token that another tenant took
+/// just before its end: the marker both look at outlives the skew of the entry that took it.
+#[tokio::test]
+async fn a_tenant_that_allows_more_skew_does_not_take_a_used_token() {
+    let clock = attenuo_core::clock::ManualClock::new();
+    let no_skew = |t: String| t.replace("jwks_url", "clock_skew_seconds = 0\njwks_url");
+    let s = served_on("", clock.clone(), no_skew).await;
+    let claims = |note: &str| json!({"jti": note});
+    let now = s.state.now();
+    let token = |note| {
+        let text = s.issuer.text(Kind::Approval, "alpha", &claims(note), now);
+        s.issuer.sign(&text)
+    };
+    let (used, fresh) = (token("used"), token("fresh"));
+    // The tokens end 300 s after `now`.
+    clock.advance(std::time::Duration::from_secs(290));
+    assert_eq!(s.present(Kind::Approval, "alpha", &used).await, None);
+    clock.advance(std::time::Duration::from_secs(20));
+    let expired = Some("expired".to_owned());
+    assert_eq!(s.present(Kind::Approval, "alpha", &fresh).await, expired);
+    let replayed = Some("replayed".to_owned());
+    assert_eq!(s.present(Kind::Approval, "beta", &used).await, replayed);
+    assert_eq!(s.present(Kind::Approval, "beta", &fresh).await, None);
 }
 
 /// The default tenant's markers from before tenancy was turned on, or stored by the last

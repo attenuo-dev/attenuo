@@ -48,6 +48,11 @@
 //! turned on while the token is still valid, it is a replay at the default tenant, and another
 //! tenant that accepts it can take it once more.
 //!
+//! The marker that is the same at every tenant is kept until the token's `exp` plus 10 minutes,
+//! or plus the `clock_skew_seconds` of the entry that took it when that is longer, because the
+//! entry of another tenant may allow more skew. A tenant that allows more than both can take the
+//! token once more in the time between.
+//!
 //! **Each tenant's share** (ADR-0039 section 8, "Replay markers"; plan PR 11). With tenancy
 //! on, each tenant other than the default also has a share of the capacity (`[tenancy]
 //! replay_capacity`): the live markers it recorded are counted here, in memory, and one more that would take it past its
@@ -89,11 +94,11 @@ use crate::error::ApiError;
 
 /// Where a credential is used up: at `tenant`, on a server with tenancy on or not.
 #[derive(Debug, Clone, Copy)]
-pub struct UsedAt<'a> {
+pub(crate) struct UsedAt<'a> {
     /// The tenant whose route the request came to.
-    pub tenant: &'a TenantId,
+    pub(crate) tenant: &'a TenantId,
     /// Whether the server serves other tenants than the default (`[tenancy]`).
-    pub tenancy: bool,
+    pub(crate) tenancy: bool,
 }
 
 /// What tells one credential of an issuer from another, for its single-use markers.
@@ -107,13 +112,25 @@ pub(crate) struct Credential<'a> {
     pub(crate) jti: Option<&'a str>,
     /// The credential as it was sent.
     pub(crate) jws: &'a str,
+    /// Its `exp`, unix seconds.
+    pub(crate) expires_at: i64,
+    /// The `clock_skew_seconds` of the entry that accepted it.
+    pub(crate) clock_skew_seconds: u64,
 }
+
+/// A marker to be written: its key, and until when it is kept.
+pub(crate) type Marker = (String, i64);
+
+/// How long after a credential's `exp` the marker that every tenant looks at is kept, at least.
+/// The entry of another tenant may accept the credential for longer than the one that took it,
+/// by its own `clock_skew_seconds`. As much as the longest skew a client assertion can have.
+const SHARED_MARKER_SKEW_SECONDS: u64 = 600;
 
 impl Credential<'_> {
     /// The key of a credential that is valid at one tenant only: its audience is that tenant's
     /// issuer URL. The issuer and the `jti`, and the tenant's name when it is not the default;
     /// [`Credential::digest`] without a `jti`.
-    pub(crate) fn key_at(&self, tenant: &TenantId) -> String {
+    fn key_at(&self, tenant: &TenantId) -> String {
         let (kind, issuer) = (self.kind, self.issuer);
         match self.jti {
             None => self.digest(),
@@ -131,12 +148,28 @@ impl Credential<'_> {
     /// has two: [`Credential::key_at`], so that a `jti` is one tenant's own, and
     /// [`Credential::digest`], the same at every tenant, so that this very credential is used
     /// once in the whole store. Without tenancy the first says it all.
-    pub(crate) fn keys_at(&self, at: UsedAt<'_>) -> Vec<String> {
-        let mut keys = vec![self.key_at(at.tenant)];
-        if at.tenancy && self.jti.is_some() {
-            keys.push(self.digest());
+    pub(crate) fn markers_at(&self, at: UsedAt<'_>) -> Vec<Marker> {
+        let own = (self.key_at(at.tenant), self.until(0));
+        if !at.tenancy {
+            return vec![own];
         }
-        keys
+        let shared = (self.digest(), self.until(SHARED_MARKER_SKEW_SECONDS));
+        if self.jti.is_none() {
+            return vec![shared];
+        }
+        vec![own, shared]
+    }
+
+    /// The marker of a credential that is valid at one tenant only ([`Credential::key_at`]).
+    pub(crate) fn marker_at(&self, tenant: &TenantId) -> Marker {
+        (self.key_at(tenant), self.until(0))
+    }
+
+    /// `exp` plus the entry's clock skew, the last instant the entry could accept the
+    /// credential, or plus `least` when that is more.
+    fn until(&self, least: u64) -> i64 {
+        let skew = i64::try_from(self.clock_skew_seconds.max(least)).unwrap_or(i64::MAX);
+        self.expires_at.saturating_add(skew)
     }
 
     /// The SHA-256 of the credential's JWS signing input, the text `header.payload` as it was
@@ -160,9 +193,12 @@ impl Credential<'_> {
     }
 }
 
-/// `keys`, each to be kept until `expires_at`, as [`ReplayCache::use_all_once`] takes them.
-pub(crate) fn until(keys: &[String], expires_at: i64) -> Vec<(&str, i64)> {
-    keys.iter().map(|k| (k.as_str(), expires_at)).collect()
+/// `markers` as [`ReplayCache::use_all_once`] takes them.
+pub(crate) fn as_keys(markers: &[Marker]) -> Vec<(&str, i64)> {
+    markers
+        .iter()
+        .map(|(k, until)| (k.as_str(), *until))
+        .collect()
 }
 
 /// The bound on this module's warn and error lines: each comes once per credential while a

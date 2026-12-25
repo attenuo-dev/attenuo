@@ -1260,19 +1260,20 @@ async fn redeem(router: &axum::Router, wag: &str) -> (u16, Value) {
     )
 }
 
-/// A WAG's token is issued only after the check that the state it was judged by is still in
-/// force, as every step that commits asks it. (A tenant's file holds no `[[wag_issuers]]` yet,
-/// and the default tenant's state is never replaced, so here the check always passes.)
+/// A WAG's token is issued only when the state it was judged by is still in force, as for every
+/// step that commits: if not, the grant is refused and not used up. (A tenant's file holds no
+/// `[[wag_issuers]]` yet and the default tenant's state is never replaced, so the test says when
+/// it counts as replaced.)
 #[tokio::test]
 async fn a_wag_is_checked_against_the_state_in_force_before_it_commits() {
     let (router, state, wip) = wag_server(|_, _| {});
-    let steps = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let seen = Arc::clone(&steps);
-    let hook = move |step: &str| seen.lock().unwrap().push(step.to_owned());
-    *state.tenants().commit_hook.lock().unwrap() = Some(Arc::new(hook));
-    let (status, body) = redeem(&router, &live_wag(&wip, "w1")).await;
+    let wag = live_wag(&wip, "w1");
+    *state.tenants().replaced_at.lock().unwrap() = Some("wag");
+    let (status, body) = redeem(&router, &wag).await;
+    assert_eq!((status, &body["code"]), (503, &"tenant_changed".into()));
+    *state.tenants().replaced_at.lock().unwrap() = None;
+    let (status, body) = redeem(&router, &wag).await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(*steps.lock().unwrap(), ["wag"]);
 }
 
 /// One entry's grants cannot fill the replay store: at its share it is refused `503

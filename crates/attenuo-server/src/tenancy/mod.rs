@@ -1108,9 +1108,11 @@ pub(crate) fn in_force(app: &crate::state::AppState, tenant: &crate::tenant::Ten
 ///
 /// It is asked at two points. The body extractor of the routes
 /// ([`Body`](crate::routes::extract::Body)) asks once the body is read, since a client may send
-/// it slowly. A step that commits asks right before it uses anything up and writes
-/// ([`require_in_force_to_commit`]), since a key fetch or an external signer may have taken time. A reload that ends between the last check
-/// and the end of the commit does not stop that commit.
+/// it slowly. A step that commits asks right before it writes
+/// ([`require_in_force_to_commit`]), since a key fetch or an external signer may have taken
+/// time. A reload that ends between the last check and the end of the commit does not stop that
+/// commit. The request's own proofs may be used up by then: a client assertion and a DPoP proof
+/// are recorded when they are checked.
 ///
 /// # Errors
 ///
@@ -1127,12 +1129,18 @@ pub(crate) fn require_in_force(
     if app.tenants().routable(tenant.id()).is_none() {
         return Err(routes::tenant_unknown());
     }
-    Err(crate::error::ApiError::new(
+    Err(replaced())
+}
+
+/// The refusal of a request whose tenant's state was replaced meanwhile.
+fn replaced() -> crate::error::ApiError {
+    crate::error::ApiError::new(
         axum::http::StatusCode::SERVICE_UNAVAILABLE,
         "temporarily_unavailable",
-        "the tenant was reloaded while the request was under way; send the request again",
+        "the tenant was reloaded while the request was under way; send the request again, with a \
+         new client assertion, DPoP proof or approver's ID token if it had one",
     )
-    .with_description(crate::authz::TENANT_CHANGED))
+    .with_description(crate::authz::TENANT_CHANGED)
 }
 
 /// [`require_in_force`], right before `step` uses anything up or writes.
@@ -1142,7 +1150,9 @@ pub(crate) fn require_in_force_to_commit(
     step: &'static str,
 ) -> Result<(), crate::error::ApiError> {
     #[cfg(test)]
-    app.tenants().run_commit_hook(step);
+    if app.tenants().run_commit_hook(step) {
+        return Err(replaced());
+    }
     require_in_force(app, tenant).inspect_err(|_| {
         tracing::debug!(tenant = %tenant.id(), step, "tenant replaced before the commit");
     })

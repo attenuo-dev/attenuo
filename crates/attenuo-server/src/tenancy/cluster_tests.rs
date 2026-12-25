@@ -1318,7 +1318,7 @@ async fn a_takeover_counts_each_tenants_replay_markers_again() {
 /// so another token with its `jti` is still taken at each, once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_token_that_two_tenants_accept_is_used_once_on_postgres() {
-    use crate::replay::{until, Credential, ReplayRefusal};
+    use crate::replay::{as_keys, Credential, ReplayRefusal};
     let Some(db) = Db::new("a_token_that_two_tenants_accept_is_used_once_on_postgres").await else {
         return;
     };
@@ -1339,17 +1339,18 @@ async fn a_token_that_two_tenants_accept_is_used_once_on_postgres() {
                         // `default` is no name a tenant can take, so it does not parse.
                         let tenant = attenuo_core::TenantId::parse(name)
                             .unwrap_or_else(|_| attenuo_core::TenantId::default_tenant());
+                        let now = s.now();
                         let token = Credential {
                             kind: "idp",
                             issuer: "https://idp.example",
                             jti: Some("j1"),
                             jws,
+                            expires_at: now.unix_timestamp() + 600,
+                            clock_skew_seconds: 60,
                         };
-                        let keys = token.keys_at(s.used_at(&tenant));
-                        assert_eq!(keys.len(), 2);
-                        let now = s.now();
-                        let exp = now.unix_timestamp() + 600;
-                        s.replay.use_all_once(&tenant, &until(&keys, exp), now)
+                        let markers = token.markers_at(s.used_at(&tenant));
+                        assert_eq!(markers.len(), 2);
+                        s.replay.use_all_once(&tenant, &as_keys(&markers), now)
                     })
                     .await
             },

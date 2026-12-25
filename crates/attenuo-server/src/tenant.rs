@@ -510,6 +510,10 @@ pub struct TenantRegistry {
     /// ([`require_in_force_to_commit`](crate::tenancy::require_in_force_to_commit)).
     #[cfg(test)]
     pub(crate) commit_hook: std::sync::Mutex<Option<BuildHook>>,
+    /// Tests: the step that commits which is refused as if the tenant's state had been replaced:
+    /// for a state that no reload replaces.
+    #[cfg(test)]
+    pub(crate) replaced_at: std::sync::Mutex<Option<&'static str>>,
 }
 
 /// Tests: the hook of [`TenantRegistry::build_hook`].
@@ -638,6 +642,8 @@ impl TenantRegistry {
             taken_out_hook: std::sync::Mutex::new(None),
             #[cfg(test)]
             commit_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            replaced_at: std::sync::Mutex::new(None),
         }
     }
 
@@ -922,9 +928,10 @@ impl TenantRegistry {
         self.reloads.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Tests: call [`TenantRegistry::commit_hook`], when set, with `step`.
+    /// Tests: call [`TenantRegistry::commit_hook`], when set, with `step`. Whether the step is
+    /// refused as if the state had been replaced ([`TenantRegistry::replaced_at`]).
     #[cfg(test)]
-    pub(crate) fn run_commit_hook(&self, step: &str) {
+    pub(crate) fn run_commit_hook(&self, step: &str) -> bool {
         let hook = self
             .commit_hook
             .lock()
@@ -933,6 +940,8 @@ impl TenantRegistry {
         if let Some(hook) = hook {
             hook(step);
         }
+        let replaced = self.replaced_at.lock();
+        *replaced.unwrap_or_else(PoisonError::into_inner) == Some(step)
     }
 
     /// Tests: call [`TenantRegistry::build_hook`], when set, with `at`.

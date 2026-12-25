@@ -440,13 +440,12 @@ pub(crate) async fn handle(
     let ttl = Some(ttl);
 
     let used_at = state.used_at(tenant.id());
-    let replay_keys = verified.replay_keys(credential, used_at);
-    let replay_until = verified
-        .expires_at
-        .saturating_add(i64::try_from(verified.clock_skew_seconds).unwrap_or(i64::MAX));
-    let actor_replay = actor
-        .as_ref()
-        .map(|(v, token)| (v.replay_keys(token, used_at), v.replay_until()));
+    let mut markers = verified.markers(credential, used_at);
+    // The actor token authenticates one request, hop 0 or exchange alike; the markers of both
+    // are recorded or none is.
+    if let Some((v, token)) = &actor {
+        markers.extend(v.markers(token, used_at));
+    }
     let actor_info = actor
         .as_ref()
         .map(|(v, _)| (v.subject.clone(), v.trust.clone()));
@@ -474,12 +473,7 @@ pub(crate) async fn handle(
                 .map_err(crate::error::mint_refusal)?;
             // Used once, recorded only after issuance succeeded; a refused token is never
             // registered.
-            // The actor token authenticates one request, hop 0 or exchange alike; both are
-            // recorded or neither is.
-            let mut keys = crate::replay::until(&replay_keys, replay_until);
-            if let Some((actor_keys, until)) = &actor_replay {
-                keys.extend(crate::replay::until(actor_keys, *until));
-            }
+            let keys = crate::replay::as_keys(&markers);
             // A tenant at its quota of live leases is refused (`429`) before the credential
             // is spent; the count in the lease's transaction below still decides. A replay is
             // answered as a replay whatever the quota holds: the keys are read (not
@@ -495,7 +489,8 @@ pub(crate) async fn handle(
                 return Err(e.into());
             }
             // The agent and the credential were checked against the tenant's state the request
-            // found: nothing is spent or issued unless it is still the one in force.
+            // found: no token is issued, and neither credential used up, unless it is still the one
+            // in force.
             crate::tenancy::require_in_force_to_commit(state, tenant, "intake")?;
             state.replay.use_all_once(tenant.id(), &keys, now)?;
             // The lease and its record commit together (one transaction on Postgres).
