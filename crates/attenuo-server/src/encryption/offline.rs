@@ -1,5 +1,6 @@
 //! The key of `[encryption]` and a key ring for an offline command (ADR-0040 section 8, plan PR
-//! 7): what `attenuo store enable-encryption` uses with every server stopped.
+//! 7): what `attenuo store enable-encryption` uses with every server stopped. `attenuo store import`
+//! asks for the key of the target's servers with [`open_key`] too.
 //!
 //! A server starts without its key and finds it later. A command does not: [`open_key`] needs
 //! the key service to wrap a key and give it back now, and an outage is its error. The first
@@ -7,7 +8,8 @@
 //! [`OfflineRing`], whose data key is retired when it is dropped: a server seals under one of
 //! its own.
 //!
-//! **Not reachable yet**: the command answers `not_available` in every shipped build.
+//! **Not reachable yet**: both commands answer `not_available` before they come here, in every
+//! shipped build.
 
 use std::fmt;
 use std::sync::Arc;

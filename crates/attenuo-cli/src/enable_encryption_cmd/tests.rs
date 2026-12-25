@@ -18,6 +18,19 @@ use clap::Parser as _;
 use super::*;
 use crate::cli::{Cli, Command, StoreCmd};
 
+/// The part of a config with which an identity provider sends the console's accounts.
+fn console_scim() -> String {
+    format!(
+        "[admin]\ntoken = \"{}\"\n[admin_ui]\nenabled = true\n[admin_ui.oidc]\n\
+         issuer = \"https://idp.example\"\nclient_id = \"console\"\n\
+         redirect_uri = \"https://console.example/admin/ui/callback\"\n[admin_ui.scim]\n\
+         listen = \"127.0.0.1:9104\"\nname = \"corp-idp\"\njoin_claim = \"sub\"\n\
+         unknown_accounts = \"refuse\"\ntokens = [{{ token_sha256 = \"{}\" }}]\n",
+        "a".repeat(40),
+        "0".repeat(64)
+    )
+}
+
 const NOW: OffsetDateTime = time::macros::datetime!(2026-12-01 10:00 UTC);
 
 /// A real run.
@@ -698,15 +711,7 @@ fn a_config_or_a_key_that_does_not_do_is_refused() {
     f.keys
         .write_config(&format!("{section}[tenancy]\nenabled = true\n"));
     refused("tenancy_config");
-    let digest = "0".repeat(64);
-    f.keys.write_config(&format!(
-        "{section}[admin]\ntoken = \"{}\"\n[admin_ui]\nenabled = true\n[admin_ui.oidc]\n\
-         issuer = \"https://idp.example\"\nclient_id = \"console\"\n\
-         redirect_uri = \"https://console.example/admin/ui/callback\"\n[admin_ui.scim]\n\
-         listen = \"127.0.0.1:9104\"\nname = \"corp-idp\"\njoin_claim = \"sub\"\n\
-         unknown_accounts = \"refuse\"\ntokens = [{{ token_sha256 = \"{digest}\" }}]\n",
-        "a".repeat(40)
-    ));
+    f.keys.write_config(&format!("{section}{}", console_scim()));
     refused("console_scim_config");
     let beside = f.dir.path().join("kek.b64");
     write_key(&beside, &std::fs::read_to_string(f.keys.key()).unwrap());
@@ -1073,6 +1078,8 @@ fn a_url_needs_a_build_with_postgres() {
     assert!(e.contains("built without Postgres support"), "{e}");
 }
 
+#[cfg(feature = "postgres")]
+mod import;
 mod killed;
 #[cfg(feature = "postgres")]
 mod postgres;

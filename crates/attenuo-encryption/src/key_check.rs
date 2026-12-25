@@ -28,7 +28,9 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The check for the import into a store whose config has the `[encryption]` section
 /// `section`: give it to `ImportOptions::key_check`. `None` for a config without the section,
-/// with which the import refuses a source that holds keys.
+/// with which the import refuses a source that holds keys. `attenuo store import` asks more of the
+/// KEK first, that it wraps a key and gives it back, and so makes its check with
+/// [`KekCheck::new`].
 ///
 /// The KEK is read here also for a source without keys: a section that could not be used is
 /// found before the copy, not at the first start after it.
