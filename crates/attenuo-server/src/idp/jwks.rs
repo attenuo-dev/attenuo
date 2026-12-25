@@ -933,9 +933,9 @@ fn rsa_bits(jwk: &Jwk) -> Option<usize> {
 pub(crate) fn verifying_key(jwk: &Jwk) -> Result<DecodingKey, String> {
     let key = DecodingKey::from_jwk(jwk).map_err(|e| e.to_string())?;
     if matches!(jwk.algorithm, AlgorithmParameters::OctetKeyPair(_))
-        && key
+        && !key
             .try_get_as_bytes()
-            .is_ok_and(|x| x.len() != ED25519_KEY_BYTES)
+            .is_ok_and(|x| x.len() == ED25519_KEY_BYTES)
     {
         return Err("an Ed25519 key is 32 bytes".into());
     }
