@@ -553,6 +553,12 @@ async def test_keys_reload(make: Any) -> None:
     assert json.loads(seen[-1].content) == {"allow_mismatch": True}
     client, _ = make(lambda r: httpx.Response(200, json={**KEYS_RELOAD, "changed": False}))
     assert (await call(client, "keys_reload")).changed is False
+    assert rep.audit_only_kids is None
+    for kids in (["old"], []):
+        client, _ = make(
+            lambda r, kids=kids: httpx.Response(200, json={**KEYS_RELOAD, "audit_only_kids": kids})
+        )
+        assert (await call(client, "keys_reload")).audit_only_kids == kids
 
 
 @pytest.mark.parametrize(

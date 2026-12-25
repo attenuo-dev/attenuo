@@ -2316,7 +2316,7 @@ fn sync_parent(path: &std::path::Path) -> std::io::Result<()> {
     }
 }
 
-/// The issuer keys, from `jwks` when given, else from the server's `/.well-known/jwks.json`.
+/// The keys of the default chain's audit log, as [`chain_keys`] finds them.
 async fn issuer_keys(
     client: Result<&Client>,
     jwks: Option<&std::path::Path>,
@@ -2334,9 +2334,10 @@ fn jwks_file(p: &std::path::Path) -> Result<attenuo_audit::CheckpointKeys> {
         .with_context(|| format!("the keys of {}", p.display()))
 }
 
-/// The keys of `chain`: `jwks` when given, else the server's JWK Set of that chain (the
-/// issuer's `/.well-known/jwks.json` for the default chain, the tenant's
-/// `/t/<tenant>/.well-known/jwks.json`, or `GET /admin/platform/audit/keys`, an admin route).
+/// The keys of `chain`: the file `jwks` when given, else what the server publishes for the
+/// chain's audit log. That is `/.well-known/attenuo-audit-keys.json` (below `/t/<tenant>` for a
+/// tenant's chain; [`published_audit_keys`]), and `GET /admin/platform/audit/keys`, an admin
+/// route, for the platform chain.
 async fn chain_keys(
     client: Result<&Client>,
     jwks: Option<&std::path::Path>,
@@ -2346,13 +2347,52 @@ async fn chain_keys(
         return jwks_file(p);
     }
     let client = client?;
-    let jwks: Value = match chain {
-        AuditChain::Default => client.get("/.well-known/jwks.json").await,
-        AuditChain::Tenant(t) => client.get(&format!("/t/{t}/.well-known/jwks.json")).await,
-        AuditChain::Platform => client.admin_get("/admin/platform/audit/keys").await,
+    match chain {
+        AuditChain::Default => published_audit_keys(client, "").await,
+        AuditChain::Tenant(t) => published_audit_keys(client, &format!("/t/{t}")).await,
+        AuditChain::Platform => client
+            .admin_get("/admin/platform/audit/keys")
+            .await
+            .and_then(|keys| Ok(attenuo_audit::CheckpointKeys::from_jwks(&keys)?)),
     }
-    .context("fetching the JWKS (or pass --jwks <file>)")?;
-    Ok(attenuo_audit::CheckpointKeys::from_jwks(&jwks)?)
+    .context("fetching the keys of the audit log (or pass --jwks <file>)")
+}
+
+/// The keys of the audit log that the server publishes below `prefix` (empty, or `/t/<tenant>`):
+/// the `keys` of `/.well-known/attenuo-audit-keys.json`, whose `authorities` verify no
+/// checkpoint. A server from before that document answers `404`, and only then is its JWK Set
+/// taken, with a line on stderr that says so: a proxy in front of a newer server can answer the
+/// same. Every other failure is one: the JWK Set lacks the keys that are listed for the audit
+/// log only.
+async fn published_audit_keys(
+    client: &Client,
+    prefix: &str,
+) -> Result<attenuo_audit::CheckpointKeys> {
+    let path = format!("{prefix}/.well-known/attenuo-audit-keys.json");
+    let published = match client.get(&path).await {
+        Ok(document) => {
+            let format = attenuo_server::issuer_keys::AUDIT_KEYS_FORMAT;
+            if document["format"].as_str() != Some(format) {
+                anyhow::bail!("the answer to GET {path} does not have the format `{format}`");
+            }
+            document
+        }
+        Err(e)
+            if e.downcast_ref::<client::ApiError>()
+                .is_some_and(|e| e.status == reqwest::StatusCode::NOT_FOUND) =>
+        {
+            let jwks = client
+                .get(&format!("{prefix}/.well-known/jwks.json"))
+                .await?;
+            errln!(
+                "the server answers 404 for {path}; using its JWKS, which has no key that is \
+                 for the audit log only"
+            );
+            jwks
+        }
+        Err(e) => return Err(e),
+    };
+    Ok(attenuo_audit::CheckpointKeys::from_jwks(&published)?)
 }
 
 /// The chain a file was verified as, and its form, for the report: `name` is `default`, a
@@ -2438,7 +2478,7 @@ struct FileChecks {
 }
 
 /// `audit verify --file ...`: check one export, or several as one log, with nothing but the
-/// issuer's JWKS. With one file the report is the file's; with several it is `{ok, files,
+/// keys of the audit log. With one file the report is the file's; with several it is `{ok, files,
 /// links}`, where `links` lists each pair of files that does not link.
 ///
 /// With `--open` the sealed entries are opened too, once every check without a key has passed,

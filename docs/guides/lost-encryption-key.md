@@ -299,9 +299,9 @@ Accept this only when every place above has been searched. Then decide with the 
 Do this while the old server runs. On Postgres this is the last chance, since no node leads after a restart.
 
 1. Revoke what must not go on, by chain or lease.
-2. Save the public keys: `curl -s $ATTENUO/.well-known/jwks.json > old-jwks.json`.
+2. Save the public keys of the audit log: `curl -fsS $ATTENUO/.well-known/attenuo-audit-keys.json > old-audit-keys.json`. Note their `kid`s somewhere the server cannot change them.
 3. Export the log: `attenuo audit export --out old-audit.jsonl`.
-4. Verify the export: `attenuo audit verify --file old-audit.jsonl --jwks old-jwks.json --allow-unsigned-tail`. The flag is needed because the last entries have no signed checkpoint: the server does not sign what it could not open. The command names how many.
+4. Verify the export: `attenuo audit verify --file old-audit.jsonl --jwks old-audit-keys.json --allow-unsigned-tail`. The flag is needed because the last entries have no signed checkpoint: the server does not sign what it could not open. The command names how many.
 5. Keep the export, the public keys, the checkpoints of your `[audit.sink]`, the archives and the last database backup, for as long as your rules ask.
 
 ### Start with a new store

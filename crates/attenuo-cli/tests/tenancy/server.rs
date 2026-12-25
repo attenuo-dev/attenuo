@@ -311,7 +311,7 @@ impl Server {
     /// file with the tenant's keys and the source's.
     pub async fn verify_exported(&self, site: &Site, tenant: &str, source: &Path, through: u64) {
         let (file, jwks) = (site.at("exported.jsonl"), site.at("exported.jwks.json"));
-        let keys = format!("/t/{tenant}/.well-known/jwks.json");
+        let keys = format!("/t/{tenant}/.well-known/attenuo-audit-keys.json");
         let (status, v) = self.get(&keys, "").await;
         assert_eq!(status, StatusCode::OK, "{v}");
         std::fs::write(&jwks, v.to_string()).unwrap();
@@ -330,6 +330,11 @@ impl Server {
         assert_ne!(out.status.code(), Some(0), "{out:?}");
         args.extend(["--source-jwks", source.to_str().unwrap()]);
         args.extend(["--imported-through", &through]);
+        let out = self.cli("", &args);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        // The same with the tenant's keys as the CLI fetches them.
+        let jwks_flag = args.iter().position(|a| *a == "--jwks").unwrap();
+        args.drain(jwks_flag..jwks_flag + 2);
         let out = self.cli("", &args);
         assert_eq!(out.status.code(), Some(0), "{out:?}");
     }

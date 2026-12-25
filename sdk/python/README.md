@@ -76,6 +76,7 @@ print(admin.audit_verify())  # VerifyReport(ok=True, entries=..., ...)
 | `authzen_evaluate(token, server, tool, arguments)`                                                   | AuthZEN decision without calling the tool. A deny is a falsy `AuthzenDecision`, not an exception; on `approval_required` it also has `call_hash`, `approval_id` and `expires_at` (see [Approvals](#approvals)).                                                                                                                                                                                                   |
 | `authzen_evaluate_batch(token, evaluations, *, semantic=None)`, `authzen_configuration()` | `POST /access/v1/evaluations`: several decisions in one request, one `AuthzenDecision` per call; and the AuthZEN discovery document. See [AuthZEN batches and discovery](#authzen-batches-and-discovery). |
 | `authzen_search_action(token, server, arguments=None, *, page_token=None, limit=None)`, `authzen_search_action_iter(token, server, arguments=None, *, limit=None)` | `POST /access/v1/search/action`: the catalogued tools of `server` that an evaluation with these arguments would allow now, one `AuthzenActionPage` per page, or every `AuthzenAction` across pages. One `search` audit record, nothing charged. See [AuthZEN action search](#authzen-action-search). |
+| `audit_keys()`                                                                                       | The public keys that verify the audit log, for [an export check](#verifying-an-audit-export-offline). No credential is sent. Not in version 0.6.0.                                                                                                                                                                                                                                                                  |
 | `inspect(jwt, verify=False)`                                                                         | Decode a token. With `verify=True` fetch the JWKS and check the token's signature, `typ` (header and claim), `exp` and that `sub`/`act` match the chain.                                                                                                                                                                                                                                                          |
 | `discover_resource(server_or_endpoint, response=None, *, www_authenticate=None, allow_other_server=False)` | The `resource` to pass to `exchange` for an MCP endpoint, read from the endpoint's RFC 9728 metadata and checked. Takes an upstream name (`"github"`) or an endpoint URL on the client's server, and the endpoint's `401` (or its `WWW-Authenticate` values). It only reads: nothing is exchanged. See [Finding the resource of an endpoint](#finding-the-resource-of-an-endpoint). |
 | `AdminClient(server_url, admin_token)`                                                               | `revoke_lease`, `revoke_by_selector` (every lease of one user, chain or MCP session; see [below](#admin-revoking-by-user-chain-or-session)), `lease_status`, `refund_budget` (see [below](#admin-refunding-a-budget-charge)), `audit`, `audit_head` (reads `head` from `GET /admin/audit`, signs nothing), `audit_tail`, `audit_export` (iterator of JSON Lines objects; `kind=`, `chain_id=`, `tool=` and `decision=` filter), `audit_checkpoint` (explicit; signs and stores a checkpoint), `audit_verify`, `policy_reload`, `agents_reload` and `keys_reload` (see [below](#admin-reloading-agents-and-keys)), `audit_prune_plan`, `audit_prune` and `audit_anchors` (see [below](#admin-pruning-the-audit-log)), `mint_root_dev`, the approval calls (`approvals`, `approval`, `grant_approval`, `decline_approval`); and the read-only console helpers below (`audit_query`, `audit_iter`, `audit_entry`, `audit_record`, `audit_checkpoints`, `lease_tree`, `policies`, `policy_check`, `policy_evaluate`, `whoami`).                                                                                                                       |
@@ -237,12 +238,12 @@ try:
     r = admin.agents_reload()  # [[agents]] and [[peps]]
     print(r.agents.added, r.agents.removed, r.peps.count, r.restart_needed, r.warnings)
     k = admin.keys_reload()  # the key files of [issuer]
-    print(k.previous_signing_kid, k.signing_kid, k.verifying_kids, k.warnings)
+    print(k.previous_signing_kid, k.signing_kid, k.verifying_kids, k.audit_only_kids, k.warnings)
 except ApiError as e:
     print(e.status, e.code, e.detail)  # 422 agents_reload_empties, keys_reload_drops_current, ...
 ```
 
-`agents_reload(allow_empty=False, allow_mismatch=False)` sends `POST /admin/agents/reload` and returns an `AgentsReload`: for `agents` and `peps` a `ClientListChanges` (`count`, `sha256`, the ids `added`, `removed` and `changed`), then `restart_needed`, `warnings`, `restart_warnings` and `audit_id`. Tokens already issued are not revoked. `keys_reload(allow_drop_current=False, allow_drop_audit_key=False, allow_mismatch=False, withdraw_delegated_keys=False)` sends `POST /admin/keys/reload` and returns a `KeysReload` with key ids only: `signing_kid`, `previous_signing_kid`, `changed`, `verifying_kids`, `added`, `removed`, `audit_signing_kid`, `kept_until_restart`, `restart_needed`, `warnings`, `audit_id`, and `max_signatures_per_second` and `previous_max_signatures_per_second`, the limits on signatures (of `[issuer.vault]`, `[issuer.gcp_kms]` or `[issuer.pkcs11]`) now and before when the reload changed them (`None` for no limit; both `None` when it did not). Each flag overrides one refusal and is sent only when true: `allow_empty` for `agents_reload_empties`, `allow_mismatch` for `config_file_mismatch`, `allow_drop_current` for `keys_reload_drops_current`, `allow_drop_audit_key` for `keys_reload_drops_audit_key`. A refusal raises `ApiError` with the server's `code`, and nothing changes. `withdraw_delegated_keys` first ends every [delegated token key](https://github.com/attenuo-dev/attenuo/blob/main/docs/reference/http-api.md#withdrawing-the-delegated-token-keys) of the server (no setting turns such keys on yet): `withdrawal` says which (`KeysWithdrawal`: `withdrawn`, `in_force`, `read_failed`, `audit_id`), and `token_signing_kid` names the one that signs now. The withdrawal stands when the reload after it is refused, so that refusal raises nothing: `refused` has its `error` and `detail`. See [Agents reload](https://github.com/attenuo-dev/attenuo/blob/main/docs/reference/http-api.md#agents-reload) and [Keys reload](https://github.com/attenuo-dev/attenuo/blob/main/docs/reference/http-api.md#keys-reload).
+`agents_reload(allow_empty=False, allow_mismatch=False)` sends `POST /admin/agents/reload` and returns an `AgentsReload`: for `agents` and `peps` a `ClientListChanges` (`count`, `sha256`, the ids `added`, `removed` and `changed`), then `restart_needed`, `warnings`, `restart_warnings` and `audit_id`. Tokens already issued are not revoked. `keys_reload(allow_drop_current=False, allow_drop_audit_key=False, allow_mismatch=False, withdraw_delegated_keys=False)` sends `POST /admin/keys/reload` and returns a `KeysReload` with key ids only: `signing_kid`, `previous_signing_kid`, `changed`, `verifying_kids` (every key the server trusts for something), `added`, `removed`, `audit_only_kids` (those of `verifying_kids` that verify the audit log only and no token; `None` when no key is or was one), `audit_signing_kid`, `kept_until_restart`, `restart_needed`, `warnings`, `audit_id`, and `max_signatures_per_second` and `previous_max_signatures_per_second`, the limits on signatures (of `[issuer.vault]`, `[issuer.gcp_kms]` or `[issuer.pkcs11]`) now and before when the reload changed them (`None` for no limit; both `None` when it did not). Each flag overrides one refusal and is sent only when true: `allow_empty` for `agents_reload_empties`, `allow_mismatch` for `config_file_mismatch`, `allow_drop_current` for `keys_reload_drops_current`, `allow_drop_audit_key` for `keys_reload_drops_audit_key`. A refusal raises `ApiError` with the server's `code`, and nothing changes. `withdraw_delegated_keys` first ends every [delegated token key](https://github.com/attenuo-dev/attenuo/blob/main/docs/reference/http-api.md#withdrawing-the-delegated-token-keys) of the server (no setting turns such keys on yet): `withdrawal` says which (`KeysWithdrawal`: `withdrawn`, `in_force`, `read_failed`, `audit_id`), and `token_signing_kid` names the one that signs now. The withdrawal stands when the reload after it is refused, so that refusal raises nothing: `refused` has its `error` and `detail`. See [Agents reload](https://github.com/attenuo-dev/attenuo/blob/main/docs/reference/http-api.md#agents-reload) and [Keys reload](https://github.com/attenuo-dev/attenuo/blob/main/docs/reference/http-api.md#keys-reload).
 
 ### Admin: pruning the audit log
 
@@ -692,20 +693,22 @@ Local verification checks the signature against the server's JWKS and the claims
 ## Verifying an audit export offline
 
 ```python
-import httpx
-from attenuo import verify_export
+from attenuo import Client, verify_export
 
-jwks = httpx.get("http://127.0.0.1:8080/.well-known/jwks.json").json()
-report = verify_export("audit.jsonl", checkpoint_public_keys=jwks)  # from `attenuo audit export`
+with Client("http://127.0.0.1:8080") as ob:
+    keys = ob.audit_keys()  # GET /.well-known/attenuo-audit-keys.json
+report = verify_export("audit.jsonl", checkpoint_public_keys=keys)  # from `attenuo audit export`
 if not report.ok:
     print(report.first_bad_seq, report.bad_checkpoints, report.truncated, report.unsigned_tail)
 ```
 
-Keys fetched from the server, as here, only show that the export is consistent with the keys the server publishes: someone who holds the host and its key can sign a rewritten log and publish the same key. For a stronger check pass keys you saved yourself (a copy of the JWKS taken when the server was set up), and cross-check against the checkpoints shipped off the host.
+`Client.audit_keys()` (and `AsyncClient.audit_keys()`) returns `/.well-known/attenuo-audit-keys.json`, the [keys of the audit log](https://github.com/attenuo-dev/attenuo/blob/main/docs/reference/http-api.md#keys-of-the-audit-log): `keys` holds the key that signs the log now and the retired ones, also those of `[issuer] previous_audit_key_paths`, which the JWKS does not have and which verify no token. `authorities` verify no checkpoint. A server from before the document answers `404`, and only then does the call return the server's JWKS; any other answer that is not the document raises. For a tenant's chain, make the client with the tenant's URL (`https://host/t/acme`). The platform chain's keys are at `GET /admin/platform/audit/keys`. This is not in version 0.6.0 of the package; with that version, save the document and pass it as `checkpoint_public_keys`.
+
+Keys fetched from the server, as here, only show that the export is consistent with the keys the server publishes: someone who holds the host and its key can sign a rewritten log and publish the same key. For a stronger check pass keys you saved yourself (the document saved with the export, its `kid`s noted where the server cannot change them), and cross-check against the checkpoints shipped off the host.
 
 The audit helpers (`verify_export`, `verify_exports`, `cross_check`, `parse_shipped`, `parse_shipped_anchors`, `entry_hash`, `ExportError`, the report types, `SHIPPED_FORMAT`, `SHIPPED_ANCHOR_FORMAT`, `EXPORT_FORMAT`, `EXPORT_FORMAT_V3`, `EXPORT_FORMAT_V4`, `ENTRY_HASH_VERSION`, `ENTRY_HASH_SEALED_VERSION` and `GENESIS_HASH`), the DPoP helpers (`NonceCache`, `access_token_hash`, `jwk_thumbprint`, `is_use_dpop_nonce`, `NONCE_HEADER`, `USE_DPOP_NONCE`, `PROOF_TYPE`) and `capabilities_to_json` are importable from `attenuo` itself, as in the TypeScript SDK; `from attenuo.audit import verify_export` is the same function.
 
-`verify_export(path_or_lines, *, checkpoint_public_keys, allow_unsigned_tail=False, tenant=None, platform=False, source_public_keys=None, imported_through=None)` takes a path (`str` or `PathLike`; a `str` is always a path) or an iterable of lines, in JSON Lines or the `--format json` form. `checkpoint_public_keys` is the JWKS or a `{kid: public key}` map (raw 32 bytes or base64url). It re-checks the SHA-256 hash chain over RFC 8785 canonical JSON of `["attenuo-audit-entry-v2", seq, prev_hash, record]`, the range the header declares and the Ed25519 checkpoint signatures, with the same strictness as `attenuo audit verify --file`: a short file, entries outside the range and entries after the last valid checkpoint (unless `allow_unsigned_tail=True`) all fail. The `ExportReport` has `ok`, `first_bad_seq`, `bad_checkpoints`, `last_signed_seq`, `unsigned_tail`, `truncated`, `outside_range` and the rest of the Rust report. An export taken after a prune starts at the first retained entry and its header carries the prune's signed `anchor`: `verify_export` checks the anchor's signature (context `attenuo-audit-anchor-v1`), that the file starts right after it, and the prune record when the file holds it, then walks from the anchor and reports `from_anchor=True` and `pruned_through`. An anchor that fails is in `bad_anchors` (with the Rust reasons) and fails the file. A file that is not a verifiable export (no header, wrong format, a filtered export, not JSON, a malformed `anchor`) raises `attenuo.ExportError`. It needs the `verify` extra (`cryptography`) for the signatures and depends on the pinned `rfc8785`. It hashes each record as it appears in the file and does not check the names and types of the members of a record in the clear, which the Rust check does. It refuses duplicate object members, as the Rust check does. A filtered export (`audit_export(kind=..., chain_id=..., tool=..., decision=...)`, any of them) cannot be verified: its chain has gaps, so verify the unfiltered one, then filter. `AuditEntry` has `kind` and `chain_id`.
+`verify_export(path_or_lines, *, checkpoint_public_keys, allow_unsigned_tail=False, tenant=None, platform=False, source_public_keys=None, imported_through=None)` takes a path (`str` or `PathLike`; a `str` is always a path) or an iterable of lines, in JSON Lines or the `--format json` form. `checkpoint_public_keys` is a JWK Set (such as `Client.audit_keys()` returns) or a `{kid: public key}` map (raw 32 bytes or base64url). It re-checks the SHA-256 hash chain over RFC 8785 canonical JSON of `["attenuo-audit-entry-v2", seq, prev_hash, record]`, the range the header declares and the Ed25519 checkpoint signatures, with the same strictness as `attenuo audit verify --file`: a short file, entries outside the range and entries after the last valid checkpoint (unless `allow_unsigned_tail=True`) all fail. The `ExportReport` has `ok`, `first_bad_seq`, `bad_checkpoints`, `last_signed_seq`, `unsigned_tail`, `truncated`, `outside_range` and the rest of the Rust report. An export taken after a prune starts at the first retained entry and its header carries the prune's signed `anchor`: `verify_export` checks the anchor's signature (context `attenuo-audit-anchor-v1`), that the file starts right after it, and the prune record when the file holds it, then walks from the anchor and reports `from_anchor=True` and `pruned_through`. An anchor that fails is in `bad_anchors` (with the Rust reasons) and fails the file. A file that is not a verifiable export (no header, wrong format, a filtered export, not JSON, a malformed `anchor`) raises `attenuo.ExportError`. It needs the `verify` extra (`cryptography`) for the signatures and depends on the pinned `rfc8785`. It hashes each record as it appears in the file and does not check the names and types of the members of a record in the clear, which the Rust check does. It refuses duplicate object members, as the Rust check does. A filtered export (`audit_export(kind=..., chain_id=..., tool=..., decision=...)`, any of them) cannot be verified: its chain has gaps, so verify the unfiltered one, then filter. `AuditEntry` has `kind` and `chain_id`.
 
 ### Several files: archives and the retained export
 
@@ -714,7 +717,7 @@ After `attenuo audit prune`, the log is the archives of the prunes plus what the
 ```python
 from attenuo import verify_exports
 
-report = verify_exports(["archive-1.jsonl", "retained.jsonl"], checkpoint_public_keys=jwks)
+report = verify_exports(["archive-1.jsonl", "retained.jsonl"], checkpoint_public_keys=keys)
 assert report.ok, (report.files, report.links)
 ```
 
@@ -729,9 +732,9 @@ Say which chain you expect. Without `tenant` or `platform` the file must be of t
 ```python
 from attenuo import verify_export
 
-report = verify_export("acme.jsonl", checkpoint_public_keys=acme_jwks, tenant="acme")
+report = verify_export("acme.jsonl", checkpoint_public_keys=acme_keys, tenant="acme")
 assert report.ok, report
-platform = verify_export("platform.jsonl", checkpoint_public_keys=platform_jwks, platform=True)
+platform = verify_export("platform.jsonl", checkpoint_public_keys=platform_keys, platform=True)
 assert platform.ok, platform
 ```
 
@@ -742,9 +745,9 @@ A chain imported from another store starts with a section which that store signe
 ```python
 report = verify_export(
     "acme.jsonl",
-    checkpoint_public_keys=acme_jwks,
+    checkpoint_public_keys=acme_keys,
     tenant="acme",
-    source_public_keys=source_jwks,
+    source_public_keys=source_keys,
     imported_through=6120,
 )
 ```
@@ -770,8 +773,8 @@ A checkpoint is signed with the server's own key, so someone who holds the host 
 ```python
 from attenuo import cross_check, verify_export
 
-assert verify_export("audit.jsonl", checkpoint_public_keys=jwks).ok
-cross = cross_check("audit.jsonl", "shipped.jsonl", checkpoint_public_keys=jwks)
+assert verify_export("audit.jsonl", checkpoint_public_keys=keys).ok
+cross = cross_check("audit.jsonl", "shipped.jsonl", checkpoint_public_keys=keys)
 for m in cross.mismatches:  # in the order of the shipped file
     print(m.seq, m.line, m.reason)
 for m in cross.anchors.mismatches:  # the shipped prune anchors

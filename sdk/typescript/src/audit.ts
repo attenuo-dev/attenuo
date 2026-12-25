@@ -2,10 +2,10 @@
  * Offline verification of an audit export.
  *
  * `verifyExport` re-checks a file written by `attenuo audit export` (or
- * `AdminClient.auditExport`) with nothing but the issuer's public keys: the SHA-256 hash chain
- * over RFC 8785 canonical JSON, the range the header declares, and the Ed25519 checkpoint
- * signatures. It follows the Rust `verify_export_with` (`attenuo audit verify --file`) rule
- * for rule, so a file gets the same verdict, and the same `firstBadSeq`, in both.
+ * `AdminClient.auditExport`) with nothing but the public keys of the audit log: the SHA-256
+ * hash chain over RFC 8785 canonical JSON, the range the header declares, and the Ed25519
+ * checkpoint signatures. It follows the Rust `verify_export_with` (`attenuo audit verify
+ * --file`) rule for rule, so a file gets the same verdict, and the same `firstBadSeq`, in both.
  *
  * `crossCheck` adds the SR-21 comparison with checkpoints the server shipped off the host
  * (`[audit.sink]`), the Rust `cross_check` (`attenuo audit verify --file --checkpoints`) rule for
@@ -378,8 +378,10 @@ export type ExportSource =
 
 export interface VerifyExportOptions {
   /**
-   * The issuer's JWKS (`{ keys: [...] }`, as served at `/.well-known/jwks.json`), or a map of
-   * `kid` to the raw 32-byte Ed25519 public key or its base64url `x`.
+   * A JWK Set (`{ keys: [...] }`) or a map of `kid` to the raw 32-byte Ed25519 public key or its
+   * base64url `x`. The JWK Set to pass is the server's `/.well-known/attenuo-audit-keys.json`, as
+   * `AttenuoClient.auditKeys()` returns it or saved to a file: the JWKS lacks the keys that are
+   * kept for the audit log only.
    */
   checkpointPublicKeys: { keys: unknown[] } | Record<string, Uint8Array | string>;
   /**

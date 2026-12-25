@@ -1392,8 +1392,10 @@ def test_one_mutated_byte_is_rejected_at_the_same_seq_by_rust_python_and_typescr
     admin.revoke_lease(coder.lease, "cross-language test")
     admin.audit_checkpoint()  # countersign the head: the strict check needs no unsigned tail
 
-    jwks = tmp_path / "jwks.json"
-    jwks.write_text(httpx.get(f"{stack.url}/.well-known/jwks.json").text)
+    # The audit keys document, saved as it is served: the CLI, Python and TypeScript take it.
+    jwks = tmp_path / "audit-keys.json"
+    jwks.write_text(httpx.get(f"{stack.url}/.well-known/attenuo-audit-keys.json").text)
+    assert ob.audit_keys() == json.loads(jwks.read_text())
     export = tmp_path / "export.jsonl"
     proc = run_cli(stack, cli, "audit", "export", "--out", str(export))
     assert proc.returncode == 0, proc.stderr

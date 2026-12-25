@@ -280,8 +280,12 @@ class KeysReload:
     """What ``POST /admin/keys/reload`` put in force, by key id (``kid``) only.
 
     ``changed`` is false when the file names the keys in force (nothing was swapped).
-    ``verifying_kids`` is the set the JWKS lists now, the signing key first; ``added`` and
-    ``removed`` compare it with the set before. ``audit_signing_kid`` signs audit checkpoints
+    ``verifying_kids`` is every key the server now trusts for something: the signing key first,
+    then the keys of ``[issuer] previous_key_paths`` and ``previous_audit_key_paths``. ``added``
+    and ``removed`` compare it with the set before. ``audit_only_kids`` are those of them that
+    verify the audit log only and no token; the JWKS lists the others. It is ``None`` when no
+    key is or was such a key, and from a server that does not send it, and empty when the last
+    such key went. ``audit_signing_kid`` signs audit checkpoints
     and prune anchors from now on. ``kept_until_restart`` names what stays keyed by the startup
     key.
 
@@ -312,6 +316,7 @@ class KeysReload:
     token_signing_kid: str | None = None
     withdrawal: KeysWithdrawal | None = None
     refused: KeysReloadRefusal | None = None
+    audit_only_kids: list[str] | None = None
 
 
 @dataclass(frozen=True)
@@ -1173,6 +1178,7 @@ def _keys_reload(b: Any) -> KeysReload:
         token_signing_kid=_opt_str(b.get("token_signing_kid")),
         withdrawal=_keys_withdrawal(b.get("withdrawal")),
         refused=_keys_reload_refusal(b.get("refused")),
+        audit_only_kids=_strs(b.get("audit_only_kids")) if "audit_only_kids" in b else None,
     )
 
 

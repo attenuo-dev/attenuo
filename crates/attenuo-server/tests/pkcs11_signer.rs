@@ -556,10 +556,14 @@ async fn a_reload_rotates_the_key_and_refuses_another_module() {
         ..rotated
     });
     let text = hsm.refused();
-    assert!(
-        text.contains("[issuer.pkcs11]: the audit log holds checkpoints") && text.contains(&first),
-        "{text}"
-    );
+    let list = "previous_audit_key_paths (or previous_key_paths, while tokens it signed are alive)";
+    for part in [
+        &first,
+        "[issuer.pkcs11]: the audit log holds checkpoints",
+        list,
+    ] {
+        assert!(text.contains(part), "{text}");
+    }
     assert!(
         !text.contains("[issuer.vault]") && !text.contains("Vault"),
         "{text}"

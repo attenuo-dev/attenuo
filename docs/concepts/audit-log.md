@@ -173,7 +173,13 @@ A hash chain alone cannot show that the newest entries were deleted, or that som
 - `GET /admin/audit/checkpoint` signs the current head on demand and returns it (it waits for the signer at most 2.5 s). Copy that somewhere the host cannot write.
 - Count checkpoints fall on multiples of `checkpoint_every`. A signer that was down or behind signs the newest boundary, or the head, when it gets to sign again, not each boundary it missed, so two neighbouring checkpoints can be more than `checkpoint_every` entries apart. That is not a fault, and the entries between them are still covered by the later checkpoint, but until it was signed only the hash chain covered them. `attenuo audit verify` reports the widest such stretch and warns when it is wider than `checkpoint_every`.
 
-Verification needs only the public keys the server already publishes at `/.well-known/jwks.json`. A checkpoint fails if its signature is bad, if its `kid` is not in the JWKS, if the entry hash at its `seq` differs from `head_hash` (history was rewritten, even with every later hash recomputed), or if the log is now shorter than its `seq` (truncation). After a key rotation, old checkpoints keep verifying as long as the retired key stays in `[issuer] previous_key_paths`.
+Verification needs only the public keys of the audit log, which the server publishes at [`/.well-known/attenuo-audit-keys.json`](../reference/http-api.md#keys-of-the-audit-log) (in no release yet: a 0.6.0 server has them in `/.well-known/jwks.json`). They are the key that signs now and the retired ones, also the keys of `previous_audit_key_paths`, which the JWKS does not have. The `authorities` of that document vouch for no checkpoint. A checkpoint fails if its signature is bad, if its `kid` is not among those keys, if the entry hash at its `seq` differs from `head_hash` (history was rewritten, even with every later hash recomputed), or if the log is now shorter than its `seq` (truncation). After a key rotation, old checkpoints keep verifying as long as the retired key stays in `[issuer] previous_key_paths`, or, once the tokens it signed have expired, in `previous_audit_key_paths`, where it verifies no token.
+
+`attenuo audit verify` and `attenuo audit prune` fetch that document, and from a server that answers `404` for it, one from before the document, the JWKS. Any other failure is an error: the JWKS can lack a key that the log needs. Save the document with every export and every archive, and note its `kid`s where the server cannot change them:
+
+```sh
+curl -fsS https://attenuo.example.com/.well-known/attenuo-audit-keys.json > audit-keys.json
+```
 
 What it does not give you: the signing key lives on the same server. Someone who controls the server process can sign a rewritten history. Checkpoints that left the host before the compromise still catch it, which is what the checkpoint sink is for.
 
@@ -201,7 +207,7 @@ The sink's credentials are on the host too, so an attacker who holds the host ca
 
 - One object per signed checkpoint, at `<prefix><seq, 20 digits>-<16 hex of checkpoint_sha256>.json`, path-style. Each object's bytes are the canonical `attenuo-shipped-checkpoint-v1` envelope of the checkpoint the server signed: field for field the checkpoint in `attenuo audit export`, `checkpoint_sha256` recomputed, `public_url` the server's.
 - Every PUT carries `x-amz-sdk-checksum-algorithm: SHA256` and `x-amz-checksum-sha256` (base64 of the body's SHA-256), both signed: what AWS documents as required for an upload into a bucket with an Object Lock retention period (PutObject: "The `Content-MD5` or `x-amz-sdk-checksum-algorithm` header is required for any request to upload an object with a retention period configured using Amazon S3 Object Lock"). Checked in a second run the same day, after the header was added: MinIO accepted every upload into the Object Lock bucket, a `HEAD` with `x-amz-checksum-mode: ENABLED` returned for each object the SHA-256 of its bytes, and a PUT with a wrong `x-amz-checksum-sha256` (sent by curl with the sink user's keys, since the server has no way to send a wrong one) was refused with `400 XAmzContentChecksumMismatch` and stored nothing. The first run, without the header, was accepted too: MinIO does not ask for it.
-- `attenuo audit verify --file export.jsonl --jwks jwks.json --checkpoints shipped.jsonl` (the objects joined one per line) accepts the export, and exits 2 once one object's `head_hash` is changed.
+- `attenuo audit verify --file export.jsonl --jwks audit-keys.json --checkpoints shipped.jsonl` (the objects joined one per line) accepts the export, and exits 2 once one object's `head_hash` is changed.
 - The PutObject-only keys can neither read, list nor delete. Overwriting an object with them adds a version and keeps the original, which COMPLIANCE retention keeps even the MinIO root user from deleting; a plain read of the key then returns the overwrite, and a cross-check against every version reports it (exit 2).
 - A wrong secret: every PUT is refused with 403, the server logs `[audit.sink] delivery failed; retrying ... S3 answered 403 Forbidden` and keeps retrying, tokens are issued and calls are decided as usual (an allowed call, a `policy_deny`), and `/readyz` stays 200 with `"degraded": true` and `checks.checkpoint_sink = "degraded"` once `max_lag_seconds` has passed.
 - Endpoint spellings: `http://LOCALHOST:<port>/` (upper case, trailing `/`) and `http://127.0.0.1:80` (an explicit default port) both deliver. Before the fix that came with this run, neither delivered (`:80` was answered 403): the signed host was the endpoint as written, the host sent was lowercased and without the default port.
@@ -221,21 +227,21 @@ To check a log against what was shipped:
 
 ```sh
 attenuo audit export --out export.jsonl
-attenuo audit verify --file export.jsonl --jwks jwks.json --checkpoints shipped.jsonl
+attenuo audit verify --file export.jsonl --jwks audit-keys.json --checkpoints shipped.jsonl
 ```
 
-For every shipped checkpoint inside the export's range, the export must hold the same checkpoint at that `seq`, field for field, and its entry there must hash to the shipped `head_hash`. A different checkpoint is reported as signed again after shipping (with the fields that differ); a missing one as deleted. A shipped copy whose signature does not verify against the JWKS, or whose envelope disagrees with itself, is reported instead of trusted. Shipped checkpoints past the export's range are counted (`beyond_range`): if the export runs to the head of the log, the log is shorter than what was shipped. Exit status 2 on any mismatch. In code: `attenuo_audit::{parse_shipped, cross_check}`, `attenuo.audit.cross_check` (Python) and `crossCheck` (TypeScript), which check the shipped prune anchors as well; see [Verifying in code](#verifying-in-code).
+For every shipped checkpoint inside the export's range, the export must hold the same checkpoint at that `seq`, field for field, and its entry there must hash to the shipped `head_hash`. A different checkpoint is reported as signed again after shipping (with the fields that differ); a missing one as deleted. A shipped copy whose signature does not verify under those keys, or whose envelope disagrees with itself, is reported instead of trusted. Shipped checkpoints past the export's range are counted (`beyond_range`): if the export runs to the head of the log, the log is shorter than what was shipped. Exit status 2 on any mismatch. In code: `attenuo_audit::{parse_shipped, cross_check}`, `attenuo.audit.cross_check` (Python) and `crossCheck` (TypeScript), which check the shipped prune anchors as well; see [Verifying in code](#verifying-in-code).
 
 ## Reading and verifying
 
 - `attenuo audit tail` shows recent entries. `--follow` keeps polling.
 - `attenuo audit verify` walks the whole chain, checks the checkpoint signatures, and prints the last signed `seq` and how many entries come after it. It also prints the widest stretch of entries between two neighbouring checkpoints, with a `WARNING` line when it is wider than the server's `checkpoint_every` (or `--expect-checkpoint-every`); the warning does not change the exit code. It exits 2 if the chain is broken or a checkpoint is invalid.
-- `attenuo audit export --from 100 --to 200 --format jsonl` writes a slice of the log with the checkpoints inside it, one canonical JSON object per line, after a header that declares the range (format `attenuo-audit-export-v2`). `attenuo audit verify --file export.jsonl --jwks jwks.json` checks that file on any machine, with no admin token and no access to the server: it re-hashes every entry, checks the links, verifies each checkpoint signature and compares its head hash to the entry at that `seq`.
+- `attenuo audit export --from 100 --to 200 --format jsonl` writes a slice of the log with the checkpoints inside it, one canonical JSON object per line, after a header that declares the range (format `attenuo-audit-export-v2`). `attenuo audit verify --file export.jsonl --jwks audit-keys.json` checks that file on any machine, with no admin token and no access to the server: it re-hashes every entry, checks the links, verifies each checkpoint signature and compares its head hash to the entry at that `seq`.
 - `attenuo audit export --open` writes an opened copy of a log whose records are stored sealed, for a person to read; see [An opened copy](#an-opened-copy). It is no evidence, and nothing verifies it.
 - That check is strict. It fails a file that starts or ends short of the range in its header (truncated), a file that holds entries outside that range, and a file with entries after its last valid checkpoint. Such entries are covered by the hash chain only, and anyone who can write the file can append them. To check an export taken while the log was ahead of its newest checkpoint, pass `--allow-unsigned-tail`; the report still says how many entries are unsigned. Or sign the head first (`GET /admin/audit/checkpoint`) and export up to it.
 - `--checkpoints shipped.jsonl` adds a cross-check against checkpoints shipped off the host; see [Shipping checkpoints off the host](#shipping-checkpoints-off-the-host).
 - `GET /admin/audit`, `/admin/audit/verify`, `/admin/audit/checkpoint` and `/admin/audit/export` are the matching admin endpoints. `GET /admin/audit` also filters (by kind, decision, reason, subject, agent, lease, server, tool, chain id and time) and pages newest first; `/admin/audit/entries/{seq}` and `/admin/audit/records/{id}` return one entry with the current state of its leases and the checkpoint that covers it; `/admin/audit/checkpoints` lists stored checkpoints without signing one. `GET /admin/audit` shows a sealed entry opened, or, when its key cannot be used, with its clear header, and says which in the member `content`; it answers also while no key can be had. One answer asks for a bounded number of keys, and says where to go on when it needed more. See the [HTTP API](../reference/http-api.md#querying-the-audit-log).
-- The Python SDK (`attenuo.audit.verify_export`) and the TypeScript SDK (`verifyExport`) run the same strict check in your own code, with the issuer's JWKS as the only input; see [Verifying in code](#verifying-in-code).
+- The Python SDK (`attenuo.audit.verify_export`) and the TypeScript SDK (`verifyExport`) run the same strict check in your own code, with the public keys of the audit log as the only input; see [Verifying in code](#verifying-in-code).
 
 ### Filtering an export
 
@@ -255,7 +261,8 @@ The export of a sealed log holds the envelopes as they are stored. It verifies w
 ```python
 from attenuo import verify_export
 
-report = verify_export("audit.jsonl", checkpoint_public_keys=jwks)  # jwks: GET /.well-known/jwks.json
+keys = client.audit_keys()  # GET /.well-known/attenuo-audit-keys.json
+report = verify_export("audit.jsonl", checkpoint_public_keys=keys)
 if not report.ok:
     print(report.first_bad_seq, report.bad_checkpoints, report.truncated, report.unsigned_tail)
 ```
@@ -263,10 +270,11 @@ if not report.ok:
 ```ts
 import { verifyExport } from "@attenuo/sdk";
 
-const report = await verifyExport({ path: "audit.jsonl" }, { checkpointPublicKeys: jwks });
+const keys = await client.auditKeys(); // GET /.well-known/attenuo-audit-keys.json
+const report = await verifyExport({ path: "audit.jsonl" }, { checkpointPublicKeys: keys });
 ```
 
-`cross_check(export, shipped, checkpoint_public_keys=jwks)` in Python and `crossCheck(export, shipped, { checkpointPublicKeys })` in TypeScript run the shipped-checkpoint cross-check above with the same findings: signed again after shipping, deleted, two different shipped copies for one `seq`, and a shipped copy that does not verify, each with the Rust reason text and the line of the shipped file. They check the shipped prune anchors of the same file too, as `--checkpoints` does, and report them in `anchors`; `ok` covers both.
+`audit_keys()` and `auditKeys()` are in no release of the SDKs yet; with 0.6.0, pass the keys of a saved file. `cross_check(export, shipped, checkpoint_public_keys=keys)` in Python and `crossCheck(export, shipped, { checkpointPublicKeys })` in TypeScript run the shipped-checkpoint cross-check above with the same findings: signed again after shipping, deleted, two different shipped copies for one `seq`, and a shipped copy that does not verify, each with the Rust reason text and the line of the shipped file. They check the shipped prune anchors of the same file too, as `--checkpoints` does, and report them in `anchors`; `ok` covers both.
 
 Both follow the Rust check rule for rule: a file as the server wrote it gets the same verdict, and an edited one the same `first_bad_seq`, but for the differences named at the end of this paragraph. The verifiers read the default chain unless you name another one with `tenant` or `platform`; without tenancy every log is the default chain. A file that is not an export at all (no header, wrong format, filtered, not JSON) raises `ExportError`. The cross-language tests in `sdk/python/tests/test_integration.py` export from a real server, flip one byte and check that the Rust CLI, Python and TypeScript all name the same `seq`; a second one runs a server with a file sink and the issuer key in the test's hands, rewrites and re-signs the export, deletes a checkpoint, and tampers with the shipped file, and checks that all three report the same mismatches (`seq`, line and reason). All three refuse an export with duplicate object members. Rust refuses the whole file, too, for a member of the wrong type, a whole number written with a fraction or an exponent (`2.0`), and a member name its JSON library keeps for itself; there an SDK reports a break at that seq, or accepts the file when the record still has the same canonical JSON. They also differ on a record in the clear that was hashed and signed with a member of another name, a missing one or one of the wrong type, which no server writes: Rust reports a break or refuses the file, and the SDKs, which hash the record as it appears in the file, do not check its members. TypeScript also refuses integers beyond 2^53 (Python and Rust keep a `u64` seq exact).
 
@@ -277,7 +285,7 @@ A log that is encrypted under a key the customer holds ([ADR-0040](../decisions/
 The auditor needs four things:
 
 1. **The files.** The exports and the prune archives (`attenuo audit export`, `attenuo audit prune`). Each data key and each index key is recorded in the log itself when it is taken into use, in the clear (`encryption.dek_created`, `encryption.index_key_created`), so give the archives that hold these records as well. An index key can be older than the oldest entry of an export.
-2. **The issuer's public keys**, from a source the auditor trusts, for `--jwks`.
+2. **The public keys of the audit log**, the saved audit keys document, from a source the auditor trusts, for `--jwks`.
 3. **The key bundle**, from `attenuo encryption export-keys --out keys.json`: every data key and index key of the tenant, each wrapped under the key encryption key (KEK). Take it after the export, so that it has every key the export names. An operator who may export the log (role `viewer`) may take it, and the server writes an audit record of it first (`admin.encryption.keys.export`).
 4. **The use of the KEK**, in a file of the auditor's own for `--kms`. It holds one `[encryption]` section as the server's config does, with the auditor's own way to the key, and must be readable by nobody else:
 
@@ -302,7 +310,7 @@ token_path = "/home/auditor/vault-token"
 Then one command says whether the log is whole and opens:
 
 ```sh
-attenuo audit verify --file archive.jsonl --file retained.jsonl --jwks jwks.json \
+attenuo audit verify --file archive.jsonl --file retained.jsonl --jwks audit-keys.json \
     --open --keys keys.json --kms kms.toml
 ```
 
@@ -334,7 +342,7 @@ attenuo audit prune --before 2026-08-01T00:00:00Z --archive /mnt/archive/attenuo
 [`attenuo audit prune`](../reference/cli.md#audit-prune) runs the whole procedure:
 
 1. `GET /admin/audit/prune/plan?before=<time>` names the largest B the guards allow, and `from`, the first entry the log still holds (1 before the first prune, the previous B + 1 after it).
-2. It exports `from..=B` to a temporary file next to `--archive` (mode 0600 on Unix), flushed to disk, and verifies it strictly with the issuer's JWKS (`--jwks`, or the server's; keys fetched from the server only show that the file is consistent with the keys it publishes). The file must be the plan's range, start where the log now starts and end at the entry the plan's checkpoint signs. It is then moved to `--archive`, never over an existing file. That file is the archive; the server never sees it.
+2. It exports `from..=B` to a temporary file next to `--archive` (mode 0600 on Unix), flushed to disk, and verifies it strictly with the keys of the audit log (`--jwks`, or the server's; keys fetched from the server only show that the file is consistent with the keys it publishes). The file must be the plan's range, start where the log now starts and end at the entry the plan's checkpoint signs. It is then moved to `--archive`, never over an existing file. That file is the archive; the server never sees it.
 3. `POST /admin/audit/prune {"through": B, "archive_sha256": "<sha256 of the file>", "from": <first seq of the file>, "through_hash": <its last entry hash>}`. The server refuses with `prune_archive_mismatch` unless `from` is the first entry it still holds and `through_hash` is the hash at B, so the entries it deletes are exactly the ones in the archive. The CLI then checks the anchor it answers against the archive and fails loudly (exit 2) when it does not match.
 
 Nothing on the server changes before step 3, so a failure or a crash in step 1 or 2 leaves the log as it was. If step 3 fails, the archive is kept and `attenuo audit prune --archive <PATH> --reuse-archive` sends the same request again, after checking that the archive still starts where the log starts; a request that already succeeded answers the same anchor. Copy the archive off the host before the next prune, and check it later with `audit verify --file`. The steps can also be run by hand with `audit export`, `audit verify --file` and the two routes.
@@ -347,7 +355,7 @@ To check the whole history as one log, give the files to `audit verify` oldest f
 
 The anchor is not shipped on a best-effort basis. It is never dropped from a full sink queue, the server records when the sink delivered it (`shipped_at`, shown by `GET /admin/audit/anchors`), queues it again at the next start while it is not delivered, and refuses the next prune with `sink_behind` until it is. A webhook receiver must therefore accept the anchor's body as well as a checkpoint's: one that refuses it holds every later checkpoint behind it, and the sink goes degraded.
 
-Anchors, and the checkpoint at the newest B, are kept forever. Their signatures must keep verifying, so a key that signed one must stay in the JWKS after a key rotation (`[issuer] previous_key_paths`); without it `audit verify` reports the anchor as signed by an unknown key and the log as broken at B + 1.
+Anchors, and the checkpoint at the newest B, are kept forever. Their signatures must keep verifying, so a key that signed one must stay among the keys of the audit log after a key rotation (`[issuer] previous_key_paths`, or `previous_audit_key_paths` once its tokens have expired); without it `audit verify` reports the anchor as signed by an unknown key and the log as broken at B + 1.
 
 `audit_pruned_entries_total` counts the deleted rows, and `audit_db_size_bytes` and `audit_db_free_bytes` show the file's size and the part SQLite freed and reuses. The server never shrinks the file. [`attenuo audit compact`](../reference/cli.md#audit-compact---db-path) does, offline, with the server stopped; it changes no entry and writes none ([deploying](../guides/deploying.md#bounding-the-audit-log), step 5).
 

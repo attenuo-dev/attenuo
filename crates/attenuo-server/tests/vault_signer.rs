@@ -1057,7 +1057,10 @@ async fn a_version_moves_to_the_audit_list_when_it_is_unpinned() {
         attenuo_server::build(&Config::load(&path).unwrap()).map(drop)
     };
     let e = format!("{:#}", start("").unwrap_err());
-    assert!(e.contains(&kid(pk1)) && e.contains("audit verify"), "{e}");
+    let list = "previous_audit_key_paths (or previous_key_paths, while tokens it signed are alive)";
+    for part in [&kid(pk1), "audit verify", "[issuer.vault]", list] {
+        assert!(e.contains(part), "{e}");
+    }
     start(&audit).expect("the start goes through");
 }
 

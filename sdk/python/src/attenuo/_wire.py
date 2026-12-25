@@ -391,6 +391,22 @@ def json_body(resp: httpx.Response) -> Any:
         raise AttenuoError(f"server sent non-JSON ({resp.status_code}): {resp.text[:200]}") from e
 
 
+#: The ``format`` of ``/.well-known/attenuo-audit-keys.json``.
+AUDIT_KEYS_FORMAT = "attenuo-audit-keys-v1"
+
+
+def audit_keys_from_response(resp: httpx.Response, *, jwks: bool = False) -> dict[str, Any]:
+    """The audit keys document of ``resp``, or with ``jwks`` the JWK Set that a server from
+    before the document has in its place. Anything else raises."""
+    body = json_body(resp)
+    what = "JWKS" if jwks else "audit keys document"
+    if not isinstance(body, dict) or not isinstance(body.get("keys"), list):
+        raise AttenuoError(f"server sent no {what}: it has no `keys` list")
+    if not jwks and body.get("format") != AUDIT_KEYS_FORMAT:
+        raise AttenuoError(f"server sent no {what}: its `format` is not `{AUDIT_KEYS_FORMAT}`")
+    return body
+
+
 def resources_json(resource: str | Iterable[str] | None) -> list[str]:
     """RFC 8707 ``resource`` as the list ``POST /token`` takes: ``None`` or an empty iterable is
     none, a string is one. Each must be a non-empty string; the server checks that it is the

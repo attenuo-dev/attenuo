@@ -252,7 +252,7 @@ Server and tool names follow one rule everywhere (catalog, `[[upstreams]]`, capa
 
 **Durability.** With `"normal"` a decision that was answered survives the server process crashing or being killed, because the commit is in the operating system's page cache. If the machine loses power or the kernel crashes before SQLite's next sync (at a WAL checkpoint, normally no more than `wal_checkpoint_seconds` or 256 commits apart), the newest decisions can be lost. What survives is always a prefix of the log: an entry is never half-written, the database is never corrupt, and `audit verify` still passes, with the head at an earlier `seq`. A signed checkpoint you shipped off the host for a lost entry will then show the truncation, as it should. Lease revocations are always committed with `synchronous=FULL`, so a revoked lease cannot come back after a power failure; lease registrations and renewals follow the setting. Choose `"full"` when losing the last moments of the record on power failure is not acceptable; it costs one `fsync` per audit commit (see [performance](../design/performance.md)).
 
-Checkpoints are signed with the issuer key and verified against the JWKS; see [Audit log](../concepts/audit-log.md#signed-checkpoints).
+Checkpoints are signed with the issuer key and verified with the [keys of the audit log](http-api.md#keys-of-the-audit-log); see [Audit log](../concepts/audit-log.md#signed-checkpoints).
 
 ### Single-writer fence
 

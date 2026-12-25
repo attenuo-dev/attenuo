@@ -33,8 +33,10 @@ In the examples the source's file is `/backup/single.sqlite`, the tenant is `gam
 1. Save its public keys, retired ones too. They verify the records later, so take them from the running server:
 
    ```sh
-   curl -fsS https://single.example.com/.well-known/jwks.json > single-jwks.json
+   curl -fsS https://single.example.com/.well-known/attenuo-audit-keys.json > single-audit-keys.json
    ```
+
+   A source from before that document answers `404`: save its `/.well-known/jwks.json` under the same name.
 
 2. Stop its agents. Revoke the leases that are left, by user (`attenuo lease revoke --user <sub>`), or wait until they expire. Decide each open approval, or let it expire. The dry run below says how many are left.
 3. **Then leave the server running for one checkpoint interval** (`[audit] checkpoint_interval_seconds`, 300 by default). A checkpoint must cover the newest record, or the import refuses the file with `source_unverified`.
@@ -47,7 +49,7 @@ Stop every server of the target. Back up the store, the tenants directory and th
 ### 3. Run the command dry
 
 ```sh
-attenuo tenant import --from /backup/single.sqlite --as gamma --jwks single-jwks.json \
+attenuo tenant import --from /backup/single.sqlite --as gamma --jwks single-audit-keys.json \
     --config /etc/attenuo/attenuo.toml --db /var/lib/attenuo/attenuo.sqlite --operator ops --dry-run
 ```
 
@@ -74,7 +76,7 @@ Run the same command without `--dry-run`. The report has:
   marker = "sha256:<64 hex characters>"
   ```
 
-**Keep the report and `single-jwks.json` for good.** Without that key set nobody can check the imported records in a file, and the check needs the number in the report's `its head: seq` line.
+**Keep the report and `single-audit-keys.json` for good.** Without that key set nobody can check the imported records in a file, and the check needs the number in the report's `its head: seq` line.
 
 Running it again is safe. The same source under the same name answers `already_imported`, writes nothing, and prints the two lines again. Every server must be stopped for that too.
 
@@ -119,9 +121,9 @@ With keys in Vault, make the key and pin it in `[tenancy.vault.tenants.gamma]` b
 
   ```sh
   attenuo --server https://attenuo.example.com audit export --tenant gamma --out gamma.jsonl
-  curl -fsS https://attenuo.example.com/t/gamma/.well-known/jwks.json > gamma-jwks.json
-  attenuo audit verify --file gamma.jsonl --tenant gamma --jwks gamma-jwks.json \
-      --source-jwks single-jwks.json --imported-through <seq>
+  curl -fsS https://attenuo.example.com/t/gamma/.well-known/attenuo-audit-keys.json > gamma-audit-keys.json
+  attenuo audit verify --file gamma.jsonl --tenant gamma --jwks gamma-audit-keys.json \
+      --source-jwks single-audit-keys.json --imported-through <seq>
   ```
 
 - Give the agents their new tokens from `/t/gamma/token`. Tokens of the source are not accepted.
@@ -135,7 +137,7 @@ It exits 2 and has written nothing. The [CLI reference](../reference/cli.md#refu
 | Code | What to do |
 | --- | --- |
 | `bad_name`, `operator_invalid` | Fix `--as` or `--operator`. |
-| `jwks_invalid` | Give the source's `/.well-known/jwks.json`: Ed25519 public keys, at most 1 MiB. |
+| `jwks_invalid` | Give the source's saved `/.well-known/attenuo-audit-keys.json` (or its JWKS, from a source before that document): Ed25519 public keys, at most 1 MiB. |
 | `keys_missing` | The file lacks a key that signed the source. The message lists the key ids. Add the retired keys. If it says that the file holds a private key, take that out. |
 | `config_invalid` | `--config` is not the config of a server with tenancy on, or not one for this kind of store. Use the target's own config. |
 | `config_mismatch` | The config belongs to another deployment: its platform key is not this store's. Use the target's own config. |

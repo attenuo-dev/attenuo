@@ -493,6 +493,7 @@ A verifier of tokens needs none of this: the JWKS alone is enough, as with any o
 | `keys` | the keys that verify the audit log, each in the form of a JWKS entry: the one that signs checkpoints and anchors now, then the retired ones. A key of [`[issuer] previous_key_paths`](config.md#issuer) is here and in the JWKS, one of `previous_audit_key_paths` is here only |
 | `authorities` | the keys that signed the certificates in `/.well-known/attenuo-key-certificates.json` at this moment, in the same form. Empty while no delegated key is in use, which is every server today. They say who certified the token keys, and vouch for no checkpoint by being in this member |
 
+- **Who asks it.** `attenuo audit verify` and `attenuo audit prune` without `--jwks`, and `audit_keys()` / `auditKeys()` of the SDKs, ask this document, a tenant's below `/t/{tenant}`. Only when the answer is `404`, as from a server before the document, do they take the JWKS in its place; every other failure is an error.
 - **To verify an export**, pass the document as it is: `attenuo audit verify --file export.jsonl --jwks audit-keys.json`. It is a JWK Set with two more members, and only `keys` is read, so every released version of the CLI and of the SDKs takes it.
 - **To verify a token** use the JWKS and never this document. A key that is here and not in the JWKS verifies no token.
 - Without `previous_audit_key_paths`, and while the issuer key signs the tokens itself, `keys` holds the keys of the JWKS in the same order.

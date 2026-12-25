@@ -1917,7 +1917,8 @@ pub(crate) fn max_ttl(config: &Config) -> anyhow::Result<Duration> {
 /// With Google Cloud KMS they come from the versions the config names, so there it is a version
 /// left out of `verify_versions`.
 /// An HSM (`[issuer.pkcs11]`) has one key for the issuer, so there the earlier ones can only
-/// come from `previous_key_paths`.
+/// come from `previous_audit_key_paths`, or from `previous_key_paths` while tokens they signed
+/// are alive.
 /// A key file is not checked here, as before external signers.
 fn check_external_audit_kids(keys: &IssuerKeys, audit: &dyn AuditLog) -> anyhow::Result<()> {
     let Some(backend) = keys.issuer.signer_backend() else {
@@ -1932,10 +1933,11 @@ fn check_external_audit_kids(keys: &IssuerKeys, audit: &dyn AuditLog) -> anyhow:
     if !missing.is_empty() && backend == crate::external_signer::gcp_kms::BACKEND {
         anyhow::bail!(
             "[issuer.gcp_kms]: the audit log holds checkpoints or anchors signed by kid {}, \
-             which is not among the verifying keys (key_version, verify_versions and \
-             previous_key_paths), so `audit verify` would fail. Name the version in \
-             verify_versions and its kid in expected_kids, or put the key's public file in \
-             previous_key_paths",
+             which is not among the verifying keys (key_version, verify_versions, \
+             previous_key_paths and previous_audit_key_paths), so `audit verify` would fail. \
+             Name the version in verify_versions and its kid in expected_kids, or put the key's \
+             public file in previous_audit_key_paths (or previous_key_paths, while tokens it \
+             signed are alive)",
             missing
                 .iter()
                 .map(|k| format!("`{k}`"))
@@ -1946,8 +1948,10 @@ fn check_external_audit_kids(keys: &IssuerKeys, audit: &dyn AuditLog) -> anyhow:
     if !missing.is_empty() && backend == crate::external_signer::pkcs11::BACKEND {
         anyhow::bail!(
             "[issuer.pkcs11]: the audit log holds checkpoints or anchors signed by kid {}, which \
-             is not among the verifying keys (the HSM's key, and previous_key_paths), so `audit \
-             verify` would fail. Put the key's public file in previous_key_paths",
+             is not among the verifying keys (the HSM's key, previous_key_paths and \
+             previous_audit_key_paths), so `audit verify` would fail. Put the key's public file \
+             in previous_audit_key_paths (or previous_key_paths, while tokens it signed are \
+             alive)",
             missing
                 .iter()
                 .map(|k| format!("`{k}`"))
@@ -1958,10 +1962,11 @@ fn check_external_audit_kids(keys: &IssuerKeys, audit: &dyn AuditLog) -> anyhow:
     if !missing.is_empty() {
         anyhow::bail!(
             "[issuer.vault]: the audit log holds checkpoints or anchors signed by kid {}, which \
-             is not among the verifying keys (Vault's versions that expected_kids lists, and \
-             previous_key_paths), so `audit verify` would fail. Add the kid to expected_kids \
-             if Vault still lists its version, or put the key's public file in \
-             previous_key_paths",
+             is not among the verifying keys (Vault's versions that expected_kids lists, \
+             previous_key_paths and previous_audit_key_paths), so `audit verify` would fail. Add \
+             the kid to expected_kids if Vault still lists its version, or put the key's public \
+             file in previous_audit_key_paths (or previous_key_paths, while tokens it signed are \
+             alive)",
             missing
                 .iter()
                 .map(|k| format!("`{k}`"))

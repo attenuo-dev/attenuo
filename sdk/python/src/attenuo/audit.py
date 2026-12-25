@@ -1,14 +1,16 @@
 """Offline verification of an audit export.
 
 ``verify_export`` re-checks a file written by ``attenuo audit export`` (or
-``AdminClient.audit_export``) with nothing but the issuer's public keys: the SHA-256 hash chain
-over RFC 8785 canonical JSON, the range the header declares, and the Ed25519 checkpoint
-signatures. It follows the Rust ``verify_export_with`` (``attenuo audit verify --file``) rule
-for rule, so the same file gives the same verdict, and the same ``first_bad_seq``, in both::
+``AdminClient.audit_export``) with nothing but the public keys of the audit log: the SHA-256
+hash chain over RFC 8785 canonical JSON, the range the header declares, and the Ed25519
+checkpoint signatures. It follows the Rust ``verify_export_with`` (``attenuo audit verify
+--file``) rule for rule, so the same file gives the same verdict, and the same ``first_bad_seq``,
+in both::
 
     from attenuo.audit import verify_export
 
-    report = verify_export("audit.jsonl", checkpoint_public_keys=jwks)  # GET /.well-known/jwks.json
+    keys = client.audit_keys()  # GET /.well-known/attenuo-audit-keys.json
+    report = verify_export("audit.jsonl", checkpoint_public_keys=keys)
     assert report.ok, report
 
 ``cross_check`` adds the SR-21 comparison with checkpoints the server shipped off the host
@@ -19,7 +21,7 @@ the same ``seq`` and reason in both::
 
     from attenuo.audit import cross_check
 
-    cross = cross_check("audit.jsonl", "shipped.jsonl", checkpoint_public_keys=jwks)
+    cross = cross_check("audit.jsonl", "shipped.jsonl", checkpoint_public_keys=keys)
     assert cross.ok, (cross.mismatches, cross.anchors.mismatches)
 
 The same file holds the signed anchors of the prunes (``attenuo-shipped-anchor-v1``), and
@@ -37,7 +39,7 @@ one log, as ``attenuo audit verify --file a --file b`` does::
 
     from attenuo.audit import verify_exports
 
-    report = verify_exports(["archive-1.jsonl", "retained.jsonl"], checkpoint_public_keys=jwks)
+    report = verify_exports(["archive-1.jsonl", "retained.jsonl"], checkpoint_public_keys=keys)
     assert report.ok, (report.files, report.links)
 
 An export of the default chain has a header of format ``attenuo-audit-export-v2``. An export of
@@ -49,7 +51,7 @@ the default one; no released server writes it yet. Say which chain you expect wi
 (``attenuo audit export --open``, format ``attenuo-audit-opened-v1``), which is a copy to read and
 no evidence::
 
-    report = verify_export("acme.jsonl", checkpoint_public_keys=jwks, tenant="acme")
+    report = verify_export("acme.jsonl", checkpoint_public_keys=keys, tenant="acme")
     assert report.ok, report
 
 A chain imported from another store starts with a section that store signed, in the version 1
@@ -58,9 +60,9 @@ header, so give the source store's keys apart and say where the import ended::
 
     report = verify_export(
         "acme.jsonl",
-        checkpoint_public_keys=jwks,
+        checkpoint_public_keys=keys,
         tenant="acme",
-        source_public_keys=source_jwks,
+        source_public_keys=source_keys,
         imported_through=6120,
     )
 
@@ -446,9 +448,11 @@ def verify_export(
     of ``attenuo audit export --format json``. A ``str`` is always a path: pass
     ``text.splitlines()`` for text in memory.
 
-    ``checkpoint_public_keys`` is the issuer's JWKS (``{"keys": [...]}``, as served at
-    ``/.well-known/jwks.json``) or a mapping of ``kid`` to the raw 32-byte Ed25519 public key
-    (``bytes``) or its base64url ``x``.
+    ``checkpoint_public_keys`` is a JWK Set (``{"keys": [...]}``) or a mapping of ``kid`` to
+    the raw 32-byte Ed25519 public key (``bytes``) or its base64url ``x``. The JWK Set to pass
+    is the server's ``/.well-known/attenuo-audit-keys.json``, as
+    :meth:`~attenuo.Client.audit_keys` returns it or saved to a file: the JWKS lacks the keys
+    that are kept for the audit log only.
 
     Strict like ``attenuo audit verify --file``: the header is required, entries outside its
     ``from..=to`` fail, a file short of that range fails, and so do entries after the last valid
@@ -1056,7 +1060,7 @@ def cross_check(
     checkpoint that already left the host (the checkpoint sink) is what they cannot change.
 
     ``export`` and ``shipped`` are file paths or iterables of lines, as for
-    :func:`verify_export`; ``checkpoint_public_keys`` is the same JWKS or ``kid`` map. For each
+    :func:`verify_export`; ``checkpoint_public_keys`` is the same JWK Set or ``kid`` map. For each
     shipped checkpoint inside the export's declared range:
 
     - it must verify against the keys (a forged shipped copy would otherwise be trusted);

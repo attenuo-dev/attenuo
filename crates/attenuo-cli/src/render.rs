@@ -1279,6 +1279,18 @@ pub(crate) fn render_keys_reload(v: &Value) -> String {
             out.push_str(&format!("  {verb:<8} {kid}\n"));
         }
     }
+    // Sent only when a key was or is for the audit log only. Those are among the keys counted
+    // above and verify no token.
+    if v.get("audit_only_kids").is_some() {
+        let kids = strs("audit_only_kids");
+        out.push_str(&format!(
+            "for the audit log only, verifying no token: {}\n",
+            kids.len()
+        ));
+        for kid in kids {
+            out.push_str(&format!("  log only {kid}\n"));
+        }
+    }
     out.push_str(&format!(
         "audit checkpoints signed by: {}\n",
         one("audit_signing_kid")
@@ -2640,6 +2652,35 @@ would revoke 1 lease(s) if revoked now
         assert_eq!(
             super::keys_reload_warnings(&json!({"kept_until_restart": []})),
             ""
+        );
+    }
+
+    #[test]
+    fn keys_reload_names_the_keys_for_the_audit_log_only() {
+        let mut answer = json!({
+            "signing_kid": "new", "previous_signing_kid": "new", "changed": true,
+            "verifying_kids": ["new", "old"], "added": [], "removed": [],
+            "audit_only_kids": ["old\u{1b}"], "audit_signing_kid": "new",
+            "warnings": ["tokens signed by kid `old` no longer verify\u{7}"],
+        });
+        assert_eq!(
+            super::render_keys_reload(&answer),
+            "signing key: new (kept)\n\
+             verifying keys: 2 in force, 0 added, 0 removed\n\
+             for the audit log only, verifying no token: 1\n\
+             \x20 log only old\\u{1b}\n\
+             audit checkpoints signed by: new\n"
+        );
+        assert_eq!(
+            super::keys_reload_warnings(&answer),
+            "warning: tokens signed by kid `old` no longer verify\\u{7}\n"
+        );
+        // A key that moved back: the member is there and empty.
+        answer["audit_only_kids"] = json!([]);
+        let out = super::render_keys_reload(&answer);
+        assert!(
+            out.contains("verifying no token: 0\naudit checkpoints"),
+            "{out}"
         );
     }
 

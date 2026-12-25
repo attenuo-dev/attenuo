@@ -153,6 +153,34 @@ interface RetryBound {
   waiting?: (ms: number) => void;
 }
 
+/** The `format` of `/.well-known/attenuo-audit-keys.json`. */
+const AUDIT_KEYS_FORMAT = "attenuo-audit-keys-v1";
+
+/**
+ * What `auditKeys` returns: the audit keys document, or the JWK Set of a server from before it,
+ * which has `keys` only.
+ */
+export interface AuditKeys extends Jwks {
+  /** The keys that verify the audit log, the one that signs it now first. */
+  keys: NonNullable<Jwks["keys"]>;
+  format?: string;
+  /** Who certified the delegated token keys in use. They verify no checkpoint. */
+  authorities?: NonNullable<Jwks["keys"]>;
+}
+
+function auditKeysOf(body: unknown, what: "audit keys document" | "JWKS"): AuditKeys {
+  const b = w.asObject(body, what);
+  if (!Array.isArray(b.keys)) {
+    throw new AttenuoError(`server sent no ${what}: it has no \`keys\` list`);
+  }
+  if (what !== "JWKS" && b.format !== AUDIT_KEYS_FORMAT) {
+    throw new AttenuoError(
+      `server sent no ${what}: its \`format\` is not \`${AUDIT_KEYS_FORMAT}\``,
+    );
+  }
+  return b as unknown as AuditKeys;
+}
+
 export class AttenuoClient {
   readonly serverUrl: string;
   /** Default bearer; assign a new one after a re-exchange. */
@@ -731,6 +759,33 @@ export class AttenuoClient {
       endpoint = `${this.serverUrl}/mcp/${w.pathSegment(serverOrEndpoint, "server")}`;
     }
     return discoverResource(endpoint, { ...rest, fetch: this.http.fetcher });
+  }
+
+  /**
+   * The public keys that verify the audit log's checkpoints and prune anchors, for
+   * `checkpointPublicKeys` of `verifyExport`.
+   *
+   * This is `GET /.well-known/attenuo-audit-keys.json`, whole: `format`, `keys` and
+   * `authorities`. It has keys that the JWKS does not, those of
+   * `[issuer] previous_audit_key_paths`; they verify no token. Its `authorities` verify no
+   * checkpoint, and no verifier here reads them. A server from before the document answers
+   * `404`, and then, and only then, its JWKS is returned. Any other answer that is not the
+   * document throws. For a tenant's chain, make the client with the tenant's URL
+   * (`https://host/t/<tenant>`).
+   *
+   * A proxy that answers `404` for the document in front of a newer server leads to the JWKS
+   * too. The result then has no `format`, and no key that is listed for the audit log only, so
+   * entries that such a key signed do not verify with it.
+   *
+   * Keys fetched from the server only show that an export is consistent with what the server
+   * publishes. Save the document with each export to have a stronger check later.
+   */
+  async auditKeys(): Promise<AuditKeys> {
+    const get = (path: string) => this.retrying(() => this.http.get(path));
+    const res = await get("/.well-known/attenuo-audit-keys.json");
+    if (res.status !== 404) return auditKeysOf(await w.jsonBody(res), "audit keys document");
+    await res.body?.cancel().catch(() => undefined);
+    return auditKeysOf(await w.jsonBody(await get("/.well-known/jwks.json")), "JWKS");
   }
 
   /** `GET /.well-known/jwks.json`. */

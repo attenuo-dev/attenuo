@@ -919,7 +919,8 @@ async fn a_rotation_goes_in_force_by_keys_reloads() {
         )
         .unwrap();
     let err = start_error_in(copy.path(), &Opts::versions(&h.gcp, 2, &[]));
-    for part in [&kid(pk1), "verify_versions", "[issuer.gcp_kms]"] {
+    let list = "previous_audit_key_paths (or previous_key_paths, while tokens it signed are alive)";
+    for part in [&kid(pk1), "verify_versions", "[issuer.gcp_kms]", list] {
         assert!(err.contains(part), "{err}");
     }
     let path = write_config(copy.path(), &h.admin, &with_file);

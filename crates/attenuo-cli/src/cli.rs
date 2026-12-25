@@ -22,7 +22,8 @@ pub(crate) struct Cli {
 
     /// Base URL of the server's admin API, for a server with `[admin] listen`. Every request
     /// to `/admin/*` goes here; every other request (tokens, AuthZEN, the proxy, `health`,
-    /// the JWKS) still goes to `--server`. Unset or empty, `/admin/*` goes to `--server` too.
+    /// the JWKS, the keys of the audit log) still goes to `--server`. Unset or empty,
+    /// `/admin/*` goes to `--server` too.
     #[arg(long, global = true, env = "ATTENUO_ADMIN_SERVER", value_name = "URL")]
     pub admin_server: Option<String>,
 
@@ -299,8 +300,8 @@ pub(crate) struct TenantImportArgs {
     /// The tenant's name.
     #[arg(long = "as", value_name = "TENANT")]
     pub tenant: String,
-    /// JWKS file with every key that signed the source's checkpoints and anchors (public keys
-    /// only).
+    /// The source server's saved `/.well-known/attenuo-audit-keys.json`, or a JWK Set with
+    /// every key that signed its checkpoints and anchors (public keys only).
     #[arg(long, value_name = "PATH")]
     pub jwks: std::path::PathBuf,
     /// The config file of the target's servers, for the keys they hold. Run the command as the
@@ -479,11 +480,12 @@ pub(crate) struct StoreImportArgs {
     /// The stopped server's SQLite file: its `[audit] sqlite_path`.
     #[arg(long, value_name = "PATH")]
     pub from: std::path::PathBuf,
-    /// JWKS file with every key that signed the log's checkpoints and anchors (the server's
-    /// `/.well-known/jwks.json`, with the keys a rotation retired).
+    /// The server's saved `/.well-known/attenuo-audit-keys.json`, or a JWK Set with every key
+    /// that signed the log's checkpoints and anchors, the keys a rotation retired included.
     #[arg(long, value_name = "PATH")]
     pub jwks: std::path::PathBuf,
-    /// Directory of the JWK Sets of the chains other than the default, for a store with
+    /// Directory of the public keys of the chains other than the default (each a JWK Set, such
+    /// as the chain's saved audit keys document), for a store with
     /// tenancy on: `<tenant>.json` and `platform.json` (each chain's public keys, retired
     /// ones too), and `<tenant>.source.json` (the source store's keys of a tenant's
     /// imported chain). A store with such a chain is refused without it.
@@ -838,12 +840,13 @@ pub(crate) enum AdminTlsCmd {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum AdminKeyCmd {
-    /// Ask the server to re-read the key files named by `[issuer] private_key_pem_path` and
-    /// `previous_key_paths` in its config file and put them in force without a restart
-    /// (`POST /admin/keys/reload`, role `admin`). Prints the signing key id before and after,
-    /// the key ids added to and removed from the verifying set, and the sections of the file
-    /// that differ from the ones in force and need a restart; warnings go to stderr, and the
-    /// exit status stays 0. On a refusal (a key file that cannot be read or is not an Ed25519
+    /// Ask the server to re-read the key files named by `[issuer] private_key_pem_path`,
+    /// `previous_key_paths` and `previous_audit_key_paths` in its config file and put them in
+    /// force without a restart (`POST /admin/keys/reload`, role `admin`). Prints the signing
+    /// key id before and after, the key ids added to and removed from the verifying set, the
+    /// keys that are for the audit log only (they verify no token), and the sections of the
+    /// file that differ from the ones in force and need a restart; warnings go to stderr, and
+    /// the exit status stays 0. On a refusal (a key file that cannot be read or is not an Ed25519
     /// key, a key listed twice, a reload that drops the current key or a key that signed the
     /// audit log) the keys in force are unchanged. Only key ids are shown, never a key.
     Reload {
@@ -851,7 +854,7 @@ pub(crate) enum AdminKeyCmd {
         /// every token it signed stops verifying at once (key compromise).
         #[arg(long)]
         allow_drop_current: bool,
-        /// Accept verifying keys that leave out a key that signed audit checkpoints or anchors
+        /// Accept key files that leave out a key that signed audit checkpoints or anchors
         /// the log holds: `attenuo audit verify` then reports them as signed by an unknown key.
         #[arg(long)]
         allow_drop_audit_key: bool,
@@ -1663,7 +1666,8 @@ pub(crate) enum AuditCmd {
     },
     /// Walk the whole hash chain and verify the signed checkpoints. Exits 2 if the chain is
     /// broken or a checkpoint is invalid. With `--file`, verify an exported file offline
-    /// instead (it needs only the issuer's JWKS, no admin token); that check is strict: it
+    /// instead (it needs only the public keys of the audit log, no admin token); that check is
+    /// strict: it
     /// also fails if the file holds entries outside the range its header declares, or entries
     /// after its last valid checkpoint (unless `--allow-unsigned-tail`). Add `--checkpoints`
     /// to cross-check the export against checkpoints and prune anchors shipped off the host.
@@ -1679,10 +1683,12 @@ pub(crate) enum AuditCmd {
         /// json` object). Repeat it, oldest file first, to verify several files as one log.
         #[arg(long)]
         file: Vec<std::path::PathBuf>,
-        /// JWKS file holding the issuer keys; with `--file` and without this, the JWKS is
-        /// fetched from `<server>/.well-known/jwks.json`, and the check then only shows that
-        /// the file is consistent with the keys the server publishes. Pass keys you saved
-        /// yourself for a stronger check.
+        /// A file with the keys of the audit log: a saved
+        /// `/.well-known/attenuo-audit-keys.json`, or a JWK Set. With `--file` and without
+        /// this, the keys are fetched from `<server>/.well-known/attenuo-audit-keys.json`
+        /// (from a server that does not have that document, from its JWKS), and the check then
+        /// only shows that the file is consistent with the keys the server publishes. Pass keys
+        /// you saved yourself for a stronger check.
         #[arg(long, requires = "file")]
         jwks: Option<std::path::PathBuf>,
         /// With `--file`: accept entries after the export's last valid checkpoint, which only
@@ -1709,7 +1715,7 @@ pub(crate) enum AuditCmd {
         /// header names another chain is refused. An imported chain (its form is in the
         /// export's header, format v3) is checked in that form: its imported section under
         /// `--source-jwks`. Without `--jwks` the keys are fetched from
-        /// `<server>/t/<tenant>/.well-known/jwks.json`. Not with `--checkpoints`: shipped
+        /// `<server>/t/<tenant>/.well-known/attenuo-audit-keys.json`. Not with `--checkpoints`: shipped
         /// items are checked for the default chain only.
         #[arg(long, conflicts_with_all = ["checkpoints", "platform"])]
         tenant: Option<String>,
@@ -1722,8 +1728,9 @@ pub(crate) enum AuditCmd {
         /// the server. Not with `--checkpoints`.
         #[arg(long, conflicts_with = "checkpoints")]
         platform: bool,
-        /// With `--file --tenant`: the JWK Set of the source store of an imported chain (the
-        /// keys that signed what the tenant's chain held before the import). Its keys vouch
+        /// With `--file --tenant`: the JWK Set of the source store of an imported chain, such
+        /// as its saved audit keys document (the keys that signed what the tenant's chain held
+        /// before the import). Its keys vouch
         /// for the imported section only (checkpoints and anchors at or below
         /// `--imported-through`), never for the tenant's own rows; a checkpoint of the
         /// imported section signed by a key of `--jwks` alone fails. Needs
@@ -1781,7 +1788,8 @@ pub(crate) enum AuditCmd {
     /// The steps: ask the server for the plan (the largest boundary its guards allow at or
     /// below `--through`, or for entries older than `--before`); export `from..=through` to a
     /// temporary file next to `--archive` (mode 0600 on Unix), flushed to disk; verify it
-    /// strictly with the JWKS (`--jwks`, else the server's `/.well-known/jwks.json`) and check
+    /// strictly with the keys of the audit log (`--jwks`, else the server's
+    /// `/.well-known/attenuo-audit-keys.json`) and check
     /// it is the plan's range; move it to `--archive` (never over an existing file); take the
     /// SHA-256 of its bytes; and `POST /admin/audit/prune` with the archive's first seq and
     /// last entry hash, which the server checks before it signs that digest into the prune
@@ -1808,9 +1816,11 @@ pub(crate) enum AuditCmd {
         /// entries.
         #[arg(long, value_name = "PATH", required_unless_present = "dry_run")]
         archive: Option<std::path::PathBuf>,
-        /// JWKS file holding the issuer keys to verify the archive with; without it the JWKS
-        /// is fetched from `<server>/.well-known/jwks.json`, which only shows that the archive
-        /// is consistent with the keys the server publishes.
+        /// A file with the keys of the audit log to verify the archive with: a saved
+        /// `/.well-known/attenuo-audit-keys.json`, or a JWK Set. Without it the keys are
+        /// fetched from `<server>/.well-known/attenuo-audit-keys.json` (from a server that does
+        /// not have that document, from its JWKS), which only shows that the archive is
+        /// consistent with the keys the server publishes.
         #[arg(long)]
         jwks: Option<std::path::PathBuf>,
         /// Print the plan and stop. Changes nothing.
