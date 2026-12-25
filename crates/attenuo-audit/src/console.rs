@@ -124,8 +124,8 @@ pub fn taken_login_key(state_sha256: &[u8; 32]) -> [u8; 32] {
 /// What the address key of a taken sign-in starts with ([`taken_client`]): it marks the row as a
 /// callback's, which [`ConsoleSessionStore::console_put_login`] never displaces. No address key
 /// has a parenthesis (`attenuo-server`'s `peer_key` is an IPv4 address, an IPv6 /64 or
-/// `unknown`), and a put with a key that starts with this is refused. A row an earlier version
-/// took has this alone as its key: it counts for no address.
+/// `unknown`), and a put with a key that starts with this is refused. A row with
+/// this alone as its key counts for no address.
 pub const TAKEN_CLIENT: &str = "(taken)";
 
 /// The address key a sign-in started from `client` is kept with once it is taken: the mark

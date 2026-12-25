@@ -1386,15 +1386,14 @@ async fn finish_login(
         });
     };
     let done = finish_taken(ctx, &pending, secret, q, now).await;
-    if done.is_err() {
-        // Its place is free before the answer. What is gone already is no error.
-        if let Err(e) = sessions.drop_taken_login(pending.state_sha256).await {
-            tracing::warn!(
-                error = %e,
-                "console sign-in: a refused sign-in could not be deleted; it keeps its place \
-                 until its time is over"
-            );
-        }
+    // Its place is free before the answer, whatever that is. A session that was made or raised
+    // took the row with it, and what is gone already is no error.
+    if let Err(e) = sessions.drop_taken_login(pending.state_sha256).await {
+        tracing::warn!(
+            error = %e,
+            "console sign-in: a sign-in that ended could not be deleted; it keeps its place \
+             until its time is over"
+        );
     }
     done
 }

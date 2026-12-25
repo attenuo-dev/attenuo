@@ -461,8 +461,8 @@ fn reason_or(given: Option<String>, what: &str, who: &AdminIdentity) -> Result<S
     Ok(reason)
 }
 
-/// The reason of a revocation as an answer shows it: at most [`MAX_REASON`] characters. A row
-/// of an earlier version can hold a longer one, which is cut and then ends in `…`.
+/// The reason of a revocation as an answer shows it: at most [`MAX_REASON`] characters. A
+/// longer one that is stored already is cut and then ends in `…`.
 fn shown_reason(stored: Option<&str>) -> Option<Cow<'_, str>> {
     let reason = stored?;
     if reason.chars().nth(MAX_REASON).is_none() {

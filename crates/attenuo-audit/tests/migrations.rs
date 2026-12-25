@@ -2286,8 +2286,8 @@ fn a_version_11_file_gains_the_console_tables() {
     assert_eq!(user_version(&path), i64::from(SCHEMA_VERSION));
 }
 
-/// A sign-in taken by a server from before the address was kept has the bare mark as its address
-/// key: it counts toward the total and for no address, and never gives way.
+/// A taken sign-in with the bare mark as its address key counts toward the total and for no
+/// address, and never gives way.
 #[test]
 fn a_sign_in_taken_without_its_address_counts_toward_the_total_only() {
     use attenuo_audit::{ConsoleLimits, ConsoleLogin, ConsoleSessionStore, LoginPut, TAKEN_CLIENT};

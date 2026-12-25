@@ -1552,8 +1552,8 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
             }
         }
         Err(_) => tracing::warn!(
-            "requests still running after the drain, or an [[audit.export]] sink that waits for \
-             a key service, hold the server's stores: the database stays open and fenced until \
+            "requests or console sign-ins still running after the drain, or an [[audit.export]] \
+             sink that waits for a key service, hold the server's stores: the database stays open and fenced until \
              they end or the process exits"
         ),
     }

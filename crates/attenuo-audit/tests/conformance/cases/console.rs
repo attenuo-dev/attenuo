@@ -1399,11 +1399,6 @@ fn still_taken(db: &Db, state: &[u8; 32], n: u32, now: i64) -> bool {
     }
 }
 
-/// Review round 2, item 5: a flood of new sign-ins displaces only sign-ins not yet taken. A
-/// taken one (a callback redeeming its code) is never the client's oldest nor the heaviest
-/// client's; it still counts toward the total cap and still ends; when only taken ones are left
-/// at the cap, a new sign-in is refused and nothing changes. The taken address key cannot be
-/// put.
 /// A put and a take of one address at once: whichever comes first, the address holds its share
 /// and no more, a taken sign-in stays, and the put is refused only when every other is taken.
 pub fn a_put_racing_a_take_keeps_the_share(f: &dyn Factory) {
@@ -1466,6 +1461,11 @@ pub fn a_put_racing_a_take_keeps_the_share(f: &dyn Factory) {
     }
 }
 
+/// A flood of new sign-ins displaces only sign-ins not yet taken. A
+/// taken one (a callback redeeming its code) is never the client's oldest nor the heaviest
+/// client's; it still counts toward the total cap and still ends; when only taken ones are left
+/// at the cap, a new sign-in is refused and nothing changes. The taken address key cannot be
+/// put.
 pub fn a_login_flood_never_displaces_a_taken_sign_in(f: &dyn Factory) {
     let name = f.name();
     // One client at its share, its oldest taken: the taken one counts and stays, so the next one
