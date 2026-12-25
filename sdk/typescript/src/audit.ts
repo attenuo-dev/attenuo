@@ -385,8 +385,9 @@ export type ExportSource =
 export interface CrossCheckOptions extends Pick<VerifyExportOptions, "checkpointPublicKeys"> {
   /**
    * The export is to run to the head of the log, so a shipped item that shows a longer log is a
-   * mismatch, and so is a shipped file with no checkpoint. Collect the shipped copies first and
-   * export after that: a checkpoint signed in between is past the export's end too. Default false.
+   * mismatch, and so is a shipped file with no checkpoint of an entry. An export that starts after
+   * the newest shipped checkpoint has to follow it. Collect the shipped copies first and export
+   * after that: a checkpoint signed in between is past the export's end too. Default false.
    */
   expectHead?: boolean;
 }
@@ -1110,8 +1111,8 @@ async function inconsistency(env: Obj, cp: CheckpointFields): Promise<string | u
  * replace `verifyExport`: run both.
  *
  * With `expectHead` a shipped checkpoint past the export's end is a mismatch (it must verify too),
- * and so is a prune anchor whose prune record is past it. So is a shipped file with no checkpoint,
- * since nothing in it shows how far the log ran. An export with no entry ends at seq 0, whatever
+ * and so is a prune anchor whose prune record is past it. So is a shipped file with no checkpoint
+ * of an entry, since nothing in it shows how far the log ran. An export with no entry ends at seq 0, whatever
  * range its header names, so every shipped checkpoint of an entry is past its end. An export that
  * starts after the newest shipped checkpoint has to follow it: its header holds the anchor of the
  * prune before it, or its first entry links to the one that checkpoint signs.
@@ -1151,13 +1152,14 @@ export async function crossCheck(
   const entryHashes = new Map(entries.map((e) => [e.seq, e.entry_hash]));
   const firstBySeq = new Map<number, ShippedLine>();
   const mismatches: ShippedMismatch[] = ofATenant === undefined ? [] : [ofATenant];
-  if (expectHead && shipped.length === 0) {
+  // One at seq 0 is of the empty log: it shows no entry.
+  if (expectHead && shipped.every((s) => s.checkpoint.seq === 0)) {
     mismatches.push({
       seq: to,
       line: 0,
       reason:
-        "the shipped file holds no checkpoint, so nothing shows that the export runs to the " +
-        "head of the log",
+        "the shipped file holds no checkpoint of an entry, so nothing shows that the export runs " +
+        "to the head of the log",
     });
   }
   let inRange = 0;
@@ -1276,9 +1278,9 @@ export async function crossCheck(
 /**
  * Why an export that starts with the entry `first` and is to run to the head of the log does not go
  * on from `cp`, the newest shipped checkpoint. `undefined` when that is not before the export's
- * start (it is compared there), or when something ties the start to the log it is of: the header's
- * own anchor, which has to be among the shipped ones, or a first entry that links to the one the
- * checkpoint signs.
+ * start (it is compared there) or is at seq 0 (it is of no entry), or when something ties the start
+ * to the log it is of: the header's own anchor, which has to be among the shipped ones, or a first
+ * entry that links to the one the checkpoint signs.
  */
 async function newestBefore(
   header: Obj,
@@ -1287,7 +1289,7 @@ async function newestBefore(
   keys: Keys,
 ): Promise<string | undefined> {
   const from = header.from as number;
-  if (cp.seq >= from || (cp.seq === 0 && from <= 1)) return undefined;
+  if (cp.seq >= from || cp.seq === 0) return undefined;
   const anchor = (header.anchor ?? undefined) as Anchor | undefined;
   if (anchor !== undefined && anchor.through_seq + 1 === from) return undefined;
   if (cp.seq + 1 === from && first.prev_hash === cp.head_hash) {
@@ -1340,6 +1342,7 @@ async function checkAnchors(
   let checked = 0;
   let matched = 0;
   let beyond = 0;
+  const entryHashes = new Map(entries.map((e) => [e.seq, e.entry_hash]));
   const firstByThrough = new Map<number, ShippedAnchor>();
   let headerSeen = false;
   for (const s of shipped) {
@@ -1406,8 +1409,15 @@ async function checkAnchors(
       continue;
     }
     checked++;
+    // The export holds the record of this prune: it is the one the anchor signs.
+    const held = entryHashes.get(a.prune_seq);
+    const anotherRecord = held !== undefined && held !== a.prune_entry_hash;
+    const notThatRecord =
+      `the export's entry at seq ${a.prune_seq} is not the record of this prune that the shipped ` +
+      "anchor signs (history rewritten after shipping)";
     if (through + 1 < from) {
-      matched++;
+      if (anotherRecord) fail(notThatRecord);
+      else matched++;
     } else if (atStart) {
       headerSeen = true;
       if (headerAnchor === undefined) {
@@ -1417,6 +1427,7 @@ async function checkAnchors(
         );
       } else if (sameAnchor(headerAnchor, a)) {
         if (pastEnd && expectHead) fail(pastTheHead);
+        else if (anotherRecord) fail(notThatRecord);
         else matched++;
       } else {
         fail("the export's header carries another anchor for this boundary than the one shipped");

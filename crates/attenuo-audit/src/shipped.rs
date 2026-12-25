@@ -320,8 +320,8 @@ pub struct CrossCheckReport {
 pub struct CrossCheckOptions {
     /// The export is to run to the head of the log (the CLI's `--expect-head`). A shipped item
     /// that shows a longer log is then a mismatch: a checkpoint past the export's end, or a
-    /// prune anchor whose prune record is past it. So is a shipped file with no checkpoint at
-    /// all, since nothing in it shows how far the log ran. An export with no entry ends at
+    /// prune anchor whose prune record is past it. So is a shipped file with no checkpoint of
+    /// an entry, since nothing in it shows how far the log ran. An export with no entry ends at
     /// seq 0, whatever range its header names, so every shipped checkpoint of an entry is past
     /// its end. An export that starts after the newest shipped checkpoint has to follow it: its
     /// header holds the anchor of the prune before it, or its first entry links to the one that
@@ -344,7 +344,7 @@ fn range_of(export: &Export, options: CrossCheckOptions) -> (u64, u64) {
 
 /// Why `export`, which holds entries and is to run to the head of the log, does not go on from
 /// `cp`, the newest shipped checkpoint, at `seq`: `None` when that is not before the export's
-/// start (it is compared there), or when something ties the start to the log it is of. That is
+/// start (it is compared there) or is at seq 0 (it is of no entry), or when something ties the start to the log it is of. That is
 /// the header's own anchor, which [`cross_check_anchors_with`] wants among the shipped ones, or a
 /// first entry that links to the one the checkpoint signs.
 fn newest_before(
@@ -355,7 +355,7 @@ fn newest_before(
 ) -> Option<String> {
     let header = export.header.as_ref();
     let from = header.map_or(1, |h| h.from);
-    if seq >= from || (seq == 0 && from <= 1) {
+    if seq >= from || seq == 0 {
         return None;
     }
     let anchor = header.and_then(|h| h.anchor.as_ref());
@@ -433,12 +433,13 @@ pub fn cross_check_with(
     if let Some(m) = export_of_a_tenant(export) {
         mismatches.push(m);
     }
-    if options.expect_head && shipped.is_empty() {
+    // One at seq 0 is of the empty log: it shows no entry.
+    if options.expect_head && shipped.iter().all(|s| s.checkpoint.seq == 0) {
         mismatches.push(ShippedMismatch {
             seq: to,
             line: 0,
-            reason: "the shipped file holds no checkpoint, so nothing shows that the export runs \
-                     to the head of the log"
+            reason: "the shipped file holds no checkpoint of an entry, so nothing shows that the \
+                     export runs to the head of the log"
                 .to_string(),
         });
     }
@@ -722,7 +723,9 @@ pub fn cross_check_anchors(
 ///   must be the export header's anchor, member for member;
 /// - an anchor whose boundary is at or past the export's start says entries the export holds
 ///   were pruned: the log was **rewound** to before that prune (a restored backup, or the
-///   anchor row removed), and it is reported.
+///   anchor row removed), and it is reported;
+/// - the export's entry at `prune_seq`, when it holds one, must hash to the anchor's
+///   `prune_entry_hash`.
 ///
 /// An anchor whose prune record is past the export's end is not checked (an archive, or an
 /// export taken before that prune), except when its boundary lies inside the export and is
@@ -746,6 +749,11 @@ pub fn cross_check_anchors_with(
     let (from, to) = range_of(export, options);
     let last = export.entries.last().map_or(to, |e| e.seq.max(to));
     let header_anchor = export.header.as_ref().and_then(|h| h.anchor.as_ref());
+    let entry_hash: BTreeMap<u64, &str> = export
+        .entries
+        .iter()
+        .map(|e| (e.seq, e.entry_hash.as_str()))
+        .collect();
     let mut mismatches = Vec::new();
     let (mut checked, mut matched, mut beyond) = (0u64, 0u64, 0u64);
     let mut first_by_through: BTreeMap<u64, (usize, &Anchor)> = BTreeMap::new();
@@ -842,12 +850,28 @@ pub fn cross_check_anchors_with(
             continue;
         }
         checked += 1;
+        // The export holds the record of this prune: it is the one the anchor signs.
+        let another_record = entry_hash
+            .get(&a.prune_seq)
+            .is_some_and(|h| *h != a.prune_entry_hash);
+        let not_that_record = || {
+            format!(
+                "the export's entry at seq {} is not the record of this prune that the shipped \
+                 anchor signs (history rewritten after shipping)",
+                a.prune_seq
+            )
+        };
         if a.through_seq.saturating_add(1) < from {
-            matched += 1;
+            if another_record {
+                fail(not_that_record());
+            } else {
+                matched += 1;
+            }
         } else if at_start {
             header_seen = true;
             match header_anchor {
                 Some(h) if h == a && past_end && options.expect_head => fail(past_the_head()),
+                Some(h) if h == a && another_record => fail(not_that_record()),
                 Some(h) if h == a => matched += 1,
                 Some(_) => fail(
                     "the export's header carries another anchor for this boundary than the \

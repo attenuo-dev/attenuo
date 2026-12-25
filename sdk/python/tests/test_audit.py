@@ -917,7 +917,7 @@ def test_the_golden_archives_and_retained_export_account_for_both_shipped_anchor
 
 @needs_golden
 def test_an_export_that_is_to_run_to_the_head_fails_when_newer_items_were_shipped() -> None:
-    assert len(golden_checks()) == 30
+    assert len(golden_checks()) == 34
     assert golden_cross("archive-1.jsonl", "shipped.jsonl").ok
     r = golden_cross("archive-1.jsonl", "shipped.jsonl", expect_head=True)
     assert not r.ok

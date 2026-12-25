@@ -1097,7 +1097,9 @@ def cross_check(
     - an anchor below the export's start is an older prune, accounted for;
     - the anchor of the boundary right before the export's start must be the header's anchor;
     - an anchor whose boundary is at or past the export's start says entries the export holds
-      were pruned: the log was **rewound** (a restored backup, or the anchor row removed).
+      were pruned: the log was **rewound** (a restored backup, or the anchor row removed);
+    - the export's entry at ``prune_seq``, when it holds one, must hash to the anchor's
+      ``prune_entry_hash``.
 
     An anchor whose prune record is past the export's end is not checked, except when its
     boundary lies inside the export and is not its last entry: the export then holds entries a
@@ -1105,9 +1107,9 @@ def cross_check(
 
     ``expect_head`` says that the export is to run to the head of the log. A shipped checkpoint
     past its end is then a mismatch (it must verify too), and so is an anchor whose prune record is
-    past it. So is a shipped file with no checkpoint, since nothing in it shows how far the log
-    ran. An export with no entry ends at seq 0, whatever range its header names, so every shipped
-    checkpoint of an entry is past its end. An export that starts after the newest shipped
+    past it. So is a shipped file with no checkpoint of an entry, since nothing in it shows how far
+    the log ran. An export with no entry ends at seq 0, whatever range its header names, so every
+    shipped checkpoint of an entry is past its end. An export that starts after the newest shipped
     checkpoint has to follow it: its header holds the anchor of the prune before it, or its first
     entry links to the one that checkpoint signs. Collect the shipped copies first and export after
     that: a checkpoint signed in between is past the export's end too.
@@ -1138,13 +1140,14 @@ def cross_check(
     entry_hashes = {e["seq"]: e["entry_hash"] for e in entries}
     first_by_seq: dict[int, ShippedLine] = {}
     mismatches: list[ShippedMismatch] = [] if of_a_tenant is None else [of_a_tenant]
-    if expect_head and not lines:
+    # One at seq 0 is of the empty log: it shows no entry.
+    if expect_head and all(s.checkpoint["seq"] == 0 for s in lines):
         mismatches.append(
             ShippedMismatch(
                 hi,
                 0,
-                "the shipped file holds no checkpoint, so nothing shows that the export runs to "
-                "the head of the log",
+                "the shipped file holds no checkpoint of an entry, so nothing shows that the "
+                "export runs to the head of the log",
             )
         )
     in_range = matched = beyond = below = 0
@@ -1249,11 +1252,11 @@ def _newest_before(
 ) -> str | None:
     """Why an export that starts with the entry ``first`` and is to run to the head of the log
     does not go on from ``cp``, the newest shipped checkpoint. ``None`` when that is not before the
-    export's start (it is compared there), or when something ties the start to the log it is of:
-    the header's own anchor, which has to be among the shipped ones, or a first entry that links to
-    the one the checkpoint signs."""
+    export's start (it is compared there) or is at seq 0 (it is of no entry), or when something ties
+    the start to the log it is of: the header's own anchor, which has to be among the shipped ones,
+    or a first entry that links to the one the checkpoint signs."""
     lo, seq = header["from"], cp["seq"]
-    if seq >= lo or (seq == 0 and lo <= 1):
+    if seq >= lo or seq == 0:
         return None
     anchor = header.get("anchor")
     if anchor is not None and anchor["through_seq"] + 1 == lo:
@@ -1308,6 +1311,7 @@ def _check_anchors(
     header_anchor = None if raw_header_anchor is None else _anchor_members(raw_header_anchor)
     mismatches: list[ShippedMismatch] = []
     checked = matched = beyond = 0
+    entry_hashes = {e["seq"]: e["entry_hash"] for e in entries}
     first_by_through: dict[int, ShippedAnchor] = {}
     header_seen = False
     for s in shipped:
@@ -1371,8 +1375,18 @@ def _check_anchors(
                 fail(past_the_head)
             continue
         checked += 1
+        # The export holds the record of this prune: it is the one the anchor signs.
+        held = entry_hashes.get(a["prune_seq"])
+        another_record = held is not None and held != a["prune_entry_hash"]
+        not_that_record = (
+            f"the export's entry at seq {a['prune_seq']} is not the record of this prune that the "
+            "shipped anchor signs (history rewritten after shipping)"
+        )
         if through + 1 < lo:
-            matched += 1
+            if another_record:
+                fail(not_that_record)
+            else:
+                matched += 1
         elif at_start:
             header_seen = True
             if header_anchor is None:
@@ -1382,6 +1396,8 @@ def _check_anchors(
                 )
             elif header_anchor == a and past_end and expect_head:
                 fail(past_the_head)
+            elif header_anchor == a and another_record:
+                fail(not_that_record)
             elif header_anchor == a:
                 matched += 1
             else:

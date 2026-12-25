@@ -1998,6 +1998,14 @@ const GOLDEN_TAIL_UNSIGNED: &str = "tail-unsigned.jsonl";
 /// A shipped file whose only checkpoint is of the first archive, before the prunes it names.
 const GOLDEN_OLDER: &str = "shipped-older.jsonl";
 
+/// A shipped file without the checkpoints of the two prune records, the exports of a log that
+/// has other entries in their place (from the newest checkpoint on, and with the anchor of the
+/// last prune), and a shipped file whose only checkpoint is at seq 0.
+const GOLDEN_NO_PRUNE_CHECKPOINTS: &str = "shipped-no-prune-checkpoints.jsonl";
+const GOLDEN_OTHER_PRUNES: &str = "other-prunes.jsonl";
+const GOLDEN_OTHER_PRUNES_ANCHORED: &str = "other-prunes-anchored.jsonl";
+const GOLDEN_SEQ_0: &str = "shipped-seq-0.jsonl";
+
 /// The header line of the `retained` export, naming `from` to `to`, with its anchor or not.
 fn header_only(retained: &str, (from, to): (u64, u64), anchored: bool) -> String {
     let mut h: Value = serde_json::from_str(retained.lines().next().unwrap()).unwrap();
@@ -2009,19 +2017,31 @@ fn header_only(retained: &str, (from, to): (u64, u64), anchored: bool) -> String
     format!("{h}\n")
 }
 
-/// An export of the entry `seq` alone: the record of the last entry of `retained`, after an entry
-/// that hashes to `prev_hash`.
+/// The lines of the entries `seqs`, each the record of the first entry of `retained`, after an
+/// entry that hashes to `prev_hash`.
+fn made_entries(retained: &str, seqs: std::ops::RangeInclusive<u64>, prev_hash: &str) -> String {
+    let first = parse_export(retained).unwrap().entries.remove(0);
+    let record = attenuo_audit::canonical_record_json(&first.record);
+    let mut prev_hash = prev_hash.to_owned();
+    let mut out = String::new();
+    for seq in seqs {
+        let entry_hash = attenuo_audit::entry_hash_from_json(seq, &prev_hash, &record);
+        let line = json!({
+            "type": "entry",
+            "seq": seq,
+            "prev_hash": prev_hash,
+            "record": serde_json::from_str::<Value>(&record).unwrap(),
+            "entry_hash": entry_hash,
+        });
+        out.push_str(&format!("{line}\n"));
+        prev_hash = entry_hash;
+    }
+    out
+}
+
+/// An export of the entry `seq` alone ([`made_entries`]).
 fn tail_export(retained: &str, seq: u64, prev_hash: &str) -> String {
-    let last = parse_export(retained).unwrap().entries.pop().unwrap();
-    let record = attenuo_audit::canonical_record_json(&last.record);
-    let line = json!({
-        "type": "entry",
-        "seq": seq,
-        "prev_hash": prev_hash,
-        "record": serde_json::from_str::<Value>(&record).unwrap(),
-        "entry_hash": attenuo_audit::entry_hash_from_json(seq, prev_hash, &record),
-    });
-    format!("{}{line}\n", header_only(retained, (seq, seq), false))
+    header_only(retained, (seq, seq), false) + &made_entries(retained, seq..=seq, prev_hash)
 }
 
 /// The files made from the committed exports and shipped file, by name.
@@ -2041,7 +2061,36 @@ fn derived_files() -> Vec<(&'static str, String)> {
         .pop()
         .unwrap();
     let older = ShippedCheckpoint::new(&older, None).to_line();
+    // The prunes' records are the entries 13 and 14, and the checkpoint before them is at 12.
+    let lines = |file: &str, keep: &dyn Fn(&Value) -> bool| -> String {
+        file.lines()
+            .filter(|l| keep(&serde_json::from_str(l).unwrap()))
+            .map(|l| format!("{l}\n"))
+            .collect()
+    };
+    let no_prune_checkpoints = lines(&shipped, &|v| {
+        v["checkpoint"]["seq"].as_u64().unwrap_or(0) <= 12
+    });
+    let at_12 = parse_shipped(&shipped)
+        .unwrap()
+        .into_iter()
+        .map(|s| s.checkpoint)
+        .find(|c| c.seq == 12)
+        .unwrap();
+    let other = made_entries(&retained, 13..=14, &at_12.head_hash);
+    let up_to_12 = lines(&retained, &|v| {
+        v["type"] == "header" || v["seq"].as_u64().is_some_and(|s| s <= 12)
+    });
+    let mut seq_0 = at_12;
+    seq_0.seq = 0;
     vec![
+        (GOLDEN_NO_PRUNE_CHECKPOINTS, no_prune_checkpoints),
+        (
+            GOLDEN_OTHER_PRUNES,
+            header_only(&retained, (13, 14), false) + &other,
+        ),
+        (GOLDEN_OTHER_PRUNES_ANCHORED, up_to_12 + &other),
+        (GOLDEN_SEQ_0, ShippedCheckpoint::new(&seq_0, None).to_line()),
         (GOLDEN_RELABELLED, relabelled_checkpoint(&shipped)),
         (GOLDEN_NEWEST_UNSIGNED, newest_unsigned(&shipped)),
         (GOLDEN_ANCHORS_ONLY, anchors_only(&shipped)),
@@ -2089,7 +2138,7 @@ const GOLDEN_CHECKS: &str = "cross-checks.json";
 
 /// The export and shipped file of each verdict in [`GOLDEN_CHECKS`], and whether the export is
 /// to run to the head of the log.
-const GOLDEN_PAIRS: [(&str, &str, bool); 30] = [
+const GOLDEN_PAIRS: [(&str, &str, bool); 34] = [
     ("archive-1.jsonl", "shipped.jsonl", false),
     ("archive-2.jsonl", "shipped.jsonl", false),
     ("retained.jsonl", "shipped.jsonl", false),
@@ -2120,6 +2169,14 @@ const GOLDEN_PAIRS: [(&str, &str, bool); 30] = [
     (GOLDEN_TAIL_UNSIGNED, GOLDEN_NEWEST_UNSIGNED, false),
     (GOLDEN_TAIL_UNSIGNED, GOLDEN_NEWEST_UNSIGNED, true),
     ("retained.jsonl", GOLDEN_OLDER, true),
+    (GOLDEN_OTHER_PRUNES, GOLDEN_NO_PRUNE_CHECKPOINTS, true),
+    (
+        GOLDEN_OTHER_PRUNES_ANCHORED,
+        GOLDEN_NO_PRUNE_CHECKPOINTS,
+        false,
+    ),
+    ("retained.jsonl", GOLDEN_NO_PRUNE_CHECKPOINTS, true),
+    (GOLDEN_EMPTY_LATER, GOLDEN_SEQ_0, true),
 ];
 
 /// What `cross_check_with` and `cross_check_anchors_with` answer for each of [`GOLDEN_PAIRS`],
@@ -2286,7 +2343,9 @@ fn an_export_that_is_to_run_to_the_head_fails_when_newer_items_were_shipped() {
     let (c, a) = run("retained.jsonl", GOLDEN_ANCHORS_ONLY, head);
     assert!(a.ok, "{a:?}");
     assert_eq!(at(&c.mismatches), [(14, 0)]);
-    assert!(c.mismatches[0].reason.contains("holds no checkpoint"));
+    assert!(c.mismatches[0]
+        .reason
+        .contains("holds no checkpoint of an entry"));
     let (c, _) = run("retained.jsonl", GOLDEN_ANCHORS_ONLY, Default::default());
     assert!(c.ok);
 
@@ -2334,6 +2393,50 @@ fn an_export_that_is_to_run_to_the_head_fails_when_newer_items_were_shipped() {
                 panic!("{file}: {c:?}")
             };
             assert!(m.seq == 14 && m.reason.contains(reason), "{m:?}");
+        }
+    }
+
+    // A checkpoint at seq 0 shows no entry, so it shows no head either.
+    let e = parse_export(&read(GOLDEN_EMPTY_LATER)).unwrap();
+    let c = cross_check_with(
+        &e,
+        &parse_shipped(&read(GOLDEN_SEQ_0)).unwrap(),
+        &keys,
+        head,
+    );
+    assert_eq!(at(&c.mismatches), [(0, 0)]);
+    assert!(c.mismatches[0].reason.contains("no checkpoint of an entry"));
+}
+
+/// The entry at the seq of a shipped prune record is the one the anchor signs, also when no
+/// shipped checkpoint covers it.
+#[test]
+fn an_export_with_another_entry_in_place_of_a_prune_record_fails() {
+    let dir = golden_dir();
+    let read = |n: &str| std::fs::read_to_string(dir.join(n)).unwrap();
+    let keys =
+        CheckpointKeys::from_jwks(&serde_json::from_str::<Value>(&read("jwks.json")).unwrap())
+            .unwrap();
+    let text = read(GOLDEN_NO_PRUNE_CHECKPOINTS);
+    let anchors = attenuo_audit::parse_shipped_anchors(&text).unwrap();
+    for (file, matched) in [
+        (GOLDEN_OTHER_PRUNES, 0),
+        (GOLDEN_OTHER_PRUNES_ANCHORED, 0),
+        ("retained.jsonl", 2),
+    ] {
+        let e = parse_export(&read(file)).unwrap();
+        for expect_head in [false, true] {
+            let options = CrossCheckOptions { expect_head };
+            let c = cross_check_with(&e, &parse_shipped(&text).unwrap(), &keys, options);
+            assert!(c.ok, "{file}: {c:?}");
+            let a = cross_check_anchors_with(&e, &anchors, &keys, options);
+            assert_eq!((a.checked, a.matched), (2, matched), "{file}: {a:?}");
+            assert_eq!(a.ok, matched == 2, "{file}: {a:?}");
+            assert_eq!(a.mismatches.len(), 2 - matched as usize, "{file}: {a:?}");
+            for (m, seq) in a.mismatches.iter().zip([13, 14]) {
+                let want = format!("the export's entry at seq {seq} is not the record of this");
+                assert!(m.reason.contains(&want), "{m:?}");
+            }
         }
     }
 }

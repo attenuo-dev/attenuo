@@ -1698,13 +1698,13 @@ pub(crate) enum AuditCmd {
         checkpoints: Option<std::path::PathBuf>,
         /// With `--checkpoints`: the export is to run to the head of the log, so a shipped
         /// checkpoint past its end is a mismatch, and so is a shipped prune anchor whose prune
-        /// record is past it. A shipped file with no checkpoint fails too: nothing in it shows
-        /// how far the log ran. An export that starts after the newest shipped checkpoint fails
-        /// unless its header holds the anchor of the prune before it, or its first entry follows
-        /// the one that checkpoint signs. Without this flag, newer shipped items are only
-        /// counted. With several files it applies to the last one only. Collect the shipped
-        /// copies first and export after that: a checkpoint signed after the export is past its
-        /// end too.
+        /// record is past it. A shipped file with no checkpoint of an entry fails too: nothing
+        /// in it shows how far the log ran. An export that starts after the newest shipped
+        /// checkpoint fails unless its header holds the anchor of the prune before it, or its
+        /// first entry follows the one that checkpoint signs. Without this flag, newer shipped
+        /// items are only counted. With several files it applies to the last one only, whatever
+        /// the earlier ones hold. Collect the shipped copies first and export after that: a
+        /// checkpoint signed after the export is past its end too.
         #[arg(long, requires = "checkpoints")]
         expect_head: bool,
         /// Verify this tenant's audit chain, not the default chain's. Without `--file`, the

@@ -580,7 +580,7 @@
         "mismatches": [
           {
             "line": 0,
-            "reason": "the shipped file holds no checkpoint, so nothing shows that the export runs to the head of the log",
+            "reason": "the shipped file holds no checkpoint of an entry, so nothing shows that the export runs to the head of the log",
             "seq": 14
           }
         ],
@@ -980,6 +980,126 @@
       "expect_head": true,
       "export": "retained.jsonl",
       "shipped": "shipped-older.jsonl"
+    },
+    {
+      "anchors": {
+        "beyond_range": 0,
+        "checked": 2,
+        "matched": 0,
+        "mismatches": [
+          {
+            "line": 3,
+            "reason": "the export's entry at seq 13 is not the record of this prune that the shipped anchor signs (history rewritten after shipping)",
+            "seq": 5
+          },
+          {
+            "line": 4,
+            "reason": "the export's entry at seq 14 is not the record of this prune that the shipped anchor signs (history rewritten after shipping)",
+            "seq": 10
+          }
+        ],
+        "ok": false,
+        "shipped": 2
+      },
+      "checkpoints": {
+        "below_range": 2,
+        "beyond_range": 0,
+        "in_range": 0,
+        "last_shipped_seq": 12,
+        "matched": 0,
+        "mismatches": [],
+        "ok": true,
+        "shipped": 2
+      },
+      "expect_head": true,
+      "export": "other-prunes.jsonl",
+      "shipped": "shipped-no-prune-checkpoints.jsonl"
+    },
+    {
+      "anchors": {
+        "beyond_range": 0,
+        "checked": 2,
+        "matched": 0,
+        "mismatches": [
+          {
+            "line": 3,
+            "reason": "the export's entry at seq 13 is not the record of this prune that the shipped anchor signs (history rewritten after shipping)",
+            "seq": 5
+          },
+          {
+            "line": 4,
+            "reason": "the export's entry at seq 14 is not the record of this prune that the shipped anchor signs (history rewritten after shipping)",
+            "seq": 10
+          }
+        ],
+        "ok": false,
+        "shipped": 2
+      },
+      "checkpoints": {
+        "below_range": 1,
+        "beyond_range": 0,
+        "in_range": 1,
+        "last_shipped_seq": 12,
+        "matched": 1,
+        "mismatches": [],
+        "ok": true,
+        "shipped": 2
+      },
+      "expect_head": false,
+      "export": "other-prunes-anchored.jsonl",
+      "shipped": "shipped-no-prune-checkpoints.jsonl"
+    },
+    {
+      "anchors": {
+        "beyond_range": 0,
+        "checked": 2,
+        "matched": 2,
+        "mismatches": [],
+        "ok": true,
+        "shipped": 2
+      },
+      "checkpoints": {
+        "below_range": 1,
+        "beyond_range": 0,
+        "in_range": 1,
+        "last_shipped_seq": 12,
+        "matched": 1,
+        "mismatches": [],
+        "ok": true,
+        "shipped": 2
+      },
+      "expect_head": true,
+      "export": "retained.jsonl",
+      "shipped": "shipped-no-prune-checkpoints.jsonl"
+    },
+    {
+      "anchors": {
+        "beyond_range": 0,
+        "checked": 0,
+        "matched": 0,
+        "mismatches": [],
+        "ok": true,
+        "shipped": 0
+      },
+      "checkpoints": {
+        "below_range": 1,
+        "beyond_range": 0,
+        "in_range": 0,
+        "last_shipped_seq": 0,
+        "matched": 0,
+        "mismatches": [
+          {
+            "line": 0,
+            "reason": "the shipped file holds no checkpoint of an entry, so nothing shows that the export runs to the head of the log",
+            "seq": 0
+          }
+        ],
+        "ok": false,
+        "shipped": 1
+      },
+      "expect_head": true,
+      "export": "empty-later.jsonl",
+      "shipped": "shipped-seq-0.jsonl"
     }
   ]
 }
