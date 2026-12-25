@@ -132,7 +132,7 @@ A restored file cannot say what happened after the backup was taken. A lease tha
 - revokes every lease in the file, of every tenant, whether it had been revoked after the backup or not. Every token from before is refused with `lease_revoked`, and agents log in again;
 - ends every console session and every console sign-in in progress, and marks every console group [`incomplete`](console-scim.md#incomplete-groups);
 - logs a warning (`this database is a restored backup`) with the time of the backup and what it ended;
-- writes one record into the audit log: kind `admin`, tool `admin.store.restored`, subject `urn:attenuo:restore`, reason `restored_access_ended`. With tenancy on it is in the platform chain. The record holds a digest of its details, as every admin record does. The time of the backup and the number of leases are in the server's log only, so keep that. When the audit log cannot take the record, as in a latched file, the server starts all the same, and a later start writes it;
+- writes one record into the audit log (a second one if the server stops at that very moment): kind `admin`, tool `admin.store.restored`, subject `urn:attenuo:restore`, reason `restored_access_ended`. With tenancy on it is in the platform chain. The record holds a digest of its details, as every admin record does. The time of the backup and the number of leases are in the server's log only, so keep that. When the audit log cannot take the record, as in a latched file, the server starts all the same, and a later start writes it;
 - removes the mark. The next start is a normal one.
 
 A start that fails after this, for example because of a wrong key, has ended the access already. That is right for a restore. If you wanted to keep the access, put the backup in place again and use `--keep-access` first.
@@ -146,12 +146,12 @@ The mark is a row in the file. It helps you not to bring old access back by mist
 
 A leases notice (`[leases.notify]`) is not sent for these revocations. A PEP learns of them when it next asks. The leases show no reason (`revoke_reason` is empty).
 
-An [import into Postgres](migrate-sqlite-to-postgres.md) reads a file that `audit backup` marked, copies its leases as they are, and says so in its report. So do not import an old backup in place of the current file: start a SQLite server on it once, stop it, and import the file after that. A file you marked with `--end-access` is refused (`restored`) until a server has started on it, and so is one where a server ended the access and could not record that yet. [An import as a tenant](importing-a-tenant.md) takes no file with live leases at all.
+An [import into Postgres](migrate-sqlite-to-postgres.md) ends no access, so it refuses a marked file (`restored`). Start a SQLite server on the file once, stop it, and import the file after that. If nothing was written after the backup, `--keep-access` lets the import copy its leases as they are, and the report says so. A dry run takes a file that `audit backup` marked, so that you can rehearse with a backup. No import, and no dry run, takes a file you marked with `--end-access` before a server has started on it, or one where a server ended the access and could not record that yet. [An import as a tenant](importing-a-tenant.md) takes no file with live leases at all.
 
 ## Checking a restore
 
 1. `attenuo audit verify` must exit 0. It walks the hash chain and checks every stored checkpoint with the server's keys.
-2. The log must hold the backup's head. `attenuo audit show <head seq>` must show the `entry_hash` that `audit backup` printed. The record of the restore comes right after it, or, with tenancy on, in the platform chain.
+2. The log must hold the backup's head. `attenuo audit show <head seq>` must show the `entry_hash` that `audit backup` printed. The record of the restore normally comes right after it, or, with tenancy on, in the platform chain.
 3. Compare with the checkpoints you shipped off the host. Export the log and verify the export against them, with a JWKS you saved yourself:
 
    ```sh
@@ -206,7 +206,7 @@ A restore puts the whole database back to the moment of the backup. Everything b
 
 ### What to do about it
 
-1. **Check that the leases were revoked.** The start log says `this database is a restored backup` with the number of `leases`. If it does not, the file had no mark: stop the server, set it with `attenuo audit restore-mark --db <file> --end-access`, and start again.
+1. **Check that the leases were revoked.** The log of the first start on the restored file says `this database is a restored backup` with the number of `leases`. Later starts say nothing. If the first one does not say it, the file had no mark: stop the server, set it with `attenuo audit restore-mark --db <file> --end-access`, and start again.
 2. **Wait for the credentials of your IdPs.** Keep the restored server away from agents (do not route traffic to it, or keep the ingress closed) until the longest lifetime of the credentials your IdPs sign and agents present has passed since the old server last served: ID tokens, ID-JAGs, actor tokens, approval ID tokens. One used after the backup can otherwise be redeemed once more. Often that is 15 minutes or less. If you had blocked somebody, block them at the IdP too.
 3. **Per-user windows** stay rolled back for the rest of the current window. Nothing brings the lost counts back.
 4. With SCIM, do the [three steps](console-scim.md#after-a-restore-or-a-failover-that-lost-data) before you open the console.

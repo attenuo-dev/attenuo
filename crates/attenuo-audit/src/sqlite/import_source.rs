@@ -243,8 +243,9 @@ pub(crate) struct Source {
     pub(crate) checkpoints: Vec<Checkpoint>,
     /// The `audit_meta` value `dpop_max_iat`, when the file has one.
     pub(crate) dpop_max_iat: Option<String>,
-    /// The file has the mark of a backup ([`BackupMark`](super::BackupMark)).
-    pub(crate) backup_mark: bool,
+    /// The mark of a backup, when the file has one. Not copied: each import says what it does
+    /// with a file whose access the next server would end.
+    pub(crate) backup_mark: Option<super::BackupMark>,
     /// The `audit_meta` value `min_reader_version` (schema 18): at most this build's
     /// [`READER_VERSION`](crate::READER_VERSION). The target gets the same.
     pub(crate) min_reader_version: u32,
@@ -597,7 +598,7 @@ impl Source {
             anchors: Vec::new(),
             checkpoints: Vec::new(),
             dpop_max_iat: None,
-            backup_mark: false,
+            backup_mark: None,
             min_reader_version: 0,
             reader,
             takes_keys,
@@ -863,9 +864,9 @@ impl Source {
                     }
                     self.dpop_max_iat = Some(value);
                 }
-                // The mark of a backup is not copied, and the report says so: an import reads a
-                // backup to move a store, or to rehearse that. Refused: a file whose access an
-                // operator wants ended, and one whose ending is not in the audit log yet.
+                // The mark of a backup. Refused here, for every reader of a source: a file
+                // whose access an operator wants ended, and one whose ending is not in the audit
+                // log yet. An unchanged backup is the caller's to judge.
                 k if k == super::BACKUP_MARK_KEY => {
                     let mark = super::restored::parse(&value);
                     if mark.ended.is_some() || (mark.ends_access() && mark.by_operator) {
@@ -877,7 +878,7 @@ impl Source {
                              and records it, stop it, then import",
                         ));
                     }
-                    self.backup_mark = true;
+                    self.backup_mark = Some(mark);
                 }
                 k if k == super::SINGLE_WRITER_MARKER_KEY => {
                     return Err(refuse(

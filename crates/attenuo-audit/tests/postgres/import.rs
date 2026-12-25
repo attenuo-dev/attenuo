@@ -669,30 +669,45 @@ fn note_newest_delivered(path: &Path) {
     .unwrap();
 }
 
-/// A backup is imported like the file it copies: its mark stays behind, and the report says
-/// that the leases came over as they were.
+/// A real import refuses an unchanged backup before it writes anything, and says both ways on.
+/// A dry run takes it, for the rehearsal. Once an operator had the access kept it is imported:
+/// the mark stays behind, and the report says that the leases came over as they were.
 #[test]
-fn a_backup_is_imported_and_the_report_says_so() {
-    let Some((config, issuer, dir)) = setup("a_backup_is_imported_and_the_report_says_so") else {
+fn a_backup_is_imported_only_when_its_access_is_kept() {
+    let name = "a_backup_is_imported_only_when_its_access_is_kept";
+    let Some((config, issuer, dir)) = setup(name) else {
         return;
     };
     let path = populated(dir.path(), &issuer, ENTRIES, THROUGH);
     let copy = dir.path().join("copy.db");
     attenuo_audit::backup(&path, &copy).expect("backup");
     let target = Target::new(&config);
-    let report = import_sqlite(
-        &copy,
-        &target.config,
-        &keys(&issuer),
-        ImportOptions::default(),
-    )
-    .expect("import");
-    let note = "the mark of a backup";
+    let import = |dry: bool| {
+        let options = ImportOptions::default().dry_run(dry);
+        import_sqlite(&copy, &target.config, &keys(&issuer), options)
+    };
+    let note = |r: &ImportReport| {
+        let mut notes = r.not_copied.iter();
+        let note = notes.find(|n| n.starts_with("the mark of a backup"));
+        note.expect("a line about the mark").to_string()
+    };
+    let refused = import(false).expect_err("an unchanged backup");
+    assert_eq!(refused.code(), Some("restored"), "{refused}");
+    let why = refused.to_string();
     assert!(
-        report.not_copied.iter().any(|n| n.starts_with(note)),
-        "{:?}",
-        report.not_copied
+        why.contains("Start a SQLite server") && why.contains("--keep-access"),
+        "{why}"
     );
+    assert_eq!(target.int("SELECT count(*) FROM leases"), 0);
+    let pending = "SELECT count(*) FROM audit_meta WHERE key = 'import_from_sqlite'";
+    assert_eq!(target.int(pending), 0);
+    let rehearsal = import(true).expect("a dry run");
+    assert!(note(&rehearsal).contains("only a dry run"), "{rehearsal:?}");
+
+    attenuo_audit::backup_mark(&copy, attenuo_audit::BackupMarkAsk::KeepAccess).expect("keep");
+    let report = import(false).expect("import");
+    assert!(note(&report).contains("copied as they are"), "{report:?}");
+    assert!(target.int("SELECT count(*) FROM leases") > 0);
     let mark = attenuo_audit::BACKUP_MARK_KEY;
     let kept = format!("SELECT count(*) FROM audit_meta WHERE key = '{mark}'");
     assert_eq!(target.int(&kept), 0);

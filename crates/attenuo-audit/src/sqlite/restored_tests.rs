@@ -252,9 +252,9 @@ fn an_import_reads_a_backup_and_refuses_a_file_an_operator_marked() {
     let dir = tempfile::tempdir().unwrap();
     let copy = backed_up(dir.path());
     let read = |p: &Path| import_source::Source::open(p, crate::READER_VERSION);
-    assert!(read(&copy).unwrap().backup_mark);
+    assert!(read(&copy).unwrap().backup_mark.unwrap().ends_access());
     let other = dir.path().join("a.sqlite");
-    assert!(!read(&other).unwrap().backup_mark);
+    assert_eq!(read(&other).unwrap().backup_mark, None);
     backup_mark(&other, BackupMarkAsk::EndAccess).unwrap();
     let refused = read(&other).err().unwrap();
     let restored = |e: &crate::store_copy::ImportError| matches!(e, crate::store_copy::ImportError::Refused { code, .. } if *code == "restored");
@@ -278,10 +278,10 @@ fn an_import_reads_a_backup_and_refuses_a_file_an_operator_marked() {
     assert!(restored(&read(&again).err().unwrap()));
     let kept = backup_mark(&again, BackupMarkAsk::KeepAccess).unwrap().mark;
     assert!(!kept.unwrap().by_operator);
-    assert!(read(&again).unwrap().backup_mark);
+    assert!(!read(&again).unwrap().backup_mark.unwrap().ends_access());
     let store = SqliteLeaseStore::open(&copy).unwrap();
     store.end_restored_access(NOW).unwrap();
     assert!(restored(&read(&copy).err().unwrap()));
     store.forget_backup_mark().unwrap();
-    assert!(!read(&copy).unwrap().backup_mark);
+    assert_eq!(read(&copy).unwrap().backup_mark, None);
 }

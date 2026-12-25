@@ -432,10 +432,31 @@ const NOT_COPIED: &[&str] = &[
      operators sign in to the console again after the import",
 ];
 
-/// What a source that is a backup leaves open: no server ends the access in the target.
-const BACKUP_MARK: &str = "the mark of a backup: the file is a copy made by `attenuo audit \
-     backup`, and its leases were copied as they are. A lease revoked after the backup was taken \
-     is live in the target: revoke it again";
+/// For a backup whose access an operator had kept: no server ends it in the target.
+const BACKUP_KEPT: &str = "the mark of a backup: an operator had its access kept (`attenuo \
+     audit restore-mark --keep-access`), so its leases were copied as they are. A lease revoked \
+     after the backup was taken is live in the target";
+
+/// For a dry run on any other backup: what a real import answers.
+const BACKUP_REHEARSED: &str = "the mark of a backup: only a dry run takes this file. Without \
+     --dry-run it is refused (`restored`) until a SQLite server ended the old access in it, or \
+     `attenuo audit restore-mark --keep-access` said that nothing was written after the backup";
+
+/// Refuse a real import of a backup whose access is still to be ended. The file cannot say what
+/// was revoked after it was taken, and nothing ends the access in the target.
+fn refuse_backup(source: &Source, options: &ImportOptions) -> Result<(), ImportError> {
+    let ends = |m: &crate::BackupMark| m.ends_access();
+    if options.dry_run || !source.backup_mark.as_ref().is_some_and(ends) {
+        return Ok(());
+    }
+    Err(refuse(
+        "restored",
+        "the file is a copy made by `attenuo audit backup`: it cannot say what was revoked after \
+         it was taken, and an import ends no access. Start a SQLite server on it once, so that \
+         it revokes the leases, stop it, then import. Or, when nothing was written after the \
+         backup, say so with `attenuo audit restore-mark --db <file> --keep-access`, then import",
+    ))
+}
 
 /// What a store without key rows leaves open when the target's config has
 /// `[encryption]`: the copy is as clear as the source, which the section does not change.
@@ -448,7 +469,10 @@ fn not_copied(source: &Source, options: &ImportOptions) -> Result<Vec<&'static s
     // forget marker seals nothing.
     let clear = options.key_check.is_some() && keys::count(source)? == 0;
     let more = [
-        source.backup_mark.then_some(BACKUP_MARK),
+        source.backup_mark.as_ref().map(|m| match m.ends_access() {
+            true => BACKUP_REHEARSED,
+            false => BACKUP_KEPT,
+        }),
         clear.then_some(NOT_SEALED),
     ];
     Ok(NOT_COPIED
@@ -832,6 +856,7 @@ pub fn import_sqlite(
     mut options: ImportOptions,
 ) -> Result<ImportReport, ImportError> {
     let source = Source::open_with_keys(source, options.reader())?;
+    refuse_backup(&source, &options)?;
     let report = source.verify(keys)?;
     if !report.ok {
         let mut why = Vec::new();

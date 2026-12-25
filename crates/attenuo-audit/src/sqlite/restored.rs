@@ -73,7 +73,9 @@ pub struct EndedAccess {
     pub console_sessions: u64,
 }
 
-/// The mark of a copy.
+/// The mark of a copy. A member that a build does not know is ignored, and lost when it writes
+/// the mark again; an [`access`](Self::access) it does not know ends the access. So what an older
+/// build must not misread has to be a new value of `access`, not a new member.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupMark {
     /// When the copy was taken (RFC 3339, UTC); absent when an operator set the mark.
@@ -90,8 +92,8 @@ pub struct BackupMark {
     /// What a server ended, once it did; its record is then not in the audit log yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<EndedAccess>,
-    /// Whether an operator asked for the access to be ended ([`BackupMarkAsk::EndAccess`]). An
-    /// import of the file is refused then, until a server ended it.
+    /// Whether an operator asked for the access to be ended ([`BackupMarkAsk::EndAccess`]). Every
+    /// import of the file is refused then, a dry run too, until a server ended it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub by_operator: bool,
 }

@@ -133,7 +133,9 @@ fn report_lines(r: &BackupMarkReport) -> Vec<String> {
             "the next server revokes every lease in it and ends every console session".to_owned()
         }
         (None, RestoredAccess::Keep) => {
-            "the next server keeps the leases and console sessions in it, and records that"
+            "the next server keeps the leases and console sessions in it, and records that. A \
+             lease or session that was ended after the backup was taken is live again. Run again \
+             with --end-access if anything was written after it"
                 .to_owned()
         }
     });
