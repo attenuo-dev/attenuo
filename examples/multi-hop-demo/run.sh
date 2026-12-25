@@ -142,7 +142,7 @@ step 0 'printf "%s\n" demo-coder-secret | ATTENUO_TOKEN="$PLANNER" attenuo token
 CODER="$(field token)"; CODER_LEASE="$(field lease)"
 
 say "5. What the coder's token says: two hops, each narrower than the one above"
-step 0 'attenuo token inspect "$CODER" --verify'
+step 0 'printf "%s\n" "$CODER" | attenuo token inspect - --verify'
 expect "may_act []: no agent may exchange this token"
 
 say "6. Exchange 3, refused: the coder tries to hand its token to a reviewer agent"

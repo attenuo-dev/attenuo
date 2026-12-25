@@ -547,3 +547,99 @@ fn a_file_flag_overrides_the_environment_instead_of_conflicting() {
     );
     assert!(server.join().unwrap().contains("Bearer file-admin-secret"));
 }
+
+fn stderr_of(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// `token inspect` and `approval verify` take a token as their argument: a literal one warns and
+/// is not echoed in the warning, one from stdin does not warn.
+#[test]
+fn a_token_given_as_the_argument_warns_and_one_from_stdin_does_not() {
+    for command in [["token", "inspect"], ["approval", "verify"]] {
+        let name = command.join(" ");
+        // Neither value is a token, so both forms end with the same error.
+        for (args, warns) in [
+            (vec!["not-a-jwt"], true),
+            (vec!["--", "not-a-jwt"], true),
+            (vec!["-"], false),
+        ] {
+            let mut cmd = attenuo();
+            cmd.args(command).args(&args);
+            let err = stderr_of(&run_with_stdin(cmd, "not-a-jwt\n"));
+            let warnings: Vec<&str> = err.lines().filter(|l| l.starts_with("warning:")).collect();
+            assert_eq!(warnings.len(), usize::from(warns), "{name} {args:?}: {err}");
+            if warns {
+                assert!(warnings[0].contains(&format!("`{name} -`")), "{err}");
+                assert!(!warnings[0].contains("not-a-jwt"), "{err}");
+            }
+            assert!(err.contains("error:"), "{name} {args:?}: {err}");
+        }
+    }
+}
+
+/// Every command that sends to an `http://` server that is not loopback says so once. The
+/// address 0.0.0.0 is not a loopback address, and a connection to it reaches this machine.
+#[test]
+fn a_request_to_a_cleartext_server_warns_once() {
+    const LINE: &str = "is http:// to a host that is not loopback";
+    let anywhere = |url: &str| url.replace("127.0.0.1", "0.0.0.0");
+    let run = |args: &[&str]| {
+        let out = attenuo()
+            .env("ATTENUO_ADMIN_TOKEN", "adm")
+            .env("ATTENUO_CLIENT_SECRET", "s3cret")
+            .env("ATTENUO_TOKEN", "J.W.T")
+            .env("NO_PROXY", "*")
+            .args(args)
+            .output()
+            .unwrap();
+        (out.status, stderr_of(&out))
+    };
+    let show = ["lease", "show", "L"].as_slice();
+    let exchange = ["token", "exchange", "--actor", "a", "--cap", "s:t"].as_slice();
+    for (command, answer) in [(show, LEASE), (exchange, TOKEN)] {
+        for remote in [true, false] {
+            let (url, server) = fake_server(answer);
+            let url = if remote { anywhere(&url) } else { url };
+            let (status, err) = run(&[&["--server", url.as_str()], command].concat());
+            assert!(status.success(), "{err}");
+            server.join().unwrap();
+            assert_eq!(
+                err.matches(LINE).count(),
+                usize::from(remote),
+                "{command:?}: {err}"
+            );
+            assert_eq!(err.contains("--server is http://"), remote, "{err}");
+        }
+    }
+
+    // The admin listener is named by its own flag.
+    let (url, server) = fake_server(LEASE);
+    let url = anywhere(&url);
+    let (status, err) = run(&["--admin-server", &url, "lease", "show", "L"]);
+    assert!(status.success(), "{err}");
+    server.join().unwrap();
+    assert!(err.contains("warning: --admin-server is http://"), "{err}");
+
+    // Keys fetched from a URL of their own are named by the flag that gave it.
+    for remote in [true, false] {
+        let (url, server) = fake_server(r#"{"keys":[]}"#);
+        let url = if remote { anywhere(&url) } else { url };
+        let approval = "eyJhbGciOiJFZERTQSJ9.e30.AA";
+        let (status, err) = run(&["approval", "verify", approval, "--jwks", &url]);
+        assert_eq!(status.code(), Some(2), "{err}");
+        server.join().unwrap();
+        assert_eq!(err.contains("warning: --jwks is http://"), remote, "{err}");
+        assert_eq!(err.matches(LINE).count(), usize::from(remote), "{err}");
+    }
+
+    // A command that sends nothing does not warn.
+    let (_, err) = run(&[
+        "--server",
+        "http://attenuo.example",
+        "token",
+        "inspect",
+        "x",
+    ]);
+    assert!(!err.contains(LINE), "{err}");
+}
