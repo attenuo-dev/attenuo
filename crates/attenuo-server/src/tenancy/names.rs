@@ -1440,7 +1440,10 @@ fn retire_under_lock(
     // A follow-up `deny` in a chain that may hold an `allow` of a retire that did not
     // happen, best effort: whether it was written.
     let follow_up = |audit: &attenuo_audit::TenantScoped<dyn AuditStore>| {
-        let written = append(audit, record(Decision::Deny, NOT_RETIRED));
+        let written = append(
+            audit,
+            record(Decision::Deny, attenuo_audit::TENANT_NOT_RETIRED),
+        );
         if let Err(also) = &written {
             tracing::error!(
                 tenant = %tenant,
@@ -1798,6 +1801,3 @@ pub(super) fn drop_retired(
     // lock, which is not held here); the name's own digest goes with `forget_kept`.
     crate::tenancy::forget_unserved(s);
 }
-
-/// The reason of a retire's follow-up `deny`.
-const NOT_RETIRED: &str = "admin_action_not_audited";

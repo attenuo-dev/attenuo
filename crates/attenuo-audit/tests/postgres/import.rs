@@ -1643,8 +1643,11 @@ fn a_source_this_build_cannot_read_is_refused() {
     // The record format gate of the file: above this build's reader, missing, or not a
     // version (the last two with the file's guards dropped, as only a hand edit can).
     let why = try_copy(
-        "reader-2.db",
-        Some("UPDATE audit_meta SET value = '2' WHERE key = 'min_reader_version'"),
+        "reader-newer.db",
+        Some(&format!(
+            "UPDATE audit_meta SET value = '{}' WHERE key = 'min_reader_version'",
+            READER_VERSION + 1
+        )),
         "unknown_schema",
     );
     assert!(why.contains("min_reader_version"), "{why}");
@@ -1676,9 +1679,7 @@ fn a_source_this_build_cannot_read_is_refused() {
             "UPDATE audit_meta SET value = '2' WHERE key = 'min_reader_version'",
         );
         {
-            let log =
-                SqliteAudit::open_reading_for_tests(&copy, attenuo_audit::TENANCY_READER_VERSION)
-                    .unwrap();
+            let log = SqliteAudit::open(&copy).unwrap();
             let mut r = record(90);
             r.access = Some(attenuo_core::AccessInfo {
                 tenant: "acme".into(),
@@ -2589,14 +2590,16 @@ fn the_version_gates() {
         )
     };
 
-    // activate-format: 0 and above this build's reader version are refused, the same
-    // version changes nothing.
+    // activate-format: 0 and above this build's reader version are refused, the version the
+    // schema has changes nothing. (The version tenancy needs is the enable command's: a schema
+    // without its marker is refused it, `the_format_tenancy_needs_is_activated_by_the_command_alone`.)
     for bad in [0, READER_VERSION + 1] {
         let err = PostgresLeaseStore::activate_format(&target.config, bad).unwrap_err();
         assert!(err.to_string().contains("activates a format"), "{err}");
     }
-    let same = PostgresLeaseStore::activate_format(&target.config, READER_VERSION).unwrap();
-    assert_eq!((same.before, same.after), (READER_VERSION, READER_VERSION));
+    let first = attenuo_core::RECORD_FORMAT_FIRST;
+    let same = PostgresLeaseStore::activate_format(&target.config, first).unwrap();
+    assert_eq!((same.before, same.after), (first, first));
     // Not on a schema whose import did not finish.
     target
         .batch(&format!(
@@ -2604,7 +2607,7 @@ fn the_version_gates() {
              VALUES ('{IMPORT_MARKER_KEY}', '{{\"state\":\"pending\"}}')"
         ))
         .unwrap();
-    let err = PostgresLeaseStore::activate_format(&target.config, READER_VERSION).unwrap_err();
+    let err = PostgresLeaseStore::activate_format(&target.config, first).unwrap_err();
     assert!(err.to_string().contains("did not finish"), "{err}");
     target
         .batch(&format!(
@@ -2626,7 +2629,10 @@ fn the_version_gates() {
         PostgresLeaseStore::open(&target.config, &Fence::new()),
         Err(attenuo_audit::AuditError::SchemaTooNew { .. })
     ));
-    assert!(PostgresLeaseStore::activate_format(&target.config, READER_VERSION).is_err());
+    assert!(matches!(
+        PostgresLeaseStore::activate_format(&target.config, first),
+        Err(attenuo_audit::AuditError::SchemaTooNew { .. })
+    ));
     target
         .batch(&format!(
             "DELETE FROM schema_migrations WHERE version > {POSTGRES_SCHEMA_VERSION}"
@@ -2661,8 +2667,8 @@ fn the_version_gates() {
     assert!(err.to_string().contains("min_reader_version"), "{err}");
 }
 
-/// A source whose `min_reader_version` is 2 and that holds a record of format 2, imported by a
-/// build that reads format 2 (the test reader): the target's value is raised before any audit
+/// A source whose `min_reader_version` is 2 and that holds a record of format 2, imported by
+/// this build, which reads format 2: the target's value is raised before any audit
 /// row is copied, so the record format gate of the target's `audit` takes the record, and the
 /// copy ends with the target at 2 and the record as it was. A build that reads format 1
 /// refuses the same file.
@@ -2687,8 +2693,7 @@ fn a_source_at_reader_version_2_is_copied_with_its_records() {
         platform_record_id: uuid::Uuid::from_u128(2),
     });
     let seq = {
-        let log = SqliteAudit::open_reading_for_tests(&path, attenuo_audit::TENANCY_READER_VERSION)
-            .unwrap();
+        let log = SqliteAudit::open(&path).unwrap();
         log.append(r.clone()).unwrap().seq
     };
     let target = Target::new(&config);
@@ -2697,7 +2702,7 @@ fn a_source_at_reader_version_2_is_copied_with_its_records() {
             &path,
             &target.config,
             &keys(&issuer),
-            ImportOptions::default(),
+            ImportOptions::default().reading_for_tests(attenuo_core::RECORD_FORMAT_FIRST),
         ),
         "unknown_schema",
     );
@@ -2706,7 +2711,7 @@ fn a_source_at_reader_version_2_is_copied_with_its_records() {
         &path,
         &target.config,
         &keys(&issuer),
-        ImportOptions::default().reading_for_tests(attenuo_audit::TENANCY_READER_VERSION),
+        ImportOptions::default(),
     )
     .unwrap();
     assert_eq!(target.marker(), "done");

@@ -1,13 +1,13 @@
 //! `tenant import` from its command line on: the flags parsed as the shipped command parses
-//! them, then the command's own function, which `store_cmd` keeps shut in this release. Into a
-//! SQLite file, and with the `postgres` feature and `ATTENUO_TEST_POSTGRES_URL` into a schema.
+//! them, then the command's own function, everything but the printing. Into a SQLite file, and
+//! with the `postgres` feature and `ATTENUO_TEST_POSTGRES_URL` into a schema.
 
 use std::path::PathBuf;
 
 use attenuo_audit::tenant_import::{import_progress, ImportPins, ImportProgress};
 use attenuo_audit::{
     AuditError, AuditLog as _, AuditSink as _, AuditStore, EnablePoint, LeaseRegistry as _,
-    SqliteAudit, SqliteLeaseStore, TENANCY_READER_VERSION,
+    SqliteAudit, SqliteLeaseStore, READER_VERSION,
 };
 use attenuo_core::{
     AgentId, Capability, CapabilitySet, Decision, DecisionRecord, DelegationChain, LeaseId,
@@ -203,7 +203,7 @@ impl Place {
     fn try_run(&self, env: &[(&str, &str)], more: &[&str]) -> Result<Answer> {
         let env = env.iter().map(|(k, v)| (k.into(), v.into()));
         let later = NOW + time::Duration::hours(1);
-        answer(&self.args(more), env, later, TENANCY_READER_VERSION)
+        answer(&self.args(more), env, later)
     }
 
     /// Every file under the place but the target's own, with its bytes.
@@ -268,7 +268,7 @@ fn sqlite() -> Place {
 
 fn open(place: &Place) -> SqliteAudit {
     let db = place.root.join("target.sqlite");
-    SqliteAudit::open_reading_for_tests(db, TENANCY_READER_VERSION)
+    SqliteAudit::open(db)
         .unwrap()
         .with_checkpointing(place.issuer.detached_signer(), 1000)
 }
@@ -726,7 +726,7 @@ fn what_the_checks_refuse_changes_nothing() {
     args.target.db = Some(plain);
     let none = std::iter::empty::<(OsString, OsString)>();
     let later = NOW + time::Duration::hours(1);
-    let a = answer(&args, none, later, TENANCY_READER_VERSION).unwrap();
+    let a = answer(&args, none, later).unwrap();
     refusal(&a, codes::TARGET_NOT_ENABLED);
 }
 
@@ -788,14 +788,20 @@ fn another_source_under_an_imported_name_is_refused() {
     assert_eq!(target_bytes(&place), before);
 }
 
-/// A build that does not read the target's format refuses it: what the shipped reader version
-/// answers until a server takes tenancy.
+/// A target whose records need a newer build than this one is refused, and is not changed.
 #[test]
 fn a_target_of_a_newer_format_is_refused() {
     let place = sqlite();
-    let none = std::iter::empty::<(OsString, OsString)>();
-    let a = answer(&place.args(&[]), none, NOW, TENANCY_READER_VERSION - 1).unwrap();
-    refusal(&a, codes::SCHEMA_NOT_CURRENT);
+    rusqlite::Connection::open(place.root.join("target.sqlite"))
+        .unwrap()
+        .execute(
+            "UPDATE audit_meta SET value = ?1 WHERE key = 'min_reader_version'",
+            [(READER_VERSION + 1).to_string()],
+        )
+        .unwrap();
+    let before = target_bytes(&place);
+    refusal(&place.run(&[]), codes::SCHEMA_NOT_CURRENT);
+    assert_eq!(target_bytes(&place), before);
 }
 
 /// Any other error is exit status 1, before anything is written, and names both stores.

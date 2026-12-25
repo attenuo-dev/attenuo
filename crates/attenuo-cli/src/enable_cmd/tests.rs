@@ -1,5 +1,5 @@
 //! `store enable-tenancy` from its command line on: the flags parsed as the shipped command
-//! parses them, then the command's own function, which `store_cmd` keeps shut in this release.
+//! parses them, then the command's own function, everything but the printing.
 //! On a SQLite file, and with the `postgres` feature and `ATTENUO_TEST_POSTGRES_URL` on a
 //! schema.
 
@@ -209,7 +209,6 @@ fn a_file_is_checked_marked_once_and_reported() {
     }
 
     // What the report says is what the file holds.
-    attenuo_audit::read_as_tenancy_build_for_tests(db.to_str().unwrap());
     let log = SqliteAudit::open(&db).unwrap();
     let TenancyState::Pending(p) = attenuo_audit::AuditTenancy::tenancy_state(&log).unwrap() else {
         panic!("not pending");

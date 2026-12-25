@@ -276,7 +276,7 @@ impl Checkpointing {
 pub const MAX_BATCH: usize = 256;
 
 pub use crate::chain_engine::{
-    checkpoint_slack, ordinary_tail_limit, slack_eligible, slack_tail_limit,
+    checkpoint_slack, held_to_no_bound, ordinary_tail_limit, slack_eligible, slack_tail_limit,
     ACCOUNT_DEACTIVATE_TOOL, ACCOUNT_DELETE_TOOL, ACCOUNT_REFUSED_CALL, CHECKPOINT_SLACK_MAX,
     GROUP_CHANGE_TOOL, GROUP_DELETE_TOOL, PROMOTE_NO_DRIFT, PROMOTE_TOOL, SIGNING_BUDGET,
     SLACK_TOOLS,
@@ -311,10 +311,11 @@ pub struct AppendStats {
 /// the Postgres log).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SignerStats {
-    /// `head - newest checkpoint`: entries no checkpoint covers yet, as of the last commit or
-    /// checkpoint of this store. With a healthy signer it stays near `checkpoint_every`; it
+    /// `head - newest checkpoint` of the default chain: entries no checkpoint covers yet, as of
+    /// the last commit or checkpoint of this store. With a healthy signer it stays near `checkpoint_every`; it
     /// reaches the bound ([`ordinary_tail_limit`], [`slack_tail_limit`]) only while the signer
-    /// cannot sign.
+    /// cannot sign. It goes past it only by the default chain's record of turning tenancy on
+    /// ([`held_to_no_bound`]) and, on SQLite, by the record of an acknowledgement.
     pub unsigned_tail: u64,
     /// No checkpoint is signed now: the signer's last pass failed (it is tried again every
     /// second), its thread did not start, or it is latched (`latched_at`).
@@ -2090,8 +2091,7 @@ impl SqliteAudit {
     }
 
     /// Tests only (`testing` feature): [`open`](Self::open) as a build whose reader version
-    /// is `reader` would, so that a test can open a file whose `min_reader_version` this
-    /// build refuses ([`TENANCY_READER_VERSION`](crate::TENANCY_READER_VERSION)).
+    /// is `reader` would: an older one, or one that reads a format this build refuses.
     ///
     /// # Errors
     ///

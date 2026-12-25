@@ -723,8 +723,8 @@ pub(super) const TENANT_QUOTA_SCHEMA: &str =
 /// recorded a single-use credential marker, so that each tenant's count of live markers can be
 /// read back after a restart. The key stays global (a credential is used once anywhere,
 /// ADR-0039 section 7). Every existing marker reads as the default tenant's without being
-/// written, which is what it is: a store at version 15 was written with tenancy off (a server
-/// refuses `[tenancy] enabled = true`). `used_credentials_tenant_idx` on `(tenant,
+/// written, which is what it is: a store at version 15 was written with tenancy off (no
+/// server that writes version 15 can turn it on). `used_credentials_tenant_idx` on `(tenant,
 /// expires_at)` reads one tenant's live markers.
 fn v16_tenant_quotas(conn: &Connection) -> Result<(), AuditError> {
     conn.execute_batch(TENANT_QUOTA_SCHEMA)?;

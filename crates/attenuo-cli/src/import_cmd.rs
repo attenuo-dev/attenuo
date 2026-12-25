@@ -3,7 +3,6 @@
 //! section 4.2; [`attenuo_audit::tenant_import`] makes the checks and the copy). This module
 //! reads the flags, the source's keys and the target servers' config, runs the import, and says
 //! what was copied and what comes next. It ends with the config lines that pin the import.
-//! `store_cmd` decides whether the command runs at all.
 //!
 //! The config is read by the server's own code ([`attenuo_server::tenancy::held_kids`]), for
 //! one thing: the ids of the keys the target's servers hold, since a key of the source among
@@ -47,17 +46,15 @@ const MAX_JWKS_BYTES: u64 = 1024 * 1024;
 
 /// `tenant import` with `args`: run it and print its answer.
 pub(crate) fn run(args: &TenantImportArgs, json: bool) -> Result<Outcome> {
-    let (now, reader) = (OffsetDateTime::now_utc(), attenuo_audit::READER_VERSION);
-    answer(args, std::env::vars_os(), now, reader)?.print(json)
+    answer(args, std::env::vars_os(), OffsetDateTime::now_utc())?.print(json)
 }
 
-/// Run the command at `now` in the environment `env`, as a build that reads the records of
-/// version `reader`: everything but the printing. `Err` is exit status 1.
+/// Run the command at `now` in the environment `env`: everything but the printing. `Err` is
+/// exit status 1.
 fn answer(
     args: &TenantImportArgs,
     env: impl IntoIterator<Item = (OsString, OsString)>,
     now: OffsetDateTime,
-    reader: u32,
 ) -> Result<Answer> {
     let target = args
         .target
@@ -79,7 +76,6 @@ fn answer(
         Err((code, why)) => return Ok(refused(&target, code, &why)),
     };
     let mut ask = TenantImport::new(&args.tenant, &args.from, jwks, &args.operator, now);
-    ask.reader = reader;
     ask.dry_run = args.dry_run;
     ask.max_rows = args.max_rows;
     ask.delegated_keys_out.clone_from(&args.delegated_keys_out);

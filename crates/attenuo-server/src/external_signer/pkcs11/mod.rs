@@ -230,7 +230,7 @@ mod tests {
             enabled: true,
             ..Default::default()
         });
-        let e = crate::state::AppState::from_config_accepting_tenancy_for_tests(&config);
+        let e = crate::state::AppState::from_config(&config);
         let e = format!("{:#}", e.err().unwrap());
         assert!(e.contains("[issuer.pkcs11] is not supported with"), "{e}");
     }

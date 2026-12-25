@@ -658,7 +658,7 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
   13. **`attenuo store import`** copies the rows, those of the platform too, and refuses a row that does not check and a history with a gap (`bad_value`) before it writes anything. It refuses a target that holds rows. **`attenuo tenant import`** copies none, since they say where another server held its keys, and reports how many it left.
   14. **`READER_VERSION` is not changed**, since no audit record changes. `compatible_from` is the version of the table on Postgres, because the start-up check of an older build refuses a login with grants on a table it does not know.
   15. **The removal of a tenant keeps its rows** ([ADR-0043](../decisions/0043-removing-a-tenants-data.md) section 6), with the last checkpoint they explain.
-  16. **Tenants.** Every method names the tenant from the start, and the platform is one of them. The first writer in the server is for the default tenant. The writers for the tenants and the platform chain come before tenancy can be turned on.
+  16. **Tenants.** Every method names the tenant from the start, and the platform is one of them. The first writer in the server is for the default tenant. The writers for the tenants and the platform chain are a step of their own; until then those chains have no history, also with tenancy on.
   17. Each mutation was applied, the tests run, and the change reverted. Tests with no file named are cases of the conformance suite (`tests/conformance/cases/key_history.rs`). The mutations of SQLite's code and of the common code ran against the memory and SQLite stores, those of Postgres's code against `tests/postgres`, and those of `log_names_signer` there against the suite too.
 
       | Mutation | Tests that fail |
@@ -704,6 +704,79 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
       | The undo that makes a file of an older version for the tests leaves the table | 22 tests of `tests/migrations.rs` |
 
       The guard asks for the number after the highest, so it refuses an `n` outside its bounds first: the tests of the bounds take it away. The fence is not code of this step, and neither is `synchronous_commit`: every write transaction of the store starts with them.
+
+- **PR 4b, as built.** The third job of a key in the issuer, and the end of the trust in direct tokens, in `attenuo-token` only: `issuer.rs` and `delegation.rs`, with corrected comments in `verifier.rs`, `detached.rs`, `signer.rs` and `lib.rs`. No server calls any of it and no setting turns it on. New: `Issuer::with_audit_key`, `Issuer::trust_previous_audit_key` (a PEM) and `trust_previous_audit_public_key` (32 raw bytes), `Issuer::trust_previous_token_key` and `trust_previous_token_public_key` in the same two forms, and `Issuer::trust_directly_until`. Choices, and what the later steps have to know:
+  1. **Which key is in which set.**
+
+      | Key | Signs | Verifies the audit log (`trusted_public_keys`) | Verifies tokens (`token_public_keys`, `verifier`) | May have certified a token key |
+      |---|---|---|---|---|
+      | issuer key, no audit key | the log, certificates, and tokens in direct mode | yes, first | in direct mode; else until `trust_directly_until` | yes |
+      | issuer key beside an audit key | certificates, and tokens in direct mode | only when listed for the log | the same | yes |
+      | audit key | the log | yes, first | no | no |
+      | another version of the audit key | nothing | yes | no | no |
+      | retired key (`trust_previous_key`; one of `previous_public_keys`) | nothing | yes | yes; in delegated mode until `trust_directly_until` when that was called | yes, when the caller names it |
+      | retired key for tokens only (`trust_previous_token_key`; one of `previous_public_keys`) | nothing | no | the same as a retired key | yes, when the caller names it |
+      | key for the audit log only | nothing | yes, last | no | no |
+
+  2. **A key has one job.** `with_audit_key` refuses an audit key, or another version of it, that is the issuer key, a retired key (which another version of the issuer key is too), a delegated key, trusted or withdrawn, or an earlier issuer key that certified a delegated key this issuer was given. A key for the log only must be none of these but the issuer key (item 3), and must not be listed twice. A retired or a delegated key must not be one for the log. For the earlier issuer key the issuer remembers who signed each certificate it took, also when the delegated key is withdrawn later; the copy of item 7, which lists no delegated key, starts with none. The same memory keeps an earlier issuer key from becoming a delegated one. Whichever call comes second is refused, so the order does not matter: every order of the calls gives the same issuer or an error. The error names the `kid` and what the key is already. A refused call changes nothing; `with_audit_key` takes the issuer, so a refused one is gone.
+  3. **Two keys may be listed for the log although they have a job.** The audit key and its versions, which adds nothing: a new audit key is listed ahead of its use, and stays in the file after. And the issuer key: when it signed the log before it got an audit key beside it, its checkpoints verify only so. It stays the issuer key then, signs tokens and certifies. The rule that a key for the log is no authority therefore leaves out the issuer key of this issuer.
+  4. **The audit part is a key and its versions.** `with_audit_key` takes another `Issuer`, since that is what a key service section gives, and refuses one that has an audit key, keys for the log only or for tokens only, or delegated keys, or that signs with delegated keys: these would be lost without a word. Its configuration is not used. A second audit key is refused, also the same one again.
+  5. **The self-test** signs twice with each external key, over a message that names the key. The audit key's two are of the audit class, as all of its signatures are, and an error of its own begins with `the audit key: `. An `Issuer` that is tested before it is given to `with_audit_key` knows nothing of that and asks in the token class, so the server has to join the two first and test once.
+  6. **What stays about the issuer key:** `key_id`, `public_key_pem`, `signer_backend`, `signs_deterministically`, `secret_material` and `certify`. A caller that wants the key of the audit log asks `detached_signer().kid()`. A caller that compares the signer of a chain with `key_id()` has to change with the audit key, besides those that read the list of all keys.
+  7. **The copy.** `Issuer` is not `Clone`. `without_delegated_keys` keeps the audit key, its versions, the keys for the log and what each retired key is for, and leaves out the ends of direct trust. For the issuer key that refuses its direct tokens until the end is given again. For a retired key it means no end, as `previous_key_paths` says without a history. So the server gives every end again each time it builds an issuer, the ends of the retired keys too.
+  8. **The end of direct trust** is for the issuer key or a retired key of an issuer that signs with delegated keys. It is exclusive, and holds for tokens, approvals and `ou_sig`. A retired key that never signed a token itself gets a time that has passed. `VerifiedToken::trusted_until` has the end, so a kept token stops there. A key has one end: the same again is accepted and another one refused, so a server that computes the end anew builds a new issuer. `Verifier::key_ids` goes on naming a key past its end, as it does for delegated keys.
+  9. **`Debug`** shows the public half of the audit key when there is one, and is what it was otherwise.
+  10. **Not checked: a certificate made for a key of the log.** `certify` does not look at the audit keys, as it does not look at the retired ones: a delegated key is random and made in the process. A certificate for such a key is refused wherever one is read.
+  11. **Without the new calls nothing changes.** `tests/key_sets.rs` makes every sequence of up to four of the older calls (7,381) and compares each answer and each output with a small model of the rules. That test uses no new call and passes on the code before this step as well. A second test puts an audit key at each place of every sequence of up to three calls: every answer and everything about tokens stays the same.
+  12. **A retired key and the log.** A retired key verifies the log as well, since the issuer key signs the log when there is no audit key. For an issuer key that had an audit key beside it all its life this is more than it needs, so `trust_previous_token_key` lists a retired key for tokens and certificates only. It is refused for the issuer key, for a key that verifies the log and for a delegated key, and those calls refuse a key listed so, in either order. The same key again adds nothing. The issuer cannot know what a retired key signed, so the caller decides, and `trust_previous_key` goes on to mean both. A checkpoint that a key listed for tokens only did sign verifies no more.
+  13. Each mutation was applied, the tests run, and the change reverted. The tests are those of `tests/audit_key.rs`; "(sets)" are the two of `tests/key_sets.rs`, "(unit)" those of `delegation.rs`. "And five more" counts the tests there were when the mutation was run; some of the tests added later fail with it too:
+
+      | Mutation | Tests that fail |
+      |---|---|
+      | The audit key certifies | `the_audit_key_signs_the_log_and_the_issuer_key_certifies` and five more |
+      | A key for the log only, the audit key, or another version of it verifies tokens (3; standard 9) | `a_token_of_a_key_for_the_log_is_refused`, `an_audit_key_changes_nothing_about_tokens` (sets) and seven more |
+      | The keys for the log are among the earlier authorities | `the_issuer_key_leaves_the_audit_set`, `an_audit_key_changes_nothing_about_tokens` (sets) and one more |
+      | A certificate by a key for the log is accepted when a caller names that key | `a_certificate_by_a_key_for_the_log_is_refused` |
+      | A certificate for a key of the log is accepted | `a_certificate_for_a_key_of_the_log_is_refused` |
+      | The issuer key stays in the audit set beside an audit key | `the_issuer_key_leaves_the_audit_set`, `an_audit_key_changes_nothing_about_tokens` (sets) |
+      | The end is inclusive: in the verifier, in the token set, or a nanosecond later for direct tokens only (3) | `direct_tokens_are_trusted_until_their_end` and one to five more |
+      | The log is signed with the issuer key beside an audit key | `the_audit_key_signs_the_log_and_the_issuer_key_certifies` and two more |
+      | `without_delegated_keys` loses the audit key | `a_fresh_issuer_keeps_the_keys_of_the_log`, `an_audit_key_changes_nothing_about_tokens` (sets) |
+      | `without_delegated_keys` takes the ends over | `an_end_is_for_the_issuer_key_or_a_retired_one` |
+      | The audit key may be the issuer key, or a retired one | `a_key_has_one_job` |
+      | The audit key may be a delegated one | `a_certificate_for_a_key_of_the_log_is_refused` |
+      | The versions of the audit key are not checked | `a_key_has_one_job`, `a_certificate_for_a_key_of_the_log_is_refused` |
+      | The versions of the audit key are lost | `the_issuer_key_leaves_the_audit_set` and five more |
+      | An earlier issuer key that certified a delegated key is not remembered, or is forgotten when that key is withdrawn (2) | `an_earlier_authority_is_no_key_of_the_log_afterwards`, and for the first `the_order_of_the_calls_never_gives_a_key_two_jobs` and one more |
+      | It is remembered by `trust_delegated_key` only, or by `keep_delegated_key` only (2) | `an_earlier_authority_is_no_key_of_the_log_afterwards`, and for the second two more |
+      | It is taken as the audit key, as another version of it, as a key for the log only, or as a delegated key (4) | `an_earlier_authority_is_no_key_of_the_log_afterwards`, `the_order_of_the_calls_never_gives_a_key_two_jobs` |
+      | A second one for the same delegated key is not remembered; one that was named and did not sign is, or the issuer key (3) | `only_an_authority_that_signed_is_remembered` |
+      | `without_delegated_keys` remembers the earlier issuer keys | `an_earlier_authority_is_no_key_of_the_log_afterwards` |
+      | A key for tokens only verifies the log | `a_key_for_tokens_only_verifies_no_log`, `the_order_of_calls_for_different_keys_does_not_matter` |
+      | It verifies no token; it gets no end (2) | the same |
+      | `without_delegated_keys` forgets that it is for tokens only | `a_key_for_tokens_only_verifies_no_log` |
+      | Its end is ignored; it is not among the earlier authorities; listed twice it is refused, or doubled; the issuer key may be one, or is ignored without an error; it may be weak (7) | `a_key_for_tokens_only_verifies_no_log` |
+      | A key for tokens only may be a retired key for both, with or without an effect, a key of the log or a delegated one (4) | `the_order_of_the_calls_never_gives_a_key_two_jobs` |
+      | A key for tokens only may be the audit key, another version of it, a key for the log only, or a retired key for both (3) | the same |
+      | A second audit key replaces the first | `an_audit_key_is_given_once_and_plain` |
+      | The audit part may have keys for tokens only | `an_audit_key_is_given_once_and_plain` |
+      | The audit part's key in a file signs the tokens | `each_key_in_a_file_signs_what_is_its_own`, `an_audit_key_changes_nothing_about_tokens` (sets) |
+      | The configuration of the audit part is used; `signer_backend`, `signs_deterministically` or `public_key_pem` is about the audit key (4) | `an_audit_key_brings_nothing_but_its_keys` |
+      | The self-test's error of the audit key loses its kind or its backend (2) | `the_self_test_signs_with_each_key_its_own` |
+      | A key past its end that is added to the verifier again is trusted without one | `direct_tokens_are_trusted_until_their_end` |
+      | The audit part may have an audit key, keys for the log only, a delegated key, trusted or withdrawn, or sign with delegated keys (5) | `an_audit_key_is_given_once_and_plain` |
+      | A key of the log is taken as a retired issuer key | `a_key_has_one_job`, `a_fresh_issuer_keeps_the_keys_of_the_log` |
+      | A key for the log only may be a retired one, may be listed twice, or may be weak (3) | `a_key_has_one_job` |
+      | A key for the log only may be a delegated one | `a_certificate_for_a_key_of_the_log_is_refused` |
+      | A key for the log only does not verify the log | `the_issuer_key_leaves_the_audit_set` and three more |
+      | A key that is named twice is in the audit set twice | `the_issuer_key_leaves_the_audit_set` |
+      | A key of the log can be withdrawn as a delegated one | `a_key_has_one_job`, `a_certificate_for_a_key_of_the_log_is_refused` |
+      | The issuer key certifies no more once it is listed for the log | `an_issuer_key_listed_for_the_log_still_signs_and_certifies` |
+      | The end of a retired key is ignored; that of the issuer key is ignored, or has no effect as an end (3) | `direct_tokens_are_trusted_until_their_end`, `an_end_is_for_the_issuer_key_or_a_retired_one` |
+      | An end is taken by an issuer that signs directly, or for a `kid` that is no issuer key; another end replaces the first, or is ignored without an error (4) | `an_end_is_for_the_issuer_key_or_a_retired_one` |
+      | The self-test leaves out one of the two keys, asks for the audit key in the token class, or does not say which key failed (4) | `the_self_test_signs_with_each_key_its_own` |
+      | The secret material is made with the audit key | `the_audit_key_signs_the_log_and_the_issuer_key_certifies` |
+      | `Debug` does not show the audit key, or has the member without one | `debug_shows_the_public_audit_key`, and for the second `an_issuer_without_an_audit_key_is_what_it_was` (sets) |
 
 ### PR 5. AWS: shared SigV4 and credentials. Security review.
 

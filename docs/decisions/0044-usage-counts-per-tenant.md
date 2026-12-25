@@ -18,7 +18,7 @@ Nothing here is built, and nothing will be until section 1 says so. It stays `pr
 
 ### What the code does today
 
-- **Tenancy is not on yet.** The server refuses `[tenancy] enabled = true` at start (`crates/attenuo-server/src/config/tenancy.rs`). So no deployment has two tenants today.
+- **Tenancy is experimental.** A server starts with `[tenancy] enabled = true` on a store that `attenuo store enable-tenancy` marked; that is on main and not in a release yet ([Turning tenancy on](../guides/turning-tenancy-on.md)). So no release can run two tenants today.
 - **Every countable event already writes an audit record.** A call decision, a token issue and an approval request each write one, and when the record cannot be written the action does not go through ([audit log](../concepts/audit-log.md), "What gets a record" and "Failing closed").
 - **A record has a kind.** `RecordKind` in `crates/attenuo-core/src/decision.rs` has ten kinds, such as `decision`, `exchange`, `root_token` and `approval_request`. `kind` and `decision` are columns of the `audit` and `tenant_audit` tables (`crates/attenuo-audit/src/sqlite/schema.rs`, `sqlite/tenant_chain.rs`).
 - **Each tenant has its own chain,** with its own `seq` that starts at 1 and is never reused (ADR-0039 section 6, [audit retention](../design/audit-retention.md) section 2).
@@ -205,7 +205,7 @@ The switch is `[usage] enabled` (proposed), `false` by default, in the platform'
 
 ### 0. Build nothing for now
 
-- Good, because nobody can run two tenants yet, and real users may ask for something else.
+- Good, because no release can run two tenants yet, and real users may ask for something else.
 - Good, because there is no code to keep working.
 - Bad, because the first operator who needs counts has to wait or script an export.
 

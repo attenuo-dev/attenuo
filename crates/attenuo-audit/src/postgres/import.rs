@@ -221,8 +221,7 @@ impl std::fmt::Debug for ImportOptions {
 }
 
 impl ImportOptions {
-    /// Tests: import as a build that reads records up to the format `reader` (the test
-    /// reader of format 2, [`TENANCY_READER_VERSION`](crate::TENANCY_READER_VERSION)).
+    /// Tests: import as a build that reads records up to the format `reader`.
     #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
     #[must_use]
@@ -2128,7 +2127,7 @@ mod tests {
     #[test]
     fn the_copied_reader_version_is_the_higher_and_checked_exactly() {
         let reader = crate::READER_VERSION;
-        let next = crate::TENANCY_READER_VERSION;
+        let next = reader + 1;
         assert_eq!(copied_reader_version(reader, reader), reader);
         assert_eq!(copied_reader_version(next, reader), next);
         assert_eq!(copied_reader_version(reader, next), next);

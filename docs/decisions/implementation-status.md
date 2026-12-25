@@ -2,7 +2,7 @@
 
 Some ADRs are built, in full or in part, while their status still says `proposed`. This page says, for each ADR that is `proposed`, how much of it the code does. It changes no status: the maintainer accepts an ADR by editing its front matter ([process](README.md#process)).
 
-State of `main` on 2026-12-22, just after 0.6.0. The answers come from reading the code, the tests and the [changelog](https://github.com/attenuo-dev/attenuo/blob/main/CHANGELOG.md) against each ADR's decision and its amendments. No test was run for this page. "Since" is the first version whose changelog section lists the work.
+State of `main` on 2026-12-22, just after 0.6.0; the row of ADR-0039 is of 2026-12-25. The answers come from reading the code, the tests and the [changelog](https://github.com/attenuo-dev/attenuo/blob/main/CHANGELOG.md) against each ADR's decision and its amendments. No test was run for this page. "Since" is the first version whose changelog section lists the work.
 
 | Group | ADRs | Count |
 | --- | --- | --- |
@@ -35,17 +35,17 @@ The code is complete, but each of these ADRs says that facts written from memory
 | ADR | Subject | What works | What is left |
 | --- | --- | --- | --- |
 | [0037](0037-postgres-and-high-availability.md) | Postgres and high availability | `[store] backend = "postgres"` with one leader and hot standbys, since 0.3.0, marked experimental. | The fork acknowledgement (`audit.fork_ack`, step 4 of the rollback recovery) and part of the fault suite ([plan](../design/postgres-ha-plan.md)). The error code `store_conflict` does not exist: the retry it follows does. It has not run on a managed Postgres. |
-| [0039](0039-multi-tenancy-and-console-sso.md) | Multi-tenancy and console SSO | Console sign-in through OIDC, since 0.3.0, marked experimental. | Tenancy cannot be turned on: the server refuses `[tenancy] enabled = true`. So no running server can have tenants, and `attenuo tenant import` is refused too. The [plan](../design/multi-tenancy-plan.md) and its [part on enabling and importing](../design/tenancy-enable-and-import.md) say which steps are merged. For console sign-in, `client_key_path` is refused as not supported yet. |
+| [0039](0039-multi-tenancy-and-console-sso.md) | Multi-tenancy and console SSO | Console sign-in through OIDC, since 0.3.0, marked experimental. Multi-tenancy, experimental, on main and not in a release yet: `attenuo store enable-tenancy`, a server with `[tenancy] enabled = true`, and `attenuo tenant import` ([guide](../guides/turning-tenancy-on.md)). | The places where the build differs from the ADR are in its [amendment of 2026-12-25](0039-multi-tenancy-and-console-sso.md#amendment-2026-12-25-as-built-at-the-step-that-turns-tenancy-on). The [plan](../design/multi-tenancy-plan.md) and its [part on enabling and importing](../design/tenancy-enable-and-import.md) say what is not built. For console sign-in, `client_key_path` is refused as not supported yet. |
 | [0040](0040-customer-held-encryption-keys.md) | Customer-held encryption keys | Nothing an operator can use. | The server refuses a config with an `[encryption]` section, so it seals no stored data. Groundwork is merged; the [plan](../design/byok-plan.md) says which steps. The [guide](../guides/encrypting-stored-data.md) is written ahead of it. |
-| [0046](0046-per-user-upstream-credentials.md) | Per-user upstream credentials | The first step, experimental and not in a release yet: a token exchanged at a broker the company runs, for each user ([guide](../guides/per-user-credentials.md)). Run with a local Keycloak. A tenant's file can have it too, but tenancy cannot be turned on yet. | The second step, a sign-in the user does once. The [plan](../design/per-user-credentials-plan.md) says which steps are done. |
+| [0046](0046-per-user-upstream-credentials.md) | Per-user upstream credentials | The first step, experimental and not in a release yet: a token exchanged at a broker the company runs, for each user ([guide](../guides/per-user-credentials.md)). Run with a local Keycloak. A tenant's file can have it too, with tenancy on. | The second step, a sign-in the user does once. The [plan](../design/per-user-credentials-plan.md) says which steps are done. |
 
 ## Not built
 
 | ADR | Subject | State |
 | --- | --- | --- |
 | [0041](0041-cloud-kms-and-hsm-signers.md) | Cloud KMS and HSM signers | Two sections on main, in no release yet, both with direct signing only and not with tenancy. `[issuer.gcp_kms]` signs with a key in Google Cloud KMS; it never ran against Google. `[issuer.pkcs11]`, a key in an HSM, is built behind the feature `pkcs11`; it has been run with SoftHSM only. Delegated token keys are built for the `default` tenant, and no setting turns them on. There is no `[issuer.aws_kms]` section. The [plan](../design/kms-signer-plan.md) says which steps are merged. The ADR asks for a probe and a measurement before it is accepted. |
-| [0043](0043-removing-a-tenants-data.md) | Removing a tenant's data | Design only. The owner's answers were recorded on 2026-12-22. It waits for tenancy to be on. The [plan](../design/tenant-removal-plan.md) has the steps. |
-| [0044](0044-usage-counts-per-tenant.md) | Usage counts per tenant | Design only. The owner's answers were recorded on 2026-12-22. It waits until tenancy is on and a hosted version or a user needs the counts. The [plan](../design/usage-counts-plan.md) has the steps. |
+| [0043](0043-removing-a-tenants-data.md) | Removing a tenant's data | Design only. The owner's answers were recorded on 2026-12-22. It waited for tenancy to be on, which main has now as experimental. The [plan](../design/tenant-removal-plan.md) has the steps. |
+| [0044](0044-usage-counts-per-tenant.md) | Usage counts per tenant | Design only. The owner's answers were recorded on 2026-12-22. It waits until a hosted version or a user needs the counts. The [plan](../design/usage-counts-plan.md) has the steps. |
 
 ## Keeping this page
 

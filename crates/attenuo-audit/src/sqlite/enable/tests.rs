@@ -68,9 +68,9 @@ fn a_dry_run_writes_nothing() {
     drop(SqliteAudit::open(&path).unwrap());
 }
 
-/// The command writes the marker and raises `min_reader_version` in one transaction; the
-/// shipped reader then refuses the file, a build that reads the tenancy records reads it as
-/// pending, and the command run again reports it and writes nothing.
+/// The command writes the marker and raises `min_reader_version` in one transaction; a build
+/// that reads record format 1 only then refuses the file, this build reads it as pending, and
+/// the command run again reports it and writes nothing.
 #[test]
 fn the_command_marks_the_store_once() {
     let (_dir, path) = store(3);
@@ -82,11 +82,10 @@ fn the_command_marks_the_store_once() {
     let text = meta_of(&path, TENANCY_MARKER_KEY).unwrap();
     assert_eq!(TenancyMarker::parse(&text).unwrap(), marker);
     assert_eq!(meta_of(&path, "min_reader_version").as_deref(), Some("2"));
-    match SqliteAudit::open(&path) {
+    match SqliteAudit::open_reading_for_tests(&path, attenuo_core::RECORD_FORMAT_FIRST) {
         Err(e) => assert!(e.to_string().contains("min_reader_version is 2"), "{e}"),
-        Ok(_) => panic!("the shipped reader opened a pending store"),
+        Ok(_) => panic!("a reader of version 1 opened a pending store"),
     }
-    crate::log::read_as_tenancy_build_for_tests(&path.to_string_lossy());
     let log = SqliteAudit::open(&path).unwrap();
     let TenancyState::Pending(p) = log.tenancy_state().unwrap() else {
         panic!("not pending");
@@ -133,7 +132,7 @@ fn the_command_refuses_a_file_at_another_schema() {
         assert_eq!(refused(e), REFUSED_SCHEMA_NOT_CURRENT);
     }
     assert_eq!(bytes(&path), before);
-    // A reader version above what the tenancy build reads.
+    // A reader version above what this build reads.
     raw(
         &path,
         &format!(

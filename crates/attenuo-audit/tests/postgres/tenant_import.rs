@@ -32,7 +32,6 @@ use attenuo_audit::{
     ExportStart, Fence, Filesystem, HopLimit, KeyHistoryIn, LeaseRegistry, NewNotice, NoticeOutbox,
     PasswordSource, PostgresAudit, PostgresConfig, PostgresLeaseStore, PruneLimits, ReplayStore,
     RunLabel, RunLimits, RunState, SqliteAudit, SqliteLeaseStore, WriterFence,
-    TENANCY_READER_VERSION,
 };
 use attenuo_core::fingerprint::{Fingerprint, FingerprintKind};
 use attenuo_core::windows::window_charges;
@@ -331,9 +330,7 @@ fn forge_head(path: &Path, signer: &Issuer, change: impl FnOnce(&mut DecisionRec
 
 /// The ask of the tests: `source` as `name`, under the JWK Set of `signers`, now.
 fn ask(name: &str, source: &Path, signers: &[&Issuer]) -> TenantImport {
-    let mut ask = TenantImport::new(name, source, jwks_of(signers), "ops", now());
-    ask.reader = TENANCY_READER_VERSION;
-    ask
+    TenantImport::new(name, source, jwks_of(signers), "ops", now())
 }
 
 /// One target of the tests: an enabled SQLite file, or an enabled Postgres schema (the same
@@ -497,16 +494,15 @@ impl Side {
         }
     }
 
-    /// The store, opened by a build that reads the tenancy records, leading on Postgres.
+    /// The store, opened, leading on Postgres.
     fn open(&self, k: &Keys) -> Box<dyn AuditStore> {
         match self {
             Self::Sqlite(p) => Box::new(
-                SqliteAudit::open_reading_for_tests(p, TENANCY_READER_VERSION)
+                SqliteAudit::open(p)
                     .unwrap()
                     .with_checkpointing(k.default.detached_signer(), 1000),
             ),
             Self::Postgres(t, fence) => {
-                attenuo_audit::read_as_tenancy_build_for_tests(&t.config.schema);
                 let fence = fence.get_or_init(|| lead_for_tests(&t.config).unwrap());
                 Box::new(
                     PostgresAudit::open(&t.config, fence)
@@ -2792,7 +2788,6 @@ fn an_import_that_cannot_lock_the_lease_is_in_use() {
     let src_key = issuer();
     let source = single(dir.path(), "single.db", &src_key);
     let target = postgres_target(&base, dir.path(), &k);
-    attenuo_audit::read_as_tenancy_build_for_tests(&target.config.schema);
     // The holder's own transaction may idle for longer than the wait.
     let long = std::time::Duration::from_secs(30);
     let mut patient = target.config.clone();
@@ -2852,7 +2847,6 @@ fn an_import_whose_lease_row_changes_during_the_wait_is_in_use() {
     let src_key = issuer();
     let source = single(dir.path(), "single.db", &src_key);
     let target = postgres_target(&base, dir.path(), &k);
-    attenuo_audit::read_as_tenancy_build_for_tests(&target.config.schema);
     let holder = PostgresLeaseStore::open(&target.config, &Fence::new()).unwrap();
     let watcher = PostgresLeaseStore::open(&target.config, &Fence::new()).unwrap();
     let r = std::thread::scope(|scope| {

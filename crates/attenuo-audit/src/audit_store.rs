@@ -84,11 +84,11 @@ pub trait AuditLog: AuditSink {
     /// checkpoint and the signer cannot catch up within the signing budget; such a record is
     /// still written up to [`slack_tail_limit`](crate::slack_tail_limit)`(every) - 1` entries
     /// past it. The signer checkpoints the head as soon as it answers again. Any other record,
-    /// and any record past the slack, fails as with [`AuditSink::append`]. Only the server's
-    /// admin routes of those
-    /// actions call this: nothing an agent or an unauthenticated caller can cause may use the
-    /// slack, but for the record of an encrypted tenant's key taken into use, which the store
-    /// appends itself ([`crate::record_seal`]).
+    /// and any record past the slack, fails as with [`AuditSink::append`], but for the few
+    /// that are held to no bound ([`held_to_no_bound`](crate::held_to_no_bound)). Only the
+    /// server's admin routes of those actions call this: nothing an agent or an unauthenticated
+    /// caller can cause may use the slack, but for the record of an encrypted tenant's key taken
+    /// into use, which the store appends itself ([`crate::record_seal`]).
     ///
     /// # Errors
     ///
