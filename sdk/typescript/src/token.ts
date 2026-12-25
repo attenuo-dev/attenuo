@@ -202,7 +202,7 @@ function actAgents(act: unknown): string[] {
 export interface VerifyOptions {
   issuer?: string;
   audience?: string;
-  /** Seconds since the epoch; defaults to the current time. */
+  /** Seconds since the epoch, a finite number; defaults to the current time. */
   now?: number;
   /**
    * The canonical URL of the MCP endpoint the token is used at (`<public_url>/mcp/<server>`). A
@@ -275,6 +275,20 @@ function audienceOf(aud: unknown): [unknown, string[]] {
 }
 
 /**
+ * The time to compare with, in seconds: `now`, or the clock's without one. Throws `TypeError`
+ * for a `now` that is not a finite number, such as the `NaN` of a date that was not read: no
+ * time is before or after `NaN`. That is a mistake of the caller, so it is found before a token
+ * is read.
+ */
+export function clock(now: number | undefined): number {
+  const current = now ?? Date.now() / 1000;
+  if (!Number.isFinite(current)) {
+    throw new TypeError("now must be a finite number of seconds since the epoch");
+  }
+  return current;
+}
+
+/**
  * Verify `jwt` against a JWKS document and return the decoded, verified token.
  *
  * Checks: the signature, by an Ed25519 key (`EdDSA`) or a P-256 key (`ES256`) of `jwks`, `typ`,
@@ -307,6 +321,7 @@ export async function verifyToken(
   jwks: Jwks,
   opts: VerifyOptions = {},
 ): Promise<Token> {
+  const now = clock(opts.now);
   let tok: Token;
   try {
     tok = decodeToken(jwt);
@@ -325,8 +340,7 @@ export async function verifyToken(
   if (c.typ !== TOKEN_TYPE) {
     throw new VerificationError(`unexpected token type ${JSON.stringify(c.typ)}`);
   }
-  if (Number(c.exp) <= (opts.now ?? Date.now() / 1000))
-    throw new VerificationError("token expired");
+  if (Number(c.exp) <= now) throw new VerificationError("token expired");
   const [aud, resources] = audienceOf(c.aud);
   for (const [claim, got, want] of [
     ["iss", c.iss, opts.issuer],
