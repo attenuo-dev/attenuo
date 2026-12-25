@@ -323,3 +323,6 @@ pub(crate) fn idp_warn_at(
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
