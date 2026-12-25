@@ -821,9 +821,9 @@ fn refused_at_another_schema_version() {
 
 /// A file whose `min_reader_version` is above the record format this build reads (it may
 /// hold records this build cannot read) is refused by compaction, backup, the open of the
-/// audit log and the open of the lease store, and nothing is written; a build that reads that
-/// format opens it and appends a record of that format, to the default chain and to a
-/// tenant's chain. Before, a record of that format is refused on both chains.
+/// audit log and the open of the lease store, and nothing is written. A file at the format this
+/// build reads opens, and takes a record of that format on the default chain and on a tenant's
+/// chain. While the file says 1, a record of that format is refused on both chains.
 #[test]
 fn refused_when_the_file_needs_a_newer_reader() {
     let dir = tempfile::tempdir().unwrap();
@@ -853,10 +853,18 @@ fn refused_when_the_file_needs_a_newer_reader() {
         }
         assert!(acme.head().unwrap().is_none());
     }
-    Connection::open(&path)
-        .unwrap()
-        .execute_batch("UPDATE audit_meta SET value = '2' WHERE key = 'min_reader_version'")
-        .unwrap();
+    let reader = attenuo_audit::READER_VERSION;
+    let needs = |path: &Path, v: u32| {
+        Connection::open(path)
+            .unwrap()
+            .execute_batch(&format!(
+                "UPDATE audit_meta SET value = '{v}' WHERE key = 'min_reader_version'"
+            ))
+            .unwrap();
+    };
+    let served = dir.path().join("served.sqlite");
+    std::fs::copy(&path, &served).unwrap();
+    needs(&path, reader + 1);
     let was = bytes(&path);
 
     let (code, detail) = refused(compact(&path, options()));
@@ -879,8 +887,9 @@ fn refused_when_the_file_needs_a_newer_reader() {
     assert!(err.contains("min_reader_version"), "{err}");
     assert_eq!(bytes(&path), was);
 
-    let log =
-        SqliteAudit::open_reading_for_tests(&path, attenuo_audit::TENANCY_READER_VERSION).unwrap();
+    // At this build's own format.
+    needs(&served, reader);
+    let log = SqliteAudit::open(&served).unwrap();
     let head = log.head().unwrap().unwrap();
     let mut r = record(51);
     r.access = Some(access());

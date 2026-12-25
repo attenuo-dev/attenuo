@@ -665,11 +665,10 @@ pub fn build_with_clock(
     Ok((router, state))
 }
 
-/// Tests only: [`build`] with `config`'s `[tenancy]` turned on, as a later release will at
-/// start. It bypasses the start refusal: a real start refuses `[tenancy] enabled = true`,
-/// and this does not. It is a real start otherwise, on a store marked as `attenuo store
-/// enable-tenancy` marks it: this function marks the store of `[audit] sqlite_path`, or a new
-/// file beside the tenants directory for a store in memory. Behind the `testing` feature,
+/// Tests only: [`build`] with `config`'s `[tenancy]` on, over a store this function marks
+/// first, as `attenuo store enable-tenancy` marks it: the store of `[audit] sqlite_path`, or a
+/// new file beside the tenants directory for a store in memory. A server never marks its own
+/// store: that step cannot be undone and is the operator's. Behind the `testing` feature,
 /// which must never be enabled in a release build or any build you run; it exists for the
 /// console's browser test of the tenant views (`examples/console_tenants.rs`).
 ///

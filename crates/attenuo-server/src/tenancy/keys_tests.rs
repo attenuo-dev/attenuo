@@ -2273,7 +2273,7 @@ fn plant(f: &Fixture, tenant: &str, file: &str, key: &Issuer) {
     std::fs::write(prev.join(file), key.public_key_pem()).unwrap();
 }
 
-/// A real start (the one difference: `[tenancy] enabled = true` is accepted) settles a `kid`
+/// A real start settles a `kid`
 /// two tenants claim by the same rule as a reload and a takeover: the tenant that signs with
 /// it keeps it and the tenant that lists it among its retired keys fails closed, though it
 /// comes first by name; logged and counted. A start again gives the same. A retired key two
@@ -2292,13 +2292,8 @@ fn a_real_start_gives_a_contested_key_to_the_tenant_that_signs_with_it() {
         std::fs::write(f.key_dir(t).join(SIGNING_FILE), k.private_key_pem()).unwrap();
     }
     plant(&f, "acme", "planted.pem", &kz);
-    let refused = AppState::from_config(&f.config).err().expect("refused");
-    assert!(
-        format!("{refused:#}").contains("[tenancy] enabled = true is not accepted yet"),
-        "{refused:#}"
-    );
     for _ in 0..2 {
-        let state = seam_start(f.keys.parent().unwrap(), &f.config).unwrap();
+        let state = start_enabled(f.keys.parent().unwrap(), &f.config).unwrap();
         assert_eq!(keys_of(&state, "zeta").issuer.key_id(), kz.key_id());
         let entry = state.tenants().tenant_keys("acme").unwrap();
         let err = entry.keys().unwrap_err();
@@ -2328,7 +2323,7 @@ fn a_real_start_gives_a_contested_key_to_the_tenant_that_signs_with_it() {
     let kx = Issuer::generate(platform);
     plant(&f, "acme", "x.pem", &kx);
     plant(&f, "zeta", "x.pem", &kx);
-    let state = seam_start(f.keys.parent().unwrap(), &f.config).unwrap();
+    let state = start_enabled(f.keys.parent().unwrap(), &f.config).unwrap();
     for t in ["acme", "zeta"] {
         let entry = state.tenants().tenant_keys(t).unwrap();
         let err = entry.keys().unwrap_err();
@@ -2457,7 +2452,7 @@ async fn a_keys_reload_contests_over_the_keyless_tenants_as_every_other_path_doe
 
         // A restart, through the real start: acme's files still hold the refused rotation.
         drop(state);
-        let restarted = seam_start(f.keys.parent().unwrap(), &f.config).unwrap();
+        let restarted = start_enabled(f.keys.parent().unwrap(), &f.config).unwrap();
         let both = keys_state(&restarted, &names);
         assert_eq!(both[0].1, Err("tenant_key_shared".into()), "{both:?}");
         assert_eq!(both[1].1, Err("tenant_key_shared".into()), "{both:?}");
@@ -2465,7 +2460,7 @@ async fn a_keys_reload_contests_over_the_keyless_tenants_as_every_other_path_doe
         // acme's files as in force again: the state before the rotation.
         std::fs::remove_dir_all(f.key_dir("acme").join(PREVIOUS_DIR)).unwrap();
         std::fs::write(f.key_dir("acme").join(SIGNING_FILE), ka.private_key_pem()).unwrap();
-        let restarted = seam_start(f.keys.parent().unwrap(), &f.config).unwrap();
+        let restarted = start_enabled(f.keys.parent().unwrap(), &f.config).unwrap();
         assert_eq!(keys_state(&restarted, &names), before);
     }
 }
@@ -2694,9 +2689,9 @@ fn the_registered_tenants_include_the_disabled_ones() {
     assert!(state.tenants().tenant_keys("beta").is_none());
 }
 
-/// A start through the tests' seam on a SQLite store of the fixture's own, enabled for tenancy
+/// A start on a SQLite store of the fixture's own, enabled for tenancy
 /// by the command before the first start (a start with tenancy on refuses a store that is not).
-fn seam_start(root: &std::path::Path, config: &Config) -> anyhow::Result<AppState> {
+fn start_enabled(root: &std::path::Path, config: &Config) -> anyhow::Result<AppState> {
     let mut config = config.clone();
     let dir = root.join("store");
     if dir.exists() {
@@ -2705,7 +2700,7 @@ fn seam_start(root: &std::path::Path, config: &Config) -> anyhow::Result<AppStat
         std::fs::create_dir(&dir).unwrap();
         crate::tenancy::platform::platform_tests::pending_sqlite_for_tests(&mut config, &dir);
     }
-    AppState::from_config_accepting_tenancy_for_tests(&config)
+    AppState::from_config(&config)
 }
 
 /// The platform key's directory is made with its missing parents, each mode 0700, and each

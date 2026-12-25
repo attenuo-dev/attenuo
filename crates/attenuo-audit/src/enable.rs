@@ -115,8 +115,8 @@ pub struct TenancyMarker {
     #[serde(with = "time::serde::rfc3339")]
     pub at: OffsetDateTime,
     /// The store's `min_reader_version` before the command raised it, read in the command's
-    /// write transaction. [`TenancyMarker::new`] sets this build's reader version; the
-    /// store's write sets what the store held.
+    /// write transaction. [`TenancyMarker::new`] sets the first format, which a store never
+    /// enabled has; the store's write sets what the store held.
     pub reader_before: u32,
     /// The seq of the default chain's head when the command marked the store, read in the
     /// same transaction (0 for an empty chain). The platform chain's first record is written
@@ -159,7 +159,7 @@ impl TenancyMarker {
             default_record_id: Uuid::new_v4(),
             operator: operator.to_owned(),
             at,
-            reader_before: crate::log::READER_VERSION,
+            reader_before: attenuo_core::RECORD_FORMAT_FIRST,
             default_head: 0,
             pre_enable_in_force: None,
         })
@@ -875,6 +875,30 @@ pub fn enable_record(
     info: TenancyInfo,
     now: OffsetDateTime,
 ) -> DecisionRecord {
+    record_by(marker.subject(), id, info, now)
+}
+
+/// Whether `record` is the default chain's record of turning tenancy on, as [`enable_record`]
+/// makes it for some marker and as the default chain keeps it, with no tenant: allowed, of
+/// server [`ENABLE_SERVER`], tool [`ENABLE_TOOL`], kind `admin`, reason [`ENABLE_REASON`], step
+/// [`TenancyStep::DefaultMark`], by a name [`check_operator`] takes under
+/// [`ENABLE_SUBJECT_PREFIX`], every other member as [`enable_record`] sets it. Whether it is the
+/// record the store's marker names is for [`judge`].
+pub(crate) fn is_default_mark(record: &DecisionRecord) -> bool {
+    let operator = record
+        .originating_subject
+        .strip_prefix(ENABLE_SUBJECT_PREFIX);
+    let (Some(info), Some(operator)) = (&record.tenancy, operator) else {
+        return false;
+    };
+    let subject = record.originating_subject.clone();
+    info.step == TenancyStep::DefaultMark
+        && check_operator(operator).is_ok()
+        && record_by(subject, record.id, info.clone(), record.at) == *record
+}
+
+/// [`enable_record`] by `subject`.
+fn record_by(subject: String, id: Uuid, info: TenancyInfo, now: OffsetDateTime) -> DecisionRecord {
     let arguments = serde_json::json!({ "step": info.step.as_str() });
     let call = ToolCall::new(ENABLE_SERVER, ENABLE_TOOL, arguments);
     DecisionRecord {
@@ -884,7 +908,7 @@ pub fn enable_record(
         chain_id: None,
         decision: Decision::Allow,
         reason: ENABLE_REASON.to_owned(),
-        originating_subject: marker.subject(),
+        originating_subject: subject,
         agents: Vec::new(),
         chain_depth: 0,
         chain_digest: attenuo_core::digest::sha256_json(&serde_json::Value::Null),

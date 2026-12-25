@@ -24,17 +24,11 @@ pub const ENTRY_HASH_VERSION: &str = "attenuo-audit-entry-v2";
 
 /// The record format this build reads (ADR-0037 section 9, ADR-0039 section 10): a store
 /// whose `audit_meta` `min_reader_version` is above it may hold records this build cannot
-/// read, and every store open refuses it. Record format 2 (the members `tenancy` and
-/// `access`, [`attenuo_core::RECORD_FORMAT_TENANCY`]) is read only by the build that also
-/// accepts `[tenancy] enabled = true`; until then this stays 1, so no build can open a store
-/// that tenancy was turned on for.
-pub const READER_VERSION: u32 = 1;
-
-/// Tests only (`testing` feature): the reader version of a build that reads record format 2,
-/// for the tests that open a store as such a build would. No shipped code names it.
-#[cfg(any(test, feature = "testing"))]
-#[doc(hidden)]
-pub const TENANCY_READER_VERSION: u32 = attenuo_core::RECORD_FORMAT_TENANCY;
+/// read, and every store open refuses it. It is 2: this build reads record format 2 (the
+/// members `tenancy` and `access`, [`attenuo_core::RECORD_FORMAT_TENANCY`]), so it opens a
+/// store that `attenuo store enable-tenancy` turned tenancy on for. A build whose reader
+/// version is 1 refuses that store. Record format 3, sealed records, is not read yet.
+pub const READER_VERSION: u32 = attenuo_core::RECORD_FORMAT_TENANCY;
 
 /// Tests only (`testing` feature): the reader version of a build that reads record format 3,
 /// sealed records. No shipped code names it.
@@ -44,10 +38,10 @@ pub const SEALED_READER_VERSION: u32 = attenuo_core::RECORD_FORMAT_SEALED;
 
 /// The record format this build reads for the store at `place` (a SQLite file's path, or a
 /// Postgres schema's name): [`READER_VERSION`]. In a build with the `testing` feature, a
-/// place a test named with [`read_as_tenancy_build_for_tests`] or
-/// [`read_as_sealed_build_for_tests`] is read as a build that reads that format would, so that
-/// a test can run a store tenancy or encryption was turned on for. A shipped build has no such
-/// list: this is the constant.
+/// place a test named with [`read_as_sealed_build_for_tests`] or [`read_as_for_tests`] is read
+/// as a build that reads that format would, so that a test can run a store encryption was
+/// turned on for, or open a store as an older build. A shipped build has no such list: this is
+/// the constant.
 pub(crate) fn reader_for(place: &str) -> u32 {
     #[cfg(any(test, feature = "testing"))]
     {
@@ -70,7 +64,7 @@ pub fn reads_sealed_records(place: &str) -> bool {
     reader_for(place) >= attenuo_core::RECORD_FORMAT_SEALED
 }
 
-/// Tests only: the places read as a build that reads a later format, and that format.
+/// Tests only: the places read as a build that reads another format, and that format.
 #[cfg(any(test, feature = "testing"))]
 static TEST_READERS: std::sync::Mutex<std::collections::BTreeMap<String, u32>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
@@ -83,27 +77,21 @@ fn reader_place(place: &str) -> String {
         .unwrap_or_else(|_| place.to_owned())
 }
 
-/// Tests only (`testing` feature): from now on, every open of the store at `place` (a SQLite
-/// file's path, or a Postgres schema's name) in this process reads it as a build that reads
-/// record format 2 would ([`TENANCY_READER_VERSION`]): what a test does to run a store that
-/// tenancy was turned on for. Each test names a place of its own.
-#[cfg(any(test, feature = "testing"))]
-#[doc(hidden)]
-pub fn read_as_tenancy_build_for_tests(place: &str) {
-    read_as_for_tests(place, TENANCY_READER_VERSION);
-}
-
-/// Tests only (`testing` feature): [`read_as_tenancy_build_for_tests`] for a build that reads
-/// record format 3 ([`SEALED_READER_VERSION`]): what a test does to read a store that holds
-/// sealed records.
+/// Tests only (`testing` feature): [`read_as_for_tests`] for a build that reads record format
+/// 3 ([`SEALED_READER_VERSION`]): what a test does to read a store that holds sealed records.
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub fn read_as_sealed_build_for_tests(place: &str) {
     read_as_for_tests(place, SEALED_READER_VERSION);
 }
 
+/// Tests only (`testing` feature): from now on, every open of the store at `place` (a SQLite
+/// file's path, or a Postgres schema's name) in this process reads it as a build whose reader
+/// version is `version` would. A test that shows what an older build refuses names 1. Each
+/// test names a place of its own.
 #[cfg(any(test, feature = "testing"))]
-fn read_as_for_tests(place: &str, version: u32) {
+#[doc(hidden)]
+pub fn read_as_for_tests(place: &str, version: u32) {
     TEST_READERS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

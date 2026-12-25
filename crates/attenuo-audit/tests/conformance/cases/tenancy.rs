@@ -127,6 +127,47 @@ pub fn a_tenant_chain_without_a_marker_is_refused(f: &dyn Factory) {
     assert_eq!(raw.tenancy_facts().unwrap().marker, None, "{name}");
 }
 
+/// The default chain's record of the step is written with the chain at its bound of unsigned
+/// entries and no signer to shorten it, as in a takeover before the new leader's keys are in
+/// force. An ordinary record is refused there, before the step and after it, and the signer
+/// covers them all once it answers.
+pub fn the_default_chains_record_is_written_at_the_bound(f: &dyn Factory) {
+    let name = f.name();
+    let (switch, _, db) = signed(f, 2);
+    let raw = db.raw_audit();
+    let m = raw.enable_mark(&marker()).unwrap();
+    let platform_key = crate::support::switched_issuer().1;
+    raw.chain_set_signer(&TenantId::platform(), Some(platform_key.detached_signer()))
+        .unwrap();
+    switch.set_down(true);
+    let at = usize::try_from(attenuo_audit::ordinary_tail_limit(2)).unwrap() - 1;
+    for i in 0..at {
+        raw.append(record(i)).unwrap();
+    }
+    let refused = |when: &str| {
+        let r = raw.append(record(at));
+        assert!(
+            matches!(r, Err(AuditError::Signer(_))),
+            "{name}: {when}: {r:?}"
+        );
+    };
+    refused("before the step");
+    let mut none = |_: EnablePoint| -> Result<(), AuditError> { Ok(()) };
+    let out = complete_enable(raw, &platform_key.key_id(), t0(), false, &mut none).unwrap();
+    assert!(out.wrote_platform && out.wrote_default, "{name}");
+    assert_eq!(raw.tenancy_state().unwrap().as_str(), "enabled", "{name}");
+    let e = raw
+        .entry_by_record_id(&m.default_record_id.to_string())
+        .unwrap()
+        .unwrap();
+    assert_eq!(e.seq, at as u64 + 1, "{name}");
+    refused("after the step");
+    switch.set_down(false);
+    assert_eq!(raw.checkpoint_signed(now()).unwrap().seq, e.seq, "{name}");
+    raw.append(record(at)).unwrap();
+    assert!(raw.verify_chain().unwrap().ok, "{name}");
+}
+
 /// The step that finishes turning tenancy on: the platform chain's first record, then the
 /// default chain's, each once; a second run writes nothing. A run stopped between the two
 /// (as a crash would stop it) is finished by the next one.

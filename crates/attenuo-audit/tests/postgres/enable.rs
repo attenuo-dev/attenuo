@@ -122,17 +122,18 @@ fn the_owner_marks_a_stopped_schema_once() {
             .as_deref(),
         Some("2")
     );
-    // The shipped reader refuses the schema; a build that reads the tenancy records reads it
-    // as pending.
+    // A build that reads record format 1 only refuses the schema; this build reads it as
+    // pending.
     let fence = attenuo_audit::postgres::lead_for_tests(&db.config).unwrap();
-    let Err(shipped) = PostgresAudit::open(&db.config, &fence) else {
-        panic!("the shipped reader opened a marked schema");
+    attenuo_audit::read_as_for_tests(&db.config.schema, attenuo_core::RECORD_FORMAT_FIRST);
+    let Err(older) = PostgresAudit::open(&db.config, &fence) else {
+        panic!("a reader of version 1 opened a marked schema");
     };
     assert!(
-        shipped.to_string().contains("min_reader_version"),
-        "{shipped}"
+        older.to_string().contains("min_reader_version is 2"),
+        "{older}"
     );
-    attenuo_audit::read_as_tenancy_build_for_tests(&db.config.schema);
+    attenuo_audit::read_as_for_tests(&db.config.schema, attenuo_audit::READER_VERSION);
     let log = PostgresAudit::open(&db.config, &fence).unwrap();
     let TenancyState::Pending(p) = log.tenancy_state().unwrap() else {
         panic!("not pending");
@@ -472,19 +473,19 @@ fn a_commit_that_fails_is_not_confirmed() {
     ));
 }
 
-/// `activate-format 2` on a schema without the tenancy marker is refused, in a build that
-/// reads format 2, and names the command that activates it; format 1 is no change. Once the
-/// command marked the schema, 2 is no change.
+/// `activate-format 2` on a schema without the tenancy marker is refused, and names the
+/// command that activates it; format 1 is no change. Once the command marked the schema, 2 is
+/// no change. A build that reads format 1 only refuses 2 before it asks the schema.
 #[test]
 fn the_format_tenancy_needs_is_activated_by_the_command_alone() {
     let Some(base) = base("the_format_tenancy_needs_is_activated_by_the_command_alone") else {
         return;
     };
     let db = Stopped::new(&base, 2);
-    // This build does not read format 2: refused before the schema is asked.
+    attenuo_audit::read_as_for_tests(&db.config.schema, attenuo_core::RECORD_FORMAT_FIRST);
     let e = PostgresLeaseStore::activate_format(&db.config, 2).unwrap_err();
     assert!(e.to_string().contains("activates a format from 1"), "{e}");
-    attenuo_audit::read_as_tenancy_build_for_tests(&db.config.schema);
+    attenuo_audit::read_as_for_tests(&db.config.schema, attenuo_audit::READER_VERSION);
     let before = db.state();
     let e = PostgresLeaseStore::activate_format(&db.config, 2).unwrap_err();
     assert!(
@@ -1137,7 +1138,6 @@ fn a_first_record_the_runtime_role_plants_is_checked() {
         panic!("not marked");
     };
     let fence = attenuo_audit::postgres::lead_for_tests(&db.config).unwrap();
-    attenuo_audit::read_as_tenancy_build_for_tests(&db.config.schema);
     let mut runtime = db.config.clone();
     runtime.session_role = Some("attenuo_runtime".into());
     let log = PostgresAudit::open(&runtime, &fence).unwrap();
@@ -1195,7 +1195,6 @@ fn an_ordinary_record_on_a_pending_platform_chain_is_taken_and_then_refused() {
         panic!("not marked");
     };
     let fence = attenuo_audit::postgres::lead_for_tests(&db.config).unwrap();
-    attenuo_audit::read_as_tenancy_build_for_tests(&db.config.schema);
     let mut runtime = db.config.clone();
     runtime.session_role = Some("attenuo_runtime".into());
     let log = PostgresAudit::open(&runtime, &fence).unwrap();
@@ -1250,7 +1249,6 @@ fn planted_anchor_leaves_pending(test: &str, gap: bool) {
         panic!("not marked");
     };
     let fence = attenuo_audit::postgres::lead_for_tests(&db.config).unwrap();
-    attenuo_audit::read_as_tenancy_build_for_tests(&db.config.schema);
     let mut runtime = db.config.clone();
     runtime.session_role = Some("attenuo_runtime".into());
     let log = PostgresAudit::open(&runtime, &fence).unwrap();

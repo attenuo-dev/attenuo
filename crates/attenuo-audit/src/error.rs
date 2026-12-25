@@ -201,7 +201,9 @@ pub enum AuditError {
     /// after the entries commit, so an append fails with this only when the log is at its tail
     /// bound ([`ordinary_tail_limit`](crate::ordinary_tail_limit),
     /// [`slack_tail_limit`](crate::slack_tail_limit)) and the signer could not catch up: that
-    /// record is not written (fail closed). A prune that cannot sign prunes nothing.
+    /// record is not written (fail closed). A record
+    /// [`held_to_no_bound`](crate::held_to_no_bound) never fails so. A prune that cannot sign
+    /// prunes nothing.
     #[error("checkpoint not signed: {0}")]
     Signer(attenuo_token::SignerError),
     /// The audit row at `seq` is not one this process may sign over. It committed the row and
@@ -319,8 +321,8 @@ pub enum AuditError {
     HeldByOtherTenant(String),
     /// What was asked of the audit chain of a tenant other than the default is not served for
     /// such a chain yet (ADR-0039 section 6; multi-tenancy plan PR 5, the parts after 5a), so
-    /// it is refused rather than answered from the default chain. Nothing was written. Tenancy
-    /// cannot be turned on yet, so no server reaches this from a request.
+    /// it is refused rather than answered from the default chain. Nothing was written. No route
+    /// of the server asks for it, so this is a fault, never an answer for a client.
     #[error("audit chain: {0}")]
     ChainNotServed(String),
     /// A key given to one audit chain of the store is a key of another: a tenant's chain

@@ -169,7 +169,9 @@ jobs:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # On 25 December 2026 twelve green runs of this job took 18 to 30 minutes, and at a limit
+    # of 30 a run in which every test had passed so far was cut off.
+    timeout-minutes: 45
     # Property tests replay one fixed sequence in CI, so a red run is reproducible and not
     # flaky; locally the seed is random and printed on failure (CONTRIBUTING.md, "Property
     # tests"). Change the seed on purpose to explore a new sequence.
@@ -185,7 +187,11 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Build first, in its own step, so the log shows compile time and test time apart.
       - run: cargo test --workspace --locked --no-run
+      # The server that `attenuo-cli`'s `tests/tenancy.rs` starts is the binary the step above
+      # built.
       - run: cargo test --workspace --locked
+        env:
+          ATTENUO_TEST_SERVER_BIN: ${{ github.workspace }}/target/debug/attenuo-server
 
   # `[issuer.pkcs11]` (ADR-0041): the server built with the feature `pkcs11`, against SoftHSM.
   # ATTENUO_REQUIRE_SOFTHSM=1 turns a missing module or tool into a failure, not a skip.
@@ -354,6 +360,14 @@ jobs:
       # (plan PR 9), and the CLI's unit tests with the feature.
       - run: cargo test -p attenuo-cli --features postgres --test store --locked
       - run: cargo test -p attenuo-cli --features postgres --bin attenuo --locked
+      # What `store enable-tenancy` and `tenant import` answer for a URL in a build with the
+      # feature: the other jobs run these two files without it.
+      - run: cargo test -p attenuo-cli --features postgres --test store_enable --test tenant_import --locked
+      # Tenancy turned on for a store in use, an import and a move to Postgres, with both
+      # binaries. The server is the one the server's test steps above built, with `postgres`.
+      - run: cargo test -p attenuo-cli --features postgres --test tenancy --locked
+        env:
+          ATTENUO_TEST_SERVER_BIN: ${{ github.workspace }}/target/debug/attenuo-server
 
   # The store conformance suite (crates/attenuo-audit/tests/conformance) with the Postgres cases
   # required: ATTENUO_REQUIRE_POSTGRES=1 turns a database the suite cannot reach, or a build
