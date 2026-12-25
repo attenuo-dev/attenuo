@@ -1175,13 +1175,14 @@ fn append_standing(
 }
 
 /// Run `work`, what a route writes to the session store and then records, to its end: it is a
-/// task of its own, under the scope and the span of the request, so it goes on when the
-/// request's handler is dropped (the client went away). A panic of it is the caller's.
+/// task of its own, under the scope and the span of the request and with its place
+/// ([`crate::place`]), so it goes on when the request's handler is dropped (the client went away). A panic of it is the caller's.
 async fn to_the_end<T: Send + 'static>(
     work: impl std::future::Future<Output = T> + Send + 'static,
 ) -> T {
     let scope = crate::cluster::Scope::current();
     let work = tracing::Instrument::in_current_span(crate::cluster::scoped(scope, work));
+    let work = crate::place::along(work);
     match tokio::spawn(work).await {
         Ok(done) => done,
         Err(e) => match e.try_into_panic() {

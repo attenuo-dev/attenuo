@@ -40,13 +40,13 @@
 //! [`REVOKE_PLACES`] places that no other route takes, or else a place of the admin share, and
 //! holds it until its handler and that handler's blocking work are over; with both in use it is
 //! answered the same `503`. So two revokes of a tenant go through however many of its other
-//! admin calls run, and a request the gate refuses never holds a kept place. This is the same on every listener. On the main
-//! listener such a request also needs a place of the tenants' total and of the global cap, from
-//! its arrival, as every request of a tenant there. A request to these routes that must wait for
-//! its tenant's state to be built (its caller is not known yet) takes one of a few places of the
-//! tenant for that wait alone ([`revokes_waiting`]: a quarter of the tenants' total, 1 to
-//! [`REVOKES_WAITING`]), so the revokes of one tenant cannot fill that total then (unless it is
-//! 1); one more is answered the same `503`.
+//! admin calls run, and a request the gate refuses never holds a kept place. This is the same on
+//! every listener. On the main listener such a request also needs a place of the tenants' total
+//! and of the global cap, from its arrival, as every request of a tenant there. A request to these
+//! routes that must wait for its tenant's state to be built (its caller is not known yet) takes
+//! one of a few places of the tenant for that wait alone ([`revokes_waiting`]: a quarter of the
+//! tenants' total, 1 to [`REVOKES_WAITING`]), so the revokes of one tenant cannot fill that total
+//! then (unless it is 1); one more is answered the same `503`.
 //!
 //! **Deadlines** ([`deadlines`]). Every request body must arrive within
 //! `request_body_timeout_seconds` of its headers. Every route except the proxy

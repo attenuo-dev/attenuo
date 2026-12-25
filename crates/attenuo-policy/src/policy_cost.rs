@@ -110,6 +110,11 @@ const SCREEN_POLICY: (u64, u64) = (1_000, 100);
 /// parts of a policy copy of it comes on top ([`Copied`]).
 const SCREEN_COPY: u64 = 6;
 
+/// The list screen: what counting the cost of one tool takes by itself, whether the list has
+/// room for the tool or not. For the tool, for each policy of the set and for each part of their
+/// expressions.
+const SCREEN_COUNT: (u64, u64, u64) = (5_000, 50, 10);
+
 /// The size of `v` as this module counts it. A JSON number counts as a value without a string:
 /// one that reaches Cedar as text has fewer than [`NODE`] characters.
 pub(crate) fn size_of(v: &Value) -> u64 {
@@ -382,7 +387,8 @@ fn walk_into(e: &Expr, copied: &mut Copied) -> Walked {
                 // arguments.
                 size: read_by_path(e).unwrap_or_else(|| of.size.larger(Terms::rest())),
                 cost: of.cost,
-                plain: of.plain,
+                // An attribute of an entity that the policy names is not in the policy.
+                plain: false,
             }
         }
         ExprKind::HasAttr { expr, attr: _ }
@@ -603,6 +609,16 @@ impl PolicyCosts {
     pub(crate) fn of_screened(&self, action: &EntityUid, above: &EntityUid, rest: u64) -> u64 {
         let taken: Vec<_> = self.taking(action, |a| a == above).collect();
         self.screened(&taken, rest)
+    }
+
+    /// What one [`of_screened`](Self::of_screened) takes by itself.
+    pub(crate) fn of_counting(&self) -> u64 {
+        let (tool, policy, part) = SCREEN_COUNT;
+        let policies = u64::try_from(self.0.len()).unwrap_or(u64::MAX);
+        sum(self.0.iter().map(|p| p.copied.parts))
+            .saturating_mul(part)
+            .saturating_add(policies.saturating_mul(policy))
+            .saturating_add(tool)
     }
 
     fn screened(&self, taken: &[&PolicyCost], rest: u64) -> u64 {

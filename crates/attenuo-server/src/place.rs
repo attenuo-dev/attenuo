@@ -9,8 +9,8 @@
 //! [`crate::telemetry::Carry`], which takes the request's context to the blocking pool, takes
 //! the place along.
 //!
-//! A task of its own (`tokio::spawn`) does not take the place along. The ones that a tenant's
-//! requests start are shared by several requests, or have a bound of their own.
+//! A task of its own (`tokio::spawn`) takes the place along when its work is wrapped in
+//! [`along`]. The ones that a tenant's requests start without it have a bound of their own.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -48,6 +48,18 @@ pub(crate) fn current() -> Option<Arc<Place>> {
     PLACE.try_with(Arc::clone).ok()
 }
 
+/// `work`, holding the place of the request that calls this, for a task that goes on when the
+/// request's handler is dropped.
+pub(crate) fn along<F: Future>(work: F) -> impl Future<Output = F::Output> {
+    let place = current();
+    async move {
+        match place {
+            Some(place) => PLACE.scope(place, work).await,
+            None => work.await,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -83,6 +95,28 @@ mod tests {
         assert_eq!((holders(&outer), holders(&inner)), (1, 1), "queued");
         carry.run(|| assert_eq!((holders(&outer), holders(&inner)), (1, 1), "running"));
         assert_eq!((holders(&outer), holders(&inner)), (0, 0), "over");
+    }
+
+    /// A task that takes the place along holds it after its request is gone, and hands it on to
+    /// its own blocking work. One of a request without a place runs all the same.
+    #[tokio::test]
+    async fn a_task_of_its_own_can_take_the_place_along() {
+        let held = Arc::new(());
+        let (go, wait) = tokio::sync::oneshot::channel::<()>();
+        let task = holding(Arc::clone(&held), async {
+            tokio::spawn(along(async move {
+                wait.await.unwrap();
+                Carry::capture()
+            }))
+        })
+        .await;
+        assert_eq!(holders(&held), 1, "the request is over, the task is not");
+        go.send(()).unwrap();
+        let carry = task.await.unwrap();
+        assert_eq!(holders(&held), 1, "the task is over, its work is not");
+        carry.run(|| ());
+        assert_eq!(holders(&held), 0);
+        assert!(along(async { current().is_none() }).await);
     }
 
     /// Work that panics gives the place back, and a request that handed nothing on gives it back

@@ -356,6 +356,73 @@ fn a_tool_that_costs_more_than_the_bound_is_kept() {
     assert_eq!(e.screen_tool(&c, "github", "read_file"), ListScreen::Keep);
 }
 
+/// The screen of a list stops at the first tool it has no room for, and the next one goes on
+/// there. A tool that no list has room for does not stop it.
+#[test]
+fn a_full_list_stops_at_the_first_tool_without_room() {
+    let like = |a: usize| {
+        format!(
+            "context.originating_user.issuer like \"*{}b*\"",
+            "a".repeat(a)
+        )
+    };
+    let policies = format!(
+        "@id(\"one\") permit(principal, action == Action::\"github/read_file\", resource) when {{ {} }};\n\
+         @id(\"two\") permit(principal, action == Action::\"github/update_issue\", resource) when {{ {} }};\n\
+         @id(\"no\") permit(principal, action == Action::\"github/delete_repo\", resource) when {{ {} }};",
+        like(4_000),
+        like(4_000),
+        like(15_000),
+    );
+    let e = engine_with(&policies, UnknownTools::Allow);
+    let mut c = chain(1, None, &["github"]);
+    c.originating_user.issuer = "a".repeat(100_000);
+    let cost = |tool| attenuo_policy::bench_support::screen_cost(&e, &c, "github", tool);
+    let max = attenuo_policy::MAX_POLICY_COST;
+    assert!(
+        cost("delete_repo") > max
+            && cost("read_file") < max
+            && cost("read_file") + cost("update_issue") > max
+    );
+    assert!(
+        cost("read_file") + cost("small") < max,
+        "small fits beside read_file"
+    );
+    let keep = ListScreen::Keep;
+    let list = ["delete_repo", "read_file", "update_issue", "small"];
+    assert_eq!(screen(&e, &c, &list), vec![keep, HIDE, keep, keep]);
+    assert_eq!(e.screened_tools(), 2);
+    assert_eq!(
+        e.screen_tools(&c, "github", &list.map(String::from)),
+        vec![keep, HIDE, HIDE, HIDE]
+    );
+    assert_eq!(e.screened_tools(), 4);
+}
+
+/// Counting what a tool costs is counted too, also when the tool is then not evaluated.
+#[test]
+fn a_long_list_is_counted_in_parts() {
+    let like = format!(
+        "context.originating_user.issuer like \"*{}b*\"",
+        "a".repeat(15_000)
+    );
+    let others =
+        "forbid(principal, action == Action::\"github/read_file\", resource);\n".repeat(3_000);
+    let policies = format!("permit(principal, action, resource) when {{ {like} }};\n{others}");
+    let e = engine_with(&policies, UnknownTools::Allow);
+    let mut c = chain(1, None, &["github"]);
+    c.originating_user.issuer = "a".repeat(100_000);
+    let tools: Vec<String> = (0..5_000).map(|i| format!("tool_{i}")).collect();
+    assert!(e
+        .screen_tools(&c, "github", &tools)
+        .iter()
+        .all(|v| v.keeps()));
+    let first = e.screened_tools();
+    assert!((2_000..4_000).contains(&first), "{first}");
+    e.screen_tools(&c, "github", &tools);
+    assert_eq!(e.screened_tools(), tools.len());
+}
+
 #[test]
 fn a_reload_bumps_the_generation_and_empties_the_memo() {
     let mut e = starter("");

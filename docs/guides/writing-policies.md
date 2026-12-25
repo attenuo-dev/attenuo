@@ -238,7 +238,7 @@ The size of a value is the bytes of its strings and member names, plus 64 for ea
 | `like "*secret*"`, `like "*/"` | 7, and up to one more for each character of a piece that repeats itself: `like "*aaaaaaaa*"` is 14 |
 | `==` and `!=` with a set, or of two values that are both read from the call | 2, for each side that the text does not fix |
 | `containsAll`, `containsAny` | 8, as above |
-| `in` with a set | 2, as above |
+| `in` with a set | 2 for the right side |
 | a set written with values that are read from the call, `[context.input.a, context.input.b]` | 4, and one more each time the number of its elements doubles |
 | `contains`, when the value looked for is read from the call | 2 for that value and 1 for the set |
 | `ip()`, `decimal()`, `datetime()`, `duration()` of a string that is read from the call (a policy that does this on an argument the catalog declares does not load) | 220 |

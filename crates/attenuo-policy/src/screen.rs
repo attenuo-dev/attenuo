@@ -24,9 +24,11 @@
 //!   filter, which runs first; run limits are run state and are not screened.
 //!
 //! One list costs a bounded time. What each tool costs is counted before it is evaluated
-//! (`policy_cost.rs`), and a tool that would take the list above [`crate::MAX_POLICY_COST`]
-//! units is kept without being screened. Its verdict is not remembered, so a later list of the
-//! same chain, which finds the others in the memo, goes on with it.
+//! (`policy_cost.rs`), and so is the counting itself. At the first tool that would take the list
+//! above [`crate::MAX_POLICY_COST`] units the screen stops: that tool and the ones after it are
+//! kept, and nothing more is counted for them. This is not remembered, so a later list of the
+//! same chain, which finds the ones before in the memo, goes on there. A tool that no list has
+//! room for is kept, and that is remembered.
 //!
 //! The screen is sound, not complete: Cedar does not check residuals for satisfiability, so
 //! `context.input.n > 5 && context.input.n < 3` keeps its tool listed. It never writes an
@@ -75,18 +77,34 @@ pub(crate) enum Prepared {
 }
 
 /// What one list has cost, in units of [`crate::MAX_POLICY_COST`].
-#[derive(Default)]
-struct Spent(u64);
+struct Spent {
+    units: u64,
+    /// What counting the cost of one tool takes.
+    counting: u64,
+}
 
 impl Spent {
-    /// Count `cost`, unless that takes the list above the bound.
-    fn take(&mut self, cost: u64) -> bool {
-        let all = self.0.saturating_add(cost);
-        let fits = all <= crate::MAX_POLICY_COST;
-        if fits {
-            self.0 = all;
+    fn new(engine: &PolicyEngine) -> Self {
+        Self {
+            units: 0,
+            counting: engine.reads.costs.of_counting(),
         }
-        fits
+    }
+
+    /// Whether a list with nothing spent has room to count a tool that costs `cost`, and for
+    /// the tool.
+    fn fits_a_list(&self, cost: u64) -> bool {
+        self.counting.saturating_add(cost) <= crate::MAX_POLICY_COST
+    }
+
+    /// Count `cost`. When that takes the list above the bound the list is full: this and every
+    /// later `take` is false.
+    fn take(&mut self, cost: u64) -> bool {
+        self.units = self.units.saturating_add(cost);
+        if self.units > crate::MAX_POLICY_COST {
+            self.units = u64::MAX;
+        }
+        self.units <= crate::MAX_POLICY_COST
     }
 }
 
@@ -95,7 +113,7 @@ impl PolicyEngine {
     /// for the agent at the end of `chain`.
     pub fn screen_tool(&self, chain: &DelegationChain, server: &str, tool: &str) -> ListScreen {
         let base = self.screen_prepare(chain, server);
-        self.screen_one(&base, server, tool, &mut Spent::default())
+        self.screen_one(&base, server, tool, &mut Spent::new(self))
     }
 
     /// [`screen_tool`](Self::screen_tool) for every name in `tools`, sharing the chain's parts.
@@ -106,7 +124,7 @@ impl PolicyEngine {
         tools: &[String],
     ) -> Vec<ListScreen> {
         let base = self.screen_prepare(chain, server);
-        let mut spent = Spent::default();
+        let mut spent = Spent::new(self);
         tools
             .iter()
             .map(|t| self.screen_one(&base, server, t, &mut spent))
@@ -164,12 +182,19 @@ impl PolicyEngine {
         } else {
             &[true]
         };
+        if !spent.take(spent.counting) {
+            return None;
+        }
         let one = base.cost(
             &self.reads.costs,
             tool,
             self.legacy_bare_actions,
             &self.tenant,
         );
+        let every_shape = shapes.iter().fold(0, |sum: u64, _| sum.saturating_add(one));
+        if !spent.fits_a_list(every_shape) {
+            return Some(ListScreen::Keep);
+        }
         for &with_session_id in shapes {
             if !spent.take(one) {
                 return None;
@@ -321,8 +346,8 @@ impl PolicyEngine {
             return out;
         }
         let base = self.screen_prepare(chain, server);
-        let mut spent = Spent::default();
-        // A tool the list has no room for stays as it is in `out`, kept, and is not remembered.
+        let mut spent = Spent::new(self);
+        // Once the list is full, the tools stay as they are in `out`, kept, and are not remembered.
         let computed: Vec<(usize, AttrKey, ListScreen)> = todo
             .iter()
             .filter_map(|(i, attrs)| {
