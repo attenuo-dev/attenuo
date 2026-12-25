@@ -2135,7 +2135,7 @@ Every series is prefixed `attenuo_`. Label values come from fixed sets, so the n
 | `audit_auto_prune_last_run_timestamp_seconds` | gauge | none | Unix time the automatic prune last ran, whatever its outcome; 0 before the first run. |
 | `audit_sink_delivered_total` | counter | none | Signed checkpoints delivered off the host by `[audit.sink]`. |
 | `audit_sink_failures_total` | counter | none | Deliveries by `[audit.sink]` that failed and will be retried. |
-| `audit_sink_dropped_total` | counter | none | Checkpoints dropped from a full `[audit.sink]` queue before delivery. |
+| `audit_sink_dropped_total` | counter | none | Checkpoints and prune anchors that `[audit.sink]` dropped before delivery: a checkpoint from a full queue, and with tenancy on what the lane of a tenant no longer served still held when it ended ([config reference](config.md#the-tenant-file-tenanttoml) says which items count). |
 | `audit_sink_queue_depth` | gauge | none | Checkpoints waiting in the `[audit.sink]` queue of the default chain. Each tenant chain has a queue of its own, not counted here. |
 | `audit_sink_oldest_undelivered_timestamp_seconds` | gauge | none | Unix time the oldest undelivered checkpoint of the default chain was queued; 0 when none. |
 | `audit_export_records_delivered_total` | counter | `sink`, `tenant` | Audit records an `[[audit.export]]` sink delivered (accepted by the receiver), since the server started. A record sent again after a restart counts again. |
