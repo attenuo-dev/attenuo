@@ -2069,9 +2069,16 @@ async fn write_private_copy(
         return copy_export(resp, format, terminal, &mut sink, true).await;
     }
     let target = behind_links(out)?;
-    // A link of `/proc` can lead to a file that has no name any more.
-    if there.is_some() && !target.is_file() {
-        anyhow::bail!("{} leads to a file that has no name", out.display());
+    let (there, target) = match open_file_at(&target)? {
+        Some((file, name)) => (Some(file), name),
+        None => (there, target),
+    };
+    // `/dev/stdout` can lead to a file that has no name any more, or whose name another has now.
+    if there.is_some_and(|there| !is_file_at(&there, &target)) {
+        anyhow::bail!(
+            "{} leads to a file that has no name any more",
+            out.display()
+        );
     }
     write_then_rename(resp, format, &target, None, true).await
 }
@@ -2093,6 +2100,45 @@ fn behind_links(path: &std::path::Path) -> Result<std::path::PathBuf> {
         }
     }
     anyhow::bail!("too many symbolic links at {}", path.display())
+}
+
+/// Whether `file`, a regular file, is what `path` names.
+fn is_file_at(file: &std::fs::Metadata, path: &std::path::Path) -> bool {
+    let named = std::fs::symlink_metadata(path).ok();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        named.is_some_and(|m| (m.dev(), m.ino()) == (file.dev(), file.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        file.is_file() && named.is_some_and(|m| m.is_file())
+    }
+}
+
+/// The file that is open at `path`, and its name, where `path` is the open file itself: macOS has
+/// `/dev/fd/1` behind `/dev/stdout`, and no file can be made beside that. Linux has a link there
+/// that names the file. The file is asked, not `path`, which does not say which file it is.
+#[cfg(target_vendor = "apple")]
+fn open_file_at(path: &std::path::Path) -> Result<Option<(std::fs::Metadata, std::path::PathBuf)>> {
+    use std::os::unix::ffi::OsStringExt as _;
+    if path.parent() != Some(std::path::Path::new("/dev/fd")) {
+        return Ok(None);
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|file| {
+            let name = std::ffi::OsString::from_vec(rustix::fs::getpath(&file)?.into_bytes());
+            Ok(Some((file.metadata()?, name.into())))
+        })
+        .with_context(|| format!("the name of the file behind {}", path.display()))
+}
+
+#[cfg(not(target_vendor = "apple"))]
+#[allow(clippy::unnecessary_wraps)]
+fn open_file_at(_: &std::path::Path) -> Result<Option<(std::fs::Metadata, std::path::PathBuf)>> {
+    Ok(None)
 }
 
 /// [`write_export`], then flush `sink`. With `open`, only an opened copy is written, an error
