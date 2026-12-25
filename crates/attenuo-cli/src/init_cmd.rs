@@ -758,7 +758,7 @@ pub(crate) async fn run(args: InitArgs) -> Result<()> {
         None
     } else {
         if crate::client::cleartext_to_remote(&url) {
-            eprintln!(
+            errln!(
                 "warning: --upstream is http:// to a host that is not loopback, so the list of \
                  tools that [policy.catalog] is written from crosses the network in cleartext and \
                  can be changed on the way; use https://, or check the catalog before you use it"
