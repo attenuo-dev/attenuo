@@ -45,6 +45,17 @@
 //! Without sign-in there is no such digest, so the digests of a server without it are what
 //! they were.
 //!
+//! **The settings only a start reads** (one more digest, `config`, [`CONFIG`]): the policy
+//! section with the catalog and the schema, the token rules, the identity providers, the root
+//! grants, the upstreams, the limits and the like, as `crate::config::start_digest` says. No
+//! reload changes them, so the leader cannot record a new value before a node with the new file
+//! starts, and a difference is what every rolling restart with a changed file has. It is
+//! therefore **shown and does not refuse** a takeover: it is in the drift of a report
+//! ([`Digests::drift`]), the node warns, and a takeover with it says so in the log and in its
+//! promotion record (`config_differs`). It is not among the sets [`Digests::differing`] names,
+//! nor in the value an operator accepts. A record of a leader of a version without this digest
+//! has none, and nothing is compared with it.
+//!
 //! **This node's own certificate** is not compared (plan PR 7b-2b): each node may serve its
 //! own certificate, for its own name. Its SHA-256 is reported only (`tls_certificate`, in
 //! memory and on disk), in `GET /admin/cluster` and in each node's row.
@@ -65,7 +76,9 @@
 //! reload put in force, then writes the promotion record with the digests in force, in one
 //! transaction. The reloads are not records of their own on Postgres: the promotion record
 //! lists them in `reloads` (`{tool, decision, reason, arguments}` each), and so does a
-//! refusal record. It may use the checkpoint slack only when no digest differs.
+//! refusal record. It may use the checkpoint slack only when no digest differs, `config`
+//! included: its reason then says that no digest differs, and a takeover with another `config`
+//! has the reason of the other takeovers that change something, and their bound.
 //!
 //! On SQLite, and with a test leadership that has no database, none of this runs: the
 //! single node needs no check, and `GET /admin/cluster` shows that node only.
@@ -140,12 +153,19 @@ pub const NOKEY: &str = "nokey";
 /// force (`ConsoleOidc::console_digest`). The operators reload updates it. Compared after the [`SETS`] and before the guard.
 pub const CONSOLE_ROLES: &str = "console_roles";
 
+/// The digest of the settings only a start reads (`crate::config::start_digest`). A node always
+/// has one. Two nodes that differ in it show it ([`Digests::config_differs`]), and it refuses no
+/// takeover.
+pub const CONFIG: &str = "config";
+
 /// The `set` labels of the drift and mismatch series, in their order: the [`SETS`], then the
 /// digests of `[tenancy]` (the guard, every tenant's files counted as one, every tenant's keys
-/// counted as one, the platform chain's key), then the console's role mappings. One sample
+/// counted as one, the platform chain's key), then the console's role mappings, then the
+/// settings only a start reads. One sample
 /// each, never one per tenant, so the series stay bounded. The four of `[tenancy]` are written
-/// only with `[tenancy]` on, and `console_roles` only with console sign-in on.
-pub const DRIFT_SETS: [&str; 10] = [
+/// only with `[tenancy]` on, and `console_roles` only with console sign-in on. `config` is in
+/// the drift series only: it refuses no takeover, so there is no mismatch to count.
+pub const DRIFT_SETS: [&str; 11] = [
     "keys",
     "policies",
     "operators",
@@ -156,6 +176,7 @@ pub const DRIFT_SETS: [&str; 10] = [
     "tenant_keys",
     "platform_keys",
     "console_roles",
+    CONFIG,
 ];
 
 /// The index in [`DRIFT_SETS`] that the digest named `digest` counts under.
@@ -173,6 +194,8 @@ pub fn drift_set(digest: &str) -> Option<usize> {
         "platform_keys"
     } else if digest == CONSOLE_ROLES {
         "console_roles"
+    } else if digest == CONFIG {
+        CONFIG
     } else {
         return None;
     };
@@ -209,10 +232,12 @@ impl Digests {
 
     /// The SHA-256 of [`json`](Self::json), hex: what an operator names to accept these
     /// digests for one takeover. Without the last keys digests of tenants with no keys
-    /// ([`TENANT_KEYS_KEPT_PREFIX`]): they say nothing of this node's files.
+    /// ([`TENANT_KEYS_KEPT_PREFIX`]): they say nothing of this node's files. And without
+    /// [`CONFIG`], which refuses no takeover, so there is nothing of it to accept.
     pub fn combined(&self) -> String {
         let mut files = self.clone();
         files.drop_kept();
+        files.0.remove(CONFIG);
         sha_hex(files.json().as_bytes())
     }
 
@@ -336,7 +361,8 @@ impl Digests {
     /// (`tenant-keys:<name>`), in name order. A tenant one side has and the other has not
     /// differs, as a set does: an older node, which names no tenant, differs from one with
     /// tenants loaded; so do the guard and the keys. The last keys digest of a tenant with no
-    /// keys ([`TENANT_KEYS_KEPT_PREFIX`]) is never compared.
+    /// keys ([`TENANT_KEYS_KEPT_PREFIX`]) is never compared. These are the sets a takeover is
+    /// refused over, so [`CONFIG`] is not among them ([`config_differs`](Self::config_differs)).
     pub fn differing(&self, other: &Self) -> Vec<String> {
         let named = |prefix: &str| -> std::collections::BTreeSet<String> {
             self.0
@@ -377,15 +403,28 @@ impl Digests {
         })
     }
 
+    /// Whether the settings only a start reads ([`CONFIG`]) differ between `self` and `other`.
+    /// `None` when one of them does not say: the record of a leader of a version without the
+    /// digest.
+    pub fn config_differs(&self, other: &Self) -> Option<bool> {
+        Some(self.of(CONFIG)? != other.of(CONFIG)?)
+    }
+
     /// The digest of `set`.
     fn of(&self, set: &str) -> Option<&str> {
         self.0.get(set).map(String::as_str)
     }
 
-    /// As [`differing`](Self::differing), leaving out a set either side did not read.
+    /// As [`differing`](Self::differing), leaving out a set either side did not read, and with
+    /// [`CONFIG`] when the settings only a start reads differ.
     pub fn drift(&self, other: &Self) -> Vec<String> {
-        self.differing(other)
-            .into_iter()
+        let mut sets = self.differing(other);
+        if self.config_differs(other) == Some(true) {
+            // Before the tenants, of which a node's row names only the first few.
+            let at = sets.iter().position(|s| is_entry(s)).unwrap_or(sets.len());
+            sets.insert(at, CONFIG.to_owned());
+        }
+        sets.into_iter()
             .filter(|s| {
                 self.0.get(s).map(String::as_str) != Some(UNCHECKED)
                     && other.0.get(s).map(String::as_str) != Some(UNCHECKED)
@@ -396,7 +435,7 @@ impl Digests {
     /// Every set `differing` compares when nothing can be compared (a record that does not
     /// verify or parse): the [`SETS`], the console's role mappings, the guard and the platform
     /// chain's key when this side names them, each tenant this side names, and each tenant's
-    /// keys this side names.
+    /// keys this side names. As `differing`, without [`CONFIG`].
     pub fn all_sets(&self) -> Vec<String> {
         let mine = |set: &str| self.0.contains_key(set).then(|| set.to_owned());
         let named = |prefix: &'static str| {
@@ -794,6 +833,7 @@ pub fn in_memory(state: &AppState) -> Digests {
     );
     d.set("agents", agents_digest(&tenant.clients.snapshot()));
     d.set("tls", tls_digest(state));
+    d.set(CONFIG, state.config_digest.clone());
     if let Some(oidc) = state.console_oidc() {
         d.set(
             CONSOLE_ROLES,
@@ -2597,7 +2637,24 @@ async fn promote_on_postgres(
     // 7b-2c): a failure leaves neither, and the node does not serve. The takeover's reloads
     // are not records of their own: the promotion record lists them (`reloads`), so the
     // promotion, the digests in force and what was reloaded commit together or not at all.
-    let no_drift = found.is_some() && differs.is_empty();
+    //
+    // Settings of the start that differ (`config`) refuse nothing, but this node enforces
+    // something else than the old leader did: the record says so, and it is held to the bound
+    // of the others. The signer runs from here on, as for the first leader.
+    let config_differs = old_digests
+        .as_ref()
+        .and_then(|old| memory.config_differs(old));
+    if config_differs == Some(true) {
+        tracing::warn!(
+            term,
+            epoch,
+            config = memory.of(CONFIG),
+            in_force_config = old_digests.as_ref().and_then(|d| d.of(CONFIG)),
+            "takeover: the settings that only a start reads (the digest `config`) differ between \
+             this node's config and the last leader's; this node leads with its own"
+        );
+    }
+    let no_drift = found.is_some() && differs.is_empty() && config_differs != Some(true);
     let mut args = json!({
         "old_epoch": old_epoch,
         "new_epoch": epoch,
@@ -2606,6 +2663,7 @@ async fn promote_on_postgres(
         "digests": memory.0,
         "in_force_digests": old_digests.as_ref().map(|d| d.0.clone()),
         "differing": differs,
+        "config_differs": config_differs,
         "first_leader": found.is_none(),
         "accepted_digests": accepted,
         "rollback_check": rollback_check,
@@ -4545,11 +4603,22 @@ async fn report_after(state: &Arc<AppState>, left_out: &mut LeftOut) -> Result<(
                  keys, or its entries are not the ones it signs: every set counts as different, \
                  and it would not take over"
             );
-        } else if !drift.is_empty() {
-            tracing::warn!(
-                differing = %shown(&drift),
-                "this node's files differ from the digests in force: it would not take over"
-            );
+        } else {
+            // `config` refuses no takeover, so it has a line of its own.
+            let (config, refuse): (Vec<String>, Vec<String>) =
+                drift.into_iter().partition(|set| set == CONFIG);
+            if !refuse.is_empty() {
+                tracing::warn!(
+                    differing = %shown(&refuse),
+                    "this node's files differ from the digests in force: it would not take over"
+                );
+            }
+            if !config.is_empty() {
+                tracing::warn!(
+                    "the settings that only a start reads (the digest `config`) differ between \
+                     this node's config and the leader's: it would take over and lead with its own"
+                );
+            }
         }
         if !unread.is_empty() {
             tracing::warn!(
@@ -5269,6 +5338,32 @@ mod tests {
         assert!(a.drift(&d).is_empty());
     }
 
+    /// The settings only a start reads are in the drift after the sets and before the tenants,
+    /// of which a node's row names the first few only, and in nothing that refuses a takeover:
+    /// not in `differing`, not in every set of a record that does not verify, not in the
+    /// combined digest. A side without the digest differs from none.
+    #[test]
+    fn the_config_digest_is_in_the_drift_only() {
+        let base = [("keys", "1"), ("guard", "g"), ("tenant:acme", "a1")];
+        let mut a = digests(&base);
+        let mut b = digests(&[("keys", "1"), ("guard", "h"), ("tenant:acme", "a2")]);
+        let without = (a.combined(), a.all_sets());
+        a.set(CONFIG, "c1".into());
+        assert_eq!((a.combined(), a.all_sets()), without);
+        assert_eq!(a.config_differs(&b), None);
+        assert_eq!(b.config_differs(&a), None);
+        assert_eq!(a.drift(&b), ["guard", "tenant:acme"]);
+        assert_eq!(b.drift(&a), ["guard", "tenant:acme"]);
+        b.set(CONFIG, "c2".into());
+        assert_eq!(a.config_differs(&b), Some(true));
+        assert_eq!(a.drift(&b), ["guard", CONFIG, "tenant:acme"]);
+        assert_eq!(a.differing(&b), ["guard", "tenant:acme"]);
+        assert_eq!(a.refused_over(&b).0, ["guard", "tenant:acme"]);
+        b.set(CONFIG, "c1".into());
+        assert_eq!(a.config_differs(&b), Some(false));
+        assert_eq!(a.drift(&b), ["guard", "tenant:acme"]);
+    }
+
     /// The value `GET /admin/cluster` shows to accept this node's files is the one a takeover
     /// compares: from the files when every digest was read; with keys not read between
     /// takeovers (an external signer's), the value the last refused takeover printed over the same
@@ -5427,7 +5522,8 @@ mod tests {
         assert_eq!(at("tenant-keys:tenant"), "tenant_keys");
         assert_eq!(at("platform-keys"), "platform_keys");
         assert_eq!(at("console_roles"), "console_roles");
-        assert_eq!(DRIFT_SETS.len(), 10);
+        assert_eq!(at(CONFIG), "config");
+        assert_eq!(DRIFT_SETS.len(), 11);
         assert_eq!(drift_set("tenants"), None);
         assert_eq!(drift_set("tenant_keys"), None);
         assert_eq!(drift_set("platform"), None);
@@ -5449,16 +5545,22 @@ mod tests {
         };
         assert_eq!(
             read(&counters.takeover_digest_mismatches),
-            [0, 0, 0, 0, 0, 1, 0, 1, 0, 1]
+            [0, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0]
         );
-        assert_eq!(read(&counters.digest_drift), [0, 0, 0, 0, 0, 1, 0, 1, 0, 1]);
+        assert_eq!(
+            read(&counters.digest_drift),
+            [0, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0]
+        );
         set_drift(
             &counters,
             &["tenant:acme".to_owned(), "platform-keys".to_owned()],
         );
-        assert_eq!(read(&counters.digest_drift), [0, 0, 0, 0, 0, 0, 1, 0, 1, 0]);
+        assert_eq!(
+            read(&counters.digest_drift),
+            [0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0]
+        );
         set_drift(&counters, &[]);
-        assert_eq!(read(&counters.digest_drift), [0; 10]);
+        assert_eq!(read(&counters.digest_drift), [0; 11]);
     }
 
     /// The keys digest is the one the `keys` set always had (a digest of `kid`s only), and a

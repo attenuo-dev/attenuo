@@ -7249,10 +7249,12 @@ async fn a_takeover_keeps_the_last_keys_of_each_tenant_with_none() {
 }
 
 /// The record of the digests in force of a cluster with tenancy off is what it was before
-/// tenancy was built, byte for byte: the five sets in name order, and nothing else.
+/// tenancy was built, byte for byte, but for `config`: the five sets and it in name order, and
+/// nothing else. The combined digest, which an operator accepts, is that of the five sets.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_digests_in_force_with_tenancy_off_name_the_five_sets_alone() {
-    let Some(db) = Db::new("the_digests_in_force_with_tenancy_off_name_the_five_sets_alone").await
+async fn the_digests_in_force_with_tenancy_off_name_the_five_sets_and_config() {
+    let Some(db) =
+        Db::new("the_digests_in_force_with_tenancy_off_name_the_five_sets_and_config").await
     else {
         return;
     };
@@ -7268,8 +7270,11 @@ async fn the_digests_in_force_with_tenancy_off_name_the_five_sets_alone() {
     let state = node.state();
     let tenant = state.tenants().default_tenant();
     let policies = tenant.loaded_policies.snapshot().sha256.clone();
+    let config = format!(r#""config":"{}","#, state.config_digest);
+    assert_eq!(row.digests.matches(&config).count(), 1, "{}", row.digests);
+    let sets = row.digests.replace(&config, "");
     assert_eq!(
-        row.digests,
+        sets,
         format!(
             r#"{{"agents":"{}","keys":"{}","operators":"{}","policies":"{}","tls":"none"}}"#,
             crate::cluster_status::agents_digest(&tenant.clients.snapshot()),
@@ -7280,9 +7285,7 @@ async fn the_digests_in_force_with_tenancy_off_name_the_five_sets_alone() {
     );
     assert_eq!(
         crate::cluster_status::in_memory(state).combined(),
-        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
-            row.digests.as_bytes()
-        ))
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(sets.as_bytes()))
     );
 }
 
@@ -11621,6 +11624,77 @@ fn assert_recorded(db: &Db, args: &Value, decision: &str) {
     assert_eq!(stored("audit") + stored("tenant_audit"), 1, "{args}");
 }
 
+/// The promotion record says whether the settings that only a start reads differ from the last
+/// leader's (`config_differs`): they do, they do not, or the last leader's record says nothing of
+/// them, as that of a version without the digest `config`. Only a difference takes the
+/// reason that says that no digest differs away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_promotion_record_says_whether_the_config_differs() {
+    let Some(db) = Db::new("a_promotion_record_says_whether_the_config_differs").await else {
+        return;
+    };
+    let url = String::new();
+    let no_drift = attenuo_audit::PROMOTE_NO_DRIFT;
+    let of = |reason: &str| promotions_in(&db, "platform", reason);
+    let mut leader = db.start_with("a", &url, false).await.expect("a starts");
+    assert_eq!(leader.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(leader.ready().await, Some(1));
+    let first = of("admin_action");
+    let file = db.dir.path().join("attenuo.toml");
+    let same = std::fs::read_to_string(&file).unwrap();
+    let other = format!("{same}\n[oauth_discovery]\nresource_name = \"other\"\n");
+    for (step, (text, older, differs, reasons)) in [
+        (&other, false, json!(true), (first + 1, 0)),
+        (&other, false, json!(false), (first + 1, 1)),
+        (&same, true, Value::Null, (first + 1, 2)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        std::fs::write(&file, text).unwrap();
+        let name = format!("n{step}");
+        let next = db.start_with(&name, &url, false).await.expect("it starts");
+        assert_eq!(next.tick().await, Role::Standby);
+        if older {
+            // The record as a leader of a version without the digest writes it.
+            let mut digests = again(newest_in_force(&db).await);
+            let mut signed: serde_json::Map<String, Value> =
+                serde_json::from_str(&digests.signed).unwrap();
+            assert!(signed.remove("config").is_some(), "{signed:?}");
+            digests.signed = Value::Object(signed).to_string();
+            record_again(&leader, digests).await;
+        }
+        let promotion = promotion_arguments(&next);
+        drop(leader);
+        db.run_out();
+        assert!(matches!(next.tick().await, Role::Leader { .. }));
+        assert!(next.eventually_serving().await.is_some(), "step {step}");
+        let args = promotion.lock().unwrap().take().expect("a promotion");
+        assert_eq!(args["config_differs"], differs, "step {step}: {args}");
+        assert_eq!(args["differing"], json!([]), "step {step}: {args}");
+        assert_recorded(&db, &args, "allow");
+        assert_eq!((of("admin_action"), of(no_drift)), reasons, "step {step}");
+        leader = next;
+    }
+}
+
+/// `leader` records `digests` as those in force, signed as its own records are.
+async fn record_again(leader: &Node, digests: attenuo_audit::InForceDigests) {
+    let state = Arc::clone(leader.state());
+    let (term, epoch) = state.leadership.serving().expect("the node serves");
+    let record = async move {
+        let write = move |s: &AppState| {
+            let signer = crate::cluster_status::in_force_signer(s, None).unwrap();
+            let store = s.leadership.cluster_store().unwrap();
+            store.record_in_force(epoch, &digests, &signer)
+        };
+        state.blocking(write).await
+    };
+    crate::cluster::scoped(Some(crate::cluster::Scope::Term { term, epoch }), record)
+        .await
+        .unwrap();
+}
+
 /// A tenant whose keys the last leader could not read has the digest `unreadable` in force: no
 /// keys were enforced for it, so a standby that reads its files takes over and serves it, with
 /// no operator. A standby that cannot read them either keeps no digest for it, so a tenants
@@ -11746,6 +11820,7 @@ async fn a_promotion_record_without_tenancy_has_no_member_for_the_sets_passed_ov
     ];
     let made = [
         "accepted_digests",
+        "config_differs",
         "differing",
         "digests",
         "first_leader",
@@ -12178,10 +12253,12 @@ async fn reports(db: &Db, node: &Node, what: &str, verified: Value, drift: &[&st
 
 /// The sets of a node with tenancy on and the tenant `acme` that differ from what a leader
 /// without tenancy recorded with the same files.
-const NEW_WITH_TENANCY: [&str; 5] = [
+const NEW_WITH_TENANCY: [&str; 6] = [
     "operators",
     "guard",
     "platform-keys",
+    // The `[tenancy]` settings: shown, and no reason to refuse a takeover.
+    "config",
     "tenant:acme",
     "tenant-keys:acme",
 ];

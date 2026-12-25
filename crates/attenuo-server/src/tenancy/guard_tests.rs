@@ -1219,9 +1219,9 @@ fn every_engine_is_built_with_the_guard() {
         (("state.rs".to_owned(), "build_engine("), 2),
         // `build_engine` (tenancy off), and `PolicyBounds::of_default` without tenancy.
         (("state.rs".to_owned(), "PolicyBounds by Default"), 2),
-        // `build_engine_for` itself, `build_engine` (tenancy off) and `install_tenancy` (the
-        // default tenant's engine with the guard loaded at start).
-        (("state.rs".to_owned(), "build_engine_for("), 3),
+        // `build_engine_for` itself and `install_tenancy` (the default tenant's engine with the
+        // guard loaded at start).
+        (("state.rs".to_owned(), "build_engine_for("), 2),
         // A tenant's build: `PolicyBounds::tenancy` with the registry's guard.
         (("tenancy/runtime.rs".to_owned(), "build_engine_for("), 1),
         // A tenant's policy reload: the guard in force (its bounds are counted below). Not
@@ -1234,8 +1234,8 @@ fn every_engine_is_built_with_the_guard() {
         // force, and `check_tenant`, with the guard about to be put in force.
         (("tenancy/spec.rs".to_owned(), "PolicyInputs::read("), 1),
         (("tenancy/guard.rs".to_owned(), "PolicyInputs::read("), 1),
-        // `build_engine_for` itself.
-        (("state.rs".to_owned(), "PolicyInputs::read("), 1),
+        // `build_engine_for` itself, and `build_engine` (tenancy off).
+        (("state.rs".to_owned(), "PolicyInputs::read("), 2),
         // The default tenant's policy reload: it compiles from the engine in force, which
         // keeps its guard and its reservation.
         (("routes/admin.rs".to_owned(), "with_policies_reloaded("), 1),

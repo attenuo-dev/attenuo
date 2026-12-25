@@ -117,6 +117,9 @@ pub struct AppState {
     /// A digest of each section of the config in force but the reloadable lists, which
     /// `POST /admin/agents/reload` compares the file with to say what needs a restart.
     pub(crate) config_sections: crate::config::SectionDigests,
+    /// The digest of the settings in force that only a start reads
+    /// ([`crate::config::start_digest`]): the `config` digest of the cluster report.
+    pub(crate) config_digest: String,
     /// `[dev] allow_root_mint`.
     pub dev_allow_root_mint: bool,
     /// `[token] require_actor_auth`.
@@ -718,7 +721,7 @@ impl AppState {
             startup_key_uses.push("[token] dpop_nonce");
         }
 
-        let (engine, policies_sha256) = build_engine(config)?;
+        let (engine, policies_sha256, config_digest) = build_engine(config)?;
         if config
             .approvals
             .audience_check(engine.asks_for_approval(), config.server.listen)?
@@ -1094,6 +1097,7 @@ impl AppState {
             reload_reads: crate::reload_reads::ReloadReads::default(),
             config_path: config.source_path.clone(),
             config_sections,
+            config_digest,
             dev_allow_root_mint: config.dev.allow_root_mint,
             authzen_allow_unsigned_chain: config.authzen.allow_unsigned_chain,
             authzen_max_batch: config.authzen.max_batch,
@@ -2654,16 +2658,27 @@ pub(crate) fn write_private_key(path: &Path, pem: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Build the policy engine, and return the hex SHA-256 of the policy file text it loaded.
+/// Build the policy engine, and return the hex SHA-256 of the policy file text it loaded, and
+/// the digest of the settings only a start reads ([`crate::config::start_digest`]), which has
+/// the texts of the catalog and the schema the engine was made from.
 ///
-/// The file is read here (not by the builder) so the digest is of exactly the text the engine
-/// holds.
-pub(crate) fn build_engine(config: &Config) -> anyhow::Result<(PolicyEngine, Option<String>)> {
-    build_engine_for(
+/// The files are read here (not by the builder) so the digests are of exactly the texts the
+/// engine holds.
+pub(crate) fn build_engine(
+    config: &Config,
+) -> anyhow::Result<(PolicyEngine, Option<String>, String)> {
+    let inputs = PolicyInputs::read(
         config,
         crate::tenant::DEFAULT_TENANT,
         &PolicyBounds::default(),
-    )
+    )?;
+    let files = crate::config::start_digest::PolicyFiles {
+        catalog: inputs.catalog_text.as_deref(),
+        schema: inputs.schema_text.as_deref(),
+    };
+    let config_digest = crate::config::start_digest::start_digest(config, files);
+    let (engine, policies_sha256) = inputs.build_and_log()?;
+    Ok((engine, policies_sha256, config_digest))
 }
 
 /// What the platform puts on a tenant's policy set with tenancy on (ADR-0039 section 5): the
@@ -4757,7 +4772,7 @@ mod tests {
         )
         .unwrap();
         cfg.policy.policies_path = Some(policies);
-        let (engine, _) = build_engine(&cfg).unwrap();
+        let (engine, ..) = build_engine(&cfg).unwrap();
         let now = OffsetDateTime::now_utc();
         let chain = DelegationChain::root(
             OriginatingUser {

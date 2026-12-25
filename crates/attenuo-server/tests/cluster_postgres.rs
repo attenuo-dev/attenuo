@@ -3483,6 +3483,184 @@ async fn a_standby_whose_files_are_behind_does_not_take_over() {
     assert_eq!(gauge(&b, 1), 0);
 }
 
+/// The config file with another `[token]` section than [`Files::default`]'s: a setting that
+/// only a start reads, so a node started from it has another `config` digest.
+fn write_other_config(db: &Db) {
+    db.write_config(&Files {
+        token: "dpop = \"off\"\ndpop_max_age_seconds = 120",
+        ..Files::default()
+    });
+}
+
+/// A standby started with another value of a setting that only a start reads shows it: `config`
+/// is in its drift, in its own row and in its gauge, and no other set is. It takes over all the
+/// same, with no value to accept, and its promotion record is not one that says that no digest
+/// differs. From then on its settings are the ones in force: the old file is the one that
+/// differs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_standby_with_another_config_shows_it_and_takes_over() {
+    let Some(db) = Db::new("a_standby_with_another_config_shows_it_and_takes_over").await else {
+        return;
+    };
+    let a = db.node("a").await;
+    write_other_config(&db);
+    let b = db.node("b").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+    let (mine, theirs) = (cluster(&a).await, cluster(&b).await);
+    assert_eq!(mine["drift"], json!([]), "{mine}");
+    assert_eq!(theirs["drift"], json!(["config"]), "{theirs}");
+    let config = |v: &Value, of: &str| v[of]["digests"]["config"].as_str().unwrap().to_owned();
+    for v in [&mine, &theirs] {
+        assert_eq!(config(v, "files"), config(v, "in_memory"), "{v}");
+        assert_eq!(config(v, "in_force"), config(&mine, "in_memory"), "{v}");
+        // It is no part of what an operator accepts.
+        assert_eq!(v["files"]["combined"], mine["files"]["combined"], "{v}");
+    }
+    assert_ne!(config(&mine, "in_memory"), config(&theirs, "in_memory"));
+    let set = attenuo_server::cluster_status::drift_set("config").unwrap();
+    let gauges = |n: &Node| {
+        let n = n.counters();
+        let of = |all: &[std::sync::atomic::AtomicU64]| -> Vec<usize> {
+            let on = |i: &usize| all[*i].load(std::sync::atomic::Ordering::SeqCst) != 0;
+            (0..all.len()).filter(on).collect()
+        };
+        (of(&n.digest_drift), of(&n.takeover_digest_mismatches))
+    };
+    for node in [&a, &b] {
+        attenuo_server::cluster_status::report_now(node.state.as_ref().unwrap())
+            .await
+            .unwrap();
+    }
+    assert_eq!(gauges(&a), (vec![], vec![]));
+    assert_eq!(gauges(&b), (vec![set], vec![]));
+    let row = cluster(&a).await["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["node_id"].as_str() == b.state().leadership.node_id())
+        .cloned()
+        .expect("b's row");
+    assert_eq!(row["drift"], json!(["config"]), "{row}");
+
+    let head = head_of(&a).await;
+    let stalled = a.stall();
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(b.ready().await, Some(2), "a difference of `config` refused");
+    let records = records_after(&b, head).await;
+    let promote = (
+        PROMOTE.to_owned(),
+        "admin_action".to_owned(),
+        "allow".to_owned(),
+    );
+    assert_eq!(records[0], promote, "{records:#?}");
+    assert_eq!(gauges(&b), (vec![], vec![]));
+    let v = cluster(&b).await;
+    assert_eq!(v["drift"], json!([]), "{v}");
+    assert_eq!(config(&v, "in_force"), config(&theirs, "in_memory"), "{v}");
+    drop(stalled);
+    // The old leader's settings are the ones that differ now.
+    assert_eq!(a.tick().await, Role::Standby);
+    let v = cluster(&a).await;
+    assert_eq!(v["drift"], json!(["config"]), "{v}");
+}
+
+/// At the bound of the entries no checkpoint covers, a takeover with another `config` writes its
+/// promotion record as the first leader does: the new leader's signer signs a checkpoint, then
+/// the record is written, then the node serves. While nothing can be signed it neither serves
+/// nor leads without the record, and once something can it serves with the record. A takeover
+/// with no difference goes on within the slack, as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_with_another_config_has_its_record_at_the_unsigned_bound() {
+    for (other, signs) in [(true, true), (true, false), (false, false)] {
+        let label = format!("another config: {other}, a checkpoint can be signed: {signs}");
+        let Some(db) =
+            Db::new("a_takeover_with_another_config_has_its_record_at_the_unsigned_bound").await
+        else {
+            return;
+        };
+        let every = 4;
+        checkpoint_every(&db, every);
+        let a = db.node("a").await;
+        if other {
+            write_other_config(&db);
+            checkpoint_every(&db, every);
+        }
+        let b = db.node("b").await;
+        assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+        assert_eq!(b.tick().await, Role::Standby);
+        assert_eq!(a.ready().await, Some(1));
+        a.state().leadership.pause_ticks(true);
+        b.state().leadership.pause_ticks(true);
+        // No checkpoint is stored from here on, so the leader writes up to its bound.
+        db.admin
+            .execute_batch(
+                "CREATE FUNCTION test_no_checkpoint() RETURNS trigger LANGUAGE plpgsql AS $$ \
+                 BEGIN RAISE EXCEPTION 'test: no checkpoint'; END $$; \
+                 CREATE TRIGGER test_no_checkpoint BEFORE INSERT ON checkpoints FOR EACH ROW \
+                 EXECUTE FUNCTION test_no_checkpoint();",
+            )
+            .unwrap();
+        let sign_again = || {
+            db.admin
+                .execute_batch(
+                    "DROP TRIGGER test_no_checkpoint ON checkpoints; \
+                     DROP FUNCTION test_no_checkpoint();",
+                )
+                .unwrap();
+        };
+        let head = "SELECT seq FROM audit_head WHERE id = 1";
+        let unsigned =
+            || count(&db, head) - count(&db, "SELECT coalesce(max(seq), 0) FROM checkpoints");
+        let mint = json!({"subject": "alice", "issuer": "https://idp.example",
+                          "agent": "planner", "capabilities": ["github:*"]});
+        let mut refused = false;
+        for _ in 0..40 {
+            let (status, _) = a.send("POST", "/admin/root-token", ADMIN, &[], &mint).await;
+            refused = status.is_server_error();
+            if refused {
+                break;
+            }
+        }
+        assert!(refused, "{label}: the leader has no bound");
+        // An append without the slack leaves fewer entries than `ordinary_tail_limit(every)`.
+        let bound = i64::try_from(attenuo_audit::ordinary_tail_limit(every)).unwrap() - 1;
+        assert_eq!(unsigned(), bound, "{label}");
+        let last = u64::try_from(count(&db, head)).unwrap();
+        if signs {
+            sign_again();
+        }
+        drop(a);
+        db.run_out();
+        assert_eq!(b.tick().await, Role::Leader { epoch: 2 }, "{label}");
+        let of_the_term = format!("SELECT count(*) FROM audit WHERE seq > {last}");
+        if other && !signs {
+            assert_eq!(b.ready().await, None, "{label}: served with no record");
+            assert_eq!(count(&db, &of_the_term), 0, "{label}");
+            assert_eq!(
+                newest_in_force(&db).await.map(|r| r.epoch),
+                Some(1),
+                "{label}"
+            );
+            sign_again();
+            b.state().leadership.pause_ticks(false);
+            assert!(eventually_serving(&b).await.is_some(), "{label}");
+        } else {
+            assert_eq!(b.ready().await, Some(2), "{label}");
+        }
+        let records = records_after(&b, last).await;
+        let reason = if other { "admin_action" } else { NO_DRIFT };
+        let promote = (PROMOTE.to_owned(), reason.to_owned(), "allow".to_owned());
+        assert_eq!(records[0], promote, "{label}: {records:#?}");
+        if !signs && !other {
+            assert!(unsigned() > bound, "{label}: written within the slack");
+            sign_again();
+        }
+    }
+}
+
 /// The `[admin_ui.oidc]` of the shared config, with a client secret file in `db`'s directory
 /// and the role mappings `roles` (`(value, role)` of the claim `groups`, each on the platform).
 fn console_section(db: &Db, roles: &[(&str, &str)]) -> String {
