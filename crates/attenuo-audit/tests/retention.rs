@@ -2006,6 +2006,11 @@ const GOLDEN_OTHER_PRUNES: &str = "other-prunes.jsonl";
 const GOLDEN_OTHER_PRUNES_ANCHORED: &str = "other-prunes-anchored.jsonl";
 const GOLDEN_SEQ_0: &str = "shipped-seq-0.jsonl";
 
+/// `v` as one line, its members in name order whatever features `serde_json` is built with.
+fn sorted_line(v: &Value) -> String {
+    attenuo_core::jcs::to_string(v).unwrap() + "\n"
+}
+
 /// The header line of the `retained` export, naming `from` to `to`, with its anchor or not.
 fn header_only(retained: &str, (from, to): (u64, u64), anchored: bool) -> String {
     let mut h: Value = serde_json::from_str(retained.lines().next().unwrap()).unwrap();
@@ -2014,7 +2019,7 @@ fn header_only(retained: &str, (from, to): (u64, u64), anchored: bool) -> String
     if !anchored {
         h.as_object_mut().unwrap().remove("anchor");
     }
-    format!("{h}\n")
+    sorted_line(&h)
 }
 
 /// The lines of the entries `seqs`, each the record of the first entry of `retained`, after an
@@ -2033,7 +2038,7 @@ fn made_entries(retained: &str, seqs: std::ops::RangeInclusive<u64>, prev_hash: 
             "record": serde_json::from_str::<Value>(&record).unwrap(),
             "entry_hash": entry_hash,
         });
-        out.push_str(&format!("{line}\n"));
+        out.push_str(&sorted_line(&line));
         prev_hash = entry_hash;
     }
     out
