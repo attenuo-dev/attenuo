@@ -598,14 +598,38 @@ fn sha_hex(bytes: &[u8]) -> String {
 /// The keys' digest: the signing `kid`, then every verifying `kid` in order. A `kid` is the
 /// digest of its public key, so the same digest means the same keys. Of the keys loaded, with
 /// key files and Vault alike.
+///
+/// Keys that are for the audit log only are named after those, and nothing is where there are
+/// none: a node of a version that does not know them gives the same digest for a config without
+/// them, so a rolling upgrade finds the same keys on both.
 pub(crate) fn keys_digest(keys: &crate::issuer_keys::IssuerKeys) -> String {
-    kids_digest(&keys.issuer.key_id(), keys.kids())
+    let (signing, verifying) = (keys.issuer.key_id(), keys.token_config_kids());
+    let mut text = kids_text(&signing, verifying.clone());
+    let mut audit = keys.audit_kids().into_iter();
+    if let Some(signer) = audit.next().filter(|signer| *signer != signing) {
+        text.push_str(&format!("\naudit {signer}"));
+    }
+    // The issuer key is among them when it is listed beside an audit key.
+    let retired = &verifying[1..];
+    let mut only: Vec<String> = audit.filter(|kid| !retired.contains(kid)).collect();
+    if !only.is_empty() {
+        only.sort();
+        text.push_str(&format!("\naudit-only {}", only.join(" ")));
+    }
+    sha_hex(text.as_bytes())
 }
 
-/// [`keys_digest`] of the signing `kid` `signing` and the verifying `kids`, in any order.
-fn kids_digest(signing: &str, mut kids: Vec<String>) -> String {
+/// [`keys_digest`] of the signing `kid` `signing` and the verifying `kids`, in any order, with no
+/// key for the audit log only.
+fn kids_digest(signing: &str, kids: Vec<String>) -> String {
+    sha_hex(kids_text(signing, kids).as_bytes())
+}
+
+/// What [`keys_digest`] is of, for the signing `kid` `signing` and the verifying `kids`, in any
+/// order.
+fn kids_text(signing: &str, mut kids: Vec<String>) -> String {
     kids.sort();
-    sha_hex(format!("signing {signing}\nverifying {}", kids.join(" ")).as_bytes())
+    format!("signing {signing}\nverifying {}", kids.join(" "))
 }
 
 /// The keys digest of the tenant `name`'s `entry` in the keyring, from `source`: of the keys
@@ -1484,18 +1508,21 @@ async fn config_on_disk(
         // Reading the keys of an external signer connects to it, or opens a session with the
         // HSM: not between takeovers.
         (Some(_), _) => None,
-        (None, Some(signing)) => Some((signing.clone(), file.issuer.previous_key_paths.clone())),
+        (None, Some(signing)) => Some((
+            signing.clone(),
+            crate::issuer_keys::RetiredKeyFiles::of(&file.issuer),
+        )),
         (None, None) => {
             return Err("keys: the file sets no [issuer] private_key_pem_path".into());
         }
     };
     let issuer = tenant.keys().issuer.config().clone();
     let read_keys = async {
-        let (signing, previous) = key_files?;
+        let (signing, retired) = key_files?;
         // The name is of these files: reads of others that hang do not refuse this one.
-        let what = crate::reload_reads::of_file("keys", &format!("{signing:?} {previous:?}"));
+        let what = crate::reload_reads::of_file("keys", &format!("{signing:?} {retired:?}"));
         let read = read_for_report(state, &what, async move {
-            crate::issuer_keys::read_key_files(issuer, &signing, &previous).await
+            crate::issuer_keys::read_key_files(issuer, &signing, &retired).await
         });
         Some(read.await)
     };
@@ -5643,7 +5670,7 @@ mod tests {
             .trust_previous_key(&retired.private_key_pem())
             .unwrap();
         let keys = crate::issuer_keys::IssuerKeys::new(signing).unwrap();
-        assert_eq!(keys.kids().len(), 2);
+        assert_eq!(keys.audit_kids().len(), 2);
         crate::tenancy::platform::install(&audit, &keys).unwrap();
         assert_eq!(platform_keys_in_memory(&audit), keys_digest(&keys));
         let other =
@@ -5653,11 +5680,80 @@ mod tests {
         assert_ne!(keys_digest(&other), keys_digest(&keys));
     }
 
+    /// The digest of a config without keys for the audit log only is the one of every version
+    /// before there were any, so a rolling upgrade finds no difference. Each such key, and whose
+    /// it is, changes it.
+    #[test]
+    fn the_keys_digest_names_audit_keys_only_where_there_are_some() {
+        use crate::issuer_keys::IssuerKeys;
+        let (own, old, audit, version, retired) = (
+            test_issuer(),
+            test_issuer(),
+            test_issuer(),
+            test_issuer(),
+            test_issuer(),
+        );
+        let same = |i: &attenuo_token::Issuer| {
+            attenuo_token::Issuer::from_pem(i.config().clone(), &i.private_key_pem()).unwrap()
+        };
+        let sorted = |issuers: &[&attenuo_token::Issuer]| {
+            let mut kids: Vec<String> = issuers.iter().map(|i| i.key_id()).collect();
+            kids.sort();
+            kids.join(" ")
+        };
+        let base = || {
+            let mut issuer = same(&own);
+            issuer.trust_previous_key(&old.public_key_pem()).unwrap();
+            issuer
+        };
+        let digest = |issuer| keys_digest(&IssuerKeys::new(issuer).unwrap());
+        let before = format!(
+            "signing {}\nverifying {}",
+            own.key_id(),
+            sorted(&[&own, &old])
+        );
+        assert_eq!(digest(base()), sha_hex(before.as_bytes()));
+
+        // The issuer key in the list says nothing new without an audit key.
+        let mut listed = base();
+        listed
+            .trust_previous_audit_key(&own.public_key_pem())
+            .unwrap();
+        assert_eq!(digest(listed), sha_hex(before.as_bytes()));
+        let mut only = base();
+        for key in [&retired, &version] {
+            only.trust_previous_audit_key(&key.public_key_pem())
+                .unwrap();
+        }
+        let named = format!("{before}\naudit-only {}", sorted(&[&retired, &version]));
+        assert_eq!(digest(only), sha_hex(named.as_bytes()));
+
+        // With an audit key: its other versions, and the issuer key where it is listed.
+        let with_audit_key = |list_own: bool| {
+            let mut signs_log = same(&audit);
+            signs_log
+                .trust_previous_key(&version.public_key_pem())
+                .unwrap();
+            let mut issuer = base().with_audit_key(signs_log).unwrap();
+            if list_own {
+                issuer
+                    .trust_previous_audit_key(&own.public_key_pem())
+                    .unwrap();
+            }
+            digest(issuer)
+        };
+        let named = format!("{before}\naudit {}\naudit-only ", audit.key_id());
+        let one = format!("{named}{}", version.key_id());
+        assert_eq!(with_audit_key(false), sha_hex(one.as_bytes()));
+        let two = format!("{named}{}", sorted(&[&version, &own]));
+        assert_eq!(with_audit_key(true), sha_hex(two.as_bytes()));
+    }
+
     /// The file's key is held by a key service or an HSM: the report of the files does not ask
-    /// for it, as that opens a connection or a session. It is `unchecked`, not the digest in force, so a
-    /// node whose file names another source does not pass for one that agrees; what a record is
-    /// checked with are the keys in memory. A file that names two sources is one that a reload
-    /// refuses: an error, not `unchecked`.
+    /// for it, as that opens a connection or a session. It is `unchecked`, not the digest in
+    /// force, so a node whose file names another source does not pass for one that agrees; what a
+    /// record is checked with are the keys in memory. A file that names two sources is one that a
+    /// reload refuses: an error, not `unchecked`.
     #[tokio::test]
     async fn on_disk_a_key_of_an_external_signer_is_unchecked() {
         let dir = tempfile::tempdir().unwrap();

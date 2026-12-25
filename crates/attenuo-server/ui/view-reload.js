@@ -61,8 +61,8 @@ const RELOADS = [
     path: '/admin/keys/reload',
     cli: 'attenuo admin key reload',
     what: [
-      'Reads [issuer] private_key_pem_path and previous_key_paths from the config file, reads those key files, and puts the new signing key and the new verifying keys in force at once. New tokens, approval tokens, audit checkpoints and prune anchors are signed with the new key, and the JWKS lists the new set.',
-      'Tokens signed by a key that stays among the verifying keys keep working. To rotate without breaking anything, list the current key file in previous_key_paths. The other [issuer] settings need a restart.',
+      'Reads [issuer] private_key_pem_path, previous_key_paths and previous_audit_key_paths from the config file, reads those key files, and puts the new signing key and the new verifying keys in force at once. New tokens, approval tokens, audit checkpoints and prune anchors are signed with the new key, and the JWKS lists the keys that verify tokens.',
+      'Tokens signed by the new signing key or a key of previous_key_paths keep working; a key of previous_audit_key_paths verifies the audit log only. To rotate without breaking anything, list the current key file in previous_key_paths. The other [issuer] settings need a restart.',
     ],
     options: [
       {

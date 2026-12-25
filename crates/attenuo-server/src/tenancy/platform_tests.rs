@@ -987,7 +987,10 @@ fn a_platform_key_whose_trust_is_refused_leaves_no_signer() {
     let issuer = crate::issuer_keys::read_key_files_blocking(
         crate::state::issuer_config(&f.config).unwrap(),
         &other.join("signing.pem"),
-        &[acme.join("signing.pem")],
+        &crate::issuer_keys::RetiredKeyFiles {
+            previous: vec![acme.join("signing.pem")],
+            audit: Vec::new(),
+        },
     )
     .unwrap();
     let keys = crate::issuer_keys::IssuerKeys::new(issuer).unwrap();
@@ -1012,7 +1015,7 @@ fn a_platform_key_whose_trust_is_refused_leaves_no_signer() {
     let acme_kid = crate::issuer_keys::read_key_files_blocking(
         crate::state::issuer_config(&f.config).unwrap(),
         &acme.join("signing.pem"),
-        &[],
+        &Default::default(),
     )
     .unwrap()
     .key_id();

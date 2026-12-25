@@ -1021,6 +1021,31 @@ async fn two_tenants_reloading_one_key_at_once_cannot_both_have_it() {
     );
 }
 
+/// A chain that keeps its keys keeps its signer only when that is the key which signs the log:
+/// beside an audit key, the issuer key on the chain is put right.
+#[test]
+fn a_chain_signed_by_the_issuer_key_beside_an_audit_key_is_put_right() {
+    let f = Fixture::new(&["alpha"]);
+    let state = f.state();
+    let new = || Issuer::generate(crate::state::issuer_config(&f.config).unwrap());
+    let (issuer, audit) = (new(), new());
+    let (of_tokens, of_log) = (issuer.detached_signer(), audit.key_id());
+    let keys = IssuerKeys::new(issuer.with_audit_key(audit).unwrap()).unwrap();
+    let keys = Arc::new(keys);
+    let store = &**state.unscoped_audit();
+    let alpha = TenantId::parse("alpha").unwrap();
+    let give = |kept| {
+        let pins = Default::default();
+        let given = crate::state::give_chain_key(store, &pins, "alpha", &keys, kept);
+        assert!(given.is_ok());
+        store.chain_signer_kid(&alpha)
+    };
+    assert_eq!(give(false).as_ref(), Some(&of_log));
+    drop(store.chain_set_signer(&alpha, Some(of_tokens)).unwrap());
+    assert_ne!(store.chain_signer_kid(&alpha).as_ref(), Some(&of_log));
+    assert_eq!(give(true).as_ref(), Some(&of_log));
+}
+
 /// A key the platform's store chain started signing with while a tenant's keys reload held
 /// the same key is refused to the tenant: the platform's keys are read under the keyring lock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1043,6 +1068,32 @@ async fn a_platform_key_put_in_force_meanwhile_is_refused_to_a_tenant() {
     let refused = alpha.await.unwrap().unwrap_err();
     assert_eq!(refused.stable_code(), "tenant_key_shared");
     assert_eq!(keys_of(&state, "alpha").issuer.key_id(), before);
+}
+
+/// A key that the platform lists for the audit log only is the platform's: a tenant gets it
+/// neither at a start nor by a keys reload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_of_the_platforms_audit_list_is_refused_to_a_tenant() {
+    let f = Fixture::new(&["alpha", "beta"]);
+    let listed = Issuer::generate(crate::state::issuer_config(&f.config).unwrap());
+    let mut config = f.config.clone();
+    let file = f.keys.parent().unwrap().join("listed.pub");
+    std::fs::write(&file, listed.public_key_pem()).unwrap();
+    config.issuer.previous_audit_key_paths = vec![file];
+    std::fs::create_dir_all(f.key_dir("alpha")).unwrap();
+    std::fs::write(
+        f.key_dir("alpha").join(SIGNING_FILE),
+        listed.private_key_pem(),
+    )
+    .unwrap();
+    let state = Arc::new(AppState::from_config_with_tenancy_for_tests(&config).unwrap());
+    let entry = state.tenants().tenant_keys("alpha").unwrap();
+    assert_eq!(entry.keys().unwrap_err().code(), "tenant_key_shared");
+    let before = keys_of(&state, "beta").issuer.key_id();
+    rotate_to(&f, "beta", &listed);
+    let refused = spawn_reload(&state, "beta").await.unwrap().unwrap_err();
+    assert_eq!(refused.stable_code(), "tenant_key_shared");
+    assert_eq!(keys_of(&state, "beta").issuer.key_id(), before);
 }
 
 /// A tenant disabled by a tenants reload while its keys reload runs gets no keys from it: the
@@ -1723,7 +1774,7 @@ async fn a_tenant_keys_reload_ends_by_its_limit_when_its_read_hangs() {
     let in_force = || {
         let audit = state.unscoped_audit();
         (
-            keys_of(&state, "alpha").kids(),
+            keys_of(&state, "alpha").all_kids(),
             audit.chain_signer_kid(&alpha),
             audit.chain_head(&alpha).unwrap().map(|e| e.seq),
         )

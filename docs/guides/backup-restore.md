@@ -45,7 +45,7 @@ With `[issuer.pkcs11]` ([Holding the signing key in an HSM](deploying.md#holding
 - **`[issuer.pkcs11]`** with its `expected_kids` and `module_sha256`, the vendor's package the module came from, and the module's own configuration.
 - **The PIN**, and the security officer's PIN, in your secret store. Not in the backup.
 
-On a restore, every key that signed a checkpoint or anchor the restored file holds must be among the verifying keys: the HSM's key, or a public file in `previous_key_paths`. Otherwise the server refuses to start and names the `kid`. `cargo test` checks that refusal with SoftHSM; no restore from an HSM's own backup has been tried.
+On a restore, every key that signed a checkpoint or anchor the restored file holds must be among the verifying keys: the HSM's key, or a public file in `previous_key_paths` or `previous_audit_key_paths`. Otherwise the server refuses to start and names the `kid`. `cargo test` checks that refusal with SoftHSM; no restore from an HSM's own backup has been tried.
 
 ## Taking a backup
 
