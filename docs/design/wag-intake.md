@@ -69,7 +69,7 @@ In:
 - Refusals with specific codes, listed in `ERROR_CODES` and the HTTP API reference.
 - The type confusion fixes in the actor token and client assertion verifiers (they apply with or without the feature).
 - Built in PR 2: discovery metadata (§8), the `scope` claim map, `require_dpop`, the per-entry rate limit, at most 32 entries, the entries' marker half taken from the default tenant's reserve under tenancy, and a used platform assertion answered as a replay at every refusal before it is recorded.
-- **With tenancy:** `[[wag_issuers]]` in a `tenant.toml`. Until tenancy can be turned on, a `tenant.toml` that holds it is refused, and a tenant's config never gets the platform's entries (the tenant's registry is built empty).
+- **With tenancy:** `[[wag_issuers]]` in a `tenant.toml`. Not built: a `tenant.toml` that holds it is refused, and a tenant's config never gets the platform's entries (the tenant's registry is built empty).
 - **Later:** a way for `"none"` requests to get past a full per-peer table and the forwarding proxy's shared bucket (section 10, "Peer-limit lockout").
 
 Out, explicitly:
