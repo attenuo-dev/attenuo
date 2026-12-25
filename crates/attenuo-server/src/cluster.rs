@@ -3904,9 +3904,14 @@ mod tests {
             ("idp/wag.rs", 4, "each [[wag_issuers]] entry's count of the live replay markers its grants hold, and the most it may hold (set at start): kept by each process from its start and not read back from the store, so after a restart or a takeover an entry may hold its share again on top of the markers recorded before; and a test hook"),
             (
                 "console_oidc/mod.rs",
-                2,
-                "the console's IdP discovery document, fetched from it, and the role mappings \
-                 in force (changed only through change_memory, by the operators reload)",
+                1,
+                "the role mappings in force (changed only through change_memory, by the \
+                 operators reload)",
+            ),
+            (
+                "oidc_client/mod.rs",
+                1,
+                "the console's IdP discovery document, fetched from it",
             ),
             (
                 "console_oidc/sessions.rs",
