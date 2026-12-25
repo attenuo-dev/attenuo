@@ -189,8 +189,8 @@ fn canonical(config: &Config, files: PolicyFiles<'_>) -> BTreeMap<&'static str, 
 
 /// What of a URL, or of a name that may be one, is in the digest: the text as it is, but for one
 /// with user info or a query, since either may hold a secret. Of that one: the scheme, the host,
-/// the port and the path, and which of the two it has. A text with an `@` that is no URL: only
-/// that it is there.
+/// the port and the path, and which of the two it has. A text with an `@` that is no URL with a
+/// host: only that it is there.
 fn place(text: &str) -> Value {
     let cut = |place: &str, user_info: bool, query: bool| json!({ "place": place, "user_info": user_info, "query": query });
     let Ok(mut url) = reqwest::Url::parse(text) else {
@@ -201,6 +201,10 @@ fn place(text: &str) -> Value {
         };
     };
     let query = url.query().is_some();
+    if !url.has_host() && text.contains('@') {
+        // `user:secret@host` with no scheme parses as a URL of the scheme `user`.
+        return cut("", true, query);
+    }
     let user_info = !url.username().is_empty() || url.password().is_some();
     if !query && !user_info {
         return json!(text);
@@ -215,15 +219,18 @@ fn place(text: &str) -> Value {
 
 fn server_table(section: &ServerSection) -> Table {
     let ServerSection {
+        public_url,
         forwarded_client_cert,
-        // Each node's own: where it listens, the name clients reach it by.
+        // Each node's own: where it listens.
         listen: _,
-        public_url: _,
         allow_insecure_http: _,
         // In the `tls` digest.
         tls: _,
     } = section;
     let mut t = Table::default();
+    // The one URL clients reach the leader by, whichever node it is. DPoP proofs are checked
+    // against it, and with tenancy on it is in the `iss` and the `aud` of the tenants' tokens.
+    t.opt("public_url", public_url.as_deref().map(place).as_ref());
     // Whether a node takes certificates from a proxy at all. Which proxies is each node's own:
     // one on the same host, or the ones of its network.
     t.set("forwarded_client_cert", forwarded_client_cert.is_some());

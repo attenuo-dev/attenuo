@@ -5275,6 +5275,7 @@ async fn a_report_whose_files_are_late_shows_no_drift() {
         ("keys", &["keys"], &["keys"]),
         ("guard", &["guard"], &["guard"]),
         ("tenants", &["tenants"], &["tenants"]),
+        ("retired names", &["tenants"], &["tenants"]),
     ] {
         let name = format!("cluster report: {read}");
         b.state().reload_reads.set_limit(&name, short);
@@ -5306,7 +5307,8 @@ async fn a_report_whose_files_are_late_shows_no_drift() {
         assert_eq!(status["drift"], json!([]), "{read}: {status}");
         for set in ["tenant:acme", "tenant-keys:acme"] {
             let late = status["files"]["digests"][set] == json!("unchecked");
-            assert_eq!(late, read == "tenants", "{read}, {set}: {status}");
+            let tenants = ["tenants", "retired names"].contains(&read);
+            assert_eq!(late, tenants, "{read}, {set}: {status}");
         }
         let in_force = &status["in_force"];
         assert_eq!(in_force["verified"], json!(true), "{read}: {status}");
@@ -8399,6 +8401,46 @@ async fn no_accept_value_is_shown_for_files_the_last_load_refused() {
     lead(&b).await;
 }
 
+/// Files that changed since the start, and that a takeover refuses, are as other files until a
+/// takeover read them. From its refusal on the value shown is the one it printed, though it put
+/// back what was in memory before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_accept_value_shown_after_a_refused_takeover_is_the_one_it_printed() {
+    let Some(db) =
+        Db::new("the_accept_value_shown_after_a_refused_takeover_is_the_one_it_printed").await
+    else {
+        return;
+    };
+    let url = String::new();
+    for tenant in ["acme", "beta"] {
+        db.write_tenant(tenant, "");
+        db.write_key(tenant, &new_key());
+    }
+    let a = db.start_with("a", &url, false).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert!(a.eventually_serving().await.is_some());
+    let b = db.start_with("b", &url, false).await.expect("b starts");
+    assert_eq!(b.tick().await, Role::Standby);
+    std::fs::write(db.tenants().join("acme/policies.cedar"), "no policy").unwrap();
+    db.write_tenant("acme", WITH_POLICIES);
+    db.write_tenant("beta", "display_name = \"Other\"\n");
+    let body = ends(route_of(&b)).await;
+    assert!(body["files"].get("unsettled").is_none(), "{body}");
+    let of_files = body["in_force"]["accept_value"].clone();
+    assert!(of_files.is_string(), "{body}");
+    drop(a);
+    db.run_out();
+    let printed = refused_takeover(&b).await;
+    assert_ne!(json!(printed), of_files);
+    assert!(last_error_on(&b, "acme").is_none(), "put back");
+    let body = ends(route_of(&b)).await;
+    assert_eq!(body["files"]["unsettled"], json!(["tenant:acme"]), "{body}");
+    assert_eq!(body["in_force"]["accept_value"], json!(printed), "{body}");
+    let accepted = b.state().leadership.accept_cluster_digests(&printed);
+    accepted.unwrap();
+    lead(&b).await;
+}
+
 /// The keys of a tenant that a takeover does not have as its files give them: refused as another
 /// tenant's, or with no signing key file, when the takeover holds the tenant to the keys in
 /// force. `files.unsettled` names them, the leader's files being the same, and no value is shown
@@ -8485,7 +8527,8 @@ async fn a_tenant_refused_for_this_nodes_own_settings_is_unsettled() {
     assert!(last_error_on(&b, "acme").is_some());
     let body = ends(route_of(&b)).await;
     assert_eq!(body["drift"], json!(["config"]), "{body}");
-    assert_eq!(body["files"]["unsettled"], json!(["tenant:acme"]), "{body}");
+    let unsettled = json!(["tenant-keys:acme", "tenant:acme"]);
+    assert_eq!(body["files"]["unsettled"], unsettled, "{body}");
     assert_eq!(body["in_force"]["accept_value"], Value::Null, "{body}");
     drop(a);
     db.run_out();

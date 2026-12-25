@@ -478,7 +478,7 @@ const FULL_CANONICAL: &str = r#"
       "subject": "alice"
     }
   ],
-  "server": {"forwarded_client_cert": "set"},
+  "server": {"forwarded_client_cert": "set", "public_url": "https://attenuo.example"},
   "tenancy": {
     "audit_queue_max": 184,
     "egress_allow": ["*.example.com"],
@@ -584,7 +584,7 @@ const FULL_CANONICAL: &str = r#"
 "#;
 
 /// The SHA-256 of [`FULL_CANONICAL`] in its canonical form.
-const FULL_DIGEST: &str = "696be3242f08863b3ff69e1b4a5197214d38d1382ab24f23040e4b2b8210c861";
+const FULL_DIGEST: &str = "a0bd90c3e4d416b69d3fb0d6d339625144ef3ad53924a6f8655f3a9dea9cd51a";
 
 /// The canonical form and the digest of a fixed config. A change of either is a change of the
 /// digest between two versions: the nodes of a cluster that runs both show a difference that is
@@ -613,8 +613,11 @@ fn what_is_left_out_makes_no_difference() {
         &proxy("127.0.0.1:9002", "10.0.0.2"),
     );
     shown(&proxy("127.0.0.1:9001", "10.0.0.1"), "");
+    let url = |url: &str| format!("[server]\npublic_url = \"{url}\"\n");
+    shown(&url("https://a.example"), &url("https://b.example"));
+    shown(&url("https://a.example"), "");
     for own in [
-        "[server]\nlisten = \"127.0.0.1:9000\"\npublic_url = \"https://a.example\"\n",
+        "[server]\nlisten = \"127.0.0.1:9000\"\n",
         "[outgoing_tls]\nkey_exchange = \"require_post_quantum\"\n",
         "[issuer]\nprivate_key_pem_path = \"k.pem\"\n",
         "[policy]\npolicies_path = \"p.cedar\"\n",
@@ -743,6 +746,10 @@ fn a_url_is_shown_without_what_may_be_a_secret() {
         ),
         (
             "//u:p@a.example",
+            json!({"place": "", "user_info": true, "query": false}),
+        ),
+        (
+            "u:p@a.example/x",
             json!({"place": "", "user_info": true, "query": false}),
         ),
     ] {
