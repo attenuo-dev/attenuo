@@ -574,8 +574,9 @@ pub(crate) async fn reload_files(state: &Arc<AppState>) -> Result<(), String> {
     )?;
     // The tenants other than the default, with `[tenancy]` on: a tenant whose files are
     // refused keeps what it had, as in `POST /admin/tenants/reload`, so this step fails only
-    // when the directory cannot be read or the record cannot be written. The digest check
-    // after the reload compares each tenant's digest.
+    // when the kernel's setting on hard links is not as it must be
+    // (`crate::tenancy::hardlinks`), the directory cannot be read or the record cannot be
+    // written. The digest check after the reload compares each tenant's digest.
     if state.tenancy().is_some() {
         // The platform guard first, so that the tenants reload checks every tenant with the
         // guard on this node's disk (`reload_unavailable` without `guard_policies`, skipped).

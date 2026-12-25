@@ -992,7 +992,17 @@ pub(crate) async fn persist(inner: &Arc<Inner>) {
     let place = ep.state_place.clone();
     let written = tokio::task::spawn_blocking(move || place.write(&doc)).await;
     match written {
-        Ok(Ok(())) => {
+        Ok(Ok(placed)) => {
+            if let crate::tenancy::beneath::Placed::NotFlushed(e) = placed {
+                tracing::warn!(
+                    trust_domain = %inner.trust_domain,
+                    state_path = %ep.state_path.display(),
+                    error = %e,
+                    "SPIFFE bundle state file is in its place, but its directory could not be \
+                     flushed to disk: after a power loss the state file may be the one before, or \
+                     missing"
+                );
+            }
             tracing::info!(
                 trust_domain = %inner.trust_domain,
                 roots_sha256 = %mark.0,

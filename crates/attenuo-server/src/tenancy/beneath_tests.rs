@@ -412,7 +412,8 @@ fn a_file_is_written_and_renamed_in_the_open_directory() {
     let dir = t.root().open_dir(Path::new("d")).unwrap();
     std::fs::rename(t.acme("d"), t.acme("moved")).unwrap();
     t.link("d", t.tenants.join("outside"));
-    dir.replace(name("secret"), name("tmp"), b"one").unwrap();
+    let placed = dir.replace(name("secret"), name("tmp"), b"one").unwrap();
+    assert!(matches!(placed, Placed::Flushed));
     assert_eq!(dir.kind(name("secret")).unwrap(), Some(Kind::File));
     let at = t.acme("moved/secret");
     assert_eq!(std::fs::read_to_string(&at).unwrap(), "one");
@@ -423,7 +424,8 @@ fn a_file_is_written_and_renamed_in_the_open_directory() {
     symlink(t.tenants.join("outside/secret"), &at).unwrap();
     assert_eq!(dir.kind(name("secret")).unwrap(), Some(Kind::Link));
     assert!(dir.open_file(name("secret")).is_err());
-    dir.replace(name("secret"), name("tmp"), b"two").unwrap();
+    let placed = dir.replace(name("secret"), name("tmp"), b"two").unwrap();
+    assert!(matches!(placed, Placed::Flushed));
     assert_eq!(std::fs::read_to_string(&at).unwrap(), "two");
     dir.rename(name("secret"), name("aside")).unwrap();
     assert_eq!(dir.kind(name("secret")).unwrap(), None);
@@ -534,7 +536,8 @@ mod against_the_system {
                         let system = system.unwrap();
                         let found = t.acme(place.to_str().unwrap());
                         let found = found.components().as_path();
-                        prop_assert_eq!(id(&std::fs::metadata(found).unwrap()), id(&system), "{}", path);
+                        let there = std::fs::metadata(found).unwrap();
+                        prop_assert_eq!(id(&there), id(&system), "{}", path);
                         // Nothing is left to follow in a place.
                         prop_assert_eq!(&std::fs::canonicalize(found).unwrap(), found, "{}", path);
                         prop_assert_eq!(kind == Kind::Dir, system.is_dir());
@@ -562,4 +565,58 @@ fn a_place_has_the_names_on_disk() {
     } else {
         assert!(found.is_err());
     }
+}
+
+/// A file in its place whose directory cannot be flushed (it may be written and searched, not
+/// read) is told apart from one that was not put there.
+#[test]
+fn a_directory_that_cannot_be_flushed_is_told() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if rustix::process::geteuid().is_root() {
+        return; // Root reads any directory.
+    }
+    let t = Tree::new();
+    t.file("d/other");
+    let mode = |mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(t.acme("d"), mode).unwrap();
+    };
+    let dir = t.root().open_dir(Path::new("d"));
+    mode(0o300);
+    let name = OsStr::new;
+    let placed = dir.and_then(|d| d.replace(name("new"), name("tmp"), b"new"));
+    mode(0o700);
+    assert!(matches!(placed.unwrap(), Placed::NotFlushed(_)));
+    assert_eq!(std::fs::read_to_string(t.acme("d/new")).unwrap(), "new");
+}
+
+/// A link that is something else by the time it is read is told in words.
+#[test]
+fn a_link_that_changes_while_it_is_followed_is_told() {
+    let t = Tree::new();
+    t.file("file");
+    t.link("link", "file");
+    let (root, link) = (t.root(), t.acme("link"));
+    let hook = move |at: meanwhile::At<'_>| {
+        if at == meanwhile::At::Follow {
+            std::fs::remove_file(&link).unwrap();
+            std::fs::write(&link, "").unwrap();
+        }
+    };
+    let why = meanwhile::during(hook, || root.resolve(Path::new("link")));
+    let why = why.unwrap_err().to_string();
+    assert!(
+        why.contains("a link on it changed while it was followed"),
+        "{why}"
+    );
+}
+
+/// What is no regular file is told so, whatever its number of names.
+#[test]
+fn a_directory_opened_by_a_name_is_no_file() {
+    let t = Tree::new();
+    std::fs::create_dir_all(t.acme("d/in")).unwrap();
+    let dir = t.root().open_dir(Path::new("")).unwrap();
+    let open = dir.open_file(OsStr::new("d")).unwrap();
+    assert_eq!(dir.look(OsStr::new("d"), &open).unwrap(), Look::NoFile);
 }

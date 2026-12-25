@@ -102,8 +102,8 @@ pub(crate) enum Sized {
     Within,
     /// Above the bound: its size, or at least one byte over it when it grew.
     Above(u64),
-    /// The file opened is not the file at the resolved path (another device or inode): it
-    /// was swapped while it was opened.
+    /// The file opened is not the file at the resolved path (none, or one of another device or
+    /// inode): it was replaced or removed while it was opened or measured.
     Changed,
 }
 
@@ -113,6 +113,7 @@ pub(crate) enum Sized {
 /// those of the file at the resolved path, at most one byte past `max`. Nothing of the file is
 /// kept: the load reads it again through the path rule.
 pub(crate) fn size_of(directory: &Path, id: &TenantId, rel: &str, max: u64) -> Sized {
+    use crate::tenancy::paths::{its_own, NotOwn};
     use std::io::Read as _;
     let Ok(mut dir) = crate::tenancy::paths::TenantDir::open(directory, id.clone()) else {
         return Sized::Within;
@@ -120,30 +121,31 @@ pub(crate) fn size_of(directory: &Path, id: &TenantId, rel: &str, max: u64) -> S
     let Ok(canonical) = dir.file("policies_path", Path::new(rel)) else {
         return Sized::Within;
     };
-    let Ok(file) = dir.open_file(&canonical) else {
+    let Ok((mut file, held, name)) = dir.open_named(&canonical) else {
         return Sized::Within;
     };
+    let not_own = |file: &std::fs::File| match its_own(&held, name, file) {
+        Ok(()) => None,
+        Err(NotOwn::Replaced) => Some(Sized::Changed),
+        // The load refuses it.
+        Err(NotOwn::MoreNames | NotOwn::NoFile | NotOwn::Unreadable(_)) => Some(Sized::Within),
+    };
+    if let Some(why) = not_own(&file) {
+        return why;
+    }
     let Ok(meta) = file.metadata() else {
         return Sized::Within;
     };
-    // A hard link: the load refuses it.
-    if crate::tenancy::paths::one_name(&meta).is_err() {
-        return Sized::Within;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if dir.file_id(&canonical) != Some((meta.dev(), meta.ino())) {
-            return Sized::Changed;
+    let size = if meta.len() > max {
+        Sized::Above(meta.len())
+    } else {
+        let mut bounded = (&mut file).take(max.saturating_add(1));
+        match std::io::copy(&mut bounded, &mut std::io::sink()) {
+            Ok(read) if read > max => Sized::Above(read),
+            _ => Sized::Within,
         }
-    }
-    if meta.len() > max {
-        return Sized::Above(meta.len());
-    }
-    match std::io::copy(&mut file.take(max.saturating_add(1)), &mut std::io::sink()) {
-        Ok(read) if read > max => Sized::Above(read),
-        _ => Sized::Within,
-    }
+    };
+    not_own(&file).unwrap_or(size)
 }
 
 /// Reload the policies of the tenant `tenant` (not the default, whose reload is
@@ -273,7 +275,7 @@ async fn reload_policies(
         Ok(sized) => sized,
         Err(late) => return Err(refused(state, &id, who, json!({ "path": rel }), late, now).await),
     };
-    let swapped = "the policy file changed while it was opened";
+    let swapped = "the policy file changed while it was read";
     match sized {
         Sized::Within => {}
         Sized::Above(len) => {

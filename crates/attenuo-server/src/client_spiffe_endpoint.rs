@@ -82,8 +82,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::client_spiffe::{Parsed, Roots, MAX_BUNDLE_BYTES};
+use crate::tenancy::beneath::Placed;
 use crate::tenancy::files::{DirState, WrittenFile};
-use crate::tenancy::paths::{ReadFile, TenantDir, WrittenPlace};
+use crate::tenancy::paths::{its_own, NotOwn, ReadFile, TenantDir, WrittenPlace};
 
 /// The `attenuo_spiffe_bundle_state` version [`state_document`] writes, and the only one read.
 /// Version 2 added `bootstrap_sha256`; a file of version 1 (never released) is refused with
@@ -205,8 +206,9 @@ impl StatePlace {
 
     /// Put `bytes` in the place of the state file atomically: a new file of mode 0600 (on Unix)
     /// next to it, flushed, renamed over it, and the directory flushed. The temporary file is
-    /// removed on failure. In a tenant's directory all of it is done in the open directory.
-    pub(crate) fn write(&self, bytes: &[u8]) -> std::io::Result<()> {
+    /// removed on failure. A directory that cannot be flushed is told apart: the file is in its
+    /// place then. In a tenant's directory all of it is done in the open directory.
+    pub(crate) fn write(&self, bytes: &[u8]) -> std::io::Result<Placed> {
         match self {
             Self::Path(path) => write_state(path, bytes),
             Self::Tenant(place) => {
@@ -749,20 +751,40 @@ fn state_on_disk(path: &Path) -> Result<Option<ReadFile>, String> {
 }
 
 /// A tenant's state file at `place` in its open directory `dir`, `None` when there is none. As
-/// any file of a tenant, it must have one name only ([`crate::tenancy::paths::one_name`]).
+/// any file of a tenant, it must be the tenant's own before and after the read
+/// ([`crate::tenancy::paths::its_own`]). The server itself may replace it meanwhile, with a
+/// bundle just fetched, so a file that was replaced is opened and read again, twice at most.
 fn state_in(
     dir: &crate::tenancy::beneath::Dir,
     place: &WrittenPlace,
 ) -> Result<Option<ReadFile>, String> {
+    let mut left = 2;
+    loop {
+        match state_once(dir, place)? {
+            Err(NotOwn::Replaced) if left > 0 => left -= 1,
+            Err(why) => return Err(format!("the file {why}")),
+            Ok(read) => return Ok(read),
+        }
+    }
+}
+
+/// One read of [`state_in`]: the inner error is what the looks at the name say.
+fn state_once(
+    dir: &crate::tenancy::beneath::Dir,
+    place: &WrittenPlace,
+) -> Result<Result<Option<ReadFile>, NotOwn>, String> {
+    let own = |file: &std::fs::File| its_own(dir, place.name(), file);
     let opened = dir.open_file(place.name());
+    if let Ok(Err(why)) = opened.as_ref().map(own) {
+        return Ok(Err(why));
+    }
     let Some((bytes, file)) = read_opened(opened, MAX_STATE_BYTES, false)? else {
-        return Ok(None);
+        return Ok(Ok(None));
     };
     let meta = file
         .metadata()
         .map_err(|e| format!("cannot read the file ({e})"))?;
-    crate::tenancy::paths::one_name(&meta).map_err(|why| format!("the file {why}"))?;
-    Ok(Some(with_owner(bytes, &meta)))
+    Ok(own(&file).map(|()| Some(with_owner(bytes, &meta))))
 }
 
 /// `bytes`, with the owner and mode of the file they were read from.
@@ -946,7 +968,7 @@ fn temporary_name(name: &str) -> String {
 }
 
 /// [`StatePlace::write`] for the platform's state file at `path`.
-pub(crate) fn write_state(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_state(path: &Path, bytes: &[u8]) -> std::io::Result<Placed> {
     use std::io::Write;
     let dir = parent_dir(path);
     let name = path
@@ -968,13 +990,15 @@ pub(crate) fn write_state(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         drop(file);
         std::fs::rename(&tmp, path)
     })();
-    if written.is_err() {
+    if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
-        return written;
+        return Err(e);
     }
     #[cfg(unix)]
-    std::fs::File::open(dir)?.sync_all()?;
-    Ok(())
+    if let Err(e) = std::fs::File::open(dir).and_then(|dir| dir.sync_all()) {
+        return Ok(Placed::NotFlushed(e));
+    }
+    Ok(Placed::Flushed)
 }
 
 /// Whether the state file's directory exists: checked at start, since the file is written
@@ -2098,7 +2122,7 @@ mod tests {
         ] {
             let other = state_document(k, td, id, &boot, 1, &[r1.cert.der().clone()], Some(9));
             std::fs::remove_file(files.state_path()).unwrap();
-            write_state(&files.state_path(), &other).unwrap();
+            let _ = write_state(&files.state_path(), &other).unwrap();
             let (s, log) = logged(|| source(&clock, &url, &files).unwrap());
             assert_eq!(
                 held(&s),
@@ -2181,7 +2205,7 @@ mod tests {
             &[r2.cert.der().clone()],
             Some(9),
         );
-        write_state(&files.state_path(), &attacker).unwrap();
+        let _ = write_state(&files.state_path(), &attacker).unwrap();
         // The operator recovers with a new bootstrap file; no fetch succeeds yet.
         let r3 = TestCa::new("root 3");
         files.bootstrap(&[&r3]);
@@ -2224,7 +2248,7 @@ mod tests {
             &[r1.cert.der().clone()],
             Some(10),
         );
-        write_state(&files.state_path(), &newer).unwrap();
+        let _ = write_state(&files.state_path(), &newer).unwrap();
         let s = source(&clock, url, &files).unwrap();
         s.inner
             .endpoint
@@ -2235,7 +2259,7 @@ mod tests {
         assert_eq!(std::fs::read(&aside).unwrap(), newer);
         // A file that is no longer stale when the source goes in force (a fetch of the new
         // source wrote it) is kept.
-        write_state(&files.state_path(), &attacker).unwrap();
+        let _ = write_state(&files.state_path(), &attacker).unwrap();
         let s = source(&clock, url, &files).unwrap();
         let fresh = state_document(
             &key,
@@ -2247,7 +2271,7 @@ mod tests {
             Some(11),
         );
         std::fs::remove_file(files.state_path()).unwrap();
-        write_state(&files.state_path(), &fresh).unwrap();
+        let _ = write_state(&files.state_path(), &fresh).unwrap();
         s.inner
             .endpoint
             .as_ref()
@@ -2365,7 +2389,7 @@ mod tests {
         };
         let write = |bytes: &[u8]| {
             let _ = std::fs::remove_file(files.state_path());
-            write_state(&files.state_path(), bytes).unwrap();
+            let _ = write_state(&files.state_path(), bytes).unwrap();
         };
         write(&good(&key, TD, ENDPOINT_ID));
         let s = source(&clock, url, &files).unwrap();

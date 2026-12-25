@@ -523,6 +523,10 @@ pub struct TenantRegistry {
 pub(crate) type BuildHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// The first wait before a failed build of a tenant's state is tried again.
+///
+/// It also bounds how often a failed build reads the tenant's files again between two reloads. The
+/// looks at a file's names ([`crate::tenancy::paths`]) are best effort where the system does not
+/// guard hard links, and count on it: do not make it shorter without a look at them.
 pub(crate) const BUILD_RETRY_FIRST: time::Duration = time::Duration::seconds(5);
 /// The longest wait before a failed build is tried again; the wait doubles up to it.
 pub(crate) const BUILD_RETRY_MAX: time::Duration = time::Duration::seconds(60);

@@ -2065,6 +2065,12 @@ impl TenancyAtStart {
         // the default tenant's.
         let admin = crate::operators::AdminCredentials::with_tenancy(&config.admin)
             .context("[[admin.operators]] with tenancy on")?;
+        if let Some(ground) = tenancy.check_hardlinks().map_err(|e| anyhow::anyhow!(e))? {
+            ground.log();
+        }
+        for warning in tenancy.start_warnings() {
+            tracing::warn!("{warning}");
+        }
         let guard = crate::tenancy::guard::load_at_start(&tenancy, now)?;
         let scan = tenancy
             .scan(now, guard.guard.clone())

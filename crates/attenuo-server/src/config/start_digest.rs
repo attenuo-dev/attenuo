@@ -1078,8 +1078,10 @@ fn tenancy_table(section: &TenancySection) -> Table {
         guard_policies: _,
         keys_directory: _,
         vault: _,
-        // Nodes may differ: the addresses around each, and what one start is told to accept.
+        // Nodes may differ: the addresses around each, what is known of the kernel each runs on,
+        // and what one start is told to accept.
         own_addresses: _,
+        allow_unprotected_hardlinks: _,
         guard_allow_empty: _,
         reuse_names: _,
         // The report compares these with the leader's by itself.

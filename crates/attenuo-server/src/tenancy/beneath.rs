@@ -117,6 +117,30 @@ impl From<FileType> for Kind {
     }
 }
 
+/// What a name in a directory is to a file that was opened by it ([`Dir::look`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Look {
+    /// The name is of that file, which has no other.
+    OnlyName,
+    /// The name is of that file, which has more names.
+    MoreNames,
+    /// The name is of that file, which is no regular file.
+    NoFile,
+    /// The name is gone or of something else.
+    Elsewhere,
+}
+
+/// What became of a file that was put in its place ([`Dir::replace`]).
+#[derive(Debug)]
+#[must_use]
+pub(crate) enum Placed {
+    /// It is there, and on disk under its name.
+    Flushed,
+    /// It is there, but its directory could not be flushed: after a power loss the name may be
+    /// of the file before, or missing.
+    NotFlushed(std::io::Error),
+}
+
 /// The directory of one tenant, open.
 #[derive(Debug)]
 pub(crate) struct Root {
@@ -181,7 +205,12 @@ impl Root {
             } else if walk.left.is_empty() {
                 let at = rustix::fs::statat(walk.at(), &name, AtFlags::SYMLINK_NOFOLLOW)?;
                 match FileType::from_raw_mode(at.st_mode).into() {
-                    Kind::Link => walk.follow(&name)?,
+                    Kind::Link => walk.follow(&name).map_err(|e| match e {
+                        NotBeneath::Io(io) if io.raw_os_error() == Some(NOT_A_LINK) => {
+                            NotBeneath::bound("a link on it changed while it was followed".into())
+                        }
+                        e => e,
+                    })?,
                     Kind::Dir => walk.enter(name)?,
                     kind => return Ok((self.as_on_disk(walk.place(Some(&name))), kind)),
                 }
@@ -356,6 +385,8 @@ impl Walk<'_> {
 
     /// Put the target of the link `name` in its place.
     fn follow(&mut self, name: &OsStr) -> Result<(), NotBeneath> {
+        #[cfg(test)]
+        meanwhile::run(meanwhile::At::Follow);
         let target = rustix::fs::readlinkat(self.at(), name, Vec::new())?;
         self.links += 1;
         if self.links > MAX_LINKS {
@@ -417,14 +448,49 @@ impl Dir {
         (!link).then_some((at.st_dev as u64, at.st_ino as u64))
     }
 
+    /// What `name` is now to the file open as `file`: from one look at the name, a link not
+    /// followed.
+    ///
+    /// # Errors
+    ///
+    /// The system's.
+    pub(crate) fn look(&self, name: &OsStr, file: &File) -> std::io::Result<Look> {
+        use std::os::unix::fs::MetadataExt as _;
+        let name = one(name)?;
+        #[cfg(test)]
+        meanwhile::run(meanwhile::At::Look);
+        let open = file.metadata()?;
+        let at = match rustix::fs::statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(at) => at,
+            Err(Errno::NOENT) => return Ok(Look::Elsewhere),
+            Err(e) => return Err(e.into()),
+        };
+        #[allow(clippy::unnecessary_cast, clippy::cast_sign_loss)] // `st_dev` is signed on macOS
+        let id = (at.st_dev as u64, at.st_ino as u64);
+        Ok(if id != (open.dev(), open.ino()) {
+            Look::Elsewhere
+        } else if !open.is_file() {
+            Look::NoFile
+        } else if at.st_nlink == 1 && open.nlink() == 1 {
+            Look::OnlyName
+        } else {
+            Look::MoreNames
+        })
+    }
+
     /// Put a new file of mode 0600 with `bytes` in the place of `name`: written as `tmp`, which
     /// must not exist, flushed, renamed over `name` (a link there is replaced, not followed), and
     /// the directory flushed. The temporary file is removed on failure.
     ///
     /// # Errors
     ///
-    /// The system's.
-    pub(crate) fn replace(&self, name: &OsStr, tmp: &OsStr, bytes: &[u8]) -> std::io::Result<()> {
+    /// The system's: the file in its place is then the one before.
+    pub(crate) fn replace(
+        &self,
+        name: &OsStr,
+        tmp: &OsStr,
+        bytes: &[u8],
+    ) -> std::io::Result<Placed> {
         use std::io::Write as _;
         let (name, tmp) = (one(name)?, one(tmp)?);
         let flags = OFlags::WRONLY
@@ -445,13 +511,22 @@ impl Dir {
         #[cfg(test)]
         meanwhile::run(meanwhile::At::Dir);
         let written = written.and_then(|()| Ok(rustix::fs::renameat(&self.0, tmp, &self.0, name)?));
-        if written.is_err() {
+        if let Err(e) = written {
             let _ = rustix::fs::unlinkat(&self.0, tmp, AtFlags::empty());
-            return written;
+            return Err(e);
         }
         // The handle may be one that only goes through the directory: another one to flush it.
         let flags = OFlags::DIRECTORY | OFlags::CLOEXEC;
-        File::from(rustix::fs::openat(&self.0, ".", flags, Mode::empty())?).sync_all()
+        let dir = rustix::fs::openat(&self.0, ".", flags, Mode::empty());
+        Ok(
+            match dir
+                .map_err(Into::into)
+                .and_then(|d| File::from(d).sync_all())
+            {
+                Ok(()) => Placed::Flushed,
+                Err(e) => Placed::NotFlushed(e),
+            },
+        )
     }
 
     /// Rename `from` to `to`, both in this directory.
@@ -509,12 +584,16 @@ pub(crate) mod meanwhile {
     pub(crate) enum At<'a> {
         /// A walk looks at this component to find where a path leads.
         Resolve(&'a OsStr),
+        /// A walk is about to read the link it found.
+        Follow,
         /// A place that was found is about to be opened.
         Open,
         /// A place is opened by the walk, which looks at this component.
         Walk(&'a OsStr),
         /// A name in an open directory is about to be opened, made or renamed.
         Dir,
+        /// A name in an open directory is about to be compared with the file opened by it.
+        Look,
     }
 
     type Step = Box<dyn FnMut(At<'_>)>;
