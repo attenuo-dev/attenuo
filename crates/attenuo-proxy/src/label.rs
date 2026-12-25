@@ -1725,11 +1725,13 @@ impl Drop for BodyAnswers {
 }
 
 /// What the response part of a message is: its `result`, or its `error` (`true`). A message
-/// with both or neither is taken whole, so nothing in it goes unrecorded.
+/// with both or neither, or that also has `params` or a `method` (which is no string in a
+/// response), is taken whole, so nothing in it goes unrecorded.
 fn result_part(msg: &Value) -> (&Value, bool) {
+    let more = msg.get("params").is_some() || msg.get("method").is_some();
     match (msg.get("result"), msg.get("error")) {
-        (Some(r), None) => (r, false),
-        (None, Some(e)) => (e, true),
+        (Some(r), None) if !more => (r, false),
+        (None, Some(e)) => (if more { msg } else { e }, true),
         _ => (msg, false),
     }
 }
@@ -2075,6 +2077,7 @@ impl Labeller {
             }
             if self.is_unmatched_response(msg) {
                 if self.drop_unmatched {
+                    tracing::debug!("dropped an upstream error with no id that answers no request");
                     *msg = Value::Null;
                     return Labelled::Dropped;
                 }
@@ -2386,6 +2389,17 @@ mod tests {
         assert_eq!(result_part(&e), (&json!({"code": 1}), true));
         let both = json!({"id": 1, "result": 1, "error": 2});
         assert_eq!(result_part(&both).0, &both);
+        // Any other member with text of the upstream's: the whole message.
+        for (msg, is_error) in [
+            (json!({"id": 1, "result": {}, "params": {"t": "x"}}), false),
+            (json!({"id": 1, "result": {}, "method": ["x"]}), false),
+            (
+                json!({"id": 1, "error": {"code": 1}, "params": ["x"]}),
+                true,
+            ),
+        ] {
+            assert_eq!(result_part(&msg), (&msg, is_error));
+        }
     }
 
     #[tokio::test]

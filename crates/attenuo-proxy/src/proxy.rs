@@ -3916,8 +3916,12 @@ async fn buffer_and_rewrite(
 ) -> Response {
     let status = resp.status();
     let headers = resp.headers().clone();
+    // The upstream's `404` to a session stays one when its body cannot be relayed, so the
+    // binding ends ([`forget_lost_session`]) and the client opens a new session.
+    let session_lost = status == StatusCode::NOT_FOUND && in_session;
     let bytes = match read_upstream_body(resp, state.max_upstream_body, deadline).await {
         Ok(b) => b,
+        Err(UpstreamBodyError::TooLarge) if session_lost => return session_unknown(),
         Err(UpstreamBodyError::TooLarge) => {
             return upstream_body_too_large(state.max_upstream_body)
         }
@@ -3937,6 +3941,7 @@ async fn buffer_and_rewrite(
     }
     let mut value: Value = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
+        Err(_) if session_lost => return session_unknown(),
         // An empty body answers nothing, so it hides nothing either: relayed as it is when no
         // call or list of this request awaits an answer in it (SR-85 reads the bodies of
         // requests that only might hold an earlier call's answer).
@@ -3989,10 +3994,8 @@ async fn buffer_and_rewrite(
     // Nothing in the body answers a request awaited here, or nothing is left of it, as if it
     // were empty: the request's own calls fail closed, the proxy's own replies are the answer,
     // and an error status stays without the body.
-    // The upstream's `404` to a session stays one, so the binding ends
-    // ([`forget_lost_session`]) and the client opens a new session.
     let nothing_left = || match labeller {
-        _ if status == StatusCode::NOT_FOUND && in_session => session_unknown(),
+        _ if session_lost => session_unknown(),
         Some(l) if l.has_own_calls() => label_failure(screened, l, is_batch),
         _ if !screened.replies.is_empty() => own_replies(screened, is_batch),
         _ if !status.is_success() => build_response(status, &headers, Body::empty()),

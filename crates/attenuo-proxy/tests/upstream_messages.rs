@@ -33,8 +33,16 @@ struct Harness {
 
 impl Harness {
     async fn start(upstream: FakeMcpServer) -> Self {
+        Self::start_with(upstream, |config| config).await
+    }
+
+    async fn start_with(
+        upstream: FakeMcpServer,
+        with: impl FnOnce(ProxyConfig) -> ProxyConfig,
+    ) -> Self {
         let upstream_task = upstream.spawn().await.unwrap();
-        let chain = test_chain("user:a", "agent:a", [Capability::new("s", "read_*")]);
+        let caps = ["read_*", "resources/subscribe"].map(|tool| Capability::new("s", tool));
+        let chain = test_chain("user:a", "agent:a", caps);
         let authorizer = Arc::new(StaticAuthorizer::new().with_chain(BEARER, chain));
         let config = ProxyConfig::new(
             "127.0.0.1:0".parse().unwrap(),
@@ -43,7 +51,7 @@ impl Harness {
                 upstream_task.url("/mcp"),
             ))],
         );
-        let proxy = spawn_router(router(config, authorizer.clone()))
+        let proxy = spawn_router(router(with(config), authorizer.clone()))
             .await
             .unwrap();
         Self {
@@ -999,6 +1007,101 @@ async fn a_lost_session_stays_a_404_when_its_error_cannot_be_recorded() {
         let resp = send().await.unwrap();
         assert_eq!(resp.status(), 404, "fail={fail}");
         assert!(resp.text().await.unwrap().contains("session_unknown"));
+    }
+}
+
+/// The JSON body of a `404` to a session that the proxy cannot read, or that has nothing it may
+/// relay: the client gets the proxy's own `404`, whatever it asked, and the binding ends.
+#[tokio::test]
+async fn a_lost_session_stays_a_404_when_its_json_body_cannot_be_relayed() {
+    let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
+    let subscribe = json!({"jsonrpc": "2.0", "id": 1, "method": "resources/subscribe",
+                           "params": {"uri": "read_a"}});
+    // A batch whose second call the proxy denies: its own reply is not sent after the `404`.
+    let mut denied = call(2);
+    denied["params"]["name"] = json!("delete_file");
+    let batch = json!([call(1), denied]);
+    let too_large = json!({"jsonrpc": "2.0", "id": 1, "result": {"t": "x".repeat(5000)}});
+    let bodies = [
+        String::new(),
+        "not JSON".to_owned(),
+        too_large.to_string(),
+        json!({"jsonrpc": "2.0", "id": 9, "result": {}}).to_string(),
+    ];
+    for request in [&call(1), &subscribe, &ping, &batch] {
+        for body in &bodies {
+            let what = format!("{request}: {:.60}", body);
+            let upstream = FakeMcpServer::new(&["read_file"]);
+            let h = Harness::start_with(upstream.clone(), |c| c.with_max_upstream_body_bytes(4096))
+                .await;
+            let sid = h.initialize().await;
+            upstream.lose_session_once("application/json", body);
+            for _ in 0..2 {
+                let resp = h
+                    .request(reqwest::Method::POST, Some(&sid))
+                    .json(request)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), 404, "{what}");
+                let body: Value = resp.json().await.unwrap();
+                assert_eq!(body["error"]["data"]["code"], "session_unknown", "{what}");
+            }
+        }
+    }
+}
+
+/// A `404` to a request without a session id is no lost session: a call whose answer is
+/// withheld gets `label_error`, and another request the status alone.
+#[tokio::test]
+async fn a_404_without_a_session_is_not_answered_as_a_lost_session() {
+    use axum::http::{header, StatusCode};
+    let error = error_without_id("no such page", true);
+    let body = error.to_string();
+    let post = move || {
+        let body = body.clone();
+        async move {
+            let json = [(header::CONTENT_TYPE, "application/json")];
+            (StatusCode::NOT_FOUND, json, body)
+        }
+    };
+    let up = axum::Router::new().route("/mcp", axum::routing::post(post));
+    let h = harness_on(spawn_router(up).await.unwrap()).await;
+    h.authorizer.fail_messages(OTHER_METHOD, true);
+    let send = |body: Value| h.request(reqwest::Method::POST, None).json(&body).send();
+    let resp = send(call(1)).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(resp.text().await.unwrap().contains("label_error"));
+    let ping = json!({"jsonrpc": "2.0", "id": 2, "method": "ping"});
+    let resp = send(ping).await.unwrap();
+    assert_eq!(resp.status(), 404);
+    assert_eq!(resp.text().await.unwrap(), "");
+}
+
+/// An answer that also has `params`, or a `method` that is no string, is recorded whole: the
+/// client gets those members too.
+#[tokio::test]
+async fn an_answer_with_another_member_of_the_envelope_is_recorded_whole() {
+    for (member, value) in [
+        ("params", json!({"t": "text"})),
+        ("method", json!(["text"])),
+    ] {
+        for media in ["application/json", "text/event-stream"] {
+            let mut answer = result(1);
+            answer[member] = value.clone();
+            let body = if media == "application/json" {
+                answer.to_string()
+            } else {
+                sse(std::slice::from_ref(&answer))
+            };
+            let upstream = FakeMcpServer::new(&["read_file"]);
+            upstream.set_answer("tools/call", Some((media, &body)));
+            let h = Harness::start(upstream).await;
+            assert_eq!(h.post(None, call(1)).await, vec![answer.clone()], "{media}");
+            let recorded = h.authorizer.recorded_results();
+            assert_eq!(recorded.len(), 1, "{member} {media}");
+            assert_eq!(recorded[0].result, answer, "{member} {media}");
+        }
     }
 }
 

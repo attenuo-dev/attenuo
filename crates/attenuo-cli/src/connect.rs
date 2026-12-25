@@ -30,8 +30,8 @@
 //!   A request that gets no answer (the network, a timeout, an HTTP error without a JSON-RPC
 //!   body, no token) is answered with a JSON-RPC error with its id. The proxy's own JSON-RPC
 //!   errors are passed on as they came; when one has `"id": null` (the proxy refused the
-//!   request before reading it), the request's id is put in, so the client can match it. So it
-//!   is for an MCP server's error with no id, which the proxy recorded before it relayed it.
+//!   request before reading it), the request's id is put in, so the client can match it. The same
+//!   holds for an MCP server's error with no id, which the proxy recorded before it relayed it.
 //!   `notifications/cancelled` stops the local work for that request; it gets no answer.
 //! - **Session.** The client's `initialize` and `notifications/initialized` are kept. When
 //!   the proxy no longer knows the session (`404`), they are sent again once to open a new
