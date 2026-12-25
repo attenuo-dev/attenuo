@@ -1659,6 +1659,26 @@ mod tests {
         }
     }
 
+    /// Why a set of keys is refused can quote the set, and is cut.
+    #[tokio::test]
+    async fn a_long_reason_for_a_refused_key_set_is_cut() {
+        let refused = JwksCache::<CachedKey>::with_parser(
+            fetch_client(Duration::from_secs(5), &[]).unwrap(),
+            "i".into(),
+            Some(key_server().await + "/jwks"),
+            Duration::from_secs(300),
+            FailurePolicy::default(),
+            |_, _| Err(format!("kid {} is bad", "k".repeat(10_000))),
+        );
+        let Err(JwksError::Unavailable(msg)) = refused.find(None, |_| Ok(None::<()>)).await else {
+            panic!("the set is refused");
+        };
+        assert!(
+            msg.contains("kid kkk") && msg.len() < 2 * MAX_URL_SHOWN,
+            "{msg}"
+        );
+    }
+
     /// A `jwks_uri` with user info, learnt from a discovery document, is not fetched.
     #[tokio::test]
     async fn a_discovered_key_url_with_user_info_is_refused() {

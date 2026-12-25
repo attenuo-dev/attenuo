@@ -1482,8 +1482,16 @@ mod tests {
         assert_eq!(log.matches("https://***@idp.example/").count(), 3, "{log}");
         assert!(!log.contains("s3cret"), "{log}");
         // An issuer that is not fetched is a name, compared with `iss`.
-        let named = idp("https://u@idp.example", Some("https://idp.example/jwks"));
-        IdpRegistry::from_config(std::slice::from_ref(&named), "me").unwrap();
+        let named = idp(
+            "https://u:s3cret@idp.example",
+            Some("https://idp.example/jwks"),
+        );
+        let (built, log) = logged(|| IdpRegistry::from_config(std::slice::from_ref(&named), "me"));
+        built.unwrap();
+        assert!(
+            log.contains("trusted IdP") && !log.contains("s3cret"),
+            "{log}"
+        );
     }
 
     /// R3 of the Workload Authorization Grant design (ADR-0042): a WAG is never an ID token,

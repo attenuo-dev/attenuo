@@ -5133,6 +5133,32 @@ mod tests {
         );
     }
 
+    /// The warning about an agent with no client id at an identity provider names the provider's
+    /// issuer without the user info of a URL.
+    #[test]
+    fn the_client_id_warning_shows_no_user_info() {
+        let idp = serde_json::json!({
+            "issuer": "https://u:s3cret@idp.example",
+            "jwks_url": "https://idp.example/jwks",
+        });
+        let config = crate::config::Config {
+            idps: vec![serde_json::from_value(idp).unwrap()],
+            ..Default::default()
+        };
+        let agent = [AgentConfig::with_secret_sha256("coder", sha("c"))];
+        let (_, warnings) = ClientRules::from_config(&config)
+            .check(&agent, &[], OffsetDateTime::now_utc())
+            .unwrap();
+        let w = warnings
+            .iter()
+            .find(|w| w.contains("client_ids has no entry"))
+            .unwrap();
+        assert!(
+            w.contains("`https://***@idp.example/`") && !w.contains("s3cret"),
+            "{w}"
+        );
+    }
+
     // --- TLS client certificates from a CA (RFC 8705 tls_client_auth) ---------------------
 
     const CODER_ID: &str = "spiffe://example.org/ns/agents/sa/coder";
