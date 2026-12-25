@@ -311,8 +311,8 @@ pub struct AppendStats {
 /// the Postgres log).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SignerStats {
-    /// `head - newest checkpoint` of the default chain: entries no checkpoint covers yet, as of the last commit or
-    /// checkpoint of this store. With a healthy signer it stays near `checkpoint_every`; it
+    /// `head - newest checkpoint` of the default chain: entries no checkpoint covers yet, as of
+    /// the last commit or checkpoint of this store. With a healthy signer it stays near `checkpoint_every`; it
     /// reaches the bound ([`ordinary_tail_limit`], [`slack_tail_limit`]) only while the signer
     /// cannot sign. It goes past it only by the default chain's record of turning tenancy on
     /// ([`held_to_no_bound`]) and, on SQLite, by the record of an acknowledgement.

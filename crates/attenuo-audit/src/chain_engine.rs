@@ -76,8 +76,8 @@ pub fn ordinary_tail_limit(every: u64) -> u64 {
 
 /// With automatic checkpoints every `every` entries (not 0), no record held to a bound leaves
 /// this many or more entries past the newest checkpoint: `every + 2 x min(64, every)`. Only a
-/// batch made of
-/// [`slack_eligible`] records appended with the slack may go past [`ordinary_tail_limit`], and
+/// batch made of [`slack_eligible`] records appended with the slack may go past
+/// [`ordinary_tail_limit`], and
 /// only up to this; and in an encrypted chain the record of a key taken into use
 /// ([`crate::record_seal`]), whichever append the key was needed for. The record of an
 /// acknowledgement, and in an encrypted chain what goes before it, is held to no bound, and
