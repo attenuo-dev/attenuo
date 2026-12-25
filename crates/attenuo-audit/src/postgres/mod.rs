@@ -140,6 +140,7 @@ macro_rules! table_names {
 
 mod approvals;
 mod budgets;
+mod chain_key_reads;
 mod cluster;
 mod console;
 mod console_accounts;
@@ -232,11 +233,11 @@ pub use nodes::{
 pub use plain::{MIN_SCRAM_ITERATIONS, NOT_SCRAM, WEAK_SCRAM};
 #[cfg(any(test, feature = "testing"))]
 pub use pool::helper_thread_runs;
-#[cfg(any(test, feature = "testing"))]
-#[doc(hidden)]
-pub use pool::statements_of_this_thread;
 use pool::{db_error, Deadline, Manage, PgConn, Pool};
 pub use pool::{on_blocking_thread, DeadlineMissed, PoolExhausted, ServerError};
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub use pool::{statements_of_schema, statements_of_this_thread};
 pub use recorded::ClusterChange;
 pub use replication::{
     judge as judge_replication, judge_head, judge_reference, judge_within, Head, Reference,
@@ -744,6 +745,10 @@ impl Connector {
         };
         drop(pg);
         let mut conn = conn?;
+        #[cfg(any(test, feature = "testing"))]
+        {
+            conn.sent = pool::sent_to(&self.config.schema);
+        }
         let deadline = Deadline::after(budget);
         // The same session settings as the startup options above, set again by statement: a
         // pooler in session mode drops the startup options (PgBouncer accepts them only when

@@ -26,6 +26,7 @@ mod compact_cmd;
 mod connect;
 mod dpop_key;
 mod enable_cmd;
+mod enable_encryption_cmd;
 mod encryption_cmd;
 mod health;
 mod import_cmd;

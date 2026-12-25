@@ -398,6 +398,40 @@ pub(crate) enum StoreCmd {
     /// transaction, and leave the rest to the first server that starts with
     /// `[tenancy] enabled = true`. There is no way back but a backup made before.
     EnableTenancy(EnableTenancyArgs),
+    /// Turn encryption with a key you hold on for a store, with every server stopped. Not
+    /// available yet.
+    ///
+    /// In this release the command checks nothing and writes nothing: it answers the refusal
+    /// `not_available` and exits 2, in every build. When it is available it will check the
+    /// `[encryption]` section of the config, the key service and the store, then record the
+    /// step in the audit log, raise the store's `min_reader_version` to 3, make the first keys
+    /// and store the keys of the run limits sealed. A run that stopped halfway is finished by
+    /// the next one. There is no way back but a backup made before, and without the key what is
+    /// sealed cannot be read.
+    EnableEncryption(EnableEncryptionArgs),
+}
+
+/// `attenuo store enable-encryption`.
+#[derive(Debug, Args)]
+pub(crate) struct EnableEncryptionArgs {
+    /// The config file the servers of this store will start with. Its `[encryption]` section
+    /// names the key, and is read from the file only: a variable that sets a key of it is an
+    /// error.
+    #[arg(long, value_name = "PATH")]
+    pub config: std::path::PathBuf,
+    #[command(flatten)]
+    pub store: AnyStoreArgs,
+    /// Who turns encryption on: 1 to 64 characters of a-z, 0-9, '.', '_' and '-'. Recorded in
+    /// the audit log.
+    #[arg(long, value_name = "NAME")]
+    pub operator: String,
+    /// Say that you know encryption cannot be turned off again for this store. A run that is
+    /// not a dry run is refused without it.
+    #[arg(long, conflicts_with = "dry_run")]
+    pub acknowledge_no_way_back: bool,
+    /// Make every check and write nothing.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 /// `attenuo store enable-tenancy`.

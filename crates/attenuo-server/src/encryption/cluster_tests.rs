@@ -5,20 +5,24 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use attenuo_audit::postgres::PostgresEncryptionStep;
+use attenuo_audit::postgres::{import_sqlite, ImportOptions, PostgresEncryptionStep};
 use attenuo_audit::{
     enable_encryption_record, LeaderConfig, PostgresAudit, PostgresLeaseStore, SessionPut,
 };
 use attenuo_kms::WrapErrorKind;
-use attenuo_policy::{ArgType, ToolAttrs};
+use attenuo_policy::{ArgType, OutputLabel, ToolAttrs};
 use serde_json::{json, Value};
 
+use super::import_check::key_check;
+use super::import_tests::verify_keys;
 use super::of_server::TestKeys;
 use super::offline::OfflineRing;
 use super::outage::{KeyFault, KeyState, SETTLED};
 use super::ring::MAKE_BACKOFF;
 use super::store_tests::reader_tests::{readers_take_no_key_from_the_calls, OldRows};
-use super::store_tests::server_tests::{console_session, limits, KeyFile, Switched, DAMAGE};
+use super::store_tests::server_tests::{
+    console_session, enabled_store, limited_and_not, limits, with_repo, KeyFile, Switched, DAMAGE,
+};
 use super::store_tests::vault_tests::{Mode, Vault, KEY};
 use super::store_tests::{Deployment, Server};
 use super::wrapper::build_wrapper;
@@ -371,6 +375,87 @@ async fn a_server_on_postgres_keeps_nothing_in_the_clear() {
     s.stop().await;
 }
 
+/// A server's own encrypted file goes to Postgres as `attenuo store import` copies it, and a node
+/// goes on there with the same key: with the lease, the use of its run limit, the approval that
+/// waited and the records of before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_store_that_was_encrypted_on_sqlite_goes_on_on_postgres() {
+    let test = "a_store_that_was_encrypted_on_sqlite_goes_on_on_postgres";
+    let Some(db) = Db::new(test).await else {
+        return;
+    };
+    let key = KeyFile::new();
+    let mut d = key.deployment();
+    let limit = |cfg: &mut Config| with_repo(cfg, OutputLabel::Trusted);
+    let s = Server::start_with(&d, enabled_store(&d), None, limit).await;
+    let [limited, _] = limited_and_not(&s).await;
+    let (free, lease) = s.root("bob-0002").await;
+    for repo in ["harbour-1", "harbour-2"] {
+        let v = s.read_web(&limited, repo).await;
+        assert!(v.get("result").is_some(), "{v}");
+    }
+    let approval = s.gated(&free, "harbour-7").await;
+    let before = s.state.unscoped_audit().verify_chain().unwrap();
+    assert!(before.ok, "{before:?}");
+    let keys = verify_keys(&s.state.tenants().default_tenant().keys().issuer);
+    let dir = s.stop().await;
+
+    let (config, section) = (db.config.clone(), d.section.clone());
+    let path = dir.path().join("attenuo.sqlite");
+    let report = tokio::task::spawn_blocking(move || {
+        let check = key_check(section.as_ref()).unwrap().unwrap();
+        let options = ImportOptions::default()
+            .reading_for_tests(attenuo_audit::SEALED_READER_VERSION)
+            .key_check(check);
+        import_sqlite(&path, &config, &keys, options)
+    });
+    let report = report.await.unwrap().expect("the import");
+    assert!(
+        !format!("{report:?}").contains("in the clear"),
+        "{report:?}"
+    );
+
+    attenuo_audit::read_as_sealed_build_for_tests(&db.config.schema);
+    d.schema = Some((db.config.clone(), leader("a")));
+    let s = Server::start_with(&d, dir, None, limit).await;
+    let state = Arc::clone(&s.state);
+    tokio::task::spawn_blocking(move || state.leadership.tick_now())
+        .await
+        .unwrap()
+        .unwrap();
+    s.state.leadership.ensure_ready().await;
+    assert_eq!(s.state.leadership.serving_epoch(), Some(1));
+
+    // The limit is on three repos: one of the two of before, a third, and no fourth.
+    for repo in ["harbour-1", "harbour-3"] {
+        let v = s.read_web(&limited, repo).await;
+        assert!(v.get("result").is_some(), "{repo}: {v}");
+    }
+    let v = s.read_web(&limited, "harbour-4").await;
+    assert!(v.get("result").is_none(), "{v}");
+    let (_, tree) = s.admin(&format!("/admin/leases/{lease}/tree"), None).await;
+    assert_eq!(tree["nodes"][0]["subject"], "bob-0002", "{tree}");
+    let (_, waits) = s.admin("/admin/approvals", None).await;
+    let waits = waits.to_string();
+    assert!(
+        waits.contains(&approval) && waits.contains("harbour-7"),
+        "{waits}"
+    );
+    let (_, page) = s.admin("/admin/audit?limit=200", None).await;
+    let page = page.to_string();
+    // Bob asked for nothing here, so the name is from an opened record of before.
+    assert!(page.contains("bob-0002"), "{page}");
+    let verify = |s: &AppState| s.unscoped_audit().verify_chain().unwrap();
+    let after = in_term(&s.state, verify).await;
+    assert!(after.ok && after.entries > before.entries, "{after:?}");
+    assert!(!db.everything().contains("harbour-"));
+    let state = Arc::clone(&s.state);
+    tokio::task::spawn_blocking(move || state.leadership.shutdown())
+        .await
+        .unwrap();
+    s.stop().await;
+}
+
 /// Readers of entries whose keys are refused, beside calls whose units hold keys that were got
 /// ready before: no call is denied for them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -462,9 +547,7 @@ async fn the_timer_of_a_node_that_lost_its_lease_drops_its_keys() {
         return;
     };
     let key = KeyFile::new();
-    let mut d = key.deployment();
-    // The shortest period of the timer, 15 seconds.
-    d.section.as_mut().unwrap().cache_seconds = 30;
+    let d = key.deployment();
     enable(&db, &d).await;
     let a = node(&db, &d, "a").await;
     assert_eq!(a.tick().await, Role::Leader { epoch: 2 });
@@ -472,9 +555,16 @@ async fn the_timer_of_a_node_that_lost_its_lease_drops_its_keys() {
     mint(&db, &d, &a, "alice-0001").await;
     let keys = a.state().encryption().keys().unwrap().clone();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let ticks = tokio::spawn(crate::key_ticks(Arc::clone(a.state()), async move {
-        let _ = stopped.await;
-    }));
+    // Longer than the takeover below: a wait of the timer begins while the node leads and ends
+    // after it lost its lease.
+    let period = Duration::from_secs(5);
+    let ticks = tokio::spawn(crate::key_ticks(
+        Arc::clone(a.state()),
+        Some(period),
+        async move {
+            let _ = stopped.await;
+        },
+    ));
     // The timer waits by now, as the timer of a node that leads.
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(keys.cached_keys() > 0);

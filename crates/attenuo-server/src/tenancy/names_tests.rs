@@ -22,7 +22,7 @@ use tower::ServiceExt as _;
 use crate::config::{AdminOperator, Config, ReuseName, TenancySection};
 use crate::operators::AdminRole;
 use crate::state::AppState;
-use crate::tenancy::names::{hooks, Dir, Guard, PlatformRecords, Writes};
+use crate::tenancy::names::{hooks, Dir, Guard, PlatformRecords, Writes, NAMES_AT_ONCE};
 
 /// A bearer made at run time for `who`.
 fn secret(who: &str) -> String {
@@ -1917,6 +1917,12 @@ async fn a_record_that_does_not_read_is_told_with_its_tenant() {
         let f = Fixture::new();
         for name in ["acme", "beta", "gamma"] {
             f.tenant(name, false);
+        }
+        if name == "gamma" {
+            // As many as a page has, sorted before gamma.
+            for i in 0..NAMES_AT_ONCE {
+                f.tenant(&format!("filler-{i:03}"), false);
+            }
         }
         let s = f.start();
         assert_eq!(s.retire(name).await.0, StatusCode::OK);

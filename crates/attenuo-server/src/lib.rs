@@ -1429,12 +1429,17 @@ async fn maintenance_ticks(state: Arc<AppState>, stop: impl std::future::Future<
     }
 }
 
-/// The timer of the keys of `[encryption]` ([`encryption::service::Encryption::run`]), until
-/// `stop` resolves; it ends at once without the section. It also runs when a record about an
+/// The timer of the keys of `[encryption]` ([`encryption::service::Encryption::run`]), every
+/// `period`, or every [`encryption::service::Encryption::period`] with `None`, until `stop`
+/// resolves; it ends at once without the section. It also runs when a record about an
 /// outage waits, and on a node that does not lead, which lets go of its keys. A key service
 /// that hangs holds a thread for blocking work until the call's own deadline, and neither the
 /// runs' caller nor the stop, which does not wait for a run in progress.
-async fn key_ticks(state: Arc<AppState>, stop: impl std::future::Future<Output = ()>) {
+async fn key_ticks(
+    state: Arc<AppState>,
+    period: Option<std::time::Duration>,
+    stop: impl std::future::Future<Output = ()>,
+) {
     let Some(keys) = state.encryption().keys().cloned() else {
         return;
     };
@@ -1442,8 +1447,9 @@ async fn key_ticks(state: Arc<AppState>, stop: impl std::future::Future<Output =
     // The run holds the keys and not the state: a stop that goes past it can drop the state.
     drop(state);
     tokio::pin!(stop);
-    let mut timer = cluster::JobTimer::new(keys.period(), &leadership);
-    let mut idle = tokio::time::interval(keys.period());
+    let period = period.unwrap_or_else(|| keys.period());
+    let mut timer = cluster::JobTimer::new(period, &leadership);
+    let mut idle = tokio::time::interval(period);
     // It is asked all the time, also while the node serves; one run is due after a gap, not one
     // for each period of it.
     idle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1649,7 +1655,7 @@ pub async fn run(
         ));
     }
     if state.encryption().keys().is_some() {
-        let ticks = key_ticks(state.clone(), stopped());
+        let ticks = key_ticks(state.clone(), None, stopped());
         tasks.push((
             "encryption keys",
             tokio::spawn(async move {

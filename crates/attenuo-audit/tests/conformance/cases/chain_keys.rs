@@ -4,7 +4,7 @@
 //! own keys signs no chain that has none, and that chain fails closed while the others go on;
 //! a tenant's handle changes its own chain's signer and trust only.
 
-use attenuo_audit::{AuditError, ChainOptions, ChainRef, CheckpointTrust};
+use attenuo_audit::{AuditChainsIn, AuditError, ChainOptions, ChainRef, CheckpointTrust, GiveKeys};
 use attenuo_core::TenantId;
 
 use crate::cases::signed_log::{limits, now, signed};
@@ -643,5 +643,125 @@ pub fn a_prune_deletes_nothing_under_an_anchor_no_key_verifies(f: &dyn Factory) 
         retention.prune_step(100).unwrap(),
         attenuo_audit::PruneStep::default(),
         "{name}"
+    );
+}
+
+/// Many chains given their keys in one call end as they do one after another: the same
+/// answers, signers and trusts, for keys that two chains want, a key that moves from a chain
+/// closed before, a chain that keeps its signer, a source's key as the signer, and the default
+/// tenant. A chain refused its keys is closed before the next one is given its own.
+pub fn chains_given_their_keys_together_end_as_one_by_one(f: &dyn Factory) {
+    let name = f.name();
+    let issuers: Vec<_> = (0..9).map(|_| switched_issuer().1).collect();
+    let of = |own: usize, trusts: &[usize]| {
+        let trusts: Vec<_> = trusts.iter().map(|i| &issuers[*i]).collect();
+        Some((
+            issuers[own].detached_signer(),
+            CheckpointTrust::of_keys(&keys_of(&trusts)),
+        ))
+    };
+    let source = |own: usize, source: usize| {
+        let (signer, trust) = of(own, &[own])?;
+        Some((signer, trust.with_source_keys(&keys(&issuers[source]))))
+    };
+    let give = |tenant_name: &str, keys, kept| GiveKeys {
+        tenant: TenantId::parse(tenant_name).unwrap_or_else(|_| TenantId::default_tenant()),
+        keys,
+        kept,
+    };
+    let first = || {
+        vec![
+            give("many-a", of(0, &[0]), false),
+            give("many-b", of(1, &[1]), false),
+            give("many-c", of(2, &[2]), false),
+        ]
+    };
+    let second = || {
+        vec![
+            // Closed, so that its key can go to another.
+            give("many-a", None, false),
+            give("many-d", of(0, &[0]), false),
+            // Its signer is another's: refused and closed.
+            give("many-e", of(1, &[1]), false),
+            // It lists a key that signs another: refused with its signer set, then closed, so
+            // that signer is free for the next one.
+            give("many-f", of(3, &[3, 1]), false),
+            give("many-g", of(3, &[3]), false),
+            // It has its signer and only gets a trust.
+            give("many-b", of(1, &[1, 6]), true),
+            // Refused, and left as it is.
+            give("many-c", of(2, &[2, 3]), true),
+            // A source's key is never the signer.
+            give("many-h", source(5, 5), false),
+            give("many-i", source(5, 4), false),
+            give("default", of(5, &[5]), false),
+            // Its signer is another one now, so it does not stay, also when its trust is refused:
+            // no other chain signs with it.
+            give("many-d", of(7, &[7]), true),
+            give("many-d", of(8, &[8, 1]), true),
+            give("many-i", of(8, &[8]), false),
+        ]
+    };
+    let one_by_one = |log: &dyn AuditChainsIn, chains: Vec<GiveKeys>| -> Vec<_> {
+        let close = |t: &TenantId| {
+            let unset = log.chain_set_signer(t, None).map(drop);
+            unset.and(log.chain_apply_trust(t, CheckpointTrust::default()))
+        };
+        let give = |of: GiveKeys| {
+            let Some((signer, trust)) = of.keys else {
+                return close(&of.tenant);
+            };
+            let kept = of.kept && log.chain_signer_kid(&of.tenant) == Some(signer.kid());
+            let set = match kept {
+                true => Ok(()),
+                false => log.chain_set_signer(&of.tenant, Some(signer)).map(drop),
+            };
+            let given = set.and_then(|()| log.chain_apply_trust(&of.tenant, trust));
+            if given.is_err() && !of.kept {
+                let _ = close(&of.tenant);
+            }
+            given
+        };
+        chains.into_iter().map(give).collect()
+    };
+    // The answers of both calls, and what each chain has then.
+    let run = |one: bool| {
+        let (_switch, _platform, db) = signed(f, 1000);
+        let log = db.raw_audit();
+        log.chains_require_own_keys();
+        let mut seen = Vec::new();
+        for chains in [first(), second()] {
+            let answers = match one {
+                true => one_by_one(log, chains),
+                false => log.chains_give_keys(chains),
+            };
+            seen.push(answers.iter().map(|r| format!("{r:?}")).collect::<Vec<_>>());
+            for chain in "abcdefghi".chars() {
+                let t = tenant(&format!("many-{chain}"));
+                let trust = log.chain_trust(&t);
+                let source: Vec<_> = trust.source_kids().collect();
+                let signer = log.chain_signer_kid(&t);
+                seen.push(vec![format!(
+                    "{t} {signer:?} {:?} {source:?}",
+                    kids(&trust)
+                )]);
+            }
+        }
+        seen
+    };
+    let (apart, together) = (run(true), run(false));
+    assert_eq!(apart, together, "{name}");
+    let refused: Vec<bool> = together[10].iter().map(|r| r != "Ok(())").collect();
+    assert_eq!(
+        refused,
+        [false, false, true, true, false, false, true, true, false, true, false, true, true],
+        "{name}: {:?}",
+        together[10]
+    );
+    let new = Some(issuers[8].detached_signer().kid());
+    assert!(
+        together[14][0].starts_with(&format!("many-d {new:?} ")),
+        "{name}: {:?}",
+        together[14]
     );
 }

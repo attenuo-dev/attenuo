@@ -1284,22 +1284,20 @@ fn keys_holding_a_source_key_give_an_imported_chain_no_signer() {
     // The tenant's keys swapped for its source's.
     let copy = attenuo_token::Issuer::from_pem(config, &source.private_key_pem()).unwrap();
     let stolen = entry.with_keys(crate::issuer_keys::IssuerKeys::new(copy).unwrap());
-    let given = |entry: &crate::tenancy::keys::TenantKeys| {
-        let keys = entry.keys().unwrap_or_else(|e| panic!("{e}"));
-        {
-            let pins = crate::state::import_pins_of(&state);
-            crate::state::give_chain_key_or_close(&**audit, pins, "gamma", &keys)
-        }
+    let given = |entry: Arc<crate::tenancy::keys::TenantKeys>| {
+        let next = crate::tenancy::keys::Keyring::from([("gamma".to_owned(), entry)]);
+        crate::state::install_chain_keys(&state, &next, &crate::tenancy::keys::Keyring::new())
     };
-    let refused = given(&stolen).unwrap_err().into_refused();
-    assert_eq!(refused.why.code(), "tenant_key_imported");
+    let refused = given(Arc::new(stolen));
+    assert_eq!(refused["gamma"].why.code(), "tenant_key_imported");
     assert_eq!(
         audit.chain_signer_kid(&gamma),
         None,
         "a source's key signs nothing of the tenant's"
     );
     // Its own keys again: served as before, the source's key for the imported section only.
-    given(&entry).unwrap();
+    let refused = given(entry);
+    assert!(refused.is_empty(), "{refused:?}");
     assert_eq!(audit.chain_signer_kid(&gamma), Some(own));
     let r = audit
         .chain_verify_signed(&gamma, &audit.chain_trust(&gamma).uncapped_keys())
