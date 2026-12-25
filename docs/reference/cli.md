@@ -97,7 +97,7 @@ What it takes from the MCP server, which is the thing being guarded and so is no
 
 Options:
 
-- `--upstream NAME=URL` (required): the name the MCP server gets in attenuo and its Streamable HTTP URL (`http://` or `https://`, no user name, password or fragment).
+- `--upstream NAME=URL` (required): the name the MCP server gets in attenuo and its Streamable HTTP URL (`http://` or `https://`, no user name, password or fragment). When it is `http://` to a host that is not loopback, `init` prints a warning to stderr before it asks for the tools, because the list the catalog is written from then crosses the network in cleartext.
 - `--dir DIR`: where the files go.
 - `--listen ADDR`: the address the attenuo server will listen on, `127.0.0.1:8080` by default. Must be loopback, because the server refuses the development root mint elsewhere, and must name a port (not 0).
 - `--no-discover`: do not contact the MCP server. The catalog is left empty with an example entry in a comment, so every call is denied (`tool_not_in_catalog`) until you list the tools. Use it for a server that needs credentials (discovery sends none) or is not running.

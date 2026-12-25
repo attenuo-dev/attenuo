@@ -960,6 +960,7 @@ What `verify_token` checks, and what it does not:
 
 - **`typ` must be exactly `attenuo+jwt`, in the header and in the claims.** Another kind of JWT signed with the same key, such as an approval token, is refused. Every delegation token the server issues has both.
 - **Issuer and audience are checked only when you pass them** (`issuer=` and `audience=`). Without them, `iss` and `aud` only have to be present, so any token signed by a key in the JWKS passes, whatever server or audience it was issued for. Pass both in production.
+- **Fetch the JWKS over `https://`**, unless the server is on your own machine: its keys decide which tokens pass. The SDK prints no warning when it fetches one over `http://`.
 - **`nbf` and `iat` are not checked.** Only `exp` is compared with the clock.
 - Not checked either: the detached `ou_sig` over the user block, the chain's own rules (each hop's expiry, and that each hop narrows the one before it), and the header's `crit`. The server checks all of these on every request.
 

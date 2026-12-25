@@ -210,6 +210,34 @@ async fn init_reads_answers_sent_as_sse() {
     init_then_serve(fake().with_sse(true)).await;
 }
 
+/// The tools become the catalog, so a list that crosses the network in cleartext is warned of.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cleartext_server_that_is_not_loopback_is_warned_of() {
+    const LINE: &str = "warning: --upstream is http:// to a host that is not loopback";
+    let upstream = fake().spawn().await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let local = format!("github={}", upstream.url("/mcp"));
+    let remote = local.replace("127.0.0.1", "0.0.0.0");
+    assert_ne!(local, remote);
+    for (n, spec, extra, warnings) in [
+        (0, &remote, [].as_slice(), 1),
+        (1, &local, &[], 0),
+        // Nothing is sent.
+        (2, &remote, &["--no-discover"], 0),
+    ] {
+        let mut cmd = init(spec, &tmp.path().join(n.to_string()), extra);
+        cmd.env("NO_PROXY", "*");
+        let out = run(cmd).await;
+        assert!(!ok(&out).contains(LINE));
+        let err = text(&out.stderr);
+        assert_eq!(
+            err.matches(LINE).count(),
+            warnings,
+            "{spec} {extra:?}: {err}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn existing_files_are_kept_unless_forced() {
     let upstream = fake().spawn().await.unwrap();
