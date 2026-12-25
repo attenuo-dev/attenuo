@@ -436,7 +436,7 @@ impl Node {
             .map(|k| k["kid"].as_str().unwrap().into())
             .collect();
         assert!(!listed.contains(&keys.issuer.key_id()));
-        listed.retain(|kid| !keys.kids().contains(kid));
+        listed.retain(|kid| !keys.all_kids().contains(kid));
         let certified = keys.certificates(now).into_iter();
         let certified = sorted(certified.map(|c| c.kid.clone()).collect());
         assert_eq!(sorted(listed), certified);
@@ -1432,7 +1432,7 @@ fn a_reload_refuses_a_delegated_key_among_the_retired_ones() {
     let (key, certificate) = certified(&bed.authority.issuer(), T, T + 600);
     bed.insert(&certificate);
     let refused = node.reload(&bed.authority, &[key.public_key()]);
-    let Err(AdoptError::Delegated(kid)) = refused else {
+    let Err(AdoptError::Delegated(kid, "previous_key_paths")) = refused else {
         panic!("{refused:?}");
     };
     assert_eq!(kid, certificate.kid);

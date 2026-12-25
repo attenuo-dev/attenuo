@@ -450,6 +450,10 @@ Availability:
 20. **No node leads without the platform key.** A node that cannot read it does not start or take over, so a cluster in which no node can read it has no leader. The text above does not say it (section 3.3, Q6).
 21. **A few records are held to no bound of unsigned entries.** Section 6 point 8 stops each chain's ordinary records at the bound when its signer is down. The default chain's record of turning tenancy on is written whatever the tail, and so are, in a tenant's own chain, the `allow` of `tenant.retired`, the `deny` that corrects it when the retire was not made, and the `allow` of `tenant.name_reused`. Their chain can have no signer when they are due: a takeover writes the first before the new leader's keys are in force, a disabled tenant's chain has no keys, and a retired name's chain gets its keys after the record of its reuse. Held to the bound, the first left a cluster with no leader, the second a tenant that could not be retired, and the last a name that could not be served again. Each adds one entry to the tail (sections 3.4 and 4.4).
 
+Single-use credentials:
+
+22. **The marker of a used client assertion names its tenant.** Section 7 says that every key of `used_credentials` is global. The key of a client assertion (`private_key_jwt`) now holds the tenant, for every tenant but the default, whose key is as before. So clients with the same id in two tenants can send the same `jti`. An assertion is still valid at one tenant only, because its `aud` is the issuer URL of one tenant, and there it is used once for each list of clients, as before ([ADR-0017](0017-private-key-jwt.md)). To keep that true for the default tenant, a start with tenancy on refuses an `[issuer] issuer` that is `<public_url>/t` or lies under it. The keys of ID tokens, ID-JAGs and actor tokens stay global as section 7 says: one such token can be valid at two tenants that trust the same issuer.
+
 ### Facts used from memory, not verified
 
 The PRs that rely on these must check them:

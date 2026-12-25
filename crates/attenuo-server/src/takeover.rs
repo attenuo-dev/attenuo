@@ -435,7 +435,8 @@ impl InForce {
     /// exactly as they were: a key the failed reload's file added is not trusted after, even
     /// if it signed a row meanwhile.
     fn restore(self, state: &AppState) {
-        let kid = self.keys.issuer.key_id();
+        // The key that signs the log, which is not the issuer key where there is an audit key.
+        let own_signer = self.keys.issuer.detached_signer();
         // The keys of the platform and the tenants go back under the keyring lock, as every
         // change of them is made, taken before the store's signer lock (the lock order of
         // `TenantRegistry::lock_keyring`).
@@ -451,21 +452,17 @@ impl InForce {
         ));
         // Blocking (it waits for a checkpoint transaction that holds the key): made before
         // the leadership's lock, and committed under it. The undo runs on the blocking pool.
-        let signer =
-            if state.unscoped_audit().checkpoint_signer_kid().as_deref() == Some(kid.as_str()) {
-                None
-            } else {
-                match state
-                    .unscoped_audit()
-                    .prepare_checkpoint_signer(self.keys.issuer.detached_signer())
-                {
-                    Ok(s) => Some(s),
-                    Err(e) => {
-                        tracing::error!(error = %e, "the audit checkpoint signer was not put back");
-                        None
-                    }
+        let signer = if state.unscoped_audit().checkpoint_signer_kid() == Some(own_signer.kid()) {
+            None
+        } else {
+            match state.unscoped_audit().prepare_checkpoint_signer(own_signer) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    tracing::error!(error = %e, "the audit checkpoint signer was not put back");
+                    None
                 }
-            };
+            }
+        };
         let tenant = state.tenants().default_tenant();
         let mut replaced = None;
         let put_back = state.leadership.put_back_memory(|c| {
@@ -664,6 +661,37 @@ mod tests {
                 r#"{}"#,
             ]
         );
+    }
+
+    /// A failed takeover puts back the key that signs the log. That is the audit key where there
+    /// is one: here the reload that failed had put the issuer key itself on the chain.
+    #[test]
+    fn a_failed_takeover_puts_the_audit_key_back_on_the_chain() {
+        let mut config = crate::config::Config::default();
+        config.audit.sqlite_path = ":memory:".into();
+        let state = crate::state::AppState::from_config_with_leadership(
+            &config,
+            attenuo_core::clock::system_clock(),
+            crate::cluster::Leadership::manual(None),
+        )
+        .unwrap();
+        let ic = crate::state::issuer_config(&config).unwrap();
+        let (issuer, audit) = (
+            attenuo_token::Issuer::generate(ic.clone()),
+            attenuo_token::Issuer::generate(ic),
+        );
+        let (of_tokens, of_log) = (issuer.detached_signer(), audit.key_id());
+        let keys = issuer.with_audit_key(audit).unwrap();
+        let store = state.unscoped_audit();
+        store.set_checkpoint_signer(keys.detached_signer()).unwrap();
+        let keys = crate::issuer_keys::IssuerKeys::new(keys).unwrap();
+        let changing = crate::cluster::Changing::for_tests();
+        drop(state.tenants().default_tenant().keys.swap(keys, &changing));
+        let kept = super::InForce::take(&state);
+        store.set_checkpoint_signer(of_tokens.clone()).unwrap();
+        assert_eq!(store.checkpoint_signer_kid(), Some(of_tokens.kid()));
+        kept.restore(&state);
+        assert_eq!(store.checkpoint_signer_kid(), Some(of_log));
     }
 
     /// A failed takeover puts back the limit on signatures its keys reload changed, with

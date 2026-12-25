@@ -146,7 +146,7 @@ fn issuer_of<T: token::Token>(
     // The version is the key's CKA_ID, which the label does not hold.
     let named = |label: &str, id: &String| format!("{label} (id {id})");
     let test = super::SelfTest::Always;
-    crate::state::issuer_of_signer(config, signer, SECTION, "an HSM", &test, named)
+    crate::issuer_load::issuer_of_signer(config, signer, SECTION, "an HSM", &test, named)
 }
 
 /// `[issuer.pkcs11]` in a build that cannot use it: refused.
@@ -191,9 +191,9 @@ mod tests {
     /// One source of the key: with the HSM's section, no file, Vault or Google Cloud KMS.
     #[test]
     fn the_hsm_is_the_only_source_of_the_key() {
-        crate::state::check_key_source(&issuer_section("", "")).unwrap();
+        crate::issuer_load::check_key_source(&issuer_section("", "")).unwrap();
         let file = issuer_section("private_key_pem_path = \"a.pem\"", "");
-        let e = crate::state::check_key_source(&file)
+        let e = crate::issuer_load::check_key_source(&file)
             .unwrap_err()
             .to_string();
         assert!(e.contains("both private_key_pem_path and [issuer.pkcs11]"));
@@ -202,7 +202,7 @@ mod tests {
             ("[issuer.gcp_kms]", "Google Cloud KMS", KMS_TOML),
         ] {
             let both = issuer_section("", section);
-            let e = crate::state::check_key_source(&both)
+            let e = crate::issuer_load::check_key_source(&both)
                 .unwrap_err()
                 .to_string();
             let start = format!("[issuer] has both {other} and [issuer.pkcs11]");
@@ -213,7 +213,7 @@ mod tests {
             "private_key_pem_path = \"a.pem\"",
             &format!("{VAULT_TOML}{KMS_TOML}"),
         );
-        assert!(crate::state::check_key_source(&four).is_err());
+        assert!(crate::issuer_load::check_key_source(&four).is_err());
     }
 
     /// Not with tenancy on, and nothing to refuse without the section.

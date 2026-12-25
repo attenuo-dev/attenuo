@@ -88,8 +88,11 @@ lease_interval_seconds = 300
 private_key_pem_path = "data/issuer.pem"
 # Key rotation: keep retired keys (PEM, private or public) trusted for verification and in the
 # JWKS until their tokens expire. They never sign. POST /admin/keys/reload (attenuo admin key
-# reload) re-reads these two keys and their files without a restart. See docs/guides/deploying.md.
+# reload) re-reads these keys and their files without a restart. See docs/guides/deploying.md.
 # previous_key_paths = ["data/issuer-old.pem"]
+# Retired keys that verify the audit log only: no token, and not in the JWKS. Move a key here once
+# every token it signed has expired. /.well-known/attenuo-audit-keys.json lists it.
+# previous_audit_key_paths = ["data/issuer-older.pub"]
 
 # Hold the signing key in HashiCorp Vault's Transit engine instead (ADR-0035): the private key
 # never exists on this host. Remove private_key_pem_path above (both refuse to start) and list

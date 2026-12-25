@@ -29,6 +29,7 @@ use fake_vault::{Asks, FakeVault, Mode};
 
 const JWKS: &str = "/.well-known/jwks.json";
 const CERTIFICATES: &str = "/.well-known/attenuo-key-certificates.json";
+const AUDIT_KEYS: &str = "/.well-known/attenuo-audit-keys.json";
 const LIFETIME: i64 = 3_600;
 const AHEAD: i64 = 300;
 /// `[issuer] max_ttl_seconds` and `[approvals] ttl_seconds`.
@@ -303,6 +304,12 @@ async fn a_token_verifies_with_the_published_keys_and_their_certificates() {
         assert_eq!(cache, format!("public, max-age={}", AHEAD / 2), "{path}");
     }
     assert_eq!(bed.readiness(&server).await, "ok");
+    // The issuer key is in no JWK Set of tokens. The document with the keys of the audit log has
+    // it twice: it signs the log, and it certified the key above.
+    let audit = bed.get(&server, AUDIT_KEYS).await;
+    assert_eq!(kids(&audit["keys"]), [certificate.certified_by.as_str()]);
+    assert_eq!(audit["authorities"], audit["keys"]);
+    assert_eq!(members(&audit), ["format", "keys", "authorities"]);
 
     // The audit log is signed by the issuer key, and holds the key's record.
     server.state.unscoped_audit().settle_checkpoints().unwrap();
@@ -716,13 +723,22 @@ async fn a_delegated_key_listed_as_a_retired_issuer_key_is_refused() {
     let file = bed.dir.path().join("delegated.pub");
     std::fs::write(&file, public_pem(&x)).unwrap();
     let previous = format!("previous_key_paths = [\"{}\"]", file.display());
-    let config = bed.rewrite(1, &[1], &previous, "");
+    bed.rewrite(1, &[1], &previous, "");
     let (status, body) = bed.reload(&server, &json!({})).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["code"], "key_file_delegated", "{body}");
     let kid = key["kid"].as_str().unwrap();
     assert!(body.to_string().contains(kid), "{body}");
     assert_eq!(bed.renew(&server, &token).await.0, StatusCode::OK);
+    // In the list for the audit log no more than there.
+    let audit = format!("previous_audit_key_paths = [\"{}\"]", file.display());
+    let audit_config = bed.rewrite(1, &[1], &audit, "");
+    let (status, body) = bed.reload(&server, &json!({})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["code"], "key_file_delegated", "{body}");
+    let detail = body["detail"].as_str().unwrap();
+    assert!(detail.contains("previous_audit_key_paths"), "{detail}");
+    let config = bed.rewrite(1, &[1], &previous, "");
     // A withdrawn one is a delegated key too.
     let (status, body) = bed.reload(&server, &withdraw()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -733,6 +749,11 @@ async fn a_delegated_key_listed_as_a_retired_issuer_key_is_refused() {
         let e = format!("{:#}", started.expect_err("refused"));
         assert!(e.contains(kid) && e.contains("previous_key_paths"), "{e}");
     }
+    let e = format!("{:#}", bed.state(&audit_config).map(|_| ()).unwrap_err());
+    assert!(
+        e.contains(kid) && e.contains("previous_audit_key_paths"),
+        "{e}"
+    );
 }
 
 /// The change back to direct signing: the issuer key signs the tokens from the start on, and
@@ -755,6 +776,8 @@ async fn after_a_change_back_the_keys_of_before_are_trusted_until_withdrawn() {
     assert_eq!(kids(&jwks["keys"]), [issuer_key.as_str(), one.as_str()]);
     let certificates = bed.get(&direct, CERTIFICATES).await;
     assert_eq!(kids(&certificates["certificates"]), [one.as_str()]);
+    let audit = bed.get(&direct, AUDIT_KEYS).await;
+    assert_eq!(kids(&audit["authorities"]), [issuer_key.as_str()]);
     assert_eq!(verified(&bed.token(&direct).await, &jwks), issuer_key);
     let (status, body) = bed.renew(&direct, &token).await;
     assert_eq!(status, StatusCode::OK, "{body}");

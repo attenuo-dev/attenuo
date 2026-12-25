@@ -43,7 +43,7 @@
 //! [`STOP_WAIT`]; a thread still waiting on its signer then is abandoned and stores nothing
 //! more.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -63,6 +63,8 @@ use crate::key_waits::{self, Answer, HeadAsked, KeyWaits, Opened, Opener, TOLD_A
 use crate::opening::{NotOpened, OpenTx, Reads};
 use crate::record_seal::Opening;
 use crate::sqlite::SignerStats;
+
+mod settled;
 
 /// How often a failing signer tries again with no wake.
 pub(super) const RETRY_EVERY: Duration = Duration::from_secs(1);
@@ -1491,10 +1493,14 @@ impl Inner {
     ///
     /// 1. The chains and their heads, read under the platform scope
     ///    ([`list_chain_heads`](super::tenant_chain::list_chain_heads); no checkpoint row is
-    ///    read there, only `trust.rs` reads those). The chains this pass serves
-    ///    ([`PassAsk::chosen`]): those whose head moved since the signer last read it or whose
-    ///    last pass failed, and those a caller waits on, in turn from past the chain the last
-    ///    pass served, at most [`CHAINS_PER_PASS`](crate::chain_book::CHAINS_PER_PASS).
+    ///    read there, only `trust.rs` reads those). Of those whose head moved since the signer
+    ///    last read it, a page is read together, and those that owe nothing are done
+    ///    ([`unsettled`](Self::unsettled)). The chains this pass serves ([`PassAsk::chosen`]):
+    ///    the others of that page and of an earlier one, those whose last pass failed, those that
+    ///    waited for their keys, and those a caller waits on, in turn from past the chain the
+    ///    last pass served, at most [`CHAINS_PER_PASS`](crate::chain_book::CHAINS_PER_PASS). While
+    ///    pages are left, one whose pass failed in this round of the pages is not among them
+    ///    ([`PassAsk::together`]).
     /// 2. For each, in one snapshot of its tenant: the rows this handle's commits handed over
     ///    checked, and what it owes ([`chain_engine::owed_chain_in`]), each entry checked.
     /// 3. With no transaction open: each target signed, a version 2 checkpoint of its chain.
@@ -1590,14 +1596,32 @@ impl Inner {
             }
         };
         state.flags().chains.read();
-        let may_owe = |(t, head): &&(TenantId, u64)| ask.may_owe(t, *head) && !keyless(t);
-        owed.extend(heads.iter().filter(may_owe).map(|(t, _)| t.clone()));
+        let every = c.every;
+        let mut may_owe: BTreeMap<TenantId, u64> = heads
+            .into_iter()
+            .filter(|(t, head)| ask.may_owe(t, *head) && !keyless(t))
+            .collect();
+        owed.extend(may_owe.keys().cloned());
         state.waits.owed(&owed);
-        let may = owed.iter().filter(|t| !opening.contains(t)).cloned();
-        let (chosen, more) = ask.chosen(may);
+        may_owe.retain(|t, _| !opening.contains(t));
+        let unsettled = match self.unsettled(ask, pass, every, &may_owe) {
+            Ok(u) => u,
+            Err(e) => {
+                // This node no longer leads.
+                state
+                    .flags()
+                    .chains
+                    .unread(pass, &ask.wanted, PassError::of(e));
+                return ChainsDone {
+                    failed: true,
+                    more: false,
+                };
+            }
+        };
+        let (chosen, more) = ask.chosen(unsettled.chains);
+        let more = more || unsettled.left;
         state.flags().chains.round_at(chosen.last());
         let chosen = state.waits.with_first(&owed, chosen);
-        let every = c.every;
         let mut results = Vec::with_capacity(chosen.len());
         let mut to_sign = Vec::with_capacity(chosen.len());
         for t in chosen {
