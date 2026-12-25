@@ -14,7 +14,9 @@
 //!   the KEK is shown to give the key back before anything depends on it. When it does not,
 //!   the new row is retired. After a failure of the KEK as a key is wrapped, comes back or
 //!   is looked for among the index rows, none of these is tried again for [`MAKE_BACKOFF`]:
-//!   seals that wait behind that one fail at once.
+//!   seals that wait behind that one fail at once. When the KEK could not be used, and no row
+//!   was written for the key, they are tried again as soon as the cache asks the KEK again
+//!   (`KeyCache::pause_left`). One use tries; the others get the failure until the KEK answers.
 //! - **Never a DEK read back from a row to seal.** A key read from a row becomes an
 //!   [`OpenOnlyDek`], which has no way to seal; the only sealing keys are the ones this ring
 //!   made in this process. So the in-memory count of a [`SealingDek`] is its key's whole
@@ -167,7 +169,7 @@
 //! It is remembered and logged, and a new key is made in its place. A newest key with no row, or
 //! one that does not match its commitment, is a store that was changed: nothing is made or sealed
 //! until that is put right ([`RingError::is_changed_store`]), and a retry waits for
-//! [`MAKE_BACKOFF`] as after a failure of the KEK.
+//! [`MAKE_BACKOFF`] as after a refusal of the KEK.
 //!
 //! # A forget stops what is under way
 //!
@@ -199,7 +201,7 @@ use std::cell::{Cell as MutCell, OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use attenuo_audit::seal::{
@@ -210,7 +212,7 @@ use attenuo_audit::{AuditError, KeyRow, KeyRowPurpose, KeyRowState, KeyRowsIn};
 use attenuo_core::{DecisionRecord, TenantId};
 use attenuo_kms::{
     Clock, ClockReading, KeyCache, KeyHandle, KeyPurpose, KeyWrapper, OwnKey, WrapContext,
-    WrapError, WrapErrorKind, Wrapped,
+    WrapError, WrapErrorKind, Wrapped, RETRY_PAUSE,
 };
 use time::OffsetDateTime;
 use zeroize::Zeroizing;
@@ -234,13 +236,18 @@ pub const MAX_INDEX_CANDIDATES: usize = 8;
 
 /// How long the ring neither makes a key nor looks for an index key among the rows after the
 /// KEK did not give back a key it had just wrapped and whose row was committed (that row is
-/// retired), refused or could not be reached to wrap one, or could not be reached for an index
-/// row or refused the ring's own keys in that search, or after the newest keys of the store were
-/// not those the chain vouches for. A KEK that wraps but does not unwrap so
-/// costs at most one row and two calls per this time, not one of each per seal, and seals
-/// that wait to make a key behind a failed call answer at once. Meanwhile the ring answers
-/// the failure that started it.
+/// retired), refused to wrap one, or refused the ring's own keys in that search, or after the
+/// newest keys of the store were not those the chain vouches for. A KEK that wraps but does not
+/// unwrap so costs at most one row and two calls per this time, not one of each per seal.
+/// Meanwhile the ring answers the failure that started it.
+///
+/// After a KEK that could not be used at all, and no row written, the time is what is left of the
+/// cache's pause, a second at least, and [`RETRY_PAUSE`] after a wrap, for which the cache has none.
 pub const MAKE_BACKOFF: Duration = Duration::from_secs(30);
+
+/// The least time between two tries to make a key or to find an index key, however little of the
+/// cache's pause is left ([`KeyCache::pause_left`]): each try reads the store first.
+const LEAST_BACKOFF: Duration = Duration::from_secs(1);
 
 /// How long the ring remembers that the KEK refused one row alone ([`RingError::RowRefused`]):
 /// uses of it in that time get the same error with no call. A key that the KEK gives again
@@ -847,8 +854,11 @@ struct State {
     vouched_index: BTreeSet<String>,
     /// Whether the chain's own list was read into `vouched_index`.
     vouched_read: bool,
-    /// When making a key last failed, and how ([`MAKE_BACKOFF`]).
-    make_failed: Option<(ClockReading, MakeFailure)>,
+    /// When making a key last failed, how, and for how long that holds back the next one.
+    make_failed: Option<HeldBack>,
+    /// The failure told to the uses that come behind the one that asks the KEK now
+    /// ([`KeyRing::asks`]).
+    asking: Option<MakeFailure>,
     /// Sealing DEKs the ring let go of whose rows are not retired yet
     /// ([`KeyRing::retire_deferred`]).
     retire_later: Vec<String>,
@@ -889,6 +899,39 @@ enum OnRefusal {
     /// A key read from a row: only this use fails. The caller then asks for the ring's own
     /// keys ([`KeyRing::judge_own_keys`]).
     FailUse,
+}
+
+/// A failure that holds back the next key.
+struct HeldBack {
+    at: ClockReading,
+    /// From `at` on, no key is made or looked for.
+    lasts: Duration,
+    failure: MakeFailure,
+}
+
+impl HeldBack {
+    fn holds(&self, now: &ClockReading) -> bool {
+        !self.left(now).is_zero()
+    }
+
+    fn left(&self, now: &ClockReading) -> Duration {
+        self.lasts.saturating_sub(now.since(&self.at))
+    }
+
+    /// Whether the KEK could not be used, and no row was written for the key: after one was, the
+    /// next key waits for [`MAKE_BACKOFF`] whatever the failure is.
+    fn is_away(&self) -> bool {
+        matches!(self.failure, MakeFailure::Unavailable(_)) && self.lasts < MAKE_BACKOFF
+    }
+}
+
+/// The time in which the use that has the turn asks the KEK ([`KeyRing::asks`]).
+struct Asking<'a>(&'a KeyRing);
+
+impl Drop for Asking<'_> {
+    fn drop(&mut self) {
+        self.0.answered();
+    }
 }
 
 /// How making a key failed, to answer the same during the back-off.
@@ -1350,17 +1393,85 @@ impl KeyRing {
     fn backing_off(&self) -> Result<(), RingError> {
         let now = self.clock.now();
         match &self.state().make_failed {
-            Some((at, failure)) if now.since(at) < MAKE_BACKOFF => Err(failure.error()),
+            Some(held) if held.holds(&now) => Err(held.failure.error()),
             _ => Ok(()),
         }
     }
 
+    /// The turn to make a key or to look for an index key: one use at a time. The others wait for
+    /// it, except while it asks a KEK that could not be used just now ([`KeyRing::asks`]): they
+    /// get that failure at once, since the call can take as long as one may.
+    fn turn_to_make(&self) -> Result<MutexGuard<'_, ()>, RingError> {
+        match self.making.try_lock() {
+            Ok(turn) => Ok(turn),
+            Err(TryLockError::Poisoned(turn)) => Ok(turn.into_inner()),
+            Err(TryLockError::WouldBlock) => {
+                let asking = self.state().asking.clone();
+                match asking {
+                    Some(failure) => Err(failure.error()),
+                    None => Ok(lock(&self.making)),
+                }
+            }
+        }
+    }
+
+    /// Note that the use that has the turn asks the KEK now. When the KEK could not be used just
+    /// before, the others are told so until it gives a key back or wraps one
+    /// ([`KeyRing::answered`]), or the use ends. An
+    /// older failure, from which on a first try would have ended by now, says nothing of the KEK.
+    fn asks(&self) -> Asking<'_> {
+        let now = self.clock.now();
+        let mut st = self.state();
+        st.asking = st.make_failed.as_ref().and_then(|held| {
+            let recent = now.since(&held.at) < held.lasts + self.config.kms_timeout;
+            (recent && held.is_away()).then(|| held.failure.clone())
+        });
+        Asking(self)
+    }
+
+    /// The KEK gave a key back that the ring asked it for past the cache, or wrapped one.
+    fn answered(&self) {
+        self.state().asking = None;
+    }
+
+    /// The KEK gave a key that seals: the last failure is over, unless it holds back the next key
+    /// for another reason than a KEK that could not be used.
+    fn makes_again(&self) {
+        let now = self.clock.now();
+        let mut st = self.state();
+        let held = st.make_failed.as_ref();
+        if held.is_some_and(|held| held.is_away() || !held.holds(&now)) {
+            st.make_failed = None;
+        }
+    }
+
     /// Hold back the next key after `e`, when `e` is a failure of the KEK or a store that was
-    /// changed ([`MakeFailure::of`]) as a key was made or an index key was looked for; `e` is
-    /// given back.
+    /// changed ([`MakeFailure::of`]) as a key was made or an index key was looked for, before a
+    /// row was written; `e` is given back. A KEK that could not be used is asked again when the
+    /// cache asks it again, so the two waits do not add up. For a wrap the cache has no pause:
+    /// it comes after an unwrap that ended one, or on a store without keys. What is left for a row
+    /// that is broken counts all the same, which can make this wait shorter.
     fn hold_back(&self, e: RingError) -> RingError {
+        let left = self.cache.pause_left(self.tenant.as_str());
+        self.hold_back_for(left.unwrap_or(RETRY_PAUSE).max(LEAST_BACKOFF), e)
+    }
+
+    /// Hold back the next key after `e` for the time `away` when the KEK could not be used, and
+    /// for [`MAKE_BACKOFF`] after another failure. A failure that holds back for longer stays.
+    fn hold_back_for(&self, away: Duration, e: RingError) -> RingError {
         if let Some(failure) = MakeFailure::of(&e) {
-            self.state().make_failed = Some((self.clock.now(), failure));
+            let lasts = match failure {
+                MakeFailure::Unavailable(_) => away,
+                _ => MAKE_BACKOFF,
+            };
+            let at = self.clock.now();
+            {
+                let mut st = self.state();
+                let left = st.make_failed.as_ref().map(|held| held.left(&at));
+                if left.is_none_or(|left| left <= lasts) {
+                    st.make_failed = Some(HeldBack { at, lasts, failure });
+                }
+            }
             let tenant = self.tenant.as_str();
             if e.is_changed_store() {
                 // The server says so once, at the change (`outage.rs`).
@@ -1672,6 +1783,7 @@ impl KeyRing {
             }
         }
         let given = self.given(asked, within, refused)?;
+        self.answered();
         let (id, tenant) = (key.ctx.key_id(), self.tenant.as_str());
         if same_key(
             tenant,
@@ -2009,7 +2121,10 @@ impl KeyRing {
     ) -> Result<Wrapped, RingError> {
         self.wrapper
             .wrap(material.expose(), ctx, self.deadline())
-            .inspect(|_| self.cache.service_answered(self.tenant.as_str()))
+            .inspect(|_| {
+                self.cache.service_answered(self.tenant.as_str());
+                self.answered();
+            })
             .map_err(|e| {
                 if e.class().withdraws_keys() {
                     self.cache.forget_tenant(self.tenant.as_str());
@@ -2157,7 +2272,10 @@ impl KeyRing {
             made = back();
         }
         let failed = match made {
-            Ok(made) => return Ok(made),
+            Ok(made) => {
+                self.makes_again();
+                return Ok(made);
+            }
             Err(e) => e,
         };
         tracing::warn!(
@@ -2167,7 +2285,8 @@ impl KeyRing {
             "a new key could not be had back from the key service; its row is retired"
         );
         self.retire(&row.id);
-        Err(self.hold_back(failed))
+        // Each try writes a row, so the next one waits the whole time whatever the failure is.
+        Err(self.hold_back_for(MAKE_BACKOFF, failed))
     }
 
     /// Make a DEK: generate it, wrap it, commit its row with `state`, and unwrap it again
@@ -2175,6 +2294,7 @@ impl KeyRing {
     /// under it before its row is committed.
     fn make_dek(&self, state: KeyRowState, generation: u64) -> Result<Arc<HeldDek>, RingError> {
         self.backing_off()?;
+        let _asking = self.asks();
         (self.may_write)()?;
         self.held(generation, false)?;
         let id = new_id("dek");
@@ -2246,7 +2366,8 @@ impl KeyRing {
         }
     }
 
-    /// Make an index key, as [`KeyRing::make_dek`] makes a DEK.
+    /// Make an index key, as [`KeyRing::make_dek`] makes a DEK. The search that found none has
+    /// noted that the KEK is asked.
     fn make_index(&self, generation: u64) -> Result<Arc<HeldIndex>, RingError> {
         self.backing_off()?;
         (self.may_write)()?;
@@ -2523,7 +2644,7 @@ impl KeyRing {
             }
         }
         self.before_making();
-        let _making = lock(&self.making);
+        let _making = self.turn_to_make()?;
         let active = held(&self.state().active);
         if let Some(a) = active {
             if self.dek_usable(&a, &self.clock.now()) {
@@ -2701,7 +2822,7 @@ impl KeyRing {
             }
         }
         self.before_making();
-        let _making = lock(&self.making);
+        let _making = self.turn_to_make()?;
         let ix = held(&self.state().index);
         if let Some(ix) = ix {
             if young(ix.kept.born) {
@@ -2710,6 +2831,7 @@ impl KeyRing {
         }
         // The back-off covers the search too: each row tried is a call to the KEK.
         self.backing_off()?;
+        let _asking = self.asks();
         self.held(generation, false)?;
         let rows = self.store.key_rows(&self.tenant)?;
         // Newest first by the row's date, which only orders the search: the key's own age is
@@ -2735,6 +2857,7 @@ impl KeyRing {
             match read {
                 Ok(kept) if young(kept.born) => {
                     if let OpenKey::Index(key) = kept.key {
+                        self.makes_again();
                         let held = Arc::new(HeldIndex {
                             kept: Kept {
                                 key: *key,
@@ -3479,6 +3602,12 @@ impl KeyRing {
         self.drop_all(None);
     }
 
+    /// Test only: a failure as a key was made, told by another use.
+    #[cfg(test)]
+    pub(crate) fn failed_for_tests(&self, away: Duration, e: RingError) -> RingError {
+        self.hold_back_for(away, e)
+    }
+
     /// Test only: hold the lock that a key is made under.
     #[cfg(test)]
     pub(crate) fn hold_making_for_tests(&self) -> MutexGuard<'_, ()> {
@@ -3591,7 +3720,8 @@ impl KeyRing {
     ///
     /// # Errors
     ///
-    /// Why no key can be made; within [`MAKE_BACKOFF`] of a failure the same again, with no call.
+    /// Why no key can be made; while a failure holds back the next key, the same again, with no
+    /// call.
     pub fn could_make_a_key(&self) -> Result<(), RingError> {
         self.backing_off()?;
         let generation = self.generation();
@@ -3601,8 +3731,9 @@ impl KeyRing {
         let ctx = self.context(&id, KeyPurpose::Index)?;
         self.held(generation, true)?;
         self.wrap(&material, &ctx, generation)
-            .map(drop)
-            .map_err(|e| self.hold_back(e))
+            .map_err(|e| self.hold_back(e))?;
+        self.makes_again();
+        Ok(())
     }
 
     /// Hold the KEK to the store now, by the newest keys that the tenant's chain vouches for
