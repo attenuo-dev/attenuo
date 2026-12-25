@@ -1615,6 +1615,10 @@ pub const LEADER_ONLY_ROUTES: &[(&str, &str)] = &[
         "the certificates of the keys in the JWKS, from the node that serves it",
     ),
     (
+        "/.well-known/attenuo-audit-keys.json",
+        "the keys that verify the audit log, as /.well-known/jwks.json: a standby's may be older",
+    ),
+    (
         "/.well-known/authzen-configuration",
         "metadata of the node that decides; one source with the keys",
     ),
@@ -1659,6 +1663,10 @@ pub const LEADER_ONLY_ROUTES: &[(&str, &str)] = &[
     (
         "/t/{tenant}/.well-known/attenuo-key-certificates.json",
         "as /.well-known/attenuo-key-certificates.json",
+    ),
+    (
+        "/t/{tenant}/.well-known/attenuo-audit-keys.json",
+        "as /.well-known/attenuo-audit-keys.json",
     ),
     (
         "/.well-known/authzen-configuration/t/{tenant}",
@@ -3926,7 +3934,7 @@ mod tests {
             ("scim/store_places.rs", 1, "how many calls of the identity provider are inside the store, and those that wait: a bound on work of this process, as that of limits.rs"),
             ("console_scim.rs", 1, "the identity provider's tokens in force: changed through change_memory, by the operators reload"),
             ("in_force.rs", 1, "the cell of a set in force: written only with the Changing proof that change_memory and put_back_memory make"),
-            ("issuer_keys.rs", 4, "the keys in force (changed through change_memory) and their generation counter; and the body of the JWKS of one second, made of the keys it is kept with"),
+            ("issuer_keys.rs", 3, "the keys in force (changed through change_memory) and their generation counter; and the body of one second of the JWKS and of the document with the keys of the audit log, made of the keys it is kept with"),
             ("limits.rs", 20, "the size of the share a tenant served before its own is set gets (set from the tenants in force after each change of them); the two fields a share made for a tenant served before its caps were set starts with (its table size and that it is served); rate windows and in-flight counts, each tenant's rate tables (made at its first request, kept while the tenant is served), each served tenant's share of the in-flight cap, admin share, places kept for its revokes, count of revokes that wait for its state and table size (set from the tenants in force after each change of them, kept while a request still holds a place), the size of each in-flight count and the places it still owes after a shrink, how many each ever gave (cfg(test)), the check of the tenants served, set once at start; and how many opened copies, and how many key bundles, of each chain hold a place, which only refuses one more: a count made late refuses more, never less"),
             ("metrics.rs", 161, "metrics, read by no decision (the access tokens of the external signers in use, for /readyz, the keys of [encryption], the metrics of the identity provider's listener and the counters of users' tokens, each set once at start, and those of each tenant with the upstreams they count, which follow the tenants in force, the tenants' notifier, export and egress series, each tenant's session share gauges, whether the tenancy digest sets are written, the store's tenancy state as last read (set once at a start with tenancy on), the count of directories refused for a retired name, the failed sign-in counters, the count of malformed client messages, the finished TLS handshakes by key exchange and the counts of sealed records a sink sent unopened among them)"),
             ("reload_reads.rs", 2, "the reads of the reloads that have not ended, which only refuse one more read; and the limit its tests set"),

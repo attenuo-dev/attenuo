@@ -693,6 +693,15 @@ const PLATFORM_SCOPE: &[(&str, &str, usize, &str)] = &[
          rows; it writes no tenant table",
     ),
     (
+        "attenuo-audit/src/postgres/signer/settled.rs",
+        "platform_fenced_snapshot",
+        1,
+        "what up to 256 tenants' chains whose head moved owe the signer: their forms \
+         (`chain_meta`), their newest checkpoint and anchor, read through `trust.rs`, and the \
+         rows this handle wrote (`tenant_audit`), each by its tenant's name. It only finds the \
+         chains that owe nothing; the others are read in a snapshot of their tenant",
+    ),
+    (
         "attenuo-audit/src/postgres/signer.rs",
         "platform_snapshot",
         1,

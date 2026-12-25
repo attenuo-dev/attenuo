@@ -63,6 +63,7 @@ The script downloads the latest release's archive for your machine, checks its S
 ## Try it
 
 - **Quickest:** the demo at the top of this page.
+- **Your own MCP server:** [Connect your own MCP server](docs/guides/connect-your-own-server.md) uses the release binaries, so there is nothing to compile.
 - **Step by step:** [Getting started](docs/guides/getting-started.md) writes a small config, runs the server in front of a fake MCP server, and makes allowed and denied calls.
 - **By hand:** the [walkthrough](docs/guides/walkthrough.md) runs the example config and does one delegation with `curl`, then with the `attenuo` CLI and the Python and TypeScript SDKs.
 - **Your own MCP client:** [Integrating MCP clients](docs/guides/integrating-mcp-clients.md).

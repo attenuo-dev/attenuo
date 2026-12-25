@@ -530,7 +530,7 @@ pub(crate) fn check_key(
             // step made it before a stop, or the operator put it there. It is logged here, and
             // the first record names it, so the chain says which key started it.
             tracing::warn!(
-                kid = %keys.issuer.key_id(),
+                kid = %keys.issuer.detached_signer().kid(),
                 "the platform chain's signing key found in place is taken up; the platform \
                  chain's first record will name it"
             );
@@ -928,7 +928,8 @@ pub(crate) fn finish_at_start(
         }
         None => return Ok(()),
     };
-    complete(audit, &keys.issuer.key_id(), now, true, &rules.place)?;
+    let signer = keys.issuer.detached_signer().kid();
+    complete(audit, &signer, now, true, &rules.place)?;
     chain.installed(&keys);
     chain.mark_enabled(state);
     Ok(())
@@ -1084,7 +1085,7 @@ pub(crate) fn load_missing_key(s: &crate::state::AppState) -> Result<(), String>
             install(&*audit, &k)?;
             s.platform_chain().installed(&k);
             tracing::info!(
-                kid = %k.issuer.key_id(),
+                kid = %k.issuer.detached_signer().kid(),
                 "the platform chain's key is installed: it was made after this node started"
             );
         }
@@ -1263,7 +1264,7 @@ fn finish_step(s: &crate::state::AppState, key: &TakeoverKey) -> anyhow::Result<
     if matches!(key.state, TenancyState::Pending(_)) {
         complete(
             &audit,
-            &key.keys.issuer.key_id(),
+            &key.keys.issuer.detached_signer().kid(),
             s.now(),
             false,
             &key.place,
