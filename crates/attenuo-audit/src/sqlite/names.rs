@@ -16,6 +16,12 @@ use super::{fmt_time, parse_time, SqliteAudit};
 use crate::error::AuditError;
 use crate::names::{check_name, not_retired, not_served, NameCounts, NameState, TenantName};
 
+/// `now` as `changed_at` holds it: to the microsecond, as Postgres keeps a time. `store import`
+/// copies a name to Postgres and compares what both hold, so it refuses a finer one.
+fn changed_at(now: OffsetDateTime) -> Result<String, AuditError> {
+    fmt_time(now.truncate_to_microsecond())
+}
+
 impl SqliteAudit {
     pub(super) fn names_read(&self) -> Result<Vec<TenantName>, AuditError> {
         let conn = self.read_conn()?;
@@ -59,7 +65,7 @@ impl SqliteAudit {
         if names.is_empty() {
             return Ok(Vec::new());
         }
-        let at = fmt_time(now)?;
+        let at = changed_at(now)?;
         let mut conn = self.inner.conn.lock()?;
         let _gate = self.inner.gate.hold();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -85,7 +91,7 @@ impl SqliteAudit {
         now: OffsetDateTime,
     ) -> Result<(), AuditError> {
         check_name(tenant)?;
-        let at = fmt_time(now)?;
+        let at = changed_at(now)?;
         let mut conn = self.inner.conn.lock()?;
         let _gate = self.inner.gate.hold();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -118,7 +124,7 @@ impl SqliteAudit {
         now: OffsetDateTime,
     ) -> Result<(), AuditError> {
         check_name(tenant)?;
-        let at = fmt_time(now)?;
+        let at = changed_at(now)?;
         let mut conn = self.inner.conn.lock()?;
         let _gate = self.inner.gate.hold();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -188,4 +194,31 @@ fn state_in(tx: &Transaction<'_>, tenant: &TenantId) -> Result<Option<NameState>
     .optional()?
     .map(|s| NameState::parse(&s))
     .transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every write of a name keeps its time to the microsecond, whatever the clock gives.
+    #[test]
+    fn a_names_time_is_kept_to_the_microsecond() {
+        let store = SqliteAudit::open_in_memory().unwrap();
+        let acme = TenantId::parse("acme").unwrap();
+        let at = time::macros::datetime!(2026-12-01 10:00:00.123456789 UTC);
+        let changed = || {
+            let conn = store.inner.conn.lock().unwrap();
+            conn.query_row("SELECT changed_at FROM tenant_names", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap()
+        };
+        store.names_serve(std::slice::from_ref(&acme), at).unwrap();
+        assert_eq!(changed(), "2026-12-01T10:00:00.123456Z");
+        let second = time::Duration::seconds(1);
+        store.name_retire(&acme, "r1", at + second).unwrap();
+        assert_eq!(changed(), "2026-12-01T10:00:01.123456Z");
+        store.name_reuse(&acme, "r2", at + second * 2).unwrap();
+        assert_eq!(changed(), "2026-12-01T10:00:02.123456Z");
+    }
 }
