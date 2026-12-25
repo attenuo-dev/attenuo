@@ -54,7 +54,8 @@ const NODE: u64 = 64;
 const LIKE_COPY: u64 = 2;
 
 /// `like` with a piece of the pattern after a `*`: the start of that piece at each character. One
-/// of a single character is found or not at its start, a longer one can go wrong anywhere.
+/// of a single character with another `*` after it is found or not at its start. A longer one can
+/// go wrong anywhere, and so can the last one, which must end where the text does.
 const LIKE_START: (u64, u64) = (1, 4);
 
 /// `==` of two values that may be sets: their elements, compared one after another.
@@ -478,6 +479,9 @@ fn like_weight(pattern: &Pattern) -> u64 {
             }
         }
     }
+    if after_a_wildcard && !piece.is_empty() {
+        starts = LIKE_START.1;
+    }
     deepest = deepest.max(steps_in(&piece, after_a_wildcard));
     LIKE_COPY.saturating_add(starts).saturating_add(deepest)
 }
@@ -721,7 +725,11 @@ mod tests {
             // One character looked for.
             ("*%*", 4),
             ("*.md", 7),
-            ("*\\*", 4),
+            ("*\\*", 7),
+            // One that must be the end of the text.
+            ("*%", 7),
+            ("acme/*%", 7),
+            ("*a*%", 7),
             // A piece that does not overlap itself, and ones that do.
             ("acme/*/*", 4),
             ("*BEGIN PRIVATE KEY*", 7),

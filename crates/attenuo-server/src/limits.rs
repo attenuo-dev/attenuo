@@ -39,8 +39,8 @@
 //! caller is known. Once the admin gate has let the caller in, a revoke takes one of
 //! [`REVOKE_PLACES`] places that no other route takes, or else a place of the admin share, and
 //! holds it until its handler and that handler's blocking work are over; with both in use it is
-//! answered the same `503`. So two revokes of a tenant go through however many of its other admin calls run, and a request the
-//! gate refuses never holds a kept place. This is the same on every listener. On the main
+//! answered the same `503`. So two revokes of a tenant go through however many of its other
+//! admin calls run, and a request the gate refuses never holds a kept place. This is the same on every listener. On the main
 //! listener such a request also needs a place of the tenants' total and of the global cap, from
 //! its arrival, as every request of a tenant there. A request to these routes that must wait for
 //! its tenant's state to be built (its caller is not known yet) takes one of a few places of the
