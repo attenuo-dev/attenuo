@@ -1,5 +1,5 @@
-//! The name guard on SQLite (`crate::tenancy::names`), through a real start of the tests'
-//! seam: a retired name is refused at a start and at a tenants reload, a missing, disabled or
+//! The name guard on SQLite (`crate::tenancy::names`), through a real
+//! start: a retired name is refused at a start and at a tenants reload, a missing, disabled or
 //! unreadable directory never retires a name, a retire needs a disabled or absent tenant and
 //! writes its records in both chains, a reuse needs the current confirmation and a key that
 //! verifies the old chain, and a stop between the records and the row is put right at the
@@ -156,9 +156,7 @@ impl Fixture {
     }
 
     fn try_start(&self) -> anyhow::Result<Server> {
-        let state = Arc::new(AppState::from_config_accepting_tenancy_for_tests(
-            &self.config,
-        )?);
+        let state = Arc::new(AppState::from_config(&self.config)?);
         let mut plain = self.config.clone();
         plain.tenancy = None;
         Ok(Server {

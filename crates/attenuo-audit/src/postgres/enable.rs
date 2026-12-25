@@ -17,11 +17,11 @@
 //! session holds it), so no `attenuo store migrate` or second command runs meanwhile. A real
 //! run also locks the leader lease's row (`in_use` when a node's lease is live), so a node
 //! that takes the lease meanwhile waits for the commit and then reads the raised
-//! `min_reader_version`, which a shipped build refuses. It locks `cluster_in_force` against
-//! inserts before its snapshot, so the newest record of the digests in force it names in the
-//! marker stays the newest until its commit. A
-//! `COMMIT` that fails, or comes with the warning of a commit that was not replicated, is not
-//! confirmed (exit code 4): the command run again reads the marker.
+//! `min_reader_version`, which a build that reads record format 1 only refuses. It locks
+//! `cluster_in_force` against inserts before its snapshot, so the newest record of the digests in
+//! force it names in the marker stays the newest until its commit. A `COMMIT` that fails, or
+//! comes with the warning of a commit that was not replicated, is not confirmed (exit code 4):
+//! the command run again reads the marker.
 
 use tokio_postgres::Row;
 

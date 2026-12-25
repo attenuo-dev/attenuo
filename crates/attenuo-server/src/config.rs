@@ -266,8 +266,8 @@ pub struct Config {
     #[serde(default)]
     pub limits: LimitsSection,
     /// `[tenancy]`: many tenants in one deployment (ADR-0039). Absent by default, and then
-    /// nothing changes; `enabled = true` is refused at start until a later release accepts it
-    /// ([`TenancySection::refuse_at_start`]). Never serialized when absent, so the section
+    /// nothing changes; `enabled = true` needs a store `attenuo store enable-tenancy` turned
+    /// tenancy on for ([`TenancySection::enabled`]). Never serialized when absent, so the section
     /// digests of a config without it are as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenancy: Option<TenancySection>,

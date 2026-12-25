@@ -228,11 +228,12 @@ pub(crate) enum Command {
     /// With every server stopped or not started yet (ADR-0037): make or upgrade its schema, copy a
     /// stopped server's SQLite file into it, and raise its record format. Talks to no attenuo
     /// server and needs no token; logs in to Postgres as the schema's owner (the migration login),
-    /// never the runtime login. Available only in a build with the `postgres` feature; any other
-    /// build says so and exits 1.
+    /// never the runtime login. These need a build with the `postgres` feature; any other build
+    /// says so and exits 1. `enable-tenancy` turns tenancy on for a store, and works on a SQLite
+    /// file in every build.
     #[command(subcommand)]
     Store(StoreCmd),
-    /// Bring a tenant into a store offline, with every server stopped. Not available yet.
+    /// Bring a tenant into a store offline, with every server stopped.
     #[command(subcommand)]
     Tenant(TenantCmd),
 }
@@ -265,17 +266,16 @@ pub(crate) enum EncryptionCmd {
 /// `attenuo tenant`.
 #[derive(Debug, Subcommand)]
 pub(crate) enum TenantCmd {
-    /// Import a stopped single-tenant server's SQLite file as a tenant. Not available yet.
+    /// Import a stopped single-tenant server's SQLite file as a tenant.
     ///
-    /// In this release the command checks nothing and writes nothing: it answers the refusal
-    /// `not_available` and exits 2, in every build. When it is available it will treat the
-    /// source file as hostile, check every value in it before anything is written, copy the
-    /// source's audit log and history into the target under the tenant's name in one
-    /// transaction, verify the copy under the keys of `--jwks` before it commits, and keep the
-    /// source's public keys with the import, for the imported records only. It ends with the
-    /// config lines that pin the import: without them no server serves the tenant. The tenant
-    /// is held until a server starts with a signing key of the tenant's own and writes its
-    /// `tenant.import` records.
+    /// The target is a store with tenancy on, a SQLite file or a Postgres schema (`--url` needs a
+    /// build with the `postgres` feature). The command treats the source file as hostile, checks
+    /// every value in it before anything is written, copies the source's audit log and history
+    /// into the target under the tenant's name in one transaction, verifies the copy under the
+    /// keys of `--jwks` before it commits, and keeps the source's public keys with the import,
+    /// for the imported records only. It ends with the config lines that pin the import: without
+    /// them no server serves the tenant. The tenant is held until a server starts with a signing
+    /// key of the tenant's own and writes its `tenant.import` records.
     Import(TenantImportArgs),
 }
 
@@ -384,14 +384,13 @@ pub(crate) enum StoreCmd {
         #[arg(long, value_name = "N")]
         reader_version: u32,
     },
-    /// Turn tenancy on for a store, with every server stopped. Not available yet.
+    /// Turn tenancy on for a store, with every server stopped.
     ///
-    /// In this release the command checks nothing and writes nothing: it answers the refusal
-    /// `not_available` and exits 2, in every build. When it is available it will check the
-    /// store (no server on it, its schema current, no tenant chain, the audit log verifying by
-    /// hash), write the tenancy marker and raise the store's `min_reader_version` to 2 in one
-    /// transaction, and leave the rest to the first server that starts with
-    /// `[tenancy] enabled = true`. There is no way back but a backup made before.
+    /// Checks the store (no server on it, its schema current, no tenant chain, the audit log
+    /// verifying by hash), writes the tenancy marker and raises the store's
+    /// `min_reader_version` to 2 in one transaction, and leaves the rest to the first server
+    /// that starts with `[tenancy] enabled = true`. There is no way back but a backup made
+    /// before. `--url` needs a build with the `postgres` feature.
     EnableTenancy(EnableTenancyArgs),
     /// Turn encryption with a key you hold on for a store, with every server stopped. Not
     /// available yet.

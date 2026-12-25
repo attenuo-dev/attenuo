@@ -1,8 +1,7 @@
-//! The record format this build reads stays 1 until tenancy can be turned on: the members of
-//! record format 2 (`tenancy` and `access`) exist and are refused by every store's gate, and
-//! no shipped code reads them as allowed. These tests fail when a change raises the shipped
-//! reader version, or names the test-only reader of format 2 or the platform tenant outside
-//! the places that define them.
+//! The record format this build reads is 2, the one of a store tenancy was turned on for (the
+//! members `tenancy` and `access`). Format 3, sealed records, is read by the tests only. These
+//! tests fail when a change moves the shipped reader version, or names a test-only reader or
+//! the platform tenant outside the places that define them.
 //!
 //! The scan reads every `crates/*/src` of the workspace without its test code (see
 //! `tests/source_scan/mod.rs`): an identifier counts only in code, not in a comment or a
@@ -95,49 +94,36 @@ fn named_in_code_where(
     out
 }
 
-/// The shipped reader version is 1, on every store, until the configuration that turns
-/// tenancy on is accepted.
+/// The shipped reader version is 2, on every store: this build runs on a store tenancy was
+/// turned on for, and on none that holds sealed records.
 #[test]
-fn the_shipped_reader_version_is_one_until_the_config_is_accepted() {
-    assert_eq!(attenuo_audit::READER_VERSION, 1);
+fn the_shipped_reader_version_is_the_one_tenancy_needs() {
+    assert_eq!(attenuo_audit::READER_VERSION, 2);
     assert_eq!(
         attenuo_audit::READER_VERSION,
-        attenuo_core::RECORD_FORMAT_FIRST
+        attenuo_core::RECORD_FORMAT_TENANCY
+    );
+    assert_eq!(
+        attenuo_core::RECORD_FORMAT_SEALED,
+        attenuo_audit::READER_VERSION + 1
     );
     #[cfg(feature = "postgres")]
     assert_eq!(
         attenuo_audit::postgres::READER_VERSION,
         attenuo_audit::READER_VERSION
     );
-    // The reader of format 2 is for tests only: defined in `log.rs`, exported from `lib.rs`
-    // (both under the `testing` feature), and named by no other shipped code. The server's
-    // `platform_tests.rs` is compiled for tests only; the scan reads it because its module is
-    // declared with a `#[path]`.
-    let mut found: Vec<String> = named_in_code("TENANCY_READER_VERSION")
-        .into_iter()
-        .map(|(f, _)| f)
-        .collect();
-    found.dedup();
-    assert_eq!(
-        found,
-        [
-            "attenuo-audit/src/lib.rs",
-            "attenuo-audit/src/log.rs",
-            "attenuo-server/src/tenancy/platform_tests.rs",
-        ],
-        "TENANCY_READER_VERSION is named in shipped code"
-    );
-    // The same for the reader of format 3, sealed records.
-    let mut found: Vec<String> = named_in_code("SEALED_READER_VERSION")
-        .into_iter()
-        .map(|(f, _)| f)
-        .collect();
-    found.dedup();
-    assert_eq!(
-        found,
-        ["attenuo-audit/src/lib.rs", "attenuo-audit/src/log.rs"],
-        "SEALED_READER_VERSION is named in shipped code"
-    );
+    // The reader of format 3, sealed records, and the reader a test gives a place are for tests
+    // only: defined in `log.rs`, exported from `lib.rs` (both under the `testing` feature), and
+    // named by no other shipped code.
+    for reader in ["SEALED_READER_VERSION", "read_as_for_tests"] {
+        let mut found: Vec<String> = named_in_code(reader).into_iter().map(|(f, _)| f).collect();
+        found.dedup();
+        assert_eq!(
+            found,
+            ["attenuo-audit/src/lib.rs", "attenuo-audit/src/log.rs"],
+            "{reader} is named in shipped code"
+        );
+    }
 }
 
 /// The platform tenant is made only by its constructor in `tenant.rs`, and named only by the

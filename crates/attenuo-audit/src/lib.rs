@@ -158,10 +158,7 @@ pub use log::{
 };
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
-pub use log::{
-    read_as_sealed_build_for_tests, read_as_tenancy_build_for_tests, SEALED_READER_VERSION,
-    TENANCY_READER_VERSION,
-};
+pub use log::{read_as_for_tests, read_as_sealed_build_for_tests, SEALED_READER_VERSION};
 pub use memory::MemoryAudit;
 pub use names::{
     ConfirmBinding, NameCounts, NameState, TenantName, TENANT_NAMES_MAX, TOOL_TENANT_NAME_REUSED,

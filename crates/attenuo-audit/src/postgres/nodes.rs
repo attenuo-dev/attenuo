@@ -1451,6 +1451,16 @@ mod tests {
         const R: u32 = super::super::READER_VERSION;
         let ok = meta(crate::log::ENTRY_HASH_VERSION, "1");
         assert!(versions_verdict(Some((V, V)), &ok, R).is_ok());
+        // A schema tenancy was turned on for: this build leads on it, one that reads record
+        // format 1 only does not.
+        let marked = meta(
+            crate::log::ENTRY_HASH_VERSION,
+            &attenuo_core::RECORD_FORMAT_TENANCY.to_string(),
+        );
+        assert!(versions_verdict(Some((V, V)), &marked, R).is_ok());
+        assert!(
+            versions_verdict(Some((V, V)), &marked, attenuo_core::RECORD_FORMAT_FIRST).is_err()
+        );
         // A newer schema that still runs this build, and one that does not.
         assert!(versions_verdict(Some((V + 1, V)), &ok, R).is_ok());
         assert!(matches!(

@@ -319,8 +319,8 @@ pub enum AuditError {
     HeldByOtherTenant(String),
     /// What was asked of the audit chain of a tenant other than the default is not served for
     /// such a chain yet (ADR-0039 section 6; multi-tenancy plan PR 5, the parts after 5a), so
-    /// it is refused rather than answered from the default chain. Nothing was written. Tenancy
-    /// cannot be turned on yet, so no server reaches this from a request.
+    /// it is refused rather than answered from the default chain. Nothing was written. No route
+    /// of the server asks for it, so this is a fault, never an answer for a client.
     #[error("audit chain: {0}")]
     ChainNotServed(String),
     /// A key given to one audit chain of the store is a key of another: a tenant's chain

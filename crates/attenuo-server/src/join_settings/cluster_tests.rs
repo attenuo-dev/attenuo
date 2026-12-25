@@ -150,7 +150,6 @@ impl Db {
         leader.margin = Duration::from_secs(1);
         let pg = self.config.clone();
         let state = tokio::task::spawn_blocking(move || {
-            // A real start refuses `[tenancy]`.
             let mut cfg = cfg;
             if cfg.tenancy.is_none() {
                 return AppState::from_config_on_postgres(&cfg, clock, &pg, leader).map(Arc::new);

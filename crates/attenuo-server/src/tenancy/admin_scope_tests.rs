@@ -2128,7 +2128,7 @@ async fn a_tenants_admin_routes_with_a_path_parameter_answer_as_the_platforms() 
 // tenancy design, section 3.5) -----
 
 /// The fixture's server on a SQLite store enabled for tenancy by the command and started
-/// through the tests' seam, so the store's rules run and the platform chain is in use; with
+/// as a server starts, so the store's rules run and the platform chain is in use; with
 /// `config_path` as the platform config file.
 fn enabled_server(
     f: &Fixture,
@@ -2139,7 +2139,7 @@ fn enabled_server(
     let dir = f._tmp.path().join("store");
     std::fs::create_dir(&dir).unwrap();
     crate::tenancy::platform::platform_tests::pending_sqlite_for_tests(&mut config, &dir);
-    let mut state = AppState::from_config_accepting_tenancy_for_tests(&config).unwrap();
+    let mut state = AppState::from_config(&config).unwrap();
     state.config_path = config_path.map(ToOwned::to_owned);
     let state = Arc::new(state);
     assert!(state.platform_records().is_some(), "the store is enabled");

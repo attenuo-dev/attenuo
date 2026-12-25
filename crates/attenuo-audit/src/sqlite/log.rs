@@ -2089,8 +2089,7 @@ impl SqliteAudit {
     }
 
     /// Tests only (`testing` feature): [`open`](Self::open) as a build whose reader version
-    /// is `reader` would, so that a test can open a file whose `min_reader_version` this
-    /// build refuses ([`TENANCY_READER_VERSION`](crate::TENANCY_READER_VERSION)).
+    /// is `reader` would: an older one, or one that reads a format this build refuses.
     ///
     /// # Errors
     ///

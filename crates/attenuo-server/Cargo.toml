@@ -33,8 +33,9 @@ otel = [
 # Wrappers over crate-private ceiling code for the cargo-fuzz targets in `fuzz/`. Not an API.
 fuzzing = []
 # Test-only constructors for the console's browser test of the tenant views
-# (`examples/console_tenants.rs`, `scripts/console-smoke.sh`): a server with `[tenancy]` on,
-# which a real start still refuses. Release builds and the image never turn it on.
+# (`examples/console_tenants.rs`, `scripts/console-smoke.sh`): a server with `[tenancy]` on
+# that marks its own store for it, which a server never does. Release builds and the image
+# never turn it on.
 testing = ["attenuo-audit/testing"]
 # The experimental Postgres store with its leader lease (ADR-0037): `[store] backend =
 # "postgres"`. Off in a default build (which refuses that config); the release binaries and

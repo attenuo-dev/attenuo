@@ -834,7 +834,10 @@ fn the_latch_command_refuses_a_file_for_a_newer_reader() {
     super::single_writer_latch(&path, SingleWriterAck::Show).unwrap();
     rusqlite::Connection::open(&path)
         .unwrap()
-        .execute_batch("UPDATE audit_meta SET value = '2' WHERE key = 'min_reader_version'")
+        .execute_batch(&format!(
+            "UPDATE audit_meta SET value = '{}' WHERE key = 'min_reader_version'",
+            crate::READER_VERSION + 1
+        ))
         .unwrap();
     let before = latch_rows(&path);
     for ask in [SingleWriterAck::Show, SingleWriterAck::Head(2)] {

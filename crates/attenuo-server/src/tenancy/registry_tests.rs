@@ -1393,26 +1393,46 @@ async fn without_tenancy_the_routes_are_absent() {
     );
 }
 
-/// `[tenancy] enabled = true` in a real config refuses to start.
-#[test]
-fn tenancy_on_in_a_real_config_refuses_start() {
+/// `[tenancy] enabled = true` from a config file is taken by the start of a server that ships:
+/// on a store that is not enabled the store is named, and nothing is written; once
+/// `store enable-tenancy` marked it, the server starts and serves the tenant.
+#[tokio::test]
+async fn tenancy_on_in_a_config_file_starts_on_an_enabled_store() {
     let f = Fixture::new();
-    let Err(e) = crate::build(&f.config) else {
-        panic!("a server started with [tenancy] enabled = true");
-    };
-    let e = e.to_string();
-    assert!(
-        e.contains("[tenancy] enabled = true is not accepted yet"),
-        "{e}"
-    );
-    // From the file too.
+    f.write("acme", "");
+    let db = f.dir.with_file_name("audit.sqlite");
     let text = format!(
-        "[server]\nlisten = \"127.0.0.1:0\"\n[admin]\ntoken = \"{}\"\n[tenancy]\nenabled = true\ndirectory = \"{}\"\negress_allow = [\"10.0.0.0/8\"]\n",
+        "[server]\nlisten = \"127.0.0.1:0\"\npublic_url = \"https://attenuo.example\"\n\
+         [audit]\nsqlite_path = {:?}\n[admin]\ntoken = \"{}\"\n\
+         [tenancy]\nenabled = true\ndirectory = {:?}\nkeys_directory = {:?}\n\
+         egress_allow = [\"10.0.0.0/8\"]\n",
+        db.display().to_string(),
         admin_token(),
-        f.dir.display()
+        f.dir.display().to_string(),
+        f.dir.with_file_name("keys").display().to_string(),
     );
-    let cfg = Config::from_toml(&text).unwrap();
-    assert!(crate::build(&cfg).is_err());
+    let config = Config::from_toml(&text).unwrap();
+    let Err(e) = crate::build(&config) else {
+        panic!("a server started on a store that is not enabled for tenancy");
+    };
+    let e = format!("{e:#}");
+    assert!(e.contains("tenancy_store_not_enabled"), "{e}");
+    assert!(e.contains("`attenuo store enable-tenancy`"), "{e}");
+
+    let ask = attenuo_audit::EnableCommand {
+        operator: "ops".into(),
+        dry_run: false,
+        at: time::OffsetDateTime::now_utc(),
+    };
+    attenuo_audit::sqlite::enable_tenancy(&db, &ask).unwrap();
+    let (app, state) = crate::build(&config).unwrap();
+    assert!(state.tenancy().is_some());
+    let keys = |tenant: &str| format!("/t/{tenant}/.well-known/jwks.json");
+    assert_eq!(send(&app, "GET", &keys("acme"), "").await.0, StatusCode::OK);
+    assert_eq!(
+        send(&app, "GET", &keys("beta"), "").await.0,
+        StatusCode::NOT_FOUND
+    );
 }
 
 /// A path in a tenant file is never followed through a link it wrote: what the loaded config

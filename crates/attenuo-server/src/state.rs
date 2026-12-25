@@ -30,9 +30,8 @@ pub struct AppState {
     /// The tenants, each with its keys, policy, clients, IdPs and the rest
     /// ([`crate::tenant`]). Private: platform code reads it through [`AppState::tenants`].
     tenants: TenantRegistry,
-    /// `[tenancy]` with tenancy on ([`crate::tenancy`]); `None` without it, and always at a
-    /// real start until a later release accepts `enabled = true`. The tenant routes are
-    /// mounted only when it is set.
+    /// `[tenancy]` with tenancy on ([`crate::tenancy`]); `None` without it. The tenant routes
+    /// are mounted only when it is set.
     tenancy: Option<Arc<crate::tenancy::Tenancy>>,
     /// The store's tenancy rules a takeover runs again (`crate::tenancy::platform`): set at
     /// every start, with tenancy on or off (`StoreRules::tenancy_on` says which). `None` only
@@ -251,13 +250,13 @@ pub(crate) fn same_tenancy_predicate(
 /// [`TenancyStart::Shipped`]; the others exist in the tests only.
 #[derive(Clone)]
 enum TenancyStart {
-    /// A server's start: `[tenancy] enabled = true` is refused until a release accepts it, and
-    /// the store's rules run with tenancy off.
+    /// A server's start: tenancy is on when the config's `[tenancy]` says `enabled = true`,
+    /// and the store's rules run either way.
     Shipped,
-    /// Tests: `[tenancy] enabled = true` is accepted, as that release will. Nothing else
-    /// differs from [`TenancyStart::Shipped`].
+    /// Tests: [`TenancyStart::Shipped`], with this resolver for the names of the tenants'
+    /// egress rule.
     #[cfg(any(test, feature = "testing"))]
-    Accepted(Option<Arc<dyn reqwest::dns::Resolve>>),
+    WithResolver(Arc<dyn reqwest::dns::Resolve>),
     /// Tests: [`TenancyStart::Shipped`] without the store's rules: what a server without
     /// tenancy is held against, to show that the rules change nothing for it.
     #[cfg(test)]
@@ -265,15 +264,6 @@ enum TenancyStart {
 }
 
 impl TenancyStart {
-    /// `[tenancy] enabled = true` is accepted.
-    fn accepts_tenancy(&self) -> bool {
-        match self {
-            #[cfg(any(test, feature = "testing"))]
-            Self::Accepted(_) => true,
-            _ => false,
-        }
-    }
-
     /// The store's tenancy rules run.
     fn runs_store_rules(&self) -> bool {
         match self {
@@ -288,7 +278,7 @@ impl TenancyStart {
         let tenancy = crate::tenancy::Tenancy::from_config(config)?;
         Ok(match self {
             #[cfg(any(test, feature = "testing"))]
-            Self::Accepted(Some(resolver)) => {
+            Self::WithResolver(resolver) => {
                 tenancy.map(|t| t.with_resolver_for_tests(Arc::clone(resolver)))
             }
             _ => tenancy,
@@ -485,26 +475,6 @@ impl AppState {
         )
     }
 
-    /// Tests: [`AppState::from_config`] with `config`'s `[tenancy] enabled = true` accepted,
-    /// as a release that turns tenancy on will accept it: the one difference from a real start
-    /// is that the refusal of the section is skipped. Everything else is the real start's
-    /// path, on the store `[store]` names: on Postgres the checks of the logins, of a pooler
-    /// and of the clock run too, the tenants are read, their chains given their keys before
-    /// anything is signed (and before the full rollback check, which judges every registered
-    /// tenant), and the state is built with them.
-    ///
-    /// # Errors
-    ///
-    /// As [`AppState::from_config`].
-    #[cfg(test)]
-    pub(crate) fn from_config_accepting_tenancy_for_tests(config: &Config) -> anyhow::Result<Self> {
-        Self::from_config_on_configured_store(
-            config,
-            attenuo_core::clock::system_clock(),
-            TenancyStart::Accepted(None),
-        )
-    }
-
     /// Tests: [`AppState::from_config`] with every check of a real start on the store `[store]`
     /// names, and none of the store's tenancy rules: what a server without tenancy is held
     /// against.
@@ -530,13 +500,6 @@ impl AppState {
         // The tenants' keys go on their chains here: one pass.
         let pass = attenuo_audit::KeyPass::default();
         let _pass = pass.enter();
-        // `[tenancy] enabled = true` is refused until a later release turns tenancy on
-        // (ADR-0039, plan PR 13): nothing half built is reachable from a config.
-        if let Some(t) = &config.tenancy {
-            if !tenancy.accepts_tenancy() {
-                t.refuse_at_start()?;
-            }
-        }
         // `[encryption]` is refused until a later release turns sealing on (ADR-0040, plan
         // PR 7): it is built and tested, but no config reaches it.
         let place = storage.place(&config.audit.sqlite_path);
@@ -1061,8 +1024,7 @@ impl AppState {
         // With tenancy on, the platform's policy and the tenants, before the state serves
         // (plan PR 9, [`AppState::install_tenancy`]): the only start with tenancy on goes
         // through it, so none starts without the guard, the reservation of its ids and the
-        // size bound. Unreachable from a config until `enabled = true` is accepted: it is
-        // refused above.
+        // size bound.
         let state = match at_start {
             Some(at_start) => state.install_tenancy(at_start),
             None => Ok(state),
@@ -1092,13 +1054,11 @@ impl AppState {
         )
     }
 
-    /// Tests: the store of `storage` made and marked as `attenuo store enable-tenancy` marks
-    /// it, unless it is already, and a real start on it with `config`'s `[tenancy] enabled =
-    /// true` accepted ([`TenancyStart::Accepted`]): the first start (on Postgres the first
-    /// takeover) writes the records that finish the step. The store is read as a build that
-    /// reads those records will read it. A config with the store in memory, which is never
-    /// enabled, gets a new file beside its tenants directory. `resolver` resolves the names of
-    /// the tenants' egress rule.
+    /// Tests: the store of `storage` made and marked as `attenuo store enable-tenancy` marks it,
+    /// unless it is already, and a real start on it with `config`'s `[tenancy]`: the first start
+    /// (on Postgres the first takeover) writes the records that finish the step. A config with
+    /// the store in memory, which is never enabled, gets a new file beside its tenants directory.
+    /// `resolver` resolves the names of the tenants' egress rule.
     ///
     /// # Errors
     ///
@@ -1134,12 +1094,10 @@ impl AppState {
                 if !path.exists() {
                     drop(attenuo_audit::SqliteAudit::open(&path)?);
                 }
-                attenuo_audit::read_as_tenancy_build_for_tests(&config.audit.sqlite_path);
                 attenuo_audit::sqlite::enable_tenancy(&path, &ask)?;
             }
             #[cfg(feature = "postgres")]
             Storage::Postgres { config: pg, .. } => {
-                attenuo_audit::read_as_tenancy_build_for_tests(&pg.schema);
                 match attenuo_audit::postgres::enable_tenancy(pg, &ask) {
                     Ok(_) => {}
                     // Another node of the test leads: it runs on a store marked before.
@@ -1149,20 +1107,15 @@ impl AppState {
                 }
             }
         }
-        Self::start(
-            &config,
-            clock,
-            storage,
-            TenancyStart::Accepted(resolver),
-            &Default::default(),
-        )
+        let how = resolver.map_or(TenancyStart::Shipped, TenancyStart::WithResolver);
+        Self::start(&config, clock, storage, how, &Default::default())
     }
 
     /// Turn tenancy on for a state that does not serve yet (plan PR 9): the one place a state
-    /// gets `[tenancy]`, at a real start ([`AppState::from_config`], once `enabled = true` is
-    /// accepted) and in the tests alike. What it puts in force was read by
-    /// [`TenancyAtStart::prepare`]: at a start before the stores opened, and the tenants'
-    /// chain keys were put on the store then ([`TenancyAtStart::install_on`]). In order:
+    /// gets `[tenancy]`, at a real start ([`AppState::from_config`]) and in the tests alike. What
+    /// it puts in force was read by [`TenancyAtStart::prepare`]: at a start before the stores
+    /// opened, and the tenants' chain keys were put on the store then
+    /// ([`TenancyAtStart::install_on`]). In order:
     ///
     /// 1. the admin credentials with tenancy on;
     /// 2. the default tenant's engine with the tenancy bounds, which
@@ -1238,8 +1191,7 @@ impl AppState {
         Ok(self)
     }
 
-    /// `[tenancy]` with tenancy on, `None` otherwise (always, at a real start, until tenancy
-    /// is accepted).
+    /// `[tenancy]` with tenancy on, `None` otherwise.
     pub fn tenancy(&self) -> Option<&Arc<crate::tenancy::Tenancy>> {
         self.tenancy.as_ref()
     }

@@ -115,8 +115,8 @@ pub struct TenancyMarker {
     #[serde(with = "time::serde::rfc3339")]
     pub at: OffsetDateTime,
     /// The store's `min_reader_version` before the command raised it, read in the command's
-    /// write transaction. [`TenancyMarker::new`] sets this build's reader version; the
-    /// store's write sets what the store held.
+    /// write transaction. [`TenancyMarker::new`] sets the first format, which a store never
+    /// enabled has; the store's write sets what the store held.
     pub reader_before: u32,
     /// The seq of the default chain's head when the command marked the store, read in the
     /// same transaction (0 for an empty chain). The platform chain's first record is written
@@ -159,7 +159,7 @@ impl TenancyMarker {
             default_record_id: Uuid::new_v4(),
             operator: operator.to_owned(),
             at,
-            reader_before: crate::log::READER_VERSION,
+            reader_before: attenuo_core::RECORD_FORMAT_FIRST,
             default_head: 0,
             pre_enable_in_force: None,
         })

@@ -81,7 +81,7 @@ impl Fixture {
 
     /// A server's start, which makes the keys that are missing.
     fn start(&self) -> AppState {
-        AppState::from_config_accepting_tenancy_for_tests(&self.config).unwrap()
+        AppState::from_config(&self.config).unwrap()
     }
 
     fn remove(&self, name: &str) {

@@ -1,9 +1,10 @@
 //! `attenuo store`: set up a Postgres store offline (ADR-0037; plan PR 9): `migrate`, `import`
 //! (a stopped server's SQLite file, `attenuo_audit::postgres::import_sqlite`) and
 //! `activate-format`. Built only with the `postgres` feature; without it each command says so
-//! and exits 1. `enable-tenancy` ([`crate::enable_cmd`]) is in every build and is not available
-//! yet: it answers the refusal `not_available` and exits 2, having checked and written nothing.
-//! So is `enable-encryption` ([`crate::enable_encryption_cmd`]).
+//! and exits 1. `enable-tenancy` ([`crate::enable_cmd`]) is in every build: on a SQLite file it
+//! needs no feature. `enable-encryption` ([`crate::enable_encryption_cmd`]) is in every build and
+//! is not available yet: it answers the refusal `not_available` and exits 2, having checked and
+//! written nothing.
 //!
 //! Exit status: 0 when done (or a dry run passed), 2 when an import check refused and nothing
 //! was written, 3 when an import failed after it marked the schema (no server opens it until
@@ -12,7 +13,7 @@
 //! other error. Nothing printed holds a password:
 //! the URL is refused when it carries one, and errors keep only Postgres's code and message.
 
-use crate::cli::{EnableEncryptionArgs, EnableTenancyArgs, StoreCmd, TenantImportArgs};
+use crate::cli::{EnableEncryptionArgs, StoreCmd, TenantImportArgs};
 use crate::Outcome;
 
 /// The exit status of an import that failed after it marked the schema `pending`.
@@ -23,28 +24,8 @@ pub(crate) const UNFINISHED: u8 = 3;
 #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
 pub(crate) const NOT_CONFIRMED: u8 = 4;
 
-/// Whether `store enable-tenancy` runs. `false` until a server takes `[tenancy] enabled =
-/// true`: a store marked before that would be opened by no server.
-const ENABLE_TENANCY_AVAILABLE: bool = false;
-
-/// The refusal `store enable-tenancy` answers in this release.
+/// The refusal of a command that this release does not have.
 pub(crate) const NOT_AVAILABLE: &str = "not_available";
-
-/// `store enable-tenancy` ([`crate::enable_cmd`]), once it is available.
-fn enable_tenancy(args: &EnableTenancyArgs, json: bool) -> anyhow::Result<Outcome> {
-    if !ENABLE_TENANCY_AVAILABLE {
-        return enable_tenancy_not_available(json);
-    }
-    crate::enable_cmd::run(args, json)
-}
-
-/// `store enable-tenancy`: not available in this release, in every build. It checks nothing
-/// and writes nothing.
-fn enable_tenancy_not_available(json: bool) -> anyhow::Result<Outcome> {
-    let detail = "turning tenancy on is not available in this release: nothing was checked or \
-                  written";
-    not_available("store enable-tenancy", detail, json)
-}
 
 /// Whether `store enable-encryption` runs. `false` until a server takes `[encryption]` and reads
 /// sealed records: a store enabled before that would be opened by no server.
@@ -74,34 +55,15 @@ fn not_available(command: &str, detail: &str, json: bool) -> anyhow::Result<Outc
     Ok(Outcome::No)
 }
 
-/// Whether `tenant import` runs. `false` until a server takes `[tenancy] enabled = true`: only
-/// such a server makes a store the import can write to.
-const TENANT_IMPORT_AVAILABLE: bool = false;
-
-/// `tenant import` ([`crate::import_cmd`]), once it is available.
-fn tenant_import(args: &TenantImportArgs, json: bool) -> anyhow::Result<Outcome> {
-    if !TENANT_IMPORT_AVAILABLE {
-        return tenant_import_not_available(json);
-    }
-    crate::import_cmd::run(args, json)
-}
-
-/// `tenant import` on a blocking thread: the Postgres store runs its own runtime per connection.
+/// `tenant import` ([`crate::import_cmd`]) on a blocking thread: the Postgres store runs its own
+/// runtime per connection.
 pub(crate) async fn run_tenant_import(
     args: TenantImportArgs,
     json: bool,
 ) -> anyhow::Result<Outcome> {
-    tokio::task::spawn_blocking(move || tenant_import(&args, json))
+    tokio::task::spawn_blocking(move || crate::import_cmd::run(&args, json))
         .await
         .map_err(|e| anyhow::anyhow!("the import stopped: {e}"))?
-}
-
-/// `tenant import`: not available in this release, in every build. It reads nothing (not the
-/// source, not the target, not the config) and writes nothing.
-fn tenant_import_not_available(json: bool) -> anyhow::Result<Outcome> {
-    let detail = "importing a tenant is not available in this release: nothing was read or \
-                  written";
-    not_available("tenant import", detail, json)
 }
 
 /// Run `cmd` on a blocking thread: the Postgres store runs its own runtime per connection.
@@ -109,7 +71,7 @@ pub(crate) async fn run(cmd: StoreCmd, json: bool) -> anyhow::Result<Outcome> {
     // In every build: they work on a SQLite file too.
     let cmd = match cmd {
         StoreCmd::EnableTenancy(args) => {
-            return tokio::task::spawn_blocking(move || enable_tenancy(&args, json))
+            return tokio::task::spawn_blocking(move || crate::enable_cmd::run(&args, json))
                 .await
                 .map_err(|e| anyhow::anyhow!("the store command stopped: {e}"))?;
         }
@@ -193,7 +155,7 @@ mod imp {
             StoreCmd::ActivateFormat { pg, reader_version } => {
                 activate(&config(&pg), reader_version, json)
             }
-            StoreCmd::EnableTenancy(args) => super::enable_tenancy(&args, json),
+            StoreCmd::EnableTenancy(args) => crate::enable_cmd::run(&args, json),
             StoreCmd::EnableEncryption(args) => super::enable_encryption(&args, json),
         }
     }
