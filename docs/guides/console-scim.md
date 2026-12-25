@@ -26,7 +26,7 @@ What it does not do:
 - **It is not a way to sign in.** You need [console sign-in](admin-console.md#console-sign-in) with OpenID Connect first. An account that SCIM made is only a permission to try.
 - **It does not know about admin tokens.** `[admin] token` and the tokens of `[[admin.operators]]` go on working when the person is switched off. Remove them [yourself](admin-console.md#when-a-person-leaves).
 - **It does not ask the IdP.** attenuo waits for calls. If the IdP stops sending, attenuo does not notice ([below](#when-the-idp-does-not-send)).
-- **It cannot be used with `[encryption]` yet.** The server does not start with both sections, because `userName`, `externalId` and the groups are stored in clear. `[tenancy]` cannot be turned on yet; only tests have run the two together.
+- **It cannot be used with `[encryption]` yet.** The server does not start with both sections, because `userName`, `externalId` and the groups are stored in clear. With `[tenancy]` it can be used, but only tests have run the two together.
 
 attenuo keeps three things of each person: `externalId`, `userName` and `active`. Of a group it keeps the name, the `externalId` and the members. It drops everything else that the IdP sends.
 

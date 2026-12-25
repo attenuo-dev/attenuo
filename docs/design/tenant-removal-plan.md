@@ -1,6 +1,6 @@
 # Removing a tenant's data: plan
 
-- Status: proposed, with [ADR-0043](../decisions/0043-removing-a-tenants-data.md). The owner's answers are recorded there (2026-12-22). Nothing is built. The build waits for tenancy to be on (13c-8), although PR 1 to PR 5 could be built and tested before.
+- Status: proposed, with [ADR-0043](../decisions/0043-removing-a-tenants-data.md). The owner's answers are recorded there (2026-12-22). Nothing is built. It waited for tenancy to be on (13c-8), which is built now, as experimental.
 - Date: 2026-12-22. Base: `main` at 92891b0 (schema 21).
 - Shape: a platform admin asks for a removal; the tenant waits, disabled; another platform admin confirms; the leading server closes and signs the tenant's chain, makes an archive if asked, runs the shred if encryption is on, stores a statement signed by the platform key, and deletes the rows in batches; the name is blocked for good.
 - Builds on: the [tenancy design](tenancy-enable-and-import.md) (names, platform chain, 13c-8), the [customer-held keys plan](byok-plan.md) (PR 12, the shred), [audit retention](audit-retention.md) (the prune this copies its shape from).
