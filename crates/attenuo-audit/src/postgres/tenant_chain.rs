@@ -1372,6 +1372,8 @@ impl KeyChange {
     }
 
     /// Put what the chain of `tenant` holds now among the holders, after its keys changed.
+    /// Nothing to do for a chain with no entry among the chains' keys: no step of a change
+    /// removes one, so such a chain held no key before the change either.
     fn renew(&mut self, audit: &PostgresAudit, tenant: &TenantId) {
         let keys = &audit.inner.chain_keys;
         if let Some(trust) = keys.given_trust(tenant) {
