@@ -806,7 +806,9 @@ fn a_start_reads_the_catalog_and_the_schema_into_the_digest() {
         let schema = format!("{}\n{comment}", attenuo_policy::DEFAULT_SCHEMA);
         config.policy.catalog_path = Some(write("catalog.json", catalog));
         config.policy.schema_path = Some(write("base.cedarschema", &schema));
-        crate::state::build_engine(&config).unwrap().2
+        crate::state::build_engine(&config, &Default::default())
+            .unwrap()
+            .2
     };
     let one = start(r#"{"files": {"read": {"readonly": true}}}"#, "// one");
     let catalog = start(r#"{"files": {"read": {"readonly": false}}}"#, "// one");

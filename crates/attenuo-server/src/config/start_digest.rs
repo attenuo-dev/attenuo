@@ -10,7 +10,9 @@
 //!   for the same file. A default that changes between two versions does not show.
 //! - **No secret is in it.** The digest is shown to console and API viewers and kept in the
 //!   database, and a short secret could be guessed from it. Only whether one is set is in the
-//!   digest. A URL is in it without its user info and its query, which may hold one ([`place`]).
+//!   digest. A URL a node sends to or reads from is in it without its user info and its query,
+//!   which may hold one ([`place`]); its path is in the digest. The names in tokens (an issuer, an
+//!   audience, a resource) are public, and in it as they are.
 //! - **No path of a file is in it**: nodes may mount the same file in different places. The texts
 //!   of the catalog and the schema are in it, each as its SHA-256; of a CA file only whether one
 //!   is named.
@@ -154,7 +156,7 @@ fn canonical(config: &Config, files: PolicyFiles<'_>) -> BTreeMap<&'static str, 
         // In the `agents` digest.
         agents: _,
         peps: _,
-        // The store has its own record of it, which a start checks.
+        // A start refuses the section today.
         encryption: _,
     } = config;
     let mut t = Table::default();

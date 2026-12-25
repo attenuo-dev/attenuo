@@ -3629,11 +3629,13 @@ async fn a_takeover_with_another_config_has_its_record_at_the_unsigned_bound() {
         let bound = i64::try_from(attenuo_audit::ordinary_tail_limit(every)).unwrap() - 1;
         assert_eq!(unsigned(), bound, "{label}");
         let last = u64::try_from(count(&db, head)).unwrap();
+        // The old leader is gone before anything can be signed: the bound is the new one's.
+        drop(a);
         if signs {
             sign_again();
         }
-        drop(a);
         db.run_out();
+        assert_eq!(unsigned(), bound, "{label}");
         assert_eq!(b.tick().await, Role::Leader { epoch: 2 }, "{label}");
         let of_the_term = format!("SELECT count(*) FROM audit WHERE seq > {last}");
         if other && !signs {

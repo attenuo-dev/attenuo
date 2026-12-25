@@ -1213,15 +1213,15 @@ fn every_engine_is_built_with_the_guard() {
         }
     }
     let want_unguarded: std::collections::BTreeMap<(String, &str), usize> = [
-        // `build_engine` itself and the start's first build of the default engine, both
-        // without tenancy: with tenancy on, `AppState::install_tenancy` builds it again with
-        // the tenancy bounds before the state serves.
-        (("state.rs".to_owned(), "build_engine("), 2),
-        // `build_engine` (tenancy off), and `PolicyBounds::of_default` without tenancy.
+        // `build_engine` itself, the start's first build of the default engine without tenancy,
+        // and `TenancyAtStart::prepare`, which with tenancy on builds it again with the guard
+        // and the tenancy bounds: `AppState::install_tenancy` puts that one in force before the
+        // state serves.
+        (("state.rs".to_owned(), "build_engine("), 3),
+        // The start's first build (tenancy off), and `PolicyBounds::of_default` without tenancy.
         (("state.rs".to_owned(), "PolicyBounds by Default"), 2),
-        // `build_engine_for` itself and `install_tenancy` (the default tenant's engine with the
-        // guard loaded at start).
-        (("state.rs".to_owned(), "build_engine_for("), 2),
+        // `build_engine_for` itself.
+        (("state.rs".to_owned(), "build_engine_for("), 1),
         // A tenant's build: `PolicyBounds::tenancy` with the registry's guard.
         (("tenancy/runtime.rs".to_owned(), "build_engine_for("), 1),
         // A tenant's policy reload: the guard in force (its bounds are counted below). Not
@@ -1234,7 +1234,7 @@ fn every_engine_is_built_with_the_guard() {
         // force, and `check_tenant`, with the guard about to be put in force.
         (("tenancy/spec.rs".to_owned(), "PolicyInputs::read("), 1),
         (("tenancy/guard.rs".to_owned(), "PolicyInputs::read("), 1),
-        // `build_engine_for` itself, and `build_engine` (tenancy off).
+        // `build_engine_for` itself, and `build_engine`.
         (("state.rs".to_owned(), "PolicyInputs::read("), 2),
         // The default tenant's policy reload: it compiles from the engine in force, which
         // keeps its guard and its reservation.
@@ -1985,7 +1985,7 @@ fn a_start_with_tenancy_installs_the_platform_policy() {
         "crate::tenancy::guard::load_at_start(&tenancy, now)?",
         ".scan(now, guard.guard.clone())",
         "PolicyBounds::of_caps(tenancy.caps(), guard.guard.clone())",
-        "build_engine_for(config, crate::tenant::DEFAULT_TENANT, &bounds)",
+        "build_engine(config, &bounds)",
     ] {
         assert!(prepare.contains(step), "prepare: {step}");
     }

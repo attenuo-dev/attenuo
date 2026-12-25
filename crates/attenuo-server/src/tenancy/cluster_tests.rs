@@ -8399,6 +8399,101 @@ async fn no_accept_value_is_shown_for_files_the_last_load_refused() {
     lead(&b).await;
 }
 
+/// The keys of a tenant that a takeover does not have as its files give them: refused as another
+/// tenant's, or with no signing key file, when the takeover holds the tenant to the keys in
+/// force. `files.unsettled` names them, the leader's files being the same, and no value is shown
+/// for the files. With another change, the value is the one the refused takeover printed, which
+/// is the one it accepts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_accept_value_is_shown_for_keys_a_takeover_does_not_load() {
+    for missing in [false, true] {
+        let Some(db) = Db::new("no_accept_value_is_shown_for_keys_a_takeover_does_not_load").await
+        else {
+            return;
+        };
+        let url = String::new();
+        let (acme, beta) = (new_key(), new_key());
+        db.write_tenant("acme", "");
+        db.write_tenant("beta", "");
+        db.write_key("acme", &acme);
+        db.write_key("beta", &beta);
+        if !missing {
+            // beta lists the key acme signs with among its retired keys.
+            let previous = db.keys().join("beta").join(super::keys::PREVIOUS_DIR);
+            std::fs::create_dir_all(&previous).unwrap();
+            std::fs::write(previous.join("1.pem"), acme.private_key_pem()).unwrap();
+        }
+        let a = db.start_with("a", &url, false).await.expect("a starts");
+        assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+        assert!(a.eventually_serving().await.is_some());
+        let b = db.start_with("b", &url, false).await.expect("b starts");
+        assert_eq!(b.tick().await, Role::Standby);
+        if missing {
+            let signing = db.keys().join("beta").join(super::keys::SIGNING_FILE);
+            std::fs::remove_file(signing).unwrap();
+        }
+        let value = |body: &Value| body["in_force"]["accept_value"].clone();
+        let body = ends(route_of(&b)).await;
+        let unsettled = json!(["tenant-keys:beta"]);
+        assert_eq!(body["files"]["unsettled"], unsettled, "{missing}: {body}");
+        assert_eq!(value(&body), Value::Null, "{missing}: {body}");
+        let row = ends(db.report_of(&b)).await;
+        assert_eq!(row["files"]["unsettled"], unsettled, "{missing}: {row}");
+
+        db.write_tenant("acme", "display_name = \"Other\"\n");
+        drop(a);
+        db.run_out();
+        let promotion = promotion_arguments(&b);
+        let printed = refused_takeover(&b).await;
+        let args = promotion.lock().unwrap().take().expect("a promotion");
+        // The keys of beta are no difference to the takeover, though its files show one.
+        assert_eq!(args["differing"], json!(["tenant:acme"]), "{args}");
+        let body = ends(route_of(&b)).await;
+        assert_eq!(value(&body), json!(printed), "{missing}: {body}");
+        let accepted = b.state().leadership.accept_cluster_digests(&printed);
+        accepted.unwrap();
+        lead(&b).await;
+    }
+}
+
+/// A tenant whose files are the leader's, but refused by this node for its own `[tenancy]`: the
+/// files show no difference, and the takeover is refused. `files.unsettled` names the tenant
+/// before, beside `config` in the drift.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenant_refused_for_this_nodes_own_settings_is_unsettled() {
+    let Some(db) = Db::new("a_tenant_refused_for_this_nodes_own_settings_is_unsettled").await
+    else {
+        return;
+    };
+    db.write_tenant("acme", WITH_POLICIES);
+    let policy = format!(
+        "// {}\npermit(principal, action, resource);\n",
+        "x".repeat(9_000)
+    );
+    std::fs::write(db.tenants().join("acme/policies.cedar"), policy).unwrap();
+    db.write_key("acme", &new_key());
+    let a = db.node_with_key_files("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert!(a.eventually_serving().await.is_some());
+    let narrow = TenancySection {
+        keys_directory: Some(db.keys()),
+        max_policy_bytes: 8_000,
+        ..TenancySection::default()
+    };
+    let b = db.node_in("b", narrow).await;
+    assert_eq!(b.tick().await, Role::Standby);
+    assert!(last_error_on(&b, "acme").is_some());
+    let body = ends(route_of(&b)).await;
+    assert_eq!(body["drift"], json!(["config"]), "{body}");
+    assert_eq!(body["files"]["unsettled"], json!(["tenant:acme"]), "{body}");
+    assert_eq!(body["in_force"]["accept_value"], Value::Null, "{body}");
+    drop(a);
+    db.run_out();
+    let printed = refused_takeover(&b).await;
+    let body = ends(route_of(&b)).await;
+    assert_eq!(body["in_force"]["accept_value"], json!(printed), "{body}");
+}
+
 /// Append `n` records to the chain of `tenant` on the leader `node`, as its requests would.
 async fn activity_on(node: &Node, tenant: &str, n: usize) {
     let tenant = attenuo_core::TenantId::parse(tenant).unwrap();

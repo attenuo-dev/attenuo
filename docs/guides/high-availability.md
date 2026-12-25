@@ -211,11 +211,13 @@ The keys, the policies, the operators, the agents and the like have a reload, an
 
 - `drift` in `GET /admin/cluster` names `config`, and so does the node's row in `nodes`;
 - `cluster_digest_drift{set="config"}` is 1 on that node;
-- the node logs that it would take over and lead with its own settings.
+- the node logs that its settings differ, that this refuses no takeover, and that it would lead with its own.
 
 A takeover by a node whose `config` differs goes ahead. The node logs a warning with both digests, and its `cluster.promote` record has the reason `admin_action`. A takeover with no difference at all has the reason `promote_no_config_drift`, so the audit log tells the two apart. (The arguments of that record say it too, in `config_differs`, but the log keeps only the digest of a record's arguments.) A record with the reason `admin_action` is not written beyond the bound of the entries that no checkpoint covers: when the chain is at that bound, the new leader signs a checkpoint first, as the first leader of a cluster does, and it serves once the record is written.
 
 To change such a setting: put the new file on every node, restart the standbys, then stop the leader. The standby that takes over leads with the new settings, and the old leader shows no drift once it runs with the new file too. Look at `drift` at the end: it must be empty for every node.
+
+A difference in `[tenancy]` can refuse a takeover all the same, when this node's settings make it refuse a tenant's files that the leader took (`egress_allow`, a lower limit). `files.unsettled` in `GET /admin/cluster` then names the tenant.
 
 **What is compared:**
 
@@ -230,10 +232,13 @@ To change such a setting: put the new file on every node, restart the standbys, 
 
 **What is not:**
 
-- **What a node may have of its own:** the rest of `[server]`, with the addresses in `[server.forwarded_client_cert]` (each node may stand behind a proxy of its own, so compare `listen` and `trusted_peers` yourself), `[store]`, `[metrics]`, `[logging]`, `[telemetry]`, the listeners of the other sections, `[tenancy] own_addresses`, and how a node writes its audit log (`append_queue_max` and the like).
+- **What a node may have of its own:** the rest of `[server]`, with the addresses in `[server.forwarded_client_cert]` (each node may stand behind a proxy of its own, so compare `listen` and `trusted_peers` yourself), `[store]`, `[metrics]`, `[logging]`, `[telemetry]`, the listeners of the other sections with `[admin_ui] enabled` and `allow_public` (a node may serve the console or not), `[tenancy] own_addresses`, and how a node writes its audit log: `sqlite_path`, `durability`, `wal_checkpoint_seconds`, `append_queue_max`, `append_timeout_seconds` and `allow_network_filesystem` of `[audit]`.
+- **What one start is told to accept:** `guard_allow_empty` and `[[tenancy.reuse_names]]` of `[tenancy]`. They are set for one start or one takeover, so nodes may differ. A node without `guard_allow_empty` does not take over with a guard file that holds no policy, unless an empty guard is in force already.
+- **What another digest or the report itself has:** `[[tenancy.imports]]` (the report compares [the import pins](../reference/http-api.md#import-pins-of-the-nodes)), and the keys. The digests of the keys are of the keys themselves, so where a node reads them from does not count: the key paths, `[issuer.vault]`, `[issuer.gcp_kms]`, `[issuer.pkcs11]` and `[tenancy.vault]`.
+- **`[encryption]`:** a start refuses the section today.
 - **The content of a CA file** (`ca_pem_path`). The digest has only whether one is set, so two nodes that trust different CAs there show no difference.
-- **Secrets and the paths of files.** The digest has only whether one is set. Of a URL with user info or a query, it has the rest of the URL and which of the two is there.
-- **Where the checkpoint sink and the export sinks send to, and their other settings.**
+- **Secrets and the paths of files.** The digest has only whether one is set. That holds for `secret_sha256` of an `[[ext_authz]]` entry too, which each entry has. Of a URL with user info or a query, it has the rest of the URL and which of the two is there. The path of a URL is in the digest: do not put a secret in it.
+- **Where the checkpoint sink and the export sinks send to, and their other settings.** Each region may have a sink of its own, and these sections hold secrets.
 - **A default that is not the same in two versions.** A key at its default is left out of the digest. So a node of a new version shows no difference only because the version has one more key, and none when a default changed either: read the release notes for that.
 - **A file changed after the start.** The node still has the old values, and so has its digest, until it restarts.
 - **A leader of a version without this digest.** Its record does not have `config`, and nothing is compared with it.
