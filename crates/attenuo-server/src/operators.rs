@@ -1203,6 +1203,12 @@ pub const ROUTE_ROLES: &[(&str, &str, AdminRole, ScopeKind)] = &[
         ScopeKind::Tenant,
     ),
     (
+        "POST",
+        "/admin/encryption/rewrap",
+        AdminRole::Admin,
+        ScopeKind::Tenant,
+    ),
+    (
         "GET",
         "/admin/policies",
         AdminRole::Viewer,

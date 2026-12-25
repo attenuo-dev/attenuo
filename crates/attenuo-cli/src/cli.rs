@@ -387,6 +387,78 @@ pub(crate) enum StoreCmd {
     /// the next one. There is no way back but a backup made before, and without the key what is
     /// sealed cannot be read.
     EnableEncryption(EnableEncryptionArgs),
+    /// Wrap every key of a store again with the newest version of the key you hold, with every
+    /// server stopped. Not available yet.
+    ///
+    /// In this release the command checks nothing and writes nothing: it answers the refusal
+    /// `not_available` and exits 2, in every build. When it is available it will do on a stopped
+    /// store what `POST /admin/encryption/rewrap` does on a running one: wrap each key again, seal
+    /// the keys of the run limits again, and record in the audit log that no older version of the
+    /// key is needed. A run that was cut off is gone on with by the next one, and a key that
+    /// cannot be wrapped again is named.
+    RewrapKeys(RewrapKeysArgs),
+    /// Put wrapped keys back that were replaced by something that does not open (Postgres only),
+    /// with every server stopped. Not available yet.
+    ///
+    /// In this release the command checks nothing and writes nothing: it answers the refusal
+    /// `not_available` and exits 2, in every build. When it is available it will try every key of
+    /// the store with the key you hold, and put back what a rewrap replaced for each that does not
+    /// open. What it takes away is kept as well.
+    RestoreKeys(RestoreKeysArgs),
+    /// Delete the wrapped keys that a rewrap replaced and kept (Postgres only), once they are
+    /// older than an age. Not available yet.
+    ///
+    /// In this release the command checks nothing and writes nothing: it answers the refusal
+    /// `not_available` and exits 2, in every build. When it is available it may run beside the
+    /// servers. `store restore-keys` can put nothing back that was deleted here.
+    PurgeReplacedKeys(PurgeReplacedKeysArgs),
+}
+
+/// `attenuo store rewrap-keys`.
+#[derive(Debug, Args)]
+pub(crate) struct RewrapKeysArgs {
+    /// The config file the servers of this store start with. Its `[encryption]` section names the
+    /// key, and is read from the file only.
+    #[arg(long, value_name = "PATH")]
+    pub config: std::path::PathBuf,
+    #[command(flatten)]
+    pub store: AnyStoreArgs,
+    /// Who wraps the keys again: 1 to 64 characters of a-z, 0-9, '.', '_' and '-'. Recorded in the
+    /// audit log.
+    #[arg(long, value_name = "NAME")]
+    pub operator: String,
+    /// Make every check, say how many keys need an older version, and write nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+/// `attenuo store restore-keys`. A build without Postgres parses it and reads none of it.
+#[derive(Debug, Args)]
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+pub(crate) struct RestoreKeysArgs {
+    /// The config file the servers of this store start with. Its `[encryption]` section names the
+    /// key, and is read from the file only.
+    #[arg(long, value_name = "PATH")]
+    pub config: std::path::PathBuf,
+    #[command(flatten)]
+    pub pg: PostgresArgs,
+    /// Say which keys do not open and what can be put back, and write nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+/// `attenuo store purge-replaced-keys`. A build without Postgres parses it and reads none of it.
+#[derive(Debug, Args)]
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+pub(crate) struct PurgeReplacedKeysArgs {
+    #[command(flatten)]
+    pub pg: PostgresArgs,
+    /// Delete what was replaced more than this many days ago; 0 deletes all of it.
+    #[arg(long, value_name = "DAYS")]
+    pub older_than_days: u32,
+    /// Say how many rows there are, and delete none.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 /// `attenuo store import`.

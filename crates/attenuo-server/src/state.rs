@@ -1793,6 +1793,20 @@ impl AppState {
         self.tenants().undo_failed(now)
     }
 
+    /// One run that wraps the keys of this server's tenant again, for the platform's store that
+    /// keeps the keys of the run limits ([`Encryption::rewrap`](crate::encryption::Encryption)).
+    /// `by` asked for it. Blocks.
+    pub(crate) fn rewrap_keys(
+        &self,
+        by: &str,
+        bounds: &crate::encryption::rewrap::Bounds,
+    ) -> Result<crate::encryption::rewrap::RewrapRun, attenuo_audit::AuditError> {
+        let keys = self.encryption().keys().ok_or_else(|| {
+            attenuo_audit::AuditError::Storage("this server has no [encryption] section".into())
+        })?;
+        keys.rewrap(&*self.leases, by, bounds)
+    }
+
     /// The server's part in `[encryption]`.
     pub(crate) fn encryption(&self) -> &crate::encryption::of_server::OfServer {
         &self.encryption

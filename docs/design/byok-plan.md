@@ -1,6 +1,6 @@
 # Customer-held encryption keys: plan
 
-- Status: proposed, with [ADR-0040](../decisions/0040-customer-held-encryption-keys.md). PR 1 (the sealing primitives), PR 2 (the key wrapper crate), PR 3 (the schema), PR 4 (key rows and the key ring), PR 5 (sealed audit records; `attenuo audit verify --open` moved to PR 8), PR 6 in its three parts (the interfaces, codecs and ring methods of sealed values, the lease store and the outbox, and the console's sessions) and PR 9 (the Vault Transit backend) are built. Of PR 7 what is recorded while the keys are out, the audit list of a log with sealed entries, the keys of a running server, the key held to the store, the command that turns it on, the operator's docs and the start of the rule on clear entries are built. Of PR 8 the reading of one sealed entry, the `content` of a SIEM sink, the format of exports and archives, the opened copy, the admin reads, the key bundle with its bounds, `attenuo audit verify --open`, the import of an encrypted SQLite store into Postgres and the verifiers' rule for an imported chain are built. Of PR 10 the form of the record of a rewrap, what the stores do in one and the run itself are built. No server uses any of it yet: `[encryption]` is refused at every start, and the command answers `not_available`. Nothing else is built. Revised after review on 2026-12-09.
+- Status: proposed, with [ADR-0040](../decisions/0040-customer-held-encryption-keys.md). PR 1 (the sealing primitives), PR 2 (the key wrapper crate), PR 3 (the schema), PR 4 (key rows and the key ring), PR 5 (sealed audit records; `attenuo audit verify --open` moved to PR 8), PR 6 in its three parts (the interfaces, codecs and ring methods of sealed values, the lease store and the outbox, and the console's sessions) and PR 9 (the Vault Transit backend) are built. Of PR 7 what is recorded while the keys are out, the audit list of a log with sealed entries, the keys of a running server, the key held to the store, the command that turns it on, the operator's docs and the start of the rule on clear entries are built. Of PR 8 the reading of one sealed entry, the `content` of a SIEM sink, the format of exports and archives, the opened copy, the admin reads, the key bundle with its bounds, `attenuo audit verify --open`, the import of an encrypted SQLite store into Postgres and the verifiers' rule for an imported chain are built. Of PR 10 the form of the record of a rewrap, what the stores do in one, the run itself, the route, the commands and the metrics are built. No server uses any of it yet: `[encryption]` is refused at every start, and the command answers `not_available`. Nothing else is built. Revised after review on 2026-12-09.
 - Date: 2026-12-09. Base: `main` at a5861082 (schema 17).
 - Shape: stored content sealed with AES-256-GCM under per-process data keys (DEKs), wrapped by a key encryption key (KEK) per tenant held in a local file or the customer's KMS; the audit chain hashed over the sealed envelope (entry hash v3), whose header is bound as associated data; DEK commitments in the chain; keyed tags for filters; off by default.
 - Builds on: [ADR-0035](../decisions/0035-external-signer.md) (the Vault client), [ADR-0037](../decisions/0037-postgres-and-high-availability.md) (Postgres, record format gate), [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) and the [multi-tenancy plan](multi-tenancy-plan.md) (tenant column, tenant chains, platform-placed keys).
@@ -1549,6 +1549,55 @@ PR 1 to PR 7 give encryption at rest with a local key file for a single-tenant d
   | the pause answers for a key whose call is under way | `a_call_under_way_for_the_key_is_no_answer` |
 
   That the ring asks the cache in one step whether a call is needed, and not in two, has no test of its own: only a race shows it.
+
+- **As built, the fourth part.** How a rewrap is started and what the owner's two commands do is in the [ADR-0040 amendment on them](../decisions/0040-customer-held-encryption-keys.md#amendment-2026-12-25-how-a-rewrap-is-started-and-the-owners-two-commands). In the code: `routes/rewrap.rs` with the turn it takes in `encryption/of_server.rs`; `rewrap_cmd.rs` and `replaced_keys_cmd.rs` of the CLI, over the offline ring of `store enable-encryption` (`encryption/offline.rs`); `encryption/restore.rs`, which finds what opens, and `postgres/replaced_keys.rs` of the audit crate, which puts it back and purges. The operator's steps are in the guide [Encrypting stored data](../guides/encrypting-stored-data.md#a-new-version-of-the-key).
+
+  For PR 7's last step: `store_cmd.rs` lets the three commands run by the same switch as `store enable-encryption`. For PR 11: the route has no form with a tenant's prefix, the restore reads the default tenant's rows only, and the four metrics have no `tenant` label.
+
+  Mutations made by hand, one at a time, each reverted:
+
+  | Mutation | Failed |
+  |---|---|
+  | the keys are read while a node leads | `nothing_is_put_back_beside_a_node_that_leads` |
+  | a kept key goes back while a node leads | `nothing_is_put_back_beside_a_node_that_leads` |
+  | what a restore takes away is not kept | `the_owner_puts_back_what_was_replaced` |
+  | a row that changed since it was read is written over | `the_owner_puts_back_what_was_replaced` |
+  | the purge does not look at the age | `kept_rows_are_deleted_by_age` |
+  | a dry run of the purge deletes | `kept_rows_are_deleted_by_age` |
+  | the purge takes only names that a tenant can have | `kept_rows_are_deleted_by_age` |
+  | a kept row with a version that none can have is a fault | `a_row_that_is_no_key_stops_no_read` |
+  | every log counts as pruned | `the_owner_puts_back_what_was_replaced` |
+  | a key row with a version that none can have stops the read of the others | `rows_that_are_no_keys_hold_up_nothing` |
+  | a store that is encrypted halfway is not refused | `a_store_that_is_encrypted_halfway_is_refused` |
+  | a dry run of the restore writes | `what_was_replaced_by_garbage_is_put_back_and_opens` |
+  | a lost key is no failure of the command | `a_key_that_nothing_opens_for_is_lost_and_named` |
+  | a store that is encrypted halfway gets a rewrap | `a_store_it_cannot_work_on_is_refused` |
+  | a dry run of the rewrap runs it | `a_file_is_wrapped_again_and_needs_no_older_version` |
+  | the operator is named without the prefix of a command | `a_key_that_nothing_opens_for_is_lost_and_named`, `a_purge_takes_what_is_older_than_the_age`, `a_restore_that_cannot_judge_writes_nothing` and 2 more |
+  | keys that are left are no failure of the command | `a_key_that_is_left_is_named` |
+  | the commands run in a shipped build | `enable_encryption_is_not_available_and_changes_nothing`, `the_commands_on_the_keys_are_not_available` |
+  | a second call waits for the first | `a_refused_call_wraps_nothing_again` |
+  | a row that never was a key counts as lost | `a_row_that_never_was_a_key_is_not_lost` |
+  | an older version that is needed is not named | `a_restore_says_which_version_is_needed` |
+  | the version is not named when the key service seems to be behind | `a_restore_beside_a_node_that_is_behind_names_the_version` |
+  | the run-limit keys are taken to open | `a_key_that_nothing_opens_for_is_lost_and_named`, `what_was_replaced_by_garbage_is_put_back_and_opens` |
+  | only the oldest kept keys are tried | `what_opens_is_found_among_any_number_that_does_not` |
+  | only the newest kept keys are tried | `what_opens_is_found_among_any_number_that_does_not` |
+  | of the kept keys that open the oldest is taken | `what_opens_is_found_among_any_number_that_does_not` |
+  | a version that seems too new is asked for once | `a_fault_of_the_key_service_moves_no_key` |
+  | a key is not held to its commitment | `another_key_does_not_go_back` |
+  | an outage counts as a key that does not open | `a_fault_of_the_key_service_moves_no_key`, `a_restore_beside_a_node_that_is_behind_names_the_version` |
+  | an answer that is not valid counts as a key that does not open | `a_fault_of_the_key_service_moves_no_key`, `a_restore_beside_a_node_that_is_behind_names_the_version` |
+  | a prune of the log is not looked at | `a_row_that_never_was_a_key_is_not_lost` |
+  | the metric of seals stays at 0 | `a_key_service_that_is_out_shows_in_readiness_and_the_metrics` |
+  | the count of index keys is shown before it was read | `a_ring_counts_the_index_keys_once_the_chain_was_read` |
+  | a node that does not lead shows the metrics | `the_timer_of_a_node_that_lost_its_lease_drops_its_keys` |
+  | the route goes on when its record was not written | `a_refused_call_wraps_nothing_again` |
+  | the route gives the run no bound of time | `a_call_of_the_route_ends_in_time` |
+  | the route ignores `max_keys` | `the_route_wraps_the_keys_again_in_parts` |
+  | the route ignores `after` | `the_route_names_a_key_that_stays` |
+  | the route answers `finished` with keys left | `the_route_names_a_key_that_stays` |
+  | a run that was stopped is answered as one that ended | `a_refused_call_wraps_nothing_again` |
 
 ### PR 11. One key per tenant. Security review.
 

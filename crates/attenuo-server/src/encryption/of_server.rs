@@ -2,7 +2,7 @@
 //! store it asks them again, and with the section its keys and how the stores get them.
 
 use std::path::Path;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "postgres")]
@@ -78,7 +78,13 @@ pub struct OfServer {
     pub(crate) readers: KeyReaders,
     /// The store whose answers are asked again before each term: set on Postgres only.
     asked_again: OnceLock<Arc<dyn StoreAnswers>>,
+    /// Held by the one call that wraps the keys again.
+    rewrapping: Mutex<()>,
 }
+
+/// Another call wraps the keys again now.
+#[derive(Debug)]
+pub struct Rewrapping;
 
 impl OfServer {
     /// The part of a server with `config` on the store at `place`: a SQLite database's file
@@ -130,6 +136,17 @@ impl OfServer {
             keys,
             readers: KeyReaders::of_server(config.tenancy.as_ref().is_some_and(|t| t.enabled)),
             asked_again: OnceLock::new(),
+            rewrapping: Mutex::default(),
+        })
+    }
+
+    /// The turn to wrap the keys again, one at a time on this server. `None` without the section.
+    pub fn rewrap_turn(&self) -> Option<Result<MutexGuard<'_, ()>, Rewrapping>> {
+        self.keys.as_ref()?;
+        Some(match self.rewrapping.try_lock() {
+            Ok(turn) => Ok(turn),
+            Err(TryLockError::Poisoned(e)) => Ok(e.into_inner()),
+            Err(TryLockError::WouldBlock) => Err(Rewrapping),
         })
     }
 

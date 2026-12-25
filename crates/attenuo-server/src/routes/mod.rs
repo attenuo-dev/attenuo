@@ -14,6 +14,7 @@ pub mod platform_chain;
 pub mod policies;
 pub mod renew;
 pub mod retention;
+pub mod rewrap;
 pub(crate) mod shown_entry;
 pub mod tls_reload;
 pub mod token;

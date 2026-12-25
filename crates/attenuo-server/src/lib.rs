@@ -36,6 +36,7 @@
 //! | `GET /admin/audit/prune/plan?through` or `?before`, `POST /admin/audit/prune` | admin | plan and commit a prune of the oldest entries behind a signed anchor, with `[audit.retention] prune = "manual"` or `"auto"` ([`routes::retention`]; the automatic prune is [`auto_prune`]) |
 //! | `GET /admin/audit/anchors` | admin | the signed anchors of past prunes, newest first (read-only) |
 //! | `GET /admin/encryption/keys` | admin | the tenant's encryption keys, each wrapped under its KEK, as one bundle for an offline verify, audited before it is given ([`routes::encryption_keys`]) |
+//! | `POST /admin/encryption/rewrap` | admin | wrap the tenant's encryption keys again with the newest version of its KEK, in parts ([`mod@routes::rewrap`]) |
 //! | `POST /admin/policies/reload` | admin | hot-reload the Cedar policy file |
 //! | `POST /admin/operators/reload` | admin | re-read `[[admin.operators]]` from the config file and swap them in ([`routes::admin::reload_operators`]) |
 //! | `POST /admin/agents/reload` | admin | re-read `[[agents]]` and `[[peps]]` from the config file, check them as startup does and swap both in at once; tokens already issued are not revoked ([`routes::admin::reload_agents`]) |
@@ -907,7 +908,7 @@ pub fn admin_router(state: Arc<AppState>) -> Router {
 /// on the main listener ([`router`]) or on its own ([`admin_router`]), never on both.
 fn admin_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
     use routes::{
-        admin, approvals, dev_root, encryption_keys, keys, policies, retention, tls_reload,
+        admin, approvals, dev_root, encryption_keys, keys, policies, retention, rewrap, tls_reload,
     };
 
     let mut admin_routes = Router::new()
@@ -929,6 +930,7 @@ fn admin_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/admin/audit/prune", post(retention::prune))
         .route("/admin/audit/anchors", get(retention::anchors))
         .route("/admin/encryption/keys", get(encryption_keys::export_keys))
+        .route("/admin/encryption/rewrap", post(rewrap::rewrap))
         .route("/admin/policies", get(policies::get_policies))
         .route("/admin/policies/check", get(policies::check_policies))
         .route(

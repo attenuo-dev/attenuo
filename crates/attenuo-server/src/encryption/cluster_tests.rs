@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 
 use super::import_tests::verify_keys;
 use super::of_server::TestKeys;
-use super::offline::OfflineRing;
+use super::offline::{Command, OfflineRing};
 use super::outage::{KeyFault, KeyState, SETTLED};
 use super::rewrap::{Bounds, End, RewrapRun, Stop};
 use super::ring::{RingError, MAKE_BACKOFF};
@@ -69,7 +69,9 @@ async fn enable_at(db: &Db, d: &Deployment, epoch: u64) {
         assert_eq!(fence.held_epoch(), Some(epoch));
         let log = Arc::new(PostgresAudit::open(&config, &fence).unwrap());
         let rows = Arc::new(PostgresLeaseStore::open_for_key_rows(&config, &fence).unwrap());
-        let ring = OfflineRing::new(section, kek, log, rows, epoch, Arc::new(|| Ok(()))).unwrap();
+        let command = Command::EnableEncryption;
+        let may_write = Arc::new(|| Ok(()));
+        let ring = OfflineRing::new(command, section, kek, log, rows, epoch, may_write).unwrap();
         assert!(step.seal_hmac_keys(&**ring.sealer()).unwrap());
     };
     tokio::task::spawn_blocking(run).await.unwrap();
@@ -546,7 +548,7 @@ async fn a_node_without_keys_does_not_take_over_a_store_half_encrypted() {
 }
 
 /// A node that lost its lease drops its keys at the timer's next period, with nobody to ask
-/// for them.
+/// for them. Its metrics show no key in use from the moment it stands by.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_timer_of_a_node_that_lost_its_lease_drops_its_keys() {
     let test = "the_timer_of_a_node_that_lost_its_lease_drops_its_keys";
@@ -575,11 +577,13 @@ async fn the_timer_of_a_node_that_lost_its_lease_drops_its_keys() {
     // The timer waits by now, as the timer of a node that leads.
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(keys.cached_keys() > 0);
+    assert!(keys.in_use().is_some_and(|used| used.dek.is_some()));
     let b = node(&db, &d, "b").await;
     db.run_out();
     assert_eq!(b.tick().await, Role::Leader { epoch: 3 });
     assert_eq!(b.ready().await, Some(3));
     assert_eq!(a.tick().await, Role::Standby);
+    assert_eq!(keys.in_use(), None);
     let deadline = std::time::Instant::now() + Duration::from_secs(40);
     while keys.cached_keys() > 0 {
         assert!(std::time::Instant::now() < deadline, "the keys are kept");

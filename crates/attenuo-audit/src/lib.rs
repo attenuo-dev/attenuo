@@ -62,6 +62,7 @@ mod prune;
 pub mod query;
 pub mod quota;
 pub mod record_seal;
+pub mod replaced_keys;
 pub mod replay;
 pub mod scoped;
 pub mod seal;
@@ -136,7 +137,7 @@ pub use export::{
     verify_export_with, Export, ExportChain, ExportFileReport, ExportHeader, ExportReport,
     LinkProblem, RecordFilter, VerifyOptions, EXPORT_FORMAT, EXPORT_FORMAT_V3, EXPORT_FORMAT_V4,
 };
-pub use hmac_keys::{RunLimitKeys, RunLimitKeysIn};
+pub use hmac_keys::{run_limit_keys_open, RunLimitKeys, RunLimitKeysIn};
 pub use key_bundle::{KeyBundle, KeyBundleError, KEY_BUNDLE_FORMAT};
 pub use key_check::{KeyCheck, KeyRefusal};
 #[cfg(any(test, feature = "testing"))]
