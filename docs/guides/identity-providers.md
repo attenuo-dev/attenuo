@@ -994,7 +994,7 @@ Before you point an agent at it:
 4. Inspect the result. The user block should show the right subject, issuer and attributes:
 
    ```sh
-   attenuo token inspect "$ROOT_TOKEN" --verify
+   printf '%s\n' "$ROOT_TOKEN" | attenuo token inspect - --verify
    ```
 
 ### When it fails
