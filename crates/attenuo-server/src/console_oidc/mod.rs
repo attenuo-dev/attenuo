@@ -111,7 +111,7 @@ pub(crate) mod reload;
 pub mod roles;
 pub mod sessions;
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::{MatchedPath, Request, State};
@@ -133,7 +133,7 @@ use crate::idp::{IdpRegistry, IntakeError};
 use crate::metrics::Metrics;
 use crate::oidc_client::{
     b64, clear_cookie, cookie, cookie_bytes, derived_value, idp_warn_at, random32, set_cookie,
-    sha256, OidcClient, ProviderFault,
+    sha256, OidcClient, ProviderFault, Registration,
 };
 use crate::operators::{AdminIdentity, AdminRole, AdminScope, SsoOperator, MAX_OPERATOR_NAME};
 use crate::routes::admin::{authenticate_bearer, check_role, check_scope, constant_time_eq};
@@ -362,17 +362,18 @@ impl ConsoleOidc {
             roles: std::sync::RwLock::new(Arc::new(section.roles.clone())),
             section: section.clone(),
             checked,
-            client: OidcClient {
-                flow: "console sign-in",
-                log: &IDP_LOG,
-                issuer: section.issuer.clone(),
-                client_id: section.client_id.clone(),
+            client: OidcClient::new(
+                "console sign-in",
+                &IDP_LOG,
+                Registration {
+                    issuer: section.issuer.clone(),
+                    client_id: section.client_id.clone(),
+                    redirect_uri: section.redirect_uri.clone(),
+                    scopes: section.scopes.clone(),
+                },
                 client_secret,
-                redirect_uri: section.redirect_uri.clone(),
-                scopes: section.scopes.clone(),
                 http,
-                discovery: Mutex::new(None),
-            },
+            ),
             verifier,
             sessions,
             revocations: crate::limits::RateLimiter::new(

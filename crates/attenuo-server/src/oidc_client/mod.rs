@@ -43,23 +43,60 @@ pub(crate) enum ProviderFault {
     CodeRefused,
 }
 
-/// A client registered at an OpenID Connect provider, and what was fetched from the provider.
-pub(crate) struct OidcClient {
-    /// What signs in, as every log line begins: `console sign-in`.
-    pub(crate) flow: &'static str,
-    /// The bound on the lines about a provider that fails ([`idp_warn_at`]).
-    pub(crate) log: &'static LogLimit,
+/// What the provider and its client agreed on in advance, without the client's secret.
+pub(crate) struct Registration {
     pub(crate) issuer: String,
     pub(crate) client_id: String,
-    pub(crate) client_secret: Zeroizing<String>,
     pub(crate) redirect_uri: String,
     pub(crate) scopes: Vec<String>,
-    pub(crate) http: reqwest::Client,
+}
+
+/// A client registered at an OpenID Connect provider, and what was fetched from the provider.
+/// The fields are private to this module, so nothing outside it reads the secret.
+pub(crate) struct OidcClient {
+    /// What signs in, as every log line begins: `console sign-in`.
+    flow: &'static str,
+    /// The bound on the lines about a provider that fails ([`idp_warn_at`]).
+    log: &'static LogLimit,
+    issuer: String,
+    client_id: String,
+    client_secret: Zeroizing<String>,
+    redirect_uri: String,
+    scopes: Vec<String>,
+    http: reqwest::Client,
     /// The discovery document as last fetched, `None` before the first sign-in.
-    pub(crate) discovery: Mutex<Option<(Arc<Discovery>, Instant)>>,
+    discovery: Mutex<Option<(Arc<Discovery>, Instant)>>,
 }
 
 impl OidcClient {
+    /// The client of `registration`, with nothing fetched yet. `flow` begins its log lines, and
+    /// `log` bounds those about a provider that fails.
+    pub(crate) fn new(
+        flow: &'static str,
+        log: &'static LogLimit,
+        registration: Registration,
+        client_secret: Zeroizing<String>,
+        http: reqwest::Client,
+    ) -> Self {
+        let Registration {
+            issuer,
+            client_id,
+            redirect_uri,
+            scopes,
+        } = registration;
+        Self {
+            flow,
+            log,
+            issuer,
+            client_id,
+            client_secret,
+            redirect_uri,
+            scopes,
+            http,
+            discovery: Mutex::new(None),
+        }
+    }
+
     pub(crate) async fn discovery(&self) -> Result<Arc<Discovery>, ProviderFault> {
         if let Some((d, at)) = self
             .discovery

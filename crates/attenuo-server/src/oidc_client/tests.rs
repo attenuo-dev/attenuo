@@ -17,17 +17,18 @@ const STEP_UP: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8.\
 
 fn client(issuer: &str) -> OidcClient {
     static LOG: LogLimit = LogLimit::new(Duration::from_secs(60));
-    OidcClient {
-        flow: "console sign-in",
-        log: &LOG,
-        issuer: issuer.into(),
-        client_id: "attenuo-console".into(),
-        client_secret: Zeroizing::new("not a secret".into()),
-        redirect_uri: "https://console.example/admin/ui/callback".into(),
-        scopes: vec!["openid".into(), "email".into()],
-        http: jwks::fetch_client(Duration::from_secs(10), &[]).unwrap(),
-        discovery: Mutex::new(None),
-    }
+    OidcClient::new(
+        "console sign-in",
+        &LOG,
+        Registration {
+            issuer: issuer.into(),
+            client_id: "attenuo-console".into(),
+            redirect_uri: "https://console.example/admin/ui/callback".into(),
+            scopes: vec!["openid".into(), "email".into()],
+        },
+        Zeroizing::new("not a secret".into()),
+        jwks::fetch_client(Duration::from_secs(10), &[]).unwrap(),
+    )
 }
 
 fn endpoints(base: &str) -> Discovery {
