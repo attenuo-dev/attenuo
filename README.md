@@ -153,6 +153,7 @@ attenuo is pre-alpha and has not been used in production. Release 0.6.0 was tagg
 | `attenuo-policy` | Policy evaluation |
 | `attenuo-audit` | Append-only, hash-chained audit log |
 | `attenuo-proxy` | Enforcement in front of upstream services |
+| `attenuo-tls` | The TLS cryptography of every connection, with a post-quantum key exchange first |
 | `attenuo-server` | The standalone server binary |
 | `attenuo-cli` | The `attenuo` command line: a client for a running server, plus offline `audit verify --file` and `policy test` / `policy lint` |
 | `attenuo-bench` | End-to-end latency and throughput benchmark (`scripts/bench-e2e.sh`, results in `docs/design/bench/`) |

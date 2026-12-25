@@ -10,7 +10,7 @@
 //!   that its public key can be read;
 //! - the TLS 1.3 `CertificateVerify` signature, over the handshake transcript, verifies with
 //!   that certificate's public key, by [`rustls::crypto::verify_tls13_signature`] with the
-//!   signature algorithms of the provider the listener uses (the `ring` provider). That
+//!   signature algorithms of the provider the listener uses ([`attenuo_tls::provider`]). That
 //!   function maps the signature scheme to exactly one algorithm, and rustls-webpki refuses
 //!   a public key of another type or curve, so an ECDSA P-256 scheme never verifies with a
 //!   P-384 key.
@@ -121,7 +121,7 @@ mod tests {
     use super::*;
 
     fn verifier() -> AnyClientCert {
-        AnyClientCert::new(crate::tls::ring_provider().signature_verification_algorithms)
+        AnyClientCert::new(crate::client_cert::provider().signature_verification_algorithms)
     }
 
     fn self_signed(
@@ -144,7 +144,7 @@ mod tests {
         assert!(!v.requires_raw_public_keys());
         assert_eq!(
             v.supported_verify_schemes(),
-            crate::tls::ring_provider()
+            crate::client_cert::provider()
                 .signature_verification_algorithms
                 .supported_schemes()
         );

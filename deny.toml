@@ -81,8 +81,8 @@ external-default-features = "allow"
 allow-wildcard-paths = true
 deny = [
   # Prefer rustls; keep native OpenSSL out of the dependency tree.
-  { crate = "openssl", reason = "use rustls via reqwest's rustls-tls feature" },
-  { crate = "openssl-sys", reason = "use rustls via reqwest's rustls-tls feature" },
+  { crate = "openssl", reason = "use rustls through attenuo-tls" },
+  { crate = "openssl-sys", reason = "use rustls through attenuo-tls" },
   { crate = "native-tls", reason = "use rustls" },
 ]
 skip = []

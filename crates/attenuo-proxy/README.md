@@ -6,7 +6,7 @@ For every request it resolves the caller's token into a delegation chain through
 
 ## In the workspace
 
-It depends only on `attenuo-core` and reaches the decision side through its `Authorizer` trait. `attenuo-server` provides that implementation. The workspace layout and the dependency rules between crates are in [ADR-0004](https://github.com/attenuo-dev/attenuo/blob/main/docs/decisions/0004-rust-workspace-layout.md).
+Of the workspace's crates it depends on `attenuo-core` and `attenuo-tls` only, and reaches the decision side through its `Authorizer` trait. `attenuo-server` provides that implementation. The workspace layout and the dependency rules between crates are in [ADR-0004](https://github.com/attenuo-dev/attenuo/blob/main/docs/decisions/0004-rust-workspace-layout.md).
 
 The API is not stable before 1.0; see [API compatibility](https://github.com/attenuo-dev/attenuo/blob/main/docs/reference/api-compatibility.md).
 

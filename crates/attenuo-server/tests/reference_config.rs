@@ -67,11 +67,13 @@ public_url = "https://attenuo.example.com"
 cert_pem_path = "server.crt"
 key_pem_path = "server.key"
 client_certificates = "optional"
+key_exchange = "require_post_quantum"
 
 [admin_ui.tls]
 cert_pem_path = "console.crt"
 key_pem_path = "console.key"
 client_certificates = "off"
+key_exchange = "require_post_quantum"
 
 [admin_ui.oidc]
 issuer = "https://idp.example.com"
@@ -109,6 +111,7 @@ max_members = 20000
 cert_pem_path = "scim.crt"
 key_pem_path = "scim.key"
 client_certificates = "off"
+key_exchange = "require_post_quantum"
 
 [[admin_ui.scim.tokens]]
 token_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"

@@ -1219,7 +1219,7 @@ pub async fn run(args: &HotPathArgs) -> Result<()> {
     let fake_bin = work.0.join("fake_mcp");
     std::fs::copy(find_bin(&bin_dir, "attenuo-server")?, &server_bin)?;
     std::fs::copy(find_bin(&bin_dir, "fake_mcp")?, &fake_bin)?;
-    let http = reqwest::Client::builder()
+    let http = attenuo_tls::http_client_builder()
         .timeout(Duration::from_secs(30))
         .build()?;
 

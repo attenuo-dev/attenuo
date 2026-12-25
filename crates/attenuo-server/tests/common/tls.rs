@@ -222,13 +222,34 @@ impl Ca {
     ) -> rustls::ClientConfig {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(self.cert.der().clone()).unwrap();
-        let provider = Arc::new(ring_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut config = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(versions)
             .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
         config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+        config
+    }
+
+    /// [`Ca::rustls_client`] with TLS 1.3 and `http/1.1`, for a client that knows only the
+    /// key exchange `groups`.
+    pub fn rustls_client_of(
+        &self,
+        groups: &[&'static dyn rustls::crypto::SupportedKxGroup],
+    ) -> rustls::ClientConfig {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(self.cert.der().clone()).unwrap();
+        let provider = rustls::crypto::CryptoProvider {
+            kx_groups: groups.to_vec(),
+            ..rustls::crypto::aws_lc_rs::default_provider()
+        };
+        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
         config
     }
 
@@ -240,7 +261,7 @@ impl Ca {
     ) -> rustls::ClientConfig {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(self.cert.der().clone()).unwrap();
-        let provider = Arc::new(ring_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut config = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
@@ -451,7 +472,7 @@ impl ClientCert {
         other: &ClientCert,
     ) -> Arc<dyn rustls::client::ResolvesClientCert> {
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(other.key_der.clone().into());
-        let signing = rustls::crypto::ring::sign::any_supported_type(&key).unwrap();
+        let signing = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key).unwrap();
         let mut certs = vec![self.der.clone()];
         certs.extend(self.chain.iter().cloned());
         Arc::new(Fixed(Arc::new(rustls::sign::CertifiedKey::new(
@@ -523,7 +544,8 @@ impl TlsKeyServer {
         chain: Vec<rustls::pki_types::CertificateDer<'static>>,
         key: Vec<u8>,
     ) -> Self {
-        let provider = Arc::new(ring_provider());
+        // Post-quantum only: whoever connects here has to offer it (ADR-0048).
+        let provider = attenuo_tls::provider(attenuo_tls::KeyExchange::RequirePostQuantum);
         let config = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -606,11 +628,4 @@ impl TlsKeyServer {
     pub fn hits(&self, path: &str) -> usize {
         self.hits.lock().unwrap().get(path).copied().unwrap_or(0)
     }
-}
-
-/// The *ring* crypto provider, as the server builds its TLS with. rustls deprecates the
-/// constructor (no post-quantum key exchange); attenuo builds rustls with `ring` only.
-#[allow(deprecated)]
-fn ring_provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::ring::default_provider()
 }

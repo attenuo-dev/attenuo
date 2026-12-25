@@ -233,6 +233,10 @@ What you see on the way:
 
 A token that was stolen has to go at once. Then begin with the leader: put the new entry in the place of the old one in its file, and reload. The old token is dead from then on. Then change the files of the other nodes. Until that is done they do not take over, so none of them can bring the old token back.
 
+## Changing `key_exchange`
+
+`[server.tls] key_exchange` is part of the cluster's digest set `tls`, and it is read only at start. A standby that was restarted with another value than the leader's does not take over (`cluster_digest_mismatch`, `differing` names `tls`). Put the new file on every node and restart the standbys. Then stop the leader, and start the standby that should lead with `--accept-cluster-digests <value>`, as for [the other keys of console sign-in](#changing-console-sign-in). Until then no node serves. The same holds for `client_certificates`.
+
 ## Rotating the database password
 
 Postgres keeps one password per role, so each node has two logins to switch between:

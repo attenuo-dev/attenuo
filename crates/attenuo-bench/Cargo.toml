@@ -17,6 +17,7 @@ name = "attenuo-bench"
 path = "src/main.rs"
 
 [dependencies]
+attenuo-tls = { workspace = true, features = ["http"] }
 anyhow = { workspace = true }
 clap = { workspace = true }
 hdrhistogram = { version = "7", default-features = false }
@@ -26,5 +27,8 @@ serde_json = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+# A plain `reqwest::Client` in a test, with the provider the client brings itself; attenuo's own
+# clients are made with attenuo-tls's.
+reqwest = { workspace = true, features = ["rustls-tls"] }
 # Paused time for the open-loop scheduler tests.
 tokio = { workspace = true, features = ["test-util"] }

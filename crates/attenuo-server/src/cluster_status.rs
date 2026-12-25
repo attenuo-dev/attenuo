@@ -5,9 +5,9 @@
 //! signing `kid` and every verifying `kid`), the policy file's text, the operators (name,
 //! role, token digest and expiry of each), the agents and PEPs with their CA files and CRLs
 //! (the digests an agents reload reports), and the TLS settings (whether `[server.tls]` is
-//! set, and its `client_certificates`). A node computes them from what it holds in memory
-//! (`in_memory`) and from its files on disk, read as the reloads read them, without putting
-//! anything in force (`on_disk`).
+//! set, its `client_certificates` and its `key_exchange`). A node computes them from what it
+//! holds in memory (`in_memory`) and from its files on disk, read as the reloads read them,
+//! without putting anything in force (`on_disk`).
 //!
 //! **The platform guard** (plan PR 9): with `[tenancy]` on, one more digest, `guard`: the
 //! SHA-256 of the `[tenancy] guard_policies` file in force ([`GUARD`]), or [`NONE`] without
@@ -1070,20 +1070,29 @@ pub(crate) fn guard_digest(guard: &crate::tenant::GuardInForce) -> String {
     guard.sha256.clone().unwrap_or_else(|| NONE.to_owned())
 }
 
-/// The `tls` set's digest: whether `[server.tls]` is set and its `client_certificates`, as
-/// read at start-up (a reload changes neither). [`NONE`] without `[server.tls]`. Not this
-/// node's certificate (see the module docs).
+/// The `tls` set's digest: whether `[server.tls]` is set, its `client_certificates` and its
+/// `key_exchange`, as read at start-up (a reload changes none of them). [`NONE`] without
+/// `[server.tls]`. Not this node's certificate (see the module docs). The default
+/// `key_exchange` is left out, so the digest is the one of a node of a version without the
+/// setting.
 pub(crate) fn tls_digest(state: &AppState) -> String {
-    state.main_tls.as_ref().map_or_else(
-        || NONE.to_owned(),
-        |t| {
-            let mode = match t.section().client_certificates {
-                crate::config::ClientCertificates::Off => "off",
-                crate::config::ClientCertificates::Optional => "optional",
-            };
-            sha_hex(format!("server.tls on\nclient_certificates {mode}").as_bytes())
-        },
-    )
+    tls_digest_of(state.main_tls.as_ref().map(|t| t.section()))
+}
+
+fn tls_digest_of(section: Option<&crate::config::ServerTlsSection>) -> String {
+    use crate::config::{ClientCertificates, KeyExchange};
+    let Some(t) = section else {
+        return NONE.to_owned();
+    };
+    let certificates = match t.client_certificates {
+        ClientCertificates::Off => "off",
+        ClientCertificates::Optional => "optional",
+    };
+    let key_exchange = match t.key_exchange {
+        KeyExchange::PreferPostQuantum => "",
+        KeyExchange::RequirePostQuantum => "\nkey_exchange require_post_quantum",
+    };
+    sha_hex(format!("server.tls on\nclient_certificates {certificates}{key_exchange}").as_bytes())
 }
 
 /// The SHA-256 of this node's own TLS certificate in force (hex); `None` without
@@ -5069,6 +5078,32 @@ mod tests {
             cut(&"\"".repeat(200)),
             format!("{}\u{2026}", "\"".repeat(100))
         );
+    }
+
+    /// Nodes that differ in `key_exchange` differ in the `tls` set. At the default the digest is
+    /// the one of a node of a version without the setting, so a rolling upgrade sees no change.
+    #[test]
+    fn the_tls_digest_covers_the_key_exchange() {
+        use crate::config::{ClientCertificates, KeyExchange, ServerTlsSection};
+        let digest = |client_certificates, key_exchange| {
+            tls_digest_of(Some(&ServerTlsSection {
+                cert_pem_path: "a.crt".into(),
+                key_pem_path: "a.key".into(),
+                client_certificates,
+                key_exchange,
+            }))
+        };
+        let mut seen = std::collections::BTreeSet::from([tls_digest_of(None)]);
+        for (mode, name) in [
+            (ClientCertificates::Off, "off"),
+            (ClientCertificates::Optional, "optional"),
+        ] {
+            let prefer = digest(mode, KeyExchange::PreferPostQuantum);
+            let before = format!("server.tls on\nclient_certificates {name}");
+            assert_eq!(prefer, sha_hex(before.as_bytes()));
+            assert!(seen.insert(prefer));
+            assert!(seen.insert(digest(mode, KeyExchange::RequirePostQuantum)));
+        }
     }
 
     /// The last keys digest of a tenant that is off is no fact of a node's files: two sides that

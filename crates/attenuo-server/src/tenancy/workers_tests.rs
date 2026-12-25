@@ -1327,15 +1327,18 @@ async fn an_own_listener_sees_no_connection_from_a_tenant_client() {
         .signed_by(&leaf_key, &rcgen::Issuer::from_params(&ca_params, &ca_key))
         .unwrap();
     let config = Arc::new(
-        rustls::ServerConfig::builder_with_provider(Arc::new(crate::tls::ring_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![leaf.der().clone()],
-                rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into()),
-            )
-            .unwrap(),
+        // Post-quantum only: whoever connects here has to offer it (ADR-0048).
+        rustls::ServerConfig::builder_with_provider(attenuo_tls::provider(
+            attenuo_tls::KeyExchange::RequirePostQuantum,
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![leaf.der().clone()],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into()),
+        )
+        .unwrap(),
     );
     // The admin listener, over TLS: counts the TCP connections it accepts and the handshakes
     // that complete, and keeps what each connection sent after its handshake.

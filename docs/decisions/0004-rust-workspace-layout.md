@@ -211,3 +211,24 @@ top      attenuo-cli        ──► core, token, policy, audit, kms, encryptio
 ```
 
 Every edge points downward, and no new external crate enters the workspace.
+
+### Amendment 2026-12-25: `attenuo-tls`
+
+The decision still stands. One more crate, `attenuo-tls`, holds the TLS cryptography of every connection ([ADR-0048](0048-post-quantum-cryptography.md), step Q1): one `rustls` provider, `aws-lc-rs` with `X25519MLKEM768` first, and with its feature `http` the builder that every HTTP client of the workspace starts from.
+
+- **Why a crate of its own.** The listeners, the HTTP clients of five crates and the Postgres client need the same provider, and a copy in each could drift. `attenuo-core` is free of I/O and is what the fuzz targets and the verifiers build, so an HTTP client and a TLS library do not belong there.
+- **Where it sits.** It depends on no crate of the workspace. `attenuo-audit` uses it only with its `postgres` feature, and without `http`. `attenuo-bench` uses it too, for its load client.
+- **How it stays the only one.** A test of the crate reads the source of the others and fails on the usual ways to make a `reqwest` client, a `rustls` configuration or a provider without it. It is a text search, so it does not find every one. `reqwest` is built with no provider of its own, so a client made another way uses the default provider of the process: this one once an attenuo client was made, and before that it panics when it is built.
+
+```text
+top      attenuo-cli        ──► core, tls, token, policy, audit, kms, encryption, server
+         attenuo-server     ──► core, tls, token, policy, audit, proxy, kms, encryption
+middle   attenuo-encryption ──► core, audit, kms
+         attenuo-proxy      ──► core, tls
+         attenuo-audit      ──► token, core, tls (postgres)
+         attenuo-kms        ──► core, tls
+base     attenuo-tls            (no workspace dependencies)
+outside  attenuo-bench      ──► tls
+```
+
+New external crates: `aws-lc-rs` and `aws-lc-sys`, through `rustls`. `aws-lc-sys` compiles C and assembly, as the bundled SQLite already does.

@@ -1,0 +1,33 @@
+[package]
+name = "attenuo-tls"
+description = "The TLS cryptography of attenuo's connections: one rustls provider with a post-quantum key exchange, and the HTTP client builder that uses it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+rust-version.workspace = true
+keywords = ["tls", "post-quantum", "rustls", "agents"]
+categories = ["cryptography", "network-programming"]
+
+[features]
+default = []
+# `http_client_builder`: the builder of every HTTP client in the workspace. Off by default, so
+# attenuo-audit's Postgres client does not build an HTTP client.
+http = ["dep:reqwest"]
+
+[dependencies]
+rustls = { workspace = true }
+# The signature algorithms of certificates (`src/lib.rs`); imported as `webpki`.
+rustls-webpki = { workspace = true }
+reqwest = { workspace = true, optional = true }
+
+[dev-dependencies]
+# Keys of the types `provider` refuses. Already in the lock file through rustls.
+aws-lc-rs = { version = "1", default-features = false }
+rcgen = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+# The tests of `http_client_builder`.
+attenuo-tls = { path = ".", features = ["http"] }

@@ -154,7 +154,7 @@ Maintainers only. Versions follow [SemVer 2.0](https://semver.org/). Pre-1.0, a 
 
 1. Make sure `main` is green and `CHANGELOG.md`'s `Unreleased` section is complete. `git cliff --unreleased` gives a draft to compare against. `scripts/release-check.sh` runs every local check a release needs, including the crates, PyPI and npm dry runs. Then start the `CI` workflow by hand on `main` (Actions, CI, Run workflow) and wait for it: only a weekly or a manual run has the macOS tests and the `release-build` job, which builds the four release targets as `release.yml` builds them at the tag. The steps of the latest release are in [docs/release/0.6.0.md](docs/release/0.6.0.md); the one-time registry setup is in [docs/release/0.1.0.md](docs/release/0.1.0.md).
 2. Open a `chore(release): vX.Y.Z` PR that sets the new version in every place the `versions` step of `scripts/release-check.sh` compares, and that step fails when any of them differs from the workspace version:
-   - `Cargo.toml`: `[workspace.package] version`, and the `version` of each `attenuo-*` entry under `[workspace.dependencies]` (`attenuo-core`, `attenuo-token`, `attenuo-policy`, `attenuo-audit`, `attenuo-kms`, `attenuo-encryption`, `attenuo-proxy`);
+   - `Cargo.toml`: `[workspace.package] version`, and the `version` of each `attenuo-*` entry under `[workspace.dependencies]` (`attenuo-core`, `attenuo-tls`, `attenuo-token`, `attenuo-policy`, `attenuo-audit`, `attenuo-kms`, `attenuo-encryption`, `attenuo-proxy`);
    - `sdk/python/pyproject.toml`: `[project] version`;
    - `sdk/typescript/package.json`: `version`;
    - `sdk/typescript/package-lock.json`: the top-level `version` (run `npm install --package-lock-only` in `sdk/typescript` so the lockfile's `packages[""]` entry matches too);

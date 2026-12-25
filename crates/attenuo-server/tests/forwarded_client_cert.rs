@@ -1815,7 +1815,7 @@ async fn the_forwarding_listener_speaks_no_tls() {
 /// guide's HAProxy recipe does.
 async fn tls_proxy(ca: &Ca, upstream: SocketAddr) -> SocketAddr {
     let (cert, key) = ca.leaf(&["127.0.0.1"]);
-    let provider = Arc::new(ring_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier = Arc::new(AnyClientCert(provider.clone()));
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -2199,11 +2199,4 @@ fn the_guide_shows_the_haproxy_recipe_file_as_it_is() {
         .position(|l| l.starts_with("http-request set-header Client-Cert "))
         .unwrap();
     assert!(del < set);
-}
-
-/// The *ring* crypto provider, as the server builds its TLS with. rustls deprecates the
-/// constructor (no post-quantum key exchange); attenuo builds rustls with `ring` only.
-#[allow(deprecated)]
-fn ring_provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::ring::default_provider()
 }

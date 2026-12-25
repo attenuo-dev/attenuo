@@ -10,7 +10,7 @@
 //! 1. rustls-webpki builds a path from the certificate, through those intermediates, to one of
 //!    the entry's CA certificates, for client use (`verify_for_usage` with
 //!    [`webpki::KeyUsage::client_auth`]) at the request's time. That checks every
-//!    signature in the path with the algorithms of the listener's `ring` provider, the dates
+//!    signature in the path with the algorithms of the listener's TLS provider, the dates
 //!    of every certificate in the path, `basicConstraints` (the client's certificate must not
 //!    be a CA, every issuer must be one, path lengths), the extended key usage (`clientAuth`
 //!    when the certificate lists any), unknown critical extensions, and the name constraints

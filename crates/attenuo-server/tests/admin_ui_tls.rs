@@ -82,6 +82,7 @@ fn section(cert: PathBuf, key: PathBuf) -> ServerTlsSection {
         cert_pem_path: cert,
         key_pem_path: key,
         client_certificates: ClientCertificates::Off,
+        key_exchange: Default::default(),
     }
 }
 

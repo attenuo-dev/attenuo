@@ -822,7 +822,7 @@ async fn drive(
     duration: Duration,
     metrics: Option<(&reqwest::Client, &str)>,
 ) -> Result<DriveOut> {
-    let http = reqwest::Client::builder()
+    let http = attenuo_tls::http_client_builder()
         .pool_max_idle_per_host(conc)
         .timeout(Duration::from_secs(30))
         .build()?;
@@ -1374,7 +1374,7 @@ pub async fn run(opts: Opts) -> Result<()> {
         return Ok(());
     }
 
-    let http = reqwest::Client::builder()
+    let http = attenuo_tls::http_client_builder()
         .timeout(Duration::from_secs(30))
         .build()?;
     let mut report = Report {
