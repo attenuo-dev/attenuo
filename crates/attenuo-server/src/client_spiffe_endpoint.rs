@@ -64,6 +64,11 @@
 //! the start (or the reload): the message says to remove it, which makes the bootstrap bundle
 //! the one held again. A good file written with another bootstrap file, or for another URL,
 //! trust domain or endpoint SPIFFE ID than the entry's, is not used ([`StateRead::Stale`]).
+//!
+//! The team of a tenant may change its directory while the server runs. A tenant's state file is
+//! therefore reached beneath the tenant's directory at each read, write and rename, with no link
+//! followed at any component ([`StatePlace::Tenant`]). When a directory on its path became a link
+//! or is gone since the load, nothing is written and the log says so.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -78,7 +83,7 @@ use sha2::{Digest, Sha256};
 
 use crate::client_spiffe::{Parsed, Roots, MAX_BUNDLE_BYTES};
 use crate::tenancy::files::{DirState, WrittenFile};
-use crate::tenancy::paths::ReadFile;
+use crate::tenancy::paths::{ReadFile, TenantDir, WrittenPlace};
 
 /// The `attenuo_spiffe_bundle_state` version [`state_document`] writes, and the only one read.
 /// Version 2 added `bootstrap_sha256`; a file of version 1 (never released) is refused with
@@ -142,6 +147,8 @@ pub(crate) struct Endpoint {
     /// `tls_client_spiffe_bundle_state_path` as written, and as [`canonical`] makes it.
     pub(crate) state_path: PathBuf,
     pub(crate) state_key: PathBuf,
+    /// Where the state file is read and written after the load.
+    pub(crate) state_place: StatePlace,
     pub(crate) trust: Arc<Trust>,
     /// The roots digest and sequence the state file holds, as far as this source knows; read
     /// and set under `write_lock`.
@@ -154,6 +161,73 @@ pub(crate) struct Endpoint {
     /// Set when the state file was [`StateRead::Stale`] at load: it is set aside when the
     /// source goes in force ([`Endpoint::set_aside_stale_state`]).
     stale: AtomicBool,
+}
+
+/// Where a source's state file is.
+#[derive(Debug, Clone)]
+pub(crate) enum StatePlace {
+    /// The platform's, at its path, links in it followed.
+    Path(PathBuf),
+    /// A tenant's: reached beneath the tenant's directory each time, no link followed.
+    Tenant(WrittenPlace),
+}
+
+impl StatePlace {
+    /// The place of the state file `path`: beneath the tenant's directory while a tenant's files
+    /// are checked or its state is built on this thread ([`crate::tenancy::files::written`]).
+    ///
+    /// # Errors
+    ///
+    /// For a tenant's source whose state file was not read with the tenant's files: it is never
+    /// taken for the platform's.
+    pub(crate) fn of(path: &Path) -> Result<Self, String> {
+        match crate::tenancy::files::written(path) {
+            Some(read) => Ok(Self::Tenant(read?.place.clone())),
+            None if crate::idp::jwks::build_egress().is_some() => {
+                Err("not among the tenant's checked files".into())
+            }
+            None => Ok(Self::Path(path.to_path_buf())),
+        }
+    }
+
+    /// The state file as it is on disk now, `None` when there is none.
+    pub(crate) fn read(&self) -> Result<Option<ReadFile>, String> {
+        match self {
+            Self::Path(path) => state_on_disk(path),
+            Self::Tenant(place) => {
+                let dir = place
+                    .open_dir()
+                    .map_err(|e| format!("its directory cannot be read ({e})"))?;
+                state_in(&dir, place)
+            }
+        }
+    }
+
+    /// Put `bytes` in the place of the state file atomically: a new file of mode 0600 (on Unix)
+    /// next to it, flushed, renamed over it, and the directory flushed. The temporary file is
+    /// removed on failure. In a tenant's directory all of it is done in the open directory.
+    pub(crate) fn write(&self, bytes: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::Path(path) => write_state(path, bytes),
+            Self::Tenant(place) => {
+                let tmp = temporary_name(&place.name().to_string_lossy());
+                place.open_dir()?.replace(place.name(), tmp.as_ref(), bytes)
+            }
+        }
+    }
+
+    /// Rename the state file to `<name>.stale` in its directory, replacing an older one.
+    pub(crate) fn set_aside(&self) -> std::io::Result<()> {
+        let stale = |name: &std::ffi::OsStr| {
+            let mut aside = name.to_owned();
+            aside.push(".stale");
+            aside
+        };
+        match self {
+            Self::Path(path) => std::fs::rename(path, stale(path.as_os_str())),
+            Self::Tenant(place) => place.open_dir()?.rename(place.name(), &stale(place.name())),
+        }
+    }
 }
 
 impl std::fmt::Debug for Endpoint {
@@ -230,6 +304,12 @@ impl Endpoint {
         if !quiet {
             log_held(settings, trust_domain, &roots, from, now);
         }
+        let state_place = StatePlace::of(settings.state_path).map_err(|e| {
+            format!(
+                "tls_client_spiffe_bundle_state_path {:?}: {e}",
+                settings.state_path.display().to_string()
+            )
+        })?;
         let state_key = canonical(settings.state_path);
         Ok(Self {
             id: settings.id.to_owned(),
@@ -238,6 +318,7 @@ impl Endpoint {
             state_path: settings.state_path.to_path_buf(),
             write_lock: state_lock(&state_key),
             state_key,
+            state_place,
             trust: Arc::new(Trust::new(roots, from)),
             persisted: Mutex::new(persisted),
             retired: AtomicBool::new(false),
@@ -256,14 +337,15 @@ impl Endpoint {
         if !self.stale.swap(false, Ordering::SeqCst) {
             return;
         }
-        let (path, key, td, id, boot) = (
+        let (place, path, key, td, id, boot) = (
+            self.state_place.clone(),
             self.state_path.clone(),
             key.to_owned(),
             trust_domain.to_owned(),
             self.id.clone(),
             self.bootstrap_sha256.clone(),
         );
-        let run = move || set_aside(&path, &key, &td, &id, &boot);
+        let run = move || set_aside(&place, &path, &key, &td, &id, &boot);
         match self.write_lock.clone().try_lock_owned() {
             Ok(guard) => {
                 run();
@@ -302,9 +384,10 @@ impl Endpoint {
     }
 }
 
-/// Rename the state file `path` to `<name>.stale` when it is still stale for the source of
-/// `key`, `trust_domain`, `endpoint_id` and `bootstrap_sha256`.
+/// Rename the state file at `place` (`path` names it in the log) to `<name>.stale` when it is
+/// still stale for the source of `key`, `trust_domain`, `endpoint_id` and `bootstrap_sha256`.
 fn set_aside(
+    place: &StatePlace,
     path: &Path,
     key: &str,
     trust_domain: &str,
@@ -312,7 +395,7 @@ fn set_aside(
     bootstrap_sha256: &str,
 ) {
     // The file on disk now, never one read before: it is about to be renamed.
-    let now = state_on_disk(path).and_then(|read| {
+    let now = place.read().and_then(|read| {
         judge_state(
             read.as_ref(),
             key,
@@ -324,14 +407,11 @@ fn set_aside(
     if !matches!(now, Ok(StateRead::Stale(_))) {
         return;
     }
-    let mut aside = path.as_os_str().to_owned();
-    aside.push(".stale");
-    let aside = PathBuf::from(aside);
-    match std::fs::rename(path, &aside) {
+    match place.set_aside() {
         Ok(()) => tracing::info!(
             trust_domain,
             state_path = %path.display(),
-            set_aside_as = %aside.display(),
+            set_aside_as = %format_args!("{}.stale", path.display()),
             "SPIFFE state file not used, set aside: it can no longer be the bundle held"
         ),
         Err(e) => tracing::warn!(
@@ -538,9 +618,18 @@ fn read_small(
     max: usize,
     follow: bool,
 ) -> Result<Option<(Vec<u8>, std::fs::File)>, String> {
+    read_opened(open(path, follow), max, follow)
+}
+
+/// [`read_small`] of a file opened as `file`.
+fn read_opened(
+    file: std::io::Result<std::fs::File>,
+    max: usize,
+    follow: bool,
+) -> Result<Option<(Vec<u8>, std::fs::File)>, String> {
     use std::io::Read;
     let unreadable = |e: std::io::Error| format!("cannot read the file ({e})");
-    let file = match open(path, follow) {
+    let file = match file {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) if !follow && is_symlink_refusal(&e) => {
@@ -649,33 +738,72 @@ fn state_on_disk(path: &Path) -> Result<Option<ReadFile>, String> {
     let Some((bytes, file)) = read_small(path, MAX_STATE_BYTES, false)? else {
         return Ok(None);
     };
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot read the file ({e})"))?;
+    Ok(Some(with_owner(bytes, &meta)))
+}
+
+/// A tenant's state file at `place` in its open directory `dir`, `None` when there is none. As
+/// any file of a tenant, it must have one name only ([`crate::tenancy::paths::one_name`]).
+fn state_in(
+    dir: &crate::tenancy::beneath::Dir,
+    place: &WrittenPlace,
+) -> Result<Option<ReadFile>, String> {
+    let opened = dir.open_file(place.name());
+    let Some((bytes, file)) = read_opened(opened, MAX_STATE_BYTES, false)? else {
+        return Ok(None);
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot read the file ({e})"))?;
+    crate::tenancy::paths::one_name(&meta).map_err(|why| format!("the file {why}"))?;
+    Ok(Some(with_owner(bytes, &meta)))
+}
+
+/// `bytes`, with the owner and mode of the file they were read from.
+fn with_owner(bytes: Vec<u8>, meta: &std::fs::Metadata) -> ReadFile {
     #[cfg(unix)]
     let (uid, mode) = {
         use std::os::unix::fs::MetadataExt;
-        let meta = file
-            .metadata()
-            .map_err(|e| format!("cannot read the file ({e})"))?;
         (meta.uid(), meta.mode())
     };
     #[cfg(not(unix))]
     let (uid, mode) = {
-        drop(file);
+        let _ = meta;
         (0, 0)
     };
-    Ok(Some(ReadFile {
+    ReadFile {
         bytes: bytes.into(),
         uid,
         mode,
-    }))
+    }
 }
 
-/// The state file at `path` and its directory as they are on disk now, for a tenant's checked
-/// files ([`crate::tenancy::files`]).
-pub(crate) fn read_written(path: &Path) -> WrittenFile {
-    WrittenFile {
-        file: state_on_disk(path),
-        dir: dir_on_disk(path),
-    }
+/// The state file at `canonical` in the tenant's directory `tenant`, and its own directory, both
+/// through one open handle, for the tenant's checked files ([`crate::tenancy::files`]).
+///
+/// # Errors
+///
+/// When `canonical` is no place of that directory.
+pub(crate) fn read_written(tenant: &TenantDir, canonical: &Path) -> Result<WrittenFile, String> {
+    let place = tenant.written_place(canonical)?;
+    let unreadable = |e: std::io::Error| format!("its directory cannot be read ({e})");
+    let (file, dir) = match tenant.dir_of(&place) {
+        Ok(dir) => {
+            let state = dir.owner_and_mode().map(|(uid, mode)| DirState {
+                is_dir: true,
+                uid,
+                mode,
+            });
+            (state_in(&dir, &place), state.map_err(unreadable))
+        }
+        Err(e) => {
+            let why = unreadable(e);
+            (Err(why.clone()), Err(why))
+        }
+    };
+    Ok(WrittenFile { place, file, dir })
 }
 
 /// The directory of the state file `path` as it is now.
@@ -806,21 +934,22 @@ pub(crate) fn state_document(
     out
 }
 
-/// Write `bytes` to `path` atomically: a new file of mode 0600 (on Unix) next to it, flushed,
-/// renamed over `path`, and the directory flushed. The temporary file is removed on failure.
+/// A name for the file that is renamed over `name` once it is written, new at each call.
+fn temporary_name(name: &str) -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!(".{name}.{}.{n}.tmp", std::process::id())
+}
+
+/// [`StatePlace::write`] for the platform's state file at `path`.
 pub(crate) fn write_state(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    static NEXT: AtomicU64 = AtomicU64::new(0);
     let dir = parent_dir(path);
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let tmp = dir.join(format!(
-        ".{name}.{}.{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
+    let tmp = dir.join(temporary_name(&name));
     let written = (|| {
         let mut o = std::fs::OpenOptions::new();
         o.write(true).create_new(true);

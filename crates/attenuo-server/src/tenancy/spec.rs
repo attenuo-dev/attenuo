@@ -57,6 +57,7 @@ use crate::config::{
     ActorTrustConfig, AgentConfig, ApprovalsSection, Config, IdpConfig, LeaseNotifySection,
     PepConfig, PolicySection, RootGrant, TenantCaps,
 };
+use crate::tenancy::beneath::FileId;
 use crate::tenancy::digests::{ContentSha256, FileDigest, FileDigests, Shown};
 use crate::tenancy::egress::EgressAllow;
 use crate::tenancy::paths::{name_of, FileNames, TenantDir};
@@ -573,15 +574,11 @@ pub fn files_state(parent: &Path, id: &TenantId) -> Result<(FileDigests, bool), 
 /// regular file, unreadable or not UTF-8.
 fn read_tenant_file(dir: &TenantDir) -> Result<(PathBuf, Vec<u8>, String), String> {
     let file_path = dir.root().join(TENANT_FILE);
-    match std::fs::symlink_metadata(&file_path) {
-        Ok(m) if m.file_type().is_symlink() => {
-            return Err(format!(
-                "{TENANT_FILE} is a symbolic link, which is refused"
-            ));
-        }
-        Ok(m) if !m.is_file() => return Err(format!("{TENANT_FILE} is not a regular file")),
-        Ok(_) => {}
-        Err(e) => return Err(format!("{TENANT_FILE} cannot be read: {e}")),
+    // First for the text of a refusal; the read itself follows no link either.
+    if dir.is_link(TENANT_FILE) {
+        return Err(format!(
+            "{TENANT_FILE} is a symbolic link, which is refused"
+        ));
     }
     let bytes = dir
         .read(&file_path)
@@ -1173,25 +1170,6 @@ struct Named {
     id: Option<FileId>,
 }
 
-/// The device and inode of a file.
-type FileId = (u64, u64);
-
-/// The [`FileId`] of the file at `path`: none when there is no file yet, or on a system without
-/// inodes.
-fn file_id(path: &Path) -> Option<FileId> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        let meta = std::fs::metadata(path).ok()?;
-        Some((meta.dev(), meta.ino()))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        None
-    }
-}
-
 /// Apply the path rule to every path of `file`, replacing each with its canonical path, and
 /// refuse a policy file that is another file of the tenant too ([`policy_file_is_its_own`]).
 fn check_paths(dir: &mut TenantDir, file: &mut TenantFile) -> Result<Marked, String> {
@@ -1218,11 +1196,11 @@ fn check_paths(dir: &mut TenantDir, file: &mut TenantFile) -> Result<Marked, Str
                 .strip_prefix(dir.root())
                 .unwrap_or(&canonical)
                 .to_owned(),
-            id: file_id(&canonical),
+            id: dir.file_id(&canonical),
         });
         *path = canonical;
     }
-    policy_file_is_its_own(&named, file_id(&dir.root().join(TENANT_FILE)))?;
+    policy_file_is_its_own(&named, dir.file_id(&dir.root().join(TENANT_FILE)))?;
     Ok(marked)
 }
 
@@ -1631,7 +1609,7 @@ fn digest_files_keeping(
     // that cannot be read is theirs to refuse.
     if let Some(keep) = keep {
         for canonical in &marked.written {
-            let now = crate::client_spiffe_endpoint::read_written(canonical);
+            let now = crate::client_spiffe_endpoint::read_written(dir, canonical)?;
             keep.insert_written(canonical.clone(), now);
         }
     }

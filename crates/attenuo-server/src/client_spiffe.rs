@@ -983,11 +983,8 @@ pub(crate) async fn persist(inner: &Arc<Inner>) {
         &bundle.roots.ders(),
         bundle.sequence,
     );
-    let path = ep.state_path.clone();
-    let written = tokio::task::spawn_blocking(move || {
-        crate::client_spiffe_endpoint::write_state(&path, &doc)
-    })
-    .await;
+    let place = ep.state_place.clone();
+    let written = tokio::task::spawn_blocking(move || place.write(&doc)).await;
     match written {
         Ok(Ok(())) => {
             tracing::info!(

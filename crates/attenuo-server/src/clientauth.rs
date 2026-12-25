@@ -2723,6 +2723,13 @@ impl ClientSets {
             .collect()
     }
 
+    /// The bundle source of the agent `id`.
+    #[cfg(test)]
+    pub(crate) fn bundle_source_for_tests(&self, id: &str) -> crate::client_spiffe::BundleSource {
+        let client = self.agents.find(id).unwrap();
+        client.spiffe.as_ref().unwrap().source.clone()
+    }
+
     /// The CRLs of every entry of both lists.
     pub(crate) fn crl_sets(&self) -> impl Iterator<Item = &crate::client_crl::CrlSet> + Clone {
         self.agents.crl_sets().chain(self.peps.crl_sets())

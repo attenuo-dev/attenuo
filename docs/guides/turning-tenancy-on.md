@@ -238,7 +238,7 @@ Check on each of them that `drift` in `GET /admin/cluster` is empty. It does not
 
    `attenuo admin operator new` prints an entry for the server's own config. Take only its `token_sha256`, and keep the token.
 
-   Paths are relative to the tenant's directory. What the file may hold is in the [reference](../reference/config.md#the-tenant-file-tenanttoml).
+   Paths are relative to the tenant's directory, and lead to files inside it. What the file may hold is in the [reference](../reference/config.md#the-tenant-file-tenanttoml).
 
 2. **The key.** On SQLite the server makes the tenant's key when it first loads the tenant. On Postgres every node must have the same key. With a shared keys directory the leader makes it. Without one, make it yourself and copy it to every node before you go on:
 

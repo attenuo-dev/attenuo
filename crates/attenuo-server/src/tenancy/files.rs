@@ -30,7 +30,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::tenancy::paths::ReadFile;
+use crate::tenancy::paths::{ReadFile, WrittenPlace};
 
 /// A tenant's files by canonical path, as read once for a build.
 #[derive(Default)]
@@ -42,6 +42,8 @@ pub(crate) struct CheckedFiles {
 /// A file the server writes itself in a tenant's directory (the state file of a SPIFFE bundle),
 /// as it was when the tenant's files were read. No digest covers it.
 pub(crate) struct WrittenFile {
+    /// Where it is written later.
+    pub(crate) place: WrittenPlace,
     /// The file, `None` when there is none yet, or why it cannot be read.
     pub(crate) file: Result<Option<ReadFile>, String>,
     /// Its directory, or why it cannot be read.
@@ -246,21 +248,25 @@ mod tests {
         });
     }
 
-    /// The modules a tenant's build (and a tenants reload's checks) reach, and how many direct
-    /// file reads or opens each has outside its tests, with why each is not a tenant file read
-    /// around the checked readers. A new direct read in one of them fails here: route it
+    /// The modules a tenant's build (and a tenants reload's checks) reach, and how many lines
+    /// with a direct call that reaches a file ([`CALLS`]) each has outside its tests, with why
+    /// none is a tenant's file reached around the checked readers. A new one fails here: route it
     /// through [`checked`] (or [`checked_file`], [`read_to_string`]) and list it, or say here
     /// why it never reads a tenant file.
     const BUILD_MODULES: &[(&str, usize, &str)] = &[
         ("tenancy/runtime.rs", 0, ""),
         ("tenancy/spec.rs", 0, ""),
         ("tenancy/policy_checks.rs", 0, ""),
-        ("tenancy/paths.rs", 3, "open_no_follow: the open of TenantDir::read_file, which reads the checked bytes themselves; open_nonblocking: the open of a platform file (the default tenant's bounded policy read)"),
+        ("tenancy/mod.rs", 1, "the names in the tenants directory, which is the platform's"),
+        ("tenancy/held.rs", 1, "whether the tenants directory has an entry of a tenant's name"),
+        ("tenancy/policy_reload.rs", 0, ""),
+        ("tenancy/paths.rs", 6, "open_no_follow (4) and open_nonblocking (2) open platform files only: the guard, and the default tenant's bounded policy read. TenantDir reads through tenancy::beneath"),
+        ("tenancy/beneath.rs", 18, "every open, look and rename in a tenant's directory: the directory itself by its name in the tenants directory, then one component at a time from an open directory (openat, statat, readlinkat, renameat, unlinkat), or a found place in one call (openat2)"),
         ("tenancy/files.rs", 1, "read_to_string: the disk only when no build is on this thread"),
-        ("state.rs", 2, "the write of a new key file, and the key of the platform's [encryption] at start, which is refused beside tenancy"),
-        ("issuer_load.rs", 2, "the platform's issuer key and previous keys at start (a tenant's keys come from its keyring)"),
-        ("config.rs", 3, "the platform's config file (Config::load, load_with_env) and the archive_dir write probe"),
-        ("tls.rs", 1, "open_nonblocking: read_file opens the disk only after files::checked_file found no build"),
+        ("state.rs", 9, "the write of a new key file, and the key of the platform's [encryption] at start, which is refused beside tenancy; the directories of the store and of a new key file, the check of the default tenant's policy path, and the store's own path and device"),
+        ("issuer_load.rs", 3, "the platform's issuer key, whether its file is there, and the previous keys at start (a tenant's keys come from its keyring)"),
+        ("config.rs", 5, "the platform's config file (Config::load, load_with_env) and archive_dir with its write probe"),
+        ("tls.rs", 3, "open_nonblocking: read_file opens the disk only after files::checked_file found no build"),
         ("idp/jwks.rs", 1, "read_ca_file calls the disk reader (attenuo_kms::ca_file) only after files::checked found no build"),
         ("idp/mod.rs", 0, ""),
         ("idp/intake.rs", 0, ""),
@@ -271,8 +277,8 @@ mod tests {
         ("client_spiffe.rs", 0, ""),
         (
             "client_spiffe_endpoint.rs",
-            9,
-            "its open helpers (4), read_small and its call for the bootstrap bundle after files::checked found no build, the state file the server writes (read_state, left out of the digest), and the state file's write and directory sync",
+            15,
+            "of a platform source only: its open helpers and the directory of its state file, that file's read, write, rename and directory sync, and read_small for the bootstrap bundle after files::checked found no build. A tenant's state file goes through StatePlace::Tenant, beneath its directory",
         ),
         ("upstream_credentials.rs", 0, ""),
         ("config/token_brokers.rs", 0, ""),
@@ -292,28 +298,51 @@ mod tests {
         ("../../attenuo-proxy/src/credential.rs", 0, ""),
     ];
 
-    /// No module a tenant's build reaches reads a file but through the checked readers, except
-    /// the reads [`BUILD_MODULES`] lists with their reasons. The key of `[encryption]` counts as
-    /// a read: its key file, its Vault token and the CA file of its Vault are the platform's, and
-    /// are read from the disk.
+    /// The calls that count: those that reach a file by a path or a name, and the readers of the
+    /// platform's own files. The key of `[encryption]` is one: its key file, its Vault token and
+    /// the CA file of its Vault are the platform's, and are read from the disk.
+    const CALLS: &[&str] = &[
+        "fs::read(",
+        "fs::read_to_string(",
+        "File::open(",
+        "OpenOptions::new(",
+        "tokio::fs::",
+        "read_small(",
+        "fs::read_dir(",
+        "fs::read_link(",
+        "ca_file::read(",
+        "build_wrapper(",
+        "OpeningWrapper::start(",
+        "key_check(",
+        "open_key(",
+        "OfServer::at_start(",
+        "fs::canonicalize(",
+        "fs::metadata(",
+        "fs::symlink_metadata(",
+        "fs::rename(",
+        "fs::write(",
+        "fs::remove_file(",
+        "fs::create_dir(",
+        "fs::create_dir_all(",
+        "fs::hard_link(",
+        "openat(",
+        "openat2(",
+        "renameat(",
+        "open_no_follow(",
+        "open_nonblocking(",
+        "fs::open(",
+        "statat(",
+        "readlinkat(",
+        "unlinkat(",
+        ".exists()",
+        "fs::copy(",
+        "fs::set_permissions(",
+    ];
+
+    /// No module a tenant's build reaches reads, looks up or changes a file but through the
+    /// checked readers, except with the calls [`BUILD_MODULES`] lists with their reasons.
     #[test]
     fn every_read_reachable_from_a_tenant_build_goes_through_the_checked_readers() {
-        const READS: [&str; 14] = [
-            "fs::read(",
-            "fs::read_to_string(",
-            "File::open(",
-            "OpenOptions::new(",
-            "tokio::fs::",
-            "read_small(",
-            "fs::read_dir(",
-            "fs::read_link(",
-            "ca_file::read(",
-            "build_wrapper(",
-            "OpeningWrapper::start(",
-            "key_check(",
-            "open_key(",
-            "OfServer::at_start(",
-        ];
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut found = Vec::new();
         for (module, want, why) in BUILD_MODULES {
@@ -327,7 +356,7 @@ mod tests {
             let got = code
                 .lines()
                 .filter(|l| !l.trim_start().starts_with("//"))
-                .filter(|l| READS.iter().any(|r| l.contains(r)))
+                .filter(|l| CALLS.iter().any(|r| l.contains(r)))
                 .count();
             if got != *want {
                 found.push(format!(

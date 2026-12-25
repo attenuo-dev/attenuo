@@ -454,6 +454,10 @@ Single-use credentials:
 
 22. **The marker of a used client assertion names its tenant.** Section 7 says that every key of `used_credentials` is global. The key of a client assertion (`private_key_jwt`) now holds the tenant, for every tenant but the default, whose key is as before. So clients with the same id in two tenants can send the same `jti`. An assertion is still valid at one tenant only, because its `aud` is the issuer URL of one tenant, and there it is used once for each list of clients, as before ([ADR-0017](0017-private-key-jwt.md)). To keep that true for the default tenant, a start with tenancy on refuses an `[issuer] issuer` that is `<public_url>/t` or lies under it. The keys of ID tokens, ID-JAGs and actor tokens stay global as section 7 says: one such token can be valid at two tenants that trust the same issuer.
 
+Files on disk:
+
+23. **A tenant's files are reached from its open directory.** The path rule of section 2 judges the place a path leads to. To find it, the server opens the tenant's directory once for each load, build of its state and write, and follows a path from there one name at a time, each in the directory opened for the name before, links included. A link that leads out at any point is refused, and so is an absolute one that does not start with the tenant's directory as the server knows it. The files the server writes go into the open directory. This needs a Unix system, so tenancy is refused on others. The tenants directory itself must be the platform's alone, which the server does not check ([config reference](../reference/config.md#the-tenant-file-tenanttoml)).
+
 ### Facts used from memory, not verified
 
 The PRs that rely on these must check them:

@@ -30,6 +30,11 @@
 pub(crate) mod access;
 pub(crate) mod admin;
 pub(crate) mod admin_routes;
+#[cfg(unix)]
+pub(crate) mod beneath;
+#[cfg(not(unix))]
+#[path = "beneath_elsewhere.rs"]
+pub(crate) mod beneath;
 mod compared;
 pub(crate) mod digests;
 pub mod egress;
