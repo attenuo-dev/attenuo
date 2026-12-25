@@ -15,6 +15,7 @@ import threading
 import warnings
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -626,8 +627,8 @@ def test_an_httpx_without_the_method_is_refused(
     url = "https://server.test"
     resource = f"{url}/mcp/files"
     crt, key = client_cert.write(tmp_path, "planner")
-    with_ca = {"tls_ca_cert": write(tmp_path / "ca.pem", ca.pem)}
-    with_cert = {**with_ca, "tls_client_cert": crt, "tls_client_key": key}
+    with_ca: dict[str, Any] = {"tls_ca_cert": write(tmp_path / "ca.pem", ca.pem)}
+    with_cert: dict[str, Any] = {**with_ca, "tls_client_cert": crt, "tls_client_key": key}
     makers: list[Callable[[], object]] = [
         lambda: Client(url),
         lambda: Client(url, **with_ca),
