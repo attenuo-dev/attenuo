@@ -24,7 +24,9 @@
 //! up to that: with several files that each answer just in time it fails at its 60 s, nothing
 //! of it stays in force, the node steps down, and a takeover is tried again, by this node or
 //! another. One file that does not answer costs it at most the limit of that read, or the
-//! takeover fails with the reload whose file it is.
+//! takeover fails with the reload whose file it is. Its last step, the delegated token keys
+//! (`take_token_keys` in `crate::takeover`), waits 10 s at most and never more than half of the
+//! time that is left, and does not fail: it takes no time from the reads before it.
 //!
 //! It also waits for the keys reload of a tenant that is under way when it begins. The read of
 //! that reload has a limit for this reason too ([`crate::tenancy::key_reload`]).

@@ -1081,7 +1081,14 @@ fn record_refund(
             Err(super::not_audited(TOOL, &ApiError::from(failed.error)))
         }
         Err(failed) => {
-            super::log_unaudited(state, who, TOOL, &arguments, &logged, &failed.error);
+            super::log_unaudited(
+                &state.metrics,
+                who,
+                TOOL,
+                &arguments,
+                &logged,
+                &failed.error,
+            );
             Ok(None)
         }
     }

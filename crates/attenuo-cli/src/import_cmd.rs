@@ -82,6 +82,7 @@ fn answer(
     ask.reader = reader;
     ask.dry_run = args.dry_run;
     ask.max_rows = args.max_rows;
+    ask.delegated_keys_out.clone_from(&args.delegated_keys_out);
     ask.held_kids.clone_from(&servers.kids);
     ask.platform_kids = Some(servers.platform_kids.clone());
     let result = match &target {
@@ -299,6 +300,11 @@ fn reported(
         TenantImportReport::DryRun(m, rows) => ("not_imported", m, false, rows),
     };
     let written = matches!(report, TenantImportReport::Imported(..));
+    // Without a file the source would have been refused; a dry run made none.
+    let keys_out = args
+        .delegated_keys_out
+        .as_deref()
+        .filter(|_| kept && rows.delegated_keys > 0);
     // Refused for a new import; one made before may have got such a key since.
     let shared: Vec<String> = marker
         .source_kids
@@ -339,6 +345,10 @@ fn reported(
         "state": state,
         "source_chain": chain_json(marker, rows),
         "tables": rows.tables,
+        "delegated_keys": {
+            "rows": rows.delegated_keys,
+            "path": keys_out.map(|p| p.display().to_string()),
+        },
         "marker": kept.then(|| marker_json(marker)),
         "warnings": warnings,
         "tokens_note": tokens,
@@ -362,6 +372,16 @@ fn reported(
         ),
     }];
     lines.extend(chain_lines(marker, rows));
+    if rows.delegated_keys > 0 {
+        lines.push(format!(
+            "token keys:      {} certificate(s) of delegated token keys, not copied{}",
+            rows.delegated_keys,
+            keys_out.map_or_else(
+                || "; the import writes them to the file of --delegated-keys-out".to_owned(),
+                |p| format!(": they are in {}, to be kept with the audit log", path(p)),
+            )
+        ));
+    }
     lines.push(format!(
         "target's keys:   {} key id(s) read with {}{}{}",
         servers.kids.len(),

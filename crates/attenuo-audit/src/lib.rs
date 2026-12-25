@@ -121,7 +121,7 @@ pub use console_accounts::{
     GroupCounts, GroupCreate, GroupDeleted, GroupProblem, JoinSettings, MemberOp, NewAccount,
     NewGroup, Page, UnknownAccounts, ACCOUNTS_BUSY, MAX_ACCOUNT_TEXT_BYTES,
 };
-pub use delegated_keys::{DelegatedKeyRow, DelegatedKeysIn};
+pub use delegated_keys::{DelegatedKeyRow, DelegatedKeys, DelegatedKeysIn};
 pub use enable::{
     complete_enable, AuditTenancy, EnableCommand, EnableCommandError, EnableOutcome, EnablePoint,
     EnableReport, ImportRows, InForceMark, TenancyFacts, TenancyMarker, TenancyProgress,
@@ -167,8 +167,8 @@ pub use log::{
 };
 pub use memory::MemoryAudit;
 pub use names::{
-    ConfirmBinding, NameCounts, NameState, TenantName, TENANT_NAMES_MAX, TOOL_TENANT_NAME_REUSED,
-    TOOL_TENANT_RETIRED,
+    ConfirmBinding, NameCounts, NameState, TenantName, TENANT_NAMES_MAX, TENANT_NAME_KEYS_IN_FORCE,
+    TOOL_TENANT_NAME_REUSED, TOOL_TENANT_RETIRED,
 };
 pub use opened_export::{OpenedEnd, OpenedHeader, Unopened, OPENED_FORMAT};
 pub use pending::{

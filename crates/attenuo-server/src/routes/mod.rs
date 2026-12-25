@@ -678,7 +678,7 @@ pub(crate) fn append_taken(
     let logged = serde_json::to_string(&record).unwrap_or_default();
     if let Err(e) = refuse_platform_tool_elsewhere(state, audit, tool) {
         let refused = attenuo_audit::AuditError::Storage(e.detail.clone());
-        log_unaudited(state, actor, tool, arguments, &logged, &refused);
+        log_unaudited(&state.metrics, actor, tool, arguments, &logged, &refused);
         return None;
     }
     let appended = state.metrics.time_audit_append(|| match slack {
@@ -688,7 +688,7 @@ pub(crate) fn append_taken(
     match appended {
         Ok(_) => Some(id),
         Err(e) => {
-            log_unaudited(state, actor, tool, arguments, &logged, &e);
+            log_unaudited(&state.metrics, actor, tool, arguments, &logged, &e);
             None
         }
     }
@@ -698,18 +698,19 @@ pub(crate) fn append_taken(
 /// JSON): logged at error level with the record, and counted in
 /// `admin_actions_unaudited_total{tool}`.
 pub(crate) fn log_unaudited(
-    state: &AppState,
+    metrics: &crate::metrics::Metrics,
     actor: &AdminIdentity,
     tool: &str,
     arguments: &Value,
     logged: &str,
     e: &attenuo_audit::AuditError,
 ) {
-    state.metrics.admin_action_unaudited(tool);
+    metrics.admin_action_unaudited(tool);
     // The words the log said before the record was added to the line.
     let what = match tool {
         "admin.lease.revoke" => "admin revoke",
         "admin.keys.reload" => "keys reload",
+        "admin.keys.withdraw" => "withdrawal of the delegated token keys",
         "admin.budget.refund" => "budget refund",
         "admin.operators.reload" => "operators reload",
         "admin.agents.reload" => "agents reload",
@@ -856,7 +857,14 @@ pub(crate) fn record_revocation<T: Revoked>(
     };
     let Some(pending) = pending else {
         // The revocation is in the store; its record is not.
-        log_unaudited(state, actor, TOOL, &arguments, &logged, &failed.error);
+        log_unaudited(
+            &state.metrics,
+            actor,
+            TOOL,
+            &arguments,
+            &logged,
+            &failed.error,
+        );
         return Ok((value, None, false));
     };
     if failed.applied {
@@ -945,7 +953,7 @@ pub(crate) fn record_revocation<T: Revoked>(
             let value = with_first(value, later);
             let (_, arguments, _) = shown(&value);
             let logged = serde_json::to_string(&record_of(&value)).unwrap_or_default();
-            log_unaudited(state, actor, TOOL, &arguments, &logged, &e);
+            log_unaudited(&state.metrics, actor, TOOL, &arguments, &logged, &e);
             Ok((value, None, false))
         }
     }

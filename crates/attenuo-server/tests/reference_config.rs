@@ -136,6 +136,9 @@ token_env = "VAULT_TOKEN"
 token_path = "/run/secrets/vault-token"
 ca_pem_path = "vault-ca.pem"
 max_signatures_per_second = 50
+token_signing = "delegated"
+delegated_key_lifetime_seconds = 3600
+jwks_publish_ahead_seconds = 300
 
 [issuer.gcp_kms]
 key = "projects/p/locations/global/keyRings/r/cryptoKeys/k"
@@ -143,6 +146,8 @@ key_version = 2
 verify_versions = [1]
 expected_kids = ["AAAAAAAAAAAAAAAAAAAAAA"]
 token_signing = "direct"
+delegated_key_lifetime_seconds = 3600
+jwks_publish_ahead_seconds = 300
 max_signatures_per_second = 100
 credentials = "metadata"
 protection_level = "SOFTWARE"

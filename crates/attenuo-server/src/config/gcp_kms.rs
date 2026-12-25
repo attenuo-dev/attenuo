@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::TokenSigning;
+use super::token_signing::{TokenSigning, TokenSigningKeys};
 
 /// `[issuer.gcp_kms]`: sign with an Ed25519 key version (`EC_SIGN_ED25519`) that Google Cloud
 /// KMS holds. Holds no secret: the access token comes from the metadata server.
@@ -26,9 +26,18 @@ pub struct GcpKmsSignerSection {
     /// not here refuses the start and the reload. Required and not empty. Google is not trusted
     /// to say which keys are the issuer's.
     pub expected_kids: Vec<String>,
-    /// What signs the tokens. Required, so that a default can be chosen later without changing
-    /// what an existing file means.
+    /// Who signs the tokens: Google at each token (`"direct"`), or a short-lived key in memory
+    /// that the key at Google certifies (`"delegated"`, which no section takes yet). Required,
+    /// so that a default can be chosen later without changing what an existing file means.
     pub token_signing: TokenSigning,
+    /// With `token_signing = "delegated"`: how long one such key signs (600 to 86,400,
+    /// default 3,600).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_key_lifetime_seconds: Option<u64>,
+    /// With `token_signing = "delegated"`: how long the next key is in the JWKS before it signs
+    /// (60 to half of the lifetime, default 300).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwks_publish_ahead_seconds: Option<u64>,
     /// How many signatures this server asks Google for each second, retries included (at least
     /// 5). A fifth of it, at least 2, is kept for the audit log. Required: the project's quota
     /// is shared with everything else that uses it.
@@ -63,6 +72,14 @@ impl std::fmt::Debug for GcpKmsSignerSection {
             .field("verify_versions", &self.verify_versions)
             .field("expected_kids", &self.expected_kids)
             .field("token_signing", &self.token_signing)
+            .field(
+                "delegated_key_lifetime_seconds",
+                &self.delegated_key_lifetime_seconds,
+            )
+            .field(
+                "jwks_publish_ahead_seconds",
+                &self.jwks_publish_ahead_seconds,
+            )
             .field("max_signatures_per_second", &self.max_signatures_per_second)
             .field("credentials", &self.credentials)
             .field("protection_level", &self.protection_level)
@@ -70,6 +87,18 @@ impl std::fmt::Debug for GcpKmsSignerSection {
             .field("timeout_ms", &self.timeout_ms)
             .field("max_attempts", &self.max_attempts)
             .finish()
+    }
+}
+
+impl GcpKmsSignerSection {
+    /// The keys that say who signs the tokens, for the check every key service section has in
+    /// common ([`TokenSigningKeys::check`]).
+    pub fn token_signing_keys(&self) -> TokenSigningKeys {
+        TokenSigningKeys {
+            token_signing: Some(self.token_signing),
+            delegated_key_lifetime_seconds: self.delegated_key_lifetime_seconds,
+            jwks_publish_ahead_seconds: self.jwks_publish_ahead_seconds,
+        }
     }
 }
 

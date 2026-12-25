@@ -41,7 +41,7 @@ use crate::cloud::gcp::token::{
 };
 use crate::cloud::http::{secret_header, Answer, Client, Endpoint, HttpError};
 use crate::cloud::refresh::object;
-use crate::config::{GcpKmsSignerSection, GcpProtectionLevel, IssuerSection, TokenSigning};
+use crate::config::{GcpKmsSignerSection, GcpProtectionLevel, IssuerSection};
 use crate::metrics::Metrics;
 use crate::tenancy::key_reload::KEY_READ_DEADLINE;
 
@@ -156,18 +156,12 @@ pub(super) fn issuer(
 ///
 /// A `key` that is not the name of a key; `key_version` 0; a `verify_versions` that has 0, a
 /// version twice, the signing one, or more than 16; `expected_kids`, `timeout_ms`,
-/// `max_attempts` and `max_signatures_per_second` as [`super::limits`] says;
-/// `token_signing = "delegated"`; and an `endpoint` that is neither Google's nor a loopback
-/// address.
+/// `max_attempts` and `max_signatures_per_second` as [`super::limits`] says; what
+/// [`crate::config::TokenSigningKeys::check`] refuses, `token_signing = "delegated"` for now
+/// among it; and an `endpoint` that is neither Google's nor a loopback address.
 pub(crate) fn check(c: &GcpKmsSignerSection) -> anyhow::Result<()> {
     let at = SECTION;
-    if c.token_signing == TokenSigning::Delegated {
-        anyhow::bail!(
-            "{at} token_signing = \"delegated\" is not supported yet: it comes in a later \
-             version. Write token_signing = \"direct\", with which Google Cloud KMS signs every \
-             token"
-        );
-    }
+    c.token_signing_keys().check(at)?;
     check_key(&c.key)?;
     if c.key_version == 0 {
         anyhow::bail!("{at} key_version starts at 1");

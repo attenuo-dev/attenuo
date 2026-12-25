@@ -63,8 +63,9 @@ const CARRIES: &str = "every signature";
 /// of base64url), a repeated one, or more than 64; an empty or ill-formed `namespace`; neither
 /// or both of `token_env` and `token_path`, or a `token_env` that is not a variable's name
 /// (not quoted); `timeout_ms` 0; `max_attempts` outside 1 to 5; a longest wait
-/// above the core's bound; and a `max_signatures_per_second` below the limiter's least
-/// ([`super::limits`]).
+/// above the core's bound; a `max_signatures_per_second` below the limiter's least
+/// ([`super::limits`]); and what [`crate::config::TokenSigningKeys::check`] refuses,
+/// `token_signing = "delegated"` for now among it.
 pub(crate) fn check(c: &VaultSignerSection) -> anyhow::Result<()> {
     let at = SECTION;
     check_address(at, CARRIES, &c.address)?;
@@ -101,6 +102,7 @@ pub(crate) fn check(c: &VaultSignerSection) -> anyhow::Result<()> {
         c.max_signatures_per_second,
         ", or be left out for no limit",
     )?;
+    c.token_signing_keys().check(at)?;
     Ok(())
 }
 
@@ -699,6 +701,13 @@ mod tests {
         }
         c.max_signatures_per_second = Some(MIN_RATE);
         check(&c).unwrap();
+        // Vault signs every token; no section takes delegated signing yet (config/token_signing.rs).
+        c.token_signing = Some(crate::config::TokenSigning::Direct);
+        check(&c).unwrap();
+        c.token_signing = Some(crate::config::TokenSigning::Delegated);
+        let e = check_err(&c);
+        assert!(e.starts_with("[issuer.vault] token_signing"), "{e}");
+        assert!(e.contains("not accepted yet"), "{e}");
     }
 
     /// L-6: plain `http://` only to a loopback address written as one; a name, `localhost`

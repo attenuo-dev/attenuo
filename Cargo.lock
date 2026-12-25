@@ -379,6 +379,7 @@ dependencies = [
  "attenuo-kms",
  "attenuo-policy",
  "attenuo-proxy",
+ "attenuo-server",
  "attenuo-tls",
  "attenuo-token",
  "aws-lc-rs",

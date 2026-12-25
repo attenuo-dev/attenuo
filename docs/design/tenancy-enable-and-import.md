@@ -636,7 +636,6 @@ The source is a stopped single-tenant server's SQLite file at this build's schem
 | `bad_name` | `TENANT` is not a tenant name (`TenantId::parse`; `default` and `platform` included) |
 | `in_use` | source or target fence held; Postgres target with a live lease, whose lease row another session still holds when the wait for it times out or changed during that wait, or with the migration's lock held |
 | `source_has_tenants` | the source has a row in a tenant table, or a `tenancy` marker |
-| `delegated_keys` | the source holds a row in `delegated_keys`, of a withdrawn or ended key too |
 | `latched` | the source has a single-writer marker |
 | `live_leases` | the source holds a lease not revoked and not expired at now, the target's time (count printed); no time the source gives moves the cutoff, so a source whose clock was set back cannot hide a live lease, and one whose records are timed ahead cannot make a live lease look ended |
 | `too_large` | more rows than `--max-rows` (default 50,000,000) in any copied table or in `audit`, or an import marker over 64 KiB (a source signed by too many keys). As built, no size limit per record, approval or notice is checked beyond the 16 MiB per value the source's reader allows (As built, Known limits) |
@@ -653,6 +652,7 @@ The source is a stopped single-tenant server's SQLite file at this build's schem
 | `key_shared` | such a `kid` is the target's `[issuer]` key, the platform key, another tenant's, another import's, or the tenant's own (its signer or a key it trusts for its own rows); the store refuses the last again (`refuse_own_kid`, section 4.1) |
 | `uuid_collision` | an id of a copied table whose key is global (leases, approvals, budget charges, bindings) already exists in the target under any tenant (table and the first ten ids printed), or a copied row names a lease (`leases.parent`, the lease tables' ids, `hop_limits.lease`, `approvals.lease`, `budget_*.lease`) that the target holds under any tenant: it would share that lease's counters. Audit record ids are not in it: they are unique per chain, `(tenant, record_id)`, so a record id the target holds under another tenant does not collide and is not a leak; `GET /t/{tenant}/admin/audit/records/{id}` already reads within its tenant |
 | `event_id_collision` | an open notice's `event_id` exists in the target |
+| `delegated_keys` | the source holds a row in `delegated_keys`, of a withdrawn or ended key too, and no `--delegated-keys-out` is given, or that file cannot be written or holds something else |
 
 **What moves and what does not.**
 
@@ -670,7 +670,7 @@ The source is a stopped single-tenant server's SQLite file at this build's schem
 | `used_credentials` | | no: they name the source's audience, which no request to the tenant carries, and expire in minutes |
 | `lease_sessions` | | no: MCP sessions of tokens that no longer verify |
 | `console_logins`, `console_sessions`, the accounts and groups of console operators (`console_accounts`, `console_groups`, `console_group_members`, `console_scim_state`), `budget_meta`, `dpop_max_iat`, cluster tables | | no: the target's own |
-| `delegated_keys` | | no: a source with any row is refused (`delegated_keys`). A certificate names the tenant `default` and the issuer of the old store, so a copy would be wrong, and what is left behind verifies the tokens those keys signed ([KMS plan](kms-signer-plan.md), PR 3, As built 3b, item 15) |
+| `delegated_keys` | | no: the certificates name the source's issuer and the tenant `default`, so the target could trust none of them, and a store refuses a row whose certificate names another tenant. The rows go to a file the operator names (`--delegated-keys-out`), since the audit records name them by a digest only; a source with rows is refused without one ([KMS plan](kms-signer-plan.md), PR 3, As built 3c, second part, item 13) |
 
 **One transaction.** The copy, then in the same transaction: each copied table's digest read back (without the `tenant` column) equals the source's; the signed verify of `TENANT`'s chain read back gives the source's head, entries, checkpoints and anchors; the triggers as they were (SQLite: the file's triggers the same, by name and text, after the copy as before it; Postgres: `audit_ready`, which checks the store's triggers are there and enabled); the source did not change. Then `audit_meta` gets `tenant_import:<TENANT>` = `{"state": "done", "source_head_seq": ..., "source_head_hash": ..., "source_digest": ..., "source_kids": [...], "source_jwks": {...}, "operator": ..., "at": ..., "tenant_record_id": "<uuid>", "platform_record_id": "<uuid>"}` (owner-only and never changed, 3.2) and the transaction commits. `--dry-run` rolls back there. Exit codes: 0 done (or the same source already imported, found by its marker and digest), 2 refused, 3 failed after it began writing (rolled back, nothing kept), 4 commit not confirmed, on either store (run it again; the marker answers), 1 other error.
 
@@ -722,7 +722,7 @@ Mutations (each made, a test seen to fail, then put back):
 | Mutation | Test that fails |
 |---|---|
 | The public command runs in place of answering `not_available` | `tenant_import_is_not_available_and_changes_nothing`, `tenant_import_into_a_url_is_not_available` (`tests/tenant_import.rs`) |
-| A source with `delegated_keys` rows is taken | `a_source_with_delegated_keys_is_refused` |
+| A source with `delegated_keys` rows is taken with no file named for them | `the_delegated_keys_of_a_source_go_to_a_file`, `the_certificates_of_delegated_keys_go_to_the_file_named` (the command) |
 | A SQLite target on a network filesystem is taken | `a_target_on_a_network_filesystem_is_refused` |
 | A commit that fails is an ordinary error (two mutations, one for each store) | `an_import_whose_commit_fails_is_not_confirmed` |
 | The transaction, or its snapshot, begins before the lock | `an_import_that_committed_just_before_is_seen` |
@@ -998,7 +998,7 @@ Mutations (each made, a test seen to fail, then put back). They were compiled in
 - **Records.** In the platform chain. On Postgres a retire's record, its row and its cursors commit in one change unit of the platform chain (the retire's own, not the reload's: see "As built"). On SQLite the rows change after the record; a crash between is put right by the next start or tenants reload, which reads the record back.
 - **Postgres: reuse and repair are owner steps (changed design).** The server runs as the runtime role, and `tenant_names_guard` (3.2) refuses that role any move from `retired` to `served`. So on Postgres the server cannot carry out the reuse above, and no start can repair a row back to `served`:
   - Retiring works as written, since the runtime role may move `served` to `retired`, and the record and the row commit together, so a crash leaves nothing to repair.
-  - Serving a retired name again is done by an operator holding the schema's owner role. In one transaction they `SET LOCAL attenuo.scope = 'platform'`, check the confirmation and the keys as above, append `tenant.name_reused` to the platform chain and to the tenant's chain, and set the row `served`. The server's reload on Postgres only checks a `reuse_names` entry and, when it is current, refuses with a message that names the owner step; it never writes the row.
+  - Serving a retired name again is done by an operator holding the schema's owner role. In one transaction they `SET LOCAL attenuo.scope = 'platform'`, check the confirmation and the keys as above, check that no delegated token key made under the name is in force (`tenant_name_keys_in_force`), append `tenant.name_reused` to the platform chain and to the tenant's chain, and set the row `served`. The server's reload on Postgres only checks a `reuse_names` entry and, when it is current, refuses with a message that names the owner step; it never writes the row.
   - A row whose state disagrees with the platform chain's newest record for the name is reported at start (in `last_error` and the readiness check) and not changed by the server. Putting it back to `served` is the same owner step; putting it to `retired` the server does itself, as for a retire.
   - Under FORCE row-level security an owner transaction that skips `SET LOCAL attenuo.scope = 'platform'` updates 0 rows without an error, so the owner step checks that exactly one row changed.
   - The crash repair by reading the record back stays SQLite only.

@@ -3536,7 +3536,7 @@ impl<'a> Reload<'a> {
                     return Err(in_force_refused(set, Some(&digests), &e));
                 }
                 crate::routes::log_unaudited(
-                    state,
+                    &state.metrics,
                     &actor,
                     tool,
                     &arguments,
