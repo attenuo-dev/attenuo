@@ -3111,7 +3111,7 @@ impl ClientRules {
                     "[[idps]] `{}`: client_ids has no entry for the agent `{1}`: its ID \
                      tokens must carry aud = `{1}` (the agent id). Set client_ids.{1} = \
                      \"<client id at the IdP>\" to bind ID tokens to the agent explicitly (SR-37)",
-                    shown(issuer),
+                    shown(&crate::idp::jwks::url_for_log(issuer)),
                     shown(&agent.id)
                 ));
             }

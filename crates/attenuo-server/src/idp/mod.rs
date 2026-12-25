@@ -469,7 +469,7 @@ impl IdpRegistry {
                 Duration::from_secs(cfg.jwks_ttl_seconds),
             );
             if !quiet {
-                tracing::info!(issuer = %cfg.issuer, algs = ?cfg.allowed_algs, "trusted IdP");
+                tracing::info!(issuer = %shown, algs = ?cfg.allowed_algs, "trusted IdP");
             }
             out.push(TrustedIdp {
                 config: cfg.clone(),

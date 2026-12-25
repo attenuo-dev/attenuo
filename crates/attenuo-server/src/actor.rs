@@ -297,13 +297,14 @@ impl ActorTrustRegistry {
         let mut out: Vec<Entry> = Vec::with_capacity(entries.len());
         for cfg in entries {
             let entry = build_entry(cfg, &client)?;
+            let shown = crate::idp::jwks::url_for_log(&entry.label);
             if out.iter().any(|e| {
                 e.config.issuer == entry.config.issuer && e.trust_domain == entry.trust_domain
             }) {
-                anyhow::bail!("[[actor_trust]] `{}` is listed twice", entry.label);
+                anyhow::bail!("[[actor_trust]] `{shown}` is listed twice");
             }
             if !quiet {
-                tracing::info!(trust = %entry.label, algs = ?cfg.allowed_algs, "trusted actor token issuer");
+                tracing::info!(trust = %shown, algs = ?cfg.allowed_algs, "trusted actor token issuer");
             }
             out.push(entry);
         }
@@ -422,7 +423,8 @@ fn build_entry(cfg: &ActorTrustConfig, client: &reqwest::Client) -> anyhow::Resu
         (Some(i), None) => i.clone(),
         (None, None) => "(unnamed)".into(),
     };
-    let fail = |msg: &str| anyhow::anyhow!("[[actor_trust]] `{label}`: {msg}");
+    let shown = crate::idp::jwks::url_for_log(&label);
+    let fail = |msg: &str| anyhow::anyhow!("[[actor_trust]] `{shown}`: {msg}");
     if cfg.audience.is_empty() {
         return Err(fail("audience must not be empty"));
     }

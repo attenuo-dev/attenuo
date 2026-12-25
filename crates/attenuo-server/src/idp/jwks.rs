@@ -378,7 +378,7 @@ pub(crate) fn check_fetch_url(url: &str) -> Result<(), String> {
                        such as 127.0.0.1 or localhost, for local development)"
                 .into(),
         ),
-        other => Err(format!("must be https://, not {other}://")),
+        other => Err(format!("must be https://, not {}://", truncated(other, 20))),
     }
 }
 
@@ -396,9 +396,10 @@ pub(crate) fn has_user_info(url: &reqwest::Url) -> bool {
 
 /// `url` as an error names it: its user info, name and password, is replaced by `***`, so a
 /// `https://user:secret@host/jwks` cannot put the secret in the log. Of a text with an `@` that
-/// is no URL, or a URL with no host (`user:secret@host/jwks`), nothing is shown.
+/// is no URL, or a URL with no host (`user:secret@host/jwks`), nothing is shown. One of more
+/// than [`MAX_URL_SHOWN`] bytes is cut there: a discovery document can name any.
 pub(crate) fn url_for_log(url: &str) -> String {
-    match reqwest::Url::parse(url) {
+    let mut shown = match reqwest::Url::parse(url) {
         Ok(mut u) if has_user_info(&u) => {
             let _ = u.set_username("***");
             let _ = u.set_password(None);
@@ -407,8 +408,17 @@ pub(crate) fn url_for_log(url: &str) -> String {
         Ok(u) if u.has_host() => url.to_owned(),
         _ if url.contains('@') => "***".to_owned(),
         _ => url.to_owned(),
+    };
+    if shown.len() > MAX_URL_SHOWN {
+        shown.truncate(truncated(&shown, MAX_URL_SHOWN).len());
+        shown.push_str("...");
     }
+    shown
 }
+
+/// The most bytes [`url_for_log`] shows of a URL, and a fetch error of why a set of keys is
+/// refused.
+const MAX_URL_SHOWN: usize = 500;
 
 /// Why no key could be found.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -820,8 +830,11 @@ impl<K> Inner<K> {
             (None, None) => self.discover().await?,
         };
         let doc = self.get_json(&uri).await?;
-        let keys = (self.parse)(&doc, &self.issuer)
-            .map_err(|e| JwksError::Unavailable(format!("{}: {e}", url_for_log(&uri))))?;
+        // The error can quote the document, a `kid` for one.
+        let keys = (self.parse)(&doc, &self.issuer).map_err(|e| {
+            let e = truncated(&e, MAX_URL_SHOWN);
+            JwksError::Unavailable(format!("{}: {e}", url_for_log(&uri)))
+        })?;
         Ok((self.configured_url.is_none().then_some(uri), keys))
     }
 
@@ -1778,6 +1791,10 @@ mod tests {
         ] {
             assert_eq!(url_for_log(no_url), "***", "{no_url}");
         }
+        let long = format!("https://idp.example/{}", "k".repeat(10_000));
+        assert_eq!(url_for_log(&long), format!("{}...", &long[..MAX_URL_SHOWN]));
+        let e = check_fetch_url(&format!("{}://h/", "s".repeat(10_000))).unwrap_err();
+        assert!(e.contains("not sss") && e.len() < 100, "{e}");
         assert_eq!(url_for_log("urn:example:idp"), "urn:example:idp");
         assert_eq!(url_for_log("https://a.example/@b"), "https://a.example/@b");
         assert_eq!(

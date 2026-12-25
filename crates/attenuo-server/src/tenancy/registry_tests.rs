@@ -930,6 +930,30 @@ fn a_refused_idps_entry_of_a_tenant_shows_no_user_info() {
             "{toml}: {e}"
         );
     }
+    // Nor does a refusal of another entry that names the issuer.
+    let issuer = "issuer = \"https://u:s3cret@idp.example.com\"";
+    for (more, want) in [
+        (
+            format!("[[root_grants]]\n{issuer}\nagent = \"a\"\ncapabilities = [\"github\"]\n"),
+            "[[root_grants]] entry 0 (issuer \"https://***@idp.example.com/\"",
+        ),
+        (
+            format!("[[actor_trust]]\n{issuer}\naudience = \"x\"\njwks_url = \"https://login.other.example/k\"\n"),
+            "[[actor_trust]] `https://***@idp.example.com/` jwks_url: the URL is refused",
+        ),
+        (
+            format!("[[actor_trust]]\n{issuer}\naudience = \"x\"\nca_pem_path = \"/nowhere.pem\"\n"),
+            "[[actor_trust]] `https://***@idp.example.com/` ca_pem_path",
+        ),
+        (
+            format!("[[actor_trust]]\n{issuer}\naudience = \"x\"\n"),
+            "[[actor_trust]] `https://***@idp.example.com/`: set exactly one of",
+        ),
+    ] {
+        f.write("acme", &more);
+        let e = f.refused("acme");
+        assert!(e.contains(want) && !e.contains("s3cret"), "{more}: {e}");
+    }
 }
 
 /// A tenants reload refuses a key URL with user info: the tenant stays served as its earlier
