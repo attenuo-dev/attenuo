@@ -16,7 +16,8 @@
 //!   carry no two ids (`bad_record`); no record, checkpoint or anchor is timed more than five
 //!   minutes after now (`future_record`);
 //! - no lease is live now (`live_leases`), and
-//!   no approval is pending (`pending_approvals`);
+//!   no approval is pending (`pending_approvals`) or granted (`granted_approvals`) that has not
+//!   expired;
 //! - every key that signed a retained checkpoint or anchor is in `--jwks`, which holds public
 //!   keys only (`keys_missing`); the retained chain verifies under it, from its genesis or its
 //!   newest anchor, every checkpoint and anchor, with its head signed (`source_unverified`).
@@ -96,6 +97,8 @@ pub mod codes {
     pub const FUTURE_RECORD: &str = "future_record";
     /// The source holds a pending approval.
     pub const PENDING_APPROVALS: &str = "pending_approvals";
+    /// The source holds a granted approval that has not expired: a call could still use it.
+    pub const GRANTED_APPROVALS: &str = "granted_approvals";
     /// The source's chain does not verify under the keys given.
     pub const SOURCE_UNVERIFIED: &str = "source_unverified";
     /// The target is not enabled for tenancy.
@@ -977,11 +980,13 @@ fn read_chain(source: &Source, now: OffsetDateTime) -> Result<ChainImport, Tenan
     Ok(import)
 }
 
-/// Refuse a lease live at `now` (`live_leases`), and a pending approval
-/// (`pending_approvals`). The cutoff is the target's now, never a time the source gives: a
-/// source whose clock was set back cannot hide a live lease, and one whose records are timed
-/// ahead cannot make a live lease look ended. A lease's end and revocation must be RFC 3339
-/// times (`bad_record`).
+/// Refuse a lease live at `now` (`live_leases`), and an approval that has not expired and is
+/// pending (`pending_approvals`) or granted and not used (`granted_approvals`). The import
+/// brings history: nothing it copies can still be decided or used. The cutoff is the target's
+/// now, never a time the source gives: a source whose clock was set back cannot hide a live
+/// lease, and one whose records are timed ahead cannot make a live lease look ended. A lease's
+/// end and revocation must be RFC 3339 times (`bad_record`); an approval whose end is none
+/// counts as not expired.
 fn refuse_live(source: &Source, cutoff: OffsetDateTime) -> Result<(), TenantImportError> {
     let leases = spec("leases");
     let at = |name: &str| leases.columns.iter().position(|(c, _)| *c == name);
@@ -1029,21 +1034,19 @@ fn refuse_live(source: &Source, cutoff: OffsetDateTime) -> Result<(), TenantImpo
     let approvals = spec("approvals");
     let col = |name: &str| approvals.columns.iter().position(|(c, _)| *c == name);
     let (state, ends) = (col("state"), col("expires_at"));
-    let mut pending = 0u64;
+    let (mut pending, mut granted) = (0u64, 0u64);
     let mut unknown = false;
     source.rows(approvals, |v| {
         let text = |i: Option<usize>| match i.map(|i| &v[i]) {
             Some(Value::Text(t)) => Some(t.as_str()),
             _ => None,
         };
+        // An approval counts until it ends, by the same cutoff as a lease.
+        let open = || text(ends).and_then(rfc3339).is_none_or(|t| t > cutoff);
         match text(state) {
-            Some("granted" | "declined" | "consumed") => {}
-            // A pending approval counts until it ends, by the same cutoff as a lease.
-            Some("pending") => {
-                if text(ends).and_then(rfc3339).is_none_or(|t| t > cutoff) {
-                    pending += 1;
-                }
-            }
+            Some("declined" | "consumed") => {}
+            Some("pending") => pending += u64::from(open()),
+            Some("granted") => granted += u64::from(open()),
             _ => unknown = true,
         }
         Ok(())
@@ -1060,6 +1063,15 @@ fn refuse_live(source: &Source, cutoff: OffsetDateTime) -> Result<(), TenantImpo
             format!(
                 "the source holds {pending} pending approval(s): decide them, or let them \
                  expire, with its server running; then stop it and import"
+            ),
+        ));
+    }
+    if granted > 0 {
+        return Err(TenantImportError::refused(
+            codes::GRANTED_APPROVALS,
+            format!(
+                "the source holds {granted} granted approval(s) that no call has used and that \
+                 have not expired: let them expire, then import"
             ),
         ));
     }

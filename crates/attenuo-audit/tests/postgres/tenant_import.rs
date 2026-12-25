@@ -1117,6 +1117,65 @@ fn a_source_with_a_pending_approval_is_refused() {
     }
 }
 
+/// A granted approval that no call has used and that has not run out is refused, whatever became
+/// of its lease, and so is one whose end does not read. Once it is used, or has run out, it is
+/// history.
+#[test]
+fn a_source_with_a_granted_approval_that_has_not_expired_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    let store = SqliteLeaseStore::open(&source).unwrap();
+    let until = now() + Duration::hours(1);
+    store.register(&id("s9"), Some(&id("s0")), until).unwrap();
+    let (granted, _) = store.create_approval(&approval(9, "s9", until)).unwrap();
+    let approver = Approver {
+        subject: "carol".into(),
+        method: ApprovalMethod::IdToken,
+    };
+    store
+        .decide_approval(&granted.id, true, &approver, wall())
+        .unwrap();
+    store.revoke(&id("s9"), "test", wall()).unwrap();
+    drop(store);
+    checkpoint_wal(&source);
+    let with = |name: &str, set: &str| {
+        let sql = format!("UPDATE approvals SET {set} WHERE id = '{}'", granted.id);
+        crate::import_chains::changed(&source, name, &sql)
+    };
+    let unreadable = with("unreadable.db", "expires_at = 'later'");
+    for side in sides(
+        "a_source_with_a_granted_approval_that_has_not_expired_is_refused",
+        dir.path(),
+        &k,
+    ) {
+        let before = side.state();
+        for from in [&source, &unreadable] {
+            let why = refused_clean(
+                &side,
+                &before,
+                from,
+                tenant_import(side.target(), &ask("gamma", from, &[&src_key])),
+                codes::GRANTED_APPROVALS,
+            );
+            assert!(why.contains("1 granted approval"), "{why}");
+        }
+    }
+    let over = format!("expires_at = '{}'", rfc3339(now() - Duration::minutes(1)));
+    let used = "state = 'consumed', consumed_by = 'src-d-9'";
+    for (n, set) in [over.as_str(), used].into_iter().enumerate() {
+        let from = with(&format!("history-{n}.db"), set);
+        let target = dir.path().join(format!("target-{n}"));
+        std::fs::create_dir_all(&target).unwrap();
+        let side = Side::Sqlite(enabled_store(&target, &k));
+        imported(tenant_import(
+            side.target(),
+            &ask("gamma", &from, &[&src_key]),
+        ));
+    }
+}
+
 /// A record of the source's chain that names a tenant (hashed and signed so that the chain
 /// verifies) is refused: no record of a single-tenant store does.
 #[test]

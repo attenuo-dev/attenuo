@@ -229,7 +229,7 @@ async fn user_body(
         .blocking(move |_| {
             Ok(with_twins(
                 &tenant,
-                approval_body(&tenant, &a, now),
+                approval_body(&tenant, &a, now)?,
                 &a,
                 now,
             )?)
@@ -279,26 +279,53 @@ fn token_with(
     }
 }
 
-/// [`approval_json`] plus `approval_token` while the approval is granted and unexpired. A token
+/// Whether every lease of `chain` is live at `now`: neither ended nor revoked, not held after an
+/// undo that failed, and each one issued at this tenant for the hop that names it.
+fn leases_live(
+    tenant: &TenantState,
+    chain: &attenuo_core::DelegationChain,
+    now: OffsetDateTime,
+) -> Result<bool, AuditError> {
+    let leases = chain.leases();
+    let status = tenant.stores.leases.check_all(&leases, now)?;
+    let held = tenant.pipeline.quarantine().lease_refusal(&leases, now);
+    Ok(status.active && held.is_none() && crate::authz::issued_here(tenant.id(), &status, chain))
+}
+
+/// The approval token of `a` ([`token_with`]) by `tenant`'s key, signed once and then kept until
+/// it expires or the keys change.
+fn kept_token(tenant: &TenantState, a: &Approval, now: OffsetDateTime) -> Option<IssuedApproval> {
+    let keys = tenant.keys();
+    token_with(a, now, |grant| {
+        tenant.approval_tokens.get_or_sign(&keys, grant, now)
+    })
+}
+
+/// [`approval_json`] plus `approval_token` while the approval is granted and unexpired and the
+/// leases of its run's hops, down to the one that asked, are live ([`leases_live`]). A token
 /// that ends before the approval does (a delegated key signs none that outlives it) brings
 /// `approval_token_expires_at`: the same request then gets a new one, so the approval's own
 /// `expires_at` would mislead.
-fn approval_body(tenant: &TenantState, a: &Approval, now: OffsetDateTime) -> Value {
+fn approval_body(
+    tenant: &TenantState,
+    a: &Approval,
+    now: OffsetDateTime,
+) -> Result<Value, AuditError> {
     let mut v = approval_json(a, now);
-    // An approval held after a change to it was not recorded gets no token: no call could
-    // use it.
-    if tenant.pipeline.quarantine().approval_held(&a.id, now) {
-        return v;
+    if a.state != ApprovalState::Granted || a.is_expired(now) {
+        return Ok(v);
     }
-    let keys = tenant.keys();
-    // Signed once, then kept until it expires or the keys change.
-    let token = token_with(a, now, |grant| {
-        tenant.approval_tokens.get_or_sign(&keys, grant, now)
-    });
-    if let Some(t) = token {
+    // An approval held after a change to it was not recorded gets no token: no call could
+    // use it. Nor could one use a token of a lease that has ended.
+    if tenant.pipeline.quarantine().approval_held(&a.id, now)
+        || !leases_live(tenant, &a.chain, now)?
+    {
+        return Ok(v);
+    }
+    if let Some(t) = kept_token(tenant, a, now) {
         show_token(&mut v, a, &t);
     }
-    v
+    Ok(v)
 }
 
 /// Put `token`, the token of `a`, into the body `v` of an answer about `a`, with its end when it
@@ -633,25 +660,8 @@ pub async fn user_get(
         // agent any more, though its signature still verifies (SR-60): answer it as one of
         // another run.
         let chain = verified.chain.clone();
-        let held = tenant.clone();
         let live = tenant
-            .blocking(&state, move |_, tenant| {
-                // A lease held after an undo that failed is not live either.
-                tenant
-                    .stores
-                    .leases
-                    .check_all(&chain.leases(), now)
-                    .map(|st| {
-                        st.active
-                            && held
-                                .pipeline
-                                .quarantine()
-                                .lease_refusal(&chain.leases(), now)
-                                .is_none()
-                            // Nor does a chain its leases were not issued for speak for one.
-                            && crate::authz::issued_here(held.id(), &st, &chain)
-                    })
-            })
+            .blocking(&state, move |_, tenant| leases_live(tenant, &chain, now))
             .await?;
         if !live {
             return Err(unknown_approval(&id));
@@ -662,7 +672,7 @@ pub async fn user_get(
         return Ok(Json(
             state
                 .blocking(move |_| approval_body(&tenant, &a, now))
-                .await,
+                .await?,
         ));
     }
     verify_user(&tenant, &a, &token, now).await?;
@@ -710,7 +720,7 @@ pub async fn admin_decide(
             let a = decide(s, &tenant, &id, grant, approver, now)?;
             Ok(Json(with_twins(
                 &tenant,
-                approval_body(&tenant, &a, now),
+                approval_body(&tenant, &a, now)?,
                 &a,
                 now,
             )?))
@@ -735,7 +745,7 @@ pub async fn admin_get(
             let a = load(&tenant, &id)?;
             Ok(Json(with_twins(
                 &tenant,
-                approval_body(&tenant, &a, now),
+                approval_body(&tenant, &a, now)?,
                 &a,
                 now,
             )?))
@@ -859,8 +869,18 @@ mod tests {
             .get("approval_token")
             .map(|t| t.as_str().unwrap().to_owned())
     }
+    /// The lease of `a`'s hop registered at `tenant` until the hop ends, with its binding, as
+    /// the issue of the hop leaves it.
+    fn issue_lease(tenant: &TenantState, a: &Approval) {
+        let hop = &a.chain.hops[0];
+        let leases = &tenant.stores.leases;
+        leases.register(&hop.lease, None, hop.expires_at).unwrap();
+        crate::authz::bind_hops(&**leases, a.chain.clone());
+    }
+
 
     /// A token that ends before its approval says when, so that the reader does not take the
+            .unwrap()
     /// approval's end for the token's; the fraction of a second a token cannot hold is no
     /// earlier end.
     #[test]
@@ -896,6 +916,7 @@ mod tests {
         for _ in 0..2 {
             let signer = CountingSigner::new();
             tenant.keys.swap(
+        issue_lease(tenant, &a);
                 signer.keys(config.clone()),
                 &crate::cluster::Changing::for_tests(),
             );
@@ -923,6 +944,7 @@ mod tests {
         for st in [
             ApprovalState::Pending,
             ApprovalState::Declined,
+        issue_lease(tenant, &a);
             ApprovalState::Consumed,
         ] {
             let mut b = a.clone();
@@ -938,8 +960,48 @@ mod tests {
         assert_eq!(shown(tenant, &a, now), None);
     }
 
-    /// Two tenants with an approval of the same id and content: each shows a token of its own
-    /// key and `iss`.
+    /// A granted approval brings a token only while the lease of its hop is live: not when the
+    /// store does not know the lease, holds it for another chain, or has it held, ended
+    /// or revoked. A kept token is not shown then either, and nothing is signed.
+    #[test]
+    fn an_approval_token_is_signed_only_while_its_lease_is_live() {
+        use crate::approval_tokens::CountingSigner;
+        let (_dir, state, _, _) = gated();
+        let tenant = state.tenants().default_tenant();
+        let signer = CountingSigner::new();
+        tenant.keys.swap(
+            signer.keys(tenant.keys().issuer.config().clone()),
+            &crate::cluster::Changing::for_tests(),
+        );
+        let mut a = granted("a");
+        let (now, ends) = (a.created_at, a.chain.hops[0].expires_at);
+        // The approval outlives its hop's lease here, so that the lease alone decides.
+        a.expires_at = ends + time::Duration::hours(1);
+        assert_eq!(shown(tenant, &a, now), None, "an unknown lease");
+        issue_lease(tenant, &a);
+        let mut other = a.clone();
+        other.chain.originating_user.subject = "bob".into();
+        assert_eq!(shown(tenant, &other, now), None, "another chain's lease");
+        assert_eq!(shown(tenant, &a, ends), None, "an ended lease");
+        assert_eq!(signer.signed(), 0);
+        assert!(shown(tenant, &a, now).is_some());
+        assert_eq!(shown(tenant, &a, ends), None, "an ended lease, token kept");
+        let later = now + time::Duration::seconds(1);
+        let lease = &a.lease;
+        let holds = tenant.pipeline.quarantine();
+        // Held from `later` on, as by a renewal that is not recorded.
+        let prior = holds.hold_renewal(lease, later, ends, now);
+        assert!(shown(tenant, &a, now).is_some());
+        assert_eq!(shown(tenant, &a, later), None, "a held lease");
+        holds.restore(lease, prior, later);
+        assert!(shown(tenant, &a, later).is_some());
+        tenant.stores.leases.revoke(lease, "test", later).unwrap();
+        assert_eq!(shown(tenant, &a, later), None, "a revoked lease");
+        assert_eq!(signer.signed(), 1);
+    }
+
+    /// Two tenants with an approval of the same id and content: each gets a token of its own key
+    /// and `iss`.
     #[tokio::test]
     async fn a_kept_token_is_never_shown_to_another_tenant() {
         let dir = tempfile::tempdir().unwrap();
@@ -976,8 +1038,9 @@ mod tests {
                 let id = attenuo_core::TenantId::parse(t).unwrap();
                 crate::tenancy::routes::resolve(&state, &id).await.unwrap()
             };
-            let token = shown(&tenant, &a, now).unwrap();
-            assert_eq!(shown(&tenant, &a, now).as_ref(), Some(&token));
+            let token = kept_token(&tenant, &a, now).unwrap().token;
+            let again = kept_token(&tenant, &a, now).unwrap().token;
+            assert_eq!(again, token);
             tenant.keys().verifier.verify_approval(&token, now).unwrap();
             assert!(!seen.contains(&token));
             seen.push(token);
