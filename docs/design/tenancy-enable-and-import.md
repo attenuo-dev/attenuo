@@ -1231,6 +1231,32 @@ Mutations, each made by hand in the code, a test seen to fail, and put back:
 
 **Left for 13c-8.** The refusal of `enabled = true` and the seam go, the reader version becomes 2, the text of `tenancy_required_by_store` stops saying that this version does not accept the setting, and the tests above that need the test reader run without it. Also `the_runtime_role_cannot_write_or_change_the_tenancy_marker` with a running server's pool.
 
+**As built: the switch (13c-8).** What the notes before this one say is refused, not available or only behind the test seams is on now:
+
+- **The start.** `AppState::from_config` takes `[tenancy] enabled = true`. The refusal, the start that skipped it (`from_config_accepting_tenancy_for_tests`) and its flag are gone; the rules of the table above decide alone. One test start is left, which gives the egress rule a resolver of the test's (`TenancyStart::WithResolver`), and one that marks its store itself (`on_enabled_store_for_tests`). With the section absent or `enabled = false` nothing changes: `a_server_without_tenancy_on_a_store_never_enabled_is_as_before`, `a_node_without_tenancy_on_a_store_never_enabled_is_as_before`, `the_platform_routes_do_not_exist_with_tenancy_off`.
+- **The reader version is 2.** A store with sealed records needs 3, and no server starts with `[encryption]`. The test reader of format 2 is gone. `read_as_for_tests` reads a store as another build would, and the tests use it, or an open with a reader version of its own, to show that a build of version 1 refuses a marked store.
+- **`reader_before` of a new marker** starts as the first record format, not as this build's reader version. The command puts the store's own value there before it writes, as before, so no marker changes.
+- **The commands.** `store enable-tenancy` and `tenant import` run in every build on a SQLite file. In a build without the `postgres` feature a Postgres target ends with exit code 1 and a text that names the feature, before any connection. The refusals of the command line come first: `not_acknowledged` for `store enable-tenancy`, and what is wrong with the key files and the config for `tenant import`. `store activate-format 2` on a schema without the marker is still refused and names `store enable-tenancy`.
+- **`tenancy_required_by_store`** says what to do: set `[tenancy] enabled = true`, or restore the backup made before the store was enabled.
+- **`audit single-writer` on an enabled file** works, since the shipped reader reads the file. The limit of 3.13 is gone.
+- **The time of a tenant's name on SQLite** is written to the microsecond. The server's clock gives nanoseconds, and `store import` holds a time to what Postgres keeps, so it refused the names a real server had written.
+- **The marker and a running server.** `the_login_of_a_running_server_cannot_change_the_tenancy_marker` opens the store as the leading node opens it, with the node's own config, while the node runs. It cannot write, change or delete the marker, nor lower the reader version.
+
+The step is run from end to end with processes, on a SQLite file and on a Postgres schema, by `tenancy_from_a_store_in_use_to_an_import_on_sqlite` and `tenancy_from_a_store_in_use_to_an_import_on_postgres` (`crates/attenuo-cli/tests/tenancy.rs`): a server in use, the command, the first start, two tenants added by reloads, their agents' calls through the proxy, the refusal of every other tenant's credential, a restart, `audit verify` of each chain, a changed record, `tenant import` with its pins, and the refusal of a start without tenancy. `tests/tenancy/enabled_file.rs` runs `audit single-writer`, `audit backup`, `audit compact` and `store import --jwks-dir` on an enabled file. The server is the binary that `ATTENUO_TEST_SERVER_BIN` names, as in CI; without it the test binary runs the server's code in a process of its own.
+
+Mutations, each made by hand in the code, a test seen to fail, and put back:
+
+| Mutation | Test that fails |
+|---|---|
+| a start refuses `enabled = true` again | `tenancy_from_a_store_in_use_to_an_import_on_sqlite`, `tenancy_on_in_a_config_file_starts_on_an_enabled_store`, and the three tests of an enabled file |
+| the reader version is 1 | `the_shipped_reader_version_is_the_one_tenancy_needs`, `enable_tenancy_marks_a_sqlite_file_once`, `tenancy_from_a_store_in_use_to_an_import_on_sqlite` |
+| rule 6 is skipped: a start without tenancy takes a marked store | `tenancy_from_a_store_in_use_to_an_import_on_sqlite`, `a_start_with_tenancy_off_refuses_a_pending_store`, `a_start_with_tenancy_off_refuses_a_store_enabled_for_it` |
+| `store enable-tenancy --url` answers as if it had run in a build without Postgres support | `enable_tenancy_on_a_url_needs_postgres_support` |
+| `tenant import --url` runs on in a build without Postgres support | `tenant_import_into_a_url_needs_postgres_support` |
+| a tenant's routes take a token that another tenant's keys verify | `tenancy_from_a_store_in_use_to_an_import_on_sqlite` (the call is denied as `lease_unknown`, not refused as unauthenticated) |
+| verify does not compute an entry's hash | `tenancy_from_a_store_in_use_to_an_import_on_sqlite` (the changed record passes) |
+| the time of a name keeps its nanoseconds | `a_names_time_is_kept_to_the_microsecond`, `store_import_moves_an_enabled_file_to_postgres` |
+
 ### 4.11 Upgrade and downgrade
 
 - **Upgrade, single tenant.** Install the new build. SQLite migrates at its first open to schema 20; on Postgres run `attenuo store migrate` before the first node starts. With `[tenancy]` absent nothing changes: same records, routes and metrics, `min_reader_version` stays 1. As after any migration, the older build refuses the store (`SchemaTooNew`): go back only by restoring the backup made before.
