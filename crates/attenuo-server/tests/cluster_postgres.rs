@@ -7920,8 +7920,9 @@ async fn a_leader_that_ends_after_the_row_of_a_key_never_uses_it() {
     let (clock_a, clock_b) = (MovedClock::by(0), MovedClock::by(0));
     let (a, b) = db.delegating_pair(&clock_a, &clock_b).await;
     let first = signed_with(&a.mint_root().await);
-    // The commit of the row, which `a` may still ask for, takes longer than it may act.
-    let slow = TTL.as_secs_f64() + 0.5;
+    // The commit of the row, which `a` may still ask for, takes longer than it may act once its
+    // lease runs out.
+    let slow = SHORT_TTL.as_secs_f64() + 1.0;
     db.admin
         .execute_batch(&format!(
             "CREATE SEQUENCE test_slow_calls; \
@@ -7941,7 +7942,7 @@ async fn a_leader_that_ends_after_the_row_of_a_key_never_uses_it() {
         eventually(|| count(&db, began) == 1).await,
         "the row is written"
     );
-    a.state().leadership.pause_ticks(true);
+    a.let_run_out().await;
     assert_eq!(db.key_rows("true"), 1, "not committed yet");
     assert!(
         eventually(|| db.key_rows("true") == 2).await,
