@@ -21,9 +21,9 @@
 # (examples/console_sso.rs). One allows the token form as break-glass and one does not; tests/console/signin.test.cjs signs in, writes, shows that
 # a page on another origin cannot write, steps up once (the provider is told to make its
 # sign-ins old, so a reload needs a step-up), and signs out. One more server runs with tenancy on
-# (examples/console_tenants.rs: a real start still refuses `[tenancy] enabled = true`, so the
-# example turns it on through the test-only constructor) and sign-in, with three tenants that
-# use the same agent id, user, identity provider and upstream name, filled through
+# (examples/console_tenants.rs, which marks its own store for tenancy through a test-only
+# constructor, so that no `attenuo store enable-tenancy` is needed) and sign-in, with three
+# tenants that use the same agent id, user, identity provider and upstream name, filled through
 # examples/mock_idp.rs and each tenant's routes; tests/console/tenants.test.cjs signs in with
 # roles in two of them and checks the tenant picker and every page for each tenant. All
 # servers are stopped on exit, pass or fail.

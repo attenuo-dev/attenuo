@@ -1491,8 +1491,7 @@ impl Db {
         std::fs::write(&place, b"not a directory").unwrap();
     }
 
-    /// A node named `name` started as a release that accepts `[tenancy] enabled = true` will
-    /// start it (the config carries the section; only its refusal is skipped), with the
+    /// A node named `name` started from a config with `[tenancy] enabled = true`, with the
     /// tenants' keys in files, and a rollback reference required: a webhook sink at `sink`.
     async fn start(&self, name: &str, sink: &str) -> anyhow::Result<Node> {
         self.start_with(name, sink, true).await
