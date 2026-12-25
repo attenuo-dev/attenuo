@@ -31,6 +31,7 @@ pub(crate) mod access;
 pub(crate) mod admin;
 pub(crate) mod admin_routes;
 mod compared;
+pub(crate) mod digests;
 pub mod egress;
 pub(crate) mod files;
 pub(crate) mod guard;
@@ -222,9 +223,9 @@ pub struct Tenancy {
     pub(crate) read_first: std::sync::Mutex<Option<String>>,
 }
 
-/// Each tenant directory found, by name: the digest of its files and whether its
+/// Each tenant directory found, by name: the digests of its files and whether its
 /// `tenant.toml` enables it, or why its files cannot be read ([`Tenancy::files_states`]).
-pub type FilesStates = BTreeMap<String, Result<(String, bool), String>>;
+pub type FilesStates = BTreeMap<String, Result<(digests::FileDigests, bool), String>>;
 
 /// Tests: a hook of [`Tenancy::before_head_read`].
 #[cfg(test)]
@@ -551,7 +552,7 @@ impl Tenancy {
         id: &TenantId,
         now: OffsetDateTime,
         guard: Option<Arc<attenuo_policy::Guard>>,
-        tenant_file_sha256: &str,
+        tenant_file_sha256: &digests::ContentSha256,
     ) -> Result<spec::ReadTenant, spec::RouteLoadError> {
         spec::read_for_tenant_route(
             &self.directory,
@@ -579,24 +580,10 @@ impl Tenancy {
         }
     }
 
-    /// The digest of each tenant directory's files as they are on disk now, by name
-    /// ([`spec::files_digest`]): bytes only, nothing validated or built. For the periodic
-    /// cluster report, which runs every few seconds. Entries that are not tenant directories
-    /// are left out.
-    ///
-    /// # Errors
-    ///
-    /// When the directory itself cannot be read.
-    pub fn files_digests(&self) -> Result<BTreeMap<String, Result<String, String>>, String> {
-        Ok(self
-            .files_states()?
-            .into_iter()
-            .map(|(name, d)| (name, d.map(|(digest, _)| digest)))
-            .collect())
-    }
-
-    /// As [`files_digests`](Self::files_digests), each digest with whether the tenant's
-    /// `tenant.toml` enables it now ([`spec::files_digest_enabled`]).
+    /// The digests of each tenant directory's files as they are on disk now, by name, each with
+    /// whether the tenant's `tenant.toml` enables it now ([`spec::files_state`]): bytes only,
+    /// nothing validated or built. For the periodic cluster report, which runs every few
+    /// seconds. Entries that are not tenant directories are left out.
     ///
     /// # Errors
     ///
@@ -606,7 +593,7 @@ impl Tenancy {
         Ok(ids
             .into_iter()
             .map(|id| {
-                let d = spec::files_digest_enabled(&self.directory, &id);
+                let d = spec::files_state(&self.directory, &id);
                 (id.as_str().to_owned(), d)
             })
             .collect())
@@ -1025,8 +1012,9 @@ pub(crate) fn forget_unserved(state: &crate::state::AppState) {
     // One call at a time, each reading the tenants in force only once it holds the lock.
     // Every write of the tenants in force (a tenants reload, the start, and a takeover's
     // put-back, which puts an older set back) is followed by a call of this. Only a tenant's
-    // policy reload makes none: what it changes decides nothing here but which built states
-    // stay, and it calls `drop_out_of_force` for them. So whichever call takes
+    // policy reload makes none: it changes the policies and can put the files in force at a new
+    // place. Here that decides only which built states stay, and it calls `drop_out_of_force`
+    // for them. So whichever call takes
     // the lock last reads the tenants as they stand after every write before it, and a write
     // after it is followed by a call that takes the lock later still: what is applied last is
     // always the set written last, never one read before a later write.
@@ -1296,9 +1284,7 @@ pub(crate) fn merge(old: &Tenants, scan: Compared, now: OffsetDateTime) -> (Tena
         let before_spec = before.and_then(|e| e.spec.clone());
         match loaded {
             Ok(spec) => {
-                let same = before_spec
-                    .as_ref()
-                    .is_some_and(|b| b.digest == spec.digest);
+                let same = before_spec.as_ref().is_some_and(|b| b.files == spec.files);
                 if same {
                     changes.unchanged.push(name.clone());
                 } else if !spec.enabled && before_spec.as_ref().is_none_or(|b| b.enabled) {
@@ -1308,9 +1294,12 @@ pub(crate) fn merge(old: &Tenants, scan: Compared, now: OffsetDateTime) -> (Tena
                 } else {
                     changes.changed.push(name.clone());
                 }
+                // The same files can be at other places now (a mounted volume written again).
+                // That is no change, but what is built from here on reads them there.
+                let kept = before_spec.filter(|b| same && b.same_places(&spec));
                 let entry = if same {
                     TenantEntry {
-                        spec: before_spec,
+                        spec: kept.or_else(|| Some(Arc::new(spec))),
                         loaded_at: before.and_then(|e| e.loaded_at),
                         last_error: None,
                         retire_unknown: None,

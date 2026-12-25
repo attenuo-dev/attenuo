@@ -41,7 +41,7 @@ use zeroize::Zeroizing;
 
 use super::chain_keys::{newest_key, ChainKeys, SUBJECT};
 use super::outage::{KeyState, Outages};
-use super::ring::{KeyRing, MayWrite, NodeClaim, RingConfig, RingError, RingParts};
+use super::ring::{InUse, KeyRing, MayWrite, NodeClaim, RingConfig, RingError, RingParts};
 use super::run_limits::RunLimits;
 use super::sealer::RingSealer;
 use crate::config::EncryptionSection;
@@ -242,6 +242,16 @@ impl Encryption {
         WeakKeys(Arc::downgrade(&self.0))
     }
 
+    /// The keys that records and values are sealed with now, for the metrics: from memory alone.
+    /// `None` when none was made or read yet, or this node does not lead.
+    pub(super) fn in_use(&self) -> Option<InUse> {
+        let leads = |s: &&Stores| (s.epochs.now)().is_some();
+        self.0.stores.get().filter(leads)?;
+        let terms = lock(&self.0.terms);
+        let (_, sealer) = terms.now.as_ref()?;
+        Some(sealer.ring.in_use())
+    }
+
     /// The keys the cache holds, for the metrics.
     pub fn cached_keys(&self) -> usize {
         self.0.cache.len()
@@ -317,6 +327,9 @@ impl Encryption {
         if let Err(e) = sealer.ring.maintain() {
             tracing::debug!(error = %e, "the keys of [encryption] could not all be looked after");
             ask = true;
+        }
+        if let Err(e) = sealer.ring.count_index_keys() {
+            tracing::debug!(error = %e, "the index keys of the audit log could not be counted");
         }
         inner.cache.sweep();
         if ask {

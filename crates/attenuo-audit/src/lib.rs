@@ -48,6 +48,7 @@ mod hmac_keys;
 pub mod key_bundle;
 pub mod key_check;
 pub mod key_rows;
+mod key_waits;
 pub mod lease;
 pub mod log;
 pub mod memory;
@@ -62,6 +63,7 @@ mod prune;
 pub mod query;
 pub mod quota;
 pub mod record_seal;
+pub mod replaced_keys;
 pub mod replay;
 pub mod scoped;
 pub mod seal;
@@ -75,6 +77,7 @@ pub mod sqlite;
 pub mod store;
 mod store_copy;
 mod strict_json;
+mod tenant_files;
 pub mod tenant_import;
 pub mod value_seal;
 pub mod window;
@@ -136,7 +139,7 @@ pub use export::{
     verify_export_with, Export, ExportChain, ExportFileReport, ExportHeader, ExportReport,
     LinkProblem, RecordFilter, VerifyOptions, EXPORT_FORMAT, EXPORT_FORMAT_V3, EXPORT_FORMAT_V4,
 };
-pub use hmac_keys::{RunLimitKeys, RunLimitKeysIn};
+pub use hmac_keys::{run_limit_keys_open, RunLimitKeys, RunLimitKeysIn};
 pub use key_bundle::{KeyBundle, KeyBundleError, KEY_BUNDLE_FORMAT};
 pub use key_check::{KeyCheck, KeyRefusal};
 #[cfg(any(test, feature = "testing"))]
@@ -227,4 +230,5 @@ pub use store::{
     RunStateIn, ServerStore, StoreRetention, TenantLeaseStore, TenantServerStore,
 };
 pub use strict_json::strict_json;
+pub use tenant_files::TenantFileKey;
 pub use window::{window_prunable, WindowPrune};

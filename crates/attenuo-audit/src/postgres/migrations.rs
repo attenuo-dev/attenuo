@@ -4087,7 +4087,7 @@ mod tests {
         }
         assert!(read > 200, "{read} files");
         // Who else names the table: its lists, the emptiness check of an import, which copies no
-        // row of it. No export, key bundle or tenant import does.
+        // row of it, and the owner's commands. No export, key bundle or tenant import does.
         named.sort_unstable();
         assert_eq!(
             named,
@@ -4096,6 +4096,7 @@ mod tests {
                 "attenuo-audit/src/postgres/import.rs",
                 "attenuo-audit/src/postgres/migrations.rs",
                 "attenuo-audit/src/postgres/mod.rs",
+                "attenuo-audit/src/postgres/replaced_keys.rs",
                 "attenuo-audit/src/store_copy.rs",
             ]
         );

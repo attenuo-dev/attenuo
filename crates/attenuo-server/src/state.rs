@@ -33,6 +33,9 @@ pub struct AppState {
     /// `[tenancy]` with tenancy on ([`crate::tenancy`]); `None` without it. The tenant routes
     /// are mounted only when it is set.
     tenancy: Option<Arc<crate::tenancy::Tenancy>>,
+    /// With tenancy on, the store's key for what is shown of the tenants' files
+    /// ([`crate::tenancy::digests`]).
+    tenant_file_key: Option<attenuo_audit::TenantFileKey>,
     /// The store's tenancy rules a takeover runs again (`crate::tenancy::platform`): set at
     /// every start, with tenancy on or off (`StoreRules::tenancy_on` says which). `None` only
     /// in the start the library's own tests hold a server without tenancy against.
@@ -700,6 +703,13 @@ impl AppState {
             store_rules.as_ref(),
             &encryption,
         )?;
+        // Without tenancy there is nothing to show with it, and a store with customer-held keys,
+        // which has no tenancy, gives none.
+        let tenant_file_key = at_start
+            .is_some()
+            .then(|| audit.tenant_file_key())
+            .transpose()
+            .context("the store's key for the tenants' files")?;
         check_external_audit_kids(&keys.snapshot(), &*audit)?;
         let leadership = Arc::new(leadership);
         // With a leader lease (Postgres) the server's own threads act only in a term the node
@@ -950,6 +960,7 @@ impl AppState {
         let state = Self {
             tenants: TenantRegistry::with_default(default_tenant),
             tenancy: None,
+            tenant_file_key,
             store_rules,
             encryption,
             platform: at_start
@@ -1194,6 +1205,12 @@ impl AppState {
     /// `[tenancy]` with tenancy on, `None` otherwise.
     pub fn tenancy(&self) -> Option<&Arc<crate::tenancy::Tenancy>> {
         self.tenancy.as_ref()
+    }
+
+    /// The store's key for what is shown of the tenants' files ([`crate::tenancy::digests`]):
+    /// `None` without tenancy, when there are no such files.
+    pub(crate) fn tenant_file_key(&self) -> Option<&attenuo_audit::TenantFileKey> {
+        self.tenant_file_key.as_ref()
     }
 
     /// Tests: `tenancy` in place of the one the start made.
@@ -1637,6 +1654,20 @@ impl AppState {
     /// that failed (`/readyz`: platform-wide, and it names no tenant).
     pub(crate) fn any_undo_failed(&self, now: OffsetDateTime) -> bool {
         self.tenants().undo_failed(now)
+    }
+
+    /// One run that wraps the keys of this server's tenant again, for the platform's store that
+    /// keeps the keys of the run limits ([`Encryption::rewrap`](crate::encryption::Encryption)).
+    /// `by` asked for it. Blocks.
+    pub(crate) fn rewrap_keys(
+        &self,
+        by: &str,
+        bounds: &crate::encryption::rewrap::Bounds,
+    ) -> Result<crate::encryption::rewrap::RewrapRun, attenuo_audit::AuditError> {
+        let keys = self.encryption().keys().ok_or_else(|| {
+            attenuo_audit::AuditError::Storage("this server has no [encryption] section".into())
+        })?;
+        keys.rewrap(&*self.leases, by, bounds)
     }
 
     /// The server's part in `[encryption]`.
@@ -3737,6 +3768,7 @@ fn open_storage(
                 at_start,
                 rules,
                 encryption,
+                &wal_metrics,
             );
         }
     };
@@ -4031,6 +4063,7 @@ fn open_postgres(
     at_start: Option<&TenancyAtStart>,
     rules: Option<&crate::tenancy::platform::StoreRules>,
     encryption: &crate::encryption::of_server::OfServer,
+    metrics: &Metrics,
 ) -> anyhow::Result<OpenedStores> {
     use attenuo_audit::postgres::privileges::{check_backend_pid, check_login, Login};
     use attenuo_audit::{ClusterStore, LeaderLease, PostgresAudit, PostgresLeaseStore};
@@ -4119,6 +4152,7 @@ fn open_postgres(
     install_platform_at_start(&audit, enable.as_ref(), at_start)?;
     // The signer and the drain stay quiet while the node does not lead (ADR-0037 section 2).
     let audit = Arc::new(audit);
+    watch_signer(metrics, &audit, PostgresAudit::signer_stats);
     encryption.give_keys_to_postgres(&audit, pg, &fence)?;
     encryption.ask_again(audit.clone());
     encryption.watch_run_limits(vec![leases.run_limit_keys(), audit.run_limit_keys()])?;
@@ -4288,9 +4322,19 @@ fn filesystem_verdict(
 fn watch_append_shedding(metrics: &Metrics, audit: &Arc<SqliteAudit>) {
     let weak = Arc::downgrade(audit);
     metrics.set_append_source(move || weak.upgrade().map(|a| a.append_stats()));
-    // The checkpoint signer's state (`audit_unsigned_tail`, `audit_checkpoint_signer_failing`).
+    watch_signer(metrics, audit, SqliteAudit::signer_stats);
+}
+
+/// Serve the state of `audit`'s checkpoint signer (`audit_unsigned_tail`,
+/// `audit_checkpoint_signer_failing`, the latch, which `/readyz` shows too, and the refused
+/// rows). Weak, as above.
+fn watch_signer<A: Send + Sync + 'static>(
+    metrics: &Metrics,
+    audit: &Arc<A>,
+    stats: impl Fn(&A) -> attenuo_audit::SignerStats + Send + Sync + 'static,
+) {
     let weak = Arc::downgrade(audit);
-    metrics.set_signer_source(move || weak.upgrade().map(|a| a.signer_stats()));
+    metrics.set_signer_source(move || weak.upgrade().map(|a| stats(&a)));
 }
 
 #[cfg(test)]

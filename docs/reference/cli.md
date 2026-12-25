@@ -1074,6 +1074,81 @@ A refusal is `{"ok": false, "refused": {"code": "...", "detail": "..."}, "checks
 | 2 | A check refused; nothing was written. |
 | 4 | A commit was not confirmed. |
 
+### `store rewrap-keys`
+
+Not available yet. In this release the command checks nothing and writes nothing, in every build: it prints the refusal `not_available` and exits 2. With `--json` it prints `{"ok": false, "refused": {"code": "not_available", "detail": "..."}}`. The rest of this section says what it will do: wrap every encryption key of a stopped store again with the newest version of your key, so that the older versions can be turned off ([the steps](../guides/encrypting-stored-data.md#a-new-version-of-the-key)). A running server does the same with [`POST /admin/encryption/rewrap`](http-api.md#wrapping-the-keys-again).
+
+```sh
+attenuo store rewrap-keys --config /etc/attenuo/attenuo.toml \
+  --db /var/lib/attenuo/audit.sqlite --operator ops --dry-run
+attenuo store rewrap-keys --config /etc/attenuo/attenuo.toml \
+  --db /var/lib/attenuo/audit.sqlite --operator ops
+```
+
+`--config`, `--db`, `--url`, `--schema` and the options of the Postgres connection (`--password-file <PATH>`, `--password-env <NAME>`, `--ca-file <PATH>`, `--client-cert <PATH>`, `--client-key <PATH>`) are those of [`store enable-encryption`](#store-enable-encryption).
+
+| Flag | Meaning |
+|---|---|
+| `--operator <NAME>` | Required. Who wraps the keys again: 1 to 64 characters of `a-z`, `0-9`, `.`, `_` and `-`. The record `encryption.rewrap` names them, which only a finished run writes. A run that leaves keys is not in the audit log. |
+| `--dry-run` | Make every check, say how many keys need an older version, and write nothing to the store. It goes by the version that each row names and opens none: that it is another key than the store's is found by the run itself, before the first row changes. The lock file beside a SQLite database gets this process's id. |
+
+Every server of the store must be stopped, as for `store enable-encryption`, and the same checks are made first: `operator_invalid`, `encryption_section`, `tenancy_config`, `console_scim_config`, `key_beside_store`, `key_service`, `not_owner`, `network_filesystem`, `in_use`, `session_moved`, `schema_not_current`, `import_pending`, `latched`, `chain_broken`, `prune_unfinished`, `tenancy`, `console_accounts`, `pending_records` and `run_limit_keys`. One is new: `encryption_not_on`, for a store that is not encrypted, or on which `store enable-encryption` stopped halfway.
+
+A key is replaced only when what came back from the key service is the same key. A key that does not open stays as it is, is named, and the others are done. When none is left, the three keys of the run limits are sealed under the newest data key and the record is written. A run that was cut off left nothing half done: run it again.
+
+With `--json`: `{ok, store, dry_run, state, kek_version, rewrapped, left, not_rewrapped, next_steps}`. `state` is `finished` or `keys_left`, and `not_rewrapped` lists `{key_id, kek_version, reason, detail}` as [the route](http-api.md#wrapping-the-keys-again) does. A dry run has `state` `nothing_to_do` or `keys_left`, `left`, and `checks_passed`.
+
+| Exit | Meaning |
+|---|---|
+| 0 | No key needs an older version, by this run or before it, or a dry run passed. |
+| 1 | Keys are left, or another error. What was done stays done. |
+| 2 | A check refused; nothing was written. |
+
+### `store restore-keys`
+
+Not available yet: `not_available` and exit 2 in every build, as for `store rewrap-keys`. What it will do: put wrapped keys back that were replaced by something that does not open. Postgres only, where each wrapped key that a rewrap replaces is kept ([why](../guides/encrypting-stored-data.md#what-postgres-keeps-of-it)).
+
+```sh
+attenuo store restore-keys --config /etc/attenuo/attenuo.toml \
+  --url postgres://attenuo_migrate@db.internal/attenuo \
+  --password-file /etc/attenuo/pg-migrate.pw --ca-file /etc/attenuo/pg-ca.pem --dry-run
+```
+
+`--config`, `--url`, `--schema` and the options of the connection (`--password-file <PATH>`, `--password-env <NAME>`, `--ca-file <PATH>`, `--client-cert <PATH>`, `--client-key <PATH>`) are those of `store enable-encryption`. Log in as the schema's owner, with every server stopped. `--dry-run` says which keys do not open and what can be put back, and writes nothing.
+
+It asks the key service to open every key of the store, and compares each with the commitment in its row, which the server's login cannot change. For one that does not open it looks for a kept row that does. The kept rows are tried the newest and the oldest in turn, so that a good one is found soon, however many rows were put there since. An answer of the key service that is not about the key, such as an outage, ends the command with `key_service` and nothing written. The three keys of the run limits are put back together, as they stood together, when one of them does not open. All of it is one transaction, and what it takes away is kept too, so the command can be undone by hand.
+
+It writes no record to the audit log: a store whose keys do not open cannot seal one. The row that was taken away, with its time, is the trace.
+
+It refuses with `encryption_section`, `tenancy_config`, `console_scim_config`, `key_service`, `encryption_not_on`, `in_use`, `not_owner`, `session_moved` or `schema_not_current`, and with `other_key` when no key opens, neither one in place nor a kept one: then this is not the key of the store, or a version that is needed is turned off.
+
+A key that goes back can need an older version of your key than the newest. The answer then names it: keep that version and those after it enabled, start the server, and [wrap the keys again](../guides/encrypting-stored-data.md#a-new-version-of-the-key), although the audit log has the record of an earlier rewrap.
+
+With `--json`: `{ok, store, dry_run, state, open, put_back, run_limit_keys, lost, not_keys, oldest_version_needed}`. `state` is `all_open`, `can_be_restored` (a dry run), `restored` or `keys_lost`. `put_back` lists `{key_id, kek_version, replaced_at, too_new}`; `too_new` says that the row named a version that the key service does not know, as it can for a moment after a rotation. `run_limit_keys` is `open`, `put_back` or `lost`. `lost` lists the ids for which nothing kept opens. Turn every version of your key on and run it again; those that stay lost need a [backup](../guides/lost-encryption-key.md#put-the-row-back-from-a-backup). `not_keys` lists rows that do not open and that the audit log has no record of: nothing is sealed under them ([what to do](../guides/encrypting-stored-data.md#when-keys-are-left)). After a prune such a row is under `lost`, to be careful: [how to tell the two apart, and why not to delete it](../guides/encrypting-stored-data.md#when-keys-are-left). `oldest_version_needed` is a version, or null when the newest is enough.
+
+| Exit | Meaning |
+|---|---|
+| 0 | Every key opens, now or as it was; or a dry run found that every one can be put back. |
+| 1 | A key is lost, or another error. What could be put back was. |
+| 2 | A check refused; nothing was written. |
+| 4 | The commit was not confirmed. Run it again: it reads the store. |
+
+### `store purge-replaced-keys`
+
+Not available yet: `not_available` and exit 2 in every build, as for `store rewrap-keys`. What it will do: delete the wrapped keys that were replaced and kept, once they are older than an age. Postgres only.
+
+```sh
+attenuo store purge-replaced-keys --url postgres://attenuo_migrate@db.internal/attenuo \
+  --password-file /etc/attenuo/pg-migrate.pw --ca-file /etc/attenuo/pg-ca.pem --older-than-days 7
+```
+
+| Flag | Meaning |
+|---|---|
+| `--older-than-days <DAYS>` | Required. Delete what was replaced more than this many days ago; 0 deletes all of it. |
+| `--dry-run` | Say how many rows there are, and delete none. |
+
+`--url`, `--schema` and the options of the connection (`--password-file <PATH>`, `--password-env <NAME>`, `--ca-file <PATH>`, `--client-cert <PATH>`, `--client-key <PATH>`) are those of `store migrate`. Log in as the schema's owner. The servers can run. `store restore-keys` can put nothing back that was deleted here, so purge only after the older versions of your key have been off for some days without trouble, and after `store restore-keys --dry-run` has said `all_open` and named no older version. With `--json`: `{ok, store, dry_run, older_than_days, rows}`. Exit 0 when the rows are deleted, 2 on a refusal, 4 when the commit was not confirmed, 1 on any other error.
+
 ### `encryption export-keys`
 
 Write a tenant's encryption keys, each wrapped under its key encryption key (KEK), to a new file: the [key bundle](http-api.md#the-key-bundle) an auditor gives to [`audit verify --open`](#opening-the-sealed-entries). Needs the admin token (role `viewer`).

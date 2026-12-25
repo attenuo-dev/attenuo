@@ -707,14 +707,17 @@ async fn reuse_names_needs_the_current_confirmation() {
         .chars()
         .map(|c| if c == '0' { '1' } else { '0' })
         .collect();
-    f.reuse(&[("acme", &wrong)]);
-    let s = f.start();
-    let why = s.last_error("acme").unwrap();
-    assert!(why.contains("not the digest of the counts now"), "{why}");
-    s.reload().await;
-    assert!(!s.serves("acme"));
-    assert_eq!(s.row("acme"), Some(NameState::Retired));
-    drop(s);
+    // Every character counts: one that is wrong at the end only is refused too.
+    let nearly = format!("{}{}", &confirm[..63], &wrong[63..]);
+    for wrong in [wrong, nearly] {
+        f.reuse(&[("acme", &wrong)]);
+        let s = f.start();
+        let why = s.last_error("acme").unwrap();
+        assert!(why.contains("not the digest of the counts now"), "{why}");
+        s.reload().await;
+        assert!(!s.serves("acme"));
+        assert_eq!(s.row("acme"), Some(NameState::Retired));
+    }
 
     f.reuse(&[("acme", &confirm)]);
     let s = f.start();
@@ -2351,3 +2354,7 @@ fn a_reuse_names_entry_is_checked_at_load() {
         assert!(err.contains(needle), "{needle}: {err}");
     }
 }
+
+// What is shown of a tenant's files, on this file's fixture (a store that a restart keeps).
+#[path = "digests_tests.rs"]
+mod digests_tests;

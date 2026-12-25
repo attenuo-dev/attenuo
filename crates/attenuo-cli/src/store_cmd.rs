@@ -4,7 +4,9 @@
 //! and exits 1. `enable-tenancy` ([`crate::enable_cmd`]) is in every build: on a SQLite file it
 //! needs no feature. `enable-encryption` ([`crate::enable_encryption_cmd`]) is in every build and
 //! is not available yet: it answers the refusal `not_available` and exits 2, having checked and
-//! written nothing.
+//! written nothing. So are the three commands on the keys of an encrypted store: `rewrap-keys`
+//! ([`crate::rewrap_cmd`]), and `restore-keys` and `purge-replaced-keys`
+//! (`crate::replaced_keys_cmd`, Postgres only).
 //!
 //! Exit status: 0 when done (or a dry run passed), 2 when an import check refused and nothing
 //! was written, 3 when an import failed after it marked the schema (no server opens it until
@@ -42,6 +44,33 @@ fn enable_encryption(args: &EnableEncryptionArgs, json: bool) -> anyhow::Result<
     crate::enable_encryption_cmd::run(args, json)
 }
 
+/// `cmd`, one of the commands on the keys of an encrypted store, once `store enable-encryption` is
+/// available: no store has such keys before that. Until then nothing is opened, in every build.
+fn on_keys(cmd: StoreCmd, json: bool) -> anyhow::Result<Outcome> {
+    let (command, what) = match &cmd {
+        StoreCmd::RewrapKeys(_) => ("rewrap-keys", "wrapping the keys of a store again is"),
+        StoreCmd::RestoreKeys(_) => ("restore-keys", "putting replaced keys back is"),
+        _ => ("purge-replaced-keys", "deleting replaced keys is"),
+    };
+    if !ENABLE_ENCRYPTION_AVAILABLE {
+        let detail =
+            format!("{what} not available in this release: nothing was checked or written");
+        return not_available(&format!("store {command}"), &detail, json);
+    }
+    match cmd {
+        StoreCmd::RewrapKeys(args) => crate::rewrap_cmd::run(&args, json),
+        #[cfg(feature = "postgres")]
+        StoreCmd::RestoreKeys(args) => crate::replaced_keys_cmd::restore(args, json),
+        #[cfg(feature = "postgres")]
+        StoreCmd::PurgeReplacedKeys(args) => crate::replaced_keys_cmd::purge(args, json),
+        _ => Err(anyhow::anyhow!(
+            "this attenuo was built without Postgres support (the `postgres` cargo feature), so \
+             `attenuo store {command}` is not available; use a build with it \
+             (`cargo install attenuo-cli --features postgres`)"
+        )),
+    }
+}
+
 /// The refusal of `command`, which this release does not have.
 fn not_available(command: &str, detail: &str, json: bool) -> anyhow::Result<Outcome> {
     if json {
@@ -77,6 +106,13 @@ pub(crate) async fn run(cmd: StoreCmd, json: bool) -> anyhow::Result<Outcome> {
         }
         StoreCmd::EnableEncryption(args) => {
             return tokio::task::spawn_blocking(move || enable_encryption(&args, json))
+                .await
+                .map_err(|e| anyhow::anyhow!("the store command stopped: {e}"))?;
+        }
+        cmd @ (StoreCmd::RewrapKeys(_)
+        | StoreCmd::RestoreKeys(_)
+        | StoreCmd::PurgeReplacedKeys(_)) => {
+            return tokio::task::spawn_blocking(move || on_keys(cmd, json))
                 .await
                 .map_err(|e| anyhow::anyhow!("the store command stopped: {e}"))?;
         }
@@ -140,6 +176,9 @@ mod imp {
             }
             StoreCmd::EnableTenancy(args) => crate::enable_cmd::run(&args, json),
             StoreCmd::EnableEncryption(args) => super::enable_encryption(&args, json),
+            cmd @ (StoreCmd::RewrapKeys(_)
+            | StoreCmd::RestoreKeys(_)
+            | StoreCmd::PurgeReplacedKeys(_)) => super::on_keys(cmd, json),
         }
     }
 

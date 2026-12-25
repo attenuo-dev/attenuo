@@ -612,6 +612,8 @@ So before you start the server again, treat it as an incident. A clean `attenuo 
 4. Compare the entries past that checkpoint, by `seq` and `entry_hash`, with a copy kept off the host: the last good backup of the database, or the records your `[[audit.export]]` SIEM received (each carries its `entry_hash`, unless the sink blinds it with `omit_arguments`). Any seq whose hash differs was changed.
 5. Restore the database from the last good backup (see [SQLite file: placement and backup](#sqlite-file-placement-and-backup)), then start the server.
 
+With the Postgres store the same holds for the database in place of the file: stop every node, keep a copy of the database, and restore it from a backup (see [Backup and restore](backup-restore.md#postgres)). A latched node that no longer leads stays latched too, and `/readyz` shows it.
+
 **A row does not hold together.** The entry a checkpoint would sign must decode, its hash must recompute from its record, and it must link to the entry before it. A row that fails this was damaged or edited carelessly, and `attenuo audit verify` reports it on its own:
 
 - The error log says `a checkpoint is owed at an audit row that does not hold together; it is not signed`, with the seq and a fixed text for what is wrong (never the row's content), `audit_checkpoint_signer_failing` is 1, and `audit_checkpoint_refused_rows_total` goes up by one.

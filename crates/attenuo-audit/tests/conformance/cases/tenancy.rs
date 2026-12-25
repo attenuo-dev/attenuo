@@ -10,7 +10,8 @@ use attenuo_core::TenantId;
 
 use crate::cases::signed_log::{limits, now, signed, DIGEST};
 use crate::common::{record, t0};
-use crate::factory::Factory;
+use crate::factory::{Cap, Db, Factory};
+use crate::harness::other_handle;
 use crate::support::prune_record;
 
 fn code<T: std::fmt::Debug>(r: Result<T, AuditError>) -> &'static str {
@@ -46,6 +47,36 @@ pub fn a_new_store_is_not_enabled(f: &dyn Factory) {
         TenancyState::NotEnabled,
         "{name}"
     );
+}
+
+/// Every handle on a store shows a tenant's secret file as the same value, and another store
+/// shows it as another one.
+pub fn a_store_shows_a_secret_file_its_own_way(f: &dyn Factory) {
+    let name = f.name();
+    let shown = |db: &Db| {
+        let tenant = TenantId::parse("acme").unwrap();
+        db.raw_log
+            .tenant_file_key()
+            .unwrap()
+            .shown(&tenant, "token", &[7; 32])
+    };
+    let db = f.open();
+    let stored = f.has(Cap::RawKeyRows).then(|| {
+        let sql = "SELECT value FROM budget_meta WHERE key = 'value_key'";
+        f.value(&db, sql).unwrap()
+    });
+    if stored.is_some_and(|text| text.starts_with('{')) {
+        let e = db.raw_log.tenant_file_key().unwrap_err().to_string();
+        assert!(
+            e.ends_with("value_key is not 32 bytes in clear hex"),
+            "{name}: {e}"
+        );
+        return;
+    }
+    let first = shown(&db);
+    assert_eq!(shown(&db), first, "{name}");
+    assert_eq!(shown(&other_handle(f, &db)), first, "{name}");
+    assert_ne!(shown(&f.open()), first, "{name}");
 }
 
 /// The marker is written once and read back as written; a second one is refused with

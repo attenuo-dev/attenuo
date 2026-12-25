@@ -2382,7 +2382,7 @@ async fn a_policy_reload_behind_a_reload_that_holds_the_tenant_is_refused() {
     let policies = |s: &AppState| {
         let others = s.tenants().others();
         let spec = others.entries["gamma"].spec.clone().unwrap();
-        spec.digest.clone()
+        spec.files.clone()
     };
     let (before, rows) = (policies(&state), chain_rows(&f, "gamma"));
 

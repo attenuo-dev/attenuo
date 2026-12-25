@@ -148,7 +148,9 @@ fn the_shipped_reader_version_is_the_one_tenancy_needs() {
 /// (`tenancy/platform_keys.rs`), the export header that names the platform chain
 /// (`export.rs`), the CLI's `--platform`, which reads that header as the platform chain's
 /// (`attenuo-cli/src/main.rs`), and the sealer of the platform's own rows, which refuses the
-/// cells of any other tenant (`encryption/service.rs`). `platform` is also an ordinary word in code (a field, a variable, a
+/// cells of any other tenant (`encryption/service.rs`). The test of what is shown of a tenant's
+/// files reads the record of a tenants reload in the platform chain
+/// (`tenancy/digests_tests.rs`). `platform` is also an ordinary word in code (a field, a variable, a
 /// module), so what counts is the constructor named as a path segment
 /// (`TenantId::platform()`, `Self::platform`, or the path passed as a function,
 /// `.map(TenantId::platform)`), or the test `is_platform`, called or passed.
@@ -176,6 +178,7 @@ fn the_platform_tenant_is_named_only_where_it_is_defined() {
         "attenuo-server/src/state.rs",
         "attenuo-server/src/tenancy/access.rs",
         "attenuo-server/src/tenancy/cluster_tests/sink_owed_tests.rs",
+        "attenuo-server/src/tenancy/digests_tests.rs",
         "attenuo-server/src/tenancy/held.rs",
         "attenuo-server/src/tenancy/held_tests.rs",
         "attenuo-server/src/tenancy/key_reload.rs",

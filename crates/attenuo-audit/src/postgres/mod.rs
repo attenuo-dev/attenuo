@@ -175,6 +175,7 @@ mod plain;
 pub(crate) mod pool;
 pub mod privileges;
 mod recorded;
+mod replaced_keys;
 mod replay;
 mod replication;
 mod retention;
@@ -205,7 +206,9 @@ use attenuo_core::TenantId;
 use crate::budget::ValueKey;
 use crate::chain_share::BackgroundJob;
 use crate::error::AuditError;
-use crate::hmac_keys::{self, HmacKeys, HmacSlot, RunLimitKeysIn, SealedKeys, HMAC_KEYS};
+use crate::hmac_keys::{
+    self, HmacKeys, HmacSlot, RunLimitKeysIn, SealedKeys, StoredForm, HMAC_KEYS,
+};
 use crate::sealed_rows::{with_ready, Ready, StoreSealing, TenantValues, Wanted};
 use crate::spans::SpanKey;
 pub use crate::store_copy::digest::TableDigest;
@@ -248,6 +251,7 @@ pub use pool::{on_blocking_thread, DeadlineMissed, PoolExhausted, ServerError};
 #[doc(hidden)]
 pub use pool::{statements_of_schema, statements_of_this_thread};
 pub use recorded::ClusterChange;
+pub use replaced_keys::PostgresReplacedKeys;
 pub use replication::{
     judge as judge_replication, judge_head, judge_reference, judge_within, Head, Reference,
     ReplicationMode, ReplicationReport, RollbackReference, RollbackVerdict, RollbackView,
@@ -1631,6 +1635,9 @@ pub struct PostgresLeaseStore {
     /// (`None` for a prune's handle, which does not read them): an import that replaced them
     /// later is found by [`check_budget_keys`](Self::check_budget_keys).
     budget_keys: Option<String>,
+    /// The key of the tenants' files, derived from the keys read at open (`None` when they are
+    /// sealed, and for a prune's handle, whose keys are random and which no log is opened on).
+    tenant_file_key: Option<crate::TenantFileKey>,
     /// Each tenant's quotas ([`crate::quota`]): the lease store's own, and on the audit log's
     /// handle those of the lease store the server gives it
     /// ([`PostgresAudit::with_tenant_quotas`]).
@@ -1926,6 +1933,12 @@ impl PostgresLeaseStore {
         let mut store = Self::assemble(config, pool, fence, &keys, sealed)?;
         if read {
             store.budget_keys = Some(budget_keys_text(&keys));
+            if let StoredForm::Clear = StoredForm::of(&keys)? {
+                store.tenant_file_key = keys
+                    .get("value_key")
+                    .map(|key| crate::TenantFileKey::of_stored(key))
+                    .transpose()?;
+            }
         }
         Ok(store)
     }
@@ -2030,6 +2043,7 @@ impl PostgresLeaseStore {
             sealing: StoreSealing::default(),
             fence: fence.clone(),
             budget_keys: None,
+            tenant_file_key: None,
             quotas: crate::TenantQuotas::new(),
             #[cfg(any(test, feature = "testing"))]
             counters: TestCounters::default(),

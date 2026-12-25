@@ -85,7 +85,7 @@ fn the_policy_file_is_known_by_its_name_and_by_the_file_itself() {
     let named = |field: &str, file: &str, id: Option<FileId>| Named {
         field: field.to_owned(),
         as_written: file.into(),
-        file: file.to_owned(),
+        file: file.into(),
         id,
     };
     let policy = |id| named(POLICIES_PATH, "policy.cedar", id);

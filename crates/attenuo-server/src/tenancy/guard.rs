@@ -78,7 +78,7 @@ pub(crate) const RELOAD_TOOL: &str = "admin.guard.reload";
 
 #[cfg(test)]
 #[path = "guard_tests.rs"]
-mod guard_tests;
+pub(crate) mod guard_tests;
 
 /// Why the guard file was not read.
 #[derive(Debug)]

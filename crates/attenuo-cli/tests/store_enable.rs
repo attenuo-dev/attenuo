@@ -1,8 +1,8 @@
-//! `attenuo store enable-tenancy` and `attenuo store enable-encryption` as the binary runs them.
-//! `enable-tenancy` marks a SQLite file in every build, and needs a build with Postgres support
-//! for a URL. `enable-encryption` is not available yet, in every build: it answers the refusal
-//! `not_available` and exits 2, and checks and writes nothing, on a SQLite file and on a Postgres
-//! URL alike.
+//! `attenuo store enable-tenancy`, `attenuo store enable-encryption` and the commands on the keys
+//! of an encrypted store as the binary runs them. `enable-tenancy` marks a SQLite file in every
+//! build, and needs a build with Postgres support for a URL. `enable-encryption` and the commands
+//! on the keys are not available yet, in every build: each answers the refusal `not_available`
+//! and exits 2, and checks and writes nothing, on a SQLite file and on a Postgres URL alike.
 
 #[path = "../../attenuo-audit/tests/common/mod.rs"]
 mod audit_common;
@@ -28,15 +28,21 @@ fn store(dir: &std::path::Path) -> std::path::PathBuf {
 /// that would write.
 const RUNS: [&[&str]; 3] = [&[], &["--dry-run"], &["--acknowledge-no-way-back"]];
 
-/// The whole answer, byte for byte, as text and as JSON.
+/// The whole answer of `store enable-<what>`, byte for byte, as text and as JSON.
 #[track_caller]
-fn not_available(text: &std::process::Output, json: &std::process::Output) {
-    let detail =
-        "turning encryption on is not available in this release: nothing was checked or written";
+fn not_available(what: &str, text: &std::process::Output, json: &std::process::Output) {
+    let detail = format!(
+        "turning {what} on is not available in this release: nothing was checked or written"
+    );
+    refusal(&format!("store enable-{what}"), &detail, text, json);
+}
+
+#[track_caller]
+fn refusal(command: &str, detail: &str, text: &std::process::Output, json: &std::process::Output) {
     assert_eq!(text.status.code(), Some(2), "{text:?}");
     assert_eq!(
         String::from_utf8_lossy(&text.stderr),
-        format!("store enable-encryption refused (not_available): {detail}\n")
+        format!("{command} refused (not_available): {detail}\n")
     );
     assert!(text.stdout.is_empty(), "{text:?}");
     assert_eq!(json.status.code(), Some(2), "{json:?}");
@@ -189,7 +195,7 @@ fn enable_encryption_is_not_available_and_changes_nothing() {
                     .args(more);
                 cmd.output().unwrap()
             };
-            not_available(&run(false), &run(true));
+            not_available("encryption", &run(false), &run(true));
         }
     }
     assert!(
@@ -198,4 +204,59 @@ fn enable_encryption_is_not_available_and_changes_nothing() {
     );
     let log = attenuo_audit::SqliteAudit::open(db).unwrap();
     assert_eq!(log.encryption_state().unwrap().as_str(), "not_enabled");
+}
+
+/// The commands on the keys of an encrypted store: no such store is made yet. Neither the config
+/// nor the store is opened, in a build with the backend or without it.
+#[test]
+fn the_commands_on_the_keys_are_not_available() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = store(dir.path());
+    let before = std::fs::read(&db).unwrap();
+    let url = ["--url", "postgres://attenuo@127.0.0.1:1/none"];
+    let config = ["--config", "/nowhere/attenuo.toml"];
+    let file = ["--db", db.to_str().unwrap()];
+    let (rewrap, restore, purge) = (
+        "wrapping the keys of a store again",
+        "putting replaced keys back",
+        "deleting replaced keys",
+    );
+    for (command, what, args) in [
+        (
+            "rewrap-keys",
+            rewrap,
+            [&config[..], &file, &["--operator", "ops"]].concat(),
+        ),
+        (
+            "rewrap-keys",
+            rewrap,
+            [&config[..], &url, &["--operator", "ops"]].concat(),
+        ),
+        ("restore-keys", restore, [&config[..], &url].concat()),
+        (
+            "purge-replaced-keys",
+            purge,
+            [&url[..], &["--older-than-days", "0"]].concat(),
+        ),
+    ] {
+        for more in [&[][..], &["--dry-run"]] {
+            let run = |json: &[&str]| {
+                let mut cmd = attenuo();
+                cmd.args(json)
+                    .args(["store", command])
+                    .args(&args)
+                    .args(more);
+                cmd.output().unwrap()
+            };
+            let detail =
+                format!("{what} is not available in this release: nothing was checked or written");
+            refusal(
+                &format!("store {command}"),
+                &detail,
+                &run(&[]),
+                &run(&["--json"]),
+            );
+        }
+    }
+    assert_eq!(std::fs::read(&db).unwrap(), before);
 }
