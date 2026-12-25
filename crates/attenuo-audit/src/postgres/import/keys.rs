@@ -254,9 +254,10 @@ pub(super) fn check(
     if source.encryption_rows && kek.is_none() {
         return Err(refuse(
             "encryption_not_configured",
-            "the file was written with customer-held encryption keys, and the target's config \
-             has no [encryption] section: nothing could open what is sealed. Give the config \
-             with the KEK that the file's keys are wrapped under",
+            "the file was written with customer-held encryption keys, and no config with an \
+             [encryption] section was given: nothing could open what is sealed. Give the config \
+             of the target's servers (--config), whose section names the KEK that the file's \
+             keys are wrapped under",
         ));
     }
     let (mut keys, rows) = rows_of(source, MAX_KEY_BYTES)?;

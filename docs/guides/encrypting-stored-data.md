@@ -61,7 +61,7 @@ What someone read or copied while the key worked stays with them after you take 
 
 - **Tenancy and encryption do not go together yet.** A config with `[encryption]` and `[tenancy] enabled = true` is refused, and so is a store with tenants.
 - **A store with console accounts or groups is refused.** They cannot be sealed yet.
-- **Moving to Postgres?** You can encrypt before or after the move. `attenuo store import` copies an encrypted SQLite file as it is sealed, and needs the same key in the new config ([details](../reference/cli.md#store-import)). Like the step on this page, it is not in any release yet.
+- **Moving to Postgres?** You can encrypt before or after the move. `attenuo store import` copies an encrypted SQLite file as it is sealed, and needs the same key in the new config, which you give it with `--config` ([details](../reference/cli.md#store-import)). Like the step on this page, it is not in any release yet.
 - **`:memory:`** cannot be used as the audit database with `[encryption]`.
 - **Linux, or another Unix** for a key file. The server also marks its process so that other processes of its account cannot read its memory and no core dump is written. On a system that has no such mark it logs a warning.
 
@@ -131,7 +131,7 @@ attenuo reads the token from a file and does not renew it. Let Vault Agent keep 
 Before you go on, see to three things in Vault:
 
 - **Leave `deletion_allowed` off**, which is Vault's default.
-- **Do not raise `min_decryption_version`** on this key. attenuo then cannot open what an older version wrapped.
+- **Do not raise `min_decryption_version`** on this key before attenuo has wrapped its keys again with a newer version ([the steps](#a-new-version-of-the-key)). It cannot open what an older version wrapped.
 - **Back up Vault.** Who loses the Transit key loses the sealed content.
 
 ## The config
@@ -262,8 +262,91 @@ If you need a store without any clear history, start with a new, empty one and e
 | `encryption.key_unreachable` | The keys cannot be had: the key service does not answer, or refuses the server's token. |
 | `encryption.key_withdrawn` | The key service refuses the key. |
 | `encryption.key_restored` | The keys have worked again for a minute. |
+| `admin.encryption.rewrap` | Somebody asked a running server to wrap the keys again. This record is sealed, as other admin actions are. |
+| `encryption.rewrap` | Every key is wrapped with a newer version of your key. It names the version. |
 
 **Backups.** A backup holds the wrapped keys, not the KEK. To restore it you need the KEK of the time of the backup. An old backup is useless without it, so keep the KEK for as long as you keep the backups.
+
+## A new version of the key
+
+You can make a new version of the Vault key whenever your rules ask for it. From then on Vault wraps with the new version, and still opens what the older ones wrapped. To be able to turn the older ones off, attenuo has to wrap its keys again. This does not change the keys, and nothing that was sealed is written again. It takes one or two calls to Vault for each key. There is about one key for each day, and one for each 30 days.
+
+A key file has one version, so this section is not for it. To put another key file in its place, or to go from a file to Vault, is another thing, and attenuo cannot do it yet.
+
+1. **Take a backup of the database**, and one of Vault.
+2. **Make the new version:** `vault write -f transit/keys/attenuo-kek/rotate`. Nothing has to be restarted.
+3. **Wrap the keys again.** On a running server, as an operator with role `admin`:
+
+   ```sh
+   curl -sS -X POST -H "Authorization: Bearer $ATTENUO_ADMIN_TOKEN" \
+     https://attenuo.internal/admin/encryption/rewrap
+   ```
+
+   One call begins no key after 20 seconds. While `state` is `more_to_do`, call again with `{"after": "<next>"}` as the body ([the answer](../reference/http-api.md#wrapping-the-keys-again)). On Postgres, ask the node that leads (`GET /leaderz` answers 200 there). On a stopped store, `attenuo store rewrap-keys` does the same ([reference](../reference/cli.md#store-rewrap-keys)).
+4. **Read the answer.** `finished` says that every key names the newest version, and the audit log now has the record `encryption.rewrap` with it. `keys_left` says that `left` keys still need an older one. Each key that was tried and stayed is named in the answer of the call that tried it, with the reason. Then stop here: [what to do](#when-keys-are-left).
+5. **Run it once more a few minutes later**, before you turn anything off. A Vault cluster can have a node that saw the new version late, and a key that was made there in the meantime has the old one. The second run has to say `finished` with `rewrapped` 0.
+6. **Turn the older versions off**, and keep them. For version 2 as the new one:
+
+   ```sh
+   vault write transit/keys/attenuo-kek/config min_decryption_version=2
+   ```
+
+   Then look at `GET /readyz`: `"encryption": "ok"`. If it is not, put the old number back, and the server goes on.
+7. **Give out new key bundles.** A bundle from before opens with the older version only, and attenuo cannot reach it. Turning the older version off closes it for everyone who has one.
+
+**Do not destroy an older version (Vault's `trim`) while you keep a backup of the database from before the rewrap.** The backup opens only with the version of its day. To restore one, lower `min_decryption_version` first, and wrap its keys again afterwards.
+
+**On Postgres, look first whether every key opens.** Turning a version off can be undone, destroying it cannot. The `finished` of step 4 goes by the version that each row names. It does not notice a row that names the new version and holds bytes that open nothing, which somebody with the server's login can write. This does, at a time when every server is stopped:
+
+```sh
+attenuo store restore-keys --config /etc/attenuo/attenuo.toml \
+  --url postgres://attenuo_migrate@db.internal/attenuo \
+  --password-file /etc/attenuo/pg-migrate.pw --dry-run
+```
+
+Go on only when it says `all_open` and names no older version that is needed (`oldest_version_needed` with `--json`). With `can_be_restored`, run it without `--dry-run`, and then wrap the keys again.
+
+### When keys are left
+
+| `reason` | What it means | What to do |
+| --- | --- | --- |
+| `older_version` | The node of Vault that answered has not seen the new version. | Wait a minute and run it again. |
+| `key_service` | Vault does not open this key. The others did open, so either its row is damaged, or the version it needs is turned off already. | Lower `min_decryption_version` if you raised it. If the row is damaged, [put it back](lost-encryption-key.md#one-key-row-is-damaged). |
+| `changed_row` | The row of the key is not the one the audit log names. | The database was changed outside attenuo, or is damaged. [Put the row back](lost-encryption-key.md#one-key-row-is-damaged). |
+| `other_key` | The key that came back is not the one that was wrapped. The row stays as it was. | Run it again. When it stays, look at Vault: this must not happen. |
+
+**A row under `not_keys`.** `restore-keys --dry-run` lists rows there that do not open and that the audit log has no record of. Nothing is sealed under them. It can be a key that attenuo made ahead and never used, whose version is turned off. If it is not, somebody else wrote it: look for who did. attenuo never deletes such a row, and one that names an older version keeps every rewrap at `keys_left`. Delete it only when it is listed under `not_keys`, with every server stopped. First save the row as text, with the `SELECT row_to_json` of [step 2 there](lost-encryption-key.md#put-the-row-back-from-a-backup) in the server's own database. Then, as the owner of the schema (`attenuo.` before the table is the schema's name):
+
+```sql
+BEGIN;
+SET LOCAL attenuo.tenant = 'default';
+DELETE FROM attenuo.encryption_keys WHERE tenant = 'default' AND dek_id = 'dek-made-up';
+COMMIT;
+```
+
+The answer has to be `DELETE 1`.
+
+**Never delete a row because it is listed under `lost`.** It can be a key that only needs a version you turned off, and without its row nothing tells you any more that this version is needed. Turn every version of your key on and run `restore-keys --dry-run` again. After a prune of the audit log a row that never was a key is listed there too. To tell the two apart, look for its id in a new export of the whole audit log (`attenuo audit export` without `--from`, `--to` or a filter): a key that sealed something has a record `encryption.dek_created` or `encryption.index_key_created` there, also after a prune. Destroy no version of your key while a row is under `lost`.
+
+Count the keys that all calls named, from the first one without `after` on. When `left` is more than those, the others were made or changed while the run went on. Run it again from the first key.
+
+Until no key is left, keep the older versions on. The server works as before meanwhile.
+
+### What Postgres keeps of it
+
+The server's login on Postgres can put a new wrapped key in place of an old one, and the database cannot see whether it is a good one. So each old one is kept, in the table `encryption_replaced`. The server's login cannot read, change or delete it. Only the owner of the schema can (`attenuo_migrate`), with two commands:
+
+- **[`attenuo store restore-keys`](../reference/cli.md#store-restore-keys)** puts back what stood in the place of a key that does not open now. Use it when the server or a rewrap says that keys do not open while your key is fine, and before you go to a backup. It needs every server stopped, and the versions of the key that the kept rows were wrapped with.
+- **[`attenuo store purge-replaced-keys`](../reference/cli.md#store-purge-replaced-keys)** deletes kept rows by age. The servers can run.
+
+A kept row opens with the version of your key that it was wrapped with. Once that version is turned off it opens nothing. **Until then, a copy of the database holds the keys under both versions.** The kept row can also be the only one that opens. So delete them only after step 6 has worked for some days, and after `restore-keys --dry-run` with the servers stopped has said `all_open` and named no older version:
+
+```sh
+attenuo store purge-replaced-keys --url postgres://attenuo_migrate@db.internal/attenuo \
+  --password-file /etc/attenuo/pg-migrate.pw --older-than-days 7
+```
+
+SQLite keeps nothing of this: the server owns the whole file there, so a second table would protect nothing. A backup from before the rewrap is what brings a row back.
 
 ## When the key service is out
 

@@ -47,12 +47,17 @@ pkcs11 = ["dep:cryptoki"]
 
 [dependencies]
 attenuo-core = { workspace = true }
+# The TLS provider with a post-quantum key exchange (ADR-0048), and the builder of every HTTP
+# client.
+attenuo-tls = { workspace = true, features = ["http"] }
 attenuo-token = { workspace = true }
 attenuo-policy = { workspace = true }
 attenuo-audit = { workspace = true }
 # The key wrapper and key cache of customer-held encryption keys (ADR-0040): the key ring
-# (`src/encryption/`) and the `[encryption]` cache bounds.
+# (`src/encryption/`).
 attenuo-kms = { workspace = true }
+# The `[encryption]` section and the key it names, shared with the offline commands.
+attenuo-encryption = { workspace = true }
 attenuo-proxy = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
@@ -67,8 +72,8 @@ hyper-util = { workspace = true, features = ["tokio", "server", "http1", "client
 jsonwebtoken = { workspace = true }
 reqwest = { workspace = true }
 ring = { workspace = true }
-# `[server.tls]`: the main listener's TLS (`src/tls.rs`, `src/listen.rs`). The versions and the
-# `ring` provider reqwest already brings in.
+# `[server.tls]`: the main listener's TLS (`src/tls.rs`, `src/listen.rs`). The versions
+# reqwest already brings in; the provider is attenuo-tls's.
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 # RFC 8705 `tls_client_auth`: a client certificate's path to its entry's CAs and its names
@@ -110,6 +115,11 @@ rustix = { workspace = true, features = ["process"] }
 cryptoki = { workspace = true, optional = true }
 
 [dev-dependencies]
+# Signatures and RSA keys of the token tests, made without `jsonwebtoken`.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "alloc"] }
+# A plain `reqwest::Client` in a test, with the provider the client brings itself; attenuo's own
+# clients are made with attenuo-tls's.
+reqwest = { workspace = true, features = ["rustls-tls"] }
 criterion = { workspace = true }
 # `SqliteLeaseStore::write_turns`, for the write count of the `allowed_call` bench and tests.
 attenuo-audit = { workspace = true, features = ["testing"] }

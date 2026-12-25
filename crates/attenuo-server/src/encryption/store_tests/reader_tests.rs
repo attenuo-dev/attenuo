@@ -13,10 +13,10 @@ use super::server_tests::{enabled_store, KeyFile};
 use super::*;
 use crate::encryption::outage::KeyState;
 use crate::encryption::ring::REFUSED_FOR;
-use crate::encryption::wrapper::build_wrapper;
 use crate::routes::shown_entry::{
     KeyReaders, NO_PLACE_DETAIL, PAGES_AT_ONCE, PAGES_OF_ONE_TENANT, PLACE_WAIT,
 };
+use attenuo_encryption::build_wrapper;
 
 /// A day, after which a data key seals no more.
 const DAY: Duration = Duration::from_secs(24 * 3600);
@@ -117,11 +117,13 @@ impl KeyWrapper for OldRows {
 /// Entries under `n` old data keys and one that is in use. The token of a run.
 async fn under_old_keys(s: &Server, d: &Deployment, rows: &OldRows, n: usize) -> String {
     let (token, _) = s.root("alice-0001").await;
+    // The key of the step that encrypted the store may be an old one too, with no entry under it.
+    let before = rows.old();
     for _ in 0..n {
         d.clock.advance(DAY);
         works(s, &token).await;
     }
-    assert_eq!(rows.old(), n);
+    assert_eq!(rows.old(), before + n);
     token
 }
 

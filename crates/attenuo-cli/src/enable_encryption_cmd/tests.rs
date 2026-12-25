@@ -12,17 +12,31 @@ use attenuo_core::{
     AgentId, Capability, CapabilitySet, Charge, Decision, DelegationChain, LeaseId, LimitKind,
     OriginatingUser, TenantId, ToolCall,
 };
+use attenuo_server::encryption::offline;
 use base64::Engine as _;
 use clap::Parser as _;
 
 use super::*;
 use crate::cli::{Cli, Command, StoreCmd};
 
-const NOW: OffsetDateTime = time::macros::datetime!(2026-12-01 10:00 UTC);
+/// The part of a config with which an identity provider sends the console's accounts.
+fn console_scim() -> String {
+    format!(
+        "[admin]\ntoken = \"{}\"\n[admin_ui]\nenabled = true\n[admin_ui.oidc]\n\
+         issuer = \"https://idp.example\"\nclient_id = \"console\"\n\
+         redirect_uri = \"https://console.example/admin/ui/callback\"\n[admin_ui.scim]\n\
+         listen = \"127.0.0.1:9104\"\nname = \"corp-idp\"\njoin_claim = \"sub\"\n\
+         unknown_accounts = \"refuse\"\ntokens = [{{ token_sha256 = \"{}\" }}]\n",
+        "a".repeat(40),
+        "0".repeat(64)
+    )
+}
+
+pub(crate) const NOW: OffsetDateTime = time::macros::datetime!(2026-12-01 10:00 UTC);
 
 /// A real run.
-const REAL: &[&str] = &["--acknowledge-no-way-back"];
-const DRY: &[&str] = &["--dry-run"];
+pub(crate) const REAL: &[&str] = &["--acknowledge-no-way-back"];
+pub(crate) const DRY: &[&str] = &["--dry-run"];
 
 /// The user of every record here, which no sealed record shows.
 const USER: &str = "user:alice";
@@ -58,7 +72,7 @@ fn record(i: usize) -> DecisionRecord {
 }
 
 /// The key file and the config that names it, in a directory of their own.
-struct Keys {
+pub(crate) struct Keys {
     dir: tempfile::TempDir,
 }
 
@@ -76,7 +90,7 @@ impl Keys {
         self.dir.path().join("kek.b64")
     }
 
-    fn config(&self) -> PathBuf {
+    pub(crate) fn config(&self) -> PathBuf {
         self.dir.path().join("attenuo.toml")
     }
 
@@ -97,7 +111,7 @@ impl Keys {
         std::fs::write(self.config(), text).unwrap();
     }
 
-    fn args(&self, store: &[&str], more: &[&str]) -> EnableEncryptionArgs {
+    pub(crate) fn args(&self, store: &[&str], more: &[&str]) -> EnableEncryptionArgs {
         let config = self.config();
         let mut argv = vec!["--config", config.to_str().unwrap(), "--operator", "ops"];
         argv.extend(store);
@@ -112,11 +126,23 @@ impl Keys {
         rows: Arc<dyn attenuo_audit::KeyRowsIn>,
         epoch: u64,
     ) -> Arc<Rings> {
+        self.ring_with(log, rows, epoch, |section| open_key(section).unwrap())
+    }
+
+    /// The same with the key that `open` opens.
+    pub(crate) fn ring_with(
+        &self,
+        log: Arc<dyn ChainKeyRecords>,
+        rows: Arc<dyn attenuo_audit::KeyRowsIn>,
+        epoch: u64,
+        open: impl FnOnce(&EncryptionSection) -> Arc<dyn KeyWrapper>,
+    ) -> Arc<Rings> {
         let config = Config::load_with_env(&self.config(), Vec::<(String, String)>::new());
         let section = config.unwrap().0.encryption.unwrap();
-        let wrapper = open_key(&section).unwrap();
+        let wrapper = open(&section);
         let may_write = Arc::new(|| Ok(()));
-        let ring = OfflineRing::new(&section, wrapper, log, rows, epoch, may_write);
+        let command = offline::Command::EnableEncryption;
+        let ring = OfflineRing::new(command, &section, wrapper, log, rows, epoch, may_write);
         Arc::new(Rings(ring.unwrap()))
     }
 }
@@ -135,7 +161,7 @@ fn write_key(path: &Path, text: &str) {
 
 /// What a server seals with: the default tenant's keys, for its records and values and for the
 /// platform's.
-struct Rings(OfflineRing);
+pub(crate) struct Rings(OfflineRing);
 
 impl ValueSealing for Rings {
     fn tenant(&self, tenant: &TenantId) -> Option<Arc<dyn TenantSealer>> {
@@ -174,7 +200,7 @@ fn count_two(store: &dyn RunLimits) {
 }
 
 /// After it: a value counted before is the same one, and a new one is new.
-fn counts_go_on(store: &dyn RunLimits) {
+pub(crate) fn counts_go_on(store: &dyn RunLimits) {
     assert_eq!(store.budget_used(&[used("to")]).unwrap(), [2]);
     store.charge("d3", &[distinct("a")], NOW).unwrap();
     assert_eq!(store.budget_used(&[used("to")]).unwrap(), [2]);
@@ -183,7 +209,7 @@ fn counts_go_on(store: &dyn RunLimits) {
 }
 
 /// The tools of the records of `log`, in order.
-fn tools(log: &dyn AuditSink) -> Vec<String> {
+pub(crate) fn tools(log: &dyn AuditSink) -> Vec<String> {
     let entries = log.range(1, 100).unwrap();
     entries.into_iter().map(|e| e.record.tool).collect()
 }
@@ -195,7 +221,7 @@ const STEP: [&str; 3] = [
     "encryption.dek_created",
 ];
 
-fn text(a: &Answer) -> String {
+pub(crate) fn text(a: &Answer) -> String {
     a.lines.join("\n")
 }
 
@@ -212,7 +238,7 @@ fn refusal(a: &Answer, code: &str) {
 }
 
 /// The codes of `a.json[list]`.
-fn codes(a: &Answer, list: &str) -> Vec<String> {
+pub(crate) fn codes(a: &Answer, list: &str) -> Vec<String> {
     let list = a.json[list].as_array().unwrap().iter();
     list.map(|c| c["code"].as_str().or(c.as_str()).unwrap().to_owned())
         .collect()
@@ -256,13 +282,13 @@ fn report_shape(a: &Answer, state: &str, written: bool) {
 
 /// A stopped server's file with 3 records and run limits in use, and the key beside it in
 /// another directory.
-struct File {
-    keys: Keys,
+pub(crate) struct File {
+    pub(crate) keys: Keys,
     dir: tempfile::TempDir,
 }
 
 impl File {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let f = Self {
             keys: Keys::new(),
             dir: tempfile::tempdir().unwrap(),
@@ -276,15 +302,15 @@ impl File {
         f
     }
 
-    fn db(&self) -> PathBuf {
+    pub(crate) fn db(&self) -> PathBuf {
         self.dir.path().join("audit.sqlite")
     }
 
-    fn bytes(&self) -> Vec<u8> {
+    pub(crate) fn bytes(&self) -> Vec<u8> {
         std::fs::read(self.db()).unwrap()
     }
 
-    fn try_run(&self, more: &[&str]) -> Result<Answer> {
+    pub(crate) fn try_run(&self, more: &[&str]) -> Result<Answer> {
         let db = self.db();
         answer(&self.keys.args(&["--db", db.to_str().unwrap()], more), NOW)
     }
@@ -294,12 +320,12 @@ impl File {
         self.try_run(more).unwrap_or_else(|e| panic!("{e:#}"))
     }
 
-    fn sql(&self, sql: &str) {
+    pub(crate) fn sql(&self, sql: &str) {
         let conn = rusqlite::Connection::open(self.db()).unwrap();
         conn.execute_batch(sql).unwrap();
     }
 
-    fn rows(&self, sql: &str) -> Vec<String> {
+    pub(crate) fn rows(&self, sql: &str) -> Vec<String> {
         let conn = rusqlite::Connection::open(self.db()).unwrap();
         let mut read = conn.prepare(sql).unwrap();
         let rows = read.query_map([], |r| r.get(0)).unwrap();
@@ -698,15 +724,7 @@ fn a_config_or_a_key_that_does_not_do_is_refused() {
     f.keys
         .write_config(&format!("{section}[tenancy]\nenabled = true\n"));
     refused("tenancy_config");
-    let digest = "0".repeat(64);
-    f.keys.write_config(&format!(
-        "{section}[admin]\ntoken = \"{}\"\n[admin_ui]\nenabled = true\n[admin_ui.oidc]\n\
-         issuer = \"https://idp.example\"\nclient_id = \"console\"\n\
-         redirect_uri = \"https://console.example/admin/ui/callback\"\n[admin_ui.scim]\n\
-         listen = \"127.0.0.1:9104\"\nname = \"corp-idp\"\njoin_claim = \"sub\"\n\
-         unknown_accounts = \"refuse\"\ntokens = [{{ token_sha256 = \"{digest}\" }}]\n",
-        "a".repeat(40)
-    ));
+    f.keys.write_config(&format!("{section}{}", console_scim()));
     refused("console_scim_config");
     let beside = f.dir.path().join("kek.b64");
     write_key(&beside, &std::fs::read_to_string(f.keys.key()).unwrap());
@@ -1073,7 +1091,9 @@ fn a_url_needs_a_build_with_postgres() {
     assert!(e.contains("built without Postgres support"), "{e}");
 }
 
+#[cfg(feature = "postgres")]
+mod import;
 mod killed;
 #[cfg(feature = "postgres")]
-mod postgres;
+pub(crate) mod postgres;
 mod runbook;

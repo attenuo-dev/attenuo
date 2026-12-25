@@ -163,7 +163,11 @@ fn settings_of(sections: serde_json::Value, secret: &str) -> Arc<Settings> {
         &serde_json::from_value::<Vec<_>>(upstreams).unwrap(),
         &serde_json::from_value::<Vec<_>>(brokers).unwrap(),
         &serde_json::from_value::<Vec<_>>(idps).unwrap(),
-        |_| Some(secret.to_owned()),
+        |_| {
+            Some(crate::tenancy::digests::ContentSha256::of(
+                secret.as_bytes(),
+            ))
+        },
     );
     Arc::new(settings.unwrap())
 }
@@ -684,7 +688,8 @@ fn a_fetch_that_is_dropped_leaves_nothing_locked() {
             let key = alice();
             let mut call = Box::pin(bed.memory.get(&key));
             for _ in 0..polls {
-                assert!(futures_util::poll!(&mut call).is_pending());
+                let polled = std::future::poll_fn(|cx| std::task::Poll::Ready(call.poll_unpin(cx)));
+                assert!(polled.await.is_pending());
                 if polls > 1 {
                     tokio::task::yield_now().await;
                 }

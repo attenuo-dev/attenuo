@@ -1,7 +1,7 @@
 ---
-status: proposed
+status: accepted (amended 2026-12-25, see [More Information](#more-information))
 date: 2026-12-24
-decision-makers: []
+decision-makers: [7Mudit]
 consulted: []
 informed: []
 ---
@@ -16,7 +16,7 @@ The question became more pressing in December 2026, for a reason that has nothin
 
 attenuo is self-hosted software, and its users follow different rules: some need Ed25519, some a NIST curve inside a key service, some post-quantum algorithms by a date. How does attenuo offer all of them, and in what order is the post-quantum part built?
 
-Nothing in this ADR is built. Names marked *(proposed)* do not exist today.
+Only step Q1 is built, for the parts [More Information](#more-information) names. Names marked *(proposed)* do not exist today.
 
 ## Decision Drivers
 
@@ -151,8 +151,8 @@ The table of ADR-0047 section 1 grows. Every rule there holds for each row: the 
 ### 2. TLS: hybrid key exchange, first and on by default
 
 - `rustls` is built with `aws-lc-rs` in place of `ring`, on every connection attenuo makes or accepts: the listeners, the HTTP clients of server, proxy and CLI, and Postgres.
-- `X25519MLKEM768` is offered and preferred. It combines X25519 with ML-KEM-768, and the connection stays safe while either holds. A peer that does not know it gets X25519, P-256 or P-384 as today. So no deployment has to change anything.
-- `key_exchange` *(proposed)* in `[server.tls]`, and for outgoing connections, is `"prefer_post_quantum"`, the default, or `"require_post_quantum"`, which refuses the older groups.
+- `X25519MLKEM768` is offered and preferred. It combines X25519 with ML-KEM-768, and the connection stays safe while either holds. A peer that does not know it gets P-384, X25519 or P-256 as today. So no deployment has to change anything.
+- `key_exchange` in `[server.tls]`, `[admin_ui.tls]` and `[admin_ui.scim.tls]`, and *(proposed)* for outgoing connections, is `"prefer_post_quantum"`, the default, or `"require_post_quantum"`, which refuses the older groups.
 - The group of each connection goes into a metric, so an operator can see who still uses the old ones before requiring the new.
 
 This was tried on 2026-12-24 with a throwaway build of `main`, the listeners and Postgres connections switched to `aws-lc-rs` and the HTTP clients left on `ring`. Node.js 24.24.0 connected to that server with `X25519MLKEM768` without any setting, and a client that offers only X25519 still connected. The 134 unit tests and 141 integration tests of `attenuo-server` about TLS and certificates passed. The rest of the suite, the Postgres tests among them, was not run.
@@ -327,11 +327,13 @@ Q1 can start at once. Q3 is released before Q5, so that verifiers can be upgrade
 | What | Where it matters |
 | --- | --- |
 | Latency, quota and price of ML-DSA in AWS KMS and Google Cloud KMS | The guide |
-| Whether `aws-lc-rs` builds for every release target (musl on two architectures, macOS on two) | Q1 |
+| Whether `aws-lc-rs` builds for every release target. A static build for x86_64 with musl does, and serves the hybrid group (2026-12-24). arm64 with musl and the two macOS targets are not tried yet | The next release |
 | Whether SoftHSM or another free HSM supports ML-DSA, for tests | Q7 |
 | Which algorithms the Sigstore signatures of our releases use | The last row of the first table |
 
-## Open questions for the owner
+## Questions for the owner
+
+The owner approved the plan as a whole on 2026-12-24, and with it the recommendations below. Step Q5 confirms the keyed digest (question 4) before it is built.
 
 1. **The order: TLS, audit chain, tokens?** Recommendation: yes.
 2. **Ed25519 stays the default, and ML-DSA is opt-in?** Recommendation: yes, until the SDKs' platforms and common proxies cope with the larger tokens. TLS is the exception: hybrid is on by default.
@@ -342,3 +344,17 @@ Q1 can start at once. Q3 is released before Q5, so that verifiers can be upgrade
 ## More Information
 
 [ADR-0035](0035-external-signer.md) (the external signer), [ADR-0040](0040-customer-held-encryption-keys.md) (encryption of stored content), [ADR-0041](0041-cloud-kms-and-hsm-signers.md) and its [plan](../design/kms-signer-plan.md) (key services), [ADR-0047](0047-tokens-signed-with-es256.md) (ES256, and the rules this ADR extends).
+
+### Step Q1 as built, 2026-12-24
+
+- **The provider** is the crate `attenuo-tls` ([ADR-0004](0004-rust-workspace-layout.md), amended): `aws-lc-rs` with the groups `X25519MLKEM768`, P-384, X25519 and P-256. That is the order of `rustls`, in which attenuo offers them when it connects. A listener takes the best of what the client offers, by the ranking of `rustls`, which has the same first two. The listeners, every HTTP client of the server, the proxy, the CLI and `attenuo-kms`, and the Postgres client use it. `ring` stays for what is not TLS, until step Q2.
+- **Certificates are as before**, except that RSA keys of 2041 to 2047 bits no longer pass for 2048. `aws-lc-rs` would also accept P-521 and ML-DSA certificates and keys. The provider refuses both, since a client certificate can be a credential and Q8 decides about them with tests of their own. It also refuses a public key in a second encoding, such as a compressed curve point, because attenuo compares public keys by their bytes. Files with a private key of attenuo's own are read by `aws-lc-rs` as it is, which takes more RSA sizes, small public exponents and compressed points.
+- **`key_exchange`** is in `[server.tls]`, `[admin_ui.tls]` and `[admin_ui.scim.tls]`. For outgoing connections there is no setting yet: they prefer the hybrid group and accept the older ones. The one of `[server.tls]` is in the `tls` digest that a takeover compares, unless it is the default.
+- **The metric** is `tls_handshakes_total{key_exchange}`, for the TLS listeners together. Outgoing connections are not counted yet. A client refused for its groups has a reason of its own in `tls_handshake_failures_total`.
+- **Tests.** The TLS servers that the tests of the outgoing connections run against (Vault, the key URLs, the brokers, the sinks, the SIEM collector, AWS, the SPIFFE bundle endpoint, tenants' webhooks, the CLI's server, Postgres) accept `X25519MLKEM768` and nothing else, so a client that did not offer it fails them. A test reads the source for the usual ways to make a client or a TLS configuration without the provider. It is a text search, so it does not find every one. By hand, on 2026-12-24: Node.js 24.24.0 and 22.24.0 connected to a running server with `X25519MLKEM768`. OpenSSL 3.0, told to offer X25519 only, connected with it, and was refused with `"require_post_quantum"`.
+
+### Other parties' tokens, 2026-12-25
+
+`jsonwebtoken` 12 verifies client assertions, identity providers' tokens, WAGs and actor tokens with `aws-lc-rs`. That is a part of step Q2. The algorithms in the first table of this record are the same, so nothing changes for a quantum computer: step Q6 adds ML-DSA there. `ring` stays for the tokens attenuo signs and verifies itself, DPoP proofs and the audit chain until the rest of Q2.
+
+The four release targets, arm64 with musl and both for macOS included, build with `aws-lc-rs` (the `release-build` job of `ci.yml`, 2026-12-25). That answers the row on it under [Still to find out](#still-to-find-out).

@@ -31,12 +31,12 @@ use attenuo_audit::sqlite::SqliteEncryptionStep;
 use attenuo_audit::value_seal::TenantSealer;
 use attenuo_audit::{
     enable_encryption_record, EnableCommandError, EncryptionCheck, EncryptionState, KeyRow,
-    SqliteAudit, SqliteLeaseStore,
+    RunLimitKeysIn, SqliteAudit, SqliteLeaseStore,
 };
 use attenuo_core::DecisionRecord;
 use attenuo_server::config::EncryptionSection;
 use attenuo_server::encryption::offline::{
-    open_key, opens_rows, KeyWrapper, OfflineRing, RowsNotOpened,
+    open_key, opens_rows, Command, KeyWrapper, OfflineRing, RowsNotOpened,
 };
 use attenuo_server::encryption::start;
 use attenuo_server::Config;
@@ -50,17 +50,17 @@ use crate::enable_cmd::{
 use crate::Outcome;
 
 /// A check's refusal: the config has no usable `[encryption]` section.
-const ENCRYPTION_SECTION: &str = "encryption_section";
+pub(crate) const ENCRYPTION_SECTION: &str = "encryption_section";
 /// A check's refusal: the config turns tenancy on.
-const TENANCY_CONFIG: &str = "tenancy_config";
+pub(crate) const TENANCY_CONFIG: &str = "tenancy_config";
 /// A check's refusal: the config lets an identity provider send console accounts.
-const CONSOLE_SCIM_CONFIG: &str = "console_scim_config";
+pub(crate) const CONSOLE_SCIM_CONFIG: &str = "console_scim_config";
 /// A check's refusal: the key file is in the directory of the store it protects.
-const KEY_BESIDE_STORE: &str = "key_beside_store";
+pub(crate) const KEY_BESIDE_STORE: &str = "key_beside_store";
 /// A check's refusal: the key service cannot be used now, or does not wrap keys.
-const KEY_SERVICE: &str = "key_service";
+pub(crate) const KEY_SERVICE: &str = "key_service";
 /// A check's refusal: the keys an earlier run left in the store are another key's.
-const OTHER_KEY: &str = "other_key";
+pub(crate) const OTHER_KEY: &str = "other_key";
 
 /// `store enable-encryption` with `args`: run it and print its answer.
 pub(crate) fn run(args: &EnableEncryptionArgs, json: bool) -> Result<Outcome> {
@@ -70,6 +70,15 @@ pub(crate) fn run(args: &EnableEncryptionArgs, json: bool) -> Result<Outcome> {
 
 /// Run the command at `now`: everything but the printing. `Err` is exit status 1.
 fn answer(args: &EnableEncryptionArgs, now: OffsetDateTime) -> Result<Answer> {
+    answer_with(args, now, open_key)
+}
+
+/// Run it with the key that `open` opens.
+pub(crate) fn answer_with(
+    args: &EnableEncryptionArgs,
+    now: OffsetDateTime,
+    open: impl FnOnce(&EncryptionSection) -> Result<Arc<dyn KeyWrapper>>,
+) -> Result<Answer> {
     let store = args
         .store
         .store()
@@ -85,7 +94,7 @@ fn answer(args: &EnableEncryptionArgs, now: OffsetDateTime) -> Result<Answer> {
              --acknowledge-no-way-back",
         ));
     }
-    match check_and_write(args, &store, now) {
+    match check_and_write(args, &store, now, open) {
         Ok(answer) => Ok(answer),
         Err(EnableCommandError::Refused { code, detail }) => {
             Ok(refused(&store, &[], code, &detail))
@@ -105,6 +114,7 @@ fn check_and_write(
     args: &EnableEncryptionArgs,
     store: &AnyStore,
     now: OffsetDateTime,
+    open: impl FnOnce(&EncryptionSection) -> Result<Arc<dyn KeyWrapper>>,
 ) -> Result<Answer, EnableCommandError> {
     check_operator(&args.operator)?;
     let config = Config::load_with_env(&args.config, std::env::vars_os())
@@ -112,7 +122,7 @@ fn check_and_write(
         .map_err(failed)?;
     let (section, mut checks) = check_config(&config, store);
 
-    let step = match Step::begin(store) {
+    let step = match Step::begin(store, Command::EnableEncryption) {
         Ok(step) => Some(step),
         Err(EnableCommandError::Refused { code, detail }) => {
             checks.push(refusal(code, detail));
@@ -137,7 +147,7 @@ fn check_and_write(
     }
     let mut key = None;
     if let Some(section) = section {
-        let opened = open_key(section);
+        let opened = open(section);
         checks.push(check(KEY_SERVICE, opened.as_ref().err().map(text)));
         key = opened.ok().map(|wrapper| (section, wrapper));
     }
@@ -199,7 +209,11 @@ fn write(
     // A store its own handles refuse is not left half done: they are opened once before the first
     // write, and again after it, on what it left.
     step.lead()?;
-    drop(step.ring(section, wrapper.clone()).map_err(failed)?);
+    let command = Command::EnableEncryption;
+    drop(
+        step.ring(command, section, wrapper.clone())
+            .map_err(failed)?,
+    );
     step.record(record)?;
     // From here on no server starts on the store until the step is finished, whatever fails.
     let unfinished = |e: EnableCommandError| match e {
@@ -209,36 +223,36 @@ fn write(
              run again, finishes it: {e}"
         )),
     };
-    let ring = step
-        .ring(section, wrapper.clone())
+    let (ring, _) = step
+        .ring(command, section, wrapper.clone())
         .map_err(|e| unfinished(failed(e)))?;
     step.seal_hmac_keys(&**ring.sealer()).map_err(unfinished)?;
     Ok(())
 }
 
 /// An error with the text `e`, which is escaped and cut when it is printed.
-fn failed(e: impl std::fmt::Display) -> EnableCommandError {
+pub(crate) fn failed(e: impl std::fmt::Display) -> EnableCommandError {
     EnableCommandError::Failed(attenuo_audit::AuditError::Storage(format!("{e:#}")))
 }
 
-fn text(e: &anyhow::Error) -> String {
+pub(crate) fn text(e: &anyhow::Error) -> String {
     format!("{e:#}")
 }
 
-fn check(code: &'static str, refused: Option<String>) -> EncryptionCheck {
+pub(crate) fn check(code: &'static str, refused: Option<String>) -> EncryptionCheck {
     EncryptionCheck { code, refused }
 }
 
-fn refusal(code: &'static str, detail: String) -> EncryptionCheck {
+pub(crate) fn refusal(code: &'static str, detail: String) -> EncryptionCheck {
     check(code, Some(detail))
 }
 
-fn passed(code: &'static str) -> EncryptionCheck {
+pub(crate) fn passed(code: &'static str) -> EncryptionCheck {
     check(code, None)
 }
 
 /// The checks of the config, and its `[encryption]` section when that can be used.
-fn check_config<'a>(
+pub(crate) fn check_config<'a>(
     config: &'a Config,
     store: &AnyStore,
 ) -> (Option<&'a EncryptionSection>, Vec<EncryptionCheck>) {
@@ -274,7 +288,7 @@ fn check_config<'a>(
 /// The check that `wrapper` is the key of `rows`, which an earlier run left: with another one
 /// the store would hold keys of both, and an operator who gave the wrong file would learn it
 /// too late.
-fn rows_check(wrapper: &dyn KeyWrapper, rows: &[KeyRow]) -> EncryptionCheck {
+pub(crate) fn rows_check(wrapper: &dyn KeyWrapper, rows: &[KeyRow]) -> EncryptionCheck {
     rows_answer(opens_rows(wrapper, rows))
 }
 
@@ -303,8 +317,9 @@ struct Key {
     key_ref: String,
 }
 
-/// The store's side of the step.
-enum Step {
+/// The store's side of the step, and of a rewrap (`rewrap_cmd`), which works on a store that the
+/// step is finished on.
+pub(crate) enum Step {
     Sqlite(SqliteEncryptionStep),
     #[cfg(feature = "postgres")]
     Postgres(
@@ -325,46 +340,50 @@ macro_rules! either {
 }
 
 impl Step {
-    fn begin(store: &AnyStore) -> Result<Self, EnableCommandError> {
+    /// Hold `store` for `command` and make every check of it.
+    pub(crate) fn begin(store: &AnyStore, command: Command) -> Result<Self, EnableCommandError> {
+        // Its name is that of a node in the leader lease, which a file has not.
+        let node = command.node();
         match store {
             AnyStore::Sqlite(db) => SqliteEncryptionStep::begin(db).map(Self::Sqlite),
             #[cfg(feature = "postgres")]
             AnyStore::Postgres(pg) => {
                 let config = crate::store_cmd::postgres_config(pg);
-                attenuo_audit::postgres::PostgresEncryptionStep::begin(&config)
+                attenuo_audit::postgres::PostgresEncryptionStep::begin_as(&config, node)
                     .map(|step| Self::Postgres(Box::new(step), Box::new(config)))
             }
             #[cfg(not(feature = "postgres"))]
-            AnyStore::Postgres(_) => Err(failed(
+            AnyStore::Postgres(_) => Err(failed(format!(
                 "this attenuo was built without Postgres support (the `postgres` cargo \
-                 feature), so `attenuo store enable-encryption --url` is not available; use a \
-                 build with it (`cargo install attenuo-cli --features postgres`)",
-            )),
+                 feature), so `attenuo {} --url` is not available; use a build with it \
+                 (`cargo install attenuo-cli --features postgres`)",
+                node.replacen('-', " ", 1)
+            ))),
         }
     }
 
     /// The checks a step that began has passed by that, beside the ones it lists.
-    fn begun_checks(store: &AnyStore) -> &'static [&'static str] {
+    pub(crate) fn begun_checks(store: &AnyStore) -> &'static [&'static str] {
         match store {
             AnyStore::Sqlite(_) => &[REFUSED_NETWORK_FILESYSTEM, REFUSED_IN_USE],
             AnyStore::Postgres(_) => &[attenuo_audit::enable::REFUSED_NOT_OWNER, REFUSED_IN_USE],
         }
     }
 
-    fn state(&self) -> Option<EncryptionState> {
+    pub(crate) fn state(&self) -> Option<EncryptionState> {
         either!(self, s => s.state())
     }
 
-    fn checks(&self) -> &[EncryptionCheck] {
+    pub(crate) fn checks(&self) -> &[EncryptionCheck] {
         either!(self, s => s.checks())
     }
 
-    fn key_rows(&self) -> Result<Vec<KeyRow>, EnableCommandError> {
+    pub(crate) fn key_rows(&self) -> Result<Vec<KeyRow>, EnableCommandError> {
         either!(self, s => s.key_rows())
     }
 
     /// Lead the store from here on, on Postgres: a refusal because a node leads keeps its code.
-    fn lead(&self) -> Result<(), EnableCommandError> {
+    pub(crate) fn lead(&self) -> Result<(), EnableCommandError> {
         match self {
             Self::Sqlite(_) => Ok(()),
             #[cfg(feature = "postgres")]
@@ -390,18 +409,23 @@ impl Step {
         either!(self, s => s.seal_hmac_keys(sealer))
     }
 
-    /// The key ring over handles of its own on the store, after the record of the step is there.
-    fn ring(
+    /// The key ring of `command` over handles of its own on the store, after the record of the step
+    /// is there, and the handle that has the keys of the run limits.
+    pub(crate) fn ring(
         &self,
+        command: Command,
         section: &EncryptionSection,
         wrapper: Arc<dyn KeyWrapper>,
-    ) -> Result<OfflineRing> {
+    ) -> Result<(OfflineRing, Arc<dyn RunLimitKeysIn>)> {
         match self {
             Self::Sqlite(step) => {
                 let log: Arc<dyn ChainKeyRecords> = Arc::new(SqliteAudit::open(step.path())?);
                 let rows = SqliteLeaseStore::open_for_key_rows(step.path(), Default::default())?;
+                let rows = Arc::new(rows);
                 let may_write = Arc::new(|| Ok(()));
-                OfflineRing::new(section, wrapper, log, Arc::new(rows), 0, may_write)
+                let ring =
+                    OfflineRing::new(command, section, wrapper, log, rows.clone(), 0, may_write)?;
+                Ok((ring, rows))
             }
             #[cfg(feature = "postgres")]
             Self::Postgres(step, config) => {
@@ -409,29 +433,48 @@ impl Step {
                 let fence = step.fence()?;
                 let epoch = fence.held_epoch().unwrap_or_default();
                 let log: Arc<dyn ChainKeyRecords> = Arc::new(PostgresAudit::open(config, &fence)?);
-                let rows = PostgresLeaseStore::open_for_key_rows(config, &fence)?;
+                let rows = Arc::new(PostgresLeaseStore::open_for_key_rows(config, &fence)?);
                 let may_write = Arc::new(move || match fence.epoch() {
                     Some(_) => Ok(()),
                     None => Err(AuditError::LeaderFenced {
                         epoch: fence.held_epoch(),
                     }),
                 });
-                OfflineRing::new(section, wrapper, log, Arc::new(rows), epoch, may_write)
+                let ring = OfflineRing::new(
+                    command,
+                    section,
+                    wrapper,
+                    log,
+                    rows.clone(),
+                    epoch,
+                    may_write,
+                )?;
+                Ok((ring, rows))
             }
         }
     }
 }
 
-/// A refusal: nothing was written. Exit status 2. `checks` are all that were made.
+/// A refusal of this command.
 fn refused(store: &AnyStore, checks: &[EncryptionCheck], code: &str, detail: &str) -> Answer {
+    refused_by("enable-encryption", store, checks, code, detail)
+}
+
+/// A refusal of `store <command>`: nothing was written. Exit status 2. `checks` are all that were
+/// made.
+pub(crate) fn refused_by(
+    command: &str,
+    store: &AnyStore,
+    checks: &[EncryptionCheck],
+    code: &str,
+    detail: &str,
+) -> Answer {
     let detail = shown(detail);
     let others: Vec<(&str, String)> = checks
         .iter()
         .filter_map(|c| Some((c.code, shown(c.refused.as_deref()?))))
         .collect();
-    let mut lines = vec![format!(
-        "store enable-encryption refused ({code}): {detail}"
-    )];
+    let mut lines = vec![format!("store {command} refused ({code}): {detail}")];
     lines.extend(
         others
             .iter()
@@ -454,7 +497,7 @@ fn refused(store: &AnyStore, checks: &[EncryptionCheck], code: &str, detail: &st
     }
 }
 
-fn passed_codes(checks: &[EncryptionCheck]) -> Vec<&'static str> {
+pub(crate) fn passed_codes(checks: &[EncryptionCheck]) -> Vec<&'static str> {
     let passed = checks.iter().filter(|c| c.refused.is_none());
     passed.map(|c| c.code).collect()
 }
@@ -497,7 +540,7 @@ enum Report {
 }
 
 /// What a check that passed says, in words.
-fn in_words<'a>(store: &AnyStore, code: &'a str) -> &'a str {
+pub(crate) fn in_words<'a>(store: &AnyStore, code: &'a str) -> &'a str {
     match code {
         ENCRYPTION_SECTION => "the config has an [encryption] section that holds together",
         // One word for the config and the store.
@@ -680,4 +723,4 @@ fn empty_the_wal(store: &AnyStore) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

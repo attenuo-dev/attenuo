@@ -199,12 +199,11 @@ fn a_tenant_file_with_every_allowed_section_loads() {
         Some(f.root("acme").join("policy.cedar").as_path())
     );
     // The digest covers the file and every file it names, the file first.
-    let names: Vec<&str> = spec.files.iter().map(|(n, _)| n.as_str()).collect();
+    let names: Vec<&str> = spec.files.iter().map(|f| f.name.as_str()).collect();
     assert_eq!(
         names,
         ["tenant.toml", "policy.cedar", "secrets/upstream.secret"]
     );
-    assert_eq!(spec.digest, spec::digest(&spec.files));
     // The caps: the platform's, lowered by the file.
     assert_eq!(spec.caps.max_in_flight, 4);
     assert_eq!(spec.caps.max_live_leases, Some(10));
@@ -214,7 +213,7 @@ fn a_tenant_file_with_every_allowed_section_loads() {
         "policy.cedar",
         "forbid(principal, action, resource);",
     );
-    assert_ne!(f.load("acme").unwrap().digest, spec.digest);
+    assert_ne!(f.load("acme").unwrap().files, spec.files);
 }
 
 /// The tenants reload checks a tenant's sections from the very bytes it digests: a file
@@ -224,7 +223,7 @@ fn a_tenant_file_with_every_allowed_section_loads() {
 fn a_reload_checks_the_bytes_it_digests() {
     let f = Fixture::new();
     full_tenant(&f, "acme");
-    let before = f.load("acme").unwrap().digest;
+    let before = f.load("acme").unwrap().files;
     let policy = f.root("acme").join("policy.cedar");
     let swap = policy.clone();
     spec::AFTER_DIGEST.with(|h| {
@@ -239,7 +238,7 @@ fn a_reload_checks_the_bytes_it_digests() {
         "this is not a policy"
     );
     // Checked and digested from the bytes read before the swap.
-    assert_eq!(loaded.unwrap().digest, before);
+    assert_eq!(loaded.unwrap().files, before);
     // The next reload reads the new bytes, and refuses them.
     let e = f.refused("acme");
     assert!(e.contains("polic"), "{e}");
@@ -500,8 +499,8 @@ fn a_tenants_console_roles_are_in_its_digest() {
         );
         let spec = f.load("acme").unwrap();
         assert_eq!(spec.file.console_roles.len(), 1);
-        assert_eq!(spec::files_digest(&f.dir, &id).unwrap(), spec.digest);
-        seen.push(spec.digest);
+        assert_eq!(spec::file_digests(&f.dir, &id).unwrap(), spec.files);
+        seen.push(spec.files);
     }
     assert_ne!(seen[0], seen[1]);
 }
@@ -1039,7 +1038,7 @@ fn a_refused_tenant_keeps_its_old_state() {
     let (first, changes) = merge(&Tenants::default(), f.compared(), now);
     assert_eq!(changes.added, ["acme", "beta"]);
     assert!(changes.complete());
-    let beta_digest = first.entries["beta"].spec.as_ref().unwrap().digest.clone();
+    let beta_digest = first.entries["beta"].spec.as_ref().unwrap().files.clone();
 
     // Break beta, change acme, add gamma.
     f.write("beta", "[server]\nlisten = \"0.0.0.0:1\"\n");
@@ -1060,7 +1059,7 @@ fn a_refused_tenant_keeps_its_old_state() {
         .contains("[server] is platform-only"));
     let beta = &second.entries["beta"];
     assert_eq!(
-        beta.spec.as_ref().unwrap().digest,
+        beta.spec.as_ref().unwrap().files,
         beta_digest,
         "the old state stays"
     );
@@ -1202,7 +1201,7 @@ async fn a_reload_refuses_a_published_example_secret_and_keeps_the_earlier_files
         assert_eq!(refused["kept_previous"], true, "{body}");
         let why = refused["reason"].as_str().unwrap();
         assert!(why.contains("published example secret"), "{why}");
-        assert_eq!(spec().digest, before.digest, "{section}");
+        assert_eq!(spec().files, before.files, "{section}");
         assert!(spec().enabled);
         assert_eq!(spec().file.agents[0].id, "coder");
     }
@@ -1278,7 +1277,12 @@ async fn the_reload_route_keeps_the_others_and_names_the_failed_tenant() {
     // What the registry holds is what was answered.
     let others = state.tenants().others();
     assert_eq!(
-        others.entries["beta"].spec.as_ref().unwrap().digest,
+        others.entries["beta"]
+            .spec
+            .as_ref()
+            .unwrap()
+            .shown(state.tenant_file_key().unwrap())
+            .digest(),
         beta_digest
     );
     // Requests still resolve to the default tenant only.
@@ -1424,7 +1428,9 @@ fn tenancy_on_in_a_real_config_refuses_start() {
 }
 
 /// A path in a tenant file is never followed through a link it wrote: what the loaded config
-/// holds is the canonical file that was checked.
+/// holds is the canonical file that was checked, while its name is the one written. The same
+/// content at another place is the same file by its digest, and a build refuses it until the
+/// tenant is loaded again.
 #[cfg(unix)]
 #[test]
 fn the_loaded_config_holds_the_checked_path() {
@@ -1435,7 +1441,17 @@ fn the_loaded_config_holds_the_checked_path() {
     let spec = f.load("acme").unwrap();
     let p: &Path = spec.file.policy.policies_path.as_deref().unwrap();
     assert_eq!(p, f.root("acme").join("real/policy.cedar"));
-    assert_eq!(spec.files[1].0, "real/policy.cedar");
+    assert_eq!(spec.files.iter().nth(1).unwrap().name, "via/policy.cedar");
+
+    f.file("acme", "other/policy.cedar", POLICY);
+    std::fs::remove_file(f.root("acme").join("via")).unwrap();
+    std::os::unix::fs::symlink(f.root("acme").join("other"), f.root("acme").join("via")).unwrap();
+    let why = spec::read_checked(&f.dir, &spec).err().unwrap().to_string();
+    assert!(why.contains("resolves elsewhere"), "{why}");
+    let again = f.load("acme").unwrap();
+    assert_eq!(again.files, spec.files);
+    assert!(!again.same_places(&spec));
+    assert!(spec::read_checked(&f.dir, &again).is_ok());
 }
 
 /// Each loaded tenant has a digest next to the sets (`tenant:<name>`), in memory and on disk:
@@ -1450,9 +1466,10 @@ async fn the_digests_name_each_loaded_tenant() {
     let memory = crate::cluster_status::in_memory(&state);
     let others = state.tenants().others();
     for name in ["acme", "beta"] {
+        let spec = others.entries[name].spec.as_ref().unwrap();
         assert_eq!(
             memory.0.get(&format!("tenant:{name}")),
-            Some(&others.entries[name].spec.as_ref().unwrap().digest),
+            Some(&spec.shown(state.tenant_file_key().unwrap()).digest()),
             "{memory:?}"
         );
     }
@@ -1495,11 +1512,13 @@ async fn the_digests_name_each_loaded_tenant() {
     let why = &disk.tenant_errors["beta"];
     assert!(why.contains("tenant `beta`"), "{why}");
     assert!(!why.contains(&f.dir.display().to_string()), "{why}");
+    let id = attenuo_core::TenantId::parse("gamma").unwrap();
+    let files = spec::file_digests(&f.dir, &id).unwrap();
     let gamma = &disk.digests.0["tenant:gamma"];
     assert_ne!(gamma, crate::cluster_status::UNREADABLE);
     assert_eq!(
         gamma,
-        &spec::files_digest(&f.dir, &attenuo_core::TenantId::parse("gamma").unwrap()).unwrap()
+        &files.shown(state.tenant_file_key().unwrap(), &id).digest()
     );
 
     // The report's digest of unchanged files is the load's: after the takeover's reload
@@ -1617,20 +1636,20 @@ fn a_tenant_url_at_one_of_the_servers_own_listeners_is_refused_at_load() {
 /// a tenants reload's load still gives the reason to the platform.
 #[test]
 fn a_load_for_a_tenant_route_uses_the_checked_file_and_names_no_egress_reason() {
-    use sha2::Digest as _;
+    use crate::tenancy::digests::ContentSha256;
     let f = Fixture::new();
     full_tenant(&f, "acme");
     let t = f.tenancy();
     let id = attenuo_core::TenantId::parse("acme").unwrap();
     let now = time::OffsetDateTime::now_utc();
     let path = f.root("acme").join(spec::TENANT_FILE);
-    let sha = |p: &Path| hex::encode(sha2::Sha256::digest(std::fs::read(p).unwrap()));
+    let sha = |p: &Path| ContentSha256::of(&std::fs::read(p).unwrap());
     t.read_for_tenant_route(&id, now, None, &sha(&path))
         .map(drop)
         .unwrap();
     // Another `tenant.toml` than the one checked: only that, whatever it holds.
     assert_eq!(
-        t.read_for_tenant_route(&id, now, None, &"0".repeat(64))
+        t.read_for_tenant_route(&id, now, None, &ContentSha256::of(b"another"))
             .map(drop)
             .unwrap_err(),
         spec::RouteLoadError::FilesChanged
@@ -1938,4 +1957,278 @@ async fn a_reload_asks_for_signatures_for_the_new_tenants_only() {
     }
     // Two tenants more at a start: four signatures more.
     assert_eq!(started_with[1] - started_with[0], 4, "{started_with:?}");
+}
+
+/// Every kind of file a tenant can name beside its policies: the field, as a refusal names it,
+/// and what `tenant.toml` holds for it, with `{}` for the path. Each follows a `[policy]
+/// policies_path`.
+pub(super) fn files_beside_the_policies() -> Vec<(String, String)> {
+    let mut all: Vec<(String, String)> = [
+        ("[policy] catalog_path", "catalog_path = \"{}\""),
+        ("[policy] schema_path", "schema_path = \"{}\""),
+        (
+            "[[idps]] `https://idp.example.com` ca_pem_path",
+            "[[idps]]\nissuer = \"https://idp.example.com\"\nca_pem_path = \"{}\"",
+        ),
+        (
+            "[[actor_trust]] `https://idp.example.com` ca_pem_path",
+            "[[actor_trust]]\nissuer = \"https://idp.example.com\"\naudience = \"attenuo\"\n\
+             ca_pem_path = \"{}\"",
+        ),
+        (
+            "[[upstreams]] `github` credential secret_path",
+            "[[upstreams]]\nname = \"github\"\nurl = \"https://mcp.example.com/mcp\"\n\
+             [upstreams.credential]\nkind = \"bearer\"\nsecret_path = \"{}\"",
+        ),
+        (
+            "[approvals.notify] secret_path",
+            "[approvals.notify]\nurl = \"https://hooks.example.com/a\"\nsecret_path = \"{}\"",
+        ),
+        (
+            "[leases.notify] secret_path",
+            "[leases.notify]\nurl = \"https://hooks.example.com/l\"\nsecret_path = \"{}\"",
+        ),
+    ]
+    .map(|(field, toml)| (field.to_owned(), toml.to_owned()))
+    .to_vec();
+    for (key, other) in [
+        ("client_secret_path", ""),
+        ("ca_pem_path", "client_secret_path = \"other\"\n"),
+    ] {
+        all.push((
+            format!("[[token_brokers]] `sts` {key}"),
+            format!(
+                "[[token_brokers]]\nname = \"sts\"\nidp = \"https://idp.example.com\"\n\
+                 token_url = \"https://idp.example.com/token\"\nclient_id = \"attenuo\"\n\
+                 grant = \"token_exchange\"\nclient_auth = \"client_secret_basic\"\n\
+                 assertion_audience = \"https://idp.example.com\"\n{other}{key} = \"{{}}\""
+            ),
+        ));
+    }
+    for section in ["agents", "peps"] {
+        for key in [
+            "ca_pem_path",
+            "tls_client_ca_pem_path",
+            "tls_client_crl_issuer_pem_path",
+            "tls_client_spiffe_bundle_ca_pem_path",
+            "tls_client_spiffe_bundle_bootstrap_path",
+            // The server writes this one, so it is in no digest.
+            "tls_client_spiffe_bundle_state_path",
+            "tls_client_crl_paths",
+        ] {
+            let path = if key == "tls_client_crl_paths" {
+                "[\"other\", \"{}\"]"
+            } else {
+                "\"{}\""
+            };
+            all.push((
+                format!("[[{section}]] `coder` {key}"),
+                format!("[[{section}]]\nid = \"coder\"\n{key} = {path}"),
+            ));
+        }
+    }
+    for key in [
+        "token_path",
+        "hmac_secret_path",
+        "ca_pem_path",
+        "client_cert_pem_path",
+        "client_key_pem_path",
+    ] {
+        all.push((
+            format!("[[audit.export]] `siem` {key}"),
+            format!(
+                "[[audit.export]]\nname = \"siem\"\nformat = \"webhook\"\n\
+                 url = \"https://hooks.example.com/e\"\n{key} = \"{{}}\""
+            ),
+        ));
+    }
+    all
+}
+
+const OWN_FILE: &str = "a tenant's policy file must be a file of its own";
+
+/// A tenant's policy file is no other file of the tenant, whatever that other file is for: the
+/// tenant is refused at load, and by the reading of its files that a policy reload and a node's
+/// report make. With a file of its own for each, both take the paths.
+#[test]
+fn a_policy_file_that_is_another_file_of_the_tenant_too_is_refused() {
+    let f = Fixture::new();
+    let id = attenuo_core::TenantId::parse("acme").unwrap();
+    f.write("acme", "");
+    f.secret("acme", "policy.cedar", POLICY);
+    f.secret("acme", "other", "of its own");
+    f.secret("acme", "own", "of its own too");
+    for (field, toml) in files_beside_the_policies() {
+        let with = |path: &str| {
+            let toml = toml.replace("{}", path);
+            f.write(
+                "acme",
+                &format!("[policy]\npolicies_path = \"policy.cedar\"\n{toml}\n"),
+            );
+        };
+        with("own");
+        let read = spec::file_digests(&f.dir, &id).unwrap_or_else(|e| panic!("{field}: {e}"));
+        assert_eq!(
+            read.iter()
+                .skip(1)
+                .filter(|f| f.name == "policy.cedar")
+                .count(),
+            1
+        );
+        if let Err(e) = f.load("acme") {
+            assert!(!e.contains(OWN_FILE), "{field}: {e}");
+        }
+        for same in ["policy.cedar", "./policy.cedar"] {
+            with(same);
+            let want = format!(
+                "tenant `acme`: {field} `{same}` is the file of [policy] policies_path too: \
+                 {OWN_FILE}"
+            );
+            for e in [
+                f.refused("acme"),
+                spec::file_digests(&f.dir, &id).unwrap_err(),
+            ] {
+                assert!(e.starts_with(&want), "{field}: {e}");
+            }
+        }
+    }
+    f.write("acme", "[policy]\npolicies_path = \"tenant.toml\"\n");
+    let e = f.refused("acme");
+    assert!(
+        e.contains("is the tenant's tenant.toml") && e.contains(OWN_FILE),
+        "{e}"
+    );
+    // Without a policy file there is nothing it could be, and two other fields may share one.
+    f.write(
+        "acme",
+        "[policy]\ncatalog_path = \"own\"\nschema_path = \"own\"\n",
+    );
+    spec::file_digests(&f.dir, &id).unwrap();
+}
+
+/// A tenant that uses each secret a policy file could be loads whole when each has its own file,
+/// also when that file holds the very bytes of the policy file.
+#[test]
+fn a_tenant_whose_secrets_have_files_of_their_own_loads() {
+    let f = Fixture::new();
+    f.write("acme", "");
+    // Printable, with no space, and long enough: a policy that is a secret by every other rule.
+    let both = "forbid(principal,action,resource);";
+    let toml = |approvals: &str, leases: &str, sink: &str, upstream: &str| {
+        format!(
+            "[policy]\npolicies_path = \"policy.cedar\"\n\
+             [[upstreams]]\nname = \"github\"\nurl = \"https://mcp.example.com/mcp\"\n\
+             [upstreams.credential]\nkind = \"bearer\"\nsecret_path = \"{upstream}\"\n\
+             [approvals.notify]\nurl = \"https://hooks.example.com/a\"\n\
+             secret_path = \"{approvals}\"\n\
+             [leases.notify]\nurl = \"https://hooks.example.com/l\"\n\
+             secret_path = \"{leases}\"\n\
+             [[audit.export]]\nname = \"siem\"\nformat = \"webhook\"\n\
+             url = \"https://hooks.example.com/e\"\nhmac_secret_path = \"{sink}\"\n"
+        )
+    };
+    for name in ["policy.cedar", "a", "l", "s", "u"] {
+        f.secret("acme", name, both);
+    }
+    f.write("acme", &toml("a", "l", "s", "u"));
+    f.load("acme").unwrap();
+    for (paths, field) in [
+        (
+            ["policy.cedar", "l", "s", "u"],
+            "[approvals.notify] secret_path",
+        ),
+        (
+            ["a", "policy.cedar", "s", "u"],
+            "[leases.notify] secret_path",
+        ),
+        (
+            ["a", "l", "policy.cedar", "u"],
+            "[[audit.export]] `siem` hmac_secret_path",
+        ),
+        (
+            ["a", "l", "s", "policy.cedar"],
+            "[[upstreams]] `github` credential secret_path",
+        ),
+    ] {
+        f.write("acme", &toml(paths[0], paths[1], paths[2], paths[3]));
+        let e = f.refused("acme");
+        assert!(e.contains(field) && e.contains(OWN_FILE), "{field}: {e}");
+    }
+}
+
+/// A link to the policy file is the policy file, whichever of the two paths is the link and
+/// wherever on the way it is, and so is a hard link to it, which no path shows. A link to another
+/// file is that file.
+#[cfg(unix)]
+#[test]
+fn a_link_to_the_policy_file_is_the_policy_file() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new();
+    f.write("acme", "");
+    let root = f.root("acme");
+    f.secret("acme", "real/policy.cedar", &format!("{POLICY}\n"));
+    f.secret("acme", "real/secret", &hex64('s'));
+    symlink("real/policy.cedar", root.join("to-policy")).unwrap();
+    symlink("to-policy", root.join("to-link")).unwrap();
+    symlink("real", root.join("dir")).unwrap();
+    symlink("real/secret", root.join("to-secret")).unwrap();
+    let names = |policy: &str, secret: &str| {
+        f.write(
+            "acme",
+            &format!(
+                "[policy]\npolicies_path = \"{policy}\"\n\
+                 [approvals.notify]\nurl = \"https://hooks.example.com/a\"\n\
+                 secret_path = \"{secret}\"\n"
+            ),
+        );
+    };
+    for policy in ["real/policy.cedar", "to-policy", "dir/policy.cedar"] {
+        names(policy, "to-secret");
+        f.load("acme").unwrap();
+        for secret in [
+            "real/policy.cedar",
+            "to-policy",
+            "to-link",
+            "dir/policy.cedar",
+        ] {
+            names(policy, secret);
+            let e = f.refused("acme");
+            let want = format!(
+                "[approvals.notify] secret_path `{secret}` is the file of [policy] \
+                 policies_path too: {OWN_FILE}"
+            );
+            assert!(e.contains(&want), "{policy}, {secret}: {e}");
+        }
+    }
+    std::fs::hard_link(root.join("real/policy.cedar"), root.join("hard")).unwrap();
+    names("real/policy.cedar", "hard");
+    let e = f.refused("acme");
+    let want = "[approvals.notify] secret_path `hard` is the file of [policy] policies_path too";
+    assert!(e.contains(want), "{e}");
+}
+
+/// Where the file system ignores case, another spelling of the policy file is the policy file.
+#[cfg(target_os = "macos")]
+#[test]
+fn another_spelling_of_the_policy_file_is_the_policy_file() {
+    let f = Fixture::new();
+    f.write("acme", "");
+    f.secret("acme", "policy.cedar", POLICY);
+    let root = f.root("acme");
+    if !root.join("Policy.cedar").exists() {
+        eprintln!("not run: this file system tells the two spellings apart");
+        return;
+    }
+    for (policy, catalog) in [
+        ("policy.cedar", "Policy.cedar"),
+        ("Policy.cedar", "policy.cedar"),
+        ("Tenant.toml", "policy.cedar"),
+    ] {
+        f.write(
+            "acme",
+            &format!("[policy]\npolicies_path = \"{policy}\"\ncatalog_path = \"{catalog}\"\n"),
+        );
+        let e = f.refused("acme");
+        assert!(e.contains(OWN_FILE), "{policy}, {catalog}: {e}");
+    }
 }

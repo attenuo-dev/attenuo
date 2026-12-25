@@ -2,6 +2,7 @@
 //! a key file, and a store that the command turned encryption on for. The one thing skipped is
 //! the refusal of the section.
 
+use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::sync::Condvar;
@@ -23,7 +24,7 @@ use crate::encryption::outage::{KeyFault, KeyState, SETTLED};
 use crate::encryption::ring::{MAKE_BACKOFF, REFUSED_FOR};
 use crate::encryption::ring_tests::lines_at;
 use crate::encryption::service::Encryption;
-use crate::encryption::wrapper::build_wrapper;
+use attenuo_encryption::build_wrapper;
 
 /// The directory of a key file, apart from the database's.
 pub(crate) struct KeyFile {
@@ -80,7 +81,8 @@ pub(crate) fn enabled_store(d: &Deployment) -> tempfile::TempDir {
     drop(SqliteLeaseStore::open(&path).unwrap());
     attenuo_audit::read_as_sealed_build_for_tests(&path);
     let section = d.section.as_ref().unwrap();
-    let kek = build_wrapper(section).unwrap();
+    let of_section = || build_wrapper(section).unwrap();
+    let kek = d.service.clone().unwrap_or_else(of_section);
     let step = SqliteEncryptionStep::begin(path.as_ref()).unwrap();
     step.passed().unwrap();
     let (id, now) = (uuid::Uuid::new_v4(), OffsetDateTime::now_utc());
@@ -566,11 +568,36 @@ async fn a_key_service_that_is_out_shows_in_readiness_and_the_metrics() {
         "{v}"
     );
 
+    let of_the_keys = |shown: &str| -> BTreeMap<String, u64> {
+        let named = [
+            "dek_age_seconds",
+            "dek_seals",
+            "index_key_age_seconds",
+            "index_keys",
+        ];
+        let value = |name: &str| {
+            let line = format!("attenuo_encryption_{name} ");
+            let value = shown.lines().find_map(|l| l.strip_prefix(&line))?;
+            Some((name.to_owned(), value.parse().unwrap()))
+        };
+        named.into_iter().filter_map(value).collect()
+    };
+    s.tick().await;
+    let before = of_the_keys(&s.state.metrics.render());
+    assert!(before["dek_seals"] > 0, "{before:?}");
+    assert_eq!(before["index_keys"], 1, "{before:?}");
+
     // Past `cache_seconds`, and not past `max_unavailable_seconds`.
     service.turn(Some(WrapErrorKind::Unavailable));
     d.clock.advance(Duration::from_secs(400));
     s.tick().await;
     assert_eq!(s.keys().state(), KeyState::Degraded);
+    let now = of_the_keys(&s.state.metrics.render());
+    assert_eq!(now["dek_age_seconds"], before["dek_age_seconds"] + 400);
+    assert_eq!(
+        now["index_key_age_seconds"],
+        before["index_key_age_seconds"] + 400
+    );
     let (status, v) = s.admin("/readyz", None).await;
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(v["checks"]["encryption"], "degraded", "{v}");
@@ -590,6 +617,9 @@ async fn a_key_service_that_is_out_shows_in_readiness_and_the_metrics() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{v}");
     assert_eq!(v["checks"]["encryption"], "error", "{v}");
     let shown = s.state.metrics.render();
+    // No key is held to seal with, and what the log names is known still.
+    let left = of_the_keys(&shown);
+    assert_eq!(left, BTreeMap::from([("index_keys".to_owned(), 1)]));
     for line in [
         "attenuo_encryption_kms_failing 1",
         "attenuo_encryption_keys_cached 0",

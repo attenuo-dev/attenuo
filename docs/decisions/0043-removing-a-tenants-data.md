@@ -24,7 +24,7 @@ Nothing in this ADR is built. It waits for tenancy to be on, and it stays `propo
 
 ### What the code does today
 
-- **Tenancy and encryption are off.** `[tenancy] enabled = true` is refused at start (`TenancySection::refuse_at_start`, `crates/attenuo-server/src/config/tenancy.rs`). So is any `[encryption]` section (`EncryptionSection::refuse_at_start`, `config/encryption.rs`). The shred command is not built ([customer-held keys plan](../design/byok-plan.md), PR 12). Its Postgres function `encryption_shred` is there (`crates/attenuo-audit/src/postgres/migrations.rs`, version 21).
+- **Tenancy and encryption are off.** `[tenancy] enabled = true` is refused at start (`TenancySection::refuse_at_start`, `crates/attenuo-server/src/config/tenancy.rs`). So is any `[encryption]` section (`EncryptionSection::refuse_at_start`, `crates/attenuo-encryption/src/section.rs`). The shred command is not built ([customer-held keys plan](../design/byok-plan.md), PR 12). Its Postgres function `encryption_shred` is there (`crates/attenuo-audit/src/postgres/migrations.rs`, version 21).
 - **A disabled tenant** has no routes: `TenantRegistry::routable` answers nothing for it (`crates/attenuo-server/src/tenant.rs`). It has no keys in force and no signer ([tenancy design](../design/tenancy-enable-and-import.md), section 4.4). So what is appended to its chain after that stays unsigned.
 - **A name can be retired.** `POST /admin/tenants/{tenant}/retire` writes `tenant.retired` to the tenant's chain and to the platform chain, and sets the row in `tenant_names` to `retired` (`crates/attenuo-server/src/tenancy/names.rs`). The name comes back only through `[tenancy] reuse_names`; on Postgres that also needs a step by the schema's owner. This is most of the guard that ADR-0039 section 12 calls owed.
 - **The database refuses to delete a whole chain.** A `tenant_audit` row goes only when an anchor of its tenant covers it, and an anchor always lies below the prune record that made it. So a prune always leaves at least one row. Rows of `chain_meta`, `tenant_audit_heads`, `tenant_audit_anchors` and `tenant_names` are never deleted (`crates/attenuo-audit/src/postgres/tenant_chains.sql` and `tenant_prune.sql`; `sqlite/tenant_chain.rs`).
@@ -152,7 +152,7 @@ It holds: the removal's id; the tenant's name; the last position and hash of the
 | Notices and exports | `notice_outbox`; `tenant_export_cursors`, whose rows hold each sink's blind key |
 | Audit | `tenant_audit`; `tenant_checkpoints`, all but the last one; on Postgres `audit_pending`, which holds whole records: it is emptied into the chain before the closing record, and takes no new row for this tenant after it |
 | Postgres only | `lease_prune_state`, `lease_prune_runs` |
-| Encryption | `encryption_keys`, by the shred |
+| Encryption | `encryption_keys` and, on Postgres, `encryption_replaced` (the wrapped keys that a rewrap replaced), by the shred |
 
 Open notices are deleted, never sent.
 

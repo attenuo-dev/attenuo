@@ -1,7 +1,9 @@
 //! The writing of sealed records, checked the same way on every store: the default chain and
 //! the tenant `acme`'s are encrypted, the tenant `globex`'s is not.
 
+use std::sync::mpsc::channel;
 use std::sync::{Arc, Barrier};
+use std::time::Duration as StdDuration;
 
 use attenuo_audit::record_seal::testing::{unavailable, TestRecordSealing};
 use attenuo_audit::record_seal::ChainKeyRecords;
@@ -10,8 +12,8 @@ use attenuo_audit::sealed_log::{
     INDEX_KEY_CREATED_TOOL, KEY_STATE_TOOLS, KEY_UNAVAILABLE_REASON,
 };
 use attenuo_audit::{
-    AuditChainsIn, AuditEntry, AuditError, AuditLog, ChainOptions, KeyRowsIn, SealingFault,
-    TenantScoped,
+    AuditChainsIn, AuditEntry, AuditError, AuditLog, ChainOptions, ChainRef, KeyRowsIn,
+    SealingFault, TenantScoped, SHARE_FULL,
 };
 use attenuo_core::{Decision, DecisionRecord, RecordKind, TenantId};
 use time::Duration;
@@ -51,8 +53,17 @@ pub fn sealing_of<L: ChainKeyRecords + 'static>(
     log: &Arc<L>,
     rows: &dyn KeyRowsIn,
 ) -> Arc<TestRecordSealing> {
+    sealing_for(&encrypted(), log, rows)
+}
+
+/// [`sealing_of`] for `tenants`.
+pub fn sealing_for<L: ChainKeyRecords + 'static>(
+    tenants: &[TenantId],
+    log: &Arc<L>,
+    rows: &dyn KeyRowsIn,
+) -> Arc<TestRecordSealing> {
     let log: Arc<dyn ChainKeyRecords> = log.clone();
-    TestRecordSealing::new(&encrypted(), rows, Arc::downgrade(&log))
+    TestRecordSealing::new(tenants, rows, Arc::downgrade(&log))
 }
 
 /// A lease revocation by an operator, which may use the slack.
@@ -563,4 +574,68 @@ where
     });
     of(&acme()).open_entry(acmes).unwrap();
     assert_eq!(s.entries(&acme()).len(), before + 1);
+}
+
+/// An append that waits for its tenant's key service holds a place of its own tenant's share and
+/// none of the tenants' total: another tenant's append goes through. With its keys it needs a
+/// place of the total, as any other.
+pub fn a_slow_key_service_holds_no_place_of_other_tenants<L>(s: &Sealed<L>)
+where
+    L: AuditLog + AuditChainsIn + ChainKeyRecords + 'static,
+{
+    let (acme, globex) = (acme(), globex());
+    let shares = s.log.chain_shares();
+    shares.set(&acme, 1);
+    shares.set(&globex, 1);
+    shares.set_tenants_total(1);
+    // An append of acme that is asking for its keys, and what lets it go on.
+    let asking = || {
+        let (started, starts) = channel();
+        let (go, goes) = channel::<()>();
+        s.sealing.sealer(&acme).within_prepare(move || {
+            started.send(()).unwrap();
+            let _ = goes.recv_timeout(StdDuration::from_secs(60));
+        });
+        let (log, t) = (s.log.clone(), acme.clone());
+        let append = std::thread::spawn(move || log.chain_append(&t, record(1), PLAIN));
+        starts.recv_timeout(StdDuration::from_secs(60)).unwrap();
+        (append, go)
+    };
+    let full = |r: Result<AuditEntry, AuditError>| {
+        assert!(
+            matches!(r, Err(AuditError::Overloaded(SHARE_FULL))),
+            "{r:?}"
+        );
+    };
+
+    let (append, go) = asking();
+    assert_eq!(shares.get(&acme).unwrap().held(), 1);
+    assert_eq!(shares.tenants_held(), 0);
+    s.log.chain_append(&globex, record(2), PLAIN).unwrap();
+    full(s.log.chain_append(&acme, record(3), PLAIN));
+    go.send(()).unwrap();
+    append.join().unwrap().unwrap();
+    // The records of the two keys, and its own.
+    assert_eq!(s.entries(&acme).len(), 3);
+
+    // A record that needs no key goes through beside one that waits for its keys.
+    let known = s.log.key_records(&acme, DEK_CREATED_TOOL).unwrap();
+    let of = known.last().unwrap().encryption.clone().unwrap();
+    let by = "urn:attenuo:admin:key-ring";
+    let state = key_record(KEY_STATE_TOOLS[0], of, by, record(5).id, t0());
+    shares.set(&acme, 2);
+    let (append, go) = asking();
+    s.log.append_key_state(&acme, state).unwrap();
+    assert_eq!(s.entries(&acme).len(), 4);
+    let other = shares.hold(&ChainRef::of(&globex), false).unwrap();
+    assert_eq!(shares.tenants_held(), 1);
+    go.send(()).unwrap();
+    full(append.join().unwrap());
+    assert_eq!(s.entries(&acme).len(), 4);
+    drop(other);
+
+    assert_eq!(shares.get(&acme).unwrap().held(), 0);
+    assert_eq!(shares.tenants_held(), 0);
+    s.log.chain_append(&acme, record(4), PLAIN).unwrap();
+    s.verifies(&acme);
 }

@@ -32,6 +32,7 @@ pub(crate) mod access;
 pub(crate) mod admin;
 pub(crate) mod admin_routes;
 mod compared;
+pub(crate) mod digests;
 pub mod egress;
 pub(crate) mod files;
 pub(crate) mod guard;
@@ -48,9 +49,11 @@ pub(crate) mod policy_reload;
 pub(crate) mod proxy;
 pub(crate) mod readiness;
 pub(crate) mod reads;
+pub(crate) mod reload_lock;
 pub(crate) mod routes;
 pub(crate) mod runtime;
 pub mod spec;
+pub(crate) mod taken_out;
 pub(crate) mod user_tokens;
 pub(crate) mod workers;
 
@@ -83,9 +86,9 @@ pub struct Tenancy {
     /// The import markers `[tenancy.imports]` pins, read once: every path that judges an
     /// import takes them.
     pins: attenuo_audit::tenant_import::ImportPins,
-    /// Held by `POST /admin/tenants/reload` from reading the directory to the swap, so two
-    /// reloads cannot cross. Taken owned, as the other reloads' locks.
-    pub(crate) reload: Arc<tokio::sync::Mutex<()>>,
+    /// Held whole by `POST /admin/tenants/reload` from reading the directory to the swap, and by
+    /// what must not cross it; shared by the policy reloads of tenants ([`reload_lock`]).
+    pub(crate) reload: reload_lock::ReloadLock,
     /// Which tenants' policies this process has built, by the digest of what they were built
     /// from ([`policy_checks`]).
     pub(crate) policy_checks: policy_checks::PolicyChecks,
@@ -139,6 +142,15 @@ pub struct Tenancy {
     /// policy file in between.
     #[cfg(test)]
     pub(crate) before_policy_load: std::sync::Mutex<Option<TestHook>>,
+    /// Tests: run by a tenant's policy reload as it puts its policies in force, once it read
+    /// the tenants in force that it puts its own among.
+    #[cfg(test)]
+    pub(crate) before_policy_swap: std::sync::Mutex<Option<TestHook>>,
+    /// Tests: run by each try to record the digests in force after a change
+    /// ([`crate::cluster_status::record_in_force_now`]), right after it read them from memory, so
+    /// a test can make a change that they do not hold, and count the tries.
+    #[cfg(all(test, feature = "postgres"))]
+    pub(crate) after_in_force_read: std::sync::Mutex<Option<TestHook>>,
     /// Tests: make the grant of `POST /admin/tenants/{tenant}/access` fail as a node that lost
     /// its term between the records and the grant does (`not_leader`).
     #[cfg(test)]
@@ -212,9 +224,9 @@ pub struct Tenancy {
     pub(crate) read_first: std::sync::Mutex<Option<String>>,
 }
 
-/// Each tenant directory found, by name: the digest of its files and whether its
+/// Each tenant directory found, by name: the digests of its files and whether its
 /// `tenant.toml` enables it, or why its files cannot be read ([`Tenancy::files_states`]).
-pub type FilesStates = BTreeMap<String, Result<(String, bool), String>>;
+pub type FilesStates = BTreeMap<String, Result<(digests::FileDigests, bool), String>>;
 
 /// Tests: a hook of [`Tenancy::before_head_read`].
 #[cfg(test)]
@@ -261,7 +273,7 @@ impl Tenancy {
             totals: crate::config::TenantTotals::of(config),
             platform: Arc::new(config.clone()),
             pins: section.import_pins()?,
-            reload: Arc::new(tokio::sync::Mutex::new(())),
+            reload: reload_lock::ReloadLock::default(),
             policy_checks: policy_checks::PolicyChecks::default(),
             import_writes: std::sync::Mutex::default(),
             import_faults: std::sync::Mutex::default(),
@@ -282,6 +294,10 @@ impl Tenancy {
             before_keys_named: std::sync::Mutex::new(None),
             #[cfg(test)]
             before_policy_load: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            before_policy_swap: std::sync::Mutex::new(None),
+            #[cfg(all(test, feature = "postgres"))]
+            after_in_force_read: std::sync::Mutex::new(None),
             #[cfg(test)]
             fail_access_grant: Default::default(),
             #[cfg(test)]
@@ -537,7 +553,7 @@ impl Tenancy {
         id: &TenantId,
         now: OffsetDateTime,
         guard: Option<Arc<attenuo_policy::Guard>>,
-        tenant_file_sha256: &str,
+        tenant_file_sha256: &digests::ContentSha256,
     ) -> Result<spec::ReadTenant, spec::RouteLoadError> {
         spec::read_for_tenant_route(
             &self.directory,
@@ -565,24 +581,10 @@ impl Tenancy {
         }
     }
 
-    /// The digest of each tenant directory's files as they are on disk now, by name
-    /// ([`spec::files_digest`]): bytes only, nothing validated or built. For the periodic
-    /// cluster report, which runs every few seconds. Entries that are not tenant directories
-    /// are left out.
-    ///
-    /// # Errors
-    ///
-    /// When the directory itself cannot be read.
-    pub fn files_digests(&self) -> Result<BTreeMap<String, Result<String, String>>, String> {
-        Ok(self
-            .files_states()?
-            .into_iter()
-            .map(|(name, d)| (name, d.map(|(digest, _)| digest)))
-            .collect())
-    }
-
-    /// As [`files_digests`](Self::files_digests), each digest with whether the tenant's
-    /// `tenant.toml` enables it now ([`spec::files_digest_enabled`]).
+    /// The digests of each tenant directory's files as they are on disk now, by name, each with
+    /// whether the tenant's `tenant.toml` enables it now ([`spec::files_state`]): bytes only,
+    /// nothing validated or built. For the periodic cluster report, which runs every few
+    /// seconds. Entries that are not tenant directories are left out.
     ///
     /// # Errors
     ///
@@ -592,7 +594,7 @@ impl Tenancy {
         Ok(ids
             .into_iter()
             .map(|id| {
-                let d = spec::files_digest_enabled(&self.directory, &id);
+                let d = spec::files_state(&self.directory, &id);
                 (id.as_str().to_owned(), d)
             })
             .collect())
@@ -883,6 +885,8 @@ pub(crate) fn put_keyring_in_force(
         shown.insert(name.clone(), Arc::new(held));
         fresh.push(name.clone());
     }
+    // Until this returns, a tenant without keys may be one that gets its own back.
+    let _giving = s.tenants().give_keys();
     s.leadership.change_memory(|c| {
         with(c);
         s.tenants().replace_keyring(c, Arc::new(shown));
@@ -993,20 +997,28 @@ pub(crate) fn before_keys_in_force(hook: StateHook) {
 /// A tenant still served keeps them, rebuilt or not, so a reload resets no count. And bring
 /// each tenant's notifiers and export sinks in line with the set ([`workers::reconcile`]), and
 /// its users' tokens for its upstreams ([`user_tokens`]): one got with settings that are no
-/// longer in force is not sent from here on.
+/// longer in force is not sent from here on, and those of a tenant without routes, a held one too,
+/// are dropped. And let go of every state built for a tenant that
+/// it is no longer served from ([`drop_out_of_force`]).
 ///
 /// A request still in flight for such a tenant cannot make them again after this: the tables
 /// and the cache ask [`crate::tenant::TenantRegistry::served_check`] under their own lock
 /// before they keep anything new for a tenant, and this runs after the tenants in force
 /// changed.
+///
+/// It may read files ([`workers::reconcile`]) while it holds its lock, so a tenant's policy
+/// reload, which nobody else's files may hold up, does not call it, and lets go of the states
+/// itself.
 pub(crate) fn forget_unserved(state: &crate::state::AppState) {
     // One call at a time, each reading the tenants in force only once it holds the lock.
-    // Every write of the tenants in force (a tenants reload, a tenant policy reload, the
-    // start, and a takeover's put-back, which puts an older set back) is followed by a call
-    // of this. So whichever call takes the lock last reads the tenants as they stand after
-    // every write before it, and a write after it is followed by a call that takes the lock
-    // later still: what is applied last is always the set written last, never one read before
-    // a later write.
+    // Every write of the tenants in force (a tenants reload, the start, and a takeover's
+    // put-back, which puts an older set back) is followed by a call of this. Only a tenant's
+    // policy reload makes none: it changes the policies and can put the files in force at a new
+    // place. Here that decides only which built states stay, and it calls `drop_out_of_force`
+    // for them. So whichever call takes
+    // the lock last reads the tenants as they stand after every write before it, and a write
+    // after it is followed by a call that takes the lock later still: what is applied last is
+    // always the set written last, never one read before a later write.
     let mut last_oversubscribed = state
         .shares_lock
         .lock()
@@ -1022,12 +1034,26 @@ pub(crate) fn forget_unserved(state: &crate::state::AppState) {
     state.dpop.drop_replay_parts_except(&served, state.now());
     state.serve_tenant_shares(&others, &mut last_oversubscribed);
     state.signers_changed(&last_oversubscribed);
+    // Before the workers, whose files may take a while to read.
+    drop_out_of_force(state);
     // Each tenant's notifiers and export sinks follow the same set (plan PR 12).
     workers::reconcile(state, &others);
+    // And what was built with workers that no longer run.
+    drop_out_of_force(state);
     // The tokens of a tenant with many users take a while to drop, and no other change of the
     // tenants waits for it.
     drop(last_oversubscribed);
     drop(closed_tokens);
+}
+
+/// Let go of each state built for a tenant other than the default that is not in force any more
+/// ([`crate::tenant::TenantRegistry::take_out_of_force`]): it is dropped once the last request
+/// that uses it ends, on a thread that holds no lock ([`taken_out`]). Called after every change
+/// of the tenants, their keys, their workers or the guard in force. Any lock but the registry's
+/// own of the built states and the builds may be held.
+pub(crate) fn drop_out_of_force(state: &crate::state::AppState) {
+    let registry = state.tenants();
+    registry.take_out_of_force().let_go(registry);
 }
 
 /// [`forget_unserved`]'s reconcile of the workers of the tenants `only` names, alone, under
@@ -1043,6 +1069,7 @@ pub(crate) fn reconcile_some(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let others = state.tenants().others();
     workers::reconcile_only(state, &others, only);
+    drop_out_of_force(state);
 }
 
 #[cfg(test)]
@@ -1230,13 +1257,13 @@ pub(crate) fn refuse_unfit_dirs(scan: &mut Scan, old: &Tenants, tenancy: &Tenanc
 
 /// The lock that keeps an operators reload and a tenants reload apart, so that each checks
 /// the other's credentials as they are at its swap ([`tenant_operators_in`],
-/// [`refuse_platform_tokens`]): the tenants reload's lock, `None` with tenancy off. Taken
+/// [`refuse_platform_tokens`]): the tenants reload's lock, whole, `None` with tenancy off. Taken
 /// after `AppState::operators_reload`, never before it.
 pub(crate) async fn lock_tenants_reload(
     state: &crate::state::AppState,
-) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
     match state.tenancy() {
-        Some(t) => Some(Arc::clone(&t.reload).lock_owned().await),
+        Some(t) => Some(t.reload.whole().await),
         None => None,
     }
 }
@@ -1258,9 +1285,7 @@ pub(crate) fn merge(old: &Tenants, scan: Compared, now: OffsetDateTime) -> (Tena
         let before_spec = before.and_then(|e| e.spec.clone());
         match loaded {
             Ok(spec) => {
-                let same = before_spec
-                    .as_ref()
-                    .is_some_and(|b| b.digest == spec.digest);
+                let same = before_spec.as_ref().is_some_and(|b| b.files == spec.files);
                 if same {
                     changes.unchanged.push(name.clone());
                 } else if !spec.enabled && before_spec.as_ref().is_none_or(|b| b.enabled) {
@@ -1270,9 +1295,12 @@ pub(crate) fn merge(old: &Tenants, scan: Compared, now: OffsetDateTime) -> (Tena
                 } else {
                     changes.changed.push(name.clone());
                 }
+                // The same files can be at other places now (a mounted volume written again).
+                // That is no change, but what is built from here on reads them there.
+                let kept = before_spec.filter(|b| same && b.same_places(&spec));
                 let entry = if same {
                     TenantEntry {
-                        spec: before_spec,
+                        spec: kept.or_else(|| Some(Arc::new(spec))),
                         loaded_at: before.and_then(|e| e.loaded_at),
                         last_error: None,
                         retire_unknown: None,
@@ -1322,6 +1350,9 @@ pub(crate) fn merge(old: &Tenants, scan: Compared, now: OffsetDateTime) -> (Tena
 }
 
 #[cfg(test)]
+mod meeting_for_tests;
+
+#[cfg(test)]
 mod registry_tests;
 
 #[cfg(test)]
@@ -1331,7 +1362,7 @@ mod names_tests;
 mod signature_limit_tests;
 
 #[cfg(test)]
-mod admin_scope_tests;
+pub(crate) mod admin_scope_tests;
 
 // Runs in a process of its own: it sets the proxy variables (see the file).
 #[cfg(test)]

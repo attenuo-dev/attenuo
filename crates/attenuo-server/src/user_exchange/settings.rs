@@ -20,6 +20,7 @@ use attenuo_proxy::{CredentialConfig, CredentialKind, UpstreamConfig};
 use attenuo_token::UserKeyClaim;
 
 use crate::config::{IdpConfig, TokenBroker};
+use crate::tenancy::digests::ContentSha256;
 
 /// One `[[token_brokers]]` entry, for an upstream that uses it.
 #[derive(PartialEq, Eq)]
@@ -29,8 +30,8 @@ pub(crate) struct BrokerSettings {
     /// `user_key_claim` of the entry of its `idp`: which claim names the user to the broker.
     claim: UserKeyClaim,
     /// The digests of the client secret's file and of the CA file, where they are known.
-    secret: Option<String>,
-    ca: Option<String>,
+    secret: Option<ContentSha256>,
+    ca: Option<ContentSha256>,
 }
 
 /// One upstream with `kind = "user_exchange"`.
@@ -68,7 +69,7 @@ impl Settings {
         upstreams: &[UpstreamConfig],
         brokers: &[TokenBroker],
         idps: &[IdpConfig],
-        digest: impl Fn(&Path) -> Option<String>,
+        digest: impl Fn(&Path) -> Option<ContentSha256>,
     ) -> anyhow::Result<Self> {
         let mut used: BTreeMap<&str, Arc<BrokerSettings>> = BTreeMap::new();
         let mut routes = BTreeMap::new();
@@ -149,7 +150,7 @@ mod tests {
         }
         let digest = |path: &Path| {
             let i = usize::from(!path.ends_with("secret"));
-            Some(files[i].to_owned())
+            Some(ContentSha256::of(files[i].as_bytes()))
         };
         let mut settings = Settings::of(
             &[serde_json::from_value(all["upstream"].take()).unwrap()],

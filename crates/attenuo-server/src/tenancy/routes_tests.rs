@@ -182,7 +182,7 @@ async fn tenant(state: &Arc<AppState>, name: &str) -> Arc<TenantState> {
 
 /// A root token of `t` for `alice` (agent `planner`, every tool of `github`), registered in
 /// the tenant's store as `POST /admin/root-token` registers one.
-fn mint_root(state: &AppState, t: &TenantState) -> (String, LeaseId) {
+pub(crate) fn mint_root(state: &AppState, t: &TenantState) -> (String, LeaseId) {
     mint_bound_root(state, t, None)
 }
 
@@ -2349,7 +2349,7 @@ async fn every_file_a_build_reads_is_the_checked_one() {
         .chain(["upstream.secret", "policies.cedar"])
     {
         assert!(
-            spec_files.iter().any(|(n, _)| n == name),
+            spec_files.iter().any(|f| f.name == name),
             "{name} is digested"
         );
     }
@@ -2370,13 +2370,13 @@ async fn every_file_a_build_reads_is_the_checked_one() {
             std::fs::create_dir(&dir).unwrap();
             std::fs::write(dir.join("state.json"), "no state").unwrap();
         }
-        let loaded = read.check(&cx).map(|l| l.spec.digest);
+        let loaded = read.check(&cx).map(|l| l.spec.files);
         let built = crate::tenancy::runtime::build(&state, &spec, &keys, checked).map(drop);
         if another {
             std::fs::remove_dir_all(&dir).unwrap();
         }
         std::fs::rename(&away, &dir).unwrap();
-        assert_eq!(loaded.unwrap(), spec.digest);
+        assert_eq!(loaded.unwrap(), spec.files);
         built.unwrap();
     }
 
@@ -2453,6 +2453,7 @@ pub(crate) fn listener_with_client_certificates(config: &mut Config, dir: &std::
         cert_pem_path: tls_dir.join("cert.pem"),
         key_pem_path: tls_dir.join("key.pem"),
         client_certificates: crate::config::ClientCertificates::Optional,
+        key_exchange: crate::config::KeyExchange::default(),
     });
 }
 

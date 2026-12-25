@@ -81,9 +81,12 @@ external-default-features = "allow"
 allow-wildcard-paths = true
 deny = [
   # Prefer rustls; keep native OpenSSL out of the dependency tree.
-  { crate = "openssl", reason = "use rustls via reqwest's rustls-tls feature" },
-  { crate = "openssl-sys", reason = "use rustls via reqwest's rustls-tls feature" },
+  { crate = "openssl", reason = "use rustls through attenuo-tls" },
+  { crate = "openssl-sys", reason = "use rustls through attenuo-tls" },
   { crate = "native-tls", reason = "use rustls" },
+  # The feature `rust_crypto` of jsonwebtoken brings it. With that and `aws_lc_rs` both on,
+  # jsonwebtoken picks neither and panics at the first token.
+  { crate = "rsa", reason = "RSA signatures are verified with aws-lc-rs" },
 ]
 skip = []
 skip-tree = []

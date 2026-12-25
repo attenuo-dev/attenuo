@@ -2,10 +2,16 @@
 //! (ADR-0040 section 2): the checks every store passes (`common/opening.rs`,
 //! `common/pruning.rs`). So are its archives (`common/archives.rs`).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
-use attenuo_audit::{AuditError, ChainRef, KeyRowsIn, PostgresAudit};
-use attenuo_token::Issuer;
+use attenuo_audit::postgres::lead_for_tests;
+use attenuo_audit::{AuditError, ChainRef, KeyRowsIn, PostgresAudit, SealingFault};
+use attenuo_core::TenantId;
+use attenuo_token::{ExternalSigner, Issuer, IssuerConfig, SignerError, SignerErrorKind};
+use ring::rand::SystemRandom;
+use ring::signature::{Ed25519KeyPair, KeyPair as _};
 
 use crate::audit::{issuer, log, signed, sql};
 use crate::common::archives::{
@@ -19,8 +25,11 @@ use crate::common::imported::{
 };
 use crate::common::opening::{
     a_checkpoint_waits_for_the_keys, a_clear_entry_after_encryption_began_is_found,
-    a_foreign_entry_latches_the_signer, a_sealed_chain_grows_past_its_bound,
-    a_signer_waits_for_its_sealing, beginnings, sealed_entries_are_opened_and_signed, Foreign,
+    a_foreign_entry_latches_the_signer, a_key_service_that_hangs_holds_up_its_own_chain,
+    a_log_that_closes_waits_for_keys_for_a_while, a_sealed_chain_grows_past_its_bound,
+    a_signer_waits_for_its_sealing, beginnings, many_encrypted,
+    more_chains_wait_than_there_are_threads, sealed_entries_are_opened_and_signed, signed_again,
+    Foreign,
 };
 use crate::common::pruning::{
     a_prune_after_encryption_began_latches, a_prune_below_the_keys_copies_nothing,
@@ -28,10 +37,11 @@ use crate::common::pruning::{
     a_prune_over_a_foreign_entry_latches, a_prune_the_guards_answer_asks_for_no_key,
     a_sealed_chain_is_pruned, a_sealed_chain_is_pruned_under_load,
     a_signer_goes_on_after_the_prune_of_another_handle, prunes_on_a_chain_with_no_signer,
-    the_records_of_an_outage_vouch_for_no_key,
+    the_record_of_a_rewrap_vouches_for_no_key, the_records_of_an_outage_vouch_for_no_key,
 };
-use crate::common::sealed::{encrypted, sealing_of, Sealed};
+use crate::common::sealed::{encrypted, sealing_for, Sealed};
 
+use crate::common::wait_for;
 use crate::customer_keys::{entry_row, lit, EPOCH};
 use crate::sealed_writer::raise_gate;
 use crate::tenant_chain::ready;
@@ -40,15 +50,29 @@ use crate::Schema;
 /// Run `f` on a schema whose default chain and tenant `acme` are encrypted, with a checkpoint
 /// every `every` entries (0: when asked for only).
 fn check(test: &str, every: u64, f: impl FnOnce(&Schema, &Issuer, &Sealed<PostgresAudit>)) {
+    check_of(test, &encrypted(), every, |schema, issuer, s| {
+        f(schema, issuer, &s)
+    });
+}
+
+/// As [`check`], with the chains of `tenants` encrypted.
+fn check_of(
+    test: &str,
+    tenants: &[TenantId],
+    every: u64,
+    f: impl FnOnce(&Schema, &Issuer, Sealed<PostgresAudit>),
+) {
     let Some(schema) = ready(test) else {
         return;
     };
     raise_gate(&schema);
     let issuer = issuer();
-    let log = Arc::new(signed(&schema, &issuer, every));
-    let sealing = sealing_of(&log, &schema.admin as &dyn KeyRowsIn);
+    // Fewer places in a pass than chains, when there are many.
+    let log = signed(&schema, &issuer, every).with_chains_per_pass(tenants.len().min(3));
+    let log = Arc::new(log);
+    let sealing = sealing_for(tenants, &log, &schema.admin as &dyn KeyRowsIn);
     log.set_record_sealing(sealing.clone()).unwrap();
-    f(&schema, &issuer, &Sealed { log, sealing });
+    f(&schema, &issuer, Sealed { log, sealing });
 }
 
 #[test]
@@ -69,6 +93,165 @@ fn a_checkpoint_waits_for_keys_that_cannot_be_had() {
 fn a_sealed_chain_grows_past_its_bound_of_unsigned_entries() {
     let test = "a_sealed_chain_grows_past_its_bound_of_unsigned_entries";
     check(test, 5, |_, _, s| a_sealed_chain_grows_past_its_bound(s, 5));
+}
+
+#[test]
+fn a_key_service_that_hangs_holds_up_no_other_chain() {
+    let test = "a_key_service_that_hangs_holds_up_no_other_chain";
+    check(test, 0, |_, _, s| {
+        a_key_service_that_hangs_holds_up_its_own_chain(s, |log| log.signer_state().0);
+    });
+}
+
+#[test]
+fn a_chain_waits_for_a_thread_when_more_key_services_hang() {
+    let test = "a_chain_waits_for_a_thread_when_more_key_services_hang";
+    check_of(test, &many_encrypted(), 5, |_, _, s| {
+        more_chains_wait_than_there_are_threads(&s, 5);
+    });
+}
+
+#[test]
+fn a_log_that_closes_signs_what_has_its_keys_in_time() {
+    let test = "a_log_that_closes_signs_what_has_its_keys_in_time";
+    check_of(test, &encrypted(), 5, |schema, issuer, s| {
+        let again = || signed(schema, issuer, 5);
+        a_log_that_closes_waits_for_keys_for_a_while(s, 5, again);
+    });
+}
+
+/// The keys of two chains cannot be had, and their threads end at different times: the end of the
+/// one does not start the other's again, over and over.
+#[test]
+fn chains_whose_keys_are_out_do_not_keep_the_passes_running() {
+    let test = "chains_whose_keys_are_out_do_not_keep_the_passes_running";
+    check(test, 5, |_, _, s| {
+        let [one, other] = encrypted().map(|t| s.sealing.sealer(&t).clone());
+        for sealer in [&one, &other] {
+            sealer.hang(true);
+        }
+        for t in encrypted() {
+            s.append_all(&t, 0..5);
+        }
+        let failing = || s.log.signer_state().0;
+        wait_for("the signer to wait", Duration::from_secs(30), failing);
+        for sealer in [&one, &other] {
+            sealer.go_down(Some(SealingFault::Unavailable));
+            sealer.hang(false);
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        let before = s.log.signer_passes();
+        std::thread::sleep(Duration::from_secs(3));
+        let ran = s.log.signer_passes() - before;
+        assert!(ran < 25, "{ran} passes in 3 s");
+        for (t, sealer) in encrypted().iter().zip([&one, &other]) {
+            sealer.go_down(None);
+            signed_again(s, t);
+        }
+    });
+}
+
+/// A signer that can be switched off.
+struct Switch {
+    key: Ed25519KeyPair,
+    off: AtomicBool,
+}
+
+impl ExternalSigner for Switch {
+    fn backend(&self) -> &'static str {
+        "switch"
+    }
+    fn public_key(&self) -> [u8; 32] {
+        self.key.public_key().as_ref().try_into().unwrap()
+    }
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SignerError> {
+        if self.off.load(Ordering::SeqCst) {
+            let kind = SignerErrorKind::Unavailable;
+            return Err(SignerError::new("switch", kind, "switched off"));
+        }
+        Ok(self.key.sign(message).as_ref().to_vec())
+    }
+}
+
+/// A chain whose thread waits for a key is answered for another reason, here a signer that is
+/// down, and is asked for again: no pass runs at once for it, over and over.
+#[test]
+fn a_chain_that_waits_for_its_keys_does_not_keep_the_passes_running() {
+    let test = "a_chain_that_waits_for_its_keys_does_not_keep_the_passes_running";
+    let Some(schema) = ready(test) else {
+        return;
+    };
+    raise_gate(&schema);
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+    let switch = Arc::new(Switch {
+        key: Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap(),
+        off: AtomicBool::new(true),
+    });
+    let config = IssuerConfig {
+        issuer: "https://attenuo.test".into(),
+        audience: "attenuo".into(),
+        max_depth: 4,
+        default_ttl: time::Duration::minutes(5),
+    };
+    let issuer = Issuer::with_external_signer(config, switch.clone()).unwrap();
+    let log = Arc::new(signed(&schema, &issuer, 5));
+    let [_, acme] = encrypted();
+    let sealing = sealing_for(
+        std::slice::from_ref(&acme),
+        &log,
+        &schema.admin as &dyn KeyRowsIn,
+    );
+    log.set_record_sealing(sealing.clone()).unwrap();
+    let s = Sealed { log, sealing };
+    let fails = |as_kind: SignerErrorKind| match s.checkpoint(&acme) {
+        Err(AuditError::Signer(e)) => assert_eq!(e.kind, as_kind, "{e}"),
+        other => panic!("{other:?}"),
+    };
+    // Two entries of the keys and four: the boundary is opened, and not signed.
+    s.append_all(&acme, 0..4);
+    fails(SignerErrorKind::Unavailable);
+    s.sealing.sealer(&acme).hang(true);
+    s.append_all(&acme, 4..5);
+    // The head has to be asked for. The boundary fails, now or in the pass before.
+    s.checkpoint(&acme).unwrap_err();
+    switch.off.store(false, Ordering::SeqCst);
+    let before = s.log.signer_passes();
+    fails(SignerErrorKind::Timeout);
+    let ran = s.log.signer_passes() - before;
+    assert!(ran < 20, "{ran} passes while the chain waits");
+    s.sealing.sealer(&acme).hang(false);
+    assert_eq!(s.checkpoint(&acme).unwrap().seq, 7);
+}
+
+/// Keys that come after the node's term ended are used for nothing: the chain that waited for
+/// them is not signed by a node that was deposed meanwhile, which is not latched.
+#[test]
+fn keys_that_come_after_the_term_ended_sign_nothing() {
+    let test = "keys_that_come_after_the_term_ended_sign_nothing";
+    check(test, 5, |schema, _, s| {
+        for t in encrypted() {
+            let sealer = s.sealing.sealer(&t);
+            sealer.hang(true);
+            s.append_all(&t, 0..5);
+        }
+        let failing = || s.log.signer_state().0;
+        wait_for("the signer to wait", Duration::from_secs(30), failing);
+        let end = "UPDATE cluster_lease SET lease_until = '-infinity'";
+        schema.admin.execute_batch(end).unwrap();
+        let next = lead_for_tests(&schema.config).unwrap();
+        assert_eq!(next.epoch(), Some(2));
+        for t in encrypted() {
+            s.sealing.sealer(&t).hang(false);
+        }
+        let quiet = || s.log.signer_state() == (false, None);
+        wait_for("the signer to stop", Duration::from_secs(30), quiet);
+        std::thread::sleep(Duration::from_secs(2));
+        let count = |table: &str| -> i64 {
+            let one = format!("SELECT count(*) FROM {table}");
+            (schema.admin).with_raw_tx(|tx| tx.value_i64(&one)).unwrap()
+        };
+        assert_eq!(count("checkpoints") + count("tenant_checkpoints"), 0);
+    });
 }
 
 #[test]
@@ -196,6 +379,14 @@ fn no_archive_is_written_with_a_lowered_reader_version() {
                  UPDATE audit_meta SET value = '2' WHERE key = 'min_reader_version'";
             sql(schema, lowered).unwrap();
         });
+    });
+}
+
+#[test]
+fn the_record_of_a_rewrap_is_read_apart() {
+    let test = "the_record_of_a_rewrap_is_read_apart";
+    check(test, 0, |_, _, s| {
+        the_record_of_a_rewrap_vouches_for_no_key(s)
     });
 }
 

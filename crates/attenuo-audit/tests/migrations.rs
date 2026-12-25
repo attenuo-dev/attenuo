@@ -181,9 +181,13 @@ const DELEGATED_KEYS_OBJECTS: &[&str] = &[
 ];
 
 /// The number of tables that migration 21 (`encryption_keys`, `encryption_state`,
-/// `encryption_forget`), migration 22 ([`ACCOUNT_TABLES`]) and the one after it
-/// (`delegated_keys`) add, new and empty in every migrated file.
-const TABLES_SINCE_21: usize = 3 + ACCOUNT_TABLES.len() + 1;
+/// `encryption_forget`), migration 22 ([`ACCOUNT_TABLES`]), the one after it
+/// (`delegated_keys`) and that of the notes of deliveries (`sink_notes`) add, new and empty in
+/// every migrated file.
+const TABLES_SINCE_21: usize = 3 + ACCOUNT_TABLES.len() + 1 + 1;
+
+/// What the migration of the notes of deliveries adds to the schema, as [`objects`] names it.
+const SINK_NOTES_OBJECTS: &[&str] = &["table sink_notes"];
 
 /// What migrations 18, 21, 22 and the one after them add, sorted as [`objects`] sorts them.
 fn objects_since_18() -> Vec<&'static str> {
@@ -193,6 +197,7 @@ fn objects_since_18() -> Vec<&'static str> {
         .chain(MIGRATION_22_OBJECTS)
         .chain(DELEGATED_KEYS_OBJECTS)
         .chain(MIGRATION_24_OBJECTS)
+        .chain(SINK_NOTES_OBJECTS)
         .copied()
         .collect();
     all.sort_unstable();
@@ -2160,7 +2165,7 @@ fn a_version_10_file_gains_the_tenant_column_and_answers_the_same() {
 
     let store = SqliteLeaseStore::open(&path).unwrap();
     assert_eq!(store.schema().version, SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 26);
+    assert_eq!(SCHEMA_VERSION, 28);
     assert_eq!(store.schema().migrated_from, Some(10));
     assert_eq!(objects(&path), current_objects());
     let after = dump(&path);
@@ -2237,7 +2242,8 @@ fn a_version_11_file_gains_the_console_tables() {
         rows.len() + 8 + TABLES_SINCE_21,
         "only the two console tables, the four tenant chain tables, the tenants' export \
          cursors, the names of tenants, the three tables of the customer-held keys, the four \
-         tables of the console's accounts and groups and the one of the delegated keys are new"
+         tables of the console's accounts and groups, the one of the delegated keys and the one of \
+         the notes of deliveries are new"
     );
     for table in [
         "console_logins",
@@ -2305,7 +2311,7 @@ fn a_version_12_file_gains_only_the_tenant_chain_tables() {
     let objects_before = objects(&path);
     let head_before = head(&path);
     let store = SqliteLeaseStore::open(&path).unwrap();
-    assert_eq!(SCHEMA_VERSION, 26);
+    assert_eq!(SCHEMA_VERSION, 28);
     assert_eq!(store.schema().version, SCHEMA_VERSION);
     assert_eq!(store.schema().migrated_from, Some(12));
     let objects_after = objects(&path);
@@ -2320,7 +2326,8 @@ fn a_version_12_file_gains_only_the_tenant_chain_tables() {
             || MIGRATION_18_OBJECTS.contains(&o.as_str())
             || MIGRATION_21_OBJECTS.contains(&o.as_str())
             || MIGRATION_22_OBJECTS.contains(&o.as_str())
-            || DELEGATED_KEYS_OBJECTS.contains(&o.as_str())),
+            || DELEGATED_KEYS_OBJECTS.contains(&o.as_str())
+            || SINK_NOTES_OBJECTS.contains(&o.as_str())),
         "{added:?}"
     );
     assert!(objects_before.iter().all(|o| objects_after.contains(o)));
@@ -3062,6 +3069,7 @@ fn migration_19_keeps_every_row_and_each_chain_native() {
                 .chain(MIGRATION_22_OBJECTS)
                 .chain(DELEGATED_KEYS_OBJECTS)
                 .chain(MIGRATION_24_OBJECTS)
+                .chain(SINK_NOTES_OBJECTS)
                 .map(|o| (*o).to_owned()),
         )
         .collect();
@@ -3615,14 +3623,18 @@ fn migration_22_keeps_sign_ins_and_sessions_and_adds_empty_account_tables() {
         MIGRATION_22_OBJECTS,
         DELEGATED_KEYS_OBJECTS,
         MIGRATION_24_OBJECTS,
+        SINK_NOTES_OBJECTS,
     ]
     .concat();
     want.sort_unstable();
     assert_eq!(added, want);
     let after = dump(&path);
     assert_rows_kept(&rows, &after);
-    assert_eq!(after.len(), rows.len() + ACCOUNT_TABLES.len() + 1);
-    for t in ACCOUNT_TABLES.into_iter().chain(["delegated_keys"]) {
+    assert_eq!(after.len(), rows.len() + ACCOUNT_TABLES.len() + 2);
+    for t in ACCOUNT_TABLES
+        .into_iter()
+        .chain(["delegated_keys", "sink_notes"])
+    {
         assert!(after[t].1.is_empty(), "{t} starts empty");
     }
     for row in &after["console_logins"].1 {
@@ -3826,13 +3838,19 @@ fn the_delegated_keys_migration_keeps_every_row_and_adds_an_empty_table() {
         .into_iter()
         .filter(|o| !objects_before.contains(o))
         .collect();
-    let mut want = [DELEGATED_KEYS_OBJECTS, MIGRATION_24_OBJECTS].concat();
+    let mut want = [
+        DELEGATED_KEYS_OBJECTS,
+        MIGRATION_24_OBJECTS,
+        SINK_NOTES_OBJECTS,
+    ]
+    .concat();
     want.sort_unstable();
-    assert_eq!(added, want, "the step after it ran too");
+    assert_eq!(added, want, "the steps after it ran too");
     let after = dump(&path);
     assert_rows_kept(&rows, &after);
-    assert_eq!(after.len(), rows.len() + 1);
+    assert_eq!(after.len(), rows.len() + 2);
     assert!(after["delegated_keys"].1.is_empty());
+    assert!(after["sink_notes"].1.is_empty());
     assert_eq!(head(&path), head_before);
     assert_eq!(tenant_answers(&store), answers);
     assert!(SqliteAudit::open(&path).unwrap().verify_chain().unwrap().ok);
@@ -3870,4 +3888,46 @@ fn the_undo_of_the_delegated_keys_gives_the_schema_of_the_version_before() {
         .unwrap();
     assert_eq!(shape(&undone), shape(&before));
     assert_eq!(triggers_in_order(&undone), triggers_in_order(&before));
+}
+
+/// The step of the notes of deliveries on a file of the version before: every row kept, the one
+/// new table empty, and the newest checkpoint owed until a delivery of it is noted.
+#[test]
+fn the_step_of_the_sink_notes_adds_an_empty_table() {
+    use attenuo_audit::AuditChainsIn;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("before.sqlite");
+    let issuer = issuer();
+    write_log(&path, &issuer, 8);
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("DROP TABLE sink_notes").unwrap();
+        conn.pragma_update(None, "user_version", 26).unwrap();
+    }
+    let (rows, objects_before, head_before) = (dump(&path), objects(&path), head(&path));
+    let log = SqliteAudit::open(&path)
+        .unwrap()
+        .with_delivery_sink("a-sink");
+    assert_eq!(log.schema().migrated_from, Some(26));
+    assert_eq!(objects(&path), current_objects());
+    let added: Vec<String> = objects(&path)
+        .into_iter()
+        .filter(|o| !objects_before.contains(o))
+        .collect();
+    assert_eq!(added, SINK_NOTES_OBJECTS);
+    let after = dump(&path);
+    assert_rows_kept(&rows, &after);
+    assert_eq!(after.len(), rows.len() + 1);
+    assert!(after["sink_notes"].1.is_empty());
+    assert_eq!(head(&path), head_before);
+    let tenant = attenuo_core::TenantId::default_tenant();
+    let owed = || {
+        let read = log.chains_owed(std::slice::from_ref(&tenant), &keys(&issuer));
+        read.unwrap().remove(0).unwrap().checkpoint
+    };
+    let newest = owed().expect("no delivery is noted yet");
+    let now = time::OffsetDateTime::now_utc();
+    log.chain_note_delivered(&tenant, newest.seq, &newest.head_hash, now)
+        .unwrap();
+    assert!(owed().is_none());
 }

@@ -346,29 +346,7 @@ pub(crate) enum StoreCmd {
     /// the copy failed after the schema was marked (run it again, or drop the schema and migrate it
     /// again), 4 when the copy's commit was not confirmed (it may be in the schema: read the
     /// marker before anything else), 1 on an error.
-    Import {
-        #[command(flatten)]
-        pg: PostgresArgs,
-        /// The stopped server's SQLite file: its `[audit] sqlite_path`.
-        #[arg(long, value_name = "PATH")]
-        from: std::path::PathBuf,
-        /// JWKS file with every key that signed the log's checkpoints and anchors (the server's
-        /// `/.well-known/jwks.json`, with the keys a rotation retired).
-        #[arg(long, value_name = "PATH")]
-        jwks: std::path::PathBuf,
-        /// Directory of the JWK Sets of the chains other than the default, for a store with
-        /// tenancy on: `<tenant>.json` and `platform.json` (each chain's public keys, retired
-        /// ones too), and `<tenant>.source.json` (the source store's keys of a tenant's
-        /// imported chain). A store with such a chain is refused without it.
-        #[arg(long, value_name = "DIR")]
-        jwks_dir: Option<std::path::PathBuf>,
-        /// Do every step and every check, then roll the copy back. Changes nothing.
-        #[arg(long)]
-        dry_run: bool,
-        /// Rows per insert statement.
-        #[arg(long, value_name = "N", default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..=10_000))]
-        batch_rows: u64,
-    },
+    Import(StoreImportArgs),
     /// Raise the schema's `min_reader_version`.
     ///
     /// The oldest record format a node must read to run on it (ADR-0037 section 9). Do this only
@@ -404,6 +382,111 @@ pub(crate) enum StoreCmd {
     /// the next one. There is no way back but a backup made before, and without the key what is
     /// sealed cannot be read.
     EnableEncryption(EnableEncryptionArgs),
+    /// Wrap every key of a store again with the newest version of the key you hold, with every
+    /// server stopped. Not available yet.
+    ///
+    /// In this release the command checks nothing and writes nothing: it answers the refusal
+    /// `not_available` and exits 2, in every build. When it is available it will do on a stopped
+    /// store what `POST /admin/encryption/rewrap` does on a running one: wrap each key again, seal
+    /// the keys of the run limits again, and record in the audit log that no older version of the
+    /// key is needed. A run that was cut off is gone on with by the next one, and a key that
+    /// cannot be wrapped again is named.
+    RewrapKeys(RewrapKeysArgs),
+    /// Put wrapped keys back that were replaced by something that does not open (Postgres only),
+    /// with every server stopped. Not available yet.
+    ///
+    /// In this release the command checks nothing and writes nothing: it answers the refusal
+    /// `not_available` and exits 2, in every build. When it is available it will try every key of
+    /// the store with the key you hold, and put back what a rewrap replaced for each that does not
+    /// open. What it takes away is kept as well.
+    RestoreKeys(RestoreKeysArgs),
+    /// Delete the wrapped keys that a rewrap replaced and kept (Postgres only), once they are
+    /// older than an age. Not available yet.
+    ///
+    /// In this release the command checks nothing and writes nothing: it answers the refusal
+    /// `not_available` and exits 2, in every build. When it is available it may run beside the
+    /// servers. `store restore-keys` can put nothing back that was deleted here.
+    PurgeReplacedKeys(PurgeReplacedKeysArgs),
+}
+
+/// `attenuo store rewrap-keys`.
+#[derive(Debug, Args)]
+pub(crate) struct RewrapKeysArgs {
+    /// The config file the servers of this store start with. Its `[encryption]` section names the
+    /// key, and is read from the file only.
+    #[arg(long, value_name = "PATH")]
+    pub config: std::path::PathBuf,
+    #[command(flatten)]
+    pub store: AnyStoreArgs,
+    /// Who wraps the keys again: 1 to 64 characters of a-z, 0-9, '.', '_' and '-'. Recorded in the
+    /// audit log.
+    #[arg(long, value_name = "NAME")]
+    pub operator: String,
+    /// Make every check, say how many keys need an older version, and write nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+/// `attenuo store restore-keys`. A build without Postgres parses it and reads none of it.
+#[derive(Debug, Args)]
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+pub(crate) struct RestoreKeysArgs {
+    /// The config file the servers of this store start with. Its `[encryption]` section names the
+    /// key, and is read from the file only.
+    #[arg(long, value_name = "PATH")]
+    pub config: std::path::PathBuf,
+    #[command(flatten)]
+    pub pg: PostgresArgs,
+    /// Say which keys do not open and what can be put back, and write nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+/// `attenuo store purge-replaced-keys`. A build without Postgres parses it and reads none of it.
+#[derive(Debug, Args)]
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+pub(crate) struct PurgeReplacedKeysArgs {
+    #[command(flatten)]
+    pub pg: PostgresArgs,
+    /// Delete what was replaced more than this many days ago; 0 deletes all of it.
+    #[arg(long, value_name = "DAYS")]
+    pub older_than_days: u32,
+    /// Say how many rows there are, and delete none.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+/// `attenuo store import`.
+#[derive(Debug, Args)]
+pub(crate) struct StoreImportArgs {
+    #[command(flatten)]
+    pub pg: PostgresArgs,
+    /// The stopped server's SQLite file: its `[audit] sqlite_path`.
+    #[arg(long, value_name = "PATH")]
+    pub from: std::path::PathBuf,
+    /// JWKS file with every key that signed the log's checkpoints and anchors (the server's
+    /// `/.well-known/jwks.json`, with the keys a rotation retired).
+    #[arg(long, value_name = "PATH")]
+    pub jwks: std::path::PathBuf,
+    /// Directory of the JWK Sets of the chains other than the default, for a store with
+    /// tenancy on: `<tenant>.json` and `platform.json` (each chain's public keys, retired
+    /// ones too), and `<tenant>.source.json` (the source store's keys of a tenant's
+    /// imported chain). A store with such a chain is refused without it.
+    #[arg(long, value_name = "DIR")]
+    pub jwks_dir: Option<std::path::PathBuf>,
+    /// The config file of the servers that will use the schema. Give it when they have an
+    /// `[encryption]` section: the file's encryption keys are checked with the key the section
+    /// names, before anything is copied. Run the command as the servers' account, from the
+    /// directory they start in and with their `ATTENUO__` variables. A config with that section
+    /// is refused in this release, as a server refuses to start with it.
+    #[arg(long, value_name = "PATH")]
+    pub config: Option<std::path::PathBuf>,
+    /// Do every step and every check, then roll the copy back. Changes nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Rows per insert statement.
+    #[arg(long, value_name = "N", default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..=10_000))]
+    pub batch_rows: u64,
 }
 
 /// `attenuo store enable-encryption`.

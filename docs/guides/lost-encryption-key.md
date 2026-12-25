@@ -61,7 +61,7 @@ What was sealed under other keys is not touched. If the log has entries under th
 
 ### When it is the key of the run limits
 
-One data key has a second task. `attenuo store enable-encryption` made it, and the three secret keys of the run limits are sealed under it. Nothing seals them again, so the server needs this one row at every start for as long as the store is used, however old the row is.
+One data key has a second task. `attenuo store enable-encryption` made it, and the three secret keys of the run limits are sealed under it. A rewrap after a [new version of your key](encrypting-stored-data.md#a-new-version-of-the-key) wraps that data key again and seals the three under the newest data key. Nothing else moves them, so the server needs the row they name at every start, however old it is.
 
 How to know it:
 
@@ -89,15 +89,17 @@ A server that opened these keys before the damage goes on until it stops. After 
 
 Waiting does not end this, and no command makes new keys for the run limits. The log line says which of three things to do:
 
-- **The key service refuses an old version of the key** (`key_disabled`). Nothing in the store is damaged. This key was wrapped with the version that was the newest when you turned encryption on. With Vault, somebody raised `min_decryption_version` above it: lower it again, and keep it there for as long as the store is used. The server goes on by itself.
+- **The key service refuses an old version of the key** (`key_disabled`). Nothing in the store is damaged. With Vault, somebody raised `min_decryption_version` above the version that wrapped this key: lower it again. The server goes on by itself. Then [wrap the keys again](encrypting-stored-data.md#a-new-version-of-the-key) before you raise it.
 - **The key's row is damaged.** Only the row from a backup ends it: [put it back](#put-the-row-back-from-a-backup). The command made the key, so the backup from before the step does not have it. Each backup made after the step does.
-- **A row of `budget_meta` is damaged.** The key opens, and one of the three sealed keys does not. Put the rows `value_key`, `span_key` and `user_key` of `budget_meta` back from a backup made after the step, and restart the server: it reads them only when it starts.
+- **A row of `budget_meta` is damaged.** The key opens, and one of the three sealed keys does not. Put the rows `value_key`, `span_key` and `user_key` of `budget_meta` back from a backup made after the step, and restart the server: it reads them when it starts, and on Postgres also when it takes the lead.
 
 When not only the wrapped key is damaged but the whole row is gone, no server starts on the store any more: the start is refused with `the data key its HMAC keys are sealed under is gone`. On Postgres no node takes the lead. Then do not stop the server that still runs before the row is back.
 
 ### Put the row back from a backup
 
-attenuo does not change the wrapped key in a row after the key was made. So any backup of the database that was made after the key has the right one, however old it is. You need only this row, not the whole backup, and the server can keep running.
+**On Postgres, first try [`attenuo store restore-keys`](../reference/cli.md#store-restore-keys)** if the keys were ever [wrapped again](encrypting-stored-data.md#a-new-version-of-the-key). It needs no backup: it puts back what a rewrap replaced. It cannot bring back a row that is gone, and it needs every server stopped. A server that still works while the row of its run-limit keys is damaged does not start again until that row is right, so have the backup at hand before you stop it. The steps with a backup below need no stop.
+
+A key never changes after it was made. So any backup of the database that was made after the key has the right one, however old it is. A backup from before a rewrap has it wrapped with an older version of your key: with Vault, `min_decryption_version` must be low enough for it. Put the row back, and then wrap the keys again. You need only this row, not the whole backup, and the server can keep running.
 
 `KEY_ID` stands for the id of the key. Take a new backup of the database as it is now before you write.
 
@@ -249,6 +251,8 @@ The server's log has `version is too new`, and `result` is `bad_response`. The r
   SELECT max(kek_version) FROM attenuo.encryption_keys;
   COMMIT;
   ```
+
+  On Postgres the server's login can write a row with any number. If the highest one is far above the others, look at each row's number, and compare the highest of the rest. [`attenuo store restore-keys --dry-run`](../reference/cli.md#store-restore-keys) says what such a row is and whether it can be put back (`put_back`, `lost` or `not_keys`), but it needs every server stopped: read [the first rules](#first-what-not-to-do) before you stop the one that still works.
 
 | What happened | What to do |
 | --- | --- |

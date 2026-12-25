@@ -459,13 +459,13 @@ impl PgTenantRetention<'_> {
         // Both name the tenant: the hooks route them to the chain's own place.
         if let Some(cp) = &pruned.created_before {
             if let Some(hook) = &c.on_created {
-                super::signer::run_hook("checkpoint", cp.seq, || hook(cp));
+                inner.signer.run_hook("checkpoint", cp.seq, || hook(cp));
             }
         }
         if let Some(anchor) = &pruned.created {
             if let Some(hook) = &c.on_anchor {
                 let seq = anchor.prune_seq;
-                super::signer::run_hook("anchor", seq, || hook(anchor));
+                inner.signer.run_hook("anchor", seq, || hook(anchor));
             }
         }
         let mut outcome = pruned.outcome;

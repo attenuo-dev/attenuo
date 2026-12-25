@@ -11,7 +11,7 @@ use time::OffsetDateTime;
 use super::connection::{relaxed_sync_of, with_full_sync};
 use super::leases::SqliteLeaseStore;
 use crate::error::AuditError;
-use crate::key_rows::{sort_rows, KeyRow, KeyRowPurpose, KeyRowState, KeyRowsIn};
+use crate::key_rows::{sort_rows, KeyRow, KeyRowPurpose, KeyRowState, KeyRowsIn, Rewrapped};
 
 const COLUMNS: &str = "dek_id, purpose, kek_backend, kek_ref, kek_version, wrapped, commitment, \
     state, claimed_by, claimed_epoch, created_at, retired_at";
@@ -184,6 +184,33 @@ impl KeyRowsIn for SqliteLeaseStore {
                 "UPDATE encryption_keys SET state = 'retired', retired_at = ?3 \
                  WHERE tenant = ?1 AND dek_id = ?2 AND state = 'spare'",
                 params![tenant.as_str(), id, at],
+            )?;
+            Ok(n == 1)
+        })
+    }
+
+    fn replace_wrapped_key(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+        before: &[u8],
+        now: &Rewrapped,
+    ) -> Result<bool, AuditError> {
+        now.check()?;
+        self.key_write(|tx| {
+            let n = tx.execute(
+                "UPDATE encryption_keys SET kek_backend = ?3, kek_ref = ?4, kek_version = ?5, \
+                 wrapped = ?6 WHERE tenant = ?1 AND dek_id = ?2 AND wrapped = ?7 \
+                 AND (kek_backend <> ?3 OR kek_ref <> ?4 OR kek_version <= ?5)",
+                params![
+                    tenant.as_str(),
+                    id,
+                    now.kek_backend,
+                    now.kek_ref,
+                    i64::from(now.kek_version),
+                    now.wrapped,
+                    before,
+                ],
             )?;
             Ok(n == 1)
         })

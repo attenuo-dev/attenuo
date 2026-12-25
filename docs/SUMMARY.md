@@ -152,7 +152,7 @@
   - [ADR-0045: SAML and SCIM for console operators (proposed; built, experimental)](decisions/0045-saml-and-scim-for-console-operators.md)
   - [ADR-0046: Per-user upstream credentials (proposed, step 1 built)](decisions/0046-per-user-upstream-credentials.md)
   - [ADR-0047: Tokens signed with ES256](decisions/0047-tokens-signed-with-es256.md)
-  - [ADR-0048: Post-quantum cryptography (proposed, not built)](decisions/0048-post-quantum-cryptography.md)
+  - [ADR-0048: Post-quantum cryptography (TLS key exchange built)](decisions/0048-post-quantum-cryptography.md)
 
 # Research
 
@@ -285,6 +285,16 @@
   - [Security review, pass 119](research/security-review-2026-12-24-pass119.md)
   - [Security review, pass 120](research/security-review-2026-12-24-pass120.md)
   - [Security review, pass 121](research/security-review-2026-12-24-pass121.md)
+  - [Security review, pass 122](research/security-review-2026-12-24-pass122.md)
+  - [Security review, pass 123](research/security-review-2026-12-25-pass123.md)
+  - [Security review, pass 124](research/security-review-2026-12-25-pass124.md)
+  - [Security review, pass 125](research/security-review-2026-12-25-pass125.md)
+  - [Security review, pass 126](research/security-review-2026-12-25-pass126.md)
+  - [Security review, pass 127](research/security-review-2026-12-25-pass127.md)
+  - [Security review, pass 128](research/security-review-2026-12-25-pass128.md)
+  - [Security review, pass 129](research/security-review-2026-12-25-pass129.md)
+  - [Security review, pass 130](research/security-review-2026-12-25-pass130.md)
+  - [Security review, pass 131](research/security-review-2026-12-25-pass131.md)
 - [Open-source project practices](research/oss-project-practices.md)
 - [Secret scan of the full history, 2026-11-05](research/secret-scan-2026-11-05.md)
 - [CI minutes, 2026-11-05](research/ci-minutes-2026-11-05.md)

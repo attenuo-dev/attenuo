@@ -15,11 +15,35 @@
 //! tenancy on, a request under a served tenant's prefix (`/t/{tenant}/...`, its MCP routes
 //! included) first takes a permit of that tenant's share ([`TenantShare`], `[tenancy]
 //! max_in_flight`; its admin routes `/t/{tenant}/admin/*` take one of the tenant's small admin
-//! share instead, so a tenant at its main share can still reach them, and the reverse), then
-//! one of what all tenants may use together ([`crate::config::tenants_total`]: the global cap
-//! less a reserve of one eighth), then one of the global cap. A tenant at its share, or the
-//! tenants together at theirs, are answered the same `503`, and the reserve stays for the
-//! default tenant and the platform's routes however many tenants are at their shares.
+//! share instead, so a tenant at its main share can still reach them, and the reverse; its two
+//! revoke routes take none here, see below), then one of what all tenants may use together
+//! ([`crate::config::tenants_total`]: the global cap less a reserve of one eighth), then one of
+//! the global cap. A tenant at its share, or the tenants together at theirs, are answered the
+//! same `503`, and the reserve stays for the default tenant and the platform's routes however
+//! many tenants are at their shares.
+//!
+//! The global cap and the tenants' total are the main listener's. The admin share is the
+//! tenant's on every listener that serves its admin routes: on `[admin] listen` and on the
+//! console a call takes a place of that same share and of nothing else ([`admin_place`], on the
+//! tenants' routes alone), so a tenant's other calls on the main listener, and other tenants',
+//! refuse no operator there, and a platform route there has no cap. Admin calls sent to a main
+//! listener that serves these routes count in the same share. A main listener that does not
+//! serve the admin routes (`[admin] listen` is set) counts such a path in the tenant's main
+//! share ([`Shed`]): a request there takes no place from the operators.
+//!
+//! **Kept places of a tenant's revokes** ([`revoke_place`]). The two routes that revoke leases
+//! inside a tenant ([`TENANT_REVOKE_ROUTES`]) take no place of the admin share before their
+//! caller is known. Once the admin gate has let the caller in, a revoke takes one of
+//! [`REVOKE_PLACES`] places that no other route takes, or else a place of the admin share, and
+//! holds it until its handler returned; with both in use it is answered the same `503`. So two
+//! revokes of a tenant go through however many of its other admin calls run, and a request the
+//! gate refuses never holds a kept place. This is the same on every listener. On the main
+//! listener such a request also needs a place of the tenants' total and of the global cap, from
+//! its arrival, as every request of a tenant there. A request to these routes that must wait for
+//! its tenant's state to be built (its caller is not known yet) takes one of a few places of the
+//! tenant for that wait alone ([`revokes_waiting`]: a quarter of the tenants' total, 1 to
+//! [`REVOKES_WAITING`]), so the revokes of one tenant cannot fill that total then (unless it is
+//! 1); one more is answered the same `503`.
 //!
 //! **Deadlines** ([`deadlines`]). Every request body must arrive within
 //! `request_body_timeout_seconds` of its headers. Every route except the proxy
@@ -331,6 +355,12 @@ pub(crate) struct TenantShare {
     /// tenant at its main share still lets its operators (and a platform admin with access)
     /// in ([`admin_share`]).
     admin: Arc<Permits>,
+    /// The places kept for the tenant's revokes ([`REVOKE_PLACES`], whatever the caps), taken
+    /// by [`revoke_place`] alone, once the admin gate let the caller in.
+    revoke: Arc<Permits>,
+    /// How many requests to the tenant's revoke routes may wait for its state to be built
+    /// ([`revokes_waiting`], whatever the caps), taken by [`Limits::revoke_waits`].
+    revokes_waiting: Arc<Permits>,
     /// The keys each of the tenant's rate tables tracks.
     rate_keys: std::sync::atomic::AtomicUsize,
     /// Whether the platform serves the tenant now. A share no longer served is kept only
@@ -342,27 +372,32 @@ pub(crate) struct TenantShare {
 enum ShareTake {
     /// No share: the request takes the global cap only.
     None,
-    /// A place of the tenant's share and one of the tenants' total, given back when dropped.
-    Held(Held, Held),
+    /// A place of the tenant's share (none for a revoke, which takes its own after the admin
+    /// gate) and one of the tenants' total, given back when dropped.
+    Held(Option<Held>, Held),
     /// Refused: the tenant's share is in use, or (`true`) the tenants' total.
     Refused(String, bool),
 }
 
 impl TenantShare {
     /// A share of `max_in_flight` places for a tenant served before its caps were set.
-    fn sized(max_in_flight: usize, rate_keys: usize) -> Self {
+    fn sized(max_in_flight: usize, rate_keys: usize, revokes_waiting: usize) -> Self {
         Self {
             in_flight: Arc::new(Permits::new(max_in_flight)),
             admin: Arc::new(Permits::new(admin_share(max_in_flight as u64))),
+            revoke: Arc::new(Permits::new(REVOKE_PLACES)),
+            revokes_waiting: Arc::new(Permits::new(revokes_waiting)),
             rate_keys: std::sync::atomic::AtomicUsize::new(rate_keys),
             served: std::sync::atomic::AtomicBool::new(true),
         }
     }
 
-    fn new(caps: &crate::config::TenantCaps) -> Self {
+    fn new(caps: &crate::config::TenantCaps, revokes_waiting: usize) -> Self {
         Self {
             in_flight: Arc::new(Permits::new(to_usize(caps.max_in_flight))),
             admin: Arc::new(Permits::new(admin_share(caps.max_in_flight))),
+            revoke: Arc::new(Permits::new(REVOKE_PLACES)),
+            revokes_waiting: Arc::new(Permits::new(revokes_waiting)),
             rate_keys: std::sync::atomic::AtomicUsize::new(to_usize(caps.rate_limit_max_keys)),
             served: std::sync::atomic::AtomicBool::new(true),
         }
@@ -379,8 +414,32 @@ impl TenantShare {
 
     /// Whether no request holds a permit of it.
     fn idle(&self) -> bool {
-        self.in_flight.in_use() == 0 && self.admin.in_use() == 0
+        let Self {
+            in_flight,
+            admin,
+            revoke,
+            revokes_waiting,
+            ..
+        } = self;
+        [in_flight, admin, revoke, revokes_waiting]
+            .iter()
+            .all(|places| places.in_use() == 0)
     }
+}
+
+/// How many places each tenant has for its revokes alone ([`revoke_place`]).
+pub(crate) const REVOKE_PLACES: usize = 2;
+
+/// The most requests to one tenant's revoke routes that may wait at once for its state to be
+/// built ([`revokes_waiting`]).
+const REVOKES_WAITING: usize = 8;
+
+/// How many requests to one tenant's revoke routes may wait at once for its state to be built
+/// ([`Limits::revoke_waits`]), with `total` places for all tenants together: a quarter of them,
+/// at least 1 and at most [`REVOKES_WAITING`]. Their callers are not known yet, and on the main
+/// listener each holds a place of that total.
+fn revokes_waiting(total: usize) -> usize {
+    (total / 4).clamp(1, REVOKES_WAITING)
 }
 
 /// The share of a tenant's admin routes: one eighth of its in-flight share, at least 4 and at
@@ -397,6 +456,9 @@ pub(crate) struct Permits {
     semaphore: Arc<tokio::sync::Semaphore>,
     /// The number, and how many permits still out are to be forgotten when they come back.
     size: Mutex<(usize, usize)>,
+    /// Tests: how many permits were ever given.
+    #[cfg(test)]
+    given: std::sync::atomic::AtomicUsize,
 }
 
 impl Permits {
@@ -405,6 +467,8 @@ impl Permits {
         Self {
             semaphore: Arc::new(tokio::sync::Semaphore::new(n)),
             size: Mutex::new((n, 0)),
+            #[cfg(test)]
+            given: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -447,6 +511,8 @@ impl Permits {
     /// One permit, if one is free now.
     fn try_take(self: &Arc<Self>) -> Option<Held> {
         let permit = Arc::clone(&self.semaphore).try_acquire_owned().ok()?;
+        #[cfg(test)]
+        self.given.fetch_add(1, Ordering::SeqCst);
         Some(Held {
             permit: Some(permit),
             of: Arc::clone(self),
@@ -790,11 +856,12 @@ impl Limits {
             share.served.store(false, Ordering::Release);
             !share.idle()
         });
+        let waiting = revokes_waiting(self.tenants_in_flight_total());
         for (name, caps) in served {
             match shares.get(name) {
                 Some(share) => share.set(caps),
                 None => {
-                    shares.insert(name.clone(), Arc::new(TenantShare::new(caps)));
+                    shares.insert(name.clone(), Arc::new(TenantShare::new(caps, waiting)));
                 }
             }
         }
@@ -821,19 +888,42 @@ impl Limits {
     }
 
     /// The places a request on `path` takes before the global cap: with tenancy on, under a
-    /// served tenant's prefix (by the segment as sent: a name that is not a served tenant's,
-    /// encoded or not, names no share), a place of the tenant's share (its admin share for
-    /// `/t/{tenant}/admin/*`, else its main share), then one of the tenants' total.
+    /// served tenant's prefix, a place of the tenant's share (its admin share for
+    /// `/t/{tenant}/admin/*` where the listener serves those routes, `tenant_admin`; else its
+    /// main share), then one of the tenants' total. A `revoke` ([`is_tenant_revoke`]) on a
+    /// listener that serves the admin routes takes no place of the tenant's here
+    /// ([`revoke_place`] does, once the caller is let in), only one of the total.
+    fn take_share(&self, path: &str, tenant_admin: bool, revoke: bool) -> ShareTake {
+        let Some((segment, inner)) = crate::tenancy::routes::split(path) else {
+            return ShareTake::None;
+        };
+        let taken = self.with_share(segment, |share| {
+            let own = if tenant_admin && revoke {
+                None
+            } else if tenant_admin && inner.starts_with("/admin/") {
+                Some(share.admin.try_take().ok_or(false)?)
+            } else {
+                Some(share.in_flight.try_take().ok_or(false)?)
+            };
+            let total = self.tenants_in_flight.try_take().ok_or(true)?;
+            Ok((own, total))
+        });
+        match taken {
+            None => ShareTake::None,
+            Some(Ok((own, total))) => ShareTake::Held(own, total),
+            Some(Err(total)) => ShareTake::Refused(segment.to_owned(), total),
+        }
+    }
+
+    /// Run `take` on the share of the served tenant named by `segment`, the segment as sent; a
+    /// name that is not a served tenant's, encoded or not, names no share: `None`.
     ///
     /// Found and taken under the lock [`serve_shares`](Self::serve_shares) drops shares
     /// under, so a place is never taken from a share already dropped (a tenant served again
     /// would then have two). A tenant served before its share was set (between a tenants
     /// reload's swap and its call to `serve_shares`) gets one made here, of a default size
     /// (an even part of the tenants' total), never no limit.
-    fn take_share(&self, path: &str) -> ShareTake {
-        let Some((segment, inner)) = crate::tenancy::routes::split(path) else {
-            return ShareTake::None;
-        };
+    fn with_share<T>(&self, segment: &str, take: impl FnOnce(&TenantShare) -> T) -> Option<T> {
         let mut shares = self
             .shares
             .lock()
@@ -847,10 +937,10 @@ impl Limits {
                 s.served.store(true, Ordering::Release);
                 Arc::clone(s)
             }
-            Some(_) => return ShareTake::None,
+            Some(_) => return None,
             None => {
                 if !served_now() {
-                    return ShareTake::None;
+                    return None;
                 }
                 let size = match self.default_share.load(Ordering::Acquire) {
                     0 => {
@@ -863,27 +953,104 @@ impl Limits {
                     }
                     size => size,
                 };
-                let made = Arc::new(TenantShare::sized(size, self.rates.max_keys));
+                let waiting = revokes_waiting(self.tenants_in_flight_total());
+                let made = Arc::new(TenantShare::sized(size, self.rates.max_keys, waiting));
                 shares.insert(segment.to_owned(), Arc::clone(&made));
                 made
             }
-        };
-        let permits = if inner.starts_with("/admin/") {
-            &share.admin
-        } else {
-            &share.in_flight
         };
         #[cfg(test)]
         if let Some(hook) = BEFORE_TAKE.with(std::cell::Cell::take) {
             hook(self);
         }
-        let Some(own) = permits.try_take() else {
-            return ShareTake::Refused(segment.to_owned(), false);
-        };
-        let Some(total) = self.tenants_in_flight.try_take() else {
-            return ShareTake::Refused(segment.to_owned(), true);
-        };
-        ShareTake::Held(own, total)
+        Some(take(&share))
+    }
+
+    /// A place for a request to a revoke route of `tenant` that is about to wait for the
+    /// tenant's state to be built, held for that wait. Such a request has taken no place of the
+    /// tenant's own ([`take_share`](Self::take_share), [`admin_place`]), and its caller is not
+    /// known yet. `Ok(None)` for a tenant no longer served; `Err` when as many wait as may.
+    pub(crate) fn revoke_waits(&self, tenant: &str) -> Result<Option<Held>, ()> {
+        self.with_share(tenant, |share| share.revokes_waiting.try_take().ok_or(()))
+            .transpose()
+    }
+
+    /// Count a request refused for one of `tenant`'s limits, log `why` at debug, and give the
+    /// answer: the same for each of them ([`overloaded`]).
+    pub(crate) fn refuse_of(&self, tenant: &str, why: &'static str, req: &Request) -> Response {
+        self.metrics.request_shed();
+        self.metrics.tenant_request_shed(tenant);
+        tracing::debug!(tenant, "request refused: {why}");
+        overloaded(req)
+    }
+
+    /// Tests: how many places of `tenant`'s admin share are in use, and its size.
+    #[cfg(test)]
+    pub(crate) fn admin_share_of(&self, tenant: &str) -> Option<(usize, usize)> {
+        let share = self.share_of(tenant)?;
+        Some((share.admin.in_use(), share.admin.size_now()))
+    }
+
+    /// Tests: how many of the places kept for `tenant`'s revokes are in use.
+    #[cfg(test)]
+    pub(crate) fn revokes_of(&self, tenant: &str) -> Option<usize> {
+        Some(self.share_of(tenant)?.revoke.in_use())
+    }
+
+    /// Tests: how many of `tenant`'s revokes wait for its state to be built.
+    #[cfg(test)]
+    pub(crate) fn revokes_waiting_of(&self, tenant: &str) -> Option<usize> {
+        Some(self.share_of(tenant)?.revokes_waiting.in_use())
+    }
+
+    /// Tests: every free place of `tenant`'s admin share, held while the returned value lives.
+    #[cfg(test)]
+    pub(crate) fn take_admin_share_of(&self, tenant: &str) -> Vec<Held> {
+        let share = self.share_of(tenant).unwrap();
+        std::iter::from_fn(|| share.admin.try_take()).collect()
+    }
+
+    /// Tests: every free place kept for `tenant`'s revokes, held while the returned value lives.
+    #[cfg(test)]
+    pub(crate) fn take_revokes_of(&self, tenant: &str) -> Vec<Held> {
+        let share = self.share_of(tenant).unwrap();
+        std::iter::from_fn(|| share.revoke.try_take()).collect()
+    }
+
+    /// Tests: how many places were ever given of those kept for `tenant`'s revokes, of its admin
+    /// share, of its main share and of the tenants' total.
+    #[cfg(test)]
+    pub(crate) fn given_of(&self, tenant: &str) -> [usize; 4] {
+        let share = self.share_of(tenant).unwrap();
+        [
+            &share.revoke,
+            &share.admin,
+            &share.in_flight,
+            &self.tenants_in_flight,
+        ]
+        .map(|places| places.given.load(Ordering::SeqCst))
+    }
+
+    /// Tests: how many places of the tenants' total are in use, and how many of the global cap
+    /// are free.
+    #[cfg(test)]
+    pub(crate) fn main_places(&self) -> (usize, usize) {
+        let free = self.in_flight.as_ref().unwrap().available_permits();
+        (self.tenants_in_flight.in_use(), free)
+    }
+
+    /// Tests: every place of the global cap, held while the returned value lives.
+    #[cfg(test)]
+    pub(crate) fn take_global_cap(&self) -> tokio::sync::OwnedSemaphorePermit {
+        let cap = Arc::clone(self.in_flight.as_ref().unwrap());
+        let free = u32::try_from(cap.available_permits()).unwrap();
+        cap.try_acquire_many_owned(free).unwrap()
+    }
+
+    /// Tests: every place of the tenants' total that is free, held while the returned value lives.
+    #[cfg(test)]
+    pub(crate) fn take_tenants_total(&self) -> Vec<Held> {
+        std::iter::from_fn(|| self.tenants_in_flight.try_take()).collect()
     }
 
     /// Tests: the size of the share a tenant served before its own share is set gets.
@@ -895,9 +1062,10 @@ impl Limits {
     /// Tests: take places of `tenant`'s main share (and of the tenants' total) until one is
     /// refused; the places stay held while the returned value lives.
     #[cfg(test)]
-    pub(crate) fn take_all_of(&self, tenant: &str) -> Vec<(Held, Held)> {
+    pub(crate) fn take_all_of(&self, tenant: &str) -> Vec<(Option<Held>, Held)> {
         let mut held = Vec::new();
-        while let ShareTake::Held(own, total) = self.take_share(&format!("/t/{tenant}/token")) {
+        let path = format!("/t/{tenant}/token");
+        while let ShareTake::Held(own, total) = self.take_share(&path, true, false) {
             held.push((own, total));
         }
         held
@@ -1044,7 +1212,7 @@ impl Limits {
     /// Count one `reload` that `tenant` asked for itself, at `now`, once its caller was let in as
     /// an admin of the tenant and before any lock is waited for and any file is read: the
     /// reload reads the tenant's files or keys and writes in the store every tenant shares, and
-    /// the policy reload holds a lock of all the tenants meanwhile. One count of each route for
+    /// a tenants reload waits for a policy reload that is under way. One count of each route for
     /// the tenant, whoever of its admins asks; a refused request does not count, so the tenant
     /// waits at most until the minute ends.
     ///
@@ -1564,6 +1732,22 @@ pub(crate) fn is_mcp_route(req: &Request) -> bool {
     }
 }
 
+/// The route templates that revoke leases inside a tenant, as the listeners mount them
+/// (`crate::tenancy::admin_routes`).
+pub(crate) const TENANT_REVOKE_ROUTES: &[&str] = &[
+    "/t/{tenant}/admin/leases/revoke",
+    "/t/{tenant}/admin/leases/{lease_id}/revoke",
+];
+
+/// Whether `req` matched a route that revokes leases inside a tenant. Decided from the route,
+/// as [`is_mcp_route`], never from a path prefix: a request that matched another route or none
+/// is not one.
+pub(crate) fn is_tenant_revoke(req: &Request) -> bool {
+    req.extensions()
+        .get::<axum::extract::MatchedPath>()
+        .is_some_and(|matched| TENANT_REVOKE_ROUTES.contains(&matched.as_str()))
+}
+
 /// Liveness, readiness and leadership, which the in-flight cap never refuses.
 fn is_probe(path: &str) -> bool {
     matches!(path, "/healthz" | "/readyz" | "/leaderz")
@@ -1595,32 +1779,42 @@ pub(crate) fn unavailable(mcp: bool, description: &'static str, detail: &str) ->
     .into_response()
 }
 
-/// Middleware: the in-flight cap (`[limits] max_in_flight`, see the module docs).
-pub(crate) async fn shed(State(limits): State<Arc<Limits>>, req: Request, next: Next) -> Response {
+/// The state of [`shed`].
+#[derive(Clone)]
+pub(crate) struct Shed {
+    pub(crate) limits: Arc<Limits>,
+    /// Whether this listener serves the tenants' admin routes. When it does not, a path of one
+    /// is an unknown path, and counts as any other path of the tenant.
+    pub(crate) tenant_admin: bool,
+}
+
+/// Middleware: the in-flight cap of the main listener (`[limits] max_in_flight`, see the module
+/// docs).
+pub(crate) async fn shed(
+    State(Shed {
+        limits,
+        tenant_admin,
+    }): State<Shed>,
+    req: Request,
+    next: Next,
+) -> Response {
     if is_probe(req.uri().path()) {
         return next.run(req).await;
     }
     // The tenant's share first (with tenancy on, under a served tenant's prefix), then the
     // tenants' total, so that a tenant at its share, or tenants at their total, take nothing
     // of the global cap.
-    let _share = match limits.take_share(req.uri().path()) {
+    let revoke = is_tenant_revoke(&req);
+    let _share = match limits.take_share(req.uri().path(), tenant_admin, revoke) {
         ShareTake::None => None,
         ShareTake::Held(own, total) => Some((own, total)),
         ShareTake::Refused(tenant, total) => {
-            limits.metrics.request_shed();
-            limits.metrics.tenant_request_shed(&tenant);
-            if total {
-                tracing::debug!(
-                    tenant,
-                    "request refused: the tenants together hold what they may of max_in_flight"
-                );
+            let why = if total {
+                "the tenants together hold what they may of max_in_flight"
             } else {
-                tracing::debug!(
-                    tenant,
-                    "request refused: the tenant's share of max_in_flight is running"
-                );
-            }
-            return overloaded(&req);
+                "the tenant's share of max_in_flight is running"
+            };
+            return limits.refuse_of(&tenant, why, &req);
         }
     };
     let Some(permits) = &limits.in_flight else {
@@ -1630,6 +1824,70 @@ pub(crate) async fn shed(State(limits): State<Arc<Limits>>, req: Request, next: 
         limits.metrics.request_shed();
         tracing::debug!("request refused: max_in_flight requests already running");
         return overloaded(&req);
+    };
+    next.run(req).await
+}
+
+/// Middleware of the tenants' admin routes on a listener without [`shed`] (`[admin] listen` and
+/// the console): a place of the tenant's admin share, the one the main listener takes for these
+/// routes, and none of the tenants' total or of the global cap. A revoke passes without one: it
+/// takes its place once the caller is let in ([`revoke_place`]).
+pub(crate) async fn admin_place(
+    State(limits): State<Arc<Limits>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if is_tenant_revoke(&req) {
+        return next.run(req).await;
+    }
+    let taken = crate::tenancy::routes::split(req.uri().path()).and_then(|(segment, _)| {
+        limits.with_share(segment, |share| {
+            share.admin.try_take().ok_or_else(|| segment.to_owned())
+        })
+    });
+    let _place = match taken {
+        None => None,
+        Some(Ok(place)) => Some(place),
+        Some(Err(tenant)) => {
+            return limits.refuse_of(&tenant, "the tenant's admin share is in use", &req);
+        }
+    };
+    next.run(req).await
+}
+
+/// Middleware of the two revoke handlers of a tenant, on every router of the tenants' admin
+/// handlers and inside its admin gate, so a request the gate refuses never gets here: one of
+/// the places kept for the tenant's revokes, else one of its admin share, held until the
+/// handler returned.
+///
+/// The tenant is the one the dispatch resolved ([`crate::tenant::RoutedTenant`]); the path is
+/// the unprefixed one by now. A request whose tenant is no longer served goes on without a
+/// place, as in [`admin_place`].
+pub(crate) async fn revoke_place(
+    State(limits): State<Arc<Limits>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let tenant = req
+        .extensions()
+        .get::<crate::tenant::RoutedTenant>()
+        .map(|routed| routed.0.id().clone());
+    let taken = tenant.as_ref().and_then(|tenant| {
+        limits.with_share(tenant.as_str(), |share| {
+            share
+                .revoke
+                .try_take()
+                .or_else(|| share.admin.try_take())
+                .ok_or(tenant)
+        })
+    });
+    let _place = match taken {
+        None => None,
+        Some(Ok(place)) => Some(place),
+        Some(Err(tenant)) => {
+            let why = "the places kept for the tenant's revokes and its admin share are in use";
+            return limits.refuse_of(tenant.as_str(), why, &req);
+        }
     };
     next.run(req).await
 }
@@ -2423,7 +2681,13 @@ mod tests {
                 limits.clone(),
                 deadlines,
             ))
-            .layer(axum::middleware::from_fn_with_state(limits.clone(), shed))
+            .layer(axum::middleware::from_fn_with_state(
+                Shed {
+                    limits: limits.clone(),
+                    tenant_admin: true,
+                },
+                shed,
+            ))
     }
 
     async fn send(app: &axum::Router, method: &str, path: &str) -> Response {
@@ -2665,7 +2929,36 @@ mod tests {
             .route("/t/{tenant}/admin/whoami", get(|| async { "done" }))
             .route("/token", get(|| async { "done" }))
             .route("/admin/audit/verify", get(|| async { "done" }))
-            .layer(axum::middleware::from_fn_with_state(limits.clone(), shed))
+            .layer(axum::middleware::from_fn_with_state(
+                Shed {
+                    limits: limits.clone(),
+                    tenant_admin: true,
+                },
+                shed,
+            ))
+    }
+
+    /// On a main listener without the admin routes a path of one takes a place of the tenant's
+    /// main share and none of its admin share.
+    #[test]
+    fn a_path_of_no_admin_route_takes_no_place_of_the_admin_share() {
+        let (l, _) = limits(|l| l.max_in_flight = 16);
+        l.serve_shares(&[("alpha".to_owned(), caps(3, 10))]);
+        let path = "/t/alpha/admin/whoami";
+        let held: Vec<_> = (0..3).map(|_| l.take_share(path, false, false)).collect();
+        assert_eq!(l.admin_share_of("alpha"), Some((0, 4)));
+        assert!(matches!(
+            l.take_share("/t/alpha/token", false, false),
+            ShareTake::Refused(_, false)
+        ));
+        drop(held);
+        // A revoke's path takes a place of the main share there too.
+        let revoke = l.take_share("/t/alpha/admin/leases/revoke", false, true);
+        assert!(matches!(revoke, ShareTake::Held(Some(_), _)));
+        assert_eq!(l.given_of("alpha"), [0, 0, 4, 4]);
+        drop(revoke);
+        let _admin = l.take_share(path, true, false);
+        assert_eq!(l.admin_share_of("alpha"), Some((1, 4)));
     }
 
     /// Start a request to `path` that holds its permits until the gate opens.
@@ -2868,6 +3161,7 @@ mod tests {
         // The tenants' total of 16 is 14, and alpha is the only tenant served.
         assert_eq!(held.len(), 14);
         assert_eq!(l.tenants_with_shares(), ["alpha"]);
+        assert_eq!(l.take_revokes_of("alpha").len(), REVOKE_PLACES);
         assert!(l.take_all_of("beta").is_empty());
         assert!(!l.has_share("/t/beta/token"));
         drop(held);
@@ -2920,7 +3214,10 @@ mod tests {
         l.serve_shares(&[]);
         l.watch_served(Arc::new(|name: &str| name == "alpha" || name == "beta"));
         assert!(
-            matches!(l.take_share("/t/alpha/token"), ShareTake::Refused(_, false)),
+            matches!(
+                l.take_share("/t/alpha/token", true, false),
+                ShareTake::Refused(_, false)
+            ),
             "served again: held to the share it kept"
         );
         drop(held);
@@ -2935,6 +3232,62 @@ mod tests {
             3,
             "the default the platform set"
         );
+    }
+
+    /// How many revokes of a tenant may wait for its state follows the tenants' total: a quarter
+    /// of it, at least 1 and at most 8, which the default is, whether the tenant's share was set
+    /// or made late.
+    #[test]
+    fn the_revokes_that_may_wait_follow_the_tenants_total() {
+        let usual = LimitsSection::default().max_in_flight;
+        for (max_in_flight, total, want) in [
+            (usual, 896, 8),
+            (
+                0,
+                to_usize(crate::config::tenants_total(
+                    crate::config::MAX_LIMITS_COUNT,
+                )),
+                8,
+            ),
+            (64, 56, 8),
+            (36, 32, 8),
+            (35, 31, 7),
+            (16, 14, 3),
+            (9, 8, 2),
+            (5, 4, 1),
+            (4, 3, 1),
+            (1, 1, 1),
+        ] {
+            let (l, _) = limits(|l| l.max_in_flight = max_in_flight);
+            assert_eq!(l.tenants_in_flight_total(), total);
+            l.serve_shares(&[("alpha".to_owned(), caps(3, 10))]);
+            l.watch_served(Arc::new(|name: &str| name == "late"));
+            for name in ["alpha", "late"] {
+                let waits: Vec<_> = (0..20)
+                    .map_while(|_| l.revoke_waits(name).ok())
+                    .map(Option::unwrap)
+                    .collect();
+                assert_eq!(waits.len(), want, "{name}, max_in_flight = {max_in_flight}");
+            }
+        }
+    }
+
+    /// A tenant removed while a revoke waits for its state keeps its share, so that served again
+    /// it has no second count beside the place still held.
+    #[test]
+    fn a_tenants_share_is_kept_while_a_revoke_waits_for_its_state() {
+        let (l, _) = limits(|l| l.max_in_flight = 16);
+        let alpha = [("alpha".to_owned(), caps(3, 10))];
+        l.serve_shares(&alpha);
+        let one = l.revoke_waits("alpha").unwrap().unwrap();
+        l.serve_shares(&[]);
+        assert!(l.revoke_waits("alpha").unwrap().is_none(), "not served");
+        l.serve_shares(&alpha);
+        assert_eq!(l.revokes_waiting_of("alpha"), Some(1), "a second count");
+        l.serve_shares(&[]);
+        drop(one);
+        l.serve_shares(&[]);
+        assert!(l.shares.lock().unwrap().is_empty());
     }
 
     /// A smaller share takes effect without letting old and new add up: the permits held

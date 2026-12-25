@@ -98,10 +98,10 @@ pub fn unavailable(why: &str) -> AuditError {
     }
 }
 
-/// The keys of one tenant: its data key, and its index keys in the order they were made.
+/// The keys of one tenant: its data keys and its index keys, each in the order they were made.
 struct Keys {
     tenant: String,
-    dek: SealingDek,
+    deks: Mutex<Vec<Arc<SealingDek>>>,
     indexes: Mutex<Vec<Arc<IndexKey>>>,
     /// The index keys that cannot be used, and why ([`TestSealer::break_index`]).
     broken: Mutex<BTreeMap<String, SealingFault>>,
@@ -109,6 +109,11 @@ struct Keys {
 }
 
 impl Keys {
+    /// The data key in use.
+    fn dek(&self) -> Arc<SealingDek> {
+        lock(&self.deks).last().expect("a data key").clone()
+    }
+
     fn index(&self) -> Arc<IndexKey> {
         lock(&self.indexes).last().expect("an index key").clone()
     }
@@ -146,13 +151,22 @@ impl TestSealer {
     fn watched(tenant: &str, watch: Arc<Watch>) -> Self {
         let sealer = Self(Arc::new(Keys {
             tenant: tenant.to_owned(),
-            dek: SealingDek::generate(tenant, "dek-1").expect("a test key").0,
+            deks: Mutex::default(),
             indexes: Mutex::default(),
             broken: Mutex::default(),
             watch,
         }));
+        sealer.rotate_dek();
         sealer.rotate_index();
         sealer
+    }
+
+    /// Make a new data key: every later seal is under it. The older ones still open.
+    pub fn rotate_dek(&self) {
+        let mut deks = lock(&self.0.deks);
+        let id = format!("dek-{}", deks.len() + 1);
+        let (key, _) = SealingDek::generate(&self.0.tenant, &id).expect("a test key");
+        deks.push(Arc::new(key));
     }
 
     /// Make a new index key: every later [`TenantSealer::prepare`] tags under it.
@@ -178,7 +192,7 @@ impl TestSealer {
     pub fn hmac_key(&self, name: &str, text: &str) -> String {
         let row_key = [crate::seal::KeyPart::Text(name)];
         self.0
-            .dek
+            .dek()
             .seal_value(&crate::hmac_keys::cell(&row_key), text.as_bytes())
             .expect("a run-limit key is sealed")
             .to_json()
@@ -213,8 +227,10 @@ impl TenantSealer for TestSealer {
         let call = Call::Open(cell.table.to_owned(), cell.column.to_owned());
         self.0.watch.call(&self.0.tenant, &call)?;
         let envelope = ValueEnvelope::parse(text).map_err(|e| fault(cell, &e))?;
-        self.0
-            .dek
+        // A key this sealer never had: the one in use does not open what it sealed.
+        let of_it = |k: &&Arc<SealingDek>| k.id() == envelope.dek();
+        let dek = lock(&self.0.deks).iter().find(of_it).cloned();
+        dek.unwrap_or_else(|| self.0.dek())
             .open_value(cell, &envelope)
             .map_err(|e| fault(cell, &e))
     }
@@ -273,7 +289,7 @@ impl ReadySealer for TestReady {
             f();
         }
         self.keys
-            .dek
+            .dek()
             .seal_value(cell, plain)
             .map(|e| e.to_json())
             .map_err(|e| fault(cell, &e))

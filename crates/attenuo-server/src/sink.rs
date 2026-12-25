@@ -39,9 +39,9 @@
 //! queue, between the checkpoint before the prune record and the one after it, as a
 //! [`ShippedAnchor`] envelope ([`Shipped::Anchor`]): one more webhook `POST`, file line or S3
 //! object (`<prefix>anchor-<through_seq, 20 digits>-<first 16 hex of anchor_sha256>.json`).
-//! [`SinkHandle::delivered_through`] is the highest checkpoint seq delivered since start,
-//! which the prune's "sink caught up" guard reads. An anchor is never dropped from a full
-//! queue ([`QueueItem::keep`]) and, like a checkpoint, never given up: a receiver that refuses
+//! [`SinkHandle::delivered_through`] is the highest checkpoint seq known to be delivered (since
+//! start, or noted before it), which the prune's "sink caught up" guard reads. An anchor is
+//! never dropped from a full queue ([`QueueItem::keep`]) and, like a checkpoint, never given up: a receiver that refuses
 //! it holds every later checkpoint behind it, and the sink goes degraded. Each delivery is
 //! told to [`CheckpointSink::on_anchor_delivered`] (the server records the anchor's
 //! `shipped_at`), and the server queues again at start-up any anchor not delivered yet.
@@ -519,6 +519,13 @@ struct State<T> {
     /// A gated queue: the term its items belong to, set by the delivery thread when it enters
     /// a term ([`Settle::begin_term`]); `None` before the first.
     term: Option<(u64, u64)>,
+    /// A delivery thread was started and has not ended.
+    running: bool,
+    /// The lane of a tenant no longer served ([`Queue::retire`]): what it holds once no thread
+    /// runs is dropped.
+    retired: bool,
+    /// The term the node served when the queue was retired (a gated queue).
+    retired_in: Option<(u64, u64)>,
     /// What was delivered in the newest term that anything was delivered in: its newest
     /// checkpoint, and its anchors, one for each prune.
     delivered: (Option<(u64, u64)>, Vec<Mark>),
@@ -614,6 +621,9 @@ impl<T> Default for State<T> {
             last_error: None,
             stop_at: None,
             term: None,
+            running: false,
+            retired: false,
+            retired_in: None,
             delivered: (None, Vec::new()),
         }
     }
@@ -678,6 +688,61 @@ impl<T> Shared<T> {
             st.queue.len() as u64,
             Self::oldest(st).map(|(_, wall)| wall),
         );
+    }
+}
+
+impl<T: QueueItem> Shared<T> {
+    /// Count and log as dropped what a retired queue holds once no thread runs that could
+    /// deliver it, the item in hand too. Gated, the items of the term served at the retire
+    /// count, also when that term is over by now: no other node sends them while the tenant is
+    /// not served. Those of a term that was over before are not counted, since this node could
+    /// not send them any more: the next leader does only if it serves the tenant. Call with the
+    /// lock held, when the queue is retired and when its thread ends: the later of the two
+    /// finds what is left.
+    fn drop_left(&self, st: &mut State<T>, tenant: Option<&str>) {
+        if !st.retired || st.running {
+            return;
+        }
+        let (gated, at) = (self.gate.get().is_some(), st.retired_in);
+        let in_hand = st.in_flight.take().map(|f| f.term);
+        let left = st.queue.drain(..).map(|q| q.term).chain(in_hand);
+        let (counts, earlier): (Vec<_>, Vec<_>) =
+            left.partition(|term| !gated || (at.is_some() && *term == at));
+        let (dropped, earlier) = (counts.len(), earlier.len());
+        for _ in 0..dropped {
+            self.role.dropped(&self.metrics, self.own.as_deref());
+        }
+        if dropped > 0 {
+            tracing::error!(
+                tenant,
+                dropped,
+                "{} the lane of a tenant no longer served ended: what it still held is dropped",
+                self.role.section()
+            );
+        }
+        if earlier > 0 {
+            tracing::info!(
+                tenant,
+                items = earlier,
+                "{} the lane of a tenant no longer served ended with items of an earlier term: \
+                 not counted as dropped",
+                self.role.section()
+            );
+        }
+    }
+}
+
+/// Held by a delivery thread while it runs, so that its end is noted also when it panics.
+struct Running<T: QueueItem> {
+    shared: Arc<Shared<T>>,
+    tenant: Option<String>,
+}
+
+impl<T: QueueItem> Drop for Running<T> {
+    fn drop(&mut self) {
+        let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.running = false;
+        self.shared.drop_left(&mut st, self.tenant.as_deref());
     }
 }
 
@@ -1040,16 +1105,29 @@ impl<T: QueueItem> Queue<T> {
             );
         }
         let worker = self.handle.shared.clone();
+        let running = Running {
+            shared: worker.clone(),
+            tenant: self.tenant.clone(),
+        };
         let job = self.job;
         let span = tenant_span(self.tenant.as_deref());
         // The thread logs where the thread that starts it does (the process's subscriber).
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        self.handle
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .running = true;
+        // A thread that cannot be spawned drops `running` with the rest of the closure.
         let thread = std::thread::Builder::new()
             .name(self.handle.shared.role.thread_name().into())
             // The server's own thread: once gated, each delivery and what it settles in a
             // store runs in the term its item was queued in (`crate::cluster::Workers`).
             .spawn(move || {
                 tracing::dispatcher::with_default(&dispatch, || {
+                    // Outlives the span: what it logs names the tenant itself.
+                    let _running = running;
                     let _span = span.entered();
                     match job {
                         Some(job) => job.run(|| run(worker, deliver, on)),
@@ -1156,8 +1234,9 @@ impl<T: QueueItem> Queue<T> {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         match st.stop_at {
-            Some(t) if t > Instant::now() => {
+            Some(t) if t > Instant::now() && st.running => {
                 st.stop_at = None;
+                st.retired = false;
                 true
             }
             _ => false,
@@ -1169,6 +1248,23 @@ impl<T: QueueItem> Queue<T> {
             st.stop_at = Some(st.stop_at.map_or(at, |s| s.min(at)));
         }
         self.handle.shared.wake.notify_all();
+    }
+}
+
+impl Queue<Shipped> {
+    /// The lane's tenant is no longer served: deliver what is queued until `at`, or until the
+    /// term served now is over, then end. What it holds then, or now when it has no thread, is
+    /// dropped and counted ([`Shared::drop_left`]).
+    fn retire(&self, at: Instant) {
+        let shared = &self.handle.shared;
+        let term = shared.gate.get().and_then(crate::cluster::Workers::term);
+        let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.stop_at = Some(st.stop_at.map_or(at, |s| s.min(at)));
+        st.retired = true;
+        st.retired_in = term;
+        shared.drop_left(&mut st, self.tenant.as_deref());
+        drop(st);
+        shared.wake.notify_all();
     }
 }
 
@@ -1376,10 +1472,9 @@ struct LaneSet {
 /// never by a status read.
 ///
 /// A prune's anchor is never dropped from a lane (ADR-0015), so a lane can hold more than its
-/// capacity only in anchors. What bounds them: a lane that has not delivered since the start
-/// has delivered no checkpoint of its chain, and a prune of that chain needs one at or past
-/// its boundary delivered since the start and the anchor of the last prune delivered, so no
-/// prune of the chain passes and no new anchor is made while its lane cannot deliver.
+/// capacity only in anchors. What bounds them: a prune of the chain needs a checkpoint at or
+/// past its boundary known to be delivered, and the anchor of the last prune delivered. So while
+/// its lane cannot deliver, at most one more prune of the chain passes, and one anchor is made.
 struct Lanes {
     make: MakeDeliver,
     /// What their threads deliver on.
@@ -1616,27 +1711,15 @@ impl Lanes {
     }
 
     /// The tenant is no longer served: its lane leaves the set, delivers what it holds for
-    /// at most [`RETIRE_GRACE`] and ends. A later item of its chain starts a new lane.
+    /// at most [`RETIRE_GRACE`] and ends; what is left then is dropped and counted
+    /// ([`Queue::retire`]). A later item of its chain starts a new lane.
     fn retire(&self, tenant: &str) {
         let mut set = self.lock();
         if let Some(lane) = set.lanes.remove(tenant) {
-            lane.queue.stop(instant_after(Instant::now(), RETIRE_GRACE));
+            lane.queue
+                .retire(instant_after(Instant::now(), RETIRE_GRACE));
             if lane.queue.started() && !lane.queue.ended() {
                 set.retired.push(lane.queue);
-            } else {
-                // No thread will deliver what it holds: counted as dropped, and said.
-                let held = lane.queue.status().queued;
-                for _ in 0..held {
-                    QueueRole::Checkpoints.dropped(&self.metrics, None);
-                }
-                if held > 0 {
-                    tracing::error!(
-                        tenant,
-                        dropped = held,
-                        "[audit.sink] the lane of a tenant no longer served had no thread: what \
-                         it held is dropped"
-                    );
-                }
             }
             tracing::info!(
                 tenant,
@@ -1660,13 +1743,18 @@ impl Lanes {
                 })
                 .collect()
         };
+        let mut lanes = 0_usize;
         for t in threads {
             if !join_by(t, at) {
-                tracing::warn!(
-                    "[audit.sink] a lane's delivery is still in flight at the end of the \
-                     shutdown's grace: not waited for (it ends by its own timeout)"
-                );
+                lanes += 1;
             }
+        }
+        if lanes > 0 {
+            tracing::warn!(
+                lanes,
+                "[audit.sink] lanes had not ended at the end of the shutdown's grace: not waited \
+                 for (a delivery in flight ends by its own timeout)"
+            );
         }
     }
 
@@ -1701,8 +1789,9 @@ impl Lanes {
     }
 }
 
-/// The highest checkpoint seq delivered since start of each tenant chain other than the
-/// default (plan PR 5, part 5c): a tenant's prune waits for its own chain's checkpoints.
+/// The highest checkpoint seq known to be delivered ([`SinkHandle::delivered_through`]) of each
+/// tenant chain other than the default (plan PR 5, part 5c): a tenant's prune waits for its own
+/// chain's checkpoints.
 #[derive(Debug, Default)]
 struct TenantsDelivered(Mutex<std::collections::BTreeMap<String, u64>>);
 
@@ -1846,9 +1935,7 @@ impl SinkHandle {
         if let Shipped::Anchor(a) = item {
             self.anchors.delivered(&a.anchor);
         }
-        if let Some(f) = self.lanes.on_delivered.0.get() {
-            f(item);
-        }
+        self.lanes.on_delivered.run(item);
     }
 
     /// Whether the item `mark` of the chain of `tenant` (`None`: the default chain), queued in
@@ -1880,12 +1967,23 @@ impl SinkHandle {
             .contains(&(tenant.map(str::to_string), through_seq))
     }
 
-    /// The highest checkpoint seq delivered since start; `None` before the first. The prune's
-    /// "sink caught up" guard reads it (ADR-0015).
+    /// The highest checkpoint seq delivered since start, or noted as delivered before it
+    /// (`noted_through`); `None` before the first. The prune's "sink
+    /// caught up" guard reads it (ADR-0015).
     pub fn delivered_through(&self) -> Option<u64> {
         match self.delivered_through.load(Ordering::Acquire) {
             0 => None,
             n => Some(n),
+        }
+    }
+
+    /// The store has a note that this sink took the checkpoint at `seq` of the chain of `tenant`
+    /// ([`attenuo_audit::ChainOwed::delivered`]): the count goes on from there.
+    pub(crate) fn noted_through(&self, tenant: &attenuo_core::TenantId, seq: u64) {
+        if tenant.is_default() {
+            self.delivered_through.fetch_max(seq, Ordering::AcqRel);
+        } else {
+            self.tenants_delivered.note(tenant.as_str(), seq);
         }
     }
 
@@ -1938,12 +2036,29 @@ type ItemDelivered = Box<dyn Fn(&Shipped) + Send + Sync>;
 
 /// The hook [`CheckpointSink::on_delivered`] sets, once.
 #[derive(Default)]
-struct DeliveredHook(std::sync::OnceLock<ItemDelivered>);
+struct DeliveredHook {
+    set: std::sync::OnceLock<ItemDelivered>,
+    /// Runs in the place of `set`, for a test of a server that set its own.
+    #[cfg(test)]
+    instead: std::sync::OnceLock<ItemDelivered>,
+}
+
+impl DeliveredHook {
+    fn run(&self, item: &Shipped) {
+        #[cfg(test)]
+        if let Some(f) = self.instead.get() {
+            return f(item);
+        }
+        if let Some(f) = self.set.get() {
+            f(item);
+        }
+    }
+}
 
 impl std::fmt::Debug for DeliveredHook {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DeliveredHook")
-            .field("set", &self.0.get().is_some())
+            .field("set", &self.set.get().is_some())
             .finish()
     }
 }
@@ -2044,9 +2159,7 @@ impl Deliver for Tracked {
             },
             Shipped::Anchor(a) => self.anchors.delivered(&a.anchor),
         }
-        if let Some(f) = self.on_delivered.0.get() {
-            f(item);
-        }
+        self.on_delivered.run(item);
         Ok(())
     }
 }
@@ -2246,7 +2359,13 @@ impl CheckpointSink {
     /// Postgres the server records the delivery in `checkpoint_deliveries`, ADR-0037 section
     /// 7). Set once; a second call is ignored. `f` blocks the delivery thread while it runs.
     pub fn on_delivered(&self, f: impl Fn(&Shipped) + Send + Sync + 'static) {
-        let _ = self.on_delivered.0.set(Box::new(f));
+        let _ = self.on_delivered.set.set(Box::new(f));
+    }
+
+    /// Run `f` in the place of the hook that [`on_delivered`](Self::on_delivered) set.
+    #[cfg(test)]
+    pub(crate) fn on_delivered_instead(&self, f: impl Fn(&Shipped) + Send + Sync + 'static) {
+        let _ = self.on_delivered.instead.set(Box::new(f));
     }
 
     /// The anchor through `through_seq` is queued and not yet delivered.
@@ -2254,7 +2373,7 @@ impl CheckpointSink {
         self.handle().anchor_pending(through_seq)
     }
 
-    /// The highest checkpoint seq delivered since start ([`SinkHandle::delivered_through`]).
+    /// The highest checkpoint seq known to be delivered ([`SinkHandle::delivered_through`]).
     pub fn delivered_through(&self) -> Option<u64> {
         match self.delivered_through.load(Ordering::Acquire) {
             0 => None,
@@ -2268,7 +2387,8 @@ impl CheckpointSink {
     }
 
     /// The tenant `tenant` is no longer served: the lane of its chain delivers what it holds
-    /// for at most a minute and stops (`Lanes`). A later item of its chain starts a new one.
+    /// for at most a minute and stops (`Lanes`); what is left then counts as dropped. A later
+    /// item of its chain starts a new one.
     pub fn retire_lane(&self, tenant: &str) {
         self.lanes.retire(tenant);
     }
@@ -2389,12 +2509,15 @@ fn run<T: QueueItem>(
             // A gated item is delivered only while its term is served: the node that queued
             // it may have lost the lead, and the next leader delivers what is owed.
             if ended() {
+                let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.retired && term == st.retired_in {
+                    return; // What it holds is counted at its end, this item too.
+                }
                 tracing::info!(
                     item = %item.item.log_id(),
                     "{section} the term this item was queued in is over: not delivered by \
                      this node (the leader delivers what is owed)"
                 );
-                let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.in_flight = None;
                 shared.gauges(&st);
                 break;
@@ -2581,6 +2704,9 @@ fn next_item<T: QueueItem>(shared: &Shared<T>) -> Option<(Queued<T>, Option<Term
         }
         if let Some(gate) = shared.gate.get() {
             match gate.term() {
+                // A retired queue delivers in the term it was retired in only, and ends with
+                // what it holds, which is then counted.
+                term if st.retired && term != st.retired_in => return None,
                 None => {
                     // Not serving: deliver nothing, look again soon (or at a stop).
                     if st.stop_at.is_some() {
@@ -2787,7 +2913,7 @@ fn client_builder(
     extra_roots: &[reqwest::Certificate],
 ) -> reqwest::ClientBuilder {
     extra_roots.iter().fold(
-        reqwest::Client::builder()
+        attenuo_tls::http_client_builder()
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none()),
         |b, c| b.add_root_certificate(c.clone()),
@@ -4145,6 +4271,7 @@ mod tests {
         wait_until(|| sink.lanes.retired() == 0);
         h.push(&of("beta", 2));
         wait_until(|| fake.of("beta") == [1, 2]);
+        assert_eq!(dropped(&sink), 0, "it held nothing");
         sink.shutdown(Duration::from_secs(1));
     }
 
@@ -4221,6 +4348,397 @@ mod tests {
         sink.shutdown(Duration::from_secs(1));
     }
 
+    /// A lane of `acme` that holds the checkpoints `seqs`, with the first of them in hand.
+    fn a_lane_that_holds(sink: &CheckpointSink, seqs: std::ops::RangeInclusive<u64>) {
+        let h = sink.handle();
+        for seq in seqs {
+            h.push(&Checkpoint {
+                tenant: Some("acme".into()),
+                ..cp(seq)
+            });
+            wait_until(|| {
+                let set = sink.lanes.lock();
+                let st = set.lanes["acme"].queue.handle.shared.state.lock().unwrap();
+                st.in_flight.is_some()
+            });
+        }
+    }
+
+    /// The tenant `acme` is no longer served, and the grace of its lane is over at once.
+    fn retired_and_its_grace_over(sink: &CheckpointSink) {
+        sink.retire_lanes_except(|_| false);
+        assert!(sink.lanes.running().is_empty());
+        for q in &sink.lanes.lock().retired {
+            q.stop_now();
+        }
+        wait_until(|| sink.lanes.retired() == 0);
+    }
+
+    /// Where a test's log lines go, of every thread.
+    struct Lines(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Lines {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn dropped(sink: &CheckpointSink) -> u64 {
+        let text = sink.lanes.metrics.render();
+        let line = text
+            .lines()
+            .find_map(|l| l.strip_prefix("attenuo_audit_sink_dropped_total "));
+        line.unwrap().parse().unwrap()
+    }
+
+    /// The lane of a tenant no longer served that ends while it waits for a place counts what
+    /// it held as dropped, the item in hand too, and sends none of it later.
+    #[test]
+    fn a_retired_lane_that_ends_waiting_for_its_place_counts_what_it_drops() {
+        let fake = Arc::new(Fake::default());
+        let sink = CheckpointSink::with_deliver(
+            Box::new(FakeRef(fake.clone())),
+            limits(16, Duration::from_secs(60)),
+            None,
+            Metrics::new(),
+        )
+        .unwrap();
+        let lanes = sink.lanes.runtime.clone();
+        let all = u32::try_from(LANE_PLACES).unwrap();
+        let taken = lanes.places.try_acquire_many(all).unwrap();
+        a_lane_that_holds(&sink, 1..=3);
+        assert_eq!(dropped(&sink), 0);
+        retired_and_its_grace_over(&sink);
+        assert_eq!(dropped(&sink), 3);
+        drop(taken);
+        assert_eq!(lanes.places.available_permits(), LANE_PLACES);
+        assert_eq!(fake.attempts.load(Ordering::SeqCst), 0);
+        sink.shutdown(Duration::from_secs(1));
+    }
+
+    /// The lane of a tenant no longer served that ends in the wait after a failed delivery
+    /// counts what it held as dropped, the item in hand too.
+    #[test]
+    fn a_retired_lane_that_ends_in_its_backoff_counts_what_it_drops() {
+        let fake = Arc::new(Fake::default());
+        fake.fail.store(true, Ordering::SeqCst);
+        let hour = Duration::from_secs(3600);
+        let sink = CheckpointSink::with_deliver(
+            Box::new(FakeRef(fake.clone())),
+            SinkLimits {
+                backoff: Backoff {
+                    initial: hour,
+                    max: hour,
+                },
+                ..limits(16, hour)
+            },
+            None,
+            Metrics::new(),
+        )
+        .unwrap();
+        a_lane_that_holds(&sink, 1..=2);
+        // A prune's anchor counts too, though a full queue never drops one.
+        sink.handle().push_anchor(&Anchor {
+            tenant: Some("acme".into()),
+            ..anchor(20)
+        });
+        wait_until(|| {
+            let set = sink.lanes.lock();
+            set.lanes["acme"].queue.status().last_error.is_some()
+        });
+        assert_eq!(dropped(&sink), 0);
+        retired_and_its_grace_over(&sink);
+        assert_eq!(dropped(&sink), 3);
+        assert_eq!(fake.attempts.load(Ordering::SeqCst), 1);
+        sink.shutdown(Duration::from_secs(1));
+    }
+
+    /// The thread of a lane can end on its own, by a panic in a delivery, before the tenant is
+    /// no longer served or after it. Both count what the lane held, once.
+    #[test]
+    fn a_retired_lane_whose_thread_panics_counts_what_it_drops() {
+        /// Panics once `go` is set.
+        struct PanicsWhen(tokio::sync::watch::Receiver<bool>);
+        #[async_trait]
+        impl Deliver for PanicsWhen {
+            async fn deliver(&self, _: &Shipped) -> Result<(), String> {
+                self.0.clone().wait_for(|go| *go).await.unwrap();
+                panic!("a delivery that panics, for this test");
+            }
+        }
+        for retired_first in [true, false] {
+            let (go, wait) = tokio::sync::watch::channel(false);
+            let sink = CheckpointSink::with_lanes(
+                Box::new(PanicsWhen(wait.clone())),
+                Arc::new(move || Ok(Box::new(PanicsWhen(wait.clone())) as Box<dyn Deliver>)),
+                limits(16, Duration::from_secs(60)),
+                None,
+                Metrics::new(),
+            )
+            .unwrap();
+            a_lane_that_holds(&sink, 1..=3);
+            if retired_first {
+                sink.retire_lanes_except(|_| false);
+                assert_eq!(sink.lanes.retired(), 1);
+                go.send(true).unwrap();
+            } else {
+                go.send(true).unwrap();
+                wait_until(|| sink.lanes.lock().lanes["acme"].queue.ended());
+                assert_eq!(dropped(&sink), 0, "it is started again with what it holds");
+                sink.retire_lanes_except(|_| false);
+            }
+            wait_until(|| sink.lanes.retired() == 0);
+            assert_eq!(dropped(&sink), 3, "retired first: {retired_first}");
+            sink.shutdown(Duration::from_secs(1));
+        }
+    }
+
+    /// What a lane held in the term its tenant stopped being served in counts as dropped, also
+    /// when that term ends before the lane does, and when the node leads again meanwhile: no
+    /// node sends it. An item of a term that was over before is not counted.
+    #[test]
+    fn a_retired_lane_counts_the_items_of_the_term_it_was_retired_in() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for (before, after, want) in [
+            (None, None, 3),
+            (None, Some(None), 3),
+            (None, Some(Some(2)), 3),
+            (Some(None), None, 0),
+            (Some(Some(2)), None, 0),
+        ] {
+            let l = Arc::new(crate::cluster::Leadership::manual(Some(1)));
+            rt.block_on(l.ensure_ready());
+            let serve = |term: Option<Option<u64>>| {
+                if let Some(term) = term {
+                    l.set_serving(term);
+                    rt.block_on(l.ensure_ready());
+                }
+            };
+            let fake = Arc::new(Fake::default());
+            let sink = CheckpointSink::with_deliver(
+                Box::new(FakeRef(fake.clone())),
+                limits(16, Duration::from_secs(60)),
+                None,
+                Metrics::new(),
+            )
+            .unwrap();
+            sink.gate(crate::cluster::Workers::of(&l));
+            let lanes = sink.lanes.runtime.clone();
+            let all = u32::try_from(LANE_PLACES).unwrap();
+            let taken = lanes.places.try_acquire_many(all).unwrap();
+            a_lane_that_holds(&sink, 1..=3);
+            serve(before);
+            sink.retire_lanes_except(|_| false);
+            serve(after);
+            if after.is_none() && before.is_none() {
+                assert_eq!(dropped(&sink), 0);
+                sink.lanes.lock().retired[0].stop_now();
+            }
+            // A lane whose term is over ends with no wait for its grace.
+            wait_until(|| sink.lanes.retired() == 0);
+            assert_eq!(dropped(&sink), want, "{before:?} {after:?}");
+            drop(taken);
+            assert_eq!(fake.attempts.load(Ordering::SeqCst), 0);
+            sink.shutdown(Duration::from_secs(1));
+        }
+    }
+
+    /// Its first delivery waits for `go`, and then fails if `fails`.
+    struct FirstWaits {
+        fake: Arc<Fake>,
+        go: tokio::sync::watch::Receiver<bool>,
+        fails: bool,
+    }
+
+    #[async_trait]
+    impl Deliver for FirstWaits {
+        async fn deliver(&self, s: &Shipped) -> Result<(), String> {
+            if self.fake.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.go.clone().wait_for(|go| *go).await.unwrap();
+                if self.fails {
+                    return Err("down".into());
+                }
+            }
+            FakeRef(self.fake.clone()).deliver(s).await
+        }
+    }
+
+    /// A request is in flight when the term changes. A lane retired in the new term goes on
+    /// after it, and delivers what was queued in that term. A lane retired in the old one ends
+    /// after it, and what was queued in the old term counts as dropped, though the node serves
+    /// again.
+    #[test]
+    fn a_retired_lane_delivers_in_the_term_it_was_retired_in_only() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for retired_in_the_new_term in [true, false] {
+            let l = Arc::new(crate::cluster::Leadership::manual(Some(1)));
+            rt.block_on(l.ensure_ready());
+            let fake = Arc::new(Fake::default());
+            let (go, wait) = tokio::sync::watch::channel(false);
+            let of = fake.clone();
+            let sink = CheckpointSink::with_lanes(
+                Box::new(FakeRef(fake.clone())),
+                Arc::new(move || {
+                    Ok(Box::new(FirstWaits {
+                        fake: of.clone(),
+                        go: wait.clone(),
+                        fails: retired_in_the_new_term,
+                    }) as Box<dyn Deliver>)
+                }),
+                limits(16, Duration::from_secs(60)),
+                None,
+                Metrics::new(),
+            )
+            .unwrap();
+            sink.gate(crate::cluster::Workers::of(&l));
+            a_lane_that_holds(&sink, 1..=1);
+            wait_until(|| fake.attempts.load(Ordering::SeqCst) == 1);
+            let next_term = || {
+                l.set_serving(Some(2));
+                rt.block_on(l.ensure_ready());
+            };
+            if retired_in_the_new_term {
+                next_term();
+                a_lane_that_holds(&sink, 2..=3);
+                sink.retire_lanes_except(|_| false);
+            } else {
+                a_lane_that_holds(&sink, 2..=3);
+                sink.retire_lanes_except(|_| false);
+                next_term();
+            }
+            go.send(true).unwrap();
+            wait_until(|| sink.lanes.retired() == 0);
+            if retired_in_the_new_term {
+                assert_eq!(fake.of("acme"), [2, 3]);
+                assert_eq!(dropped(&sink), 0);
+            } else {
+                assert_eq!(fake.of("acme"), [1]);
+                assert_eq!(dropped(&sink), 2);
+            }
+            sink.shutdown(Duration::from_secs(1));
+        }
+    }
+
+    /// A retired lane whose thread has done its last work is not taken back, though the thread
+    /// is not gone yet: the tenant's next item starts a new lane.
+    #[test]
+    fn a_retired_lane_whose_thread_is_ending_is_not_taken_back() {
+        let fake = Arc::new(Fake::default());
+        fake.fail.store(true, Ordering::SeqCst);
+        let sink = CheckpointSink::with_deliver(
+            Box::new(FakeRef(fake.clone())),
+            limits(16, Duration::from_secs(60)),
+            None,
+            Metrics::new(),
+        )
+        .unwrap();
+        a_lane_that_holds(&sink, 1..=1);
+        sink.retire_lanes_except(|_| false);
+        {
+            let set = sink.lanes.lock();
+            let shared = &set.retired[0].handle.shared;
+            shared.state.lock().unwrap().running = false;
+        }
+        a_lane_that_holds(&sink, 2..=2);
+        assert_eq!(sink.lanes.retired(), 1);
+        assert_eq!(sink.lanes.running(), ["acme"]);
+        sink.shutdown(Duration::from_secs(1));
+    }
+
+    /// The line that says what a retired lane dropped names its tenant and the number, also
+    /// where spans are not logged.
+    #[test]
+    fn the_line_of_what_a_retired_lane_dropped_names_the_tenant() {
+        for started in [true, false] {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .with_writer(move || Lines(writer.clone()))
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                let fake = Arc::new(Fake::default());
+                let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let sink = sink_with_make(&fake, &fail, Duration::from_secs(60));
+                if started {
+                    fail.store(true, Ordering::SeqCst);
+                    a_lane_that_holds(&sink, 1..=2);
+                } else {
+                    let later = Instant::now() + Duration::from_secs(3600);
+                    sink.lanes.idle_lane("acme", later);
+                    for seq in 1..=2 {
+                        sink.lanes.push("acme", owed(Some("acme"), seq));
+                    }
+                }
+                retired_and_its_grace_over(&sink);
+                sink.shutdown(Duration::from_secs(1));
+            });
+            let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+            let told: Vec<&str> = log.lines().filter(|l| l.contains("is dropped")).collect();
+            assert_eq!(told.len(), 1, "{log}");
+            assert!(told[0].contains("tenant=\"acme\" dropped=2"), "{log}");
+        }
+    }
+
+    /// The lanes that have not ended by the end of a shutdown's grace are told in one line, with
+    /// their number.
+    #[test]
+    fn a_shutdown_tells_in_one_line_how_many_lanes_it_did_not_wait_for() {
+        /// Delivers nothing until `open`.
+        struct Held(tokio::sync::watch::Receiver<bool>);
+        #[async_trait]
+        impl Deliver for Held {
+            async fn deliver(&self, _: &Shipped) -> Result<(), String> {
+                let _ = self.0.clone().wait_for(|open| *open).await;
+                Ok(())
+            }
+        }
+        let (open, held) = tokio::sync::watch::channel(false);
+        let sink = CheckpointSink::with_lanes(
+            Box::new(Held(held.clone())),
+            Arc::new(move || Ok(Box::new(Held(held.clone())) as Box<dyn Deliver>)),
+            limits(16, Duration::from_secs(60)),
+            None,
+            Metrics::new(),
+        )
+        .unwrap();
+        for tenant in ["acme", "beta", "gamma"] {
+            sink.handle().push(&Checkpoint {
+                tenant: Some(tenant.into()),
+                ..cp(1)
+            });
+        }
+        wait_until(|| {
+            let set = sink.lanes.lock();
+            let in_hand = |l: &Lane| {
+                let st = l.queue.handle.shared.state.lock().unwrap();
+                st.in_flight.is_some()
+            };
+            set.lanes.values().all(in_hand)
+        });
+        let ((), log) = crate::tenancy::platform::platform_tests::logged(|| {
+            sink.shutdown(Duration::from_millis(50));
+        });
+        let told: Vec<&str> = log
+            .lines()
+            .filter(|l| l.contains("lanes had not ended"))
+            .collect();
+        assert_eq!(told.len(), 1, "{log}");
+        assert!(told[0].contains("lanes=3"), "{log}");
+        open.send(true).unwrap();
+    }
+
     /// A tenant served again while its retired lane still delivers gets that lane back, not a
     /// second one: one thread delivers its chain, in order, each item once.
     #[test]
@@ -4253,6 +4771,12 @@ mod tests {
         fake.fail.store(false, Ordering::SeqCst);
         wait_until(|| fake.of("acme").len() >= 2);
         assert_eq!(fake.of("acme"), [1, 2]);
+        {
+            let set = sink.lanes.lock();
+            let st = set.lanes["acme"].queue.handle.shared.state.lock().unwrap();
+            assert!(!st.retired, "its items are no longer dropped at its end");
+        }
+        assert_eq!(dropped(&sink), 0);
         sink.shutdown(Duration::from_secs(1));
     }
 

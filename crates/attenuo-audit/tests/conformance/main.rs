@@ -247,6 +247,7 @@ macro_rules! with_cases {
             chains_the_platform_chains_key_is_never_the_stores_to_keep => cases::chains::the_platform_chains_key_is_never_the_stores_to_keep, [SignedLog, SecondHandle];
             chains_a_tenants_prune_leaves_the_other_chains => cases::chains::a_tenants_prune_leaves_the_other_chains, [SignedLog];
             chains_each_prune_anchor_is_owed_until_it_is_shipped => cases::chains::each_prune_anchor_is_owed_until_it_is_shipped, [SignedLog];
+            chains_a_delivery_told_to_a_store_without_a_sink_changes_nothing => cases::chains::a_delivery_told_to_a_store_without_a_sink_changes_nothing, [SignedLog];
             chains_a_tenants_export_never_yields_another_tenants_row => cases::chains::a_tenants_export_never_yields_another_tenants_row, [SignedLog];
             chains_a_tenants_export_cursors_are_its_own => cases::chains::a_tenants_export_cursors_are_its_own, [SignedLog];
             // The keys of the tenants' chains (multi-tenancy plan PR 7).
@@ -375,6 +376,7 @@ macro_rules! with_cases {
             // The store's tenancy state and the marker of `attenuo store enable-tenancy`
             // (ADR-0039 section 7).
             tenancy_a_new_store_is_not_enabled => cases::tenancy::a_new_store_is_not_enabled, [];
+            tenancy_a_store_shows_a_secret_file_its_own_way => cases::tenancy::a_store_shows_a_secret_file_its_own_way, [];
             tenancy_the_marker_is_written_once => cases::tenancy::the_marker_is_written_once, [SignedLog];
             tenancy_a_tenant_chain_without_a_marker_is_refused => cases::tenancy::a_tenant_chain_without_a_marker_is_refused, [SignedLog];
             tenancy_the_step_writes_both_records_once => cases::tenancy::the_step_writes_both_records_once, [SignedLog];
@@ -396,6 +398,8 @@ macro_rules! with_cases {
             key_rows_a_spare_moves_only_for_its_claim => cases::key_rows::a_spare_moves_only_for_its_claim, [];
             key_rows_a_row_is_retired_once => cases::key_rows::a_row_is_retired_once, [];
             key_rows_a_spare_only_retire_leaves_other_rows => cases::key_rows::a_spare_only_retire_leaves_other_rows, [];
+            key_rows_a_wrapped_key_is_replaced_over_the_bytes_that_were_read => cases::key_rows::a_wrapped_key_is_replaced_over_the_bytes_that_were_read, [];
+            key_rows_run_limit_keys_are_sealed_again_only_when_sealed => cases::key_rows::run_limit_keys_are_sealed_again_only_when_sealed, [];
             key_rows_each_tenant_keeps_its_rows => cases::key_rows::each_tenant_keeps_its_rows, [];
             key_rows_a_second_handle_sees_them => cases::key_rows::a_second_handle_sees_them, [SecondHandle];
             key_rows_the_sealing_time_of_values_is_each_tenants_own => cases::key_rows::the_sealing_time_of_values_is_each_tenants_own, [];

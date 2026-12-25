@@ -47,7 +47,8 @@
 //! the dispatch always takes the proxy of the state in force. Its open streams (a listen
 //! stream, a `POST` answered over SSE) end at their next re-check: the authorizer refuses
 //! every request and lease check once its state is not the one in force
-//! (`ServerAuthorizer::for_tenant`), with `503` `tenant_changed`. A call is checked before its
+//! (`ServerAuthorizer::for_tenant`), with `503` `tenant_changed`. A stream that its client does not
+//! read has no re-check, and is closed a little later ([`crate::tenancy::taken_out`]). A call is checked before its
 //! decision, right after it (where the pipeline checks the leases again) and before its
 //! forward when other messages were screened after it; an allow found out of force is
 //! stopped with a follow-up deny. So nothing of a session carries on against a state built
@@ -90,7 +91,7 @@ pub(crate) fn upstream_client(
     connect_timeout: std::time::Duration,
 ) -> reqwest::Result<reqwest::Client> {
     egress
-        .apply(reqwest::Client::builder().connect_timeout(connect_timeout))
+        .apply(attenuo_tls::http_client_builder().connect_timeout(connect_timeout))
         .build()
 }
 

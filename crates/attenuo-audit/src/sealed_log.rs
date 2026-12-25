@@ -9,7 +9,8 @@
 //!
 //! 1. a **key record** ([`key_record`]): a data key or an index key taken into use, which vouches
 //!    for that key; or that the tenant's keys could not be used, or can again
-//!    ([`KEY_STATE_TOOLS`]), which vouches for none;
+//!    ([`KEY_STATE_TOOLS`]), or that they were all wrapped again ([`REWRAP_TOOL`]), which vouch for
+//!    none;
 //! 2. a **header-only record**: a denial while the tenant's key is unavailable
 //!    ([`header_only_denial`]), or an operator's lease revocation at such a time
 //!    ([`header_only_revocation`]). It holds the id, the time, the kind, the decision, a fixed
@@ -53,9 +54,9 @@ use crate::tenant_import::is_an_import_record;
 pub const DEK_CREATED_TOOL: &str = "encryption.dek_created";
 /// The tool of the record of an index key taken into use.
 pub const INDEX_KEY_CREATED_TOOL: &str = "encryption.index_key_created";
-/// The tools of the key records whose form is fixed so far. ADR-0040 section 2 names more; each
-/// gets its form with the code that writes it, and until then a clear record of that tool after
-/// a sealed entry is a break like any other.
+/// The tools of the records of a key taken into use. ADR-0040 section 2 names more tools; each gets
+/// its form with the code that writes it, and until then a clear record of that tool after a sealed
+/// entry is a break like any other.
 pub const KEY_RECORD_TOOLS: [&str; 2] = [DEK_CREATED_TOOL, INDEX_KEY_CREATED_TOOL];
 
 /// The tool of the record that the key service could not be used and the keys were dropped.
@@ -70,6 +71,17 @@ pub const KEY_RESTORED_TOOL: &str = "encryption.key_restored";
 /// or looks for the record of a key, looks at [`KEY_RECORD_TOOLS`] only.
 pub const KEY_STATE_TOOLS: [&str; 3] =
     [KEY_UNREACHABLE_TOOL, KEY_WITHDRAWN_TOOL, KEY_RESTORED_TOOL];
+
+/// The tool of the record that every key of the tenant is wrapped under a newer version of the KEK.
+/// It has the form of a key record and names in `encryption` the newest data key that the chain
+/// vouches for, with that version in place of the one in the key's own record: no key of the tenant
+/// needs an older one any more. Like the records about an outage it vouches for no key.
+pub const REWRAP_TOOL: &str = "encryption.rewrap";
+
+/// Whether the records of `tool` have the form of a key record.
+fn has_key_form(tool: &str) -> bool {
+    KEY_RECORD_TOOLS.contains(&tool) || KEY_STATE_TOOLS.contains(&tool) || tool == REWRAP_TOOL
+}
 
 /// The reason of a denial recorded while the tenant's key is unavailable.
 pub const KEY_UNAVAILABLE_REASON: &str = "encryption_key_unavailable";
@@ -169,7 +181,8 @@ pub fn header_record(header: &RecordHeader) -> Result<DecisionRecord, SealError>
 /// The record of a key taken into use: an allowed admin record of the server, `tool` one of
 /// [`KEY_RECORD_TOOLS`], made by `subject` (`urn:attenuo:admin`, or that, `:` and a name). With
 /// one of [`KEY_STATE_TOOLS`], the record about an outage; `info` is then that of the newest data
-/// key the chain vouches for.
+/// key the chain vouches for. With [`REWRAP_TOOL`] it is that too, with the version of the KEK that
+/// every key is wrapped under now.
 /// `at` is when the record is written; `info` says when the key went into use. The store sets its
 /// tenant.
 pub fn key_record(
@@ -294,14 +307,13 @@ fn is_key_info(i: &EncryptionInfo) -> bool {
 }
 
 /// Whether the clear record `r` may follow a sealed entry: it is a key record, one of the three
-/// records about an outage of the keys ([`KEY_STATE_TOOLS`]), which have its form, or a
-/// header-only record, member for member (the module's text). Its `tenant` is not looked at here: the walk
-/// checks it against the chain for every record.
+/// records about an outage of the keys ([`KEY_STATE_TOOLS`]) or the one that they were wrapped again
+/// ([`REWRAP_TOOL`]), which have its form, or a header-only record, member for member (the module's
+/// text). Its `tenant` is not looked at here: the walk checks it against the chain for every record.
 pub fn clear_after_sealed(r: &DecisionRecord) -> bool {
     let want = match (&r.encryption, r.kind, &r.decision) {
         (Some(info), ..) => {
-            let tool = r.tool.as_str();
-            if !(KEY_RECORD_TOOLS.contains(&tool) || KEY_STATE_TOOLS.contains(&tool))
+            if !has_key_form(&r.tool)
                 || !is_key_info(info)
                 || !is_admin_subject(&r.originating_subject)
             {

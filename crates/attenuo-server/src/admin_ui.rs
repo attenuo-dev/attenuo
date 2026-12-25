@@ -449,7 +449,7 @@ pub(crate) fn tenant_handlers(
     oidc: Option<crate::console_oidc::Ctx>,
     allow_write: bool,
 ) -> Router {
-    let api = tenant_reads().merge(tenant_posts(allow_write));
+    let api = tenant_reads().merge(tenant_posts(&state.limits, allow_write));
     let api = match oidc {
         Some(ctx) => api.route_layer(middleware::from_fn_with_state(
             ctx,
@@ -488,17 +488,25 @@ fn tenant_reads() -> Router<Arc<AppState>> {
 
 /// The `POST`s of [`tenant_handlers`], each with a JSON `Content-Type`: the dry run always;
 /// the tenant's writes with `allow_write`, else the selector dry run alone and a 404 for a
-/// decision, as on the unprefixed routes.
-fn tenant_posts(allow_write: bool) -> Router<Arc<AppState>> {
+/// decision, as on the unprefixed routes. A revoke, the dry run too, takes its place here, after
+/// the console's gate ([`crate::limits::revoke_place`]).
+fn tenant_posts(limits: &Arc<crate::limits::Limits>, allow_write: bool) -> Router<Arc<AppState>> {
     use crate::tenancy::{key_reload, policy_reload};
+    let place = || middleware::from_fn_with_state(Arc::clone(limits), crate::limits::revoke_place);
     if allow_write {
         Router::new()
             .route(
                 "/admin/policies/evaluate",
                 post(policies::evaluate_policies),
             )
-            .route("/admin/leases/{lease_id}/revoke", post(admin::revoke_lease))
-            .route("/admin/leases/revoke", post(admin::revoke_by_selector))
+            .route(
+                "/admin/leases/{lease_id}/revoke",
+                post(admin::revoke_lease).layer(place()),
+            )
+            .route(
+                "/admin/leases/revoke",
+                post(admin::revoke_by_selector).layer(place()),
+            )
             .route("/admin/budgets/refund", post(admin::refund_budget))
             .route(
                 "/admin/policies/reload",
@@ -516,7 +524,10 @@ fn tenant_posts(allow_write: bool) -> Router<Arc<AppState>> {
                 "/admin/policies/evaluate",
                 post(policies::evaluate_policies),
             )
-            .route("/admin/leases/revoke", post(selector_preview_only))
+            .route(
+                "/admin/leases/revoke",
+                post(selector_preview_only).layer(place()),
+            )
             .route(
                 "/admin/approvals/{id}",
                 get(approvals::admin_get).post(write_disabled),
@@ -598,7 +609,8 @@ fn router_with(
             oidc: oidc.clone(),
         });
         let handlers = tenant_handlers(&state, ctx, config.admin_ui.allow_write);
-        api.merge(crate::tenancy::admin_routes::routes_to(handlers).with_state(state.clone()))
+        let caps = Some(&state.limits);
+        api.merge(crate::tenancy::admin_routes::routes_to(handlers, caps).with_state(state.clone()))
     } else {
         api
     };

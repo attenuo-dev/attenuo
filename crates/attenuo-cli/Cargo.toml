@@ -23,15 +23,19 @@ postgres = ["attenuo-audit/postgres"]
 
 [dependencies]
 attenuo-core = { workspace = true }
+# The TLS provider with a post-quantum key exchange (ADR-0048), and the builder of every HTTP
+# client.
+attenuo-tls = { workspace = true, features = ["http"] }
 attenuo-token = { workspace = true }
 attenuo-audit = { workspace = true }
 attenuo-policy = { workspace = true }
-# `audit verify --open`: the key wrapper of the KEK that the auditor's `[encryption]` section
-# names (ADR-0040, ADR-0004).
+# `audit verify --open`: the auditor's `[encryption]` section, the key it names and what unwraps
+# with it (ADR-0040, ADR-0004). It uses nothing of the server.
+attenuo-encryption = { workspace = true }
 attenuo-kms = { workspace = true }
-# `tenant import --config`, `store enable-encryption`, and that section: the server's own reading
-# of its config and of the keys it names, so the commands do not read them another way, and its
-# key ring, which makes a store's first keys. No server runs in this program.
+# `tenant import --config` and `store enable-encryption`: the server's own reading of its config
+# and of the keys it names, so the commands do not read them another way, and its key ring, which
+# makes a store's first keys. No server runs in this program.
 attenuo-server = { workspace = true }
 anyhow = { workspace = true }
 # The HTTP side of `stdio-bridge`; already in the workspace through the server and the proxy.
@@ -60,9 +64,14 @@ zeroize = { workspace = true }
 rustix = { version = "1", default-features = false, features = ["std", "process", "fs"] }
 
 [dev-dependencies]
+# A plain `reqwest::Client` in a test, with the provider the client brings itself; attenuo's own
+# clients are made with attenuo-tls's.
+reqwest = { workspace = true, features = ["rustls-tls"] }
 tempfile = { workspace = true }
 # `tests/store.rs` reads the Postgres schema it imported into with the store's test access.
 attenuo-audit = { workspace = true, features = ["testing"] }
+# The commands on wrapped keys run over a key service of the tests, whose key has versions.
+attenuo-kms = { workspace = true, features = ["testing"] }
 # `audit compact` tests change a file's schema version directly.
 rusqlite = { workspace = true }
 attenuo-core = { workspace = true }

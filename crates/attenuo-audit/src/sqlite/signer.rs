@@ -13,7 +13,8 @@
 //! 2. With no lock held but for the reads, the sealed entries under each target opened, in a
 //!    chain whose records are sealed (`opening.rs`); then each target signed, each within
 //!    [`SIGNING_BUDGET`] (or by the deadline of the caller that asked for the pass, when that
-//!    comes first). The first failure ends the signing.
+//!    comes first). The first failure ends the signing. A chain that needs a key which is not in
+//!    memory gives way to the others: it is asked for beside the passes ([`crate::key_waits`]).
 //! 3. Under the connection's lock and then the write gate (the order every writer of this
 //!    store takes them), in one `IMMEDIATE` transaction committed with `synchronous=FULL`
 //!    (SR-50): each signature checked against the store as it is now and stored
@@ -76,14 +77,16 @@
 //! that cannot start is a failing signer too, and is never started again.
 //!
 //! **Stop.** Dropping the store stops the thread: it runs one last pass, within
-//! [`SIGNING_BUDGET`], to sign what is owed, and exits. The drop waits for that at most
+//! [`SIGNING_BUDGET`], to sign what is owed, and exits. A chain that waits for its keys then is
+//! signed when they come within that time. The drop waits for that at most
 //! [`STOP_WAIT`]; a thread still waiting on its signer then is abandoned: it writes nothing
 //! more, and it exits when its signer returns.
 //!
 //! [`AuditLog::checkpoint_signed`]: crate::AuditLog::checkpoint_signed
 
+use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
-use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OptionalExtension};
@@ -100,7 +103,9 @@ use crate::chain_book::{ChainBook, Link, PassAsk};
 use crate::chain_engine::{self, fault, ChainTx as _, PruneTx as _, Target, SIGNING_BUDGET};
 use crate::checkpoint::Checkpoint;
 use crate::error::{AuditError, SealingFault};
-use crate::opening::{NotOpened, Reads as _};
+use crate::key_waits::{self, Answer, HeadAsked, KeyWaits, Opened, Opener, TOLD_AFTER};
+use crate::opening::{NotOpened, OpenTx, Reads};
+use crate::record_seal::Opening;
 
 /// How often the thread tries again while its last pass failed.
 pub(super) const RETRY_EVERY: Duration = Duration::from_secs(1);
@@ -127,6 +132,9 @@ pub(super) enum PassError {
     NoKey,
     /// The keys to open the sealed entries a checkpoint would cover cannot be used now.
     Sealing(SealingFault, String),
+    /// They are asked for beside the passes ([`crate::key_waits`]). Nobody is answered with it: the
+    /// chain is served by a later pass. What pass `answered` found owed is signed.
+    WaitsForKeys { answered: Option<u64> },
 }
 
 impl std::fmt::Display for PassError {
@@ -138,12 +146,24 @@ impl std::fmt::Display for PassError {
             Self::Latched { seq } => write!(f, "{}", AuditError::SignerLatched { seq: *seq }),
             Self::NoKey => write!(f, "{}", AuditError::NoCheckpointSigner),
             Self::Sealing(..) => write!(f, "{}", self.to_audit()),
+            Self::WaitsForKeys { .. } => {
+                f.write_str("the keys of its sealed entries are asked for")
+            }
             Self::SingleWriter(l) => write!(f, "{}", l.error()),
         }
     }
 }
 
 impl PassError {
+    /// What `result`, the answer of a pass for a chain, says of the chain's keys.
+    fn answer(result: &Result<(), Self>) -> Answer {
+        match result {
+            Ok(()) => Answer::Signed,
+            Err(Self::Sealing(..)) => Answer::NoKeys,
+            Err(_) => Answer::Failed,
+        }
+    }
+
     /// Never a row's content: a [`AuditError::Corrupt`] keeps only its fault's fixed text.
     fn of(e: AuditError) -> Self {
         match e {
@@ -189,10 +209,13 @@ struct Flags {
     /// Passes begun and passes ended. Passes run one at a time, in order.
     started: u64,
     finished: u64,
-    /// The outcome of the last pass that ended.
+    /// The newest pass that answered for the default chain: every pass but one in which that chain
+    /// waits for its keys.
+    answered: u64,
+    /// What that pass answered.
     last: Option<Result<(), PassError>>,
     /// A checkpoint of the head was asked for, at this time, and no pass has taken it yet.
-    head_request: Option<OffsetDateTime>,
+    head_request: Option<HeadAsked>,
     /// The head as the signer last saw it ([`chain_engine::owed_in`]).
     observed: Option<u64>,
     /// What this process's commits wrote at the newest boundary and at the head, as
@@ -236,6 +259,11 @@ pub(super) struct SignerState {
     changed: Condvar,
     /// Held for a whole pass, so that passes never overlap.
     pass: Mutex<()>,
+    /// The chains whose checkpoint waits for the keys of their sealed entries.
+    pub(super) waits: KeyWaits,
+    /// The store, once the signer has a thread: without one a pass runs on its caller's thread,
+    /// and asks for the keys itself.
+    store: OnceLock<Weak<Inner>>,
     /// The signer's claims on the connection ([`Self::want_conn`], [`Self::wake_first`]).
     want: Mutex<Want>,
     /// Signalled when a claim is dropped.
@@ -495,8 +523,14 @@ impl SignerState {
         }
     }
 
-    /// Whether the signer is failing (its last pass failed, it is latched, or its thread did
-    /// not start), and its counts.
+    /// Tests: how many passes have ended.
+    #[cfg(all(test, feature = "testing"))]
+    pub(super) fn passes(&self) -> u64 {
+        self.flags().finished
+    }
+
+    /// Whether the signer is failing (its last pass failed, a chain waits long for its keys, it is
+    /// latched, or its thread did not start), and its counts.
     pub(super) fn view(&self) -> SignerView {
         let f = self.flags();
         SignerView {
@@ -505,7 +539,8 @@ impl SignerState {
                 || f.start_failed
                 // A chain with no key is answered `NoKey`: it fails closed on its own and is
                 // no failure of the signer (plan PR 7).
-                || f.chains.any_failed_but(|e| matches!(e, PassError::NoKey)),
+                || f.chains.any_failed_but(|e| matches!(e, PassError::NoKey))
+                || self.waits.any_told(),
             failed_passes: f.failed_passes,
             refused_rows: f.refused_rows,
             latched_at: f.latched,
@@ -669,13 +704,14 @@ impl SignerState {
             ));
         }
         if let Some(now) = head_request {
-            f.head_request.get_or_insert(now);
+            let want = f.started + 1;
+            HeadAsked::add(&mut f.head_request, HeadAsked { at: now, want });
         }
         f.wake = true;
         // The next pass to begin takes this request.
         let want = f.started + 1;
         self.changed.notify_all();
-        while f.finished < want {
+        while f.answered < want {
             if f.stop {
                 return Err(timeout(backend, "the audit log is stopping"));
             }
@@ -701,7 +737,9 @@ impl SignerState {
     /// Tests: ask for a checkpoint of the head at `now` in the next pass, without a wake.
     #[cfg(test)]
     pub(super) fn ask_head(&self, now: OffsetDateTime) {
-        self.flags().head_request.get_or_insert(now);
+        let mut f = self.flags();
+        let want = f.started + 1;
+        HeadAsked::add(&mut f.head_request, HeadAsked { at: now, want });
     }
 
     /// Mark the store as stopping and wake the thread for its last pass.
@@ -802,7 +840,7 @@ impl Inner {
         };
         let state = &self.signer;
         let _one = state.pass.lock().unwrap_or_else(PoisonError::into_inner);
-        let (observed, head_request, pass, ask) = {
+        let (observed, asked, pass, ask) = {
             let mut f = state.flags();
             f.started += 1;
             let pass = f.started;
@@ -816,7 +854,7 @@ impl Inner {
         // A panic in the signer ends this pass, not the thread: it is a failed pass. Its
         // message is not logged (it can quote what was being signed), only its type.
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.pass_steps(c, &mut conn, observed, head_request, deadline)
+            self.pass_steps(c, &mut conn, observed, pass, asked.map(|a| a.at), deadline)
         }))
         .unwrap_or_else(|panic| {
             tracing::error!(
@@ -828,21 +866,42 @@ impl Inner {
         });
         let mut f = state.flags();
         let was_failing = matches!(f.last, Some(Err(_)));
+        let waits = matches!(outcome, Err((_, PassError::WaitsForKeys { .. })));
+        let mut went_on = false;
         let (head, result) = match outcome {
             Ok(head) => (Some(head), Ok(())),
+            Err((_, PassError::WaitsForKeys { answered })) => {
+                // It has no answer yet: what was asked of it stays, and what it answered last.
+                if let Some(before) = answered {
+                    went_on = true;
+                    let f = &mut *f;
+                    key_waits::answered_in_part(&mut f.answered, &mut f.last, before);
+                }
+                if let Some(asked) = asked.filter(|a| answered.is_none_or(|p| a.want > p)) {
+                    HeadAsked::add(&mut f.head_request, asked);
+                }
+                (None, f.last.clone().unwrap_or(Ok(())))
+            }
             Err((head, e)) => (head, Err(e)),
         };
         if head.is_some() {
             f.observed = head;
         }
         f.finished += 1;
-        if result.is_err() {
-            f.failed_passes += 1;
+        if !waits {
+            f.answered = pass;
+            f.failed_passes += u64::from(result.is_err());
+            f.last = Some(result.clone());
         }
-        f.last = Some(result.clone());
         let failed_passes = f.failed_passes;
         drop(f);
         state.changed.notify_all();
+        if went_on {
+            state.waits.signed_in_part(&ChainRef::default_chain());
+        } else if !waits {
+            let answer = PassError::answer(&result);
+            state.waits.answered(&ChainRef::default_chain(), answer);
+        }
         match (&result, was_failing) {
             (Err(e), false) => tracing::error!(
                 error = %e,
@@ -870,8 +929,10 @@ impl Inner {
         // A store with no tenant chain and no caller waiting on one skips that part, and
         // takes the connection no second time.
         let skip = ask.wanted.is_empty() && !state.has_tenant_chains();
+        let was_unread = state.flags().chains.why_unread().is_some();
         let chains = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if skip {
+                state.flags().chains.read();
                 return ChainsDone {
                     failed: false,
                     more: false,
@@ -914,6 +975,9 @@ impl Inner {
             // comes back to them; a caller waiting is answered within one round.
             state.wake();
         }
+        state.waits.tell_late(TOLD_AFTER);
+        let unread = state.flags().chains.why_unread().cloned();
+        crate::chain_book::log_unread(was_unread, unread.as_ref(), RETRY_EVERY);
         match result {
             Ok(()) if chains.failed => Err(PassError::Store(
                 "a tenant chain's checkpoint was not signed".into(),
@@ -956,14 +1020,29 @@ impl Inner {
         let state = &self.signer;
         let answer = |results: Vec<(TenantId, Option<u64>, Result<(), PassError>)>| {
             let mut f = state.flags();
-            let mut failed = false;
+            let mut answered = Vec::with_capacity(results.len());
+            let mut went_on = Vec::new();
             for (t, head, r) in results {
-                failed |= r.is_err();
+                let chain = ChainRef::of(&t);
+                if let Err(PassError::WaitsForKeys { answered: before }) = r {
+                    f.chains.gives_way(pass, &t, before);
+                    if before.is_some() {
+                        went_on.push(chain);
+                    }
+                    continue;
+                }
+                answered.push((chain, PassError::answer(&r)));
                 f.chains.served(pass, &t, head, r);
             }
             drop(f);
             state.changed.notify_all();
-            failed
+            for chain in &went_on {
+                state.waits.signed_in_part(chain);
+            }
+            for (chain, answer) in &answered {
+                state.waits.answered(chain, *answer);
+            }
+            answered.iter().any(|(_, a)| *a != Answer::Signed)
         };
         if let Some(e) = blocked {
             let failed = answer(
@@ -988,6 +1067,11 @@ impl Inner {
         };
         let mut results: Vec<(TenantId, Option<u64>, Result<(), PassError>)> = Vec::new();
         let (ask, dropped) = ask.without(keyless);
+        // Nor is a chain whose entries are being opened, beside the passes: its waiters wait on.
+        let opening = state.waits.running();
+        state.flags().chains.wait_on(pass, &opening);
+        let mut owed: BTreeSet<TenantId> = ask.wanted.iter().cloned().collect();
+        let (ask, _) = ask.without(|t| opening.contains(t));
         let ask = &ask;
         // Answered now: no pass serves them.
         answer(
@@ -1001,13 +1085,17 @@ impl Inner {
         let read = conn.with(state, |conn| {
             let tx = conn.transaction()?;
             let tails = chain_tails(&tx)?;
-            let boundary: Vec<TenantId> = tails
+            let boundary = tails
                 .iter()
                 .filter(|(_, head, last)| every > 0 && head - head % every > *last)
                 .filter(|(t, _, _)| !keyless(t))
-                .map(|(t, _, _)| t.clone())
-                .collect();
-            let (chosen, more) = ask.chosen(boundary);
+                .map(|(t, _, _)| t.clone());
+            owed.extend(boundary);
+            state.waits.owed(&owed);
+            let may = owed.iter().filter(|t| !opening.contains(t)).cloned();
+            let (chosen, more) = ask.chosen(may);
+            state.flags().chains.round_at(chosen.last());
+            let chosen = state.waits.with_first(&owed, chosen);
             let mut per = Vec::with_capacity(chosen.len());
             for t in chosen {
                 let chain = ChainRef::of(&t);
@@ -1047,20 +1135,20 @@ impl Inner {
         let (per, more) = match read {
             Ok(r) => r,
             Err(e) => {
-                let e = PassError::of(e);
-                let failed = answer(
-                    ask.wanted
-                        .iter()
-                        .map(|t| (t.clone(), None, Err(e.clone())))
-                        .collect(),
-                );
-                // The retry reads the chains again: nothing goes on at once.
+                state
+                    .flags()
+                    .chains
+                    .unread(pass, &ask.wanted, PassError::of(e));
+                state.changed.notify_all();
+                // The retry reads the chains again, also when no caller waits: nothing goes on
+                // at once.
                 return ChainsDone {
-                    failed,
+                    failed: true,
                     more: false,
                 };
             }
         };
+        state.flags().chains.read();
         // A latch found on any chain stops every chain of this pass.
         if let Some(e) = per.iter().find_map(|(_, r)| match r {
             Err((_, e @ (PassError::Latched { .. } | PassError::SingleWriter(_)))) => {
@@ -1115,7 +1203,8 @@ impl Inner {
                     let chain = ChainRef::of(&t);
                     // The sealed entries under each target are opened first. A chain whose
                     // entries are not opened fails alone, but a latch, which stops them all.
-                    let unopened = self.open_targets(conn, &chain, &signer, &mut targets, deadline);
+                    let unopened =
+                        self.open_targets(conn, &chain, &signer, &mut targets, pass, deadline);
                     if let Err(e) = &unopened {
                         latched = latched.or_else(|| match e {
                             PassError::Latched { .. } => Some(e.clone()),
@@ -1159,13 +1248,19 @@ impl Inner {
             answer(unserved);
             return ChainsDone { failed, more };
         }
+        // Whether a chain has an answer already, which is a failure: one that waits for its keys
+        // has none.
+        let failed = |results: &[(TenantId, Option<u64>, Result<(), PassError>)], t: &TenantId| {
+            let waits = |r: &_| matches!(r, Err(PassError::WaitsForKeys { .. }));
+            results.iter().any(|(x, _, r)| x == t && !waits(r))
+        };
         // 3. Stored, each chain in its own savepoint.
         if !to_store.is_empty() {
             let stored = conn.with(state, |conn| Ok(self.store_chains(c, conn, &to_store)));
             match stored {
                 Ok(per_chain) => {
                     for ((t, head, signed), r) in to_store.into_iter().zip(per_chain) {
-                        let failed_before = results.iter().any(|(x, _, r)| *x == t && r.is_err());
+                        let failed_before = failed(&results, &t);
                         if let (Ok(_), Some(newest)) = (&r, signed.iter().map(|cp| cp.seq).max()) {
                             state.flags().chains.trust(&t, newest);
                         }
@@ -1177,7 +1272,9 @@ impl Inner {
                                 run_hook(state, "checkpoint", cp.seq, || hook(cp));
                             }
                         }
-                        if !failed_before {
+                        // A chain that waits on goes on waiting, unless this failed.
+                        let waits_on = r.is_ok() && results.iter().any(|(x, _, _)| *x == t);
+                        if !failed_before && !waits_on {
                             results.push((t, Some(head), r.map(|_| ()).map_err(PassError::of)));
                         }
                     }
@@ -1185,7 +1282,7 @@ impl Inner {
                 Err(e) => {
                     let e = PassError::of(e);
                     for (t, head, _) in to_store {
-                        if !results.iter().any(|(x, _, _)| *x == t) {
+                        if !failed(&results, &t) {
                             results.push((t, Some(head), Err(e.clone())));
                         }
                     }
@@ -1315,6 +1412,7 @@ impl Inner {
         c: &super::log::Checkpointing,
         conn: &mut Conn<'_>,
         observed: Option<u64>,
+        pass: u64,
         head_request: Option<OffsetDateTime>,
         deadline: Option<Instant>,
     ) -> Result<u64, (Option<u64>, PassError)> {
@@ -1374,7 +1472,7 @@ impl Inner {
         }
         // 2. The sealed entries under each opened, and it signed, with no lock held.
         let signer = c.signer();
-        let unopened = self.open_targets(conn, &chain, &signer, &mut targets, deadline);
+        let unopened = self.open_targets(conn, &chain, &signer, &mut targets, pass, deadline);
         if let Err(e @ PassError::Latched { .. }) = unopened {
             return Err((Some(head), e));
         }
@@ -1442,38 +1540,69 @@ impl Inner {
     /// # Errors
     ///
     /// [`PassError::Latched`] for an entry this server cannot have written: the signer is
-    /// latched, and nothing is to be signed. What else kept an entry from being opened.
+    /// latched, and nothing is to be signed. [`PassError::WaitsForKeys`] when a key is not in
+    /// memory: the entries are opened beside the passes ([`KeyWaits`]). What else kept an entry
+    /// from being opened.
     fn open_targets(
         &self,
         conn: &mut Conn<'_>,
         chain: &ChainRef,
         signer: &attenuo_token::DetachedSigner,
         targets: &mut Vec<Target>,
+        pass: u64,
         deadline: Option<Instant>,
     ) -> Result<(), PassError> {
         let state = &self.signer;
         let stop = || state.abandoned() || deadline.is_some_and(|by| Instant::now() >= by);
-        for i in 0..targets.len() {
-            let target = (targets[i].seq, targets[i].head_hash.as_str());
-            // A pass on a connection its caller holds takes no lock.
-            let mut reads = ChainReads { conn, state, chain };
-            let opened = self
-                .sealing
-                .open_through(signer, chain, target, &mut reads, &stop);
-            if let Err(e) = opened {
-                targets.truncate(i);
-                return Err(match e {
-                    NotOpened::Refused { seq, why } => PassError::Latched {
-                        seq: state.latch_for(seq, why),
-                    },
-                    NotOpened::Failed(AuditError::Corrupt { seq, detail }) => {
-                        state.refuse(seq, fault::class(&detail), None)
+        let beside = match conn {
+            Conn::Lock(_) => state.store.get(),
+            Conn::Held(_) => None,
+        };
+        // A pass on a connection its caller holds takes no lock.
+        let mut reads = ChainReads { conn, state, chain };
+        let opened = match beside {
+            Some(store) => state.waits.open(
+                Opener {
+                    sealing: &self.sealing,
+                    signer,
+                    chain,
+                    term: None,
+                    pass,
+                    reads: &mut reads,
+                    stop: &stop,
+                    beside: Beside(store.clone()),
+                },
+                targets,
+            ),
+            None => {
+                let mut open = |t: &Target| {
+                    let target = (t.seq, t.head_hash.as_str());
+                    (self.sealing).open_through(signer, chain, target, &mut reads, &stop)
+                };
+                match targets
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, t)| Some((i, open(t).err()?)))
+                {
+                    Some((i, e)) => {
+                        targets.truncate(i);
+                        Err(e)
                     }
-                    NotOpened::Failed(e) => PassError::of(e),
-                });
+                    None => Ok(Opened::All),
+                }
             }
+        };
+        match opened {
+            Ok(Opened::All) => Ok(()),
+            Ok(Opened::GivesWay { answered }) => Err(PassError::WaitsForKeys { answered }),
+            Err(NotOpened::Refused { seq, why }) => Err(PassError::Latched {
+                seq: state.latch_for(seq, why),
+            }),
+            Err(NotOpened::Failed(AuditError::Corrupt { seq, detail })) => {
+                Err(state.refuse(seq, fault::class(&detail), None))
+            }
+            Err(NotOpened::Failed(e)) => Err(PassError::of(e)),
         }
-        Ok(())
     }
 
     /// Step 3 of a pass: the signatures in one transaction under the gate, synced; the
@@ -1574,6 +1703,7 @@ impl SignerThread {
     pub(super) fn start(inner: Arc<Inner>) -> Option<Self> {
         let (done_tx, done) = mpsc::sync_channel(1);
         let shared = Arc::clone(&inner);
+        let _ = inner.signer.store.set(Arc::downgrade(&inner));
         inner.signer.wake();
         // Tests: a spawn that fails, as on a host out of threads.
         #[cfg(test)]
@@ -1647,17 +1777,60 @@ impl Drop for SignerThread {
     }
 }
 
+/// The opening of a chain's sealed entries beside the passes. It keeps the store open for no
+/// longer than one read.
+struct Beside(Weak<Inner>);
+
+/// The reads of `chain` in `store`.
+struct ReadsBeside {
+    store: Weak<Inner>,
+    chain: ChainRef,
+}
+
+impl Reads for ReadsBeside {
+    fn read<R>(
+        &mut self,
+        f: impl FnOnce(&mut dyn OpenTx) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError> {
+        let closed = || AuditError::Storage("the audit log is closed".into());
+        let inner = self.store.upgrade().ok_or_else(closed)?;
+        let (state, conn) = (&inner.signer, &mut Conn::Lock(&inner.conn));
+        let chain = &self.chain;
+        ChainReads { conn, state, chain }.read(f)
+    }
+}
+
+impl key_waits::Job for Beside {
+    fn open(&self, opening: &Opening, target: (u64, &str)) -> Result<(), NotOpened> {
+        let stop = || (self.0.upgrade()).is_none_or(|inner| inner.signer.abandoned());
+        let mut reads = ReadsBeside {
+            store: self.0.clone(),
+            chain: opening.chain.clone(),
+        };
+        opening.run(target, &mut reads, &stop)
+    }
+
+    fn wake(&self) {
+        if let Some(inner) = self.0.upgrade() {
+            inner.signer.wake();
+        }
+    }
+}
+
 fn signer_loop(inner: &Inner) {
     let state = &inner.signer;
     state.running.store(true, Ordering::Release);
     let mut failing = false;
     loop {
         let stopping = state.next_pass(failing);
-        let deadline = stopping.then(|| Instant::now() + SIGNING_BUDGET);
-        failing = inner.sign_pass(Conn::Lock(&inner.conn), deadline).is_err();
+        let pass = |by| inner.sign_pass(Conn::Lock(&inner.conn), by);
         if stopping {
+            let by = Instant::now() + SIGNING_BUDGET;
+            state.waits.close(by, || _ = pass(Some(by)));
             break;
         }
+        // While a chain waits for its keys too, so that the log names it in time.
+        failing = pass(None).is_err() || state.waits.any();
     }
     state.running.store(false, Ordering::Release);
     state

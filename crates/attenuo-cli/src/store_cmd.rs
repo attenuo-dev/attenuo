@@ -3,7 +3,9 @@
 //! `activate-format`. Built only with the `postgres` feature; without it each command says so
 //! and exits 1. `enable-tenancy` ([`crate::enable_cmd`]) is in every build and is not available
 //! yet: it answers the refusal `not_available` and exits 2, having checked and written nothing.
-//! So is `enable-encryption` ([`crate::enable_encryption_cmd`]).
+//! So is `enable-encryption` ([`crate::enable_encryption_cmd`]), and with it the three commands on
+//! the keys of an encrypted store: `rewrap-keys` ([`crate::rewrap_cmd`]), and `restore-keys` and
+//! `purge-replaced-keys` (`crate::replaced_keys_cmd`, Postgres only).
 //!
 //! Exit status: 0 when done (or a dry run passed), 2 when an import check refused and nothing
 //! was written, 3 when an import failed after it marked the schema (no server opens it until
@@ -59,6 +61,33 @@ fn enable_encryption(args: &EnableEncryptionArgs, json: bool) -> anyhow::Result<
         return not_available("store enable-encryption", detail, json);
     }
     crate::enable_encryption_cmd::run(args, json)
+}
+
+/// `cmd`, one of the commands on the keys of an encrypted store, once `store enable-encryption` is
+/// available: no store has such keys before that. Until then nothing is opened, in every build.
+fn on_keys(cmd: StoreCmd, json: bool) -> anyhow::Result<Outcome> {
+    let (command, what) = match &cmd {
+        StoreCmd::RewrapKeys(_) => ("rewrap-keys", "wrapping the keys of a store again is"),
+        StoreCmd::RestoreKeys(_) => ("restore-keys", "putting replaced keys back is"),
+        _ => ("purge-replaced-keys", "deleting replaced keys is"),
+    };
+    if !ENABLE_ENCRYPTION_AVAILABLE {
+        let detail =
+            format!("{what} not available in this release: nothing was checked or written");
+        return not_available(&format!("store {command}"), &detail, json);
+    }
+    match cmd {
+        StoreCmd::RewrapKeys(args) => crate::rewrap_cmd::run(&args, json),
+        #[cfg(feature = "postgres")]
+        StoreCmd::RestoreKeys(args) => crate::replaced_keys_cmd::restore(args, json),
+        #[cfg(feature = "postgres")]
+        StoreCmd::PurgeReplacedKeys(args) => crate::replaced_keys_cmd::purge(args, json),
+        _ => Err(anyhow::anyhow!(
+            "this attenuo was built without Postgres support (the `postgres` cargo feature), so \
+             `attenuo store {command}` is not available; use a build with it \
+             (`cargo install attenuo-cli --features postgres`)"
+        )),
+    }
 }
 
 /// The refusal of `command`, which this release does not have.
@@ -118,6 +147,13 @@ pub(crate) async fn run(cmd: StoreCmd, json: bool) -> anyhow::Result<Outcome> {
                 .await
                 .map_err(|e| anyhow::anyhow!("the store command stopped: {e}"))?;
         }
+        cmd @ (StoreCmd::RewrapKeys(_)
+        | StoreCmd::RestoreKeys(_)
+        | StoreCmd::PurgeReplacedKeys(_)) => {
+            return tokio::task::spawn_blocking(move || on_keys(cmd, json))
+                .await
+                .map_err(|e| anyhow::anyhow!("the store command stopped: {e}"))?;
+        }
         cmd => cmd,
     };
     #[cfg(feature = "postgres")]
@@ -140,9 +176,13 @@ pub(crate) async fn run(cmd: StoreCmd, json: bool) -> anyhow::Result<Outcome> {
 /// The store's config from the connection flags.
 #[cfg(feature = "postgres")]
 pub(crate) use imp::config as postgres_config;
+#[cfg(all(test, feature = "postgres"))]
+pub(crate) use imp::import_options;
 
 #[cfg(feature = "postgres")]
 mod imp {
+    use std::ffi::OsString;
+
     use anyhow::{Context, Result};
     use attenuo_audit::postgres::{
         import_sqlite, ChainKeys, ImportError, ImportOptions, ImportReport,
@@ -151,11 +191,12 @@ mod imp {
     use attenuo_audit::{
         CheckpointKeys, PasswordSource, PostgresConfig, PostgresLeaseStore, TlsSetting,
     };
+    use attenuo_encryption::EncryptionSection;
     use serde_json::{json, Value};
 
     use super::{NOT_CONFIRMED, UNFINISHED};
-    use crate::cli::{PostgresArgs, StoreCmd};
-    use crate::{print_json, render, Outcome};
+    use crate::cli::{PostgresArgs, StoreCmd, StoreImportArgs};
+    use crate::{import_key, print_json, render, Outcome};
 
     pub(super) fn run(cmd: StoreCmd, json: bool) -> Result<Outcome> {
         match cmd {
@@ -167,35 +208,58 @@ mod imp {
                 std::time::Duration::from_secs(step_timeout_seconds),
                 json,
             ),
-            StoreCmd::Import {
-                pg,
-                from,
-                jwks,
-                jwks_dir,
-                dry_run,
-                batch_rows,
-            } => {
-                let keys = keys(&jwks)?;
-                let chain_keys = match &jwks_dir {
-                    Some(dir) => match ChainKeys::from_dir(dir) {
-                        Ok(k) => k,
-                        Err(e) => return refused(&e, &pg.schema, json),
-                    },
-                    None => ChainKeys::new(),
-                };
-                let options = ImportOptions::default()
-                    .dry_run(dry_run)
-                    .batch_rows(usize::try_from(batch_rows).unwrap_or(usize::MAX))
-                    .chain_keys(chain_keys)
-                    .on_notice(|line| errln!("{line}"));
-                import(&from, &config(&pg), &keys, options, json)
-            }
+            StoreCmd::Import(args) => import_file(&args, json),
             StoreCmd::ActivateFormat { pg, reader_version } => {
                 activate(&config(&pg), reader_version, json)
             }
             StoreCmd::EnableTenancy(args) => super::enable_tenancy(&args, json),
             StoreCmd::EnableEncryption(args) => super::enable_encryption(&args, json),
+            cmd @ (StoreCmd::RewrapKeys(_)
+            | StoreCmd::RestoreKeys(_)
+            | StoreCmd::PurgeReplacedKeys(_)) => super::on_keys(cmd, json),
         }
+    }
+
+    /// `store import` with `args`.
+    fn import_file(args: &StoreImportArgs, json: bool) -> Result<Outcome> {
+        let keys = keys(&args.jwks)?;
+        let options = match import_options(
+            args,
+            std::env::vars_os(),
+            EncryptionSection::refuse_at_start,
+            &mut |w| errln!("warning: {w}"),
+        ) {
+            Ok(options) => options,
+            Err(e) => return refused(&e, &args.pg.schema, json),
+        };
+        import(&args.from, &config(&args.pg), &keys, options, json)
+    }
+
+    /// What `args` ask of the import. `accepts` answers for the `[encryption]` section of the
+    /// target's servers; `warn` gets what is told before the import runs and stops nothing.
+    pub(crate) fn import_options(
+        args: &StoreImportArgs,
+        env: impl IntoIterator<Item = (OsString, OsString)>,
+        accepts: import_key::Accepts,
+        warn: &mut dyn FnMut(String),
+    ) -> Result<ImportOptions, ImportError> {
+        let chain_keys = match &args.jwks_dir {
+            Some(dir) => ChainKeys::from_dir(dir)?,
+            None => ChainKeys::new(),
+        };
+        let key_check = match &args.config {
+            Some(path) => import_key::key_check(path, env, &args.pg, accepts, warn)?,
+            None => None,
+        };
+        let mut options = ImportOptions::default()
+            .dry_run(args.dry_run)
+            .batch_rows(usize::try_from(args.batch_rows).unwrap_or(usize::MAX))
+            .chain_keys(chain_keys)
+            .on_notice(|line| errln!("{line}"));
+        if let Some(check) = key_check {
+            options = options.key_check(check);
+        }
+        Ok(options)
     }
 
     /// The store's config from the flags.

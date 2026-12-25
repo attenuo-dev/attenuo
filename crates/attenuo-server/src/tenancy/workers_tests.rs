@@ -852,10 +852,14 @@ async fn a_tenant_notifier_that_could_not_start_stores_its_notices_for_a_later_s
     let id = ask(&app, "alpha", &root).await;
     assert_eq!(open_notices(&state, "alpha"), 1, "the notice is stored");
     assert_eq!(hook.attempts.load(Ordering::SeqCst), 0);
-    // The next try starts them: the stored notice is delivered.
+    // The next try starts them: the stored notice is delivered, and the state that was built with
+    // the held one goes, with no request between.
+    let before = Arc::downgrade(&alpha);
+    drop(alpha);
     assert!(crate::tenancy::workers::retry_held(&state));
     until("the stored notice", || hook.count() >= 1).await;
     assert_eq!(approval_ids(&hook), [id]);
+    until("the state from before gone", || before.strong_count() == 0).await;
     until("its row closed", || open_notices(&state, "alpha") == 0).await;
     assert!(!crate::tenancy::workers::any_held(&state));
     assert!(!crate::tenancy::workers::retry_held(&state), "nothing held");
@@ -863,6 +867,85 @@ async fn a_tenant_notifier_that_could_not_start_stores_its_notices_for_a_later_s
     let running = alpha.approval_notifier.clone().unwrap();
     assert!(!running.is_held() && !running.status().degraded);
     assert!(!held.status().last_error.unwrap().contains("alpha"));
+}
+
+/// A reload tries the held notifiers again too: the state that was built with one goes with it,
+/// although nothing of its tenant changed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_state_built_with_a_held_notifier_goes_when_a_reload_starts_it() {
+    let hook = Hook::new().await;
+    let f = fixture();
+    tenant_notify(&f, "alpha", Some(&hook.url), None);
+    crate::tenancy::workers::FAIL_NOTIFIER_STARTS.with(|n| n.set(1));
+    let (_app, state) = f.server();
+    assert!(crate::tenancy::workers::any_held(&state));
+    let alpha = Arc::downgrade(&tenant(&state, "alpha").await);
+    let beta = Arc::downgrade(&tenant(&state, "beta").await);
+    assert!(alpha.strong_count() > 0);
+    reload(&state).await;
+    assert!(!crate::tenancy::workers::any_held(&state));
+    until("the state from before gone", || alpha.strong_count() == 0).await;
+    assert!(beta.strong_count() > 0);
+}
+
+/// One tenants reload that changes the notifiers of a tenant changes twice what the tenant is served
+/// from: its files, then its workers. A request whose build is overtaken by the first and whose
+/// next build is overtaken by the second still gets its answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_that_one_reload_overtakes_twice_is_answered() {
+    use std::sync::mpsc;
+    let hook = Hook::new().await;
+    let f = fixture();
+    let (_app, state) = f.server();
+    let soon = Duration::from_secs(20);
+    let ((first, is_first), (files, are_files)) = (mpsc::channel(), mpsc::channel());
+    let ((go, may_build), (done, is_done)) = (mpsc::channel::<()>(), mpsc::channel::<()>());
+    let (sweep, may_sweep) = mpsc::channel::<()>();
+    let waits = Mutex::new((may_build, is_done));
+    let may_sweep = Mutex::new(may_sweep);
+    let (builds, sweeps) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let held = move |at: &str| match at {
+        "keep:alpha" => match builds.fetch_add(1, Ordering::SeqCst) {
+            // The files change while this build runs.
+            0 => {
+                first.send(()).unwrap();
+                waits.lock().unwrap().0.recv_timeout(soon).unwrap();
+            }
+            // And the workers while this one does.
+            1 => {
+                sweep.send(()).unwrap();
+                waits.lock().unwrap().1.recv_timeout(soon).unwrap();
+            }
+            _ => {}
+        },
+        // The reload's first look, between the two.
+        "sweep" if sweeps.fetch_add(1, Ordering::SeqCst) == 0 => {
+            files.send(()).unwrap();
+            may_sweep.lock().unwrap().recv_timeout(soon).unwrap();
+        }
+        _ => {}
+    };
+    *state.tenants().taken_out_hook.lock().unwrap() = Some(Arc::new(held));
+    let alpha = TenantId::parse("alpha").unwrap();
+    let request = {
+        let state = Arc::clone(&state);
+        tokio::spawn(async move { crate::tenancy::routes::resolve(&state, &alpha).await })
+    };
+    let there = |r: mpsc::Receiver<()>| tokio::task::spawn_blocking(move || r.recv_timeout(soon));
+    there(is_first).await.unwrap().unwrap();
+    tenant_notify(&f, "alpha", Some(&hook.url), None);
+    let reloading = {
+        let state = Arc::clone(&state);
+        tokio::spawn(async move { reload(&state).await })
+    };
+    there(are_files).await.unwrap().unwrap();
+    go.send(()).unwrap();
+    reloading.await.unwrap();
+    done.send(()).unwrap();
+    let got = request.await.unwrap().expect("alpha is served throughout");
+    assert!(crate::tenancy::in_force(&state, &got));
+    assert!(got.approval_notifier.is_some());
+    assert_eq!(state.tenants().builds.load(Ordering::SeqCst), 3);
 }
 
 /// A notice the held notifier stores after the notifier that replaced it read the outbox (a
@@ -1327,15 +1410,18 @@ async fn an_own_listener_sees_no_connection_from_a_tenant_client() {
         .signed_by(&leaf_key, &rcgen::Issuer::from_params(&ca_params, &ca_key))
         .unwrap();
     let config = Arc::new(
-        rustls::ServerConfig::builder_with_provider(Arc::new(crate::tls::ring_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![leaf.der().clone()],
-                rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into()),
-            )
-            .unwrap(),
+        // Post-quantum only: whoever connects here has to offer it (ADR-0048).
+        rustls::ServerConfig::builder_with_provider(attenuo_tls::provider(
+            attenuo_tls::KeyExchange::RequirePostQuantum,
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![leaf.der().clone()],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into()),
+        )
+        .unwrap(),
     );
     // The admin listener, over TLS: counts the TCP connections it accepts and the handshakes
     // that complete, and keeps what each connection sent after its handshake.
@@ -1938,3 +2024,72 @@ mod readiness_tests;
 
 #[path = "tenant_admin_tests.rs"]
 mod tenant_admin_tests;
+
+/// A secret file that becomes a link to the policy file after the tenant was loaded: a policy
+/// reload and a tenants reload both refuse, and the tenant is served on with the policies, the
+/// secret and the notifier it had. With a file of its own again the policy reload passes.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_secret_that_becomes_the_policy_file_is_refused_by_each_reload() {
+    use crate::operators::AdminIdentity;
+    use crate::tenancy::policy_reload::reload_tenant_policies;
+    let hook = Hook::new().await;
+    let f = fixture();
+    tenant_notify(&f, "beta", Some(&hook.url), None);
+    let (app, state) = f.server();
+    let beta = TenantId::parse("beta").unwrap();
+    let digest = |state: &AppState| {
+        let others = state.tenants().others();
+        let spec = others.entries["beta"].spec.as_ref().unwrap();
+        spec.shown(state.tenant_file_key().unwrap()).digest()
+    };
+    let before = digest(&state);
+    let notifier = |state: &AppState| {
+        let workers = crate::tenancy::workers::of(state, &beta).unwrap();
+        workers.approval_notifier().unwrap()
+    };
+    let running = notifier(&state);
+
+    let secret = f.tenant_dir("beta").join("approvals.secret");
+    std::fs::remove_file(&secret).unwrap();
+    secret_file(
+        &f.tenant_dir("beta"),
+        "policies.cedar",
+        &format!("{}// changed\n", policy("beta")),
+    );
+    std::os::unix::fs::symlink("policies.cedar", &secret).unwrap();
+    let e = reload_tenant_policies(&state, "beta", AdminIdentity::legacy())
+        .await
+        .unwrap_err();
+    assert_eq!(e.stable_code(), "tenant_files_changed", "{}", e.detail);
+    // The code alone would come for the secret file that changed.
+    let own_file = "a tenant's policy file must be a file of its own";
+    assert!(e.detail.contains(own_file), "{}", e.detail);
+    let answer = crate::tenancy::admin::reload_tenants(
+        axum::extract::State(Arc::clone(&state)),
+        axum::Extension(AdminIdentity::legacy()),
+    )
+    .await
+    .unwrap()
+    .0;
+    let refused = answer["changes"]["refused"].to_string();
+    assert!(refused.contains(own_file), "{answer}");
+    assert_eq!(digest(&state), before);
+    assert!(Arc::ptr_eq(&running, &notifier(&state)));
+
+    std::fs::remove_file(&secret).unwrap();
+    secret_file(
+        &f.tenant_dir("beta"),
+        "approvals.secret",
+        &signing("beta", "approvals"),
+    );
+    let answer = reload_tenant_policies(&state, "beta", AdminIdentity::legacy())
+        .await
+        .unwrap();
+    assert_eq!(answer["changed"], true, "{answer}");
+    let t = tenant(&state, "beta").await;
+    let (root, _) = mint_root(&state, &t);
+    ask(&app, "beta", &root).await;
+    until("beta's notice", || hook.count() >= 1).await;
+    assert!(hook.all_signed_with(&signing("beta", "approvals")));
+}

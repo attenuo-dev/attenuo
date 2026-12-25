@@ -71,9 +71,9 @@
 //!
 //! **Not copied.** The console's sign-ins in progress and sessions ([`NOT_COPIED_TABLES`]):
 //! operators sign in again. Their accounts and groups are copied, with the change counter, so
-//! that a person who was blocked stays blocked. `checkpoint_deliveries` starts empty (SQLite
-//! kept the sink's progress in memory): the first leader ships the newest checkpoint again,
-//! and a prune waits for a delivery after the import. The leader rows stay at epoch 0, so the
+//! that a person who was blocked stays blocked. `checkpoint_deliveries` starts empty (the
+//! SQLite file has only an unsigned note of what the sink took, which is left out): the first
+//! leader ships the newest checkpoint again, and a prune waits for a delivery after the import. The leader rows stay at epoch 0, so the
 //! first node to start is the first leader. Rows below the newest anchor that a prune had not
 //! deleted yet are not retained and not copied. The schema version history is Postgres's own.
 
@@ -424,7 +424,8 @@ const COPIED_PINS_NOTE: &str =
 /// What [`import_sqlite`] leaves out, for the report.
 const NOT_COPIED: &[&str] = &[
     "checkpoint_deliveries starts empty: the first leader ships the newest checkpoint again, \
-     and a prune waits for a delivery after the import",
+     and a prune waits for a delivery after the import; the SQLite file's notes of what the \
+     sink took (sink_notes) are left out",
     "the leader rows start at epoch 0: the first node to start becomes the first leader",
     "rows below the newest prune anchor that the prune had not deleted yet",
     "the SQLite file's single-writer lock and schema history (Postgres keeps its own)",
@@ -598,7 +599,8 @@ pub(crate) const NON_EMPTY: &str = "SELECT array_remove(ARRAY[ \
      CASE WHEN EXISTS (SELECT 1 FROM tenant_names) THEN 'tenant_names' END, \
      CASE WHEN EXISTS (SELECT 1 FROM encryption_keys) THEN 'encryption_keys' END, \
      CASE WHEN EXISTS (SELECT 1 FROM encryption_state) THEN 'encryption_state' END, \
-     CASE WHEN EXISTS (SELECT 1 FROM encryption_forget) THEN 'encryption_forget' END \
+     CASE WHEN EXISTS (SELECT 1 FROM encryption_forget) THEN 'encryption_forget' END, \
+     CASE WHEN EXISTS (SELECT 1 FROM encryption_replaced) THEN 'encryption_replaced' END \
      ], NULL)::text[]";
 
 /// The rows the migration made, as it made them: the head at genesis, no leader ever, the

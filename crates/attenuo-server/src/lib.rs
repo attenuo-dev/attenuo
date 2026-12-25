@@ -35,6 +35,7 @@
 //! | `GET /admin/audit/prune/plan?through` or `?before`, `POST /admin/audit/prune` | admin | plan and commit a prune of the oldest entries behind a signed anchor, with `[audit.retention] prune = "manual"` or `"auto"` ([`routes::retention`]; the automatic prune is [`auto_prune`]) |
 //! | `GET /admin/audit/anchors` | admin | the signed anchors of past prunes, newest first (read-only) |
 //! | `GET /admin/encryption/keys` | admin | the tenant's encryption keys, each wrapped under its KEK, as one bundle for an offline verify, audited before it is given ([`routes::encryption_keys`]) |
+//! | `POST /admin/encryption/rewrap` | admin | wrap the tenant's encryption keys again with the newest version of its KEK, in parts ([`mod@routes::rewrap`]) |
 //! | `POST /admin/policies/reload` | admin | hot-reload the Cedar policy file |
 //! | `POST /admin/operators/reload` | admin | re-read `[[admin.operators]]` from the config file and swap them in ([`routes::admin::reload_operators`]) |
 //! | `POST /admin/agents/reload` | admin | re-read `[[agents]]` and `[[peps]]` from the config file, check them as startup does and swap both in at once; tokens already issued are not revoked ([`routes::admin::reload_agents`]) |
@@ -157,6 +158,11 @@ pub(crate) mod refused_keys;
 pub(crate) mod reload_reads;
 pub(crate) mod replay;
 pub(crate) mod resources;
+// Every test of this crate that captures log lines needs it, whatever other tests run beside it.
+#[cfg(test)]
+#[allow(dead_code, unreachable_pub, unsafe_code)]
+#[path = "../../attenuo-audit/tests/common/two_dispatchers.rs"]
+mod two_dispatchers;
 #[cfg(test)]
 pub(crate) mod vault_for_tests;
 // The rollback checks on Postgres (plan PR 8); used by the integration tests.
@@ -744,7 +750,7 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
         // The tenants' admin routes, under `/t/{tenant}/admin/` (ADR-0039 section 4, plan
         // PR 10): where the admin routes are, and only with tenancy on.
         if state.tenancy().is_some() {
-            api = api.merge(tenancy::admin_routes::routes(&state));
+            api = api.merge(tenancy::admin_routes::routes(&state, None));
         }
     }
     // The routes of the tenants other than the default, under `/t/{tenant}/` (ADR-0039
@@ -830,7 +836,10 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
             cluster::gate,
         ))
         .layer(axum::middleware::from_fn_with_state(
-            state.limits.clone(),
+            limits::Shed {
+                limits: state.limits.clone(),
+                tenant_admin: config.admin.on_main_listener(),
+            },
             limits::shed,
         ));
     takeover::install(&state);
@@ -861,9 +870,11 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
 /// serves it when `[admin] listen` is set.
 pub fn admin_router(state: Arc<AppState>) -> Router {
     let mut admin = admin_routes(&state);
-    // The tenants' admin routes, under `/t/{tenant}/admin/`: only with tenancy on.
+    // The tenants' admin routes, under `/t/{tenant}/admin/`: only with tenancy on. Each takes a
+    // place of its tenant's admin share (a revoke one of its kept places first, after the gate);
+    // no other route here has a cap.
     if state.tenancy().is_some() {
-        admin = admin.merge(tenancy::admin_routes::routes(&state));
+        admin = admin.merge(tenancy::admin_routes::routes(&state, Some(&state.limits)));
     }
     let admin = admin
         .with_state(state.clone())
@@ -891,7 +902,7 @@ pub fn admin_router(state: Arc<AppState>) -> Router {
 /// on the main listener ([`router`]) or on its own ([`admin_router`]), never on both.
 fn admin_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
     use routes::{
-        admin, approvals, dev_root, encryption_keys, keys, policies, retention, tls_reload,
+        admin, approvals, dev_root, encryption_keys, keys, policies, retention, rewrap, tls_reload,
     };
 
     let mut admin_routes = Router::new()
@@ -913,6 +924,7 @@ fn admin_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/admin/audit/prune", post(retention::prune))
         .route("/admin/audit/anchors", get(retention::anchors))
         .route("/admin/encryption/keys", get(encryption_keys::export_keys))
+        .route("/admin/encryption/rewrap", post(rewrap::rewrap))
         .route("/admin/policies", get(policies::get_policies))
         .route("/admin/policies/check", get(policies::check_policies))
         .route(
@@ -1467,6 +1479,12 @@ async fn key_ticks(
             ran = run => if ran.is_err() {
                 tracing::error!("a run of the timer of [encryption] panicked; it goes on");
             },
+        }
+        if keys.has_other_run_limit_keys() {
+            leadership.give_up(
+                "the keys of the run limits in the store are not the ones this node opened (an \
+                 import replaced them since, for example): restart the node",
+            );
         }
     }
 }

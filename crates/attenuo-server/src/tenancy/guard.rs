@@ -78,7 +78,7 @@ pub(crate) const RELOAD_TOOL: &str = "admin.guard.reload";
 
 #[cfg(test)]
 #[path = "guard_tests.rs"]
-mod guard_tests;
+pub(crate) mod guard_tests;
 
 /// Why the guard file was not read.
 #[derive(Debug)]
@@ -382,7 +382,7 @@ pub(crate) async fn reload_guard(
     // The tenants reload's lock first (a tenants reload and a tenant's policy reload check
     // tenants with the guard in force and swap under it), then the default tenant's policy
     // reload lock (its reload compiles from the engine in force and swaps it back).
-    let reloading = Arc::clone(&tenancy.reload).lock_owned().await;
+    let reloading = tenancy.reload.whole().await;
     let default = Arc::clone(state.tenants().default_tenant());
     let default_reloading = Arc::clone(&default.policy_reload).lock_owned().await;
     // Before anything is read: a takeover may wait behind this reload.
@@ -607,6 +607,8 @@ pub(crate) async fn reload_guard(
                 });
                 s.tenants().replace_guard(c, in_force);
             })?;
+            // No tenant is served from a state built with the guard it replaces.
+            crate::tenancy::drop_out_of_force(s);
             if let Some(w) = written {
                 w.done();
             }

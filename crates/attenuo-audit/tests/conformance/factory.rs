@@ -19,9 +19,9 @@ use attenuo_audit::{
     AuditChainsIn, AuditError, AuditLog, AuditSink, AuditStore, AuditTenancy, ConsoleAccountStore,
     ConsoleSessionStore, DelegatedKeysIn, KeyRowsIn, LeasePrune, LeaseStore, LeaseTree,
     LeaseTreeIn, MemoryAudit, MemoryLeaseStore, NodeMarker, NoticeOutbox, NoticeOutboxIn,
-    PendingRecords, RecordedChanges, RecordedChangesIn, ReplayOutcome, ReplayStore, RunStatePrune,
-    SessionPrune, SetValuesSealed, SqliteAudit, SqliteLeaseStore, StoreRetention, TenantAuditStore,
-    TenantLeaseStore, TenantScoped, TwoStep, WindowPrune,
+    PendingRecords, RecordedChanges, RecordedChangesIn, ReplayOutcome, ReplayStore, RunLimitKeysIn,
+    RunStatePrune, SessionPrune, SetValuesSealed, SqliteAudit, SqliteLeaseStore, StoreRetention,
+    TenantAuditStore, TenantLeaseStore, TenantScoped, TwoStep, WindowPrune,
 };
 use attenuo_core::TenantId;
 use attenuo_token::DetachedSigner;
@@ -100,6 +100,7 @@ pub trait RawLeases:
     + ConsoleSessionStore
     + ConsoleAccountStore
     + KeyRowsIn
+    + RunLimitKeysIn
     + DelegatedKeysIn
     + SetValuesSealed
     + Debug
@@ -113,6 +114,7 @@ impl<
             + ConsoleSessionStore
             + ConsoleAccountStore
             + KeyRowsIn
+            + RunLimitKeysIn
             + DelegatedKeysIn
             + SetValuesSealed
             + Debug
@@ -608,6 +610,10 @@ impl<F: Factory + ?Sized> Factory for &F {
         (**self).plant_bad_delegated_key(db, from, kid);
     }
 
+    fn value(&self, db: &Db, sql: &str) -> Option<String> {
+        (**self).value(db, sql)
+    }
+
     fn tenant_run(&self) -> bool {
         (**self).tenant_run()
     }
@@ -648,6 +654,10 @@ impl<F: Factory> Factory for OtherTenant<F> {
 
     fn plant_bad_delegated_key(&self, db: &Db, from: &str, kid: &str) {
         self.0.plant_bad_delegated_key(db, from, kid);
+    }
+
+    fn value(&self, db: &Db, sql: &str) -> Option<String> {
+        self.0.value(db, sql)
     }
 
     fn tenant_run(&self) -> bool {
@@ -712,6 +722,10 @@ impl<F: Factory> Factory for Sealed<F> {
 
     fn plant_bad_delegated_key(&self, db: &Db, from: &str, kid: &str) {
         self.0.plant_bad_delegated_key(db, from, kid);
+    }
+
+    fn value(&self, db: &Db, sql: &str) -> Option<String> {
+        self.0.value(db, sql)
     }
 
     fn tenant_run(&self) -> bool {

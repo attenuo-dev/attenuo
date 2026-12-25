@@ -20,7 +20,8 @@
 //!
 //! **What it changes.** Only the tenant's entry in the registry: its spec, with the new digest.
 //! The next request of the tenant builds its state again from that spec (its holds kept, as for
-//! any rebuild: `TenantRegistry::quarantine_of`), with the guard in force. No other tenant's
+//! any rebuild: `TenantRegistry::quarantine_of`), with the guard in force; the state built from
+//! the old spec is let go at the swap ([`crate::tenancy::drop_out_of_force`]). No other tenant's
 //! entry, state or decisions change, nor the default tenant's. A reload that is refused changes
 //! nothing and keeps the old spec, and so the old engine.
 //!
@@ -41,17 +42,22 @@
 //! refused for its size too, not as invalid. Every file of a tenant is also capped at 16 MiB by
 //! the path rule (`crate::tenancy::paths::MAX_FILE_BYTES`), whatever `max_policy_bytes` says.
 //!
-//! **Order and locks.** It holds the tenants reload's lock from its first read to its swap, so
-//! a tenants reload, a guard reload or another policy reload never crosses it. A tenant that lost
-//! its keys while the reload waited for the lock, or before its record, is answered `404
-//! tenant_unknown`: nothing goes in its chain and its policies stay. A node that no
-//! longer serves the request's term answers `503 not_leader` before anything is written.
+//! **Order and locks.** It holds the tenants reload's lock from its first read to its swap,
+//! shared with the policy reloads of other tenants, a lock of its own tenant and one of the places
+//! for the policy reloads under way ([`crate::tenancy::reload_lock`]). So a tenants reload, a
+//! guard reload or another policy reload of this tenant never crosses it, and it waits for other
+//! tenants' policy reloads only while those have every place. The check of the policies keeps the
+//! place until it ends, also when the request is gone. A tenant that lost its keys while the
+//! reload waited for the lock, or before its record, is answered `404 tenant_unknown`: nothing
+//! goes in its chain and its policies stay. A node that no longer serves the request's term
+//! answers `503 not_leader` before anything is written.
 //! Every read has a limit, and all of one reload's have one together
-//! ([`crate::tenancy::reads`]), so files that do not answer keep the lock from the other reloads
-//! for that long at most; the reload answers `503 tenant_files_not_read` then. The
-//! `allow` record goes in the tenant's own chain before the swap; when it cannot be written,
-//! nothing changes (`admin_action_not_audited`). On a leader on Postgres the digests in force
-//! are recorded again after the swap ([`crate::cluster_status::record_in_force_now`]).
+//! ([`crate::tenancy::reads`]), so files that do not answer keep the lock from a tenants reload
+//! for that long at most, however many tenants have such files; the reload answers
+//! `503 tenant_files_not_read` then. The `allow` record goes in the tenant's own chain before
+//! the swap; when it cannot be written, nothing changes (`admin_action_not_audited`). On a
+//! leader on Postgres the digests in force are recorded again after the swap
+//! ([`crate::cluster_status::record_in_force_now`]).
 //!
 //! **Why not one transaction with the digests in force.** The other reloads write their record
 //! and the digests in force in one transaction
@@ -79,6 +85,7 @@ use crate::error::ApiError;
 use crate::limits::TenantReload;
 use crate::operators::AdminIdentity;
 use crate::state::{AppState, PolicyBounds};
+use crate::tenancy::digests::FileDigest;
 use crate::tenancy::reads::{OneAfterAnother, TENANT_READ_LIMIT};
 use crate::tenancy::spec::RouteLoadError;
 use crate::tenancy::{Tenancy, TenantEntry};
@@ -141,22 +148,9 @@ fn size_of(directory: &Path, id: &TenantId, rel: &str, max: u64) -> Sized {
     }
 }
 
-/// `canonical` relative to the tenant `id`'s directory, with `/` between its parts: how an
-/// answer names a tenant's file without showing where the tenants directory is.
-pub(crate) fn relative_name(tenancy: &Tenancy, id: &TenantId, canonical: &Path) -> String {
-    let root = tenancy.directory().join(id.as_str());
-    canonical
-        .strip_prefix(&root)
-        .unwrap_or(canonical)
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
 /// Reload the policies of the tenant `tenant` (not the default, whose reload is
 /// `POST /admin/policies/reload`) as `who` (see the module docs). Answers `tenant`,
-/// `policy_ids`, `warnings`, `path` (relative to the tenant's directory), `sha256` (of the
+/// `policy_ids`, `warnings`, `path` (as its `tenant.toml` writes it), `sha256` (of the
 /// policy file), `digest` (of the tenant's files), `changed` (whether the policy file differs
 /// from the one in force) and `audit_id`.
 ///
@@ -217,6 +211,7 @@ async fn reload_policies(
             "tenancy is off: no tenant other than the default has policies to reload",
         )
     })?;
+    let file_key = crate::tenancy::admin::file_key(state)?.clone();
     let unknown = || {
         ApiError::new(
             StatusCode::NOT_FOUND,
@@ -228,9 +223,9 @@ async fn reload_policies(
     if id.is_default() {
         return Err(unknown());
     }
-    // From the first read to the swap: no tenants reload, guard reload or other policy reload
-    // crosses it.
-    let reloading = Arc::clone(&tenancy.reload).lock_owned().await;
+    // From the first read to the swap: no tenants reload, guard reload or other policy reload of
+    // this tenant crosses it. Those of other tenants run meanwhile, a few at a time.
+    let reloading = tenancy.reload.of_tenant(&id).await;
     // A takeover takes this lock for its own reloads, behind those that wait for it already:
     // the ones of the term before leave here, and do not each read files first.
     crate::tenancy::key_reload::may_still_change(state)?;
@@ -256,7 +251,7 @@ async fn reload_policies(
             format!("tenant `{tenant}` has no [policy] policies_path; there is nothing to reload"),
         )
     })?;
-    let rel = relative_name(&tenancy, &id, &policy_path);
+    let rel = old.name_of(&policy_path).ok_or_else(unknown)?.to_owned();
     let max = old.caps.max_policy_bytes;
     let too_large = |len: u64| {
         ApiError::new(
@@ -308,10 +303,7 @@ async fn reload_policies(
             return Err(refused(state, &id, who, json!({ "path": rel }), refusal, now).await);
         }
     };
-    let others_of = |files: &[(String, String)]| -> Vec<(String, String)> {
-        files.iter().filter(|(n, _)| *n != rel).cloned().collect()
-    };
-    if others_of(&on_disk) != others_of(&old.files) {
+    if !on_disk.same_but(&old.files, &rel) {
         let refusal = files_changed(
             &tenancy,
             tenant,
@@ -319,10 +311,9 @@ async fn reload_policies(
         );
         return Err(refused(state, &id, who, json!({ "path": rel }), refusal, now).await);
     }
-    let new_sha = on_disk
-        .iter()
-        .find(|(n, _)| *n == rel)
-        .map(|(_, sha)| sha.clone());
+    let policy_file = on_disk.get(&rel).cloned();
+    // A policy file holds no secret (a load refuses one that another key names as a secret's).
+    let new_sha = policy_file.as_ref().and_then(FileDigest::shown_sha256);
 
     // Load the tenant as a tenants reload does, with the guard in force, and build the engine
     // again from exactly the bytes that load digested. Its `tenant.toml` must be the one just
@@ -331,10 +322,9 @@ async fn reload_policies(
     // rule refuses is answered without its reason.
     let tenant_file_sha256 = old
         .files
-        .iter()
-        .find(|(n, _)| n == crate::tenancy::spec::TENANT_FILE)
-        .map(|(_, sha)| sha.clone())
-        .unwrap_or_default();
+        .get(crate::tenancy::spec::TENANT_FILE)
+        .map(|f| f.sha256.clone())
+        .ok_or_else(unknown)?;
     let guard = state.tenants().guard();
     let reading_guard = guard.clone();
     let (t, i) = (Arc::clone(&tenancy), id.clone());
@@ -361,10 +351,13 @@ async fn reload_policies(
         Ok(read) => read,
         Err(late) => return Err(refused(state, &id, who, json!({ "path": rel }), late, now).await),
     };
-    // From the bytes that read gave, with no limit: the time a policy set takes to validate is
-    // no file's.
+    // From the bytes that read gave, with no time limit: the time a policy set takes to validate
+    // is no file's, and `[tenancy] max_policy_checks` bounds its work.
     let (t, i) = (Arc::clone(&tenancy), id.clone());
+    let place = reloading.place();
     let loaded = crate::tenancy::reads::run_check(state, id.as_str().to_owned(), move || {
+        // Until the check ends, also when nobody waits for it any more.
+        let _place = place;
         let load = || {
             let loaded = read?
                 .check(&t.load_context(now, guard.clone()))
@@ -409,7 +402,7 @@ async fn reload_policies(
                     return Err(refused(state, &id, who, json!({ "path": rel }), late, now).await)
                 }
             };
-            if now_on_disk.map_or(true, |files| others_of(&files) != others_of(&old.files)) {
+            if now_on_disk.map_or(true, |files| !files.same_but(&old.files, &rel)) {
                 let refusal = files_changed(
                     &tenancy,
                     tenant,
@@ -443,9 +436,7 @@ async fn reload_policies(
     };
     // The files must still be the ones checked above: a file changed while the tenant loaded
     // is a change of another file, or a policy file other than the one this reload names.
-    if others_of(&spec.files) != others_of(&old.files)
-        || spec.files.iter().find(|(n, _)| *n == rel).map(|(_, s)| s) != new_sha.as_ref()
-    {
+    if !spec.files.same_but(&old.files, &rel) || spec.files.get(&rel) != policy_file.as_ref() {
         let refusal = files_changed(
             &tenancy,
             tenant,
@@ -453,19 +444,20 @@ async fn reload_policies(
         );
         return Err(refused(state, &id, who, json!({ "path": rel }), refusal, now).await);
     }
-    let changed = spec.digest != old.digest;
+    let changed = spec.files != old.files;
+    let digest = spec.shown(&file_key).digest();
+    let previous_digest = old.shown(&file_key).digest();
     let policy_ids = engine.policy_ids();
     let warnings = engine.validation_warnings().to_vec();
     let args = json!({
         "tenant": tenant,
         "path": rel,
         "sha256": new_sha,
-        "digest": spec.digest,
-        "previous_digest": old.digest,
+        "digest": digest,
+        "previous_digest": previous_digest,
         "changed": changed,
         "policy_ids": policy_ids,
     });
-    let digest = spec.digest.clone();
     let name = tenant.to_owned();
     let record_tenant = id.clone();
     let sha = new_sha.clone();
@@ -494,9 +486,22 @@ async fn reload_policies(
                 .map_err(|e| crate::routes::not_audited(TOOL, &ApiError::from(e)))?;
             if changed {
                 // Only this tenant's entry changes; every other entry is the same allocation,
-                // so no other tenant's built state is dropped.
+                // so no other tenant's built state is dropped. The tenants are read here, in the
+                // step that puts them back: another tenant's policy reload may have changed its
+                // own entry since this one began.
                 s.leadership.change_memory(|c| {
                     let mut next = (*s.tenants().others()).clone();
+                    #[cfg(test)]
+                    {
+                        let hook = tenancy
+                            .before_policy_swap
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone();
+                        if let Some(h) = hook {
+                            h(&name);
+                        }
+                    }
                     next.entries.insert(
                         name.clone(),
                         TenantEntry {
@@ -510,10 +515,18 @@ async fn reload_policies(
                     // otherwise end the platform's access at will with a reload of their own.
                     s.tenants().replace_others(c, next);
                 })?;
-                // The tenant's other files, its `[limits]` among them, are the ones in force,
-                // so its caps did not change; its entry did, and the shares are put in force
-                // from every change of the entries, as at a tenants reload.
-                crate::tenancy::forget_unserved(s);
+                // The state built from the spec this replaces goes now, not at the tenant's next
+                // request. This look reads no file and has the registry's locks of the built
+                // states and the builds for a moment each, so no other tenant holds it up. It
+                // comes before the record below, which waits for the store.
+                crate::tenancy::drop_out_of_force(s);
+                // No `forget_unserved`: the tenant's other files are the ones in force, and the
+                // policy file is none of them (`spec::check_paths` refuses a tenant that names
+                // it twice). So its caps, its keys, its users' token settings and its notifiers
+                // and sinks are the same, and that call may read the files of other tenants
+                // under a lock. Where the same files are at another place by now, the next build
+                // takes the token settings that name it, and a notifier or a sink runs on until
+                // the next tenants reload.
                 crate::cluster_status::record_in_force_now(s);
                 // Here, where it came in force: also when the client has gone away.
                 log_put_in_force(&name, &config, &engine, sha.as_deref());
@@ -552,8 +565,8 @@ fn log_put_in_force(
 }
 
 /// Run `read`, the next of `reads`, a read of the files of the tenant `id`, on the blocking pool
-/// within its limit and the one of them all ([`crate::tenancy::reads`]): the reload holds the
-/// tenants reload's lock, which every other reload of tenants waits for.
+/// within its limit and the one of them all ([`crate::tenancy::reads`]): the reload shares the
+/// tenants reload's lock, which every reload of all the tenants waits for.
 ///
 /// # Errors
 ///

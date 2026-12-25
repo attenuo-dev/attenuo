@@ -55,7 +55,9 @@ const TABLES: &[&str] = &[
     "encryption_keys",
     "encryption_state",
     "encryption_forget",
+    "encryption_replaced",
     "delegated_keys",
+    "sink_notes",
 ];
 
 /// Tables that hold no `tenant` column on purpose, and so are not in [`TABLES`]: `(table, why)`.

@@ -5,7 +5,8 @@
 //! holds it to that tenant's rows as well as its `WHERE`. A write is one write transaction
 //! behind the leader fence, committed with `synchronous_commit = on`, and changes only the
 //! columns the runtime role may change (`state`, `claimed_by`, `claimed_epoch`, `retired_at`)
-//! or inserts a row; it never deletes one. A read is a snapshot, not fenced: reading a key row
+//! or inserts a row; it never deletes one. A wrapped key is replaced by the schema's function
+//! `encryption_replace_wrapped`, since the runtime role may not write those columns. A read is a snapshot, not fenced: reading a key row
 //! gives no authority, and a standby reads them too. The platform's sealing time is read for
 //! the console's sessions, which only the leader reads: that read is fenced as theirs are.
 
@@ -16,7 +17,7 @@ use tokio_postgres::Row;
 
 use super::{big, fmt_time, get, parse_time, PostgresLeaseStore, Tx};
 use crate::error::AuditError;
-use crate::key_rows::{sort_rows, KeyRow, KeyRowPurpose, KeyRowState, KeyRowsIn};
+use crate::key_rows::{sort_rows, KeyRow, KeyRowPurpose, KeyRowState, KeyRowsIn, Rewrapped};
 
 fn read_row(r: &Row) -> Result<KeyRow, AuditError> {
     let purpose: String = get(r, 1)?;
@@ -30,8 +31,16 @@ fn read_row(r: &Row) -> Result<KeyRow, AuditError> {
         purpose: KeyRowPurpose::parse(&purpose)?,
         kek_backend: get(r, 2)?,
         kek_ref: get(r, 3)?,
-        kek_version: u32::try_from(version)
-            .map_err(|_| AuditError::Storage(format!("a key row's KEK version is {version}")))?,
+        // The column takes more than a KEK can have. Such a row is no key and opens with nothing. It
+        // must not keep the other rows of the tenant from being read.
+        kek_version: match version {
+            1.. => u32::try_from(version).unwrap_or(u32::MAX),
+            _ => {
+                return Err(AuditError::Storage(format!(
+                    "a key row's KEK version is {version}"
+                )))
+            }
+        },
         wrapped: get(r, 5)?,
         commitment: get(r, 6)?,
         state: KeyRowState::parse(&state)?,
@@ -182,6 +191,33 @@ impl KeyRowsIn for PostgresLeaseStore {
                 &[&t, &id, &at],
             )?;
             Ok(n == 1)
+        })
+    }
+
+    fn replace_wrapped_key(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+        before: &[u8],
+        now: &Rewrapped,
+    ) -> Result<bool, AuditError> {
+        now.check()?;
+        let version = i64::from(now.kek_version);
+        self.tenant_write(tenant, |tx| {
+            tx.batch("SET LOCAL synchronous_commit = on")?;
+            // The function takes the tenant from the transaction's own setting.
+            let r = tx.query_one(
+                "SELECT encryption_replace_wrapped($1, $2, $3, $4, $5, $6)",
+                &[
+                    &id,
+                    &before,
+                    &now.kek_backend,
+                    &now.kek_ref,
+                    &version,
+                    &now.wrapped,
+                ],
+            )?;
+            get(&r, 0)
         })
     }
 

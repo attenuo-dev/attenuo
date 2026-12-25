@@ -1645,11 +1645,15 @@ impl AuditChainsIn for PostgresAudit {
         // Its connection is then bounded by the tenant's place among the store's connections
         // (`commit_tenant`), so the appends of one chain that wait on its head hold at most
         // that bound of the pool.
-        let _held = self.inner.shares.hold(&chain, opts.slack)?;
         // Sealed before the chain's turn, a place among the connections or a connection is
-        // taken, as an append to the default chain. Its place in the tenant's share is held
-        // already, so a key service that is slow holds that too.
-        let record = self.inner.sealing.item(&chain, record)?;
+        // taken, as an append to the default chain. A key service that is slow holds the
+        // tenant's own places then, and none of the tenants' total.
+        let sealing = &self.inner.sealing;
+        let asks = sealing.needs_keys(&chain, &record);
+        let (_held, record) = self
+            .inner
+            .shares
+            .hold_with_keys(&chain, opts.slack, asks, || sealing.item(&chain, record))?;
         let deadline = std::time::Instant::now() + crate::SIGNING_BUDGET;
         let mut out = chain_engine::append_batch(
             vec![record],

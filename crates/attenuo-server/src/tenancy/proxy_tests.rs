@@ -1852,7 +1852,7 @@ async fn a_new_state_in_the_registry_takes_the_old_proxy_out_of_force() {
         })
         .await
         .unwrap();
-    registry.keep_built(
+    let (kept, before) = registry.keep_built(
         "alpha",
         spec,
         keys,
@@ -1860,6 +1860,8 @@ async fn a_new_state_in_the_registry_takes_the_old_proxy_out_of_force() {
         reloads,
         state.now(),
     );
+    assert!(matches!(kept, crate::tenant::Kept::Yes(Some(s)) if Arc::ptr_eq(&s, &second)));
+    before.let_go(registry);
 
     let r = mcp(
         &old,
@@ -2181,8 +2183,9 @@ async fn a_deny_for_a_removed_tenant_goes_to_its_own_chain() {
     );
 }
 
-/// Every write of the tenants in force is followed by `forget_unserved`, which reads the
-/// tenants only once it holds `shares_lock`: a call that read an older set (a takeover's
+/// Every write of the tenants in force but a tenant's policy reload, which changes nothing
+/// that it reads, is followed by `forget_unserved`, which reads the tenants only once it holds
+/// `shares_lock`: a call that read an older set (a takeover's
 /// put-back, or a reload) cannot apply it after a later change's call applied the newer one.
 #[tokio::test]
 async fn an_older_set_of_tenants_is_never_put_in_force_last() {
@@ -3202,3 +3205,6 @@ async fn a_quiet_tenants_expired_sessions_are_swept_within_one_run() {
 
 #[path = "user_exchange_tests.rs"]
 mod user_exchange_tests;
+
+#[path = "taken_out_tests.rs"]
+mod taken_out_tests;

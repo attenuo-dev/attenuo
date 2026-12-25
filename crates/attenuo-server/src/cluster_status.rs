@@ -5,9 +5,9 @@
 //! signing `kid` and every verifying `kid`), the policy file's text, the operators (name,
 //! role, token digest and expiry of each), the agents and PEPs with their CA files and CRLs
 //! (the digests an agents reload reports), and the TLS settings (whether `[server.tls]` is
-//! set, and its `client_certificates`). A node computes them from what it holds in memory
-//! (`in_memory`) and from its files on disk, read as the reloads read them, without putting
-//! anything in force (`on_disk`).
+//! set, its `client_certificates` and its `key_exchange`). A node computes them from what it
+//! holds in memory (`in_memory`) and from its files on disk, read as the reloads read them,
+//! without putting anything in force (`on_disk`).
 //!
 //! **The platform guard** (plan PR 9): with `[tenancy]` on, one more digest, `guard`: the
 //! SHA-256 of the `[tenancy] guard_policies` file in force ([`GUARD`]), or [`NONE`] without
@@ -84,7 +84,8 @@ use crate::state::AppState;
 pub const SETS: [&str; 5] = ["keys", "policies", "operators", "agents", "tls"];
 
 /// The prefix of a tenant's digest: `tenant:<name>`, one per tenant other than the default
-/// that is loaded (plan PR 6). None without `[tenancy]`, so the digests of a server without
+/// that is loaded (plan PR 6), made over what is shown of its files
+/// (`crate::tenancy::digests`). None without `[tenancy]`, so the digests of a server without
 /// it are what they were.
 pub const TENANT_PREFIX: &str = "tenant:";
 
@@ -354,7 +355,7 @@ impl Digests {
             .chain(either(PLATFORM_KEYS))
             .chain(named(TENANT_PREFIX))
             .chain(named(TENANT_KEYS_PREFIX))
-            .filter(|s| self.0.get(s) != other.0.get(s))
+            .filter(|s| !same_digest(self.of(s), other.of(s)))
             .collect()
     }
 
@@ -373,6 +374,11 @@ impl Digests {
                 && self.0.contains_key(s)
                 && in_force.0.get(s).map(String::as_str) == Some(UNREADABLE))
         })
+    }
+
+    /// The digest of `set`.
+    fn of(&self, set: &str) -> Option<&str> {
+        self.0.get(set).map(String::as_str)
     }
 
     /// As [`differing`](Self::differing), leaving out a set either side did not read.
@@ -454,13 +460,19 @@ impl Digests {
         }
     }
 
-    /// Replace the tenants' digests with those of `tenants` (each loaded tenant's).
-    pub(crate) fn set_tenants(&mut self, tenants: &crate::tenancy::Tenants) {
+    /// Replace the tenants' digests with those of `tenants` (each loaded tenant's), as they are
+    /// shown on the store whose key is `key` ([`crate::tenancy::digests`]). A start with tenancy
+    /// has the key or is refused; without it each tenant is [`UNREADABLE`], never left out.
+    pub(crate) fn set_tenants(
+        &mut self,
+        tenants: &crate::tenancy::Tenants,
+        key: Option<&attenuo_audit::TenantFileKey>,
+    ) {
         self.0.retain(|k, _| !k.starts_with(TENANT_PREFIX));
         for (name, e) in &tenants.entries {
             if let Some(spec) = &e.spec {
-                self.0
-                    .insert(format!("{TENANT_PREFIX}{name}"), spec.digest.clone());
+                let digest = key.map_or_else(|| UNREADABLE.to_owned(), |k| spec.shown(k).digest());
+                self.0.insert(format!("{TENANT_PREFIX}{name}"), digest);
             }
         }
     }
@@ -524,7 +536,16 @@ impl DigestOverride {
 
     /// Whether it accepts files of `combined` over the record `(epoch, seq)`.
     pub fn accepts(&self, combined: &str, epoch: u64, seq: u64) -> bool {
-        self.combined == combined && self.epoch == epoch && self.seq == seq
+        same_digest(Some(&self.combined), Some(combined)) && self.epoch == epoch && self.seq == seq
+    }
+}
+
+/// Whether two digests are the same, or both are missing. One of them may come from outside this
+/// process (a record of the store, a value an operator passes), so equal lengths take one time.
+fn same_digest(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => crate::routes::admin::constant_time_eq(a.as_bytes(), b.as_bytes()),
+        (a, b) => a.is_none() && b.is_none(),
     }
 }
 
@@ -763,7 +784,8 @@ pub fn in_memory(state: &AppState) -> Digests {
         );
     }
     let others = state.tenants().others();
-    d.set_tenants(&others);
+    // Without tenancy there are no others.
+    d.set_tenants(&others, state.tenant_file_key());
     if let Some(tenancy) = state.tenancy() {
         let keyring = state.tenants().keyring();
         d.set_tenant_keys(tenancy.key_source(), &others, &keyring);
@@ -1070,20 +1092,29 @@ pub(crate) fn guard_digest(guard: &crate::tenant::GuardInForce) -> String {
     guard.sha256.clone().unwrap_or_else(|| NONE.to_owned())
 }
 
-/// The `tls` set's digest: whether `[server.tls]` is set and its `client_certificates`, as
-/// read at start-up (a reload changes neither). [`NONE`] without `[server.tls]`. Not this
-/// node's certificate (see the module docs).
+/// The `tls` set's digest: whether `[server.tls]` is set, its `client_certificates` and its
+/// `key_exchange`, as read at start-up (a reload changes none of them). [`NONE`] without
+/// `[server.tls]`. Not this node's certificate (see the module docs). The default
+/// `key_exchange` is left out, so the digest is the one of a node of a version without the
+/// setting.
 pub(crate) fn tls_digest(state: &AppState) -> String {
-    state.main_tls.as_ref().map_or_else(
-        || NONE.to_owned(),
-        |t| {
-            let mode = match t.section().client_certificates {
-                crate::config::ClientCertificates::Off => "off",
-                crate::config::ClientCertificates::Optional => "optional",
-            };
-            sha_hex(format!("server.tls on\nclient_certificates {mode}").as_bytes())
-        },
-    )
+    tls_digest_of(state.main_tls.as_ref().map(|t| t.section()))
+}
+
+fn tls_digest_of(section: Option<&crate::config::ServerTlsSection>) -> String {
+    use crate::config::{ClientCertificates, KeyExchange};
+    let Some(t) = section else {
+        return NONE.to_owned();
+    };
+    let certificates = match t.client_certificates {
+        ClientCertificates::Off => "off",
+        ClientCertificates::Optional => "optional",
+    };
+    let key_exchange = match t.key_exchange {
+        KeyExchange::PreferPostQuantum => "",
+        KeyExchange::RequirePostQuantum => "\nkey_exchange require_post_quantum",
+    };
+    sha_hex(format!("server.tls on\nclient_certificates {certificates}{key_exchange}").as_bytes())
 }
 
 /// The SHA-256 of this node's own TLS certificate in force (hex); `None` without
@@ -1359,7 +1390,7 @@ pub(crate) async fn on_disk(state: &Arc<AppState>) -> Result<OnDisk, String> {
         unread,
     };
     if let Some(tenants) = tenants {
-        tenants.put_in(&mut on_disk);
+        tenants.put_in(&mut on_disk, state.tenant_file_key());
     }
     // The `tls` set is the settings read at start-up (a reload changes none of them); the
     // certificate is read, as a reload would, to report it and to find a file it would refuse.
@@ -1596,8 +1627,10 @@ async fn tenancy_on_disk(state: &Arc<AppState>) -> Result<Option<TenancyFound>, 
 }
 
 impl TenancyFound {
-    /// Put what was found in `on_disk`, whose digests are those in memory.
-    fn put_in(self, on_disk: &mut OnDisk) {
+    /// Put what was found in `on_disk`, whose digests are those in memory, each tenant's as it
+    /// is shown on the store whose key is `key`, as those in memory are. Without the key none can
+    /// be shown, and each is unreadable.
+    fn put_in(self, on_disk: &mut OnDisk, key: Option<&attenuo_audit::TenantFileKey>) {
         let d = &mut on_disk.digests;
         // A guard file that cannot be read is `unreadable`, with why, and the rest is still
         // reported: it differs from every digest a leader records, so a takeover is refused
@@ -1621,7 +1654,13 @@ impl TenancyFound {
                 d.0.retain(|k, _| !of_tenants(k));
                 // A tenant whose files cannot be read is `unreadable`, with why.
                 for (name, files) in tenants {
-                    let digest = files.map(|(digest, _)| digest).unwrap_or_else(|e| {
+                    let shown = files.and_then(|(files, _)| {
+                        let id = attenuo_core::TenantId::parse(&name).map_err(|e| e.to_string())?;
+                        let key =
+                            key.ok_or("the store's key for the tenants' files is not known")?;
+                        Ok(files.shown(key, &id).digest())
+                    });
+                    let digest = shown.unwrap_or_else(|e| {
                         let why = crate::tenancy::admin::scrub(&self.tenancy, &e);
                         on_disk.tenant_errors.insert(name.clone(), why);
                         UNREADABLE.to_owned()
@@ -2877,21 +2916,47 @@ fn record_alone(
 /// own chain (a tenant's policy reload, plan PR 9), made after its swap: a failure is logged,
 /// and the digests in force then name the tenant's files before the change, so a standby with
 /// the new files is refused at a takeover until an operator accepts them (fail closed).
+///
+/// Changes of several tenants may ask at the same moment. A try that began after a change holds
+/// what it changed, so of those that wait for the lock one tries for all: each waits for two
+/// tries at most, the one under way and the next, and not for one of each tenant. When that try
+/// failed the next report tries again, for all of them too.
 pub(crate) fn record_in_force_now(state: &AppState) {
     #[cfg(feature = "postgres")]
     if let (Some(store), Some(crate::cluster::Scope::Term { epoch, .. })) = (
         state.leadership.cluster_store(),
         crate::cluster::Scope::current(),
     ) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (asked, tried) = (
+            &state.leadership.in_force_asked,
+            &state.leadership.in_force_tried,
+        );
+        let mine = asked.fetch_add(1, SeqCst) + 1;
         let _lock = state
             .leadership
             .in_force_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut tried = tried
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if tried.0 == epoch && tried.1 >= mine {
+            return;
+        }
+        // Read before the digests: whoever asked by now has made its change.
+        let all = asked.load(SeqCst);
         let wanted = in_force_wanted(state);
-        let digests = in_memory(state);
+        let digests = {
+            let read = in_memory(state);
+            // Part of the read: whatever comes after it here comes after the hook too.
+            #[cfg(test)]
+            after_in_force_read(state);
+            read
+        };
         let written = record_alone(state, store, epoch, &digests);
         note_in_force(state, wanted, written.is_ok());
+        *tried = (epoch, all);
         if let Err(e) = written {
             tracing::error!(
                 error = %e,
@@ -2903,6 +2968,20 @@ pub(crate) fn record_in_force_now(state: &AppState) {
         }
     }
     let _ = state;
+}
+
+/// Tests: run the hook of [`crate::tenancy::Tenancy::after_in_force_read`].
+#[cfg(all(test, feature = "postgres"))]
+fn after_in_force_read(state: &AppState) {
+    let hook = state.tenancy().and_then(|t| {
+        t.after_in_force_read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    });
+    if let Some(h) = hook {
+        h("the digests in force");
+    }
 }
 
 /// The mark that the digests in force need another record
@@ -5034,6 +5113,32 @@ mod tests {
         );
     }
 
+    /// Nodes that differ in `key_exchange` differ in the `tls` set. At the default the digest is
+    /// the one of a node of a version without the setting, so a rolling upgrade sees no change.
+    #[test]
+    fn the_tls_digest_covers_the_key_exchange() {
+        use crate::config::{ClientCertificates, KeyExchange, ServerTlsSection};
+        let digest = |client_certificates, key_exchange| {
+            tls_digest_of(Some(&ServerTlsSection {
+                cert_pem_path: "a.crt".into(),
+                key_pem_path: "a.key".into(),
+                client_certificates,
+                key_exchange,
+            }))
+        };
+        let mut seen = std::collections::BTreeSet::from([tls_digest_of(None)]);
+        for (mode, name) in [
+            (ClientCertificates::Off, "off"),
+            (ClientCertificates::Optional, "optional"),
+        ] {
+            let prefer = digest(mode, KeyExchange::PreferPostQuantum);
+            let before = format!("server.tls on\nclient_certificates {name}");
+            assert_eq!(prefer, sha_hex(before.as_bytes()));
+            assert!(seen.insert(prefer));
+            assert!(seen.insert(digest(mode, KeyExchange::RequirePostQuantum)));
+        }
+    }
+
     /// The last keys digest of a tenant that is off is no fact of a node's files: two sides that
     /// differ in it alone do not differ, it is no set of a node, and the value an operator
     /// accepts is the same with and without it. The record of the digests in force holds it.
@@ -5574,9 +5679,9 @@ mod tests {
     fn on_disk_a_vault_key_is_not_read_and_key_files_are() {
         use crate::tenancy::keys::KeySource;
         let found: crate::tenancy::FilesStates = [
-            ("acme".to_owned(), Ok(("d1".to_owned(), true))),
-            ("beta".to_owned(), Ok(("d2".to_owned(), true))),
-            ("gone".to_owned(), Ok(("d3".to_owned(), false))),
+            ("acme".to_owned(), Ok((Default::default(), true))),
+            ("beta".to_owned(), Ok((Default::default(), true))),
+            ("gone".to_owned(), Ok((Default::default(), false))),
             ("torn".to_owned(), Err("cannot be read".to_owned())),
         ]
         .into();

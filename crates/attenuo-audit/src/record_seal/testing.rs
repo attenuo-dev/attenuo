@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Instant;
 
 use attenuo_core::{DecisionRecord, EncryptionInfo, TenantId};
@@ -57,10 +57,17 @@ pub struct TestRecordSealer {
     later: OnceLock<IndexKey>,
     /// Run once, after the next call of `open` of a sealer.
     after_open: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Run once, within the next call of `prepare`.
+    within_prepare: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     prepared: AtomicUsize,
     opened: AtomicUsize,
     /// How every call that asks the key service fails, while it does.
     down: Mutex<Option<SealingFault>>,
+    /// The key service gives no answer to an `open` while this is set.
+    hangs: Mutex<bool>,
+    answers: Condvar,
+    /// A page opens with the keys it has ([`TestRecordSealer::keep_in_memory`]).
+    in_memory: AtomicBool,
     /// Leave the key records out.
     pub skip_records: AtomicBool,
 }
@@ -110,6 +117,25 @@ impl TestRecordSealer {
         assert!(set.is_ok(), "a second index key was made before");
     }
 
+    /// From now on an `open` that asks the key service has no answer, until this is called with
+    /// `false`.
+    pub fn hang(&self, on: bool) {
+        *lock(&self.hangs) = on;
+        self.answers.notify_all();
+    }
+
+    fn wait_for_an_answer(&self) {
+        let hangs = lock(&self.hangs);
+        let answered = self.answers.wait_while(hangs, |hangs| *hangs);
+        drop(answered.unwrap_or_else(PoisonError::into_inner));
+    }
+
+    /// From now on a page that may not ask for a key opens with the keys, as if they were in
+    /// memory. Else it has none.
+    pub fn keep_in_memory(&self) {
+        self.in_memory.store(true, Ordering::SeqCst);
+    }
+
     /// The next call of `record_tags` answers `e`, after those told before it.
     pub fn fail_tags(&self, e: AuditError) {
         lock(&self.tag_faults).push_back(e);
@@ -144,6 +170,11 @@ impl TestRecordSealer {
     /// got ready, under a lock of the store.
     pub fn after_open(&self, hook: impl FnOnce() + Send + 'static) {
         *lock(&self.after_open) = Some(Box::new(hook));
+    }
+
+    /// Run `hook` once, within the next call of `prepare`, as a key service that takes its time.
+    pub fn within_prepare(&self, hook: impl FnOnce() + Send + 'static) {
+        *lock(&self.within_prepare) = Some(Box::new(hook));
     }
 
     /// How often a record was opened, or tried to be.
@@ -207,6 +238,10 @@ impl RecordSealer for Handle {
     fn prepare(&self) -> Result<Arc<dyn ReadyRecordSealer>, AuditError> {
         let s = &self.0;
         s.prepared.fetch_add(1, Ordering::SeqCst);
+        let hook = lock(&s.within_prepare).take();
+        if let Some(hook) = hook {
+            hook();
+        }
         s.asks()?;
         if let Some(e) = lock(&s.prepare_faults).pop_front() {
             return Err(e);
@@ -226,6 +261,7 @@ impl RecordSealer for Handle {
     }
 
     fn open(&self, envelope: &RecordEnvelope) -> Result<DecisionRecord, AuditError> {
+        self.0.wait_for_an_answer();
         let opened = self.0.open_record(envelope);
         let hook = lock(&self.0.after_open).take();
         if let Some(hook) = hook {
@@ -255,7 +291,8 @@ impl RecordSealer for Handle {
     }
 }
 
-/// The entries of one answer. Every key is one that would have to be asked for.
+/// The entries of one answer. Every key is one that would have to be asked for, but after
+/// [`TestRecordSealer::keep_in_memory`].
 struct TestPage {
     sealer: Handle,
     until: Option<Instant>,
@@ -265,6 +302,10 @@ struct TestPage {
 impl PageOpener for TestPage {
     fn open(&self, envelope: &RecordEnvelope) -> Result<Option<DecisionRecord>, AuditError> {
         if self.until.is_none_or(|t| Instant::now() >= t) {
+            let sealer = &self.sealer.0;
+            if sealer.in_memory.load(Ordering::SeqCst) {
+                return sealer.open_record(envelope).map(Some);
+            }
             return Ok(None);
         }
         if self.down.get() {
@@ -329,9 +370,13 @@ impl TestRecordSealing {
                 tag_faults: Mutex::default(),
                 later: OnceLock::new(),
                 after_open: Mutex::default(),
+                within_prepare: Mutex::default(),
                 prepared: AtomicUsize::default(),
                 opened: AtomicUsize::default(),
                 down: Mutex::default(),
+                hangs: Mutex::default(),
+                answers: Condvar::default(),
+                in_memory: AtomicBool::default(),
                 skip_records: AtomicBool::default(),
             })
         };

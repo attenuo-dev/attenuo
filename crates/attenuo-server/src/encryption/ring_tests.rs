@@ -4,11 +4,14 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use attenuo_audit::seal::{Cell, KeyPart, RecordEnvelope, SealError, TagField};
-use attenuo_audit::{AuditError, KeyRow, KeyRowPurpose, KeyRowState, KeyRowsIn, MemoryLeaseStore};
+use attenuo_audit::{
+    AuditError, KeyRow, KeyRowPurpose, KeyRowState, KeyRowsIn, MemoryLeaseStore, Rewrapped,
+};
 use attenuo_core::{DecisionRecord, TenantId};
 use attenuo_kms::testing::{FakeWrapper, ManualClock};
 use attenuo_kms::{
@@ -291,6 +294,17 @@ impl KeyRowsIn for Rows {
         self.inner.retire_spare_row(tenant, id, at)
     }
 
+    fn replace_wrapped_key(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+        before: &[u8],
+        now: &Rewrapped,
+    ) -> Result<bool, AuditError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.replace_wrapped_key(tenant, id, before, now)
+    }
+
     fn values_sealed_at(&self, tenant: &TenantId) -> Result<Option<OffsetDateTime>, AuditError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner.values_sealed_at(tenant)
@@ -309,6 +323,8 @@ pub(super) struct Kek {
     other_key_for: Mutex<Option<String>>,
     /// Run once inside the next unwrap, with no lock of the fake held, so it may use the ring.
     within_unwrap: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The same for the next wrap, also one that is refused.
+    within_wrap: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// From the next wrap on, unwraps are refused as by a KEK that wrapped none of the keys.
     another_from_next_wrap: AtomicBool,
     wraps: AtomicU64,
@@ -328,7 +344,7 @@ impl Kek {
         *self.refuse_unwrap.lock().unwrap() = kind;
     }
 
-    fn give_other_key_for(&self, id: Option<&str>) {
+    pub(super) fn give_other_key_for(&self, id: Option<&str>) {
         *self.other_key_for.lock().unwrap() = id.map(str::to_owned);
     }
 
@@ -372,6 +388,10 @@ impl KeyWrapper for Kek {
         deadline: Instant,
     ) -> Result<Wrapped, WrapError> {
         self.wraps.fetch_add(1, Ordering::SeqCst);
+        let hook = self.within_wrap.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
         if let Some(kind) = *self.refuse_wrap.lock().unwrap() {
             return Err(WrapError::new(kind, "the test refused the wrap"));
         }
@@ -576,6 +596,24 @@ fn a_process_that_seals_nothing_makes_no_key() {
     assert_eq!(ring.active_dek(), None);
     drop(ring);
     assert!(fx.rows.all(ACME).is_empty());
+}
+
+/// What the metrics show of a ring: no number of index keys before the chain was read, which is
+/// not "none", and the keys once they are made.
+#[test]
+fn a_ring_counts_the_index_keys_once_the_chain_was_read() {
+    let fx = Fx::new();
+    fx.seal_and_write(&fx.ring(ACME), ACME);
+    let ring = fx.ring(ACME);
+    let used = ring.in_use();
+    assert_eq!((used.dek, used.index, used.index_keys), (None, None, None));
+    ring.count_index_keys().unwrap();
+    assert_eq!(ring.in_use().index_keys, Some(1));
+    fx.seal_and_write(&ring, ACME);
+    let used = ring.in_use();
+    assert!(used.dek.is_some_and(|(_, seals)| seals > 0), "{used:?}");
+    assert!(used.index.is_some(), "{used:?}");
+    assert_eq!(used.index_keys, Some(1), "it goes on with the one it found");
 }
 
 #[test]
@@ -3358,7 +3396,7 @@ fn an_open_that_meets_keys_made_meanwhile_writes_no_row() {
 }
 
 /// A page that may make no call learns nothing of a kept key that is due: the key stays, and the
-/// next use reads neither its row nor the chain again.
+/// next use reads the chain no more and its row only to see whether it was wrapped again.
 #[test]
 fn a_page_that_may_not_ask_leaves_the_kept_keys() {
     let mut fx = Fx::new();
@@ -3373,7 +3411,9 @@ fn a_page_that_may_not_ask_leaves_the_kept_keys() {
     assert_eq!(ring.held_for_tests(), kept);
     let read = fx.rows.calls.load(Ordering::SeqCst);
     ring.open_record(theirs[0].envelope()).unwrap();
-    assert_eq!(fx.rows.calls.load(Ordering::SeqCst), read);
+    // The two keys are asked for again, each after a look at its row. None is read anew.
+    assert_eq!(fx.rows.calls.load(Ordering::SeqCst), read + 2);
+    assert_eq!(ring.held_for_tests(), kept);
 }
 
 /// Readers do not take from the ring what it seals with: a page of five entries under keys of
@@ -4605,4 +4645,405 @@ fn a_ring_of_an_encrypted_store_makes_no_first_key() {
     assert!(matches!(fails(&fx), RingError::UnknownKey(id) if id == dek_of(&sealed)));
     fx.rows.gone.lock().unwrap().clear();
     fx.seal_and_write(&fx.ring(ACME), ACME);
+}
+
+/// The smallest cache that the section takes for its unwraps leaves the ring that many opened
+/// keys beside its own.
+#[test]
+fn a_section_at_its_bound_leaves_the_ring_its_unwraps() {
+    let section: crate::config::EncryptionSection = toml::from_str(
+        "backend = \"file\"\nkey_path = \"/k\"\nmax_cached_keys = 8\nmax_unwraps_per_request = 5",
+    )
+    .unwrap();
+    section.check().unwrap();
+    assert_eq!(RingConfig::from_section(&section).max_opened_keys, 5);
+}
+
+// ---------------------------------------------------------------------------------------
+// How long a process without its keys waits for a key service that is back.
+
+/// A process that starts on a store with keys while the key service is away.
+fn started_in_an_outage() -> (Fx, Arc<KeyRing>, SealedRecord) {
+    let mut fx = Fx::new();
+    let first = fx.ring(ACME);
+    let sealed = fx.seal_and_write(&first, ACME);
+    drop(first);
+    fx.restart();
+    let ring = Arc::new(fx.ring(ACME));
+    fx.wrapper.refuse_unwrap(Some(WrapErrorKind::Unavailable));
+    (fx, ring, sealed)
+}
+
+#[track_caller]
+fn unavailable<T>(answer: Result<T, RingError>) {
+    let Err(e) = answer else {
+        panic!("the key service is away");
+    };
+    assert!(matches!(e, RingError::Unavailable(_)), "{e}");
+}
+
+/// The first seal comes after the cache's pause and not after the back-off, also when a use
+/// that made no call was refused in the pause: the two waits do not add up.
+#[test]
+fn the_first_seal_after_an_outage_waits_for_the_pause_only() {
+    let (fx, ring, _) = started_in_an_outage();
+    unavailable(ring.seal_record(&record(ACME)));
+    let calls = fx.wrapper.calls();
+    fx.wrapper.refuse_unwrap(None);
+    let second = Duration::from_secs(1);
+    for _ in 1..RETRY_PAUSE.as_secs() {
+        fx.clock.advance(second);
+        unavailable(ring.seal_record(&record(ACME)));
+    }
+    assert_eq!(fx.wrapper.calls(), calls, "no call in the pause");
+    fx.clock.advance(second);
+    fx.seal_and_write(&ring, ACME);
+
+    // The pause is that of an open, and the first seal comes near its end.
+    let (fx, ring, sealed) = started_in_an_outage();
+    unavailable(ring.open_record(sealed.envelope()));
+    let calls = fx.wrapper.calls();
+    fx.wrapper.refuse_unwrap(None);
+    fx.clock.advance(RETRY_PAUSE - second);
+    unavailable(ring.seal_record(&record(ACME)));
+    assert_eq!(fx.wrapper.calls(), calls, "no call in the pause");
+    fx.clock.advance(second);
+    fx.seal_and_write(&ring, ACME);
+}
+
+/// A wrap that found nobody sets no pause of the cache; the next key waits as long as one.
+#[test]
+fn a_wrap_that_found_nobody_is_tried_again_after_the_pause() {
+    let fx = Fx::new();
+    let ring = fx.ring(ACME);
+    fx.wrapper.refuse_wrap(Some(WrapErrorKind::Timeout));
+    for _ in 0..5 {
+        unavailable(ring.seal_record(&record(ACME)));
+    }
+    assert_eq!(fx.wrapper.wraps(), 1);
+    fx.clock.advance(RETRY_PAUSE - Duration::from_secs(1));
+    unavailable(ring.seal_record(&record(ACME)));
+    assert_eq!(fx.wrapper.wraps(), 1);
+    fx.wrapper.refuse_wrap(None);
+    fx.clock.advance(Duration::from_secs(1));
+    fx.seal_and_write(&ring, ACME);
+}
+
+/// While the cache's one call after a pause is under way, a seal does not read the store again
+/// and again: it is refused for a second at least.
+#[test]
+fn a_seal_behind_the_caches_own_try_reads_the_store_once_a_second() {
+    let (fx, ring, sealed) = started_in_an_outage();
+    unavailable(ring.open_record(sealed.envelope()));
+    fx.clock.advance(RETRY_PAUSE);
+    let after_the_first = Arc::new(AtomicU64::new(u64::MAX));
+    let (behind, rows, more) = (ring.clone(), fx.rows.clone(), after_the_first.clone());
+    *fx.wrapper.within_unwrap.lock().unwrap() = Some(Box::new(move || {
+        let asked = || rows.calls.load(Ordering::SeqCst);
+        unavailable(behind.seal_record(&record(ACME)));
+        let after_one = asked();
+        for _ in 0..5 {
+            unavailable(behind.seal_record(&record(ACME)));
+        }
+        more.store(asked() - after_one, Ordering::SeqCst);
+    }));
+    unavailable(ring.open_record(sealed.envelope()));
+    assert_eq!(after_the_first.load(Ordering::SeqCst), 0);
+}
+
+/// A seal in a thread of its own.
+fn sealing(ring: &Arc<KeyRing>) -> Receiver<Result<(), RingError>> {
+    let (tell, told) = std::sync::mpsc::channel();
+    let ring = ring.clone();
+    std::thread::spawn(move || tell.send(ring.seal_record(&record(ACME)).map(drop)));
+    told
+}
+
+/// The answer of `seal`, which waits for nothing.
+#[track_caller]
+fn at_once(seal: &Receiver<Result<(), RingError>>) -> Result<(), RingError> {
+    let answer = seal.recv_timeout(Duration::from_secs(10));
+    answer.expect("an answer while the call runs")
+}
+
+/// `seal` has no answer yet.
+#[track_caller]
+fn waits(seal: &Receiver<Result<(), RingError>>) {
+    let early = seal.recv_timeout(Duration::from_millis(200));
+    assert!(early.is_err(), "it did not wait: {early:?}");
+}
+
+type Hook = Box<dyn FnOnce() + Send>;
+
+/// For a hook of the KEK: a seal that comes now waits, and its answer goes to the receiver.
+fn one_that_waits(ring: &Arc<KeyRing>) -> (Hook, Receiver<Receiver<Result<(), RingError>>>) {
+    let (tell, told) = std::sync::mpsc::channel();
+    let ring = ring.clone();
+    let hook = move || {
+        let seal = sealing(&ring);
+        waits(&seal);
+        tell.send(seal).unwrap();
+    };
+    (Box::new(hook), told)
+}
+
+/// The hook of [`one_that_waits`] ran, and its seal came through.
+#[track_caller]
+fn came_through(told: &Receiver<Receiver<Result<(), RingError>>>) {
+    let seal = told.try_recv().expect("the key service was asked");
+    at_once(&seal).unwrap();
+}
+
+/// One seal tries a key service that was away; the others do not wait for its call.
+#[test]
+fn a_seal_does_not_wait_for_the_try_of_another() {
+    let (fx, ring, _) = started_in_an_outage();
+    unavailable(ring.seal_record(&record(ACME)));
+    let call = RingConfig::default().kms_timeout;
+    // Also when the try begins as late as a first one can still run.
+    for after in [RETRY_PAUSE, RETRY_PAUSE + call - Duration::from_secs(1)] {
+        fx.clock.advance(after);
+        let (tell, told) = std::sync::mpsc::channel();
+        let behind = ring.clone();
+        *fx.wrapper.within_unwrap.lock().unwrap() = Some(Box::new(move || {
+            tell.send(at_once(&sealing(&behind))).unwrap();
+        }));
+        unavailable(ring.seal_record(&record(ACME)));
+        unavailable(told.try_recv().expect("the key service was asked"));
+    }
+
+    // The same behind a wrap.
+    let fx = Fx::new();
+    let ring = Arc::new(fx.ring(ACME));
+    fx.wrapper.refuse_wrap(Some(WrapErrorKind::Timeout));
+    unavailable(ring.seal_record(&record(ACME)));
+    fx.clock.advance(RETRY_PAUSE);
+    let (tell, told) = std::sync::mpsc::channel();
+    let behind = ring.clone();
+    *fx.wrapper.within_wrap.lock().unwrap() = Some(Box::new(move || {
+        tell.send(at_once(&sealing(&behind))).unwrap();
+    }));
+    unavailable(ring.seal_record(&record(ACME)));
+    unavailable(told.try_recv().expect("the key service was asked"));
+}
+
+/// As above for a ring that has its index key and no data key: it has the index key given back
+/// before it makes a data key.
+#[test]
+fn a_seal_does_not_wait_for_the_try_for_a_data_key() {
+    let fx = Fx::new();
+    let ring = Arc::new(fx.ring(ACME));
+    let kek = fx.wrapper.clone();
+    *fx.wrapper.within_wrap.lock().unwrap() = Some(Box::new(move || {
+        let then = kek.clone();
+        *kek.within_wrap.lock().unwrap() = Some(Box::new(move || {
+            then.refuse_wrap(Some(WrapErrorKind::Timeout));
+        }));
+    }));
+    unavailable(ring.seal_record(&record(ACME)));
+    assert_eq!(fx.rows.of(ACME, KeyRowPurpose::Index).len(), 1);
+    assert_eq!(fx.rows.of(ACME, KeyRowPurpose::Dek).len(), 0);
+
+    fx.wrapper.refuse_unwrap(Some(WrapErrorKind::Timeout));
+    fx.clock.advance(RETRY_PAUSE);
+    let (tell, told) = std::sync::mpsc::channel();
+    let behind = ring.clone();
+    *fx.wrapper.within_unwrap.lock().unwrap() = Some(Box::new(move || {
+        tell.send(at_once(&sealing(&behind))).unwrap();
+    }));
+    unavailable(ring.seal_record(&record(ACME)));
+    unavailable(told.try_recv().expect("the key service was asked"));
+
+    // With a key service that opens keys and does not wrap, a try is two calls.
+    fx.wrapper.refuse_unwrap(None);
+    for _ in 0..2 {
+        fx.clock.advance(RETRY_PAUSE);
+        let calls = fx.wrapper.calls();
+        unavailable(ring.seal_record(&record(ACME)));
+        assert_eq!(fx.wrapper.calls() - calls, 2);
+    }
+}
+
+/// The others are refused only while the key service that was away is asked: not once it
+/// answered, in the same try or before it, and not after a failure that is old.
+#[test]
+fn a_seal_waits_for_a_key_service_that_answers() {
+    // In the first call after an old failure, and after one of the timer that went well.
+    let call = RingConfig::default().kms_timeout;
+    for (later, timer) in [(RETRY_PAUSE + call, false), (RETRY_PAUSE, true)] {
+        let (fx, ring, _) = started_in_an_outage();
+        unavailable(ring.seal_record(&record(ACME)));
+        fx.wrapper.refuse_unwrap(None);
+        fx.clock.advance(later);
+        if timer {
+            ring.could_make_a_key().unwrap();
+        }
+        let (hook, told) = one_that_waits(&ring);
+        *fx.wrapper.within_unwrap.lock().unwrap() = Some(hook);
+        fx.seal_and_write(&ring, ACME);
+        came_through(&told);
+    }
+
+    // In the second call of the first try that goes well.
+    let (fx, ring, _) = started_in_an_outage();
+    unavailable(ring.seal_record(&record(ACME)));
+    fx.wrapper.refuse_unwrap(None);
+    fx.clock.advance(RETRY_PAUSE);
+    let (hook, told) = one_that_waits(&ring);
+    let kek = fx.wrapper.clone();
+    *fx.wrapper.within_unwrap.lock().unwrap() = Some(Box::new(move || {
+        *kek.within_unwrap.lock().unwrap() = Some(hook);
+    }));
+    fx.seal_and_write(&ring, ACME);
+    came_through(&told);
+
+    // As it makes the DEK, once the index key was found.
+    let (fx, ring, _) = started_in_an_outage();
+    unavailable(ring.seal_record(&record(ACME)));
+    fx.wrapper.refuse_unwrap(None);
+    fx.clock.advance(RETRY_PAUSE);
+    let (hook, told) = one_that_waits(&ring);
+    *fx.wrapper.within_wrap.lock().unwrap() = Some(hook);
+    fx.seal_and_write(&ring, ACME);
+    came_through(&told);
+}
+
+/// The same on a store without keys, where the first call is a wrap.
+#[test]
+fn a_seal_waits_for_the_first_keys_of_a_key_service_that_answers() {
+    let first_try = || {
+        let fx = Fx::new();
+        let ring = Arc::new(fx.ring(ACME));
+        fx.wrapper.refuse_wrap(Some(WrapErrorKind::Timeout));
+        unavailable(ring.seal_record(&record(ACME)));
+        fx.wrapper.refuse_wrap(None);
+        fx.clock.advance(RETRY_PAUSE);
+        (fx, ring)
+    };
+    // As the index key is asked back, right after its wrap.
+    let (fx, ring) = first_try();
+    let (hook, told) = one_that_waits(&ring);
+    *fx.wrapper.within_unwrap.lock().unwrap() = Some(hook);
+    fx.seal_and_write(&ring, ACME);
+    came_through(&told);
+
+    // As the DEK is wrapped, once the index key was made.
+    let (fx, ring) = first_try();
+    let (hook, told) = one_that_waits(&ring);
+    let kek = fx.wrapper.clone();
+    *fx.wrapper.within_wrap.lock().unwrap() = Some(Box::new(move || {
+        *kek.within_wrap.lock().unwrap() = Some(hook);
+    }));
+    fx.seal_and_write(&ring, ACME);
+    came_through(&told);
+}
+
+/// A seal waits for another that asks no key service, whatever the last failure was: for one
+/// that takes the spare, here.
+#[test]
+fn a_seal_waits_for_one_that_takes_the_spare() {
+    let fx = Fx::new();
+    let ring = Arc::new(fx.ring(ACME));
+    fx.seal_and_write(&ring, ACME);
+    fx.clock.advance(RingConfig::default().dek_max_age / 2);
+    assert!(ring.maintain().unwrap().spare_made);
+    ring.set_active_seals_used_for_tests(RingConfig::default().max_seals_per_dek);
+    ring.failed_for_tests(RETRY_PAUSE, away());
+    let turn = ring.hold_making_for_tests();
+    let seal = sealing(&ring);
+    waits(&seal);
+    drop(turn);
+    at_once(&seal).unwrap();
+
+    // Nor is a try that ended taken for one under way.
+    let fx = Fx::new();
+    let ring = Arc::new(fx.ring(ACME));
+    fx.wrapper.refuse_wrap(Some(WrapErrorKind::Timeout));
+    for _ in 0..2 {
+        unavailable(ring.seal_record(&record(ACME)));
+        fx.clock.advance(RETRY_PAUSE);
+    }
+    fx.wrapper.refuse_wrap(None);
+    let turn = ring.hold_making_for_tests();
+    let seal = sealing(&ring);
+    waits(&seal);
+    drop(turn);
+    at_once(&seal).unwrap();
+}
+
+/// A refusal that the timer gets while a seal asks the key service does not end a try that goes
+/// well.
+#[test]
+fn a_try_that_goes_well_is_not_ended_by_the_timer() {
+    let (fx, ring, _) = started_in_an_outage();
+    unavailable(ring.seal_record(&record(ACME)));
+    fx.wrapper.refuse_unwrap(None);
+    fx.clock.advance(RETRY_PAUSE);
+    let timer = ring.clone();
+    *fx.wrapper.within_unwrap.lock().unwrap() = Some(Box::new(move || {
+        timer.failed_for_tests(Duration::from_secs(1), away());
+    }));
+    fx.seal_and_write(&ring, ACME);
+}
+
+/// A due key is asked for once in a pause, however many seals use it meanwhile, and they all go
+/// on with the key as it is kept.
+#[test]
+fn seals_with_a_due_key_make_one_call_in_a_pause() {
+    let fx = Fx::new();
+    let ring = fx.ring(ACME);
+    fx.seal_and_write(&ring, ACME);
+    fx.wrapper.fail_all(Some(WrapErrorKind::Unavailable));
+    fx.clock.advance(CacheConfig::default().cache_for());
+    let calls = fx.wrapper.calls();
+    for round in 1..=3 {
+        for _ in 0..10 {
+            fx.seal_and_write(&ring, ACME);
+        }
+        assert_eq!(fx.wrapper.calls(), calls + round, "round {round}");
+        fx.clock.advance(RETRY_PAUSE);
+    }
+}
+
+/// A try that wrote a row is not repeated after the pause: a key service that wraps and does
+/// not give the key back costs one row per back-off.
+#[test]
+fn a_try_that_wrote_a_row_waits_the_whole_back_off() {
+    let fx = Fx::new();
+    let ring = fx.ring(ACME);
+    fx.wrapper.refuse_unwrap(Some(WrapErrorKind::Unavailable));
+    unavailable(ring.seal_record(&record(ACME)));
+    assert_eq!(fx.rows.all(ACME).len(), 1);
+    let second = Duration::from_secs(1);
+    fx.clock.advance(MAKE_BACKOFF - second);
+    unavailable(ring.seal_record(&record(ACME)));
+    assert_eq!(fx.rows.all(ACME).len(), 1);
+    fx.wrapper.refuse_unwrap(None);
+    fx.clock.advance(second);
+    fx.seal_and_write(&ring, ACME);
+}
+
+fn away() -> RingError {
+    RingError::Unavailable(WrapError::new(WrapErrorKind::Timeout, "away"))
+}
+
+/// A failure that comes in late does not shorten the time after a row was written.
+#[test]
+fn a_later_failure_does_not_shorten_the_back_off() {
+    let fx = Fx::new();
+    let ring = fx.ring(ACME);
+    fx.wrapper.refuse_unwrap(Some(WrapErrorKind::Unavailable));
+    unavailable(ring.seal_record(&record(ACME)));
+    fx.wrapper.refuse_unwrap(None);
+    ring.failed_for_tests(RETRY_PAUSE, away());
+    let second = Duration::from_secs(1);
+    fx.clock.advance(MAKE_BACKOFF - second);
+    unavailable(ring.seal_record(&record(ACME)));
+    assert_eq!(fx.rows.all(ACME).len(), 1);
+    // One that lasts longer than what is left counts.
+    ring.failed_for_tests(RETRY_PAUSE, away());
+    fx.clock.advance(RETRY_PAUSE - second);
+    unavailable(ring.seal_record(&record(ACME)));
+    fx.clock.advance(second);
+    fx.seal_and_write(&ring, ACME);
 }

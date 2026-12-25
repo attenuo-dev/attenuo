@@ -987,7 +987,8 @@ async fn the_ca_of_the_entry_is_trusted_and_no_other_certificate_is() {
             .signed_by(&key, &issuer)
             .unwrap();
         let config =
-            rustls::ServerConfig::builder_with_provider(Arc::new(crate::tls::ring_provider()))
+            // Post-quantum only: whoever connects here has to offer it (ADR-0048).
+            rustls::ServerConfig::builder_with_provider(attenuo_tls::provider(attenuo_tls::KeyExchange::RequirePostQuantum))
                 .with_safe_default_protocol_versions()
                 .unwrap()
                 .with_no_client_auth()

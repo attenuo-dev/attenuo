@@ -27,8 +27,10 @@ use common::imported::{
 };
 use common::opening::{
     a_checkpoint_waits_for_the_keys, a_clear_entry_after_encryption_began_is_found,
-    a_foreign_entry_latches_the_signer, a_sealed_chain_grows_past_its_bound,
-    a_signer_waits_for_its_sealing, beginnings, other_keys, reopened,
+    a_foreign_entry_latches_the_signer, a_key_service_that_hangs_holds_up_its_own_chain,
+    a_log_that_closes_waits_for_keys_for_a_while, a_sealed_chain_grows_past_its_bound,
+    a_signer_waits_for_its_sealing, beginnings, many_encrypted,
+    more_chains_wait_than_there_are_threads, other_keys, reopened,
     sealed_entries_are_opened_and_signed, Foreign,
 };
 use common::pruning::{
@@ -37,10 +39,10 @@ use common::pruning::{
     a_prune_over_a_foreign_entry_latches, a_prune_the_guards_answer_asks_for_no_key,
     a_sealed_chain_is_pruned, a_sealed_chain_is_pruned_under_load,
     a_signer_goes_on_after_the_prune_of_another_handle, prunes_on_a_chain_with_no_signer,
-    the_records_of_an_outage_vouch_for_no_key,
+    the_record_of_a_rewrap_vouches_for_no_key, the_records_of_an_outage_vouch_for_no_key,
 };
 use common::record;
-use common::sealed::{encrypted, sealing_of, Sealed, PLAIN};
+use common::sealed::{encrypted, sealing_for, Sealed, PLAIN};
 use rusqlite::{params, Connection};
 
 fn issuer() -> Issuer {
@@ -65,6 +67,17 @@ fn on_file(check: impl FnOnce(&Sealed<SqliteAudit>, &Path, &Issuer)) {
 
 /// As [`on_file`], with a checkpoint every `every` entries too.
 fn on_file_every(every: u64, check: impl FnOnce(&Sealed<SqliteAudit>, &Path, &Issuer)) {
+    on_file_of(&encrypted(), every, |s, path, issuer| {
+        check(&s, path, issuer)
+    });
+}
+
+/// As [`on_file_every`], with the chains of `tenants` encrypted.
+fn on_file_of(
+    tenants: &[TenantId],
+    every: u64,
+    check: impl FnOnce(Sealed<SqliteAudit>, &Path, &Issuer),
+) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("audit.sqlite");
     drop(SqliteAudit::open(&path).unwrap());
@@ -77,9 +90,9 @@ fn on_file_every(every: u64, check: impl FnOnce(&Sealed<SqliteAudit>, &Path, &Is
     let log = SqliteAudit::open(&path).unwrap();
     let log = Arc::new(log.with_checkpointing(issuer.detached_signer(), every));
     let rows = SqliteLeaseStore::open(&path).unwrap();
-    let sealing = sealing_of(&log, &rows as &dyn KeyRowsIn);
+    let sealing = sealing_for(tenants, &log, &rows as &dyn KeyRowsIn);
     log.set_record_sealing(sealing.clone()).unwrap();
-    check(&Sealed { log, sealing }, &path, &issuer);
+    check(Sealed { log, sealing }, &path, &issuer);
 }
 
 #[test]
@@ -90,6 +103,30 @@ fn sealed_entries_are_opened_once_and_signed() {
 #[test]
 fn a_checkpoint_waits_for_keys_that_cannot_be_had() {
     on_file(|s, _, _| a_checkpoint_waits_for_the_keys(s));
+}
+
+#[test]
+fn a_key_service_that_hangs_holds_up_no_other_chain() {
+    on_file(|s, _, _| {
+        a_key_service_that_hangs_holds_up_its_own_chain(s, |log| log.signer_stats().failing);
+    });
+}
+
+#[test]
+fn a_chain_waits_for_a_thread_when_more_key_services_hang() {
+    on_file_of(&many_encrypted(), 5, |s, _, _| {
+        more_chains_wait_than_there_are_threads(&s, 5);
+    });
+}
+
+#[test]
+fn a_log_that_closes_signs_what_has_its_keys_in_time() {
+    on_file_of(&encrypted(), 5, |s, path, issuer| {
+        a_log_that_closes_waits_for_keys_for_a_while(s, 5, || {
+            let log = SqliteAudit::open(path).unwrap();
+            log.with_checkpointing(issuer.detached_signer(), 5)
+        });
+    });
 }
 
 #[test]
@@ -226,6 +263,11 @@ fn a_sealed_entry_under_many_clear_ones_is_found() {
             assert!(!holds(4, head) && !holds(1, 2) && !holds(4, 20), "{t}");
         }
     });
+}
+
+#[test]
+fn the_record_of_a_rewrap_is_read_apart() {
+    on_file(|s, _, _| the_record_of_a_rewrap_vouches_for_no_key(s));
 }
 
 #[test]

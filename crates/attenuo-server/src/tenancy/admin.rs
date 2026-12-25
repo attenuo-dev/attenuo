@@ -17,6 +17,7 @@
 
 use std::sync::Arc;
 
+use attenuo_audit::TenantFileKey;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::{Extension, Json};
@@ -26,6 +27,7 @@ use time::format_description::well_known::Rfc3339;
 use crate::error::ApiError;
 use crate::operators::AdminIdentity;
 use crate::state::AppState;
+use crate::tenancy::digests::Shown;
 use crate::tenancy::{Changes, Tenancy, TenantEntry, Tenants};
 
 /// The audit record's tool of a tenants reload.
@@ -36,6 +38,18 @@ fn tenancy(state: &AppState) -> Result<&Arc<Tenancy>, ApiError> {
     state
         .tenancy()
         .ok_or_else(|| ApiError::not_found("tenancy is not on"))
+}
+
+/// The store's key for what is shown of the tenants' files, there whenever tenancy is on.
+pub(crate) fn file_key(state: &AppState) -> Result<&TenantFileKey, ApiError> {
+    tenancy(state)?;
+    state.tenant_file_key().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "the store's key for the tenants' files is not known",
+        )
+    })
 }
 
 fn time_text(t: Option<time::OffsetDateTime>) -> Value {
@@ -54,20 +68,22 @@ pub(crate) fn scrub(tenancy: &Tenancy, text: &str) -> String {
 }
 
 /// One tenant's entry; with `ready` (its readiness, `null` when not served) when given.
-fn entry_json(tenancy: &Tenancy, name: &str, e: &TenantEntry, ready: Option<Value>) -> Value {
+fn entry_json(
+    tenancy: &Tenancy,
+    key: &TenantFileKey,
+    name: &str,
+    e: &TenantEntry,
+    ready: Option<Value>,
+) -> Value {
     let spec = e.spec.as_deref();
+    let shown = spec.map(|s| s.shown(key));
     let mut entry = json!({
         "name": name,
         "display_name": spec.and_then(|s| s.file.display_name.clone()),
         "loaded": spec.is_some(),
         "enabled": e.enabled(),
-        "digest": spec.map(|s| s.digest.clone()),
-        "files": spec.map(|s| {
-            s.files
-                .iter()
-                .map(|(n, sha)| json!({ "name": n, "sha256": sha }))
-                .collect::<Vec<_>>()
-        }),
+        "digest": shown.as_ref().map(Shown::digest),
+        "files": shown.as_ref().map(Shown::files_json),
         "loaded_at": time_text(e.loaded_at),
         "last_error": e.last_error.as_deref().map(|t| scrub(tenancy, t)),
         "console_roles_refused": spec.and_then(|s| s.console_roles_refused.clone()),
@@ -80,6 +96,7 @@ fn entry_json(tenancy: &Tenancy, name: &str, e: &TenantEntry, ready: Option<Valu
 
 fn tenants_json(
     tenancy: &Tenancy,
+    key: &TenantFileKey,
     tenants: &Tenants,
     ready: Option<&std::collections::BTreeMap<String, Value>>,
 ) -> Value {
@@ -90,7 +107,7 @@ fn tenants_json(
             .iter()
             .map(|(n, e)| {
                 let r = ready.map(|r| r.get(n).cloned().unwrap_or(Value::Null));
-                entry_json(tenancy, n, e, r)
+                entry_json(tenancy, key, n, e, r)
             })
             .collect::<Vec<_>>(),
         "refused_entries": tenants
@@ -180,7 +197,12 @@ pub(crate) async fn list_tenants(
             (name, r)
         })
         .collect();
-    Ok(Json(tenants_json(tenancy, &tenants, Some(&ready))))
+    Ok(Json(tenants_json(
+        tenancy,
+        file_key(&state)?,
+        &tenants,
+        Some(&ready),
+    )))
 }
 
 fn changes_json(tenancy: &Tenancy, c: &Changes) -> Value {
@@ -254,7 +276,8 @@ pub(crate) async fn reload_tenants(
     Extension(who): Extension<AdminIdentity>,
 ) -> Result<Json<Value>, ApiError> {
     let tenancy = Arc::clone(tenancy(&state)?);
-    let reloading = Arc::clone(&tenancy.reload).lock_owned().await;
+    let file_key = file_key(&state)?.clone();
+    let reloading = tenancy.reload.whole().await;
     // Before anything is read: a takeover may wait behind this reload.
     crate::tenancy::key_reload::may_still_change(&state)?;
     let now = state.now();
@@ -325,7 +348,10 @@ pub(crate) async fn reload_tenants(
         "digests": next
             .entries
             .iter()
-            .filter_map(|(n, e)| e.spec.as_ref().map(|s| (n.clone(), Value::String(s.digest.clone()))))
+            .filter_map(|(n, e)| {
+                let shown = e.spec.as_ref()?.shown(&file_key);
+                Some((n.clone(), Value::String(shown.digest())))
+            })
             .collect::<serde_json::Map<_, _>>(),
     });
     // The first keys of the tenants added or enabled again (plan PR 7), read now with no lock
@@ -406,6 +432,7 @@ pub(crate) async fn reload_tenants(
         .cloned()
         .collect();
     let keys_of = Arc::clone(&tenancy);
+    let key_of_files = file_key.clone();
     #[cfg(test)]
     let hook = tenancy
         .before_keyring_lock
@@ -447,7 +474,7 @@ pub(crate) async fn reload_tenants(
                 "tenants",
                 |d| {
                     off = crate::cluster_status::turned_off(s, &next, &retired);
-                    d.set_tenants(&next);
+                    d.set_tenants(&next, Some(&key_of_files));
                     d.set_tenant_keys(keys_of.key_source(), &next, &keyring);
                     // A tenant's keys reload recorded ahead of its swap stays named, unless
                     // this reload ends it: its tenant is off in `next`, or has another entry
@@ -519,7 +546,7 @@ pub(crate) async fn reload_tenants(
         without_keys = without_keys.len(),
         "tenants reloaded"
     );
-    let mut body = tenants_json(&tenancy, &tenants, None);
+    let mut body = tenants_json(&tenancy, &file_key, &tenants, None);
     body["warnings"] = json!(state
         .signature_limiter
         .crowded()

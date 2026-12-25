@@ -60,6 +60,7 @@ impl Server {
             cert_pem_path: cert,
             key_pem_path: key,
             client_certificates,
+            key_exchange: Default::default(),
         });
         let (router, state) = attenuo_server::build(&cfg).unwrap();
         let running = Running::start(cfg, state.clone(), router).await;
@@ -811,13 +812,13 @@ async fn handshake_failures_are_counted_by_reason() {
     drop(good);
     check(&want).await;
 
-    // Five series, fixed labels, no address.
+    // Six series, fixed labels, no address.
     let text = s.state.metrics.render();
     let series: Vec<&str> = text
         .lines()
         .filter(|l| l.starts_with("attenuo_tls_handshake_failures_total{"))
         .collect();
-    assert_eq!(series.len(), 5, "{series:?}");
+    assert_eq!(series.len(), 6, "{series:?}");
     assert!(!text.contains("127.0.0.1"), "an address in the metrics");
     s.stop().await;
 }

@@ -23,13 +23,14 @@
 //! an audit record or a status, and no admin route shows one.
 //!
 //! **When they change** ([`reconcile`]). After every change of the tenants in force (a tenants
-//! reload, a tenant's policy reload, a tenant's keys reload that changes who has keys, a
+//! reload, a tenant's keys reload that changes who has keys, a
 //! takeover's re-read of the keys and its put-back, the start), under the lock of
 //! [`crate::tenancy::forget_unserved`]: a tenant newly served whose file names them gets them
 //! started; a tenant whose sections or the files they name changed gets the changed ones
 //! stopped and started again; and a tenant removed or disabled, or whose file no longer names
 //! one, gets it stopped. A tenant whose files cannot be read now as they were checked keeps
-//! what runs.
+//! what runs. A tenant's policy reload makes no reconcile: it changes none of these sections and
+//! files, and must not wait for the files of another tenant.
 //!
 //! **A part that cannot start.** A notifier whose start fails is held
 //! ([`ApprovalNotifier::held`]): it runs no thread and sends nothing, but every notice of the
@@ -245,7 +246,6 @@ pub(crate) fn same_workers(state: &TenantState, current: Option<Arc<TenantWorker
 /// ([`TenantSpec::files`]), so nothing is read for it. A part whose key is unchanged is kept
 /// running; one whose key changed is started again.
 fn key_of(
-    tenancy: &crate::tenancy::Tenancy,
     spec: &TenantSpec,
     label: &str,
     section: &impl serde::Serialize,
@@ -259,11 +259,15 @@ fn key_of(
         h.update(b"\0");
         h.update(path.as_os_str().as_encoded_bytes());
         h.update(b"\0");
-        let name = crate::tenancy::policy_reload::relative_name(tenancy, &spec.id, path);
-        let known = spec.files.iter().find(|(n, _)| *n == name);
         // Every file a section names is among them; for one that was not, any change of the
         // tenant's files is a change of it.
-        h.update(known.map_or(&spec.digest, |(_, sha)| sha));
+        match spec.digest_of(path) {
+            Some(f) => h.update(f.sha256.as_bytes()),
+            None => spec
+                .files
+                .iter()
+                .for_each(|f| h.update(f.sha256.as_bytes())),
+        }
     }
     h.finalize().into()
 }
@@ -304,19 +308,19 @@ fn paths(p: &Option<std::path::PathBuf>) -> Vec<&std::path::Path> {
     p.iter().map(std::path::PathBuf::as_path).collect()
 }
 
-fn wanted(tenancy: &crate::tenancy::Tenancy, spec: &TenantSpec) -> Wanted {
+fn wanted(spec: &TenantSpec) -> Wanted {
     let f = &spec.file;
     Wanted {
         approval: f
             .approvals
             .notify
             .as_ref()
-            .map(|n| key_of(tenancy, spec, "approvals.notify", n, &paths(&n.secret_path))),
+            .map(|n| key_of(spec, "approvals.notify", n, &paths(&n.secret_path))),
         lease: f
             .leases
             .notify
             .as_ref()
-            .map(|n| key_of(tenancy, spec, "leases.notify", n, &paths(&n.secret_path))),
+            .map(|n| key_of(spec, "leases.notify", n, &paths(&n.secret_path))),
         export: (!f.audit.export.is_empty()).then(|| {
             let files: Vec<&std::path::Path> = f
                 .audit
@@ -333,7 +337,7 @@ fn wanted(tenancy: &crate::tenancy::Tenancy, spec: &TenantSpec) -> Wanted {
                 })
                 .filter_map(|p| p.as_deref())
                 .collect();
-            key_of(tenancy, spec, "audit.export", &f.audit.export, &files)
+            key_of(spec, "audit.export", &f.audit.export, &files)
         }),
     }
 }
@@ -440,7 +444,7 @@ fn reconcile_in(
         if !names_any && current.is_none() {
             continue;
         }
-        if unchanged(tenancy, spec, current.as_deref()) {
+        if unchanged(spec, current.as_deref()) {
             continue;
         }
         let files = match read_in_time(state, tenancy, spec, until) {
@@ -579,12 +583,8 @@ async fn retry_held_every(
 
 /// Whether every worker the files of `spec` name runs in `current` with their settings, and no
 /// other: nothing changes, and no file has to be read.
-fn unchanged(
-    tenancy: &crate::tenancy::Tenancy,
-    spec: &TenantSpec,
-    current: Option<&TenantWorkers>,
-) -> bool {
-    let want = wanted(tenancy, spec);
+fn unchanged(spec: &TenantSpec, current: Option<&TenantWorkers>) -> bool {
+    let want = wanted(spec);
     let keys_now = (
         current.and_then(|c| c.approval.as_ref().and_then(Part::running_key)),
         current.and_then(|c| c.lease.as_ref().and_then(Part::running_key)),
@@ -641,7 +641,7 @@ fn next_workers(
     spec: &TenantSpec,
     current: Option<&TenantWorkers>,
 ) -> TenantWorkers {
-    let want = wanted(tenancy, spec);
+    let want = wanted(spec);
     let id = spec.id.clone();
     let name = id.as_str().to_owned();
     // The handles of a tenant are the same whichever state holds them; the log the export

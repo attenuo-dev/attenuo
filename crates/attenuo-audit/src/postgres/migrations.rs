@@ -25,10 +25,11 @@ use std::time::Duration;
 use super::pool::{Deadline, PgConn};
 use super::{get, Tx};
 use crate::error::AuditError;
+use crate::key_rows::REPLACED_KEYS_SCHEMA;
 
 /// The schema version this build writes and reads on Postgres: the last step of
 /// `MIGRATIONS`, equal to [`SCHEMA_VERSION`](crate::SCHEMA_VERSION) of SQLite.
-pub const POSTGRES_SCHEMA_VERSION: u32 = 26;
+pub const POSTGRES_SCHEMA_VERSION: u32 = REPLACED_KEYS_SCHEMA;
 
 /// One step of the schema.
 pub(crate) struct Migration {
@@ -1699,6 +1700,148 @@ REVOKE ALL ON FUNCTION encryption_shred(TEXT) FROM PUBLIC;
     encryption_tenant_tables!(row_security)
 );
 
+/// The step of [`REPLACED_KEYS_SCHEMA`]: what a rewrap needs (ADR-0040 section 3, plan PR 10).
+///
+/// The runtime role may not write the columns of a wrapped key, nor `budget_meta`. Two functions
+/// do, and only these two things: `encryption_replace_wrapped` puts another wrapped key in the
+/// place of the one of a key row, with the name and version of its KEK, and
+/// `encryption_replace_run_limit_keys` puts three envelopes in the place of the three sealed
+/// run-limit keys. Each compares what stands there with what the caller read, under a row lock,
+/// and answers `false` for anything else. The first never goes to an older version of the same
+/// KEK; the second takes and replaces only the form of a sealed value, never a clear key. The
+/// tenant is the transaction's own (`attenuo.tenant`), as for row-level security.
+///
+/// Neither can tell whether the new bytes hold the same key: only the KEK can. The server looks
+/// before it calls them. So what is replaced is kept, by the same statement's transaction, in
+/// `encryption_replaced`: the table's owner can put it back. No role is granted anything on it,
+/// so the runtime role neither reads nor changes what it holds. `encryption_shred` deletes the
+/// rows of its tenant there too.
+const V_REPLACED: &str = concat!(
+    r#"CREATE TABLE encryption_replaced (
+    n           BIGINT      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    tenant      TEXT        NOT NULL CHECK (tenant ~ '^[a-z][a-z0-9-]{0,39}$'),
+    kind        TEXT        NOT NULL CHECK (kind IN ('key', 'run_limit_key')),
+    id          TEXT        NOT NULL CHECK (id ~ '^[A-Za-z0-9_-]{1,64}$'),
+    kek_backend TEXT        NULL,
+    kek_ref     TEXT        NULL,
+    kek_version BIGINT      NULL,
+    wrapped     BYTEA       NULL,
+    sealed      TEXT        NULL,
+    replaced_at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.clock_timestamp(),
+    CONSTRAINT encryption_replaced_form CHECK (CASE kind
+        WHEN 'key' THEN sealed IS NULL AND wrapped IS NOT NULL AND kek_backend IS NOT NULL
+            AND kek_ref IS NOT NULL AND kek_version IS NOT NULL
+        ELSE sealed IS NOT NULL AND wrapped IS NULL AND kek_backend IS NULL
+            AND kek_ref IS NULL AND kek_version IS NULL AND tenant = 'default' END)
+);
+CREATE INDEX encryption_replaced_row_idx ON encryption_replaced (tenant, kind, id, n);
+CREATE FUNCTION encryption_replace_wrapped(p_dek_id TEXT, p_before BYTEA, p_kek_backend TEXT,
+    p_kek_ref TEXT, p_kek_version BIGINT, p_wrapped BYTEA) RETURNS BOOLEAN
+    LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+DECLARE
+    of_tenant TEXT := NULLIF(pg_catalog.current_setting('attenuo.tenant', true), '');
+    held {schema}.encryption_keys%ROWTYPE;
+BEGIN
+    IF of_tenant IS NULL THEN
+        RAISE EXCEPTION 'attenuo: a wrapped key is replaced in a transaction of its tenant';
+    END IF;
+    SELECT k.* INTO held FROM {schema}.encryption_keys k
+        WHERE k.tenant = of_tenant AND k.dek_id = p_dek_id FOR NO KEY UPDATE;
+    IF NOT FOUND OR held.wrapped IS DISTINCT FROM p_before THEN
+        RETURN false;
+    END IF;
+    IF held.kek_backend IS NOT DISTINCT FROM p_kek_backend
+       AND held.kek_ref IS NOT DISTINCT FROM p_kek_ref
+       AND (p_kek_version >= held.kek_version) IS NOT TRUE THEN
+        RETURN false;
+    END IF;
+    INSERT INTO {schema}.encryption_replaced
+        (tenant, kind, id, kek_backend, kek_ref, kek_version, wrapped)
+        VALUES (held.tenant, 'key', held.dek_id, held.kek_backend, held.kek_ref,
+                held.kek_version, held.wrapped);
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'attenuo: the wrapped key was not kept';
+    END IF;
+    UPDATE {schema}.encryption_keys k
+        SET kek_backend = p_kek_backend, kek_ref = p_kek_ref, kek_version = p_kek_version,
+            wrapped = p_wrapped
+        WHERE k.tenant = held.tenant AND k.dek_id = held.dek_id;
+    RETURN true;
+END $$;
+REVOKE ALL ON FUNCTION encryption_replace_wrapped(TEXT, BYTEA, TEXT, TEXT, BIGINT, BYTEA)
+    FROM PUBLIC;
+CREATE FUNCTION encryption_replace_run_limit_keys(p_before TEXT[], p_now TEXT[]) RETURNS BOOLEAN
+    LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+DECLARE
+    names CONSTANT TEXT[] := ARRAY['value_key', 'span_key', 'user_key'];
+    held TEXT;
+BEGIN
+    IF NULLIF(pg_catalog.current_setting('attenuo.tenant', true), '') IS DISTINCT FROM 'default'
+    THEN
+        RAISE EXCEPTION 'attenuo: the run-limit keys are replaced in a transaction of the default tenant';
+    END IF;
+    IF pg_catalog.array_ndims(p_now) IS DISTINCT FROM 1
+       OR pg_catalog.array_lower(p_now, 1) IS DISTINCT FROM 1
+       OR pg_catalog.array_upper(p_now, 1) IS DISTINCT FROM 3 THEN
+        RAISE EXCEPTION 'attenuo: the three run-limit keys are replaced together';
+    END IF;
+    FOR i IN 1..3 LOOP
+        BEGIN
+            IF pg_catalog.left(p_now[i], 1) IS DISTINCT FROM '{'
+               OR (p_now[i]::pg_catalog.jsonb ->> 'sealed')
+                  IS DISTINCT FROM 'attenuo-sealed-value-v1' THEN
+                RAISE EXCEPTION 'attenuo: a run-limit key is replaced only by a sealed one';
+            END IF;
+        EXCEPTION WHEN data_exception THEN
+            RAISE EXCEPTION 'attenuo: a run-limit key is replaced only by a sealed one';
+        END;
+    END LOOP;
+    FOR i IN 1..3 LOOP
+        SELECT m.value INTO held FROM {schema}.budget_meta m WHERE m.key = names[i] FOR UPDATE;
+        IF held IS NULL OR held IS DISTINCT FROM p_before[i]
+           OR pg_catalog.left(held, 1) IS DISTINCT FROM '{' THEN
+            RETURN false;
+        END IF;
+    END LOOP;
+    FOR i IN 1..3 LOOP
+        INSERT INTO {schema}.encryption_replaced (tenant, kind, id, sealed)
+            SELECT 'default', 'run_limit_key', m.key, m.value
+            FROM {schema}.budget_meta m WHERE m.key = names[i];
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'attenuo: the run-limit key was not kept';
+        END IF;
+        UPDATE {schema}.budget_meta m SET value = p_now[i] WHERE m.key = names[i];
+    END LOOP;
+    RETURN true;
+END $$;
+REVOKE ALL ON FUNCTION encryption_replace_run_limit_keys(TEXT[], TEXT[]) FROM PUBLIC;
+CREATE OR REPLACE FUNCTION encryption_shred(p_tenant TEXT) RETURNS BIGINT LANGUAGE plpgsql VOLATILE
+    SECURITY DEFINER SET search_path = pg_catalog, {schema}, pg_temp AS $$
+DECLARE
+    deleted BIGINT;
+BEGIN
+    IF p_tenant IS NULL OR p_tenant !~ '^[a-z][a-z0-9-]{0,39}$'
+       OR p_tenant IN ('default', 'platform') THEN
+        RAISE EXCEPTION 'attenuo: only the keys of a tenant other than the default and the platform are shredded';
+    END IF;
+    IF NULLIF(pg_catalog.current_setting('attenuo.tenant', true), '') IS DISTINCT FROM p_tenant
+    THEN
+        RAISE EXCEPTION 'attenuo: the keys of tenant % are shredded in a transaction of that tenant',
+            p_tenant;
+    END IF;
+    DELETE FROM {schema}.encryption_keys k WHERE k.tenant = p_tenant;
+    GET DIAGNOSTICS deleted = ROW_COUNT;
+    DELETE FROM {schema}.encryption_replaced r WHERE r.tenant = p_tenant;
+    INSERT INTO {schema}.encryption_forget AS f (tenant, generation) VALUES (p_tenant, 1)
+        ON CONFLICT (tenant) DO UPDATE SET generation = f.generation + 1;
+    RETURN deleted;
+END $$;
+"#,
+    replaced_tenant_tables!(row_security)
+);
+
 /// Version 22: the accounts and groups of console operators (`crate::console_accounts`), as
 /// SQLite's migration 22 has them, with `boolean` for the marks and `bigint` for the numbers.
 /// The runtime role gets `SELECT, INSERT, UPDATE, DELETE` on the four tables
@@ -2208,6 +2351,27 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         // incompatible makes the refusal plain (`SchemaTooNew`).
         compatible_from: 26,
         sql: V26,
+    },
+    Migration {
+        version: crate::chains::SINK_NOTES_STEP,
+        description: "nothing: on SQLite the step adds the notes of what the checkpoint sink \
+                      took, which Postgres keeps in `checkpoint_deliveries`",
+        // As for version 24: a build of version 26 would run on this schema as it is.
+        compatible_from: crate::chains::SINK_NOTES_STEP,
+        sql: "-- nothing\n",
+    },
+    Migration {
+        version: REPLACED_KEYS_SCHEMA,
+        description: "wrapped keys replaced in place (ADR-0040 section 3): \
+                      `encryption_replace_wrapped` and `encryption_replace_run_limit_keys` \
+                      (`SECURITY DEFINER`), which first keep what they replace in \
+                      `encryption_replaced`, a new table with row-level security that no login of \
+                      the server reads or writes; `encryption_shred` deletes the tenant's rows \
+                      there too; no row is read or written",
+        // The start-up check of a build of the version before refuses a tenant table it does not
+        // know; marking the step incompatible makes the refusal plain (`SchemaTooNew`).
+        compatible_from: REPLACED_KEYS_SCHEMA,
+        sql: V_REPLACED,
     },
 ];
 
@@ -2745,7 +2909,7 @@ fn expected_triggers(version: u32) -> Vec<(&'static str, &'static str, &'static 
 /// The tables with row-level security in a schema at `version`: the lease-store tables from
 /// version 13, the tables of the tenants' chains from version 14, the pending records from
 /// version 15, the notices and the tenants' export cursors from version 17, the tables of
-/// encryption keys from version 21, then the delegated token keys.
+/// encryption keys from version 21, then the delegated token keys and the replaced keys.
 pub(super) fn tenant_tables_at(version: u32) -> Vec<&'static str> {
     match version {
         ..=12 => Vec::new(),
@@ -2754,6 +2918,7 @@ pub(super) fn tenant_tables_at(version: u32) -> Vec<&'static str> {
         15 | 16 => super::TENANT_TABLES_15.to_vec(),
         17..=20 => super::TENANT_TABLES_17.to_vec(),
         21 | 22 => super::TENANT_TABLES_21.to_vec(),
+        v if v < REPLACED_KEYS_SCHEMA => super::TENANT_TABLES_23.to_vec(),
         _ => super::TENANT_TABLES.to_vec(),
     }
 }
@@ -2801,6 +2966,17 @@ pub(super) fn audit_ready(tx: &mut Tx<'_>, version: u32) -> Result<(), AuditErro
     // The one way a key row is deleted (version 21).
     if version >= 21 {
         definers.push(("encryption_shred", "encryption_shred(text)"));
+    }
+    // The one way a wrapped key or a sealed run-limit key is replaced.
+    if version >= REPLACED_KEYS_SCHEMA {
+        definers.push((
+            "encryption_replace_wrapped",
+            "encryption_replace_wrapped(text, bytea, text, text, bigint, bytea)",
+        ));
+        definers.push((
+            "encryption_replace_run_limit_keys",
+            "encryption_replace_run_limit_keys(text[], text[])",
+        ));
     }
     for (name, signature) in definers {
         let definer: Option<bool> = tx
@@ -3035,12 +3211,14 @@ fn triggers_verdict(
             .iter()
             .any(|(n, t, f)| *n == name && *t == table && *f == function)
     };
-    // The tables the server uses: those of the expected triggers and those the migration
-    // grants its logins. A table of the schema that is none of these is not read or written
-    // by the server, so a trigger on it changes nothing the server relies on.
+    // The tables the server uses: those of the expected triggers, those the migration grants its
+    // logins, and the one that only the schema's functions write. A table of the schema that is
+    // none of these is not read or written by the server, so a trigger on it changes nothing the
+    // server relies on.
     let grants = super::privileges::granted(true, true);
     let store_table = |table: &str| {
         triggers.iter().any(|(_, t, _)| *t == table)
+            || super::REPLACED_TENANT_TABLES.contains(&table)
             || grants.iter().any(|g| {
                 g.split_once(' ')
                     .is_some_and(|(_, on)| on.split('(').next() == Some(table))
@@ -3415,6 +3593,23 @@ fn grant_runtime(tx: &mut Tx<'_>, schema: &str) -> Result<(), AuditError> {
                  GRANT EXECUTE ON FUNCTION encryption_shred(TEXT) TO attenuo_runtime;",
             )?;
         }
+        // The functions that replace a wrapped key and the sealed run-limit keys. On the table of
+        // what they replaced nobody but its owner has a privilege.
+        let replaced: bool = get(
+            &tx.query_one(
+                "SELECT to_regclass(quote_ident($1) || '.encryption_replaced') IS NOT NULL",
+                &[&schema],
+            )?,
+            0,
+        )?;
+        if replaced {
+            tx.batch(
+                "REVOKE ALL ON encryption_replaced FROM attenuo_runtime;
+                 GRANT EXECUTE ON FUNCTION encryption_replace_wrapped(TEXT, BYTEA, TEXT, TEXT, \
+                     BIGINT, BYTEA), encryption_replace_run_limit_keys(TEXT[], TEXT[]) \
+                     TO attenuo_runtime;",
+            )?;
+        }
         // The delegated token keys: a row is inserted, then only withdrawn, and never deleted.
         let delegated: bool = get(
             &tx.query_one(
@@ -3486,11 +3681,12 @@ mod tests {
 
     /// A build of the version before does not run on version 22, where it would let a person
     /// sign in whose account is blocked, nor on 23 to 26, which hold a table or an index it does
-    /// not know: it refuses the schema (`SchemaTooNew`), at open and at a takeover. This build
+    /// not know, nor on 27, which has the number alone, nor on 28, with the table of what a rewrap
+    /// replaced: it refuses the schema (`SchemaTooNew`), at open and at a takeover. This build
     /// runs on each.
     #[test]
-    fn a_build_of_the_version_before_does_not_run_on_versions_22_to_26() {
-        for version in [22, 23, 24, 25, 26] {
+    fn a_build_of_the_version_before_does_not_run_on_versions_22_to_28() {
+        for version in [22, 23, 24, 25, 26, 27, 28] {
             let step = MIGRATIONS.iter().find(|m| m.version == version).unwrap();
             assert!(!runs_on(version - 1, step.version, step.compatible_from));
             assert!(runs_on(version, step.version, step.compatible_from));
@@ -3719,6 +3915,7 @@ mod tests {
         all.extend(super::super::NOTIFY_TENANT_TABLES);
         all.extend(super::super::ENCRYPTION_TENANT_TABLES);
         all.extend(super::super::DELEGATION_TENANT_TABLES);
+        all.extend(super::super::REPLACED_TENANT_TABLES);
         all.sort_unstable();
         let mut tenant_tables = super::super::TENANT_TABLES.to_vec();
         tenant_tables.sort_unstable();
@@ -3762,7 +3959,7 @@ mod tests {
         assert_eq!(tenant_tables_at(20), super::super::TENANT_TABLES_17);
         assert_eq!(tenant_tables_at(21), super::super::TENANT_TABLES_21);
         assert_eq!(tenant_tables_at(22), super::super::TENANT_TABLES_21);
-        assert_eq!(tenant_tables_at(23), super::super::TENANT_TABLES);
+        assert_eq!(tenant_tables_at(23), super::super::TENANT_TABLES_23);
         let guards = guards_at(21);
         for (name, _) in V21_GUARDS {
             let found: Vec<_> = guards.iter().filter(|(n, _, _)| n == name).collect();
@@ -3780,6 +3977,129 @@ mod tests {
             .iter()
             .any(|(n, _, sql)| *n == "audit_meta_guard" && *sql == V18));
         assert!(!at_20.iter().any(|(n, _, _)| *n == "encryption_state_guard"));
+    }
+
+    /// The step of the replaced keys gives row-level security to its one table and to nothing
+    /// else, and the check of the version before stays as it was.
+    #[test]
+    fn the_step_of_the_replaced_keys_covers_its_one_table() {
+        let t = "encryption_replaced";
+        assert_eq!(super::super::REPLACED_TENANT_TABLES, [t]);
+        assert_eq!(V_REPLACED.matches("CREATE TABLE").count(), 1);
+        for line in [
+            format!("CREATE TABLE {t} ("),
+            format!("ALTER TABLE {t} ENABLE ROW LEVEL SECURITY;"),
+            format!("ALTER TABLE {t} FORCE ROW LEVEL SECURITY;"),
+            format!("CREATE POLICY tenant_rows ON {t} AS PERMISSIVE FOR ALL TO PUBLIC "),
+            format!("CREATE POLICY platform_read ON {t} AS PERMISSIVE FOR SELECT TO PUBLIC "),
+        ] {
+            assert_eq!(V_REPLACED.matches(&line).count(), 1, "{line}");
+        }
+        assert_eq!(V_REPLACED.matches("ROW LEVEL SECURITY").count(), 2);
+        assert_eq!(V_REPLACED.matches("CREATE POLICY").count(), 2);
+        let at = |v| tenant_tables_at(v);
+        assert_eq!(at(REPLACED_KEYS_SCHEMA), super::super::TENANT_TABLES);
+        assert_eq!(at(REPLACED_KEYS_SCHEMA - 1), super::super::TENANT_TABLES_23);
+    }
+
+    /// Whatever deletes a key row deletes what was kept of it: in the newest text of each
+    /// function of the schema, and in no statement of the server itself, which deletes none.
+    #[test]
+    fn whatever_deletes_a_key_row_deletes_what_was_kept_of_it() {
+        let mut functions = std::collections::BTreeMap::new();
+        for m in MIGRATIONS {
+            for text in m.sql.split("FUNCTION ").skip(1) {
+                // `REVOKE ... ON FUNCTION name(...)` and `EXECUTE FUNCTION name()` have no body.
+                let head = text.split("$$").next().unwrap_or_default();
+                if head.contains("RETURNS") && !head.contains(';') {
+                    let name = head.split('(').next().unwrap();
+                    let body = text.split("$$").nth(1).unwrap();
+                    functions.insert(name, body);
+                }
+            }
+        }
+        // However it is written: the case, the white space, a schema before the name.
+        let deletes = |body: &str, table: &str| {
+            let words: Vec<String> = body
+                .replace("\\\"", "")
+                .replace('"', " ")
+                .split(|c: char| c.is_whitespace() || "\\;,()'".contains(c))
+                .filter(|w| !w.is_empty())
+                .map(|w| w.to_ascii_lowercase())
+                .collect();
+            let is_it = |w: &String| w.rsplit('.').next() == Some(table);
+            (0..words.len()).any(|i| {
+                let named = match words[i].as_str() {
+                    "delete" => words.get(i + 1).is_some_and(|w| w == "from"),
+                    "truncate" => true,
+                    _ => false,
+                };
+                named && words[i + 1..].iter().take(3).any(is_it)
+            })
+        };
+        for of_one in [
+            "delete\n from  only {schema}.t WHERE",
+            "DELETE FROM t",
+            r#"TRUNCATE TABLE \"a\".\"t\";"#,
+            "TRUNCATE t",
+        ] {
+            assert!(deletes(of_one, "t"), "{of_one}");
+        }
+        assert!(!deletes("DELETE FROM t_other WHERE t", "t"));
+        let of_keys: Vec<&str> = functions
+            .iter()
+            .filter(|(_, body)| deletes(body, "encryption_keys"))
+            .map(|(name, body)| {
+                assert!(deletes(body, "encryption_replaced"), "{name}");
+                *name
+            })
+            .collect();
+        assert_eq!(of_keys, ["encryption_shred"]);
+        assert!(functions.contains_key("encryption_replace_wrapped"));
+
+        let sources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut dirs = vec![sources.clone()];
+        let (mut read, mut named) = (0, Vec::new());
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+                if path.is_dir() {
+                    if !["tests", "target", "benches", "fuzz"].contains(&name.as_str()) {
+                        dirs.push(path);
+                    }
+                    continue;
+                }
+                let is_test = name == "tests.rs" || name.ends_with("_tests.rs");
+                if !name.ends_with(".rs") || is_test {
+                    continue;
+                }
+                read += 1;
+                let text = std::fs::read_to_string(&path).unwrap();
+                if text.contains("encryption_replaced") {
+                    let below = path.strip_prefix(&sources).unwrap();
+                    named.push(below.to_str().unwrap().to_owned());
+                }
+                if name != "migrations.rs" {
+                    assert!(!deletes(&text, "encryption_keys"), "{}", path.display());
+                }
+            }
+        }
+        assert!(read > 200, "{read} files");
+        // Who else names the table: its lists, the emptiness check of an import, which copies no
+        // row of it, and the owner's commands. No export, key bundle or tenant import does.
+        named.sort_unstable();
+        assert_eq!(
+            named,
+            [
+                "attenuo-audit/src/key_rows.rs",
+                "attenuo-audit/src/postgres/import.rs",
+                "attenuo-audit/src/postgres/migrations.rs",
+                "attenuo-audit/src/postgres/mod.rs",
+                "attenuo-audit/src/postgres/replaced_keys.rs",
+                "attenuo-audit/src/store_copy.rs",
+            ]
+        );
     }
 
     /// The migration of the delegated token keys gives row-level security to its one table and

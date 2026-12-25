@@ -307,7 +307,8 @@ pub struct AppendStats {
     pub single_writer_marker_unwritten: bool,
 }
 
-/// The checkpoint signer's state, for metrics ([`SqliteAudit::signer_stats`]).
+/// The checkpoint signer's state, for metrics ([`SqliteAudit::signer_stats`], and the same of
+/// the Postgres log).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SignerStats {
     /// `head - newest checkpoint`: entries no checkpoint covers yet, as of the last commit or
@@ -494,6 +495,10 @@ pub(super) struct Inner {
     append_timeout: Duration,
     /// Appends shed so far.
     shed: ShedCounters,
+    /// The id of the checkpoint sink whose deliveries are noted, and the notes that were said to
+    /// count for nothing (`sink_notes.rs`).
+    pub(super) delivery_sink: Option<String>,
+    pub(super) unfit_notes: Mutex<std::collections::BTreeMap<String, super::sink_notes::NoteBytes>>,
     /// Each tenant's share of the writer (`crate::chain_share`).
     pub(super) shares: crate::chain_share::ChainShares,
     /// The single-writer latch ([`SqliteAudit::with_single_writer`], `single_writer.rs`).
@@ -2131,6 +2136,8 @@ impl SqliteAudit {
                 queued: std::sync::atomic::AtomicUsize::new(0),
                 append_timeout: DEFAULT_APPEND_TIMEOUT,
                 shed: ShedCounters::default(),
+                delivery_sink: None,
+                unfit_notes: Mutex::default(),
                 shares: crate::chain_share::ChainShares::default(),
                 single: super::single_writer::SingleWriter::default(),
                 sealing: crate::record_seal::SealingSlot::default(),
@@ -2872,7 +2879,7 @@ impl SqliteAudit {
 
     /// The shared state, for the builders. They run before the first append starts the writer
     /// thread (which holds the other reference), so the `Arc` is still unique.
-    fn inner_mut(&mut self) -> &mut Inner {
+    pub(super) fn inner_mut(&mut self) -> &mut Inner {
         Arc::get_mut(&mut self.inner).expect("SqliteAudit builders must run before any append")
     }
 
@@ -3303,11 +3310,18 @@ impl SqliteAudit {
         // A tenant's chain at its share of the writer is refused here, before its keys are
         // asked for, and before the record queues or takes the connection
         // (`crate::chain_share`); the place is given back on return.
-        let _share = self.inner.shares.hold(chain, slack)?;
+        //
         // Sealed here, on the caller's thread and with no lock held: getting the keys ready may
-        // call the key service, read the key rows and append the keys' own records.
-        let _ack_keys = self.inner.ready_acknowledgements(chain, &record)?;
-        let record = self.inner.sealing.item(chain, record)?;
+        // call the key service, read the key rows and append the keys' own records. It holds no
+        // place of the tenants' total meanwhile.
+        let sealing = &self.inner.sealing;
+        let asks = sealing.needs_keys(chain, &record)
+            || sealing.is_set() && self.inner.single.ack_pending(chain.tenant());
+        let (_share, (_ack_keys, record)) =
+            self.inner.shares.hold_with_keys(chain, slack, asks, || {
+                let ack_keys = self.inner.ready_acknowledgements(chain, &record)?;
+                Ok((ack_keys, sealing.item(chain, record)?))
+            })?;
         // A record that may use the slack (an operator's revocation or reload) never queues
         // behind the writer: a batch at the bound may be waiting there for the signer, with
         // the connection let go. It takes the connection itself and commits at once (ADR-0037

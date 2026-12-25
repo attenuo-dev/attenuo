@@ -820,18 +820,19 @@ impl PostgresAudit {
             );
             // Its "before" checkpoint covers rows it checked in this transaction.
             inner.signer.trust(prepared.head);
+            inner.signer.note_tail(prepared.entry.seq, prepared.head);
         }
         drop(gate);
         let pruned = done?;
         if let Some(cp) = &pruned.created_before {
             if let Some(hook) = &c.on_created {
-                super::signer::run_hook("checkpoint", cp.seq, || hook(cp));
+                inner.signer.run_hook("checkpoint", cp.seq, || hook(cp));
             }
         }
         if let Some(anchor) = &pruned.created {
             if let Some(hook) = &c.on_anchor {
                 let seq = anchor.prune_seq;
-                super::signer::run_hook("anchor", seq, || hook(anchor));
+                inner.signer.run_hook("anchor", seq, || hook(anchor));
             }
         }
         let mut outcome = pruned.outcome;

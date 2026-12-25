@@ -398,6 +398,7 @@ async fn a_request_comes_over_tls_and_names_no_client_certificate() {
         cert_pem_path: cert,
         key_pem_path: key,
         client_certificates: crate::config::ClientCertificates::Off,
+        key_exchange: crate::config::KeyExchange::default(),
     });
     let h = s.serve().await;
     let p = Provider::of(&h).await;
@@ -678,6 +679,7 @@ async fn a_server_runs_the_listener_beside_the_others() {
             cert_pem_path: cert.clone(),
             key_pem_path: key.clone(),
             client_certificates: crate::config::ClientCertificates::Off,
+            key_exchange: crate::config::KeyExchange::default(),
         });
     }
     let state = Arc::new(AppState::from_config_with_clock(&s.cfg, s.clock.clone()).unwrap());
@@ -753,6 +755,7 @@ async fn a_certificate_that_cannot_be_read_refuses_the_start() {
         cert_pem_path: missing.clone(),
         key_pem_path: missing,
         client_certificates: crate::config::ClientCertificates::Off,
+        key_exchange: crate::config::KeyExchange::default(),
     });
     let e = AppState::from_config_with_clock(&s.cfg, s.clock.clone())
         .err()
