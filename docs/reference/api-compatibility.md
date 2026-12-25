@@ -10,7 +10,7 @@ attenuo is pre-alpha at version 0.6.0. Versions follow SemVer 2.0, and before 1.
 4. **Breaking changes are announced.** Each one gets an entry under `### Changed` or `### Removed` in `CHANGELOG.md` that says what breaks and what to do, and a `BREAKING CHANGE:` footer in the commit ([CONTRIBUTING](https://github.com/attenuo-dev/attenuo/blob/main/CONTRIBUTING.md)). Where the old form can keep working next to the new one, it is first listed under `### Deprecated`, logs a warning when used, and is removed no earlier than the next minor release. `[policy] legacy_bare_actions` and `audience` in `[[idps]]` are the two deprecations so far; both still load and log a warning ([config](config.md)).
 5. **Some changes cannot have a deprecation period.** A security fix that must refuse what was accepted before ships at once, marked `BREAKING` in its changelog entry. SR-14 and SR-20 did this: each moved `ou_sig` to a new version (2, then 3), and tokens minted before were refused and had to be re-issued from the root. SR-20 also changed the audit entry hash, which is why that construction is at `v2`.
 
-Before 1.0 these are the project's intentions, checked in review, not a promise backed by tests. No compatibility test suite compares one release's wire format with the next.
+Before 1.0 these are the project's intentions, checked in review, not a promise backed by tests of every surface. One part is tested: CI runs the SDKs of the latest release, with their own integration tests and configs, against the current server (`scripts/old-sdk-smoke.sh`). A test there that a breaking change makes fail is listed in the script with its reason. Nothing else compares one release's wire format with the next.
 
 ## Surface by surface
 
@@ -30,7 +30,7 @@ Before 1.0 these are the project's intentions, checked in review, not a promise 
 | Cedar request shape | `Action::"<server>/<tool>"`, `context.input`, `context.usage`, ... ([Writing policies](../guides/writing-policies.md)) | Not stable, but changes go through deprecation, as the move from bare action ids did. |
 | OpenTelemetry span and attribute names | `attenuo.*` spans ([design/otel-export.md](../design/otel-export.md)) | Not stable. |
 | CLI commands, flags and output | [CLI commands](cli.md) | Not stable. Scripts should use `--json` output where it exists, not the text form. |
-| Python and TypeScript SDK public API | `sdk/python`, `sdk/typescript` | Not stable. Versioned with the server (`scripts/release-check.sh` fails when the three versions differ). Their integration tests (opt-in, `ATTENUO_INTEGRATION=1`) build and run the server from the same checkout; no other pairing is tested. |
+| Python and TypeScript SDK public API | `sdk/python`, `sdk/typescript` | Not stable. Versioned with the server (`scripts/release-check.sh` fails when the three versions differ). Their integration tests (opt-in, `ATTENUO_INTEGRATION=1`) build and run the server from the same checkout. CI also runs the tests of the latest release's SDKs against the current server. A new SDK with an older server is not tested. |
 | Rust crates | `attenuo-core`, `attenuo-token`, ... | Not stable and not yet published to crates.io. |
 
 ## Experimental
