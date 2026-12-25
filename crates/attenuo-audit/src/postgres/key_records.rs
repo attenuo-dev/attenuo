@@ -89,7 +89,7 @@ impl ChainKeyRecords for PostgresAudit {
         tenant: &TenantId,
         record: DecisionRecord,
     ) -> Result<AuditEntry, AuditError> {
-        check_rewrap(&record)?;
+        check_rewrap(self, tenant, &record)?;
         if tenant.is_default() {
             return self.append_with(stamped(&ChainRef::default_chain(), record)?, false);
         }

@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use attenuo_audit::record_seal::testing::unavailable;
 use attenuo_audit::record_seal::ChainKeyRecords;
-use attenuo_audit::sealed_log::{key_record, KEY_RECORD_TOOLS, KEY_STATE_TOOLS, REWRAP_TOOL};
+use attenuo_audit::sealed_log::{
+    clear_after_sealed, key_record, KEY_RECORD_TOOLS, KEY_STATE_TOOLS, REWRAP_TOOL,
+};
 use attenuo_audit::{
     AuditChainsIn, AuditEntry, AuditError, AuditLog, AuditRetention, PruneLimits, PruneOutcome,
     PRUNE_TOOL,
@@ -240,6 +242,20 @@ where
             let mut more = r.clone();
             more.session_id = Some("s".into());
             not_taken(s.log.append_rewrap(&t, more));
+            // Nor is one written that the signer would not sign over.
+            let others: [fn(&mut EncryptionInfo); 4] = [
+                |i| i.kek_ref = "keys/moved".into(),
+                |i| i.kek_backend = "vault".into(),
+                |i| i.commitment = "cd".repeat(32),
+                |i| i.key_id = "no-record".into(),
+            ];
+            for edit in others {
+                let mut other = r.encryption.clone().unwrap();
+                edit(&mut other);
+                let other = key_record(REWRAP_TOOL, other, by, r.id, r.at);
+                assert!(clear_after_sealed(&other), "the form is right");
+                not_taken(s.log.append_rewrap(&t, other));
+            }
             let e = s.log.append_rewrap(&t, r).unwrap();
             assert!(!e.is_sealed() && !e.is_header_only(), "{t}");
             written.push(e.record);

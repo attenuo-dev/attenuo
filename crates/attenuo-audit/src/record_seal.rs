@@ -207,10 +207,13 @@ pub trait ChainKeyRecords: Send + Sync {
 
     /// Append `record`, that every key of `tenant` was wrapped again ([`REWRAP_TOOL`]), to its
     /// chain, and return once it is durable. It needs no key. It may not use the checkpoint slack.
+    /// The key it names has a record in the chain, and `record` says the same of it but for a
+    /// KEK version that may be newer: the signer signs over no other.
     ///
     /// # Errors
     ///
-    /// As [`append_key_record`](Self::append_key_record).
+    /// As [`append_key_record`](Self::append_key_record), and as
+    /// [`key_records`](Self::key_records).
     fn append_rewrap(
         &self,
         tenant: &TenantId,
@@ -281,15 +284,32 @@ fn is_key_state(record: &DecisionRecord) -> bool {
     clear_after_sealed(record) && KEY_STATE_TOOLS.contains(&record.tool.as_str())
 }
 
-/// Refuse a record [`ChainKeyRecords::append_rewrap`] does not take.
-pub(crate) fn check_rewrap(record: &DecisionRecord) -> Result<(), AuditError> {
-    if is_rewrap(record) {
-        Ok(())
-    } else {
-        Err(AuditError::Storage(
-            "the record is not one that the keys were wrapped again".into(),
-        ))
+/// Refuse a record [`ChainKeyRecords::append_rewrap`] does not take for `tenant`'s chain in `log`.
+/// What the signer would refuse is not written, since it would stop at that entry for good.
+pub(crate) fn check_rewrap(
+    log: &impl ChainKeyRecords,
+    tenant: &TenantId,
+    record: &DecisionRecord,
+) -> Result<(), AuditError> {
+    let refused = |why: &str| Err(AuditError::Storage(why.into()));
+    let named = match &record.encryption {
+        Some(named) if is_rewrap(record) => named,
+        _ => return refused("the record is not one that the keys were wrapped again"),
+    };
+    let mut keys = Vec::new();
+    for tool in KEY_RECORD_TOOLS {
+        let records = log.key_records(tenant, tool)?;
+        keys.extend(records.into_iter().filter_map(|r| r.encryption));
     }
+    if !keys.iter().any(|key| key.key_id == named.key_id) {
+        return refused("the record that the keys were wrapped again names a key with no record");
+    }
+    if !agrees_with_keys(REWRAP_TOOL, named, &keys) {
+        return refused(
+            "the record that the keys were wrapped again does not agree with its key's record",
+        );
+    }
+    Ok(())
 }
 
 /// Whether `record` is a record that a tenant's keys were wrapped again, member for member.

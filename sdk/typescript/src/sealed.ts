@@ -184,10 +184,10 @@ const adminAction = async (
 
 /**
  * Whether the clear `record` may stand in a sealed log: the record of a data key or an index key
- * taken into use, one of the three about an outage of the keys, the one that they were wrapped again,
- * or a denial or an operator's lease revocation recorded while the key was unavailable, each member
- * for member. Its `tenant` is not looked at here. `sha256Hex` hashes a text; `uintAt` says whether a member was written as an
- * unsigned integer (not `1.0`).
+ * taken into use, one of the three about an outage of the keys, the one that they were wrapped
+ * again, or a denial or an operator's lease revocation recorded while the key was unavailable, each
+ * member for member. Its `tenant` is not looked at here. `sha256Hex` hashes a text; `uintAt` says
+ * whether a member was written as an unsigned integer (not `1.0`).
  */
 export async function mayFollowSealed(
   record: Obj,

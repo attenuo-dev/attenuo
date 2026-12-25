@@ -49,7 +49,7 @@ impl ChainKeyRecords for SqliteAudit {
         tenant: &TenantId,
         record: DecisionRecord,
     ) -> Result<AuditEntry, AuditError> {
-        check_rewrap(&record)?;
+        check_rewrap(self, tenant, &record)?;
         let chain = ChainRef::of(tenant);
         let record = stamped(&chain, record)?;
         self.append_with(&chain, record, true, false)
