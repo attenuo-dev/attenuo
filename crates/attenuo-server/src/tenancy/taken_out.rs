@@ -17,7 +17,7 @@
 //!
 //! | Holder | What it holds | Until |
 //! |---|---|---|
-//! | a request in progress | the state | it ends. Its body, its handler and its requests to an upstream, a broker or the store each have a time limit; the last one to end drops the state |
+//! | a request in progress | the state | it ends. Its body, its handler and its requests to an upstream, a broker or the store each have a time limit; the last one to end drops the state. The download of an audit export has a limit for idle time only |
 //! | an open stream of the tenant's proxy | the proxy: its upstream credentials, the tenant's keys and its policies; not the state | its next re-check (`[proxy] stream_recheck_seconds`), which ends it with `tenant_changed`. One that nobody reads has no re-check: it is closed [`UNREAD_MARGIN`] after that ([`bound`]) |
 //! | the proxy's answer to a request of an upstream | the upstream's credential | the time limit of its request |
 //! | a fetch of the keys of an IdP, of a SPIFFE bundle, or of a user's token at a broker | what it asks with | the time limit of its requests |
