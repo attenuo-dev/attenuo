@@ -14,7 +14,8 @@
 //! | `POST /access/v1/evaluations` | same as above | AuthZEN batch evaluation, at most `[authzen] max_batch` entries |
 //! | `POST /access/v1/search/action` | same as above | AuthZEN action search: the catalog tools of one server the pipeline would allow, at most `[authzen] max_batch` evaluated per page; one `search` audit record, no charge or approval |
 //! | `GET /.well-known/authzen-configuration` | none | AuthZEN metadata |
-//! | `GET /.well-known/jwks.json` | none | issuer public key |
+//! | `GET /.well-known/jwks.json` | none | public keys of the tokens |
+//! | `GET /.well-known/attenuo-key-certificates.json` | none | certificates of delegated token keys |
 //! | `GET /.well-known/oauth-protected-resource`, `GET /.well-known/oauth-protected-resource/mcp/{server}` | none | RFC 9728 Protected Resource Metadata of the base URL and of each MCP upstream, with `[oauth_discovery]` on ([`discovery`]) |
 //! | `GET /.well-known/oauth-authorization-server` | none | RFC 8414 metadata of the issuer and its token endpoint, with `[oauth_discovery]` on |
 //! | `GET /healthz` | none | liveness |
@@ -122,6 +123,7 @@ pub mod cluster_status;
 pub mod config;
 pub mod console_oidc;
 pub mod console_scim;
+mod delegated_keys;
 // Used by the fuzz targets.
 pub mod dpop;
 // Used by the integration tests (the paths).
@@ -716,6 +718,10 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
         .route("/readyz", get(routes::ops::readyz))
         .route("/leaderz", get(routes::ops::leaderz))
         .route("/.well-known/jwks.json", get(wellknown::jwks))
+        .route(
+            "/.well-known/attenuo-key-certificates.json",
+            get(wellknown::key_certificates),
+        )
         .route(
             "/.well-known/authzen-configuration",
             get(wellknown::authzen_configuration),

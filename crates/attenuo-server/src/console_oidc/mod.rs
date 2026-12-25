@@ -1164,7 +1164,7 @@ fn append_standing(
     match appended {
         Ok(_) => return Some(id),
         Err(e) if unfinished || matches!(e, AuditError::Sealing { .. }) => {
-            crate::routes::log_unaudited(state, actor, tool, &arguments, &logged, &e);
+            crate::routes::log_unaudited(&state.metrics, actor, tool, &arguments, &logged, &e);
         }
         Err(e) => {
             let e = ApiError::from(e);

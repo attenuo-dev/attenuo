@@ -44,6 +44,14 @@ pub const AUDIT_APPEND_FAILURE_HOLD: std::time::Duration = std::time::Duration::
 /// either is. A degraded notifier never fails readiness: notifications are best effort. With
 /// `[leases.notify]` configured, `checks.lease_notifier` follows the same rule.
 ///
+/// When delegated keys sign the tokens (ADR-0041 section 2; no setting turns that on yet),
+/// `checks.delegated_key` is `"ok"`, `"failing"` when a key signs and the next one could not be
+/// made so far, `"waiting"` when none signs because so many are in force that the next one has
+/// to wait, or `"none"` when no key signs for another reason. No token is issued in the last
+/// two. When the issuer key signs the tokens the member is there only as `"failing"`: the keys
+/// of a time before cannot be read, or their withdrawal is not made yet. It never fails
+/// readiness: tokens already issued still verify here.
+///
 /// With `[issuer.gcp_kms]`, `checks.signer_credentials` is the state of the access token the
 /// server signs in with at the key service: `"ok"`, `"expiring"` (within 5 minutes of its end) or
 /// `"failing"` (it has expired and there is no other). It never fails readiness.
@@ -188,6 +196,13 @@ pub async fn readyz(
                 "readiness: the external signer signs again"
             );
         }
+    }
+    // Delegated token keys: `failing` while the next one cannot be made, `none` while no token
+    // can be signed. Shown and not counted, for the reasons of the signer above.
+    // Without them it is there only while the rows of a time before are not read or not
+    // withdrawn.
+    if let Some(status) = state.delegated_keys().status() {
+        body["checks"]["delegated_key"] = json!(status.as_str());
     }
     show_signer_credentials(&state, &mut body);
     if single_writer_latched {

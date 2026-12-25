@@ -24,7 +24,9 @@
 //! up to that: with several files that each answer just in time it fails at its 60 s, nothing
 //! of it stays in force, the node steps down, and a takeover is tried again, by this node or
 //! another. One file that does not answer costs it at most the limit of that read, or the
-//! takeover fails with the reload whose file it is.
+//! takeover fails with the reload whose file it is. Its last step, the delegated token keys
+//! (`take_token_keys` in `crate::takeover`), waits 10 s at most and never more than half of the
+//! time that is left, and does not fail: it takes no time from the reads before it.
 //!
 //! It also waits for the keys reload of a tenant that is under way when it begins. The read of
 //! that reload has a limit for this reason too ([`crate::tenancy::key_reload`]).
@@ -46,9 +48,11 @@ use tokio::task::AbortHandle;
 pub(crate) const READ_LIMIT: Duration = Duration::from_secs(10);
 
 /// The longest a keys reload waits for `[issuer.vault]` (its CA and token files, the key's
-/// versions and the self-test; Vault's requests have limits of their own, which end sooner) or
-/// for `[issuer.gcp_kms]` (the access token, the public keys and the self-test, with such limits),
-/// and an agents reload for the check of its lists, which reads every CA and CRL file they name.
+/// versions and the self-test; Vault's requests have limits of their own, which end sooner), for
+/// `[issuer.gcp_kms]` (the access token, the public keys and the self-test, with such limits) or
+/// for `[issuer.pkcs11]` (its module, the login, the key and the self-test, each with a limit of
+/// its own, 20 s together), and an agents reload for the check of its lists, which reads every CA
+/// and CRL file they name.
 pub(crate) const CHECK_LIMIT: Duration = Duration::from_secs(20);
 
 /// How many reads of one file may be under way at once, those no reload waits for any more

@@ -642,7 +642,7 @@ impl Leadership {
 
     /// Whether the work on this thread may change what this node enforces from memory now
     /// (see [`change_memory`](Self::change_memory)).
-    fn may_change_memory(&self) -> bool {
+    pub(crate) fn may_change_memory(&self) -> bool {
         if self.is_single() {
             return true;
         }
@@ -1104,6 +1104,18 @@ impl Leadership {
             .taking_over
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = running;
+    }
+
+    /// How long the takeover that runs has left before its time limit; nothing when none runs.
+    pub(crate) fn takeover_time_left(&self) -> Duration {
+        let deadline = self
+            .backoff
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reload_deadline;
+        deadline.map_or(Duration::ZERO, |d| {
+            d.saturating_duration_since(tokio::time::Instant::now())
+        })
     }
 
     /// Whether the takeover attempt `attempt` of `(term, epoch)` runs now: begun and not yet
@@ -1599,6 +1611,10 @@ pub const LEADER_ONLY_ROUTES: &[(&str, &str)] = &[
          there could trust a key the leader retired",
     ),
     (
+        "/.well-known/attenuo-key-certificates.json",
+        "the certificates of the keys in the JWKS, from the node that serves it",
+    ),
+    (
         "/.well-known/authzen-configuration",
         "metadata of the node that decides; one source with the keys",
     ),
@@ -1639,6 +1655,10 @@ pub const LEADER_ONLY_ROUTES: &[(&str, &str)] = &[
     (
         "/t/{tenant}/.well-known/jwks.json",
         "as /.well-known/jwks.json",
+    ),
+    (
+        "/t/{tenant}/.well-known/attenuo-key-certificates.json",
+        "as /.well-known/attenuo-key-certificates.json",
     ),
     (
         "/.well-known/authzen-configuration/t/{tenant}",
@@ -3415,8 +3435,12 @@ mod tests {
             ("sink/owed.rs", 2, "its JobTimer; each page of what the sink is owed is a task under Scope::Term of the pair the run was started in"),
             ("sink.rs", 1, "the delivery thread: with a gate (Workers), each delivery and its settling under Scope::Term of the item's term, nothing while the node does not serve"),
             ("audit_export/mod.rs", 1, "the export thread: with a gate (Workers), each step under Scope::Term of the term it began in, its cursors registered again at each new term"),
+            ("delegated_keys/mod.rs", 1, "the thread that keeps the delegated token keys: with a leader lease each step is under Scope::Term of the term served, and a step whose term ended changes nothing; the only node of a store has no scope"),
             ("dpop.rs", 1, "the DPoP liveness beat: on SQLite a write to its file; with a gate (Workers), each write under Scope::Term, none while the node does not serve"),
             ("external_signer/core.rs", 2, "the external signer's thread: no store"),
+            ("external_signer/pkcs11/login.rs", 1, "the thread that reads an HSM's PIN file again: no store"),
+            ("external_signer/pkcs11/module.rs", 1, "the thread that loads the PKCS#11 module at a start or a keys reload: no store"),
+            ("external_signer/pkcs11/workers.rs", 1, "the threads that call the PKCS#11 module: no store"),
             ("external_signer/test_vault.rs", 2, "tests only: the threads of the Vault the tests start, no store"),
             ("cloud/refresh.rs", 1, "the thread that refreshes a cloud signer's credentials (AWS or Google Cloud) over HTTP: no store"),
             ("client_spiffe_endpoint.rs", 1, "fetches a SPIFFE bundle: no store"),
@@ -3674,6 +3698,12 @@ mod tests {
                                        put_keyring_in_force: the new keyring with the tenants \
                                        that get keys held, then with their keys once their \
                                        chains have them";
+        const DELEGATED: &str = "one inside Leadership::change_memory: the certificates of the \
+                                 store and the keys the leader made; one inside \
+                                 Leadership::hold_memory, on a node that does not lead any \
+                                 more, and at the begin of a term before the rows are read: \
+                                 the keys in force without the delegated ones, so nothing is \
+                                 trusted or signed with that was not before";
         const INSTALL: &str = "AppState::install_tenancy, on the only handle to a state that \
                                does not serve yet (Changing::unshared from &mut AppState), at \
                                a start with tenancy on";
@@ -3723,6 +3753,15 @@ mod tests {
             ("takeover.rs", ".replace_keyring(", 1, PUT_BACK),
             ("takeover.rs", ".replace_guard(", 1, PUT_BACK),
             ("tenancy/guard.rs", ".swap(", 1, GUARDED),
+            ("delegated_keys/manager.rs", ".swap(", 2, DELEGATED),
+            (
+                "delegated_keys/manager.rs",
+                "hold_memory(",
+                1,
+                "hold_none: the delegated keys of a node that does not lead any more, or that \
+                 has not read the rows of its term yet, leave its memory. It only takes keys \
+                 away, so whatever the term it loosens nothing",
+            ),
             ("tenancy/guard.rs", ".loaded_policies.update(", 1, GUARDED),
             ("tenancy/guard.rs", ".replace_guard(", 1, GUARDED),
             ("tenancy/policy_reload.rs", ".replace_others(", 1, GUARDED),
@@ -3801,6 +3840,12 @@ mod tests {
                  the stores' admission and ended the takeover's own work",
             ),
             (
+                "external_signer/pkcs11/login.rs",
+                ".swap(",
+                1,
+                "whether an HSM's PIN file is being read again: an atomic flag, not a set in force",
+            ),
+            (
                 "client_spiffe_endpoint.rs",
                 ".swap(",
                 1,
@@ -3843,6 +3888,8 @@ mod tests {
             ("client_spiffe_endpoint.rs", 6, "SPIFFE bundles, fetched from their source"),
             ("clientauth.rs", 1, "the agents and peps in force: changed through change_memory"),
             ("cluster.rs", 54, "the leadership's own state: its role, counters and gauges (the replication and rollback ones too, the unjudged references, the chains the sink was late for, the audit store's count of the chains with no delivery that counts, the import pins that are not the leader's, the requests that wait at the gate, and whether the digests in force wait to be recorded again), the clock gap, the in-force lock, how many changes asked for a record of the digests in force and which of them the last try covered, the digests a tenant keys reload recorded in force ahead of its swap, the keys digests a takeover kept for tenants it could not read, the accepted digests and the last refused override value, the records a takeover holds back and the full rollback check, set once at start (none of them a set in force)"),
+            ("delegated_keys/mod.rs", 3, "the end of the keys' thread, the lock that holds that end off while a new key is recorded and published, and whether the thread runs"),
+            ("delegated_keys/manager.rs", 8, "the keys the thread made, the certificates it read and the withdrawal still owed to the store, all of one (term, epoch) and dropped with it; the lock that makes one key at a time; the hold of a keys reload on the first of these locks; and whether its last try failed or has to wait, or the rows of a new term are not read yet, which only the metrics and readiness show. What of them is in force goes there through change_memory"),
             ("dpop.rs", 13, "proof jtis seen (only refuses more), the liveness beat, the restart and takeover fence (only rises, so only refuses more), whether a takeover set it (the refusal text only), and the check of the tenants served, set once at start"),
             ("early_close.rs", 1, "one response's own state"),
             ("encryption/measure.rs", 4, "metrics, read by no decision: the calls to the key service of [encryption] by result, the data keys made, and the log's count of records with their header only (ADR-0040)"),
@@ -3879,9 +3926,9 @@ mod tests {
             ("scim/store_places.rs", 1, "how many calls of the identity provider are inside the store, and those that wait: a bound on work of this process, as that of limits.rs"),
             ("console_scim.rs", 1, "the identity provider's tokens in force: changed through change_memory, by the operators reload"),
             ("in_force.rs", 1, "the cell of a set in force: written only with the Changing proof that change_memory and put_back_memory make"),
-            ("issuer_keys.rs", 3, "the keys in force (changed through change_memory) and their generation counter"),
+            ("issuer_keys.rs", 4, "the keys in force (changed through change_memory) and their generation counter; and the body of the JWKS of one second, made of the keys it is kept with"),
             ("limits.rs", 20, "the size of the share a tenant served before its own is set gets (set from the tenants in force after each change of them); the two fields a share made for a tenant served before its caps were set starts with (its table size and that it is served); rate windows and in-flight counts, each tenant's rate tables (made at its first request, kept while the tenant is served), each served tenant's share of the in-flight cap, admin share, places kept for its revokes, count of revokes that wait for its state and table size (set from the tenants in force after each change of them, kept while a request still holds a place), the size of each in-flight count and the places it still owes after a shrink, how many each ever gave (cfg(test)), the check of the tenants served, set once at start; and how many opened copies, and how many key bundles, of each chain hold a place, which only refuses one more: a count made late refuses more, never less"),
-            ("metrics.rs", 156, "metrics, read by no decision (the access tokens of the external signers in use, for /readyz, the keys of [encryption], the metrics of the identity provider's listener and the counters of users' tokens, each set once at start, and those of each tenant with the upstreams they count, which follow the tenants in force, the tenants' notifier, export and egress series, each tenant's session share gauges, whether the tenancy digest sets are written, the store's tenancy state as last read (set once at a start with tenancy on), the count of directories refused for a retired name, the failed sign-in counters, the count of malformed client messages, the finished TLS handshakes by key exchange and the counts of sealed records a sink sent unopened among them)"),
+            ("metrics.rs", 161, "metrics, read by no decision (the access tokens of the external signers in use, for /readyz, the keys of [encryption], the metrics of the identity provider's listener and the counters of users' tokens, each set once at start, and those of each tenant with the upstreams they count, which follow the tenants in force, the tenants' notifier, export and egress series, each tenant's session share gauges, whether the tenancy digest sets are written, the store's tenancy state as last read (set once at a start with tenancy on), the count of directories refused for a retired name, the failed sign-in counters, the count of malformed client messages, the finished TLS handshakes by key exchange and the counts of sealed records a sink sent unopened among them)"),
             ("reload_reads.rs", 2, "the reads of the reloads that have not ended, which only refuse one more read; and the limit its tests set"),
             ("replay.rs", 4, "the cap of the share a tenant served before its own is set gets (set from the tenants in force after each change of them); the check of the tenants served, set once at start (a tenant served before its share is set gets a default one, never none); each served tenant's count of live replay markers and its generation (set from the tenants in force after each change of them, read again from the store at each seeding): a count made late refuses more, never less"),
             ("notify.rs", 12, "the notifier threads' state: the outbox cursor names its term (Workers), and a new term drops what an earlier one queued and reads the outbox again; the count of backlog reads refused for now, which only sets when the outbox is read again; the rows queued now, which a read of the outbox skips, and when the next sweep reads it again; a held notifier's backlog, set to drain for good, so it only stores; and the tests' shorter sweep and lower cap of open notices (cfg(test))"),
@@ -3913,6 +3960,11 @@ mod tests {
             ("external_signer/test_vault.rs", 3, "a Vault for the tests, in the tests' process: its keys, what it signed, and the flags that make it refuse and stop"),
             ("external_signer/limiter.rs", 3, "the slots of an external signer's rate limit with its rate (changed inside change_memory by the keys reload, and put back by a failed takeover), what the platform's own signers owe of them and the tenants that share them: they only refuse a signature or make it wait; whether a signer is still being connected, until when its first signatures may wait and the slots it holds for them; and the clock its tests move by hand, with the thread that makes a server by it"),
             ("external_signer/gcp_kms.rs", 3, "the access token Google refused last, and the longest message it has signed: which token is replaced and how a refusal for a size is told from another one, never what the node enforces"),
+            ("external_signer/pkcs11/fake.rs", 4, "tests only (cfg(test)): the state of the module the tests make up"),
+            ("external_signer/pkcs11/hsm.rs", 5, "the longest message the HSM has signed, which tells a refusal for a size from another one, the PIN an HSM's sessions log in with, the last refusal of one, and the public key that the first session read, set once, which a session's test signature is checked with: what the server signs in with at the HSM and whether a session is used, never what the node enforces"),
+            ("external_signer/pkcs11/login.rs", 5, "whether an HSM's PIN file is being read, whether a login to a token is under way, the digests of the PINs the token refused and took, the unclear answers in a row and whether it said that its PIN is locked: they only refuse a login"),
+            ("external_signer/pkcs11/lost.rs", 5, "how many threads did not come back from the PKCS#11 module or are closing their sessions, when each piece of work counts as a hang, and the pools that are told of it: they only decide whether a new thread is started"),
+            ("external_signer/pkcs11/workers.rs", 3, "the calls that wait for the PKCS#11 module, the sessions with what is known of them and the threads that use them: they only decide which signature is asked for, when, and with which session"),
             ("external_signer/vault.rs", 1, "the last refusal of the Vault token: with which token a signature was refused and how long it may wait for the token file; it decides nothing this node allows"),
             ("cloud/refresh.rs", 2, "a cloud signer's temporary credentials (AWS or Google Cloud) and how their last refresh went, held by the provider and by its refresh thread: what the server signs in with at the key service, never what the node enforces"),
             ("proxy/label.rs", 6, "requests forwarded (calls allowed, list requests and the rest) whose answers may still arrive, the counter that names the POST holding them, and those one body has answered, claimed, or taken and not relayed yet: they pass on the answer of a call decided in its own term, and decide nothing new"),
@@ -3940,7 +3992,7 @@ mod tests {
                     PUT_BACK => "put_back_memory(",
                     KEYRING => "put_keyring_in_force(",
                     // The nearest of the two; no other call ends so in that file.
-                    HOLD_OR_GUARDED => "_memory(",
+                    HOLD_OR_GUARDED | DELEGATED => "_memory(",
                     _ => continue,
                 };
                 for i in at {

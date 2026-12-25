@@ -570,6 +570,52 @@ describe("AdminClient", () => {
     expect([rep.maxSignaturesPerSecond, rep.previousMaxSignaturesPerSecond]).toEqual(expected);
   });
 
+  // The flag is sent only when it is set, since an older server refuses it; the answer says what
+  // was withdrawn, which key signs now, and why the reload was refused if it was.
+  it("tells a withdrawal from the keys reload after it", async () => {
+    const withdrawal = { withdrawn: ["d1"], in_force: ["d1", "d2"], read_failed: true };
+    const made = mockFetch(() =>
+      jsonResponse({
+        ...keysReloadAnswer,
+        token_signing_kid: "d3",
+        withdrawal: { ...withdrawal, audit_id: "w1" },
+      }),
+    );
+    const rep = await new AdminClient(URL_, "adm", { fetch: made.fetch }).keysReload({
+      withdrawDelegatedKeys: true,
+    });
+    expect(made.calls[0]!.body).toEqual({ withdraw_delegated_keys: true });
+    expect(rep.withdrawal).toEqual({
+      withdrawn: ["d1"],
+      inForce: ["d1", "d2"],
+      readFailed: true,
+      auditId: "w1",
+    });
+    expect([rep.tokenSigningKid, rep.refused]).toEqual(["d3", undefined]);
+
+    const half = mockFetch(() =>
+      jsonResponse({
+        ...keysReloadAnswer,
+        audit_id: null,
+        token_signing_kid: null,
+        withdrawal: { ...withdrawal, audit_id: null },
+        refused: { error: "keys_signer_failed", detail: "away" },
+      }),
+    );
+    const refused = await new AdminClient(URL_, "adm", { fetch: half.fetch }).keysReload({
+      withdrawDelegatedKeys: true,
+    });
+    expect(refused.refused).toEqual({ error: "keys_signer_failed", detail: "away" });
+    expect([refused.withdrawal!.auditId, refused.tokenSigningKid]).toEqual([undefined, undefined]);
+    const plain = mockFetch(() => jsonResponse(keysReloadAnswer));
+    const none = await new AdminClient(URL_, "adm", { fetch: plain.fetch }).keysReload();
+    expect([none.withdrawal, none.refused, none.tokenSigningKid]).toEqual([
+      undefined,
+      undefined,
+      undefined,
+    ]);
+  });
+
   it.each(["keys_reload_drops_current", "keys_reload_drops_audit_key", "key_file_invalid"])(
     "surfaces the keys reload refusal %s with its code",
     async (code) => {

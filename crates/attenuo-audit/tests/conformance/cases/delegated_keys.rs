@@ -289,6 +289,91 @@ pub fn a_withdrawal_takes_every_row_in_force_once(f: &dyn Factory) {
     assert_eq!(marked(&old.kid), None, "{name}");
 }
 
+/// A retire of a name withdraws the keys made under it with the name's row, and no other
+/// tenant's; one that is refused withdraws none. A key that is stored for the name after that
+/// keeps the name from being served again until an hour past its time.
+pub fn a_retired_name_keeps_none_in_force(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let (keys, log) = (&db.raw, &db.raw_log);
+    let (mine, theirs) = (
+        TenantId::parse("name-a").unwrap(),
+        TenantId::parse("name-b").unwrap(),
+    );
+    let a = authority();
+    log.tenant_names_serve(&[mine.clone(), theirs.clone()], T0)
+        .unwrap();
+    // It ended half an hour ago: a clock that is behind may find it in force.
+    let ended = row(&a, &mine, -2);
+    let (now, next) = (row(&a, &mine, 0), row(&a, &mine, 1));
+    let other = row(&a, &theirs, 0);
+    for r in [&ended, &now, &next] {
+        assert!(keys.insert_delegated_key(&mine, r).unwrap(), "{name}");
+    }
+    assert!(keys.insert_delegated_key(&theirs, &other).unwrap());
+    let at = T0 + Duration::minutes(30);
+    // A memory store and a SQLite store in memory keep the keys apart from the names.
+    if name.ends_with("memory") {
+        assert_eq!(
+            log.tenant_name_counts(&mine, at)
+                .unwrap()
+                .delegated_keys_until,
+            None,
+            "{name}"
+        );
+        return;
+    }
+    let until = |tenant: &TenantId, at| {
+        let counts = log.tenant_name_counts(tenant, at).unwrap();
+        let refused = match counts.keys_in_force(tenant) {
+            None => false,
+            Some(AuditError::Tenancy { code, .. }) => code == "tenant_name_keys_in_force",
+            Some(e) => panic!("{name}: {e}"),
+        };
+        assert_eq!(refused, counts.delegated_keys_until.is_some(), "{name}");
+        counts.delegated_keys_until
+    };
+    assert_eq!(until(&mine, at), Some(next.verify_until), "{name}");
+    log.tenant_name_retire(&mine, "r-1", at).unwrap();
+    for r in [&ended, &now, &next] {
+        let row = keys.delegated_key(&mine, &r.kid).unwrap().unwrap();
+        assert_eq!(row.withdrawn_at, Some(at), "{name}");
+    }
+    assert_eq!(until(&mine, at), None, "{name}");
+    assert_eq!(until(&theirs, at), Some(other.verify_until), "{name}");
+    let kept = keys.delegated_keys_in_force(&theirs, at).unwrap();
+    assert_eq!(kept, [other], "{name}");
+
+    let late = row(&a, &mine, 0);
+    assert!(keys.insert_delegated_key(&mine, &late).unwrap(), "{name}");
+    assert!(log.tenant_name_retire(&mine, "r-2", at).is_err(), "{name}");
+    let back = keys.delegated_key(&mine, &late.kid).unwrap();
+    assert_eq!(back, Some(late.clone()), "{name}: a refused retire");
+    let end = OffsetDateTime::from_unix_timestamp(late.verify_until).unwrap() + Duration::HOUR;
+    let second = Duration::SECOND;
+    assert_eq!(until(&mine, end - second), Some(late.verify_until));
+    assert_eq!(until(&mine, end), None, "{name}");
+    if name == "postgres" {
+        // Serving the name again is the schema owner's step.
+        return;
+    }
+    let state = || {
+        let rows = log.tenant_names().unwrap();
+        let row = rows.into_iter().find(|r| r.tenant == mine).unwrap();
+        (row.state, row.record_id)
+    };
+    let before = state();
+    let refused = log.tenant_name_reuse(&mine, "r-3", end - second);
+    assert!(
+        matches!(&refused, Err(AuditError::Tenancy { code, .. })
+            if *code == "tenant_name_keys_in_force"),
+        "{name}: {refused:?}"
+    );
+    assert_eq!(state(), before, "{name}");
+    log.tenant_name_reuse(&mine, "r-3", end).unwrap();
+    assert_ne!(state(), before, "{name}");
+}
+
 /// Every method keeps to the tenant it names: a row of one tenant is unknown to every other,
 /// and the platform, which signs no tokens, can hold none.
 pub fn each_tenant_keeps_its_rows(f: &dyn Factory) {

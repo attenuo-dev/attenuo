@@ -97,7 +97,7 @@ async fn node(db: &Db, d: &Deployment, name: &str) -> Node {
             wrapper,
         };
         let system = attenuo_core::clock::system_clock();
-        AppState::from_config_accepting_encryption_for_tests(&cfg, system, storage, keys)
+        AppState::from_config_accepting_encryption_for_tests(&cfg, system, storage, keys, None)
             .map(Arc::new)
     })
     .await

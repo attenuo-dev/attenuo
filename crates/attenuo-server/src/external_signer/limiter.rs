@@ -4,7 +4,7 @@
 //! The server has one limiter, whatever key service holds its keys, made at its start and
 //! kept until it ends: the signers come and go with the reloads, the limiter stays, so a
 //! reload hands out no new full bucket and takes no tenant's credit, also one that moves the
-//! key from `[issuer.vault]` to `[issuer.gcp_kms]` or back. The limit itself can
+//! key from one key service to another. The limit itself can
 //! change ([`Limiter::set_rate`]), and can be absent: every signer has a share either way, so
 //! a limit set by a reload holds for the signers that are already there.
 //!

@@ -481,7 +481,7 @@ async fn each_tenant_sends_and_searches_for_its_own_tokens() {
         for tenant in TENANTS {
             let t = super::super::tenant(&bed.state, tenant).await;
             let jwks: jsonwebtoken::jwk::JwkSet =
-                serde_json::from_value(t.keys().jwks.clone()).unwrap();
+                serde_json::from_value(t.keys().jwks(bed.state.now()).unwrap()).unwrap();
             let kid = part(&asked.statement, 0)["kid"]
                 .as_str()
                 .unwrap()
