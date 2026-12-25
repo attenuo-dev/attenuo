@@ -66,10 +66,10 @@ const BACKEND: &str = "delegated";
 ///
 /// The 32 random bytes the key is made of are wiped as soon as it is made, and are kept
 /// nowhere else. What signs is the copy of them that `aws-lc-rs` holds in one place on the heap,
-/// which it overwrites when the last user of the key drops it. What it computes with them for a
-/// signature is on the stack, and not all of that is overwritten. Memory that was swapped out or
-/// written to a core dump is out of reach. `jsonwebtoken` never sees the key: the tokens are
-/// signed with `aws-lc-rs` directly.
+/// which it overwrites when the last user of the key drops it. What it computes with them while it
+/// makes the key, and for a signature, is on the stack, and not all of that is overwritten.
+/// Memory that was swapped out or written to a core dump is out of reach. `jsonwebtoken` never
+/// sees the key: the tokens are signed with `aws-lc-rs` directly.
 pub struct DelegatedKey {
     pair: Ed25519KeyPair,
     public: PublicKey,

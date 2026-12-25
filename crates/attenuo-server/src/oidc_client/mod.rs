@@ -267,7 +267,7 @@ impl OidcClient {
     }
 }
 
-/// 32 random bytes, from the library's generator, which the operating system seeds.
+/// 32 random bytes, from the library's generator.
 pub(crate) fn random32() -> [u8; 32] {
     use aws_lc_rs::rand::SecureRandom;
     let mut b = [0u8; 32];

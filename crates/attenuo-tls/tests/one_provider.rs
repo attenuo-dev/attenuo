@@ -186,7 +186,7 @@ fn reads_a_key(line: &str) -> bool {
         "UnparsedPublicKey",
         "ParsedPublicKey",
         "PublicKeyComponents",
-        ".verify_sig(",
+        "verify_sig(",
         "KeyPair::from_pkcs8",
         "KeyPair::from_private_key_der",
         "KeyPair::from_seed_and_public_key",
@@ -212,6 +212,7 @@ fn the_scan_knows_what_reads_a_key() {
         "    RsaPublicKeyComponents { n, e }",
         "RsaKeyPair::from_der(der)",
         "ED25519.verify_sig(public, message, signature)",
+        "VerificationAlgorithm::verify_sig(&ED25519, public, message, signature)",
         "use aws_lc_rs::signature::{Ed25519KeyPair as Pair, KeyPair as _};",
         "use aws_lc_rs::signature::*;",
     ] {
