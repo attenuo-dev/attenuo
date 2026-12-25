@@ -50,7 +50,7 @@ use crate::log::parse_reader_version;
 use crate::value_seal::TenantSealer;
 
 /// The rows of `budget_meta`, by name.
-fn budget_meta(tx: &mut Tx<'_>) -> Result<BTreeMap<String, String>, AuditError> {
+pub(super) fn budget_meta(tx: &mut Tx<'_>) -> Result<BTreeMap<String, String>, AuditError> {
     tx.query("SELECT key, value FROM budget_meta", &[])?
         .iter()
         .map(|r| Ok((get(r, 0)?, get(r, 1)?)))
@@ -132,20 +132,20 @@ impl PostgresAudit {
 }
 
 /// How a transaction that only reads begins: one snapshot.
-const READ: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;";
+pub(super) const READ: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;";
 
 /// The least time a statement of the step has: as `attenuo store enable-tenancy`.
 const LEAST_BUDGET: Duration = Duration::from_secs(60);
 
 /// The lease the step holds while it writes. Longer than a node's: nobody waits for the step to
 /// fail over, and a slow answer of the database must not end it halfway. A step that was killed
-/// keeps every node, and its own next run, waiting for as long.
-fn leader_config() -> LeaderConfig {
+/// keeps every node, and its own next run, waiting for as long. `node` is the name it leads under.
+fn leader_config(node: &str) -> LeaderConfig {
     LeaderConfig {
         ttl: Duration::from_secs(15),
         renew_every: Duration::from_secs(3),
         margin: Duration::from_secs(3),
-        ..LeaderConfig::new("store-enable-encryption")
+        ..LeaderConfig::new(node)
     }
 }
 
@@ -226,7 +226,7 @@ fn checks_of(tx: &mut Tx<'_>, budget: Duration) -> Result<Checked, EnableCommand
 }
 
 /// Refuse a schema at another version than this build's, or whose records it does not read.
-fn schema_current(tx: &mut Tx<'_>) -> Result<(), EnableCommandError> {
+pub(super) fn schema_current(tx: &mut Tx<'_>) -> Result<(), EnableCommandError> {
     let found = super::migrations::current(tx)?.map(|(v, _)| v);
     if found != Some(POSTGRES_SCHEMA_VERSION) {
         return Err(not_current(found));
@@ -321,9 +321,9 @@ struct Leading {
 }
 
 impl Leading {
-    /// Take the lease over from epoch `seen`, the one the checks read.
-    fn take(config: &PostgresConfig, seen: i64) -> Result<Self, EnableCommandError> {
-        let leader = leader_config();
+    /// Take the lease over as `node` from epoch `seen`, the one the checks read.
+    fn take(config: &PostgresConfig, node: &str, seen: i64) -> Result<Self, EnableCommandError> {
+        let leader = leader_config(node);
         let every = leader.renew_every;
         let mut lease = LeaderLease::new(config, leader)?;
         let role = lease.try_take_over()?;
@@ -388,6 +388,8 @@ fn moved() -> EnableCommandError {
 #[derive(Debug)]
 pub struct PostgresEncryptionStep {
     config: PostgresConfig,
+    /// The name it leads under.
+    node: &'static str,
     // Dropped in this order: the lease is let go while the lock is still held.
     leading: Mutex<Option<Leading>>,
     session: Mutex<Session>,
@@ -397,7 +399,7 @@ pub struct PostgresEncryptionStep {
 }
 
 /// The connection that holds the migration's lock.
-struct Session {
+pub(super) struct Session {
     conn: PgConn,
     schema: String,
     migrate: i64,
@@ -413,7 +415,7 @@ impl std::fmt::Debug for Session {
 }
 
 impl Session {
-    fn open(config: &PostgresConfig) -> Result<Self, EnableCommandError> {
+    pub(super) fn open(config: &PostgresConfig) -> Result<Self, EnableCommandError> {
         let mut session = Self {
             conn: Connector::new(config)?.connect()?,
             schema: config.schema.clone(),
@@ -425,7 +427,7 @@ impl Session {
         Ok(session)
     }
 
-    fn tx(&mut self) -> Tx<'_> {
+    pub(super) fn tx(&mut self) -> Tx<'_> {
         Tx {
             conn: &mut self.conn,
             deadline: Deadline::after(self.budget),
@@ -437,7 +439,7 @@ impl Session {
 
     /// Run `f` in one transaction begun with `mode`, in the platform scope, on the server
     /// session that holds the lock: committed when `f` says so, else rolled back.
-    fn run<R>(
+    pub(super) fn run<R>(
         &mut self,
         mode: &str,
         f: impl FnOnce(&mut Tx<'_>) -> Result<(bool, R), EnableCommandError>,
@@ -495,6 +497,19 @@ impl PostgresEncryptionStep {
     /// [`EnableCommandError::Failed`] for a store changed outside attenuo
     /// ([`PostgresAudit::encryption_state`]), and an error of the database.
     pub fn begin(config: &PostgresConfig) -> Result<Self, EnableCommandError> {
+        Self::begin_as(config, "store-enable-encryption")
+    }
+
+    /// [`begin`](Self::begin) for the command that leads under the name `node`: `attenuo store
+    /// rewrap-keys` holds a store that the step is finished on in the same way.
+    ///
+    /// # Errors
+    ///
+    /// As [`begin`](Self::begin).
+    pub fn begin_as(
+        config: &PostgresConfig,
+        node: &'static str,
+    ) -> Result<Self, EnableCommandError> {
         let mut session = Session::open(config)?;
         check_login(&mut session.tx()).or_else(|e| match e {
             // Listed as a check, as on SQLite.
@@ -511,6 +526,7 @@ impl PostgresEncryptionStep {
         } = session.run(READ, |tx| Ok((false, checks_of(tx, budget)?)))?;
         Ok(Self {
             config: config.clone(),
+            node,
             session: Mutex::new(session),
             leading: Mutex::new(None),
             seen,
@@ -569,7 +585,7 @@ impl PostgresEncryptionStep {
         let mut leading = locked(&self.leading);
         if leading.is_none() {
             let seen = self.seen.as_ref().ok_or_else(moved)?;
-            *leading = Some(Leading::take(&self.config, seen.epoch)?);
+            *leading = Some(Leading::take(&self.config, self.node, seen.epoch)?);
         }
         leading
             .as_ref()

@@ -810,6 +810,18 @@ struct HeldIndex {
     recorded: AtomicBool,
 }
 
+/// What the metrics show of the keys a ring seals with ([`KeyRing::in_use`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct InUse {
+    /// The age of the data key, and the encryptions counted for it.
+    pub(super) dek: Option<(Duration, u64)>,
+    /// The age of the index key.
+    pub(super) index: Option<Duration>,
+    /// How many index keys the tenant's chain vouches for: a search by name looks for a tag under
+    /// each. `None` until the chain was read.
+    pub(super) index_keys: Option<usize>,
+}
+
 /// A key read back from its row, to open with.
 enum OpenKey {
     Dek(Box<OpenOnlyDek>),
@@ -3406,6 +3418,30 @@ impl KeyRing {
         st.vouched_index.extend(listed);
         st.vouched_read |= read;
         Ok(st.vouched_index.clone())
+    }
+
+    /// Learn from the chain which index keys there are, once in the life of the ring, for
+    /// [`KeyRing::in_use`]. It asks for no key.
+    ///
+    /// # Errors
+    ///
+    /// The chain cannot be read.
+    pub(super) fn count_index_keys(&self) -> Result<(), RingError> {
+        self.vouched(false).map(drop)
+    }
+
+    /// What the metrics show of the keys the ring seals with: from memory alone.
+    pub(super) fn in_use(&self) -> InUse {
+        let now = wall_of(&self.clock.now());
+        let st = self.state();
+        InUse {
+            dek: st.active.as_ref().map(|a| {
+                let kept = &a.held.kept;
+                (age(now, kept.born), kept.key.seals_used())
+            }),
+            index: st.index.as_ref().map(|ix| age(now, ix.held.kept.born)),
+            index_keys: st.vouched_read.then_some(st.vouched_index.len()),
+        }
     }
 
     /// The caller wrote `records` (durably): they are not handed out again.

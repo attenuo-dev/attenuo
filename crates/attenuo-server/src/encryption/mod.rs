@@ -31,7 +31,9 @@
 //! - [`measure`]: the metrics.
 //! - [`outage`]: when the keys cannot be used: the state, and the records about it.
 //! - `run_limits`: whether the keys of the run limits open, asked at a start and a takeover.
-//! - [`offline`]: the key, and a key ring, for the command that turns encryption on.
+//! - [`offline`]: the key, and a key ring, for the commands that turn encryption on and wrap the
+//!   keys again on a stopped store.
+//! - `restore` (Postgres): which replaced keys the command `store restore-keys` puts back.
 //! - [`start`]: which stores and configs a server does not start with. Two of its rules are in
 //!   force already: a server without `[encryption]` refuses a store that holds sealed content,
 //!   and one where turning encryption on began.
@@ -43,6 +45,7 @@ pub mod of_server;
 pub mod offline;
 pub mod outage;
 mod record_sealer;
+pub mod restore;
 pub mod rewrap;
 pub mod ring;
 mod run_limits;

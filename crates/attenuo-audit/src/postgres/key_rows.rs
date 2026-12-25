@@ -31,8 +31,16 @@ fn read_row(r: &Row) -> Result<KeyRow, AuditError> {
         purpose: KeyRowPurpose::parse(&purpose)?,
         kek_backend: get(r, 2)?,
         kek_ref: get(r, 3)?,
-        kek_version: u32::try_from(version)
-            .map_err(|_| AuditError::Storage(format!("a key row's KEK version is {version}")))?,
+        // The column takes more than a KEK can have. Such a row is no key and opens with nothing. It
+        // must not keep the other rows of the tenant from being read.
+        kek_version: match version {
+            1.. => u32::try_from(version).unwrap_or(u32::MAX),
+            _ => {
+                return Err(AuditError::Storage(format!(
+                    "a key row's KEK version is {version}"
+                )))
+            }
+        },
         wrapped: get(r, 5)?,
         commitment: get(r, 6)?,
         state: KeyRowState::parse(&state)?,

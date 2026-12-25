@@ -37,7 +37,7 @@ use zeroize::Zeroizing;
 
 use crate::budget::{CounterKey, ValueKey};
 use crate::error::{AuditError, SealingFault};
-use crate::seal::{Cell, KeyPart, ValueEnvelope};
+use crate::seal::{Cell, KeyPart, OpenOnlyDek, ValueEnvelope};
 use crate::sealed_rows::StoreSealing;
 use crate::spans::{distinct_hashes, SpanKey};
 use crate::value_seal::{self, TenantSealer, ValueSealing};
@@ -202,6 +202,24 @@ impl HmacKeys {
     fn are(&self, other: &Self) -> bool {
         self.value.is(&other.value) && self.span.is(&other.span) && self.user.is(&other.user)
     }
+}
+
+/// Whether each of `sealed`, the three envelopes in the order the store has them, holds a key of
+/// the run limits: it is opened with the data key of the default tenant that `dek` has for the id
+/// it names. For the command that puts replaced keys back, which has the KEK and no key ring.
+pub fn run_limit_keys_open<'d>(
+    sealed: &[String; 3],
+    dek: impl Fn(&str) -> Option<&'d OpenOnlyDek>,
+) -> bool {
+    HMAC_KEYS.iter().zip(sealed).all(|(name, text)| {
+        let Ok(envelope) = ValueEnvelope::parse(text) else {
+            return false;
+        };
+        let row_key = [KeyPart::Text(name)];
+        dek(envelope.dek())
+            .and_then(|dek| dek.open_value(&cell(&row_key), &envelope).ok())
+            .is_some_and(|key| std::str::from_utf8(&key).is_ok_and(is_clear_key))
+    })
 }
 
 /// Whether `a` and `b` are the same HMAC key. The library gives out no bytes of a key, so each

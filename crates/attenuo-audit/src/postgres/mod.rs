@@ -175,6 +175,7 @@ mod plain;
 pub(crate) mod pool;
 pub mod privileges;
 mod recorded;
+mod replaced_keys;
 mod replay;
 mod replication;
 mod retention;
@@ -248,6 +249,7 @@ pub use pool::{on_blocking_thread, DeadlineMissed, PoolExhausted, ServerError};
 #[doc(hidden)]
 pub use pool::{statements_of_schema, statements_of_this_thread};
 pub use recorded::ClusterChange;
+pub use replaced_keys::PostgresReplacedKeys;
 pub use replication::{
     judge as judge_replication, judge_head, judge_reference, judge_within, Head, Reference,
     ReplicationMode, ReplicationReport, RollbackReference, RollbackVerdict, RollbackView,
