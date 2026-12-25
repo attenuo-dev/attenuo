@@ -401,6 +401,8 @@ impl IdpRegistry {
             if cfg.issuer.is_empty() {
                 anyhow::bail!("[[idps]]: issuer must not be empty");
             }
+            // How the messages name the entry: an issuer can be a URL with user info.
+            let shown = jwks::url_for_log(&cfg.issuer);
             if !quiet {
                 log_warnings_of(None, cfg);
             }
@@ -408,23 +410,22 @@ impl IdpRegistry {
                 .iter()
                 .any(|t: &TrustedIdp| t.config.issuer == cfg.issuer)
             {
-                anyhow::bail!("[[idps]]: issuer `{}` is listed twice", cfg.issuer);
+                anyhow::bail!("[[idps]]: issuer `{shown}` is listed twice");
             }
             if cfg.allowed_algs.is_empty() {
-                anyhow::bail!("[[idps]] `{}`: allowed_algs is empty", cfg.issuer);
+                anyhow::bail!("[[idps]] `{shown}`: allowed_algs is empty");
             }
             let algs = cfg
                 .allowed_algs
                 .iter()
                 .map(|a| parse_asymmetric_alg(a))
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| anyhow::anyhow!("[[idps]] `{}`: {e}", cfg.issuer))?;
+                .map_err(|e| anyhow::anyhow!("[[idps]] `{shown}`: {e}"))?;
             // An empty tenant would look set and could match no real ID-JAG (or one with an
             // empty `tenant` claim): a mistake in the file, so refuse it at startup.
             if cfg.tenant.as_deref().is_some_and(|t| t.trim().is_empty()) {
                 anyhow::bail!(
-                    "[[idps]] `{}`: tenant is empty; remove the line or name a tenant",
-                    cfg.issuer
+                    "[[idps]] `{shown}`: tenant is empty; remove the line or name a tenant"
                 );
             }
             let ceiling = cfg
@@ -432,21 +433,17 @@ impl IdpRegistry {
                 .as_ref()
                 .map(ceiling::IdJagCeiling::from_config)
                 .transpose()
-                .map_err(|e| anyhow::anyhow!("[[idps]] `{}`: {e}", cfg.issuer))?;
+                .map_err(|e| anyhow::anyhow!("[[idps]] `{shown}`: {e}"))?;
             // A name that is not a kind was refused by the parser; an empty list would refuse
             // every credential of this issuer, which is a mistake in the file (SR-122).
             if cfg.credentials.is_empty() {
                 anyhow::bail!(
-                    "[[idps]] `{}`: credentials is empty; list \"id_token\", \"id-jag\" or both, \
-                     or remove the line to accept both",
-                    cfg.issuer
+                    "[[idps]] `{shown}`: credentials is empty; list \"id_token\", \"id-jag\" or both, \
+                     or remove the line to accept both"
                 );
             }
             if cfg.jwks_ttl_seconds == 0 {
-                anyhow::bail!(
-                    "[[idps]] `{}`: jwks_ttl_seconds must be positive",
-                    cfg.issuer
-                );
+                anyhow::bail!("[[idps]] `{shown}`: jwks_ttl_seconds must be positive");
             }
             // S-8: the key source is https (or http on loopback). Without jwks_url the keys
             // are found by discovery at the issuer, so the issuer is the URL checked.
@@ -459,13 +456,12 @@ impl IdpRegistry {
             };
             jwks::check_fetch_url(source).map_err(|e| {
                 anyhow::anyhow!(
-                    "[[idps]] `{}`: {key} {:?}: {e}",
-                    jwks::url_for_log(&cfg.issuer),
+                    "[[idps]] `{shown}`: {key} {:?}: {e}",
                     jwks::url_for_log(source)
                 )
             })?;
             let client = jwks::entry_client(&shared, cfg.ca_pem_path.as_deref(), FETCH_TIMEOUT)
-                .map_err(|e| anyhow::anyhow!("[[idps]] `{}`: {e}", cfg.issuer))?;
+                .map_err(|e| anyhow::anyhow!("[[idps]] `{shown}`: {e}"))?;
             let jwks = JwksCache::new(
                 client,
                 cfg.issuer.clone(),
@@ -711,7 +707,7 @@ fn log_warnings_of(tenant: Option<&str>, cfg: &IdpConfig) {
     if !cfg.audience.is_empty() {
         tracing::warn!(
             tenant,
-            issuer = %cfg.issuer,
+            issuer = %jwks::url_for_log(&cfg.issuer),
             "[[idps]] audience is no longer used for ID tokens (SR-37); \
              use client_ids = {{ <agent> = \"<client id at the IdP>\" }}"
         );
@@ -733,7 +729,7 @@ fn ceiling_bypass_warning(cfg: &IdpConfig) -> Option<String> {
             "[[idps]] `{}`: [idps.id_jag_ceiling] does not apply to ID tokens, and this entry \
              accepts them: an agent that can present this issuer's ID tokens gets its root grant \
              without the ceiling. Set credentials = [\"id-jag\"] to accept ID-JAGs only (SR-122)",
-            cfg.issuer
+            jwks::url_for_log(&cfg.issuer)
         )
     })
 }
@@ -750,7 +746,7 @@ fn unverified_email_warning(cfg: &IdpConfig) -> Option<String> {
              providers an address the provider did not verify is text the account chose. Add \
              \"email_verified\" to attribute_claims and check it in any policy that reads \
              `email`, or drop \"email\"",
-            cfg.issuer
+            jwks::url_for_log(&cfg.issuer)
         )
     })
 }
@@ -1477,6 +1473,14 @@ mod tests {
             assert!(err.contains(named), "{err}");
             assert!(!err.contains("s3cret"), "{err}");
         }
+        // Nor do the warnings of the entry, which come before the refusal.
+        let mut warned = idp("https://u:s3cret@idp.example", None);
+        warned.audience = "a".into();
+        warned.attribute_claims = vec!["email".into()];
+        warned.id_jag_ceiling = Some(serde_json::from_value(json!({})).unwrap());
+        let (_, log) = logged(|| IdpRegistry::from_config(std::slice::from_ref(&warned), "me"));
+        assert_eq!(log.matches("https://***@idp.example/").count(), 3, "{log}");
+        assert!(!log.contains("s3cret"), "{log}");
         // An issuer that is not fetched is a name, compared with `iss`.
         let named = idp("https://u@idp.example", Some("https://idp.example/jwks"));
         IdpRegistry::from_config(std::slice::from_ref(&named), "me").unwrap();

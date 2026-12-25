@@ -440,7 +440,7 @@ impl Config {
                 anyhow::bail!(
                     "[[idps]] `{}`: user_key_claim = \"oid\" needs \"oid\" in attribute_claims: \
                      attenuo reads it from the attributes a token carries",
-                    idp.issuer
+                    crate::idp::jwks::url_for_log(&idp.issuer)
                 );
             }
         }

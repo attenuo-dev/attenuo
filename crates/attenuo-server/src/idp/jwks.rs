@@ -396,7 +396,7 @@ pub(crate) fn has_user_info(url: &reqwest::Url) -> bool {
 
 /// `url` as an error names it: its user info, name and password, is replaced by `***`, so a
 /// `https://user:secret@host/jwks` cannot put the secret in the log. Of a text with an `@` that
-/// is no URL nothing is shown.
+/// is no URL, or a URL with no host (`user:secret@host/jwks`), nothing is shown.
 pub(crate) fn url_for_log(url: &str) -> String {
     match reqwest::Url::parse(url) {
         Ok(mut u) if has_user_info(&u) => {
@@ -404,7 +404,8 @@ pub(crate) fn url_for_log(url: &str) -> String {
             let _ = u.set_password(None);
             u.to_string()
         }
-        Err(_) if url.contains('@') => "***".to_owned(),
+        Ok(u) if u.has_host() => url.to_owned(),
+        _ if url.contains('@') => "***".to_owned(),
         _ => url.to_owned(),
     }
 }
@@ -889,7 +890,7 @@ pub(crate) async fn fetch_json(
             .headers()
             .get(reqwest::header::LOCATION)
             .and_then(|v| v.to_str().ok())
-            .map_or("(no Location)", |l| truncated(l, MAX_LOCATION_SHOWN));
+            .map_or("(no Location)", |l| truncated(l, MAX_ANSWER_SHOWN));
         return Err(fail(format!(
             "answered with a redirect (HTTP {} to {location:?}); redirects are not \
              followed for key fetches, configure the final https:// URL",
@@ -909,12 +910,24 @@ pub(crate) async fn fetch_json(
         }
         body.extend_from_slice(&chunk);
     }
-    let text = std::str::from_utf8(&body).map_err(|e| fail(e.to_string()))?;
-    attenuo_audit::strict_json(text).map_err(|e| fail(e.to_string()))
+    key_document(&body).map_err(fail)
 }
 
-/// The most bytes of a redirect's `Location` a fetch error shows.
-const MAX_LOCATION_SHOWN: usize = 200;
+/// `bytes` as one JSON document in which no object has a member twice: how a key document or a
+/// SPIFFE bundle is read, fetched or from a file.
+///
+/// # Errors
+///
+/// What is wrong, cut to a length for a log line: it can quote a member name of the document.
+pub(crate) fn key_document(bytes: &[u8]) -> Result<Value, String> {
+    let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+    attenuo_audit::strict_json(text)
+        .map_err(|e| truncated(&e.to_string(), MAX_ANSWER_SHOWN).to_owned())
+}
+
+/// The most bytes of the endpoint's own text a fetch error shows: a redirect's `Location`, or
+/// what is wrong with the document.
+const MAX_ANSWER_SHOWN: usize = 200;
 
 /// `s` cut to at most `max` bytes, at a character boundary.
 fn truncated(s: &str, max: usize) -> &str {
@@ -1620,6 +1633,14 @@ mod tests {
         ] {
             assert!(fetched(200, &doc).await.is_err(), "{doc}");
         }
+        let not_utf8 = b"{\"keys\":[],\"x\":\"\xff\"}";
+        assert!(key_document(not_utf8).is_err());
+        // The error quotes the name, but not all of a long one.
+        let long = "k".repeat(10_000);
+        let e = fetched(200, &format!(r#"{{"{long}":1,"{long}":2}}"#))
+            .await
+            .unwrap_err();
+        assert!(e.contains("kkkk") && e.len() < 400, "{e}");
         // The same name in two objects is no such case.
         assert!(fetched(200, &format!(r#"{{"keys":[{a},{b}]}}"#))
             .await
@@ -1658,7 +1679,7 @@ mod tests {
         assert!(!msg.contains("s3cret"), "{msg}");
     }
 
-    /// A long `Location` is shown cut to its first [`MAX_LOCATION_SHOWN`] bytes, escaped.
+    /// A long `Location` is shown cut to its first [`MAX_ANSWER_SHOWN`] bytes, escaped.
     #[tokio::test]
     async fn a_long_redirect_location_is_cut_in_the_message() {
         let base = key_server().await;
@@ -1670,7 +1691,7 @@ mod tests {
         assert!(!msg.contains("tail"), "{msg}");
         let shown = msg.split(" to ").nth(1).unwrap();
         // The escapes add to the bytes shown, at most one per byte.
-        assert!(shown.len() < 2 * MAX_LOCATION_SHOWN + 20, "{msg}");
+        assert!(shown.len() < 2 * MAX_ANSWER_SHOWN + 20, "{msg}");
         assert!(msg.len() < 600, "{msg}");
         assert_eq!(truncated("aé", 2), "a");
         assert_eq!(truncated("ab", 200), "ab");
@@ -1750,7 +1771,15 @@ mod tests {
             assert!(err.contains("carries user info"), "{err}");
             assert!(!err.contains("s3cret"), "{err}");
         }
-        assert_eq!(url_for_log("https://keys:s3cret@idp .example/"), "***");
+        for no_url in [
+            "https://keys:s3cret@idp .example/",
+            "keys:s3cret@idp.example/jwks",
+            "s3cret@idp.example",
+        ] {
+            assert_eq!(url_for_log(no_url), "***", "{no_url}");
+        }
+        assert_eq!(url_for_log("urn:example:idp"), "urn:example:idp");
+        assert_eq!(url_for_log("https://a.example/@b"), "https://a.example/@b");
         assert_eq!(
             url_for_log("https://idp.example/jwks?x=1"),
             "https://idp.example/jwks?x=1"

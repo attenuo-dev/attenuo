@@ -142,6 +142,32 @@ fn a_discovery_document_of_another_issuer_is_refused() {
     }
 }
 
+/// No endpoint a discovery document names carries user info.
+#[test]
+fn a_discovered_endpoint_with_user_info_is_refused() {
+    let c = client(ISSUER);
+    for key in [
+        "authorization_endpoint",
+        "token_endpoint",
+        "end_session_endpoint",
+    ] {
+        let mut doc = json!({
+            "issuer": ISSUER,
+            "authorization_endpoint": "https://id.example/authorize",
+            "token_endpoint": "https://id.example/token",
+            "end_session_endpoint": "https://id.example/logout",
+        });
+        assert!(c.read_discovery(&doc).is_ok());
+        doc[key] = json!("https://u:s3cret@id.example/x");
+        let refused = c.read_discovery(&doc).unwrap_err();
+        assert!(
+            refused.starts_with(key) && refused.contains("carries user info"),
+            "{refused}"
+        );
+        assert!(!refused.contains("s3cret"), "{refused}");
+    }
+}
+
 /// The parameters of a sign-in, in their order, and those a caller adds after them.
 #[test]
 fn the_authorization_url_is_fixed() {

@@ -1046,7 +1046,10 @@ fn path_fields(file: &mut TenantFile) -> Vec<(String, &mut PathBuf, Use)> {
     for idp in &mut file.idps {
         if let Some(v) = idp.ca_pem_path.as_mut() {
             out.push((
-                format!("[[idps]] `{}` ca_pem_path", idp.issuer),
+                format!(
+                    "[[idps]] `{}` ca_pem_path",
+                    crate::idp::jwks::url_for_log(&idp.issuer)
+                ),
                 v,
                 Use::NotSecret,
             ));
@@ -1294,12 +1297,14 @@ fn policy_file_is_its_own(named: &[Named], tenant_toml: Option<FileId>) -> Resul
 pub(crate) fn urls(file: &TenantFile) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for idp in &file.idps {
+        // The field is part of a refusal, and an issuer can be a URL with user info.
+        let shown = crate::idp::jwks::url_for_log(&idp.issuer);
         match &idp.jwks_url {
-            Some(u) => out.push((format!("[[idps]] `{}` jwks_url", idp.issuer), u.clone())),
+            Some(u) => out.push((format!("[[idps]] `{shown}` jwks_url"), u.clone())),
             // Without `jwks_url` the keys are found through the issuer's discovery document,
             // fetched from the issuer's own URL.
             None => out.push((
-                format!("[[idps]] `{}` issuer (its discovery document)", idp.issuer),
+                format!("[[idps]] `{shown}` issuer (its discovery document)"),
                 idp.issuer.clone(),
             )),
         }

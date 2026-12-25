@@ -189,7 +189,7 @@ fn the_issuer_is_an_https_url_without_query_or_fragment() {
     refused_with(
         &wip,
         |e| e.issuer = "https://u:p@agents.example.com".into(),
-        "carries user info",
+        "[[wag_issuers]] `https://***@agents.example.com/`: issuer: carries user info",
     );
 }
 

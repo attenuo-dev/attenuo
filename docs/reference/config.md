@@ -1326,7 +1326,7 @@ The start-up checks: `issuer` is `https://` (or `http://` on a loopback host, fo
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `issuer` | required | The provider's issuer URL, exactly as its discovery document and ID tokens name it, with no user info, query or fragment. Its discovery document must name the same issuer, and its endpoints must be `https://`. |
+| `issuer` | required | The provider's issuer URL, exactly as its discovery document and ID tokens name it, with no user info, query or fragment. Its discovery document must name the same issuer, and its endpoints must be `https://` with no user info. |
 | `client_id` | required | The console's client id at the provider; the ID token's `aud` must hold it, and `azp`, when present or when `aud` has several values, must equal it. |
 | `client_secret_file` | required | A file holding the client secret, sent to the token endpoint with `client_secret_basic`. Read once at start, under the rule of every secret file: a regular file of at most 4 KiB, not open to its group or others. One trailing newline is dropped. |
 | `client_key_path` | unset | A private key for `private_key_jwt`. Not supported yet: setting it refuses to start. |

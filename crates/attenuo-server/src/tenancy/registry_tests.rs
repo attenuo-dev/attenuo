@@ -889,6 +889,49 @@ fn a_key_url_with_user_info_is_refused_at_load() {
     }
 }
 
+/// Whatever an `[[idps]]` entry of a tenant is refused for, the message does not show the user
+/// info of its issuer.
+#[test]
+fn a_refused_idps_entry_of_a_tenant_shows_no_user_info() {
+    let f = Fixture::new();
+    for (host, more, want) in [
+        (
+            "login.other.example",
+            "",
+            "issuer (its discovery document): the URL is refused",
+        ),
+        (
+            "idp.example.com",
+            "jwks_url = \"https://login.other.example/k\"",
+            "jwks_url: the URL is refused",
+        ),
+        (
+            "idp.example.com",
+            "ca_pem_path = \"/nowhere.pem\"",
+            "ca_pem_path",
+        ),
+        (
+            "idp.example.com",
+            "user_key_claim = \"oid\"",
+            "needs \"oid\"",
+        ),
+        (
+            "idp.example.com",
+            "allowed_algs = []",
+            "allowed_algs is empty",
+        ),
+    ] {
+        let toml = format!("[[idps]]\nissuer = \"https://u:s3cret@{host}\"\n{more}\n");
+        f.write("acme", &toml);
+        let e = f.refused("acme");
+        assert!(e.contains(want), "{toml}: {e}");
+        assert!(
+            e.contains("https://***@") && !e.contains("s3cret"),
+            "{toml}: {e}"
+        );
+    }
+}
+
 /// A tenants reload refuses a key URL with user info: the tenant stays served as its earlier
 /// files say.
 #[tokio::test]

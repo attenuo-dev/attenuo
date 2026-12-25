@@ -181,13 +181,11 @@ impl WagEntry {
 }
 
 fn label(cfg: &WagIssuerConfig) -> String {
+    let issuer = super::jwks::url_for_log(&cfg.issuer);
+    let issuer = issuer.escape_debug();
     match &cfg.tenant_value {
-        Some(t) => format!(
-            "[[wag_issuers]] `{}` (tenant {})",
-            cfg.issuer.escape_debug(),
-            t.escape_debug()
-        ),
-        None => format!("[[wag_issuers]] `{}`", cfg.issuer.escape_debug()),
+        Some(t) => format!("[[wag_issuers]] `{issuer}` (tenant {})", t.escape_debug()),
+        None => format!("[[wag_issuers]] `{issuer}`"),
     }
 }
 
