@@ -816,6 +816,18 @@ impl Leadership {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = limit;
     }
 
+    /// Tests: the wait after failed takeover reloads that runs now ends `left` from now.
+    #[doc(hidden)]
+    pub fn set_reload_wait(&self, left: Duration) {
+        let mut backoff = self
+            .backoff
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(until) = backoff.until.as_mut() {
+            *until = tokio::time::Instant::now() + left;
+        }
+    }
+
     /// Whether the node waits after failed takeover reloads now.
     pub fn backing_off(&self) -> bool {
         self.backoff
