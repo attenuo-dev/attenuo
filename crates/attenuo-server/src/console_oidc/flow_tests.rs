@@ -157,8 +157,12 @@ impl IdpShared {
         if knobs.hs256 {
             let mut h = Header::new(Algorithm::HS256);
             h.kid = Some(self.key.kid.clone());
-            return jsonwebtoken::encode(&h, &claims, &EncodingKey::from_secret(b"public"))
-                .unwrap();
+            return jsonwebtoken::encode(
+                &h,
+                &claims,
+                &EncodingKey::from_secret(b"public").unwrap(),
+            )
+            .unwrap();
         }
         if knobs.crit {
             // The `crit` check comes before the signature's, so the signature is not made.

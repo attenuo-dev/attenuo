@@ -973,7 +973,7 @@ async fn none_and_hmac_are_refused_r11() {
     let hs = jsonwebtoken::encode(
         &header,
         &claims,
-        &jsonwebtoken::EncodingKey::from_secret(public.as_bytes()),
+        &jsonwebtoken::EncodingKey::from_secret(public.as_bytes()).unwrap(),
     )
     .unwrap();
     let got = h.read(&hs).await;

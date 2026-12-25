@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: accepted (amended 2026-12-25, see [More Information](#more-information))
 date: 2026-12-24
 decision-makers: [7Mudit]
 consulted: []
@@ -352,3 +352,9 @@ The owner approved the plan as a whole on 2026-12-24, and with it the recommenda
 - **`key_exchange`** is in `[server.tls]`, `[admin_ui.tls]` and `[admin_ui.scim.tls]`. For outgoing connections there is no setting yet: they prefer the hybrid group and accept the older ones. The one of `[server.tls]` is in the `tls` digest that a takeover compares, unless it is the default.
 - **The metric** is `tls_handshakes_total{key_exchange}`, for the TLS listeners together. Outgoing connections are not counted yet. A client refused for its groups has a reason of its own in `tls_handshake_failures_total`.
 - **Tests.** The TLS servers that the tests of the outgoing connections run against (Vault, the key URLs, the brokers, the sinks, the SIEM collector, AWS, the SPIFFE bundle endpoint, tenants' webhooks, the CLI's server, Postgres) accept `X25519MLKEM768` and nothing else, so a client that did not offer it fails them. A test reads the source for the usual ways to make a client or a TLS configuration without the provider. It is a text search, so it does not find every one. By hand, on 2026-12-24: Node.js 24.24.0 and 22.24.0 connected to a running server with `X25519MLKEM768`. OpenSSL 3.0, told to offer X25519 only, connected with it, and was refused with `"require_post_quantum"`.
+
+### Other parties' tokens, 2026-12-25
+
+`jsonwebtoken` 12 verifies client assertions, identity providers' tokens, WAGs and actor tokens with `aws-lc-rs`. That is a part of step Q2. The algorithms in the first table of this record are the same, so nothing changes for a quantum computer: step Q6 adds ML-DSA there. `ring` stays for the tokens attenuo signs and verifies itself, DPoP proofs and the audit chain until the rest of Q2.
+
+The four release targets, arm64 with musl and both for macOS included, build with `aws-lc-rs` (the `release-build` job of `ci.yml`, 2026-12-25). That answers the row on it under [Still to find out](#still-to-find-out).

@@ -32,7 +32,7 @@ tower = { version = "0.5", features = ["util"] }
 async-trait = "0.1"
 base64 = "0.23"
 ring = "0.17"
-jsonwebtoken = "9"
+jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
 cedar-policy = "4"
 uuid = "1"
 
