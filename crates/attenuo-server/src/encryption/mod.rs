@@ -27,6 +27,7 @@
 //! - `record_sealer`: the same sealer as the audit log uses it, for whole records.
 //! - [`service::Encryption`]: the keys of one running server, what its stores seal with: a ring
 //!   for each term, the platform's rows, and the timer's work.
+//! - [`rewrap`]: every key of the tenant wrapped again with the newest version of the KEK.
 //! - [`measure`]: the metrics.
 //! - [`outage`]: when the keys cannot be used: the state, and the records about it.
 //! - `run_limits`: whether the keys of the run limits open, asked at a start and a takeover.
@@ -42,6 +43,7 @@ pub mod of_server;
 pub mod offline;
 pub mod outage;
 mod record_sealer;
+pub mod rewrap;
 pub mod ring;
 mod run_limits;
 pub mod sealer;
@@ -57,6 +59,8 @@ mod import_tests;
 mod read_page_tests;
 #[cfg(test)]
 pub(crate) mod record_sealer_tests;
+#[cfg(test)]
+mod rewrap_tests;
 #[cfg(test)]
 mod ring_tests;
 #[cfg(test)]

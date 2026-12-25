@@ -607,6 +607,8 @@ pub(crate) async fn reload_guard(
                 });
                 s.tenants().replace_guard(c, in_force);
             })?;
+            // No tenant is served from a state built with the guard it replaces.
+            crate::tenancy::drop_out_of_force(s);
             if let Some(w) = written {
                 w.done();
             }

@@ -598,7 +598,8 @@ pub(crate) const NON_EMPTY: &str = "SELECT array_remove(ARRAY[ \
      CASE WHEN EXISTS (SELECT 1 FROM tenant_names) THEN 'tenant_names' END, \
      CASE WHEN EXISTS (SELECT 1 FROM encryption_keys) THEN 'encryption_keys' END, \
      CASE WHEN EXISTS (SELECT 1 FROM encryption_state) THEN 'encryption_state' END, \
-     CASE WHEN EXISTS (SELECT 1 FROM encryption_forget) THEN 'encryption_forget' END \
+     CASE WHEN EXISTS (SELECT 1 FROM encryption_forget) THEN 'encryption_forget' END, \
+     CASE WHEN EXISTS (SELECT 1 FROM encryption_replaced) THEN 'encryption_replaced' END \
      ], NULL)::text[]";
 
 /// The rows the migration made, as it made them: the head at genesis, no leader ever, the

@@ -792,6 +792,39 @@ pub struct ServerTlsSection {
     /// never required, so clients without one connect as before.
     #[serde(default)]
     pub client_certificates: ClientCertificates,
+    /// The key exchange the listener accepts (ADR-0048). `"prefer_post_quantum"` (the
+    /// default): `X25519MLKEM768` with a client that knows it, P-384, X25519 or P-256 with
+    /// one that does not. `"require_post_quantum"`: the first only, and other clients are
+    /// refused in the handshake. Never serialized at its default, so the section digests of a
+    /// config without it are as before.
+    #[serde(default, skip_serializing_if = "KeyExchange::is_default")]
+    pub key_exchange: KeyExchange,
+}
+
+/// `[server.tls] key_exchange` and `[admin_ui.tls] key_exchange`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyExchange {
+    /// Post-quantum with a client that knows it, an older group with one that does not.
+    #[default]
+    PreferPostQuantum,
+    /// Post-quantum only.
+    RequirePostQuantum,
+}
+
+impl KeyExchange {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl From<KeyExchange> for attenuo_tls::KeyExchange {
+    fn from(k: KeyExchange) -> Self {
+        match k {
+            KeyExchange::PreferPostQuantum => Self::PreferPostQuantum,
+            KeyExchange::RequirePostQuantum => Self::RequirePostQuantum,
+        }
+    }
 }
 
 /// `[server.tls] client_certificates`.
@@ -6987,6 +7020,7 @@ mod tests {
                 cert_pem_path: "c.pem".into(),
                 key_pem_path: "k.pem".into(),
                 client_certificates: ClientCertificates::Off,
+                key_exchange: KeyExchange::PreferPostQuantum,
             })
         );
         cfg.admin_ui.check_tls().unwrap();
@@ -7162,10 +7196,34 @@ mod tests {
                 cert_pem_path: "tls/server.crt".into(),
                 key_pem_path: "tls/server.key".into(),
                 client_certificates: ClientCertificates::Off,
+                key_exchange: KeyExchange::PreferPostQuantum,
             })
         );
         cfg.server.check_public_url().unwrap();
         assert!(!cfg.server.asks_for_client_certificates());
+        // `key_exchange`: "prefer_post_quantum" (the default) or "require_post_quantum",
+        // nothing else. Written at its default it changes no section digest.
+        let section = "[server]\npublic_url = \"https://localhost:8443\"\n[server.tls]\n\
+                       cert_pem_path = \"tls/server.crt\"\nkey_pem_path = \"tls/server.key\"\n";
+        let with_kx = |v: &str| Config::from_toml(&format!("{section}key_exchange = \"{v}\"\n"));
+        let prefer = with_kx("prefer_post_quantum").unwrap();
+        assert_eq!(prefer.server.tls, cfg.server.tls);
+        let text = toml::to_string(&prefer.server.tls).unwrap();
+        assert!(!text.contains("key_exchange"), "{text}");
+        let require = with_kx("require_post_quantum").unwrap();
+        assert_eq!(
+            require.server.tls.as_ref().unwrap().key_exchange,
+            KeyExchange::RequirePostQuantum
+        );
+        assert_eq!(
+            cfg.section_digests()
+                .unwrap()
+                .differing(&require.section_digests().unwrap()),
+            vec!["[server]"]
+        );
+        for bad in ["", "x25519", "off", "PREFER_POST_QUANTUM"] {
+            assert!(with_kx(bad).is_err(), "{bad}");
+        }
         let unknown = Config::from_toml(
             "[server.tls]\ncert_pem_path = \"a\"\nkey_pem_path = \"b\"\n\
              client_ca_pem_path = \"ca.pem\"\n",
@@ -7214,6 +7272,7 @@ mod tests {
             cert_pem_path: "c".into(),
             key_pem_path: "k".into(),
             client_certificates: ClientCertificates::default(),
+            key_exchange: KeyExchange::PreferPostQuantum,
         });
         let at = |listen: &str, url: Option<&str>, insecure: bool| ServerSection {
             listen: listen.parse().unwrap(),

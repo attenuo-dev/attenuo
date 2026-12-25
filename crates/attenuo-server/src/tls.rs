@@ -21,8 +21,9 @@
 //!
 //! The configuration it builds:
 //!
-//! - the `ring` provider, the one reqwest already uses, given to the builder explicitly: no
-//!   process-wide default provider is installed;
+//! - the provider of [`attenuo_tls`], given to the builder explicitly, never read from the
+//!   process. The key exchange is `X25519MLKEM768` first and then the older groups, or with
+//!   `key_exchange = "require_post_quantum"` that one only (ADR-0048);
 //! - TLS 1.3 only;
 //! - ALPN `http/1.1` only (the listener serves HTTP/1, [`crate::listen`]);
 //! - no session resumption: no session cache, no tickets, no early data, so every connection
@@ -33,7 +34,7 @@
 //!   is accepted ([`crate::client_cert_verifier`]). Whether it authenticates a client is
 //!   decided per request ([`crate::clientauth`]).
 //!
-//! **Reload.** The paths and `client_certificates` are the ones read at startup; a reload
+//! **Reload.** The paths, `client_certificates` and `key_exchange` are the ones read at startup; a reload
 //! reads only the files' content again. Every setting above comes from this code ([`build`]),
 //! never from the files, so a reload cannot change it. The new configuration is put in force
 //! in one step ([`ServerTls::swap`]). The accept loop takes one snapshot of it for each new
@@ -55,7 +56,7 @@ use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use sha2::Digest;
 use time::OffsetDateTime;
 
-use crate::config::{ClientCertificates, ServerTlsSection};
+use crate::config::{ClientCertificates, KeyExchange, ServerTlsSection};
 use crate::metrics::HandshakeFailure;
 
 /// Largest `cert_pem_path` file read: 1 MiB, as for a `ca_pem_path` file
@@ -404,7 +405,7 @@ fn load(tls: &ServerTlsSection) -> Result<Material, LoadError> {
     let leaf_is_ca = crate::client_pki::is_ca(certs[0].as_ref());
     let chain_len = certs.len();
     let chain_der_bytes = certs.iter().map(|c| c.as_ref().len()).sum();
-    let config = build(certs, key, tls.client_certificates)?;
+    let config = build(certs, key, tls.client_certificates, tls.key_exchange)?;
     Ok(Material {
         config,
         leaf_sha256,
@@ -415,24 +416,15 @@ fn load(tls: &ServerTlsSection) -> Result<Material, LoadError> {
     })
 }
 
-/// The *ring* crypto provider every TLS configuration here is built with.
-///
-/// rustls marks its constructor deprecated since 0.23.48 because *ring* has no post-quantum
-/// key exchange. attenuo still builds rustls with the `ring` feature only, so this is the one
-/// place that calls it; a move to another provider changes this function and the features.
-#[allow(deprecated)]
-pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::ring::default_provider()
-}
-
 /// The rustls configuration of `certs` (leaf first) and `key`, asking for client
-/// certificates as `client_certificates` says.
+/// certificates as `client_certificates` says and offering the groups of `key_exchange`.
 fn build(
     certs: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
     client_certificates: ClientCertificates,
+    key_exchange: KeyExchange,
 ) -> Result<Arc<rustls::ServerConfig>, LoadError> {
-    let provider = Arc::new(ring_provider());
+    let provider = attenuo_tls::provider(key_exchange.into());
     let certified = certified_key(certs, key, &provider)?;
     let algs = provider.signature_verification_algorithms;
     let builder = rustls::ServerConfig::builder_with_provider(provider)
@@ -621,6 +613,9 @@ pub(crate) fn handshake_failure(e: &std::io::Error) -> HandshakeFailure {
             HandshakeFailure::BadClientCertificate
         }
         E::AlertReceived(_) => HandshakeFailure::PeerAlert,
+        E::PeerIncompatible(rustls::PeerIncompatible::NoKxGroupsInCommon) => {
+            HandshakeFailure::KeyExchange
+        }
         E::InappropriateMessage { .. }
         | E::InappropriateHandshakeMessage { .. }
         | E::InvalidMessage(_)
@@ -805,6 +800,7 @@ mod tests {
             cert_pem_path: cert.to_owned(),
             key_pem_path: key.to_owned(),
             client_certificates: crate::config::ClientCertificates::Off,
+            key_exchange: crate::config::KeyExchange::default(),
         }
     }
 

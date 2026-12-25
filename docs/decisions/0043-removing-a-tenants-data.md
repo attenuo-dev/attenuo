@@ -152,7 +152,7 @@ It holds: the removal's id; the tenant's name; the last position and hash of the
 | Notices and exports | `notice_outbox`; `tenant_export_cursors`, whose rows hold each sink's blind key |
 | Audit | `tenant_audit`; `tenant_checkpoints`, all but the last one; on Postgres `audit_pending`, which holds whole records: it is emptied into the chain before the closing record, and takes no new row for this tenant after it |
 | Postgres only | `lease_prune_state`, `lease_prune_runs` |
-| Encryption | `encryption_keys`, by the shred |
+| Encryption | `encryption_keys` and, on Postgres, `encryption_replaced` (the wrapped keys that a rewrap replaced), by the shred |
 
 Open notices are deleted, never sent.
 

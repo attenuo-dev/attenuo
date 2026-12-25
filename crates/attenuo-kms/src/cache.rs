@@ -856,6 +856,40 @@ impl KeyCache {
         st.keys.get(&row.0).is_some_and(fresh) || st.paused(&row, &now).is_some()
     }
 
+    /// What [`KeyCache::unwrap`] would answer for this wrapped key now, when it needs no call to
+    /// the key service for that: the key that is not due, or during a pause what the pause leaves.
+    /// `None` when it would make a call or wait for one, and nothing was asked then. For a caller
+    /// that has something to do before a call.
+    pub fn answer_without_a_call(
+        &self,
+        wrapper: &dyn KeyWrapper,
+        wrapped: &Wrapped,
+        ctx: &WrapContext,
+    ) -> Option<Result<KeyHandle, WrapError>> {
+        let tenant = ctx.tenant();
+        let row: RowKey = (
+            (ctx.key_id().to_owned(), ctx.purpose()),
+            source_digest(wrapper, wrapped),
+        );
+        let now = self.clock.now();
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        inner.sweep_tenant(tenant, &now, self.config.max_unavailable);
+        let used = next(&mut inner.uses);
+        let st = inner.tenants.get_mut(tenant)?;
+        let generation = st.generation;
+        let paused = st.paused(&row, &now);
+        let under_way = st.flights.get(&row).is_some_and(|f| !f.overdue());
+        match st.keys.get_mut(&row.0).filter(|e| e.knows(&row.1)) {
+            Some(e) if !e.due(&now, self.config.cache_for) || paused.is_some() => {
+                e.used = used;
+                Some(Ok(self.handle(tenant, &row.0, generation, e)))
+            }
+            _ if under_way => None,
+            _ => paused.map(Err),
+        }
+    }
+
     /// The key of `ctx` as [`KeyCache::unwrap`] gives it once a call failed with `error`, but
     /// with no call made: for a caller that knows that the key service cannot be used now. `error`
     /// is one of the service or the credential, not of the key.
@@ -1462,6 +1496,19 @@ impl KeyCache {
     /// Whether no key is held.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// How much longer the key service is left alone for `tenant` after a failure
+    /// ([`RETRY_PAUSE`]), or for a row of it that it gave no valid answer for: for a caller that has
+    /// work of its own to do before it asks for a key. After a failure it is zero from then on
+    /// until the pause ends, as with a call that ends well. `None` when nothing is left alone.
+    pub fn pause_left(&self, tenant: &str) -> Option<Duration> {
+        let now = self.clock.now();
+        let left = |p: &Pause| RETRY_PAUSE.saturating_sub(now.since(&p.at));
+        let inner = self.lock();
+        let st = inner.tenants.get(tenant)?;
+        let rows = st.bad_rows.values().map(left).filter(|l| !l.is_zero());
+        st.pause.iter().map(left).chain(rows).max()
     }
 
     /// The kind of `tenant`'s last failed call, until a call for it succeeds.

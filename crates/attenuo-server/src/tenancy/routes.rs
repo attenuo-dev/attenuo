@@ -41,12 +41,13 @@
 //! route does not serve is `405` from the router, before [`dispatch`]: the same answer for every
 //! segment.
 //!
-//! **Building a tenant's state.** [`resolve`] builds it in a task of its own, holding the
+//! **Building a tenant's state.** [`resolve_for`] builds it in a task of its own, holding the
 //! tenant's build lock, which the requests wait on: a requester that goes away neither cancels
 //! nor repeats the build. A build that fails or panics is kept as failed: the tenant answers
 //! `tenant_unknown` until its wait has run out (5 s, doubling to 60 s, on the server's clock)
 //! or the tenants or keys were reloaded, so whatever the rate of requests a failing tenant is
-//! built at most once per wait.
+//! built at most once per wait. A build that a change overtook is not kept and answers nobody
+//! ([`crate::tenancy::taken_out`]).
 //!
 //! **The MCP proxy and the gateway check** go, the same way, to the proxy router of the
 //! tenant's state ([`crate::tenancy::proxy`]): its own session table, upstreams, credentials,
@@ -55,6 +56,7 @@
 //! tenant's path is unknown without one.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use attenuo_core::TenantId;
 use axum::extract::{MatchedPath, Request, State};
@@ -69,7 +71,8 @@ use crate::error::ApiError;
 use crate::state::AppState;
 use crate::tenancy::keys::TenantKeys;
 use crate::tenancy::spec::TenantSpec;
-use crate::tenant::{RoutedTenant, TenantState};
+use crate::tenancy::taken_out;
+use crate::tenant::{Kept, RoutedTenant, TenantState};
 
 /// The catch-all routes of the prefix, as [`routes`] mounts them: they serve nothing
 /// ([`dispatch`]).
@@ -256,17 +259,26 @@ pub(crate) async fn dispatch(state: Arc<AppState>, inner: Inner, mut req: Reques
     let Ok(id) = TenantId::parse(segment) else {
         return tenant_unknown().into_response();
     };
-    let Some(tenant) = resolve(&state, &id).await else {
-        return tenant_unknown().into_response();
+    let revoke = crate::limits::is_tenant_revoke(&req);
+    let tenant = match resolve_for(&state, &id, revoke).await {
+        Ok(tenant) => tenant,
+        Err(NoState::Unknown) => return tenant_unknown().into_response(),
+        Err(NoState::Busy) => {
+            let why = "as many of the tenant's revokes as may wait for its state to be built";
+            return state.limits.refuse_of(id.as_str(), why, &req);
+        }
     };
     if catch_all {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let inner = match inner {
-        Inner::Handlers(r) => r,
+    let (inner, out_of_force) = match inner {
+        Inner::Handlers(r) => (r, None),
         // The proxy of this very state: set before the state was kept, so always there.
         Inner::Proxy => match tenant.proxy() {
-            Some(r) => r.clone(),
+            Some(r) => (
+                r.clone(),
+                Some((tenant.id().clone(), tenant.when_taken_out())),
+            ),
             None => return tenant_unknown().into_response(),
         },
     };
@@ -292,9 +304,20 @@ pub(crate) async fn dispatch(state: Arc<AppState>, inner: Inner, mut req: Reques
     // The tenant's router matches the unprefixed path afresh.
     req.extensions_mut().remove::<axum::extract::MatchedPath>();
     req.extensions_mut().insert(RoutedTenant(tenant));
-    match inner.oneshot(req).await {
+    let res = match inner.oneshot(req).await {
         Ok(res) => res,
         Err(never) => match never {},
+    };
+    match out_of_force {
+        // A stream of the proxy ends with its state, whether its client reads it or not.
+        Some((id, out)) => {
+            let recheck = state
+                .tenancy()
+                .map_or(0, |t| t.platform().proxy.stream_recheck_seconds);
+            let after = Duration::from_secs(recheck).saturating_add(taken_out::UNREAD_MARGIN);
+            taken_out::bound(&id, out, after, res)
+        }
+        None => res,
     }
 }
 
@@ -308,18 +331,44 @@ pub(crate) async fn dispatch(state: Arc<AppState>, inner: Inner, mut req: Reques
 /// requests that wait for the lock meanwhile find its result. A panic in the build is a
 /// failed build.
 ///
-/// A state whose engine holds another guard than the one in force when it comes back (a
-/// guard reload landed during its build) is built once more; if that one is stale too, the
-/// request answers `tenant_unknown` (fail closed), and no failure is kept, so the next request
-/// builds without a wait (plan PR 9).
-pub(crate) async fn resolve(state: &Arc<AppState>, id: &TenantId) -> Option<Arc<TenantState>> {
-    for _ in 0..2 {
-        let built = resolve_once(state, id).await?;
-        if crate::tenant::same_guard(&built.pipeline.policy_snapshot(), &state.tenants().guard()) {
-            return Some(built);
+/// A build that is out of force when it ends (a reload landed meanwhile that changed the tenant,
+/// its keys, its workers or the guard) is no answer, whether it gave a state or failed: the tenant
+/// is looked at again as it is now, and built again when it still has routes. One tenants reload
+/// can overtake two builds, since it puts the tenant's files in force and then its workers, so a
+/// request builds up to three times. If the third build is out of force too, the request answers
+/// `tenant_unknown` (fail closed), and no failure is kept, so the next request builds without a
+/// wait (plan PR 9).
+///
+/// A `revoke` ([`crate::limits::is_tenant_revoke`]) holds none of its tenant's places yet, so
+/// while it waits here it takes one of a small count of the tenant's own
+/// ([`Limits::revoke_waits`](crate::limits::Limits::revoke_waits)), for each build anew.
+async fn resolve_for(
+    state: &Arc<AppState>,
+    id: &TenantId,
+    revoke: bool,
+) -> Result<Arc<TenantState>, NoState> {
+    for _ in 0..3 {
+        match resolve_once(state, id, revoke).await? {
+            Kept::Yes(answer) => return answer.ok_or(NoState::Unknown),
+            Kept::OutOfForce => {}
         }
     }
-    None
+    Err(NoState::Unknown)
+}
+
+/// Why [`resolve_for`] found no state for a request.
+#[derive(Debug)]
+enum NoState {
+    /// The tenant has no routes, or its state cannot be built now.
+    Unknown,
+    /// The state is being built, and as many of the tenant's revokes as may wait for it do.
+    Busy,
+}
+
+/// Tests: [`resolve_for`] a request that is no revoke.
+#[cfg(test)]
+pub(crate) async fn resolve(state: &Arc<AppState>, id: &TenantId) -> Option<Arc<TenantState>> {
+    resolve_for(state, id, false).await.ok()
 }
 
 /// Build the state of the tenant of `spec`: its files read within the limit of a tenant's read
@@ -368,21 +417,35 @@ async fn build(
     .await
 }
 
-/// One try of [`resolve`].
-async fn resolve_once(state: &Arc<AppState>, id: &TenantId) -> Option<Arc<TenantState>> {
+/// One try of [`resolve_for`].
+async fn resolve_once(state: &Arc<AppState>, id: &TenantId, revoke: bool) -> Result<Kept, NoState> {
     let registry = state.tenants();
-    let (spec, keys) = registry.routable(id)?;
+    let Some((spec, keys)) = registry.routable(id) else {
+        return Ok(Kept::Yes(None));
+    };
     if let Some(built) = registry.built(id.as_str(), &spec, &keys, state.now()) {
-        return built;
+        return Ok(Kept::Yes(built));
     }
+    // Held until the state is there or this request goes away.
+    let _waiting = if revoke {
+        state
+            .limits
+            .revoke_waits(id.as_str())
+            .map_err(|()| NoState::Busy)?
+    } else {
+        None
+    };
     let building = registry.build_lock(id.as_str()).lock_owned().await;
     // The reloads as the build begins: a failure is stamped with this count, so a reload
     // made while it runs is not hidden behind its wait.
     let reloads = registry.reloads_now();
     // Built by the request that held the lock, or changed meanwhile.
-    let (spec, keys) = registry.routable(id)?;
+    let Some((spec, keys)) = registry.routable(id) else {
+        registry.release_build_lock(id.as_str(), building);
+        return Ok(Kept::Yes(None));
+    };
     if let Some(built) = registry.built(id.as_str(), &spec, &keys, state.now()) {
-        return built;
+        return Ok(Kept::Yes(built));
     }
     let app = Arc::clone(state);
     let name = id.clone();
@@ -392,7 +455,6 @@ async fn resolve_once(state: &Arc<AppState>, id: &TenantId) -> Option<Arc<Tenant
     let span = tracing::Span::current();
     let task = tokio::spawn(tracing::Instrument::instrument(
         crate::cluster::scoped(scope, async move {
-            let _building = building;
             let built = match build(&app, &spec, &keys).await {
                 Ok(Ok(t)) => Ok(t),
                 Ok(Err(e)) => {
@@ -415,13 +477,16 @@ async fn resolve_once(state: &Arc<AppState>, id: &TenantId) -> Option<Arc<Tenant
                     Err(())
                 }
             };
-            app.tenants()
-                .keep_built(name.as_str(), spec, keys, built.clone(), reloads, app.now());
-            built.ok()
+            let (kept, out) =
+                app.tenants()
+                    .keep_built(name.as_str(), spec, keys, built, reloads, app.now());
+            out.let_go(app.tenants());
+            app.tenants().release_build_lock(name.as_str(), building);
+            kept
         }),
         span,
     ));
-    task.await.ok().flatten()
+    Ok(task.await.unwrap_or(Kept::Yes(None)))
 }
 
 #[cfg(test)]

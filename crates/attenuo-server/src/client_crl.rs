@@ -20,7 +20,7 @@
 //!   (`notBefore`) at load and be signed by a trust anchor or by another accepted
 //!   certificate of the file whose `keyUsage`, if any, allows `keyCertSign`. The CRL's issuer
 //!   name must equal the signer's subject, byte for byte, and the signature must verify with
-//!   the signer's key (the algorithms of the listener's `ring` provider; checked once per file
+//!   the signer's key (the algorithms of the listener's TLS provider; checked once per file
 //!   and key over a load). A signer with a `keyUsage` extension must have `cRLSign`. A CRL
 //!   signed by any other key is refused. A CRL whose signer (name and key) a CRL of the entry
 //!   revokes, or has no certificate in the files valid now, is loaded but ignored: every

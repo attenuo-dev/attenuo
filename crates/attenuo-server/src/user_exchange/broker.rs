@@ -682,7 +682,7 @@ impl BrokerClient {
 
 /// The client for `token_url`, without the CAs of the entry.
 fn http_client(token_url: &str, egress: Option<&ClientEgress>) -> reqwest::ClientBuilder {
-    let b = reqwest::Client::builder()
+    let b = attenuo_tls::http_client_builder()
         .timeout(REQUEST_TIMEOUT)
         .connect_timeout(CONNECT_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())

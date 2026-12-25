@@ -326,7 +326,7 @@ pub(crate) fn pin_localhost(b: reqwest::ClientBuilder) -> reqwest::ClientBuilder
 /// ([`STAND_IN_WEB_ROOTS`]) are added here, so a client that must not trust the web PKI is
 /// shown not to trust them either.
 fn fetch_client_builder(timeout: Duration) -> reqwest::ClientBuilder {
-    let b = reqwest::Client::builder()
+    let b = attenuo_tls::http_client_builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none());
     // A tenant's client resolves every name through the egress rule, `localhost` included

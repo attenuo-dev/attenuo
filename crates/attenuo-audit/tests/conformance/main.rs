@@ -397,6 +397,8 @@ macro_rules! with_cases {
             key_rows_a_spare_moves_only_for_its_claim => cases::key_rows::a_spare_moves_only_for_its_claim, [];
             key_rows_a_row_is_retired_once => cases::key_rows::a_row_is_retired_once, [];
             key_rows_a_spare_only_retire_leaves_other_rows => cases::key_rows::a_spare_only_retire_leaves_other_rows, [];
+            key_rows_a_wrapped_key_is_replaced_over_the_bytes_that_were_read => cases::key_rows::a_wrapped_key_is_replaced_over_the_bytes_that_were_read, [];
+            key_rows_run_limit_keys_are_sealed_again_only_when_sealed => cases::key_rows::run_limit_keys_are_sealed_again_only_when_sealed, [];
             key_rows_each_tenant_keeps_its_rows => cases::key_rows::each_tenant_keeps_its_rows, [];
             key_rows_a_second_handle_sees_them => cases::key_rows::a_second_handle_sees_them, [SecondHandle];
             key_rows_the_sealing_time_of_values_is_each_tenants_own => cases::key_rows::the_sealing_time_of_values_is_each_tenants_own, [];

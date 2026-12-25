@@ -61,16 +61,54 @@ impl Handed {
     }
 }
 
+/// What callers asked of one chain and no pass has met yet: the first pass that may meet it and
+/// the last pass a caller waits for, each with what was asked of it. A pass that serves the
+/// chain meets the callers that asked before it began. One that asked while it ran waits for
+/// the next, and stays.
+#[derive(Debug, Clone, Copy)]
+struct Asked<T> {
+    first: (u64, T),
+    last: (u64, T),
+}
+
+impl<T: Copy> Asked<T> {
+    /// Ask `what` of pass `want` or a later one, beside what `asked` holds.
+    fn add(asked: &mut BTreeMap<TenantId, Self>, tenant: &TenantId, want: u64, what: T) {
+        let new = (want, what);
+        let a = asked.entry(tenant.clone()).or_insert(Self {
+            first: new,
+            last: new,
+        });
+        if want < a.first.0 {
+            a.first = new;
+        }
+        if want > a.last.0 {
+            a.last = new;
+        }
+    }
+
+    /// Pass `pass` served `tenant`: what was asked of it, or of one before it, is met.
+    fn meet(asked: &mut BTreeMap<TenantId, Self>, tenant: &TenantId, pass: u64) {
+        if let Some(a) = asked.get_mut(tenant) {
+            if a.last.0 <= pass {
+                asked.remove(tenant);
+            } else if a.first.0 <= pass {
+                a.first = a.last;
+            }
+        }
+    }
+}
+
 /// The per-chain part of a signer's flags (see the module docs). `E` is the store's own error
 /// of a pass, kept to answer the callers that waited on it.
 #[derive(Debug)]
 pub(crate) struct ChainBook<E> {
     /// A checkpoint of the chain's head was asked for, at this time, by a caller that waits
     /// for pass `want` or a later one.
-    requests: BTreeMap<TenantId, (OffsetDateTime, u64)>,
+    requests: BTreeMap<TenantId, Asked<OffsetDateTime>>,
     /// A caller waits for the chain's owed checkpoints (an append at its bound, a settle) in
     /// pass `want` or a later one.
-    wanted: BTreeMap<TenantId, u64>,
+    wanted: BTreeMap<TenantId, Asked<()>>,
     /// The head of each chain as the signer last saw it.
     observed: BTreeMap<TenantId, u64>,
     /// The last chain the previous pass served: the next pass starts past it.
@@ -79,6 +117,11 @@ pub(crate) struct ChainBook<E> {
     handed: BTreeMap<TenantId, Handed>,
     /// The pass that last served each chain, and what it answered for that chain.
     served: BTreeMap<TenantId, (u64, Result<(), E>)>,
+    /// The callers answered by a pass that could not read which chains there are, and why. Kept
+    /// apart from `served`: it says nothing of any one chain.
+    turned_away: BTreeMap<TenantId, (u64, E)>,
+    /// Why the last pass could not read which chains there are, until a pass can again.
+    unread: Option<E>,
     /// The cap of one pass ([`CHAINS_PER_PASS`]; tests set it lower).
     cap: usize,
     /// The chains whose pass failed while the round goes on at once for the chains a pass
@@ -97,6 +140,8 @@ impl<E> Default for ChainBook<E> {
             cursor: None,
             handed: BTreeMap::new(),
             served: BTreeMap::new(),
+            turned_away: BTreeMap::new(),
+            unread: None,
             cap: CHAINS_PER_PASS,
             resting: std::collections::BTreeSet::new(),
         }
@@ -189,10 +234,9 @@ impl<E: Clone> ChainBook<E> {
         want: u64,
         head_request: Option<OffsetDateTime>,
     ) {
-        let w = self.wanted.entry(tenant.clone()).or_insert(want);
-        *w = (*w).min(want);
+        Asked::add(&mut self.wanted, tenant, want, ());
         if let Some(now) = head_request {
-            self.requests.entry(tenant.clone()).or_insert((now, want));
+            Asked::add(&mut self.requests, tenant, want, now);
         }
     }
 
@@ -202,14 +246,14 @@ impl<E: Clone> ChainBook<E> {
             wanted: self
                 .wanted
                 .iter()
-                .filter(|(_, w)| **w <= pass)
+                .filter(|(_, a)| a.first.0 <= pass)
                 .map(|(t, _)| t.clone())
                 .collect(),
             requests: self
                 .requests
                 .iter()
-                .filter(|(_, (_, w))| *w <= pass)
-                .map(|(t, (at, _))| (t.clone(), *at))
+                .filter(|(_, a)| a.first.0 <= pass)
+                .map(|(t, a)| (t.clone(), a.first.1))
                 .collect(),
             observed: self.observed.clone(),
             cursor: self.cursor.clone(),
@@ -255,12 +299,9 @@ impl<E: Clone> ChainBook<E> {
         head: Option<u64>,
         result: Result<(), E>,
     ) {
-        if self.requests.get(tenant).is_some_and(|(_, w)| *w <= pass) {
-            self.requests.remove(tenant);
-        }
-        if self.wanted.get(tenant).is_some_and(|w| *w <= pass) {
-            self.wanted.remove(tenant);
-        }
+        Asked::meet(&mut self.requests, tenant, pass);
+        Asked::meet(&mut self.wanted, tenant, pass);
+        self.turned_away.remove(tenant);
         if let Some(h) = head {
             self.observed.insert(tenant.clone(), h);
         }
@@ -269,16 +310,47 @@ impl<E: Clone> ChainBook<E> {
         self.served.insert(tenant.clone(), (pass, result));
     }
 
-    /// What the pass that served `tenant` answered, if it is pass `want` or later.
+    /// Pass `pass` could not read which chains there are, for the reason `error`: the callers
+    /// waiting on `wanted` get that error. It counts as a failure
+    /// ([`any_failed_but`](Self::any_failed_but)) until a pass can ([`read`](Self::read)), and
+    /// not as one of those chains.
+    pub(crate) fn unread(&mut self, pass: u64, wanted: &[TenantId], error: E) {
+        for t in wanted {
+            Asked::meet(&mut self.requests, t, pass);
+            Asked::meet(&mut self.wanted, t, pass);
+            self.turned_away.insert(t.clone(), (pass, error.clone()));
+        }
+        self.unread = Some(error);
+    }
+
+    /// A pass read which chains there are, or this node has none to look at.
+    pub(crate) fn read(&mut self) {
+        self.unread = None;
+    }
+
+    /// Why the last pass could not read which chains there are, if it could not.
+    pub(crate) fn why_unread(&self) -> Option<&E> {
+        self.unread.as_ref()
+    }
+
+    /// What the pass that served `tenant` answered, or the pass that could not read
+    /// the list of the chains, if it is pass `want` or later.
     pub(crate) fn answer(&self, tenant: &TenantId, want: u64) -> Option<Result<(), E>> {
-        self.served
-            .get(tenant)
-            .filter(|(p, _)| *p >= want)
+        let served = self.served.get(tenant).filter(|(p, _)| *p >= want);
+        let turned_away = self.turned_away.get(tenant).filter(|(p, _)| *p >= want);
+        served
             .map(|(_, r)| r.clone())
+            .or_else(|| turned_away.map(|(_, e)| Err(e.clone())))
+    }
+
+    /// Whether any chain's last pass failed, or the last pass could not read which chains there
+    /// are, with an error `skip` does not pass over.
+    pub(crate) fn any_failed_but(&self, skip: impl Fn(&E) -> bool) -> bool {
+        self.unread.as_ref().is_some_and(|e| !skip(e)) || self.any_chain_failed_but(skip)
     }
 
     /// Whether any chain's last pass failed with an error `skip` does not pass over.
-    pub(crate) fn any_failed_but(&self, skip: impl Fn(&E) -> bool) -> bool {
+    pub(crate) fn any_chain_failed_but(&self, skip: impl Fn(&E) -> bool) -> bool {
         self.served
             .values()
             .any(|(_, r)| r.as_ref().is_err_and(|e| !skip(e)))
@@ -312,6 +384,29 @@ impl<E: Clone> ChainBook<E> {
     /// What `tenant`'s chain handed over.
     pub(crate) fn handed(&self, tenant: &TenantId) -> Handed {
         self.handed.get(tenant).cloned().unwrap_or_default()
+    }
+}
+
+/// Log that a pass could not read which chains there are, or that one can again: the first of a
+/// row of such passes, `was` saying whether the pass before could not, and `now` why this one
+/// could not. The default chain is not concerned, so this is apart from what a signer logs of
+/// its own failures.
+pub(crate) fn log_unread<E: std::fmt::Display>(
+    was: bool,
+    now: Option<&E>,
+    retry_every: std::time::Duration,
+) {
+    match (now, was) {
+        (Some(e), false) => tracing::error!(
+            error = %e,
+            "attenuo-audit: the checkpoint signer cannot read the list of the tenants' chains: no \
+             checkpoint of theirs is signed until it can; it tries again every {} s",
+            retry_every.as_secs()
+        ),
+        (None, true) => tracing::warn!(
+            "attenuo-audit: the checkpoint signer reads the list of the tenants' chains again"
+        ),
+        _ => {}
     }
 }
 
@@ -387,6 +482,63 @@ mod tests {
         b.served(3, &t("a"), None, Err("no key".into()));
         assert!(b.after_pass(3, true, |e| e == "no key"));
         assert!(b.begin(4).resting.is_empty());
+    }
+
+    /// Two callers ask for a checkpoint of one chain's head, the second while the pass of the
+    /// first runs: that pass meets the first only. The next one is asked for the chain and its
+    /// head again, at the time the second named.
+    #[test]
+    fn a_caller_that_asks_while_a_pass_runs_is_met_by_the_next() {
+        let mut b: ChainBook<String> = ChainBook::default();
+        let (early, late) = (
+            time::OffsetDateTime::UNIX_EPOCH,
+            time::OffsetDateTime::UNIX_EPOCH + time::Duration::hours(1),
+        );
+        b.ask(&t("acme"), 5, Some(early));
+        b.ask(&t("beta"), 5, None);
+        assert_eq!(b.begin(5).requests, BTreeMap::from([(t("acme"), early)]));
+        // Pass 5 runs.
+        b.ask(&t("acme"), 6, Some(late));
+        b.served(5, &t("acme"), Some(2), Ok(()));
+        b.served(5, &t("beta"), Some(2), Ok(()));
+        assert!(b.has_waiters());
+        let ask = b.begin(6);
+        assert_eq!(ask.wanted, [t("acme")]);
+        assert_eq!(ask.requests, BTreeMap::from([(t("acme"), late)]));
+        b.served(6, &t("acme"), Some(3), Ok(()));
+        assert!(!b.has_waiters() && b.begin(7).requests.is_empty());
+    }
+
+    /// A pass that cannot read the list of the chains answers those who wait on it, and counts as failed
+    /// until a pass can: not as a failure of the chains they wait on, which may have nothing to
+    /// be served for again. What a chain's own last pass answered stays.
+    #[test]
+    fn a_pass_that_reads_no_chain_is_no_failure_of_the_chains_waited_on() {
+        let mut b: ChainBook<String> = ChainBook::default();
+        let now = time::OffsetDateTime::UNIX_EPOCH;
+        b.served(1, &t("down"), Some(3), Err("signer".into()));
+        b.served(1, &t("fine"), Some(3), Ok(()));
+        for name in ["down", "fine", "empty"] {
+            b.ask(&t(name), 2, Some(now));
+        }
+        b.ask(&t("later"), 3, None);
+        let wanted = b.begin(2).wanted;
+        b.unread(2, &wanted, "list".into());
+        for name in ["down", "fine", "empty"] {
+            assert_eq!(b.answer(&t(name), 2), Some(Err("list".into())), "{name}");
+            assert_eq!(b.answer(&t(name), 3), None, "{name}");
+        }
+        assert_eq!(b.why_unread(), Some(&"list".to_string()));
+        assert!(b.any_failed_but(|e| e == "signer"));
+        let ask = b.begin(3);
+        assert_eq!(ask.wanted, [t("later")], "the others are answered");
+        assert!(ask.requests.is_empty());
+        b.read();
+        assert!(!b.any_failed_but(|e| e == "signer"), "none of the list");
+        assert!(
+            b.any_failed_but(|e| e == "list"),
+            "a chain that failed by itself still counts"
+        );
     }
 
     /// A chain that failed once while more chains owe than one pass serves, on every pass, is

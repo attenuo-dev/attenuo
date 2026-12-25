@@ -28,7 +28,7 @@ use crate::budget::{
     USAGE_KINDS,
 };
 use crate::error::AuditError;
-use crate::hmac_keys::{self, HmacKeys, HmacSlot, SealedKeys, HMAC_KEYS};
+use crate::hmac_keys::{self, HmacKeys, HmacSlot, RunLimitKeysIn, SealedKeys, HMAC_KEYS};
 use crate::lease::{
     ancestors_of, breadth_first, classify, prune_pass, run_state_prunable, session_prunable,
     IssuedLease, LeasePrune, LeasePruneState, LeaseRow, LeaseSelector, LeaseStatus, LeaseSubtree,
@@ -134,13 +134,19 @@ pub struct SqliteLeaseStore {
     held: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
-/// The keys of `budget_meta`, clear or, when `sealed` allows it, sealed.
-fn hmac_slot(conn: &Connection, sealed: SealedKeys) -> Result<HmacSlot, AuditError> {
+/// The three keys of `budget_meta`, name and value as stored.
+fn hmac_rows(conn: &Connection) -> Result<BTreeMap<String, String>, AuditError> {
     let mut rows = BTreeMap::new();
     for name in HMAC_KEYS {
         let sql = format!("SELECT value FROM budget_meta WHERE key = '{name}'");
         rows.insert(name.to_owned(), conn.query_row(&sql, [], |r| r.get(0))?);
     }
+    Ok(rows)
+}
+
+/// The keys of `budget_meta`, clear or, when `sealed` allows it, sealed.
+fn hmac_slot(conn: &Connection, sealed: SealedKeys) -> Result<HmacSlot, AuditError> {
+    let rows = hmac_rows(conn)?;
     HmacSlot::read(&rows, sealed, |rows| {
         let key = |name: &str, what: &str| {
             hex::decode(&rows[name])
@@ -152,6 +158,34 @@ fn hmac_slot(conn: &Connection, sealed: SealedKeys) -> Result<HmacSlot, AuditErr
             user: UserKey::new(&key("user_key", "user window key")?),
         })
     })
+}
+
+impl RunLimitKeysIn for SqliteLeaseStore {
+    fn sealed_run_limit_keys(&self) -> Result<Option<[String; 3]>, AuditError> {
+        hmac_keys::sealed_texts(&hmac_rows(&*self.conn.lock()?)?)
+    }
+
+    fn replace_run_limit_keys(
+        &self,
+        before: &[String; 3],
+        now: &[String; 3],
+    ) -> Result<bool, AuditError> {
+        hmac_keys::check_envelopes(now)?;
+        let replaced = self.key_write(|tx| {
+            if hmac_keys::sealed_texts(&hmac_rows(tx)?)?.as_ref() != Some(before) {
+                return Ok(false);
+            }
+            for (name, text) in HMAC_KEYS.into_iter().zip(now) {
+                let sql = "UPDATE budget_meta SET value = ?1 WHERE key = ?2";
+                tx.execute(sql, [text.as_str(), name])?;
+            }
+            Ok(true)
+        })?;
+        if replaced {
+            self.hmac.resealed(before, now)?;
+        }
+        Ok(replaced)
+    }
 }
 
 /// A test hook run inside `add_spans`'s redo transaction, on its connection.

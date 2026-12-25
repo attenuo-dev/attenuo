@@ -6,10 +6,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use attenuo_audit::postgres::{import_sqlite, ImportOptions, PostgresEncryptionStep};
+use attenuo_audit::seal::{Cell, KeyPart};
+use attenuo_audit::value_seal::ValueSealing as _;
 use attenuo_audit::{
-    enable_encryption_record, LeaderConfig, PostgresAudit, PostgresLeaseStore, SessionPut,
+    enable_encryption_record, AuditError, LeaderConfig, PostgresAudit, PostgresLeaseStore,
+    SessionPut,
 };
-use attenuo_kms::WrapErrorKind;
+use attenuo_core::TenantId;
+use attenuo_kms::testing::FakeWrapper;
+use attenuo_kms::{Clock as _, WrapErrorKind};
 use attenuo_policy::{ArgType, OutputLabel, ToolAttrs};
 use serde_json::{json, Value};
 
@@ -17,7 +22,8 @@ use super::import_tests::verify_keys;
 use super::of_server::TestKeys;
 use super::offline::OfflineRing;
 use super::outage::{KeyFault, KeyState, SETTLED};
-use super::ring::MAKE_BACKOFF;
+use super::rewrap::{Bounds, End, RewrapRun, Stop};
+use super::ring::{RingError, MAKE_BACKOFF};
 use super::store_tests::reader_tests::{readers_take_no_key_from_the_calls, OldRows};
 use super::store_tests::server_tests::{
     console_session, enabled_store, limited_and_not, limits, with_repo, KeyFile, Switched, DAMAGE,
@@ -54,7 +60,8 @@ async fn enable_at(db: &Db, d: &Deployment, epoch: u64) {
         let step = PostgresEncryptionStep::begin(&config).unwrap();
         step.passed().unwrap();
         let section = d.section.as_ref().unwrap();
-        let kek = build_wrapper(section).unwrap();
+        let of_section = || build_wrapper(section).unwrap();
+        let kek = d.service.clone().unwrap_or_else(of_section);
         let (id, now) = (uuid::Uuid::new_v4(), time::OffsetDateTime::now_utc());
         let record = enable_encryption_record("ops", kek.backend(), kek.key_ref(), id, now);
         assert!(step.record(record.unwrap()).unwrap());
@@ -777,4 +784,272 @@ async fn a_takeover_tells_of_run_limit_keys_that_do_not_open() {
     assert_eq!(open(&c), 2);
     assert_eq!(keys(&c).state(), KeyState::Up);
     assert_eq!(db.key_states(), "", "no outage");
+}
+
+/// Seal the three keys of the run limits again with the keys of `node`, which leads: the same
+/// ones, or `others` in their place, as an import puts them there.
+async fn seal_run_limit_keys(db: &Db, node: &Node, others: Option<u8>) {
+    let names = ["value_key", "span_key", "user_key"];
+    let stored = names.map(|name| {
+        let sql = format!("SELECT value FROM budget_meta WHERE key = '{name}'");
+        db.admin.with_raw_tx(|tx| tx.value_text(&sql)).unwrap()
+    });
+    let seal = move |s: &AppState| {
+        let keys = s.encryption().keys().unwrap();
+        let sealer = keys.tenant(&TenantId::default_tenant()).unwrap();
+        let ready = sealer.prepare().unwrap();
+        let mut now = stored;
+        for (name, text) in names.into_iter().zip(&mut now) {
+            let row_key = [KeyPart::Text(name)];
+            let cell = Cell {
+                tenant: "default",
+                table: "budget_meta",
+                column: "value",
+                row_key: &row_key,
+            };
+            let key = match others {
+                Some(byte) => hex::encode([byte; 32]).into_bytes(),
+                None => sealer.open(&cell, text).unwrap().to_vec(),
+            };
+            *text = ready.seal(&cell, &key).unwrap();
+        }
+        now
+    };
+    let now = in_term(node.state(), seal).await;
+    for (name, text) in names.into_iter().zip(now) {
+        let sql = format!("UPDATE budget_meta SET value = '{text}' WHERE key = '{name}'");
+        db.admin.execute_batch(&sql).unwrap();
+    }
+}
+
+/// The keys of the run limits sealed again under a newer data key are the same ones: the node
+/// that opened them before leads on, and so does one that never did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_goes_on_with_run_limit_keys_that_were_sealed_again() {
+    let test = "a_takeover_goes_on_with_run_limit_keys_that_were_sealed_again";
+    let Some(db) = Db::new(test).await else {
+        return;
+    };
+    let key = KeyFile::new();
+    let d = key.deployment();
+    enable(&db, &d).await;
+    let watched = |n: &Node| n.state().encryption().keys().unwrap().clone();
+    let a = node(&db, &d, "a").await;
+    let b = node(&db, &d, "b").await;
+    serves(&a).await;
+    assert_eq!(watched(&a).0.run_limits.open_copies(), 2);
+    mint(&db, &d, &a, "alice-0001").await;
+    let under = "SELECT value::json->>'dek' FROM budget_meta WHERE key = 'span_key'";
+    let under = || db.admin.with_raw_tx(|tx| tx.value_text(under)).unwrap();
+    let before = under();
+    seal_run_limit_keys(&db, &a, None).await;
+    assert_ne!(under(), before);
+    for n in [&b, &a, &b] {
+        db.run_out();
+        serves(n).await;
+        assert_eq!(watched(n).0.run_limits.open_copies(), 2);
+        assert_eq!(watched(n).state(), KeyState::Up);
+    }
+}
+
+/// `node` takes the lease three times and never serves, for `why`.
+async fn refuses(node: &Node, why: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let mut tries = 0;
+    while tries < 3 {
+        if let Role::Leader { .. } = node.tick().await {
+            assert_eq!(node.ready().await, None);
+            node.refused_to_lead_for(why);
+            tries += 1;
+        }
+        assert!(std::time::Instant::now() < deadline, "{tries} tries");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A node that opened the keys of the run limits and finds others in the store never leads: its
+/// takeover fails, and when they could not be opened then, it gives up the lead as soon as they
+/// can. A node that opened none before leads with the ones that stand there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_with_other_run_limit_keys_never_leads() {
+    let test = "a_node_with_other_run_limit_keys_never_leads";
+    let Some(db) = Db::new(test).await else {
+        return;
+    };
+    let key = KeyFile::new();
+    let d = key.deployment();
+    enable(&db, &d).await;
+    let a = node(&db, &d, "a").await;
+    let b = node(&db, &d, "b").await;
+    let c = node(&db, &d, "c").await;
+    serves(&a).await;
+    db.run_out();
+    serves(&b).await;
+    db.run_out();
+    serves(&a).await;
+    seal_run_limit_keys(&db, &a, Some(7)).await;
+
+    let others = "are not the ones this node read";
+    db.run_out();
+    serves(&c).await;
+    let copies = |n: &Node| {
+        n.state()
+            .encryption()
+            .keys()
+            .unwrap()
+            .0
+            .run_limits
+            .open_copies()
+    };
+    assert_eq!(copies(&c), 2);
+    db.run_out();
+    refuses(&a, others).await;
+
+    // The data key they are sealed under is damaged as the other one takes over: it leads, and
+    // cannot tell yet.
+    let text = |sql: &str| db.admin.with_raw_tx(|tx| tx.value_text(sql)).unwrap();
+    let id = text("SELECT value::json->>'dek' FROM budget_meta WHERE key = 'span_key'");
+    let right = format!("SELECT encode(wrapped, 'hex') FROM encryption_keys WHERE dek_id = '{id}'");
+    let right = text(&right);
+    db.admin.execute_batch(&format!("{DAMAGE}'{id}'")).unwrap();
+    db.run_out();
+    serves(&b).await;
+    let keys = b.state().encryption().keys().unwrap().clone();
+    assert_eq!(keys.state(), KeyState::RunLimitKeys);
+    assert!(!keys.has_other_run_limit_keys());
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let period = Some(Duration::from_millis(200));
+    let stopped = async move { drop(stopped.await) };
+    let ticks = tokio::spawn(crate::key_ticks(Arc::clone(b.state()), period, stopped));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(b.state().leadership.is_serving(), "it goes on without them");
+    let back = format!(
+        "UPDATE encryption_keys SET wrapped = decode('{right}', 'hex') WHERE dek_id = '{id}'"
+    );
+    db.admin.execute_batch(&back).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while b.state().leadership.state().role != Role::Standby {
+        assert!(std::time::Instant::now() < deadline, "it still leads");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(keys.has_other_run_limit_keys());
+    stop.send(()).unwrap();
+    ticks.await.unwrap();
+    // The lease is free at once, and the node does not lead when it takes it again. With the other
+    // one that is every node but the third: none of them leads, however often each tries.
+    for n in [&b, &a, &b] {
+        db.run_out();
+        refuses(n, others).await;
+    }
+
+    db.run_out();
+    serves(&c).await;
+    drop(b);
+    db.run_out();
+    let again = node(&db, &d, "b").await;
+    serves(&again).await;
+}
+
+/// One run of a rewrap by `node`, in the term it leads in.
+async fn rewrap(node: &Node) -> RewrapRun {
+    let run = |s: &AppState| {
+        let keys = s.encryption().keys().unwrap();
+        let by = "urn:attenuo:admin:ops";
+        keys.rewrap(&**s.unscoped_leases(), by, &Bounds::default())
+    };
+    in_term(node.state(), run).await.unwrap()
+}
+
+/// The leader wraps every key again, and the old version is disabled: the node that is not told
+/// takes over with the keys it had opened before, and so does the first one after it, also without
+/// the row of the store's first data key. A node that lost the lead replaces no row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_goes_on_after_a_rewrap_by_the_node_before() {
+    let test = "a_takeover_goes_on_after_a_rewrap_by_the_node_before";
+    let Some(db) = Db::new(test).await else {
+        return;
+    };
+    let mut d = KeyFile::new().deployment();
+    let kek = Arc::new(FakeWrapper::default());
+    d.service = Some(kek.clone());
+    enable(&db, &d).await;
+    // The command dates its keys by the clock of the machine, and the nodes' come after them.
+    let ahead = std::time::SystemTime::now().duration_since(d.clock.now().wall);
+    d.clock
+        .advance(ahead.unwrap_or_default() + Duration::from_secs(60));
+    let a = node(&db, &d, "a").await;
+    let b = node(&db, &d, "b").await;
+    let int = |sql: &str| db.admin.with_raw_tx(|tx| tx.value_i64(sql)).unwrap();
+    let text = |sql: &str| db.admin.with_raw_tx(|tx| tx.value_text(sql)).unwrap();
+    let mut leases = Vec::new();
+    for (n, name) in [(&a, "alice-0001"), (&b, "bob-0002"), (&a, "carol-0003")] {
+        // Each key is newer than the one before.
+        d.clock.advance(Duration::from_secs(1));
+        db.run_out();
+        serves(n).await;
+        leases.push((mint(&db, &d, n, name).await, name));
+    }
+    let limits_under =
+        || text("SELECT value::json->>'dek' FROM budget_meta WHERE key = 'span_key'");
+    let first = limits_under();
+    let rows = db.key_rows();
+
+    kek.wrap_with(2);
+    let run = rewrap(&a).await;
+    assert!(matches!(run.end, End::Finished), "{run:?}");
+    assert_eq!(i64::try_from(run.rewrapped), Ok(rows));
+    assert_eq!(
+        int("SELECT count(*) FROM encryption_keys WHERE kek_version < 2"),
+        0
+    );
+    assert_ne!(limits_under(), first);
+    // What stood there before is kept: each wrapped key and the three keys of the run limits.
+    assert_eq!(int("SELECT count(*) FROM encryption_replaced"), rows + 3);
+    assert_eq!(
+        int("SELECT count(*) FROM audit WHERE tool = 'encryption.rewrap'"),
+        1
+    );
+
+    kek.allow_from(2);
+    d.clock.advance(Duration::from_secs(301));
+    let gone = format!("DELETE FROM encryption_keys WHERE dek_id = '{first}'");
+    db.admin.execute_batch(&gone).unwrap();
+    timer(&a).await;
+    for n in [&b, &a] {
+        db.run_out();
+        serves(n).await;
+        let keys = n.state().encryption().keys().unwrap().clone();
+        assert_eq!(keys.0.run_limits.open_copies(), 2);
+        assert_eq!(keys.state(), KeyState::Up);
+        for (lease, name) in &leases {
+            assert_eq!(subject(&db, &d, n, lease).await, *name);
+        }
+    }
+    assert_eq!(db.key_states(), "", "no outage");
+
+    // The other one leads by now. This one finds out at its first write, or by its lease before.
+    kek.wrap_with(3);
+    db.run_out();
+    serves(&b).await;
+    // Taking over can make a key, which is wrapped with the newest version at once.
+    let newest = || int("SELECT count(*) FROM encryption_keys WHERE kek_version > 2");
+    let made = newest();
+    let run = rewrap(&a).await;
+    let fenced = matches!(
+        run.end,
+        End::Stopped(
+            Stop::Store(AuditError::LeaderFenced { .. } | AuditError::NotLeader { .. })
+                | Stop::Keys(RingError::Store(
+                    AuditError::LeaderFenced { .. } | AuditError::NotLeader { .. }
+                ))
+        )
+    );
+    assert!(fenced, "{run:?}");
+    assert_eq!(run.rewrapped, 0);
+    assert_eq!(newest(), made, "nothing was done");
+    let run = rewrap(&b).await;
+    assert!(matches!(run.end, End::Finished), "{run:?}");
+    let verify = |s: &AppState| s.unscoped_audit().verify_chain().unwrap();
+    let chain = in_term(b.state(), verify).await;
+    assert!(chain.ok, "{chain:?}");
 }

@@ -31,6 +31,11 @@
 //! templates and the handlers' routes to one list, each in `ROUTE_ROLES` with a scope kind
 //! that may be served under a tenant.
 //!
+//! **Places.** A call takes a place of the tenant's admin share before its caller is known, on
+//! every listener. The two revoke routes do not: once the gate has let the caller in, a revoke
+//! takes one of the places kept for the tenant's revokes, or else one of the admin share
+//! ([`crate::limits::revoke_place`]).
+//!
 //! [`require_admin`]: crate::routes::admin::require_admin
 
 use std::sync::Arc;
@@ -57,6 +62,10 @@ pub(crate) fn routes(state: &Arc<AppState>, caps: Option<&Arc<Limits>>) -> Route
 /// its in-flight cap ([`crate::limits::shed`]) and passes no `caps`; a listener without that cap
 /// passes the server's, and each of these routes takes its place there itself
 /// ([`crate::limits::admin_place`]). Only these: no platform route goes through it.
+///
+/// The two revoke routes take no place of the admin share here or on the main listener. Their
+/// handlers take one inside the gate ([`crate::limits::revoke_place`]), so `handlers` must carry
+/// that layer on both.
 pub(crate) fn routes_to(handlers: Router, caps: Option<&Arc<Limits>>) -> Router<Arc<AppState>> {
     let inner = Inner::Handlers(handlers);
     let to = |inner: &Inner| {
@@ -117,12 +126,21 @@ fn handlers(state: &Arc<AppState>) -> Router {
     use crate::routes::{admin, approvals, encryption_keys, policies};
     use crate::tenancy::{key_reload, policy_reload, readiness};
 
+    let place = || {
+        axum::middleware::from_fn_with_state(Arc::clone(&state.limits), crate::limits::revoke_place)
+    };
     Router::new()
         .route("/admin/whoami", get(admin::whoami))
         .route("/admin/readyz", get(readiness::tenant_readyz))
-        .route("/admin/leases/revoke", post(admin::revoke_by_selector))
+        .route(
+            "/admin/leases/revoke",
+            post(admin::revoke_by_selector).layer(place()),
+        )
         .route("/admin/leases/{lease_id}", get(admin::lease_status))
-        .route("/admin/leases/{lease_id}/revoke", post(admin::revoke_lease))
+        .route(
+            "/admin/leases/{lease_id}/revoke",
+            post(admin::revoke_lease).layer(place()),
+        )
         .route("/admin/leases/{lease_id}/tree", get(admin::lease_tree))
         .route("/admin/budgets/refund", post(admin::refund_budget))
         .route("/admin/audit", get(admin::audit_range))

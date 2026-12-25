@@ -136,13 +136,13 @@ pub use export::{
     verify_export_with, Export, ExportChain, ExportFileReport, ExportHeader, ExportReport,
     LinkProblem, RecordFilter, VerifyOptions, EXPORT_FORMAT, EXPORT_FORMAT_V3, EXPORT_FORMAT_V4,
 };
-pub use hmac_keys::RunLimitKeys;
+pub use hmac_keys::{RunLimitKeys, RunLimitKeysIn};
 pub use key_bundle::{KeyBundle, KeyBundleError, KEY_BUNDLE_FORMAT};
 pub use key_check::{KeyCheck, KeyRefusal};
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub use key_rows::SetValuesSealed;
-pub use key_rows::{valid_node_id, KeyRow, KeyRowPurpose, KeyRowState, KeyRowsIn};
+pub use key_rows::{valid_node_id, KeyRow, KeyRowPurpose, KeyRowState, KeyRowsIn, Rewrapped};
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub use lease::IssuedRecords;

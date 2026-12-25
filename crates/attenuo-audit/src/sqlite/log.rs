@@ -3308,11 +3308,18 @@ impl SqliteAudit {
         // A tenant's chain at its share of the writer is refused here, before its keys are
         // asked for, and before the record queues or takes the connection
         // (`crate::chain_share`); the place is given back on return.
-        let _share = self.inner.shares.hold(chain, slack)?;
+        //
         // Sealed here, on the caller's thread and with no lock held: getting the keys ready may
-        // call the key service, read the key rows and append the keys' own records.
-        let _ack_keys = self.inner.ready_acknowledgements(chain, &record)?;
-        let record = self.inner.sealing.item(chain, record)?;
+        // call the key service, read the key rows and append the keys' own records. It holds no
+        // place of the tenants' total meanwhile.
+        let sealing = &self.inner.sealing;
+        let asks = sealing.needs_keys(chain, &record)
+            || sealing.is_set() && self.inner.single.ack_pending(chain.tenant());
+        let (_share, (_ack_keys, record)) =
+            self.inner.shares.hold_with_keys(chain, slack, asks, || {
+                let ack_keys = self.inner.ready_acknowledgements(chain, &record)?;
+                Ok((ack_keys, sealing.item(chain, record)?))
+            })?;
         // A record that may use the slack (an operator's revocation or reload) never queues
         // behind the writer: a batch at the bound may be waiting there for the signer, with
         // the connection let go. It takes the connection itself and commits at once (ADR-0037

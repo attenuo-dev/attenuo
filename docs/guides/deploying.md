@@ -127,6 +127,7 @@ What it does:
 - It offers HTTP/1.1 only (ALPN `http/1.1`). There is no HTTP/2.
 - It keeps no sessions. Every connection makes a full handshake.
 - It asks for no client certificate, unless you set `client_certificates = "optional"` (below).
+- Its key exchange is quantum-safe with every client that supports it ([below](#quantum-safe-key-exchange)).
 - The handshake must finish within `[limits] header_read_timeout_seconds`. A peer that connects and sends nothing is dropped then. The request headers get the same timeout again after the handshake.
 - A plain-HTTP request to this port fails its handshake, and the server goes on. Each failed handshake is counted in `tls_handshake_failures_total{reason}`. The server logs one at debug at most every 10 seconds, with the number it did not log.
 - The startup line `attenuo server listening` says `tls=true`.
@@ -150,6 +151,27 @@ A renewed certificate needs no restart:
 
 New connections get the new certificate. Open connections keep the old one until they close. A reload reads the same paths: to use other paths, change the config and restart. A reload makes the startup checks, and also refuses a certificate that has expired, is not valid yet or is a CA, and a chain of more than 10 certificates or 64 KiB. Startup logs a warning for a CA certificate or an over-long chain, and starts. It changes no other TLS setting, and it does not touch client certificates or tokens bound to them. With several replicas, run it against each one. A renewal tool can run step 2 from its hook (certbot `--deploy-hook`, for example). See [TLS certificate reload](../reference/http-api.md#tls-certificate-reload).
 
+#### Quantum-safe key exchange
+
+Someone can record encrypted traffic today and decrypt it years later, once a large enough quantum computer exists. The key exchange of a connection decides whether that works. attenuo offers `X25519MLKEM768` first on every TLS connection, with no setting: it combines X25519 with ML-KEM-768 ([FIPS 203](https://csrc.nist.gov/pubs/fips/203/final)), and the traffic stays unreadable while either of the two holds. This covers the main listener, the console, the listener for an identity provider (SCIM), and what attenuo connects to: identity providers, Vault, cloud key services, upstreams, webhooks, SIEMs, S3 and Postgres. `attenuo`, the CLI, does the same.
+
+Both sides have to know the group. With a peer that does not, the connection uses P-384, X25519 or P-256 as before, and can be recorded for later. Clients that have it without a setting include Node.js 24 and programs linked with OpenSSL 3.5 or later.
+
+To let only quantum-safe clients in:
+
+1. Watch `tls_handshakes_total{key_exchange}`. Every value but `x25519mlkem768` is a client that needs an upgrade first. Health checks and load balancers that open TLS connections count too. The metric adds up the listeners, so it does not say which of them an older client uses.
+2. When only `x25519mlkem768` grows, set `key_exchange = "require_post_quantum"` in `[server.tls]` (and in `[admin_ui.tls]` for the console and `[admin_ui.scim.tls]` for the identity provider) and restart. With several nodes, first bring all of them to a version that has the setting: an older one refuses to start with it in the file. Take it out again before a downgrade. On Postgres a rolling restart is not enough: follow [changing `key_exchange`](high-availability.md#changing-key_exchange).
+3. A client that is refused after that gets a failed handshake, and `tls_handshake_failures_total{reason="key_exchange"}` counts it.
+
+What this does not do:
+
+- It does not change certificates. The server's certificate and those of clients are RSA, ECDSA (P-256 or P-384) or Ed25519, which a quantum computer could forge. That matters while a connection is being made, not for recorded traffic.
+- It does not change tokens or the audit log. Their signatures are not post-quantum yet ([ADR-0048](../decisions/0048-post-quantum-cryptography.md)).
+- When a proxy or a load balancer ends TLS in front of attenuo, the key exchange with the clients is that proxy's.
+- There is no setting that refuses older groups on the connections attenuo makes, and no metric for them.
+
+The first message of such a connection is larger than before, about 1.6 KB, and no longer fits one network packet. TLS allows this, but some old firewalls and TLS inspection devices drop it. If a connection attenuo makes hangs or is reset after an upgrade while `openssl s_client -groups X25519` to the same address works, a device on the path is the likely cause and needs an update.
+
 #### Client certificates
 
 With `client_certificates = "optional"` in `[server.tls]`, agents and PEPs can authenticate with a TLS client certificate instead of a secret or a key: a self-signed one pinned by its thumbprint (RFC 8705 `self_signed_tls_client_auth`), or one a CA issued, such as a SPIFFE X.509-SVID (`tls_client_auth`). [Identity providers](identity-providers.md#tls-client-certificates) shows how to set up both.
@@ -164,9 +186,9 @@ With `client_certificates = "optional"` in `[server.tls]`, agents and PEPs can a
 
 Only the main listener speaks TLS. `[admin] listen`, `[admin_ui]` and `[metrics]` stay plain HTTP. Keep them on loopback or a private network, and reach them over an SSH tunnel.
 
-No `[server.tls]` key can be set from an environment variable, also when the file has the section. Every TLS setting, `client_certificates` included, is in the config file. See [ADR-0018](../decisions/0018-native-tls-listener.md) for the decision and what is not done yet.
+No `[server.tls]` key can be set from an environment variable, also when the file has the section. Every TLS setting, `client_certificates` and `key_exchange` included, is in the config file. See [ADR-0018](../decisions/0018-native-tls-listener.md) for the decision and what is not done yet.
 
-Embedders: `attenuo_server::run` and `serve` speak TLS. `attenuo_server::serve_until` never does. A router built from a config with `[server.tls]` answers `500` to every request that did not come over TLS, so it is not served in cleartext by mistake.
+Embedders: `attenuo_server::run` and `serve` speak TLS. `attenuo_server::serve_until` never does. A router built from a config with `[server.tls]` answers `500` to every request that did not come over TLS, so it is not served in cleartext by mistake. attenuo's HTTP clients use the `rustls` provider of the process: attenuo installs its own at the first client it makes, and keeps yours when your program installed one before. Yours then decides which key exchange groups those clients offer.
 
 #### Health checks, the image and the CLI
 
@@ -356,7 +378,7 @@ nginx exposes the certificate as URL-encoded PEM (`$ssl_client_escaped_cert`), n
 
 attenuo is an inline, fail-closed decision point: when it is down or swamped, every agent's calls fail. Denial of service is still outside the [threat model](../spec/threat-model.md), but `[limits]` ([reference](../reference/config.md#limits)) gives one process some basic protection, all of it in-process and per server (one replica):
 
-- **In-flight cap.** `max_in_flight` (default 1024) requests are handled at once on the main listener; the next gets `503` `overloaded` with `Retry-After: 1` at once instead of waiting in a queue. `/healthz` and `/readyz` are never refused, so a busy server is not restarted for being busy. A streamed MCP answer stops counting once its headers are sent. The admin listener (`[admin] listen`) is not counted, which keeps revocation reachable while the main listener sheds.
+- **In-flight cap.** `max_in_flight` (default 1024) requests are handled at once on the main listener; the next gets `503` `overloaded` with `Retry-After: 1` at once instead of waiting in a queue. `/healthz` and `/readyz` are never refused, so a busy server is not restarted for being busy. A streamed MCP answer stops counting once its headers are sent. The admin listener (`[admin] listen`) is not counted, which keeps revocation reachable while the main listener sheds. With tenancy on (not available yet) the same holds for a revoke inside a tenant: each tenant has two places kept for its revokes, one set for all listeners, but on the main listener a revoke needs a place of `max_in_flight` too.
 - **Deadlines.** Headers must arrive within `header_read_timeout_seconds` (30), which also closes idle kept-alive connections; bodies within `request_body_timeout_seconds` (30, else `408`); every answer except `/mcp/{server}` (a tenant's `/t/{tenant}/mcp/{server}` too) and `/admin/*` within `request_timeout_seconds` (60, else `503`). The proxy keeps its own upstream deadlines (`[proxy] upstream_connect_timeout_seconds`, `upstream_response_timeout_seconds`), and its streams stay open for as long as their leases are live.
 - **Rate limits per caller, off by default.** `mcp_requests_per_minute` per run, `authzen_search_requests_per_minute` (AuthZEN action search) per run and `token_requests_per_minute` per authenticated agent. Over the limit: `429` with `Retry-After`. Start at a few times the busiest legitimate rate and watch `requests_rate_limited_total`.
 - **Limits on failed sign-ins, on by default.** `token_unauthenticated_requests_per_minute` (default 1200) counts `POST /token` requests that authenticate no agent, and `admin_failed_auth_per_minute` (default 60) counts admin bearer tokens that are no admin credential, each per peer address. A request that signs in is never counted. Past either limit every such request from the address is `429` until its minute ends, a right credential's too, so a guess past the limit learns nothing. attenuo reads the TCP peer address, never `X-Forwarded-For`: behind a reverse proxy, a load balancer or a NAT every caller shares one address, and so one count. The defaults leave room for that, since only failures count; if many agents behind one address can fail at once (a secret rotated before the agents have it), raise the token limit, or set it to `0` and limit per client address at the proxy. The admin limit has no exemption for loopback: with a reverse proxy on the same host every caller is loopback. Put the admin API on a listener of its own (`[admin] listen`) so agents and the internet do not share its count (the [forwarding listener](#forwarded-client-certificates) has its own rule for the token limit).
@@ -1076,6 +1098,7 @@ listen = "127.0.0.1:9100"
 | `audit_db_size_bytes`, `audit_db_free_bytes`, `audit_pruned_entries_total` | The database file's size and the part of it on SQLite's free list, as a trend, and the entries prunes of the log (`[audit.retention]`) have deleted. |
 | `audit_auto_prune_runs_total`, `audit_auto_prune_last_run_timestamp_seconds`, `audit_prune_last_timestamp_seconds` | With `prune = "auto"`: alert on any `outcome="failed"`, and on a last run or a last prune older than you expect (see [Pruning on a timer](#pruning-on-a-timer)). |
 | `approval_notify_dropped_total`, `approval_notify_outbox_rows` | `[approvals.notify]` notices given up, and notices stored but not yet delivered. The outbox count staying up means the receiver is down; the notices survive a restart. |
+| `tls_handshakes_total{key_exchange}` | With `[server.tls]` or `[admin_ui.tls]`: handshakes by key exchange. Anything but `x25519mlkem768` is a client whose traffic can be recorded now and decrypted by a quantum computer later ([quantum-safe key exchange](#quantum-safe-key-exchange)). |
 | `tls_certificate_not_after_timestamp_seconds`, `tls_certificate_reloads_total{result}`, `tls_handshake_failures_total{reason}` | With `[server.tls]`: when the certificate in force expires (alert well before), reloads that were refused (`result="failed"`), and failed handshakes. A rise in `reason="peer_alert"` after a renewal means clients do not trust the new certificate. |
 | `client_certificate_crl_unchecked_total{list}` | Only under `tls_client_crl_missing = "allow"`: client certificates accepted with no revocation check, through an intermediate CA the client sent that has no CRL in its entry. Any increase means revocation does not cover those clients; a warning names the intermediate. |
 | `lease_notify_dropped_total`, `lease_notify_outbox_rows` | The same for `[leases.notify]` revocation notices. A dropped one costs only time: the PEP still learns of the revocation when it next asks. |
@@ -1195,6 +1218,7 @@ Rules that follow from this:
 - **Version 25** changes nothing in a SQLite file. It is a step of the experimental Postgres store: a table for the tenants' part of the digests in force. A build that reads only version 24 refuses the file afterwards.
 - **Version 26** changes nothing in a SQLite file. It is a step of the experimental Postgres store: room for a second ceiling of an audit key that is dropped twice. A build that reads only version 25 refuses the file afterwards.
 - **Version 27** adds one empty table, `sink_notes`: for each audit chain and each `[audit.sink]` it was used with, the newest checkpoint that the sink took. No other table is read or changed, so the step takes the same time on a large file. On Postgres it changes nothing. A build that reads only version 26 refuses the file afterwards.
+- **Version 28** changes nothing in a SQLite file. It is a step of the experimental Postgres store: an empty table for the wrapped keys that a rotation of the customer's key replaces. A build that reads only version 27 refuses the file afterwards.
 - Several servers on one file are already ruled out by the lock, so a migration never races a running server.
 
 **Run limits need every server on 0.1.0 or later.** A `limits` block in a capability is an open field that older servers accept and ignore, so a token whose budget says "at most 2 payments" is unlimited when an older binary checks it (any build from `main` before run limits landed on 2026-10-24). Nothing fails and nothing is logged: the decision record of the old server simply has no `budget` member. Until every replica, and every external PEP that reads `limits`, runs 0.1.0 or later, do not rely on a limit for safety; use a Cedar `forbid` for the same call, or an approval, and add the limit on top. Check the mixed-version window with `attenuo audit tail --json`: a `decision` record for a limited capability without `budget` came from an old server. (The injection-suite runner probes for this before its limits arms and refuses to run them against an old server.)

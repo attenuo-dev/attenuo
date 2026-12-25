@@ -2132,3 +2132,85 @@ fn a_source_key_vouches_for_the_imported_section_only() {
     assert!(!store.kids().any(|k| k == source.key_id()), "{store:?}");
     assert!(store.kids().any(|k| k == target.key_id()), "{store:?}");
 }
+
+/// The list of the chains cannot be read while no caller waits: the signer says that it fails,
+/// and tries again by itself until it can.
+#[test]
+fn a_list_of_chains_that_cannot_be_read_is_read_again() {
+    let Some(schema) = ready("a_list_of_chains_that_cannot_be_read_is_read_again") else {
+        return;
+    };
+    let log = signed(&schema, &issuer(), 4);
+    log.append(record(0)).unwrap();
+    log.checkpoint_signed(now()).unwrap();
+    // Written by another handle, so that no commit wakes this one's signer.
+    let other = crate::audit::log(&schema);
+    for i in 0..4 {
+        other.chain_append(&t("owed"), record(i), PLAIN).unwrap();
+    }
+    let rename = |from: &str, to: &str| {
+        sql(&schema, &format!("ALTER TABLE {from} RENAME TO {to}")).unwrap();
+    };
+    rename("chain_meta", "chain_meta_away");
+    log.append(record(1)).unwrap();
+    log.checkpoint_signed(now()).unwrap();
+    assert_eq!(log.signer_state(), (true, None));
+    rename("chain_meta_away", "chain_meta");
+    // Nothing asks for a pass from here on.
+    let signed_at = || -> Vec<u64> {
+        let found = log.chain_checkpoints_between(&t("owed"), 0, u64::MAX);
+        found.unwrap().iter().map(|cp| cp.seq).collect()
+    };
+    assert!(crate::eventually(|| signed_at() == [4]));
+    assert!(crate::eventually(|| log.signer_state() == (false, None)));
+}
+
+/// Callers wait on chains with nothing to sign while the list of the chains cannot be read: a
+/// chain with no key, one with no record, and one whose checkpoints are all signed. The first is
+/// told that it has no key, the others get the error of the read, and the signer counts as
+/// failing until the list can be read again, not until those chains are asked for again.
+#[test]
+fn a_chain_waited_on_while_the_list_is_unread_is_not_left_failing() {
+    let Some(schema) = ready("a_chain_waited_on_while_the_list_is_unread_is_not_left_failing")
+    else {
+        return;
+    };
+    let log = signed(&schema, &issuer(), 4);
+    log.chains_require_own_keys();
+    let (keyless, empty, settled) = (t("keyless"), t("empty"), t("settled"));
+    for tenant in [&empty, &settled] {
+        log.chain_set_signer(tenant, Some(issuer().detached_signer()))
+            .unwrap();
+    }
+    for i in 0..4 {
+        log.chain_append(&settled, record(i), PLAIN).unwrap();
+    }
+    log.chain_settle_checkpoints(&settled).unwrap();
+    sql(&schema, "ALTER TABLE chain_meta RENAME TO chain_meta_away").unwrap();
+    let r = log.chain_settle_checkpoints(&keyless);
+    assert!(matches!(r, Err(AuditError::NoCheckpointSigner)), "{r:?}");
+    for tenant in [&empty, &settled] {
+        let r = log.chain_settle_checkpoints(tenant);
+        assert!(matches!(r, Err(AuditError::Storage(_))), "{r:?}");
+    }
+    assert_eq!(log.signer_state(), (true, None));
+    sql(&schema, "ALTER TABLE chain_meta_away RENAME TO chain_meta").unwrap();
+    assert!(crate::eventually(|| log.signer_state() == (false, None)));
+}
+
+/// A node that stops leading after its signer could not read the list of the chains has no
+/// failure of the signer left: a new leader signs what is owed.
+#[test]
+fn a_node_that_no_longer_leads_keeps_no_failure_of_the_list() {
+    let Some(schema) = ready("a_node_that_no_longer_leads_keeps_no_failure_of_the_list") else {
+        return;
+    };
+    let log = signed(&schema, &issuer(), 4);
+    sql(&schema, "ALTER TABLE chain_meta RENAME TO chain_meta_away").unwrap();
+    log.append(record(0)).unwrap();
+    log.checkpoint_signed(now()).unwrap();
+    assert_eq!(log.signer_state(), (true, None));
+    // From here on no part of the node may act.
+    schema.fence.require_admission();
+    assert!(crate::eventually(|| log.signer_state() == (false, None)));
+}

@@ -164,6 +164,7 @@ impl Server {
                 cert_pem_path: dir.path().join(format!("{name}.crt")),
                 key_pem_path: dir.path().join(format!("{name}.key")),
                 client_certificates: crate::config::ClientCertificates::Off,
+                key_exchange: crate::config::KeyExchange::default(),
             })
         };
         config.server.tls = section(MAIN);
@@ -330,7 +331,7 @@ async fn a_tls_reload_whose_files_are_late_is_refused_and_frees_its_locks() {
     // The first certificate a new connection gets.
     let mut roots = rustls::RootCertStore::empty();
     roots.add(server.ca.0.der().clone()).unwrap();
-    let provider = Arc::new(crate::tls::ring_provider());
+    let provider = crate::client_cert::provider();
     let mut client = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()

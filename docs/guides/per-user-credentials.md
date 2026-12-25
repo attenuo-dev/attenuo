@@ -105,7 +105,7 @@ A change takes a tenants reload (`POST /admin/tenants/reload`) and no restart:
 | The upstream has another `name`, at the same URL or not | None from before is sent, and answers of the upstream under its new name are **not** searched for them. |
 | The upstream's credential has another `kind` | None is sent any more, and answers are **not** searched for them. |
 | The upstream is gone | They are not sent any more. |
-| The tenant is disabled or removed | All of its tokens are dropped, so there is nothing to search for. |
+| The tenant is disabled or removed, or left without keys | All of its tokens are dropped, so there is nothing to search for. |
 | The file is refused | Nothing changes. |
 
 - **A call that waits for a token during such a change** gets `503` `upstream_credential_unavailable`, and the next try asks with the new settings. If its request to the broker still waited, for a place or for the signer, it is not sent. A request whose connection has begun still goes out, for up to 5 seconds, with the old client secret and to the old address. Normally that is a matter of milliseconds.
@@ -245,7 +245,7 @@ The counter [`upstream_user_tokens_total`](../reference/http-api.md#metrics) has
 An answer is searched for every token of this user and this MCP server that is still sent, and for older ones that have not expired:
 
 - the newest 64 older ones for one user and one MCP server, and 50,000 of them or 64 MiB in all for each tenant. When one is dropped for this, a warning is in the log;
-- none from before a restart, a takeover by another node, or the time its tenant was disabled: the memory starts empty;
+- none from before a restart, a takeover by another node, or the time its tenant was disabled or had no keys: the memory starts empty;
 - none from before a tenants reload that gave the user or the upstream another name in the memory, or the upstream another `kind` of credential ([which changes these are](#in-a-tenants-file));
 - none in another encoding, and none of another user.
 

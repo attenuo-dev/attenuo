@@ -1011,7 +1011,7 @@ mod otel {
         rt: tokio::runtime::Handle,
     ) -> anyhow::Result<opentelemetry_otlp::SpanExporter> {
         let client = OtlpClient {
-            client: reqwest::Client::builder()
+            client: attenuo_tls::http_client_builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(settings.timeout)
                 .build()?,

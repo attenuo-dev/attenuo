@@ -20,6 +20,9 @@ testing = []
 [dependencies]
 # The canonical JSON of the wrap context (the associated data) and tenant names.
 attenuo-core = { workspace = true }
+# The TLS provider with a post-quantum key exchange (ADR-0048), and the builder of every HTTP
+# client.
+attenuo-tls = { workspace = true, features = ["http"] }
 base64 = { workspace = true }
 # The Vault client, at the versions and features the workspace already uses: HTTP over rustls,
 # and a request body whose buffer is zeroed when it is sent (`Bytes::from_owner`).
@@ -41,6 +44,9 @@ zeroize = { workspace = true }
 rustix = { workspace = true, features = ["fs", "process", "time"] }
 
 [dev-dependencies]
+# A plain `reqwest::Client` in a test, with the provider the client brings itself; attenuo's own
+# clients are made with attenuo-tls's.
+reqwest = { workspace = true, features = ["rustls-tls"] }
 # The certificates of the fake Vault's HTTPS tests, at the versions the server's tests use.
 rcgen = { workspace = true }
 rustls = { workspace = true }

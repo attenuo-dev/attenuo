@@ -182,7 +182,7 @@ async fn tenant(state: &Arc<AppState>, name: &str) -> Arc<TenantState> {
 
 /// A root token of `t` for `alice` (agent `planner`, every tool of `github`), registered in
 /// the tenant's store as `POST /admin/root-token` registers one.
-fn mint_root(state: &AppState, t: &TenantState) -> (String, LeaseId) {
+pub(crate) fn mint_root(state: &AppState, t: &TenantState) -> (String, LeaseId) {
     mint_bound_root(state, t, None)
 }
 
@@ -2453,6 +2453,7 @@ pub(crate) fn listener_with_client_certificates(config: &mut Config, dir: &std::
         cert_pem_path: tls_dir.join("cert.pem"),
         key_pem_path: tls_dir.join("key.pem"),
         client_certificates: crate::config::ClientCertificates::Optional,
+        key_exchange: crate::config::KeyExchange::default(),
     });
 }
 
