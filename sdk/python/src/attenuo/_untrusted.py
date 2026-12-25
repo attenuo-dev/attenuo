@@ -62,7 +62,10 @@ def clock(now: float | None) -> float:
     read."""
     if now is None:
         return time.time()
-    current = float(now + 0)
+    try:
+        current = float(now + 0)
+    except ArithmeticError:  # an integer too large for a float, or a signaling NaN
+        current = math.nan
     if not math.isfinite(current):  # no time is before or after NaN
         raise TypeError("now is not a finite number")
     return current

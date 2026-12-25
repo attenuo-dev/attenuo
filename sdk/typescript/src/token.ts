@@ -298,7 +298,7 @@ export function clock(now: number | undefined): number {
  * then its `Token.resources`; `audience` pins the first member. Such a token is refused unless
  * `resource` names one of its resources (or `ignoreResources` is set by a caller that checks them
  * itself). Rejects with `VerificationError` when a check fails or `jwt` cannot be read as a
- * delegation token.
+ * delegation token, and with `TypeError` when `now` is not a finite number.
  *
  * **Key and algorithm.** The kind of a key fixes its algorithm. The header's `kid` names the key,
  * and `alg` must be the algorithm of that key; without a `kid`, each key of the header's `alg` is

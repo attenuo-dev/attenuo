@@ -312,6 +312,8 @@ def test_wrong_options_of_a_call_are_not_a_bad_token() -> None:
         1j,
         *map(float, ("nan", "inf", "-inf")),
         Decimal("nan"),
+        Decimal("snan"),
+        10**400,
     ):
         with pytest.raises(TypeError):
             verify_token("a.b.c", SIGNER.jwks, now=now)

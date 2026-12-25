@@ -41,6 +41,42 @@ CACHES_BY_DEFAULT = {
     "actions/setup-node": "package-manager-cache: false",
 }
 
+# The other actions of the publishing jobs. None of them uses the Actions cache with the inputs
+# it has there. Check that in the action's own `action.yml` before you add one.
+NO_CACHE = {
+    "actions/checkout",
+    "actions/download-artifact",
+    "actions/setup-python",
+    "actions/upload-artifact",
+    "anchore/sbom-action",
+    "docker/build-push-action",
+    "docker/login-action",
+    "docker/metadata-action",
+    "dtolnay/rust-toolchain",
+    "orhun/git-cliff-action",
+    "pypa/gh-action-pypi-publish",
+    "sigstore/cosign-installer",
+    "softprops/action-gh-release",
+}
+
+# The steps of `python-publish`, without the version of an action and without the script of the
+# second one. They are compared as a whole, so an `if`, a `continue-on-error` or another folder
+# is noticed.
+PYTHON_PUBLISH_STEPS = [
+    """uses: actions/download-artifact
+        with:
+          name: python-dist
+          path: dist
+""",
+    """name: The files are the ones python-build built
+        env:
+          BUILT: ${{ needs.python-build.outputs.sha256 }}
+        run: |
+""",
+    """uses: pypa/gh-action-pypi-publish
+""",
+]
+
 
 def jobs(name: str) -> dict[str, str]:
     """The text of each job of a workflow, without the lines that are only a comment."""
@@ -54,6 +90,12 @@ def jobs(name: str) -> dict[str, str]:
 def steps(job: str) -> list[str]:
     """The text of each step of a job."""
     return re.split(r"^      - ", job.split("    steps:\n", 1)[1], flags=re.M)[1:]
+
+
+def action(step: str) -> str | None:
+    """The action a step uses, without its version."""
+    found = re.search(r"^(?: {8})?uses: ([^@\s]+)", step, flags=re.M)
+    return found and found.group(1)
 
 
 def script(job: str, name: str) -> str:
@@ -80,12 +122,24 @@ class NoCache(unittest.TestCase):
         seen = set()
         for name, job in PUBLISHING:
             for step in steps(jobs(name)[job]):
-                for action, off in CACHES_BY_DEFAULT.items():
-                    if step.startswith(f"uses: {action}@"):
-                        seen.add(action)
-                        with self.subTest(workflow=name, job=job, action=action):
-                            self.assertRegex(step, rf"(?m)^          {off}$")
+                used = action(step)
+                if off := CACHES_BY_DEFAULT.get(used):
+                    seen.add(used)
+                    with self.subTest(workflow=name, job=job, action=used):
+                        self.assertRegex(step, rf"(?m)^          {off}$")
         self.assertEqual(seen, set(CACHES_BY_DEFAULT))
+
+    def test_every_action_is_known(self):
+        """A new action has to be put in CACHES_BY_DEFAULT or in NO_CACHE."""
+        used = set()
+        for name, job in PUBLISHING:
+            text = jobs(name)[job]
+            found = [action(step) for step in steps(text)]
+            found = [one for one in found if one]
+            # Each `uses:` of the job is one that `action` reads.
+            self.assertEqual(len(found), len(re.findall(r"\buses:", text)), (name, job))
+            used.update(found)
+        self.assertEqual(used, set(CACHES_BY_DEFAULT) | NO_CACHE)
 
     def test_every_job_is_known(self):
         """A new job has to be put in PUBLISHING, or here."""
@@ -196,11 +250,10 @@ class BuiltFiles(unittest.TestCase):
         build = [step.splitlines()[0] for step in steps(jobs(PACKAGES)["python-build"])]
         self.assertEqual(build[-2], "name: The sha256 of each file")
         self.assertTrue(build[-1].startswith("uses: actions/upload-artifact@"))
-        publish = [step.splitlines()[0] for step in steps(jobs(PACKAGES)["python-publish"])]
-        self.assertEqual(len(publish), 3)
-        self.assertTrue(publish[0].startswith("uses: actions/download-artifact@"))
-        self.assertEqual(publish[1], "name: The files are the ones python-build built")
-        self.assertTrue(publish[2].startswith("uses: pypa/gh-action-pypi-publish@"))
+        publish = steps(jobs(PACKAGES)["python-publish"].rstrip("\n") + "\n")
+        publish = [re.sub(r"(uses: [^@\s]+)@.*", r"\1", step) for step in publish]
+        publish = [re.sub(r"(?s)(        run: \|\n).*", r"\1", step) for step in publish]
+        self.assertEqual(publish, PYTHON_PUBLISH_STEPS)
 
 
 if __name__ == "__main__":
