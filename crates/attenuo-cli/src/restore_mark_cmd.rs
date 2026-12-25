@@ -108,8 +108,8 @@ fn report_lines(r: &BackupMarkReport) -> Vec<String> {
     let Some(m) = &r.mark else {
         return vec![
             format!("{path}: no mark of a restored backup; a server keeps the leases in it"),
-            "if you restored it from a copy that `attenuo audit backup` did not mark, run \
-             again with --end-access"
+            "if you restored it from a copy that `attenuo audit backup` did not mark, or one \
+             that --keep-access was run on, run again with --end-access"
                 .to_owned(),
         ];
     };

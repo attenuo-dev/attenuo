@@ -767,7 +767,7 @@ attenuo audit restore-mark --db /var/lib/attenuo/attenuo.sqlite --end-access
 
 Not in any release yet. Show the mark of a restored backup in the server's SQLite file, and set or change it. Offline: stop every server on the file first. It talks to no server and needs no token.
 
-`audit backup` marks each copy it writes. The first server that starts on a marked file revokes every lease in it, ends every console session, records that in the audit log and removes the mark, because a restored file does not know what was revoked after the backup ([The mark of a backup](../guides/backup-restore.md#the-mark-of-a-backup)). Use this command for a copy without a mark, and for a copy whose access the server should keep.
+`audit backup` marks each copy it writes. The first server that starts on a marked file revokes every lease in it, ends every console session, records that in the audit log and removes the mark, because a restored file does not know what was revoked after the backup ([The mark of a backup](../guides/backup-restore.md#the-mark-of-a-backup)). Use this command for a copy without a mark, for a copy whose access the server should keep, and to take that back.
 
 | Flag | Meaning |
 |---|---|

@@ -77,8 +77,8 @@ pub(crate) fn record_at_start(
                 head_seq = mark.head_seq,
                 "an operator kept the access in this copy of a database, as one that lost \
                  nothing: NO lease was revoked and no console session ended at this start. Wrong \
-                 for a restore: stop the server, run `attenuo audit restore-mark --end-access`, \
-                 and start it again"
+                 for a restore: stop the server, run `attenuo audit restore-mark --db <this file> \
+                 --end-access`, and start it again"
             );
             ACCESS_KEPT
         }
