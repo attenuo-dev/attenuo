@@ -3,6 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::TokenSigning;
+
 /// `[issuer.gcp_kms]`: sign with an Ed25519 key version (`EC_SIGN_ED25519`) that Google Cloud
 /// KMS holds. Holds no secret: the access token comes from the metadata server.
 ///
@@ -69,17 +71,6 @@ impl std::fmt::Debug for GcpKmsSignerSection {
             .field("max_attempts", &self.max_attempts)
             .finish()
     }
-}
-
-/// `[issuer.gcp_kms] token_signing`: what signs the tokens.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TokenSigning {
-    /// `"direct"`: the key service signs every token.
-    Direct,
-    /// `"delegated"`: the key service certifies short-lived keys that sign the tokens. Refused
-    /// at start: not built yet.
-    Delegated,
 }
 
 /// `[issuer.gcp_kms] credentials`: where the access token comes from.

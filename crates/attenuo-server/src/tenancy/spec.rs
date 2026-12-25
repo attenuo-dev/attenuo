@@ -812,7 +812,7 @@ fn check_keys(table: &toml::Table) -> Result<(), String> {
                          derived from its name"
                     ));
                 }
-                "private_key_pem_path" | "previous_key_paths" | "vault" => {
+                "private_key_pem_path" | "previous_key_paths" | "vault" | "gcp_kms" | "pkcs11" => {
                     return Err(format!(
                         "[issuer] {key} is refused: a {TENANT_FILE} cannot say where its \
                          signing key is; the platform does ([tenancy] keys_directory or \

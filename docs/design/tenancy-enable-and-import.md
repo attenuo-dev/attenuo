@@ -1235,7 +1235,7 @@ Mutations, each made by hand in the code, a test seen to fail, and put back:
 
 - **Upgrade, single tenant.** Install the new build. SQLite migrates at its first open to schema 20; on Postgres run `attenuo store migrate` before the first node starts. With `[tenancy]` absent nothing changes: same records, routes and metrics, `min_reader_version` stays 1. As after any migration, the older build refuses the store (`SchemaTooNew`): go back only by restoring the backup made before.
 - **Turning tenancy on.**
-  1. Every node on this build.
+  1. Every node on this build. The issuer key is in a file or in Vault: a server with `[issuer.gcp_kms]` or `[issuer.pkcs11]` is refused with tenancy on (for an HSM until step 10b of the [KMS plan](kms-signer-plan.md#pr-10-issuerpkcs11-behind-the-pkcs11-feature-linux-security-review)), and rule 6 refuses it with tenancy off after step 4. The command cannot warn of it, since it reads no server config.
   2. Stop them all.
   3. Back up (`attenuo audit backup`, or the database's dump).
   4. Run `attenuo store enable-tenancy --dry-run`, then with `--acknowledge-no-way-back` in its place.

@@ -3935,6 +3935,105 @@ async fn with_the_key_in_vault_a_node_shows_no_drift_between_takeovers() {
     assert_eq!(ceiling(&a, &planted).await, Value::Null);
 }
 
+/// A config file that names an HSM (`[issuer.pkcs11]`): a report does not ask it for the key, so
+/// it says of the keys what it says with Vault, and not what it says of a key file. No module is
+/// loaded, so this needs neither an HSM nor a build with the feature `pkcs11`. The digests in
+/// force are checked with the keys in memory: verified, and no drift, on the leader and on a
+/// standby. After the leader took another key the standby does not know: null, and only a set
+/// that differs is drift. There is no value that accepts files of which one was not read. A
+/// file that names a key file too is one that a takeover would refuse. A node that cannot use
+/// the HSM does not serve when it takes the lead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_the_key_in_an_hsm_a_report_does_not_ask_for_it() {
+    let Some(db) = Db::new("with_the_key_in_an_hsm_a_report_does_not_ask_for_it").await else {
+        return;
+    };
+    let path = db.path("attenuo.toml");
+    let section = format!(
+        "[issuer.pkcs11]\nmodule_path = \"/nowhere/hsm.so\"\nmodule_sha256 = \"{}\"\n\
+         slot_label = \"attenuo\"\nkey_label = \"issuer\"\nmechanism = \"eddsa\"\n\
+         token_signing = \"direct\"\npin_path = \"/nowhere/pin\"\nexpected_kids = []\n\n",
+        "0".repeat(64)
+    );
+    // The file names the HSM in place of the key file, or beside it.
+    let write_hsm = |files: &Files, beside: bool| {
+        db.write_config(files);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let start = text.find("private_key_pem_path").unwrap();
+        let end = start + text[start..].find('\n').unwrap() + 1;
+        let audit = text.find("[audit]").unwrap();
+        let file = if beside { &text[start..end] } else { "" };
+        let (before, between, after) = (&text[..start], &text[end..audit], &text[audit..]);
+        std::fs::write(&path, format!("{before}{file}{between}{section}{after}")).unwrap();
+    };
+    let a = db.node("a").await;
+    let b = db.node("b").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+
+    // What the route says, and the node's own row and gauges say the same.
+    let shows = async |node: &Node, verified: Value, drift: Value| {
+        let state = node.state.as_ref().unwrap();
+        attenuo_server::cluster_status::report_now(state)
+            .await
+            .unwrap();
+        let v = cluster(node).await;
+        assert_eq!(v["in_force"]["verified"], verified, "{v}");
+        assert_eq!(v["in_force"]["accept_value"], Value::Null, "{v}");
+        assert_eq!(v["drift"], drift, "{v}");
+        let rows = v["nodes"].as_array().unwrap();
+        let id = node.state().leadership.node_id();
+        let row = rows.iter().find(|n| n["node_id"].as_str() == id).unwrap();
+        assert_eq!(row["drift"], drift, "{v}");
+        assert_eq!(drift_gauges(node), drift.as_array().unwrap().len());
+        v["files"].clone()
+    };
+    write_hsm(&Files::default(), false);
+    for node in [&a, &b] {
+        let files = shows(node, json!(true), json!([])).await;
+        assert_eq!(files["digests"]["keys"], "unchecked", "{files}");
+        assert!(files.get("unread").is_none(), "{files}");
+    }
+    // Two sources of the key.
+    let all = json!(attenuo_server::cluster_status::SETS);
+    write_hsm(&Files::default(), true);
+    for node in [&a, &b] {
+        let files = shows(node, json!(false), all.clone()).await;
+        let error = files["error"].as_str().unwrap();
+        assert!(error.contains("[issuer.pkcs11]"), "{error}");
+    }
+
+    // The leader takes another key, whose record the standby cannot check.
+    let next = Files {
+        signing: "k2.pem",
+        previous: &["k1.pem"],
+        ..Files::default()
+    };
+    db.write_config(&next);
+    let (status, v) = reload(&a, "/admin/keys/reload", &json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let (status, v) = reload(&a, "/admin/policies/reload", &json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    write_hsm(&next, false);
+    shows(&a, json!(true), json!([])).await;
+    shows(&b, Value::Null, json!([])).await;
+    let policies = std::fs::read_to_string(db.path("policies.cedar")).unwrap();
+    std::fs::write(db.path("policies.cedar"), format!("{policies}\n// more\n")).unwrap();
+    shows(&a, json!(true), json!(["policies"])).await;
+    shows(&b, Value::Null, json!(["policies"])).await;
+    std::fs::write(db.path("policies.cedar"), policies).unwrap();
+
+    // The takeover asks for the key, and there is no module.
+    let stalled = a.stall();
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(b.ready().await, None, "served without the key");
+    let failed = &b.counters().takeover_reloads[1];
+    assert_eq!(failed.load(std::sync::atomic::Ordering::Relaxed), 1);
+    drop(stalled);
+}
+
 /// Finding C of the outside audit: the console's role mappings (`[[admin_ui.oidc.roles]]`) are
 /// a set of the cluster's digests, `console_roles`. A node whose mappings differ from the ones
 /// in force shows the drift in `GET /admin/cluster` and in its gauge; the leader's operators

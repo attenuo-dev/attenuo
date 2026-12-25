@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use attenuo_token::{Issuer, IssuerConfig, SignerError, SignerErrorKind};
+use attenuo_token::{Issuer, IssuerConfig, SignatureClass, SignerError, SignerErrorKind};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use futures_util::FutureExt as _;
@@ -303,6 +303,7 @@ impl Backend for GcpKms {
     /// As RFC 8032 says. Google does not say it, so the self-test holds it to that at every
     /// start and keys reload.
     const DETERMINISTIC: bool = true;
+    const OWN_QUEUE: bool = false;
     type Version = u64;
 
     /// `GET /v1/<version>/publicKey` for each version of the config, all at once: attenuo does
@@ -328,6 +329,7 @@ impl Backend for GcpKms {
     /// `POST /v1/<version>:asymmetricSign` with `{"data": <base64>, "dataCrc32c": "<crc>"}`.
     async fn sign_once(
         &self,
+        _class: SignatureClass,
         version: &u64,
         message: &[u8],
         by: Instant,

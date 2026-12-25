@@ -1,5 +1,5 @@
-//! The issuer key moves between Vault, Google Cloud KMS and a file by keys reloads, and the
-//! server keeps one limit on signatures all the while. The limiter goes by a clock moved by
+//! The issuer key moves between Vault, Google Cloud KMS, an HSM and a file by keys reloads, and
+//! the server keeps one limit on signatures all the while. The limiter goes by a clock moved by
 //! hand, so while a test does not move it, each signature is one slot less and nothing comes
 //! back.
 
@@ -13,6 +13,8 @@ use serde_json::{json, Value};
 use tower::ServiceExt as _;
 
 use super::limiter::{with_manual_time, Limiter, ManualTime};
+#[cfg(all(feature = "pkcs11", target_os = "linux"))]
+use super::pkcs11::fake::TestHsm;
 use super::test_vault::TestVault;
 use crate::config::Config;
 use crate::issuer_keys::IssuerKeys;
@@ -24,13 +26,15 @@ use crate::state::AppState;
 mod fake_gcp_kms;
 use fake_gcp_kms::{FakeGcp, Mode};
 
-/// Both key services, and the config file of a server over them.
+/// The key services, and the config file of a server over them.
 struct Bed {
     root: PathBuf,
     _tmp: tempfile::TempDir,
     admin: String,
     vault: TestVault,
     gcp: FakeGcp,
+    #[cfg(all(feature = "pkcs11", target_os = "linux"))]
+    hsm: TestHsm,
 }
 
 /// A server of the bed.
@@ -52,6 +56,8 @@ impl Bed {
             admin: uuid::Uuid::new_v4().simple().to_string(),
             vault,
             gcp: FakeGcp::start(),
+            #[cfg(all(feature = "pkcs11", target_os = "linux"))]
+            hsm: TestHsm::new(),
         }
     }
 
@@ -123,7 +129,7 @@ impl Bed {
         }
     }
 
-    /// Both services together.
+    /// Vault and Google together.
     fn signatures(&self) -> usize {
         self.vault.signatures() + self.gcp.signs()
     }
@@ -268,28 +274,201 @@ async fn the_first_limit_comes_with_the_move_from_a_file() {
     assert_eq!(s.use_up(&s.keys()), 8);
 }
 
+/// The same with a move to an HSM, whose section may do without.
+#[cfg(all(feature = "pkcs11", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_first_limit_comes_with_the_move_from_a_file_to_an_hsm() {
+    let bed = Bed::new();
+    let s = bed.start(&bed.file());
+    assert_eq!(bed.move_to(&s, &bed.hsm.section(None)).await, [None, None]);
+    assert_eq!(s.limiter.rate(), None);
+    let named = bed.move_to(&s, &bed.hsm.section(Some(10))).await;
+    assert_eq!(named, [Some(json!(10)), Some(Value::Null)]);
+    assert_eq!(s.use_up(&s.keys()), 8);
+}
+
+/// From Vault to an HSM, to Google and back: one limiter, which a move does not fill again, for
+/// the signers of before too. The HSM's section need not set a limit, as Vault's.
+#[cfg(all(feature = "pkcs11", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_limiter_holds_over_a_move_to_an_hsm_and_back() {
+    let bed = Bed::new();
+    let hsm = |limit| bed.hsm.section(limit);
+    let s = bed.start(&bed.vault(Some(100)));
+    let spent = |signatures: u64, when: &str| {
+        assert!(Arc::ptr_eq(&s.limiter, &s.state.signature_limiter));
+        assert_eq!(s.time.passed(), Duration::ZERO, "{when}");
+        assert_eq!(s.limiter.counted(), ["default"], "{when}");
+        assert_eq!(s.limiter.slots(), 100 - signatures, "{when}");
+    };
+    spent(3, "a start with Vault");
+    let in_vault = s.keys();
+    assert_eq!(bed.move_to(&s, &hsm(Some(100))).await, [None, None]);
+    assert_eq!(s.keys().issuer.signer_backend(), Some("pkcs11"));
+    assert_eq!(bed.hsm.signatures().1, 0, "the self-test alone");
+    spent(5, "a move to the HSM");
+    in_vault.issuer.self_test().unwrap();
+    spent(
+        7,
+        "a signature of the key in Vault, asked for before the move",
+    );
+    let in_hsm = s.keys();
+    assert_eq!(bed.move_to(&s, &bed.google(100)).await, [None, None]);
+    in_hsm.issuer.self_test().unwrap();
+    spent(
+        11,
+        "a signature of the key in the HSM, after a move to Google",
+    );
+
+    // Another limit goes in force with the move, for the signers there were too.
+    let named = bed.move_to(&s, &hsm(Some(10))).await;
+    assert_eq!(named, [Some(json!(10)), Some(json!(100))]);
+    assert_eq!(s.limiter.rate(), Some(10));
+    assert_eq!(s.use_up(&in_hsm), 8, "all but the fifth kept for the log");
+    assert!(s.keys().issuer.self_test().is_err());
+
+    // Refused: the keys and the limit stay.
+    bed.hsm.refuse(true);
+    let (status, body) = bed.reload(&s, &hsm(Some(50))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["code"], "keys_signer_failed");
+    assert_eq!(s.limiter.rate(), Some(10));
+    bed.hsm.refuse(false);
+
+    // No limit at the HSM, and then one for the signer that had none.
+    let named = bed.move_to(&s, &hsm(None)).await;
+    assert_eq!(named, [Some(Value::Null), Some(json!(10))]);
+    assert_eq!(s.limiter.rate(), None);
+    let in_hsm = s.keys();
+    let named = bed.move_to(&s, &hsm(Some(20))).await;
+    assert_eq!(named, [Some(json!(20)), Some(Value::Null)]);
+    assert_eq!(s.use_up(&in_hsm), 16);
+
+    // A key file leaves the limit there is.
+    assert_eq!(bed.move_to(&s, &bed.file()).await, [None, None]);
+    assert_eq!(s.limiter.rate(), Some(20));
+    assert!(s.limiter.counted().is_empty());
+    assert_eq!(bed.move_to(&s, &hsm(Some(20))).await, [None, None]);
+}
+
+/// A signature of the HSM takes a slot for each attempt. What the server asks for on its own, to
+/// see whether a session still works, takes none, and neither does a new session.
+#[cfg(all(feature = "pkcs11", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tests_and_the_opening_of_sessions_take_no_slot() {
+    let bed = Bed::new();
+    let s = bed.start(&bed.hsm.section(Some(100)));
+    let others = bed.hsm.signatures().1;
+    let slots = s.limiter.slots();
+    bed.hsm.fail_once();
+    s.keys().issuer.secret_material().unwrap();
+    // Each session but the first makes a test signature when it is opened, beside the two of the
+    // server's self-test.
+    bed.hsm.until(
+        "a session that failed is tested",
+        |(tests, signed), opened| tests > 2 + opened - 1 && signed == others + 2,
+    );
+    assert_eq!(s.limiter.slots(), slots - 2, "the two attempts");
+    let opened = bed.hsm.opened();
+    bed.hsm.restart();
+    s.keys().issuer.secret_material().unwrap();
+    bed.hsm.until("a session is opened", |_, now| now > opened);
+    let (_, signed) = bed.hsm.signatures();
+    let asked = u64::try_from(signed - others).unwrap();
+    assert!(asked > 2, "an attempt at least");
+    assert_eq!(s.limiter.slots(), slots - asked);
+    assert_eq!(s.time.passed(), Duration::ZERO);
+}
+
+/// The rollback check of a takeover asks the HSM for the key with a signer of its own, beside the
+/// one in force. While that one has a session the user is logged in, so no PIN is sent. Nothing
+/// is put in force, its sessions are closed after it, and it takes from the one limit. When the
+/// login is gone, a PIN that the HSM refuses is sent once, however many takeovers there are.
+#[cfg(all(feature = "pkcs11", feature = "postgres", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_reads_the_key_in_the_hsm_again_beside_the_signer_in_force() {
+    use crate::rollback::When;
+    let bed = Bed::new();
+    let s = bed.start(&bed.hsm.section(Some(100)));
+    let again = |when| crate::issuer_keys::read_again(&s.state, when);
+    bed.hsm
+        .until("there is a spare session", |_, opened| opened == 2);
+    let (in_force, slots) = (s.keys(), s.limiter.slots());
+    for takeovers in 1..=3 {
+        let keys = again(When::Takeover).await.unwrap();
+        let kids: Vec<_> = keys.kids().map(str::to_owned).collect();
+        assert_eq!(kids, [in_force.issuer.key_id()]);
+        assert_eq!(bed.hsm.logins_and_sessions().0, 1);
+        assert_eq!(s.limiter.slots(), slots - 2 * takeovers, "the self-test");
+    }
+    assert!(Arc::ptr_eq(&in_force, &s.keys()), "nothing is put in force");
+    // A signer that is gone closes its sessions on its own threads.
+    for _ in 0..1000 {
+        if bed.hsm.logins_and_sessions().1 == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(bed.hsm.logins_and_sessions(), (1, 2));
+    in_force.issuer.self_test().unwrap();
+
+    // A reconnect asks a key service nothing.
+    let opened = bed.hsm.opened();
+    let why = again(When::Reconnect).await.err().unwrap();
+    assert!(why.contains("[issuer.pkcs11]") && why.contains("restart this node"));
+    assert_eq!(bed.hsm.opened(), opened);
+
+    bed.hsm.change_the_pin();
+    bed.hsm.restart();
+    for _ in 0..3 {
+        let why = again(When::Takeover).await.err().unwrap();
+        assert!(
+            why.contains("[issuer.pkcs11]") && why.contains("PIN"),
+            "{why}"
+        );
+        in_force.issuer.self_test().unwrap_err();
+    }
+    assert_eq!(bed.hsm.logins_and_sessions().0, 2);
+}
+
 /// With the key at Google, tokens leave the audit log its fifth of the limit, and a keys reload
 /// gets its self-test signed when nothing is left: it owes the slots, and the audit log waits
 /// for the ones after them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_audit_log_keeps_its_part_with_the_key_at_google() {
     let bed = Bed::new();
-    let s = bed.start(&bed.google(10));
+    the_audit_log_keeps_its_part(&bed, &bed.google(10), |_| bed.gcp.signs()).await;
+}
+
+/// The same with the key in an HSM.
+#[cfg(all(feature = "pkcs11", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_audit_log_keeps_its_part_with_the_key_in_an_hsm() {
+    let bed = Bed::new();
+    // The self-tests are not told from the tests of sessions, which take no slot.
+    let asked = |self_tests| bed.hsm.signatures().1 + 2 * self_tests;
+    the_audit_log_keeps_its_part(&bed, &bed.hsm.section(Some(10)), asked).await;
+}
+
+/// `issuer` has the limit 10, and `asked` says how many signatures its service was asked for, so
+/// many self-tests among them.
+async fn the_audit_log_keeps_its_part(bed: &Bed, issuer: &str, asked: impl Fn(usize) -> usize) {
+    let s = bed.start(issuer);
     // The self-test and the secret material of the start.
-    assert_eq!(bed.gcp.signs(), 3);
+    assert_eq!(asked(1), 3);
     assert_eq!(s.use_up(&s.keys()), 5);
     assert_eq!(s.limiter.slots(), 2, "what is kept for the audit log");
     let log = s.keys().issuer.detached_signer();
     for _ in 0..2 {
         log.sign("test-log", b"a checkpoint").unwrap();
     }
-    assert_eq!((s.limiter.slots(), bed.gcp.signs()), (0, 10));
+    assert_eq!((s.limiter.slots(), asked(1)), (0, 10));
     assert_eq!(s.time.passed(), Duration::ZERO);
 
-    let named = bed.move_to(&s, &bed.google(10)).await;
+    let named = bed.move_to(&s, issuer).await;
     assert_eq!(named, [None, None]);
     assert_eq!(s.time.passed(), Duration::ZERO, "the reload waited");
-    assert_eq!(bed.gcp.signs(), 12);
+    assert_eq!(asked(2), 12);
     // Two slots are owed, and the third to come in is the log's: 300 ms at ten a second.
     s.keys()
         .issuer

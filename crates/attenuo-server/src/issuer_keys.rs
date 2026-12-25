@@ -19,6 +19,9 @@
 //! rotation in Vault followed by a reload keeps the tokens of the earlier versions verifying.
 //! With `[issuer.gcp_kms]` (ADR-0041) Google Cloud KMS holds it, and the versions are those the
 //! config names.
+//! With `[issuer.pkcs11]` (ADR-0041) an HSM holds it: a reload opens new sessions, finds the
+//! key again and checks that it signs. An HSM has no versions, so a rotation there is another
+//! key, and the old one's public file goes in `previous_key_paths`.
 //!
 //! Two uses of the startup private key do not follow, until a restart: the key of the DPoP
 //! nonces (`[token] dpop_nonce`) and of the subject digests (`[telemetry]`,
@@ -71,6 +74,8 @@ pub struct KeyPaths {
     pub vault: Option<crate::config::VaultSignerSection>,
     /// `[issuer.gcp_kms]`, when Google Cloud KMS holds the signing key (ADR-0041).
     pub gcp_kms: Option<crate::config::GcpKmsSignerSection>,
+    /// `[issuer.pkcs11]`, when an HSM holds the signing key (ADR-0041).
+    pub pkcs11: Option<crate::config::Pkcs11SignerSection>,
 }
 
 impl KeyPaths {
@@ -81,6 +86,7 @@ impl KeyPaths {
             previous: config.previous_key_paths.clone(),
             vault: config.vault.clone(),
             gcp_kms: config.gcp_kms.clone(),
+            pkcs11: config.pkcs11.clone(),
         }
     }
 }
@@ -563,7 +569,7 @@ pub(crate) async fn read_again(
     crate::state::check_key_source(&file.issuer)
         .and_then(|()| {
             let tenancy = state.tenancy().is_some();
-            crate::external_signer::gcp_kms::check_tenancy(&file.issuer, tenancy)
+            crate::external_signer::check_tenancy(&file.issuer, tenancy)
         })
         .map_err(|e| format!("{e:#}"))?;
     let sections = file.section_digests().map_err(|e| format!("{e:#}"))?;
