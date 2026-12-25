@@ -51,7 +51,7 @@ Three older findings were open before customer-held keys are turned on. They are
 |---|---|---|
 | SR-540 | Not recorded | Fixed: the pause of the key cache covers a refresh that is due, and a test of this change holds it to one call in a pause |
 | SR-629 | Low | Fixed: the two pauses no longer add up |
-| SR-768 | Info | Accepted: it was to be measured, and the plan has the number. The look back over 100,000 records takes about 1 second on SQLite, once in the life of a process |
+| SR-768 | Info | Accepted: it was to be measured, and [the plan](../design/byok-plan.md) has the number, in the limits of the signer. The look back over 100,000 records takes about 1 second on SQLite, once in the life of a process |
 
 ## Checks
 

@@ -8,7 +8,7 @@
 
 The token library can hold a second key that signs the audit log only, and an end for the trust in tokens that an issuer key signed itself. No server calls any of it.
 
-Two independent readings; the readers also ran tests. The first found SR-2404 to SR-2408 and asked for changes. The second found SR-2409 to SR-2412 and said to merge. The answers to it had no independent reading. What both said on later steps of the plan has no number here.
+Two independent readings; the readers also ran tests. The first found SR-2404 to SR-2408 and asked for changes. The second found SR-2409 to SR-2412 and said to merge. The answers to it had no independent reading. The project's own review read the whole source change of the token library. What both said on later steps of the plan has no number here.
 
 ## Summary
 
