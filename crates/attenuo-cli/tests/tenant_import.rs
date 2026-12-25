@@ -54,8 +54,8 @@ fn import_args(cmd: &mut std::process::Command, dir: &std::path::Path, from: &st
         .args(["--operator", "ops"]);
 }
 
-/// `tenant import` of the shipped command, in every build: its checks run. The name comes first,
-/// then the keys, then the config; nothing is written.
+/// `tenant import` of the shipped command, in every build: its checks run, of the keys and then
+/// of the config, and nothing is written.
 #[test]
 fn tenant_import_makes_its_checks_and_changes_nothing() {
     let dir = tempfile::tempdir().unwrap();

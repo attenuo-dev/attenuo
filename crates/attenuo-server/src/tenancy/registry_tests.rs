@@ -1398,8 +1398,9 @@ async fn without_tenancy_the_routes_are_absent() {
 }
 
 /// `[tenancy] enabled = true` from a config file is taken by the start of a server that ships:
-/// on a store that is not enabled the store is named, and nothing is written; once
-/// `store enable-tenancy` marked it, the server starts and serves the tenant.
+/// on a store that is not enabled the store is named; once `store enable-tenancy` marked it,
+/// `[encryption]` beside it is still refused, and without that the server starts and serves
+/// the tenant.
 #[tokio::test]
 async fn tenancy_on_in_a_config_file_starts_on_an_enabled_store() {
     let f = Fixture::new();
@@ -1429,6 +1430,14 @@ async fn tenancy_on_in_a_config_file_starts_on_an_enabled_store() {
         at: time::OffsetDateTime::now_utc(),
     };
     attenuo_audit::sqlite::enable_tenancy(&db, &ask).unwrap();
+    // `[encryption]` is still refused, also beside tenancy and on a store enabled for it.
+    let sealed =
+        format!("{text}[encryption]\nbackend = \"file\"\nkey_path = \"/run/attenuo/kek\"\n");
+    let Err(e) = crate::build(&Config::from_toml(&sealed).unwrap()) else {
+        panic!("a server started with `[encryption]` beside tenancy");
+    };
+    let e = format!("{e:#}");
+    assert!(e.contains("[encryption] is not accepted yet"), "{e}");
     let (app, state) = crate::build(&config).unwrap();
     assert!(state.tenancy().is_some());
     let keys = |tenant: &str| format!("/t/{tenant}/.well-known/jwks.json");

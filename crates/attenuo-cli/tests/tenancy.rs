@@ -6,8 +6,10 @@
 //! does (`server_process`): a package's tests are given the binaries of that package only.
 //!
 //! The Postgres side needs `ATTENUO_TEST_POSTGRES_URL` (and `PGPASSWORD`) and, since it makes
-//! login roles, `ATTENUO_TEST_POSTGRES_THROWAWAY=1`; without them it says why and passes, unless
-//! `ATTENUO_REQUIRE_POSTGRES=1`. The server must be built with its `postgres` feature.
+//! login roles, `ATTENUO_TEST_POSTGRES_THROWAWAY=1`; without them it says why and passes. With
+//! `ATTENUO_REQUIRE_POSTGRES=1` a missing URL fails the test; a cluster that is not marked as
+//! made for the tests is still passed over, as in the other tests that make roles. The server
+//! must be built with its `postgres` feature.
 #![cfg(unix)]
 
 #[path = "../../attenuo-audit/tests/common/mod.rs"]
