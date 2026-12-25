@@ -74,6 +74,22 @@ impl Got {
     }
 }
 
+/// What makes an HTTPS server with a certificate for `names` from `ca`.
+fn tls_acceptor(ca: &Ca, names: &[&str]) -> tokio_rustls::TlsAcceptor {
+    let (cert, key) = ca.leaf(names);
+    let provider = Arc::new(ring_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert, ca.cert.der().clone()],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(key.into()),
+        )
+        .unwrap();
+    tokio_rustls::TlsAcceptor::from(Arc::new(config))
+}
+
 /// An HTTPS server on 127.0.0.1 with a certificate for `names` from `ca`. Every request is
 /// answered with `answer` (status line and body) and kept. One request per connection.
 struct TlsReceiver {
@@ -91,18 +107,7 @@ impl Drop for TlsReceiver {
 
 impl TlsReceiver {
     async fn start(ca: &Ca, names: &[&str], answer: (&'static str, &'static str)) -> Self {
-        let (cert, key) = ca.leaf(names);
-        let provider = Arc::new(ring_provider());
-        let config = rustls::ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![cert, ca.cert.der().clone()],
-                rustls::pki_types::PrivateKeyDer::Pkcs8(key.into()),
-            )
-            .unwrap();
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let acceptor = tls_acceptor(ca, names);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let got: Arc<Mutex<Vec<Got>>> = Arc::default();
@@ -301,6 +306,86 @@ async fn an_s3_store_behind_a_private_ca_needs_the_sinks_ca() {
         Some(format!("127.0.0.1:{}", store.port).as_str())
     );
     assert_eq!(got[0].header("x-amz-security-token"), None);
+}
+
+/// The lanes of the tenants' chains have a bounded number of connections open, also to a
+/// receiver that is slow to open one and quick to answer. There a request often gets a
+/// connection that came free before its own is open, and its own is opened to the end and kept
+/// when there is room.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_lanes_of_many_chains_open_a_bounded_number_of_connections() {
+    /// At most 256 deliveries, 64 connects and 64 connections kept.
+    const KEPT: usize = 64;
+    const MOST: usize = 256 + 64 + KEPT;
+    const CHAINS: u64 = 600;
+    let dir = tempfile::tempdir().unwrap();
+    let ca = Ca::new("attenuo test CA");
+    let ca_pem = ca.write(dir.path(), "ca.pem");
+    let acceptor = tls_acceptor(&ca, &["127.0.0.1"]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let count = || Arc::new(AtomicUsize::new(0));
+    let (accepted, open, most) = (count(), count(), count());
+    let (all, now, peak) = (accepted.clone(), open.clone(), most.clone());
+    let receiver = tokio::spawn(async move {
+        // One handshake after another, a few milliseconds each.
+        let turn = Arc::new(tokio::sync::Mutex::new(()));
+        while let Ok((tcp, _)) = listener.accept().await {
+            all.fetch_add(1, Ordering::SeqCst);
+            peak.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            let (acceptor, turn, now) = (acceptor.clone(), turn.clone(), now.clone());
+            tokio::spawn(async move {
+                let held = turn.lock().await;
+                tokio::time::sleep(Duration::from_millis(3)).await;
+                let tls = acceptor.accept(tcp).await;
+                drop(held);
+                if let Ok(mut tls) = tls {
+                    while read_request(&mut tls).await.is_some() {
+                        let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+                        if tls.write_all(answer).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                now.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+    let cfg = webhook_section(format!("https://127.0.0.1:{port}/"), Some(ca_pem));
+    let sink = CheckpointSink::start(&cfg, None, Metrics::new()).unwrap();
+    let h = sink.handle();
+    for i in 0..CHAINS {
+        h.push(&Checkpoint {
+            tenant: Some(format!("t{i}")),
+            ..cp(2)
+        });
+    }
+    for _ in 0..1200 {
+        if h.delivered() == CHAINS {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(h.delivered(), CHAINS, "{:?}", sink.status());
+    // Connects that no request waits for any more go on for a while, one handshake at a time.
+    // When no more come, the last ones still end before only the kept connections are open.
+    let mut before = 0;
+    for _ in 0..240 {
+        let now = accepted.load(Ordering::SeqCst);
+        if now == before && open.load(Ordering::SeqCst) <= KEPT {
+            break;
+        }
+        before = now;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let open = open.load(Ordering::SeqCst);
+    assert!(open <= KEPT, "{open} connections kept");
+    let most = most.load(Ordering::SeqCst);
+    assert!(most <= MOST, "{most} connections open at once");
+    tokio::task::spawn_blocking(move || sink.shutdown(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    receiver.abort();
 }
 
 /// The CA adds a root and nothing else: a certificate that does not name the host is still
