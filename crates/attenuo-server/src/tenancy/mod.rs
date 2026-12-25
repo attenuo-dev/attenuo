@@ -223,9 +223,9 @@ pub struct Tenancy {
     pub(crate) read_first: std::sync::Mutex<Option<String>>,
 }
 
-/// Each tenant directory found, by name: the digests of its files and whether its
-/// `tenant.toml` enables it, or why its files cannot be read ([`Tenancy::files_states`]).
-pub type FilesStates = BTreeMap<String, Result<(digests::FileDigests, bool), String>>;
+/// Each tenant directory found, by name: the state of its files, or why they cannot be read
+/// ([`Tenancy::files_states`]).
+pub type FilesStates = BTreeMap<String, Result<spec::FilesState, String>>;
 
 /// Tests: a hook of [`Tenancy::before_head_read`].
 #[cfg(test)]
@@ -581,7 +581,8 @@ impl Tenancy {
     }
 
     /// The digests of each tenant directory's files as they are on disk now, by name, each with
-    /// whether the tenant's `tenant.toml` enables it now ([`spec::files_state`]): bytes only,
+    /// where they are and whether the tenant's `tenant.toml` enables it now
+    /// ([`spec::files_state`]): bytes only,
     /// nothing validated or built. For the periodic cluster report, which runs every few
     /// seconds. Entries that are not tenant directories are left out.
     ///

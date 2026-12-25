@@ -1182,3 +1182,8 @@ async fn a_tenants_export_token_has_at_least_16_bytes() {
     sinks[0].hmac_secret_path = None;
     crate::audit_export::Prepared::from_config(&sinks, |_| None).unwrap();
 }
+
+// The same files at another place than the last load recorded.
+#[cfg(unix)]
+#[path = "moved_tests.rs"]
+mod moved_tests;

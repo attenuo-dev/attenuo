@@ -1459,8 +1459,8 @@ async fn tenancy_on_in_a_config_file_starts_on_an_enabled_store() {
 
 /// A path in a tenant file is never followed through a link it wrote: what the loaded config
 /// holds is the canonical file that was checked, while its name is the one written. The same
-/// content at another place is the same file by its digest, and a build refuses it until the
-/// tenant is loaded again.
+/// content at another place is the same file by its digest: a build is given it under the place
+/// that was checked, until the tenant is loaded again. Another content there is refused.
 #[cfg(unix)]
 #[test]
 fn the_loaded_config_holds_the_checked_path() {
@@ -1476,8 +1476,16 @@ fn the_loaded_config_holds_the_checked_path() {
     f.file("acme", "other/policy.cedar", POLICY);
     std::fs::remove_file(f.root("acme").join("via")).unwrap();
     std::os::unix::fs::symlink(f.root("acme").join("other"), f.root("acme").join("via")).unwrap();
+    let files = spec::read_checked(&f.dir, &spec).unwrap();
+    crate::tenancy::files::with_checked(std::sync::Arc::new(files), || {
+        assert_eq!(crate::tenancy::files::read_to_string(p).unwrap(), POLICY);
+        let there = f.root("acme").join("other/policy.cedar");
+        assert!(crate::tenancy::files::read_to_string(&there).is_err());
+    });
+    f.file("acme", "other/policy.cedar", &format!("{POLICY}\n"));
     let why = spec::read_checked(&f.dir, &spec).err().unwrap().to_string();
     assert!(why.contains("resolves elsewhere"), "{why}");
+    f.file("acme", "other/policy.cedar", POLICY);
     let again = f.load("acme").unwrap();
     assert_eq!(again.files, spec.files);
     assert!(!again.same_places(&spec));

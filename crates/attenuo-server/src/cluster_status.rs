@@ -1189,6 +1189,10 @@ pub(crate) struct OnDisk {
     pub(crate) unread: BTreeMap<&'static str, String>,
     /// Each tenant whose files could not be read, with why (its digest is [`UNREADABLE`]).
     pub(crate) tenant_errors: BTreeMap<String, String>,
+    /// Each tenant whose files are at another place than this node's last reading of the tenants
+    /// recorded ([`crate::tenancy::spec::TenantSpec::moved`]), by name: a mounted volume was
+    /// written again since. No digest says it, since the names and the contents can be the same.
+    pub(crate) tenants_moved: Vec<String>,
     /// Why the platform guard's file could not be read (its digest is [`UNREADABLE`]), when
     /// it could not.
     pub(crate) guard_error: Option<String>,
@@ -1287,6 +1291,9 @@ impl OnDisk {
         let tenants = &self.tenant_errors;
         let mut of = tenants.iter().map(|(n, e)| (n.as_str(), e.as_str()));
         put("tenant_errors", tenants.len(), errors(&mut of));
+        let moved = &self.tenants_moved;
+        let first = json!(moved[..moved.len().min(SHOWN_NAMES)]);
+        put("tenants_moved", moved.len(), first);
         let mut of = self.key_errors.iter().map(|(n, e)| (n.as_str(), *e));
         put("key_errors", self.key_errors.len(), errors(&mut of));
         // The sets, and what stands for all tenants: never one per tenant.
@@ -1310,6 +1317,9 @@ impl OnDisk {
                 .iter()
                 .map(|(n, e)| (n.clone(), json!({ "error": e })))
                 .collect::<serde_json::Map<_, _>>());
+        }
+        if !self.tenants_moved.is_empty() {
+            v["tenants_moved"] = json!(self.tenants_moved);
         }
         if let Some(e) = &self.guard_error {
             v["guard_error"] = json!(e);
@@ -1428,6 +1438,7 @@ pub(crate) async fn on_disk(state: &Arc<AppState>) -> Result<OnDisk, String> {
         keys,
         tls_certificate: None,
         tenant_errors: BTreeMap::new(),
+        tenants_moved: Vec::new(),
         guard_error: None,
         key_errors: BTreeMap::new(),
         platform_keys: None,
@@ -1626,6 +1637,8 @@ struct TenancyFound {
     guard: Result<Result<String, String>, String>,
     /// Each tenant directory found; the error is why they were not read in time.
     tenants: Result<crate::tenancy::FilesStates, String>,
+    /// As [`OnDisk::tenants_moved`].
+    moved: Vec<String>,
     /// The keys digests ([`keys_on_disk`]).
     keys: BTreeMap<String, Result<String, &'static str>>,
     platform_keys: Option<attenuo_audit::CheckpointKeys>,
@@ -1662,11 +1675,19 @@ async fn tenancy_on_disk(state: &Arc<AppState>) -> Result<Option<TenancyFound>, 
         let keys = keys_on_disk(state, &tenancy, tenants.as_ref().unwrap_or(&none)).await;
         Ok::<_, String>((tenants, keys))
     };
+    // The tenants as they are before their files are looked at.
+    let loaded = state.tenants().others();
     let (guard, tenants) = tokio::join!(guard, tenants);
     let (tenants, (keys, platform_keys)) = tenants?;
+    let moved = |(name, files): (&String, &Result<crate::tenancy::spec::FilesState, String>)| {
+        let spec = loaded.entries.get(name)?.spec.as_ref()?;
+        (spec.moved(&files.as_ref().ok()?.places)?).then(|| name.clone())
+    };
+    let moved = tenants.iter().flatten().filter_map(moved).collect();
     Ok(Some(TenancyFound {
         guard,
         tenants,
+        moved,
         keys,
         platform_keys,
         tenancy,
@@ -1701,11 +1722,11 @@ impl TenancyFound {
                 d.0.retain(|k, _| !of_tenants(k));
                 // A tenant whose files cannot be read is `unreadable`, with why.
                 for (name, files) in tenants {
-                    let shown = files.and_then(|(files, _)| {
+                    let shown = files.and_then(|state| {
                         let id = attenuo_core::TenantId::parse(&name).map_err(|e| e.to_string())?;
                         let key =
                             key.ok_or("the store's key for the tenants' files is not known")?;
-                        Ok(files.shown(key, &id).digest())
+                        Ok(state.files.shown(key, &id).digest())
                     });
                     let digest = shown.unwrap_or_else(|e| {
                         let why = crate::tenancy::admin::scrub(&self.tenancy, &e);
@@ -1739,6 +1760,7 @@ impl TenancyFound {
                 d.set(&format!("{TENANT_KEYS_PREFIX}{name}"), digest);
             }
         }
+        on_disk.tenants_moved = self.moved;
         on_disk.platform_keys = self.platform_keys;
     }
 }
@@ -1835,12 +1857,13 @@ fn keys_to_read(
         }
     };
     for (name, files) in found {
-        let digest = match (files, attenuo_core::TenantId::parse(name)) {
-            (Ok((_, false)), _) => NOKEY.to_owned(),
+        let enabled = files.as_ref().map(|state| state.enabled);
+        let digest = match (enabled, attenuo_core::TenantId::parse(name)) {
+            (Ok(false), _) => NOKEY.to_owned(),
             // The tenant's own files cannot be read (said in `tenant_errors`).
             (Err(_), _) | (Ok(_), Err(_)) => UNREADABLE.to_owned(),
-            (Ok((_, true)), Ok(tenant)) if source.is_vault() => vault(&tenant),
-            (Ok((_, true)), Ok(_)) => {
+            (Ok(true), Ok(tenant)) if source.is_vault() => vault(&tenant),
+            (Ok(true), Ok(_)) => {
                 to_read.push(name.clone());
                 continue;
             }
@@ -5082,6 +5105,7 @@ mod tests {
             keys: attenuo_audit::CheckpointKeys::default(),
             tls_certificate: Some(sha.clone()),
             tenant_errors: (0..5_000).map(|t| (name(t), long.clone())).collect(),
+            tenants_moved: (0..5_000).map(name).collect(),
             guard_error: Some(long.clone()),
             key_errors: (0..5_000)
                 .map(|t| (name(t), "key_file_unreadable"))
@@ -5103,6 +5127,8 @@ mod tests {
             assert_eq!(v[errors].as_object().unwrap().len(), SHOWN_NAMES);
             assert_eq!(v[format!("{errors}_left_out")], json!(4_984));
         }
+        assert_eq!(v["tenants_moved"].as_array().unwrap().len(), SHOWN_NAMES);
+        assert_eq!(v["tenants_moved_left_out"], json!(4_984));
         assert_eq!(v["tenant_entries"], json!(15_000));
         assert_eq!(
             v["digests"]["tenants"],
@@ -5128,12 +5154,14 @@ mod tests {
         let plain = OnDisk {
             digests: digests(&[("keys", "1"), ("tls", NONE)]),
             tenant_errors: BTreeMap::new(),
+            tenants_moved: vec!["acme".to_owned()],
             key_errors: BTreeMap::new(),
             guard_error: None,
             unread: BTreeMap::new(),
             ..files
         };
         assert_eq!(plain.short_json(), plain.json());
+        assert_eq!(plain.json()["tenants_moved"], json!(["acme"]));
     }
 
     /// A list of names is cut to the first ones, with the number of the others.
@@ -5286,6 +5314,7 @@ mod tests {
             keys: attenuo_audit::CheckpointKeys::default(),
             tls_certificate: None,
             tenant_errors: BTreeMap::new(),
+            tenants_moved: Vec::new(),
             guard_error: None,
             key_errors: BTreeMap::new(),
             platform_keys: None,
@@ -5805,10 +5834,20 @@ mod tests {
     #[test]
     fn on_disk_a_vault_key_is_not_read_and_key_files_are() {
         use crate::tenancy::keys::KeySource;
+        // As the files say it, in directories that have nothing but a `tenant.toml`.
+        let dir = tempfile::tempdir().unwrap();
+        let parent = std::fs::canonicalize(dir.path()).unwrap();
+        let state = |name: &str, enabled: bool| {
+            std::fs::create_dir(parent.join(name)).unwrap();
+            let file = parent.join(name).join(crate::tenancy::spec::TENANT_FILE);
+            std::fs::write(file, format!("enabled = {enabled}\n")).unwrap();
+            let id = attenuo_core::TenantId::parse(name).unwrap();
+            crate::tenancy::spec::files_state(&parent, &id)
+        };
         let found: crate::tenancy::FilesStates = [
-            ("acme".to_owned(), Ok((Default::default(), true))),
-            ("beta".to_owned(), Ok((Default::default(), true))),
-            ("gone".to_owned(), Ok((Default::default(), false))),
+            ("acme".to_owned(), state("acme", true)),
+            ("beta".to_owned(), state("beta", true)),
+            ("gone".to_owned(), state("gone", false)),
             ("torn".to_owned(), Err("cannot be read".to_owned())),
         ]
         .into();

@@ -35,7 +35,7 @@ use crate::tenancy::paths::ReadFile;
 /// A tenant's files by canonical path, as read once for a build.
 #[derive(Default)]
 pub(crate) struct CheckedFiles {
-    files: BTreeMap<PathBuf, ReadFile>,
+    files: BTreeMap<PathBuf, Arc<ReadFile>>,
     written: BTreeMap<PathBuf, Arc<WrittenFile>>,
 }
 
@@ -61,7 +61,40 @@ pub(crate) struct DirState {
 impl CheckedFiles {
     /// Keep `file` as the file at `canonical`.
     pub(crate) fn insert(&mut self, canonical: PathBuf, file: ReadFile) {
-        self.files.insert(canonical, file);
+        self.files.insert(canonical, Arc::new(file));
+    }
+
+    /// Whether the file at `canonical` may be read as a secret file, by the owner and mode of the
+    /// handle its bytes came from ([`crate::tls::check_key_mode_of`]).
+    ///
+    /// # Errors
+    ///
+    /// Why not.
+    pub(crate) fn may_be_secret(&self, canonical: &Path) -> Result<(), String> {
+        let file = self.files.get(canonical).ok_or("the file was not read")?;
+        crate::tls::check_key_mode_of(file.uid, file.mode)
+    }
+
+    /// These files under other places: of each pair of `places`, the file at the first is kept as
+    /// the one at the second. The files the server writes stay as they are. `None` when a file is
+    /// not among these, or two would be at one place: they could differ in owner and mode, and one
+    /// of the two would then stand for both.
+    pub(crate) fn placed<'a>(
+        self,
+        places: impl Iterator<Item = (&'a Path, &'a Path)>,
+    ) -> Option<Self> {
+        let mut files: BTreeMap<PathBuf, Arc<ReadFile>> = BTreeMap::new();
+        for (at, place) in places {
+            let file = self.files.get(at)?;
+            let before = files.insert(place.to_owned(), Arc::clone(file));
+            if before.is_some_and(|before| !Arc::ptr_eq(&before, file)) {
+                return None;
+            }
+        }
+        Some(Self {
+            files,
+            written: self.written,
+        })
     }
 
     /// Keep `file` as the file at `canonical` that the server writes.
