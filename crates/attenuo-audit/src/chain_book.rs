@@ -135,6 +135,14 @@ pub(crate) struct ChainBook<E> {
     gave_way: BTreeMap<TenantId, u64>,
     /// The last chain that the running pass serves in turn ([`round_at`](Self::round_at)).
     round: Option<TenantId>,
+    /// The chains a read of many chains did not settle ([`PassAsk::together`]): each is read on
+    /// its own until a pass served it.
+    apart: std::collections::BTreeSet<TenantId>,
+    /// The last chain read together with others: the next such read starts past it.
+    together_through: Option<TenantId>,
+    /// The chains whose pass failed since the reads of many chains last came round
+    /// ([`PassAsk::together`]).
+    had_their_turn: std::collections::BTreeSet<TenantId>,
 }
 
 impl<E> Default for ChainBook<E> {
@@ -152,6 +160,9 @@ impl<E> Default for ChainBook<E> {
             resting: std::collections::BTreeSet::new(),
             gave_way: BTreeMap::new(),
             round: None,
+            apart: std::collections::BTreeSet::new(),
+            together_through: None,
+            had_their_turn: std::collections::BTreeSet::new(),
         }
     }
 }
@@ -175,6 +186,13 @@ pub(crate) struct PassAsk {
     /// The chains whose last pass failed while the round went on at once
     /// ([`ChainBook::after_pass`]): they do not count as left out.
     pub(crate) resting: std::collections::BTreeSet<TenantId>,
+    /// The chains to read on their own: those a read of many chains did not settle, those
+    /// whose last pass failed, and those that wait for their keys.
+    pub(crate) apart: std::collections::BTreeSet<TenantId>,
+    /// Where the round of the chains read together goes on from.
+    pub(crate) together_through: Option<TenantId>,
+    /// The chains whose pass failed in that round.
+    pub(crate) had_their_turn: std::collections::BTreeSet<TenantId>,
 }
 
 impl PassAsk {
@@ -192,8 +210,37 @@ impl PassAsk {
             ok: self.ok.clone(),
             cap: self.cap,
             resting: self.resting.clone(),
+            apart: self.apart.clone(),
+            together_through: self.together_through.clone(),
+            had_their_turn: self.had_their_turn.clone(),
         };
         (ask, dropped)
+    }
+
+    /// Of `may_owe` (in ascending order), the chains this pass reads together, at most `most` of
+    /// them, in turn from past the last one read so, and those it reads on their own: the ones
+    /// a caller waits on, the ones whose head a caller asked for and the ones in `apart`. And
+    /// whether it leaves out a chain that is to be read together. While it does, a chain
+    /// whose pass failed since the pages last came round is left out too, unless a caller waits
+    /// on it: a key that is down is not asked at each page.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    pub(crate) fn together(
+        &self,
+        may_owe: Vec<TenantId>,
+        most: usize,
+    ) -> (Vec<TenantId>, Vec<TenantId>, bool) {
+        let waited: std::collections::BTreeSet<&TenantId> =
+            self.wanted.iter().chain(self.requests.keys()).collect();
+        let (mut alone, shared): (Vec<TenantId>, Vec<TenantId>) = may_owe
+            .into_iter()
+            .partition(|t| self.apart.contains(t) || waited.contains(t));
+        let through = self.together_through.as_ref();
+        let page = round_robin(&shared, through, most);
+        let left = page.len() < shared.len();
+        if left && !comes_round(&page, through) {
+            alone.retain(|t| waited.contains(t) || !self.had_their_turn.contains(t));
+        }
+        (page, alone, left)
     }
 
     /// Whether the chain of `tenant`, whose head is `head` now, may owe something: its head
@@ -225,6 +272,11 @@ impl PassAsk {
             .any(|t| !chosen.contains(t) && !self.resting.contains(t));
         (chosen, more)
     }
+}
+
+/// Whether `page`, read past the chain `through`, begins the round of the chains anew.
+fn comes_round(page: &[TenantId], through: Option<&TenantId>) -> bool {
+    page.iter().any(|t| Some(t) <= through)
 }
 
 impl<E: Clone> ChainBook<E> {
@@ -273,6 +325,44 @@ impl<E: Clone> ChainBook<E> {
                 .collect(),
             cap: self.cap,
             resting: self.resting.clone(),
+            apart: self
+                .served
+                .iter()
+                .filter(|(_, (_, r))| r.is_err())
+                .map(|(t, _)| t)
+                .chain(&self.apart)
+                .chain(self.gave_way.keys())
+                .cloned()
+                .collect(),
+            together_through: self.together_through.clone(),
+            had_their_turn: self.had_their_turn.clone(),
+        }
+    }
+
+    /// Pass `pass` read the chains of `page` together. Those of `settled`, each with the head it
+    /// was read at, owe nothing: they count as served. The others are read on their own from now
+    /// on, until a pass served them.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    pub(crate) fn read_together(
+        &mut self,
+        pass: u64,
+        page: &[TenantId],
+        settled: &BTreeMap<TenantId, u64>,
+    ) {
+        for t in page {
+            match settled.get(t) {
+                Some(head) => {
+                    self.observed.insert(t.clone(), *head);
+                    self.served.insert(t.clone(), (pass, Ok(())));
+                }
+                None => drop(self.apart.insert(t.clone())),
+            }
+        }
+        if comes_round(page, self.together_through.as_ref()) {
+            self.had_their_turn.clear();
+        }
+        if let Some(last) = page.last() {
+            self.together_through = Some(last.clone());
         }
     }
 
@@ -283,11 +373,13 @@ impl<E: Clone> ChainBook<E> {
     /// passes wait for the retry.
     /// A resting chain is still served when the round comes back to it (see
     /// [`PassAsk::chosen`]), and its rest ends when a pass serves it, so a chain that failed
-    /// once is served again within one round however many chains owe.
+    /// once is served again within one round however many chains owe. While pages of chains are
+    /// left to be read together, that round begins for it when those pages come round.
     pub(crate) fn after_pass(&mut self, pass: u64, more: bool, skip: impl Fn(&E) -> bool) -> bool {
         self.cursor = self.round.take().or(self.cursor.take());
         if !more {
             self.resting.clear();
+            self.had_their_turn.clear();
             return false;
         }
         let failed: Vec<TenantId> = self
@@ -296,6 +388,7 @@ impl<E: Clone> ChainBook<E> {
             .filter(|(_, (p, r))| *p == pass && r.as_ref().is_err_and(|e| !skip(e)))
             .map(|(t, _)| t.clone())
             .collect();
+        self.had_their_turn.extend(failed.iter().cloned());
         self.resting.extend(failed);
         let waits = self.gave_way.iter().filter(|(_, p)| **p == pass);
         self.resting.extend(waits.map(|(t, _)| t.clone()));
@@ -320,6 +413,8 @@ impl<E: Clone> ChainBook<E> {
         self.cursor = Some(tenant.clone());
         self.resting.remove(tenant);
         self.gave_way.remove(tenant);
+        self.apart.remove(tenant);
+        self.had_their_turn.remove(tenant);
         self.served.insert(tenant.clone(), (pass, result));
     }
 
@@ -337,6 +432,7 @@ impl<E: Clone> ChainBook<E> {
             self.served(before, tenant, None, Ok(()));
         }
         self.cursor = Some(tenant.clone());
+        self.had_their_turn.remove(tenant);
         self.gave_way.insert(tenant.clone(), pass);
     }
 
@@ -463,6 +559,196 @@ mod tests {
         TenantId::parse(n).unwrap()
     }
 
+    /// Two callers ask for a checkpoint of one chain's head, the second while the pass of the
+    /// first runs: that pass meets the first only. The next one is asked for the chain and its
+    /// head again, at the time the second named, and reads the chain on its own.
+    #[test]
+    fn a_caller_that_asks_while_a_pass_runs_is_met_by_the_next() {
+        let mut b: ChainBook<String> = ChainBook::default();
+        let (early, late) = (
+            time::OffsetDateTime::UNIX_EPOCH,
+            time::OffsetDateTime::UNIX_EPOCH + time::Duration::hours(1),
+        );
+        b.ask(&t("acme"), 5, Some(early));
+        b.ask(&t("beta"), 5, None);
+        assert_eq!(b.begin(5).requests, BTreeMap::from([(t("acme"), early)]));
+        // Pass 5 runs.
+        b.ask(&t("acme"), 6, Some(late));
+        b.served(5, &t("acme"), Some(2), Ok(()));
+        b.served(5, &t("beta"), Some(2), Ok(()));
+        assert!(b.has_waiters());
+        let ask = b.begin(6);
+        assert_eq!(ask.wanted, [t("acme")]);
+        assert_eq!(ask.requests, BTreeMap::from([(t("acme"), late)]));
+        let (page, alone, _) = ask.together(vec![t("acme"), t("beta")], 9);
+        assert_eq!((page, alone), (vec![t("beta")], vec![t("acme")]));
+        b.served(6, &t("acme"), Some(3), Ok(()));
+        assert!(!b.has_waiters() && b.begin(7).requests.is_empty());
+    }
+
+    /// The chains read together go round in turn from past the last one read, and those a caller
+    /// waits on, those whose pass failed and those such a read did not settle are read on their
+    /// own, the last until a pass served them.
+    #[test]
+    fn the_chains_read_together_go_round_and_leave_out_those_to_read_alone() {
+        let mut b: ChainBook<String> = ChainBook::default();
+        let may_owe: Vec<TenantId> = ["a", "b", "c", "d", "e", "f"].map(t).into();
+        b.served(1, &t("b"), Some(3), Err("down".into()));
+        b.ask(&t("c"), 2, None);
+        let (page, alone, left) = b.begin(2).together(may_owe.clone(), 2);
+        assert_eq!(page, [t("a"), t("d")]);
+        assert_eq!(alone, [t("b"), t("c")]);
+        assert!(left);
+        // a owes nothing; d is read on its own from now on.
+        b.read_together(2, &page, &BTreeMap::from([(t("a"), 7)]));
+        assert!(!b.begin(3).may_owe(&t("a"), 7));
+        assert!(b.begin(3).may_owe(&t("a"), 8));
+        assert!(b.begin(3).may_owe(&t("d"), 7));
+        b.served(2, &t("c"), Some(3), Ok(()));
+        let (page, alone, left) = b.begin(3).together(may_owe.clone(), 2);
+        assert_eq!(page, [t("e"), t("f")]);
+        assert_eq!(alone, [t("b"), t("d")]);
+        assert!(left);
+        b.read_together(3, &page, &BTreeMap::new());
+        for name in ["b", "d"] {
+            b.served(3, &t(name), Some(3), Ok(()));
+        }
+        // Round again, whatever the page before found.
+        let (page, alone, left) = b.begin(4).together(may_owe, 9);
+        assert_eq!(page, [t("a"), t("b"), t("c"), t("d")]);
+        assert_eq!(alone, [t("e"), t("f")]);
+        assert!(!left);
+        assert!(b.begin(4).together(Vec::new(), 9).0.is_empty());
+    }
+
+    /// While pages are left a chain whose pass failed is asked again once in a round of the pages
+    /// only, and with the last page. One that a caller waits on is asked in every pass.
+    #[test]
+    fn a_chain_that_failed_rests_until_the_pages_come_round() {
+        let mut b: ChainBook<String> = ChainBook::default();
+        let may_owe: Vec<TenantId> = ["a", "b", "c", "d", "e", "f"].map(t).into();
+        b.served(1, &t("c"), Some(3), Err("down".into()));
+        assert!(b.after_pass(1, true, |_| false));
+        // The others have new records all the time.
+        for (pass, pages, asked) in [
+            (2, ["a", "b"], false),
+            (3, ["d", "e"], false),
+            (4, ["f", "a"], true),
+            (5, ["b", "d"], false),
+            (6, ["e", "f"], false),
+            (7, ["a", "b"], true),
+        ] {
+            let (page, alone, left) = b.begin(pass).together(may_owe.clone(), 2);
+            assert_eq!((page.clone(), left), (pages.map(t).into(), true), "{pass}");
+            assert_eq!(alone, if asked { vec![t("c")] } else { vec![] }, "{pass}");
+            b.read_together(pass, &page, &page.iter().map(|t| (t.clone(), 7)).collect());
+            if asked {
+                b.served(pass, &t("c"), Some(3), Err("down".into()));
+            }
+            b.after_pass(pass, true, |_| false);
+        }
+        b.ask(&t("c"), 8, None);
+        let (page, alone, _) = b.begin(8).together(may_owe.clone(), 2);
+        assert_eq!((page, alone), (["d", "e"].map(t).into(), vec![t("c")]));
+        // Nothing is left out.
+        let (_, alone, left) = b.begin(7).together(may_owe, 9);
+        assert_eq!((alone, left), (vec![t("c")], false));
+    }
+
+    /// Two chains failed, and the key of `c` is back; `e` owes at every look. Though a pass serves
+    /// one chain, each has its turn in a round of the pages or two, however long the others have
+    /// new records, and the key that is down is asked once in a round.
+    #[test]
+    fn a_chain_whose_key_is_back_is_served_while_pages_are_left() {
+        let mut b: ChainBook<String> = ChainBook::default();
+        b.set_cap(1);
+        let may_owe: Vec<TenantId> = ["a", "b", "c", "d", "e", "f"].map(t).into();
+        for name in ["c", "f"] {
+            b.served(1, &t(name), Some(3), Err("down".into()));
+        }
+        b.after_pass(1, true, |_| false);
+        let mut serves = Vec::new();
+        for pass in 2..22 {
+            let ask = b.begin(pass);
+            let (page, mut alone, left) = ask.together(may_owe.clone(), 2);
+            assert!(left);
+            let settled = page.iter().filter(|p| **p != t("e"));
+            let settled = settled.map(|t| (t.clone(), 7)).collect();
+            b.read_together(pass, &page, &settled);
+            alone.extend(page.into_iter().filter(|t| !settled.contains_key(t)));
+            let (chosen, _) = ask.chosen(alone);
+            b.round_at(chosen.last());
+            for t in chosen {
+                let down = t.as_str() == "f";
+                let answer = if down { Err("down".into()) } else { Ok(()) };
+                b.served(pass, &t, Some(3), answer);
+                serves.push(t.to_string());
+            }
+            b.after_pass(pass, true, |_| false);
+        }
+        let first = serves.iter().position(|t| t == "c");
+        assert!(first.is_some_and(|at| at < 6), "{serves:?}");
+        // 20 passes of two of at least four chains are ten rounds at most.
+        let asked = serves.iter().filter(|t| *t == "f").count();
+        assert!((2..=10).contains(&asked), "{serves:?}");
+    }
+
+    /// A chain that waits for its keys is read in every pass while pages are left: what was
+    /// opened for it is signed at once.
+    #[test]
+    fn a_chain_that_waits_for_its_keys_does_not_wait_for_the_pages() {
+        let mut b: ChainBook<String> = ChainBook::default();
+        // Its pass had failed before.
+        b.served(1, &t("a"), Some(3), Err("down".into()));
+        b.after_pass(1, true, |_| false);
+        b.gives_way(2, &t("a"), None);
+        b.after_pass(2, true, |_| false);
+        let (_, alone, left) = b.begin(3).together(["a", "b", "c"].map(t).into(), 1);
+        assert_eq!((alone, left), (vec![t("a")], true));
+    }
+
+    /// A chain that had no key when the pass began is no longer among those waited on. When it
+    /// has one again in the same pass, the checkpoint of its head that was asked for still keeps
+    /// it from the chains read together, which are not looked at for that.
+    #[test]
+    fn a_chain_whose_head_was_asked_for_is_read_alone() {
+        let mut b: ChainBook<String> = ChainBook::default();
+        b.ask(&t("a"), 2, Some(OffsetDateTime::UNIX_EPOCH));
+        let (ask, dropped) = b.begin(2).without(|_| true);
+        assert_eq!((ask.wanted.len(), dropped), (0, vec![t("a")]));
+        let (page, alone, _) = ask.together(["a", "b"].map(t).into(), 9);
+        assert_eq!((page, alone), (vec![t("b")], vec![t("a")]));
+    }
+
+    /// A chain that waits for its keys is not read together with others, whether a pass found so
+    /// or left it out because its entries are being opened, until a pass served it.
+    #[test]
+    fn a_chain_that_waits_for_its_keys_is_read_alone() {
+        let mut b: ChainBook<String> = ChainBook::default();
+        let may_owe: Vec<TenantId> = ["a", "b", "c"].map(t).into();
+        b.gives_way(1, &t("a"), None);
+        b.wait_on(1, &std::collections::BTreeSet::from([t("b")]));
+        for pass in [2, 3] {
+            let (page, alone, _) = b.begin(pass).together(may_owe.clone(), 9);
+            assert_eq!((page, alone), (vec![t("c")], vec![t("a"), t("b")]));
+        }
+        b.served(3, &t("a"), Some(5), Ok(()));
+        let (page, alone, _) = b.begin(4).together(may_owe, 9);
+        assert_eq!((page, alone), (vec![t("a"), t("c")], vec![t("b")]));
+    }
+
+    /// A chain read together with others counts as served in that pass and moves no turn of the
+    /// chains served one by one.
+    #[test]
+    fn a_chain_settled_with_others_keeps_the_round_of_the_others() {
+        let mut b: ChainBook<String> = ChainBook::default();
+        b.served(1, &t("b"), Some(3), Ok(()));
+        b.read_together(2, &[t("a")], &BTreeMap::from([(t("a"), 7)]));
+        assert_eq!(b.begin(3).cursor, Some(t("b")));
+        assert_eq!(b.answer(&t("a"), 2), Some(Ok(())));
+        assert_eq!(b.answer(&t("a"), 3), None);
+    }
+
     #[test]
     fn a_pass_takes_only_what_was_asked_of_it_or_before() {
         let mut b: ChainBook<String> = ChainBook::default();
@@ -527,31 +813,6 @@ mod tests {
         b.served(3, &t("a"), None, Err("no key".into()));
         assert!(b.after_pass(3, true, |e| e == "no key"));
         assert!(b.begin(4).resting.is_empty());
-    }
-
-    /// Two callers ask for a checkpoint of one chain's head, the second while the pass of the
-    /// first runs: that pass meets the first only. The next one is asked for the chain and its
-    /// head again, at the time the second named.
-    #[test]
-    fn a_caller_that_asks_while_a_pass_runs_is_met_by_the_next() {
-        let mut b: ChainBook<String> = ChainBook::default();
-        let (early, late) = (
-            time::OffsetDateTime::UNIX_EPOCH,
-            time::OffsetDateTime::UNIX_EPOCH + time::Duration::hours(1),
-        );
-        b.ask(&t("acme"), 5, Some(early));
-        b.ask(&t("beta"), 5, None);
-        assert_eq!(b.begin(5).requests, BTreeMap::from([(t("acme"), early)]));
-        // Pass 5 runs.
-        b.ask(&t("acme"), 6, Some(late));
-        b.served(5, &t("acme"), Some(2), Ok(()));
-        b.served(5, &t("beta"), Some(2), Ok(()));
-        assert!(b.has_waiters());
-        let ask = b.begin(6);
-        assert_eq!(ask.wanted, [t("acme")]);
-        assert_eq!(ask.requests, BTreeMap::from([(t("acme"), late)]));
-        b.served(6, &t("acme"), Some(3), Ok(()));
-        assert!(!b.has_waiters() && b.begin(7).requests.is_empty());
     }
 
     /// A pass that cannot read the list of the chains answers those who wait on it, and counts as failed
