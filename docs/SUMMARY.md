@@ -30,6 +30,7 @@
   - [Leases and revocation](concepts/leases-and-revocation.md)
   - [Audit log](concepts/audit-log.md)
   - [Enforcement points](concepts/enforcement-points.md)
+  - [Glossary](concepts/glossary.md)
 
 # Specification
 
