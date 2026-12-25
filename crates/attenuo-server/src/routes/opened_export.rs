@@ -38,7 +38,7 @@ use tracing::Instrument as _;
 use super::admin::{ChainView, ExportRange};
 use crate::cluster::{scoped, Scope};
 use crate::error::ApiError;
-use crate::limits::OpenedCopy;
+use crate::limits::ChainPlace;
 use crate::opened::Opener;
 use crate::refused_keys::RefusedKeys;
 use crate::state::AppState;
@@ -80,7 +80,7 @@ struct Copying {
     refused: RefusedKeys,
     /// The last line was made.
     over: bool,
-    _place: OpenedCopy,
+    _place: ChainPlace,
 }
 
 /// The next lines, and whether they are the last ones; or why the copy cannot go on.
@@ -93,7 +93,7 @@ pub(super) fn body(
     view: ChainView,
     range: ExportRange,
     header: String,
-    place: OpenedCopy,
+    place: ChainPlace,
 ) -> axum::body::Body {
     let copying = Copying {
         next: range.from,

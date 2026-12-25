@@ -80,6 +80,17 @@
 //! and at most [`OPENED_COPIES`] on the server. One more is answered `503` `overloaded` before a
 //! line is sent. The numbers are fixed, and hold on every listener, also with
 //! `max_in_flight = 0`.
+//!
+//! **Key bundles** ([`Limits::start_key_bundle`]). Each `GET /admin/encryption/keys` writes a
+//! synced record to the tenant's chain and makes a whole bundle in memory, up to
+//! [`attenuo_audit::key_bundle::MAX_BUNDLE_BYTES`]. So a tenant, the default one included, gets at
+//! most [`KEY_BUNDLES_PER_MINUTE`], whoever of its operators asks, counted before a row is read: a
+//! call that finds no keys counts too, since it asked the store. And a bundle holds a place
+//! until it was sent or dropped (`routes::encryption_keys`): at most [`KEY_BUNDLES_PER_TENANT`] of
+//! a tenant, [`KEY_BUNDLES_OF_TENANTS`] of the tenants other than the default together, and
+//! [`KEY_BUNDLES`] on the server, so there is always one for the default tenant. One more is
+//! answered `503` `overloaded`, and does not count against the minute: others can hold the
+//! places. These numbers are fixed too, and hold wherever those of the opened copies do.
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future as _;
@@ -160,8 +171,10 @@ pub(crate) struct Limits {
     metrics: Arc<Metrics>,
     /// When a full table was last logged, so a flood of new callers logs once in a while.
     full_logged: Mutex<Option<Instant>>,
-    /// How many opened copies of each chain are being written.
-    opened_copies: Arc<Mutex<CopiesRunning>>,
+    /// The opened copies being written.
+    opened_copies: Arc<ChainPlaces>,
+    /// The key bundles being made or sent.
+    key_bundles: Arc<ChainPlaces>,
 }
 
 /// The most opened copies of one chain at once.
@@ -174,28 +187,105 @@ pub(crate) const OPENED_COPIES_OF_TENANTS: usize = 6;
 /// The most opened copies on the server at once.
 pub(crate) const OPENED_COPIES: usize = 8;
 
-/// By the tenant whose chain it is, `None` for the platform chain. No entry is 0.
-type CopiesRunning = BTreeMap<Option<attenuo_core::TenantId>, usize>;
+/// The most key bundles a tenant is given in a minute ([`RATE_WINDOW`]).
+pub(crate) const KEY_BUNDLES_PER_MINUTE: u64 = 10;
 
-/// The place of one opened copy, given back when dropped.
-pub(crate) struct OpenedCopy {
-    of: Option<attenuo_core::TenantId>,
-    all: Arc<Mutex<CopiesRunning>>,
+/// The most key bundles of one tenant at once.
+pub(crate) const KEY_BUNDLES_PER_TENANT: usize = 1;
+
+/// The most key bundles at once of all tenants but the default, for which the rest of
+/// [`KEY_BUNDLES`] stays.
+pub(crate) const KEY_BUNDLES_OF_TENANTS: usize = 2;
+
+/// The most key bundles on the server at once.
+pub(crate) const KEY_BUNDLES: usize = 3;
+
+/// The places for one kind of work on a chain, so many at once.
+struct ChainPlaces {
+    /// Of one chain.
+    per_chain: usize,
+    /// Of the chains of tenants other than the default, together.
+    of_tenants: usize,
+    /// On the server.
+    in_all: usize,
+    /// The places held, by the tenant whose chain it is, `None` for the platform chain. No
+    /// entry is 0.
+    held: Mutex<BTreeMap<Option<attenuo_core::TenantId>, usize>>,
 }
 
-impl Drop for OpenedCopy {
+impl ChainPlaces {
+    fn new(per_chain: usize, of_tenants: usize, in_all: usize) -> Arc<Self> {
+        Arc::new(Self {
+            per_chain,
+            of_tenants,
+            in_all,
+            held: Mutex::default(),
+        })
+    }
+
+    /// A place for the chain of `tenant` (`None`: the platform chain), if one is free.
+    fn take(self: &Arc<Self>, tenant: Option<&attenuo_core::TenantId>) -> Option<ChainPlace> {
+        let of = tenant.cloned();
+        // Whether the chain is of a tenant other than the default.
+        let other =
+            |t: &Option<attenuo_core::TenantId>| t.as_ref().is_some_and(|t| !t.is_default());
+        let mut held = self
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let of_this = held.get(&of).copied().unwrap_or(0);
+        let of_others: usize = held.iter().filter(|(t, _)| other(t)).map(|(_, n)| n).sum();
+        if of_this >= self.per_chain
+            || (other(&of) && of_others >= self.of_tenants)
+            || held.values().sum::<usize>() >= self.in_all
+        {
+            return None;
+        }
+        held.insert(of.clone(), of_this + 1);
+        Some(ChainPlace {
+            of,
+            all: Arc::clone(self),
+        })
+    }
+
+    /// Tests: how many places are held.
+    #[cfg(test)]
+    fn in_use(&self) -> usize {
+        self.held.lock().unwrap().values().sum()
+    }
+}
+
+/// The place of one opened copy or key bundle, given back when dropped.
+pub(crate) struct ChainPlace {
+    of: Option<attenuo_core::TenantId>,
+    all: Arc<ChainPlaces>,
+}
+
+impl Drop for ChainPlace {
     fn drop(&mut self) {
         let mut all = self
             .all
+            .held
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(running) = all.get_mut(&self.of) {
-            *running -= 1;
-            if *running == 0 {
+        if let Some(held) = all.get_mut(&self.of) {
+            *held -= 1;
+            if *held == 0 {
                 all.remove(&self.of);
             }
         }
     }
+}
+
+/// The `503` of work that finds no [`ChainPlace`], the same whichever bound is reached.
+fn no_place(detail: &str) -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "temporarily_unavailable",
+        detail,
+    )
+    .with_description(OVERLOADED)
+    .with_retry_after(1)
 }
 
 impl std::fmt::Debug for RateTables {
@@ -236,6 +326,7 @@ impl Rates {
             upstream_messages: limiter(self.upstream_messages),
             keys_reload: limiter(self.tenant_reloads),
             policies_reload: limiter(self.tenant_reloads),
+            key_bundles: RateLimiter::new(KEY_BUNDLES_PER_MINUTE, RATE_WINDOW, 1),
         }
     }
 }
@@ -425,6 +516,8 @@ pub(crate) struct RateTables {
     /// `POST /t/{tenant}/admin/policies/reload`, as `keys_reload`: a table of its own, so the
     /// reloads of the one route do not use up the other's.
     policies_reload: Option<RateLimiter>,
+    /// `GET /admin/encryption/keys`, one key for the tenant, the default one too. Always on.
+    key_bundles: RateLimiter,
 }
 
 /// A reload that a tenant other than the default asks for itself ([`Limits::admit_reload`]).
@@ -526,7 +619,16 @@ impl Limits {
             shares: Mutex::new(BTreeMap::new()),
             metrics,
             full_logged: Mutex::new(None),
-            opened_copies: Arc::default(),
+            opened_copies: ChainPlaces::new(
+                OPENED_COPIES_PER_CHAIN,
+                OPENED_COPIES_OF_TENANTS,
+                OPENED_COPIES,
+            ),
+            key_bundles: ChainPlaces::new(
+                KEY_BUNDLES_PER_TENANT,
+                KEY_BUNDLES_OF_TENANTS,
+                KEY_BUNDLES,
+            ),
         }
     }
 
@@ -539,44 +641,80 @@ impl Limits {
     pub(crate) fn start_opened_copy(
         &self,
         tenant: Option<&attenuo_core::TenantId>,
-    ) -> Result<OpenedCopy, ApiError> {
-        let of = tenant.cloned();
-        // Whether the chain is of a tenant other than the default.
-        let other =
-            |t: &Option<attenuo_core::TenantId>| t.as_ref().is_some_and(|t| !t.is_default());
-        let mut all = self
-            .opened_copies
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let of_this = all.get(&of).copied().unwrap_or(0);
-        let of_others: usize = all.iter().filter(|(t, _)| other(t)).map(|(_, n)| n).sum();
-        if of_this >= OPENED_COPIES_PER_CHAIN
-            || (other(&of) && of_others >= OPENED_COPIES_OF_TENANTS)
-            || all.values().sum::<usize>() >= OPENED_COPIES
-        {
+    ) -> Result<ChainPlace, ApiError> {
+        self.opened_copies.take(tenant).ok_or_else(|| {
             tracing::info!(
                 tenant = tenant.map(tracing::field::display),
                 "an opened copy of the audit log is refused: as many as may are being written"
             );
-            return Err(ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "temporarily_unavailable",
-                "as many opened copies are being written as may be at once; retry later",
-            )
-            .with_description(OVERLOADED)
-            .with_retry_after(1));
-        }
-        all.insert(of.clone(), of_this + 1);
-        Ok(OpenedCopy {
-            of,
-            all: Arc::clone(&self.opened_copies),
+            no_place("as many opened copies are being written as may be at once; retry later")
         })
     }
 
     /// Tests: how many opened copies are being written.
     #[cfg(test)]
     pub(crate) fn opened_copies(&self) -> usize {
-        self.opened_copies.lock().unwrap().values().sum()
+        self.opened_copies.in_use()
+    }
+
+    /// Count one key bundle that an operator of `tenant` asked for at `now`, and give it its
+    /// place, to be held for as long as the bundle is in memory. Called once the caller was let
+    /// in and before a row is read. A refused call does not count.
+    ///
+    /// # Errors
+    ///
+    /// `429` `rate_limited` with `Retry-After` when the tenant had [`KEY_BUNDLES_PER_MINUTE`],
+    /// and else `503` `overloaded` with `Retry-After` when there is no place, the same whichever
+    /// bound is reached.
+    pub(crate) fn start_key_bundle(
+        &self,
+        tenant: &attenuo_core::TenantId,
+        now: Instant,
+    ) -> Result<ChainPlace, ApiError> {
+        let tables = self.tables_or_refuse(tenant)?;
+        let counted = |verdict: Verdict| match verdict {
+            Verdict::Admit => Ok(()),
+            refused => Err(self.key_bundle_refused(&refused, tenant, tables.tenant())),
+        };
+        // First without counting: a tenant over its minute takes no place from another, not even
+        // for a moment, and a call that finds no place leaves the minute as it was.
+        counted(tables.key_bundles.check(tenant.as_str(), now))?;
+        let place = self.key_bundles.take(Some(tenant)).ok_or_else(|| {
+            tracing::info!(
+                tenant = tenant.as_str(),
+                "a key bundle is refused: as many as may are being made or sent"
+            );
+            no_place("as many key bundles are being given out as may be at once; retry later")
+        })?;
+        counted(tables.key_bundles.admit(tenant.as_str(), now))?;
+        Ok(place)
+    }
+
+    /// The `429` of a tenant over [`KEY_BUNDLES_PER_MINUTE`], counted in the metrics and logged
+    /// on its first refusal in the minute.
+    fn key_bundle_refused(
+        &self,
+        refused: &Verdict,
+        tenant: &attenuo_core::TenantId,
+        of_metrics: Option<&str>,
+    ) -> ApiError {
+        let retry = self.refused(RateLimitedBy::KeyBundle, refused, of_metrics);
+        if refused.first() {
+            tracing::warn!(
+                limit = "key_bundle",
+                tenant = tenant.as_str(),
+                retry_after_seconds = retry,
+                "rate limit reached; further key bundles of this tenant are refused until the \
+                 minute ends"
+            );
+        }
+        rate_limited("too many key bundles for this tenant; retry later", retry)
+    }
+
+    /// Tests: how many key bundles are being made or sent.
+    #[cfg(test)]
+    pub(crate) fn key_bundles(&self) -> usize {
+        self.key_bundles.in_use()
     }
 
     /// Ask `served` whether a tenant is served before new tables are kept for it. Set once,
@@ -3109,10 +3247,93 @@ mod tests {
         refused(&a);
         drop(held);
         assert_eq!(l.opened_copies(), 0);
-        assert!(l.opened_copies.lock().unwrap().is_empty());
+        assert!(l.opened_copies.held.lock().unwrap().is_empty());
         let twice = [take(&default).unwrap(), take(&default).unwrap()];
         refused(&default);
         drop(twice);
+    }
+
+    /// Every tenant, the default one too, has ten key bundles a minute of its own, with every
+    /// limit of the config off. Those past them are refused until the minute ends, and take no
+    /// place.
+    #[test]
+    fn a_tenant_has_so_many_key_bundles_a_minute() {
+        let (l, _) = limits(|s| {
+            s.max_in_flight = 0;
+            s.tenant_reloads_per_minute = 0;
+        });
+        let start = Instant::now();
+        let [alpha, beta] = ["alpha", "beta"].map(|t| attenuo_core::TenantId::parse(t).unwrap());
+        let tenants = [attenuo_core::TenantId::default_tenant(), alpha, beta];
+        for t in &tenants {
+            for n in 0..10_u64 {
+                drop(
+                    l.start_key_bundle(t, start + Duration::from_secs(n))
+                        .unwrap(),
+                );
+            }
+            for second in [10_u32, 30, 59] {
+                let now = start + Duration::from_secs(second.into());
+                let e = l.start_key_bundle(t, now).err().expect("let through");
+                assert_eq!(e.status, StatusCode::TOO_MANY_REQUESTS);
+                assert_eq!(e.stable_code(), RATE_LIMITED);
+                assert_eq!(e.retry_after, Some(60 - second));
+                assert_eq!(l.key_bundles(), 0);
+            }
+        }
+        for t in &tenants {
+            for _ in 0..10 {
+                drop(l.start_key_bundle(t, start + RATE_WINDOW).unwrap());
+            }
+            assert!(l.start_key_bundle(t, start + RATE_WINDOW).is_err());
+        }
+    }
+
+    /// One key bundle of a tenant, two of the tenants' together, three on the server. A call that
+    /// finds no place does not count, so a tenant that others keep waiting still has its minute;
+    /// one over its minute is told so whether there is a place or not.
+    #[test]
+    fn key_bundles_are_bounded_by_tenant_by_tenants_and_in_all() {
+        let (l, _) = limits(|s| s.max_in_flight = 0);
+        let now = Instant::now();
+        let default = attenuo_core::TenantId::default_tenant();
+        let [a, b, c] = ["a", "b", "c"].map(|t| attenuo_core::TenantId::parse(t).unwrap());
+        let take = |t| l.start_key_bundle(t, now);
+        let refused = |t| {
+            let e = take(t).err().expect("let through");
+            assert_eq!(e.status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(e.stable_code(), OVERLOADED);
+            assert_eq!(e.retry_after, Some(1));
+        };
+        let of_a = take(&a).unwrap();
+        refused(&a);
+        let of_b = take(&b).unwrap();
+        // The tenants have their two, and the default tenant still has its one.
+        for _ in 0..20 {
+            refused(&c);
+        }
+        let of_default = take(&default).unwrap();
+        refused(&default);
+        assert_eq!(l.key_bundles(), KEY_BUNDLES);
+        // Nor would the platform's chain get one, which has no route for it.
+        assert!(l.key_bundles.take(None).is_none());
+        // `a`'s comes back, and any tenant may have it. The opened copies have places of their
+        // own.
+        assert_eq!(l.opened_copies(), 0);
+        drop(of_a);
+        let of_c = take(&c).unwrap();
+        refused(&a);
+        drop((of_b, of_c, of_default));
+        assert!(l.key_bundles.held.lock().unwrap().is_empty());
+
+        // `c` was refused twenty times and had one.
+        for _ in 0..9 {
+            drop(take(&c).unwrap());
+        }
+        let held = [take(&a).unwrap(), take(&b).unwrap()];
+        let e = take(&c).err().expect("let through");
+        assert_eq!(e.status, StatusCode::TOO_MANY_REQUESTS);
+        drop(held);
     }
 
     #[test]

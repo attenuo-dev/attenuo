@@ -20,6 +20,8 @@ use crate::tenant::TenantState;
 
 // Said again here, for the source scans, which read each file by itself.
 #[cfg(test)]
+mod key_bundle_tests;
+#[cfg(test)]
 mod opened_reads_tests;
 
 const PUBLIC: &str = "https://attenuo.example";
