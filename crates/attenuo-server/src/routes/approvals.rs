@@ -373,6 +373,9 @@ fn decide(
              asks again",
         ));
     }
+    // Whoever decides was checked against the tenant's state the request found (its operators, or
+    // its identity providers): it is still the one in force.
+    crate::tenancy::require_in_force_to_commit(state, tenant, "decide")?;
     // A call that takes the approval between the grant below and its record waits for the
     // record (`Quarantine::await_decided`). The guard, once armed by the grant, holds the
     // approval when it is dropped without the record (an error, an early return, a panic).
@@ -588,6 +591,8 @@ pub async fn user_decide(
     let deciding = tenant.clone();
     let a = state
         .blocking(move |s| {
+            // Before the ID token is used up; `decide` asks again.
+            crate::tenancy::require_in_force_to_commit(s, &deciding, "id_token")?;
             // Used once, like an intake credential: a token the agent saw cannot approve.
             s.replay
                 .use_once(deciding.id(), &replay_key, replay_until, now)?;
@@ -864,11 +869,6 @@ mod tests {
         a
     }
 
-    fn shown(tenant: &TenantState, a: &Approval, now: OffsetDateTime) -> Option<String> {
-        approval_body(tenant, a, now)
-            .get("approval_token")
-            .map(|t| t.as_str().unwrap().to_owned())
-    }
     /// The lease of `a`'s hop registered at `tenant` until the hop ends, with its binding, as
     /// the issue of the hop leaves it.
     fn issue_lease(tenant: &TenantState, a: &Approval) {
@@ -878,9 +878,14 @@ mod tests {
         crate::authz::bind_hops(&**leases, a.chain.clone());
     }
 
+    fn shown(tenant: &TenantState, a: &Approval, now: OffsetDateTime) -> Option<String> {
+        approval_body(tenant, a, now)
+            .unwrap()
+            .get("approval_token")
+            .map(|t| t.as_str().unwrap().to_owned())
+    }
 
     /// A token that ends before its approval says when, so that the reader does not take the
-            .unwrap()
     /// approval's end for the token's; the fraction of a second a token cannot hold is no
     /// earlier end.
     #[test]
@@ -911,12 +916,12 @@ mod tests {
         let tenant = state.tenants().default_tenant();
         let config = tenant.keys().issuer.config().clone();
         let a = granted("a");
+        issue_lease(tenant, &a);
         let now = a.created_at;
         let mut last = None;
         for _ in 0..2 {
             let signer = CountingSigner::new();
             tenant.keys.swap(
-        issue_lease(tenant, &a);
                 signer.keys(config.clone()),
                 &crate::cluster::Changing::for_tests(),
             );
@@ -939,12 +944,12 @@ mod tests {
         let (_dir, state, _, _) = gated();
         let tenant = state.tenants().default_tenant();
         let a = granted("a");
+        issue_lease(tenant, &a);
         let now = a.created_at;
         assert!(shown(tenant, &a, now).is_some());
         for st in [
             ApprovalState::Pending,
             ApprovalState::Declined,
-        issue_lease(tenant, &a);
             ApprovalState::Consumed,
         ] {
             let mut b = a.clone();

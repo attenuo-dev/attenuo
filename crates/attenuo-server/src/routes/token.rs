@@ -816,6 +816,9 @@ fn exchange_verified(
         }
         return Err(quota_failure(e));
     }
+    // The actor and the subject token were checked against the tenant's state the request found;
+    // nothing is spent and nothing issued unless that state is still the one in force.
+    crate::tenancy::require_in_force_to_commit(state, tenant, "exchange")?;
     state
         .replay
         .use_all_once(tenant.id(), &keys, now)

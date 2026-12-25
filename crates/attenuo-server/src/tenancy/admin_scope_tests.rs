@@ -782,6 +782,65 @@ async fn a_tenant_operators_action_is_in_its_own_chain() {
     assert_eq!(body["role"], "operator");
 }
 
+/// Every tenant admin route that reads a body: its operator was let in on the state the request
+/// found, and a tenants reload replaced that state before the body had come. The request is
+/// refused whatever it asked for, a revocation of a live lease included; the same body sent
+/// again is read. An operator that the reload took out gets the answer of any other stranger
+/// then.
+#[tokio::test]
+async fn an_admin_body_that_came_across_a_reload_is_refused() {
+    use crate::tenancy::routes::routes_tests::in_force_tests::{assert_replaced, send_held};
+    use crate::tenancy::routes::routes_tests::mint_root;
+    use attenuo_audit::LeaseRegistry as _;
+    let f = Fixture::new();
+    let (app, state) = f.server();
+    let reload = || async {
+        let _changed = crate::tenancy::admin::reload_tenants(
+            axum::extract::State(Arc::clone(&state)),
+            axum::Extension(crate::takeover::who()),
+        )
+        .await
+        .unwrap();
+    };
+    let auth = format!("Bearer {}", tenant_op("alpha", "admin"));
+    let auth = [("authorization", auth.as_str())];
+    // The policy reload reads no body.
+    let reading = TENANT_ROUTES
+        .iter()
+        .filter(|(method, path)| *method == "POST" && *path != "/admin/policies/reload");
+    let mut routes = 0;
+    for (n, (_, route)) in reading.enumerate() {
+        let _served = tenant(&state, "alpha").await;
+        f.append("alpha", &format!("# change {n}\n"));
+        let held = send_held(&app, &at("alpha", route), &auth, &json!({}), reload()).await;
+        assert_replaced(route, &held);
+        routes += 1;
+    }
+    assert_eq!(routes, 6);
+
+    let alpha = tenant(&state, "alpha").await;
+    let (_, lease) = mint_root(&state, &alpha);
+    let path = format!("/t/alpha/admin/leases/{}/revoke", lease.0);
+    let live = || {
+        let now = state.now();
+        let checked = alpha.stores.leases.check_all(&[&lease], now).unwrap();
+        checked.active
+    };
+    f.append("alpha", "# one more\n");
+    let held = send_held(&app, &path, &auth, &json!({}), reload()).await;
+    assert_replaced("a revocation", &held);
+    assert!(live(), "nothing was revoked");
+    let gone = sections("alpha", "policies.cedar", false);
+    let _served = tenant(&state, "alpha").await;
+    std::fs::write(f.tenant_file("alpha"), gone).unwrap();
+    let held = send_held(&app, &path, &auth, &json!({}), reload()).await;
+    assert_replaced("an operator taken out", &held);
+    let admin = tenant_op("alpha", "admin");
+    let (status, body) = post(&app, &path, &admin, json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(live(), "nothing was revoked");
+}
+
 /// A tenant's operators stop with their tenant: disabled, its tokens reach nothing.
 #[tokio::test]
 async fn a_disabled_tenants_operators_reach_nothing() {

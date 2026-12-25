@@ -2672,7 +2672,7 @@ mod tests {
             .route(
                 "/body",
                 post(
-                    |crate::routes::extract::Body(b): crate::routes::extract::Body| async move {
+                    |crate::routes::extract::UncheckedBody(b): crate::routes::extract::UncheckedBody| async move {
                         b.len().to_string()
                     },
                 ),

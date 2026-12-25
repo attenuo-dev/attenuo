@@ -496,6 +496,9 @@ pub(crate) async fn handle(
                 }
                 return Err(e.into());
             }
+            // The agent and the credential were checked against the tenant's state the request
+            // found: nothing is spent or issued unless it is still the one in force.
+            crate::tenancy::require_in_force_to_commit(state, tenant, "intake")?;
             state.replay.use_all_once(tenant.id(), &keys, now)?;
             // The lease and its record commit together (one transaction on Postgres).
             let unit = tenant.stores.recorded.begin_change();
@@ -934,6 +937,8 @@ async fn handle_wag(
                 }
                 return Err(e.into());
             }
+            // As for an ID token: the state the WAG was checked against is still in force.
+            crate::tenancy::require_in_force_to_commit(state, tenant, "wag")?;
             // The entry's share of the replay store: one entry's grants cannot fill it for
             // the client assertions, actor tokens, other credentials and other entries.
             let Some(place) = markers.take(replay_until, now.unix_timestamp()) else {
