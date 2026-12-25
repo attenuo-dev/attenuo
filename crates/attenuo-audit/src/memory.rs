@@ -458,6 +458,15 @@ impl AuditChainsIn for MemoryAudit {
         Ok(())
     }
 
+    fn chains_give_keys(&self, chains: Vec<crate::GiveKeys>) -> Vec<Result<(), AuditError>> {
+        crate::chains::give_each(
+            chains,
+            |t| self.chain_signer_kid(t),
+            |t, signer| self.chain_set_signer(t, signer).map(drop),
+            |t, trust| self.chain_apply_trust(t, trust),
+        )
+    }
+
     fn chain_trust(&self, tenant: &TenantId) -> crate::CheckpointTrust {
         (*self.keys.trust_of(
             tenant,
@@ -480,10 +489,8 @@ impl AuditChainsIn for MemoryAudit {
         if !self.keys.own_required() {
             return Ok(());
         }
-        let chains = self
-            .keys
-            .kids_by_chain(|t| self.chain_trust(t).kids().map(str::to_owned).collect());
-        crate::chain_keys::check_kids(tenant, kids, &std::collections::BTreeSet::new(), &chains)
+        let holders = self.keys.holders(Clone::clone);
+        holders.check_kids(tenant, kids, &std::collections::BTreeSet::new(), true)
     }
 
     fn chains_own_keys_required(&self) -> bool {

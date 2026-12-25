@@ -236,6 +236,21 @@ pub fn each_tenant_reads_back_its_live_markers(f: &dyn Factory) {
         [(NOW + 60, 2), (NOW + 120, 1)],
         "{name}"
     );
+    // All at once, each answer in the place of its tenant, one asked for twice too.
+    let asked = [c.clone(), a.clone(), default.clone(), a.clone()];
+    let each = s.live_markers_of_each(&asked, at).unwrap();
+    assert_eq!(each.len(), asked.len(), "{name}");
+    for (t, markers) in asked.iter().zip(each) {
+        assert_eq!(
+            sorted(markers),
+            sorted(s.live_markers_of(t, at).unwrap()),
+            "{name}: {t}"
+        );
+    }
+    assert!(
+        s.live_markers_of_each(&[], at).unwrap().is_empty(),
+        "{name}"
+    );
     // At the expiry, a marker is no longer live.
     assert_eq!(
         s.live_markers_of(&a, NOW + 60).unwrap(),

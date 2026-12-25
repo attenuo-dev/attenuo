@@ -300,7 +300,7 @@ enum LastAct {
 type ActsOfTool = (&'static str, Vec<attenuo_audit::AuditEntry>);
 /// The names whose last acts are read at once: one read asked again when the store is busy, and
 /// the records held in memory together, are of no more.
-const NAMES_AT_ONCE: usize = if cfg!(test) { 2 } else { 256 };
+pub(crate) const NAMES_AT_ONCE: usize = 256;
 
 impl Guard<'_> {
     /// Run the rule over `dirs` (every directory found, loaded or refused). Reads the names,

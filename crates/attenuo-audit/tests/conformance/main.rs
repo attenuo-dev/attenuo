@@ -255,6 +255,7 @@ macro_rules! with_cases {
             chain_keys_a_store_signed_checkpoint_stops_counting_under_own_keys => cases::chain_keys::a_store_signed_checkpoint_stops_counting_under_own_keys, [SignedLog];
             chain_keys_own_keys_required_leave_a_keyless_chain_unsigned => cases::chain_keys::own_keys_required_leave_a_keyless_chain_unsigned, [SignedLog];
             chain_keys_a_tenant_handle_changes_only_its_own_chain => cases::chain_keys::a_tenant_handle_changes_only_its_own_chain, [SignedLog];
+            chain_keys_chains_given_their_keys_together_end_as_one_by_one => cases::chain_keys::chains_given_their_keys_together_end_as_one_by_one, [SignedLog];
             chain_keys_no_key_serves_two_chains => cases::chain_keys::no_key_serves_two_chains, [SignedLog];
             chain_keys_a_tenant_chain_refuses_a_key_of_another_tenant_chain => cases::chain_keys::a_tenant_chain_refuses_a_key_of_another_tenant_chain, [];
             chain_keys_the_store_refuses_a_key_shared_with_its_own_chain => cases::chain_keys::the_store_refuses_a_key_shared_with_its_own_chain, [SignedLog];
