@@ -1156,7 +1156,10 @@ async fn a_tenants_export_token_has_at_least_16_bytes() {
         why.contains("the token must be at least 16 bytes in a tenant's file"),
         "{why}"
     );
-    assert!(!why.contains(&token[..15]) && !why.contains("15"), "{why}");
+    // The reason names the file by its path, and the name of a temporary directory can hold
+    // any two digits, so the length is looked for in what follows the path.
+    let said = why.rsplit("secrets/token").next().unwrap();
+    assert!(!why.contains(&token[..15]) && !said.contains("15"), "{why}");
     f.put("acme", "secrets/token", token);
     let body = s.reload().await;
     assert_eq!(body["changes"]["added"], json!(["acme"]), "{body}");

@@ -1755,6 +1755,26 @@ So where nothing changed, a tenant costs 0.05 to 0.3 ms. The worst case stays as
 - **What still goes tenant by tenant:** a tenant brought in by an import has a few statements of its own in each pass, and so has a tenant whose rows the page does not settle, or whose key another chain holds too (`settle_contested`, `held_elsewhere`).
 - **Tests:** `chains_given_their_keys_together_end_as_one_by_one` runs on SQLite and on Postgres. `crates/attenuo-audit/tests/postgres/keys_together.rs` gives 16 tenants their keys together and one by one, as the superuser and as the runtime role, and compares what each chain has then: rows swapped between two tenants, a planted ceiling and a planted checkpoint, more than 64 ceilings, a form that does not decode, a key two chains used, a pruned chain, two imported ones, a page that cannot be read, and a store that answers nothing. A row that does not decode refuses its own chain alone. It also counts the statements for 1, 20, 256 and 257 chains. `a_start_and_a_takeover_send_no_statement_for_each_tenant` counts those of a whole start and a whole takeover with 20 and with 300 tenants. `a_tenant_refused_for_its_import_keeps_no_other_from_its_keys` does what its name says, and takes the store's tenancy facts away. `a_head_whose_checkpoint_does_not_verify_is_not_signed_yet` is of the timer. `two_thousand_tenants_start_and_change_the_leader` runs both with 2,000.
 
+#### As built: the signer of a new leader
+
+After a takeover the signer of the new leader looks at every chain once, since it has read none. Before, it read each chain in a transaction of its own, about seven statements, 32 chains in a pass. That went on in the background after the node served.
+
+- **A pass reads up to 256 chains together** (`postgres/signer/settled.rs`), of those whose head moved since the signer last read them: their forms, the newest checkpoint and the newest anchor of each, and the rows this handle wrote that no checkpoint it stored covers yet. These are four statements in one snapshot. The pages go round in turn, so chains with new records on every pass keep no other chain waiting.
+- **It only finds that a chain owes nothing.** The newest checkpoint verifies and is at or past the last boundary, the newest anchor verifies and its prune record is at or below that checkpoint, and each row written is still there with its hash. Such a chain counts as served.
+- **All others are read by themselves, as before,** 32 in a pass, from that pass on: a chain that owes a checkpoint, one with a row that does not verify, one whose row changed (which stops the signer), one of a form this build does not read. So are those a caller waits on, those whose last pass failed and those that waited for the keys of their sealed entries. A chain whose entries are being opened is in no read until that ends. Nothing is signed on the word of the shared read. While pages are left, a chain whose pass failed is asked again only when the pages have come round, or with the last one, so a key that is down is not asked at each page. One that a caller waits on is asked in every pass.
+- **When the shared read fails,** every chain that waited for one is read by itself, so a read that runs out of time does not hold up the signer page after page. A caller that waits for a pass waits for its shared read too, one page at most.
+- **The same read serves a leader at work:** whenever the signer wakes, it looks at all chains with new records.
+- **Tests:** `crates/attenuo-audit/tests/postgres/signer_together.rs`, and `a_start_and_a_takeover_send_no_statement_for_each_tenant`, which counts the signer's statements too.
+
+Measured as in the table below, from the tick that finds the lease free until the signer sends nothing more:
+
+| Tenants | Statements of the signer, before | Now | Time, before | Now |
+|---|---|---|---|---|
+| 200 | 1,494 | 19 | 3.6 s | 1.6 s |
+| 2,000 | 14,764 | 147 | 25 s | 3.8 s |
+
+The time holds the takeover itself, and up to a second until the signer looks again.
+
 #### As built: the time it takes now
 
 Measured with an optimized build on four cores, a database about 1 ms away (a proxy that delays each answer) and a sink that answers in 10 ms. Each tenant has a chain with records and a checkpoint at the sink. The time of a takeover is from the tick that finds the lease free to the first answer of `/readyz` that names the node as the leader.

@@ -553,7 +553,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: cargo-audit@0.22.2
       - run: cargo audit --file Cargo.lock
@@ -615,6 +615,45 @@ jobs:
           save-if: false
       - run: bash scripts/check-getting-started.sh
       - run: bash scripts/check-doc-commands.sh docs/guides/walkthrough.md
+
+  # What a user of the last release meets with this checkout. It installs the latest published
+  # release, so nothing here names a version:
+  # - scripts/upgrade-smoke.sh: a database the released server wrote, opened by this server;
+  #   then the way back, with the backup.
+  # - scripts/old-sdk-smoke.sh: the released Python and TypeScript SDKs, with their own
+  #   integration tests and configs, against this server.
+  # - scripts/backup-restore-smoke.sh: a backup under load, a restore and the checks after it.
+  upgrade:
+    name: upgrade from the last release
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: debug
+          save-if: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Build this checkout
+        run: |
+          cargo build --locked -p attenuo-server -p attenuo-cli
+          cargo build --locked -p attenuo-proxy --features testing --example fake_mcp
+          echo "BIN_DIR=$PWD/target/debug" >> "$GITHUB_ENV"
+      - run: bash scripts/upgrade-smoke.sh
+      - run: bash scripts/old-sdk-smoke.sh python
+        if: ${{ !cancelled() }}
+      - run: bash scripts/old-sdk-smoke.sh typescript
+        if: ${{ !cancelled() }}
+      - run: bash scripts/backup-restore-smoke.sh
+        if: ${{ !cancelled() }}
 
   # Builds the release and demo images and plays the leak demo through docker-compose.yml
   # (scripts/compose-smoke.sh): release image contents, `attenuo health` as the HEALTHCHECK, the
@@ -913,6 +952,8 @@ jobs:
         run: python3 scripts/check-upgrading.py
       - name: Check that ci.yml builds the release targets as release.yml does
         run: python3 scripts/check-release-build.py
+      - name: Check what the release workflows cache and compare before an upload
+        run: python3 scripts/test_release_workflows.py
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         if: needs.changes.outputs.rust == 'true'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -934,7 +975,7 @@ jobs:
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [changes, fmt, clippy, test, test-pkcs11, test-postgres, test-postgres-conformance, msrv, deny, audit, demo, getting-started, compose, docker-quickstart, install-script, helm-chart, console-browser, policy-tests, fuzz-check, fuzz-build, lean, seal-vectors, docs]
+    needs: [changes, fmt, clippy, test, test-pkcs11, test-postgres, test-postgres-conformance, msrv, deny, audit, demo, getting-started, upgrade, compose, docker-quickstart, install-script, helm-chart, console-browser, policy-tests, fuzz-check, fuzz-build, lean, seal-vectors, docs]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

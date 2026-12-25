@@ -271,8 +271,8 @@ def verify_token(
     that ``sub`` and ``act`` agree with ``chain``. ``typ`` must be exactly ``attenuo+jwt`` both in
     the header and in the claims, so another kind of JWT signed with the same key is refused.
     Raises :class:`VerificationError` for every token it refuses: one that fails a check, and one
-    that cannot be read as a delegation token. Raises :class:`TypeError` for a ``now`` that is no
-    number.
+    that cannot be read as a delegation token. Raises :class:`TypeError` for a ``now`` that is not
+    a finite number.
     A token bound to MCP endpoints has a list ``aud``: the audience first, then its
     :attr:`Token.resources`; ``audience`` pins the first member.
 

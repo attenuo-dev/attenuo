@@ -778,6 +778,51 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
       | The secret material is made with the audit key | `the_audit_key_signs_the_log_and_the_issuer_key_certifies` |
       | `Debug` does not show the audit key, or has the member without one | `debug_shows_the_public_audit_key`, and for the second `an_issuer_without_an_audit_key_is_what_it_was` (sets) |
 
+- **PR 4c, as built.** The setting `[issuer] previous_audit_key_paths`, the document `/.well-known/attenuo-audit-keys.json`, and three lists of `kid`s in place of one. In the server only; the CLI and the SDKs learn the document in a step of their own. No config gives an issuer an audit key yet (4e), so the parts that need one are tested with an issuer made in the test. The making of the issuer moved to `issuer_load.rs` in a commit of its own. Choices, and what the later steps have to know:
+  1. **Three questions.** `IssuerKeys::audit_kids` is what the log verifies with, its signer first. `token_config_kids` is the issuer key and the retired keys of `previous_key_paths` and of the key service. `all_kids` is both, each once. A check whether two holders have one key, or whether a key was a delegated one, asks `all_kids`. The check that the log keeps its keys, at a reload and at a start with an external signer, asks `audit_kids`, and `keys_reload_drops_current` asks `token_config_kids`. Who signs a chain is `detached_signer().kid()` and not `key_id()`: `give_chain_key`, the way back after a failed takeover, and the platform chain ask that now.
+  2. **The document.** `keys` is the audit set in the form of the JWKS, `alg` and `use` too, so its entries are those of the JWKS to the byte. `authorities` has the keys that signed the certificates in force at that second, the issuer key first. Without an audit key the issuer key is in both. The body is made once a second, as that of the JWKS. The answer has `Cache-Control: public, max-age=300` always. Only the leader answers, on every listener that has the JWKS, and under `/t/{tenant}` with the tenant's keys. The platform chain's keys stay at `GET /admin/platform/audit/keys`.
+  3. **`changed` is more than the list of all keys.** A key that moves from one list to the other leaves that list as it was, but not what is trusted. A reload compares the token set and the audit set as well. The moved key is in neither `added` nor `removed`. A warning names it, when its tokens end and when they verify again, and `audit_only_kids` in the answer, the record and the log says which keys verify no token. The member is left out where there are no such keys before and after, so nothing changes without the list.
+  4. **The digest of the keys.** The text of before, then `audit <kid>` when the key that signs the log is not the issuer key, then `audit-only <kids>`, sorted, for every other key of the audit set that is no retired issuer key: the files of the list, the other versions of the audit key, and the issuer key when it is listed beside an audit key. Without any of these the text is the one of before, to the byte. **A retired key for tokens only is not told from one for both:** a step that gives a config such keys has to name them in the digest.
+  5. **What is refused.** The list is held to one rule at a start and at a reload, by one function: a key twice or in both lists, and a version of the issuer key that the key service still gives, are `key_duplicate`; a delegated key of any age is `key_file_delegated`. The signing key may be in the list. `previous_key_paths` stays as lenient at a start as it was. So a version in Vault is unpinned and listed in one edit.
+  6. **Every way to read the keys again reads the list:** a start, the keys reload, a takeover, the full rollback check after a lost connection, the report of the files on disk, and the check of an import that no key has two holders. All of them make an issuer with an external key through `ExternalKey::issuer` and add the files through `trust_audit_key_files`, so an audit key has one place to be joined.
+  7. **Texts.** The refusal and the warning about a dropped audit key are those of before when neither the file nor the keys in force have the list. With it they name the list and say "the audit keys" and not "the JWKS".
+  8. **A tenant's file** cannot have the setting, and a tenant's key directory has no such list.
+  9. **For 4e.** Three rules have no test that reaches them through a config, since they differ only beside an audit key: that the drop check asks the audit set and not all keys, that `changed` compares the audit set, and the signer of the platform chain. `IssuerKeys::list_of`, which names the list of a key for a message, would call the audit key itself a file of `previous_audit_key_paths`, and `tenancy/held.rs` has to count the pins of the audit key.
+  10. Each mutation was applied in a copy, the tests run, and the copy thrown away. "(unit)" are the tests of `issuer_keys.rs` and `cluster_status.rs`, "(cluster)" those of `tests/cluster_postgres.rs`:
+
+      | Mutation | Tests that fail |
+      |---|---|
+      | The audit set is in the JWKS (standard 9) | `a_key_for_the_audit_log_only_verifies_the_log_and_no_token`, `a_version_moves_to_the_audit_list_when_it_is_unpinned` and more than ten others |
+      | A key of the list verifies tokens too | `a_key_for_the_audit_log_only_verifies_the_log_and_no_token` and four more |
+      | `authorities` is merged into `keys` | `an_authority_is_listed_apart_from_the_keys_of_the_audit_log` (unit) |
+      | `authorities` is always empty; it has every issuer key, with or without a certificate (2) | the same (unit), and for the second `without_the_setting_the_document_has_the_keys_of_the_jwks` |
+      | `keys_reload_drops_current` asks the audit set | `the_signing_key_does_not_move_to_the_audit_list_unasked` |
+      | `keys_reload_drops_audit_key` asks the token keys | `a_key_for_the_audit_log_only_verifies_the_log_and_no_token` and two more |
+      | The start with an external signer asks the token keys | `a_version_moves_to_the_audit_list_when_it_is_unpinned` |
+      | The digest changes for a config without the setting; it leaves out the listed keys, or the audit key (3) | `the_keys_digest_names_audit_keys_only_where_there_are_some` (unit) |
+      | `changed` compares all keys only | `a_key_for_the_audit_log_only_verifies_the_log_and_no_token` |
+      | The warning about tokens is for removed keys only | the same, and `the_signing_key_does_not_move_to_the_audit_list_unasked` |
+      | The start, or the reload, does not read the list (2) | `a_bad_audit_list_is_refused_at_a_reload_and_at_a_start` and three to five more |
+      | A key may be in both lists | the same |
+      | A version the key service gives may be in the list | `a_version_moves_to_the_audit_list_when_it_is_unpinned` |
+      | The keys that are read again for the rollback check, or for the report of the files on disk, leave out the list (2) | `a_new_leader_keeps_the_old_keys_for_the_audit_log_only` (cluster) |
+      | A delegated key is looked for in `previous_key_paths` only | `a_delegated_key_listed_as_a_retired_issuer_key_is_refused` |
+      | `all_kids` leaves out the keys for the log | `the_default_keys_reload_refuses_the_platform_chains_key` and five more |
+      | The check of an import leaves out the list | `the_kids_are_those_a_started_server_holds` |
+      | A chain keeps the issuer key as its signer beside an audit key | `a_chain_signed_by_the_issuer_key_beside_an_audit_key_is_put_right` |
+      | A failed takeover takes the issuer key for the signer of the log | `a_failed_takeover_puts_the_audit_key_back_on_the_chain` |
+      | The list is a section that needs a restart | `section_digests_name_the_sections_that_differ` and six more |
+      | An agents reload does not say that the list differs | `an_agents_reload_says_when_the_key_files_differ` |
+      | A tenant's file is not told where its keys are when it has the setting | `a_tenant_file_naming_a_key_location_is_refused` |
+      | The document has no `Cache-Control` | `without_the_setting_the_document_has_the_keys_of_the_jwks` |
+      | The body of the first second is served for ever | `an_authority_is_listed_apart_from_the_keys_of_the_audit_log` (unit) and two more |
+      | A standby answers the document | `a_new_leader_keeps_the_old_keys_for_the_audit_log_only` (cluster) |
+      | The route is in no list of the leader's routes, or of the listener for forwarded certificates (2) | `every_route_is_classed_any_node_or_leader_only`, `every_route_is_decided_for_the_forwarding_listener` |
+      | The texts name the list for a config without it | `dropping_the_current_key_needs_allow_drop_current` |
+      | A tenant's keys are compared with the platform's without the list | `a_key_of_the_platforms_audit_list_is_refused_to_a_tenant` |
+      | The refusal of a file that cannot be read does not name one of the list | `a_key_file_that_cannot_be_read_in_time_ends_the_reload` |
+      | The answer or the record does not name the keys for the log only; a key that verifies tokens again is not told (3) | `a_key_that_moves_back_to_the_token_keys_is_named` |
+
 ### PR 5. AWS: shared SigV4 and credentials. Security review.
 
 - **Scope.** SigV4 moved to `cloud/aws/sigv4.rs` (the S3 sink's requests unchanged). `cloud/aws/creds.rs`: `web_identity` (`POST` to a configured `sts_endpoint`, token file re-read each refresh, strict XML extractor), `container` (configured URL and token file), `static` (files, with a warning). One provider per connection, single-flight background refresh, `checks.signer_credentials`. `cloud/http.rs` with the client rules. Start refused when `[tenancy] egress_allow` covers a credential endpoint.

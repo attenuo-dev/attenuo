@@ -292,17 +292,8 @@ fn an_imported_sections_checkpoint_is_never_owed() {
     assert_eq!((own.seq, own.tenant.as_deref()), (5, Some("acme")));
 }
 
-/// The first prune of an imported chain waits for the recorded delivery of a checkpoint of the
-/// tenant's own, and not for the source's last anchor, which is never shipped. The second one
-/// waits for the anchor of the first, until its recorded delivery: nothing here marks it as
-/// shipped.
-#[test]
-fn the_first_prune_of_an_imported_chain_waits_for_the_tenants_own_checkpoint() {
-    let test = "the_first_prune_of_an_imported_chain_waits_for_the_tenants_own_checkpoint";
-    let Some(schema) = crate::tenant_chain::ready(test) else {
-        return;
-    };
-    let (source, own) = (issuer(), issuer());
+/// As `sqlite_source`, of a log pruned through seq 2: an import of seqs 3 to 5 and one anchor.
+pub(crate) fn pruned_source(source: &attenuo_token::Issuer) -> attenuo_audit::ChainImport {
     let src = attenuo_audit::SqliteAudit::open_in_memory()
         .unwrap()
         .with_checkpointing(source.detached_signer(), 2);
@@ -320,7 +311,21 @@ fn the_first_prune_of_an_imported_chain_waits_for_the_tenants_own_checkpoint() {
         anchors: src.unshipped_anchors().unwrap(),
     };
     assert_eq!(import.anchors.len(), 1);
+    import
+}
 
+/// The first prune of an imported chain waits for the recorded delivery of a checkpoint of the
+/// tenant's own, and not for the source's last anchor, which is never shipped. The second one
+/// waits for the anchor of the first, until its recorded delivery: nothing here marks it as
+/// shipped.
+#[test]
+fn the_first_prune_of_an_imported_chain_waits_for_the_tenants_own_checkpoint() {
+    let test = "the_first_prune_of_an_imported_chain_waits_for_the_tenants_own_checkpoint";
+    let Some(schema) = crate::tenant_chain::ready(test) else {
+        return;
+    };
+    let (source, own) = (issuer(), issuer());
+    let import = pruned_source(&source);
     let log = crate::audit::signed(&schema, &own, 100).with_delivery_sink("sink-a");
     let a = t("acme");
     let source_keys = keys_of(&[&source]);
