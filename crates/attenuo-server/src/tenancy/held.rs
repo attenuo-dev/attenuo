@@ -134,6 +134,7 @@ fn issuer_kids(config: &Config, held: &mut HeldKids) -> Result<(), HeldKidsError
     let IssuerSection {
         private_key_pem_path,
         previous_key_paths,
+        previous_audit_key_paths,
         vault,
         // Refused with tenancy on, below. Once one is not, its `expected_kids` count here.
         gcp_kms: _,
@@ -147,7 +148,7 @@ fn issuer_kids(config: &Config, held: &mut HeldKids) -> Result<(), HeldKidsError
     } = &config.issuer;
     let setting = |e: anyhow::Error| HeldKidsError::Config(format!("{e:#}"));
     let unread = |e: crate::issuer_keys::KeyFileError| HeldKidsError::Keys(e.to_string());
-    crate::state::check_key_source(&config.issuer).map_err(setting)?;
+    crate::issuer_load::check_key_source(&config.issuer).map_err(setting)?;
     crate::external_signer::check_tenancy(&config.issuer, true).map_err(setting)?;
     match (vault, private_key_pem_path) {
         (Some(vault), _) => held.add(pins(&vault.expected_kids, "[issuer.vault]")?, HOLDER),
@@ -165,7 +166,7 @@ fn issuer_kids(config: &Config, held: &mut HeldKids) -> Result<(), HeldKidsError
             ))
         }
     }
-    for path in previous_key_paths {
+    for path in previous_key_paths.iter().chain(previous_audit_key_paths) {
         let pem = zeroize::Zeroizing::new(read_key_file_blocking(path).map_err(unread)?);
         held.add([previous_key_id(path, &pem).map_err(unread)?], HOLDER);
     }
@@ -201,7 +202,7 @@ fn file_kids(
             .read_files_for_report(tenant, ic)
             .ok_or_else(|| HeldKidsError::Config("the tenants' keys are not files".into()))?;
         match read {
-            Ok(Some(keys)) => held.add_of(tenant, keys.kids()),
+            Ok(Some(keys)) => held.add_of(tenant, keys.all_kids()),
             // The first server that loads it makes its signing key, and trusts what is in
             // `previous/` as well.
             Ok(None) if tenant == importing => {

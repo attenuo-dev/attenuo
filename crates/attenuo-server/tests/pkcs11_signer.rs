@@ -686,3 +686,82 @@ async fn a_start_is_refused_for_what_is_wrong() {
     std::fs::create_dir(hsm.path("tokens")).unwrap();
     refused(KEY, vec![kid], "no token has slot_label `attenuo-test`");
 }
+
+/// The retired key of an HSM for the audit log only: it verifies the log and no token, at a reload
+/// and at a start, and neither lets go of it while the log needs it.
+#[tokio::test]
+async fn a_retired_key_is_kept_for_the_audit_log_only() {
+    const TOKENS: &str = "previous_key_paths";
+    const LOG: &str = "previous_audit_key_paths";
+    if !softhsm() {
+        return;
+    }
+    let hsm = Hsm::with_key();
+    hsm.generate("next", "02", &["EC:edwards25519"]);
+    let (first, next) = (hsm.kid(KEY), hsm.kid("next"));
+    for (id, name) in [("01", "first.pub"), ("02", "next.pub")] {
+        hsm.shell(KID, &hsm.point(id));
+        std::fs::rename(hsm.path("issuer-2026.pub"), hsm.path(name)).unwrap();
+    }
+    let list = |key: &str, files: &[&str]| {
+        let files: Vec<_> = files.iter().map(|f| hsm.path(f)).collect();
+        format!("{key} = {files:?}\n")
+    };
+    let to = |issuer: String| Opts {
+        key: "next",
+        issuer,
+        ..hsm.opts(vec![next.clone()])
+    };
+    hsm.configure(&hsm.opts(vec![first.clone()]));
+    let server = hsm.start();
+    let old = server.token().await;
+    let reload = |issuer: String| {
+        hsm.configure(&to(issuer));
+        server.post("/admin/keys/reload", json!({}))
+    };
+
+    let (_, v) = reload(list(LOG, &["first.pub"])).await;
+    assert_eq!(v["code"], "keys_reload_drops_current", "{v}");
+    let (status, v) = reload(list(TOKENS, &["first.pub"])).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let (_, v) = reload(list(TOKENS, &["first.pub"]) + &list(LOG, &["first.pub"])).await;
+    assert_eq!(v["code"], "key_duplicate", "{v}");
+    // The key that signs may be in the list, where it adds nothing.
+    let moved = list(LOG, &["first.pub", "next.pub"]);
+    let (status, v) = reload(moved.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["audit_only_kids"], json!([first]), "{v}");
+    published(&server, &old, &next, &first).await;
+    let (_, v) = reload(String::new()).await;
+    assert_eq!(v["code"], "keys_reload_drops_audit_key", "{v}");
+    published(&server, &old, &next, &first).await;
+    server.stop();
+
+    assert!(hsm.refused().contains(&first));
+    hsm.configure(&to(moved));
+    let server = hsm.start();
+    published(&server, &old, &next, &first).await;
+}
+
+/// `signs` is in the JWKS, alone, and signs the log. `log_only` verifies the log, and not the token
+/// `old`, which it signed.
+async fn published(server: &Server, old: &str, signs: &str, log_only: &str) {
+    let get = |path: &str| {
+        let request = server.client.get(format!("{}{path}", server.base)).send();
+        async move {
+            let v: Value = request.await.unwrap().json().await.unwrap();
+            let keys = v["keys"].as_array().unwrap().clone();
+            let kids = keys.iter().map(|k| k["kid"].as_str().unwrap().to_owned());
+            kids.collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(get("/.well-known/jwks.json").await, [signs]);
+    assert_eq!(
+        get("/.well-known/attenuo-audit-keys.json").await,
+        [signs, log_only]
+    );
+    let renew = server.client.post(format!("{}/token/renew", server.base));
+    let renewed = renew.bearer_auth(old).json(&json!({})).send().await;
+    assert_eq!(renewed.unwrap().status(), StatusCode::UNAUTHORIZED);
+    server.audit_verifies().await;
+}

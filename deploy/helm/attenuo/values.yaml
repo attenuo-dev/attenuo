@@ -124,9 +124,9 @@ logLevel: info
 extraEnv: []
 
 # Extra volumes and mounts, for the config keys that name files: [issuer]
-# previous_key_paths (key rotation), [policy] catalog_path and schema_path, and the
-# ca_pem_path keys. The root filesystem is read-only, so anything the server reads must
-# be mounted.
+# previous_key_paths and previous_audit_key_paths (key rotation), [policy] catalog_path
+# and schema_path, and the ca_pem_path keys. The root filesystem is read-only, so
+# anything the server reads must be mounted.
 extraVolumes: []
 extraVolumeMounts: []
 
