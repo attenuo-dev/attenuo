@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
 # Upgrade a database written by a released attenuo to this checkout, then try to go back.
 #
-#   scripts/upgrade-smoke.sh                 old release v0.3.0
-#   OLD_REF=v0.2.1 scripts/upgrade-smoke.sh
+#   scripts/upgrade-smoke.sh                 from the latest published release
+#   OLD_REF=v0.3.0 scripts/upgrade-smoke.sh
+#   OLD_REF=v0.2.0 OLD_BUILD=1 scripts/upgrade-smoke.sh   a tag without a release, built here
+#
+# CI runs the first form (the `upgrade` job).
 #
 # What it does (docs/guides/upgrading.md):
 #
-#  1. Builds the old release from its tag in a temporary git worktree (or uses OLD_BIN_DIR),
-#     and this checkout (or uses BIN_DIR).
+#  1. Installs the old release's binaries with scripts/install.sh, which checks their SHA-256
+#     (or builds the tag in a temporary git worktree with OLD_BUILD=1, or uses OLD_BIN_DIR),
+#     and builds this checkout (or uses BIN_DIR).
 #  2. Runs the old server: tokens for two users, allowed calls, one revocation, a verified log.
 #  3. Stops it and copies the file (stop and copy: the backup to go back to).
 #  4. Starts this checkout's server on the same file. Checks: it logs the migration from the
@@ -18,14 +22,18 @@
 #     names both schema versions, and leaves the file at the new version.
 #  6. Restores the copy from step 3 and starts the old server on it: it starts and verifies.
 #
-# Needs cargo, git, curl, jq, openssl and python3. The old build goes to OLD_TARGET_DIR
-# (default: a directory under the temp dir, removed at the end). KEEP=1 keeps the temp dir.
+# When both versions have the same schema version there is nothing to migrate: step 4 checks
+# that no migration ran, and step 5 is left out, since the old server may open the file.
+#
+# Needs cargo, curl, jq, openssl and python3, and git with OLD_BUILD=1. That build goes to
+# OLD_TARGET_DIR (default: a directory under the temp dir, removed at the end). KEEP=1 keeps
+# the temp dir.
 
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
-OLD_REF="${OLD_REF:-v0.3.0}"
+OLD_REF="${OLD_REF:-}"
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/attenuo-upgrade-smoke.XXXXXX")"
 PIDS=()
@@ -54,21 +62,29 @@ say() { printf '\n== %s\n' "$*"; }
 
 target_of() { (cd "$1" && cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])'); }
 
-if [ -z "${OLD_BIN_DIR:-}" ]; then
+if [ -n "${OLD_BIN_DIR:-}" ]; then
+  :
+elif [ "${OLD_BUILD:-0}" = 1 ]; then
+  [ -n "$OLD_REF" ] || fail "OLD_BUILD=1 needs OLD_REF, the tag to build"
   say "build $OLD_REF"
   WORKTREE="$WORK/old-src"
   git -C "$ROOT" worktree add --detach "$WORKTREE" "$OLD_REF" >/dev/null 2>&1
   export_target="${OLD_TARGET_DIR:-$WORK/old-target}"
-  (cd "$WORKTREE" && CARGO_TARGET_DIR="$export_target" cargo build -q -p attenuo-server -p attenuo-cli \
-    && CARGO_TARGET_DIR="$export_target" cargo build -q -p attenuo-proxy --features testing --example fake_mcp)
+  (cd "$WORKTREE" && CARGO_TARGET_DIR="$export_target" cargo build -q -p attenuo-server -p attenuo-cli)
   OLD_BIN_DIR="$export_target/debug"
+else
+  say "install ${OLD_REF:-the latest release}"
+  OLD_BIN_DIR="$WORK/old-bin"
+  ATTENUO_VERSION="$OLD_REF" ATTENUO_INSTALL_DIR="$OLD_BIN_DIR" sh "$ROOT/scripts/install.sh" >"$WORK/install.log"
+  head -n 2 "$WORK/install.log"
 fi
 if [ -z "${BIN_DIR:-}" ]; then
   say "build this checkout"
-  cargo build -q -p attenuo-server -p attenuo-cli
+  cargo build -q --locked -p attenuo-server -p attenuo-cli
+  cargo build -q --locked -p attenuo-proxy --features testing --example fake_mcp
   BIN_DIR="$(target_of "$ROOT")/debug"
 fi
-FAKE_BIN="$OLD_BIN_DIR/examples/fake_mcp"
+FAKE_BIN="$BIN_DIR/examples/fake_mcp"
 for b in "$OLD_BIN_DIR/attenuo-server" "$OLD_BIN_DIR/attenuo" "$BIN_DIR/attenuo-server" "$BIN_DIR/attenuo" "$FAKE_BIN"; do
   [ -x "$b" ] || fail "missing binary: $b"
 done
@@ -171,9 +187,9 @@ user_version() { python3 -c 'import sqlite3,sys; print(sqlite3.connect(sys.argv[
 "$FAKE_BIN" --port "$UP_PORT" >"$WORK/fake.log" 2>&1 &
 PIDS+=("$!")
 
-say "the old server ($OLD_REF)"
+OLD_NAME="$("$OLD_BIN_DIR/attenuo-server" --version)"
+say "the old server ($OLD_NAME)"
 start_server "$OLD_BIN_DIR" old || fail "the old server did not start"
-"$OLD_BIN_DIR/attenuo-server" --version 2>/dev/null || true
 read -r ALICE _ <<<"$(mint "$OLD_BIN_DIR" alice)"
 read -r BOB BOB_LEASE <<<"$(mint "$OLD_BIN_DIR" bob)"
 expect_call "alice on the old server" "$OLD_BIN_DIR" "$ALICE" ALLOWED
@@ -196,29 +212,37 @@ t0="$(date +%s.%N)"
 start_server "$BIN_DIR" new || fail "the new server did not start"
 t1="$(date +%s.%N)"
 awk -v a="$t0" -v b="$t1" 'BEGIN { printf "from start to ready (migration and restart fence): %.1f s\n", b - a }'
-grep -E "database schema migrated" "$WORK/server-new.log" | sed -E 's/^[^ ]+ +//' || fail "no migration line in the log"
-grep -qE "from=$OLD_VERSION " "$WORK/server-new.log" || fail "the migration did not start from version $OLD_VERSION"
 NEW_VERSION="$(grep -oE 'schema_version=[0-9]+' "$WORK/server-new.log" | head -n1 | cut -d= -f2)"
+[ -n "$NEW_VERSION" ] || fail "the new server did not log its schema version"
+if [ "$NEW_VERSION" = "$OLD_VERSION" ]; then
+  ! grep -q "database schema migrated" "$WORK/server-new.log" || fail "a migration ran between equal versions"
+  echo "both versions have schema version $OLD_VERSION: nothing to migrate"
+else
+  grep "database schema migrated" "$WORK/server-new.log" | sed -E 's/^[^ ]+ +//' || fail "no migration line in the log"
+  grep -qE "from=$OLD_VERSION " "$WORK/server-new.log" || fail "the migration did not start from version $OLD_VERSION"
+fi
 admin "$BIN_DIR" audit verify
 [ "$(admin "$BIN_DIR" --json audit verify | jq -r .ok)" = true ] || fail "audit verify failed after the upgrade"
 HASH="$(admin "$BIN_DIR" --json audit show "$OLD_ENTRIES" | jq -r '.entry.entry_hash // .entry_hash')"
 [ "$HASH" = "$OLD_HEAD_HASH" ] || fail "entry $OLD_ENTRIES changed its hash across the upgrade"
 echo "entry $OLD_ENTRIES has the same hash as before the upgrade"
 expect_call "bob on the new server, still revoked" "$BIN_DIR" "$BOB" "DENIED  lease_revoked"
-printf '%-44s %s\n' "alice's token from $OLD_REF on the new server" "$(call "$BIN_DIR" "$ALICE")"
+printf '%-44s %s\n' "alice's token from before, on the new server" "$(call "$BIN_DIR" "$ALICE")"
 read -r CAROL _ <<<"$(mint "$BIN_DIR" carol)"
 expect_call "carol, minted by the new server" "$BIN_DIR" "$CAROL" ALLOWED
 stop_server
 
-say "the old server on the migrated file"
-if start_server "$OLD_BIN_DIR" downgrade; then
-  fail "the old server started on a file at schema version $NEW_VERSION"
+if [ "$NEW_VERSION" != "$OLD_VERSION" ]; then
+  say "the old server on the migrated file"
+  if start_server "$OLD_BIN_DIR" downgrade; then
+    fail "the old server started on a file at schema version $NEW_VERSION"
+  fi
+  wait "$SERVER_PID" 2>/dev/null || true
+  grep -E "schema version" "$WORK/server-downgrade.log" | head -n 3
+  grep -q "schema version $NEW_VERSION" "$WORK/server-downgrade.log" || fail "the refusal does not name version $NEW_VERSION"
+  [ "$(user_version "$DB")" = "$NEW_VERSION" ] || fail "the refused start changed the file's version"
+  echo "refused, and the file is still at version $NEW_VERSION"
 fi
-wait "$SERVER_PID" 2>/dev/null || true
-grep -E "schema version" "$WORK/server-downgrade.log" | head -n 3
-grep -q "schema version $NEW_VERSION" "$WORK/server-downgrade.log" || fail "the refusal does not name version $NEW_VERSION"
-[ "$(user_version "$DB")" = "$NEW_VERSION" ] || fail "the refused start changed the file's version"
-echo "refused, and the file is still at version $NEW_VERSION"
 
 say "go back: restore the copy and start the old server"
 mkdir -p "$WORK/migrated"
@@ -232,4 +256,4 @@ admin "$OLD_BIN_DIR" audit verify
 expect_call "carol after going back (lease unknown)" "$OLD_BIN_DIR" "$CAROL" "DENIED"
 stop_server
 
-say "upgrade smoke test passed ($OLD_REF schema $OLD_VERSION -> schema $NEW_VERSION)"
+say "upgrade smoke test passed ($OLD_NAME, schema $OLD_VERSION -> schema $NEW_VERSION)"
