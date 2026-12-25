@@ -608,3 +608,80 @@ fn two_tenants_at_their_shares_leave_the_default_chain_a_place() {
     }
     assert_eq!(log.chain_shares().tenants_held(), 0);
 }
+
+/// The table the list of the chains is read from, renamed away or back.
+fn rename(log: &SqliteAudit, from: &str, to: &str) {
+    log.inner
+        .conn
+        .lock()
+        .unwrap()
+        .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+        .unwrap();
+}
+
+fn eventually(ready: impl Fn() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !ready() {
+        if std::time::Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    true
+}
+
+/// The list of the chains cannot be read while no caller waits: the signer says that it fails,
+/// and tries again by itself until it can.
+#[test]
+fn a_list_of_chains_that_cannot_be_read_is_read_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.db");
+    let log = SqliteAudit::open(&path)
+        .unwrap()
+        .with_checkpointing(issuer().detached_signer(), 3);
+    let owed = t("owed");
+    // Written by another handle, so that no commit wakes this one's signer.
+    let other = SqliteAudit::open(&path).unwrap();
+    log.append(record(0)).unwrap();
+    log.checkpoint_signed(now()).unwrap();
+    for i in 0..3 {
+        other.chain_append(&owed, record(i), PLAIN).unwrap();
+    }
+    rename(&log, "chain_meta", "chain_meta_away");
+    log.append(record(1)).unwrap();
+    log.checkpoint_signed(now()).unwrap();
+    assert!(eventually(|| log.signer_stats().failing));
+    rename(&log, "chain_meta_away", "chain_meta");
+    // Nothing asks for a pass from here on.
+    assert!(eventually(|| seqs(&log, &owed) == [3]));
+    assert!(eventually(|| !log.signer_stats().failing));
+}
+
+/// Callers wait on chains with nothing to sign while the list of the chains cannot be read: a
+/// chain with no key, one with no record, and one whose checkpoints are all signed. The first is
+/// told that it has no key, the others get the error of the read, and the signer counts as
+/// failing until the list can be read again, not until those chains are asked for again.
+#[test]
+fn a_chain_waited_on_while_the_list_is_unread_is_not_left_failing() {
+    let (_switch, _external, log) = switched_log(3);
+    log.chains_require_own_keys();
+    let (keyless, empty, settled) = (t("keyless"), t("empty"), t("settled"));
+    for tenant in [&empty, &settled] {
+        log.chain_set_signer(tenant, Some(issuer().detached_signer()))
+            .unwrap();
+    }
+    for i in 0..3 {
+        log.chain_append(&settled, record(i), PLAIN).unwrap();
+    }
+    log.chain_settle_checkpoints(&settled).unwrap();
+    rename(&log, "chain_meta", "chain_meta_away");
+    let r = log.chain_settle_checkpoints(&keyless);
+    assert!(matches!(r, Err(AuditError::NoCheckpointSigner)), "{r:?}");
+    for tenant in [&empty, &settled] {
+        let r = log.chain_settle_checkpoints(tenant);
+        assert!(matches!(r, Err(AuditError::Storage(_))), "{r:?}");
+    }
+    assert!(log.signer_stats().failing);
+    rename(&log, "chain_meta_away", "chain_meta");
+    assert!(eventually(|| !log.signer_stats().failing));
+}

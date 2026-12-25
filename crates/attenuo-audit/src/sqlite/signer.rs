@@ -870,8 +870,10 @@ impl Inner {
         // A store with no tenant chain and no caller waiting on one skips that part, and
         // takes the connection no second time.
         let skip = ask.wanted.is_empty() && !state.has_tenant_chains();
+        let was_unread = state.flags().chains.why_unread().is_some();
         let chains = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if skip {
+                state.flags().chains.read();
                 return ChainsDone {
                     failed: false,
                     more: false,
@@ -914,6 +916,8 @@ impl Inner {
             // comes back to them; a caller waiting is answered within one round.
             state.wake();
         }
+        let unread = state.flags().chains.why_unread().cloned();
+        crate::chain_book::log_unread(was_unread, unread.as_ref(), RETRY_EVERY);
         match result {
             Ok(()) if chains.failed => Err(PassError::Store(
                 "a tenant chain's checkpoint was not signed".into(),
@@ -1047,20 +1051,20 @@ impl Inner {
         let (per, more) = match read {
             Ok(r) => r,
             Err(e) => {
-                let e = PassError::of(e);
-                let failed = answer(
-                    ask.wanted
-                        .iter()
-                        .map(|t| (t.clone(), None, Err(e.clone())))
-                        .collect(),
-                );
-                // The retry reads the chains again: nothing goes on at once.
+                state
+                    .flags()
+                    .chains
+                    .unread(pass, &ask.wanted, PassError::of(e));
+                state.changed.notify_all();
+                // The retry reads the chains again, also when no caller waits: nothing goes on
+                // at once.
                 return ChainsDone {
-                    failed,
+                    failed: true,
                     more: false,
                 };
             }
         };
+        state.flags().chains.read();
         // A latch found on any chain stops every chain of this pass.
         if let Some(e) = per.iter().find_map(|(_, r)| match r {
             Err((_, e @ (PassError::Latched { .. } | PassError::SingleWriter(_)))) => {
