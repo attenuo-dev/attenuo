@@ -118,8 +118,8 @@ pub(crate) struct ChainBook<E> {
     handed: BTreeMap<TenantId, Handed>,
     /// The pass that last served each chain, and what it answered for that chain.
     served: BTreeMap<TenantId, (u64, Result<(), E>)>,
-    /// The callers answered by a pass that could not read which chains there are, and why. Kept
-    /// apart from `served`: it says nothing of any one chain.
+    /// The callers answered by a pass that did not look at the chain, and why. Kept apart from
+    /// `served`: it says nothing of what is in the chain.
     turned_away: BTreeMap<TenantId, (u64, E)>,
     /// Why the last pass could not read which chains there are, until a pass can again.
     unread: Option<E>,
@@ -193,12 +193,15 @@ pub(crate) struct PassAsk {
     pub(crate) together_through: Option<TenantId>,
     /// The chains whose pass failed in that round.
     pub(crate) had_their_turn: std::collections::BTreeSet<TenantId>,
+    /// The chains whose last pass failed: a pass looks at them again also when they owe nothing
+    /// now, so that the failure ends.
+    pub(crate) failed: std::collections::BTreeSet<TenantId>,
 }
 
 impl PassAsk {
-    /// This ask without the chains `out` picks, and those chains among the waited ones: a pass
-    /// serves none of them. The waiters of a chain with no key (plan PR 7) are answered apart; those
-    /// of a chain that waits for its keys wait on.
+    /// This ask without the chains `out` picks, waited on or failed, and those chains among the
+    /// waited ones: a pass serves none of them. The waiters of a chain with no key (plan PR 7) are
+    /// answered apart; those of a chain that waits for its keys wait on.
     pub(crate) fn without(&self, out: impl Fn(&TenantId) -> bool) -> (Self, Vec<TenantId>) {
         let (dropped, wanted): (Vec<TenantId>, Vec<TenantId>) =
             self.wanted.iter().cloned().partition(|t| out(t));
@@ -213,6 +216,7 @@ impl PassAsk {
             apart: self.apart.clone(),
             together_through: self.together_through.clone(),
             had_their_turn: self.had_their_turn.clone(),
+            failed: self.failed.iter().filter(|t| !out(t)).cloned().collect(),
         };
         (ask, dropped)
     }
@@ -336,6 +340,7 @@ impl<E: Clone> ChainBook<E> {
                 .collect(),
             together_through: self.together_through.clone(),
             had_their_turn: self.had_their_turn.clone(),
+            failed: self.failed(|_| true).into_iter().collect(),
         }
     }
 
@@ -456,11 +461,17 @@ impl<E: Clone> ChainBook<E> {
     /// not as one of those chains.
     pub(crate) fn unread(&mut self, pass: u64, wanted: &[TenantId], error: E) {
         for t in wanted {
-            Asked::meet(&mut self.requests, t, pass);
-            Asked::meet(&mut self.wanted, t, pass);
-            self.turned_away.insert(t.clone(), (pass, error.clone()));
+            self.turn_away(pass, t, error.clone());
         }
         self.unread = Some(error);
+    }
+
+    /// Pass `pass` answers the callers waiting on `tenant` with `error`, which says nothing of what
+    /// the last pass that served the chain found: that stays.
+    pub(crate) fn turn_away(&mut self, pass: u64, tenant: &TenantId, error: E) {
+        Asked::meet(&mut self.requests, tenant, pass);
+        Asked::meet(&mut self.wanted, tenant, pass);
+        self.turned_away.insert(tenant.clone(), (pass, error));
     }
 
     /// A pass read which chains there are, or this node has none to look at.
@@ -494,6 +505,23 @@ impl<E: Clone> ChainBook<E> {
         self.served
             .values()
             .any(|(_, r)| r.as_ref().is_err_and(|e| !skip(e)))
+    }
+
+    /// The chains whose last pass failed with an error `which` picks.
+    pub(crate) fn failed(&self, which: impl Fn(&E) -> bool) -> Vec<TenantId> {
+        let failed = |(_, r): &(u64, Result<(), E>)| r.as_ref().is_err_and(&which);
+        let chains = self.served.iter().filter(|(_, answer)| failed(answer));
+        chains.map(|(t, _)| t.clone()).collect()
+    }
+
+    /// The chains of `tenants`, whose last pass failed, have no key any more: they are answered
+    /// `no_key` instead.
+    pub(crate) fn lost_their_keys(&mut self, tenants: &[TenantId], no_key: &E) {
+        for t in tenants {
+            if let Some((_, r @ Err(_))) = self.served.get_mut(t) {
+                *r = Err(no_key.clone());
+            }
+        }
     }
 
     /// Whether a caller still waits on a chain that does not wait for its keys (an asked pass left
@@ -709,6 +737,37 @@ mod tests {
         b.after_pass(2, true, |_| false);
         let (_, alone, left) = b.begin(3).together(["a", "b", "c"].map(t).into(), 1);
         assert_eq!((alone, left), (vec![t("a")], true));
+    }
+
+    /// A chain whose pass failed is named to the passes until one answers for it. When it has lost
+    /// its key it is answered that instead, and callers turned away leave what the pass found.
+    #[test]
+    fn a_failed_chain_is_named_until_it_is_answered() {
+        let mut b: ChainBook<String> = ChainBook::default();
+        for (name, answer) in [
+            ("a", Err("down".into())),
+            ("b", Ok(())),
+            ("c", Err("bad".into())),
+        ] {
+            b.served(1, &t(name), Some(3), answer);
+        }
+        assert_eq!(b.begin(2).failed, ["a", "c"].map(t).into());
+        assert_eq!(
+            b.begin(2).without(|n| *n == t("a")).0.failed,
+            [t("c")].into()
+        );
+        assert_eq!(b.failed(|e| e == "down"), [t("a")]);
+        b.lost_their_keys(&["a", "b", "none"].map(t), &"no key".into());
+        assert_eq!(b.answer(&t("a"), 1), Some(Err("no key".into())));
+        assert_eq!(b.answer(&t("b"), 1), Some(Ok(())));
+        assert_eq!(b.answer(&t("none"), 0), None);
+        b.ask(&t("c"), 2, Some(OffsetDateTime::UNIX_EPOCH));
+        b.turn_away(2, &t("c"), "no key".into());
+        assert_eq!(b.answer(&t("c"), 2), Some(Err("no key".into())));
+        assert_eq!(b.failed(|e| e == "bad"), [t("c")]);
+        assert!(!b.has_waiters() && b.begin(3).requests.is_empty());
+        b.served(3, &t("c"), Some(3), Ok(()));
+        assert!(b.begin(4).failed.contains(&t("a")) && b.failed(|e| e == "bad").is_empty());
     }
 
     /// A chain that had no key when the pass began is no longer among those waited on. When it

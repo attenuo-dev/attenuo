@@ -26,9 +26,10 @@
 //! **Wakes.** An append whose commit owes a checkpoint wakes the thread and does not wait. An
 //! append that finds the log at its bound, [`AuditLog::checkpoint_signed`], the timer, and a
 //! prune's "after" checkpoint ask for a pass and wait for it, bounded by a deadline
-//! ([`SignerState::request_and_wait`]). While the last pass failed, the thread polls every
-//! [`RETRY_EVERY`]: the log is checkpointed as soon as the signer answers again, with no
-//! append needed. Wakes are a flag, not a queue: any number of them asks for one more pass.
+//! ([`SignerState::request_and_wait`]). While the last pass failed, or the last try of a
+//! tenant's chain, the thread polls every [`RETRY_EVERY`]: the log is checkpointed as soon as
+//! the signer answers again, with no append needed. Wakes are a flag, not a queue: any number of
+//! them asks for one more pass.
 //!
 //! **Priority.** The thread asks for the connection before it locks it
 //! ([`SignerState::want_conn`]), and appends yield to it before they lock it
@@ -107,7 +108,7 @@ use crate::key_waits::{self, Answer, HeadAsked, KeyWaits, Opened, Opener, TOLD_A
 use crate::opening::{NotOpened, OpenTx, Reads};
 use crate::record_seal::Opening;
 
-/// How often the thread tries again while its last pass failed.
+/// How often the thread tries again while its last pass failed, or the last try of a tenant's chain.
 pub(super) const RETRY_EVERY: Duration = Duration::from_secs(1);
 
 /// The longest a drop of the store waits for the thread's last pass.
@@ -120,6 +121,8 @@ pub(super) enum PassError {
     Signer(attenuo_token::SignerError),
     /// The store failed or refused (a key swapped meanwhile), as text.
     Store(String),
+    /// What the store holds cannot be read as what it writes ([`AuditError::is_damage`]), as text.
+    Damaged(String),
     /// The row at `seq` does not hold together ([`fault`]: the fixed text of what is wrong).
     Refused { seq: u64, fault: &'static str },
     /// The row at `seq` was changed, or this server cannot have written it: the signer is
@@ -141,7 +144,7 @@ impl std::fmt::Display for PassError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Signer(s) => write!(f, "{s}"),
-            Self::Store(s) => f.write_str(s),
+            Self::Store(s) | Self::Damaged(s) => f.write_str(s),
             Self::Refused { seq, fault } => write!(f, "corrupt audit entry at seq {seq}: {fault}"),
             Self::Latched { seq } => write!(f, "{}", AuditError::SignerLatched { seq: *seq }),
             Self::NoKey => write!(f, "{}", AuditError::NoCheckpointSigner),
@@ -164,6 +167,13 @@ impl PassError {
         }
     }
 
+    /// Whether the signer can get past this failure once what it asks for answers again. It cannot
+    /// for a row that changed, does not hold together or cannot be read: that says something of the
+    /// log itself.
+    fn may_pass(&self) -> bool {
+        matches!(self, Self::Signer(_) | Self::Store(_) | Self::Sealing(..))
+    }
+
     /// Never a row's content: a [`AuditError::Corrupt`] keeps only its fault's fixed text.
     fn of(e: AuditError) -> Self {
         match e {
@@ -177,6 +187,7 @@ impl PassError {
             }
             AuditError::NoCheckpointSigner => Self::NoKey,
             AuditError::Sealing { kind, detail } => Self::Sealing(kind, detail),
+            damage if damage.is_damage() => Self::Damaged(damage.to_string()),
             other => Self::Store(other.to_string()),
         }
     }
@@ -312,6 +323,37 @@ impl Drop for WantConn<'_> {
 }
 
 impl SignerState {
+    /// The chains that have no key now, by `keyless`, at the start of pass `pass`: the callers
+    /// who wait on those of `waited` are told so. It is no failure of the signer, and it takes the
+    /// place of one the signer could have got past. A chain that was stopped for a row that is bad
+    /// or changed, or that another process wrote to, keeps that answer.
+    fn chains_without_key(
+        &self,
+        pass: u64,
+        waited: Vec<TenantId>,
+        keyless: impl Fn(&TenantId) -> bool,
+    ) {
+        // `keyless` takes a lock of its own: not under that of the flags.
+        let kept = |e: &PassError| !e.may_pass() && !matches!(e, PassError::NoKey);
+        let kept = self.flags().chains.failed(kept);
+        let mut passed = self.flags().chains.failed(PassError::may_pass);
+        passed.retain(keyless);
+        let mut f = self.flags();
+        f.chains.lost_their_keys(&passed, &PassError::NoKey);
+        for t in &waited {
+            if kept.contains(t) {
+                f.chains.turn_away(pass, t, PassError::NoKey);
+            } else {
+                f.chains.served(pass, t, None, Err(PassError::NoKey));
+            }
+        }
+        drop(f);
+        self.changed.notify_all();
+        for t in &waited {
+            self.waits.answered(&ChainRef::of(t), Answer::Failed);
+        }
+    }
+
     fn flags(&self) -> MutexGuard<'_, Flags> {
         self.flags.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -926,9 +968,11 @@ impl Inner {
             )),
             _ => None,
         };
-        // A store with no tenant chain and no caller waiting on one skips that part, and
-        // takes the connection no second time.
-        let skip = ask.wanted.is_empty() && !state.has_tenant_chains();
+        // A store with no tenant chain, no caller waiting on one and none that failed (a caller
+        // may ask for a chain with no record) skips that part, and takes the connection no
+        // second time.
+        let none_asked = ask.wanted.is_empty() && ask.failed.is_empty();
+        let skip = none_asked && !state.has_tenant_chains();
         let was_unread = state.flags().chains.why_unread().is_some();
         let chains = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if skip {
@@ -986,13 +1030,38 @@ impl Inner {
         }
     }
 
+    /// Whether a chain's last pass failed and the next one can change that: the signer looks again
+    /// after its pause, also when the pass that ended last left that chain out. A failure that can
+    /// pass counts without a key too: the key may have gone after that pass began, and the next one
+    /// takes the failure away. A chain that keeps its failure without a key asks for nothing.
+    pub(super) fn a_failed_chain_wants_a_pass(&self) -> bool {
+        let failed = |e: &PassError| !matches!(e, PassError::NoKey);
+        let (failed, may_pass) = {
+            let f = self.signer.flags();
+            (
+                f.chains.failed(failed),
+                f.chains.failed(PassError::may_pass),
+            )
+        };
+        !may_pass.is_empty() || failed.iter().any(|t| !self.keyless(t))
+    }
+
+    /// Whether nothing signs the chain of `tenant`: it has no key (plan PR 7).
+    fn keyless(&self, tenant: &TenantId) -> bool {
+        matches!(
+            self.chain_keys.signer_for(tenant),
+            crate::chain_keys::ChainSigner::None
+        )
+    }
+
     /// The tenants' chains in one pass (ADR-0039 section 6, point 7), after the default
     /// chain's steps, in the same four steps:
     ///
     /// 1. Under the connection's lock, in one read transaction: every chain's head and newest
     ///    checkpoint; the chains this pass serves ([`PassAsk::chosen`]: those that owe a
-    ///    boundary and those a caller waits on, in turn from past the chain the last pass
-    ///    served, at most [`CHAINS_PER_PASS`](crate::chain_book::CHAINS_PER_PASS)); for each,
+    ///    boundary, those whose last pass failed and those a caller waits on, in turn from past
+    ///    the chain the last pass served, at most
+    ///    [`CHAINS_PER_PASS`](crate::chain_book::CHAINS_PER_PASS)); for each,
     ///    its head checked against the single-writer latch, the rows its commits handed over
     ///    checked, and what it owes ([`chain_engine::owed_chain_in`]), each entry checked.
     /// 2. With no lock held: each target signed, a version 2 checkpoint of its chain. The
@@ -1059,27 +1128,16 @@ impl Inner {
         let every = c.every;
         // A chain with no key (plan PR 7) is not served: its waiters are told so, and it does
         // not count as a failure of the signer, which the other chains share.
-        let keyless = |t: &TenantId| {
-            matches!(
-                self.chain_keys.signer_for(t),
-                crate::chain_keys::ChainSigner::None
-            )
-        };
+        let keyless = |t: &TenantId| self.keyless(t);
         let mut results: Vec<(TenantId, Option<u64>, Result<(), PassError>)> = Vec::new();
         let (ask, dropped) = ask.without(keyless);
+        state.chains_without_key(pass, dropped, keyless);
         // Nor is a chain whose entries are being opened, beside the passes: its waiters wait on.
         let opening = state.waits.running();
         state.flags().chains.wait_on(pass, &opening);
         let mut owed: BTreeSet<TenantId> = ask.wanted.iter().cloned().collect();
         let (ask, _) = ask.without(|t| opening.contains(t));
         let ask = &ask;
-        // Answered now: no pass serves them.
-        answer(
-            dropped
-                .into_iter()
-                .map(|t| (t, None, Err(PassError::of(AuditError::NoCheckpointSigner))))
-                .collect(),
-        );
         let mut unserved: Vec<(TenantId, Option<u64>, Result<(), PassError>)> = Vec::new();
         // 1. Which chains, and what each owes.
         let read = conn.with(state, |conn| {
@@ -1091,6 +1149,7 @@ impl Inner {
                 .filter(|(t, _, _)| !keyless(t))
                 .map(|(t, _, _)| t.clone());
             owed.extend(boundary);
+            owed.extend(ask.failed.iter().cloned());
             state.waits.owed(&owed);
             let may = owed.iter().filter(|t| !opening.contains(t)).cloned();
             let (chosen, more) = ask.chosen(may);
@@ -1830,7 +1889,8 @@ fn signer_loop(inner: &Inner) {
             break;
         }
         // While a chain waits for its keys too, so that the log names it in time.
-        failing = pass(None).is_err() || state.waits.any();
+        // And for a chain that failed in an earlier pass and was left out of the last one.
+        failing = pass(None).is_err() || state.waits.any() || inner.a_failed_chain_wants_a_pass();
     }
     state.running.store(false, Ordering::Release);
     state
@@ -2127,4 +2187,56 @@ pub(super) fn unsigned_tail(conn: &Connection) -> Result<u64, AuditError> {
     let (head, _) = super::log::head_link(conn)?;
     let last = super::log::newest_checkpoint_seq(conn)?;
     Ok(head.saturating_sub(last))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A chain whose last pass failed has no key any more. That ends a failure the signer could
+    /// have got past; what a pass found wrong with the log (a bad row, another writer)
+    /// stays, whoever asks, and the caller who waits is told of the key all the same.
+    #[test]
+    fn a_lost_key_hides_nothing_that_is_wrong_with_the_log() {
+        let down = attenuo_token::SignerErrorKind::Unavailable;
+        let passing = [
+            PassError::Signer(attenuo_token::SignerError::new("test", down, "down")),
+            PassError::Store("no connection".into()),
+            PassError::Sealing(SealingFault::Unavailable, "down".into()),
+        ];
+        let kept = [
+            PassError::Refused {
+                seq: 3,
+                fault: fault::HASH,
+            },
+            PassError::Latched { seq: 3 },
+            PassError::Damaged("a column of another type".into()),
+            PassError::SingleWriter(super::super::SingleWriterLatch {
+                expected: 3,
+                found: 4,
+            }),
+        ];
+        let kept = kept.map(|e| (e, true));
+        for (error, stays) in passing.map(|e| (e, false)).into_iter().chain(kept) {
+            let state = SignerState::default();
+            let [asked, quiet, keyed] = ["asked", "quiet", "keyed"].map(|n| {
+                let tenant = TenantId::parse(n).unwrap();
+                let failed = Err(error.clone());
+                state.flags().chains.served(1, &tenant, None, failed);
+                tenant
+            });
+            state.chains_without_key(2, vec![asked.clone()], |t| *t != keyed);
+            let f = state.flags();
+            let failed = f.chains.failed(|e| !matches!(e, PassError::NoKey));
+            let expected = [&asked, &keyed, &quiet];
+            let expected = if stays {
+                &expected[..]
+            } else {
+                &expected[1..2]
+            };
+            assert_eq!(failed.iter().collect::<Vec<_>>(), expected, "{error}");
+            let told = f.chains.answer(&asked, 2);
+            assert!(matches!(told, Some(Err(PassError::NoKey))), "{error}");
+        }
+    }
 }

@@ -208,6 +208,7 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 
 ### Fixed
 
+- With tenancy on: the checkpoint signer tries again every second for as long as the last try of any tenant's chain failed, not only when the last pass did. Before, when a key came back while more than 32 chains had failed, the checkpoints of some of them could wait until something else woke the signer, such as the checkpoint timer. A tenant whose chain failed and then lost its key no longer keeps `audit_checkpoint_signer_failing` at 1, unless the signer was stopped at a bad or changed row of that chain.
 - A key set fetched from a client's `jwks_url` that holds a key with a curve or an `alg` attenuo has no name for, such as `secp256k1` or `ES512`, is no longer refused whole: that key is skipped, as [the reference](docs/reference/config.md) says.
 - With the Postgres store, `/metrics` shows the state of the audit log's checkpoint signer: `audit_unsigned_tail`, `audit_checkpoint_signer_failing`, `audit_checkpoint_signer_latched` and `audit_checkpoint_refused_rows_total`. They were always 0 there. `/readyz` has `checks.audit_checkpoint_signer` once the signer is latched, as with SQLite. An alert on one of them works on both stores now ([metrics](docs/reference/http-api.md#metrics)).
 - `attenuo policy lint` and `GET /admin/policies/check` told all mistakes of a file that does not parse but the first, when there were more than one. They now tell the first too.
