@@ -59,6 +59,8 @@ print(admin.audit_verify())  # VerifyReport(ok=True, entries=..., ...)
 
 `AsyncClient` and `AsyncAdminClient` have the same methods; put `await` in front.
 
+The clients and `discover_resource` use the proxy variables `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` (upper or lower case) as `httpx` reads them, but never for a loopback host (`localhost`, an address in `127.0.0.0/8`, `[::1]`): such a server is always reached directly. `httpx` reads the variables when a client is made, whatever its server, so a value it cannot use is an error there. An `httpx` client of your own, such as one you pass to `discover_resource`, keeps its own settings.
+
 ## What is in it
 
 | Call                                                                                                 | Does                                                                                                                                                                                                                                                                                                                                                                                                              |

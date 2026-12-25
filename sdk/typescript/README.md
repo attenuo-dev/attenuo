@@ -17,6 +17,8 @@ npm install && npm run build   # ESM + CJS + .d.ts in dist/
 
 Node 20 or newer (Ed25519 in WebCrypto needs no flag there: it is available since Node 18.4, still documented as experimental), zero runtime dependencies. It uses the global `fetch` and WebCrypto (`crypto.subtle` with `Ed25519` and `ECDSA`) for local token verification. It is the same API as the [Python SDK](https://github.com/attenuo-dev/attenuo/blob/main/sdk/python/README.md), with camelCase names and promises.
 
+The SDK reads no proxy variable itself. When you let Node's global `fetch` use `HTTP_PROXY` and `HTTPS_PROXY` (`NODE_USE_ENV_PROXY=1` or `--use-env-proxy`), requests to a server on your own machine go to the proxy too unless `NO_PROXY` names its host as the URL does: `localhost`, `127.0.0.1` or `[::1]`, with the brackets.
+
 ## Quickstart
 
 Start a server with the example config (`[dev] allow_root_mint = true` for the dev root token) and an MCP upstream, as in [getting started](https://github.com/attenuo-dev/attenuo/blob/main/docs/guides/getting-started.md). Export the admin token the server was started with as `ATTENUO_ADMIN_TOKEN`, and the coder's client secret as `ATTENUO_CLIENT_SECRET` (`coder-secret-change-me` in `config/example.toml`). Then:
@@ -398,7 +400,7 @@ The rules are the same as the CLI's `--tls-*` options:
 - With a certificate, `exchange` without `clientSecret`, `clientAssertion` or `actorToken` sends `client_id` (the `clientId` you give, else the actor) and no secret, so the certificate authenticates the agent. With an actor token it sends no `client_id`, since the certificate would then count too.
 - The files are read once, by the constructor. A file that is not a regular file (a FIFO, a directory), is larger than 4 MiB (1 MiB for the certificate and key), is empty, or does not hold what its option needs is a `TypeError` that names the option and the path and never quotes the file. A CA or certificate file that holds a private key is refused.
 - `AttenuoClient` takes all three. `AdminClient` takes `tlsCaCert` only (`tlsClientCert` or `tlsClientKey` there is a `TypeError`): the admin API uses the admin token. The options cannot be used together with `fetch`.
-- Through `node:https` the client connects directly: it does not use `HTTP_PROXY` or `HTTPS_PROXY`.
+- Through `node:https` the client connects directly: it uses no proxy variable, also with `NODE_USE_ENV_PROXY=1`.
 - `tlsFetch` (and so the client) takes the URL as a string or a `URL`, not a `Request`, and refuses a URL with credentials (`user:password@`), as global `fetch` does. Request bodies may be a string, `URLSearchParams`, an `ArrayBuffer` or a typed array, a `Blob` or a `ReadableStream` (read whole before sending); `FormData` is refused. It asks for `accept-encoding: identity` and drops the headers `fetch` does not let a caller set (`Host`, `Connection`, `Content-Length`, `Accept-Encoding`, `Proxy-*`, ...). An answer in another content encoding, a status outside 200 to 599, a reason phrase `Response` refuses, or a `101` is a `TypeError` `fetch failed`.
 - Without a `signal`, a request that gets no response headers within 300 seconds fails with a `TypeError` `fetch failed`, so a server that never answers cannot hold it forever. `AttenuoClient` passes a signal for its `timeoutMs`, so this limit applies to it only with `timeoutMs: 0`. With a `signal` of yours, `tlsFetch` sets no limit of its own.
 

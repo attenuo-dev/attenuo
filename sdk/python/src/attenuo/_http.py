@@ -8,6 +8,8 @@ body is read. The nonce retry is not affected: it looks at answers, never at exc
 
 from __future__ import annotations
 
+import ipaddress
+import socket
 from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
@@ -86,6 +88,23 @@ class _AsyncBody(httpx.AsyncByteStream):
         await self._inner.aclose()
 
 
+def is_loopback(url: httpx.URL) -> bool:
+    """Whether ``url`` names this machine: ``localhost``, an address in ``127.0.0.0/8`` or
+    ``[::1]``. An IPv4 address counts in every spelling a connection takes (``127.1``,
+    ``0x7f.1``), and no other name does: what it resolves to is up to a resolver.
+
+    Such a request never goes through a proxy that ``HTTP_PROXY``, ``HTTPS_PROXY`` or
+    ``ALL_PROXY`` names: a proxy on another machine would look for the server on its own
+    loopback address, and any proxy sees the token of an ``http://`` request."""
+    host = url.host
+    if ":" in host:
+        return ipaddress.ip_address(host) == ipaddress.IPv6Address(1)
+    try:
+        return socket.inet_aton(host.removesuffix("."))[0] == 127
+    except OSError:  # a name
+        return host == "localhost"
+
+
 def _tls_kwargs(tls: TlsSettings | None, kwargs: dict[str, Any]) -> dict[str, Any] | None:
     """Set ``verify`` in ``kwargs`` for ``tls``, and return the arguments of the second client,
     the one without the client certificate, when ``tls`` has one (else ``None``)."""
@@ -114,6 +133,7 @@ class HttpClient(httpx.Client):
     for the server's origin only: :meth:`_transport_for_url`, which httpx calls for every
     request it sends, is the one place that chooses, by the request's origin, never its path.
     Any other origin goes through a second client whose context has the CA and no certificate.
+    The same method keeps a request to a loopback host off every proxy (:func:`is_loopback`).
     """
 
     def __init__(self, *args: Any, tls: TlsSettings | None = None, **kwargs: Any) -> None:
@@ -126,8 +146,9 @@ class HttpClient(httpx.Client):
     def _transport_for_url(self, url: httpx.URL) -> httpx.BaseTransport:
         tls = self._tls
         if self._plain is not None and tls is not None and not tls.is_server_origin(url):
-            return self._plain._transport_for_url(url)
-        return super()._transport_for_url(url)
+            plain = self._plain
+            return plain._transport if is_loopback(url) else plain._transport_for_url(url)
+        return self._transport if is_loopback(url) else super()._transport_for_url(url)
 
     def close(self) -> None:
         super().close()
@@ -163,8 +184,9 @@ class AsyncHttpClient(httpx.AsyncClient):
     def _transport_for_url(self, url: httpx.URL) -> httpx.AsyncBaseTransport:
         tls = self._tls
         if self._plain is not None and tls is not None and not tls.is_server_origin(url):
-            return self._plain._transport_for_url(url)
-        return super()._transport_for_url(url)
+            plain = self._plain
+            return plain._transport if is_loopback(url) else plain._transport_for_url(url)
+        return self._transport if is_loopback(url) else super()._transport_for_url(url)
 
     async def aclose(self) -> None:
         await super().aclose()
