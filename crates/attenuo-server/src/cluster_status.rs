@@ -188,9 +188,9 @@ pub const NONE: &str = "none";
 /// drift.
 pub const UNREADABLE: &str = "unreadable";
 
-/// The digest of a set this node did not read (the keys of `[issuer.vault]`, `[issuer.gcp_kms]`
-/// and `[tenancy.vault]`, between takeovers: reading them connects to the key service; and any
-/// set a report did not read within 5 s).
+/// The digest of a set this node did not read (the keys of `[issuer.vault]`, `[issuer.gcp_kms]`,
+/// `[issuer.pkcs11]` and `[tenancy.vault]`, between takeovers: reading them connects to the key
+/// service; and any set a report did not read within 5 s).
 pub const UNCHECKED: &str = "unchecked";
 
 /// Digests by name.
@@ -1183,17 +1183,17 @@ impl OnDisk {
 
     /// Whether the digests in force verify, from `ok`, their check with the keys of these
     /// files: not known (`None`) when it failed on a node that does not lead (`leads`) and the
-    /// keys it takes (`needs`, [`keys_of`]) were not read ([`UNCHECKED`]: Vault holds them, or
-    /// their files were not read in time). The check then had the keys in memory, and a standby
-    /// does not reload: after a rotation on the leader they are older than the record. The
-    /// leader's are the keys in force, so there a failed check stays one.
+    /// keys it takes (`needs`, [`keys_of`]) were not read ([`UNCHECKED`]: a key service or
+    /// an HSM holds them, or their files were not read in time). The check then had the keys in
+    /// memory, and a standby does not reload: after a rotation on the leader they are older than
+    /// the record. The leader's are the keys in force, so there a failed check stays one.
     #[cfg(feature = "postgres")]
     fn verified(&self, ok: bool, needs: &[&str], leads: bool) -> Option<bool> {
         if !ok && !leads && needs.iter().any(|set| self.unchecked(set)) {
             tracing::warn!(
                 "the digests in force do not verify with the keys in memory, and this node did \
-                 not read its keys again (a key service holds them, or their files did not answer \
-                 in time): whether they verify is not known"
+                 not read its keys again (a key service or an HSM holds them, or their files did \
+                 not answer in time): whether they verify is not known"
             );
             return None;
         }
@@ -1352,8 +1352,9 @@ impl Found {
 /// Read this node's files as the reloads do, and put nothing in force. A set the server
 /// cannot reload (no config file, no `policy.policies_path`, no `[server.tls]`) has its
 /// digest in memory: nothing can change it. The keys of an external signer are
-/// [`UNCHECKED`] (reading them connects to it), and so is a set whose files were not read
-/// within [`REPORT_READ_LIMIT`]: it holds up no other set, and [`OnDisk::unread`] names it.
+/// [`UNCHECKED`] (reading them connects to it, or opens a session with the HSM), and so is a set
+/// whose files were not read within [`REPORT_READ_LIMIT`]: it holds up no other set, and
+/// [`OnDisk::unread`] names it.
 ///
 /// # Errors
 ///
@@ -1457,9 +1458,11 @@ async fn config_on_disk(
     let (file, _) = crate::config::Config::reparse_with_overrides(&text, std::env::vars_os())
         .map_err(|e| format!("keys: {e:#}"))?;
     // Keys: as the keys reload reads them.
+    crate::routes::keys::check_source(state, &file.issuer).map_err(|e| format!("keys: {e:#}"))?;
     let external = crate::external_signer::ExternalKey::of(&file.issuer);
     let key_files = match (external, &file.issuer.private_key_pem_path) {
-        // Reading the keys of an external signer connects to it: not between takeovers.
+        // Reading the keys of an external signer connects to it, or opens a session with the
+        // HSM: not between takeovers.
         (Some(_), _) => None,
         (None, Some(signing)) => Some((signing.clone(), file.issuer.previous_key_paths.clone())),
         (None, None) => {
@@ -3533,7 +3536,7 @@ impl<'a> Reload<'a> {
                     return Err(in_force_refused(set, Some(&digests), &e));
                 }
                 crate::routes::log_unaudited(
-                    state,
+                    &state.metrics,
                     &actor,
                     tool,
                     &arguments,
@@ -4573,8 +4576,8 @@ pub(crate) fn reports(state: &AppState) -> bool {
 /// The value of `--accept-cluster-digests` that accepts this node's files over `row`, the
 /// newest record of the digests in force: the combined digest a takeover compares (of what
 /// its reload puts in force), then the record. From the files on disk when they give every
-/// digest; with keys this node does not read between takeovers (`[issuer.vault]`), or files
-/// not read in time, the value its last refused takeover printed over that same record;
+/// digest; with keys this node does not read between takeovers (those of an external signer),
+/// or files not read in time, the value its last refused takeover printed over that same record;
 /// otherwise `None`.
 #[cfg(feature = "postgres")]
 fn accept_value(
@@ -5205,7 +5208,7 @@ mod tests {
 
     /// The value `GET /admin/cluster` shows to accept this node's files is the one a takeover
     /// compares: from the files when every digest was read; with keys not read between
-    /// takeovers (`[issuer.vault]`), the value the last refused takeover printed over the same
+    /// takeovers (an external signer's), the value the last refused takeover printed over the same
     /// record, and none for another record (finding A6).
     #[cfg(feature = "postgres")]
     #[test]
@@ -5619,9 +5622,11 @@ mod tests {
         assert_ne!(keys_digest(&other), keys_digest(&keys));
     }
 
-    /// The file's key is held by a key service: the report of the files does not ask for it, as
-    /// that opens a connection. It is `unchecked`, not the digest in force, so a
-    /// node whose file names another source does not pass for one that agrees.
+    /// The file's key is held by a key service or an HSM: the report of the files does not ask
+    /// for it, as that opens a connection or a session. It is `unchecked`, not the digest in force, so a
+    /// node whose file names another source does not pass for one that agrees; what a record is
+    /// checked with are the keys in memory. A file that names two sources is one that a reload
+    /// refuses: an error, not `unchecked`.
     #[tokio::test]
     async fn on_disk_a_key_of_an_external_signer_is_unchecked() {
         let dir = tempfile::tempdir().unwrap();
@@ -5640,6 +5645,10 @@ mod tests {
         let read = on_disk(&state).await.unwrap().digests;
         assert_eq!(read.0.get("keys"), in_memory(&state).0.get("keys"));
         for section in [
+            "[issuer.pkcs11]\nmodule_path = \"/nowhere/hsm.so\"\nmodule_sha256 = \
+             \"0000000000000000000000000000000000000000000000000000000000000000\"\n\
+             slot_label = \"attenuo\"\nkey_label = \"issuer\"\nmechanism = \"eddsa\"\n\
+             token_signing = \"direct\"\npin_path = \"/nowhere/pin\"\nexpected_kids = []\n",
             "[issuer.gcp_kms]\nkey = \"projects/p/locations/global/keyRings/r/cryptoKeys/k\"\n\
              key_version = 1\nexpected_kids = []\ntoken_signing = \"direct\"\n\
              max_signatures_per_second = 50\ncredentials = \"metadata\"\n",
@@ -5647,8 +5656,18 @@ mod tests {
              expected_kids = []\n",
         ] {
             file(section);
-            let read = on_disk(&state).await.unwrap().digests;
-            assert_eq!(read.0["keys"], UNCHECKED, "{section}");
+            let read = on_disk(&state).await.unwrap();
+            assert_eq!(read.digests.0["keys"], UNCHECKED, "{section}");
+            let kids = |keys: &attenuo_audit::CheckpointKeys| -> Vec<String> {
+                keys.kids().map(str::to_owned).collect()
+            };
+            let in_force = state.tenants().default_tenant().keys();
+            assert_eq!(kids(&read.keys), kids(&in_force.checkpoint_keys));
+            assert!(!kids(&read.keys).is_empty());
+            let key = key.display();
+            file(&format!("private_key_pem_path = \"{key}\"\n{section}"));
+            let e = on_disk(&state).await.err().unwrap();
+            assert!(e.starts_with("keys: [issuer] sets both"), "{e}");
         }
     }
 

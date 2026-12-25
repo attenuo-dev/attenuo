@@ -2202,15 +2202,83 @@ async fn a_stop_between_a_retires_records_and_its_row_is_put_right_at_the_next_s
     assert!(s.serves("beta"));
 }
 
-/// The repair at a start, not a reload, also names the record that retired the name.
+/// Store a delegated token key of `tenant` that is in force for an hour from now on. Its row.
+pub(super) fn key_in_force(state: &AppState, tenant: &TenantId) -> attenuo_audit::DelegatedKeyRow {
+    use attenuo_audit::DelegatedKeys as _;
+    let (now, hour) = (state.now(), time::Duration::HOUR);
+    let key = attenuo_token::DelegatedKey::generate().unwrap();
+    let issuer = &state.tenants().default_tenant().keys().issuer;
+    let certificate = issuer.certify(&key, tenant.as_str(), "single", now, now + hour, now + hour);
+    let row = attenuo_audit::DelegatedKeyRow::new(tenant, &certificate.unwrap(), None, now);
+    let row = row.unwrap();
+    let leases = state.stores_of(tenant.clone()).leases;
+    assert!(leases.insert_delegated_key(&row).unwrap());
+    row
+}
+
+/// A retire withdraws the tenant's delegated token keys with the name's row. One stored after
+/// it keeps the name from being served again: a confirmation that is current is refused, and
+/// nothing is recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retired_name_with_a_token_key_in_force_is_not_served_again() {
+    use attenuo_audit::DelegatedKeys as _;
+    let mut f = Fixture::new();
+    f.tenant("acme", true);
+    let s = f.start();
+    s.activity("acme", 4);
+    s.signed("acme");
+    let acme = tenant_id("acme");
+    let first = key_in_force(&s.state, &acme);
+    f.tenant("acme", false);
+    s.reload().await;
+    assert_eq!(s.retire("acme").await.0, StatusCode::OK);
+    let leases = s.state.stores_of(acme.clone()).leases;
+    let kept = leases.delegated_key(&first.kid).unwrap().unwrap();
+    assert!(kept.withdrawn_at.is_some());
+    f.tenant("acme", true);
+    s.reload().await;
+    let without = confirm_in(&s.last_error("acme").unwrap());
+
+    key_in_force(&s.state, &acme);
+    s.reload().await;
+    let confirm = confirm_in(&s.last_error("acme").unwrap());
+    assert_ne!(confirm, without);
+    drop((leases, s));
+    f.reuse(&[("acme", &confirm)]);
+    let s = f.start();
+    s.reload().await;
+    let why = s.last_error("acme").unwrap();
+    assert!(why.contains("tenant_name_retired"), "{why}");
+    assert!(why.contains("tenant_name_keys_in_force"), "{why}");
+    assert!(!s.serves("acme"));
+    assert_eq!(s.row("acme"), Some(NameState::Retired));
+    assert!(s.records_in(&acme, TOOL_TENANT_NAME_REUSED).is_empty());
+
+    // Withdrawn, it is in nobody's way.
+    let leases = s.state.stores_of(acme.clone()).leases;
+    leases.withdraw_delegated_keys(s.state.now()).unwrap();
+    drop((leases, s));
+    f.reuse(&[("acme", &without)]);
+    let s = f.start();
+    s.reload().await;
+    assert!(s.serves("acme"), "{:?}", s.last_error("acme"));
+}
+
+/// The repair at a start, not a reload, also names the record that retired the name, and
+/// withdraws the delegated token keys the stop left in force.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_start_repairs_a_retire_with_its_own_record_id() {
     let f = Fixture::new();
     f.tenant("acme", true);
     let s = f.start();
+    let acme = tenant_id("acme");
+    let key = key_in_force(&s.state, &acme);
     let retired = s.records_only("acme", TOOL_TENANT_RETIRED, true);
     drop(s);
     let s = f.start();
+    let leases = s.state.stores_of(acme).leases;
+    let row = attenuo_audit::DelegatedKeys::delegated_key(&*leases, &key.kid).unwrap();
+    assert!(row.unwrap().withdrawn_at.is_some());
     assert_eq!(s.row("acme"), Some(NameState::Retired));
     assert_eq!(s.row_record("acme"), Some(retired));
     assert!(!s.serves("acme"));

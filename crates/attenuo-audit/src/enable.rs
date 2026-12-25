@@ -652,8 +652,12 @@ pub trait AuditTenancy: Send + Sync {
     ) -> Result<Vec<TenantId>, AuditError>;
 
     /// Retire `tenant`'s name, in one transaction: its row moves from `served` to `retired`
-    /// with `record_id` (the platform chain's `tenant.retired` record) and `now`, and each of
-    /// the tenant's export cursors is marked inactive (the rows stay). The record is written
+    /// with `record_id` (the platform chain's `tenant.retired` record) and `now`, each of
+    /// the tenant's export cursors is marked inactive (the rows stay), and the delegated token
+    /// keys made under the name are withdrawn, as
+    /// [`DelegatedKeysIn::withdraw_delegated_keys`](crate::DelegatedKeysIn::withdraw_delegated_keys)
+    /// does, so that nobody served under the name later trusts one. (A SQLite store opened in
+    /// memory has its lease tables in another database, which this does not reach.) The record is written
     /// before, by the caller; on Postgres a change unit of the platform chain does both in one
     /// transaction (`ClusterChange::retire_name`). On Postgres a fenced write.
     ///
@@ -676,7 +680,9 @@ pub trait AuditTenancy: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`AuditError::Tenancy`] `tenant_name_not_retired` for a name that is not retired;
+    /// [`AuditError::Tenancy`] `tenant_name_not_retired` for a name that is not retired, and
+    /// `tenant_name_keys_in_force` while a delegated token key made under it is in force
+    /// ([`NameCounts::keys_in_force`](crate::names::NameCounts::keys_in_force));
     /// [`AuditError::ChainNotServed`] for `default` or `platform`, and on Postgres always:
     /// there it is the schema owner's step, which the runtime role may not take; a store
     /// fault.

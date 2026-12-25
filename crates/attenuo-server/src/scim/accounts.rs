@@ -797,7 +797,14 @@ impl<'a> Accounts<'a> {
                 }
                 Err(e) => {
                     let e = AuditError::Storage(e.detail);
-                    crate::routes::log_unaudited(self.state, &self.who, tool, &arguments, "", &e);
+                    crate::routes::log_unaudited(
+                        &self.state.metrics,
+                        &self.who,
+                        tool,
+                        &arguments,
+                        "",
+                        &e,
+                    );
                 }
             },
             LateRecord::Denied {
@@ -974,7 +981,14 @@ impl Drop for Accounts<'_> {
             }) = record.clone();
             if catch_unwind(AssertUnwindSafe(|| self.write(record))).is_err() {
                 let e = AuditError::Storage("a panic stopped the write of the record".into());
-                crate::routes::log_unaudited(self.state, &self.who, tool, &arguments, "", &e);
+                crate::routes::log_unaudited(
+                    &self.state.metrics,
+                    &self.who,
+                    tool,
+                    &arguments,
+                    "",
+                    &e,
+                );
             }
         }
     }

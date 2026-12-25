@@ -565,6 +565,14 @@ fn a_tenant_file_naming_a_key_location_is_refused() {
             "[issuer.vault]\naddress = \"https://vault.example\"\nkey = \"k\"\nkey_version = 1\nexpected_kids = []\n",
             "cannot say where its signing key is",
         ),
+        (
+            "[issuer.gcp_kms]\nkey = \"k\"\nkey_version = 1\n",
+            "cannot say where its signing key is",
+        ),
+        (
+            "[issuer.pkcs11]\nmodule_path = \"/usr/lib/hsm.so\"\nslot_label = \"a\"\n",
+            "cannot say where its signing key is",
+        ),
         ("[issuer]\nissuer = \"https://other\"\n", "derived from its name"),
         ("[issuer]\naudience = \"x\"\n", "derived from its name"),
         ("[issuer]\nmax_depth = 3\n", "holds lifetimes only"),

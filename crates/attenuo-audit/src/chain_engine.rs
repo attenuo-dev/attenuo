@@ -89,19 +89,21 @@ pub fn slack_tail_limit(every: u64) -> u64 {
 
 /// The tools of the records
 /// [`AuditLog::append_with_slack`](crate::AuditLog::append_with_slack) takes past the
-/// ordinary bound: an operator's lease revocation, keys reload, and an operators or agents
-/// reload that only removes or narrows entries, the deactivate and the delete of a console
-/// account by the identity provider, and a change and the delete of a group of such accounts
-/// that signed someone out, all defensive or recovery actions that have
+/// ordinary bound: an operator's lease revocation, keys reload, an operators or agents
+/// reload that only removes or narrows entries, a withdrawal of the delegated token keys
+/// (ADR-0041), the deactivate and the delete of a console account by the identity provider,
+/// and a change and the delete of a group of such accounts that signed someone out, all
+/// defensive or recovery actions that have
 /// taken effect before their record is written; and a new leader's promotion record when its
 /// configuration is the old leader's ([`PROMOTE_TOOL`], ADR-0037 section 2). Only allowed
 /// records of server `attenuo` (the server's own) of these tools and kinds, made by an
 /// operator, qualify ([`slack_eligible`]).
-pub const SLACK_TOOLS: [&str; 9] = [
+pub const SLACK_TOOLS: [&str; 10] = [
     "admin.lease.revoke",
     "admin.keys.reload",
     "admin.operators.reload",
     "admin.agents.reload",
+    "admin.keys.withdraw",
     PROMOTE_TOOL,
     ACCOUNT_DEACTIVATE_TOOL,
     ACCOUNT_DELETE_TOOL,
@@ -153,8 +155,8 @@ const ADMIN_SUBJECT: &str = "urn:attenuo:admin";
 ///
 /// - a lease revocation: kind `lease_revoke`, tool `admin.lease.revoke`, reason
 ///   `admin_action`, or `admin_action_unfinished` for one that revoked leases and then failed;
-/// - a keys, operators or agents reload: kind `admin`, its tool in [`SLACK_TOOLS`], reason
-///   `admin_action`;
+/// - a keys, operators or agents reload, or a withdrawal of the delegated token keys: kind
+///   `admin`, its tool in [`SLACK_TOOLS`], reason `admin_action`;
 /// - the end of a console account's access by the identity provider: kind `admin`, tool
 ///   [`ACCOUNT_DEACTIVATE_TOOL`] with reason `admin_action` or [`ACCOUNT_REFUSED_CALL`], or
 ///   [`ACCOUNT_DELETE_TOOL`] with reason `admin_action`;

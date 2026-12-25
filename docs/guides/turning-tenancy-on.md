@@ -30,7 +30,7 @@ Have these ready:
 - **`[server] public_url`.** Each tenant's issuer URL is `<public_url>/t/<tenant>`. Choose a URL that stays: tokens carry it.
 - **Two directories**, neither inside the other: one for the tenants' files and one for their keys. Or, in place of the second, keys in Vault ([below](#keys-in-vault)).
 - **A scope for each operator.** Every `[[admin.operators]]` entry needs `scope = "platform"` or `tenant = "default"` ([reference](../reference/config.md#with-tenancy-on)).
-- **An issuer key that works with tenancy.** A key in files or in Vault does. With `[issuer.gcp_kms]` (Google Cloud KMS) the server does not start with tenancy on. Move the issuer key first, or do not turn tenancy on.
+- **An issuer key that works with tenancy.** A key in files or in Vault does. With `[issuer.gcp_kms]` (Google Cloud KMS) or `[issuer.pkcs11]` (an HSM) the server does not start with tenancy on. Move the issuer key first, or do not turn tenancy on.
 - **Your number of tenants.** Above 896 a start needs a higher limit, and on Postgres the time of a takeover grows with them ([Known limits](#known-limits)).
 
 In the examples the config is `/etc/attenuo/attenuo.toml`, the SQLite file `/var/lib/attenuo/attenuo.sqlite`, and the server runs as the account `attenuo`. For Postgres, `PG` stands for the connection flags of the schema's owner:
@@ -355,7 +355,7 @@ A takeover asks for the same few signatures at any number of tenants, and for tw
 - **SQLite does not ask the sink at a start,** so it does not find an older file by itself ([above](#going-back-to-the-backup)).
 - **The platform chain is never pruned.** It grows with the platform's own steps, not with the agents' calls.
 - **Every platform key stays for good.** Keep each old one in `platform/previous/`. Without the first key no server starts (`platform_key_mismatch`), and without a later one the platform chain no longer verifies.
-- **An issuer key in Google Cloud KMS does not work with tenancy yet.** The start refuses `[issuer.gcp_kms]`.
+- **An issuer key in Google Cloud KMS or in an HSM does not work with tenancy yet.** The start refuses `[issuer.gcp_kms]` and `[issuer.pkcs11]`.
 - **On Postgres a retired tenant name cannot be served again** with the commands of this release. Retire a name only when you are done with it.
 - **All tenants with keys in Vault share one `[issuer.vault] max_signatures_per_second`,** when you set it. Allow at least one signature a second for each of them, on top of the audit log's part. With less, some tenants may have no keys after a start or a takeover, until you reload the tenants. The reload's `warnings` name the lowest limit that is enough ([reference](../reference/config.md#tenancyvault)).
 - **The Helm chart has no values for tenancy.** Mount the tenants' files and the keys yourself (`extraVolumes`), below the root of a volume and not at `platform` itself ([the rules](../reference/config.md#tenancyvaultplatform)).

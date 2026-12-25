@@ -411,6 +411,7 @@ macro_rules! with_cases {
             delegated_keys_the_rows_in_force_by_time_and_in_order => cases::delegated_keys::the_rows_in_force_by_time_and_in_order, [];
             delegated_keys_a_withdrawal_takes_every_row_in_force_once => cases::delegated_keys::a_withdrawal_takes_every_row_in_force_once, [];
             delegated_keys_each_tenant_keeps_its_rows => cases::delegated_keys::each_tenant_keeps_its_rows, [];
+            delegated_keys_a_retired_name_keeps_none_in_force => cases::delegated_keys::a_retired_name_keeps_none_in_force, [];
             delegated_keys_a_second_handle_sees_them => cases::delegated_keys::a_second_handle_sees_them, [SecondHandle];
             delegated_keys_a_row_that_does_not_check_is_a_store_error => cases::delegated_keys::a_row_that_does_not_check_is_a_store_error, [RawKeyRows];
             // The DPoP restart fence's node marker (beside the plan's items: a trait method of

@@ -50,6 +50,7 @@ use crate::approval::{Approval, ApprovalState, ApprovalTake, Approver, Holder, L
 use crate::budget::{ChargeOutcome, CounterSummary, HopLimit};
 use crate::console::ConsoleSessionStore;
 use crate::console_accounts::ConsoleAccountStore;
+use crate::delegated_keys::DelegatedKeysIn;
 use crate::error::AuditError;
 use crate::hmac_keys::RunLimitKeysIn;
 use crate::key_rows::KeyRowsIn;
@@ -2026,8 +2027,8 @@ impl<T> TenantServerStore for T where T: TenantLeaseStore + LeaseTree + NoticeOu
 
 /// Everything the server keeps beside the audit log: [`LeaseStore`], [`ReplayStore`],
 /// [`LeaseTreeIn`], [`NoticeOutboxIn`], [`NodeMarker`], [`ConsoleSessionStore`],
-/// [`ConsoleAccountStore`], [`KeyRowsIn`] and [`RunLimitKeysIn`] together (and `Debug`, which the
-/// server's notifiers print). Implemented for every type that implements all of them, so
+/// [`ConsoleAccountStore`], [`KeyRowsIn`], [`DelegatedKeysIn`] and [`RunLimitKeysIn`] together (and
+/// `Debug`, which the server's notifiers print). Implemented for every type that implements all of them, so
 /// there is nothing to implement here; the server holds one `Arc<dyn ServerStore>`.
 ///
 /// # Errors
@@ -2042,6 +2043,7 @@ pub trait ServerStore:
     + ConsoleSessionStore
     + ConsoleAccountStore
     + KeyRowsIn
+    + DelegatedKeysIn
     + RunLimitKeysIn
     + Debug
 {
@@ -2063,6 +2065,7 @@ where
         + ConsoleSessionStore
         + ConsoleAccountStore
         + KeyRowsIn
+        + DelegatedKeysIn
         + RunLimitKeysIn
         + Debug
         + 'static,
@@ -2616,6 +2619,7 @@ macro_rules! any_scoped {
             || implements!($ty: ApprovalStore)
             || implements!($ty: RunLimits)
             || implements!($ty: LeaseTree)
+            || implements!($ty: crate::DelegatedKeys)
             || implements!($ty: crate::pending::RecordedChanges)
             || implements!($ty: crate::pending::PendingRecords)
     };

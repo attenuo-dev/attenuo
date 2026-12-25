@@ -113,6 +113,7 @@ impl SqliteAudit {
             "UPDATE tenant_export_cursors SET active = 0 WHERE tenant = ?1",
             [tenant.as_str()],
         )?;
+        super::delegated_keys::withdraw_in(&tx, tenant, now)?;
         tx.commit()?;
         Ok(())
     }
@@ -131,6 +132,13 @@ impl SqliteAudit {
         let found = state_in(&tx, tenant)?;
         if found != Some(NameState::Retired) {
             return Err(not_retired(tenant, found));
+        }
+        let keys = NameCounts {
+            delegated_keys_until: super::delegated_keys::last_until(&tx, tenant, now)?,
+            ..NameCounts::default()
+        };
+        if let Some(refused) = keys.keys_in_force(tenant) {
+            return Err(refused);
         }
         let moved = tx.execute(
             "UPDATE tenant_names SET state = 'served', changed_at = ?2, record_id = ?3 \
@@ -178,6 +186,7 @@ impl SqliteAudit {
             active_export_cursors: count(
                 "SELECT count(*) FROM tenant_export_cursors WHERE tenant = ?1 AND active = 1",
             )?,
+            delegated_keys_until: super::delegated_keys::last_until(&tx, tenant, now)?,
         };
         drop(tx);
         Ok(out)

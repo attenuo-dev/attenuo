@@ -1,4 +1,4 @@
-use super::authorizer::VerifiedTokens;
+use super::authorizer::{KeptToken, VerifiedTokens};
 use super::*;
 use attenuo_audit::{LeaseRegistry, MemoryAudit, MemoryLeaseStore};
 use attenuo_core::{AgentId, Capability, CapabilitySet, LeaseId, OriginatingUser};
@@ -210,8 +210,9 @@ async fn verified_tokens_are_cached_but_expiry_is_rechecked() {
     {
         let chains = auth.verified.chains.lock().unwrap();
         let cached = chains.get(&VerifiedTokens::key(0, &issued.token)).unwrap();
-        assert!(Arc::ptr_eq(&hit.claims, cached));
-        assert_eq!(cached.chain, issued.chain);
+        assert!(Arc::ptr_eq(&hit.claims, &cached.claims));
+        assert_eq!(cached.claims.chain, issued.chain);
+        assert_eq!(cached.trusted_until, None, "the issuer key has no end");
     }
     assert_eq!(hit.into_chain(), issued.chain);
 
@@ -348,20 +349,21 @@ fn verified_token_cache_stays_bounded() {
     let issued = issuer
         .issue_root(user, AgentId::new("planner"), caps, None, now)
         .unwrap();
-    let v = Arc::new(
-        issuer
-            .verifier()
-            .verify_ignoring_resources(&issued.token, now)
-            .unwrap()
-            .claims,
-    );
+    let verified = issuer
+        .verifier()
+        .verify_ignoring_resources(&issued.token, now)
+        .unwrap();
+    let v = KeptToken {
+        claims: Arc::new(verified.claims),
+        trusted_until: verified.trusted_until,
+    };
     let cache = VerifiedTokens::new(3);
     for i in 0..10 {
         cache.insert(VerifiedTokens::key(0, &format!("t{i}")), v.clone(), now);
         assert!(cache.chains.lock().unwrap().len() <= 3);
     }
     // Expired entries go first when the cache is full.
-    let expired_at = v.chain.hops[0].expires_at;
+    let expired_at = v.claims.chain.hops[0].expires_at;
     let cache = VerifiedTokens::new(2);
     cache.insert(VerifiedTokens::key(0, "a"), v.clone(), now);
     cache.insert(VerifiedTokens::key(0, "b"), v.clone(), now);
@@ -369,6 +371,81 @@ fn verified_token_cache_stays_bounded() {
     let chains = cache.chains.lock().unwrap();
     assert_eq!(chains.len(), 1);
     assert!(chains.contains_key(&VerifiedTokens::key(0, "c")));
+    drop(chains);
+    // So do the ones whose key is trusted no more, though the token has not expired.
+    let ended = KeptToken {
+        trusted_until: Some(now),
+        ..v.clone()
+    };
+    let cache = VerifiedTokens::new(2);
+    cache.insert(VerifiedTokens::key(0, "a"), ended, now);
+    cache.insert(VerifiedTokens::key(0, "b"), v.clone(), now);
+    cache.insert(VerifiedTokens::key(0, "c"), v.clone(), now);
+    let chains = cache.chains.lock().unwrap();
+    assert_eq!(chains.len(), 2);
+    assert!(!chains.contains_key(&VerifiedTokens::key(0, "a")));
+}
+
+/// A kept token is not used from the time its key is trusted no more, though the token itself
+/// goes on: the verifier is asked again, and refuses it.
+#[tokio::test]
+async fn a_kept_token_ends_with_the_key_that_signed_it() {
+    let config = attenuo_token::IssuerConfig {
+        issuer: "https://attenuo.test".into(),
+        audience: "attenuo".into(),
+        max_depth: 4,
+        default_ttl: Duration::hours(1),
+    };
+    let now = OffsetDateTime::from_unix_timestamp(OffsetDateTime::now_utc().unix_timestamp())
+        .expect("a time");
+    let mut signs = attenuo_token::Issuer::generate(config).with_delegated_tokens();
+    let mut trusts = signs.without_delegated_keys();
+    let key = Arc::new(attenuo_token::DelegatedKey::generate().unwrap());
+    // Two certificates of one key: the one that this node trusts it by ends first.
+    let certify = |until: Duration| {
+        signs
+            .certify(
+                &key,
+                "default",
+                "node",
+                now,
+                now + Duration::minutes(10),
+                now + until,
+            )
+            .unwrap()
+    };
+    let (long, short) = (certify(Duration::hours(2)), certify(Duration::minutes(20)));
+    signs
+        .use_delegated_key(Arc::clone(&key), &long, "default", now)
+        .unwrap();
+    trusts.trust_delegated_key(&short, "default", &[]).unwrap();
+    let user = OriginatingUser {
+        subject: "alice".into(),
+        issuer: "idp".into(),
+        authenticated_at: now,
+        attributes: Default::default(),
+    };
+    let caps = CapabilitySet::from_iter([Capability::new("github", "read_*")]);
+    let issued = signs
+        .issue_root(user, AgentId::new("planner"), caps, None, now)
+        .unwrap();
+    assert_eq!(issued.expires_at, now + Duration::hours(1));
+    let auth = ServerAuthorizer::new(
+        trusts.verifier(),
+        Arc::new(setup().0),
+        attenuo_core::TenantId::default_tenant(),
+    );
+    let ends = now + Duration::minutes(20);
+    let (_, hit) = auth.verify_inner(&issued.token, now).unwrap();
+    assert!(!hit);
+    let (_, hit) = auth
+        .verify_inner(&issued.token, ends - Duration::seconds(1))
+        .unwrap();
+    assert!(hit);
+    assert!(matches!(
+        auth.verify_inner(&issued.token, ends),
+        Err(AuthError::InvalidToken(_))
+    ));
 }
 
 /// An allowed call with no approval token and no granted approval writes once, its audit

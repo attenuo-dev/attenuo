@@ -1026,7 +1026,7 @@ pub async fn reload_tenant_keys(
                     return Err(crate::routes::not_audited(TOOL, &ApiError::from(e)));
                 }
                 Err(e) => {
-                    crate::routes::log_unaudited(s, &who, TOOL, &args, &logged, &e);
+                    crate::routes::log_unaudited(&s.metrics, &who, TOOL, &args, &logged, &e);
                     None
                 }
             };
@@ -1402,7 +1402,8 @@ pub const KEY_READS_TOTAL: Duration = Duration::from_secs(20);
 /// for the lock of a tenant whose reload is under way. That reload holds it for this limit when
 /// its read hangs, or, when its read ends just in time, up to [`KEY_READS_TOTAL`] more for the
 /// keys of the tenants that have none ([`keyless_claims`]). Then the takeover's own reads take
-/// up to [`KEY_READS_TOTAL`]. That is 55 s. (The one takeover in the life of a store that
+/// up to [`KEY_READS_TOTAL`]. That is 55 s. The delegated token keys come last and wait for
+/// half of what is left at most (`take_token_keys` in `crate::takeover`). (The one takeover in the life of a store that
 /// finishes turning tenancy on also makes the platform chain's key, with as long again, and so
 /// does one whose rollback check has to read that key before, because this node has none or the
 /// leader replaced it; it is tried again when it does not fit, as every takeover.) The reloads of several tenants run beside each

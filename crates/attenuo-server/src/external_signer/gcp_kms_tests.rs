@@ -7,7 +7,7 @@ use reqwest::header::HeaderMap;
 use serde_json::{json, Value};
 
 use super::*;
-use crate::config::GcpCredentials;
+use crate::config::{GcpCredentials, TokenSigning};
 
 const NAME: &str = "projects/p-1/locations/global/keyRings/r/cryptoKeys/k/cryptoKeyVersions/3";
 const RFC8032_PUBLIC: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
@@ -21,6 +21,8 @@ fn section() -> GcpKmsSignerSection {
         verify_versions: vec![1, 2],
         expected_kids: vec!["M2Zyxue6fHdQCIasOrhMHQ".into()],
         token_signing: TokenSigning::Direct,
+        delegated_key_lifetime_seconds: None,
+        jwks_publish_ahead_seconds: None,
         max_signatures_per_second: 100,
         credentials: GcpCredentials::Metadata,
         protection_level: None,
@@ -114,6 +116,22 @@ fn the_endpoint_is_googles_or_on_this_host() {
     ] {
         assert!(endpoint(bad).is_err(), "{bad:?}");
     }
+}
+
+/// Whoever connects with the section checks who signs the tokens too, with the words of every
+/// section.
+#[test]
+fn the_check_of_the_section_refuses_delegated_signing() {
+    super::check(&section()).unwrap();
+    let mut c = section();
+    c.token_signing = TokenSigning::Delegated;
+    let e = super::check(&c).unwrap_err().to_string();
+    let said = "[issuer.gcp_kms] token_signing = \"delegated\" is not accepted yet";
+    assert!(e.starts_with(said), "{e}");
+    let mut c = section();
+    c.jwks_publish_ahead_seconds = Some(300);
+    let e = super::check(&c).unwrap_err().to_string();
+    assert!(e.contains("jwks_publish_ahead_seconds"), "{e}");
 }
 
 /// `[issuer.gcp_kms]` is refused with tenancy on, and nothing else is.
@@ -316,7 +334,9 @@ fn kms(origin: &str) -> GcpKms {
 }
 
 /// An attempt ends by itself before the core stops waiting, whatever the client's own timeout
-/// is, so the message says what was waited for.
+/// is, so the message says what was waited for. On a machine that is behind, both ends can have
+/// come when the runtime looks: then the attempt is looked at first, so that this never depends
+/// on how fast the machine is.
 #[test]
 fn an_attempt_ends_before_the_time_it_was_given() {
     let kms = kms(&silent_google("a-token", 3600));
@@ -324,12 +344,21 @@ fn an_attempt_ends_before_the_time_it_was_given() {
         .enable_all()
         .build()
         .unwrap();
+    // Asked for before, so that the time below is the request's alone.
+    runtime.block_on(kms.tokens.credentials()).unwrap();
     let by = Instant::now() + Duration::from_millis(400);
     let failed = runtime
-        .block_on(kms.ask(Method::GET, "/v1/x", None, by))
+        .block_on(async {
+            tokio::select! {
+                biased;
+                answer = kms.ask(Method::GET, "/v1/x", None, by) => answer,
+                () = tokio::time::sleep_until((by - MARGIN / 2).into()) => {
+                    panic!("it did not end before its time")
+                }
+            }
+        })
         .map(|answer| answer.status)
         .unwrap_err();
-    assert!(Instant::now() < by, "it ended after its time");
     assert_eq!(failed.kind, SignerErrorKind::Timeout);
     assert!(failed.to_string().contains("no answer in time"), "{failed}");
 }

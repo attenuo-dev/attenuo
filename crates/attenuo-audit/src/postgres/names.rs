@@ -3,9 +3,9 @@
 //! unit of the platform chain ([`retire_in`], `ClusterChange::retire_name`).
 //!
 //! The table is under forced row-level security that lets a transaction reach it only in the
-//! platform scope, so every statement on it runs there. A tenant's export cursors are reached
-//! only in that tenant's scope, so the retire sets it for its one update of them and then sets
-//! the scope it was given back, in the same transaction.
+//! platform scope, so every statement on it runs there. A tenant's export cursors and its
+//! delegated token keys are reached only in that tenant's scope, so the retire sets it for its
+//! updates of them and then sets the scope it was given back, in the same transaction.
 //!
 //! The runtime role may insert a name as `served` and move it from `served` to `retired` only
 //! (`tenant_names_guard`); serving a retired name again is the schema owner's step, which
@@ -43,7 +43,7 @@ const NAME_RETIRE: &str = "UPDATE tenant_names SET state = 'retired', \
 const CURSORS_INACTIVE: &str = "UPDATE tenant_export_cursors SET active = false WHERE tenant = $1";
 
 /// Retire `tenant`'s name in `tx`: its row from `served` to `retired` with `record_id` and
-/// `now`, and the tenant's export cursors inactive. `tx` is in the scope `back`, which is set
+/// `now`, the tenant's export cursors inactive and its delegated token keys withdrawn. `tx` is in the scope `back`, which is set
 /// again at the end; on an error the caller rolls back (a savepoint's rollback undoes the
 /// settings too).
 ///
@@ -80,6 +80,7 @@ pub(super) fn retire_in(
     }
     tx.batch(&Scope::Tenant(tenant).settings_sql()?)?;
     tx.execute(CURSORS_INACTIVE, &[&t])?;
+    super::delegated_keys::withdraw_in(tx, tenant, now)?;
     tx.batch(&back.settings_sql()?)?;
     Ok(())
 }
@@ -215,6 +216,7 @@ impl PostgresAudit {
                 user_windows,
                 open_notices,
                 active_export_cursors,
+                delegated_keys_until: super::delegated_keys::last_until(tx, tenant, now)?,
             })
         })
     }

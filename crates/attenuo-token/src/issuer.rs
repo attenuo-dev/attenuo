@@ -119,7 +119,7 @@ pub struct Issuer {
     pub(crate) previous: Vec<PublicKey>,
     /// Which key signs the tokens, and the delegated keys that are trusted.
     pub(crate) delegation: Delegation,
-    config: IssuerConfig,
+    pub(crate) config: IssuerConfig,
 }
 
 impl std::fmt::Debug for Issuer {
@@ -193,8 +193,8 @@ impl Issuer {
         })
     }
 
-    /// The backend of the external signer that holds the key (`vault`), or `None` for a key
-    /// in a file or generated.
+    /// The backend of the external signer that holds the key (`vault`, `gcp_kms`,
+    /// `pkcs11`), or `None` for a key in a file or generated.
     pub fn signer_backend(&self) -> Option<&'static str> {
         self.key.backend()
     }
@@ -214,14 +214,20 @@ impl Issuer {
         let IssuerKey::External { signer, .. } = self.key.as_ref() else {
             return Ok(());
         };
-        let message =
-            crate::detached::frame(crate::signer::SELF_TEST_CONTEXT, self.key_id().as_bytes());
+        let message = Self::self_test_message(&self.key_id());
         let first = self.key.sign_raw(&message)?;
         let second = self.key.sign_raw(&message)?;
         if !signer.is_deterministic() {
             return Ok(());
         }
         deterministic(signer.backend(), &first, &second)
+    }
+
+    /// The message that [`Issuer::self_test`] has the key `kid` sign. Its context is reserved,
+    /// so its signature is of no use for anything else, and an external signer may have its
+    /// backend sign it too, to see whether it still does.
+    pub fn self_test_message(kid: &str) -> Vec<u8> {
+        crate::detached::frame(crate::signer::SELF_TEST_CONTEXT, kid.as_bytes())
     }
 
     /// Whether the key gives the same signature for the same message every time: always for a
@@ -303,6 +309,13 @@ impl Issuer {
     /// delegated key this issuer trusts or withdrew.
     pub fn trust_previous_key(&mut self, pem: &str) -> Result<(), TokenError> {
         self.add_previous(previous_public_key(pem)?)
+    }
+
+    /// The raw 32-byte Ed25519 public keys of the retired keys, in the order they were added.
+    /// The issuer key is not among them. They are what may have certified a delegated key that
+    /// is still listed ([`Issuer::trust_delegated_key`]).
+    pub fn previous_public_keys(&self) -> Vec<[u8; 32]> {
+        self.previous.iter().map(PublicKey::to_raw).collect()
     }
 
     /// The `kid` a key given to [`Issuer::trust_previous_key`] (a `PUBLIC KEY` or `PRIVATE

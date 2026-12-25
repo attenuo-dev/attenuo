@@ -285,7 +285,7 @@ impl PlatformChain {
         *self
             .jwks
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(keys.jwks.clone());
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(keys.audit_jwks.clone());
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }

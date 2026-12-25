@@ -322,6 +322,7 @@ fn report_shape(v: &Value, kept: bool) {
             "config",
             "config_lines",
             "config_note",
+            "delegated_keys",
             "dry_run",
             "marker",
             "next_steps",
@@ -340,6 +341,7 @@ fn report_shape(v: &Value, kept: bool) {
     assert_eq!(v["ok"], true);
     assert_eq!(v["tenant"], "gamma");
     assert_eq!(members(&v["config"]), ["keys", "overrides", "path"]);
+    assert_eq!(members(&v["delegated_keys"]), ["path", "rows"]);
     assert_eq!(
         members(&v["source_chain"]),
         [
@@ -395,6 +397,7 @@ fn checked_imported_once_and_reported<S: PartialEq + std::fmt::Debug>(
     );
     assert_eq!(dry.json["config"]["keys"], 3);
     assert_eq!(dry.json["warnings"], json!([]));
+    assert_eq!(dry.json["delegated_keys"], json!({"rows": 0, "path": null}));
     let t = text(&dry);
     assert!(
         t.starts_with("dry run: every check and the copy passed"),
@@ -724,6 +727,45 @@ fn what_the_checks_refuse_changes_nothing() {
     refusal(&a, codes::TARGET_NOT_ENABLED);
 }
 
+/// A source with the certificate of a delegated token key needs a file for it. The report says
+/// how many there are and where they went, and the same command run again takes the file it
+/// wrote.
+#[test]
+fn the_certificates_of_delegated_keys_go_to_the_file_named() {
+    let place = sqlite();
+    rusqlite::Connection::open(place.root.join("source.sqlite"))
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO delegated_keys (tenant, kid, node, certified_by, not_before, not_after, \
+             verify_until, certificate, created_at) VALUES ('default', 'k1', 'single', 'k0', 1, \
+             2, 3, '{}', '2026-12-01T09:00:00Z')",
+        )
+        .unwrap();
+    let before = target_bytes(&place);
+    let refused = place.run(&[]);
+    refusal(&refused, codes::DELEGATED_KEYS);
+    assert!(text(&refused).contains("--delegated-keys-out"));
+    assert_eq!(target_bytes(&place), before);
+
+    let out = place.at("token-keys.jsonl");
+    let named = ["--delegated-keys-out", out.as_str()];
+    let dry = place.run(&[&named[..], &["--dry-run"]].concat());
+    report_shape(&dry.json, false);
+    assert_eq!(dry.json["delegated_keys"], json!({"rows": 1, "path": null}));
+    assert!(text(&dry).contains("1 certificate(s) of delegated token keys, not copied; "));
+    assert!(!Path::new(&out).exists());
+    for state in ["imported", "already_imported"] {
+        let real = place.run(&named);
+        report_shape(&real.json, true);
+        assert_eq!(real.json["state"], state);
+        assert_eq!(real.json["delegated_keys"], json!({"rows": 1, "path": out}));
+        let said = format!("they are in {out}, to be kept with the audit log");
+        assert!(text(&real).contains(&said), "{real:?}");
+        let line: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert_eq!(line["kid"], "k1");
+    }
+}
+
 /// A name that is taken is refused: `gamma` holds another source's import.
 #[test]
 fn another_source_under_an_imported_name_is_refused() {
@@ -902,6 +944,7 @@ fn text_from_elsewhere_is_printed_escaped_and_cut() {
         anchors: 0,
         pruned_through: Some(7),
         tables: Vec::new(),
+        delegated_keys: 0,
     };
     let report = TenantImportReport::Imported(Box::new(marker), rows);
     let a = reported(&named, &target, &gamma(), &servers, &report);

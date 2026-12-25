@@ -1081,7 +1081,14 @@ fn record_refund(
             Err(super::not_audited(TOOL, &ApiError::from(failed.error)))
         }
         Err(failed) => {
-            super::log_unaudited(state, who, TOOL, &arguments, &logged, &failed.error);
+            super::log_unaudited(
+                &state.metrics,
+                who,
+                TOOL,
+                &arguments,
+                &logged,
+                &failed.error,
+            );
             Ok(None)
         }
     }
@@ -3505,6 +3512,13 @@ pub async fn reload_agents(
     if in_file.gcp_kms != in_force.gcp_kms {
         warnings.push(
             "the file's [issuer.gcp_kms] differs from the one in force: run a keys reload \
+             (POST /admin/keys/reload, attenuo admin key reload) to apply it"
+                .to_string(),
+        );
+    }
+    if in_file.pkcs11 != in_force.pkcs11 {
+        warnings.push(
+            "the file's [issuer.pkcs11] differs from the one in force: run a keys reload \
              (POST /admin/keys/reload, attenuo admin key reload) to apply it"
                 .to_string(),
         );

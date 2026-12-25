@@ -526,6 +526,15 @@ impl Guard<'_> {
                  was taken"
             )));
         }
+        // Whoever is served under the name would trust a delegated token key made under it. The
+        // retire withdrew them all, so one in force now was stored after it.
+        if let Some(refused) = counts.keys_in_force(tenant) {
+            return Ok(Some(format!(
+                "tenant `{}`: {NAME_RETIRED}: the confirmation in [tenancy] reuse_names is \
+                 current, but the name cannot be served again yet: {refused}",
+                dir.name
+            )));
+        }
         match self.writes {
             Writes::Sqlite => {}
             Writes::Leader | Writes::None => {
