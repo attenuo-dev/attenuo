@@ -1681,8 +1681,8 @@ pub(crate) enum AuditCmd {
         allow_unsigned_tail: bool,
         /// With `--file`: accept an export that holds no entry (of a log with none yet, or of a
         /// range past its head). Without it such a file fails: it shows nothing of what the
-        /// log holds. A file that holds no entry although its header
-        /// names some fails either way. Several files never link when one of them is empty.
+        /// log holds. A file that holds no entry although its header names some fails either
+        /// way. Several files never link when one of them is empty.
         #[arg(long, requires = "file")]
         allow_empty: bool,
         /// With `--file`: checkpoints shipped off the host by `[audit.sink]` (the file sink's
@@ -1692,8 +1692,9 @@ pub(crate) enum AuditCmd {
         /// differs was signed again after it was shipped (SR-21). Shipped prune anchors are
         /// checked too: the anchor of the boundary right before the export's start must be the
         /// export header's anchor, and an anchor that says entries the export holds were
-        /// pruned means the log was rewound. Exits 2 on any mismatch. With several files,
-        /// each file is checked against it.
+        /// pruned means the log was rewound. The export's entry at the seq of a shipped
+        /// prune's record must be the one the anchor signs. Exits 2 on any mismatch. With
+        /// several files, each file is checked against it.
         #[arg(long, requires = "file")]
         checkpoints: Option<std::path::PathBuf>,
         /// With `--checkpoints`: the export is to run to the head of the log, so a shipped

@@ -1110,12 +1110,15 @@ async function inconsistency(env: Obj, cp: CheckpointFields): Promise<string | u
  * `kid`, `signature` or `checkpoint_sha256` disagrees with its checkpoint. This does not
  * replace `verifyExport`: run both.
  *
+ * The shipped prune anchors of the same file are checked too, into `anchors`. The export's entry at
+ * the seq of a prune's record, when it holds one, must hash to the anchor's `prune_entry_hash`.
+ *
  * With `expectHead` a shipped checkpoint past the export's end is a mismatch (it must verify too),
  * and so is a prune anchor whose prune record is past it. So is a shipped file with no checkpoint
- * of an entry, since nothing in it shows how far the log ran. An export with no entry ends at seq 0, whatever
- * range its header names, so every shipped checkpoint of an entry is past its end. An export that
- * starts after the newest shipped checkpoint has to follow it: its header holds the anchor of the
- * prune before it, or its first entry links to the one that checkpoint signs.
+ * of an entry, since nothing in it shows how far the log ran. An export with no entry ends at seq
+ * 0, whatever range its header names, so every shipped checkpoint of an entry is past its end. An
+ * export that starts after the newest shipped checkpoint has to follow it: its header holds the
+ * anchor of the prune before it, or its first entry links to the one that checkpoint signs.
  *
  * The check takes the default chain only. An export of a tenant's chain or of the platform chain
  * throws `ExportError`. A checkpoint or an anchor that names a tenant, in either file, is a

@@ -344,9 +344,10 @@ fn range_of(export: &Export, options: CrossCheckOptions) -> (u64, u64) {
 
 /// Why `export`, which holds entries and is to run to the head of the log, does not go on from
 /// `cp`, the newest shipped checkpoint, at `seq`: `None` when that is not before the export's
-/// start (it is compared there) or is at seq 0 (it is of no entry), or when something ties the start to the log it is of. That is
-/// the header's own anchor, which [`cross_check_anchors_with`] wants among the shipped ones, or a
-/// first entry that links to the one the checkpoint signs.
+/// start (it is compared there) or is at seq 0 (it is of no entry), or when something ties the
+/// start to the log it is of. That is the header's own anchor, which
+/// [`cross_check_anchors_with`] wants among the shipped ones, or a first entry that links to the
+/// one the checkpoint signs.
 fn newest_before(
     export: &Export,
     seq: u64,
@@ -400,8 +401,9 @@ pub fn cross_check(
 /// - the export's entry at that seq must hash to the shipped `head_hash`.
 ///
 /// With [`CrossCheckOptions::expect_head`] a shipped checkpoint past the export's end must
-/// verify too, and is reported in either case; so is a shipped file with no checkpoint, and so
-/// is the newest shipped checkpoint when the export starts after it and is not tied to it.
+/// verify too, and is reported in either case; so is a shipped file with no checkpoint of an
+/// entry, and so is the newest shipped checkpoint when the export starts after it and is not tied
+/// to it.
 ///
 /// Two different shipped checkpoints for the same seq are reported too (the server signed
 /// that seq twice, which it never does on its own), as is an envelope whose `kid`,
