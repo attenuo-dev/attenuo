@@ -459,7 +459,7 @@ def verify_export(
     ``from..=to`` fail, a file short of that range fails, and so do entries after the last valid
     checkpoint unless ``allow_unsigned_tail`` is set (an export taken while the log was ahead of
     its newest checkpoint). A file with no entry fails unless ``allow_empty`` is set (the export of
-    a log that has none yet): it holds nothing that is signed, so it says nothing about the log.
+    a log that has none yet): it holds no entry, so it shows nothing of what the log holds.
 
     ``tenant`` names the tenant whose chain the file must be of, and ``platform=True`` says it
     must be of the platform chain. With neither, the file must be of the default chain. A file
@@ -848,7 +848,7 @@ def _verify_parsed(
         truncated = header["to"] >= header["from"] and header["to"] > 0
     outside = sum(1 for e in entries if e["seq"] < header["from"] or e["seq"] > header["to"])
     tail_rejected = unsigned_tail > 0 and not allow_unsigned_tail
-    # With no entry nothing in the file is signed: the header is not.
+    # With no entry the file shows nothing of what the log holds.
     empty_rejected = not entries and not truncated and not allow_empty
     ok = (
         chain_ok
@@ -1107,8 +1107,10 @@ def cross_check(
     past its end is then a mismatch (it must verify too), and so is an anchor whose prune record is
     past it. So is a shipped file with no checkpoint, since nothing in it shows how far the log
     ran. An export with no entry ends at seq 0, whatever range its header names, so every shipped
-    checkpoint of an entry is past its end. Collect the shipped copies first and export after that:
-    a checkpoint signed in between is past the export's end too.
+    checkpoint of an entry is past its end. An export that starts after the newest shipped
+    checkpoint has to follow it: its header holds the anchor of the prune before it, or its first
+    entry links to the one that checkpoint signs. Collect the shipped copies first and export after
+    that: a checkpoint signed in between is past the export's end too.
 
     The check takes the default chain only. An export of a tenant's chain or of the platform
     chain raises :class:`ExportError`. A checkpoint or an anchor that names a tenant, in either
@@ -1224,6 +1226,11 @@ def cross_check(
             fail("; ".join(problems))
         else:
             matched += 1
+    if expect_head and entries and first_by_seq:
+        newest = first_by_seq[max(first_by_seq)]
+        why = _newest_before(header, entries[0], newest.checkpoint, keys)
+        if why is not None:
+            mismatches.append(ShippedMismatch(newest.checkpoint["seq"], newest.line, why))
     return CrossCheckReport(
         shipped=len(lines),
         in_range=in_range,
@@ -1234,6 +1241,30 @@ def cross_check(
         ok=not mismatches and anchors.ok,
         below_range=below,
         anchors=anchors,
+    )
+
+
+def _newest_before(
+    header: Mapping[str, Any], first: Mapping[str, Any], cp: Mapping[str, Any], keys: _Keys
+) -> str | None:
+    """Why an export that starts with the entry ``first`` and is to run to the head of the log
+    does not go on from ``cp``, the newest shipped checkpoint. ``None`` when that is not before the
+    export's start (it is compared there), or when something ties the start to the log it is of:
+    the header's own anchor, which has to be among the shipped ones, or a first entry that links to
+    the one the checkpoint signs."""
+    lo, seq = header["from"], cp["seq"]
+    if seq >= lo or (seq == 0 and lo <= 1):
+        return None
+    anchor = header.get("anchor")
+    if anchor is not None and anchor["through_seq"] + 1 == lo:
+        return None
+    if seq + 1 == lo and first["prev_hash"] == cp["head_hash"]:
+        why = _verify_checkpoint(cp, keys)
+        return None if why is None else f"shipped checkpoint does not verify: {why}"
+    return (
+        f"it is the newest one shipped, the export starts after it, at seq {lo}, and nothing ties "
+        "that start to it: an export that is to run to the head of the log holds the newest "
+        "shipped checkpoint, or its first entry follows the one that checkpoint signs"
     )
 
 

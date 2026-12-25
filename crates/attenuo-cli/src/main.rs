@@ -2892,8 +2892,8 @@ fn export_lines(v: &Value) -> Vec<String> {
     }
     if v["empty_rejected"] == true {
         out.push(
-            "export REJECTED: it holds no entries, so nothing in it is signed (pass \
-             --allow-empty to accept the export of a log that has none yet)"
+            "export REJECTED: it holds no entries, so it shows nothing of what the log \
+             holds (pass --allow-empty to accept the export of a log that has none yet)"
                 .to_string(),
         );
     }

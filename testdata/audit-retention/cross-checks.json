@@ -746,6 +746,240 @@
       "expect_head": true,
       "export": "empty-anchored.jsonl",
       "shipped": "shipped.jsonl"
+    },
+    {
+      "anchors": {
+        "beyond_range": 2,
+        "checked": 0,
+        "matched": 0,
+        "mismatches": [
+          {
+            "line": 5,
+            "reason": "the record of this prune is at seq 13, past the export's end at seq 0, and the export is to run to the head of the log: the export is cut short or older than this prune, or the log is shorter than what was shipped",
+            "seq": 5
+          },
+          {
+            "line": 6,
+            "reason": "the record of this prune is at seq 14, past the export's end at seq 0, and the export is to run to the head of the log: the export is cut short or older than this prune, or the log is shorter than what was shipped",
+            "seq": 10
+          }
+        ],
+        "ok": false,
+        "shipped": 2
+      },
+      "checkpoints": {
+        "below_range": 0,
+        "beyond_range": 4,
+        "in_range": 0,
+        "last_shipped_seq": 14,
+        "matched": 0,
+        "mismatches": [
+          {
+            "line": 1,
+            "reason": "it is past the export's end at seq 0, and the export is to run to the head of the log: the export is cut short or older than this checkpoint, or the log is shorter than what was shipped",
+            "seq": 10
+          },
+          {
+            "line": 2,
+            "reason": "it is past the export's end at seq 0, and the export is to run to the head of the log: the export is cut short or older than this checkpoint, or the log is shorter than what was shipped",
+            "seq": 12
+          },
+          {
+            "line": 3,
+            "reason": "it is past the export's end at seq 0, and the export is to run to the head of the log: the export is cut short or older than this checkpoint, or the log is shorter than what was shipped",
+            "seq": 13
+          },
+          {
+            "line": 4,
+            "reason": "it is past the export's end at seq 0, and the export is to run to the head of the log: the export is cut short or older than this checkpoint, or the log is shorter than what was shipped",
+            "seq": 14
+          }
+        ],
+        "ok": false,
+        "shipped": 4
+      },
+      "expect_head": true,
+      "export": "empty-cut.jsonl",
+      "shipped": "shipped.jsonl"
+    },
+    {
+      "anchors": {
+        "beyond_range": 0,
+        "checked": 2,
+        "matched": 2,
+        "mismatches": [],
+        "ok": true,
+        "shipped": 2
+      },
+      "checkpoints": {
+        "below_range": 4,
+        "beyond_range": 0,
+        "in_range": 0,
+        "last_shipped_seq": 14,
+        "matched": 0,
+        "mismatches": [],
+        "ok": true,
+        "shipped": 4
+      },
+      "expect_head": true,
+      "export": "tail.jsonl",
+      "shipped": "shipped.jsonl"
+    },
+    {
+      "anchors": {
+        "beyond_range": 0,
+        "checked": 2,
+        "matched": 2,
+        "mismatches": [],
+        "ok": true,
+        "shipped": 2
+      },
+      "checkpoints": {
+        "below_range": 4,
+        "beyond_range": 0,
+        "in_range": 0,
+        "last_shipped_seq": 14,
+        "matched": 0,
+        "mismatches": [
+          {
+            "line": 4,
+            "reason": "it is the newest one shipped, the export starts after it, at seq 15, and nothing ties that start to it: an export that is to run to the head of the log holds the newest shipped checkpoint, or its first entry follows the one that checkpoint signs",
+            "seq": 14
+          }
+        ],
+        "ok": false,
+        "shipped": 4
+      },
+      "expect_head": true,
+      "export": "tail-other.jsonl",
+      "shipped": "shipped.jsonl"
+    },
+    {
+      "anchors": {
+        "beyond_range": 0,
+        "checked": 2,
+        "matched": 2,
+        "mismatches": [],
+        "ok": true,
+        "shipped": 2
+      },
+      "checkpoints": {
+        "below_range": 4,
+        "beyond_range": 0,
+        "in_range": 0,
+        "last_shipped_seq": 14,
+        "matched": 0,
+        "mismatches": [],
+        "ok": true,
+        "shipped": 4
+      },
+      "expect_head": false,
+      "export": "tail-far.jsonl",
+      "shipped": "shipped.jsonl"
+    },
+    {
+      "anchors": {
+        "beyond_range": 0,
+        "checked": 2,
+        "matched": 2,
+        "mismatches": [],
+        "ok": true,
+        "shipped": 2
+      },
+      "checkpoints": {
+        "below_range": 4,
+        "beyond_range": 0,
+        "in_range": 0,
+        "last_shipped_seq": 14,
+        "matched": 0,
+        "mismatches": [
+          {
+            "line": 4,
+            "reason": "it is the newest one shipped, the export starts after it, at seq 1000, and nothing ties that start to it: an export that is to run to the head of the log holds the newest shipped checkpoint, or its first entry follows the one that checkpoint signs",
+            "seq": 14
+          }
+        ],
+        "ok": false,
+        "shipped": 4
+      },
+      "expect_head": true,
+      "export": "tail-far.jsonl",
+      "shipped": "shipped.jsonl"
+    },
+    {
+      "anchors": {
+        "beyond_range": 0,
+        "checked": 2,
+        "matched": 2,
+        "mismatches": [],
+        "ok": true,
+        "shipped": 2
+      },
+      "checkpoints": {
+        "below_range": 5,
+        "beyond_range": 0,
+        "in_range": 0,
+        "last_shipped_seq": 14,
+        "matched": 0,
+        "mismatches": [],
+        "ok": true,
+        "shipped": 5
+      },
+      "expect_head": false,
+      "export": "tail-unsigned.jsonl",
+      "shipped": "shipped-newest-unsigned.jsonl"
+    },
+    {
+      "anchors": {
+        "beyond_range": 0,
+        "checked": 2,
+        "matched": 2,
+        "mismatches": [],
+        "ok": true,
+        "shipped": 2
+      },
+      "checkpoints": {
+        "below_range": 5,
+        "beyond_range": 0,
+        "in_range": 0,
+        "last_shipped_seq": 14,
+        "matched": 0,
+        "mismatches": [
+          {
+            "line": 5,
+            "reason": "shipped checkpoint does not verify: signature does not verify",
+            "seq": 14
+          }
+        ],
+        "ok": false,
+        "shipped": 5
+      },
+      "expect_head": true,
+      "export": "tail-unsigned.jsonl",
+      "shipped": "shipped-newest-unsigned.jsonl"
+    },
+    {
+      "anchors": {
+        "beyond_range": 0,
+        "checked": 2,
+        "matched": 2,
+        "mismatches": [],
+        "ok": true,
+        "shipped": 2
+      },
+      "checkpoints": {
+        "below_range": 1,
+        "beyond_range": 0,
+        "in_range": 0,
+        "last_shipped_seq": 5,
+        "matched": 0,
+        "mismatches": [],
+        "ok": true,
+        "shipped": 1
+      },
+      "expect_head": true,
+      "export": "retained.jsonl",
+      "shipped": "shipped-older.jsonl"
     }
   ]
 }

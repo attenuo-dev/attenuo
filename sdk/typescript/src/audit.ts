@@ -404,8 +404,8 @@ export interface VerifyExportOptions {
   allowUnsignedTail?: boolean;
   /**
    * Accept an export with no entry (of a log that has none yet, or of a range past its head).
-   * Without it such a file fails: it holds nothing that is signed, so it says nothing about the
-   * log. Default false.
+   * Without it such a file fails: it holds no entry, so it shows nothing of what the log
+   * holds. Default false.
    */
   allowEmpty?: boolean;
   /**
@@ -873,7 +873,7 @@ async function verifyParsed(
       : to >= from && to > 0;
   const outsideRange = entries.filter((e) => e.seq < from || e.seq > to).length;
   const unsignedTailRejected = unsignedTail > 0 && !accept.allowUnsignedTail;
-  // With no entry nothing in the file is signed: the header is not.
+  // With no entry the file shows nothing of what the log holds.
   const emptyRejected = entries.length === 0 && !truncated && !accept.allowEmpty;
   const ok =
     chainOk &&
@@ -1112,7 +1112,9 @@ async function inconsistency(env: Obj, cp: CheckpointFields): Promise<string | u
  * With `expectHead` a shipped checkpoint past the export's end is a mismatch (it must verify too),
  * and so is a prune anchor whose prune record is past it. So is a shipped file with no checkpoint,
  * since nothing in it shows how far the log ran. An export with no entry ends at seq 0, whatever
- * range its header names, so every shipped checkpoint of an entry is past its end.
+ * range its header names, so every shipped checkpoint of an entry is past its end. An export that
+ * starts after the newest shipped checkpoint has to follow it: its header holds the anchor of the
+ * prune before it, or its first entry links to the one that checkpoint signs.
  *
  * The check takes the default chain only. An export of a tenant's chain or of the platform chain
  * throws `ExportError`. A checkpoint or an anchor that names a tenant, in either file, is a
@@ -1247,6 +1249,17 @@ export async function crossCheck(
     if (problems.length === 0) matched++;
     else fail(problems.join("; "));
   }
+  const first = entries[0];
+  let newest: ShippedLine | undefined;
+  for (const s of firstBySeq.values()) {
+    if (newest === undefined || s.checkpoint.seq > newest.checkpoint.seq) newest = s;
+  }
+  if (expectHead && first !== undefined && newest !== undefined) {
+    const reason = await newestBefore(header, first, newest.checkpoint, keys);
+    if (reason !== undefined) {
+      mismatches.push({ seq: newest.checkpoint.seq, line: newest.line, reason });
+    }
+  }
   return {
     shipped: shipped.length,
     inRange,
@@ -1258,6 +1271,34 @@ export async function crossCheck(
     belowRange: below,
     anchors,
   };
+}
+
+/**
+ * Why an export that starts with the entry `first` and is to run to the head of the log does not go
+ * on from `cp`, the newest shipped checkpoint. `undefined` when that is not before the export's
+ * start (it is compared there), or when something ties the start to the log it is of: the header's
+ * own anchor, which has to be among the shipped ones, or a first entry that links to the one the
+ * checkpoint signs.
+ */
+async function newestBefore(
+  header: Obj,
+  first: Entry,
+  cp: CheckpointFields,
+  keys: Keys,
+): Promise<string | undefined> {
+  const from = header.from as number;
+  if (cp.seq >= from || (cp.seq === 0 && from <= 1)) return undefined;
+  const anchor = (header.anchor ?? undefined) as Anchor | undefined;
+  if (anchor !== undefined && anchor.through_seq + 1 === from) return undefined;
+  if (cp.seq + 1 === from && first.prev_hash === cp.head_hash) {
+    const why = await verifyCheckpoint(cp, keys);
+    return why === undefined ? undefined : `shipped checkpoint does not verify: ${why}`;
+  }
+  return (
+    `it is the newest one shipped, the export starts after it, at seq ${from}, and nothing ties ` +
+    "that start to it: an export that is to run to the head of the log holds the newest shipped " +
+    "checkpoint, or its first entry follows the one that checkpoint signs"
+  );
 }
 
 /**

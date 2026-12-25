@@ -323,8 +323,10 @@ pub struct CrossCheckOptions {
     /// prune anchor whose prune record is past it. So is a shipped file with no checkpoint at
     /// all, since nothing in it shows how far the log ran. An export with no entry ends at
     /// seq 0, whatever range its header names, so every shipped checkpoint of an entry is past
-    /// its end. Take the shipped copies first and the export after them: a checkpoint signed in
-    /// between is past the export's end too.
+    /// its end. An export that starts after the newest shipped checkpoint has to follow it: its
+    /// header holds the anchor of the prune before it, or its first entry links to the one that
+    /// checkpoint signs. Take the shipped copies first and the export after them: a checkpoint
+    /// signed in between is past the export's end too.
     pub expect_head: bool,
 }
 
@@ -338,6 +340,43 @@ fn range_of(export: &Export, options: CrossCheckOptions) -> (u64, u64) {
     } else {
         (from, to)
     }
+}
+
+/// Why `export`, which holds entries and is to run to the head of the log, does not go on from
+/// `cp`, the newest shipped checkpoint, at `seq`: `None` when that is not before the export's
+/// start (it is compared there), or when something ties the start to the log it is of. That is
+/// the header's own anchor, which [`cross_check_anchors_with`] wants among the shipped ones, or a
+/// first entry that links to the one the checkpoint signs.
+fn newest_before(
+    export: &Export,
+    seq: u64,
+    cp: &Checkpoint,
+    keys: &CheckpointKeys,
+) -> Option<String> {
+    let header = export.header.as_ref();
+    let from = header.map_or(1, |h| h.from);
+    if seq >= from || (seq == 0 && from <= 1) {
+        return None;
+    }
+    let anchor = header.and_then(|h| h.anchor.as_ref());
+    if anchor.is_some_and(|a| a.through_seq.saturating_add(1) == from) {
+        return None;
+    }
+    let links = export
+        .entries
+        .first()
+        .is_some_and(|e| e.prev_hash == cp.head_hash);
+    if seq.saturating_add(1) == from && links {
+        return keys
+            .verify(cp)
+            .err()
+            .map(|reason| format!("shipped checkpoint does not verify: {reason}"));
+    }
+    Some(format!(
+        "it is the newest one shipped, the export starts after it, at seq {from}, and nothing ties \
+         that start to it: an export that is to run to the head of the log holds the newest \
+         shipped checkpoint, or its first entry follows the one that checkpoint signs"
+    ))
 }
 
 /// [`cross_check_with`] and the default options: shipped checkpoints past the export's end are
@@ -361,7 +400,8 @@ pub fn cross_check(
 /// - the export's entry at that seq must hash to the shipped `head_hash`.
 ///
 /// With [`CrossCheckOptions::expect_head`] a shipped checkpoint past the export's end must
-/// verify too, and is reported in either case; so is a shipped file with no checkpoint.
+/// verify too, and is reported in either case; so is a shipped file with no checkpoint, and so
+/// is the newest shipped checkpoint when the export starts after it and is not tied to it.
 ///
 /// Two different shipped checkpoints for the same seq are reported too (the server signed
 /// that seq twice, which it never does on its own), as is an envelope whose `kid`,
@@ -512,6 +552,17 @@ pub fn cross_check_with(
             matched += 1;
         } else {
             fail(problems.join("; "));
+        }
+    }
+    if options.expect_head && !export.entries.is_empty() {
+        if let Some((seq, s)) = first_by_seq.last_key_value() {
+            if let Some(reason) = newest_before(export, *seq, &s.checkpoint, keys) {
+                mismatches.push(ShippedMismatch {
+                    seq: *seq,
+                    line: s.line,
+                    reason,
+                });
+            }
         }
     }
     CrossCheckReport {

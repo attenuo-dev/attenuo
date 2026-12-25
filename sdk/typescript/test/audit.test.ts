@@ -275,6 +275,10 @@ describe("verifyExport", () => {
       const o = { checkpointPublicKeys: jwks };
       expect((await verifyExports([lines(empty)], o)).ok).toBe(false);
       expect((await verifyExports([lines(empty)], { ...o, allowEmpty: true })).ok).toBe(true);
+      const two = [lines(empty), lines(await makeExport())];
+      const set = await verifyExports(two, { ...o, allowEmpty: true });
+      expect(set.ok).toBe(false);
+      expect(set.files[0]!.emptyRejected).toBe(false);
     }
     // A header that names entries the file does not hold: cut short, whatever is accepted.
     const cut = (await makeExport()).slice(0, 1);
@@ -974,7 +978,7 @@ describe.skipIf(!existsSync(GOLDEN))("shipped anchors in the golden files", () =
   });
 
   it("fails an export that is to run to the head when newer items were shipped", async () => {
-    expect(goldenChecks()).toHaveLength(22);
+    expect(goldenChecks()).toHaveLength(30);
     expect((await goldenCross("archive-1.jsonl", "shipped.jsonl")).ok).toBe(true);
     const r = await goldenCross("archive-1.jsonl", "shipped.jsonl", true);
     expect(r.ok).toBe(false);

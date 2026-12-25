@@ -232,6 +232,10 @@ def test_an_export_with_no_entry_fails_unless_it_is_accepted() -> None:
         # In a list each file is held to it.
         files = verify_exports([lines(empty)], checkpoint_public_keys=JWKS)
         assert not files.ok and files.files[0].empty_rejected
+        files = verify_exports(
+            [lines(empty), lines(make_export())], checkpoint_public_keys=JWKS, allow_empty=True
+        )
+        assert not files.ok and not files.files[0].empty_rejected
         assert verify_exports([lines(empty)], checkpoint_public_keys=JWKS, allow_empty=True).ok
     # A header that names entries the file does not hold: cut short, whatever is accepted.
     cut = [o for o in make_export() if o["type"] == "header"]
@@ -913,7 +917,7 @@ def test_the_golden_archives_and_retained_export_account_for_both_shipped_anchor
 
 @needs_golden
 def test_an_export_that_is_to_run_to_the_head_fails_when_newer_items_were_shipped() -> None:
-    assert len(golden_checks()) == 22
+    assert len(golden_checks()) == 30
     assert golden_cross("archive-1.jsonl", "shipped.jsonl").ok
     r = golden_cross("archive-1.jsonl", "shipped.jsonl", expect_head=True)
     assert not r.ok

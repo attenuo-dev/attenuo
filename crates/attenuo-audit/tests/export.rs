@@ -328,7 +328,7 @@ fn parser_rejects_garbage_unknown_lines_and_foreign_formats() {
     assert!(r.report.ok && !r.truncated && !r.empty_rejected, "{r:?}");
 }
 
-/// An export with no entry holds nothing that is signed, so it fails unless the caller accepts
+/// An export with no entry shows nothing of what the log holds, so it fails unless the caller accepts
 /// it. What the reader that streams the file answers is the same.
 #[test]
 fn an_export_with_no_entry_fails_unless_it_is_accepted() {

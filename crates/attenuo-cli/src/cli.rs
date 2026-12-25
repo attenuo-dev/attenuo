@@ -1680,8 +1680,8 @@ pub(crate) enum AuditCmd {
         #[arg(long, requires = "file")]
         allow_unsigned_tail: bool,
         /// With `--file`: accept an export that holds no entry (of a log with none yet, or of a
-        /// range past its head). Without it such a file fails: it holds nothing that is signed,
-        /// so it says nothing about the log. A file that holds no entry although its header
+        /// range past its head). Without it such a file fails: it shows nothing of what the
+        /// log holds. A file that holds no entry although its header
         /// names some fails either way. Several files never link when one of them is empty.
         #[arg(long, requires = "file")]
         allow_empty: bool,
@@ -1699,9 +1699,12 @@ pub(crate) enum AuditCmd {
         /// With `--checkpoints`: the export is to run to the head of the log, so a shipped
         /// checkpoint past its end is a mismatch, and so is a shipped prune anchor whose prune
         /// record is past it. A shipped file with no checkpoint fails too: nothing in it shows
-        /// how far the log ran. Without this flag, newer shipped items are only counted. With
-        /// several files it applies to the last one only. Collect the shipped copies first and
-        /// export after that: a checkpoint shipped after the export is past its end too.
+        /// how far the log ran. An export that starts after the newest shipped checkpoint fails
+        /// unless its header holds the anchor of the prune before it, or its first entry follows
+        /// the one that checkpoint signs. Without this flag, newer shipped items are only
+        /// counted. With several files it applies to the last one only. Collect the shipped
+        /// copies first and export after that: a checkpoint signed after the export is past its
+        /// end too.
         #[arg(long, requires = "checkpoints")]
         expect_head: bool,
         /// Verify this tenant's audit chain, not the default chain's. Without `--file`, the

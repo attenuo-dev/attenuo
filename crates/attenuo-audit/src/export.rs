@@ -615,8 +615,7 @@ pub struct VerifyOptions {
     /// verifies should vouch for every entry in it. The CLI's `--allow-unsigned-tail`.
     pub allow_unsigned_tail: bool,
     /// Accept an export that holds no entry (the export of a log with none yet, or of a range
-    /// past its head). Off by default: such a file holds nothing that is signed, so it says
-    /// nothing about the log. The CLI's `--allow-empty`.
+    /// past its head). Off by default: such a file shows nothing of what the log holds. The CLI's `--allow-empty`.
     pub allow_empty: bool,
 }
 
@@ -932,7 +931,7 @@ where
     };
     let outside_range = facts.outside_range;
     let unsigned_tail_rejected = report.unsigned_tail > 0 && !options.allow_unsigned_tail;
-    // With no entry nothing in the file is signed: the header is not.
+    // With no entry the file shows nothing of what the log holds.
     let empty_rejected = facts.count == 0 && !truncated && !options.allow_empty;
     if truncated || outside_range > 0 || unsigned_tail_rejected || empty_rejected {
         report.ok = false;
