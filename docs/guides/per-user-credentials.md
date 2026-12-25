@@ -1,6 +1,6 @@
 # Calling an MCP server as the user
 
-**Experimental.** It may change in any release; every change is announced in the CHANGELOG. Off unless you configure it. A tenant's file can have it too ([below](#in-a-tenants-file)), but no release lets you turn tenants on yet. It was tested against a fake broker, and run with Keycloak 26.8.2 in dev mode, all on one machine over plain HTTP, with two users and two small MCP servers of a script ([what was tried](#what-was-tried)). No other broker was tried.
+**Experimental.** It may change in any release; every change is announced in the CHANGELOG. Off unless you configure it. A tenant's file can have it too ([below](#in-a-tenants-file)), with [tenancy on](turning-tenancy-on.md), which is experimental too and not in a release yet. It was tested against a fake broker, and run with Keycloak 26.8.2 in dev mode, all on one machine over plain HTTP, with two users and two small MCP servers of a script ([what was tried](#what-was-tried)). No other broker was tried.
 
 Without this, attenuo sends one shared secret to an MCP server, whoever the user is ([`[upstreams.credential]`](../reference/config.md#upstreamscredential)). With it:
 
@@ -58,7 +58,7 @@ The server reads the client secret once, at start. A change of it, or of any of 
 
 ### In a tenant's file
 
-**Tenants cannot be turned on yet**: a server with `[tenancy] enabled = true` does not start. This part says what is built for them.
+This part is only for a server with [tenancy on](turning-tenancy-on.md), which is experimental and off unless you configure it.
 
 The sections go into the tenant's own file, `<directory>/<name>/tenant.toml`. Here is the tenant `acme`:
 

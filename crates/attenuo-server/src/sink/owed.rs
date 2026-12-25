@@ -358,7 +358,7 @@ mod tests {
             lines.display().to_string()
         );
         config.audit.sink = Some(toml::from_str(&sink).unwrap());
-        Arc::new(AppState::from_config_accepting_tenancy_for_tests(&config).unwrap())
+        Arc::new(AppState::from_config(&config).unwrap())
     }
 
     /// How often each checkpoint is in the file `lines`, or in the one of its name that a

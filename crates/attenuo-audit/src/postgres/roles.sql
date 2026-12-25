@@ -16,8 +16,8 @@
 -- Roles (roles belong to the whole cluster, not to the database):
 --
 -- * attenuo_migrate (login): owns the schema and every table in it. Used only by
---   `attenuo store migrate`, `store import`, `store activate-format` and, once it is
---   available, `store enable-tenancy`, never by the server.
+--   `attenuo store migrate`, `store import`, `store activate-format`, `store enable-tenancy`
+--   and `tenant import`, never by the server.
 -- * attenuo_runtime (no login): the group that holds the server's grants. The migrations
 --   grant it the lease-store tables and the audit tables (`GRANT ... TO attenuo_runtime`):
 --   on `audit`, `checkpoints` and `audit_anchors` only `SELECT` and `INSERT`, so it can

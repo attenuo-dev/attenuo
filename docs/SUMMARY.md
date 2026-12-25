@@ -30,6 +30,7 @@
   - [Leases and revocation](concepts/leases-and-revocation.md)
   - [Audit log](concepts/audit-log.md)
   - [Enforcement points](concepts/enforcement-points.md)
+  - [Glossary](concepts/glossary.md)
 
 # Specification
 
@@ -86,8 +87,8 @@
   - [Encrypting stored data (not in any release yet)](guides/encrypting-stored-data.md)
     - [When the encryption key is lost](guides/lost-encryption-key.md)
   - [Upgrading](guides/upgrading.md)
-  - [Turning tenancy on (not in this release)](guides/turning-tenancy-on.md)
-    - [Importing a tenant (not in this release)](guides/importing-a-tenant.md)
+  - [Turning tenancy on (experimental)](guides/turning-tenancy-on.md)
+    - [Importing a tenant (experimental)](guides/importing-a-tenant.md)
   - [Kubernetes hardening](guides/kubernetes-hardening.md)
   - [Capacity](guides/capacity.md)
 

@@ -1,4 +1,4 @@
-//! The store's tenancy rules at a start on SQLite, through the tests' seam: the refusals, the
+//! The store's tenancy rules at a start on SQLite (`AppState::from_config`): the refusals, the
 //! step that finishes turning tenancy on, and a stop between each of its steps, after which a
 //! start either finishes the step or refuses with nothing changed.
 
@@ -15,8 +15,7 @@ use crate::config::{Config, TenancySection};
 use crate::state::AppState;
 
 /// Tests: point `config` at a new SQLite store in `dir`, enabled for tenancy by the command
-/// (pending: the step is left to the start), and read it as a build that reads tenancy
-/// records. Answers the store's place.
+/// (pending: the step is left to the start). Answers the store's place.
 pub(crate) fn pending_sqlite_for_tests(
     config: &mut crate::config::Config,
     dir: &std::path::Path,
@@ -33,7 +32,6 @@ pub(crate) fn pending_sqlite_for_tests(
         .expect("the store")
         .to_string_lossy()
         .into_owned();
-    attenuo_audit::read_as_tenancy_build_for_tests(&place);
     config.audit.sqlite_path = path.to_string_lossy().into_owned();
     place
 }
@@ -139,7 +137,7 @@ impl Fixture {
         if self.pins_as_stored && self.db().exists() {
             pin_as_stored(&mut config, self.markers());
         }
-        AppState::from_config_accepting_tenancy_for_tests(&config)
+        AppState::from_config(&config)
     }
 
     /// The configs of a server without tenancy on this store: no `[tenancy]`, and
@@ -227,10 +225,7 @@ fn a_start_with_tenancy_on_refuses_a_store_not_enabled() {
     // `:memory:` is never enabled.
     let mut memory = f.config.clone();
     memory.audit.sqlite_path = ":memory:".into();
-    refused_with(
-        AppState::from_config_accepting_tenancy_for_tests(&memory),
-        TENANCY_STORE_NOT_ENABLED,
-    );
+    refused_with(AppState::from_config(&memory), TENANCY_STORE_NOT_ENABLED);
 }
 
 #[test]
@@ -240,11 +235,11 @@ fn a_start_with_tenancy_off_refuses_a_pending_store() {
     // No `[tenancy]`, and `[tenancy] enabled = false`: the same server.
     for off in f.tenancy_off() {
         let e = refused_with(AppState::from_config(&off), TENANCY_REQUIRED_BY_STORE);
-        // The cause and the way out, as this version has it.
+        // The cause and both ways out.
         for part in [
             "attenuo store enable-tenancy",
             "cannot be undone",
-            "This version does not accept that setting yet",
+            "Set [tenancy] enabled = true, with the directory of the tenants",
             "restore the backup made before it was enabled",
         ] {
             assert!(e.contains(part), "{part}: {e}");
@@ -654,6 +649,46 @@ fn a_tenant_cannot_sign_with_the_platform_key_at_a_start() {
             .chain_signer_kid(&TenantId::platform()),
         Some(f.kid_on_disk())
     );
+}
+
+/// A step that stops on a fault of the store is refused with what failed: the step, and not
+/// the read of the store's state.
+#[test]
+fn a_step_that_fails_says_that_it_could_not_be_finished() {
+    let (f, place) = Fixture::new().pending();
+    hooks::set(&place, Box::new(|_, _| Err(AuditError::NoCheckpointSigner)));
+    let e = refused_with(
+        f.start(),
+        "the step that turns tenancy on for this store could not be finished",
+    );
+    assert!(!e.contains("could not be read"), "{e}");
+}
+
+/// The first start finishes the step on a store whose default chain is past its bound of
+/// unsigned entries, as one is whose `checkpoint_every` was lowered. This shows how a start on
+/// SQLite behaves, and does not depend on the record being held to no bound: the signer runs
+/// before the step there, and shortens the tail. The takeover on Postgres is the case that does
+/// (`a_takeover_finishes_the_step_past_the_bound_of_unsigned_entries`).
+#[test]
+fn a_start_finishes_the_step_past_the_bound_of_unsigned_entries() {
+    let (mut f, _) = Fixture::new().pending();
+    let before = f.store();
+    for i in 0..5 {
+        let record = crate::routes::admin_record(
+            &crate::takeover::who(),
+            "admin.test.activity",
+            attenuo_core::Decision::Allow,
+            crate::routes::REASON_ADMIN_ACTION,
+            Vec::new(),
+            serde_json::json!({ "i": i }),
+            time::OffsetDateTime::now_utc(),
+        );
+        before.append(record).unwrap();
+    }
+    drop(before);
+    f.config.audit.checkpoint_every = 1;
+    drop(f.start().unwrap());
+    assert_eq!(f.written(), ("enabled", Some(1), 1, 1));
 }
 
 /// The platform key rotated between the two records (the key the first record names moved to
@@ -1337,8 +1372,7 @@ pub(crate) fn import_as(
     single_tenant_store(&path, source);
     // The marker's times have whole seconds, and are never before the source's records.
     let at = time::OffsetDateTime::now_utc() + time::Duration::seconds(1);
-    let mut ask = TenantImport::new(name, &path, source_jwks(source), "ops", at);
-    ask.reader = attenuo_audit::TENANCY_READER_VERSION;
+    let ask = TenantImport::new(name, &path, source_jwks(source), "ops", at);
     match tenant_import(target, &ask).expect("the import") {
         TenantImportReport::Imported(marker, _) => *marker,
         other => panic!("not imported: {other:?}"),
@@ -3990,7 +4024,7 @@ fn a_config_fault_leaves_a_pending_store_as_it_was() {
     for (what, says, fault) in faults {
         let mut config = f.config.clone();
         fault(&mut config, &f.root);
-        let e = AppState::from_config_accepting_tenancy_for_tests(&config)
+        let e = AppState::from_config(&config)
             .err()
             .unwrap_or_else(|| panic!("{what}: started"));
         let e = format!("{e:#}");

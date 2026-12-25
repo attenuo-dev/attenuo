@@ -11,7 +11,9 @@
 //! ([`crate::signer`]), and those that start with `attenuo-delegation-` for the certificates of
 //! delegated token keys ([`crate::delegation`]). The key is the issuer's own Ed25519 key (in a
 //! file or held by an external signer), so a verifier needs nothing beyond the JWKS the server
-//! already publishes.
+//! already publishes; or the audit key, when the issuer has one
+//! ([`crate::Issuer::with_audit_key`]), which that JWKS does not list. The keys to verify with are
+//! [`crate::Issuer::trusted_public_keys`] in both cases.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -43,7 +45,8 @@ pub(crate) fn frame(context: &str, payload: &[u8]) -> Vec<u8> {
     msg
 }
 
-/// A cloneable handle that signs with the issuer's current key (see `Issuer::detached_signer`).
+/// A cloneable handle that signs with the issuer's audit key, or with the issuer key when it has
+/// none (see [`crate::Issuer::detached_signer`]).
 ///
 /// It is the audit log's signer, so each of its signatures is asked of an external signer as
 /// [`SignatureClass::Audit`]. Nothing that a caller can ask for at will may be signed with it:
@@ -86,12 +89,12 @@ impl DetachedSigner {
         }
     }
 
-    /// `kid` of the signing key, as it appears in the JWKS.
+    /// `kid` of the signing key, as in [`crate::Issuer::trusted_public_keys`].
     pub fn kid(&self) -> String {
         self.key.public_key().kid()
     }
 
-    /// The signing key's raw 32-byte Ed25519 public key (the `x` of its JWKS entry), to check
+    /// The signing key's raw 32-byte Ed25519 public key (the `x` of a JWK), to check
     /// a signature with [`verify_detached`].
     pub fn public_key(&self) -> Vec<u8> {
         self.key.public_key().raw().to_vec()

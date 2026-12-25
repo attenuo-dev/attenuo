@@ -66,7 +66,6 @@ fn enabled(test: &str) -> Option<Schema> {
         at: NOW,
     };
     attenuo_audit::postgres::enable_tenancy(&s.config, &ask).unwrap();
-    attenuo_audit::read_as_tenancy_build_for_tests(&s.config.schema);
     s.lead(|log| s.place.enable(log));
     Some(s)
 }

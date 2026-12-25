@@ -1,5 +1,5 @@
-//! The name guard on SQLite (`crate::tenancy::names`), through a real start of the tests'
-//! seam: a retired name is refused at a start and at a tenants reload, a missing, disabled or
+//! The name guard on SQLite (`crate::tenancy::names`), through a real
+//! start: a retired name is refused at a start and at a tenants reload, a missing, disabled or
 //! unreadable directory never retires a name, a retire needs a disabled or absent tenant and
 //! writes its records in both chains, a reuse needs the current confirmation and a key that
 //! verifies the old chain, and a stop between the records and the row is put right at the
@@ -156,9 +156,7 @@ impl Fixture {
     }
 
     fn try_start(&self) -> anyhow::Result<Server> {
-        let state = Arc::new(AppState::from_config_accepting_tenancy_for_tests(
-            &self.config,
-        )?);
+        let state = Arc::new(AppState::from_config(&self.config)?);
         let mut plain = self.config.clone();
         plain.tenancy = None;
         Ok(Server {
@@ -684,6 +682,76 @@ async fn a_confirmation_does_not_serve_other_files() {
     assert_eq!(s.row("acme"), Some(NameState::Retired));
 }
 
+/// A disabled tenant is retired when its chain is past its bound of unsigned entries: the chain
+/// has no keys while the tenant is disabled, so nothing can shorten it. Both chains get the
+/// record, and the name is refused from then on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disabled_tenant_is_retired_past_the_bound_of_unsigned_entries() {
+    let mut f = Fixture::new();
+    f.config.audit.checkpoint_every = 1000;
+    f.tenant("acme", true);
+    let s = f.start();
+    s.activity("acme", 3);
+    drop(s);
+    f.tenant("acme", false);
+    f.config.audit.checkpoint_every = 1;
+    let s = f.start();
+    assert_eq!(s.chain_kid("acme"), None);
+    let (status, body) = s.retire("acme").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(s.row("acme"), Some(NameState::Retired));
+    let mine = s.records_in(&tenant_id("acme"), TOOL_TENANT_RETIRED);
+    assert_eq!(mine.len(), 1);
+    assert_eq!(
+        s.records_in(&TenantId::platform(), TOOL_TENANT_RETIRED),
+        mine
+    );
+}
+
+/// The platform chain refuses its record of a retire while the tenant's chain is past its bound of
+/// unsigned entries: the tenant's chain has the `allow` and then the `deny` that says that it was
+/// not made. The tenant stays as it was, and the next retire is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retire_not_made_is_corrected_past_the_bound_of_unsigned_entries() {
+    let mut f = Fixture::new();
+    f.config.audit.checkpoint_every = 1000;
+    f.tenant("acme", true);
+    let s = f.start();
+    s.activity("acme", 3);
+    drop(s);
+    f.tenant("acme", false);
+    f.config.audit.checkpoint_every = 1;
+    let s = f.start();
+    // The tenant's own record goes by, then the platform's is refused.
+    let refused = attenuo_audit::CommitFault::BusyLeftOpen;
+    s.state.unscoped_audit().fail_commit_after(1, refused, true);
+    let (status, body) = s.retire("acme").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["code"], "admin_action_not_audited", "{body}");
+    let rows = s
+        .state
+        .unscoped_audit()
+        .chain_range(&tenant_id("acme"), 4, 100)
+        .unwrap();
+    let said: Vec<_> = rows
+        .iter()
+        .map(|e| (e.record.tool.as_str(), e.record.decision.clone()))
+        .collect();
+    assert_eq!(
+        said,
+        [
+            (TOOL_TENANT_RETIRED, Decision::Allow),
+            (TOOL_TENANT_RETIRED, Decision::Deny)
+        ]
+    );
+    assert_eq!(rows[1].record.reason, attenuo_audit::TENANT_NOT_RETIRED);
+    assert_eq!(retires(&s, Decision::Allow), [1, 0]);
+    assert_eq!(s.row("acme"), Some(NameState::Served));
+    assert!(still_loaded(&s));
+    let (status, body) = s.retire("acme").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
 /// A retired name is served again only with the current confirmation, by a tenants reload:
 /// a wrong one is refused, a current one at a start waits for the reload, and one that went
 /// stale (the old chain grew) is refused. Then `tenant.name_reused` is in both chains, one id,
@@ -759,6 +827,36 @@ async fn reuse_names_needs_the_current_confirmation() {
     s.reload().await;
     assert_eq!(s.records_in(&acme, TOOL_TENANT_NAME_REUSED).len(), 1);
     assert!(s.serves("acme"));
+}
+
+/// A confirmed reuse is served with `checkpoint_every = 1`: the record of the retire is the one
+/// unsigned entry the old chain's bound takes, and the record of the reuse goes to the chain
+/// before it has its keys. Under them the signer then covers both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_is_reused_past_the_bound_of_unsigned_entries() {
+    let mut f = Fixture::new();
+    f.config.audit.checkpoint_every = 1;
+    f.tenant("acme", true);
+    let s = f.start();
+    s.activity("acme", 2);
+    s.signed("acme");
+    f.tenant("acme", false);
+    s.reload().await;
+    let (status, body) = s.retire("acme").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    drop(s);
+    f.tenant("acme", true);
+    let confirm = confirm_in(&f.start().last_error("acme").unwrap());
+    f.reuse(&[("acme", &confirm)]);
+    let s = f.start();
+    s.reload().await;
+    assert!(s.serves("acme"));
+    let acme = tenant_id("acme");
+    assert_eq!(s.records_in(&acme, TOOL_TENANT_NAME_REUSED).len(), 1);
+    let audit = s.state.unscoped_audit();
+    let head = audit.chain_head(&acme).unwrap().unwrap().seq;
+    let cp = audit.chain_checkpoint_signed(&acme, s.state.now()).unwrap();
+    assert!(cp.seq >= head);
 }
 
 /// While a takeover holds its records back, a confirmed reuse waits: the name is refused, no

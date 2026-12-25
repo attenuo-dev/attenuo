@@ -1,7 +1,7 @@
 // Browser test of the console's tenant pages (tenancy on, ADR-0039). Run it with
 // scripts/console-smoke.sh, which starts crates/attenuo-server/examples/console_tenants.rs (a
-// real server whose tenancy is turned on through the test-only constructor, since a config
-// file cannot turn it on yet) with console sign-in and the fake provider of
+// real server that marks its own store for tenancy through a test-only constructor, where an
+// operator runs `attenuo store enable-tenancy`) with console sign-in and the fake provider of
 // examples/console_sso.rs, plus the users' identity provider of examples/mock_idp.rs.
 //
 // The server has three tenants, alpha, beta and gamma, with the same agent id, the same user

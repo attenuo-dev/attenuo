@@ -174,7 +174,7 @@ A failed freshness, strength or account check leaves the session as it was. When
 
 ### Tenants
 
-Multi-tenancy cannot be turned on in this release (`[tenancy] enabled = true` refuses to start). What follows is how the console behaves once it can; with tenancy off the console is exactly as described in the rest of this guide.
+This part is only for a server with tenancy on ([Turning tenancy on](turning-tenancy-on.md)). Multi-tenancy is experimental, off unless you configure it, on main and not in a release yet. With tenancy off the console is exactly as described in the rest of this guide.
 
 With tenancy on, a sign-in has a role per place: on the platform, in the default tenant, and in each other tenant. The platform's own `[[admin_ui.oidc.roles]]` give the first two (`scope = "platform"` or `tenant = "default"` on each entry; an entry with neither gives nothing), and each tenant's `[[console_roles]]` in its `tenant.toml` give that tenant's ([config reference](../reference/config.md#the-tenant-file-tenanttoml)):
 
