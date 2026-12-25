@@ -2,6 +2,7 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use attenuo_core::media::{media_of, Media};
+use attenuo_kms::net::url_host_is_loopback;
 use attenuo_token::dpop::{DPOP_NONCE_HEADER, USE_DPOP_NONCE};
 use attenuo_token::DpopKey;
 use reqwest::header::HeaderMap;
@@ -80,6 +81,8 @@ pub(crate) struct Client {
     /// certificate. Requests are also built with it, so a request sent from its builder
     /// directly carries no certificate either.
     plain_http: reqwest::Client,
+    /// As `plain_http`, for a loopback host: never through a proxy ([`direct_if_loopback`]).
+    loopback_http: reqwest::Client,
     base: String,
     /// Where `/admin/*` goes: `--admin-server` when given, else `base`.
     admin_base: String,
@@ -123,8 +126,9 @@ impl Client {
         let tls_warning =
             tls.check_targets(&base, admin_base_given.then_some(admin_base.as_str()))?;
         Ok(Self {
-            http: tls.build(Target::Server, client_builder())?,
+            http: tls.build(Target::Server, client_builder_for(&base))?,
             plain_http: tls.build(Target::Admin, client_builder())?,
+            loopback_http: tls.build(Target::Admin, client_builder().no_proxy())?,
             base,
             admin_base,
             admin_base_given,
@@ -205,10 +209,12 @@ impl Client {
     /// has the origin (scheme, host and port) of `--server`, the client without the
     /// certificate for every other URL. So `--admin-server` on another origin never gets the
     /// certificate, whatever prefix either base URL has. One on the same origin as
-    /// `--server` is the same host, and does.
+    /// `--server` is the same host, and does. A request to a loopback host never goes through a
+    /// proxy, whichever client it gets.
     fn client_for(&self, url: &reqwest::Url) -> &reqwest::Client {
         match (origin(url.as_str()), origin(&self.base)) {
             (Some(a), Some(b)) if a == b => &self.http,
+            _ if url_host_is_loopback(url.as_str()) => &self.loopback_http,
             _ => &self.plain_http,
         }
     }
@@ -524,20 +530,8 @@ fn origin(url: &str) -> Option<(String, String, Option<u16>)> {
 /// Whether `url` is `http://` to a host that is not loopback, so that what is sent there and
 /// what is answered cross the network in cleartext.
 pub(crate) fn cleartext_to_remote(url: &str) -> bool {
-    let Ok(url) = reqwest::Url::parse(url) else {
-        return false;
-    };
-    if url.scheme() != "http" {
-        return false;
-    }
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    match host.parse::<std::net::IpAddr>() {
-        Ok(ip) => !ip.is_loopback(),
-        Err(_) => host != "localhost" && !host.ends_with(".localhost"),
-    }
+    let http = reqwest::Url::parse(url).is_ok_and(|u| u.scheme() == "http" && u.has_host());
+    http && !url_host_is_loopback(url)
 }
 
 /// The warning about a URL that [`cleartext_to_remote`] holds for; `flag` is the option that
@@ -640,13 +634,35 @@ pub(crate) fn stable_code(body: &Value) -> Option<&str> {
 ///
 /// This one trusts the built-in roots and presents no client certificate: it is for `init`,
 /// which talks to an MCP server, not to attenuo. [`Client`] and `approval verify --jwks` add
-/// the `--tls-*` options to [`client_builder`] themselves.
-pub(crate) fn http_client() -> Result<reqwest::Client> {
-    Ok(client_builder().build()?)
+/// the `--tls-*` options to [`client_builder_for`] themselves.
+///
+/// `url` is the one the client is for: see [`direct_if_loopback`].
+pub(crate) fn http_client(url: &str) -> Result<reqwest::Client> {
+    Ok(client_builder_for(url).build()?)
+}
+
+/// `builder` for a client that sends to `url`: to a loopback host it connects directly, never
+/// through a proxy that `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` names. A proxy
+/// on another machine would look for the server on its own loopback address, and any proxy sees
+/// the token of an `http://` request.
+pub(crate) fn direct_if_loopback(
+    builder: reqwest::ClientBuilder,
+    url: &str,
+) -> reqwest::ClientBuilder {
+    if url_host_is_loopback(url) {
+        builder.no_proxy()
+    } else {
+        builder
+    }
 }
 
 /// The settings of [`http_client`], before it is built.
-pub(crate) fn client_builder() -> reqwest::ClientBuilder {
+pub(crate) fn client_builder_for(url: &str) -> reqwest::ClientBuilder {
+    direct_if_loopback(client_builder(), url)
+}
+
+/// The settings every client shares; which hosts it sends to is not known here.
+fn client_builder() -> reqwest::ClientBuilder {
     attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
         .timeout(std::time::Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
@@ -809,6 +825,9 @@ mod tests {
             "http://attenuo.example",
             "http://10.0.0.5:8080",
             "http://[2001:db8::1]:8080",
+            // Names that a resolver may send anywhere.
+            "http://a.localhost",
+            "http://127.0.0.1.test",
         ] {
             assert!(cleartext_to_remote(remote), "{remote}");
         }
@@ -819,7 +838,7 @@ mod tests {
             "http://[::1]:8080",
             "http://localhost:8080",
             "http://LOCALHOST",
-            "http://a.localhost",
+            "not a url",
         ] {
             assert!(!cleartext_to_remote(fine), "{fine}");
         }

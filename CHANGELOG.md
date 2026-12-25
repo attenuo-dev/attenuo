@@ -210,6 +210,9 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 - `attenuo`: every command that sends a request to an `http://` URL whose host is not loopback (`--server`, `--admin-server`, `approval verify --jwks`) prints one warning to stderr for each of these options, as `connect` did. The request is sent as before ([CLI reference](docs/reference/cli.md#global-options)). `attenuo init` prints one for such an `--upstream` before it reads the list of tools.
 - `attenuo`: a token given on the command line as `--actor-token <JWT>`, `token inspect <JWT>` or `approval verify <TOKEN>` prints a warning to stderr, as `--token` and the other secrets do. Use `-` (stdin) or `--actor-token-file`. The guides and the demos now pipe the token in ([CLI reference](docs/reference/cli.md#secrets)).
 - The release image is built without a cache that is shared between workflow runs, as the release binaries are, and the job that publishes the Python package uploads the files only when their names and sha256 are the ones the build job gave it.
+- `attenuo` and the Python SDK connect to a server on a loopback host (`localhost`, an address in `127.0.0.0/8`, `[::1]`) directly, and never through the proxy that `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` names; every other host is reached as these and `NO_PROXY` say, as before ([CLI reference](docs/reference/cli.md#global-options)). The TypeScript SDK reads none of them itself.
+- `attenuo`: a name under `.localhost` counts as another host for the cleartext warning, since a resolver may send it elsewhere, so an `http://` URL with one prints the warning.
+- The release image is built with a Dockerfile frontend, a BuildKit and a QEMU that are named by digest, as its base images are.
 
 ### Fixed
 

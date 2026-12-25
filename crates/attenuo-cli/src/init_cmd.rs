@@ -335,7 +335,7 @@ impl Mcp<'_> {
 /// Ask the MCP server at `url` for its tools: the raw entries of every `tools/list` page.
 pub(crate) async fn discover(url: &str) -> Result<Vec<Value>> {
     let mut mcp = Mcp {
-        http: http_client()?,
+        http: http_client(url)?,
         url,
         session: None,
         protocol: None,

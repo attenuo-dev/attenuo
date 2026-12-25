@@ -1497,7 +1497,7 @@ async fn approval_verify(
             // origin of `--server`. Without a valid `--server`, no certificate at all.
             let http = match client.as_ref() {
                 Ok(c) => c.http_for_url(u)?,
-                Err(_) => tls.build(tls::Target::Admin, client::client_builder())?,
+                Err(_) => tls.build(tls::Target::Admin, client::client_builder_for(u))?,
             };
             let resp = http
                 .get(u)
