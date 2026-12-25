@@ -43,12 +43,9 @@ test-postgres-standby dir="/tmp/attenuo-pg-test-cluster":
     scripts/pg-test-cluster.sh up {{dir}} >/dev/null
     . {{dir}}/env && cargo test -p attenuo-audit --features postgres --test postgres_standby --locked; status=$?; scripts/pg-test-cluster.sh down {{dir}}; exit $status
 
-# the GitHub MCP leak demo, the multi-hop delegation demo, the spend limit demo and the IdP exchange demo, end to end
+# Run the scripted demos end to end, in the same order as the pre-push checks.
 demo:
-    bash examples/github-leak-demo/run.sh
-    bash examples/multi-hop-demo/run.sh
-    bash examples/spend-limit-demo/run.sh
-    bash examples/idp-exchange-demo/run.sh
+    bash scripts/dev.sh demo
 
 # the latest published release against this checkout: its database, its Python and TypeScript SDKs
 upgrade:
@@ -99,7 +96,7 @@ lean:
 deny:
     cargo deny check
 
-# everything CI runs that can run locally
+# Local checks including the demos. Run the upgrade and Postgres checks separately.
 ci: fmt clippy test demo guide walkthrough snippets policy docs links hygiene deny fuzz-check lean
 
 # print a random admin token
