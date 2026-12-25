@@ -1111,7 +1111,8 @@ async function inconsistency(env: Obj, cp: CheckpointFields): Promise<string | u
  *
  * With `expectHead` a shipped checkpoint past the export's end is a mismatch (it must verify too),
  * and so is a prune anchor whose prune record is past it. So is a shipped file with no checkpoint,
- * since nothing in it shows how far the log ran.
+ * since nothing in it shows how far the log ran. An export with no entry ends at seq 0, whatever
+ * range its header names, so every shipped checkpoint of an entry is past its end.
  *
  * The check takes the default chain only. An export of a tenant's chain or of the platform chain
  * throws `ExportError`. A checkpoint or an anchor that names a tenant, in either file, is a
@@ -1142,8 +1143,7 @@ export async function crossCheck(
     anchors.mismatches.unshift(ofATenant);
     anchors.ok = false;
   }
-  const from = header.from as number;
-  const to = header.to as number;
+  const { from, to } = rangeOf(header, entries, expectHead);
   const headerAnchor = (header.anchor ?? undefined) as Anchor | undefined;
   const exported = new Map(checkpoints.map((c) => [c.seq, checkpointFields(c)]));
   const entryHashes = new Map(entries.map((e) => [e.seq, e.entry_hash]));
@@ -1260,6 +1260,16 @@ export async function crossCheck(
   };
 }
 
+/**
+ * The first and the last seq of an export, as its header names them. One that is to run to the head
+ * of the log and holds no entry ends at seq 0: its header is not signed, and nothing in the file
+ * bears out the range it names.
+ */
+function rangeOf(header: Obj, entries: Entry[], expectHead: boolean): { from: number; to: number } {
+  const to = expectHead && entries.length === 0 ? 0 : (header.to as number);
+  return { from: header.from as number, to };
+}
+
 /** A mismatch at line 0 when a checkpoint or the header anchor of the export names a tenant. */
 function exportOfATenant(header: Obj, checkpoints: Checkpoint[]): ShippedMismatch | undefined {
   const signed = checkpoints.map((c) => ({ seq: c.seq, ...tenantMember(c) }));
@@ -1279,8 +1289,7 @@ async function checkAnchors(
   keys: Keys,
   expectHead: boolean,
 ): Promise<AnchorCheckReport> {
-  const from = header.from as number;
-  const to = header.to as number;
+  const { from, to } = rangeOf(header, entries, expectHead);
   const lastEntry = entries[entries.length - 1];
   const last = lastEntry === undefined ? to : Math.max(lastEntry.seq, to);
   const end = lastEntry?.seq;

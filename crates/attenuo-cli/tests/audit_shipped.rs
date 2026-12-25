@@ -287,6 +287,9 @@ fn audit_verify_holds_a_file_to_the_shipped_head_and_refuses_an_empty_one() {
     for files in [&["whole.jsonl"][..], &["first.jsonl", "last.jsonl"][..]] {
         let (code, out, err) = run(files, &head);
         assert_eq!(code, Some(0), "{files:?}: {out} {err}");
+        // The note on the first of two does not name an option that was given.
+        assert_eq!(out.contains("newer than this export"), files.len() == 2);
+        assert!(!out.contains("pass --expect-head"), "{out}");
     }
 
     // Nothing shipped shows no head.
@@ -348,9 +351,16 @@ fn audit_verify_holds_a_file_to_the_shipped_head_and_refuses_an_empty_one() {
     );
     let (code, out, _) = run(&["none.jsonl"], &["--allow-empty"]);
     assert_eq!(code, Some(0), "{out}");
-    // Accepted as empty, it still does not run to the shipped head.
-    let (code, out, _) = run(&["none.jsonl"], &[&head[..], &["--allow-empty"]].concat());
-    assert_eq!(code, Some(2), "{out}");
+    // Accepted as empty, it still does not run to the shipped head, whatever range it names.
+    std::fs::write(path("later.jsonl"), export(1000, 999)).unwrap();
+    std::fs::write(path("after.jsonl"), export(7, 6)).unwrap();
+    for file in ["none.jsonl", "later.jsonl", "after.jsonl"] {
+        let (code, out, _) = run(&[file], &[&shipped[..], &["--allow-empty"]].concat());
+        assert_eq!(code, Some(0), "{file}: {out}");
+        let (code, out, _) = run(&[file], &[&head[..], &["--allow-empty"]].concat());
+        assert_eq!(code, Some(2), "{file}: {out}");
+        assert!(out.contains("past the export's end at seq 0"), "{out}");
+    }
     let (code, _, err) = run(&[], &["--allow-empty"]);
     assert!(code != Some(0) && err.contains("--file"), "{err}");
 }

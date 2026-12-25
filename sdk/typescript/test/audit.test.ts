@@ -974,7 +974,7 @@ describe.skipIf(!existsSync(GOLDEN))("shipped anchors in the golden files", () =
   });
 
   it("fails an export that is to run to the head when newer items were shipped", async () => {
-    expect(goldenChecks()).toHaveLength(18);
+    expect(goldenChecks()).toHaveLength(22);
     expect((await goldenCross("archive-1.jsonl", "shipped.jsonl")).ok).toBe(true);
     const r = await goldenCross("archive-1.jsonl", "shipped.jsonl", true);
     expect(r.ok).toBe(false);

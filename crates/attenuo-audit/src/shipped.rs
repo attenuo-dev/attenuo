@@ -321,9 +321,23 @@ pub struct CrossCheckOptions {
     /// The export is to run to the head of the log (the CLI's `--expect-head`). A shipped item
     /// that shows a longer log is then a mismatch: a checkpoint past the export's end, or a
     /// prune anchor whose prune record is past it. So is a shipped file with no checkpoint at
-    /// all, since nothing in it shows how far the log ran. Take the shipped copies first and
-    /// the export after them: a checkpoint signed in between is past the export's end too.
+    /// all, since nothing in it shows how far the log ran. An export with no entry ends at
+    /// seq 0, whatever range its header names, so every shipped checkpoint of an entry is past
+    /// its end. Take the shipped copies first and the export after them: a checkpoint signed in
+    /// between is past the export's end too.
     pub expect_head: bool,
+}
+
+/// The first seq of `export` and its last one, as its header names them. An export that is to run
+/// to the head of the log and holds no entry ends at seq 0: its header is not signed, and nothing
+/// in the file bears out the range it names.
+fn range_of(export: &Export, options: CrossCheckOptions) -> (u64, u64) {
+    let (from, to) = export.header.as_ref().map_or((1, 0), |h| (h.from, h.to));
+    if options.expect_head && export.entries.is_empty() {
+        (from, 0)
+    } else {
+        (from, to)
+    }
 }
 
 /// [`cross_check_with`] and the default options: shipped checkpoints past the export's end are
@@ -364,7 +378,7 @@ pub fn cross_check_with(
     keys: &CheckpointKeys,
     options: CrossCheckOptions,
 ) -> CrossCheckReport {
-    let (from, to) = export.header.as_ref().map_or((1, 0), |h| (h.from, h.to));
+    let (from, to) = range_of(export, options);
     let exported: BTreeMap<u64, &Checkpoint> =
         export.checkpoints.iter().map(|c| (c.seq, c)).collect();
     let entry_hash: BTreeMap<u64, &str> = export
@@ -678,7 +692,7 @@ pub fn cross_check_anchors_with(
     keys: &CheckpointKeys,
     options: CrossCheckOptions,
 ) -> AnchorCheckReport {
-    let (from, to) = export.header.as_ref().map_or((1, 0), |h| (h.from, h.to));
+    let (from, to) = range_of(export, options);
     let last = export.entries.last().map_or(to, |e| e.seq.max(to));
     let header_anchor = export.header.as_ref().and_then(|h| h.anchor.as_ref());
     let mut mismatches = Vec::new();

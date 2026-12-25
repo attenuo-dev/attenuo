@@ -1907,7 +1907,7 @@ fn write_golden_files() {
 /// Writes the golden files made from the committed ones, so they can change without new
 /// uuids everywhere: `shipped-relabelled.jsonl` (see [`relabelled_checkpoint`]),
 /// `shipped-newest-unsigned.jsonl` (see [`newest_unsigned`]), `shipped-anchors-only.jsonl` (see
-/// [`anchors_only`]), then `cross-checks.json`, what the Rust cross-checks answer for each
+/// [`anchors_only`]), the two of [`empty_export`], then `cross-checks.json`, what the Rust cross-checks answer for each
 /// export and shipped file, for the other suites.
 ///
 /// [`write_golden_files`] runs it; run it alone with `cargo test -p attenuo-audit --test
@@ -1920,6 +1920,17 @@ fn write_derived_golden_files() {
     std::fs::write(dir.join(GOLDEN_RELABELLED), relabelled_checkpoint(&shipped)).unwrap();
     std::fs::write(dir.join(GOLDEN_NEWEST_UNSIGNED), newest_unsigned(&shipped)).unwrap();
     std::fs::write(dir.join(GOLDEN_ANCHORS_ONLY), anchors_only(&shipped)).unwrap();
+    let retained = std::fs::read_to_string(dir.join("retained.jsonl")).unwrap();
+    std::fs::write(
+        dir.join(GOLDEN_EMPTY_LATER),
+        empty_export(&retained, 1000, false),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(GOLDEN_EMPTY_ANCHORED),
+        empty_export(&retained, 11, true),
+    )
+    .unwrap();
     let checks = serde_json::to_string_pretty(&golden_checks()).unwrap() + "\n";
     std::fs::write(dir.join(GOLDEN_CHECKS), checks).unwrap();
 }
@@ -1983,6 +1994,22 @@ fn anchors_only(shipped: &str) -> String {
         .collect()
 }
 
+/// Exports with no entry, whose headers name a range past the head of the log: one that starts
+/// far past it, and one that carries on from the last prune's anchor.
+const GOLDEN_EMPTY_LATER: &str = "empty-later.jsonl";
+const GOLDEN_EMPTY_ANCHORED: &str = "empty-anchored.jsonl";
+
+/// The header line of the `retained` export, naming `from` to `from - 1`, with its anchor or not.
+fn empty_export(retained: &str, from: u64, anchored: bool) -> String {
+    let mut h: Value = serde_json::from_str(retained.lines().next().unwrap()).unwrap();
+    h["from"] = json!(from);
+    h["to"] = json!(from - 1);
+    if !anchored {
+        h.as_object_mut().unwrap().remove("anchor");
+    }
+    format!("{h}\n")
+}
+
 /// The committed derived files are the ones made now from the committed shipped file.
 #[test]
 fn the_golden_derived_files_are_current() {
@@ -1992,6 +2019,15 @@ fn the_golden_derived_files_are_current() {
     assert_eq!(read(GOLDEN_RELABELLED), relabelled_checkpoint(&shipped));
     assert_eq!(read(GOLDEN_NEWEST_UNSIGNED), newest_unsigned(&shipped));
     assert_eq!(read(GOLDEN_ANCHORS_ONLY), anchors_only(&shipped));
+    let retained = read("retained.jsonl");
+    assert_eq!(
+        read(GOLDEN_EMPTY_LATER),
+        empty_export(&retained, 1000, false)
+    );
+    assert_eq!(
+        read(GOLDEN_EMPTY_ANCHORED),
+        empty_export(&retained, 11, true)
+    );
 }
 
 /// The file of the verdicts the Rust cross-checks give on the golden files.
@@ -1999,7 +2035,7 @@ const GOLDEN_CHECKS: &str = "cross-checks.json";
 
 /// The export and shipped file of each verdict in [`GOLDEN_CHECKS`], and whether the export is
 /// to run to the head of the log.
-const GOLDEN_PAIRS: [(&str, &str, bool); 18] = [
+const GOLDEN_PAIRS: [(&str, &str, bool); 22] = [
     ("archive-1.jsonl", "shipped.jsonl", false),
     ("archive-2.jsonl", "shipped.jsonl", false),
     ("retained.jsonl", "shipped.jsonl", false),
@@ -2018,6 +2054,10 @@ const GOLDEN_PAIRS: [(&str, &str, bool); 18] = [
     ("archive-1.jsonl", GOLDEN_NEWEST_UNSIGNED, true),
     ("retained.jsonl", GOLDEN_ANCHORS_ONLY, false),
     ("retained.jsonl", GOLDEN_ANCHORS_ONLY, true),
+    (GOLDEN_EMPTY_LATER, "shipped.jsonl", false),
+    (GOLDEN_EMPTY_LATER, "shipped.jsonl", true),
+    (GOLDEN_EMPTY_ANCHORED, "shipped.jsonl", false),
+    (GOLDEN_EMPTY_ANCHORED, "shipped.jsonl", true),
 ];
 
 /// What `cross_check_with` and `cross_check_anchors_with` answer for each of [`GOLDEN_PAIRS`],
@@ -2187,6 +2227,20 @@ fn an_export_that_is_to_run_to_the_head_fails_when_newer_items_were_shipped() {
     assert!(c.mismatches[0].reason.contains("holds no checkpoint"));
     let (c, _) = run("retained.jsonl", GOLDEN_ANCHORS_ONLY, Default::default());
     assert!(c.ok);
+
+    // An export with no entry ends at seq 0, whatever range its header names: every shipped
+    // item is past that.
+    let shipped = parse_shipped(&read("shipped.jsonl")).unwrap();
+    let anchors = attenuo_audit::parse_shipped_anchors(&read("shipped.jsonl")).unwrap();
+    for file in [GOLDEN_EMPTY_LATER, GOLDEN_EMPTY_ANCHORED] {
+        let e = parse_export(&read(file)).unwrap();
+        assert!(e.entries.is_empty());
+        let c = cross_check_with(&e, &shipped, &keys, head);
+        let a = cross_check_anchors_with(&e, &anchors, &keys, head);
+        assert_eq!(at(&c.mismatches), [(10, 1), (12, 2), (13, 3), (14, 4)]);
+        assert_eq!(at(&a.mismatches), [(5, 5), (10, 6)], "{file}");
+        assert!(a.mismatches[0].reason.contains(past), "{a:?}");
+    }
 }
 
 /// The golden negative cases: each export verifies on its own, and the shipped anchors catch

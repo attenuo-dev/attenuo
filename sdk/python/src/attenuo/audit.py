@@ -1106,8 +1106,9 @@ def cross_check(
     ``expect_head`` says that the export is to run to the head of the log. A shipped checkpoint
     past its end is then a mismatch (it must verify too), and so is an anchor whose prune record is
     past it. So is a shipped file with no checkpoint, since nothing in it shows how far the log
-    ran. Collect the shipped copies first and export after that: a checkpoint signed in between is
-    past the export's end too.
+    ran. An export with no entry ends at seq 0, whatever range its header names, so every shipped
+    checkpoint of an entry is past its end. Collect the shipped copies first and export after that:
+    a checkpoint signed in between is past the export's end too.
 
     The check takes the default chain only. An export of a tenant's chain or of the platform
     chain raises :class:`ExportError`. A checkpoint or an anchor that names a tenant, in either
@@ -1129,7 +1130,7 @@ def cross_check(
     if of_a_tenant is not None:
         named = (of_a_tenant, *anchors.mismatches)
         anchors = replace(anchors, mismatches=named, ok=False)
-    lo, hi = header["from"], header["to"]
+    lo, hi = _range_of(header, entries, expect_head=expect_head)
     header_anchor = header.get("anchor")
     exported = {c["seq"]: _cp_members(c) for c in cps}
     entry_hashes = {e["seq"]: e["entry_hash"] for e in entries}
@@ -1236,6 +1237,15 @@ def cross_check(
     )
 
 
+def _range_of(
+    header: Mapping[str, Any], entries: list[dict[str, Any]], *, expect_head: bool
+) -> tuple[int, int]:
+    """The first and the last seq of an export, as its header names them. One that is to run to the
+    head of the log and holds no entry ends at seq 0: its header is not signed, and nothing in the
+    file bears out the range it names."""
+    return header["from"], 0 if expect_head and not entries else header["to"]
+
+
 def _export_of_a_tenant(
     header: Mapping[str, Any], cps: list[dict[str, Any]]
 ) -> ShippedMismatch | None:
@@ -1260,7 +1270,7 @@ def _check_anchors(
     expect_head: bool,
 ) -> AnchorCheckReport:
     """The Rust ``cross_check_anchors_with``, rule for rule."""
-    lo, hi = header["from"], header["to"]
+    lo, hi = _range_of(header, entries, expect_head=expect_head)
     last = max(entries[-1]["seq"], hi) if entries else hi
     end = entries[-1]["seq"] if entries else None
     raw_header_anchor = header.get("anchor")
