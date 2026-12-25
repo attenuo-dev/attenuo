@@ -30,6 +30,8 @@ mod enable_encryption_cmd;
 mod encryption_cmd;
 mod health;
 mod import_cmd;
+#[cfg(feature = "postgres")]
+mod import_key;
 mod init_cmd;
 mod jwt;
 mod open_cmd;

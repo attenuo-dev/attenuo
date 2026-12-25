@@ -61,7 +61,7 @@ What someone read or copied while the key worked stays with them after you take 
 
 - **Tenancy and encryption do not go together yet.** A config with `[encryption]` and `[tenancy] enabled = true` is refused, and so is a store with tenants.
 - **A store with console accounts or groups is refused.** They cannot be sealed yet.
-- **Moving to Postgres?** You can encrypt before or after the move. `attenuo store import` copies an encrypted SQLite file as it is sealed, and needs the same key in the new config ([details](../reference/cli.md#store-import)). Like the step on this page, it is not in any release yet.
+- **Moving to Postgres?** You can encrypt before or after the move. `attenuo store import` copies an encrypted SQLite file as it is sealed, and needs the same key in the new config, which you give it with `--config` ([details](../reference/cli.md#store-import)). Like the step on this page, it is not in any release yet.
 - **`:memory:`** cannot be used as the audit database with `[encryption]`.
 - **Linux, or another Unix** for a key file. The server also marks its process so that other processes of its account cannot read its memory and no core dump is written. On a system that has no such mark it logs a warning.
 
