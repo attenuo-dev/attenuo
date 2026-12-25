@@ -354,8 +354,8 @@ pub struct Metrics {
     epoch: std::time::Instant,
     audit_checkpoints: AtomicU64,
     /// `[audit.sink]` (SR-21): checkpoints delivered, delivery attempts that failed,
-    /// checkpoints dropped from a full queue, the queue depth, and when the oldest undelivered
-    /// checkpoint was queued (unix seconds, 0 when none).
+    /// items dropped (from a full queue, or at the end of a retired lane), the queue depth, and
+    /// when the oldest undelivered checkpoint was queued (unix seconds, 0 when none).
     audit_sink_delivered: AtomicU64,
     audit_sink_failures: AtomicU64,
     audit_sink_dropped: AtomicU64,
@@ -1642,7 +1642,8 @@ impl Metrics {
         self.audit_sink_failures.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Count one checkpoint dropped from a full sink queue.
+    /// Count one checkpoint dropped from a full sink queue, or one checkpoint or anchor that the
+    /// lane of a tenant no longer served still held when it ended.
     pub fn audit_sink_dropped(&self) {
         self.audit_sink_dropped.fetch_add(1, Ordering::Relaxed);
     }
@@ -2155,7 +2156,7 @@ impl Metrics {
         simple_counter(
             &mut out,
             "audit_sink_dropped_total",
-            "Checkpoints dropped from a full [audit.sink] queue before delivery.",
+            "Checkpoints and prune anchors [audit.sink] dropped before delivery: a checkpoint from a full queue, and what the lane of a tenant no longer served still held when it ended.",
             &self.audit_sink_dropped,
         );
         simple_gauge(
