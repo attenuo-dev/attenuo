@@ -6,7 +6,7 @@
 //! - [`wrapper`]: the key encryption key (KEK) of the section, opened now for a command
 //!   ([`build_wrapper`]), or at its first use for a server that starts without it
 //!   ([`OpeningWrapper`]).
-//! - [`key_check`]: the check of a stored key with the KEK, for a store that is imported and for
+//! - [`mod@key_check`]: the check of a stored key with the KEK, for a store that is imported and for
 //!   an auditor who opens exports offline ([`KekCheck`]).
 //!
 //! There is one reader of the section and one way from it to a key, so no command takes a

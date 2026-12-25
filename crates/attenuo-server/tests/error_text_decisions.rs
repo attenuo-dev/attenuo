@@ -207,13 +207,14 @@ fn the_scan_finds_what_it_is_meant_to_find() {
     }
 }
 
-/// The server and the proxy decide nothing on an error's words, outside [`ALLOWED`].
+/// The server, the proxy and the code that opens the key of `[encryption]` decide nothing on an
+/// error's words, outside [`ALLOWED`].
 #[test]
 fn no_decision_is_made_on_error_text() {
     let root = workspace().join("crates");
     let mut found = Vec::new();
     let mut allowed_seen = vec![false; ALLOWED.len()];
-    for krate in ["attenuo-server", "attenuo-proxy"] {
+    for krate in ["attenuo-server", "attenuo-proxy", "attenuo-encryption"] {
         for (path, text) in sources(&root.join(krate).join("src")) {
             let file = path
                 .strip_prefix(&root)

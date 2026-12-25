@@ -104,7 +104,7 @@ Pull request titles follow [Conventional Commits 1.0](https://www.conventionalco
 <footer: BREAKING CHANGE:, Refs:, Fixes:, Signed-off-by:>
 ```
 
-Types: `feat`, `fix`, `docs`, `chore`, `refactor`, `test`, `perf`, `build`, `ci`, `revert`. Scope is the crate without the `attenuo-` prefix (`core`, `token`, `policy`, `audit`, `proxy`, `server`) or an area (`ci`, `docs`, `deps`). A breaking change carries `!` after the type/scope and a `BREAKING CHANGE:` footer explaining the migration.
+Types: `feat`, `fix`, `docs`, `chore`, `refactor`, `test`, `perf`, `build`, `ci`, `revert`. Scope is the crate without the `attenuo-` prefix (`core`, `token`, `policy`, `audit`, `kms`, `encryption`, `proxy`, `server`) or an area (`ci`, `docs`, `deps`). A breaking change carries `!` after the type/scope and a `BREAKING CHANGE:` footer explaining the migration.
 
 ```
 feat(token)!: require audience claim on every token

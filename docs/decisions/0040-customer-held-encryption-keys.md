@@ -584,7 +584,7 @@ The SIEM sinks (plan PR 8) fixed these details of section 7.
 4. **Why an entry did not open is one of seven causes**: no row in the bundle, no record in the files that counts for it, the KEK refuses, the key service is away, the time for all calls is used up, the key does not match, the entry does not open. An outage is never told as a refusal. After the first unanswered call no other is made.
 5. **The answer says whether, not what.** Counts, seqs and key ids; no opened record is printed, written or kept.
 6. **The auditor's KEK is not held to the key's reference** in the row, only to its backend: a copy of a key file has another path, and another client may reach a key service under another name. The unwrap, bound to tenant, id and purpose, and the commitment say whether it is the right one.
-7. **The CLI depends on `attenuo-kms` and on `attenuo-server`** (owner decision 5 named only the first): the `[encryption]` section and the code that builds a key wrapper from it are the server's, and there is one copy of them ([ADR-0004](0004-rust-workspace-layout.md)).
+7. **The CLI depends on `attenuo-kms` and on `attenuo-server`** (owner decision 5 named only the first): the `[encryption]` section and the code that builds a key wrapper from it were the server's, and there is one copy of them. Since 2026-12-25 they are in a crate of their own, `attenuo-encryption`, and opening a log needs nothing of the server ([ADR-0004](0004-rust-workspace-layout.md)).
 
 ### Amendment (2026-12-24): what a key bundle leaves behind, and which records count
 

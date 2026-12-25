@@ -3744,7 +3744,9 @@ mod tests {
         // refuses, and every node reads its own token file. Its key cache (`cache.rs`) is not a
         // set in force either: it drops keys by its own bounds, in any term. A server has one with
         // `[encryption]` (`encryption/service.rs`), which no config reaches yet: a key says what
-        // can be opened, not what is allowed, and a node that does not lead empties it.
+        // can be opened, not what is allowed, and a node that does not lead empties it. Nor is
+        // attenuo-encryption, whose `OpeningWrapper` holds the key of `[encryption]` once it is
+        // open, the attempt to open it that runs and how the last one failed.
         const FIELDS: &[(&str, usize, &str)] = &[
             ("approval_tokens.rs", 1, "approval tokens already signed, each tied to the keys generation and the grant it was signed from: read only after the approval's state was read from the store"),
             ("routes/authzen.rs", 1, "one request's own state"),
