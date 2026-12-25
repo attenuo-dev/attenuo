@@ -25,10 +25,11 @@
 
 use tokio_postgres::Row;
 
+use super::chain_key_reads::KeyReads;
 use super::log::entry_of;
 use super::migrations::POSTGRES_SCHEMA_VERSION;
 use super::pool::Deadline;
-use super::tenant_chain::Ceilings;
+use super::tenant_chain::{Ceilings, KeyChange};
 use super::{get, lock_id, pooler_sign, Connector, PostgresConfig, Scope, Tx};
 use crate::enable::{
     already, AuditTenancy, EnableCommand, EnableCommandError, EnableReport, InForceMark,
@@ -321,9 +322,11 @@ impl PostgresAudit {
             &crate::chain::ChainRef,
         ) -> Result<R, AuditError>,
     ) -> Result<R, AuditError> {
-        let imported = self.imported_kids(tenant)?;
+        let change = KeyChange::of(self);
+        let imported = self.imported_kids(tenant, &KeyReads::default())?;
         let plan = trust.clone().for_chain(tenant);
-        let (plan, _) = self.with_stored_ceilings(tenant, plan, &imported, Ceilings::Asked)?;
+        let (plan, _) =
+            self.with_stored_ceilings(&change, tenant, plan, &imported, Ceilings::Asked)?;
         let trust = super::trust::Trust::default();
         trust.apply(plan, None);
         crate::chain_share::key_step(|| {
@@ -967,10 +970,10 @@ fn checks_report(
 
 /// Refuse a default chain that does not verify by hash from the anchor the store's facts stand
 /// on ([`facts_in`]), or from its genesis, to the head the store keeps. The command holds no
-/// key, so that is the newest anchor the prune role marked done; a newer one still deleting is passed over,
-/// since the runtime role may insert such a row. The rows below it are then still there and
-/// are walked, or a prune has begun to delete them: that is `prune_unfinished`, not a broken
-/// chain. No keys: the signed verify is the server's.
+/// key, so that is the newest anchor the prune role marked done; a newer one still deleting is
+/// passed over, since the runtime role may insert such a row. The rows below it are then still
+/// there and are walked, or a prune has begun to delete them: that is `prune_unfinished`, not a
+/// broken chain. No keys: the signed verify is the server's.
 pub(super) fn default_chain_verifies(
     tx: &mut Tx<'_>,
     budget: std::time::Duration,

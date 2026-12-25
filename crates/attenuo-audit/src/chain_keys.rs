@@ -256,6 +256,17 @@ impl<T: Default> ChainKeys<T> {
             .map(|k| Arc::clone(&k.trust))
     }
 
+    /// The keys of every chain that was given keys, as [`KeyHolders`]; `state` answers what a
+    /// store's trust holds.
+    pub(crate) fn holders(&self, state: impl Fn(&T) -> CheckpointTrust) -> KeyHolders {
+        let mut holders = KeyHolders::default();
+        for (t, k) in &*self.hold() {
+            let signer = k.signer.as_ref().map(DetachedSigner::kid);
+            holders.renew(t, &state(&k.trust), signer);
+        }
+        holders
+    }
+
     /// The tenants whose chain was given keys (a signer, none, or a trust).
     pub(crate) fn given(&self) -> Vec<TenantId> {
         self.chains
@@ -286,16 +297,108 @@ impl<T: Default> ChainKeys<T> {
     }
 }
 
+/// How a chain holds a key: see [`KeyHolders`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Held {
+    /// The chain signs with it.
+    pub(crate) signs: bool,
+    /// The chain trusts it with no ceiling, for its own rows or as a source store's key.
+    pub(crate) listed: bool,
+    /// The chain trusts it under a ceiling (Postgres).
+    pub(crate) capped: bool,
+}
+
+/// Which chains hold each key: made from the keys in force at the beginning of one change
+/// ([`ChainKeys::changing`] held), and renewed for each chain that takes or loses a key in it
+/// ([`renew`](Self::renew)). It lives no longer than the change, so it is never older than the
+/// keys in force. A change of many chains looks a key up here, not in the keys of every chain.
+#[derive(Debug, Default)]
+pub(crate) struct KeyHolders {
+    by_kid: BTreeMap<String, BTreeMap<TenantId, Held>>,
+    of: BTreeMap<TenantId, Vec<String>>,
+}
+
+impl KeyHolders {
+    /// Put `trust` and `signer`, what the chain of `tenant` has now, in place of what it had.
+    pub(crate) fn renew(
+        &mut self,
+        tenant: &TenantId,
+        trust: &CheckpointTrust,
+        signer: Option<String>,
+    ) {
+        for kid in self.of.remove(tenant).unwrap_or_default() {
+            if let Some(holders) = self.by_kid.get_mut(&kid) {
+                holders.remove(tenant);
+                if holders.is_empty() {
+                    self.by_kid.remove(&kid);
+                }
+            }
+        }
+        let mut now: BTreeMap<String, Held> = BTreeMap::new();
+        for kid in trust.kids() {
+            let held = now.entry(kid.to_owned()).or_default();
+            held.capped = trust.ceiling(kid).is_some();
+            held.listed = !held.capped;
+        }
+        if let Some(kid) = signer {
+            now.entry(kid).or_default().signs = true;
+        }
+        self.of
+            .insert(tenant.clone(), now.keys().cloned().collect());
+        for (kid, held) in now {
+            self.by_kid
+                .entry(kid)
+                .or_default()
+                .insert(tenant.clone(), held);
+        }
+    }
+
+    /// The chains other than `tenant`'s that hold `kid`, in the order of their names.
+    pub(crate) fn others<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        kid: &str,
+    ) -> impl Iterator<Item = (&'a TenantId, Held)> + 'a {
+        self.by_kid
+            .get(kid)
+            .into_iter()
+            .flatten()
+            .filter(move |(t, _)| *t != tenant)
+            .map(|(t, held)| (t, *held))
+    }
+
+    /// Refuse `kids` for the chain of `tenant` when one is a key of `store`, the keys of the
+    /// store's own chain, or of another chain, as [`check_kids`] does. A key another chain holds
+    /// under a ceiling counts only when `capped` is set.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::KeyOfAnotherChain`](crate::AuditError::KeyOfAnotherChain).
+    pub(crate) fn check_kids(
+        &self,
+        tenant: &TenantId,
+        kids: &[String],
+        store: &BTreeSet<String>,
+        capped: bool,
+    ) -> Result<(), crate::AuditError> {
+        check_kids(tenant, kids, store, |kid| {
+            self.others(tenant, kid)
+                .find(|(_, h)| h.signs || h.listed || (capped && h.capped))
+                .map(|(t, _)| t)
+        })
+    }
+}
+
 /// Refuse `kids` for the chain of `tenant` when another chain signs with or trusts one of
 /// them ([`AuditError::KeyOfAnotherChain`]): for a tenant's chain, the store's own chain
-/// (`store`, its signer and the keys it trusts) and every other tenant's chain (`chains`, from
-/// [`ChainKeys::kids_by_chain`]); for the default chain, every tenant's chain. The caller
+/// (`store`, its signer and the keys it trusts) and every other tenant's chain (`holder` answers
+/// the first one that holds a key); for the default chain, every tenant's chain. The caller
 /// checks that own keys are required.
-pub(crate) fn check_kids(
+fn check_kids<'a>(
     tenant: &TenantId,
     kids: &[String],
     store: &BTreeSet<String>,
-    chains: &BTreeMap<TenantId, BTreeSet<String>>,
+    holder: impl Fn(&str) -> Option<&'a TenantId>,
 ) -> Result<(), crate::AuditError> {
     for kid in kids {
         if !tenant.is_default() && store.contains(kid) {
@@ -304,10 +407,7 @@ pub(crate) fn check_kids(
                  own chain"
             )));
         }
-        if let Some((other, _)) = chains
-            .iter()
-            .find(|(t, theirs)| *t != tenant && theirs.contains(kid))
-        {
+        if let Some(other) = holder(kid) {
             let whose = if tenant.is_default() {
                 "the store's own chain".to_owned()
             } else {

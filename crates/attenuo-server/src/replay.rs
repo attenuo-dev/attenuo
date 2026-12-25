@@ -677,7 +677,7 @@ impl ReplayCache {
     }
 
     /// Count each tenant's share again from the store: the live markers its requests
-    /// recorded (`ReplayStore::live_markers_of`, the `tenant` of `used_credentials`, schema
+    /// recorded (`ReplayStore::live_markers_of_each`, the `tenant` of `used_credentials`, schema
     /// 16), in place of what this process counted. For the moments no request of a tenant
     /// runs: the start, once the tenants are served (`AppState::install_tenancy`), and a
     /// takeover, before the node serves its term. So after a restart or a takeover a tenant's
@@ -689,37 +689,29 @@ impl ReplayCache {
     ///
     /// # Errors
     ///
-    /// The first share the store could not be read for (the others are still counted), with
-    /// the store's error: on Postgres, a node that does not lead.
+    /// The store could not be read, and no share is counted again: on Postgres, a node that
+    /// does not lead.
     pub(crate) fn seed_from_store(
         &self,
         now: OffsetDateTime,
     ) -> Result<(), attenuo_audit::AuditError> {
         let at = now.unix_timestamp();
-        let names: Vec<String> = self.lock_shares().keys().cloned().collect();
-        let mut first_error = None;
-        let mut read = Vec::with_capacity(names.len());
-        for name in names {
-            let Ok(id) = TenantId::parse(&name) else {
-                continue;
-            };
-            match self.store.live_markers_of(&id, at) {
-                Ok(markers) => read.push((name, markers)),
-                Err(e) => {
-                    first_error.get_or_insert(e);
-                }
-            }
+        let tenants: Vec<TenantId> = self
+            .lock_shares()
+            .keys()
+            .filter_map(|name| TenantId::parse(name).ok())
+            .collect();
+        if tenants.is_empty() {
+            return Ok(());
         }
+        let read = self.store.live_markers_of_each(&tenants, at)?;
         let mut shares = self.lock_shares();
-        for (name, markers) in read {
-            if let Some(share) = shares.get_mut(&name) {
+        for (tenant, markers) in tenants.iter().zip(read) {
+            if let Some(share) = shares.get_mut(tenant.as_str()) {
                 share.seed(markers, at);
             }
         }
-        match first_error {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        Ok(())
     }
 
     /// How many markers the store holds (live, or expired and not yet deleted); 0 when it

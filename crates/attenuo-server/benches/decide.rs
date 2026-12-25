@@ -240,6 +240,9 @@ fn token_with(
         .expect("root");
     let far = now + Duration::days(1);
     leases.register(&issued.lease, None, far).expect("lease");
+    leases
+        .bind(&issued.lease, &issued.chain.digest())
+        .expect("binding");
     for i in 1..depth {
         let parent = issued.lease.clone();
         issued = issuer
@@ -254,6 +257,9 @@ fn token_with(
         leases
             .register(&issued.lease, Some(&parent), far)
             .expect("lease");
+        leases
+            .bind(&issued.lease, &issued.chain.digest())
+            .expect("binding");
     }
     issued.token
 }

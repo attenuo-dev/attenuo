@@ -191,7 +191,8 @@ export class ApiError extends AttenuoError {
  *
  * Branch on `reason`, the server's stable code: `missing_token`, `invalid_token`,
  * `token_expired`, `dpop_required`, `invalid_dpop_proof`, `use_dpop_nonce`, and from the proxy
- * also `lease_revoked`, `lease_expired` or `lease_unknown` (the token's lease is no longer live).
+ * also `lease_revoked`, `lease_expired` or `lease_unknown` (the token's lease is no longer live)
+ * or `chain_not_issued` (it is live, for another chain).
  * It is the proxy's `data.reason`, or for a REST route the `error` (`dpop_required` ...) or, when
  * that is the generic `unauthorized`, its `error_description`; `"unauthorized"` when the answer
  * names no reason. `error` keeps what it always held: `"unauthorized"` for every proxy 401. `data`

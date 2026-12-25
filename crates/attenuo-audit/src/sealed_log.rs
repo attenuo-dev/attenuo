@@ -17,8 +17,20 @@
 //!    the server and the tool in the clear. Nothing else.
 //!
 //! [`clear_after_sealed`] decides it by making the record again from its free members and
-//! comparing the two whole, so a member outside the form is found whichever it is. The rule
-//! looks at the entries only: no position is stored, so nothing in the database can move it.
+//! comparing the two whole, so a member outside the form is found whichever it is. In a chain that
+//! was not imported the rule looks at the entries only: no position is stored that could move it.
+//!
+//! A chain of the imported form ([`crate::chain::ChainMeta`]) is two logs in one: the source's,
+//! below its `v2_from_seq`, and the tenant's own. The source's encryption says nothing of the
+//! tenant's, so there the rule starts again, and only at the entry the tenant's own section starts
+//! with: its `tenant.import` record. Such a record at any other seq, and any other record at that
+//! seq, is judged as every entry is.
+//!
+//! That position is stored, in `chain_meta` and in the header of an export, and nothing signs it.
+//! The entries tie it down: every one below it names no tenant and every one from it on names the
+//! chain's, which a walk of the whole chain checks, and the one at it is the import record. The
+//! signer walks the new entries only, so it asks for the entry before that record too
+//! (`opening.rs`).
 
 use attenuo_core::digest::sha256_json;
 use attenuo_core::{AgentId, Decision, DecisionRecord, EncryptionInfo, LeaseId, RecordKind};
@@ -27,6 +39,7 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::chain::ChainRef;
 use crate::enable_encryption::is_enable_record;
 use crate::key_rows::{
     valid_commitment, valid_kek_backend, valid_kek_ref, valid_key_id, valid_node_id,
@@ -34,6 +47,7 @@ use crate::key_rows::{
 use crate::log::AuditEntry;
 use crate::record_seal::is_key_record;
 use crate::seal::{RecordHeader, SealError, MAX_ROW_KEY_INT};
+use crate::tenant_import::is_an_import_record;
 
 /// The tool of the record of a data key taken into use.
 pub const DEK_CREATED_TOOL: &str = "encryption.dek_created";
@@ -321,16 +335,30 @@ pub(crate) fn ends_clear_records(e: &AuditEntry) -> bool {
     e.is_sealed() || is_enable_record(&e.record) || is_key_record(&e.record)
 }
 
+/// Whether `e` is the entry that the tenant's own section of `chain`, a chain of the imported form,
+/// starts with: at the chain's `v2_from_seq`, in the clear, and that tenant's `tenant.import`
+/// record. No entry of any other chain is. The callers check that it hashes and links.
+pub(crate) fn starts_own_section(chain: &ChainRef, e: &AuditEntry) -> bool {
+    let meta = chain.meta();
+    meta.is_imported()
+        && e.seq == meta.v2_from_seq()
+        && !e.is_sealed()
+        && chain
+            .tenant()
+            .is_some_and(|tenant| is_an_import_record(&e.record, tenant))
+}
+
 /// The rule on clear entries in a sealed chain, as a walk applies it, entry by entry: whether one
-/// that [`ends_clear_records`] was passed. Kept across the pages of one walk and across the files
-/// of one log.
+/// that [`ends_clear_records`] was passed, in an imported chain since the tenant's own section
+/// started ([`starts_own_section`]). Kept across the pages of one walk and across the files of one
+/// log.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct AfterSealed(bool);
 
 impl AfterSealed {
-    /// Whether `e` may come next.
-    pub(crate) fn allows(self, e: &AuditEntry) -> bool {
-        !self.0 || e.is_sealed() || clear_after_sealed(&e.record)
+    /// Whether `e` may come next in `chain`.
+    pub(crate) fn allows(self, chain: &ChainRef, e: &AuditEntry) -> bool {
+        !self.0 || e.is_sealed() || clear_after_sealed(&e.record) || starts_own_section(chain, e)
     }
 
     /// The chain is sealed before the walk begins.
@@ -338,8 +366,11 @@ impl AfterSealed {
         self.0 = true;
     }
 
-    /// `e` was walked.
-    pub(crate) fn passed(&mut self, e: &AuditEntry) {
+    /// `e` of `chain` was walked.
+    pub(crate) fn passed(&mut self, chain: &ChainRef, e: &AuditEntry) {
+        if starts_own_section(chain, e) {
+            self.0 = false;
+        }
         self.0 |= ends_clear_records(e);
     }
 }

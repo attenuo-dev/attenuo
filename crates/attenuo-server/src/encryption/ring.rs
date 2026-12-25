@@ -72,10 +72,10 @@
 //!   the commitment is checked once per key while the cache holds it. The row is not hashed
 //!   into the chain, so the chain's commitment, not the row's, is what a key must match.
 //! - **An open writes no row.** When the KEK refuses one of the ring's own keys in an open, also
-//!   one that a seal made while the open ran, every key object goes at once, and the rows of the sealing DEKs are retired by the next
-//!   seal, run of the timer or forget. When the ring's own sealing DEK cannot be used to open
-//!   for another reason, the open fails or reads the key from its row, and the ring keeps the
-//!   DEK.
+//!   one that a seal made while the open ran, every key object goes at once, and the rows of the
+//!   sealing DEKs are retired by the next seal, run of the timer or forget. When the ring's own
+//!   sealing DEK cannot be used to open for another reason, the open fails or reads the key from
+//!   its row, and the ring keeps the DEK.
 //! - **A refusal of another key.** A key read from a row that the KEK refuses (its wrapped
 //!   key changed, say) fails only that use, at its first read and at every later one. The
 //!   cache lets go of that key alone ([`KeyCache::unwrap_row`]), and the ring asks the KEK for

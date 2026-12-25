@@ -596,22 +596,24 @@ fn stored_keys_are_checked_with_vaults_key() {
 
     let import = key_check(Some(&section)).unwrap().unwrap();
     let open = KekCheck::new(build_wrapper(&section).unwrap());
-    import.check(&tenant, &row).unwrap();
+    import.check(&tenant, &row, soon).unwrap();
     let key = open.unwrap_key(&tenant, &row).unwrap();
     assert_eq!(key.expose(), material.expose());
 
     fx.vault.set_mode(Mode::Status(503));
     let e = open.unwrap_key(&tenant, &row).err().unwrap();
-    assert!(matches!(e, KeyRefusal::Unavailable), "{e:?}");
+    assert!(matches!(e, KeyRefusal::Unavailable { .. }), "{e:?}");
     fx.vault.set_mode(Mode::Normal);
     // The key of another tenant's row does not open as this one's.
     let other = TenantId::parse("other").unwrap();
     let e = open.unwrap_key(&other, &row).err().unwrap();
-    assert!(matches!(e, KeyRefusal::NotUnwrapped), "{e:?}");
-    // An auditor reaches the key under another name; the import does not.
+    assert!(matches!(e, KeyRefusal::NotUnwrapped { .. }), "{e:?}");
+    // The key of a row that names another reference is asked for all the same. The refusal
+    // names both references when the key does not unwrap.
     row.kek_ref = "transit/other".into();
     open.unwrap_key(&tenant, &row).unwrap();
-    let e = import.check(&tenant, &row).unwrap_err();
+    import.check(&tenant, &row, soon).unwrap();
+    let e = import.check(&other, &row, soon).unwrap_err();
     assert!(matches!(e, KeyRefusal::OtherKek { .. }), "{e:?}");
 }
 

@@ -249,10 +249,11 @@ impl Encryption {
 
     /// Read the newest data key and the newest index key that the tenant's chain vouches for
     /// from their rows, have the key service unwrap them, and hold them to their commitments: a
-    /// start with the wrong key is refused at once. No key is made: the first seal does. A key service that cannot be used, and a key
-    /// that was withdrawn, are noted, and the server runs without its keys until they are back;
-    /// the ring then asks the same before it makes a key ([`KeyRing::check_newest`]). Whether the
-    /// chain has a record of an outage that did not end is read first.
+    /// start with the wrong key is refused at once. No key is made: the first seal does. A key
+    /// service that cannot be used, and a key that was withdrawn, are noted, and the server runs
+    /// without its keys until they are back; the ring then asks the same before it makes a key
+    /// ([`KeyRing::check_newest`]). Whether the chain has a record of an outage that did not end is
+    /// read first.
     ///
     /// # Errors
     ///

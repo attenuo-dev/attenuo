@@ -2005,7 +2005,7 @@ impl Clients {
     ///    other value are refused.
     /// 6. `exp` is required, not past (with the skew), and at most
     ///    `client_assertion_max_lifetime_seconds` (plus the skew) ahead; `nbf` and `iat`, when
-    ///    present, are not in the future (with the skew).
+    ///    present, are numbers and not in the future (with the skew).
     /// 7. `jti` is a required non-empty string of at most 256 bytes.
     pub(crate) fn verify_assertion(
         &self,
@@ -2091,8 +2091,9 @@ impl Clients {
             return Err(AssertionError::LifetimeTooLong);
         }
         for name in ["nbf", "iat"] {
-            if crate::idp::numeric_date(&claims, name).is_some_and(|t| t > now.saturating_add(skew))
-            {
+            let at = crate::idp::optional_numeric_date(&claims, name)
+                .map_err(|crate::idp::NotANumericDate| AssertionError::MissingClaim(name))?;
+            if at.is_some_and(|t| t > now.saturating_add(skew)) {
                 return Err(AssertionError::NotYetValid);
             }
         }
@@ -6599,6 +6600,30 @@ mod tests {
             v(&sign(patched("coder", &[("iat", 1_000_061.into())], &[]))),
             "client_assertion_not_yet_valid"
         );
+        // `nbf` and `iat` are optional. One that is present must be a number.
+        for name in ["nbf", "iat"] {
+            for bad in crate::idp::not_numeric_dates() {
+                // The JWT library does not decode claims whose `nbf` is an object or an array
+                // with a member.
+                let want = if name == "nbf" && crate::idp::stops_the_decoding(&bad) {
+                    "client_authentication_failed"
+                } else {
+                    "client_assertion_missing_claim"
+                };
+                assert_eq!(
+                    v(&sign(patched("coder", &[(name, bad.clone())], &[]))),
+                    want,
+                    "{name} {bad}"
+                );
+            }
+            for ok in [
+                patched("coder", &[], &[name]),
+                patched("coder", &[(name, 999_000.into())], &[]),
+                patched("coder", &[(name, 1_000_060.into())], &[]),
+            ] {
+                assert!(verify(&c, &sign(ok.clone()), None).is_ok(), "{ok}");
+            }
+        }
         // jti.
         assert_eq!(
             v(&sign(patched("coder", &[], &["jti"]))),

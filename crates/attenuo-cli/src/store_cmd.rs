@@ -3,6 +3,7 @@
 //! `activate-format`. Built only with the `postgres` feature; without it each command says so
 //! and exits 1. `enable-tenancy` ([`crate::enable_cmd`]) is in every build and is not available
 //! yet: it answers the refusal `not_available` and exits 2, having checked and written nothing.
+//! So is `enable-encryption` ([`crate::enable_encryption_cmd`]).
 //!
 //! Exit status: 0 when done (or a dry run passed), 2 when an import check refused and nothing
 //! was written, 3 when an import failed after it marked the schema (no server opens it until
@@ -11,7 +12,7 @@
 //! other error. Nothing printed holds a password:
 //! the URL is refused when it carries one, and errors keep only Postgres's code and message.
 
-use crate::cli::{EnableTenancyArgs, StoreCmd, TenantImportArgs};
+use crate::cli::{EnableEncryptionArgs, EnableTenancyArgs, StoreCmd, TenantImportArgs};
 use crate::Outcome;
 
 /// The exit status of an import that failed after it marked the schema `pending`.
@@ -42,13 +43,33 @@ fn enable_tenancy(args: &EnableTenancyArgs, json: bool) -> anyhow::Result<Outcom
 fn enable_tenancy_not_available(json: bool) -> anyhow::Result<Outcome> {
     let detail = "turning tenancy on is not available in this release: nothing was checked or \
                   written";
+    not_available("store enable-tenancy", detail, json)
+}
+
+/// Whether `store enable-encryption` runs. `false` until a server takes `[encryption]` and reads
+/// sealed records: a store enabled before that would be opened by no server.
+const ENABLE_ENCRYPTION_AVAILABLE: bool = false;
+
+/// `store enable-encryption` ([`crate::enable_encryption_cmd`]), once it is available. Until then it
+/// checks nothing, in every build: neither the config nor the key nor the store is opened.
+fn enable_encryption(args: &EnableEncryptionArgs, json: bool) -> anyhow::Result<Outcome> {
+    if !ENABLE_ENCRYPTION_AVAILABLE {
+        let detail = "turning encryption on is not available in this release: nothing was \
+                      checked or written";
+        return not_available("store enable-encryption", detail, json);
+    }
+    crate::enable_encryption_cmd::run(args, json)
+}
+
+/// The refusal of `command`, which this release does not have.
+fn not_available(command: &str, detail: &str, json: bool) -> anyhow::Result<Outcome> {
     if json {
         crate::print_json(&serde_json::json!({
             "ok": false,
             "refused": {"code": NOT_AVAILABLE, "detail": detail},
         }))?;
     } else {
-        errln!("store enable-tenancy refused ({NOT_AVAILABLE}): {detail}");
+        errln!("{command} refused ({NOT_AVAILABLE}): {detail}");
     }
     Ok(Outcome::No)
 }
@@ -80,25 +101,25 @@ pub(crate) async fn run_tenant_import(
 fn tenant_import_not_available(json: bool) -> anyhow::Result<Outcome> {
     let detail = "importing a tenant is not available in this release: nothing was read or \
                   written";
-    if json {
-        crate::print_json(&serde_json::json!({
-            "ok": false,
-            "refused": {"code": NOT_AVAILABLE, "detail": detail},
-        }))?;
-    } else {
-        errln!("tenant import refused ({NOT_AVAILABLE}): {detail}");
-    }
-    Ok(Outcome::No)
+    not_available("tenant import", detail, json)
 }
 
 /// Run `cmd` on a blocking thread: the Postgres store runs its own runtime per connection.
 pub(crate) async fn run(cmd: StoreCmd, json: bool) -> anyhow::Result<Outcome> {
-    // In every build: it works on a SQLite file too.
-    if let StoreCmd::EnableTenancy(args) = cmd {
-        return tokio::task::spawn_blocking(move || enable_tenancy(&args, json))
-            .await
-            .map_err(|e| anyhow::anyhow!("the store command stopped: {e}"))?;
-    }
+    // In every build: they work on a SQLite file too.
+    let cmd = match cmd {
+        StoreCmd::EnableTenancy(args) => {
+            return tokio::task::spawn_blocking(move || enable_tenancy(&args, json))
+                .await
+                .map_err(|e| anyhow::anyhow!("the store command stopped: {e}"))?;
+        }
+        StoreCmd::EnableEncryption(args) => {
+            return tokio::task::spawn_blocking(move || enable_encryption(&args, json))
+                .await
+                .map_err(|e| anyhow::anyhow!("the store command stopped: {e}"))?;
+        }
+        cmd => cmd,
+    };
     #[cfg(feature = "postgres")]
     {
         tokio::task::spawn_blocking(move || imp::run(cmd, json))
@@ -165,13 +186,15 @@ mod imp {
                 let options = ImportOptions::default()
                     .dry_run(dry_run)
                     .batch_rows(usize::try_from(batch_rows).unwrap_or(usize::MAX))
-                    .chain_keys(chain_keys);
+                    .chain_keys(chain_keys)
+                    .on_notice(|line| errln!("{line}"));
                 import(&from, &config(&pg), &keys, options, json)
             }
             StoreCmd::ActivateFormat { pg, reader_version } => {
                 activate(&config(&pg), reader_version, json)
             }
             StoreCmd::EnableTenancy(args) => super::enable_tenancy(&args, json),
+            StoreCmd::EnableEncryption(args) => super::enable_encryption(&args, json),
         }
     }
 

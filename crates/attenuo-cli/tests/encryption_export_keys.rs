@@ -49,9 +49,14 @@ async fn start(dir: &Path) -> (Spawned, Arc<AppState>) {
 
 /// The command run off the async runtime (the server runs on it).
 async fn export(server: &Spawned, out: &Path, extra: &[&str]) -> Output {
+    export_from(&server.url(""), out, extra).await
+}
+
+/// [`export`] from the server at `url`.
+async fn export_from(url: &str, out: &Path, extra: &[&str]) -> Output {
     let mut c = attenuo();
     c.env("ATTENUO_ADMIN_TOKEN", ADMIN)
-        .args(["--server", &server.url("")])
+        .args(["--server", url])
         .args(["encryption", "export-keys", "--out"])
         .arg(out)
         .args(extra);
@@ -165,4 +170,63 @@ async fn only_the_bundle_that_was_asked_for_is_written() {
     let done = export(&server, &out, &["--tenant", "acme"]).await;
     assert_eq!(done.status.code(), Some(0), "{done:?}");
     assert_eq!(std::fs::read_to_string(&out).unwrap(), text);
+}
+
+/// A server that gives no bundle for now is quoted, with what to do about it, and there is no
+/// file: the tenth call of the minute was the last, or another bundle is being given out. Nor is
+/// there one when the answer ends short of its length.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_that_is_busy_is_quoted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _state) = start(dir.path()).await;
+    let out = dir.path().join("keys.json");
+    for _ in 0..10 {
+        refused(&export(&server, &out, &[]).await, "no_encryption_keys");
+    }
+    refused(
+        &export(&server, &out, &[]).await,
+        "server answered 429 Too Many Requests: rate_limited: too many key bundles for this \
+         tenant; retry later",
+    );
+
+    let busy = json!({
+        "error": "temporarily_unavailable",
+        "code": "overloaded",
+        "error_description": "overloaded",
+        "detail": "as many key bundles are being given out as may be at once; retry later",
+    });
+    let answers = Router::new().route(
+        "/admin/encryption/keys",
+        get(|| async {
+            (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                axum::Json(busy),
+            )
+        }),
+    );
+    let server = spawn_router(answers).await.unwrap();
+    refused(
+        &export(&server, &out, &[]).await,
+        "server answered 503 Service Unavailable: temporarily_unavailable (overloaded): as many \
+         key bundles are being given out as may be at once; retry later",
+    );
+
+    let short = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", short.local_addr().unwrap());
+    let answering = std::thread::spawn(move || {
+        use std::io::{Read as _, Write as _};
+        let (mut client, _) = short.accept().unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            client.read_exact(&mut byte).unwrap();
+            request.push(byte[0]);
+        }
+        let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\n{";
+        client.write_all(answer).unwrap();
+    });
+    let done = export_from(&url, &out, &[]).await;
+    refused(&done, "the server ended the answer early");
+    answering.join().unwrap();
+    assert_eq!(left(dir.path()), [""; 0]);
 }

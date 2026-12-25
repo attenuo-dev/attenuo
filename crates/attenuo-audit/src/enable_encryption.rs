@@ -23,8 +23,8 @@
 //! A record that a prune took still counts: the chain has an anchor, and the rows of the step
 //! are there. HMAC keys in the clear where a server ran since they were sealed (a sealed entry
 //! is there, or the record was pruned) are such a change: they were put back, or replaced, and
-//! the command does not take them for its own. What no order of these writes leaves is an error and never a state: only a store
-//! changed outside attenuo holds it.
+//! the command does not take them for its own. What no order of these writes leaves is an error and
+//! never a state: only a store changed outside attenuo holds it.
 
 use attenuo_core::digest::sha256_json;
 use attenuo_core::{Decision, DecisionRecord, RecordKind, RECORD_FORMAT_SEALED};

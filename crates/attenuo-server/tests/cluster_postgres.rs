@@ -104,7 +104,7 @@ struct Db {
 
 impl Db {
     async fn new(test: &str) -> Option<Self> {
-        hang_watchdog();
+        common::hang_watchdog::hang_watchdog();
         let Ok(url) = std::env::var(URL_ENV) else {
             let required = std::env::var(REQUIRE_ENV).is_ok_and(|v| v == "1");
             assert!(!required, "{REQUIRE_ENV}=1 but {URL_ENV} is not set");
@@ -2191,6 +2191,11 @@ async fn a_failing_takeover_backs_off() {
     let failed = || b.counters().takeover_reloads[1].load(std::sync::atomic::Ordering::Relaxed);
     assert_eq!(failed(), 1);
     assert!(b.state().leadership.backing_off());
+    // Its first wait is 1 s, which a slow database alone can take: this one lasts for all that
+    // follows.
+    b.state()
+        .leadership
+        .set_reload_wait(Duration::from_secs(300));
     assert!(eventually(|| b.state().leadership.state().role == Role::Standby).await);
     // Within the wait: ticks do not take the lease, requests start no reload.
     for _ in 0..20 {
@@ -2210,6 +2215,9 @@ async fn a_failing_takeover_backs_off() {
     assert!(b.state().leadership.backing_off());
     // After the wait it takes the lease and tries once more; fixed, it serves.
     db.write_policy("permit(principal, action, resource);");
+    b.state()
+        .leadership
+        .set_reload_wait(attenuo_server::cluster::FIRST_RELOAD_BACKOFF);
     b.state().leadership.pause_ticks(false);
     eventually_serving(&b)
         .await
@@ -3177,27 +3185,6 @@ async fn no_takeover_starts_before_the_last_one_stepped_down() {
         .filter(|t| t.ends_with(".reload") || t == PROMOTE)
         .collect();
     assert_eq!(tools, [PROMOTE, PROMOTE], "a record of the attempt cut off");
-}
-
-/// No run of this test binary hangs forever: the first test that starts a node (or a
-/// schema) starts a thread that aborts the process past 15 minutes, a deadlock in the
-/// code under test included (a lock that never comes back cannot be timed out from inside
-/// the test). A run on a loaded machine takes about a minute.
-fn hang_watchdog() {
-    static STARTED: std::sync::Once = std::sync::Once::new();
-    STARTED.call_once(|| {
-        let _ = std::thread::Builder::new()
-            .name("hang-watchdog".into())
-            .spawn(|| {
-                let (_never, wait) = std::sync::mpsc::channel::<()>();
-                let _ = wait.recv_timeout(std::time::Duration::from_secs(15 * 60));
-                eprintln!(
-                    "{}: still running after 15 minutes: aborting",
-                    module_path!()
-                );
-                std::process::abort();
-            });
-    });
 }
 
 // ---- Plan PR 7b-2a: the digests in force, the promotion record, the key ceilings, the clock.

@@ -207,6 +207,7 @@ pub fn register_then_active(f: &dyn Factory) {
             status,
             LeaseStatus {
                 active: true,
+                bindings: vec![None; 3],
                 ..Default::default()
             }
         );
@@ -312,6 +313,7 @@ pub fn check_all_reports_mixed_statuses(f: &dyn Factory) {
                 revoked: vec![id("gone"), id("gone-and-stale")],
                 expired: vec![id("stale")],
                 unknown: vec![id("missing")],
+                bindings: vec![None; 5],
             },
             "{name}"
         );
@@ -510,6 +512,179 @@ pub fn bindings_are_write_once(f: &dyn Factory) {
         // Revocation does not touch the binding.
         store.revoke(&id("root"), "x", t0()).unwrap();
         assert_eq!(store.binding(&id("a")).unwrap().as_deref(), Some("d1"));
+    }
+}
+
+/// `check_all` answers the binding of each lease asked about, in the order asked, whatever the
+/// state of the lease, and none for a lease with none or an unknown one.
+pub fn check_all_answers_the_bindings_in_the_order_asked(f: &dyn Factory) {
+    for (name, store) in stores(f) {
+        let exp = t0() + Duration::hours(1);
+        for l in ["live", "gone", "bare"] {
+            store.register(&id(l), None, exp).unwrap();
+        }
+        store
+            .register(&id("stale"), None, t0() - Duration::seconds(1))
+            .unwrap();
+        for l in ["live", "gone", "stale"] {
+            store.bind(&id(l), &format!("d-{l}")).unwrap();
+        }
+        store.revoke(&id("gone"), "r", t0()).unwrap();
+        let of = |l: &str| Some(format!("d-{l}"));
+        let asked = ["stale", "bare", "live", "missing", "gone", "live"].map(id);
+        let status = store
+            .check_all(&asked.iter().collect::<Vec<_>>(), t0())
+            .unwrap();
+        assert_eq!(
+            status,
+            LeaseStatus {
+                active: false,
+                revoked: vec![id("gone")],
+                expired: vec![id("stale")],
+                unknown: vec![id("missing")],
+                bindings: vec![of("stale"), None, of("live"), None, of("gone"), of("live")],
+            },
+            "{name}"
+        );
+        // A renewal leaves the binding as it is.
+        let later = exp + Duration::hours(1);
+        store.renew(&id("stale"), later, t0()).unwrap();
+        let status = store.check_all(&[&id("stale")], t0()).unwrap();
+        assert!(status.active, "{name}");
+        assert_eq!(status.bindings, [of("stale")], "{name}");
+        // More leases than one query of the file store takes.
+        let many: Vec<LeaseId> = (0..150).map(|i| id(&format!("m{i}"))).collect();
+        for l in many.iter().step_by(2) {
+            store.register(l, None, exp).unwrap();
+            store.bind(l, &format!("d-{}", l.0)).unwrap();
+        }
+        let status = store
+            .check_all(&many.iter().collect::<Vec<_>>(), t0())
+            .unwrap();
+        for (i, l) in many.iter().enumerate() {
+            let want = (i % 2 == 0).then(|| format!("d-{}", l.0));
+            assert_eq!(status.bindings[i], want, "{name}: {}", l.0);
+        }
+    }
+}
+
+/// A chain of one hop per name of `agents`, delegated by alice at [`t0`], each hop with the
+/// lease `<agent>-lease`.
+fn chain_of(agents: &[&str]) -> attenuo_core::DelegationChain {
+    use attenuo_core::{AgentId, Capability, CapabilitySet, DelegationChain, OriginatingUser};
+    let caps = || CapabilitySet::from_iter([Capability::new("github", "*")]);
+    let lease = |a: &str| id(&format!("{a}-lease"));
+    let user = OriginatingUser {
+        subject: "alice".into(),
+        issuer: "https://idp.example".into(),
+        authenticated_at: t0(),
+        attributes: Default::default(),
+    };
+    let hour = Duration::hours(1);
+    let mut chain = DelegationChain::root(
+        user,
+        AgentId::new(agents[0]),
+        caps(),
+        t0(),
+        hour,
+        lease(agents[0]),
+    )
+    .unwrap();
+    for a in &agents[1..] {
+        chain = chain
+            .extend(AgentId::new(*a), caps(), t0(), hour, lease(a), 8)
+            .unwrap();
+    }
+    chain
+}
+
+/// The comparison every enforcement point makes, on what each store answers: a chain holds only
+/// when the lease of every hop was issued for the chain up to that hop. Another user, agent,
+/// grant or time in any hop, another chain's live lease in a hop, a hop left out or added and a
+/// lease with no binding do not hold, and the first hop that does not is named.
+pub fn a_chain_holds_only_for_the_leases_issued_for_it(f: &dyn Factory) {
+    use attenuo_core::{AgentId, Capability, CapabilitySet, DelegationChain};
+    for (name, store) in stores(f) {
+        let issue = |chain: &DelegationChain| {
+            let leases = chain.leases();
+            let (lease, above) = leases.split_last().unwrap();
+            store
+                .register_issued(&attenuo_audit::IssuedLease::new(
+                    (*lease).clone(),
+                    above.last().map(|l| (*l).clone()),
+                    t0() + Duration::hours(1),
+                    chain.digest(),
+                    "https://idp.example",
+                    "alice",
+                ))
+                .unwrap();
+        };
+        for depth in 1..=3 {
+            issue(&chain_of(&["planner", "coder", "tester"][..depth]));
+        }
+        issue(&chain_of(&["other"]));
+        let first = |chain: &DelegationChain| {
+            let status = store.check_all(&chain.leases(), t0()).unwrap();
+            assert!(status.active, "{name}: every lease here is live");
+            status.first_hop_not_issued(chain)
+        };
+        let good = chain_of(&["planner", "coder", "tester"]);
+        for depth in 1..=3 {
+            let mut prefix = good.clone();
+            prefix.hops.truncate(depth);
+            assert_eq!(first(&prefix), None, "{name}: depth {depth}");
+        }
+        let changed = |f: &dyn Fn(&mut DelegationChain)| {
+            let mut c = good.clone();
+            f(&mut c);
+            first(&c)
+        };
+        let wider = CapabilitySet::from_iter([Capability::new("*", "*")]);
+        assert_eq!(
+            changed(&|c| c.originating_user.subject = "bob".into()),
+            Some(0),
+            "{name}"
+        );
+        for hop in 0..3 {
+            let some = Some(hop);
+            assert_eq!(
+                changed(&|c| c.hops[hop].agent = AgentId::new("x")),
+                some,
+                "{name}"
+            );
+            assert_eq!(
+                changed(&|c| c.hops[hop].capabilities = wider.clone()),
+                some,
+                "{name}"
+            );
+            assert_eq!(
+                changed(&|c| c.hops[hop].expires_at += Duration::seconds(1)),
+                some,
+                "{name}"
+            );
+            assert_eq!(
+                changed(&|c| c.hops[hop].lease = id("other-lease")),
+                some,
+                "{name}: a live lease of another chain"
+            );
+        }
+        assert_eq!(
+            changed(&|c| {
+                c.hops.remove(1);
+            }),
+            Some(1),
+            "{name}: a hop left out"
+        );
+        // A live lease that was never bound vouches for no chain.
+        store
+            .register(&id("bare-lease"), None, t0() + Duration::hours(1))
+            .unwrap();
+        assert_eq!(first(&chain_of(&["bare"])), Some(0), "{name}");
+        // A status that answers for fewer leases, or with no bindings, holds for nothing.
+        let mut short = store.check_all(&good.leases(), t0()).unwrap();
+        short.bindings.pop();
+        assert_eq!(short.first_hop_not_issued(&good), Some(2), "{name}");
+        assert_eq!(LeaseStatus::default().first_hop_not_issued(&good), Some(0));
     }
 }
 

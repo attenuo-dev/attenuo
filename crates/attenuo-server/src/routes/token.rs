@@ -309,10 +309,11 @@ pub const REASON_EXCHANGE_INVALID_CAPABILITY: &str = "exchange_invalid_capabilit
 pub const REASON_EXCHANGE_REFUSED: &str = "exchange_refused";
 
 /// Every reason code a refused exchange can be audited with: the `exchange_*` codes above,
-/// the lease reasons of a parent that cannot delegate, `tenant_quota_exceeded` for a
+/// the lease reasons of a parent that cannot delegate (`chain_not_issued` for a chain that is
+/// not the one its leases were issued for), `tenant_quota_exceeded` for a
 /// tenant at its quota of live leases, and `encryption_key_unavailable` while the keys the
 /// issuance is stored and recorded with cannot be used.
-pub const EXCHANGE_REFUSAL_REASONS: [&str; 15] = [
+pub const EXCHANGE_REFUSAL_REASONS: [&str; 16] = [
     REASON_EXCHANGE_WIDENING,
     REASON_EXCHANGE_TOO_DEEP,
     REASON_EXCHANGE_ACTOR_NOT_PERMITTED,
@@ -326,6 +327,7 @@ pub const EXCHANGE_REFUSAL_REASONS: [&str; 15] = [
     crate::authz::REASON_LEASE_REVOKED,
     crate::authz::REASON_LEASE_EXPIRED,
     crate::authz::REASON_LEASE_UNKNOWN,
+    crate::authz::REASON_CHAIN_NOT_ISSUED,
     crate::error::REASON_TENANT_QUOTA_EXCEEDED,
     crate::authz::REASON_KEY_UNAVAILABLE,
 ];
@@ -1257,7 +1259,8 @@ mod tests {
                 r.starts_with("exchange_")
                     || r.starts_with("lease_")
                     || r == crate::error::REASON_TENANT_QUOTA_EXCEEDED
-                    || r == crate::authz::REASON_KEY_UNAVAILABLE,
+                    || r == crate::authz::REASON_KEY_UNAVAILABLE
+                    || r == crate::authz::REASON_CHAIN_NOT_ISSUED,
                 "{r}"
             );
         }

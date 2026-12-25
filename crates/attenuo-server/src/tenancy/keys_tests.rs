@@ -1594,16 +1594,12 @@ async fn a_tenant_whose_chain_trust_is_refused_signs_with_nothing_meanwhile() {
     issuer.trust_previous_public_key(alpha).unwrap();
     let entry = state.tenants().tenant_keys("beta").unwrap();
     let next = entry.with_keys(crate::issuer_keys::IssuerKeys::new(issuer).unwrap());
-    let keys = next.keys().unwrap_or_else(|e| panic!("{e}"));
-    assert!(matches!(
-        crate::state::give_chain_key_or_close(
-            &**state.unscoped_audit(),
-            crate::state::import_pins_of(&state),
-            "beta",
-            &keys
-        ),
-        Err(crate::state::ChainRefusal::AnotherChains(_))
-    ));
+    let refused = crate::state::install_chain_keys(
+        &state,
+        &Keyring::from([("beta".to_owned(), Arc::new(next))]),
+        &Keyring::new(),
+    );
+    assert_eq!(refused["beta"].why.code(), "tenant_key_shared");
     assert_eq!(state.unscoped_audit().chain_signer_kid(&tb), None);
 }
 

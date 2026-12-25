@@ -1104,23 +1104,27 @@ impl LeaseRegistryIn for PostgresLeaseStore {
         let t = tenant.as_str();
         let wanted: Vec<&str> = leases.iter().map(|l| l.0.as_str()).collect();
         // Behind the fence: the lease check of a node that is no longer the leader must fail
-        // (ADR-0037 section 11).
+        // (ADR-0037 section 11). Each lease with its binding, one statement and one snapshot.
         let rows = self.tenant_fenced_snapshot(tenant, |tx| {
             tx.query(
-                "SELECT id, parent, expires_at, revoked_at, revoke_reason FROM leases \
-                 WHERE id = ANY($1) AND tenant = $2",
+                "SELECT l.id, l.parent, l.expires_at, l.revoked_at, l.revoke_reason, b.binding \
+                 FROM leases l LEFT JOIN lease_bindings b \
+                 ON b.id = l.id AND b.tenant = l.tenant \
+                 WHERE l.id = ANY($1) AND l.tenant = $2",
                 &[&wanted, &t],
             )?
             .iter()
-            .map(|r| lease_row(r, 0))
-            .collect::<Result<Vec<_>, _>>()
+            .map(|r| {
+                let (id, row) = lease_row(r, 0)?;
+                Ok((id, row, get::<Option<String>>(r, 5)?))
+            })
+            .collect::<Result<Vec<_>, AuditError>>()
         })?;
-        classify(leases, now, |id| {
-            Ok(rows
-                .iter()
-                .find(|(r, _)| r == id)
-                .map(|(_, row)| row.clone()))
-        })
+        Ok(classify(leases, now, |id| {
+            rows.iter()
+                .find(|(r, ..)| r == id)
+                .map(|(_, row, binding)| (row.clone(), binding.clone()))
+        }))
     }
 }
 

@@ -263,6 +263,7 @@ async def test_stream_cut_without_a_record_has_no_decision_id(make: Any) -> None
         "lease_revoked",
         "lease_expired",
         "lease_unknown",
+        "chain_not_issued",
         "lease_error",
         "unauthorized",
     ],

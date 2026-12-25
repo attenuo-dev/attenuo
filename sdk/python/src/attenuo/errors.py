@@ -235,15 +235,15 @@ class Unauthorized(ApiError):
     """HTTP 401: the bearer is missing, malformed, expired or not ours (JSON-RPC ``-32001``).
 
     Branch on ``reason``, the server's stable code: ``missing_token``, ``invalid_token``,
-    ``token_expired``, ``dpop_required``, ``invalid_dpop_proof``, ``use_dpop_nonce``, and from
-    the proxy also ``lease_revoked``, ``lease_expired`` or ``lease_unknown`` (the token's lease
-    is no longer live). It is the proxy's ``data.reason``, or for a REST route the ``error``
-    (``dpop_required`` ...) or, when that is the generic ``unauthorized``, its
-    ``error_description``. ``"unauthorized"`` when the answer names no reason. ``error`` keeps
-    what it always held: ``"unauthorized"`` for every proxy 401. ``data`` is the proxy's
-    JSON-RPC error ``data`` (``{}`` for a REST route). A lease refusal the proxy recorded
-    carries the record's id in ``decision_id``. ``code`` is the stable code of the answer (see
-    :class:`ApiError`); for a proxy 401 it equals ``reason``.
+    ``token_expired``, ``dpop_required``, ``invalid_dpop_proof``, ``use_dpop_nonce``, and from the
+    proxy also ``lease_revoked``, ``lease_expired`` or ``lease_unknown`` (the token's lease is no
+    longer live) or ``chain_not_issued`` (it is live, for another chain). It is the proxy's
+    ``data.reason``, or for a REST route the ``error`` (``dpop_required`` ...) or, when that is the
+    generic ``unauthorized``, its ``error_description``. ``"unauthorized"`` when the answer names
+    no reason. ``error`` keeps what it always held: ``"unauthorized"`` for every proxy 401.
+    ``data`` is the proxy's JSON-RPC error ``data`` (``{}`` for a REST route). A lease refusal the
+    proxy recorded carries the record's id in ``decision_id``. ``code`` is the stable code of the
+    answer (see :class:`ApiError`); for a proxy 401 it equals ``reason``.
     """
 
     def __init__(
