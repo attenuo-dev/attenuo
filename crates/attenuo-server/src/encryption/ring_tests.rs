@@ -598,6 +598,24 @@ fn a_process_that_seals_nothing_makes_no_key() {
     assert!(fx.rows.all(ACME).is_empty());
 }
 
+/// What the metrics show of a ring: no number of index keys before the chain was read, which is
+/// not "none", and the keys once they are made.
+#[test]
+fn a_ring_counts_the_index_keys_once_the_chain_was_read() {
+    let fx = Fx::new();
+    fx.seal_and_write(&fx.ring(ACME), ACME);
+    let ring = fx.ring(ACME);
+    let used = ring.in_use();
+    assert_eq!((used.dek, used.index, used.index_keys), (None, None, None));
+    ring.count_index_keys().unwrap();
+    assert_eq!(ring.in_use().index_keys, Some(1));
+    fx.seal_and_write(&ring, ACME);
+    let used = ring.in_use();
+    assert!(used.dek.is_some_and(|(_, seals)| seals > 0), "{used:?}");
+    assert!(used.index.is_some(), "{used:?}");
+    assert_eq!(used.index_keys, Some(1), "it goes on with the one it found");
+}
+
 #[test]
 fn the_first_seal_makes_one_dek_and_one_index_key_and_hands_their_records_first() {
     let fx = Fx::new();

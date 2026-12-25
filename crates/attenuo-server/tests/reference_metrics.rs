@@ -56,6 +56,10 @@ const CONDITIONAL: &[(&str, &str)] = &[
     ("encryption_kms_failing", "gauge"),
     ("encryption_keys_cached", "gauge"),
     ("encryption_deks_created_total", "counter"),
+    ("encryption_dek_age_seconds", "gauge"),
+    ("encryption_dek_seals", "gauge"),
+    ("encryption_index_key_age_seconds", "gauge"),
+    ("encryption_index_keys", "gauge"),
     ("encryption_header_only_records_total", "counter"),
     ("cluster_import_pins_differing", "gauge"),
 ];

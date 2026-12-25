@@ -228,6 +228,7 @@ pub const STEP_UP_ROUTES: &[(&str, &str)] = &[
     ("POST", "/admin/tenants/{tenant}/retire"),
     ("POST", "/admin/budgets/refund"),
     ("POST", "/admin/audit/prune"),
+    ("POST", "/admin/encryption/rewrap"),
     ("POST", "/admin/leases/revoke"),
     ("POST", "/admin/root-token"),
     ("POST", REVOKE_PATH),
