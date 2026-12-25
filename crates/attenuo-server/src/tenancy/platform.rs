@@ -23,12 +23,9 @@
 //! **On every start.** Every start of the server and every takeover runs the rules, with
 //! `[tenancy]` on or off. Without tenancy they are one read of the store
 //! ([`check_store`]) and nothing else: no platform key is read, nothing is put on the
-//! platform chain, no step runs and nothing is written. A start still refuses
-//! `[tenancy] enabled = true`, so the rules with tenancy on run in the tests' starts only
-//! (`AppState::from_config_accepting_tenancy_for_tests`). A marked store also needs a reader
-//! of version 2 ([`attenuo_audit::READER_VERSION`]), so a build of version 1 refuses it
-//! before the rules, when it opens the store or checks the versions at a takeover: of its
-//! own refusals only `tenant_rows_without_tenancy` and a failed read can be seen there.
+//! platform chain, no step runs and nothing is written. A marked store also needs a reader of
+//! version 2 ([`attenuo_audit::READER_VERSION`]), so a build whose reader version is 1 refuses
+//! it before any rule, when it opens the store or checks the versions at a takeover.
 //!
 //! **What an operator sees** of a server with tenancy on: the gauge `tenancy_store_state` and
 //! `/readyz`'s `checks.platform_chain` ([`PlatformChain::store_state`],
@@ -465,9 +462,15 @@ fn refused(code: &'static str, detail: impl std::fmt::Display) -> anyhow::Error 
 
 /// A refusal of the store's tenancy state keeps its code in front.
 fn state_error(e: AuditError) -> anyhow::Error {
+    coded(e, "the store's tenancy state could not be read")
+}
+
+/// `e` with its code in front when it is a refusal of the tenancy rules, and with `what` when
+/// it is a fault of the store.
+fn coded(e: AuditError, what: &'static str) -> anyhow::Error {
     match e {
         AuditError::Tenancy { code, detail } => refused(code, detail),
-        other => anyhow::Error::new(other).context("the store's tenancy state could not be read"),
+        other => anyhow::Error::new(other).context(what),
     }
 }
 
@@ -500,8 +503,8 @@ fn require(state: TenancyState, rules: &StoreRules) -> anyhow::Result<TenancySta
         (TenancyState::Pending(_) | TenancyState::Enabled(_), false) => Err(refused(
             TENANCY_REQUIRED_BY_STORE,
             "the store was enabled for tenancy (`attenuo store enable-tenancy`), which cannot \
-             be undone: only a server with [tenancy] enabled = true may run on it. This version \
-             does not accept that setting yet: run the version that enabled the store, or \
+             be undone: only a server with [tenancy] enabled = true may run on it. Set [tenancy] \
+             enabled = true, with the directory of the tenants and the place of their keys, or \
              restore the backup made before it was enabled",
         )),
         _ => Ok(state),
@@ -809,8 +812,14 @@ pub(crate) fn complete(
         let _ = (point, &store);
         Ok(())
     };
-    let out = attenuo_audit::complete_enable(&**audit, kid, now, checkpoints, &mut hook)
-        .map_err(state_error)?;
+    let out = attenuo_audit::complete_enable(&**audit, kid, now, checkpoints, &mut hook).map_err(
+        |e| {
+            coded(
+                e,
+                "the step that turns tenancy on for this store could not be finished",
+            )
+        },
+    )?;
     if out.wrote_platform || out.wrote_default {
         tracing::info!(
             platform_record = out.wrote_platform,

@@ -68,18 +68,21 @@ pub fn checkpoint_slack(every: u64) -> u64 {
 /// With automatic checkpoints every `every` entries (not 0), an ordinary append never leaves
 /// this many or more entries past the newest checkpoint: `every + min(64, every)`. The records
 /// that would are refused, after one wait for the signer of at most [`SIGNING_BUDGET`]. At
-/// the default `every` of 1000 an ordinary append stops at 1,063 unsigned entries.
+/// the default `every` of 1000 an ordinary append stops at 1,063 unsigned entries. The records
+/// of [`held_to_no_bound`] are not ordinary ones.
 pub fn ordinary_tail_limit(every: u64) -> u64 {
     every.saturating_add(checkpoint_slack(every))
 }
 
-/// With automatic checkpoints every `every` entries (not 0), the log never holds this many or
-/// more entries past its newest checkpoint: `every + 2 x min(64, every)`. Only a batch made of
-/// [`slack_eligible`] records appended with the slack may go past [`ordinary_tail_limit`], and
+/// With automatic checkpoints every `every` entries (not 0), no record held to a bound leaves
+/// this many or more entries past the newest checkpoint: `every + 2 x min(64, every)`. Only a
+/// batch made of [`slack_eligible`] records appended with the slack may go past
+/// [`ordinary_tail_limit`], and
 /// only up to this; and in an encrypted chain the record of a key taken into use
 /// ([`crate::record_seal`]), whichever append the key was needed for. The record of an
-/// acknowledgement, and in an encrypted chain what goes before it, is held to no bound. At the
-/// default `every` of 1000 that is at most 1,127 unsigned entries.
+/// acknowledgement, and in an encrypted chain what goes before it, is held to no bound, and
+/// neither are the records of [`held_to_no_bound`]. At the default `every` of 1000 that is at
+/// most 1,127 unsigned entries, and one more for each record held to no bound.
 pub fn slack_tail_limit(every: u64) -> u64 {
     ordinary_tail_limit(every).saturating_add(checkpoint_slack(every))
 }
@@ -186,6 +189,83 @@ pub fn slack_eligible(record: &DecisionRecord) -> bool {
             RecordKind::Admin => SLACK_TOOLS[1..].contains(&tool) && record.reason == ADMIN_ACTION,
             _ => false,
         }
+}
+
+/// Whether `subject` can be a platform operator's: `urn:attenuo:admin`,
+/// `urn:attenuo:admin:<name>`, or `urn:attenuo:admin:oidc:<digest>` of a console sign-in. The
+/// token of an operator of a tenant other than the default is
+/// `urn:attenuo:admin:t:<tenant>:<name>`, which is refused. No name and no digest holds a `:`, so
+/// a platform operator named `t` or `oidc` has neither of the longer forms.
+///
+/// A subject does not say everything: a console sign-in has one subject whatever the place of
+/// its role, and the default tenant's operators have the plain forms. So this shuts out the
+/// tokens of the other tenants' operators and no more. That only the platform writes these
+/// records is kept by the routes, which take the platform's scope only.
+fn is_platform_operator(subject: &str) -> bool {
+    let Some(rest) = subject.strip_prefix(ADMIN_SUBJECT) else {
+        return false;
+    };
+    let Some(name) = rest.strip_prefix(':') else {
+        return rest.is_empty();
+    };
+    let name = name.strip_prefix("oidc:").unwrap_or(name);
+    !name.is_empty() && !name.contains(':')
+}
+
+/// Whether `record` is written whatever the unsigned tail of its chain, because the chain can
+/// have no signer when it is due, and no wait would end:
+///
+/// - the default chain's record of turning tenancy on, as [`crate::enable::enable_record`] makes
+///   it. It is due in a takeover, before the new leader's keys are in force, and the node does
+///   not lead without it. The platform chain's record of the same step is an ordinary one: it is
+///   the first entry of its chain and fits under every bound;
+/// - the records of a tenant's retire on the tenant's own chain
+///   ([`TOOL_TENANT_RETIRED`](crate::TOOL_TENANT_RETIRED)): the `allow` with reason
+///   `admin_action`, and the `deny` with reason
+///   [`TENANT_NOT_RETIRED`](crate::TENANT_NOT_RETIRED) that corrects it when the retire was not
+///   made. A tenant is retired while it is disabled, and the chain of a disabled tenant has no
+///   keys;
+/// - the allowed record of a retired name served again
+///   ([`TOOL_TENANT_NAME_REUSED`](crate::TOOL_TENANT_NAME_REUSED)), reason `admin_action`, on
+///   the tenant's own chain. It is due before the tenants reload that serves the name gives the
+///   chain its keys.
+///
+/// The records of a tenant's chain are of server `attenuo` and kind `admin`, with a subject a
+/// platform operator can have: the token of a tenant's own operator does not qualify. The same
+/// records on the platform chain are ordinary ones, since that chain has its own signer.
+///
+/// No agent and no unauthenticated caller can cause one. Each is one entry past whatever the
+/// tail was. The default chain's is written once in the life of a store. A retire that is made
+/// writes one entry, and each try that fails writes at most two, the `allow` and its `deny`. A
+/// reuse writes one for each confirmation an operator gives, since a record that was written
+/// changes the chain and makes its confirmation stale. So the worst case is
+/// `slack_tail_limit(every) - 1` entries and these, with no fixed number for the tries. The next
+/// checkpoint covers them all.
+///
+/// In an encrypted chain the record of a key taken into use goes before the first record sealed
+/// under the key, and that one is held to [`slack_tail_limit`]. A record that needs it is not
+/// helped past that limit. No server seals a tenant's chain yet.
+///
+/// A check on the record itself, so that every store holds it to the same and no caller
+/// chooses.
+pub fn held_to_no_bound(record: &DecisionRecord) -> bool {
+    use attenuo_core::Decision;
+    let on_own_chain = record
+        .tenant
+        .as_deref()
+        .is_some_and(|t| t != attenuo_core::tenant::PLATFORM);
+    let reason = match (record.tool.as_str(), &record.decision) {
+        (crate::TOOL_TENANT_RETIRED | crate::TOOL_TENANT_NAME_REUSED, Decision::Allow) => {
+            ADMIN_ACTION
+        }
+        (crate::TOOL_TENANT_RETIRED, Decision::Deny) => crate::TENANT_NOT_RETIRED,
+        _ => return crate::enable::is_default_mark(record),
+    };
+    on_own_chain
+        && record.server == "attenuo"
+        && record.kind == attenuo_core::RecordKind::Admin
+        && record.reason == reason
+        && is_platform_operator(&record.originating_subject)
 }
 
 /// What [`append_in`] needs of one write transaction on the chain, and what the signer needs
@@ -697,6 +777,11 @@ impl Item {
         slack_eligible(&self.record) || self.is_key_record()
     }
 
+    /// Whether the record is taken whatever the unsigned tail ([`held_to_no_bound`]).
+    fn is_unbounded(&self) -> bool {
+        held_to_no_bound(&self.record)
+    }
+
     /// The record format its readers need.
     pub(crate) fn format_version(&self) -> u32 {
         if self.is_sealed() {
@@ -814,7 +899,10 @@ pub(crate) type AppendFailure = (AuditError, Vec<Item>);
 /// With automatic checkpoints (`every` set and not 0) the bound is counted from the newest
 /// checkpoint `last`: a record that would be entry `s` is taken only while `s - last` is below
 /// the limit that `bound` names. The records past the prefix come back in [`Appended::rest`],
-/// unwritten. Without `every` nothing is bounded, and nothing is a boundary.
+/// unwritten. A batch made of records [`held_to_no_bound`] alone is taken whole, whatever the
+/// tail and `bound`; in a batch with any other record they are held as the others are, and
+/// [`append_batch`] then tries them alone. Without `every` nothing is bounded, and nothing is a
+/// boundary.
 ///
 /// The record format gate comes first: when a record needs readers of a later format than the
 /// first ([`DecisionRecord::format_version`], and every sealed one), the store's
@@ -850,7 +938,8 @@ pub(crate) fn append_in<T: ChainTx + ?Sized>(
     };
     let every = every.filter(|e| *e > 0);
     // How many records fit: entry `s` is taken while `s - last < limit`.
-    let take = match every.filter(|_| bound != Bound::Unbounded) {
+    let unbounded = bound == Bound::Unbounded || records.iter().all(Item::is_unbounded);
+    let take = match every.filter(|_| !unbounded) {
         None => records.len(),
         Some(every) => {
             let limit = if bound == Bound::Slack && records.iter().all(Item::may_slack) {
@@ -1055,9 +1144,10 @@ fn refuse_uncertain(u: Uncertain, out: &mut Vec<Result<AuditEntry, AuditError>>)
 ///   rest is committed again as one transaction.
 /// - Once `wait` fails (the signer gave nothing, or the budget is spent), what is left is
 ///   tried one record at a time with its own `slack` flag, so that slack records still get
-///   through up to [`slack_tail_limit`]; every record that does not fit fails with the wait's
-///   error. One record already tried with its own flag is not tried again. `wait` is not
-///   called again after it failed.
+///   through up to [`slack_tail_limit`] and records [`held_to_no_bound`] whatever the tail;
+///   every record that does not fit fails with the wait's error. One record already tried with
+///   its own flag is not tried again, but for one held to no bound that was tried beside
+///   others. `wait` is not called again after it failed.
 /// - A record tried alone that still does not fit after a wait that answered (other appends
 ///   took the slots the checkpoint freed) waits and is tried again, until `wait` fails: a
 ///   race for the slot is never an error of its own.
@@ -1110,7 +1200,7 @@ pub(crate) fn append_batch(
         let flag_now = all(from);
         if let Err(e) = gate.wait() {
             // 3. The signer gave nothing: what is left goes as far as its own flags take it.
-            if k == 1 && tried == flag_now {
+            if k == 1 && tried == flag_now && !rest[0].is_unbounded() {
                 // Tried with the only flag it has already: refused.
                 out.push(Err(e));
             } else {

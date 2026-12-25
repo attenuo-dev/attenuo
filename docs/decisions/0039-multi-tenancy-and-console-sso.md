@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: proposed (amended 2026-12-25, see [More Information](#more-information))
 date: 2026-12-04
 decision-makers: []
 consulted: []
@@ -403,6 +403,52 @@ Section 9 says a tenant's `[[console_roles]]` give roles "in that tenant only", 
 ## More Information
 
 Related: [ADR-0008](0008-admin-console.md), [ADR-0013](0013-admin-api-listener.md), [ADR-0015](0015-audit-retention.md), [ADR-0016](0016-admin-operators.md), [ADR-0032](0032-resource-indicators.md), [ADR-0035](0035-external-signer.md), [ADR-0036](0036-audit-export-to-siem.md), [ADR-0037](0037-postgres-and-high-availability.md), [ADR-0038](0038-single-writer-latch.md), [admin console design](../design/admin-console.md), [multi-tenancy plan](../design/multi-tenancy-plan.md).
+
+### Amendment 2026-12-25: as built at the step that turns tenancy on
+
+A server can now start with `[tenancy] enabled = true`, on a store that `attenuo store enable-tenancy` marked. Multi-tenancy is experimental, off unless configured, on main and not in a release. This section says where the build differs from the text above. Where the two differ, this section is right.
+
+**Accepted by the owner on 2026-12-22: what `tenant import` keeps.** It replaces the paragraph "Import tool" of section 7 ([tenancy design](../design/tenancy-enable-and-import.md), decision D11 and section 8).
+
+`attenuo tenant import` moves a single-tenant deployment's history, not its live state. The source must hold no live lease and no pending approval. Its chain, checkpoints, anchors, export cursors, open notices and the history of its leases, approvals and budget counters are copied with the tenant set. Per-user windows, span indexes, replay markers and MCP sessions are not, since they are keyed to the source store. The source's public keys are kept with the import and verify the imported part of the chain only. They never verify a token, never sign, and are never published. The tenant signs with a new key of its own. Tokens issued by the source do not verify at the tenant, because their issuer differs: agents must get new tokens from the tenant's token endpoint. The first record of the tenant's own chain after the import is a `tenant.import` record, also written in the platform chain, naming the source's head, digest, keys and the operator.
+
+**Not decided by the owner yet.** For the points below the design documents record a reason, and for some a question to the owner with a recommendation. They record no decision of the owner.
+
+Keys, chains and records:
+
+1. **The platform chain has a key of its own.** Section 6 point 5 names the `[issuer]` key. The build uses `<keys_directory>/platform/signing.pem` or a pinned Vault key, because the store refuses one key on two chains ([tenancy design](../design/tenancy-enable-and-import.md), D2 and question Q1).
+2. **The default tenant's keys reload stays in the default chain.** Section 10 item 4 sends key records to the platform chain. The reload and the prune of the default chain belong to the default tenant's operators; the platform chain's key has a reload of its own (D4, D5, Q5).
+3. **`store enable-tenancy` writes a marker, not the records.** Section 7 has the command start the platform chain. The command raises the record format gate and marks the store, and the first server that leads writes the two records. Each chain's record names the other chain (D3, D6). A takeover that changes one of the default tenant's sets also says so in the default chain (D17).
+4. **A store that tenancy was turned on for must run with tenancy on.** The text above does not say it. A server without `[tenancy]` refuses such a store, and a server with it refuses a store that is not marked (D8, Q3, section 4.10).
+5. **The platform chain has no export sink.** Section 6 point 12 says that the platform's export entries stream the platform chain. They stream the default chain, as before. The platform chain is read through its own routes (D9, section 3.15).
+6. **Only the default chain is pruned.** Section 6 point 13 and section 2 give a tenant an `[audit.retention]`. The build refuses that section in a tenant's file, and prunes neither a tenant's chain nor the platform chain (D10, section 3.15).
+7. **`chain_meta` has a third column, `base_seq`.** Section 6 point 15 has two. A pruned source starts above an anchor, and the column says where its first row is (D12, section 4.1).
+
+Imports and names:
+
+8. **An import that does not agree holds the tenant.** The design first refused the start. In the build that tenant gets no keys and no routes, the cause is logged, and the server and the other tenants go on (section 4.10 rule 9, section 4.2).
+9. **A Postgres store cannot be the source of an import.** Section 7 says `--from <store>`. The source is a SQLite file (section 4.2, Q4).
+10. **A tenant's name can be retired.** Section 12 owes a guard against using a name again. The store keeps every name it served, a platform admin retires a name, and a retired name is not served again without a confirmation (D13, section 4.4).
+
+Tenants' files, policies and operators:
+
+11. **A tenant's `policies_path` must be a file of its own.** A tenant whose policy file is also its `tenant.toml`, or the file of another path it names, is refused ([multi-tenancy plan](../design/multi-tenancy-plan.md#pr-9-per-tenant-policy-sets-and-the-platform-guard-security-review), PR 9).
+12. **Reloads.** Section 2 gives each tenant reload routes for its policy, agents, keys and operators. A tenant has them for its policy and its keys. Its agents and operators change with the platform's tenants reload. Policy reloads of different tenants run side by side, one for each processor core, eight at most and one for each tenant (plan, PR 9).
+13. **A guard that does not fit a tenant stops that tenant.** Section 5 point 5 has the tenant keep its old engine when the guard is reloaded. In the build the new guard is in force at once, and the tenant is not served until its files or the guard fit (plan, PR 9).
+14. **`[[admin.operators]] tenant` takes `"default"` only.** Section 4 allows any tenant's name. The operators of another tenant are in its `tenant.toml`. The operators reload is a platform route (plan, PR 10).
+
+Limits:
+
+15. **Default shares.** Section 8 gives a tenant half of the global in-flight cap. The build keeps one eighth of each shared limit for the default tenant and the platform, and divides the rest by the number of tenants served. The default tenant has no share and no caps of its own. A full audit queue is answered `overloaded`, not `audit_busy` (plan, PR 11).
+16. **A tenant's admin calls have one share for every listener.** It has 4 to 16 places, counted together on the main listener, `[admin] listen` and the console. The text above does not say it (plan, PR 11).
+17. **A tenant's revokes have places of their own.** Two for each tenant, one set for every listener, taken once the caller is let in; a revoke that finds both in use takes a place of the admin share. The text above does not say it (plan, PR 11).
+18. **Few revokes wait while a tenant's state is built.** The caller is not known yet, so the two kept places do not serve then. Each tenant then has other places for them: a quarter of the tenants' total, at least 1 and at most 8, on all listeners together. One more is answered `overloaded`. The text above does not say it (plan, PR 11).
+19. **Those waiting places are places of the requests in flight.** On the main listener a request that waits there also holds, from its arrival, a place of the tenants' total and of the global in-flight cap. On `[admin] listen` and the console it holds neither. The text above does not say it (plan, PR 11).
+
+Availability:
+
+20. **No node leads without the platform key.** A node that cannot read it does not start or take over, so a cluster in which no node can read it has no leader. The text above does not say it (section 3.3, Q6).
+21. **A few records are held to no bound of unsigned entries.** Section 6 point 8 stops each chain's ordinary records at the bound when its signer is down. The default chain's record of turning tenancy on is written whatever the tail, and so are, in a tenant's own chain, the `allow` of `tenant.retired`, the `deny` that corrects it when the retire was not made, and the `allow` of `tenant.name_reused`. Their chain can have no signer when they are due: a takeover writes the first before the new leader's keys are in force, a disabled tenant's chain has no keys, and a retired name's chain gets its keys after the record of its reuse. Held to the bound, the first left a cluster with no leader, the second a tenant that could not be retired, and the last a name that could not be served again. Each adds one entry to the tail (sections 3.4 and 4.4).
 
 ### Facts used from memory, not verified
 

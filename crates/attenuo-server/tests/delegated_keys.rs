@@ -785,15 +785,22 @@ async fn a_start_that_cannot_be_served_is_refused() {
         let e = format!("{:#}", bed.state(config).err().expect("refused"));
         assert!(e.contains(what), "{e}");
     };
-    refused(&bed.config("", "[tenancy]\nenabled = true\n"), "tenancy");
-    // The setting itself, in the section that will have it.
-    let config = bed.config("token_signing = \"delegated\"\n", "");
-    let e = attenuo_server::build(&config).err().expect("refused");
-    let e = format!("{e:#}");
-    assert!(
-        e.contains("token_signing") && e.contains("not accepted yet"),
-        "{e}"
+    let tenancy = "[tenancy]\nenabled = true\n";
+    refused(
+        &bed.config("", tenancy),
+        "cannot be used with [tenancy] enabled",
     );
+    // The setting itself, in the section that will have it, by the start of a server; with
+    // tenancy on too, which a config can turn on.
+    for more in ["", tenancy] {
+        let config = bed.config("token_signing = \"delegated\"\n", more);
+        let e = attenuo_server::build(&config).err().expect("refused");
+        let e = format!("{e:#}");
+        assert!(
+            e.contains("token_signing") && e.contains("not accepted yet"),
+            "{e}"
+        );
+    }
     assert_eq!(bed.vault.reads.load(Ordering::SeqCst), 0);
     assert_eq!(bed.vault.signs.load(Ordering::SeqCst), 0);
     // Everything but the certificate of the first key.

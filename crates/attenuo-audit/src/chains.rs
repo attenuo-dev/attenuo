@@ -66,7 +66,8 @@ pub struct GiveKeys {
 /// is the store's log itself.
 pub trait AuditChainsIn: Send + Sync {
     /// Append `record` to the chain of `tenant`, as an append to the log does: chained onto
-    /// the chain's head in one transaction, under the chain's own bound of unsigned entries,
+    /// the chain's head in one transaction, under the chain's own bound of unsigned entries
+    /// (but for a record [`held_to_no_bound`](crate::held_to_no_bound)),
     /// with the slack only when `opts.slack` is set and the record may use it, durable at once
     /// when `opts.synced` is set. The record's `tenant` field is set to the tenant; a record
     /// that names another tenant is refused. A chain's first append starts it from the

@@ -139,7 +139,7 @@ impl Fixture {
 
     fn start(&self) -> Server {
         self.serve(with_manual_time(|| {
-            AppState::from_config_accepting_tenancy_for_tests(&self.config).unwrap()
+            AppState::from_config(&self.config).unwrap()
         }))
     }
 

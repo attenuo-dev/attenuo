@@ -23,10 +23,9 @@
 //! Its notifiers and export sinks run from its file, for it alone (`workers`). Its MCP proxy
 //! and gateway route are a proxy router of its own, built with its state (`proxy`).
 //!
-//! **Not reachable from a real config.** `[tenancy] enabled = true` is refused at start until
-//! PR 13 accepts it ([`crate::config::TenancySection::refuse_at_start`]); the tests build a
-//! server with tenancy through a test-only constructor, or run the real start with only that
-//! refusal skipped (`AppState::from_config_accepting_tenancy_for_tests`).
+//! **When it is on.** With `[tenancy] enabled = true`, on a store that `attenuo store
+//! enable-tenancy` turned tenancy on for: each without the other refuses the start
+//! (`platform`). The command writes the store's marker and cannot be undone.
 
 pub(crate) mod access;
 pub(crate) mod admin;

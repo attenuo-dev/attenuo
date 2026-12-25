@@ -5,13 +5,10 @@
 //! full rollback check (plan PR 13).
 //!
 //! The database comes from `ATTENUO_TEST_POSTGRES_URL`, as for `tests/cluster_postgres.rs`;
-//! without it the test says why and passes, unless `ATTENUO_REQUIRE_POSTGRES=1`. Tenancy is
-//! turned on through the test-only constructors, on a schema enabled for it, so this test lives
-//! in the library (an integration test cannot turn it on until a server accepts it). The tests
-//! of a real start run `AppState::from_config_accepting_tenancy_for_tests` on a config with
-//! `[store] backend = "postgres"`: the start with only the refusal of `[tenancy] enabled =
-//! true` skipped, so the checks of the runtime login, of the prune login, of a pooler and of
-//! the clock run in each.
+//! without it the test says why and passes, unless `ATTENUO_REQUIRE_POSTGRES=1`. Each schema is
+//! enabled for tenancy by the command's library function. The tests of a real start run
+//! `AppState::from_config` on a config with `[store] backend = "postgres"`, so the checks of the
+//! runtime login, of the prune login, of a pooler and of the clock run in each.
 //! Each schema is therefore made as `roles.sql` makes it, with two logins of its own, and the
 //! tests run only on a cluster made for them (`ATTENUO_TEST_POSTGRES_THROWAWAY=1`).
 #![cfg(feature = "postgres")]
@@ -212,7 +209,7 @@ impl Db {
 
     /// A node named `name` from the shared files, with tenancy on over the tenants directory
     /// and the tenants' keys in files under [`keys`](Self::keys) (the config file itself has
-    /// no `[tenancy]`: a real start refuses it).
+    /// no `[tenancy]`).
     async fn node_with_key_files(&self, name: &str) -> Node {
         self.node_in(
             name,
@@ -1712,8 +1709,7 @@ impl Db {
         std::fs::write(&place, b"not a directory").unwrap();
     }
 
-    /// A node named `name` started as a release that accepts `[tenancy] enabled = true` will
-    /// start it (the config carries the section; only its refusal is skipped), with the
+    /// A node named `name` started from a config with `[tenancy] enabled = true`, with the
     /// tenants' keys in files, and a rollback reference required: a webhook sink at `sink`.
     async fn start(&self, name: &str, sink: &str) -> anyhow::Result<Node> {
         self.start_with(name, sink, true).await
@@ -1830,21 +1826,13 @@ impl Db {
                     at: time::OffsetDateTime::now_utc(),
                 };
                 attenuo_audit::postgres::enable_tenancy(&owner, &ask).expect("enabled");
-                attenuo_audit::read_as_tenancy_build_for_tests(&owner.schema);
             })
             .await
             .unwrap();
         }
-        let state = tokio::task::spawn_blocking(move || {
-            if tenancy_on {
-                AppState::from_config_accepting_tenancy_for_tests(&cfg)
-            } else {
-                AppState::from_config(&cfg)
-            }
-            .map(Arc::new)
-        })
-        .await
-        .unwrap()?;
+        let state = tokio::task::spawn_blocking(move || AppState::from_config(&cfg).map(Arc::new))
+            .await
+            .unwrap()?;
         crate::takeover::install(&state);
         Ok(Node { state: Some(state) })
     }
@@ -3344,7 +3332,6 @@ impl Db {
                 at: time::OffsetDateTime::now_utc(),
             };
             attenuo_audit::postgres::enable_tenancy(&owner, &ask).expect("enabled");
-            attenuo_audit::read_as_tenancy_build_for_tests(&owner.schema);
         })
         .await
         .unwrap();
@@ -3467,6 +3454,45 @@ async fn a_takeover_finishes_turning_tenancy_on_before_its_promotion() {
     db.run_out();
     let err = format!("{:#}", db.start("f", &url).await.err().expect("refused"));
     assert!(err.contains(crate::rollback::ROLLBACK_DETECTED), "{err}");
+}
+
+/// A takeover finishes turning tenancy on when the default chain is past its bound of unsigned
+/// entries: the last server stopped before its signer had covered its records, and the new
+/// leader's keys are not in force yet, so no checkpoint can shorten the tail. The node leads,
+/// and its signer then covers them all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_finishes_the_step_past_the_bound_of_unsigned_entries() {
+    let Some(db) = Db::new("a_takeover_finishes_the_step_past_the_bound_of_unsigned_entries").await
+    else {
+        return;
+    };
+    let older = db.start_as("older", "", false, false).await.unwrap();
+    assert_eq!(older.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(older.ready().await, Some(1));
+    drop(older);
+    db.run_out();
+    db.set_in_config("audit", "checkpoint_every", 1);
+    let head = db.count("SELECT max(seq) FROM audit");
+    assert!(head >= 1);
+    assert_eq!(db.count("SELECT count(*) FROM checkpoints"), 0);
+    db.enable_now().await;
+    let a = db.start_with("a", "", false).await.expect("a starts");
+    assert_eq!(tenancy_of(&a), "pending");
+    first_lead_with_tenancy(&a, 2).await;
+    let step = format!(
+        "SELECT seq FROM audit WHERE tool = '{}'",
+        attenuo_audit::enable::ENABLE_TOOL
+    );
+    assert_eq!(
+        db.count(&step),
+        head + 1,
+        "the first record of the takeover"
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while db.count("SELECT coalesce(max(seq), 0) FROM checkpoints") <= head {
+        assert!(Instant::now() < deadline, "the signer covers the step");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// One run of the checkpoint timer on `node`, in the term it serves; then the platform chain's
@@ -8193,6 +8219,99 @@ async fn a_takeover_after_a_retire_with_no_reload_leads() {
         .is_some());
 }
 
+/// The leader of a new store with `checkpoint_every = 1` and the disabled tenant `acme`, whose
+/// chain holds three entries. All are signed, but with no keys the chain trusts no checkpoint, so
+/// each counts as unsigned and nothing shortens the tail.
+async fn leader_with_a_disabled_tenant_past_the_bound(db: &Db) -> Node {
+    db.set_in_config("audit", "checkpoint_every", 1);
+    db.write_tenant("acme", "");
+    db.write_key("acme", &new_key());
+    let a = db.start_with("a", "", false).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert!(a.eventually_serving().await.is_some());
+    let state = Arc::clone(a.state());
+    let (term, epoch) = state.leadership.serving().expect("the node serves");
+    crate::cluster::scoped(
+        Some(crate::cluster::Scope::Term { term, epoch }),
+        state.blocking(|s| {
+            let acme = attenuo_core::TenantId::parse("acme").unwrap();
+            let chain = s.stores_of(acme).audit;
+            for i in 0..3 {
+                let record = crate::routes::admin_record(
+                    &crate::takeover::who(),
+                    "admin.test.activity",
+                    attenuo_core::Decision::Allow,
+                    crate::routes::REASON_ADMIN_ACTION,
+                    Vec::new(),
+                    json!({ "i": i }),
+                    s.now(),
+                );
+                attenuo_audit::AuditSink::append(&*chain, record).unwrap();
+            }
+        }),
+    )
+    .await;
+    db.write_tenant("acme", "enabled = false\n");
+    reload_tenants_on(&a).await.unwrap();
+    assert_eq!(chain_signer(&a, "acme"), None);
+    a
+}
+
+/// A disabled tenant is retired when its chain is past its bound of unsigned entries. The retire
+/// is answered and recorded in both chains.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disabled_tenant_is_retired_past_the_bound_of_unsigned_entries() {
+    let Some(db) = Db::new("a_disabled_tenant_is_retired_past_the_bound_of_unsigned_entries").await
+    else {
+        return;
+    };
+    let a = leader_with_a_disabled_tenant_past_the_bound(&db).await;
+    if let Err(e) = retire_on(&a, "acme").await {
+        panic!("{}: {}", e.code, e.detail);
+    }
+    let why = last_error_on(&a, "acme").expect("retired");
+    assert!(why.contains("tenant_name_retired"), "{why}");
+    for chain in ["acme", "platform"] {
+        let records = format!(
+            "SELECT count(*) FROM tenant_audit WHERE tenant = '{chain}' AND tool = '{}'",
+            attenuo_audit::TOOL_TENANT_RETIRED
+        );
+        assert_eq!(db.count(&records), 1, "{chain}");
+    }
+}
+
+/// The change unit of a retire is not committed while the tenant's chain is past its bound of
+/// unsigned entries: the tenant's chain has the `allow` and then the `deny` that says that it was
+/// not made, and the platform chain has no record of it. The next retire is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retire_not_made_is_corrected_past_the_bound_of_unsigned_entries() {
+    let test = "a_retire_not_made_is_corrected_past_the_bound_of_unsigned_entries";
+    let Some(db) = Db::new(test).await else {
+        return;
+    };
+    let a = leader_with_a_disabled_tenant_past_the_bound(&db).await;
+    let head = db.count("SELECT max(seq) FROM tenant_audit WHERE tenant = 'acme'");
+    unit_log(&a).fail_next_commit(attenuo_audit::postgres::CommitFault::ServerRefused, true);
+    let e = retire_on(&a, "acme").await.expect_err("not committed");
+    assert_eq!(e.stable_code(), "admin_action_not_audited");
+    let says = |seq: i64, decision: &str, reason: &str| {
+        db.count(&format!(
+            "SELECT count(*) FROM tenant_audit WHERE tenant = 'acme' AND seq = {seq} \
+             AND tool = '{}' AND record_json::jsonb->>'decision' = '{decision}' \
+             AND record_json::jsonb->>'reason' = '{reason}'",
+            attenuo_audit::TOOL_TENANT_RETIRED
+        ))
+    };
+    assert_eq!(says(head + 1, "allow", "admin_action"), 1);
+    assert_eq!(says(head + 2, "deny", attenuo_audit::TENANT_NOT_RETIRED), 1);
+    let on_platform = format!(
+        "SELECT count(*) FROM tenant_audit WHERE tenant = 'platform' AND tool = '{}'",
+        attenuo_audit::TOOL_TENANT_RETIRED
+    );
+    assert_eq!(db.count(&on_platform), 0);
+    retire_on(&a, "acme").await.expect("the next one is made");
+}
+
 /// `tenant`'s `last_error` on `node`.
 fn last_error_on(node: &Node, tenant: &str) -> Option<String> {
     node.state().tenants().others().entries[tenant]
@@ -12364,18 +12483,85 @@ async fn a_start_with_tenancy_on_checks_its_logins() {
         ("a superuser", "superuser", over),
         ("one login for both", "attenuo_prune", same),
     ] {
-        let e = tokio::task::spawn_blocking(move || {
-            AppState::from_config_accepting_tenancy_for_tests(&cfg).err()
-        })
-        .await
-        .unwrap()
-        .unwrap_or_else(|| panic!("{what}: started"));
+        let e = tokio::task::spawn_blocking(move || AppState::from_config(&cfg).err())
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("{what}: started"));
         let e = format!("{e:#}");
         assert!(e.contains(says), "{what}: {e}");
     }
     assert_eq!(db.count("SELECT count(*) FROM tenant_audit"), 0);
     let a = db.start_with("a", "", false).await.expect("a starts");
     assert_eq!(tenancy_of(&a), "pending");
+}
+
+/// What a server that runs can do to the marker with its own login: nothing. A pool opened from
+/// the config of the node that leads, as the node opens its own, can neither write, change nor
+/// delete a marker, nor lower the reader version. The store is as enabled as before, for the
+/// node and for its next start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_login_of_a_running_server_cannot_change_the_tenancy_marker() {
+    let test = "the_login_of_a_running_server_cannot_change_the_tenancy_marker";
+    let Some(db) = Db::new(test).await else {
+        return;
+    };
+    db.enable_now().await;
+    let node = db.start_with("a", "", false).await.expect("a starts");
+    assert_eq!(node.tick().await, Role::Leader { epoch: 1 });
+    assert!(node.eventually_serving().await.is_some());
+    assert_eq!(tenancy_of(&node), "enabled");
+    let meta = || {
+        let rows = "SELECT string_agg(key || '=' || value, ',' ORDER BY key) FROM audit_meta \
+                    WHERE key IN ('tenancy', 'min_reader_version') OR key LIKE 'tenant_import:%'";
+        db.admin.with_raw_tx(|tx| tx.value_text(rows)).unwrap()
+    };
+    let before = meta();
+    assert!(before.contains("min_reader_version=2"), "{before}");
+
+    let pool = db
+        .config_of("a", "", false)
+        .store
+        .postgres_config()
+        .unwrap();
+    let pool = attenuo_audit::PostgresLeaseStore::open(&pool, &attenuo_audit::Fence::new());
+    let pool = pool.unwrap();
+    let who = pool
+        .with_raw_tx(|tx| tx.value_text("SELECT current_user::text"))
+        .unwrap();
+    assert!(
+        db.runtime.url.contains(&who),
+        "not the server's login: {who}"
+    );
+    for (says, stmt) in [
+        (
+            "never changed",
+            "UPDATE audit_meta SET value = '{}' WHERE key = 'tenancy'",
+        ),
+        (
+            "never deleted or renamed",
+            "UPDATE audit_meta SET key = 'other' WHERE key = 'tenancy'",
+        ),
+        (
+            "permission denied",
+            "DELETE FROM audit_meta WHERE key = 'tenancy'",
+        ),
+        (
+            "written only by the schema's owner",
+            "INSERT INTO audit_meta (key, value) VALUES ('tenant_import:acme', '{}')",
+        ),
+        (
+            "min_reader_version is changed by a migration",
+            "UPDATE audit_meta SET value = '1' WHERE key = 'min_reader_version'",
+        ),
+    ] {
+        let e = pool.execute_batch(stmt).unwrap_err().to_string();
+        assert!(e.contains(says), "{stmt}: {e}");
+    }
+    assert_eq!(meta(), before);
+    drop(node);
+    db.run_out();
+    let node = db.start_with("a", "", false).await.expect("a starts again");
+    assert_eq!(tenancy_of(&node), "enabled");
 }
 
 /// The same with the store's enable finished: another node led with tenancy on while the

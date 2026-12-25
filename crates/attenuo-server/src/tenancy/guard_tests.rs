@@ -2014,8 +2014,10 @@ fn a_start_with_tenancy_installs_the_platform_policy() {
     let tests: String = tests.split_whitespace().collect();
     // It gives no `[encryption]` start and no delegated keys of its own: the defaults are those
     // of a shipped server.
-    assert!(tests
-        .ends_with("Self::start(&config,clock,storage,TenancyStart::Accepted(resolver).into(),)"));
+    assert!(tests.ends_with(
+        "lethow=resolver.map_or(TenancyStart::Shipped,TenancyStart::WithResolver);\
+         Self::start(&config,clock,storage,how.into())"
+    ));
     // And the guard's load at start is not test-only either.
     let guard = include_str!("guard.rs");
     let at = guard.find("pub(crate) fn load_at_start(").unwrap();
@@ -2023,9 +2025,9 @@ fn a_start_with_tenancy_installs_the_platform_policy() {
     assert!(!attrs.contains("cfg"), "{attrs}");
 }
 
-/// Only the tests' own constructors accept `[tenancy] enabled = true`, and only the start that
-/// tests hold a server without tenancy against runs without the store's tenancy rules (it is in
-/// no build but the library's own tests): every other start is the shipped one.
+/// Only the start that tests hold a server without tenancy against runs without the store's
+/// tenancy rules (it is in no build but the library's own tests), and only the tests' own
+/// constructor gives the egress rule another resolver: every other start is the shipped one.
 #[test]
 fn only_the_tests_constructors_start_without_the_store_rules() {
     let src = include_str!("../state.rs");
@@ -2049,13 +2051,7 @@ fn only_the_tests_constructors_start_without_the_store_rules() {
         }
     }
     let expected = [
-        (
-            "Accepted",
-            vec![
-                "from_config_accepting_tenancy_for_tests",
-                "on_enabled_store_for_tests",
-            ],
-        ),
+        ("WithResolver", vec!["on_enabled_store_for_tests"]),
         (
             "Shipped",
             vec![
@@ -2064,6 +2060,7 @@ fn only_the_tests_constructors_start_without_the_store_rules() {
                 "from_config_with",
                 "from_config_with_clock",
                 "from_config_with_delegated_keys_for_tests",
+                "on_enabled_store_for_tests",
             ],
         ),
         (
@@ -2076,19 +2073,12 @@ fn only_the_tests_constructors_start_without_the_store_rules() {
 }
 
 /// A real start with `[tenancy] guard_policies` has the guard in force and denies what it
-/// forbids, on the default tenant and on every tenant. The state comes from the start path of
-/// `AppState::from_config` (`AppState::from_config_accepting_tenancy_for_tests` skips only the
-/// refusal of `enabled = true`), not from a state built without tenancy first; the shipped
-/// path still refuses the same config.
+/// forbids, on the default tenant and on every tenant. The state comes from
+/// `AppState::from_config`, not from a state built without tenancy first.
 #[tokio::test]
 async fn a_real_start_with_a_guard_file_has_the_guard_in_force() {
     let f = Fixture::new(Some(GUARD));
-    let refused = AppState::from_config(&f.config).err().expect("refused");
-    assert!(
-        format!("{refused:#}").contains("[tenancy] enabled = true is not accepted yet"),
-        "{refused:#}"
-    );
-    let state = Arc::new(seam_start(&f.root, &f.config).unwrap());
+    let state = Arc::new(start_enabled(&f.root, &f.config).unwrap());
     let guard = state.tenants().guard().expect("the guard is in force");
     assert!(!guard.is_empty());
     let mut plain = f.config.clone();
@@ -2114,13 +2104,16 @@ async fn a_real_start_with_a_guard_file_has_the_guard_in_force() {
     }
     // Without the guard file the same start has no guard.
     let f = Fixture::new(None);
-    let state = seam_start(&f.root, &f.config).unwrap();
+    let state = start_enabled(&f.root, &f.config).unwrap();
     assert!(state.tenants().guard().is_none());
 }
 
-/// A start through the tests' seam on a SQLite store of the fixture's own, enabled for tenancy
+/// A start on a SQLite store of the fixture's own, enabled for tenancy
 /// by the command before the first start (a start with tenancy on refuses a store that is not).
-fn seam_start(root: &std::path::Path, config: &Config) -> anyhow::Result<crate::state::AppState> {
+fn start_enabled(
+    root: &std::path::Path,
+    config: &Config,
+) -> anyhow::Result<crate::state::AppState> {
     let mut config = config.clone();
     let dir = root.join("store");
     if dir.exists() {
@@ -2129,7 +2122,7 @@ fn seam_start(root: &std::path::Path, config: &Config) -> anyhow::Result<crate::
         std::fs::create_dir(&dir).unwrap();
         crate::tenancy::platform::platform_tests::pending_sqlite_for_tests(&mut config, &dir);
     }
-    crate::state::AppState::from_config_accepting_tenancy_for_tests(&config)
+    crate::state::AppState::from_config(&config)
 }
 
 /// A tenant's policy reload whose `tenant.toml` is swapped between the reload's digest check

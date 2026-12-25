@@ -134,7 +134,7 @@ async fn check_every_route(base: &str, mounted: impl Fn(&str, &str) -> bool) {
     assert!(checked > 10, "only {checked} routes checked");
 }
 
-/// The routes mounted only with `[tenancy]` on, which a real start refuses in this release:
+/// The routes mounted only with `[tenancy]` on:
 /// absent from every listener here. Their roles are checked by the library's tenancy tests.
 /// `/admin/readyz` is a tenant's readiness, mounted only under a tenant's prefix.
 fn tenancy_only(path: &str) -> bool {

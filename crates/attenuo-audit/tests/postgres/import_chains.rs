@@ -14,7 +14,6 @@ use attenuo_audit::{
     complete_enable, genesis_v2, AuditChainsIn, AuditLog, AuditRetention, AuditSink, AuditTenancy,
     ChainImport, ChainOptions, ChainRef, Checkpoint, CheckpointTrust, EnablePoint, ExportSinkSpec,
     ExportStart, InForceMark, PostgresAudit, PruneLimits, SqliteAudit, TenancyMarker, TenancyState,
-    TENANCY_READER_VERSION,
 };
 use attenuo_core::{DecisionRecord, TenantId};
 use attenuo_token::Issuer;
@@ -80,11 +79,9 @@ fn write_jwks(path: &Path, jwks: &Value) {
     std::fs::write(path, serde_json::to_vec(jwks).unwrap()).unwrap();
 }
 
-/// The import options of a build that reads the tenancy records, with the keys of `dir`.
+/// The import options with the keys of `dir`.
 pub(crate) fn options(dir: &Path) -> Result<ImportOptions, ImportError> {
-    Ok(ImportOptions::default()
-        .reading_for_tests(TENANCY_READER_VERSION)
-        .chain_keys(ChainKeys::from_dir(dir)?))
+    Ok(ImportOptions::default().chain_keys(ChainKeys::from_dir(dir)?))
 }
 
 /// A single-tenant store signed by `source`, pruned once: ten entries signed every two,
@@ -131,7 +128,7 @@ pub(crate) fn enabled_store(dir: &Path, k: &Keys) -> PathBuf {
 fn enabled_store_marked(dir: &Path, k: &Keys, mark: Option<InForceMark>) -> PathBuf {
     let path = populated(dir, &k.default, 30, 0);
     let section = imported_section(dir, &k.beta_source);
-    let log = SqliteAudit::open_reading_for_tests(&path, TENANCY_READER_VERSION)
+    let log = SqliteAudit::open(&path)
         .unwrap()
         .with_checkpointing(k.default.detached_signer(), 10);
     let marker = TenancyMarker {
@@ -289,8 +286,8 @@ fn refused_clean(target: &Target, r: Result<ImportReport, ImportError>, code: &s
 /// its own keys; the tables' digests match; the tenancy state of the copy is the source's
 /// (enabled); the markers are copied as stored; the anchor insert triggers are all on again;
 /// the source file is not changed by a byte. A build that reads only the first record format
-/// refuses the file. The copy is a working store: a node of a build that reads the tenancy
-/// records opens it enabled, each chain verifies there and takes the next record.
+/// refuses the file. The copy is a working store: a node
+/// opens it enabled, each chain verifies there and takes the next record.
 #[test]
 fn an_enabled_store_moves_to_postgres_chain_by_chain() {
     let Some((config, _, dir)) = setup("an_enabled_store_moves_to_postgres_chain_by_chain") else {
@@ -302,14 +299,16 @@ fn an_enabled_store_moves_to_postgres_chain_by_chain() {
     let before = file_digest(&path);
     let target = Target::new(&config);
 
-    // The shipped build reads the first record format only: the file is refused.
+    // A build that reads the first record format only: the file is refused.
     refused_clean(
         &target,
         import_sqlite(
             &path,
             &target.config,
             &keys(&k.default),
-            ImportOptions::default().chain_keys(ChainKeys::from_dir(&key_dir).unwrap()),
+            options(&key_dir)
+                .unwrap()
+                .reading_for_tests(attenuo_core::RECORD_FORMAT_FIRST),
         ),
         "unknown_schema",
     );
@@ -419,8 +418,7 @@ fn an_enabled_store_moves_to_postgres_chain_by_chain() {
         14
     );
 
-    // A node of a build that reads the tenancy records opens the copy enabled.
-    attenuo_audit::read_as_tenancy_build_for_tests(&target.config.schema);
+    // A node opens the copy enabled.
     let fence = lead_for_tests(&target.config).unwrap();
     let log = PostgresAudit::open(&target.config, &fence).unwrap();
     assert!(matches!(
@@ -529,7 +527,7 @@ fn store_import_verifies_each_chain_under_its_own_keys() {
             &path,
             &target.config,
             &keys(&k.default),
-            ImportOptions::default().reading_for_tests(TENANCY_READER_VERSION),
+            ImportOptions::default(),
         ),
         "keys_missing",
     );
@@ -1065,7 +1063,7 @@ fn the_chain_rows_are_checked_before_anything_is_written() {
     // checkpoint vouches for its time.
     let ahead = changed(&path, "ahead.db", "");
     {
-        let log = SqliteAudit::open_reading_for_tests(&ahead, TENANCY_READER_VERSION).unwrap();
+        let log = SqliteAudit::open(&ahead).unwrap();
         let mut r = record(960);
         r.at = time::OffsetDateTime::now_utc() + Duration::days(3);
         log.chain_append(&tenant("acme"), r, PLAIN).unwrap();
@@ -1085,7 +1083,7 @@ fn the_chain_rows_are_checked_before_anything_is_written() {
     // Postgres cannot.
     let nul = changed(&path, "nul.db", "");
     {
-        let log = SqliteAudit::open_reading_for_tests(&nul, TENANCY_READER_VERSION)
+        let log = SqliteAudit::open(&nul)
             .unwrap()
             .with_checkpointing(k.default.detached_signer(), 10);
         let acme = tenant("acme");
@@ -1174,7 +1172,7 @@ fn a_chain_or_tenancy_record_no_signature_covers_is_refused() {
     // Entries after a chain's newest checkpoint: copied, and reported per chain.
     let tail = changed(&path, "tail.db", "");
     {
-        let log = SqliteAudit::open_reading_for_tests(&tail, TENANCY_READER_VERSION).unwrap();
+        let log = SqliteAudit::open(&tail).unwrap();
         for i in 0..2 {
             log.chain_append(&tenant("acme"), record(970 + i), PLAIN)
                 .unwrap();
@@ -1304,7 +1302,7 @@ fn a_chain_copy_that_differs_is_not_kept() {
 /// [`enabled_store`], `acme`'s chain gone on with `records` and signed at its new head only.
 fn enabled_store_with(dir: &Path, k: &Keys, records: Vec<DecisionRecord>) -> PathBuf {
     let path = enabled_store(dir, k);
-    let log = SqliteAudit::open_reading_for_tests(&path, TENANCY_READER_VERSION)
+    let log = SqliteAudit::open(&path)
         .unwrap()
         .with_checkpointing(k.default.detached_signer(), 10_000);
     let acme = tenant("acme");
