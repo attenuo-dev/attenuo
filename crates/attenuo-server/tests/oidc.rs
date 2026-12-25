@@ -237,6 +237,7 @@ impl Harness {
             client_ids: ["planner", "coder"]
                 .map(|a| (a.to_string(), CLIENT_AUD.to_string()))
                 .into(),
+            id_token_required_claims: Vec::new(),
             user_key_claim: None,
         }];
         cfg.agents = vec![
@@ -404,6 +405,142 @@ async fn valid_id_token_yields_root_token_for_the_verified_user() {
     assert_eq!(rec["tool"], "token.root");
     assert_eq!(rec["reason"], "token_issued");
     assert_eq!(rec["originating_subject"], "alice");
+}
+
+/// A provider may sign other tokens for the same client with the same key and the header `typ`
+/// `JWT`. One that says what it is in its payload is no ID token; a value that names no other
+/// kind says nothing.
+#[tokio::test]
+async fn a_token_whose_claims_name_another_kind_is_no_id_token() {
+    let h = Harness::start().await;
+    let with = |claim: &str, value: Value| {
+        let mut c = h.idp.id_token_claims("alice");
+        c["jti"] = json!(uuid::Uuid::new_v4().to_string());
+        c[claim] = value;
+        h.idp.sign(&h.idp.key, Some("JWT"), &c)
+    };
+    let logout = json!({"http://schemas.openid.net/event/backchannel-logout": {}});
+    let mut other: Vec<(&str, Value)> = vec![
+        ("events", logout),
+        ("events", json!({})),
+        ("events", Value::Null),
+        ("token_use", json!("access")),
+        ("token_use", json!("ACCESS")),
+    ];
+    for typ in [
+        "Bearer",
+        "bearer",
+        "DPoP",
+        "Refresh",
+        "Offline",
+        "Logout",
+        "Serialized-ID",
+        "at+jwt",
+        "logout+jwt",
+    ] {
+        other.push(("typ", json!(typ)));
+    }
+    for (claim, value) in other {
+        let got = h.intake(&with(claim, value.clone()), "github:*").await;
+        assert_eq!(got.1["detail"], "typ_mismatch", "{claim}: {value}");
+        assert_error(
+            &got,
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "typ_mismatch",
+        );
+    }
+    for (claim, value) in [
+        ("token_use", json!("id")),
+        ("token_use", json!(1)),
+        ("typ", json!("ID")),
+        ("typ", json!("JWT")),
+        ("typ", json!("vendor-kind")),
+        ("typ", Value::Null),
+        ("event", json!({})),
+    ] {
+        let (status, body) = h.intake(&with(claim, value.clone()), "github:*").await;
+        assert_eq!(status, StatusCode::OK, "{claim}: {value}: {body}");
+    }
+}
+
+/// With `id_token_required_claims`, an ID token without one of the claims, or with it null, is
+/// refused; any other value will do. The refused token is not used up, and an ID-JAG is not
+/// asked for them.
+#[tokio::test]
+async fn an_id_token_must_carry_the_claims_its_issuers_entry_requires() {
+    let h = Harness::start_with(|cfg| {
+        cfg.idps[0].id_token_required_claims = vec!["nonce".into(), "acr".into()];
+    })
+    .await;
+    let with = |nonce: Option<Value>, acr: Option<Value>| {
+        let mut c = h.idp.id_token_claims("alice");
+        let members = c.as_object_mut().unwrap();
+        members.remove("nonce");
+        members.extend(nonce.map(|v| ("nonce".to_owned(), v)));
+        members.extend(acr.map(|v| ("acr".to_owned(), v)));
+        members.insert("jti".into(), json!(uuid::Uuid::new_v4().to_string()));
+        h.idp.sign(&h.idp.key, Some("JWT"), &c)
+    };
+    let (n, a) = (|| Some(json!("n1")), || Some(json!("1")));
+    for token in [
+        with(None, a()),
+        with(n(), None),
+        with(Some(Value::Null), a()),
+        with(n(), Some(Value::Null)),
+        with(None, None),
+    ] {
+        let got = h.intake(&token, "github:*").await;
+        assert_eq!(got.1["detail"], "missing_claim", "{}", got.1);
+        assert_error(
+            &got,
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "missing_claim",
+        );
+    }
+    for token in [with(n(), a()), with(Some(json!("")), Some(json!(false)))] {
+        let (status, body) = h.intake(&token, "github:*").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let claims = h.idp.id_jag_claims("alice", "planner");
+    let (status, body) = present_id_jag(&h, &claims).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// A security event token in the dress of an ID-JAG is refused too. The claims that name an ID
+/// token's kind say nothing about an ID-JAG, whose header `typ` is required.
+#[tokio::test]
+async fn an_id_jag_with_events_is_refused() {
+    let h = Harness::start().await;
+    let mut claims = h.idp.id_jag_claims("alice", "planner");
+    claims["events"] = json!({});
+    assert_error(
+        &present_id_jag(&h, &claims).await,
+        StatusCode::BAD_REQUEST,
+        "invalid_grant",
+        "typ_mismatch",
+    );
+    let mut claims = h.idp.id_jag_claims("alice", "planner");
+    claims["typ"] = json!("Bearer");
+    let (status, body) = present_id_jag(&h, &claims).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// `claims` as an ID-JAG in a JWT bearer grant of `planner`.
+async fn present_id_jag(h: &Harness, claims: &Value) -> (StatusCode, Value) {
+    let assertion = h.idp.sign(&h.idp.key, Some("oauth-id-jag+jwt"), claims);
+    h.post_form(
+        &[
+            ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
+            ("assertion", &assertion),
+            ("client_id", "planner"),
+            ("client_secret", PLANNER_SECRET),
+            ("scope", "github:*"),
+        ],
+        None,
+    )
+    .await
 }
 
 #[tokio::test]

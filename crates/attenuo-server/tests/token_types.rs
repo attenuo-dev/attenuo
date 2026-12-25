@@ -100,6 +100,7 @@ impl Harness {
             tenant: None,
             id_jag_ceiling: None,
             credentials: DEFAULT_IDP_CREDENTIALS.to_vec(),
+            id_token_required_claims: Vec::new(),
             user_key_claim: None,
             ca_pem_path: None,
         }];

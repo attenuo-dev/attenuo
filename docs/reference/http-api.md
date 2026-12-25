@@ -225,7 +225,7 @@ The table is generated from `attenuo_core::error_codes::ERROR_CODES`, the one pl
 | `malformed_token` | 400 `invalid_grant`, 401 `invalid_token` |  |  | The credential is not a well-formed JWT, or its header has `crit` (this server understands no JWS extension). |
 | `may_act_control_character` | 400 `invalid_request` |  |  | A requested `may_act` entry holds a control character (U+0000 to U+001F, U+007F to U+009F). |
 | `may_act_exceeds_grant` | 400 `invalid_request` |  |  | `may_act` names agents the grant does not allow. |
-| `missing_claim` | 400 `invalid_grant`, 401 `invalid_token` |  |  | The credential lacks a required claim, or its `exp`, `iat`, `nbf` or `auth_time` is not a number. |
+| `missing_claim` | 400 `invalid_grant`, 401 `invalid_token` |  |  | The credential lacks a required claim (for an ID token also one that `[[idps]] id_token_required_claims` lists), or its `exp`, `iat`, `nbf` or `auth_time` is not a number. |
 | `missing_kid` | 400 `invalid_grant`, 401 `invalid_token` |  |  | The credential names no `kid`. |
 | `missing_token` | 401 `unauthorized` | `-32001` (401) |  | No credential was sent. |
 | `multiple_client_auth` | 400 `invalid_request` |  |  | Client credentials were sent in more than one way (HTTP Basic and the body, or a secret and a client assertion). |
@@ -321,7 +321,7 @@ The table is generated from `attenuo_core::error_codes::ERROR_CODES`, the one pl
 | `tool_not_in_catalog` |  | `-32003` (200) | yes | The tool is not in the catalog and unknown tools are denied. |
 | `tool_not_listed` |  | `-32003` (200) | yes | The upstream never listed the tool and the catalog does not know it. |
 | `ttl_out_of_range` | 400 `invalid_grant` |  |  | The requested lifetime, cut down to `[issuer] max_ttl_seconds`, still gives no representable expiry (`POST /admin/root-token` under a cap past the year 9999; an exchange clamps it to the parent's instead). |
-| `typ_mismatch` | 400 `invalid_grant`, 401 `invalid_token` |  |  | The credential's `typ` header does not match its kind. |
+| `typ_mismatch` | 400 `invalid_grant`, 401 `invalid_token` |  |  | The credential's `typ` header does not match its kind, or its payload says it is another kind of token: an `events` member, or, for an ID token, a `token_use` or `typ` claim that names one ([Token types](#token-types)). |
 | `unknown_kid` | 400 `invalid_grant`, 401 `invalid_token` |  |  | The credential's `kid` is not in its issuer's keys. |
 | `unknown_server` |  | `-32004` (404) |  | No `[[upstreams]]` entry has this name. |
 | `unsupported_alg` | 400 `invalid_grant`, 401 `invalid_token` |  |  | The credential's signing algorithm is not accepted. |
@@ -715,6 +715,8 @@ A JWT names its kind in the header `typ`, and one kind is not taken as another (
 | ID token of a [console sign-in](#console-sign-in) | any other value, or none | every value that ends in `+jwt`, so the five too | `console_login_id_token_invalid`, `detail` `typ_mismatch` |
 | ID-JAG | `oauth-id-jag+jwt` | everything else, and none (in a JWT bearer grant, `oauth-wag+jwt` is read as the next row when `[[wag_issuers]]` is set) | `typ_mismatch` |
 | Workload Authorization Grant | `oauth-wag+jwt` | everything else, and none (it is then read as an ID-JAG) | `typ_mismatch`, or `client_auth_missing` when the request has no client credentials |
+
+An ID token, at `POST /token` and at the approval routes, is also refused as `typ_mismatch` when its payload says it is another kind: it has an `events` member, a `token_use` claim `access`, or a `typ` claim `Bearer`, `DPoP`, `Refresh`, `Offline`, `Logout`, `Serialized-ID`, `at+jwt` or `logout+jwt` (letter case does not matter; other values are ignored). An ID-JAG with an `events` member is refused the same way. [What tells an ID token apart](../guides/identity-providers.md#what-tells-an-id-token-apart) says what is left.
 
 In this table a `typ` is compared as RFC 7515 section 4.1.9 says: letter case does not matter, and `application/` may stand in front. A delegation token, an approval token and a DPoP proof are checked where they are used, against exactly the `typ` above. The SDKs' offline checks do the same: `verify_token` / `verifyToken` for a delegation token and `verify_approval_token` / `verifyApprovalToken` for an approval token. No place in attenuo takes a statement of who the user is.
 

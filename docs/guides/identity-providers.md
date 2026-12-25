@@ -59,6 +59,7 @@ clock_skew_seconds = 60                           # default
 | `clock_skew_seconds` | Leeway for `exp`, `iat` and `nbf`. |
 | `tenant` | Optional. For a multi-tenant issuer: the tenant whose users this entry trusts. An ID-JAG must then carry a `tenant` claim equal to it, else `missing_claim` or `tenant_mismatch` ([ID-JAG](#id-jag)). ID tokens are not affected. Unset by default: `tenant` is not checked. |
 | `credentials` | Which credentials this issuer's users may be brought in with at hop 0: `"id_token"`, `"id-jag"` or both (the default). A kind not listed is refused with `credential_type_not_accepted` before it is checked or used up. Set `["id-jag"]` with [the ceiling](#id-jag) so that an ID token cannot get past it. |
+| `id_token_required_claims` | Optional. Claims that an ID token of this issuer must carry, for example `["nonce"]` ([What tells an ID token apart](#what-tells-an-id-token-apart)). |
 | `id_jag_ceiling` | Optional table: the ID-JAG's own claims as a ceiling under the root grant ([ID-JAG](#id-jag)). |
 
 You can list several IdPs. The unverified `iss` selects the entry. An issuer that is not listed is rejected without any network call. A policy's `User::"<sub>"` is the `sub` alone, so with several IdPs it names the user with that `sub` at each of them: check `context.originating_user.issuer` too when a rule is meant for one IdP's user ([Users with the same `sub` at two issuers](writing-policies.md#users-with-the-same-sub-at-two-issuers)).
@@ -579,6 +580,27 @@ capabilities = [
 
 ID tokens are bearer credentials, bound to the agent that presents them only through `aud`/`azp` (SR-37): a token issued for agent A is refused from agent B with `credential_audience_mismatch`. `nonce` is not checked, because it binds a token to the browser session that requested it and the agent presenting the token here is not that session; the bearer risk remains until sender-constrained tokens exist.
 
+### What tells an ID token apart
+
+Many providers sign access tokens, logout tokens and ID tokens with the same key, and give them all the header `typ` `JWT`. attenuo takes a token as an ID token only when all of this holds:
+
+- Its header `typ` does not end in `+jwt`.
+- Its payload has no `events` member. Logout tokens and other security event tokens have one.
+- Its payload does not name another kind of token: `token_use` is not `access`, and a `typ` claim is not `Bearer`, `DPoP`, `Refresh`, `Offline`, `Logout`, `Serialized-ID`, `at+jwt` or `logout+jwt`. Letter case does not matter, and any other value is ignored.
+- Its `aud` is the client id of the agent that sends it.
+
+A token that says it is another kind is refused with `typ_mismatch`.
+
+**What is still not told apart:** an access token that says nothing about its kind and whose `aud` is the client id. Some providers can be set up to give access tokens that audience. If yours does, look at one of its access tokens and one of its ID tokens, and require a claim that only the ID token has:
+
+```toml
+[[idps]]
+issuer = "https://idp.example.com"
+id_token_required_claims = ["nonce"]
+```
+
+The provider puts `nonce` in an ID token when the sign-in request sent one, so every application that gets ID tokens for attenuo must send one. This holds for approvals too. attenuo checks that the claim is there, not what it says.
+
 Root tokens last `requested_ttl_seconds`, or `[issuer] default_ttl_seconds` (900 by default) when the request names none. Two caps apply, and a longer request is cut down to the lower one, not refused: `[issuer] max_ttl_seconds` (by default the same as `default_ttl_seconds`), and the credential's remaining lifetime, so a root token never outlives the credential it came from. A 10 hour ID token does not give a 10 hour root token. `expires_in` in the answer gives the lifetime granted. To allow longer root tokens, raise `max_ttl_seconds`. Each credential mints one root token (`replayed` on a second presentation, see [`[[agents]]`](#agents)); the record of used credentials is in the server's database and survives a restart. Prefer short-lived ID tokens.
 
 ## Provider recipes
@@ -996,8 +1018,8 @@ Errors carry a stable `code` (the same value as `error_description`, which older
 | `400 invalid_grant` / `unknown_kid` | The signing key is not in the IdP's JWKS, even after a refetch |
 | `400 invalid_grant` / `bad_signature`, `expired`, `not_yet_valid` | The token is bad, stale, or your clock is off by more than `clock_skew_seconds` |
 | `400 invalid_grant` / `client_id_mismatch` | ID-JAG `client_id` is not the authenticated agent |
-| `400 invalid_grant` / `missing_claim` | A required claim is missing: `sub`, `exp`, `iat`; for an ID-JAG also `client_id` and `jti`, and `tenant` when `[[idps]] tenant` is set. Or a time claim (`exp`, `iat`, `nbf`, `auth_time`) is not a number |
-| `400 invalid_grant` / `typ_mismatch` | Wrong credential type for the `subject_token_type` you sent |
+| `400 invalid_grant` / `missing_claim` | A required claim is missing: `sub`, `exp`, `iat`; for an ID token also each one in `[[idps]] id_token_required_claims`; for an ID-JAG also `client_id` and `jti`, and `tenant` when `[[idps]] tenant` is set. Or a time claim (`exp`, `iat`, `nbf`, `auth_time`) is not a number |
+| `400 invalid_grant` / `typ_mismatch` | Wrong credential type for the `subject_token_type` you sent, by the header `typ` or by what the payload says ([What tells an ID token apart](#what-tells-an-id-token-apart)) |
 | `400 invalid_request` / `actor_token_typ_mismatch` | The actor token's header `typ` is not `JWT`, `JOSE` or absent, and its issuer's `[[actor_trust]]` entry does not list it in `token_types` |
 | `400 invalid_scope` / `no_root_grant` | No `[[root_grants]]` entry for this issuer and agent |
 | `400 invalid_scope` / `scope_exceeds_grant` | The request asks for more than the entry allows |

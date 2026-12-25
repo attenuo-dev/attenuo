@@ -3864,6 +3864,13 @@ pub struct IdpConfig {
     /// to start. Approval ID tokens (`[approvals]`) are not affected (SR-122).
     #[serde(default = "default_idp_credentials")]
     pub credentials: Vec<IdpCredential>,
+    /// Claims an ID token of this issuer must carry, present and not null, or it is refused with
+    /// `missing_claim`: at hop 0 and for an approval. For a provider that signs other tokens
+    /// for the same client with the same key: name a claim only its ID tokens have, such as
+    /// `nonce`. At most 16 names of 1 to 128 bytes, no duplicates. ID-JAGs are not affected.
+    /// Default: empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub id_token_required_claims: Vec<String>,
     /// Which claim tells this provider's users apart at a `[[token_brokers]]` entry
     /// (ADR-0046): `"sub"` (what is used when this is unset) or `"oid"`, which must then be in
     /// [`attribute_claims`](Self::attribute_claims). Refused at start until a later release

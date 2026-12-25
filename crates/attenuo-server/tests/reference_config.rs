@@ -311,6 +311,7 @@ ca_pem_path = "idp-ca.pem"
 client_ids = { planner = "planner-app" }
 tenant = "t"
 credentials = ["id-jag"]
+id_token_required_claims = ["nonce"]
 user_key_claim = "oid"
 
 [idps.id_jag_ceiling]

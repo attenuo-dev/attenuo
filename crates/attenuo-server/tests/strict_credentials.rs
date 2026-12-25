@@ -144,6 +144,7 @@ impl Harness {
             credentials: DEFAULT_IDP_CREDENTIALS.to_vec(),
             ca_pem_path: None,
             client_ids: BTreeMap::new(),
+            id_token_required_claims: Vec::new(),
             user_key_claim: None,
         }];
         cfg.root_grants = ["planner", "signer"]

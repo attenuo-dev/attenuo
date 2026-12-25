@@ -28,13 +28,17 @@
 //! 3. `alg` must be in that IdP's `allowed_algs` (asymmetric only).
 //! 4. The key is looked up by `kid` in the IdP's cached JWKS ([`jwks::JwksCache`]), refetching
 //!    once on an unknown `kid`.
-//! 5. Signature, then `iss` (exact), `aud` (string or array containing the expected value),
+//! 5. Signature, then what the payload says the credential is ([`check_payload_kind`]): one with
+//!    an `events` member, and an ID token whose `token_use` or `typ` claim names another kind,
+//!    are refused (`typ_mismatch`). Then `iss` (exact), `aud` (string or array containing the expected value),
 //!    `exp` (required), `iat` (required, not in the future), `nbf` (optional), all with
 //!    `clock_skew_seconds` of leeway, then `sub` (required, non-empty, and within the rules of
 //!    [`check_subject`]: at most 255 bytes, no control or invisible formatting character, no
 //!    white space at either end; `invalid_subject` otherwise).
 //! 6. For an ID-JAG only: `aud` must be a string or a one-element array, and with
 //!    `[[idps]] tenant` set, `tenant` must equal it (draft -06 §4.4.1).
+//! 7. For an ID token only: every claim that `[[idps]] id_token_required_claims` lists is
+//!    present and not null (`missing_claim`).
 //!
 //! The intake handler then reads the ID-JAG's own claims ([`claims::map_id_jag`]: `client_id`
 //! and `jti` required, and a `cnf` with exactly one of `jkt` and `x5t#S256` if bound,
@@ -133,6 +137,10 @@ pub enum IntakeError {
     UnsupportedAlg(String),
     #[error("JWT typ {0:?} does not match the subject_token_type")]
     TypMismatch(Option<String>),
+    /// The payload says the credential is of another kind ([`check_payload_kind`]). Its sub-code
+    /// is `typ_mismatch`, as for a header `typ` that says so.
+    #[error("the credential's `{0}` claim says it is another kind of token")]
+    ClaimsNameAnotherKind(&'static str),
     #[error("issuer `{0}` is not a trusted [[idps]] entry")]
     UntrustedIssuer(String),
     #[error("the [[idps]] entry of `{issuer}` does not accept {kind} credentials (credentials)")]
@@ -151,6 +159,10 @@ pub enum IntakeError {
     NotYetValid,
     #[error("required claim `{0}` is missing or has the wrong type")]
     MissingClaim(&'static str),
+    /// An ID token without a claim its entry's `id_token_required_claims` lists. Its sub-code is
+    /// `missing_claim`.
+    #[error("claim `{0}` (id_token_required_claims) is missing or null")]
+    MissingRequiredClaim(String),
     #[error("the credential was not issued to client `{0}`: aud/azp name another client")]
     CredentialAudienceMismatch(String),
     #[error("ID-JAG client_id `{assertion}` does not match the authenticated client `{client}`")]
@@ -215,7 +227,7 @@ impl IntakeError {
         match self {
             IntakeError::Malformed(_) | IntakeError::CritHeader(_) => "malformed_token",
             IntakeError::UnsupportedAlg(_) => "unsupported_alg",
-            IntakeError::TypMismatch(_) => "typ_mismatch",
+            IntakeError::TypMismatch(_) | IntakeError::ClaimsNameAnotherKind(_) => "typ_mismatch",
             IntakeError::UntrustedIssuer(_) => "untrusted_issuer",
             IntakeError::KindNotAccepted { .. } => "credential_type_not_accepted",
             IntakeError::MissingKid => "missing_kid",
@@ -224,7 +236,7 @@ impl IntakeError {
             IntakeError::AudienceMismatch(_) => "audience_mismatch",
             IntakeError::Expired => "expired",
             IntakeError::NotYetValid => "not_yet_valid",
-            IntakeError::MissingClaim(_) => "missing_claim",
+            IntakeError::MissingClaim(_) | IntakeError::MissingRequiredClaim(_) => "missing_claim",
             IntakeError::CredentialAudienceMismatch(_) => "credential_audience_mismatch",
             IntakeError::ClientIdMismatch { .. } => "client_id_mismatch",
             IntakeError::TenantMismatch(_) => "tenant_mismatch",
@@ -442,6 +454,9 @@ impl IdpRegistry {
                     cfg.issuer
                 );
             }
+            check_required_claims(&cfg.id_token_required_claims).map_err(|e| {
+                anyhow::anyhow!("[[idps]] `{}`: id_token_required_claims {e}", cfg.issuer)
+            })?;
             if cfg.jwks_ttl_seconds == 0 {
                 anyhow::bail!(
                     "[[idps]] `{}`: jwks_ttl_seconds must be positive",
@@ -613,8 +628,10 @@ impl IdpRegistry {
             })?
             .claims;
 
+        check_payload_kind(kind, &claims)?;
+
         // SR-37: an ID token is for one client, and the presenter must be that client. The
-        // check comes first so its sub-code is the one a replayed-by-another-agent token gets.
+        // check comes before the other claims' so its sub-code is the one a replayed-by-another-agent token gets.
         let client_id = match client {
             ClientId::Agent(agent) => client_id_for(&idp.config, agent),
             ClientId::Fixed(c) => c.to_owned(),
@@ -638,6 +655,13 @@ impl IdpRegistry {
         check_subject(&subject).map_err(IntakeError::SubjectInvalid)?;
         if kind == CredentialKind::IdJag {
             check_id_jag(&claims, &idp.config, expected_aud)?;
+        }
+        if kind == CredentialKind::IdToken {
+            for name in &idp.config.id_token_required_claims {
+                if claims.get(name).is_none_or(Value::is_null) {
+                    return Err(IntakeError::MissingRequiredClaim(name.clone()));
+                }
+            }
         }
         // `check_claims` required a numeric `exp`; read it the same way (a JSON float is a
         // valid NumericDate, and `as_i64` alone would turn it into 0).
@@ -813,6 +837,76 @@ pub(crate) fn names_another_kind(typ: &str, expected: Option<&str>) -> bool {
         .iter()
         .chain(FOREIGN_TYPS)
         .any(|t| Some(*t) != expected && typ_is(typ, t))
+}
+
+/// Values of an ID token's payload claims that say it is another kind of token, as providers
+/// document them for the tokens they sign with the same key and the same header `typ`. A value
+/// that is not listed says nothing: providers write many.
+const FOREIGN_CLAIM_VALUES: &[(&str, &[&str])] = &[
+    ("token_use", &["access"]),
+    (
+        "typ",
+        &[
+            "Bearer",
+            "DPoP",
+            "Refresh",
+            "Offline",
+            "Logout",
+            "Serialized-ID",
+            "at+jwt",
+            "logout+jwt",
+        ],
+    ),
+];
+
+/// Refuse a credential whose payload says it is something else. A security event token
+/// (RFC 8417), and so a back-channel logout token, has an `events` member; no ID token or ID-JAG
+/// has one. An ID token is also refused when a claim has one of the values of
+/// [`FOREIGN_CLAIM_VALUES`] (letter case does not matter).
+fn check_payload_kind(
+    kind: CredentialKind,
+    claims: &Map<String, Value>,
+) -> Result<(), IntakeError> {
+    if claims.contains_key("events") {
+        return Err(IntakeError::ClaimsNameAnotherKind("events"));
+    }
+    if kind != CredentialKind::IdToken {
+        return Ok(());
+    }
+    for (claim, values) in FOREIGN_CLAIM_VALUES {
+        let said = claims.get(*claim).and_then(Value::as_str);
+        if said.is_some_and(|v| values.iter().any(|f| f.eq_ignore_ascii_case(v))) {
+            return Err(IntakeError::ClaimsNameAnotherKind(claim));
+        }
+    }
+    Ok(())
+}
+
+/// The most names `[[idps]] id_token_required_claims` may list, and the most bytes of each.
+const MAX_REQUIRED_CLAIMS: usize = 16;
+const MAX_CLAIM_NAME_BYTES: usize = 128;
+
+/// The rules of `[[idps]] id_token_required_claims`: at most 16 names of 1 to 128 bytes, no name
+/// twice. A name with white space at an end is refused as a mistake: no ID token would have it.
+fn check_required_claims(names: &[String]) -> Result<(), String> {
+    if names.len() > MAX_REQUIRED_CLAIMS {
+        return Err(format!(
+            "lists {} names; at most {MAX_REQUIRED_CLAIMS} are allowed",
+            names.len()
+        ));
+    }
+    for (i, name) in names.iter().enumerate() {
+        if name.is_empty() || name.len() > MAX_CLAIM_NAME_BYTES || name.trim() != name {
+            return Err(format!(
+                "has the name {name:?}; a name has 1 to {MAX_CLAIM_NAME_BYTES} bytes and no white \
+                 space at an end"
+            ));
+        }
+        if names[..i].contains(name) {
+            return Err(format!("lists {name:?} twice"));
+        }
+    }
+    Ok(())
 }
 
 type JsonObject = Map<String, Value>;
@@ -1154,6 +1248,7 @@ mod tests {
             client_ids: Default::default(),
             id_jag_ceiling: None,
             credentials: crate::config::DEFAULT_IDP_CREDENTIALS.to_vec(),
+            id_token_required_claims: Vec::new(),
             user_key_claim: None,
         };
         assert!(IdpRegistry::from_config(std::slice::from_ref(&cfg), "me").is_err());
@@ -1179,6 +1274,7 @@ mod tests {
             client_ids: Default::default(),
             id_jag_ceiling: None,
             credentials: crate::config::DEFAULT_IDP_CREDENTIALS.to_vec(),
+            id_token_required_claims: Vec::new(),
             user_key_claim: None,
         };
         for ok in [None, Some("acme")] {
@@ -1190,6 +1286,38 @@ mod tests {
                 .expect("an empty tenant must be refused")
                 .to_string();
             assert!(err.contains("tenant is empty"), "{err}");
+        }
+    }
+
+    /// `id_token_required_claims` is a short list of claim names, each once.
+    #[test]
+    fn the_required_claims_of_an_entry_are_checked_at_start() {
+        let load = |names: Vec<String>| {
+            let mut cfg: IdpConfig = toml::from_str("issuer = \"https://idp.example\"\n").unwrap();
+            assert!(cfg.id_token_required_claims.is_empty());
+            cfg.id_token_required_claims = names;
+            IdpRegistry::from_config(&[cfg], "https://attenuo.example")
+                .map(drop)
+                .map_err(|e| e.to_string())
+        };
+        let many = |n: usize| (0..n).map(|i| format!("c{i}")).collect::<Vec<_>>();
+        load(vec!["nonce".into(), "at hash".into()]).unwrap();
+        load(many(16)).unwrap();
+        load(vec!["n".repeat(128)]).unwrap();
+        for (names, why) in [
+            (many(17), "at most 16"),
+            (vec![String::new()], "a name has 1 to 128 bytes"),
+            (vec!["n".repeat(129)], "a name has 1 to 128 bytes"),
+            (vec![" nonce".into()], "no white space at an end"),
+            (vec!["nonce".into(), "a".into(), "nonce".into()], "twice"),
+        ] {
+            let e = load(names).unwrap_err();
+            assert!(
+                e.contains("https://idp.example")
+                    && e.contains("id_token_required_claims")
+                    && e.contains(why),
+                "{e}"
+            );
         }
     }
 
@@ -1209,6 +1337,7 @@ mod tests {
             client_ids: Default::default(),
             id_jag_ceiling: Some(toml::from_str(ceiling).unwrap()),
             credentials: crate::config::DEFAULT_IDP_CREDENTIALS.to_vec(),
+            id_token_required_claims: Vec::new(),
             user_key_claim: None,
         };
         let reg =
@@ -1436,6 +1565,7 @@ mod tests {
             client_ids: Default::default(),
             id_jag_ceiling: None,
             credentials: crate::config::DEFAULT_IDP_CREDENTIALS.to_vec(),
+            id_token_required_claims: Vec::new(),
             user_key_claim: None,
         };
         for ok in [
@@ -1484,6 +1614,7 @@ mod tests {
             client_ids: Default::default(),
             id_jag_ceiling: None,
             credentials: crate::config::DEFAULT_IDP_CREDENTIALS.to_vec(),
+            id_token_required_claims: Vec::new(),
             user_key_claim: None,
         };
         let reg = IdpRegistry::from_config(&[cfg], "https://attenuo.example").unwrap();
