@@ -647,6 +647,10 @@ mod tests {
             }
             b.after_pass(pass, true, |_| false);
         }
+        // With the last page it is asked again, though that page does not come round.
+        let last = ["c", "d", "e", "f"].map(t).into();
+        let (page, alone, left) = b.begin(8).together(last, 9);
+        assert_eq!((page.len(), alone, left), (3, vec![t("c")], false));
         b.ask(&t("c"), 8, None);
         let (page, alone, _) = b.begin(8).together(may_owe.clone(), 2);
         assert_eq!((page, alone), (["d", "e"].map(t).into(), vec![t("c")]));
