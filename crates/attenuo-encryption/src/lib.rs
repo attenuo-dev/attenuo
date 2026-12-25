@@ -9,8 +9,8 @@
 //! - [`mod@key_check`]: the check of a stored key with the KEK, for a store that is imported and for
 //!   an auditor who opens exports offline ([`KekCheck`]).
 //!
-//! There is one reader of the section and one way from it to a key, so no command takes a
-//! section that a server refuses. The crate needs nothing of the server: `attenuo audit verify
+//! There is one reader of the section and one way from it to a key, so no command reads a
+//! section in another way than a server does. The crate needs nothing of the server: `attenuo audit verify
 //! --open` opens a log with it, `attenuo-audit` and `attenuo-kms`.
 //!
 //! **No server starts with the section yet** ([`EncryptionSection::refuse_at_start`]).

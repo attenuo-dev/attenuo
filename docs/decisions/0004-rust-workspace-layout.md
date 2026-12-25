@@ -198,7 +198,7 @@ top      attenuo-cli     ──► core, token, policy, audit, kms, server
 
 ### Amendment 2026-12-25: `attenuo-encryption`
 
-The decision still stands. A library crate joins the layout, as the amendment above said it would: `attenuo-encryption`, over `attenuo-core`, `attenuo-audit` and `attenuo-kms`. It holds the `[encryption]` section with its checks, the code that opens the key it names (`build_wrapper`, `OpeningWrapper`), and the check of a stored key with it (`key_check`, `KekCheck`). They moved from `attenuo-server` with the same names and signatures. `attenuo_server::config` re-exports the section and its bounds, which 0.6.0 had there. The key ring, the sealers and the rules of a start stay in the server.
+The decision still stands. A library crate joins the layout, as the amendment above said it would: `attenuo-encryption`, over `attenuo-core`, `attenuo-audit` and `attenuo-kms`. It holds the `[encryption]` section with its checks, the code that opens the key it names (`build_wrapper`, `OpeningWrapper`), and the check of a stored key with it (`key_check`, `KekCheck`). They moved from `attenuo-server` with the same names and signatures. `attenuo_server::config` re-exports the section and its bounds; the names that 0.6.0 had there still work, and a test names each. The key ring, the sealers and the rules of a start stay in the server.
 
 `attenuo audit verify --open` now uses nothing of the server. The CLI keeps its edge to the server for `tenant import` and `store enable-encryption`, so a build of the CLI still builds both; another program that opens a log needs only the new crate, `attenuo-audit` and `attenuo-kms`.
 
