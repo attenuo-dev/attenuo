@@ -2066,7 +2066,11 @@ async fn write_private_copy(
         let mut sink = std::io::BufWriter::new(file);
         return copy_export(resp, format, terminal, &mut sink, true).await;
     }
-    let target = name_of_descriptor(behind_links(out)?)?;
+    let target = behind_links(out)?;
+    let (there, target) = match open_file_at(&target)? {
+        Some((file, name)) => (Some(file), name),
+        None => (there, target),
+    };
     // `/dev/stdout` can lead to a file that has no name any more, or whose name another has now.
     if there.is_some_and(|there| !is_file_at(&there, &target)) {
         anyhow::bail!(
@@ -2110,21 +2114,29 @@ fn is_file_at(file: &std::fs::Metadata, path: &std::path::Path) -> bool {
     }
 }
 
-/// `path`, or the name of the file that is open there. Linux has a link in `/proc` that names
-/// the file behind `/dev/stdout`. macOS has the open file itself, `/dev/fd/1`, and no file can be
-/// made beside that.
-fn name_of_descriptor(path: std::path::PathBuf) -> Result<std::path::PathBuf> {
-    #[cfg(target_vendor = "apple")]
-    if path.parent() == Some(std::path::Path::new("/dev/fd")) {
-        use std::os::unix::ffi::OsStringExt as _;
-        let name = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .and_then(|file| Ok(rustix::fs::getpath(&file)?))
-            .with_context(|| format!("the name of the file behind {}", path.display()))?;
-        return Ok(std::ffi::OsString::from_vec(name.into_bytes()).into());
+/// The file that is open at `path`, and its name, where `path` is the open file itself: macOS has
+/// `/dev/fd/1` behind `/dev/stdout`, and no file can be made beside that. Linux has a link there
+/// that names the file. The file is asked, not `path`, which does not say which file it is.
+#[cfg(target_vendor = "apple")]
+fn open_file_at(path: &std::path::Path) -> Result<Option<(std::fs::Metadata, std::path::PathBuf)>> {
+    use std::os::unix::ffi::OsStringExt as _;
+    if path.parent() != Some(std::path::Path::new("/dev/fd")) {
+        return Ok(None);
     }
-    Ok(path)
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|file| {
+            let name = std::ffi::OsString::from_vec(rustix::fs::getpath(&file)?.into_bytes());
+            Ok(Some((file.metadata()?, name.into())))
+        })
+        .with_context(|| format!("the name of the file behind {}", path.display()))
+}
+
+#[cfg(not(target_vendor = "apple"))]
+#[allow(clippy::unnecessary_wraps)]
+fn open_file_at(_: &std::path::Path) -> Result<Option<(std::fs::Metadata, std::path::PathBuf)>> {
+    Ok(None)
 }
 
 /// [`write_export`], then flush `sink`. With `open`, only an opened copy is written, an error
