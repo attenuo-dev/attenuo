@@ -1042,7 +1042,10 @@ mod tests {
         let first = marker("actor\nspiffe://example.org\nj", 15);
         let acmes = "tenant-actor\n[\"acme\",\"spiffe://example.org\",\"j\"]";
         let token = v(Some("j"));
-        assert_eq!(token.markers("h.p.s", at(&default, false)), [first.clone()]);
+        assert_eq!(
+            token.markers("h.p.s", at(&default, false)),
+            std::slice::from_ref(&first)
+        );
         assert_eq!(
             token.markers("h.p.s", at(&default, true)),
             [first, marker(digest, 610)]

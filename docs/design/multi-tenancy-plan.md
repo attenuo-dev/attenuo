@@ -41,7 +41,7 @@ Section 1 lists what holds tenant-relevant state today, read from the code. Sect
 | `budget_counters`, `budget_charges` | lease UUID, decision UUID | `tenant` column |
 | `user_windows`, `user_window_charges` | HMAC of `[issuer, subject]` (`sqlite/schema.rs` lines 189 to 200) | `tenant` column; HMAC of `[tenant, issuer, subject]` for tenants other than `default` |
 | `budget_meta` | key name | unchanged (platform keys) |
-| `used_credentials` | credential digest | key unchanged (used once anywhere), but the key of a client assertion, an ID-JAG or a WAG names its tenant when that is not the default, and an ID token or actor token with a `jti` has two keys, its tenant's and the digest of its signing input (ADR-0039, amendment, points 22 and 25); `tenant` column for the capacity count (PR 11) |
+| `used_credentials` | credential digest | key unchanged (used once anywhere), but the key of a client assertion, an ID-JAG or a WAG (which no tenant can take yet) names its tenant when that is not the default, and an ID token or actor token with a `jti` has two keys, its tenant's and the digest of its signing input (ADR-0039, amendment, points 22 and 25); `tenant` column for the capacity count (PR 11) |
 | `notice_outbox` | event id, prefix | `tenant` column; prefixes per tenant (PR 12) |
 | `lease_prune_state`, `lease_prune_runs` (Postgres) | run id | `tenant` column |
 | `audit`, `checkpoints`, `audit_anchors`, `audit_head` | `seq` (`audit_head` is `id = 1`) | unchanged: the default chain (PR 5) |

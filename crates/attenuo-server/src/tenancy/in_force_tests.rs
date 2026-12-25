@@ -11,6 +11,9 @@ use futures_util::StreamExt as _;
 use super::proxy_tests::FakeIdp;
 use super::*;
 
+/// The headers of a request, by name.
+type Headers<'a> = Vec<(&'a str, &'a str)>;
+
 /// Send `body` in two parts, the second only once `meanwhile` has run: the request is past its
 /// headers then, and waits for the rest of its body.
 pub(crate) async fn send_held(
@@ -161,7 +164,7 @@ async fn a_body_that_came_across_a_reload_is_refused() {
     let root = bearer(&root);
     let search = json!({"subject": {"type": "agent", "id": ""},
                         "resource": {"type": "tool", "id": "github"}});
-    let requests: [(&str, String, Vec<(&str, &str)>, Value); 4] = [
+    let requests: [(&str, String, Headers<'_>, Value); 4] = [
         (
             "an exchange",
             "/t/alpha/token".into(),
@@ -225,7 +228,7 @@ async fn a_token_is_not_issued_from_a_state_that_was_replaced() {
     let leases = Arc::clone(&alpha.stores.leases);
     let hop0 = idp.id_token("coder", state.now());
     let bearer_root = bearer(&root);
-    let requests: [(&'static str, &str, Vec<(&str, &str)>, Option<Value>); 3] = [
+    let requests: [(&'static str, &str, Headers<'_>, Option<Value>); 3] = [
         (
             "exchange",
             "/t/alpha/token",

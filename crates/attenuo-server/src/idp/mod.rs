@@ -28,13 +28,13 @@
 //! 3. `alg` must be in that IdP's `allowed_algs` (asymmetric only).
 //! 4. The key is looked up by `kid` in the IdP's cached JWKS ([`jwks::JwksCache`]), refetching
 //!    once on an unknown `kid`.
-//! 5. Signature, then what the payload says the credential is ([`check_payload_kind`]): one with
-//!    an `events` member, and an ID token whose `token_use` or `typ` claim names another kind,
-//!    are refused (`typ_mismatch`). Then `iss` (exact), `aud` (string or array containing the
-//!    expected value), `exp` (required), `iat` (required, not in the future), `nbf` (optional), all with
+//! 5. Signature, then what the payload says the credential is ([`check_payload_kind`]): one with an
+//!    `events` member, and an ID token whose `token_use` or `typ` claim names another kind, are
+//!    refused (`typ_mismatch`). Then `iss` (exact), `aud` (string or array containing the expected
+//!    value), `exp` (required), `iat` (required, not in the future), `nbf` (optional), all with
 //!    `clock_skew_seconds` of leeway, then `sub` (required, non-empty, and within the rules of
-//!    [`check_subject`]: at most 255 bytes, no control or invisible formatting character, no
-//!    white space at either end; `invalid_subject` otherwise).
+//!    [`check_subject`]: at most 255 bytes, no control or invisible formatting character, no white
+//!    space at either end; `invalid_subject` otherwise).
 //! 6. For an ID-JAG only: `aud` must be a string or a one-element array, and with
 //!    `[[idps]] tenant` set, `tenant` must equal it (draft -06 §4.4.1).
 //! 7. For an ID token only: every claim that `[[idps]] id_token_required_claims` lists is
@@ -627,7 +627,8 @@ impl IdpRegistry {
         check_payload_kind(kind, &claims)?;
 
         // SR-37: an ID token is for one client, and the presenter must be that client. The
-        // check comes before the other claims' so its sub-code is the one a replayed-by-another-agent token gets.
+        // check comes before the other claims' so its sub-code is the one a
+        // replayed-by-another-agent token gets.
         let client_id = match client {
             ClientId::Agent(agent) => client_id_for(&idp.config, agent),
             ClientId::Fixed(c) => c.to_owned(),
@@ -1774,7 +1775,7 @@ mod tests {
         let id_token = v(CredentialKind::IdToken, json!({"jti": "j1"}));
         assert_eq!(
             id_token.markers("h.p.s", at(&default, false)),
-            [first.clone()]
+            std::slice::from_ref(&first)
         );
         assert_eq!(
             id_token.markers("h.p.s", at(&default, true)),
@@ -1793,7 +1794,10 @@ mod tests {
             for (tenant, tenancy) in [(&default, false), (&default, true), (&acme, true)] {
                 let same = if tenancy { &shared } else { &digest };
                 for jws in ["h.p.sig-one", "h.p.sig-two"] {
-                    assert_eq!(no_jti.markers(jws, at(tenant, tenancy)), [same.clone()]);
+                    assert_eq!(
+                        no_jti.markers(jws, at(tenant, tenancy)),
+                        std::slice::from_ref(same)
+                    );
                 }
                 let other = no_jti.markers("h.q.s", at(tenant, tenancy));
                 assert_ne!(other[0].0, digest_key);

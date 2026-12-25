@@ -36,7 +36,7 @@
 //!
 //! - A client assertion (`clientauth::UsedAssertion::replay_key`), an ID-JAG and a workload
 //!   authorization grant are valid at one tenant only, whose issuer URL is their audience: one
-//!   marker, with the tenant in its key.
+//!   marker, with the tenant in its key. (Only the default tenant takes grants yet.)
 //! - An ID token and an actor token can be valid at two tenants that trust the same issuer.
 //!   With tenancy on, one with a `jti` leaves two markers: the tenant's own, and the SHA-256 of
 //!   its signing input, which is the same at every tenant. So the same token is used once in the
@@ -53,22 +53,22 @@
 //! entry of another tenant may allow more skew. A tenant that allows more than both can take the
 //! token once more in the time between.
 //!
-//! **Each tenant's share** (ADR-0039 section 8, "Replay markers"; plan PR 11). With tenancy
-//! on, each tenant other than the default also has a share of the capacity (`[tenancy]
-//! replay_capacity`): the live markers it recorded are counted here, in memory, and one more that would take it past its
-//! share (by default an even part of the tenants' total, `TenantCaps::in_force`), or take
-//! the tenants together past what they may use together
+//! **Each tenant's share** (ADR-0039 section 8, "Replay markers"; plan PR 11). With tenancy on,
+//! each tenant other than the default also has a share of the capacity (`[tenancy]
+//! replay_capacity`): the live markers it recorded are counted here, in memory, and one more that
+//! would take it past its share (by default an even part of the tenants' total,
+//! `TenantCaps::in_force`), or take the tenants together past what they may use together
 //! ([`crate::config::tenants_total`]: the capacity less a reserve of one eighth), is refused
-//! `replay_cache_full` before the store is written, so the reserve stays for the default
-//! tenant however many tenants are at their shares. Before that refusal the store is asked,
-//! read only, whether the credential is already recorded: a replay at a full share is still
-//! answered as a replay. A place is taken before the store's write and given back by a guard
-//! when the write does not record it (a replay, a full store, a fault, a panic), so the count
-//! never stays held and never goes below zero. It falls as the markers expire. A tenant
-//! removed or disabled keeps its count until its markers have expired, so a tenant served
-//! again within that time cannot record a second share; then its count is dropped. A request
-//! still in flight for a tenant no longer served adds nothing to that count. The default
-//! tenant has no share: it draws on the whole capacity as before.
+//! `replay_cache_full` before the store is written, so the reserve stays for the default tenant
+//! however many tenants are at their shares. Before that refusal the store is asked, read only,
+//! whether the credential is already recorded: a replay at a full share is still answered as a
+//! replay. A place is taken before the store's write and given back by a guard when the write does
+//! not record it (a replay, a full store, a fault, a panic), so the count never stays held and
+//! never goes below zero. It falls as the markers expire. A tenant removed or disabled keeps its
+//! count until its markers have expired, so a tenant served again within that time cannot record a
+//! second share; then its count is dropped. A request still in flight for a tenant no longer served
+//! adds nothing to that count. The default tenant has no share: it draws on the whole capacity as
+//! before.
 //!
 //! The count is per process, and is read again from the store when the process starts and
 //! when it takes over as leader, before it serves a request of the tenant
