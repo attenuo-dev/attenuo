@@ -808,20 +808,24 @@ fn the_role_script_limits_the_runtime_role() {
         store
             .console_revoke_subject(issuer, subject, &limits, 1_000)
             .unwrap();
+        let binding = key("binding");
         let sign_in = |state: [u8; 32]| {
             let login = ConsoleLogin {
                 state_sha256: state,
-                binding_sha256: key("binding"),
+                binding_sha256: binding,
                 client: "192.0.2.1".into(),
                 created_at: 1_000,
                 expires_at: 1_600,
             };
             store.console_put_login(&login, &limits, 1_000).unwrap();
             assert!(store
-                .console_take_login(&state, &key("binding"), &limits, 1_000)
+                .console_take_login(&state, &binding, &limits, 1_000)
                 .unwrap()
                 .is_some());
         };
+        let refused = key("state");
+        sign_in(refused);
+        assert!(store.console_drop_taken_login(&refused).unwrap());
         let first = key("state");
         sign_in(first);
         let id = key("session");
