@@ -266,7 +266,10 @@ async fn every_sse_relay_path_relays_only_the_fields_the_proxy_read() {
         ] {
             assert!(!text.contains(hidden), "{path}: {hidden:?} in {text:?}");
         }
-        // The stream-end shape went out rewritten, never as the proxy's own.
+        // The stream-end shape went out rewritten, never as the proxy's own; not at all where the
+        // body answers no request.
+        let answers_none = path.starts_with("GET error") || path.starts_with("DELETE");
+        let want: &[Value] = if answers_none { &[] } else { &[json!(-32005)] };
         let codes: Vec<Value> = text
             .split('\n')
             .filter_map(|l| l.strip_prefix("data: "))
@@ -274,7 +277,7 @@ async fn every_sse_relay_path_relays_only_the_fields_the_proxy_read() {
             .map(|v| v["error"]["code"].clone())
             .filter(|c| !c.is_null())
             .collect();
-        assert_eq!(codes, [json!(-32005)], "{path}: {text}");
+        assert_eq!(codes, want, "{path}: {text}");
         for line in text.split('\n') {
             assert!(
                 line.is_empty()

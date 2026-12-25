@@ -18,7 +18,9 @@
 //!
 //! A response with a null or missing id answers no request the proxy awaits, so it is handled
 //! as such a message too (`answers_nothing`): the whole message is recorded under
-//! [`attenuo_core::OTHER_METHOD`] before it is relayed, and withheld when that fails.
+//! [`attenuo_core::OTHER_METHOD`] before it is relayed, and withheld when that fails. In the
+//! answer to a `DELETE` and an error answer to a `GET` it is dropped instead: the status says what
+//! the client needs (`Labeller::dropping_errors_without_id`).
 //!
 //! A client routes a response by its id, whatever body or stream it arrives in, and some
 //! clients match ids loosely (a JavaScript client reads `1.0` as `1`). So the proxy relays a
@@ -1851,6 +1853,9 @@ enum Labelled {
     /// asking for URL elicitation the upstream may not ask for (replaced by the proxy's
     /// refusal).
     Refused,
+    /// Dropped (`null`): an error with a null or missing id in a body that answers no request
+    /// ([`Labeller::dropping_errors_without_id`]).
+    Dropped,
 }
 
 /// How many messages of a body [`Labeller::label_value`] changed.
@@ -1870,7 +1875,7 @@ impl Changes {
                 self.changed += 1;
                 self.withheld += 1;
             }
-            Labelled::Refused => self.changed += 1,
+            Labelled::Refused | Labelled::Dropped => self.changed += 1,
         }
     }
 }
@@ -1885,6 +1890,8 @@ pub(crate) struct Labeller {
     authorizer: Arc<dyn Authorizer>,
     answers: Arc<BodyAnswers>,
     origin: Option<Arc<MessageOrigin>>,
+    /// See [`Labeller::dropping_errors_without_id`].
+    drop_unmatched: bool,
 }
 
 impl Labeller {
@@ -1895,7 +1902,17 @@ impl Labeller {
             authorizer,
             answers,
             origin: None,
+            drop_unmatched: false,
         }
+    }
+
+    /// Drop the errors with a null or missing id in place of recording and relaying them: for a
+    /// body that answers no request (the answer to a `DELETE`, an error answer to a `GET`). The
+    /// client reads the status, which stays. Many upstreams put such an error in the body of a
+    /// plain `405` to the `GET` of a listen stream, and nothing of it is to taint the run.
+    pub(crate) fn dropping_errors_without_id(mut self) -> Self {
+        self.drop_unmatched = true;
+        self
     }
 
     /// Record the messages the upstream sends on its own in this body for `origin`.
@@ -2056,8 +2073,14 @@ impl Labeller {
                 self.refuse_url_elicitation(msg).await;
                 return Labelled::Refused;
             }
-            if self.is_unmatched_response(msg) && self.record_message(msg).await {
-                return Labelled::Withheld;
+            if self.is_unmatched_response(msg) {
+                if self.drop_unmatched {
+                    *msg = Value::Null;
+                    return Labelled::Dropped;
+                }
+                if self.record_message(msg).await {
+                    return Labelled::Withheld;
+                }
             }
             return Labelled::Kept;
         };

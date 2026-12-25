@@ -710,17 +710,17 @@ async fn a_post_with_no_request_gets_no_body() {
 }
 
 /// The answer to a `DELETE` and an error answer to a `GET` answer no request: a response with
-/// an id in them is dropped, and an error with a null id passes.
+/// an id in them is dropped, and so is an error with a null id, which is not counted.
 #[tokio::test(flavor = "multi_thread")]
 async fn responses_in_answers_to_delete_and_get_are_dropped() {
     let planted = result_with(json!(5), "planted");
-    let kept = json!({"jsonrpc": "2.0", "id": null,
-                      "error": {"code": -32600, "message": "kept-error"}});
+    let no_id = json!({"jsonrpc": "2.0", "id": null,
+                      "error": {"code": -32600, "message": "null-id-error"}});
     for media in [JSON, SSE] {
         let body = if media == JSON {
-            json!([planted, kept]).to_string()
+            json!([planted, no_id]).to_string()
         } else {
-            sse(&[planted.clone(), kept.clone()])
+            sse(&[planted.clone(), no_id.clone()])
         };
         let h = Harness::start_with(|s| {
             *s.get_answer.lock().unwrap() = Some(answer(400, media, body.clone()));
@@ -739,7 +739,7 @@ async fn responses_in_answers_to_delete_and_get_are_dropped() {
                 .unwrap();
             let got = resp.text().await.unwrap();
             assert!(!got.contains("planted"), "{media} {method}: {got}");
-            assert!(got.contains("kept-error"), "{media} {method}: {got}");
+            assert!(!got.contains("null-id-error"), "{media} {method}: {got}");
         }
     }
 }

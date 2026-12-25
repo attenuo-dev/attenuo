@@ -314,17 +314,19 @@ fn message_origin(
 }
 
 /// The labeller of a body that answers no request (the answer to a `DELETE`, an error answer
-/// to a `GET`): it records only the messages the upstream sends on its own, and the errors with
-/// a null or missing id, for `origin`.
+/// to a `GET`): it records only the messages the upstream sends on its own, for `origin`, and
+/// drops the errors with a null or missing id ([`Labeller::dropping_errors_without_id`]).
 fn origin_labeller(state: &AppState, origin: &MessageOrigin) -> Labeller {
     let none = Arc::new(BodyAnswers::post(Vec::new(), Vec::new(), Vec::new()));
-    Labeller::new(state.authorizer.clone(), none).with_origin(origin.clone())
+    Labeller::new(state.authorizer.clone(), none)
+        .with_origin(origin.clone())
+        .dropping_errors_without_id()
 }
 
 /// The filter of a body that answers no request: the answer to a `DELETE`, or an error
 /// answer to a `GET`. Every response in it with a non-null id is dropped and counted
 /// ([`BodyAnswers::admit`]), the stream-end shape disowned. An error with a null or missing id
-/// is left for the labeller ([`origin_labeller`]) to record.
+/// is left for the labeller ([`origin_labeller`]), which drops it.
 fn answer_free(
     authorizer: Arc<dyn Authorizer>,
     logs: Arc<LogWindow>,
@@ -2124,8 +2126,12 @@ async fn passthrough_request(
                 // alone: an answer to it here is dropped.
                 let scope = ResultScope::new(&server, session_id.as_deref(), &chain);
                 let answers = Arc::new(BodyAnswers::listen(state.awaited.clone(), scope));
-                let labeller = Labeller::new(state.authorizer.clone(), answers.clone())
+                let mut labeller = Labeller::new(state.authorizer.clone(), answers.clone())
                     .with_origin(origin.clone());
+                if !resp.status().is_success() {
+                    // An error, not the listen stream: its status is the answer.
+                    labeller = labeller.dropping_errors_without_id();
+                }
                 let guard = state
                     .stream_guard(&who, &server, session_id.as_deref())
                     .listen(state.stream_end_records.clone())
@@ -3146,6 +3152,7 @@ async fn handle_post_inner(
                 &lists,
                 labeller.as_ref(),
                 is_batch,
+                session_id.is_some(),
                 deadline,
             )
             .await
@@ -3904,6 +3911,7 @@ async fn buffer_and_rewrite(
     lists: &Arc<BodyAnswers>,
     labeller: Option<&Labeller>,
     is_batch: bool,
+    in_session: bool,
     deadline: tokio::time::Instant,
 ) -> Response {
     let status = resp.status();
@@ -3981,7 +3989,10 @@ async fn buffer_and_rewrite(
     // Nothing in the body answers a request awaited here, or nothing is left of it, as if it
     // were empty: the request's own calls fail closed, the proxy's own replies are the answer,
     // and an error status stays without the body.
+    // The upstream's `404` to a session stays one, so the binding ends
+    // ([`forget_lost_session`]) and the client opens a new session.
     let nothing_left = || match labeller {
+        _ if status == StatusCode::NOT_FOUND && in_session => session_unknown(),
         Some(l) if l.has_own_calls() => label_failure(screened, l, is_batch),
         _ if !screened.replies.is_empty() => own_replies(screened, is_batch),
         _ if !status.is_success() => build_response(status, &headers, Body::empty()),
