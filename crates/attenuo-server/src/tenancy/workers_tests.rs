@@ -2041,7 +2041,7 @@ async fn a_secret_that_becomes_the_policy_file_is_refused_by_each_reload() {
     let digest = |state: &AppState| {
         let others = state.tenants().others();
         let spec = others.entries["beta"].spec.as_ref().unwrap();
-        spec.digest.clone()
+        spec.shown(state.tenant_file_key().unwrap()).digest()
     };
     let before = digest(&state);
     let notifier = |state: &AppState| {

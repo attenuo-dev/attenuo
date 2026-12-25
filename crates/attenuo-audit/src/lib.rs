@@ -76,6 +76,7 @@ pub mod sqlite;
 pub mod store;
 mod store_copy;
 mod strict_json;
+mod tenant_files;
 pub mod tenant_import;
 pub mod value_seal;
 pub mod window;
@@ -231,4 +232,5 @@ pub use store::{
     RunStateIn, ServerStore, StoreRetention, TenantLeaseStore, TenantServerStore,
 };
 pub use strict_json::strict_json;
+pub use tenant_files::TenantFileKey;
 pub use window::{window_prunable, WindowPrune};

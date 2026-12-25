@@ -1,6 +1,6 @@
 //! The files a tenant's state is built from, as the tenants reload checked them (plan PR 8).
 //!
-//! A tenants reload checks a tenant's files and records their digest (`TenantSpec::digest`);
+//! A tenants reload checks a tenant's files and records their digests (`TenantSpec::files`);
 //! its state is built later, at the first request that names it. So that the build cannot
 //! serve a file overwritten in between, unchecked and unrecorded, the build reads every file
 //! once ([`crate::tenancy::spec::read_checked`]), hashes those very bytes, refuses when the
