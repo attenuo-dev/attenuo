@@ -441,10 +441,13 @@ Limits:
 
 15. **Default shares.** Section 8 gives a tenant half of the global in-flight cap. The build keeps one eighth of each shared limit for the default tenant and the platform, and divides the rest by the number of tenants served. The default tenant has no share and no caps of its own. A full audit queue is answered `overloaded`, not `audit_busy` (plan, PR 11).
 16. **A tenant's admin calls have one share for every listener.** It has 4 to 16 places, counted together on the main listener, `[admin] listen` and the console. The text above does not say it (plan, PR 11).
+17. **A tenant's revokes have places of their own.** Two for each tenant, one set for every listener, taken once the caller is let in; a revoke that finds both in use takes a place of the admin share. The text above does not say it (plan, PR 11).
+18. **Few revokes wait while a tenant's state is built.** The caller is not known yet, so the two kept places do not serve then. Each tenant then has other places for them: a quarter of the tenants' total, at least 1 and at most 8, on all listeners together. One more is answered `overloaded`. The text above does not say it (plan, PR 11).
+19. **Those waiting places are places of the requests in flight.** On the main listener a request that waits there also holds, from its arrival, a place of the tenants' total and of the global in-flight cap. On `[admin] listen` and the console it holds neither. The text above does not say it (plan, PR 11).
 
 Availability:
 
-17. **No node leads without the platform key.** A node that cannot read it does not start or take over, so a cluster in which no node can read it has no leader. The text above does not say it (section 3.3, Q6).
+20. **No node leads without the platform key.** A node that cannot read it does not start or take over, so a cluster in which no node can read it has no leader. The text above does not say it (section 3.3, Q6).
 
 ### Facts used from memory, not verified
 
