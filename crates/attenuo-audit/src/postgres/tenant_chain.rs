@@ -983,6 +983,44 @@ pub(super) fn stored_forms(
         .collect())
 }
 
+/// The hash the row of each of `links` holds, by its chain and seq, whatever hash the link names,
+/// in one statement for them all. A row that is not there, or does not decode, is not in the
+/// answer.
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn hashes_at(
+    tx: &mut Tx<'_>,
+    links: &[(&TenantId, (u64, String))],
+) -> Result<BTreeMap<(TenantId, u64), String>, AuditError> {
+    let mut held = BTreeMap::new();
+    if links.is_empty() {
+        return Ok(held);
+    }
+    let (mut names, mut seqs) = (Vec::new(), Vec::new());
+    for (t, (seq, _)) in links {
+        names.push(t.as_str());
+        seqs.push(big(*seq, "seq")?);
+    }
+    let by_name: BTreeMap<&str, &TenantId> = links.iter().map(|(t, _)| (t.as_str(), *t)).collect();
+    for row in &tx.query(
+        concat!(
+            "SELECT e.* FROM unnest($1::text[], $2::bigint[]) AS r(t, s) CROSS JOIN LATERAL \
+             (SELECT ",
+            tenant_entry_columns!(),
+            ", tenant FROM tenant_audit WHERE tenant = r.t AND seq = r.s LIMIT 1) e"
+        ),
+        &[&names, &seqs],
+    )? {
+        let name: String = get(row, 18)?;
+        if let (Some(t), Ok(entry)) = (by_name.get(name.as_str()), entry_of(row)) {
+            held.insert(((*t).clone(), entry.seq), entry.entry_hash);
+        }
+    }
+    Ok(held)
+}
+
 /// Whether the tenant `t` holds any row of a chain: its form, its head, a row, a checkpoint
 /// or an anchor. An import is refused for a tenant that does.
 ///
