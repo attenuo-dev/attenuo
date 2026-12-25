@@ -62,6 +62,7 @@ use crate::error::{AuditError, SealingFault};
 use crate::key_waits::{self, Answer, HeadAsked, KeyWaits, Opened, Opener, TOLD_AFTER};
 use crate::opening::{NotOpened, OpenTx, Reads};
 use crate::record_seal::Opening;
+use crate::sqlite::SignerStats;
 
 /// How often a failing signer tries again with no wake.
 pub(super) const RETRY_EVERY: Duration = Duration::from_secs(1);
@@ -180,6 +181,17 @@ struct Flags {
     trusted: u64,
     start_failed: bool,
     last_refused: Option<u64>,
+    /// The rows refused so far ([`SignerStats::refused_rows`]).
+    refused_rows: u64,
+    /// The passes that failed for the default chain ([`SignerStats::failed_passes`]).
+    failed_passes: u64,
+    /// The hooks that panicked ([`SignerStats::hook_panics`]).
+    hook_panics: u64,
+    /// The newest head and the newest signed checkpoint of the default chain that a commit, a
+    /// pass or a prune of this handle knew of, whatever the order in which two of them say so.
+    /// The newest checkpoint counts under the keys trusted then: when a key is dropped, those it
+    /// signed above its ceiling count here until the next one is signed.
+    known: (u64, u64),
     /// The chains of the tenants other than the default (ADR-0039 section 6, point 7).
     chains: ChainBook<PassError>,
     /// Tests: the wait before a failed pass is tried again, in place of [`RETRY_EVERY`].
@@ -195,6 +207,16 @@ pub(super) struct HandedOff {
 }
 
 impl Flags {
+    /// Count a refused row once per seq in a row; whether it is a new one (to log).
+    fn count_refused(&mut self, seq: u64) -> bool {
+        let new = self.last_refused != Some(seq);
+        if new {
+            self.refused_rows += 1;
+            self.last_refused = Some(seq);
+        }
+        new
+    }
+
     /// Whether a tenant's chain counts as failing for what its own last pass answered.
     fn chain_failed(&self) -> bool {
         self.chains
@@ -279,6 +301,40 @@ impl SignerState {
                 || f.start_failed,
             f.latched,
         )
+    }
+
+    /// The default chain's head is `head` or a later entry, and its newest signed checkpoint is
+    /// at `signed` or above.
+    pub(super) fn note_tail(&self, head: u64, signed: u64) {
+        let known = &mut self.flags().known;
+        *known = (known.0.max(head), known.1.max(signed));
+    }
+
+    /// What the metrics show. A node that does not lead signs nothing, and so has no unsigned
+    /// entries of its own: `leads` is false for it.
+    pub(super) fn stats(&self, leads: bool) -> SignerStats {
+        let (failing, latched_at) = self.state();
+        let f = self.flags();
+        let (head, signed) = f.known;
+        SignerStats {
+            unsigned_tail: if leads {
+                head.saturating_sub(signed)
+            } else {
+                0
+            },
+            failing,
+            failed_passes: f.failed_passes,
+            refused_rows: f.refused_rows,
+            latched_at,
+            hook_panics: f.hook_panics,
+        }
+    }
+
+    /// Run one hook call ([`run_hook`]), and count a panic.
+    pub(super) fn run_hook(&self, what: &'static str, seq: u64, f: impl FnOnce()) {
+        if !run_hook(what, seq, f) {
+            self.flags().hook_panics += 1;
+        }
     }
 
     /// A commit of this handle wrote `head` on the chain of `tenant`, and `boundary` when
@@ -431,6 +487,7 @@ impl SignerState {
         let mut f = self.flags();
         let first = f.latched.is_none();
         let seq = *f.latched.get_or_insert(seq);
+        f.count_refused(seq);
         drop(f);
         if first {
             tracing::error!(
@@ -459,8 +516,7 @@ impl SignerState {
 
     fn refuse(&self, seq: u64, fault: &'static str) -> PassError {
         let mut f = self.flags();
-        let new = f.last_refused != Some(seq);
-        f.last_refused = Some(seq);
+        let new = f.count_refused(seq);
         drop(f);
         if new {
             tracing::error!(
@@ -1020,6 +1076,8 @@ impl Inner {
         f.finished += 1;
         if !waits {
             f.answered = pass;
+            let fenced = matches!(result, Err(PassError::Fenced { .. }));
+            f.failed_passes += u64::from(result.is_err() && !fenced);
             f.last = Some(result.clone());
         }
         let again = f.chains.after_pass(pass, chains.more, |e| {
@@ -1092,6 +1150,10 @@ impl Inner {
         let handed = self.handed_off();
         let owed = self.store.fenced_snapshot(|tx| {
             let mut ctx = PgChainTx::new(tx, false, &self.trust);
+            // For the metrics, whatever the checks find. What is read here is not read again.
+            let head = chain_engine::ChainTx::head_link(&mut ctx)?.0;
+            let signed = chain_engine::ChainTx::newest_checkpoint_seq(&mut ctx)?;
+            state.note_tail(head, signed);
             match self.check_handed_off_from(&mut ctx, handed) {
                 Err(AuditError::SignerLatched { seq }) => {
                     return Ok(Err((None, PassError::Latched { seq })))
@@ -1145,7 +1207,7 @@ impl Inner {
         // 4. The hook, after the commit.
         if let Some(hook) = &c.on_created {
             for cp in &created {
-                run_hook("checkpoint", cp.seq, || hook(cp));
+                state.run_hook("checkpoint", cp.seq, || hook(cp));
             }
         }
         match failed.map_or(unopened, |e| Err(PassError::of(e))) {
@@ -1278,6 +1340,7 @@ impl Inner {
         let created = created?;
         if let Some(newest) = signed.iter().map(|cp| cp.seq).max() {
             self.signer.trust(newest);
+            self.signer.note_tail(newest, newest);
         }
         Ok(created)
     }
@@ -1726,7 +1789,7 @@ impl Inner {
         // tenant (plan PR 5, part 5c), so the sink files them under the chain's own prefix.
         if let Some(hook) = &c.on_created {
             for cp in &created {
-                run_hook("checkpoint", cp.seq, || hook(cp));
+                self.signer.run_hook("checkpoint", cp.seq, || hook(cp));
             }
         }
         Ok(())
@@ -1734,9 +1797,10 @@ impl Inner {
 }
 
 /// Run one hook call, catching a panic: logged (its seq and the hook's kind, never the
-/// payload), so that the hooks after it still run.
-pub(super) fn run_hook(what: &'static str, seq: u64, f: impl FnOnce()) {
-    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
+/// payload), so that the hooks after it still run. Whether it did not panic.
+fn run_hook(what: &'static str, seq: u64, f: impl FnOnce()) -> bool {
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_ok();
+    if !ran {
         tracing::error!(
             seq,
             hook = what,
@@ -1744,4 +1808,5 @@ pub(super) fn run_hook(what: &'static str, seq: u64, f: impl FnOnce()) {
              hooks still run"
         );
     }
+    ran
 }

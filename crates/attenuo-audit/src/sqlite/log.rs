@@ -307,7 +307,8 @@ pub struct AppendStats {
     pub single_writer_marker_unwritten: bool,
 }
 
-/// The checkpoint signer's state, for metrics ([`SqliteAudit::signer_stats`]).
+/// The checkpoint signer's state, for metrics ([`SqliteAudit::signer_stats`], and the same of
+/// the Postgres log).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SignerStats {
     /// `head - newest checkpoint`: entries no checkpoint covers yet, as of the last commit or

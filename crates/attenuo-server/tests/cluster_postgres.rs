@@ -4676,6 +4676,79 @@ async fn lease_on(node: &Node) -> String {
     v["lease"].as_str().unwrap().to_owned()
 }
 
+/// The state of the checkpoint signer in the metrics of each node: the leader shows the entries
+/// that no checkpoint covers, a standby and a deposed leader none; a signer that found a row of
+/// its own changed says so there and in `/readyz`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_nodes_metrics_show_the_state_of_its_checkpoint_signer() {
+    let Some(db) = Db::new("a_nodes_metrics_show_the_state_of_its_checkpoint_signer").await else {
+        return;
+    };
+    checkpoint_every(&db, 1000);
+    let a = db.node("a").await;
+    let b = db.node("b").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+    a.mint_root().await;
+    let head = "SELECT seq FROM audit_head WHERE id = 1";
+    let unsigned = || {
+        let signed = "SELECT coalesce(max(seq), 0) FROM checkpoints";
+        u64::try_from(count(&db, head) - count(&db, signed)).unwrap()
+    };
+    let shows = |node: &Node| {
+        [
+            "audit_unsigned_tail",
+            "audit_checkpoint_signer_failing",
+            "audit_checkpoint_signer_latched",
+            "audit_checkpoint_refused_rows_total",
+        ]
+        .map(|name| metric(node, name))
+    };
+    assert!(unsigned() > 0);
+    assert!(eventually(|| shows(&a) == [unsigned(), 0, 0, 0]).await);
+    assert_eq!(shows(&b), [0; 4], "a standby");
+
+    fail_over(&a, &b, 2).await;
+    assert!(eventually(|| shows(&b) == [unsigned(), 0, 0, 0]).await);
+    assert_eq!(shows(&a), [0; 4], "a node that no longer leads");
+
+    // The head this node wrote is changed behind its back.
+    b.mint_root().await;
+    db.admin
+        .execute_batch(&format!(
+            "SET LOCAL session_replication_role = replica; \
+             UPDATE audit SET reason = 'x' || reason, record_json = replace(record_json, '\"reason\":\"', \
+             '\"reason\":\"x') WHERE seq = ({head}); \
+             UPDATE audit SET entry_hash = audit_entry_hash(seq, prev_hash, record_json) \
+             WHERE seq = ({head}); \
+             UPDATE audit_head h SET entry_hash = a.entry_hash FROM audit a \
+             WHERE h.id = 1 AND a.seq = h.seq"
+        ))
+        .unwrap();
+    let mint = json!({"subject": "alice", "issuer": "https://idp.example",
+                      "agent": "planner", "capabilities": ["github:*"]});
+    let (status, v) = b.send("POST", "/admin/root-token", ADMIN, &[], &mint).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
+    assert!(
+        eventually(|| shows(&b)[1..] == [1, 1, 1]).await,
+        "{:?}",
+        shows(&b)
+    );
+    let (_, ready) = b.get("/readyz").await;
+    assert_eq!(
+        ready["checks"]["audit_checkpoint_signer"], "latched",
+        "{ready}"
+    );
+    assert_eq!(ready["degraded"], true);
+    // Also once it stands by: the latch stays until a restart.
+    b.let_run_out().await;
+    assert!(eventually(|| b.serving().is_none()).await);
+    let (_, ready) = b.get("/readyz").await;
+    assert_eq!(ready["checks"]["leader"], "standby", "{ready}");
+    assert_eq!(ready["checks"]["audit_checkpoint_signer"], "latched");
+}
+
 /// `[leases.notify]` across failovers (plan PR 7b-2b): a notice stored and queued while `a`
 /// led (the receiver refusing it) is not sent by `a` once it no longer serves; the next leader
 /// reads the outbox when its term begins and delivers it, once. When `a` leads again, what it

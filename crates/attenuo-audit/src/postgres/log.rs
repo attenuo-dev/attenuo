@@ -765,6 +765,14 @@ impl PostgresAudit {
         self.inner.signer.state()
     }
 
+    /// The checkpoint signer's state now, for the metrics (`audit_unsigned_tail` and
+    /// `audit_checkpoint_signer_failing` in the server's). On a node that does not lead the
+    /// unsigned tail is 0: the leader signs.
+    pub fn signer_stats(&self) -> crate::SignerStats {
+        let leads = self.inner.store.leader_fence().is_leading();
+        self.inner.signer.stats(leads)
+    }
+
     /// The snapshot a signed verify walks: `(head seq, newest row seq, checkpoints,
     /// anchors)`, read in one `REPEATABLE READ` transaction. The rows are not verified here:
     /// the signed verify checks each signature against the keys it is given.
@@ -1819,6 +1827,9 @@ impl Inner {
                     .every()
                     .filter(|e| *e > 0)
                     .is_some_and(|every| head.0 - head.0 % every > appended.last);
+            if self.checkpointing.is_some() {
+                self.signer.note_tail(head.0, appended.last);
+            }
             self.signer.hand_off(head, boundary);
             if owes {
                 self.signer.wake();
