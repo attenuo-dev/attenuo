@@ -22,6 +22,8 @@
 //!   key and whether clients are asked for certificates are set in the file, where a review
 //!   sees them; `[admin_ui.tls]`, `[admin_ui.oidc]` and `[admin_ui.scim]` keys too. So are `[server.forwarded_client_cert]` keys: turning on trust in forwarded
 //!   certificate headers is always in the reviewed file.
+//! - `[outgoing_tls]` keys are refused, also when the file has the section, as those of
+//!   `[server.tls]`.
 //! - `[tenancy]` keys are refused, also when the file has the section: which tenants exist,
 //!   where their keys are and which hosts their URLs may reach are set in the file, where a
 //!   review sees them.
@@ -206,6 +208,13 @@ fn resolve(schema: &Json, variable: &str) -> Result<Target, String> {
         return Err(
             "[server.tls] keys cannot be set from the environment: the listener's TLS \
              settings are set in the config file, where a review sees them"
+                .into(),
+        );
+    }
+    if segments[0].eq_ignore_ascii_case("outgoing_tls") {
+        return Err(
+            "[outgoing_tls] keys cannot be set from the environment: which key exchange the \
+             server's own connections accept is set in the config file, where a review sees it"
                 .into(),
         );
     }
@@ -993,6 +1002,20 @@ mod tests {
                 "{e}"
             );
             assert!(!e.contains(value) || value == "x", "{e}");
+        }
+        // `[outgoing_tls]` the same.
+        const OUTGOING: &str = "[outgoing_tls]\nkey_exchange = \"require_post_quantum\"\n";
+        for (file, var) in [
+            (OUTGOING, "ATTENUO__OUTGOING_TLS__KEY_EXCHANGE"),
+            ("", "attenuo__outgoing_tls__key_exchange"),
+        ] {
+            let e = refused(file, &[(var, "prefer_post_quantum")]);
+            assert!(
+                e.contains(&format!(
+                    "{var}: [outgoing_tls] keys cannot be set from the environment"
+                )),
+                "{e}"
+            );
         }
         // `[admin_ui.tls]` the same.
         const CONSOLE: &str = "[admin_ui]\nenabled = true\n[admin_ui.tls]\n\

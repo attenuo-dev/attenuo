@@ -137,31 +137,37 @@ impl Tls {
             tls.roots = Some((ca.path.to_path_buf(), read_ca(ca.name, ca.path)?));
             // A certificate that rustls cannot take as a trust anchor fails here, not on the
             // first request.
-            tls.build(Target::Admin, attenuo_tls::http_client_builder())
-                .map_err(|_| {
-                    anyhow!(
-                        "{} {}: a certificate in it cannot be used as a CA certificate",
-                        ca.name,
-                        ca.path.display()
-                    )
-                })?;
+            tls.build(
+                Target::Admin,
+                attenuo_tls::http_client_builder(attenuo_tls::Peer::Other),
+            )
+            .map_err(|_| {
+                anyhow!(
+                    "{} {}: a certificate in it cannot be used as a CA certificate",
+                    ca.name,
+                    ca.path.display()
+                )
+            })?;
         }
         if let Some((cert, key)) = pair {
             let identity = read_identity(cert, key)?;
             tls.client = Some((cert.path.to_path_buf(), key.path.to_path_buf(), identity));
             // A key that is not the certificate's, or of a type rustls cannot sign with,
             // fails here. The error from rustls is not shown.
-            tls.build(Target::Server, attenuo_tls::http_client_builder())
-                .map_err(|_| {
-                    anyhow!(
-                        "{} {} is not the private key of the certificate in {} {}, or its key \
+            tls.build(
+                Target::Server,
+                attenuo_tls::http_client_builder(attenuo_tls::Peer::Other),
+            )
+            .map_err(|_| {
+                anyhow!(
+                    "{} {} is not the private key of the certificate in {} {}, or its key \
                          type is not supported (Ed25519, ECDSA P-256 or P-384, RSA)",
-                        key.name,
-                        key.path.display(),
-                        cert.name,
-                        cert.path.display()
-                    )
-                })?;
+                    key.name,
+                    key.path.display(),
+                    cert.name,
+                    cert.path.display()
+                )
+            })?;
         }
         Ok(tls)
     }

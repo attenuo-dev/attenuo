@@ -438,6 +438,8 @@ dependencies = [
  "rustls-webpki",
  "tokio",
  "tokio-rustls",
+ "tower-layer",
+ "tower-service",
 ]
 
 [[package]]

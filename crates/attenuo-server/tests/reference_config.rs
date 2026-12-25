@@ -69,6 +69,9 @@ key_pem_path = "server.key"
 client_certificates = "optional"
 key_exchange = "require_post_quantum"
 
+[outgoing_tls]
+key_exchange = "require_post_quantum"
+
 [admin_ui.tls]
 cert_pem_path = "console.crt"
 key_pem_path = "console.key"

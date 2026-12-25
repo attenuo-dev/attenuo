@@ -89,6 +89,7 @@ pub const ALLOWED: &[&str] = &[
 /// Sections of the platform config a `tenant.toml` may not set.
 pub const PLATFORM_ONLY: &[&str] = &[
     "server",
+    "outgoing_tls",
     "store",
     "admin",
     "admin_ui",

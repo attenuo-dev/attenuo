@@ -147,7 +147,7 @@ impl Transport {
         let cleartext_loopback = reqwest::Url::parse(&p.url)
             .ok()
             .is_some_and(|u| u.scheme() == "http" && literal_loopback(u.host_str().unwrap_or("")));
-        let mut b = attenuo_tls::http_client_builder()
+        let mut b = attenuo_tls::http_client_builder(attenuo_tls::Peer::AuditSink)
             .timeout(p.timeout)
             .connect_timeout(p.timeout.min(MAX_CONNECT_TIMEOUT))
             .redirect(reqwest::redirect::Policy::none())

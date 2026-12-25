@@ -277,6 +277,8 @@ jobs:
       - run: cargo test -p attenuo-audit --features postgres --test postgres --locked
       # Sizes of the messages a Postgres store signs; needs no database.
       - run: cargo test -p attenuo-audit --features postgres --test signed_message_sizes --locked
+      # `[outgoing_tls] key_exchange` on a connection to Postgres; needs no database.
+      - run: cargo test -p attenuo-audit --features postgres --test outgoing_tls --locked
       # The unit tests of the `postgres` module (pool, config checks, the SCRAM filter).
       - run: cargo test -p attenuo-audit --features postgres --lib --locked
       # The server on Postgres: two nodes on one database, a takeover, and the self-fence of a

@@ -50,6 +50,13 @@ listen = "127.0.0.1:8080"
 # # docs/guides/deploying.md#quantum-safe-key-exchange first.
 # key_exchange = "prefer_post_quantum"
 
+# The TLS connections attenuo makes itself: upstreams, identity providers, Vault and key
+# services, webhooks, audit sinks, collectors, Postgres. "prefer_post_quantum" (the default) also
+# connects to servers without X25519MLKEM768; "require_post_quantum" does not. See
+# docs/guides/deploying.md#quantum-safe-key-exchange first.
+# [outgoing_tls]
+# key_exchange = "prefer_post_quantum"
+
 # Client certificates forwarded by a reverse proxy that ends TLS (RFC 9440 Client-Cert and
 # Client-Cert-Chain headers), on a listener of its own, off by default. DANGER: anyone who can
 # send these headers to this listener can claim any certificate, so it takes connections

@@ -1062,14 +1062,13 @@ pub(crate) fn client(
     trust: Arc<Trust>,
     clock: Arc<dyn attenuo_core::Clock>,
 ) -> Result<reqwest::Client, String> {
-    let provider = crate::client_cert::provider();
     let verifier = Arc::new(SvidVerifier {
         id: id.to_owned(),
         trust,
         clock,
-        provider: provider.clone(),
+        provider: attenuo_tls::outgoing_provider(),
     });
-    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+    let mut config = rustls::ClientConfig::builder_with_provider(attenuo_tls::outgoing_provider())
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("the TLS configuration cannot be made ({e})"))?
         .dangerous()
@@ -1437,6 +1436,9 @@ mod tests {
         // The endpoint keeps connections open; the client does not use one again: every fetch
         // is a full handshake, checked against the bundle held then.
         assert_eq!(endpoint.handshakes(), 1);
+        let counted = attenuo_tls::outgoing_key_exchanges()
+            .any(|(to, group, n)| to == "key_url" && group == "x25519mlkem768" && n > 0);
+        assert!(counted);
         assert!(fetch(&s).await.is_ok());
         assert_eq!(endpoint.handshakes(), 2, "one handshake per fetch");
         #[cfg(unix)]

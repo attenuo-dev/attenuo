@@ -91,7 +91,10 @@ pub(crate) fn upstream_client(
     connect_timeout: std::time::Duration,
 ) -> reqwest::Result<reqwest::Client> {
     egress
-        .apply(attenuo_tls::http_client_builder().connect_timeout(connect_timeout))
+        .apply(
+            attenuo_tls::http_client_builder(attenuo_tls::Peer::Upstream)
+                .connect_timeout(connect_timeout),
+        )
         .build()
 }
 

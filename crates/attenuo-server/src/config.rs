@@ -171,6 +171,10 @@ pub struct Config {
     /// `[server]`: listen address and public URL.
     #[serde(default)]
     pub server: ServerSection,
+    /// `[outgoing_tls]`: the TLS connections the server makes itself. Never serialized at its
+    /// default, so the section digests of a config without it are as before.
+    #[serde(default, skip_serializing_if = "OutgoingTlsSection::is_default")]
+    pub outgoing_tls: OutgoingTlsSection,
     /// `[issuer]`: token issuer identity, signing key, chain depth and lifetimes.
     #[serde(default)]
     pub issuer: IssuerSection,
@@ -801,7 +805,39 @@ pub struct ServerTlsSection {
     pub key_exchange: KeyExchange,
 }
 
-/// `[server.tls] key_exchange` and `[admin_ui.tls] key_exchange`.
+/// `[outgoing_tls]`: the TLS connections the server makes itself, to upstreams, identity
+/// providers, key services, webhooks, audit sinks, collectors and Postgres (ADR-0048).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutgoingTlsSection {
+    /// The key exchange those connections accept. `"prefer_post_quantum"` (the default):
+    /// `X25519MLKEM768` with a peer that knows it, P-384, X25519 or P-256 with one that does
+    /// not. `"require_post_quantum"`: the first only, and a connection to another peer fails.
+    #[serde(default, skip_serializing_if = "KeyExchange::is_default")]
+    pub key_exchange: KeyExchange,
+}
+
+impl OutgoingTlsSection {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Put the section in force for this process, before it makes its first client. It holds
+    /// for the whole process and is set only once ([`attenuo_tls::set_outgoing`]).
+    ///
+    /// # Errors
+    ///
+    /// The process already makes its connections with another `key_exchange`, or was given a
+    /// default `rustls` provider with other groups while the section requires the
+    /// post-quantum one.
+    pub fn apply(&self) -> anyhow::Result<()> {
+        attenuo_tls::set_outgoing(self.key_exchange.into())
+            .map_err(|e| anyhow::anyhow!("[outgoing_tls] key_exchange: {e}"))
+    }
+}
+
+/// `key_exchange` of `[server.tls]`, `[admin_ui.tls]`, `[admin_ui.scim.tls]` and
+/// `[outgoing_tls]`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyExchange {
@@ -7177,6 +7213,31 @@ mod tests {
         assert!(toml.server.allow_insecure_http);
         toml.server.check_public_url().unwrap();
         assert!(!Config::default().server.allow_insecure_http);
+    }
+
+    /// `[outgoing_tls]`: two values, nothing else, and nothing in the text of a config that
+    /// does not change it.
+    #[test]
+    fn outgoing_tls_section_parses_strictly() {
+        let parse = |v: &str| Config::from_toml(&format!("[outgoing_tls]\n{v}\n"));
+        for default in ["", "key_exchange = \"prefer_post_quantum\""] {
+            let cfg = parse(default).unwrap();
+            assert_eq!(cfg, Config::default());
+            let text = toml::to_string(&cfg).unwrap();
+            assert!(!text.contains("outgoing_tls"), "{text}");
+        }
+        let cfg = parse("key_exchange = \"require_post_quantum\"").unwrap();
+        assert_eq!(
+            cfg.outgoing_tls.key_exchange,
+            KeyExchange::RequirePostQuantum
+        );
+        assert_eq!(
+            Config::from_toml(&toml::to_string(&cfg).unwrap()).unwrap(),
+            cfg
+        );
+        for bad in ["key_exchange = \"off\"", "key_exchanges = \"x\""] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
     }
 
     /// `[server.tls]` parses with its two keys, refuses unknown and missing keys, and is unset

@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 /// What only `attenuo-tls` may use.
-const REFUSED: [&str; 18] = [
+const REFUSED: [&str; 20] = [
     "reqwest::Client::new",
     "reqwest::Client::builder",
     "reqwest::Client::default",
@@ -20,6 +20,8 @@ const REFUSED: [&str; 18] = [
     "ClientConfig::builder()",
     "ServerConfig::builder()",
     "::builder_with_protocol_versions(",
+    "::builder_with_details(",
+    ".install_default()",
     "Verifier::builder(",
     "ALL_VERIFICATION_ALGS",
     "webpki::ring",
@@ -41,6 +43,14 @@ fn refused(line: &str) -> bool {
     let open = (reqwest || rustls) && !line.trim_end().ends_with(';');
     import || open || REFUSED.iter().any(|r| line.contains(r))
 }
+
+/// The files that may name the provider of the listeners. What attenuo connects to gets
+/// `outgoing_provider`, which has the key exchange that is set for it and counts it.
+const LISTENERS: [&str; 2] = [
+    "attenuo-server/src/tls.rs",
+    // For the certificate checks; no connection is made with it.
+    "attenuo-server/src/client_cert.rs",
+];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
@@ -86,6 +96,7 @@ fn no_other_code_makes_a_client_or_a_provider() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut found = Vec::new();
     let mut builders = 0;
+    let mut clients = 0;
     for entry in std::fs::read_dir(crates).unwrap() {
         let dir = entry.unwrap().path();
         if dir.ends_with("attenuo-tls") || !dir.join("src").is_dir() {
@@ -99,9 +110,16 @@ fn no_other_code_makes_a_client_or_a_provider() {
                 continue;
             }
             let text = std::fs::read_to_string(&file).unwrap();
+            let listener = LISTENERS.iter().any(|l| file.ends_with(l));
             for (n, line) in shipped(&text) {
-                builders += usize::from(line.contains("attenuo_tls::http_client_builder()"));
-                if refused(line) {
+                builders += usize::from(line.contains("attenuo_tls::http_client_builder("));
+                // A client's configuration names the provider where it is made, not in a variable
+                // that may hold another.
+                let client = line.contains("ClientConfig::builder_with_provider(")
+                    && !line.contains("(attenuo_tls::outgoing_provider())");
+                clients += usize::from(line.contains("ClientConfig::builder_with_provider("));
+                if client || refused(line) || (!listener && line.contains("attenuo_tls::provider("))
+                {
                     found.push(format!("{}:{n}: {}", file.display(), line.trim()));
                 }
             }
@@ -109,11 +127,12 @@ fn no_other_code_makes_a_client_or_a_provider() {
     }
     assert!(
         found.is_empty(),
-        "use attenuo_tls::http_client_builder or attenuo_tls::provider:\n{}",
+        "use attenuo_tls::http_client_builder or attenuo_tls::outgoing_provider:\n{}",
         found.join("\n")
     );
     // The scan reads the code it is meant to read.
     assert!(builders >= 15, "{builders}");
+    assert!(clients >= 3, "{clients}");
 }
 
 #[test]
@@ -148,6 +167,8 @@ fn the_scan_knows_the_ways_around_the_crate() {
         "let c = ServerConfig::builder()",
         "WebPkiClientVerifier::builder(roots)",
         "webpki::ALL_VERIFICATION_ALGS",
+        "rustls::ClientConfig::builder_with_details(p, t)",
+        "let _ = (*p).clone().install_default();",
     ] {
         assert!(refused(line), "{line}");
     }

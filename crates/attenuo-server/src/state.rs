@@ -530,6 +530,8 @@ impl AppState {
         tenancy: TenancyStart,
         how: &crate::encryption::of_server::EncryptionStart,
     ) -> anyhow::Result<Self> {
+        // Before the first client is made, and for the whole process.
+        config.outgoing_tls.apply()?;
         // The tenants' keys go on their chains here: one pass.
         let pass = attenuo_audit::KeyPass::default();
         let _pass = pass.enter();

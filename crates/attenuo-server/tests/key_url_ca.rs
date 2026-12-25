@@ -360,6 +360,7 @@ async fn the_unknown_kid_refetch_uses_the_entrys_ca() {
     let (status, v) = attenuo.exchange("coder", &first.svid(CODER_ID)).await;
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(keys.hits("/bundle"), 1);
+    assert!(common::connected_to("key_url"));
 
     keys.serve("/bundle", json!({"keys": [first.jwk, second.jwk]}));
     let (status, v) = attenuo.exchange("coder", &second.svid(CODER_ID)).await;
