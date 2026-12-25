@@ -1527,6 +1527,219 @@ async fn a_disabled_tenant_leaves_nothing_behind() {
     assert_eq!(bed.sends("beta", "github", &beta).await, of_beta);
 }
 
+/// Take the keys of `tenant` away, as every path that holds a tenant does.
+async fn hold(state: &Arc<AppState>, tenant: &'static str) {
+    state
+        .blocking(move |s| {
+            {
+                let _keyring = s.tenants().lock_keyring();
+                let why = crate::tenancy::keys::KeyLoadError::Shared("for this test".into());
+                crate::tenancy::hold_one(s, tenant, why);
+            }
+            crate::tenancy::forget_unserved(s);
+        })
+        .await;
+}
+
+/// A tenant that is held with no keys has no routes, and so no tokens of its users in memory. Once
+/// it has keys again it starts with none.
+#[tokio::test]
+async fn a_held_tenant_leaves_no_tokens_behind() {
+    let bed = Bed::new().await;
+    let (alpha, beta) = (bed.run("alpha").await, bed.run("beta").await);
+    let token = bed.sends("alpha", "github", &alpha).await;
+    let of_beta = bed.sends("beta", "github", &beta).await;
+    let old = super::super::tenant(&bed.state, "alpha").await;
+    let of_alpha = bed.state.tenants().user_tokens_of("alpha").unwrap().tokens;
+    assert_eq!(of_alpha.kept_for_tests(), 2);
+
+    hold(&bed.state, "alpha").await;
+    assert!(bed.state.tenants().user_tokens_of("alpha").is_none());
+    assert!(of_alpha.is_closed());
+    assert_eq!(of_alpha.kept_for_tests(), 0);
+    assert_eq!((bed.series("alpha"), bed.series("beta")), (0, 36));
+    assert!(!would_send(&bed, &old, "github", &alpha));
+
+    bed.reload().await;
+    assert_ne!(bed.sends("alpha", "github", &alpha).await, token);
+    assert!(!bed.finds("alpha", "github", &alpha, &token).await);
+    // The tenant next door was served all the time.
+    assert_eq!(bed.sends("beta", "github", &beta).await, of_beta);
+    assert!(bed.finds("beta", "github", &beta, &of_beta).await);
+}
+
+/// At a start a tenant whose key cannot be read has no place for tokens, and gets one with its
+/// keys. One that is served from the start has it at once.
+#[tokio::test]
+async fn a_tenant_whose_keys_come_after_the_start_has_its_tokens_then() {
+    let mut signing = None;
+    let bed = Bed::with(|f, _| {
+        let keys = f.config.tenancy.as_ref().unwrap().keys_directory.clone();
+        let dir = keys.unwrap().join("alpha");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(crate::tenancy::keys::SIGNING_FILE);
+        write_secret(&file, "no key");
+        signing = Some(file);
+    })
+    .await;
+    let place = |tenant: &str| bed.state.tenants().user_tokens_of(tenant).map(|p| p.tokens);
+    let of_beta = place("beta").expect("beta is served");
+    assert!(place("alpha").is_none());
+    let beta = bed.run("beta").await;
+    let token = bed.sends("beta", "github", &beta).await;
+
+    let key = attenuo_token::Issuer::generate(crate::state::issuer_config(&bed.f.config).unwrap());
+    write_secret(&signing.unwrap(), &key.private_key_pem());
+    bed.reload().await;
+    assert!(place("alpha").is_some());
+    let alpha = bed.run("alpha").await;
+    let of_alpha = bed.sends("alpha", "github", &alpha).await;
+    assert_eq!(bed.sends("alpha", "github", &alpha).await, of_alpha);
+    assert!(Arc::ptr_eq(&of_beta, &place("beta").unwrap()));
+    assert_eq!(bed.sends("beta", "github", &beta).await, token);
+}
+
+/// The keys of every tenant read again and put in force, each in an entry made anew, as at a
+/// takeover. `between` runs when no tenant has keys, before the last step.
+fn give_new_entries(
+    s: &AppState,
+    between: impl FnOnce(&AppState) + 'static,
+) -> Result<(), crate::error::ApiError> {
+    use crate::tenancy::keys;
+    let tenancy = s.tenancy().unwrap();
+    let _keyring = s.tenants().lock_keyring();
+    let before = s.tenants().keyring();
+    let others = s.tenants().others();
+    let mut next = keys::Keyring::new();
+    for (name, entry) in before.iter() {
+        let spec = others.entries[name].spec.as_ref().unwrap();
+        let missing = keys::Missing::Make;
+        let read = keys::read_key(&tenancy.keys, &tenancy.platform, spec, &s.metrics, missing);
+        next.insert(name.clone(), Arc::new(entry.replaced(read.0, read.1)));
+    }
+    crate::tenancy::before_keys_in_force(Box::new(move |s| {
+        for tenant in ["alpha", "beta"] {
+            let tenant = attenuo_core::TenantId::parse(tenant).unwrap();
+            assert!(s.tenants().routable(&tenant).is_none());
+        }
+        between(s);
+    }));
+    crate::tenancy::put_keyring_in_force(s, &before, next, |_| {})
+}
+
+/// A takeover makes the keys entry of every tenant anew, and for a moment none has keys. The
+/// tokens stay, also when the look of another change falls in that moment.
+#[tokio::test]
+async fn the_tokens_outlive_the_new_keys_of_a_takeover() {
+    let bed = Bed::new().await;
+    let run = bed.run("alpha").await;
+    let token = bed.sends("alpha", "github", &run).await;
+    let place = || bed.state.tenants().user_tokens_of("alpha").unwrap().tokens;
+    let before = place();
+    for real in [false, true] {
+        if real {
+            crate::tenancy::key_reload::reread_for_takeover(&bed.state)
+                .await
+                .unwrap();
+        } else {
+            let give = |s: &AppState| {
+                give_new_entries(s, crate::tenancy::forget_unserved).unwrap();
+                crate::tenancy::forget_unserved(s);
+            };
+            bed.state.blocking(give).await;
+        }
+        assert!(Arc::ptr_eq(&before, &place()), "real: {real}");
+        assert_eq!(bed.sends("alpha", "github", &run).await, token);
+        assert!(bed.finds("alpha", "github", &run, &token).await);
+    }
+    // And a hold that comes after it is seen.
+    hold(&bed.state, "alpha").await;
+    assert!(before.is_closed());
+}
+
+/// A look reads the keyring while no tenant has keys, and the rest once the tenants have them again:
+/// it takes no part of the one for the other, and the tokens stay.
+#[tokio::test]
+async fn a_look_that_new_keys_overtake_closes_nothing() {
+    use std::sync::mpsc;
+    let bed = Bed::new().await;
+    let place = bed.state.tenants().user_tokens_of("alpha").unwrap().tokens;
+    let state = bed.state.clone();
+    let give = move |s: &AppState| {
+        let (read, is_read) = mpsc::channel();
+        let (given, are_given) = mpsc::channel::<()>();
+        let soon = Duration::from_secs(20);
+        let look = std::thread::spawn(move || {
+            crate::tenancy::user_tokens::after_reading_the_keyring(Box::new(move || {
+                read.send(()).unwrap();
+                are_given.recv_timeout(soon).unwrap();
+            }));
+            drop(state.tenants().follow_user_tokens(&state.metrics));
+        });
+        give_new_entries(s, move |_| is_read.recv_timeout(soon).unwrap()).unwrap();
+        given.send(()).unwrap();
+        look.join().unwrap();
+    };
+    bed.state.blocking(give).await;
+    assert!(!place.is_closed());
+    assert!(bed.state.tenants().user_tokens_of("alpha").is_some());
+}
+
+/// A look begins before keys are given, and reads the keyring once no tenant has keys: it closes
+/// nothing, since it reads after the keyring whether keys are being given.
+#[tokio::test]
+async fn a_look_that_began_before_new_keys_closes_nothing() {
+    use std::sync::mpsc;
+    let bed = Bed::new().await;
+    let place = bed.state.tenants().user_tokens_of("alpha").unwrap().tokens;
+    let state = bed.state.clone();
+    let give = move |s: &AppState| {
+        let (begun, has_begun) = mpsc::channel();
+        let (taken, are_taken) = mpsc::channel::<()>();
+        let soon = Duration::from_secs(20);
+        let look = std::thread::spawn(move || {
+            crate::tenancy::user_tokens::before_reading_the_keyring(Box::new(move || {
+                begun.send(()).unwrap();
+                are_taken.recv_timeout(soon).unwrap();
+            }));
+            drop(state.tenants().follow_user_tokens(&state.metrics));
+        });
+        has_begun.recv_timeout(soon).unwrap();
+        // The whole look but its beginning falls between the two steps.
+        give_new_entries(s, move |_| {
+            taken.send(()).unwrap();
+            look.join().unwrap();
+        })
+        .unwrap();
+    };
+    bed.state.blocking(give).await;
+    assert!(!place.is_closed());
+    assert!(bed.state.tenants().user_tokens_of("alpha").is_some());
+}
+
+/// The term ends before the last step: the tenants stay held, and the look that follows leaves no
+/// tokens of them.
+#[tokio::test]
+async fn new_keys_that_do_not_come_in_force_leave_no_tokens() {
+    let f = fixture("http://127.0.0.1:1");
+    let (_app, state) = led_server(&f);
+    state.leadership.ensure_ready().await;
+    let (term, epoch) = state.leadership.serving().expect("it leads");
+    let place = state.tenants().user_tokens_of("alpha").unwrap().tokens;
+    let scope = crate::cluster::Scope::Term { term, epoch };
+    let gives = state.blocking(|s| {
+        let refused = give_new_entries(s, |s| {
+            crate::tenancy::forget_unserved(s);
+            s.leadership.set_serving(None);
+        });
+        assert_eq!(refused.unwrap_err().stable_code(), "not_leader");
+        crate::tenancy::forget_unserved(s);
+    });
+    crate::cluster::scoped(Some(scope), gives).await;
+    assert!(place.is_closed());
+    assert!(state.tenants().user_tokens_of("alpha").is_none());
+}
+
 /// Stops the build of alpha's state at `at`: one receiver hears when it is there, and it goes on
 /// when the sender is dropped.
 fn stop_build_at(
@@ -1661,7 +1874,8 @@ async fn a_build_that_sees_another_tenant_go_drops_its_tokens() {
 }
 
 /// The tenants from before are put back, as when a takeover fails: the settings from before are
-/// in force again, and the state from before is served again only when it can get tokens.
+/// in force again, for a state that is built anew, and what the tenant knew of its tokens stays
+/// unless it was disabled between.
 #[tokio::test]
 async fn the_tenants_from_before_can_be_put_back() {
     for disabled_between in [false, true] {
@@ -1695,12 +1909,55 @@ async fn the_tenants_from_before_can_be_put_back() {
         // What was dropped with the tenant is gone, and otherwise the list stays.
         let found = bed.finds("alpha", "github", &run, &token).await;
         assert_eq!(found, !disabled_between);
-        // The state that has a place for tokens is kept.
+        // A state that was taken out of force does not come back.
         let new = super::super::tenant(&bed.state, "alpha").await;
-        assert_eq!(Arc::ptr_eq(&old, &new), !disabled_between);
+        assert!(!Arc::ptr_eq(&old, &new));
         let again = super::super::tenant(&bed.state, "alpha").await;
         assert!(Arc::ptr_eq(&new, &again));
     }
+}
+
+/// The same while a build of the tenant from before runs. Its state has no place for tokens any
+/// more, so it is not kept, and the request that waits for it gets one that has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_build_that_began_before_a_put_back_is_made_again() {
+    let bed = Bed::new().await;
+    let run = bed.run("alpha").await;
+    bed.sends("alpha", "github", &run).await;
+    bed.change("alpha", "github.read", "github.other").await;
+    let (here, is_here) = std::sync::mpsc::channel();
+    let (go, may_go) = std::sync::mpsc::channel::<()>();
+    let once = Mutex::new(Some((here, may_go)));
+    let hook = move |now: &str| {
+        let first = (now == "keep:alpha").then(|| once.lock().unwrap().take());
+        if let Some((here, may_go)) = first.flatten() {
+            let _ = here.send(());
+            let _ = may_go.recv();
+        }
+    };
+    *bed.state.tenants().taken_out_hook.lock().unwrap() = Some(Arc::new(hook));
+    let asks = in_a_task(&bed, "alpha", "github", &run);
+    tokio::task::spawn_blocking(move || is_here.recv().unwrap())
+        .await
+        .unwrap();
+    let before = bed.state.tenants().others();
+    let mut without = (*before).clone();
+    without.entries.remove("alpha");
+    bed.state
+        .leadership
+        .change_memory(|c| drop(bed.state.tenants().replace_others(c, without)))
+        .unwrap();
+    crate::tenancy::forget_unserved(&bed.state);
+    bed.state
+        .leadership
+        .change_memory(|c| bed.state.tenants().put_back_others(c, before.clone()))
+        .unwrap();
+    crate::tenancy::forget_unserved(&bed.state);
+    let builds = super::super::builds(&bed.state);
+    drop(go);
+    let r = asks.await.unwrap();
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(super::super::builds(&bed.state), builds + 1);
 }
 
 // --- the locks that all tenants share ---------------------------------------------------------------
@@ -1867,25 +2124,33 @@ async fn a_look_that_was_overtaken_applies_no_older_tenants() {
 /// when it finds the very tenants that were applied last.
 #[tokio::test]
 async fn a_look_after_one_that_a_panic_ended_is_made_in_full() {
-    use crate::in_force::InForce;
     let bed = Bed::new().await;
     let metrics = crate::metrics::Metrics::new();
     let tokens = crate::tenancy::user_tokens::UserTokens::default();
-    let with = InForce::new(bed.state.tenants().others());
-    let mut others = (*with.snapshot()).clone();
+    let with = bed.state.tenants().others();
+    let mut others = (*with).clone();
     others.entries.remove("alpha");
-    let without = InForce::new(Arc::new(others));
+    let without = Arc::new(others);
+    let now = |tenants: &Arc<crate::tenancy::Tenants>| {
+        let tenants = Arc::clone(tenants);
+        let keyring = bed.state.tenants().keyring();
+        move || crate::tenancy::user_tokens::Now {
+            tenants,
+            keyring,
+            giving_keys: false,
+        }
+    };
 
-    drop(tokens.follow(&with, &metrics));
+    drop(tokens.follow(now(&with), &metrics));
     let old = tokens.of("alpha").expect("alpha is followed");
     crate::tenancy::user_tokens::half_applied(Box::new(|| panic!("on purpose")));
     let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        drop(tokens.follow(&without, &metrics));
+        drop(tokens.follow(now(&without), &metrics));
     }));
     assert!(ended.is_err());
     assert!(old.tokens.is_closed() && tokens.of("alpha").is_none());
 
-    drop(tokens.follow(&with, &metrics));
+    drop(tokens.follow(now(&with), &metrics));
     let new = tokens.of("alpha").expect("alpha is followed again");
     assert!(!new.tokens.is_closed());
 }

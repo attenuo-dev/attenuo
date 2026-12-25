@@ -29,7 +29,8 @@
 //!   is begun. The request of one whose connection has begun still goes out, for up to 5 seconds.
 //!   A fetch that has asked puts its token in the second list only, and the calls that wait for
 //!   it get [`UserCredentialError::Unavailable`]. No call with other settings waits for it.
-//! - [`Tokens::close`], for a tenant that is no longer served, ends everything at once, and
+//! - [`Tokens::close`], for a tenant that is no longer served (it is disabled, removed, retired, or
+//!   held with no keys), ends everything at once, and
 //!   nothing can be put there again. It costs nothing, so it may be called under a lock that
 //!   others wait for. What was kept is dropped by [`Tokens::clear`], which may take a while. A
 //!   tenant that is served again gets a new [`Tokens`].

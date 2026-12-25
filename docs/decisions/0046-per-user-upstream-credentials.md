@@ -180,7 +180,7 @@ An allowed call whose token cannot be had was still decided and recorded as allo
 - One exception, for the requests attenuo sends on its own (above): the answer to a request of the upstream, or the end of a session, that was open at the reload still goes with the token of that session, to the same URL. The upstream has that token already. The streams of the old state end at the next look, `[proxy] stream_recheck_seconds` (2 by default) after the reload.
 - A request to the broker that still waits when the change comes, for a place or for the signature of its statement, is not sent. The settings and the pause are looked at right before the connection to the broker is begun. A request whose connection has begun still goes out, for up to 5 seconds, with the settings from before.
 - A request to the broker that began before the change is not joined by a later call. Its token is not sent, and the calls that waited for it get `503`. The token is only searched for (section 6).
-- When the tenant is disabled or removed, both lists are emptied, and what arrives later is dropped. A tenant that is served again starts empty.
+- When the tenant is disabled, held with no keys, or removed, both lists are emptied, and what arrives later is dropped. A tenant that is served again starts empty.
 - A reload that is refused changes nothing.
 
 **How long after the company blocks a user at the broker does attenuo stop?** For new requests, at most `max_cache_seconds`, even with no change in attenuo. A `GET` listen stream is closed when the token it was opened with expires (after an hour, if the broker gave no `expires_in`), and the client opens it again with a new token. It ends as it does when an upstream closes it: no error event, because the agent's attenuo token is fine, and no `stream.end` record. The metric for ended streams gets a new cause. The answer to a call that is already running is not cut. Revoking the run or the user in attenuo stops the next call at once and ends open streams, as today.
@@ -224,7 +224,7 @@ So there are two lists. One holds the tokens to send (section 4). The other hold
 
 **What ends the search.** The second list goes by the upstream's name, the user's issuer and the user key, and not by the upstream's URL. So a changed URL does not end the search, but these changes do:
 
-- The tenant is disabled or removed: the lists are gone.
+- The tenant is disabled, held with no keys, or removed: the lists are gone.
 - The broker's `idp` is another one, or the upstream has a broker with another `idp`: the same person has another issuer.
 - The provider's `user_key_claim` is another one: the user has another key.
 - The upstream has another `name`, also when its URL is the same.

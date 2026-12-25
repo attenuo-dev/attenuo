@@ -106,6 +106,7 @@ use crate::idp::IdpRegistry;
 use crate::in_force::InForce;
 use crate::issuer_keys::{IssuerKeys, SharedKeys};
 use crate::state::{AppState, LoadedPolicies};
+use crate::tenancy::taken_out::TakenOut;
 
 /// The name of the tenant built from the top-level config. Every deployment has it.
 pub const DEFAULT_TENANT: &str = attenuo_core::tenant::DEFAULT_TENANT;
@@ -243,6 +244,8 @@ pub struct TenantState {
     /// The approval tokens signed for this tenant's granted approvals, kept so that showing an
     /// approval again does not sign again ([`crate::approval_tokens`]).
     pub(crate) approval_tokens: crate::approval_tokens::ApprovalTokens,
+    /// Set once the registry took this state out of force ([`crate::tenancy::taken_out`]).
+    out_of_force: tokio::sync::watch::Sender<bool>,
 }
 
 /// The parts of a [`TenantState`], for [`TenantState::new`]: the one place that builds one.
@@ -283,6 +286,7 @@ impl TenantState {
             route_prefix,
             proxy: std::sync::OnceLock::new(),
             approval_tokens: crate::approval_tokens::ApprovalTokens::default(),
+            out_of_force: tokio::sync::watch::Sender::new(false),
             id,
             stores: p.stores,
             keys: p.keys,
@@ -343,6 +347,16 @@ impl TenantState {
     /// Set the MCP proxy of this state; `false` when it was set already (it is kept).
     pub(crate) fn set_proxy(&self, router: axum::Router) -> bool {
         self.proxy.set(router).is_ok()
+    }
+
+    /// Say that the registry took this state out of force.
+    pub(crate) fn taken_out(&self) {
+        self.out_of_force.send_replace(true);
+    }
+
+    /// Becomes `true` once this state is out of force, for what must end then.
+    pub(crate) fn when_taken_out(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.out_of_force.subscribe()
     }
 
     /// The issuer's keys in force now. A request takes them once and uses them throughout, so
@@ -422,9 +436,26 @@ pub struct TenantRegistry {
     /// changes a tenant's files, or a keys entry made anew (a first key, a takeover's
     /// re-read), makes the next request build the tenant again; a keys reload of a tenant
     /// that has keys swaps them in place, in the same [`SharedKeys`] the state holds.
+    ///
+    /// An entry that is not served from any more does not stay: every change of what is in force
+    /// is followed by [`take_out_of_force`](Self::take_out_of_force)
+    /// ([`crate::tenancy::drop_out_of_force`]), and [`keep_built`](Self::keep_built) keeps
+    /// nothing that is out of force. Each of the two reads what is in force only once it holds
+    /// this lock. So a build that ends around a change either sees the change, or has its entry
+    /// seen by the call that follows it.
+    ///
+    /// The lock order: the locks of the reloads ([`crate::tenancy::reload_lock`]), then
+    /// `AppState::shares_lock`, which a tenant's policy reload does not take, then this one, then
+    /// the lock of `workers`, for a lookup. The tenants, the keyring and the guard in force are read under it as snapshots.
+    /// Nothing under it takes the keyring lock, which a caller may hold, and no state is dropped
+    /// under it.
     built: std::sync::Mutex<BTreeMap<String, BuiltTenant>>,
     /// One lock per tenant name, held while that tenant's state is built, so two first
-    /// requests build it once and a slow build of one tenant holds up no other.
+    /// requests build it once and a slow build of one tenant holds up no other. The lock of a
+    /// tenant that has no routes goes with its entry in `built`, but never while a build or a
+    /// request has it: a tenant served again meanwhile must find the same one. The last that has
+    /// it takes it out then ([`release_build_lock`](Self::release_build_lock)); after a request
+    /// that went away, the next change does. Taken alone, never with the lock of `built`.
     building: std::sync::Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// The holds of each tenant other than the default (`authz::quarantine`): one per tenant
     /// name, handed to every pipeline built for that name, so a rebuild of its state (a
@@ -447,8 +478,12 @@ pub struct TenantRegistry {
     workers: std::sync::Mutex<BTreeMap<String, Arc<crate::tenancy::workers::TenantWorkers>>>,
     /// The tokens of the users of each tenant other than the default for its upstreams with
     /// `kind = "user_exchange"`: they outlive the states built for the tenant, for as long as
-    /// the settings that decide them are the same and the tenant is served.
+    /// the settings that decide them are the same and the tenant has routes.
     user_tokens: crate::tenancy::user_tokens::UserTokens,
+    /// Set while [`crate::tenancy::put_keyring_in_force`] runs, under the keyring lock: between two
+    /// of its steps a tenant that gets keys has none, also one that had some before and is served
+    /// again at the end. Only the users' tokens ask ([`Self::follow_user_tokens`]).
+    giving_keys: std::sync::atomic::AtomicBool,
     /// Set, with `workers` locked, when the server's shutdown takes the workers to stop them:
     /// no reconcile puts workers in place after that ([`TenantRegistry::close_workers`]).
     workers_closed: std::sync::atomic::AtomicBool,
@@ -464,6 +499,12 @@ pub struct TenantRegistry {
     /// Tests: how many builds of a tenant's state started.
     #[cfg(test)]
     pub(crate) builds: std::sync::atomic::AtomicUsize,
+    /// Tests: called with `keep:<name>` as [`keep_built`](Self::keep_built) begins, with
+    /// `keeping:<name>` while it holds the lock and has found the entry in force, with `sweep` as
+    /// [`take_out_of_force`](Self::take_out_of_force) begins, and with `drop` on the thread that
+    /// drops what was taken out, before it does.
+    #[cfg(test)]
+    pub(crate) taken_out_hook: std::sync::Mutex<Option<BuildHook>>,
 }
 
 /// Tests: the hook of [`TenantRegistry::build_hook`].
@@ -487,12 +528,60 @@ pub struct GuardInForce {
 }
 
 /// A tenant's state as built for its routes, and what it was built from.
-struct BuiltTenant {
+pub(crate) struct BuiltTenant {
     spec: Arc<crate::tenancy::spec::TenantSpec>,
     keys: Arc<crate::tenancy::keys::TenantKeys>,
     /// The state, or why there is none: the build failed, and is tried again only once its
     /// wait has run out or the tenants or keys were reloaded since.
     state: Result<Arc<TenantState>, FailedBuild>,
+}
+
+impl BuiltTenant {
+    /// The state, unless the build failed.
+    pub(crate) fn state(&self) -> Option<&Arc<TenantState>> {
+        self.state.as_ref().ok()
+    }
+}
+
+/// See [`TenantRegistry::give_keys`].
+#[must_use = "it says that keys are being put in force for as long as it lives"]
+pub(crate) struct GivingKeys<'a>(&'a TenantRegistry);
+
+impl Drop for GivingKeys<'_> {
+    fn drop(&mut self) {
+        self.0
+            .giving_keys
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// What the routes of the tenant `name` (not the default) are served from in `tenants` and
+/// `keyring`: `None` when it has no routes ([`TenantRegistry::routable`]).
+pub(crate) fn has_routes(
+    tenants: &Tenants,
+    keyring: &crate::tenancy::keys::Keyring,
+    name: &str,
+) -> Option<(
+    Arc<crate::tenancy::spec::TenantSpec>,
+    Arc<crate::tenancy::keys::TenantKeys>,
+)> {
+    let spec = tenants
+        .entries
+        .get(name)?
+        .spec
+        .clone()
+        .filter(|s| s.enabled)?;
+    let keys = keyring.get(name).cloned()?;
+    keys.shared()?;
+    Some((spec, keys))
+}
+
+/// What became of a build ([`TenantRegistry::keep_built`]).
+pub(crate) enum Kept {
+    /// It is kept: its state, or `None` when it failed.
+    Yes(Option<Arc<TenantState>>),
+    /// It is not, for it is out of force already: it says nothing about the tenant as it is now.
+    OutOfForce,
 }
 
 /// A failed build of a tenant's state.
@@ -533,12 +622,15 @@ impl TenantRegistry {
             workers: std::sync::Mutex::new(BTreeMap::new()),
             workers_closed: std::sync::atomic::AtomicBool::new(false),
             user_tokens: crate::tenancy::user_tokens::UserTokens::default(),
+            giving_keys: std::sync::atomic::AtomicBool::new(false),
             guard: InForce::new(Arc::new(GuardInForce::default())),
             reloads: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             build_hook: std::sync::Mutex::new(None),
             #[cfg(test)]
             builds: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            taken_out_hook: std::sync::Mutex::new(None),
         }
     }
 
@@ -553,16 +645,34 @@ impl TenantRegistry {
         Arc<crate::tenancy::spec::TenantSpec>,
         Arc<crate::tenancy::keys::TenantKeys>,
     )> {
-        let others = self.others.snapshot();
-        let spec = others
-            .entries
-            .get(id.as_str())?
-            .spec
-            .clone()
-            .filter(|s| s.enabled)?;
-        let keys = self.keyring.snapshot().get(id.as_str()).cloned()?;
-        keys.shared()?;
-        Some((spec, keys))
+        self.routable_name(id.as_str())
+    }
+
+    /// [`routable`](Self::routable), by name.
+    fn routable_name(
+        &self,
+        name: &str,
+    ) -> Option<(
+        Arc<crate::tenancy::spec::TenantSpec>,
+        Arc<crate::tenancy::keys::TenantKeys>,
+    )> {
+        has_routes(&self.others.snapshot(), &self.keyring.snapshot(), name)
+    }
+
+    /// Whether `state`, built for `name` from its spec and keys entry in force, has the guard,
+    /// the notifiers and export sinks and the place of its users' tokens that are in force too.
+    fn has_what_is_in_force(&self, name: &str, state: &TenantState) -> bool {
+        same_guard(&state.pipeline.policy_snapshot(), &self.guard())
+            && crate::tenancy::workers::same_workers(state, self.workers_of(name))
+            && crate::tenancy::user_tokens::UserTokens::are_those_of(state)
+    }
+
+    /// Whether the tenant `name` is served from `b` now, or would be had its build not failed.
+    fn is_in_force(&self, name: &str, b: &BuiltTenant) -> bool {
+        self.routable_name(name)
+            .is_some_and(|(spec, keys)| Arc::ptr_eq(&b.spec, &spec) && Arc::ptr_eq(&b.keys, &keys))
+            && b.state()
+                .is_none_or(|state| self.has_what_is_in_force(name, state))
     }
 
     /// What was built for `name` from exactly `spec` and `keys` (the same allocations), with
@@ -575,7 +685,7 @@ impl TenantRegistry {
     /// ones that run for the tenant now ([`crate::tenancy::workers::same_workers`]), so that its
     /// routes store their notices through the ones that run, and one whose users' tokens are not
     /// kept where the tenant's are now ([`crate::tenancy::user_tokens`]), which is one built
-    /// before the tenant was disabled and served again. A `now` before the failure itself
+    /// before the tenant was disabled or held and served again. A `now` before the failure itself
     /// (the clock stepped back) ends the wait too, so a step back of the clock never stretches
     /// it.
     pub(crate) fn built(
@@ -591,13 +701,7 @@ impl TenantRegistry {
             .get(name)
             .filter(|b| Arc::ptr_eq(&b.spec, spec) && Arc::ptr_eq(&b.keys, keys))?;
         match &b.state {
-            Ok(state)
-                if same_guard(&state.pipeline.policy_snapshot(), &self.guard())
-                    && crate::tenancy::workers::same_workers(state, self.workers_of(name))
-                    && crate::tenancy::user_tokens::UserTokens::are_those_of(state) =>
-            {
-                Some(Some(Arc::clone(state)))
-            }
+            Ok(state) if self.has_what_is_in_force(name, state) => Some(Some(Arc::clone(state))),
             Ok(_) => None,
             Err(f) if f.reloads == reloads && now < f.retry_at && now >= f.retry_at - f.wait => {
                 Some(None)
@@ -607,11 +711,12 @@ impl TenantRegistry {
     }
 
     /// Keep what was built for `name` from `spec` and `keys` (`Err(())` for a failed build) in
-    /// place of what was built for it before; the states of tenants no longer registered are
-    /// dropped. A failed build waits [`BUILD_RETRY_FIRST`] before it is tried again, twice as
-    /// long after each failure of the same build in a row, at most [`BUILD_RETRY_MAX`].
-    /// `reloads` is [`TenantRegistry::reloads_now`] as the build began: a failure is stamped
-    /// with it, so a reload made while the build ran lets the next request build again.
+    /// place of what was built for it before, if it is in force now, and not otherwise
+    /// ([`Kept`]). What is not kept, or not any more, is given back, to be let go. A failed build
+    /// waits [`BUILD_RETRY_FIRST`] before it is tried again, twice as long after each failure of
+    /// the same build in a row, at most [`BUILD_RETRY_MAX`]. `reloads` is
+    /// [`TenantRegistry::reloads_now`] as the build began: a failure is stamped with it, so a
+    /// reload made while the build ran lets the next request build again.
     pub(crate) fn keep_built(
         &self,
         name: &str,
@@ -620,10 +725,11 @@ impl TenantRegistry {
         state: Result<Arc<TenantState>, ()>,
         reloads: u64,
         now: time::OffsetDateTime,
-    ) {
-        let others = self.others.snapshot();
+    ) -> (Kept, TakenOut) {
+        #[cfg(test)]
+        self.run_taken_out_hook(&format!("keep:{name}"));
+        let mut out = TakenOut::default();
         let mut built = self.built.lock().unwrap_or_else(PoisonError::into_inner);
-        built.retain(|n, _| others.entries.contains_key(n));
         let state = state.map_err(|()| {
             let wait = built
                 .get(name)
@@ -639,10 +745,62 @@ impl TenantRegistry {
                 reloads,
             }
         });
-        built.insert(name.to_owned(), BuiltTenant { spec, keys, state });
-        drop(built);
-        let mut building = self.building.lock().unwrap_or_else(PoisonError::into_inner);
-        building.retain(|n, _| n == name || others.entries.contains_key(n));
+        let entry = BuiltTenant { spec, keys, state };
+        // Read under the lock: see the field.
+        if !self.is_in_force(name, &entry) {
+            out.push(entry);
+            return (Kept::OutOfForce, out);
+        }
+        #[cfg(test)]
+        self.run_taken_out_hook(&format!("keeping:{name}"));
+        let kept = Kept::Yes(entry.state().cloned());
+        if let Some(before) = built.insert(name.to_owned(), entry) {
+            out.push(before);
+        }
+        (kept, out)
+    }
+
+    /// Take out each entry of the built states that is not in force now, one of a failed build
+    /// too, and the build lock of each tenant that has no routes ([`TenantRegistry::building`]).
+    /// The states that are in force stay as they are, with their sessions.
+    pub(crate) fn take_out_of_force(&self) -> TakenOut {
+        #[cfg(test)]
+        self.run_taken_out_hook("sweep");
+        let mut out = TakenOut::default();
+        {
+            let mut built = self.built.lock().unwrap_or_else(PoisonError::into_inner);
+            let gone: Vec<String> = built
+                .iter()
+                .filter(|(name, b)| !self.is_in_force(name, b))
+                .map(|(name, _)| name.clone())
+                .collect();
+            for name in gone {
+                if let Some(entry) = built.remove(&name) {
+                    out.push(entry);
+                }
+            }
+        }
+        self.building
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|name, lock| self.is_build_lock_kept(name, lock));
+        out
+    }
+
+    /// Tests: [`TenantRegistry::taken_out_hook`].
+    #[cfg(test)]
+    pub(crate) fn taken_out_hook(&self) -> Option<BuildHook> {
+        self.taken_out_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(test)]
+    fn run_taken_out_hook(&self, at: &str) {
+        if let Some(hook) = self.taken_out_hook() {
+            hook(at);
+        }
     }
 
     /// The notifiers and export sinks of the tenant `name` in force now, `None` when it runs
@@ -666,7 +824,40 @@ impl TenantRegistry {
         &self,
         metrics: &crate::metrics::Metrics,
     ) -> crate::tenancy::user_tokens::Closed {
-        self.user_tokens.follow(&self.others, metrics)
+        self.user_tokens.follow(|| self.of_one_moment(), metrics)
+    }
+
+    /// The tenants and the keyring in force, and whether keys were being put in force while that
+    /// keyring was.
+    fn of_one_moment(&self) -> crate::tenancy::user_tokens::Now {
+        loop {
+            let keyring = {
+                #[cfg(test)]
+                crate::tenancy::user_tokens::keyring_is_read_next();
+                self.keyring.snapshot()
+            };
+            #[cfg(test)]
+            crate::tenancy::user_tokens::keyring_was_read();
+            // The mark is read after the keyring: read before it, it could be from before the
+            // step that put that keyring in force.
+            let now = crate::tenancy::user_tokens::Now {
+                giving_keys: self.giving_keys.load(std::sync::atomic::Ordering::Acquire),
+                tenants: self.others.snapshot(),
+                keyring,
+            };
+            // Another one meanwhile: the rest may be of that one.
+            if Arc::ptr_eq(&now.keyring, &self.keyring.snapshot()) {
+                return now;
+            }
+        }
+    }
+
+    /// Keys are being put in force, until what this gives back is dropped. The caller holds the
+    /// keyring lock.
+    pub(crate) fn give_keys(&self) -> GivingKeys<'_> {
+        self.giving_keys
+            .store(true, std::sync::atomic::Ordering::Release);
+        GivingKeys(self)
     }
 
     /// Tests: whether the lock of the users' tokens of all tenants is held now.
@@ -675,7 +866,7 @@ impl TenantRegistry {
         self.user_tokens.is_locked()
     }
 
-    /// Where the users' tokens of the tenant `name` are kept now, `None` when it is not served
+    /// Where the users' tokens of the tenant `name` are kept now, `None` when it has no routes
     /// or never had an upstream that takes them.
     pub(crate) fn user_tokens_of(
         &self,
@@ -773,6 +964,26 @@ impl TenantRegistry {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         q.values().any(|q| q.undo_failed(now))
+    }
+
+    /// Whether `lock`, the build lock of `name`, stays in [`TenantRegistry::building`]: a build or
+    /// a request has it, or the tenant has routes. Asked with the map locked: a handle is made
+    /// under that lock, or from another handle.
+    fn is_build_lock_kept(&self, name: &str, lock: &Arc<tokio::sync::Mutex<()>>) -> bool {
+        Arc::strong_count(lock) > 1 || self.routable_name(name).is_some()
+    }
+
+    /// Let go of `held`, the build lock of `name`, which goes when nobody else has it and the
+    /// tenant has no routes any more.
+    pub(crate) fn release_build_lock(&self, name: &str, held: tokio::sync::OwnedMutexGuard<()>) {
+        drop(held);
+        let mut building = self.building.lock().unwrap_or_else(PoisonError::into_inner);
+        if building
+            .get(name)
+            .is_some_and(|lock| !self.is_build_lock_kept(name, lock))
+        {
+            building.remove(name);
+        }
     }
 
     /// The lock held while the state of `name` is built.

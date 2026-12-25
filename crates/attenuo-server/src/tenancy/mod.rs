@@ -52,6 +52,7 @@ pub(crate) mod reload_lock;
 pub(crate) mod routes;
 pub(crate) mod runtime;
 pub mod spec;
+pub(crate) mod taken_out;
 pub(crate) mod user_tokens;
 pub(crate) mod workers;
 
@@ -897,6 +898,8 @@ pub(crate) fn put_keyring_in_force(
         shown.insert(name.clone(), Arc::new(held));
         fresh.push(name.clone());
     }
+    // Until this returns, a tenant without keys may be one that gets its own back.
+    let _giving = s.tenants().give_keys();
     s.leadership.change_memory(|c| {
         with(c);
         s.tenants().replace_keyring(c, Arc::new(shown));
@@ -1007,7 +1010,9 @@ pub(crate) fn before_keys_in_force(hook: StateHook) {
 /// A tenant still served keeps them, rebuilt or not, so a reload resets no count. And bring
 /// each tenant's notifiers and export sinks in line with the set ([`workers::reconcile`]), and
 /// its users' tokens for its upstreams ([`user_tokens`]): one got with settings that are no
-/// longer in force is not sent from here on.
+/// longer in force is not sent from here on, and those of a tenant without routes, a held one too,
+/// are dropped. And let go of every state built for a tenant that
+/// it is no longer served from ([`drop_out_of_force`]).
 ///
 /// A request still in flight for such a tenant cannot make them again after this: the tables
 /// and the cache ask [`crate::tenant::TenantRegistry::served_check`] under their own lock
@@ -1015,12 +1020,14 @@ pub(crate) fn before_keys_in_force(hook: StateHook) {
 /// changed.
 ///
 /// It may read files ([`workers::reconcile`]) while it holds its lock, so a tenant's policy
-/// reload, which nobody else's files may hold up, does not call it.
+/// reload, which nobody else's files may hold up, does not call it, and lets go of the states
+/// itself.
 pub(crate) fn forget_unserved(state: &crate::state::AppState) {
     // One call at a time, each reading the tenants in force only once it holds the lock.
     // Every write of the tenants in force (a tenants reload, the start, and a takeover's
     // put-back, which puts an older set back) is followed by a call of this. Only a tenant's
-    // policy reload makes none: it changes nothing that this reads. So whichever call takes
+    // policy reload makes none: what it changes decides nothing here but which built states
+    // stay, and it calls `drop_out_of_force` for them. So whichever call takes
     // the lock last reads the tenants as they stand after every write before it, and a write
     // after it is followed by a call that takes the lock later still: what is applied last is
     // always the set written last, never one read before a later write.
@@ -1039,12 +1046,26 @@ pub(crate) fn forget_unserved(state: &crate::state::AppState) {
     state.dpop.drop_replay_parts_except(&served, state.now());
     state.serve_tenant_shares(&others, &mut last_oversubscribed);
     state.signers_changed(&last_oversubscribed);
+    // Before the workers, whose files may take a while to read.
+    drop_out_of_force(state);
     // Each tenant's notifiers and export sinks follow the same set (plan PR 12).
     workers::reconcile(state, &others);
+    // And what was built with workers that no longer run.
+    drop_out_of_force(state);
     // The tokens of a tenant with many users take a while to drop, and no other change of the
     // tenants waits for it.
     drop(last_oversubscribed);
     drop(closed_tokens);
+}
+
+/// Let go of each state built for a tenant other than the default that is not in force any more
+/// ([`crate::tenant::TenantRegistry::take_out_of_force`]): it is dropped once the last request
+/// that uses it ends, on a thread that holds no lock ([`taken_out`]). Called after every change
+/// of the tenants, their keys, their workers or the guard in force. Any lock but the registry's
+/// own of the built states and the builds may be held.
+pub(crate) fn drop_out_of_force(state: &crate::state::AppState) {
+    let registry = state.tenants();
+    registry.take_out_of_force().let_go(registry);
 }
 
 /// [`forget_unserved`]'s reconcile of the workers of the tenants `only` names, alone, under
@@ -1060,6 +1081,7 @@ pub(crate) fn reconcile_some(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let others = state.tenants().others();
     workers::reconcile_only(state, &others, only);
+    drop_out_of_force(state);
 }
 
 #[cfg(test)]

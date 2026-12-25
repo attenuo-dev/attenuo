@@ -1732,7 +1732,7 @@ fn not_confirmed(mut refused: ApiError) -> ApiError {
 /// record id of a retire that ended as not known, the name is remembered in [`open_retires`] and
 /// its `last_error` says that instead, also for a tenant with no directory, which has no other
 /// place that shows it.
-fn drop_retired(
+pub(super) fn drop_retired(
     s: &AppState,
     tenancy: &crate::tenancy::Tenancy,
     tenant: &TenantId,
