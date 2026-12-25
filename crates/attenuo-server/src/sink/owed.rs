@@ -21,8 +21,10 @@
 //!
 //! **What is sent once.** Nothing that the chain's queue holds in this term. An item that was
 //! delivered in this term, whose record could not be written, is recorded again and not sent
-//! again. SQLite keeps no record of the checkpoints delivered, so there a start sends each
-//! chain's newest once more; a second copy of one is harmless (`attenuo_audit::cross_check`).
+//! again. On SQLite the record of a checkpoint is a note in the log's file
+//! (`attenuo_audit::AuditChainsIn::chain_note_delivered`). When it is lost, or names no
+//! checkpoint the chain holds, the newest one is sent once more; a second copy of one is harmless
+//! (`attenuo_audit::cross_check`).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -201,6 +203,9 @@ fn read_and_queue(
         }
         match owed {
             Ok(owed) => {
+                if let Some(seq) = owed.delivered {
+                    sink.handle().noted_through(tenant, seq);
+                }
                 queue_chain(sink, owed, term, &mut queued, &mut again);
                 // Turned off between that look and the push: its lane was stopped, and a push
                 // starts one again. The tenants in force change before their lanes are stopped,
@@ -401,36 +406,38 @@ mod tests {
         }
     }
 
-    /// A start on SQLite, which keeps no record of the checkpoints delivered, ships the newest
-    /// checkpoint of each chain once: the default chain's, the platform chain's and those of
-    /// the tenants served, though nothing new is signed. The runs after it send nothing more.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_start_ships_the_newest_checkpoint_of_each_chain_again() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(tmp.path()).unwrap();
-        let config = config(&root);
-        let platform = TenantId::platform();
-
-        let state = start(&config, &root.join("first.jsonl"));
-        write_two(&state);
+    /// Drop `state`, and wait until its file is free for the next start.
+    async fn close(state: Arc<AppState>) {
+        let released = state.released();
         drop(state);
+        tokio::time::timeout(Duration::from_secs(20), released)
+            .await
+            .expect("something holds the state");
+    }
 
-        let lines = root.join("second.jsonl");
-        let state = start(&config, &lines);
-        let log = state.unscoped_audit();
-        let newest = [
-            (
-                String::new(),
-                log.checkpoints_before(u64::MAX, 1).unwrap()[0].seq,
-            ),
-            ("alpha".to_owned(), 2),
-            (
-                "platform".to_owned(),
-                log.chain_checkpoints_before(&platform, u64::MAX, 1)
-                    .unwrap()[0]
-                    .seq,
-            ),
+    /// Whether the log of `state` owes no chain of these tests a checkpoint.
+    fn owes_none(state: &AppState) -> bool {
+        let all = [
+            TenantId::default_tenant(),
+            TenantId::parse("alpha").unwrap(),
+            TenantId::platform(),
         ];
+        let keys = state.tenants().default_tenant().keys();
+        let read = state
+            .unscoped_audit()
+            .chains_owed(&all, &keys.checkpoint_keys);
+        read.unwrap()
+            .into_iter()
+            .all(|o| o.unwrap().checkpoint.is_none())
+    }
+
+    /// The job of [`owed_ticks`] on `state`, run until it was at it four times, the file `lines`
+    /// holds each checkpoint of `want`, and each delivery is noted.
+    async fn run_until_shipped(
+        state: &Arc<AppState>,
+        lines: &std::path::Path,
+        want: &[(String, u64)],
+    ) {
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let pace = Pace {
             every: Duration::from_millis(50),
@@ -441,19 +448,121 @@ mod tests {
         }));
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         let runs = || state.leadership.counters().job_runs(Job::SinkOwed);
-        while !newest.iter().all(|n| shipped(&lines).contains_key(n)) || runs() < 4 {
+        while !want.iter().all(|n| shipped(lines).contains_key(n))
+            || !owes_none(state)
+            || runs() < 4
+        {
             let now = tokio::time::Instant::now();
-            assert!(now < deadline, "{newest:?}: {:?}", shipped(&lines));
+            assert!(now < deadline, "{want:?}: {:?}", shipped(lines));
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         stop.send(()).unwrap();
         job.await.unwrap();
+    }
+
+    /// The newest checkpoint of the default chain, of `alpha`'s and of the platform's.
+    fn newest(state: &AppState) -> [(String, u64); 3] {
+        let log = state.unscoped_audit();
+        let of =
+            |tenant: &TenantId| log.chain_checkpoints_before(tenant, u64::MAX, 1).unwrap()[0].seq;
+        [
+            (
+                String::new(),
+                log.checkpoints_before(u64::MAX, 1).unwrap()[0].seq,
+            ),
+            ("alpha".into(), of(&TenantId::parse("alpha").unwrap())),
+            ("platform".into(), of(&TenantId::platform())),
+        ]
+    }
+
+    /// How far the sink of `state` is known to be on each chain of `of`.
+    fn known(state: &AppState, of: &[(String, u64)]) -> Vec<(String, u64)> {
+        let sink = state.checkpoint_sink.as_ref().unwrap();
+        of.iter()
+            .filter_map(|(chain, _)| {
+                let tenant = (!chain.is_empty()).then_some(chain.as_str());
+                Some((chain.clone(), sink.delivered_through_in(tenant)?))
+            })
+            .collect()
+    }
+
+    /// A start ships the newest checkpoint of each chain that no delivery to its sink is noted
+    /// of: the default chain's, the platform chain's and those of the tenants served, once each
+    /// and though nothing new is signed. The next start on the same sink ships none of them
+    /// again, and knows how far the sink is, which a prune asks for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_ships_what_no_delivery_is_noted_of_and_the_next_one_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let config = config(&root);
+
+        let first = root.join("first.jsonl");
+        let state = start(&config, &first);
+        write_two(&state);
+        run_until_shipped(&state, &first, &newest(&state)).await;
+        close(state).await;
+
+        // Another sink: it has none of them.
+        let lines = root.join("second.jsonl");
+        let state = start(&config, &lines);
+        let want = newest(&state);
+        run_until_shipped(&state, &lines, &want).await;
         let of = shipped(&lines);
-        for n in &newest {
+        for n in &want {
             assert_eq!(of.get(n), Some(&1), "{n:?}: {of:?}");
         }
         assert!(!of.contains_key(&("alpha".to_owned(), 1)), "{of:?}");
+        assert_eq!(known(&state, &want), want);
+        close(state).await;
+
+        let state = start(&config, &lines);
+        assert_eq!(newest(&state), want, "the start signed nothing new");
+        assert_eq!(known(&state, &want), []);
+        run_until_shipped(&state, &lines, &[]).await;
+        assert_eq!(shipped(&lines), of);
+        assert_eq!(known(&state, &want), want);
     }
+
+    /// A note that was lost while the server runs is written again, with nothing sent; one lost
+    /// before a start has the newest checkpoint sent once more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lost_note_is_written_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let config = config(&root);
+        let lines = root.join("lines.jsonl");
+        let file = config.audit.sqlite_path.clone();
+        let notes = |sql: &str| -> i64 {
+            let conn = rusqlite::Connection::open(&file).unwrap();
+            conn.busy_timeout(Duration::from_secs(5)).unwrap();
+            if !sql.is_empty() {
+                conn.execute_batch(sql).unwrap();
+            }
+            let count = "SELECT count(*) FROM sink_notes";
+            conn.query_row(count, [], |r| r.get(0)).unwrap()
+        };
+        let state = start(&config, &lines);
+        write_two(&state);
+        let want = newest(&state);
+        run_until_shipped(&state, &lines, &want).await;
+        assert_eq!(notes(""), 3);
+        let of = shipped(&lines);
+        assert_eq!(notes("DELETE FROM sink_notes"), 0);
+        run_until_shipped(&state, &lines, &want).await;
+        assert_eq!(notes(""), 3);
+        assert_eq!(shipped(&lines), of);
+        close(state).await;
+
+        assert_eq!(notes("DELETE FROM sink_notes WHERE tenant = 'alpha'"), 2);
+        let state = start(&config, &lines);
+        assert_eq!(newest(&state), want, "the start signed nothing new");
+        run_until_shipped(&state, &lines, &want).await;
+        assert_eq!(notes(""), 3);
+        let mut twice = of;
+        *twice.get_mut(&want[1]).unwrap() += 1;
+        assert_eq!(shipped(&lines), twice);
+    }
+
     /// Wait for the run after the next `n`.
     async fn runs(state: &AppState, n: u64) {
         let runs = || state.leadership.counters().job_runs(Job::SinkOwed);
@@ -478,7 +587,7 @@ mod tests {
             let recorded = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let of_job = recorded.clone();
             let sink = state.checkpoint_sink.as_ref().unwrap();
-            sink.on_delivered(move |_| {
+            sink.on_delivered_instead(move |_| {
                 let on = std::thread::current();
                 if !on.name().unwrap_or_default().contains("sink") {
                     of_job.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

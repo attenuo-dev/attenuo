@@ -162,9 +162,9 @@ pub fn from_config(cfg: &SinkSection) -> anyhow::Result<Option<Box<dyn ReadRefer
     })
 }
 
-/// The id of the sink `cfg` names in `checkpoint_deliveries`: hex SHA-256 of its kind and
-/// destination (a webhook's URL, an S3 endpoint, bucket and prefix, a file's path), so a
-/// delivery to another sink never counts for this one. No credential goes into it.
+/// The id of the sink `cfg` names in `checkpoint_deliveries` and `sink_notes`: hex SHA-256 of its
+/// kind and destination (a webhook's URL, an S3 endpoint, bucket and prefix, a file's path), so
+/// a delivery to another sink never counts for this one. No credential goes into it.
 pub fn sink_id(cfg: &SinkSection) -> String {
     let dest = match cfg.kind {
         SinkKind::Webhook => format!("webhook\n{}", cfg.url.clone().unwrap_or_default()),

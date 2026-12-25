@@ -30,7 +30,7 @@ use attenuo_audit::seal::{
 use attenuo_audit::sealed_log::{
     clear_after_sealed, header_only_denial, header_only_revocation, header_record, key_record,
     DEK_CREATED_TOOL, INDEX_KEY_CREATED_TOOL, KEY_RESTORED_TOOL, KEY_UNREACHABLE_TOOL,
-    KEY_WITHDRAWN_TOOL,
+    KEY_WITHDRAWN_TOOL, REWRAP_TOOL,
 };
 use attenuo_audit::{
     chain_of_export, checkpoint_line, enable_encryption_record, entry_line, header_line,
@@ -287,6 +287,14 @@ fn outage(tool: &str, dek: &SealingDek, made: u64, n: u64) -> DecisionRecord {
     key_record(tool, info, "urn:attenuo:admin:key-ring", id(n), at(n))
 }
 
+/// The record that the keys were wrapped again under version `version` of the KEK, as entry `n`. It
+/// names the key of `dek_record(dek, made)`.
+fn rewrapped(dek: &SealingDek, made: u64, version: u32, n: u64) -> DecisionRecord {
+    let mut info = dek_record(dek, made).encryption.unwrap();
+    info.kek_version = version;
+    key_record(REWRAP_TOOL, info, "urn:attenuo:admin:ops", id(n), at(n))
+}
+
 /// The record of the prune of `log` through `through`, as entry `n`; its archive has the
 /// checkpoints `cps`.
 fn prune_record(log: &Log, n: u64, through: u64, cps: &[u64]) -> DecisionRecord {
@@ -424,6 +432,20 @@ fn enabled_files(out: &mut BTreeMap<&'static str, String>) {
         &clear_log(outages.chain([plain(5)])),
         &[4, 5],
     );
+    // Nor does the record that the keys were wrapped again, which is good in a sealed log.
+    put(
+        "clear-after-rewrap-record.jsonl",
+        &clear_log([rewrapped(&d1, 1, 2, 2), plain(3)]),
+        &[2, 3],
+    );
+    let mut log = clear_log([enabled(2), index_record(&keys.index, 3), dek_record(&d1, 4)]);
+    log.seal(&d1, &keys.index, plain(5))
+        .clear(rewrapped(&d1, 4, 2, 6))
+        .seal(&d1, &keys.index, plain(7))
+        .clear(rewrapped(&d1, 4, 5, 8));
+    put("rewrapped.jsonl", &log, &[4, 8]);
+    log.clear(plain(9));
+    put("rewrapped-then-clear.jsonl", &log, &[4, 9]);
     put(
         "enabled-twice.jsonl",
         &clear_log([enabled(2), enabled(3)]),
@@ -718,6 +740,9 @@ const CASES: &[Case] = &[
     Case { name: "a clear record after an index key's record", file: "clear-after-index-key-record.jsonl", ..SEALED },
     Case { name: "a tenant's clear record after a key's record", file: "tenant-clear-after-key-record.jsonl", ..TENANT },
     Case { name: "a clear record after records about an outage alone", file: "clear-after-outage-records.jsonl", ..SEALED },
+    Case { name: "a clear record after the record of a rewrap alone", file: "clear-after-rewrap-record.jsonl", ..SEALED },
+    Case { name: "a sealed log whose keys were wrapped again twice", file: "rewrapped.jsonl", ..SEALED },
+    Case { name: "a clear record after a sealed log's rewrap", file: "rewrapped-then-clear.jsonl", ..SEALED },
     Case { name: "encryption turned on twice", file: "enabled-twice.jsonl", ..SEALED },
     Case { name: "a clear record after an enabling record with a session", file: "enable-record-changed.jsonl", ..SEALED },
     Case { name: "an archive that ends as encryption was turned on", file: "enabled-archive.jsonl", ..SEALED },
@@ -1138,6 +1163,7 @@ fn clear_records() -> Vec<(String, Value, bool)> {
         ("the keys could not be reached", KEY_UNREACHABLE_TOOL),
         ("the keys were withdrawn", KEY_WITHDRAWN_TOOL),
         ("the keys can be used again", KEY_RESTORED_TOOL),
+        ("the keys were wrapped again", REWRAP_TOOL),
     ] {
         let state = edit(&dek, &[("/tool", json!(tool))]);
         push(&format!("a record that {name}"), state.clone(), true);
@@ -1228,7 +1254,7 @@ fn clear_records() -> Vec<(String, Value, bool)> {
         (
             "of a tool whose form is not fixed yet",
             "/tool",
-            json!("encryption.rewrap"),
+            json!("encryption.forget"),
         ),
         ("of another server", "/server", json!("github")),
         ("denied", "/decision", json!("deny")),
@@ -1669,6 +1695,8 @@ fn only_the_honest_files_verify() {
             ("an id on two clear records", 4),
             ("a log with its encryption turned on, and an outage", 2),
             ("a clear record after records about an outage alone", 0),
+            ("a clear record after the record of a rewrap alone", 0),
+            ("a sealed log whose keys were wrapped again twice", 2),
             ("a clear record after an enabling record with a session", 0),
             ("an archive that ends as encryption was turned on", 0),
             ("a log pruned through that record", 1),
