@@ -445,6 +445,7 @@ impl SignerState {
         f.started += 1;
         f.finished += 1;
         f.head_request = None;
+        f.chains.read();
         let refused = PassError::Fenced {
             write: false,
             epoch: fence.held_epoch(),
@@ -855,9 +856,20 @@ impl Inner {
         }))
         .unwrap_or_else(|_| Err((None, PassError::Store("the pass panicked".into()))));
         let mut f = state.flags();
+        // Whether a tenant's chain counts as failing for what its own last pass answered.
+        let chain_failing = |f: &Flags| {
+            f.chains
+                .any_chain_failed_but(|e| matches!(e, PassError::Fenced { .. } | PassError::NoKey))
+        };
         let was_failing = matches!(&f.last, Some(Err(e)) if !matches!(e, PassError::Fenced { .. }))
-            || f.chains
-                .any_failed_but(|e| matches!(e, PassError::Fenced { .. } | PassError::NoKey));
+            || chain_failing(&f);
+        // Logged apart: the default chain is signed all the same.
+        let list_unread = |f: &Flags| -> Option<PassError> {
+            let why = f.chains.why_unread();
+            why.filter(|e| !matches!(e, PassError::Fenced { .. }))
+                .cloned()
+        };
+        let was_unread = list_unread(&f).is_some();
         let (head, result) = match outcome {
             Ok(head) => (Some(head), Ok(())),
             Err((head, e)) => (head, Err(e)),
@@ -911,12 +923,21 @@ impl Inner {
             // comes back to them.
             f.wake = true;
         }
+        let unread = list_unread(&f);
+        let deposed = f.chains.why_unread().cloned().filter(|_| unread.is_none());
+        let chain_failing = chain_failing(&f);
         drop(f);
         state.changed.notify_all();
+        if deposed.is_none() {
+            crate::chain_book::log_unread(was_unread, unread.as_ref(), RETRY_EVERY);
+        }
+        let signed = result.is_ok();
+        let only_unread = signed && unread.is_some();
+        let recovered = signed && !chain_failing && (only_unread || !chains.failed);
         let result = match result {
-            Ok(()) if chains.failed => Err(PassError::Store(
-                "a tenant chain's checkpoint was not signed".into(),
-            )),
+            Ok(()) if chains.failed => Err(unread.or(deposed).unwrap_or_else(|| {
+                PassError::Store("a tenant chain's checkpoint was not signed".into())
+            })),
             other => other,
         };
         match (&result, was_failing) {
@@ -926,14 +947,16 @@ impl Inner {
                     "attenuo-audit: the checkpoint signer stops: this node no longer leads"
                 );
             }
-            (Err(e), false) => tracing::error!(
+            (Err(e), false) if !only_unread => tracing::error!(
                 error = %e,
                 "attenuo-audit: the checkpoint signer is failing: no checkpoint is signed until \
                  it answers again, and the log stops taking records at its bound of unsigned \
                  entries; it tries again every {} s",
                 RETRY_EVERY.as_secs()
             ),
-            (Ok(()), true) => tracing::warn!(
+            // Also when the list of the chains could not be read: the next pass no longer knows
+            // that the signer was failing.
+            (_, true) if recovered => tracing::warn!(
                 "attenuo-audit: the checkpoint signer recovered; the checkpoints owed are signed"
             ),
             _ => {}
@@ -1299,17 +1322,15 @@ impl Inner {
             }
             failed
         };
-        let refuse_wanted = |e: PassError| {
-            answer(
+        if let Some(e) = blocked {
+            let failed = answer(
                 ask.wanted
                     .iter()
                     .map(|t| (t.clone(), None, Err(e.clone())))
                     .collect(),
-            )
-        };
-        if let Some(e) = blocked {
+            );
             return ChainsDone {
-                failed: refuse_wanted(e),
+                failed,
                 more: false,
             };
         }
@@ -1323,20 +1344,29 @@ impl Inner {
         };
         let (ask, dropped) = ask.without(keyless);
         let ask = &ask;
-        let mut unserved: Vec<(TenantId, Option<u64>, Result<(), PassError>)> = dropped
-            .into_iter()
-            .map(|t| (t, None, Err(PassError::of(AuditError::NoCheckpointSigner))))
-            .collect();
+        answer(
+            dropped
+                .into_iter()
+                .map(|t| (t, None, Err(PassError::of(AuditError::NoCheckpointSigner))))
+                .collect(),
+        );
+        let mut unserved: Vec<(TenantId, Option<u64>, Result<(), PassError>)> = Vec::new();
         let heads = match super::tenant_chain::list_chain_heads(&self.store) {
             Ok(h) => h,
             Err(e) => {
-                // The retry reads the chains again: nothing goes on at once.
+                state
+                    .flags()
+                    .chains
+                    .unread(pass, &ask.wanted, PassError::of(e));
+                // The retry reads the chains again, also when no caller waits: nothing goes on
+                // at once.
                 return ChainsDone {
-                    failed: refuse_wanted(PassError::of(e)),
+                    failed: true,
                     more: false,
                 };
             }
         };
+        state.flags().chains.read();
         let may_owe: Vec<TenantId> = heads
             .iter()
             .filter(|(t, head)| ask.may_owe(t, *head) && !keyless(t))

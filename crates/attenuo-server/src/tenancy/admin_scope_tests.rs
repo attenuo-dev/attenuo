@@ -4245,15 +4245,24 @@ async fn a_takeover_waits_for_one_reload_of_a_line_of_them() {
             })
         };
         let of_keys = path.ends_with("keys/reload");
-        let (hooks, lock) = if of_keys {
-            let entry = state.tenants().tenant_keys("alpha").unwrap();
-            (&tenancy.before_key_read, Arc::clone(&entry.reload))
+        let entry = state.tenants().tenant_keys("alpha").unwrap();
+        let hooks = if of_keys {
+            &tenancy.before_key_read
         } else {
-            (&tenancy.before_files_read, Arc::clone(&tenancy.reload))
+            &tenancy.before_files_read
+        };
+        // Each of the line holds the lock's `Arc` while it waits for it.
+        let in_line = || {
+            if of_keys {
+                Arc::strong_count(&entry.reload)
+            } else if path.starts_with("/t/alpha/") {
+                tenancy.reload.users_of("alpha")
+            } else {
+                tenancy.reload.users()
+            }
         };
         *hooks.lock().unwrap() = Some(hook);
-        // Each of the line holds the lock's `Arc` while it waits for it.
-        let held = Arc::strong_count(&lock);
+        let held = in_line();
         let line: Vec<_> = (1..=LINE)
             .map(|_| {
                 let (app, path, token) = (app.clone(), path.to_owned(), token.clone());
@@ -4261,7 +4270,7 @@ async fn a_takeover_waits_for_one_reload_of_a_line_of_them() {
             })
             .collect();
         tokio::time::timeout(in_time, async {
-            while Arc::strong_count(&lock) < held + LINE || reads.load(Ordering::SeqCst) == 0 {
+            while in_line() < held + LINE || reads.load(Ordering::SeqCst) == 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
         })
@@ -4279,6 +4288,102 @@ async fn a_takeover_waits_for_one_reload_of_a_line_of_them() {
         }
         let reads = reads.load(Ordering::SeqCst);
         assert!(reads <= most, "{path}: {reads} slow reads");
+    }
+}
+
+/// Every reload that takes the tenants reload's lock, whole or shared, runs beside the others
+/// and beside requests, many times: none waits for ever, none is refused, and the tenants'
+/// policies in force at the end are the ones on the disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mixed_reloads_and_requests_neither_deadlock_nor_lose_a_change() {
+    const ROUNDS: usize = 15;
+    let mut f = Fixture::new();
+    f.config.limits.tenant_reloads_per_minute = 0;
+    let guard = f._tmp.path().join("guard.cedar");
+    let rule = "forbid (principal, action, resource) when { false };";
+    std::fs::write(&guard, rule).unwrap();
+    f.config.tenancy.as_mut().unwrap().guard_policies = Some(guard);
+    let dir = tempfile::tempdir().unwrap();
+    let config = operators_file(dir.path(), &fixture_operators());
+    let (app, state) = f.server_with_config_file(&config);
+    let mut all = Vec::new();
+    for name in ["alpha", "beta"] {
+        let file = f.tenants().join(name).join("policies.cedar");
+        // Two of each tenant, one of which changes the file before each of its reloads.
+        for changes in [true, false] {
+            let (state, file) = (Arc::clone(&state), file.clone());
+            all.push(tokio::spawn(async move {
+                for round in 0..ROUNDS {
+                    if changes {
+                        // Put there whole: the other reload may read it now.
+                        let next = file.with_extension("next");
+                        std::fs::write(&next, format!("{}// {round}\n", policy(name))).unwrap();
+                        std::fs::rename(&next, &file).unwrap();
+                    }
+                    // As its route runs it: a tenant whose routes are made while its file and
+                    // the policies in force differ has none until a reload.
+                    let who = crate::operators::AdminIdentity::legacy();
+                    let answer =
+                        crate::tenancy::policy_reload::reload_tenant_policies(&state, name, who);
+                    // The other's change of the file while this one reads it is said so.
+                    if let Err(e) = answer.await {
+                        assert_eq!(e.stable_code(), "tenant_files_changed", "{}", e.detail);
+                    }
+                }
+            }));
+        }
+        let (app, token) = (app.clone(), tenant_op(name, "admin"));
+        all.push(tokio::spawn(async move {
+            for _ in 0..ROUNDS {
+                let path = format!("/t/{name}/admin/keys/reload");
+                let keys = post(&app, &path, &token, json!({})).await;
+                let path = format!("/t/{name}/admin/whoami");
+                let whoami = get(&app, &path, &token).await;
+                for (status, body) in [keys, whoami] {
+                    let no_routes = body["code"] == "tenant_unknown";
+                    assert!(status == StatusCode::OK || no_routes, "{name}: {body}");
+                }
+            }
+        }));
+    }
+    for path in [
+        "/admin/tenants/reload",
+        "/admin/guard/reload",
+        "/admin/operators/reload",
+        "/admin/platform/keys/reload",
+        "/admin/policies/reload",
+    ] {
+        let app = app.clone();
+        all.push(tokio::spawn(async move {
+            for _ in 0..ROUNDS {
+                let (status, body) = post(&app, path, &legacy(), json!({})).await;
+                assert_eq!(status, StatusCode::OK, "{path}: {body}");
+            }
+        }));
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        for one in all {
+            one.await.unwrap();
+        }
+    })
+    .await
+    .expect("the reloads did not finish: deadlock?");
+    let tenancy = state.tenancy().unwrap();
+    assert!(tenancy.reload.is_free());
+    for name in ["alpha", "beta"] {
+        let who = crate::operators::AdminIdentity::legacy();
+        crate::tenancy::policy_reload::reload_tenant_policies(&state, name, who)
+            .await
+            .unwrap();
+        let path = format!("/t/{name}/admin/whoami");
+        let (status, body) = get(&app, &path, &tenant_op(name, "admin")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let id = attenuo_core::TenantId::parse(name).unwrap();
+        let files = crate::tenancy::spec::file_digests(tenancy.directory(), &id).unwrap();
+        let others = state.tenants().others();
+        let spec = others.entries[name].spec.as_ref().unwrap();
+        assert_eq!(spec.files, files, "{name}");
+        assert!(spec.files.iter().any(|(n, _)| n == "policies.cedar"));
     }
 }
 
@@ -4310,20 +4415,28 @@ async fn a_platform_reload_whose_term_ended_in_line_reads_nothing() {
         let short = std::time::Duration::from_millis(100);
         state.reload_reads.set_limit(&file, short);
 
-        let lock = if path.contains("operators") {
-            Arc::clone(&tenancy.reload)
+        let of_platform = Arc::clone(&state.platform_chain().reload);
+        let of_operators = path.contains("operators");
+        let before = if of_operators {
+            (Some(tenancy.reload.whole().await), None)
         } else {
-            Arc::clone(&state.platform_chain().reload)
+            (None, Some(Arc::clone(&of_platform).lock_owned().await))
         };
-        let before = Arc::clone(&lock).lock_owned().await;
         // The one in line holds the lock's `Arc` while it waits for it.
-        let held = Arc::strong_count(&lock);
+        let in_line = || {
+            if of_operators {
+                tenancy.reload.users()
+            } else {
+                Arc::strong_count(&of_platform)
+            }
+        };
+        let held = in_line();
         let sent = tokio::spawn({
             let app = app.clone();
             async move { post(&app, path, &legacy(), json!({})).await }
         });
         tokio::time::timeout(in_time, async {
-            while Arc::strong_count(&lock) == held {
+            while in_line() == held {
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
         })
@@ -5174,7 +5287,7 @@ async fn a_tenants_own_reloads_have_a_limit_that_only_its_admins_use_up() {
         assert_eq!(recorded, 4);
         // Refused before any lock is waited for: the answer comes while others hold them.
         let tenancy = state.tenancy().unwrap();
-        let tenants_lock = Arc::clone(&tenancy.reload).lock_owned().await;
+        let tenants_lock = tenancy.reload.whole().await;
         let own = Arc::clone(&state.tenants().tenant_keys("alpha").unwrap().reload);
         let own_lock = own.lock_owned().await;
         for (listener, token) in listeners.into_iter().zip([&admin, &platform, &admin]) {
@@ -5216,6 +5329,262 @@ async fn a_tenants_own_reloads_have_a_limit_that_only_its_admins_use_up() {
         // A tenants reload gives the tenant no new count.
         let (status, _) = post(&app, path, &admin, json!({})).await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    }
+}
+
+/// The three listeners of a server with tenancy on: the main one, `[admin] listen` and the
+/// console with its writes. With `private`, `[admin] listen` is set, so the main one serves no
+/// admin route.
+fn three_listeners(f: &mut Fixture, private: bool) -> ([axum::Router; 3], Arc<AppState>) {
+    f.config.admin.listen = private.then(|| "127.0.0.1:0".parse().unwrap());
+    f.config.admin_ui.allow_write = true;
+    let (app, state) = f.server();
+    let admin = crate::admin_router(Arc::clone(&state));
+    let console = crate::admin_ui::router(Arc::clone(&state), &f.config);
+    ([app, admin, console], state)
+}
+
+/// `n` keys reloads of alpha sent to `listener`, which take their places and then wait for the
+/// lock the test holds.
+fn that_wait(
+    listener: &axum::Router,
+    n: usize,
+) -> impl Iterator<Item = tokio::task::JoinHandle<(StatusCode, Value)>> + '_ {
+    (0..n).map(|_| {
+        let app = listener.clone();
+        tokio::spawn(async move {
+            let token = tenant_op("alpha", "admin");
+            post(&app, "/t/alpha/admin/keys/reload", &token, json!({})).await
+        })
+    })
+}
+
+/// Wait until `n` places of alpha's admin share are in use.
+async fn in_use(state: &AppState, n: usize) {
+    let wait = async {
+        while state.limits.admin_share_of("alpha").unwrap().0 != n {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), wait)
+        .await
+        .unwrap_or_else(|_| panic!("{n} places never in use"));
+}
+
+/// A tenant's admin calls on `[admin] listen` and on the console take places of one share, the
+/// one of the main listener where that serves them. Over it each listener answers `503
+/// overloaded`. The platform's routes on those listeners, another tenant and the same tenant's
+/// other routes go on.
+#[tokio::test]
+async fn a_tenants_admin_calls_have_one_share_on_every_listener() {
+    for private in [true, false] {
+        let mut f = Fixture::new();
+        f.config.limits.tenant_reloads_per_minute = 0;
+        f.config.tenancy.as_mut().unwrap().max_in_flight = Some(32);
+        let ([main, admin, console], state) = three_listeners(&mut f, private);
+        assert_eq!(state.limits.admin_share_of("alpha"), Some((0, 4)));
+        // Where alpha's admin routes are served.
+        let serving = if private {
+            vec![("admin", &admin), ("console", &console)]
+        } else {
+            vec![("main", &main), ("admin", &admin), ("console", &console)]
+        };
+        let own = Arc::clone(&state.tenants().tenant_keys("alpha").unwrap().reload);
+        let own_lock = own.lock_owned().await;
+        // Three on one listener, and the last place on another.
+        let mut waiting: Vec<_> = that_wait(&admin, 3).collect();
+        in_use(&state, 3).await;
+        let other = if private { &console } else { &main };
+        for (at, listener) in &serving {
+            let token = tenant_op("alpha", "viewer");
+            let (status, body) = get(listener, "/t/alpha/admin/whoami", &token).await;
+            assert_eq!(status, StatusCode::OK, "{at}: {body}");
+        }
+        waiting.extend(that_wait(other, 1));
+        in_use(&state, 4).await;
+
+        let sheds = |line: &str| {
+            let text = state.metrics.render();
+            let of = text.lines().find_map(|l| l.strip_prefix(line)).unwrap();
+            of.trim().parse::<u64>().unwrap()
+        };
+        let all = "attenuo_requests_shed_total ";
+        let of_alpha = "attenuo_tenant_requests_shed_total{tenant=\"alpha\"} ";
+        let before = (sheds(all), sheds(of_alpha));
+        for (at, listener) in &serving {
+            for (method, path) in [
+                ("GET", "/t/alpha/admin/whoami"),
+                ("POST", "/t/alpha/admin/leases/revoke"),
+            ] {
+                let request = Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("authorization", format!("Bearer {}", legacy()))
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap();
+                let answer = (*listener).clone().oneshot(request).await.unwrap();
+                assert_eq!(
+                    answer.status(),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "{at} {path}"
+                );
+                assert_eq!(answer.headers()["retry-after"], "1", "{at} {path}");
+                let body = axum::body::to_bytes(answer.into_body(), 1 << 20).await;
+                let body: Value = serde_json::from_slice(&body.unwrap()).unwrap();
+                assert_eq!(body["code"], "overloaded", "{at} {path}: {body}");
+            }
+            let token = tenant_op("beta", "viewer");
+            let (status, body) = get(listener, "/t/beta/admin/whoami", &token).await;
+            assert_eq!(status, StatusCode::OK, "{at}: another tenant: {body}");
+            for path in ["/admin/whoami", "/admin/tenants", "/admin/audit/verify"] {
+                let (status, body) = get(listener, path, &legacy()).await;
+                assert_eq!(status, StatusCode::OK, "{at}: {path}: {body}");
+            }
+            let selector = json!({ "session": "one", "reason": "test" });
+            let (status, body) = post(listener, "/admin/leases/revoke", &legacy(), selector).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{at}: the platform's revoke: {body}"
+            );
+        }
+        let refused = 2 * serving.len() as u64;
+        assert_eq!(
+            (sheds(all), sheds(of_alpha)),
+            (before.0 + refused, before.1 + refused)
+        );
+        // Its other routes have places of their own.
+        let jwks = "/t/alpha/.well-known/jwks.json";
+        let (status, body) = send(&main, "GET", jwks, None, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        if private {
+            // No admin route here: an unknown path, which takes no place of the admins'.
+            let (status, _) = get(&main, "/t/alpha/admin/whoami", &legacy()).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+
+        drop(own_lock);
+        for one in waiting {
+            let (status, body) = one.await.unwrap();
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        assert_eq!(state.limits.admin_share_of("alpha"), Some((0, 4)));
+        for (at, listener) in &serving {
+            let token = tenant_op("alpha", "viewer");
+            let (status, body) = get(listener, "/t/alpha/admin/whoami", &token).await;
+            assert_eq!(status, StatusCode::OK, "{at}: {body}");
+        }
+    }
+}
+
+/// What runs on the main listener refuses no operator of a tenant on `[admin] listen` or on the
+/// console: neither the tenant's own calls there, nor the tenants' total in use, nor the global
+/// cap in use. Each is in use alone at first, so a listener that takes only one of them is seen.
+#[tokio::test]
+async fn a_busy_main_listener_leaves_a_tenants_admins_their_share_elsewhere() {
+    let mut f = Fixture::new();
+    f.config.tenancy.as_mut().unwrap().max_in_flight = Some(32);
+    let ([main, admin, console], state) = three_listeners(&mut f, true);
+    let token = tenant_op("alpha", "viewer");
+    let held = state.limits.take_all_of("alpha");
+    assert_eq!(held.len(), 32);
+    // A path of an admin route counts there as any other path of the tenant.
+    let (status, body) = get(&main, "/t/alpha/admin/whoami", &token).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let served = |what: &'static str| {
+        let (listeners, token) = ([admin.clone(), console.clone()], token.clone());
+        async move {
+            for listener in &listeners {
+                let (status, body) = get(listener, "/t/alpha/admin/whoami", &token).await;
+                assert_eq!(status, StatusCode::OK, "{what}: {body}");
+            }
+        }
+    };
+    served("the tenant's main share").await;
+    drop(held);
+
+    let total = state.limits.take_tenants_total();
+    assert_eq!(total.len(), state.limits.tenants_in_flight_total());
+    // The main listener has no place for any tenant.
+    let jwks = "/t/beta/.well-known/jwks.json";
+    let (status, body) = send(&main, "GET", jwks, None, None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    served("the tenants' total").await;
+    drop(total);
+
+    let cap = state.limits.take_global_cap();
+    let (status, body) = send(&main, "GET", jwks, None, None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    served("the global cap").await;
+
+    // And all of them at once.
+    drop(cap);
+    let held = state.limits.take_all_of("alpha");
+    let total = state.limits.take_tenants_total();
+    let cap = state.limits.take_global_cap();
+    served("all three").await;
+    drop((held, total, cap));
+    let (status, body) = send(&main, "GET", jwks, None, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// Without tenancy no listener has a share, and `[admin] listen` and the console have no cap:
+/// with the global cap in use the main listener alone refuses, and a tenant's path is an unknown
+/// path on every one of them, with the very answer of a path that no route has: a tenant's route
+/// that is mounted answers `404` too, but says that it knows no such tenant.
+#[tokio::test]
+async fn without_tenancy_no_listener_has_an_admin_share() {
+    for private in [true, false] {
+        let mut f = Fixture::new();
+        f.config.tenancy = None;
+        f.config.admin.operators.clear();
+        f.config.admin.listen = private.then(|| "127.0.0.1:0".parse().unwrap());
+        let state = Arc::new(AppState::from_config(&f.config).unwrap());
+        let main = f.router(&state);
+        let admin = crate::admin_router(Arc::clone(&state));
+        let console = crate::admin_ui::router(Arc::clone(&state), &f.config);
+        let ask = |app: &axum::Router| {
+            let app = app.clone();
+            async move {
+                let mut got = Vec::new();
+                for path in [
+                    "/admin/whoami",
+                    "/admin/audit/verify",
+                    "/t/alpha/admin/whoami",
+                ] {
+                    got.push(get(&app, path, &legacy()).await.0.as_u16());
+                }
+                got
+            }
+        };
+        for (at, listener) in [("main", &main), ("admin", &admin), ("console", &console)] {
+            let token = legacy();
+            for (method, body) in [("GET", None), ("POST", Some(json!({})))] {
+                let unknown = "/no/such/path";
+                let unknown = send(listener, method, unknown, Some(&token), body.clone()).await;
+                assert_eq!(unknown.0, StatusCode::NOT_FOUND, "{at}: {}", unknown.1);
+                for path in [
+                    "/t/alpha/admin/whoami",
+                    "/t/alpha/admin/leases/revoke",
+                    "/t/alpha/admin/policies/reload",
+                    "/t/default/admin/whoami",
+                ] {
+                    let answer = send(listener, method, path, Some(&token), body.clone()).await;
+                    assert_eq!(answer, unknown, "{at}: {method} {path}");
+                }
+            }
+        }
+        let on_main = if private { [404; 3] } else { [200, 200, 404] };
+        assert_eq!(ask(&main).await, on_main);
+        let cap = state.limits.take_global_cap();
+        assert_eq!(ask(&main).await, [503; 3]);
+        for listener in [&admin, &console] {
+            assert_eq!(ask(listener).await, [200, 200, 404]);
+        }
+        drop(cap);
+        assert_eq!(ask(&main).await, on_main);
+        assert!(state.limits.tenants_with_shares().is_empty());
     }
 }
 

@@ -254,7 +254,7 @@ pub(crate) async fn reload_tenants(
     Extension(who): Extension<AdminIdentity>,
 ) -> Result<Json<Value>, ApiError> {
     let tenancy = Arc::clone(tenancy(&state)?);
-    let reloading = Arc::clone(&tenancy.reload).lock_owned().await;
+    let reloading = tenancy.reload.whole().await;
     // Before anything is read: a takeover may wait behind this reload.
     crate::tenancy::key_reload::may_still_change(&state)?;
     let now = state.now();

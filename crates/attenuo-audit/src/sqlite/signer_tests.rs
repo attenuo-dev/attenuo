@@ -1913,6 +1913,48 @@ fn logged<R>(f: impl FnOnce() -> R) -> (R, String) {
     (out, text)
 }
 
+/// Passes that cannot read the list of the tenants' chains say so once, with the reason, and the
+/// first that can again says that.
+#[test]
+fn an_unread_list_of_the_chains_is_logged_once() {
+    use crate::chains::AuditChainsIn as _;
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(super::tests::issuer().detached_signer(), 3)
+        .with_inline_signer();
+    let tenant = attenuo_core::TenantId::parse("acme").unwrap();
+    log.chain_append(&tenant, record(0), crate::pending::ChainOptions::default())
+        .unwrap();
+    let rename = |from: &str, to: &str| {
+        let conn = log.inner.conn.lock().unwrap();
+        conn.execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+            .unwrap();
+    };
+    let pass = || {
+        let conn = super::signer::Conn::Lock(&log.inner.conn);
+        log.inner.sign_pass(conn, None).is_ok()
+    };
+    let (passed, text) = logged(|| {
+        rename("chain_meta", "chain_meta_away");
+        let down = [pass(), pass()];
+        rename("chain_meta_away", "chain_meta");
+        (down, [pass(), pass()])
+    });
+    assert_eq!(passed, ([false, false], [true, true]), "{text}");
+    let of = |what: &str| text.lines().filter(|l| l.contains(what)).count();
+    assert_eq!(
+        of("cannot read the list of the tenants' chains"),
+        1,
+        "{text}"
+    );
+    assert_eq!(of("no such table: chain_meta"), 1, "{text}");
+    assert_eq!(
+        of("reads the list of the tenants' chains again"),
+        1,
+        "{text}"
+    );
+}
+
 /// Review 2 L-6: a refused row is logged (and returned) by its seq and a fixed text, never
 /// with what it holds: not for a column that disagrees with the record (whose decoder detail
 /// quotes both), and not for a row rewritten after its commit.
