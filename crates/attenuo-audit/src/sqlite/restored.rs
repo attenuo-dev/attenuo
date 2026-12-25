@@ -178,8 +178,8 @@ pub(super) fn mark_copy(
 }
 
 impl SqliteLeaseStore {
-    /// End the access a restored backup brings back, when the file is marked as one (see the
-    /// [module docs](self)). For a server at its start, before it serves. The server
+    /// End the access a restored backup brings back, when the file is marked as one (see
+    /// [`BackupMark`]). For a server at its start, before it serves. The server
     /// owes the audit log a record of what it returns; `None` for a file with no mark, where
     /// nothing is written.
     ///
