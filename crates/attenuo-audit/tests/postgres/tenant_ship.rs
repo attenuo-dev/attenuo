@@ -8,10 +8,11 @@ use attenuo_audit::postgres::{judge_reference, Delivery, DeliveryKind, Reference
 use attenuo_audit::{AuditChainsIn, AuditLog, AuditSink, ChainOptions, ChainRef};
 use attenuo_core::TenantId;
 
-use crate::audit::{issuer, keys, limits, prune_record};
+use crate::audit::{issuer, keys, limits, prune_record, signed, sql};
 use crate::cluster::Bare;
 use crate::common::record;
 use crate::replication::{checkpointed, led_log};
+use crate::tenant_chain::ready;
 
 const PLAIN: ChainOptions = ChainOptions {
     slack: false,
@@ -285,6 +286,52 @@ fn a_tenant_prune_plan_reads_its_delivery_rows_under_the_node_key() {
         )
         .unwrap();
     assert!(!plan.guards.anchor_undelivered, "{plan:?}");
+}
+
+/// A head whose checkpoint does not verify is not signed for the timer: it asks for a checkpoint
+/// there, and says what stands in its place.
+#[test]
+fn a_head_whose_checkpoint_does_not_verify_is_not_signed_yet() {
+    let Some(schema) = ready("a_head_whose_checkpoint_does_not_verify_is_not_signed_yet") else {
+        return;
+    };
+    let log = signed(&schema, &issuer(), 100);
+    let keys: Vec<_> = ["acme", "beta"].map(|name| (t(name), issuer())).into();
+    for (tenant, key) in &keys {
+        log.chain_set_signer(tenant, Some(key.detached_signer()))
+            .unwrap();
+        for i in 0..3 {
+            log.chain_append(tenant, record(i), PLAIN).unwrap();
+        }
+    }
+    let now = time::OffsetDateTime::now_utc();
+    assert_eq!(log.chains_checkpoint_if_new(now).unwrap(), 2);
+    assert_eq!(log.chains_checkpoint_if_new(now).unwrap(), 0);
+    // acme's checkpoint gets beta's signature, past the table's trigger.
+    sql(
+        &schema,
+        "ALTER TABLE tenant_checkpoints DISABLE TRIGGER USER; \
+         UPDATE tenant_checkpoints SET signature = (SELECT signature FROM tenant_checkpoints \
+             WHERE tenant = 'beta') WHERE tenant = 'acme'; \
+         ALTER TABLE tenant_checkpoints ENABLE TRIGGER USER;",
+    )
+    .unwrap();
+    let e = log.chains_checkpoint_if_new(now).unwrap_err().to_string();
+    assert!(e.contains("under a key this handle does not trust"), "{e}");
+    // One that does not decode keeps no other chain from its checkpoint.
+    let beta = &keys[1].0;
+    log.chain_append(beta, record(3), PLAIN).unwrap();
+    sql(
+        &schema,
+        "ALTER TABLE tenant_checkpoints DISABLE TRIGGER USER; \
+         ALTER TABLE tenant_checkpoints ALTER signature DROP NOT NULL; \
+         UPDATE tenant_checkpoints SET signature = NULL WHERE tenant = 'acme'; \
+         ALTER TABLE tenant_checkpoints ENABLE TRIGGER USER;",
+    )
+    .unwrap();
+    assert!(log.chains_checkpoint_if_new(now).is_err());
+    let newest = log.chain_checkpoints_before(beta, u64::MAX, 1).unwrap();
+    assert_eq!(newest[0].seq, 4);
 }
 
 /// A delivery of the platform chain's checkpoint names that chain in what its row says was
