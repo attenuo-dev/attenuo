@@ -15,7 +15,8 @@ use std::time::Duration;
 use attenuo_audit::seal::SEALED_VALUE_V1;
 use attenuo_audit::value_seal::{TenantSealer, ValueSealing, REASON_KEY_UNAVAILABLE};
 use attenuo_audit::{
-    AuditError, KeyRow, KeyRowsIn, NewNotice, ServerStore, SetValuesSealed, SqliteLeaseStore,
+    AuditError, KeyRow, KeyRowsIn, NewNotice, Rewrapped, ServerStore, SetValuesSealed,
+    SqliteLeaseStore,
 };
 use attenuo_core::{ManualClock, TenantId};
 use attenuo_kms::{CacheConfig, KeyCache, WrapErrorKind, RETRY_PAUSE};
@@ -97,6 +98,15 @@ impl KeyRowsIn for KeysOf {
         at: OffsetDateTime,
     ) -> Result<bool, AuditError> {
         self.store()?.retire_spare_row(tenant, id, at)
+    }
+    fn replace_wrapped_key(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+        before: &[u8],
+        now: &Rewrapped,
+    ) -> Result<bool, AuditError> {
+        self.store()?.replace_wrapped_key(tenant, id, before, now)
     }
     fn values_sealed_at(&self, tenant: &TenantId) -> Result<Option<OffsetDateTime>, AuditError> {
         self.store()?.values_sealed_at(tenant)

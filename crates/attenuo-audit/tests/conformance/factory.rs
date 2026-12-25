@@ -19,9 +19,9 @@ use attenuo_audit::{
     AuditChainsIn, AuditError, AuditLog, AuditSink, AuditStore, AuditTenancy, ConsoleAccountStore,
     ConsoleSessionStore, DelegatedKeysIn, KeyRowsIn, LeasePrune, LeaseStore, LeaseTree,
     LeaseTreeIn, MemoryAudit, MemoryLeaseStore, NodeMarker, NoticeOutbox, NoticeOutboxIn,
-    PendingRecords, RecordedChanges, RecordedChangesIn, ReplayOutcome, ReplayStore, RunStatePrune,
-    SessionPrune, SetValuesSealed, SqliteAudit, SqliteLeaseStore, StoreRetention, TenantAuditStore,
-    TenantLeaseStore, TenantScoped, TwoStep, WindowPrune,
+    PendingRecords, RecordedChanges, RecordedChangesIn, ReplayOutcome, ReplayStore, RunLimitKeysIn,
+    RunStatePrune, SessionPrune, SetValuesSealed, SqliteAudit, SqliteLeaseStore, StoreRetention,
+    TenantAuditStore, TenantLeaseStore, TenantScoped, TwoStep, WindowPrune,
 };
 use attenuo_core::TenantId;
 use attenuo_token::DetachedSigner;
@@ -100,6 +100,7 @@ pub trait RawLeases:
     + ConsoleSessionStore
     + ConsoleAccountStore
     + KeyRowsIn
+    + RunLimitKeysIn
     + DelegatedKeysIn
     + SetValuesSealed
     + Debug
@@ -113,6 +114,7 @@ impl<
             + ConsoleSessionStore
             + ConsoleAccountStore
             + KeyRowsIn
+            + RunLimitKeysIn
             + DelegatedKeysIn
             + SetValuesSealed
             + Debug

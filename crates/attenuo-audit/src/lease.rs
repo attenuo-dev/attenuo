@@ -3073,6 +3073,21 @@ impl crate::delegated_keys::DelegatedKeysIn for MemoryLeaseStore {
     }
 }
 
+/// Its keys live and end with the process, and are stored nowhere.
+impl crate::hmac_keys::RunLimitKeysIn for MemoryLeaseStore {
+    fn sealed_run_limit_keys(&self) -> Result<Option<[String; 3]>, AuditError> {
+        Ok(None)
+    }
+
+    fn replace_run_limit_keys(
+        &self,
+        _before: &[String; 3],
+        _now: &[String; 3],
+    ) -> Result<bool, AuditError> {
+        Ok(false)
+    }
+}
+
 impl crate::key_rows::KeyRowsIn for MemoryLeaseStore {
     fn insert_key_row(
         &self,
@@ -3120,6 +3135,16 @@ impl crate::key_rows::KeyRowsIn for MemoryLeaseStore {
         at: OffsetDateTime,
     ) -> Result<bool, AuditError> {
         self.key_rows.retire_spare_row(tenant, id, at)
+    }
+
+    fn replace_wrapped_key(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+        before: &[u8],
+        now: &crate::key_rows::Rewrapped,
+    ) -> Result<bool, AuditError> {
+        self.key_rows.replace_wrapped_key(tenant, id, before, now)
     }
 
     fn values_sealed_at(&self, tenant: &TenantId) -> Result<Option<OffsetDateTime>, AuditError> {

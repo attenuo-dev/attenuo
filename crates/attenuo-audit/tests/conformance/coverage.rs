@@ -45,6 +45,7 @@ const TRAITS: &[(&str, &[&str])] = &[
     ("chains.rs", &["AuditChainsIn"]),
     ("enable.rs", &["AuditTenancy"]),
     ("key_rows.rs", &["KeyRowsIn"]),
+    ("hmac_keys.rs", &["RunLimitKeysIn"]),
     ("delegated_keys.rs", &["DelegatedKeysIn"]),
 ];
 

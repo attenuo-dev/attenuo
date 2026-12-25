@@ -404,7 +404,7 @@ pub struct ClusterStore {
     /// The budget keys the takeover's check compares `budget_meta` with: those of the
     /// handles that charge with them ([`ClusterStore::with_lease_store`],
     /// [`ClusterStore::with_records`]), else this store's own.
-    budget_keys: Vec<String>,
+    budget_keys: Vec<super::BudgetKeys>,
 }
 
 impl std::fmt::Debug for ClusterStore {
@@ -733,7 +733,7 @@ impl ClusterStore {
         let mut config = config.clone();
         config.pool_size = config.pool_size.clamp(1, 2);
         let store = PostgresLeaseStore::open_for_key_rows(&config, fence)?;
-        let budget_keys = store.cached_budget_keys().map(str::to_owned);
+        let budget_keys = store.cached_budget_keys();
         Ok(Self {
             store,
             node_id: node_id.to_owned(),
@@ -752,7 +752,6 @@ impl ClusterStore {
     pub fn with_lease_store(mut self, leases: &PostgresLeaseStore) -> Self {
         self.budget_keys = leases
             .cached_budget_keys()
-            .map(str::to_owned)
             .into_iter()
             .chain(self.budget_keys_of_records())
             .collect();
@@ -761,11 +760,10 @@ impl ClusterStore {
 
     /// The budget keys of the audit log given to [`ClusterStore::with_records`], if any:
     /// its change units charge with them.
-    fn budget_keys_of_records(&self) -> Option<String> {
+    fn budget_keys_of_records(&self) -> Option<super::BudgetKeys> {
         self.records
             .as_deref()
             .and_then(|a| a.inner.store.cached_budget_keys())
-            .map(str::to_owned)
     }
 
     /// Open the change units of [`ClusterStore::begin_change`] on `audit`, the node's audit
@@ -773,7 +771,7 @@ impl ClusterStore {
     #[must_use]
     pub fn with_records(mut self, audit: std::sync::Arc<PostgresAudit>) -> Self {
         if let Some(keys) = audit.inner.store.cached_budget_keys() {
-            self.budget_keys.push(keys.to_owned());
+            self.budget_keys.push(keys);
         }
         self.records = Some(audit);
         self
@@ -849,7 +847,9 @@ impl ClusterStore {
     /// that takes over checks them again, since `attenuo store migrate` or
     /// `attenuo store activate-format` may have run while it waited as a standby. Then the
     /// budget keys in `budget_meta`, which `attenuo store import` replaces, must still be the
-    /// ones this node's stores read at open.
+    /// ones this node's stores read at open. Sealed keys that were sealed again are taken up:
+    /// no key is given out until they were opened and compared
+    /// ([`RunLimitKeys::open`](crate::RunLimitKeys::open)).
     ///
     /// # Errors
     ///
