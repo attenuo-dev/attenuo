@@ -69,7 +69,7 @@ enum Mode {
 /// SHA-256 of what it is asked to sign and which budget (deadline) it was asked under, by
 /// order of first use. `plan` overrides `mode` for the next calls, one entry per call.
 struct GoldenSigner {
-    key: ring::signature::Ed25519KeyPair,
+    key: aws_lc_rs::signature::Ed25519KeyPair,
     mode: Mutex<Mode>,
     plan: Mutex<VecDeque<bool>>,
     deadlines: Mutex<Vec<Instant>>,
@@ -83,7 +83,7 @@ impl attenuo_token::ExternalSigner for GoldenSigner {
         "golden"
     }
     fn public_key(&self) -> [u8; 32] {
-        use ring::signature::KeyPair as _;
+        use aws_lc_rs::signature::KeyPair as _;
         self.key.public_key().as_ref().try_into().unwrap()
     }
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, attenuo_token::SignerError> {
@@ -314,7 +314,7 @@ impl Run {
     fn new(name: &str, store: Store, every: Option<u64>) -> Self {
         let events: Events = Arc::new(Mutex::new(vec![format!("=== {name}")]));
         let signer = Arc::new(GoldenSigner {
-            key: ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap(),
+            key: aws_lc_rs::signature::Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap(),
             mode: Mutex::new(Mode::Good),
             plan: Mutex::new(VecDeque::new()),
             deadlines: Mutex::new(Vec::new()),

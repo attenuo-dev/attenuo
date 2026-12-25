@@ -2261,14 +2261,14 @@ impl JsonlEscape {
 /// `.<name>.partial-<pid>-<random>` in the same directory, so the final rename or link stays
 /// on one file system and two runs never pick the same name.
 fn partial_path(out: &std::path::Path) -> std::path::PathBuf {
-    use ring::rand::SecureRandom;
+    use aws_lc_rs::rand::SecureRandom;
 
     let name = out
         .file_name()
         .map_or_else(|| "export".into(), |n| n.to_string_lossy().into_owned());
     let mut r = [0u8; 6];
     // Without randomness the pid alone still names it; `create_new` refuses a clash.
-    let _ = ring::rand::SystemRandom::new().fill(&mut r);
+    let _ = aws_lc_rs::rand::SystemRandom::new().fill(&mut r);
     out.with_file_name(format!(
         ".{name}.partial-{}-{}",
         std::process::id(),

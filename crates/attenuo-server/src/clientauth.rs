@@ -6791,17 +6791,17 @@ mod tests {
         assert_eq!(c.decoys.len(), CLIENT_ASSERTION_ALGS.len());
     }
 
-    /// A fresh P-256 key in the token crate's `DpopKey`, which signs ES256. `ring` makes the
+    /// A fresh P-256 key in the token crate's `DpopKey`, which signs ES256. `aws-lc-rs` makes the
     /// key; its private scalar is read out of the PKCS#8 document (the RFC 5915 ECPrivateKey:
     /// version 1, then the 32-byte key as an OCTET STRING) and `from_jwk` checks that it
     /// matches the public point.
     fn ec_key() -> DpopKey {
-        use ring::rand::SystemRandom;
-        use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+        use aws_lc_rs::rand::SystemRandom;
+        use aws_lc_rs::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
         let rng = SystemRandom::new();
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
         let der = pkcs8.as_ref();
-        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, der, &rng).unwrap();
+        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, der).unwrap();
         let point = pair.public_key().as_ref();
         let at = der
             .windows(5)

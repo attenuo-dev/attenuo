@@ -354,7 +354,7 @@ impl Run<'_> {
     fn newest_version(&self) -> Result<u32, Stop> {
         let ring = self.ring;
         let mut key = Zeroizing::new([0u8; KEY_LEN]);
-        ::ring::rand::SecureRandom::fill(&::ring::rand::SystemRandom::new(), &mut *key)
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut *key)
             .map_err(|_| AuditError::Storage("the system random source failed".into()))?;
         let id = format!("probe-{}", uuid::Uuid::new_v4().simple());
         let ctx = ring.context(&id, KeyPurpose::Dek)?;

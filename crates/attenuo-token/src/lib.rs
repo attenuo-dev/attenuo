@@ -96,6 +96,7 @@ pub mod exchange;
 pub mod issuer;
 pub mod jose;
 mod keys;
+mod primitives;
 pub mod signer;
 pub mod subject;
 #[cfg(any(test, feature = "testing"))]
@@ -123,6 +124,7 @@ pub use exchange::{
 };
 pub use issuer::{IssueOptions, IssuedToken, Issuer, IssuerConfig};
 pub use keys::is_weak_ed25519_key;
+pub use primitives::verify_ed25519;
 pub use signer::{ExternalSigner, SignatureClass, SignerError, SignerErrorKind};
 pub use user_statement::{
     UserKeyClaim, UserStatement, USER_STATEMENT_TTL_SECONDS, USER_STATEMENT_TYPE,

@@ -294,7 +294,9 @@ impl Db {
         Ok(Node {
             main: spawn_router(main).await.unwrap(),
             state: Some(state),
-            client: reqwest::Client::new(),
+            client: attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+                .build()
+                .unwrap(),
         })
     }
 
@@ -329,7 +331,9 @@ impl Db {
         Node {
             main: spawn_router(main).await.unwrap(),
             state: Some(state),
-            client: reqwest::Client::new(),
+            client: attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+                .build()
+                .unwrap(),
         }
     }
 
@@ -3537,7 +3541,7 @@ async fn a_leader_signs_an_operator_in_to_the_console() {
     ))
     .await
     .unwrap();
-    let browser = reqwest::Client::builder()
+    let browser = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
@@ -7785,7 +7789,9 @@ impl Db {
         Node {
             main: spawn_router(main).await.unwrap(),
             state: Some(state),
-            client: reqwest::Client::new(),
+            client: attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+                .build()
+                .unwrap(),
         }
     }
 

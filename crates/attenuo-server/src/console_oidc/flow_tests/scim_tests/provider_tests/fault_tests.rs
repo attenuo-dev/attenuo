@@ -192,7 +192,7 @@ async fn access_is_taken_away_without_a_record_and_never_given_without_one() {
 
 /// Signs with a key of its own, until it is switched off.
 struct Switched {
-    key: ring::signature::Ed25519KeyPair,
+    key: aws_lc_rs::signature::Ed25519KeyPair,
     off: std::sync::atomic::AtomicBool,
 }
 
@@ -201,7 +201,7 @@ impl attenuo_token::ExternalSigner for Switched {
         "test"
     }
     fn public_key(&self) -> [u8; 32] {
-        use ring::signature::KeyPair as _;
+        use aws_lc_rs::signature::KeyPair as _;
         self.key.public_key().as_ref().try_into().unwrap()
     }
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, attenuo_token::SignerError> {
@@ -217,9 +217,10 @@ impl attenuo_token::ExternalSigner for Switched {
 /// The answer to the first create that was not recorded.
 pub(super) async fn at_the_bound(h: &H, p: &Provider, every: u64) -> Answer {
     let pkcs8 =
-        ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        aws_lc_rs::signature::Ed25519KeyPair::generate_pkcs8(&aws_lc_rs::rand::SystemRandom::new())
+            .unwrap();
     let signer = Arc::new(Switched {
-        key: ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap(),
+        key: aws_lc_rs::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap(),
         off: false.into(),
     });
     let config = attenuo_token::IssuerConfig {

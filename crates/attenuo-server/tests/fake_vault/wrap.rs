@@ -1,6 +1,6 @@
 //! The part of the fake Vault that holds `aes256-gcm96` keys, for the key wrapper
 //! (`attenuo_kms::vault::VaultWrapper`): `keys`, `encrypt`, `decrypt`, `rewrap` and
-//! `auth/token/lookup-self`, with real AES-256-GCM from `ring`.
+//! `auth/token/lookup-self`, with real AES-256-GCM from `aws-lc-rs`.
 //!
 //! It answers as Vault 1.20 was seen to (docs/design/byok-plan.md, PR 9): the texts of its
 //! errors, the ciphertext form `vault:v<n>:<base64 of nonce, ciphertext and tag>`, the
@@ -15,10 +15,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
+use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
-use ring::rand::{SecureRandom as _, SystemRandom};
 use serde_json::{json, Value};
 use tokio::sync::Semaphore;
 

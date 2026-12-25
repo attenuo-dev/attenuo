@@ -1232,8 +1232,8 @@ pub fn lease_notice_json(event_id: &str, r: &LeaseRevocation) -> Value {
 
 /// HMAC-SHA-256 of `msg` under `secret`, hex.
 pub fn hmac_hex(secret: &[u8], msg: &[u8]) -> String {
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret);
-    hex::encode(ring::hmac::sign(&key, msg).as_ref())
+    let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, secret);
+    hex::encode(aws_lc_rs::hmac::sign(&key, msg).as_ref())
 }
 
 /// The [`SIGNATURE_HEADER`] value: `t=<timestamp>,v1=<hex HMAC-SHA-256 of "<timestamp>.<body>">`.

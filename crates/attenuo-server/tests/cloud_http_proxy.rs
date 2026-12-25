@@ -48,7 +48,14 @@ fn requests_in_plain_http_or_to_loopback_do_not_use_the_environments_proxy() {
     }
     let rt = tokio::runtime::Runtime::new().unwrap();
     // The environment is in effect: a client without the rule goes to the proxy.
-    rt.block_on(reqwest::get(&url)).unwrap();
+    rt.block_on(
+        attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+            .build()
+            .unwrap()
+            .get(&url)
+            .send(),
+    )
+    .unwrap();
     let count = || {
         (
             proxied.load(Ordering::SeqCst),

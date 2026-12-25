@@ -129,8 +129,8 @@ mod tests {
     use super::*;
 
     fn key(n: u8) -> [u8; 32] {
-        use ring::signature::KeyPair as _;
-        let pair = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[n; 32]).unwrap();
+        use aws_lc_rs::signature::KeyPair as _;
+        let pair = aws_lc_rs::signature::Ed25519KeyPair::from_seed_unchecked(&[n; 32]).unwrap();
         pair.public_key().as_ref().try_into().unwrap()
     }
 

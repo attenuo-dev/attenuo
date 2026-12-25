@@ -67,7 +67,7 @@ struct Collector {
 }
 
 /// An independent check of `X-Attenuo-Signature: t=<unix>,v1=<hex>`: HMAC-SHA256 of
-/// `"<t>.<body>"`, worked out here with `ring` directly, and a time within 300 s.
+/// `"<t>.<body>"`, worked out here with `aws-lc-rs` directly, and a time within 300 s.
 fn signature_ok(key: &[u8], headers: &HeaderMap, body: &[u8]) -> bool {
     let Some(h) = headers
         .get("x-attenuo-signature")
@@ -96,8 +96,8 @@ fn signature_ok(key: &[u8], headers: &HeaderMap, body: &[u8]) -> bool {
     }
     let mut signed = format!("{t}.").into_bytes();
     signed.extend_from_slice(body);
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
-    ring::hmac::verify(&key, &signed, &v1).is_ok()
+    let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, key);
+    aws_lc_rs::hmac::verify(&key, &signed, &v1).is_ok()
 }
 
 async fn ingest(State(c): State<Arc<Collector>>, headers: HeaderMap, body: Bytes) -> Response {

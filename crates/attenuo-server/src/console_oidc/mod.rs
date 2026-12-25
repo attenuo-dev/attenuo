@@ -12,8 +12,8 @@
 //!
 //! # Routes (console listener only)
 //!
-//! - `GET /admin/ui/login` ([`login`]): makes `state` and a login secret (32 bytes each from
-//!   the operating system's generator). The login secret goes in [`LOGIN_COOKIE`] only; the
+//! - `GET /admin/ui/login` ([`login`]): makes `state` and a login secret (32 random
+//!   bytes each). The login secret goes in [`LOGIN_COOKIE`] only; the
 //!   `nonce` and the PKCE verifier are derived from it ([`derived`]), so the store, which keeps
 //!   only the SHA-256 of `state` and of the login secret, cannot finish the sign-in on its own.
 //!   The sign-in is kept for [`LOGIN_TTL_SECONDS`]; one client address keeps at most

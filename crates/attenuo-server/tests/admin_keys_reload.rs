@@ -43,9 +43,9 @@ fn new_key() -> Issuer {
 
 /// A PKCS#8 `PRIVATE KEY` PEM of a P-256 key: a key of another curve.
 fn p256_pem() -> String {
-    let rng = ring::rand::SystemRandom::new();
-    let doc = ring::signature::EcdsaKeyPair::generate_pkcs8(
-        &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+    let rng = aws_lc_rs::rand::SystemRandom::new();
+    let doc = aws_lc_rs::signature::EcdsaKeyPair::generate_pkcs8(
+        &aws_lc_rs::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
         &rng,
     )
     .unwrap();

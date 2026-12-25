@@ -7,12 +7,12 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use ring::signature::{Ed25519KeyPair, KeyPair as _};
 use serde_json::{json, Value};
 
 use crate::config::{TenancyVaultSection, TenantVaultKey, VaultKeyVersion, VaultSignerSection};
@@ -32,7 +32,8 @@ impl Shared {
     fn with_key<T>(&self, name: &str, f: impl FnOnce(&Ed25519KeyPair) -> T) -> T {
         let mut keys = self.keys.lock().unwrap();
         f(keys.entry(name.to_owned()).or_insert_with(|| {
-            let doc = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+            let doc =
+                Ed25519KeyPair::generate_pkcs8(&aws_lc_rs::rand::SystemRandom::new()).unwrap();
             Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap()
         }))
     }

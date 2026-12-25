@@ -139,7 +139,9 @@ impl Broker {
         Arc::new(Self {
             attenuo: OnceLock::new(),
             clock,
-            client: reqwest::Client::new(),
+            client: attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+                .build()
+                .unwrap(),
             // With characters that form encoding changes.
             secrets: ["corp", "second"]
                 .map(|realm| {
@@ -693,7 +695,9 @@ impl Bed {
             clock,
             server,
             state,
-            client: reqwest::Client::new(),
+            client: attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+                .build()
+                .unwrap(),
             dir,
             config,
             idp,

@@ -84,6 +84,7 @@ deny = [
   { crate = "openssl", reason = "use rustls through attenuo-tls" },
   { crate = "openssl-sys", reason = "use rustls through attenuo-tls" },
   { crate = "native-tls", reason = "use rustls" },
+  { crate = "ring", reason = "aws-lc-rs does what it did (ADR-0048)" },
   # The feature `rust_crypto` of jsonwebtoken brings it. With that and `aws_lc_rs` both on,
   # jsonwebtoken picks neither and panics at the first token.
   { crate = "rsa", reason = "RSA signatures are verified with aws-lc-rs" },

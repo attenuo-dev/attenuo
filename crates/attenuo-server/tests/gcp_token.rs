@@ -409,7 +409,10 @@ fn the_fake_refuses_a_request_without_the_header() {
     });
     let rt = tokio::runtime::Runtime::new().unwrap();
     let status = rt.block_on(async {
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let client = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+            .no_proxy()
+            .build()
+            .unwrap();
         client.get(fake.url()).send().await.unwrap().status()
     });
     assert_eq!(status, 403);

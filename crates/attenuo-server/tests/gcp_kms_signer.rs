@@ -3,7 +3,7 @@
 //! Google.
 //!
 //! Tokens and audit checkpoints are signed by the key version the config names and verify with
-//! the published JWKS and with `ring`. Only versions whose `kid` `expected_kids` lists are
+//! the published JWKS and with `aws-lc-rs`. Only versions whose `kid` `expected_kids` lists are
 //! trusted. Every answer is held to what was asked: the version's name, the algorithm, the
 //! checksums both ways, and the signature under the pinned key. Google down, slow, throttling,
 //! redirecting or refusing mints nothing and answers `503 signer_unavailable`; what fails for
@@ -317,11 +317,11 @@ fn kid(raw: [u8; 32]) -> String {
     attenuo_token::Issuer::public_key_id(raw)
 }
 
-/// Check the JWS signature of `token` against `raw` with `ring`, and return its header.
+/// Check the JWS signature of `token` against `raw` with `aws-lc-rs`, and return its header.
 fn verify_jws(token: &str, raw: [u8; 32]) -> Value {
     let (input, sig) = token.rsplit_once('.').unwrap();
     let sig = URL_SAFE_NO_PAD.decode(sig).unwrap();
-    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, raw)
+    aws_lc_rs::signature::UnparsedPublicKey::new(&aws_lc_rs::signature::ED25519, raw)
         .verify(input.as_bytes(), &sig)
         .expect("the token is signed by this key version");
     let header = input.split('.').next().unwrap();

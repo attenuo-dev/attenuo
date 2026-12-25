@@ -146,10 +146,10 @@ fn assert_signed(headers: &HeaderMap, body: &[u8]) {
         .unwrap()
         .as_secs();
     assert!(now.abs_diff(t) < 60, "timestamp is now");
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, SECRET.as_bytes());
+    let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, SECRET.as_bytes());
     let mut msg = format!("{t}.").into_bytes();
     msg.extend_from_slice(body);
-    ring::hmac::verify(&key, &msg, &hex::decode(v1).unwrap()).expect("signature verifies");
+    aws_lc_rs::hmac::verify(&key, &msg, &hex::decode(v1).unwrap()).expect("signature verifies");
 }
 
 struct Harness {

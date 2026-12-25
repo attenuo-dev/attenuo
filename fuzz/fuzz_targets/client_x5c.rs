@@ -66,7 +66,7 @@ enum X5t {
 }
 
 fn sha256(b: &[u8]) -> [u8; 32] {
-    ring::digest::digest(&ring::digest::SHA256, b)
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b)
         .as_ref()
         .try_into()
         .unwrap()

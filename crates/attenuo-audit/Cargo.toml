@@ -40,7 +40,7 @@ sha2 = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
 rusqlite = { workspace = true }
-ring = { workspace = true }
+aws-lc-rs = { workspace = true }
 tracing = { workspace = true }
 # The sealing primitives (`seal`, ADR-0040): key material is zeroed when dropped, and values
 # derived from a key are compared in constant time.

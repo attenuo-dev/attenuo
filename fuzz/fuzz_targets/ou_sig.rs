@@ -13,7 +13,7 @@ use base64::Engine;
 use libfuzzer_sys::fuzz_target;
 use attenuo_core::{AgentId, Capability, CapabilitySet, Hop, LeaseId, OriginatingUser};
 use attenuo_fuzz::{edge_string, json_value};
-use ring::signature::{UnparsedPublicKey, ED25519};
+use aws_lc_rs::signature::{UnparsedPublicKey, ED25519};
 use time::{OffsetDateTime, UtcOffset};
 
 fn instant(u: &mut Unstructured<'_>) -> Result<OffsetDateTime> {
@@ -153,14 +153,14 @@ fuzz_target!(|input: Input| {
         );
     }
     let sig = f.pair.sign(&m1);
-    let pk = UnparsedPublicKey::new(&ED25519, ring::signature::KeyPair::public_key(&f.pair));
+    let pk = UnparsedPublicKey::new(&ED25519, aws_lc_rs::signature::KeyPair::public_key(&f.pair));
     assert!(pk.verify(&m1, sig.as_ref()).is_ok());
     if m1 != m2 {
         assert!(pk.verify(&m2, sig.as_ref()).is_err());
     }
 
     // verify_detached on arbitrary inputs: no panic, and a random signature never verifies.
-    let pk_raw = ring::signature::KeyPair::public_key(&f.pair)
+    let pk_raw = aws_lc_rs::signature::KeyPair::public_key(&f.pair)
         .as_ref()
         .to_vec();
     let _ = attenuo_token::verify_detached(&input.key, &input.context, &input.payload, &input.sig);

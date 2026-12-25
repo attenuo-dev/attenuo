@@ -158,7 +158,9 @@ fn bridge_running(flags: &[&str], command: &[&std::ffi::OsStr]) -> Bridge {
 }
 
 async fn post(url: &str, body: Value) -> (u16, String) {
-    let r = reqwest::Client::new()
+    let r = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+        .build()
+        .unwrap()
         .post(url)
         .header("content-type", "application/json")
         .header("accept", "application/json, text/event-stream")
@@ -190,7 +192,9 @@ fn text_of(v: &Value) -> &str {
 async fn requests_notifications_and_what_the_bridge_refuses() {
     let b = bridge(&[]);
     let url = b.url.clone();
-    let http = reqwest::Client::new();
+    let http = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+        .build()
+        .unwrap();
 
     let init = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
         "params": {"protocolVersion": "2025-06-18", "capabilities": {},
@@ -363,7 +367,9 @@ async fn the_bridge_exits_non_zero_when_the_child_exits() {
     let mut b = bridge(&[]);
     // The child exits while answering. The caller gets a 502, or its connection closes as
     // the bridge exits; either way it does not hang.
-    let r = reqwest::Client::new()
+    let r = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+        .build()
+        .unwrap()
         .post(&b.url)
         .header("content-type", "application/json")
         .body(call(json!(1), "exit", json!({})).to_string())

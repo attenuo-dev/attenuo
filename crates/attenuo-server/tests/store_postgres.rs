@@ -223,7 +223,9 @@ struct Node {
 
 impl Node {
     async fn get(&self, path: &str) -> (StatusCode, Value) {
-        let resp = reqwest::Client::new()
+        let resp = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+            .build()
+            .unwrap()
             .get(format!("{}{path}", self.url))
             .bearer_auth(ADMIN)
             .send()
@@ -449,7 +451,9 @@ async fn the_prune_login_records_a_shipped_anchor() {
     // The takeover's records are in the log; prune through the first once the sink took
     // its checkpoint (the prune guard waits for that).
     let deadline = Instant::now() + Duration::from_secs(30);
-    let client = reqwest::Client::new();
+    let client = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+        .build()
+        .unwrap();
     loop {
         let resp = client
             .post(format!("{}/admin/audit/prune", node.url))

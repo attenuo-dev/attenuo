@@ -117,7 +117,9 @@ impl Harness {
             base: server.url(""),
             _server: server,
             state,
-            client: reqwest::Client::new(),
+            client: attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+                .build()
+                .unwrap(),
             policy_path,
             _dir: dir,
         }

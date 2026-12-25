@@ -64,8 +64,7 @@ cedar-policy = "4.16"
 stacker = "0.1.25"
 rusqlite = { version = "0.44", features = ["backup", "bundled", "hooks"] }
 # No crypto provider of its own: the clients take attenuo-tls's (`http_client_builder`), and one
-# that is built without it panics rather than falling back to another. Tests that use a plain
-# `reqwest::Client` turn on `rustls-tls` in their crate's dev-dependencies.
+# that is built before any of them panics rather than falling back to another.
 reqwest = { version = "0.12", features = ["json", "rustls-tls-webpki-roots-no-provider"], default-features = false }
 # The attenuo CLI's `--tls-*` options: reading PEM sections and zeroing its buffers for the
 # client key. Both are already in the lock file through reqwest's rustls.
@@ -76,7 +75,10 @@ zeroize = { version = "1", default-features = false, features = ["alloc"] }
 subtle = { version = "2.6", default-features = false }
 glob-match = "0.2"
 rand = "0.8"
-ring = "0.17"
+# The library for every key, for TLS too: signatures, HMAC, HKDF, AES-GCM and random numbers
+# (ADR-0048). The keys that check attenuo's own signatures and DPoP proofs go to it through
+# attenuo-token's `primitives`.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "alloc"] }
 tempfile = "3"
 # `statfs(2)` for the network-filesystem check (attenuo-audit); the version tempfile already uses.
 rustix = { version = "1.1", features = ["fs"] }
@@ -89,7 +91,7 @@ criterion = { version = "0.8", default-features = false, features = ["cargo_benc
 # the tests. rustls and tokio-rustls serve `[server.tls]` in attenuo-server and the test TLS
 # servers; they are the versions reqwest already brings in. The provider is `aws-lc-rs`, which
 # has a post-quantum key exchange, as attenuo-tls sets it up (ADR-0048).
-rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 # Path building for RFC 8705 `tls_client_auth` in attenuo-server (`src/client_pki.rs`): the

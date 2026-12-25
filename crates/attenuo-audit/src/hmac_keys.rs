@@ -32,7 +32,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use attenuo_core::fingerprint::Fingerprint;
 use attenuo_core::tenant::DEFAULT_TENANT;
 use attenuo_core::{Charge, TenantId, WindowCharge};
-use ring::hmac;
+use aws_lc_rs::hmac;
 use zeroize::Zeroizing;
 
 use crate::budget::{CounterKey, ValueKey};

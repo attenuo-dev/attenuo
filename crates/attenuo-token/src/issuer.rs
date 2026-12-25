@@ -1214,7 +1214,7 @@ mod tests {
 
     /// Every key file that loads signs tokens, whichever of the forms in use it has: PKCS#8
     /// version 1, or version 2 with the public key under the tag of RFC 5958 or under the one
-    /// that older versions of `ring` wrote.
+    /// that early versions of the library `ring` wrote.
     #[test]
     fn every_form_of_key_file_signs_tokens() {
         let made = SigningKey::generate().unwrap();
@@ -1349,7 +1349,7 @@ mod tests {
     }
 
     /// A signer that names the identity point and answers every message with `R` = identity,
-    /// `s` = 0, which `ring` verifies for any message under that key.
+    /// `s` = 0, which `aws-lc-rs` verifies for any message under that key.
     struct IdentityProbe;
 
     impl ExternalSigner for IdentityProbe {

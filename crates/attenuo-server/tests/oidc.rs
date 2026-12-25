@@ -15,13 +15,13 @@ use attenuo_server::config::{
     AgentConfig, CapSpec, IdJagCeilingConfig, IdpConfig, IdpCredential, RootGrant,
 };
 use attenuo_server::{AppState, Config};
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use axum::routing::get;
 use axum::{Json, Router};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use reqwest::StatusCode;
-use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::{json, Value};
 use time::OffsetDateTime;
 
@@ -60,7 +60,7 @@ struct IdpKey {
 
 impl IdpKey {
     fn generate(kid: &str) -> Self {
-        let rng = ring::rand::SystemRandom::new();
+        let rng = aws_lc_rs::rand::SystemRandom::new();
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
         let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
         Self {

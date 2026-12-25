@@ -423,7 +423,11 @@ mod tests {
     #[tokio::test]
     async fn requests_carry_the_peer_address() {
         let (addr, stop, task) = start(Duration::from_secs(5)).await;
-        let body = reqwest::get(format!("http://{addr}/peer"))
+        let body = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+            .build()
+            .unwrap()
+            .get(format!("http://{addr}/peer"))
+            .send()
             .await
             .unwrap()
             .text()

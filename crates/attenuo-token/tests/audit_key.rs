@@ -10,10 +10,10 @@ use attenuo_token::{
     verify_detached, ApprovalGrant, DelegatedKey, ExternalSigner, Issuer, IssuerConfig,
     KeyCertificate, SignatureClass, SignerError, SignerErrorKind, TokenError, Verifier, TOKEN_TYPE,
 };
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use ring::rand::{SecureRandom, SystemRandom};
-use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::{json, Value};
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};

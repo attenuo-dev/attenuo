@@ -24,9 +24,9 @@ use std::time::{Duration, Instant};
 
 use attenuo_token::testing::HedgedSigner;
 use attenuo_token::ExternalSigner as _;
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use ring::signature::{Ed25519KeyPair, KeyPair as _};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -108,7 +108,7 @@ enum Key {
 
 impl Key {
     fn new() -> Self {
-        let rng = ring::rand::SystemRandom::new();
+        let rng = aws_lc_rs::rand::SystemRandom::new();
         let doc = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
         Self::Pair(Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap())
     }

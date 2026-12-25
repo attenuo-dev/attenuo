@@ -44,7 +44,7 @@ base64 = { workspace = true }
 clap = { workspace = true, features = ["env"] }
 hex = { workspace = true }
 reqwest = { workspace = true }
-ring = { workspace = true }
+aws-lc-rs = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -64,9 +64,6 @@ zeroize = { workspace = true }
 rustix = { version = "1", default-features = false, features = ["std", "process", "fs"] }
 
 [dev-dependencies]
-# A plain `reqwest::Client` in a test, with the provider the client brings itself; attenuo's own
-# clients are made with attenuo-tls's.
-reqwest = { workspace = true, features = ["rustls-tls"] }
 tempfile = { workspace = true }
 # `tests/store.rs` reads the Postgres schema it imported into with the store's test access.
 attenuo-audit = { workspace = true, features = ["testing"] }

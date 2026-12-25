@@ -524,7 +524,9 @@ mod tests {
         let dir = work_dir("status");
         let log = dir.join("child.log");
         let mut child = sh("sleep 60", &log);
-        let http = reqwest::Client::new();
+        let http = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+            .build()
+            .unwrap();
         let url = format!("http://127.0.0.1:{port}/healthz");
         let e = wait_started(
             "attenuo-server",

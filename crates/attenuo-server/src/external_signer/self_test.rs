@@ -80,7 +80,7 @@ mod tests {
     use std::sync::Arc;
 
     use attenuo_token::{ExternalSigner, IssuerConfig, SignerError, SignerErrorKind};
-    use ring::signature::{Ed25519KeyPair, KeyPair as _};
+    use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
 
     use super::*;
 
@@ -110,7 +110,7 @@ mod tests {
     }
 
     fn key() -> (Issuer, Arc<Counting>) {
-        let doc = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let doc = Ed25519KeyPair::generate_pkcs8(&aws_lc_rs::rand::SystemRandom::new()).unwrap();
         let signer = Arc::new(Counting {
             key: Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap(),
             asked: AtomicUsize::new(0),

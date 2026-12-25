@@ -28,7 +28,7 @@
 //!   revoked may still be renewed, and nothing sweeps expired runs yet.
 
 use attenuo_core::fingerprint::Fingerprint;
-use ring::hmac;
+use aws_lc_rs::hmac;
 
 use crate::error::AuditError;
 
@@ -86,7 +86,7 @@ impl SpanKey {
 
     /// A fresh random key (the memory store's, which lives as long as its index).
     pub(crate) fn random() -> Result<Self, AuditError> {
-        let rng = ring::rand::SystemRandom::new();
+        let rng = aws_lc_rs::rand::SystemRandom::new();
         let key = hmac::Key::generate(hmac::HMAC_SHA256, &rng)
             .map_err(|_| AuditError::Storage("could not generate a span key".into()))?;
         Ok(Self(key))

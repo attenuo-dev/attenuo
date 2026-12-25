@@ -20,9 +20,9 @@ use std::time::Instant;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use ring::signature::{UnparsedPublicKey, ED25519};
 
 use crate::error::TokenError;
+use crate::primitives::verify_ed25519;
 use crate::signer::{IssuerKey, SignatureClass};
 
 /// Context prefix reserved for `ou_sig` (see [`crate::claims::OU_SIG_CONTEXT`]).
@@ -149,12 +149,13 @@ pub fn verify_detached(
     payload: &[u8],
     signature_b64: &str,
 ) -> bool {
-    let Ok(sig) = URL_SAFE_NO_PAD.decode(signature_b64) else {
+    let (Ok(public_key), Ok(sig)) = (
+        <&[u8; 32]>::try_from(public_key),
+        URL_SAFE_NO_PAD.decode(signature_b64),
+    ) else {
         return false;
     };
-    UnparsedPublicKey::new(&ED25519, public_key)
-        .verify(&frame(context, payload), &sig)
-        .is_ok()
+    verify_ed25519(public_key, &frame(context, payload), &sig)
 }
 
 #[cfg(test)]

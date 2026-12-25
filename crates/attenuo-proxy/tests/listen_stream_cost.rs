@@ -251,7 +251,9 @@ async fn end_to_end() -> anyhow::Result<()> {
             vec![UpstreamConfig::new(SERVER, up.url("/mcp"))],
         );
         let proxy = spawn_router(router(config, authorizer)).await?;
-        let client = reqwest::Client::new();
+        let client = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+            .build()
+            .unwrap();
         let mut samples = Vec::new();
         let mut reads = Vec::new();
         for run in 0..runs + 1 {
