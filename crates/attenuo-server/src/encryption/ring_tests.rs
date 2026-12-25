@@ -344,7 +344,7 @@ impl Kek {
         *self.refuse_unwrap.lock().unwrap() = kind;
     }
 
-    fn give_other_key_for(&self, id: Option<&str>) {
+    pub(super) fn give_other_key_for(&self, id: Option<&str>) {
         *self.other_key_for.lock().unwrap() = id.map(str::to_owned);
     }
 
@@ -3378,7 +3378,7 @@ fn an_open_that_meets_keys_made_meanwhile_writes_no_row() {
 }
 
 /// A page that may make no call learns nothing of a kept key that is due: the key stays, and the
-/// next use reads neither its row nor the chain again.
+/// next use reads the chain no more and its row only to see whether it was wrapped again.
 #[test]
 fn a_page_that_may_not_ask_leaves_the_kept_keys() {
     let mut fx = Fx::new();
@@ -3393,7 +3393,9 @@ fn a_page_that_may_not_ask_leaves_the_kept_keys() {
     assert_eq!(ring.held_for_tests(), kept);
     let read = fx.rows.calls.load(Ordering::SeqCst);
     ring.open_record(theirs[0].envelope()).unwrap();
-    assert_eq!(fx.rows.calls.load(Ordering::SeqCst), read);
+    // The two keys are asked for again, each after a look at its row. None is read anew.
+    assert_eq!(fx.rows.calls.load(Ordering::SeqCst), read + 2);
+    assert_eq!(ring.held_for_tests(), kept);
 }
 
 /// Readers do not take from the ring what it seals with: a page of five entries under keys of

@@ -342,7 +342,7 @@ impl Inner {
             .ok_or_else(|| AuditError::Storage("the store of the keys is not open yet".into()))
     }
 
-    fn log(&self) -> Result<Arc<dyn ChainKeyRecords>, AuditError> {
+    pub(super) fn log(&self) -> Result<Arc<dyn ChainKeyRecords>, AuditError> {
         let log = self.stores()?.log.upgrade();
         log.ok_or_else(|| AuditError::Storage("the audit log is closed".into()))
     }

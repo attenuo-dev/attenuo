@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use attenuo_audit::record_seal::testing::unavailable;
-use attenuo_audit::record_seal::ChainKeyRecords;
+use attenuo_audit::record_seal::{rewrap_record, ChainKeyRecords};
 use attenuo_audit::sealed_log::{
     clear_after_sealed, key_record, KEY_RECORD_TOOLS, KEY_STATE_TOOLS, REWRAP_TOOL,
 };
@@ -235,7 +235,10 @@ where
             let mut named = keys[0].clone();
             named.kek_version += n;
             let r = record(20 + n as usize);
+            let version = named.kek_version;
             let r = key_record(REWRAP_TOOL, named, by, r.id, r.at);
+            let made = rewrap_record(&*s.log, &t, version, by, r.id, r.at).unwrap();
+            assert_eq!(made, r, "{t}");
             // It is of no other kind, and with any other member it is none.
             not_taken(s.log.append_key_record(&t, r.clone()));
             not_taken(s.log.append_key_state(&t, r.clone()));

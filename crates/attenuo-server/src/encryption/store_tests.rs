@@ -37,6 +37,7 @@ use crate::{AppState, Config};
 mod delegated_tests;
 mod outage_tests;
 pub(crate) mod reader_tests;
+mod rewrap_tests;
 mod running_tests;
 pub(crate) mod server_tests;
 pub(crate) mod vault_tests;

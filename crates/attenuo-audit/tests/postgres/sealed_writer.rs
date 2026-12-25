@@ -21,7 +21,8 @@ use crate::audit::{log, signed, sql};
 use crate::cluster::Bare;
 use crate::common::sealed::{
     a_failed_commit_of_a_sealed_record_is_told_apart,
-    a_record_that_cannot_be_sealed_is_not_written, acme, an_entry_gives_its_record,
+    a_record_that_cannot_be_sealed_is_not_written,
+    a_slow_key_service_holds_no_place_of_other_tenants, acme, an_entry_gives_its_record,
     an_outage_is_recorded_in_the_clear, chains_link_under_load,
     denials_and_revocations_are_recorded_without_keys, encrypted,
     records_are_sealed_after_their_keys, revocation, sealing_of, stamped,
@@ -84,6 +85,14 @@ fn nothing_is_written_for_a_record_that_cannot_be_sealed() {
     check(
         "nothing_is_written_for_a_record_that_cannot_be_sealed",
         |_, s| a_record_that_cannot_be_sealed_is_not_written(s),
+    );
+}
+
+#[test]
+fn a_slow_key_service_leaves_the_others_their_places() {
+    check(
+        "a_slow_key_service_leaves_the_others_their_places",
+        |_, s| a_slow_key_service_holds_no_place_of_other_tenants(s),
     );
 }
 

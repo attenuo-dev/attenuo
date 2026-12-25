@@ -9,10 +9,12 @@ use attenuo_audit::postgres::{import_sqlite, ImportOptions, PostgresEncryptionSt
 use attenuo_audit::seal::{Cell, KeyPart};
 use attenuo_audit::value_seal::ValueSealing as _;
 use attenuo_audit::{
-    enable_encryption_record, LeaderConfig, PostgresAudit, PostgresLeaseStore, SessionPut,
+    enable_encryption_record, AuditError, LeaderConfig, PostgresAudit, PostgresLeaseStore,
+    SessionPut,
 };
 use attenuo_core::TenantId;
-use attenuo_kms::WrapErrorKind;
+use attenuo_kms::testing::FakeWrapper;
+use attenuo_kms::{Clock as _, WrapErrorKind};
 use attenuo_policy::{ArgType, OutputLabel, ToolAttrs};
 use serde_json::{json, Value};
 
@@ -20,7 +22,8 @@ use super::import_tests::verify_keys;
 use super::of_server::TestKeys;
 use super::offline::OfflineRing;
 use super::outage::{KeyFault, KeyState, SETTLED};
-use super::ring::MAKE_BACKOFF;
+use super::rewrap::{Bounds, End, RewrapRun, Stop};
+use super::ring::{RingError, MAKE_BACKOFF};
 use super::store_tests::reader_tests::{readers_take_no_key_from_the_calls, OldRows};
 use super::store_tests::server_tests::{
     console_session, enabled_store, limited_and_not, limits, with_repo, KeyFile, Switched, DAMAGE,
@@ -57,7 +60,8 @@ async fn enable_at(db: &Db, d: &Deployment, epoch: u64) {
         let step = PostgresEncryptionStep::begin(&config).unwrap();
         step.passed().unwrap();
         let section = d.section.as_ref().unwrap();
-        let kek = build_wrapper(section).unwrap();
+        let of_section = || build_wrapper(section).unwrap();
+        let kek = d.service.clone().unwrap_or_else(of_section);
         let (id, now) = (uuid::Uuid::new_v4(), time::OffsetDateTime::now_utc());
         let record = enable_encryption_record("ops", kek.backend(), kek.key_ref(), id, now);
         assert!(step.record(record.unwrap()).unwrap());
@@ -944,4 +948,108 @@ async fn a_node_with_other_run_limit_keys_never_leads() {
     db.run_out();
     let again = node(&db, &d, "b").await;
     serves(&again).await;
+}
+
+/// One run of a rewrap by `node`, in the term it leads in.
+async fn rewrap(node: &Node) -> RewrapRun {
+    let run = |s: &AppState| {
+        let keys = s.encryption().keys().unwrap();
+        let by = "urn:attenuo:admin:ops";
+        keys.rewrap(&**s.unscoped_leases(), by, &Bounds::default())
+    };
+    in_term(node.state(), run).await.unwrap()
+}
+
+/// The leader wraps every key again, and the old version is disabled: the node that is not told
+/// takes over with the keys it had opened before, and so does the first one after it, also without
+/// the row of the store's first data key. A node that lost the lead replaces no row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_goes_on_after_a_rewrap_by_the_node_before() {
+    let test = "a_takeover_goes_on_after_a_rewrap_by_the_node_before";
+    let Some(db) = Db::new(test).await else {
+        return;
+    };
+    let mut d = KeyFile::new().deployment();
+    let kek = Arc::new(FakeWrapper::default());
+    d.service = Some(kek.clone());
+    enable(&db, &d).await;
+    // The command dates its keys by the clock of the machine, and the nodes' come after them.
+    let ahead = std::time::SystemTime::now().duration_since(d.clock.now().wall);
+    d.clock
+        .advance(ahead.unwrap_or_default() + Duration::from_secs(60));
+    let a = node(&db, &d, "a").await;
+    let b = node(&db, &d, "b").await;
+    let int = |sql: &str| db.admin.with_raw_tx(|tx| tx.value_i64(sql)).unwrap();
+    let text = |sql: &str| db.admin.with_raw_tx(|tx| tx.value_text(sql)).unwrap();
+    let mut leases = Vec::new();
+    for (n, name) in [(&a, "alice-0001"), (&b, "bob-0002"), (&a, "carol-0003")] {
+        // Each key is newer than the one before.
+        d.clock.advance(Duration::from_secs(1));
+        db.run_out();
+        serves(n).await;
+        leases.push((mint(&db, &d, n, name).await, name));
+    }
+    let limits_under =
+        || text("SELECT value::json->>'dek' FROM budget_meta WHERE key = 'span_key'");
+    let first = limits_under();
+    let rows = db.key_rows();
+
+    kek.wrap_with(2);
+    let run = rewrap(&a).await;
+    assert!(matches!(run.end, End::Finished), "{run:?}");
+    assert_eq!(i64::try_from(run.rewrapped), Ok(rows));
+    assert_eq!(
+        int("SELECT count(*) FROM encryption_keys WHERE kek_version < 2"),
+        0
+    );
+    assert_ne!(limits_under(), first);
+    // What stood there before is kept: each wrapped key and the three keys of the run limits.
+    assert_eq!(int("SELECT count(*) FROM encryption_replaced"), rows + 3);
+    assert_eq!(
+        int("SELECT count(*) FROM audit WHERE tool = 'encryption.rewrap'"),
+        1
+    );
+
+    kek.allow_from(2);
+    d.clock.advance(Duration::from_secs(301));
+    let gone = format!("DELETE FROM encryption_keys WHERE dek_id = '{first}'");
+    db.admin.execute_batch(&gone).unwrap();
+    timer(&a).await;
+    for n in [&b, &a] {
+        db.run_out();
+        serves(n).await;
+        let keys = n.state().encryption().keys().unwrap().clone();
+        assert_eq!(keys.0.run_limits.open_copies(), 2);
+        assert_eq!(keys.state(), KeyState::Up);
+        for (lease, name) in &leases {
+            assert_eq!(subject(&db, &d, n, lease).await, *name);
+        }
+    }
+    assert_eq!(db.key_states(), "", "no outage");
+
+    // The other one leads by now. This one finds out at its first write, or by its lease before.
+    kek.wrap_with(3);
+    db.run_out();
+    serves(&b).await;
+    // Taking over can make a key, which is wrapped with the newest version at once.
+    let newest = || int("SELECT count(*) FROM encryption_keys WHERE kek_version > 2");
+    let made = newest();
+    let run = rewrap(&a).await;
+    let fenced = matches!(
+        run.end,
+        End::Stopped(
+            Stop::Store(AuditError::LeaderFenced { .. } | AuditError::NotLeader { .. })
+                | Stop::Keys(RingError::Store(
+                    AuditError::LeaderFenced { .. } | AuditError::NotLeader { .. }
+                ))
+        )
+    );
+    assert!(fenced, "{run:?}");
+    assert_eq!(run.rewrapped, 0);
+    assert_eq!(newest(), made, "nothing was done");
+    let run = rewrap(&b).await;
+    assert!(matches!(run.end, End::Finished), "{run:?}");
+    let verify = |s: &AppState| s.unscoped_audit().verify_chain().unwrap();
+    let chain = in_term(b.state(), verify).await;
+    assert!(chain.ok, "{chain:?}");
 }

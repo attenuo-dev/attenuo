@@ -618,7 +618,7 @@ A tenant's chain that was brought in with `attenuo tenant import` is two logs in
 
 ### Amendment (2026-12-25): the record of a rewrap
 
-The first part of plan PR 10 fixed the form and the meaning of `encryption.rewrap` (sections 2 and 3). Nothing writes one yet.
+The first part of plan PR 10 fixed the form and the meaning of `encryption.rewrap` (sections 2 and 3).
 
 1. **It has the form of a key record** (section 2, item 1), like the records about an outage: an allowed admin record of the server with the reason `admin_action`, and the member `encryption`. That names the newest data key the chain vouches for, with one difference from the key's own record: `kek_version` is the version of the KEK that every key of the tenant is wrapped under now. It has no counts and no other member. How many keys were wrapped again is in the command's answer and in the server's log.
 2. **One record for a rewrap that is finished.** It says that no key row of the tenant needs an older version of the KEK any more. A rewrap that stopped, or that left a key it could not open, writes none, and the older versions have to stay enabled. The next run goes on with what is left and writes the record. Who asked for a rewrap is in an ordinary admin record, which is sealed and is written before the first key is touched.
@@ -628,7 +628,7 @@ The first part of plan PR 10 fixed the form and the meaning of `encryption.rewra
 
 ### Amendment (2026-12-25): what the stores do in a rewrap
 
-The second part of plan PR 10 built what the stores need for a rewrap (section 3). Nothing calls it yet.
+The second part of plan PR 10 built what the stores need for a rewrap (section 3).
 
 1. **A wrapped key is replaced only over the bytes that were read.** The backend, reference and version of the KEK change together with the bytes, in one statement. The row is locked in a way that lets records be sealed under the key meanwhile. The id, the commitment and the state never change. A row that holds other bytes by then, or a newer version of the same KEK, is left as it is. So of two runs at once one replaces the row, and the other reads it again.
 2. **On Postgres two functions do it, and there is no grant.** The server's login gets no right to update those columns. `encryption_replace_wrapped` replaces a key of the tenant that the transaction names, and `encryption_replace_run_limit_keys` the three keys of the run limits, all or none, sealed ones by sealed ones. The database cannot tell a wrapped key from other bytes. So whoever holds the server's login can put bytes there that open nothing, as it can add a row today, and item 3 is the way back.
@@ -640,6 +640,26 @@ The second part of plan PR 10 built what the stores need for a rewrap (section 3
    - When they are others (somebody made the schema again, or changed the rows outside attenuo), its takeover fails. When it could not open them at the takeover, because the row of their data key was damaged or the key service did not answer, it may lead before it can tell. It refuses every counted call until it can. The timer of the keys tries again, and the node gives up the lead as soon as a run of it has opened them, as a rule within a minute after they can be opened. It does not lead again before a restart, unless its own envelopes are put back. The log says so.
 
    A node that stayed would refuse every counted call until somebody restarts it, while another node can serve. Clear keys have had the same rule since the import was built. When every node was started before the keys were replaced and has used its own, none leads until one is restarted: each log names the reason and asks for the restart, `/leaderz` finds no leader, and `/readyz` answers 200 with `standby` on each, so a check of `/readyz` alone does not see it.
+
+### Amendment (2026-12-25): the run of a rewrap
+
+The third part of plan PR 10 built the run itself (section 7) and what a running server does with keys that were wrapped again. Nothing starts a run yet: the route and the command are the last part.
+
+1. **A run reads what is left from the rows.** It holds the KEK to the store first, as every use that makes a key does, and finds out which version is the newest: that of a wrap made for this purpose, or a newer one that a key record or an `encryption.rewrap` of the chain names. Then it goes through every row with an older version, whatever its state. There is no other note of its progress. So a run that was cut off anywhere is gone on with by the next one, on the same node or another.
+2. **A key is held to its commitment before its row changes.** The KEK wraps it again and unwraps what it made, and the key that comes back has to match the commitment in the audit chain. A key that no record names, a spare or one that was never used, is held to its row's. Only then does the new wrapped key take the place of the old one, over the bytes that were read. When the store's answer is lost, the row says whether it was done.
+3. **A key that does not come back stays as it is.** Its row is named with the reason in the answer and in the log, and holds up no other row. The run is then not finished: no record is written, and the older version has to stay enabled. A key service that cannot be reached, or a store fault, ends the run where it is.
+4. **The end of a run.** The rows are read once more. When none needs an older version, the three keys of the run limits are sealed again under the data key of now. That can make a new key, so the rows are read again after it, at a moment when this node makes no key, and only when still none needs an older version does `encryption.rewrap` go into the chain. Otherwise the answer is that rows are left. When a key of a still newer version was recorded meanwhile, the rows are held to that version. A run that finds nothing to do seals nothing again and writes no record, unless the chain has no record for this version: a run was cut off just before it, or a prune took it. A KEK that only has version 1 gets no record.
+5. **Who reads the record.** Operators and auditors, for whether an older version may be disabled. In the server only the run itself does, for the newest version (item 1) and for whether to write one (item 4). When a prune took the record, the newest version comes from the wrap and from the key records, which a prune writes again, and the next run writes the record once more. No key is opened or refused by it.
+6. **A bound.** A caller can limit a run in rows and in time. The run then answers how many rows are left and where it stopped, and the caller asks again from there. No row is begun after the time, and one is tried in any case. It is no deadline of the answer: the row that was begun ends, the first step of a run and its end take a few calls to the KEK more, and the end waits for a key that is being made.
+7. **A running server does not have to be told.** A ring that would ask the KEK for a key it holds first reads the key's row again. When the row has another wrapped key it asks for that one, holds it to the key and goes on with it. When that one is refused or gives another key, only this row is refused, and the ring asks for the wrapped key it has. So a node that slept through a rewrap goes on after the older version was disabled, and a damaged row takes no key from a node that has it. A row that has an older version than the wrapped key the ring holds is not taken. The node that runs the rewrap puts the new wrapped keys into its cache itself.
+
+**Known limits.**
+
+- A KEK of several nodes can answer from one that has not seen the rotation. The run leaves a row as it is when it was wrapped with an older version than the newest that is known. But a server whose node of the KEK is behind can make a key under the older version after the rows were read for the last time. The guide will ask for a second run before the older version is disabled; it finds such a key, and changes nothing when there is none.
+- `encryption.rewrap` says what was so when it was written. It is no proof that no older row was put back later, for example by a restore of a backup from before it. After a restore a rewrap is run again.
+- A process that read a row before the rewrap and asks the KEK after the older version was disabled is refused once. The next use reads the row again.
+- When the older version is disabled and a ring cannot read the row of its own key, or gets no valid answer about the new wrapped key, the refusal of the one it holds is taken for a withdrawal: it lets go of its keys and the log records it. The next use that can read the rows has them back. A withdrawal is never put off for a fault beside it.
+- A run that did a late row and was cut off before its record leaves it to the record of before, which names the same version: the next run finds nothing to do.
 
 ### 10. Out of scope
 

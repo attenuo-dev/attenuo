@@ -856,6 +856,40 @@ impl KeyCache {
         st.keys.get(&row.0).is_some_and(fresh) || st.paused(&row, &now).is_some()
     }
 
+    /// What [`KeyCache::unwrap`] would answer for this wrapped key now, when it needs no call to
+    /// the key service for that: the key that is not due, or during a pause what the pause leaves.
+    /// `None` when it would make a call or wait for one, and nothing was asked then. For a caller
+    /// that has something to do before a call.
+    pub fn answer_without_a_call(
+        &self,
+        wrapper: &dyn KeyWrapper,
+        wrapped: &Wrapped,
+        ctx: &WrapContext,
+    ) -> Option<Result<KeyHandle, WrapError>> {
+        let tenant = ctx.tenant();
+        let row: RowKey = (
+            (ctx.key_id().to_owned(), ctx.purpose()),
+            source_digest(wrapper, wrapped),
+        );
+        let now = self.clock.now();
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        inner.sweep_tenant(tenant, &now, self.config.max_unavailable);
+        let used = next(&mut inner.uses);
+        let st = inner.tenants.get_mut(tenant)?;
+        let generation = st.generation;
+        let paused = st.paused(&row, &now);
+        let under_way = st.flights.get(&row).is_some_and(|f| !f.overdue());
+        match st.keys.get_mut(&row.0).filter(|e| e.knows(&row.1)) {
+            Some(e) if !e.due(&now, self.config.cache_for) || paused.is_some() => {
+                e.used = used;
+                Some(Ok(self.handle(tenant, &row.0, generation, e)))
+            }
+            _ if under_way => None,
+            _ => paused.map(Err),
+        }
+    }
+
     /// The key of `ctx` as [`KeyCache::unwrap`] gives it once a call failed with `error`, but
     /// with no call made: for a caller that knows that the key service cannot be used now. `error`
     /// is one of the service or the credential, not of the key.

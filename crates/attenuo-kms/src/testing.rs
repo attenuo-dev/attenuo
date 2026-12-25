@@ -66,12 +66,15 @@ impl Clock for ManualClock {
     }
 }
 
-/// A key the fake holds: the context it was wrapped for and its bytes.
-type Stored = (WrapContext, Zeroizing<[u8; KEY_LEN]>);
+/// A key the fake holds: the KEK version that wrapped it, the context it was wrapped for and its
+/// bytes.
+type Stored = (u32, WrapContext, Zeroizing<[u8; KEY_LEN]>);
 
 /// A fake key service. It wraps by keeping the key and handing out a random handle bound to
 /// the context, and counts its calls. Hooks make the next calls fail: for every tenant (a
-/// shared credential or an outage) or for one tenant (that tenant's key).
+/// shared credential or an outage) or for one tenant (that tenant's key). Its KEK has versions, as
+/// one at Vault has: it wraps with the newest, and says no to a wrapped key whose version was
+/// disabled or is not the one that it names.
 #[derive(Default)]
 pub struct FakeWrapper {
     keys: Mutex<HashMap<Vec<u8>, Stored>>,
@@ -80,6 +83,23 @@ pub struct FakeWrapper {
     unwraps: AtomicU64,
     unwraps_by_tenant: Mutex<HashMap<String, u64>>,
     on_unwrap: Mutex<Option<OnUnwrap>>,
+    versions: Mutex<Versions>,
+}
+
+/// The versions of the fake's KEK: the newest, and the oldest that still unwraps.
+#[derive(Clone, Copy)]
+struct Versions {
+    newest: u32,
+    allowed_from: u32,
+}
+
+impl Default for Versions {
+    fn default() -> Self {
+        Self {
+            newest: 1,
+            allowed_from: 1,
+        }
+    }
 }
 
 /// A function the fake runs inside each unwrap, before it answers.
@@ -118,6 +138,22 @@ impl FakeWrapper {
             .on_unwrap
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = f;
+    }
+
+    /// Wrap with version `newest` from now on.
+    pub fn wrap_with(&self, newest: u32) {
+        let mut versions = self.versions.lock().unwrap_or_else(PoisonError::into_inner);
+        versions.newest = newest;
+    }
+
+    /// Unwrap nothing that a version before `oldest` wrapped from now on.
+    pub fn allow_from(&self, oldest: u32) {
+        let mut versions = self.versions.lock().unwrap_or_else(PoisonError::into_inner);
+        versions.allowed_from = oldest;
+    }
+
+    fn versions(&self) -> Versions {
+        *self.versions.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// How many unwrap calls were made, failed ones included.
@@ -169,6 +205,7 @@ impl KeyWrapper for FakeWrapper {
         _deadline: Instant,
     ) -> Result<Wrapped, WrapError> {
         self.hook(ctx)?;
+        let version = self.versions().newest;
         let mut handle = vec![0u8; 16];
         SystemRandom::new()
             .fill(&mut handle)
@@ -176,8 +213,8 @@ impl KeyWrapper for FakeWrapper {
         self.keys
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(handle.clone(), (ctx.clone(), Zeroizing::new(*key)));
-        Ok(Wrapped::new(1, handle))
+            .insert(handle.clone(), (version, ctx.clone(), Zeroizing::new(*key)));
+        Ok(Wrapped::new(version, handle))
     }
 
     fn unwrap(
@@ -201,9 +238,16 @@ impl KeyWrapper for FakeWrapper {
             f();
         }
         self.hook(ctx)?;
+        let (asked, allowed_from) = (wrapped.kek_version(), self.versions().allowed_from);
         let keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
         match keys.get(wrapped.as_bytes()) {
-            Some((c, k)) if c == ctx => Ok(Zeroizing::new(**k)),
+            Some((v, c, _)) if c == ctx && *v == asked && asked < allowed_from => {
+                Err(WrapError::new(
+                    WrapErrorKind::KeyDisabled,
+                    "this version of the KEK is disabled",
+                ))
+            }
+            Some((v, c, k)) if c == ctx && *v == asked => Ok(Zeroizing::new(**k)),
             _ => Err(WrapError::new(
                 WrapErrorKind::UnwrapRefused,
                 "the fake key service has no such key for this context",

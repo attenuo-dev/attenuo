@@ -64,8 +64,8 @@ use crate::log::AuditEntry;
 use crate::opening::{open_through, Marks, NotOpened, OpenTx, Reads, Within};
 use crate::seal::{RecordEnvelope, TagField};
 use crate::sealed_log::{
-    clear_after_sealed, header_only_form, key_record, KEY_RECORD_TOOLS, KEY_STATE_TOOLS,
-    REWRAP_TOOL,
+    clear_after_sealed, header_only_form, key_record, DEK_CREATED_TOOL, KEY_RECORD_TOOLS,
+    KEY_STATE_TOOLS, REWRAP_TOOL,
 };
 use crate::tenant_import::IMPORT_TOOL;
 
@@ -208,7 +208,7 @@ pub trait ChainKeyRecords: Send + Sync {
     /// Append `record`, that every key of `tenant` was wrapped again ([`REWRAP_TOOL`]), to its
     /// chain, and return once it is durable. It needs no key. It may not use the checkpoint slack.
     /// The key it names has a record in the chain, and `record` says the same of it but for a
-    /// KEK version that may be newer: the signer signs over no other.
+    /// KEK version that may be newer: the signer signs over no other. [`rewrap_record`] makes it.
     ///
     /// # Errors
     ///
@@ -282,6 +282,35 @@ pub(crate) fn check_key_state(record: &DecisionRecord) -> Result<(), AuditError>
 /// Whether `record` is a record about an outage of a tenant's keys, member for member.
 fn is_key_state(record: &DecisionRecord) -> bool {
     clear_after_sealed(record) && KEY_STATE_TOOLS.contains(&record.tool.as_str())
+}
+
+/// The record that every key of `tenant` is wrapped with version `kek_version` of its KEK or a newer
+/// one now ([`REWRAP_TOOL`]), by `subject`, for [`ChainKeyRecords::append_rewrap`]. It names the data
+/// key that the chain in `log` says was made last, in the words of that key's own record: a KEK
+/// that has another reference since (a key file that was moved) is named as it was then.
+///
+/// # Errors
+///
+/// As [`ChainKeyRecords::key_records`]; [`AuditError::Storage`] when the chain vouches for no data
+/// key.
+pub fn rewrap_record(
+    log: &dyn ChainKeyRecords,
+    tenant: &TenantId,
+    kek_version: u32,
+    subject: &str,
+    id: Uuid,
+    at: OffsetDateTime,
+) -> Result<DecisionRecord, AuditError> {
+    let records = log.key_records(tenant, DEK_CREATED_TOOL)?;
+    let keys = records.into_iter().filter_map(|r| r.encryption);
+    let newest = keys.max_by_key(|key| key.made_at).ok_or_else(|| {
+        AuditError::Storage("the chain has no record of a data key to name in a rewrap".into())
+    })?;
+    let info = EncryptionInfo {
+        kek_version,
+        ..newest
+    };
+    Ok(key_record(REWRAP_TOOL, info, subject, id, at))
 }
 
 /// Refuse a record [`ChainKeyRecords::append_rewrap`] does not take for `tenant`'s chain in `log`.
@@ -545,6 +574,11 @@ impl SealingSlot {
     /// The sealer of `chain`, `None` for a chain written clear.
     pub(crate) fn sealer(&self, chain: &ChainRef) -> Option<Arc<dyn RecordSealer>> {
         self.sealing.get()?.tenant(&tenant_of(chain))
+    }
+
+    /// Whether [`Self::item`] asks for keys for `record`, and so may wait for a key service.
+    pub(crate) fn needs_keys(&self, chain: &ChainRef, record: &DecisionRecord) -> bool {
+        !stays_clear(record) && self.seals(chain)
     }
 
     /// Whether the records of `chain` are sealed as they are written.
