@@ -199,7 +199,8 @@ pub async fn readyz(
     }
     // Delegated token keys: `failing` while the next one cannot be made, `none` while no token
     // can be signed. Shown and not counted, for the reasons of the signer above.
-    // Without them it is there only when the rows of a time before cannot be read or withdrawn.
+    // Without them it is there only while the rows of a time before are not read or not
+    // withdrawn.
     if let Some(status) = state.delegated_keys().status() {
         body["checks"]["delegated_key"] = json!(status.as_str());
     }

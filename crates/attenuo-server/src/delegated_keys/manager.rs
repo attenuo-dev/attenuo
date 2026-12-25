@@ -90,6 +90,9 @@ pub(crate) struct Manager {
     failing: AtomicBool,
     /// Whether no key signs only because the next one has to wait for room.
     waiting: AtomicBool,
+    /// Whether this node took over and has not read the rows since: until then it trusts no key
+    /// of before.
+    unread: AtomicBool,
     gate: Gate,
     started: std::time::Instant,
 }
@@ -272,6 +275,7 @@ impl Manager {
             stepping: Mutex::default(),
             failing: AtomicBool::new(false),
             waiting: AtomicBool::new(false),
+            unread: AtomicBool::new(false),
             gate: Gate::default(),
             started: std::time::Instant::now(),
         }
@@ -498,7 +502,10 @@ impl Manager {
     /// At the start of a takeover, before the node can serve the new term: forget the keys of an
     /// earlier one and have the keys in force trust none of them. Another leader may have
     /// withdrawn them, and whether it did stands in the rows, which are read later and may not be
-    /// readable then. It waits for no key service and no step.
+    /// readable then.
+    ///
+    /// It does not wait for a step that waits for the authority. It does wait for the last part
+    /// of a keys reload, and for a key that is being recorded and stored.
     ///
     /// # Errors
     ///
@@ -511,6 +518,7 @@ impl Manager {
         self.goes_on()?;
         self.forget(&mut state);
         state.pair = Some(pair);
+        self.unread.store(true, Ordering::Relaxed);
         self.hold_none()?;
         Ok(())
     }
@@ -735,11 +743,14 @@ impl Manager {
     }
 
     /// How the delegated keys are; `None` when the issuer key signs the tokens and nothing is
-    /// wrong with the rows of the time before.
+    /// wrong with the rows of the time before. A new leader that serves and has not read them yet
+    /// is `failing` too: the read may be slow and never fail, and the tokens of those keys are
+    /// refused meanwhile.
     pub(super) fn status(&self) -> Option<KeyStatus> {
         let failing = self.failing.load(Ordering::Relaxed);
         if !self.delegates() {
-            return failing.then_some(KeyStatus::Failing);
+            let unread = self.unread.load(Ordering::Relaxed) && self.parts.leadership.is_serving();
+            return (failing || unread).then_some(KeyStatus::Failing);
         }
         Some(if self.signs().is_some() {
             if failing {
@@ -780,6 +791,7 @@ impl Manager {
         }
         state.certificates = certificates;
         state.read = true;
+        self.unread.store(false, Ordering::Relaxed);
         Ok(())
     }
 
@@ -1076,9 +1088,10 @@ impl Manager {
     /// read, those that ended within the hour included, which are the ones the store marks; one
     /// that cannot be read does not stop the withdrawal. Then the store withdraws them, and with
     /// them every row this node had in this term, also when none of them is in force by a clock
-    /// that is wrong now ([`Known`]). Then the record is written. The withdrawal stands when it cannot be recorded, as every action
-    /// that only takes trust away does (it is logged and counted). With `record_first`, for a
-    /// caller whose rights are a tenant's, the record comes first and has to succeed.
+    /// that is wrong now ([`Known`]). Then the record is written. The withdrawal stands when it
+    /// cannot be recorded, as every action that only takes trust away does (it is logged and
+    /// counted). With `record_first`, for a caller whose rights are a tenant's, the record comes
+    /// first and has to succeed.
     ///
     /// A withdrawal that the store does not take is owed: no key is trusted, made or used here
     /// until it is made, which every step tries first.
@@ -1177,6 +1190,7 @@ impl Manager {
         state.owed = None;
         state.known.clear();
         self.failing.store(false, Ordering::Relaxed);
+        self.unread.store(false, Ordering::Relaxed);
         tracing::warn!(
             withdrawn = ?withdrawn,
             in_force = ?in_force,
@@ -1357,6 +1371,9 @@ impl Adopting<'_> {
         let state = &mut *self.state;
         state.changes += 1;
         state.read = after.read;
+        if after.read {
+            self.manager.unread.store(false, Ordering::Relaxed);
+        }
         self.manager.know(state, &after.rows);
         state.certificates = after.certificates;
         state.signing = after.signing;

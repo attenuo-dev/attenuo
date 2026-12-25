@@ -398,16 +398,20 @@ pub struct TenantRegistry {
     ///    tenants reload's, or the default tenant's keys reload's; a takeover's re-read holds
     ///    every tenant's);
     /// 2. this keyring lock;
-    /// 3. the audit store's signer write lock (the default tenant's keys reload prepares its
+    /// 3. the lock of the default tenant's delegated token keys (`crate::delegated_keys`): its
+    ///    keys reload holds it from before it judges the new keys to its swap. After the swap it
+    ///    takes it once more, for a moment and under 5. Nobody waits for the other there: only
+    ///    a keys reload of that tenant takes 5 with this lock held, and one runs at a time;
+    /// 4. the audit store's signer write lock (the default tenant's keys reload prepares its
     ///    signer swap under the keyring lock and holds it to the swap);
-    /// 4. the lock of the digests in force (`Leadership::in_force_lock`, held by a reload's
+    /// 5. the lock of the digests in force (`Leadership::in_force_lock`, held by a reload's
     ///    record on a leader on Postgres to its swap);
-    /// 5. the leadership's lock of changes in memory (`Leadership::change_memory` and
+    /// 6. the leadership's lock of changes in memory (`Leadership::change_memory` and
     ///    `put_back_memory`).
     ///
     /// Inside the store, its lock of chain key changes (`attenuo_audit` `ChainKeys::changing`,
     /// held from a key's check that no other chain holds it to its swap) comes before its
-    /// signer write lock and takes no lock of the server's, so a swap committed under 5 may
+    /// signer write lock and takes no lock of the server's, so a swap committed under 6 may
     /// take it.
     keyring_lock: std::sync::Mutex<()>,
     /// The state of each tenant other than the default as built for its routes (plan PR 8),

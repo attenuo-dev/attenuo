@@ -8060,6 +8060,48 @@ async fn a_takeover_waits_for_the_token_keys_for_a_short_time_only() {
     assert_eq!(b.listed().await.len(), 2);
 }
 
+/// The same where the issuer key signs the tokens: the new leader serves and refuses the tokens of
+/// the delegated key of before, and `/readyz` says so though no read has failed. Once the rows are
+/// read it takes them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_leader_shows_that_it_has_not_read_the_token_keys() {
+    let name = "a_new_leader_shows_that_it_has_not_read_the_token_keys";
+    let Some(mut db) = Db::new(name).await else {
+        return;
+    };
+    for timeout in [
+        &mut db.config.lock_timeout,
+        &mut db.config.statement_timeout,
+        &mut db.config.transaction_timeout,
+        &mut db.config.io_timeout,
+    ] {
+        *timeout = Duration::from_secs(40);
+    }
+    let before = db.delegating("before", &MovedClock::by(0)).await;
+    assert_eq!(before.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(before.ready().await, Some(1));
+    let old = before.mint_root().await;
+    let a = db.node("a").await;
+    a.state().leadership.pause_ticks(true);
+    db.admin
+        .execute_batch("BEGIN; LOCK TABLE delegated_keys IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    fail_over(&before, &a, 2).await;
+    let (status, ready) = a.get("/readyz").await;
+    assert_eq!(status, StatusCode::OK, "{ready}");
+    assert_eq!(ready["checks"]["delegated_key"], "failing", "{ready}");
+    assert!(!a.takes(&old).await);
+    assert!(a.takes(&a.mint_root().await).await);
+    db.admin.execute_batch("COMMIT").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !a.takes(&old).await {
+        assert!(Instant::now() < deadline, "the rows are not read");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (_, ready) = a.get("/readyz").await;
+    assert_eq!(ready["checks"]["delegated_key"], Value::Null, "{ready}");
+}
+
 /// A node without `[encryption]` does not start over a database that holds sealed content,
 /// whether it would lead or stand by, and never takes the lease. Before that row, it starts;
 /// and a standby that started before it does not lead: its takeover fails before it writes.

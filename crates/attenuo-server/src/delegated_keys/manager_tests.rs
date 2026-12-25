@@ -2694,6 +2694,101 @@ fn a_takeover_drops_the_keys_of_an_earlier_term_first() {
     assert!(a.node.verifies(&token) && a.node.signer().is_some());
 }
 
+/// A takeover that was cut off waits for a keys reload with its first thing to do, and the node
+/// leads again by the time its turn comes: it leaves the keys of the later term alone.
+#[test]
+fn a_takeover_that_waited_past_its_term_drops_nothing() {
+    let bed = Bed::new();
+    let a = Leader::new(&bed);
+    a.lead(1);
+    let (token, old) = (a.node.token().unwrap().token, a.scope());
+    let reload = a.node.manager.adopting();
+    std::thread::scope(|threads| {
+        let late = threads.spawn(|| Scope::run(Some(old), || a.node.manager.begin_term()));
+        // Long enough for it to wait. When it is not, the test shows less.
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!late.is_finished());
+        a.lead_again(2);
+        drop(reload);
+        late.join().unwrap().unwrap_err();
+    });
+    assert!(a.node.verifies(&token));
+}
+
+/// A step waits for the authority, which may be a key service that does not answer: a takeover
+/// does not wait for it, and the key of that step is not used.
+#[test]
+fn a_takeover_does_not_wait_for_a_step_that_waits_for_the_authority() {
+    let bed = Bed::new();
+    let a = Leader::new(&bed);
+    a.lead(1);
+    a.lead_again(2);
+    let (manager, scope) = (Arc::clone(&a.node.manager), a.scope());
+    let (done, begun) = std::sync::mpsc::channel();
+    let in_time = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&in_time);
+    bed.authority.meanwhile(move || {
+        std::thread::spawn(move || {
+            let begun = Scope::run(Some(scope), || manager.begin_term());
+            done.send(begun.is_ok()).unwrap();
+        });
+        let begun = begun.recv_timeout(Duration::from_secs(10));
+        seen.store(begun == Ok(true), Ordering::SeqCst);
+    });
+    a.node.manager.turn();
+    assert!(in_time.load(Ordering::SeqCst));
+    assert_eq!(bed.rows().len(), 1, "the key of the first term only");
+    a.node.manager.turn();
+    assert!(a.node.signer().is_some());
+}
+
+/// `/readyz` of a node whose issuer key signs the tokens. A new leader is `failing` until it has
+/// read the rows, also when the read has not failed. One that stands by says nothing of what
+/// failed when it led, and a new term says in the log that they cannot be read, as the first did.
+#[test]
+fn a_new_leader_is_failing_until_it_has_read_the_rows() {
+    let bed = Bed::new();
+    let (_, c) = certified(&bed.authority.issuer(), T, T + LIFETIME);
+    bed.insert(&c);
+    let a = Leader::direct(&bed);
+    let begin = || Scope::run(Some(a.scope()), || a.node.manager.begin_term()).unwrap();
+    let status = || a.node.manager.status();
+    assert_eq!(status(), None);
+    a.lead_again(1);
+    begin();
+    assert_eq!(status(), Some(KeyStatus::Failing));
+    a.leads.set_serving(None);
+    assert_eq!(status(), None, "it does not serve");
+    a.lead_again(2);
+    begin();
+    a.node.manager.turn();
+    assert_eq!(status(), None);
+    // A keys reload reads them too, and a withdrawal leaves none to read.
+    begin();
+    Scope::run(Some(a.scope()), || {
+        a.node.reload_with(bed.authority.issuer_that_signs())
+    })
+    .unwrap();
+    assert_eq!(status(), None);
+    begin();
+    Scope::run(Some(a.scope()), || a.node.withdraw()).unwrap();
+    assert_eq!(status(), None);
+
+    bed.damaged_row(T + 9_000);
+    let unread = "the certificates of the delegated token keys of before cannot be read";
+    for epoch in [3, 4] {
+        a.lead_again(epoch);
+        let ((), log) = logged(|| {
+            begin();
+            a.node.manager.turn();
+        });
+        assert!(log.contains(unread), "{epoch}: {log}");
+        assert_eq!(status(), Some(KeyStatus::Failing));
+    }
+    a.lose();
+    assert_eq!(status(), None);
+}
+
 /// Such a node has a thread while it holds keys of before, and the thread takes them out of memory
 /// when the node does not lead any more, and ends then. A keys reload that brings some back starts
 /// it, and so does a takeover that could not read the rows.

@@ -82,7 +82,7 @@
 //! A node that leads again trusts no delegated key of before until it has read the rows: its
 //! takeover drops them before anything else ([`Keeper::begin_term`]). So one that another leader
 //! withdrew does not come back, also when the thread had no time to drop it or the rows cannot be
-//! read.
+//! read. Until they are read the node refuses the tokens of all of them, and `/readyz` says so.
 //!
 //! # A keys reload and a withdrawal
 //!
@@ -120,7 +120,8 @@ const TICK: Duration = Duration::from_secs(1);
 pub(crate) enum KeyStatus {
     /// A key signs, and the last try to make one went well.
     Ok,
-    /// A key signs, and the next one could not be made so far.
+    /// A key signs, and the next one could not be made so far. Where the issuer key signs the
+    /// tokens: the rows of the time before are not read, or not withdrawn.
     Failing,
     /// No key signs, because so many are in force that the next one has to wait: no token is
     /// issued for up to about a minute.

@@ -42,6 +42,7 @@ Whoever can read the store can still see:
 - The counters of run limits and windows, under keyed names.
 - Console sessions: the identity provider, role and times.
 - The wrapped keys, and which KEK wrapped them.
+- The certificates of [delegated token keys](../reference/http-api.md#certificates-of-token-keys), which are public in any case. No setting turns such keys on yet.
 
 Not encrypted at all, because it is not in the store: the config file, the policies, the issuer key and the server's log.
 
