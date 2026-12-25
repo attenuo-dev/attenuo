@@ -10,7 +10,7 @@
 //!
 //! The keys follow ADR-0040 section 5. The cache times are the bounds of
 //! `attenuo_kms::KeyCache` and are checked by it; `dek_max_age_seconds` and
-//! `index_key_max_age_seconds` are the key ring's (`crate::encryption::ring`).
+//! `index_key_max_age_seconds` are the key ring's (`attenuo-server`, `encryption/ring.rs`).
 
 use std::path::PathBuf;
 
@@ -18,10 +18,10 @@ use serde::{Deserialize, Serialize};
 
 /// The fewest `max_cached_keys`: the key ring's own three keys and those of a page that asks for
 /// the fewest ([`MAX_UNWRAPS_PER_REQUEST_RANGE`]).
-pub const MIN_CACHED_KEYS: usize = OWN_KEYS + MAX_UNWRAPS_PER_REQUEST_RANGE.0;
-/// The keys the key ring keeps for itself: the data key it seals with, its spare and the index
-/// key.
-const OWN_KEYS: usize = crate::encryption::ring::RESERVED_KEYS;
+pub const MIN_CACHED_KEYS: usize = RESERVED_KEYS + MAX_UNWRAPS_PER_REQUEST_RANGE.0;
+/// The keys the server's key ring keeps for itself: the data key it seals with, its spare and the
+/// index key.
+pub const RESERVED_KEYS: usize = 3;
 /// The default `dek_max_age_seconds`: one day.
 pub const DEFAULT_DEK_MAX_AGE_SECONDS: u64 = 86_400;
 /// The shortest and longest `dek_max_age_seconds`: one hour to seven days.
@@ -192,7 +192,7 @@ impl EncryptionSection {
         if !(lo..=hi).contains(&self.max_unwraps_per_request) {
             anyhow::bail!("[encryption] max_unwraps_per_request must be from {lo} to {hi}");
         }
-        let room = self.max_cached_keys - OWN_KEYS;
+        let room = self.max_cached_keys - RESERVED_KEYS;
         if self.max_unwraps_per_request > room {
             anyhow::bail!(
                 "[encryption] max_unwraps_per_request must be at most {room} with max_cached_keys \
@@ -357,10 +357,6 @@ mod tests {
             .unwrap();
             s.check().unwrap();
         }
-        assert_eq!(
-            crate::encryption::ring::RingConfig::from_section(&at_the_bound).max_opened_keys,
-            5
-        );
     }
 
     #[test]
