@@ -96,9 +96,9 @@ A `tool_result` record is written after every allowed mediated call that gets an
 
 | Field | Meaning |
 | --- | --- |
-| `digest` | SHA-256 (hex) of the RFC 8785 canonical JSON of the answer's `result` member, or of its `error` member |
+| `digest` | SHA-256 (hex) of the RFC 8785 canonical JSON of the answer's `result` member, or of its `error` member; of the whole message when it has neither or both, or also has `params` or a `method` that is not a string |
 | `size` | length in bytes of that canonical JSON |
-| `error` | `true` when the upstream answered with a JSON-RPC error; absent otherwise |
+| `error` | `true` when the upstream answered a call with a JSON-RPC error; absent otherwise, also for an error with no id, whose tool is `(other method)` |
 | `label` | `untrusted`, or `trusted` when the catalog marks the tool's output trusted |
 | `fingerprints` | number of span fingerprints kept in the run's index for argument matching; `0` for a trusted result |
 

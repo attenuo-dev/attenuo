@@ -657,7 +657,7 @@ pub trait Authorizer: Send + Sync {
     /// (`tools/call`, `resources/read`, `tasks/result`, ...;
     /// [`crate::label::is_labelled_method`]) before the proxy relays it (output labelling,
     /// ADR-0009). `result` is the JSON-RPC `result` member, or the `error` member when
-    /// `is_error`; `decision_id` is the id the call's decision returned. `call` names the call
+    /// `is_error`, or the whole message when it holds more than one of these; `decision_id` is the id the call's decision returned. `call` names the call
     /// and its chain as the call's decision record does, with the digest of its arguments and
     /// not the arguments: what the proxy keeps of a call while it waits.
     ///

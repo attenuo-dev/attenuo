@@ -3916,8 +3916,9 @@ async fn buffer_and_rewrite(
 ) -> Response {
     let status = resp.status();
     let headers = resp.headers().clone();
-    // The upstream's `404` to a session stays one when its body cannot be relayed, so the
-    // binding ends ([`forget_lost_session`]) and the client opens a new session.
+    // The upstream's `404` to a session stays one when its body is empty, too large, not JSON
+    // or left with nothing, so the binding ends ([`forget_lost_session`]) and the client opens
+    // a new session. A body that holds the upstream's credential is a `502` at any status.
     let session_lost = status == StatusCode::NOT_FOUND && in_session;
     let bytes = match read_upstream_body(resp, state.max_upstream_body, deadline).await {
         Ok(b) => b,

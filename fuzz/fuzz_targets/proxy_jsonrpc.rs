@@ -1144,7 +1144,8 @@ fn messages_in(body: &[u8]) -> Vec<Value> {
 }
 
 /// The upstream's errors with a null or missing id in a client response: the JSON body, or the
-/// data of each SSE event, alone or in a batch. The proxy's own say so in their message.
+/// data of each SSE event, alone or in a batch. The proxy's own say so in their message, and so
+/// does an upstream's in the shape of a stream end, which the proxy rewrote and recorded.
 fn errors_without_id(body: &[u8]) -> Vec<Value> {
     let docs: Vec<Value> = match serde_json::from_slice(body) {
         Ok(v) => vec![v],
@@ -1169,10 +1170,11 @@ fn errors_without_id(body: &[u8]) -> Vec<Value> {
             m.get("error").is_some()
                 && !m.get("method").is_some_and(Value::is_string)
                 && m.get("id").is_none_or(Value::is_null)
-                && !m
-                    .pointer("/error/message")
-                    .and_then(Value::as_str)
-                    .is_some_and(|t| t.starts_with("attenuo:"))
+                && (m.pointer("/error/data/reason") == Some(&json!("upstream_stream_end_shape"))
+                    || !m
+                        .pointer("/error/message")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t.starts_with("attenuo:")))
         })
         .collect()
 }
