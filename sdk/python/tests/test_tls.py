@@ -646,3 +646,18 @@ def test_an_httpx_without_the_method_is_refused(
     for make in makers:
         with pytest.raises(RuntimeError, match="does not support httpx"):
             make()
+
+
+def test_an_httpx_whose_classes_were_replaced_is_accepted(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ca: Ca, client_cert: ClientCert
+) -> None:
+    """Tracing libraries put a subclass in the place of ``httpx.Client``: it has the method by
+    inheritance."""
+    crt, key = client_cert.write(tmp_path, "planner")
+    ca_file = write(tmp_path / "ca.pem", ca.pem)
+    monkeypatch.setattr(httpx, "Client", type("Traced", (httpx.Client,), {}))
+    monkeypatch.setattr(httpx, "AsyncClient", type("AsyncTraced", (httpx.AsyncClient,), {}))
+    url = "https://server.test"
+    Client(url).close()
+    Client(url, tls_ca_cert=ca_file, tls_client_cert=crt, tls_client_key=key).close()
+    asyncio.run(AsyncClient(url).aclose())

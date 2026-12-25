@@ -108,10 +108,9 @@ def is_loopback(url: httpx.URL) -> bool:
 def _check_httpx() -> None:
     """Refuse an ``httpx`` without the private method that the clients below override. With it
     renamed, the choice they make for each request would not be made, and nothing would say
-    so."""
-    if "_transport_for_url" not in vars(httpx.Client) or (
-        "_transport_for_url" not in vars(httpx.AsyncClient)
-    ):
+    so. An inherited method counts: tracing libraries put a subclass in the place of
+    ``httpx.Client``."""
+    if not all(hasattr(c, "_transport_for_url") for c in (httpx.Client, httpx.AsyncClient)):
         raise RuntimeError(
             f"attenuo does not support httpx {httpx.__version__}: it has no per-request choice "
             "of the connection, which keeps a loopback server off a proxy and a client "
