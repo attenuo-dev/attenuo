@@ -2,7 +2,8 @@
 
 The files are in ``testdata/sealed-logs``. The Rust test ``sealed_logs`` of ``attenuo-audit``
 writes them, with ``verdicts.json`` (what the Rust verifier answers for each file and edit) and
-``clear-after-sealed.json`` (which clear records may follow a sealed entry).
+``clear-after-sealed.json`` (which clear records may follow a sealed entry). ``made-up-logs.json``
+has logs of those records in an order drawn from a fixed seed, and what the Rust verifier answers.
 ``imported-verdicts.json`` has the same for chains brought in from an encrypted store.
 """
 
@@ -36,6 +37,7 @@ VERDICTS: dict[str, Any] = json.loads((GOLDEN / "verdicts.json").read_text())
 CASES: list[dict[str, Any]] = VERDICTS["cases"]
 SETS: list[dict[str, Any]] = VERDICTS["sets"]
 RULE: dict[str, Any] = json.loads((GOLDEN / "clear-after-sealed.json").read_text())
+MADE_UP: dict[str, Any] = json.loads((GOLDEN / "made-up-logs.json").read_text())
 JWKS: dict[str, Any] = json.loads((GOLDEN / "jwks.json").read_text())
 IMPORTED: dict[str, Any] = json.loads((GOLDEN / "imported-verdicts.json").read_text())
 IMPORTED_JWKS: dict[str, Any] = json.loads((GOLDEN / "imported-jwks.json").read_text())
@@ -56,6 +58,7 @@ def test_the_shared_files_hold_every_case() -> None:
     assert len(SETS) > 14
     assert len(RULE["cases"]) > 120
     assert sum(c["starts_the_rule"] for c in RULE["cases"]) == 12
+    assert len(MADE_UP["logs"]) == 400
 
 
 @pytest.mark.parametrize("case", CASES, ids=[c["name"] for c in CASES])
@@ -197,6 +200,38 @@ def test_a_log_is_sealed_from_the_records_that_say_so_in_rust(case: dict[str, An
     text = [json.dumps(header), *(json.dumps({"type": "entry", **e}) for e in entries)]
     report = verify_export(text, checkpoint_public_keys=JWKS, allow_unsigned_tail=True)
     assert report.first_bad_seq == ((2 if case["starts_the_rule"] else None) if hashed else 1)
+
+
+@pytest.mark.parametrize("start", range(0, len(MADE_UP["logs"]), 50))
+def test_each_made_up_log_is_judged_as_in_rust(start: int) -> None:
+    """A log is one file or two. An entry is ``plain``, ``sealed``, or the number of a case of
+    ``clear-after-sealed.json``. No file has a checkpoint, so each is verified for itself too:
+    an unsigned end is taken of the last file of a log only."""
+    own = {"plain": MADE_UP["plain"], "sealed": MADE_UP["sealed"]}
+    header = json.loads(lines("sealed.jsonl")[0])
+    for log in MADE_UP["logs"][start : start + 50]:
+        seq, prev, texts = 0, GENESIS_HASH, []
+        for file in log["files"]:
+            entries, first = [], seq + 1
+            for name in file.split(" "):
+                record = own[name] if name in own else RULE["cases"][int(name)]["record"]
+                seq += 1
+                digest = entry_hash(seq, prev, record)
+                entry = {"seq": seq, "prev_hash": prev, "record": record, "entry_hash": digest}
+                entries.append(json.dumps({"type": "entry", **entry}))
+                prev = digest
+            texts.append([json.dumps(header | {"from": first, "to": seq}), *entries])
+        files = [
+            verify_export(text, checkpoint_public_keys=JWKS, allow_unsigned_tail=True)
+            for text in texts
+        ]
+        reports = [
+            {"ok": f.ok, "first_bad_seq": f.first_bad_seq, "sealed_entries": f.sealed_entries}
+            for f in files
+        ]
+        assert reports == log["reports"], log["files"]
+        whole = verify_exports(texts, checkpoint_public_keys=JWKS)
+        assert [asdict(p) for p in whole.links] == log["links"], log["files"]
 
 
 def test_the_entry_hash_of_a_sealed_record_is_of_version_3() -> None:

@@ -632,4 +632,4 @@ fn a_url_needs_a_build_with_postgres() {
 }
 
 #[cfg(feature = "postgres")]
-mod postgres;
+pub(crate) mod postgres;

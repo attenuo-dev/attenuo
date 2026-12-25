@@ -13,10 +13,10 @@ use super::*;
 const URL_ENV: &str = "ATTENUO_TEST_POSTGRES_URL";
 
 /// A schema of the test's own, dropped at its end.
-struct Schema {
-    argv: Vec<String>,
-    config: PostgresConfig,
-    handle: Option<PostgresLeaseStore>,
+pub(crate) struct Schema {
+    pub(crate) argv: Vec<String>,
+    pub(crate) config: PostgresConfig,
+    pub(crate) handle: Option<PostgresLeaseStore>,
 }
 
 fn random() -> String {
@@ -27,7 +27,7 @@ fn random() -> String {
 }
 
 /// The command's flags for a new schema name on the test database, and the config they give.
-fn named(test: &str) -> Option<Schema> {
+pub(crate) fn named(test: &str) -> Option<Schema> {
     let Ok(url) = std::env::var(URL_ENV) else {
         let required = std::env::var("ATTENUO_REQUIRE_POSTGRES").is_ok_and(|v| v == "1");
         assert!(
@@ -57,8 +57,12 @@ fn named(test: &str) -> Option<Schema> {
 
 /// A migrated schema with `n` records whose node stepped down, with a record in the chain of
 /// the tenant `acme` when `tenant`.
-fn stopped(test: &str, n: usize, tenant: bool) -> Option<Schema> {
-    let mut s = named(test)?;
+pub(crate) fn stopped(test: &str, n: usize, tenant: bool) -> Option<Schema> {
+    Some(stopped_in(named(test)?, n, tenant))
+}
+
+/// [`stopped`], in the schema `s`, by the login of `s`.
+fn stopped_in(mut s: Schema, n: usize, tenant: bool) -> Schema {
     PostgresLeaseStore::migrate(&s.config).unwrap();
     s.handle = Some(PostgresLeaseStore::open(&s.config, &Fence::new()).unwrap());
     let mut lease = LeaderLease::new(&s.config, LeaderConfig::new("n1")).unwrap();
@@ -76,7 +80,71 @@ fn stopped(test: &str, n: usize, tenant: bool) -> Option<Schema> {
     }
     drop(log);
     lease.step_down().unwrap();
-    Some(s)
+    s
+}
+
+/// A login that owns a schema and has no other right: neither a superuser nor `BYPASSRLS`, as
+/// `attenuo_migrate`. The login of the tests is a superuser, whom row-level security does not
+/// hold. Dropped after the schema is.
+pub(crate) struct Owner {
+    /// A schema of the tests' own login, to run what the owner may not.
+    pub(crate) admin: Schema,
+    role: String,
+    /// Holds the password.
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        if let Some(h) = &self.admin.handle {
+            let _ = h.execute_batch(&format!("DROP OWNED BY {0}; DROP ROLE {0}", self.role));
+        }
+    }
+}
+
+/// [`stopped`] with `n` records in a schema of an [`Owner`], who made all that is in it. Makes a
+/// login role, so only on a cluster made for the tests.
+pub(crate) fn stopped_of_an_owner(test: &str, n: usize) -> Option<(Owner, Schema)> {
+    let admin = stopped(test, 0, false)?;
+    if std::env::var("ATTENUO_TEST_POSTGRES_THROWAWAY").as_deref() != Ok("1") {
+        eprintln!("{test}: skipped, it makes a role; set ATTENUO_TEST_POSTGRES_THROWAWAY=1");
+        return None;
+    }
+    let (role, secret) = (format!("cli_owner_{}", random()), random());
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("pw");
+    std::fs::write(&file, &secret).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let mut s = named(test)?;
+    admin.sql(&format!(
+        "CREATE ROLE {role} LOGIN PASSWORD '{secret}' NOSUPERUSER NOCREATEDB NOCREATEROLE \
+         NOBYPASSRLS; CREATE SCHEMA {} AUTHORIZATION {role}",
+        s.config.schema
+    ));
+    let owner = Owner {
+        admin,
+        role,
+        _dir: dir,
+    };
+    let (_, at) = s.argv[1].split_once('@').unwrap();
+    let url = format!("postgres://{}@{at}", owner.role);
+    let schema = s.config.schema.clone();
+    let argv = ["--url", &url, "--schema", &schema, "--password-file"];
+    s.argv = argv.map(String::from).to_vec();
+    s.argv.extend([
+        file.to_str().unwrap().into(),
+        "--operator".into(),
+        "ops".into(),
+    ]);
+    let Some(AnyStore::Postgres(pg)) = s.args(DRY).store.store() else {
+        panic!("not Postgres");
+    };
+    s.config = crate::store_cmd::postgres_config(&pg);
+    Some((owner, stopped_in(s, n, false)))
 }
 
 impl Schema {
@@ -91,7 +159,7 @@ impl Schema {
     }
 
     /// Run `sql` with `{schema}` filled in, outside any transaction.
-    fn sql(&self, sql: &str) {
+    pub(crate) fn sql(&self, sql: &str) {
         let sql = sql.replace("{schema}", &self.config.schema);
         self.handle.as_ref().unwrap().execute_batch(&sql).unwrap();
     }
