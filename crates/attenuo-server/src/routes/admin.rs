@@ -3502,6 +3502,13 @@ pub async fn reload_agents(
                 .to_string(),
         );
     }
+    if in_file.previous_audit != in_force.previous_audit {
+        warnings.push(
+            "the file's [issuer] previous_audit_key_paths differs from the key files in force: \
+             run a keys reload (POST /admin/keys/reload, attenuo admin key reload) to apply it"
+                .to_string(),
+        );
+    }
     if in_file.vault != in_force.vault {
         warnings.push(
             "the file's [issuer.vault] differs from the one in force: run a keys reload \

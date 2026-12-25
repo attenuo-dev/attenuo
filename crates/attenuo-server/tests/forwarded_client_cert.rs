@@ -1448,6 +1448,7 @@ async fn the_admin_api_is_not_on_the_forwarding_listener() {
         "/readyz",
         "/.well-known/jwks.json",
         "/.well-known/attenuo-key-certificates.json",
+        "/.well-known/attenuo-audit-keys.json",
         "/.well-known/authzen-configuration",
     ] {
         let a = plain_client().get(h.fwd_url(path)).send().await.unwrap();

@@ -375,6 +375,7 @@ fn no_route_paths(name: &str) -> Vec<String> {
         format!("/t/{name}/approvals/some-id"),
         format!("/t/{name}/.well-known/jwks.json"),
         format!("/t/{name}/.well-known/attenuo-key-certificates.json"),
+        format!("/t/{name}/.well-known/attenuo-audit-keys.json"),
         format!("/.well-known/authzen-configuration/t/{name}"),
         format!("/.well-known/oauth-protected-resource/t/{name}"),
         format!("/.well-known/oauth-protected-resource/t/{name}/mcp/github"),
@@ -1376,6 +1377,20 @@ async fn jwks_and_discovery_of_a_tenant_name_only_its_own_urls_and_keys() {
         assert_eq!(
             answer.json(),
             json!({ "format": "attenuo-key-certificates-v1", "certificates": [] })
+        );
+        // The keys of the audit log are those of the tokens, each tenant's its own.
+        let jwks = format!("{prefix}/.well-known/jwks.json");
+        let set = send(&app, "GET", &jwks, &[], None).await;
+        let path = format!("{prefix}/.well-known/attenuo-audit-keys.json");
+        let answer = send(&app, "GET", &path, &[], None).await;
+        assert_eq!(answer.status, StatusCode::OK, "{path}");
+        assert_eq!(
+            answer.json(),
+            json!({
+                "format": "attenuo-audit-keys-v1",
+                "keys": set.json()["keys"],
+                "authorities": [],
+            })
         );
     }
 

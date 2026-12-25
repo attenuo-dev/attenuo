@@ -158,8 +158,9 @@ pub(crate) async fn reload_platform_keys(
     // before the keyring lock; `apply` reads them again under it and decides from that read.
     let old_signing = audit.chain_signer_kid(&platform);
     let old_kids: BTreeSet<String> = crate::tenancy::key_reload::platform_kids_held(&state);
-    let new_signing = new.issuer.key_id();
-    let new_kids: BTreeSet<String> = new.kids().into_iter().collect();
+    // Who signs the chain.
+    let new_signing = new.issuer.detached_signer().kid();
+    let new_kids: BTreeSet<String> = new.all_kids().into_iter().collect();
     if let Some(refusal) = drop_refusal(old_signing.as_deref(), &old_kids, &new_signing, &new_kids)
     {
         let args = refusal_args(&new_signing, old_signing.as_deref(), &new);
@@ -244,7 +245,7 @@ fn refusal_args(new_signing: &str, old_signing: Option<&str>, new: &IssuerKeys) 
     json!({
         "signing_kid": new_signing,
         "previous_signing_kid": old_signing,
-        "verifying_kids": new.kids(),
+        "verifying_kids": new.all_kids(),
     })
 }
 
@@ -303,7 +304,8 @@ fn apply(
     let old_signing = audit.chain_signer_kid(&platform);
     let old_kids = crate::tenancy::key_reload::platform_chain_kids(s);
     let held = crate::tenancy::key_reload::platform_kids_held(s);
-    let new_signing = new.issuer.key_id();
+    // Who signs the chain.
+    let new_signing = new.issuer.detached_signer().kid();
     let refusal = |error: ApiError| {
         Ok(Err(Refusal {
             error,
@@ -329,7 +331,7 @@ fn apply(
         "signing_kid": new_signing,
         "previous_signing_kid": old_signing,
         "changed": changed,
-        "verifying_kids": new.kids(),
+        "verifying_kids": new.all_kids(),
         "added": added,
         "removed": [],
     });

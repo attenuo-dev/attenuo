@@ -397,19 +397,22 @@ impl Manager {
     ///
     /// There is such a row, or the store cannot say.
     pub(crate) fn check_retired_keys(&self) -> anyhow::Result<()> {
-        if let Some(kid) = self.delegated_among(&self.parts.keys.snapshot())? {
+        let keys = self.parts.keys.snapshot();
+        if let Some(kid) = self.delegated_among(&keys)? {
             anyhow::bail!(
-                "[issuer] previous_key_paths: the key {kid} was a delegated token key of this \
+                "[issuer] {}: the key {kid} was a delegated token key of this \
                  server. Such a key is trusted for the time of its certificate only; take its \
-                 file out of the list"
+                 file out of the list",
+                keys.list_of(&kid)
             );
         }
         Ok(())
     }
 
-    /// The first of the retired keys in `keys` that has a row.
+    /// The first of the keys in `keys` that has a row: of all but the issuer key, those for the
+    /// audit log only among them.
     pub(super) fn delegated_among(&self, keys: &IssuerKeys) -> anyhow::Result<Option<String>> {
-        for kid in keys.kids().into_iter().skip(1) {
+        for kid in keys.all_kids().into_iter().skip(1) {
             let row = self.parts.stores.leases.delegated_key(&kid);
             let row = row.with_context(|| {
                 format!("whether the retired key {kid} was a delegated token key")
@@ -1262,9 +1265,9 @@ impl Manager {
 /// Why a keys reload was refused for its delegated keys.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum AdoptError {
-    /// A retired key of the new set was a delegated key: this one.
+    /// A retired key of the new set was a delegated key: this one, of this list of `[issuer]`.
     #[error("the key `{0}` was a delegated token key")]
-    Delegated(String),
+    Delegated(String, &'static str),
     #[error("{0:#}")]
     Failed(anyhow::Error),
 }
@@ -1305,7 +1308,8 @@ impl Adopting<'_> {
         let m = self.manager;
         let kid = m.delegated_among(&new).map_err(AdoptError::Failed)?;
         if let Some(kid) = kid {
-            return Err(AdoptError::Delegated(kid));
+            let list = new.list_of(&kid);
+            return Err(AdoptError::Delegated(kid, list));
         }
         let after = if super::in_takeover() || self.state.owed.is_some() {
             After {

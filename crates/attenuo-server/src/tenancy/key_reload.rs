@@ -610,7 +610,7 @@ pub async fn reload_tenant_keys(
             let kid_args = json!({
                 "signing_kid": k.issuer.key_id(),
                 "previous_signing_kid": current.as_ref().map(|c| c.issuer.key_id()),
-                "verifying_kids": k.kids(),
+                "verifying_kids": k.all_kids(),
             });
             let checked = state
                 .blocking(move |s| {
@@ -673,9 +673,11 @@ pub async fn reload_tenant_keys(
         }
     };
     let new_signing = new.issuer.key_id();
-    let new_kids = new.kids();
+    let new_kids = new.all_kids();
+    // What verifies a token, and what the audit log.
+    let (new_token_kids, new_audit_kids) = (new.token_config_kids(), new.audit_kids());
     let old_signing = current.as_ref().map(|k| k.issuer.key_id());
-    let old_kids = current.as_ref().map(|k| k.kids()).unwrap_or_default();
+    let old_kids = current.as_ref().map(|k| k.all_kids()).unwrap_or_default();
     let kid_args = || {
         json!({
             "signing_kid": new_signing,
@@ -704,7 +706,7 @@ pub async fn reload_tenant_keys(
         return Err(refused(state, &id, who, kid_args(), refusal, now).await);
     }
     if let Some(old) = &old_signing {
-        if *old != new_signing && !new_kids.contains(old) && !opts.allow_drop_current {
+        if *old != new_signing && !new_token_kids.contains(old) && !opts.allow_drop_current {
             let refusal = ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "keys_reload_drops_current",
@@ -768,7 +770,7 @@ pub async fn reload_tenant_keys(
     };
     let dropped_audit: Vec<String> = audit_kids
         .into_iter()
-        .filter(|k| !new_kids.contains(k))
+        .filter(|k| !new_audit_kids.contains(k))
         .collect();
     let quoted = |kids: &[String]| {
         let kids: Vec<String> = kids.iter().map(|k| format!("`{k}`")).collect();

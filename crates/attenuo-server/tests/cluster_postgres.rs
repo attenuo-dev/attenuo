@@ -936,6 +936,10 @@ async fn a_deposed_leader_answers_not_leader_before_it_has_noticed() {
             "the keys in memory",
         ),
         (
+            "GET /.well-known/attenuo-audit-keys.json",
+            "the keys in memory",
+        ),
+        (
             "GET /.well-known/authzen-configuration",
             "metadata built from the config",
         ),
@@ -6076,6 +6080,111 @@ async fn a_standby_takes_over_after_a_new_version_of_the_key_in_vault() {
     assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
     assert_eq!(b.ready().await, Some(2));
     drop(stalled);
+}
+
+/// The leader takes a new key and signs with it, and then the files move on to a third one and
+/// keep the two before it for the audit log only (`[issuer] previous_audit_key_paths`). The
+/// sink's newest checkpoint is signed with a key no standby holds. A standby whose database
+/// connection is opened again reads the key files again and judges the log under that list, and
+/// a standby that takes over does the same. The new leader verifies the whole log, publishes all
+/// three keys for it, and takes no token of the two old ones. A standby does not answer the
+/// document.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_leader_keeps_the_old_keys_for_the_audit_log_only() {
+    let Some(mut db) = Db::new("a_new_leader_keeps_the_old_keys_for_the_audit_log_only").await
+    else {
+        return;
+    };
+    let k3 = attenuo_token::Issuer::generate(attenuo_token::IssuerConfig {
+        issuer: "https://attenuo.example".into(),
+        audience: "attenuo-test".into(),
+        max_depth: 4,
+        default_ttl: time::Duration::minutes(5),
+    });
+    std::fs::write(db.path("k3.pem"), k3.private_key_pem()).unwrap();
+    let (_hook, _receiver) = with_reference(&mut db).await;
+    let path = db.path("attenuo.toml");
+    let first = std::fs::read_to_string(&path).unwrap();
+    // The file with `signing` as the key, and the list `list` = `files`.
+    let write = |signing: &str, list: &str, files: &[&str]| {
+        let files: Vec<String> = files
+            .iter()
+            .map(|f| format!("{:?}", db.path(f).display().to_string()))
+            .collect();
+        let text = first
+            .replacen("k1.pem", signing, 1)
+            .replacen("previous_key_paths = []\n", "", 1)
+            .replacen(
+                "[audit]\n",
+                &format!("{list} = [{}]\n\n[audit]\n", files.join(", ")),
+                1,
+            );
+        std::fs::write(&path, text).unwrap();
+    };
+    let a = db.node("a").await;
+    let b = db.node("b").await;
+    let c = db.node("c").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(c.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+    let by_k1 = a.mint_root().await;
+    write("k2.pem", "previous_key_paths", &["k1.pem"]);
+    let (status, v) = reload(&a, "/admin/keys/reload", &json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let by_k2 = a.mint_root().await;
+    let [k1, k2] = ["k1.pem", "k2.pem"].map(|f| kid_of(&db, f));
+    let k3 = k3.key_id();
+    let (seq, kid) = checkpoint_kids(&a).await.pop().unwrap();
+    assert_eq!(kid, k2);
+    assert!(eventually(|| delivered_in_db(&db) >= seq).await);
+    let kids = |v: &Value| -> Vec<String> {
+        let keys = v["keys"].as_array().unwrap_or_else(|| panic!("{v}"));
+        let kid = |k: &Value| k["kid"].as_str().unwrap().to_owned();
+        keys.iter().map(kid).collect()
+    };
+    let document = "/.well-known/attenuo-audit-keys.json";
+    let (_, v) = a.get(document).await;
+    assert_eq!(kids(&v), [k2.clone(), k1.clone()]);
+    let (status, v) = b.get(document).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(code_of(&v), Some("not_leader"), "{v}");
+
+    write("k3.pem", "previous_audit_key_paths", &["k2.pem", "k1.pem"]);
+    let state = c.state.clone().unwrap();
+    let out = tokio::task::spawn_blocking(move || {
+        state
+            .leadership
+            .with_lease_for_tests(|l| l.reconnect_from_timeline_for_tests(None))
+    })
+    .await
+    .unwrap();
+    assert!(out.is_some(), "c has a lease");
+    assert_eq!(c.try_tick().await, Ok(Role::Standby));
+
+    let _stalled = a.stall();
+    accept_files(&b).await;
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(b.ready().await, Some(2));
+    let (_, v) = b.get(document).await;
+    assert_eq!(kids(&v), [k3.clone(), k2.clone(), k1.clone()]);
+    let (_, v) = b.get("/.well-known/jwks.json").await;
+    assert_eq!(kids(&v), [k3]);
+    let (_, v) = b.get("/admin/audit/verify").await;
+    assert_eq!(v["ok"], true, "{v}");
+    for kid in [&k1, &k2] {
+        assert!(!signed_by(&b, kid).await.is_empty());
+    }
+    let new = b.mint_root().await;
+    for (token, expected) in [
+        (&by_k1, StatusCode::UNAUTHORIZED),
+        (&by_k2, StatusCode::UNAUTHORIZED),
+        (&new, StatusCode::OK),
+    ] {
+        let (status, v) = b.send("POST", "/token/renew", token, &[], &json!({})).await;
+        assert_eq!(status, expected, "{v}");
+    }
 }
 
 /// Plan PR 8: what the sink delivers is kept in the database, so a new leader ships again

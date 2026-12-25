@@ -1,5 +1,6 @@
 //! Health and discovery: `/healthz`, `/.well-known/jwks.json`,
-//! `/.well-known/attenuo-key-certificates.json`, `/.well-known/authzen-configuration`.
+//! `/.well-known/attenuo-key-certificates.json`, `/.well-known/attenuo-audit-keys.json`,
+//! `/.well-known/authzen-configuration`.
 
 use std::sync::Arc;
 
@@ -92,6 +93,36 @@ pub async fn key_certificates(
         "certificates": keys.certificates(now),
     });
     (cache_for(&keys, now), Json(body))
+}
+
+/// How long what [`audit_keys`] answers may be kept.
+const AUDIT_KEYS_CACHE: HeaderValue = HeaderValue::from_static("public, max-age=300");
+
+/// `GET /.well-known/attenuo-audit-keys.json`: the public keys that verify the audit log
+/// ([`IssuerKeys::audit_keys`]), the one that signs it first, in every mode and with every kind of
+/// key. They are the keys of the JWKS unless `[issuer] previous_audit_key_paths` lists some or
+/// delegated keys sign the tokens. `authorities` has the keys that certified the delegated ones.
+/// Public, like the JWKS. At `/t/{tenant}/.well-known/attenuo-audit-keys.json`, that tenant's; the
+/// platform chain's are at `GET /admin/platform/audit/keys`.
+///
+/// # Errors
+///
+/// 500 `server_error` when the document cannot be built from the keys in force, which their
+/// types do not allow in practice.
+pub async fn audit_keys(
+    State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
+) -> Result<(HeaderMap, Bytes), ApiError> {
+    let body = tenant
+        .keys()
+        .audit_keys_body(state.now())
+        .map_err(|e| ApiError::internal(format!("{e:#}")))?;
+    let json = HeaderValue::from_static("application/json");
+    let headers = [
+        (header::CONTENT_TYPE, json),
+        (header::CACHE_CONTROL, AUDIT_KEYS_CACHE),
+    ];
+    Ok((HeaderMap::from_iter(headers), body))
 }
 
 /// `GET /.well-known/authzen-configuration`: AuthZEN 1.0 PDP metadata (sections 9.1.1 and 9.2).

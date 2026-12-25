@@ -1083,6 +1083,12 @@ pub struct IssuerSection {
     /// they expire. They never sign. Remove an entry once its tokens have expired.
     #[serde(default)]
     pub previous_key_paths: Vec<PathBuf>,
+    /// Keys that verify the audit log and no token (PEM files, private or public): a key that
+    /// signed checkpoints and whose tokens have all expired, or the next key that will sign them.
+    /// They are published in `/.well-known/attenuo-audit-keys.json`, never in the JWKS, and never
+    /// sign. A key is here or in `previous_key_paths`, not in both.
+    #[serde(default)]
+    pub previous_audit_key_paths: Vec<PathBuf>,
     /// `[issuer.vault]`: the signing key is held by HashiCorp Vault's Transit engine, never on
     /// this host (ADR-0035). Exclusive with `private_key_pem_path`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1343,6 +1349,7 @@ impl Default for IssuerSection {
             lease_interval_seconds: default_lease_interval(),
             private_key_pem_path: None,
             previous_key_paths: Vec::new(),
+            previous_audit_key_paths: Vec::new(),
             vault: None,
             gcp_kms: None,
             pkcs11: None,
@@ -4765,10 +4772,11 @@ fn toml_place(text: &str, at: usize, header: Option<&str>) -> String {
 
 /// A digest of each top-level section of a config, but `[[agents]]`, `[[peps]]`,
 /// `[[admin.operators]]`, `[[admin_ui.scim.tokens]]` and the keys of `[issuer]`
-/// (`private_key_pem_path`, `previous_key_paths`, `[issuer.vault]`, `[issuer.gcp_kms]`,
-/// `[issuer.pkcs11]`), which have reloads of their own: what `POST /admin/agents/reload` and
-/// `POST /admin/keys/reload` compare the file with, to say which sections differ from the ones
-/// in force and so need a restart. Only digests are kept, no value of the config.
+/// (`private_key_pem_path`, `previous_key_paths`, `previous_audit_key_paths`, `[issuer.vault]`,
+/// `[issuer.gcp_kms]`, `[issuer.pkcs11]`), which have reloads of their own: what
+/// `POST /admin/agents/reload` and `POST /admin/keys/reload` compare the file with, to say which
+/// sections differ from the ones in force and so need a restart. Only digests are kept, no value
+/// of the config.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct SectionDigests(BTreeMap<String, [u8; 32]>);
 
@@ -4834,6 +4842,7 @@ impl Config {
                 if let Some(issuer) = v.as_object_mut() {
                     issuer.remove("private_key_pem_path");
                     issuer.remove("previous_key_paths");
+                    issuer.remove("previous_audit_key_paths");
                     issuer.remove("vault");
                     issuer.remove("gcp_kms");
                     issuer.remove("pkcs11");
@@ -6072,6 +6081,7 @@ mod tests {
         other.admin.operators.clear();
         other.issuer.private_key_pem_path = Some("/elsewhere/issuer.pem".into());
         other.issuer.previous_key_paths = vec!["/elsewhere/old.pem".into()];
+        other.issuer.previous_audit_key_paths = vec!["/elsewhere/older.pem".into()];
         assert!(base.differing(&other.section_digests().unwrap()).is_empty());
         other.server.public_url = Some("https://other.example".into());
         other.root_grants.clear();
