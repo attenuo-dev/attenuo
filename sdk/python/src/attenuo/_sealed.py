@@ -27,6 +27,8 @@ _KEY_STATE_TOOLS = (
     "encryption.key_withdrawn",
     "encryption.key_restored",
 )
+#: The tool of the record that every key was wrapped again, which has that form too.
+_REWRAP_TOOL = "encryption.rewrap"
 _KEY_UNAVAILABLE_REASON = "encryption_key_unavailable"
 _REVOKE_TOOL = "admin.lease.revoke"
 _KINDS = (
@@ -170,7 +172,7 @@ def _is_key_info(v: Any) -> bool:
 
 
 def _is_key_record_tool(tool: Any) -> bool:
-    return tool in _KEY_RECORD_TOOLS or tool in _KEY_STATE_TOOLS
+    return tool in _KEY_RECORD_TOOLS or tool in _KEY_STATE_TOOLS or tool == _REWRAP_TOOL
 
 
 def _plain_start(record: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -220,9 +222,9 @@ def _same(record: Mapping[str, Any], want: dict[str, Any]) -> bool:
 
 def may_follow_sealed(record: Mapping[str, Any]) -> bool:
     """Whether the clear ``record`` may stand in a sealed log: the record of a data key or an index
-    key taken into use, one of the three about an outage of the keys, or a denial or an operator's
-    lease revocation recorded while the key was unavailable, each member for member. Its
-    ``tenant`` is not looked at here."""
+    key taken into use, one of the three about an outage of the keys, the one that they were
+    wrapped again, or a denial or an operator's lease revocation recorded while the key was
+    unavailable, each member for member. Its ``tenant`` is not looked at here."""
     want = _plain_start(record)
     if want is None:
         return False

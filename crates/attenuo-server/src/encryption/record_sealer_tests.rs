@@ -212,6 +212,14 @@ impl ChainKeyRecords for LogOf {
     fn key_states(&self, t: &TenantId) -> Result<Vec<DecisionRecord>, AuditError> {
         self.log().key_states(t)
     }
+
+    fn append_rewrap(&self, t: &TenantId, r: DecisionRecord) -> Result<AuditEntry, AuditError> {
+        self.log().append_rewrap(t, r)
+    }
+
+    fn rewraps(&self, t: &TenantId) -> Result<Vec<DecisionRecord>, AuditError> {
+        self.log().rewraps(t)
+    }
 }
 
 impl ServerKeys {

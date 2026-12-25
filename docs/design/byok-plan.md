@@ -1,6 +1,6 @@
 # Customer-held encryption keys: plan
 
-- Status: proposed, with [ADR-0040](../decisions/0040-customer-held-encryption-keys.md). PR 1 (the sealing primitives), PR 2 (the key wrapper crate), PR 3 (the schema), PR 4 (key rows and the key ring), PR 5 (sealed audit records; `attenuo audit verify --open` moved to PR 8), PR 6 in its three parts (the interfaces, codecs and ring methods of sealed values, the lease store and the outbox, and the console's sessions) and PR 9 (the Vault Transit backend) are built. Of PR 7 what is recorded while the keys are out, the audit list of a log with sealed entries, the keys of a running server, the key held to the store, the command that turns it on, the operator's docs and the start of the rule on clear entries are built. Of PR 8 the reading of one sealed entry, the `content` of a SIEM sink, the format of exports and archives, the opened copy, the admin reads, the key bundle with its bounds, `attenuo audit verify --open`, the import of an encrypted SQLite store into Postgres and the verifiers' rule for an imported chain are built. No server uses any of it yet: `[encryption]` is refused at every start, and the command answers `not_available`. Nothing else is built. Revised after review on 2026-12-09.
+- Status: proposed, with [ADR-0040](../decisions/0040-customer-held-encryption-keys.md). PR 1 (the sealing primitives), PR 2 (the key wrapper crate), PR 3 (the schema), PR 4 (key rows and the key ring), PR 5 (sealed audit records; `attenuo audit verify --open` moved to PR 8), PR 6 in its three parts (the interfaces, codecs and ring methods of sealed values, the lease store and the outbox, and the console's sessions) and PR 9 (the Vault Transit backend) are built. Of PR 7 what is recorded while the keys are out, the audit list of a log with sealed entries, the keys of a running server, the key held to the store, the command that turns it on, the operator's docs and the start of the rule on clear entries are built. Of PR 8 the reading of one sealed entry, the `content` of a SIEM sink, the format of exports and archives, the opened copy, the admin reads, the key bundle with its bounds, `attenuo audit verify --open`, the import of an encrypted SQLite store into Postgres and the verifiers' rule for an imported chain are built. Of PR 10 the form of the record of a rewrap is built. No server uses any of it yet: `[encryption]` is refused at every start, and the command answers `not_available`. Nothing else is built. Revised after review on 2026-12-09.
 - Date: 2026-12-09. Base: `main` at a5861082 (schema 17).
 - Shape: stored content sealed with AES-256-GCM under per-process data keys (DEKs), wrapped by a key encryption key (KEK) per tenant held in a local file or the customer's KMS; the audit chain hashed over the sealed envelope (entry hash v3), whose header is bound as associated data; DEK commitments in the chain; keyed tags for filters; off by default.
 - Builds on: [ADR-0035](../decisions/0035-external-signer.md) (the Vault client), [ADR-0037](../decisions/0037-postgres-and-high-availability.md) (Postgres, record format gate), [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) and the [multi-tenancy plan](multi-tenancy-plan.md) (tenant column, tenant chains, platform-placed keys).
@@ -1404,6 +1404,20 @@ PR 1 to PR 7 give encryption at rest with a local key file for a single-tenant d
 - **Tests.** Old KEK version disabled after a rewrap: everything opens. The row of the first data key taken away after a rewrap: the server starts and the run limits go on with their counts. Interrupted rewrap resumes. Filters across three index epochs.
 - **Mutations.** Mark a row re-wrapped before storing its blob: the interruption test fails.
 - **Must not break.** Reads during a rewrap.
+- **In four parts.** (a) The form of the record `encryption.rewrap` in the three verifiers. (b) What the stores need: a wrapped key replaced only over the bytes that were read, the three sealed keys of the run limits replaced together, and a node that takes the new ones up without a restart; on Postgres a schema step. (c) The key ring and the run itself. (d) The route, the command, the metrics and the operator's texts.
+- **As built, the first part.** The record's form and meaning are in the [ADR-0040 amendment of 2026-12-25](../decisions/0040-customer-held-encryption-keys.md#amendment-2026-12-25-the-record-of-a-rewrap). In the code: `REWRAP_TOOL` (`crates/attenuo-audit/src/sealed_log.rs`), `append_rewrap` and `rewraps` of `ChainKeyRecords`, and `agrees_with_keys` (`record_seal.rs`) for the signer. Nothing calls `append_rewrap` outside the tests. The tool is not one of `KEY_STATE_TOOLS`, from which a server judges whether an outage is still open: a rewrap says nothing of that.
+
+  Mutations made by hand, one at a time, each reverted:
+
+  | Mutation | Failed |
+  |---|---|
+  | the record is not taken after a sealed entry | `a_clear_record_after_a_sealed_one_is_of_a_fixed_form`, `only_the_honest_files_verify`, `a_rewrap_agrees_with_its_key_but_for_a_newer_version`, `the_record_of_a_rewrap_is_read_apart`; each SDK: "a sealed log whose keys were wrapped again twice" and at least 3 more |
+  | it starts the rule | `a_start_finds_where_encryption_was_turned_on`, `a_clear_entry_after_encryption_was_turned_on_is_refused` and 3 more; each SDK: "a clear record after the record of a rewrap alone" and at least 2 more |
+  | it is known by its tool alone | each SDK: 7 edits of `clear-after-sealed.json` and at least 1 more |
+  | the signer holds it to its key's record as it does any other | `a_rewrap_agrees_with_its_key_but_for_a_newer_version`, `the_record_of_a_rewrap_is_read_apart` |
+  | the signer takes an older version | `a_rewrap_agrees_with_its_key_but_for_a_newer_version` |
+  | `append_rewrap` takes a record of the tool with any member | `the_record_of_a_rewrap_is_read_apart` |
+  | it takes any record that may stand in the clear | `the_record_of_a_rewrap_is_read_apart` |
 
 ### PR 11. One key per tenant. Security review.
 
@@ -1437,3 +1451,30 @@ PR 1 to PR 7 give encryption at rest with a local key file for a single-tenant d
 
 - **Scope.** `aws-kms` and `gcp-kms` on the clients ADR-0041 adds to `attenuo-kms`, binding the wrap context as encryption context or additional authenticated data, with the same three error classes. Not started before ADR-0041 is accepted.
 - **Tests.** Against fakes in the test tree; a live smoke script outside CI.
+
+### PR 16 (after PR 10). Moving a store to another KEK. Security review.
+
+PR 10 rotates to a newer version of the same KEK. That is all a Vault key needs. A key file has one version, so a server on a key file has no rotation until this step, and neither has one that wants to go from a file to Vault or to another Vault key.
+
+- **Scope.** For the time of the move the config names two KEKs: the one to use from now on, in the place it has today, and the one before, which only unwraps:
+
+  ```toml
+  [encryption]
+  backend = "vault"
+
+  [encryption.vault]
+  address = "https://vault.example:8200"
+  key = "attenuo-kek"
+  token_path = "/run/attenuo/vault-token"
+
+  [encryption.previous]
+  backend = "file"
+  key_path = "/etc/attenuo/kek"
+  ```
+
+  `[encryption.previous]` takes the keys that say where a KEK is (`backend`, `key_path`, `[encryption.previous.vault]`) and none of the others: the times and bounds are those of `[encryption]`. New keys are wrapped under the first KEK. A row is unwrapped by the KEK that its `kek_backend` and `kek_ref` name. The rewrap of PR 10 then also takes every row of the previous KEK: it unwraps with that one, wraps with the new one, compares, and replaces the row. Once `encryption.rewrap` names the new KEK, the section is removed at the next restart.
+- **Nothing of today has to change for it.** The section is optional and new, so a config without it means what it meant. A key row already names its backend, reference and version. The store's method and the Postgres function of PR 10 replace a row's backend and reference together with its version and its bytes, so this step needs no schema change. The signer's comparison of `encryption.rewrap` with the key's own record (PR 10) then has to allow another backend and reference; the offline verifiers do not compare them.
+- **To decide in it.** A `file` KEK is named by its path. So the new key goes to a new path and the old file stays where it is: with the new key put in the old one's place, its rows and the old ones would have the same name. The start has to refuse two KEKs of one name. The start check that holds the KEK to the store has to take a store whose newest keys are the previous KEK's, and tell it from a wrong key. What a cluster does whose nodes have different sections for a while. Whether a server that finds no row of the previous KEK says that the section can go.
+- **Tests.** File to file, file to Vault, Vault to file. Killed at each step, then run again. Without `[encryption.previous]` a store with rows of both refuses to start and names the KEK that is missing. The previous KEK destroyed after the move: everything opens.
+- **Mutations.** Wrap a new key under the previous KEK: the last test fails. Take a row by its version alone: the test of two KEKs with the same version fails.
+- **Must not break.** A config with one KEK; the refusal of a key file that holds another key.

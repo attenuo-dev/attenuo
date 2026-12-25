@@ -40,7 +40,7 @@ use crate::checkpoint::{Checkpoint, CheckpointKeys, CheckpointTrust};
 use crate::enable_encryption::ENABLE_ENCRYPTION_TOOL;
 use crate::error::{AuditError, SealingFault};
 use crate::log::AuditEntry;
-use crate::record_seal::key_record_agrees;
+use crate::record_seal::agrees_with_keys;
 use crate::seal::RecordEnvelope;
 use crate::sealed_log::{
     clear_after_sealed, ends_clear_records, starts_own_section, AfterSealed, KEY_RECORD_TOOLS,
@@ -462,7 +462,8 @@ fn page(tx: &mut dyn OpenTx, after: u64, through: u64) -> Result<Vec<Read>, Audi
                 Some(known) => known,
                 None => keys.insert(recorded_keys(tx)?),
             };
-            (!key_record_agrees(info, known)).then_some(refusal::KEYS)
+            let agrees = agrees_with_keys(&entry.record.tool, info, known);
+            (!agrees).then_some(refusal::KEYS)
         } else {
             None
         };
@@ -623,7 +624,7 @@ pub(crate) mod tests {
 
     /// The record that encryption was turned on, and each record that has the form of a key's.
     fn records_of_encryption() -> Vec<DecisionRecord> {
-        use crate::sealed_log::{key_record, KEY_STATE_TOOLS};
+        use crate::sealed_log::{key_record, KEY_STATE_TOOLS, REWRAP_TOOL};
         let (id, at) = (Uuid::new_v4, time::OffsetDateTime::now_utc());
         let info = EncryptionInfo {
             key_id: "k".into(),
@@ -636,14 +637,16 @@ pub(crate) mod tests {
             made_at: at,
         };
         let enabled = crate::enable_encryption_record("ops", "file", "keys/kek", id(), at);
-        let tools = KEY_RECORD_TOOLS.into_iter().chain(KEY_STATE_TOOLS);
+        let others = KEY_STATE_TOOLS.into_iter().chain([REWRAP_TOOL]);
+        let tools = KEY_RECORD_TOOLS.into_iter().chain(others);
         let keys = tools.map(|t| key_record(t, info.clone(), "urn:attenuo:admin", id(), at));
         std::iter::once(enabled.unwrap()).chain(keys).collect()
     }
 
     /// Where a run starts, the record that encryption was turned on and those of the first keys
     /// say that the chain is sealed, however many clear entries that may follow them do, and when
-    /// one of those is gone. The records about an outage alone do not.
+    /// one of those is gone. The records about an outage, or that the keys were wrapped again, do
+    /// not alone.
     #[test]
     fn a_start_finds_where_encryption_was_turned_on() {
         for (i, record) in records_of_encryption().into_iter().enumerate() {
@@ -680,6 +683,67 @@ pub(crate) mod tests {
                 Err(NotOpened::Refused { seq, .. }) if starts => assert_eq!(seq, 4, "{tool}"),
                 Ok(()) if !starts => {}
                 other => panic!("{tool}: {other:?}"),
+            }
+        }
+    }
+
+    /// The record that the keys were wrapped again may name a newer version of the KEK than the
+    /// key's own record. An older one, or anything else that differs, is not signed over, and the
+    /// records about an outage may differ in nothing.
+    #[test]
+    fn a_rewrap_agrees_with_its_key_but_for_a_newer_version() {
+        use crate::sealed_log::{key_record, KEY_STATE_TOOLS, REWRAP_TOOL};
+        type Edit = fn(&mut EncryptionInfo);
+        let edits: [(&str, Edit, bool); 10] = [
+            ("the same", |_| (), true),
+            ("a newer version", |i| i.kek_version = 9, true),
+            ("an older version", |i| i.kek_version = 1, false),
+            (
+                "another commitment",
+                |i| i.commitment = "cd".repeat(32),
+                false,
+            ),
+            ("another backend", |i| i.kek_backend = "vault".into(), false),
+            (
+                "another reference",
+                |i| i.kek_ref = "keys/other".into(),
+                false,
+            ),
+            (
+                "another node",
+                |i| i.node = format!("b/{}", "0".repeat(32)),
+                false,
+            ),
+            ("another epoch", |i| i.epoch = 2, false),
+            (
+                "another time",
+                |i| i.made_at += time::Duration::SECOND,
+                false,
+            ),
+            ("a key with no record", |i| i.key_id = "k2".into(), true),
+        ];
+        let mut own = records_of_encryption().swap_remove(1);
+        own.encryption.as_mut().unwrap().kek_version = 2;
+        let of = |tool: &str, info: &EncryptionInfo| {
+            let (id, at) = (Uuid::new_v4(), time::OffsetDateTime::now_utc());
+            key_record(tool, info.clone(), "urn:attenuo:admin", id, at)
+        };
+        let info = own.encryption.clone().unwrap();
+        for (what, edit, agrees) in edits {
+            let mut named = info.clone();
+            edit(&mut named);
+            for tool in KEY_STATE_TOOLS.into_iter().chain([REWRAP_TOOL]) {
+                let agrees = agrees && (tool == REWRAP_TOOL || what != "a newer version");
+                let mut held = MemoryChain::default();
+                append(&mut held, of(KEY_RECORD_TOOLS[0], &info));
+                append(&mut held, of(tool, &named));
+                match run(&mut held, &Marks::default(), &|| false) {
+                    Ok(()) if agrees => {}
+                    Err(NotOpened::Refused { seq: 2, why }) if !agrees => {
+                        assert_eq!(why, refusal::KEYS, "{tool}: {what}");
+                    }
+                    other => panic!("{tool}: {what}: {other:?}"),
+                }
             }
         }
     }

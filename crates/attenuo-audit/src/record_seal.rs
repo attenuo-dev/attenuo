@@ -65,6 +65,7 @@ use crate::opening::{open_through, Marks, NotOpened, OpenTx, Reads, Within};
 use crate::seal::{RecordEnvelope, TagField};
 use crate::sealed_log::{
     clear_after_sealed, header_only_form, key_record, KEY_RECORD_TOOLS, KEY_STATE_TOOLS,
+    REWRAP_TOOL,
 };
 use crate::tenant_import::IMPORT_TOOL;
 
@@ -204,6 +205,18 @@ pub trait ChainKeyRecords: Send + Sync {
         record: DecisionRecord,
     ) -> Result<AuditEntry, AuditError>;
 
+    /// Append `record`, that every key of `tenant` was wrapped again ([`REWRAP_TOOL`]), to its
+    /// chain, and return once it is durable. It needs no key. It may not use the checkpoint slack.
+    ///
+    /// # Errors
+    ///
+    /// As [`append_key_record`](Self::append_key_record).
+    fn append_rewrap(
+        &self,
+        tenant: &TenantId,
+        record: DecisionRecord,
+    ) -> Result<AuditEntry, AuditError>;
+
     /// The records of `tool` (one of [`KEY_RECORD_TOOLS`]) in `tenant`'s retained chain, oldest
     /// first. Each row is checked against its own hash; whether the chain links is for its
     /// signer and its verifiers to say.
@@ -223,6 +236,14 @@ pub trait ChainKeyRecords: Send + Sync {
     /// [`AuditError::Corrupt`] for a row that names such a tool and is no such record; a store
     /// fault.
     fn key_states(&self, tenant: &TenantId) -> Result<Vec<DecisionRecord>, AuditError>;
+
+    /// The records that `tenant`'s keys were wrapped again ([`REWRAP_TOOL`]) in its retained
+    /// chain, oldest first, each checked against its own hash. They vouch for no key.
+    ///
+    /// # Errors
+    ///
+    /// As [`key_states`](Self::key_states).
+    fn rewraps(&self, tenant: &TenantId) -> Result<Vec<DecisionRecord>, AuditError>;
 }
 
 /// The tenant whose chain `chain` is.
@@ -260,6 +281,22 @@ fn is_key_state(record: &DecisionRecord) -> bool {
     clear_after_sealed(record) && KEY_STATE_TOOLS.contains(&record.tool.as_str())
 }
 
+/// Refuse a record [`ChainKeyRecords::append_rewrap`] does not take.
+pub(crate) fn check_rewrap(record: &DecisionRecord) -> Result<(), AuditError> {
+    if is_rewrap(record) {
+        Ok(())
+    } else {
+        Err(AuditError::Storage(
+            "the record is not one that the keys were wrapped again".into(),
+        ))
+    }
+}
+
+/// Whether `record` is a record that a tenant's keys were wrapped again, member for member.
+fn is_rewrap(record: &DecisionRecord) -> bool {
+    record.tool == REWRAP_TOOL && clear_after_sealed(record)
+}
+
 /// The records of `entries`, which must all be key records of `tenant`'s chain.
 pub(crate) fn key_records_of(
     tenant: &TenantId,
@@ -276,6 +313,14 @@ pub(crate) fn key_states_of(
 ) -> Result<Vec<DecisionRecord>, AuditError> {
     entries.sort_by_key(|e| e.seq);
     clear_records_of(tenant, entries, is_key_state)
+}
+
+/// The records of `entries`, those of [`REWRAP_TOOL`] in `tenant`'s chain, oldest first.
+pub(crate) fn rewraps_of(
+    tenant: &TenantId,
+    entries: Vec<AuditEntry>,
+) -> Result<Vec<DecisionRecord>, AuditError> {
+    clear_records_of(tenant, entries, is_rewrap)
 }
 
 /// The records of `entries`, which must all be clear ones of `tenant`'s chain that `is` takes.
@@ -365,6 +410,28 @@ pub(crate) fn key_record_agrees<'a>(
 ) -> bool {
     let mut others = others.into_iter();
     others.all(|other| other.key_id != record.key_id || other == record)
+}
+
+/// Whether what `record`, a clear record with `tool`, says of its key agrees with `keys`, what the
+/// records of the keys taken into use in its chain say: the signer's rule. A record that the keys
+/// were wrapped again ([`REWRAP_TOOL`]) names a version of the KEK of its own, never an older one
+/// than the key's record; in all else it is held to that record as every other is.
+pub(crate) fn agrees_with_keys(
+    tool: &str,
+    record: &EncryptionInfo,
+    keys: &[EncryptionInfo],
+) -> bool {
+    if tool != REWRAP_TOOL {
+        return key_record_agrees(record, keys);
+    }
+    keys.iter().all(|key| {
+        let as_wrapped = EncryptionInfo {
+            kek_version: record.kek_version,
+            ..key.clone()
+        };
+        key.key_id != record.key_id
+            || (as_wrapped == *record && record.kek_version >= key.kek_version)
+    })
 }
 
 /// Whether `record` is the record of a key taken into use, member for member.

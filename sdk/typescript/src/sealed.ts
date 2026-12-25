@@ -22,6 +22,8 @@ const KEY_STATE_TOOLS = [
   "encryption.key_withdrawn",
   "encryption.key_restored",
 ];
+/** The tool of the record that every key was wrapped again, which has that form too. */
+const REWRAP_TOOL = "encryption.rewrap";
 const KEY_UNAVAILABLE_REASON = "encryption_key_unavailable";
 const REVOKE_TOOL = "admin.lease.revoke";
 const KINDS = [
@@ -182,9 +184,9 @@ const adminAction = async (
 
 /**
  * Whether the clear `record` may stand in a sealed log: the record of a data key or an index key
- * taken into use, one of the three about an outage of the keys, or a denial or an operator's lease
- * revocation recorded while the key was unavailable, each member for member. Its `tenant` is not
- * looked at here. `sha256Hex` hashes a text; `uintAt` says whether a member was written as an
+ * taken into use, one of the three about an outage of the keys, the one that they were wrapped again,
+ * or a denial or an operator's lease revocation recorded while the key was unavailable, each member
+ * for member. Its `tenant` is not looked at here. `sha256Hex` hashes a text; `uintAt` says whether a member was written as an
  * unsigned integer (not `1.0`).
  */
 export async function mayFollowSealed(
@@ -198,7 +200,7 @@ export async function mayFollowSealed(
   if (want === undefined) return false;
   const byAdmin = isStr(subject) && ADMIN.test(subject);
   if (encryption !== undefined) {
-    const known = [...KEY_RECORD_TOOLS, ...KEY_STATE_TOOLS].includes(tool as string);
+    const known = [...KEY_RECORD_TOOLS, ...KEY_STATE_TOOLS, REWRAP_TOOL].includes(tool as string);
     if (!isKeyInfo(encryption, uintAt) || !byAdmin || !known) return false;
     const digest = await sha256Hex(canonicalize(encryption));
     const action = await adminAction(tool as string, subject, digest, sha256Hex);
