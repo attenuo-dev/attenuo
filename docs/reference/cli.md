@@ -820,7 +820,7 @@ The steps:
 | `--db <PATH>` | Required. The database file. It is never created. |
 | `--dry-run` | Steps 1 to 6 only. |
 
-"Changes nothing" (a dry run, a refusal) is about the database file and its `-wal` file: they keep every byte. The lock file `<PATH>.lock` may be created, and this command's pid written into it, as the server does when it starts.
+"Changes nothing" (a dry run, a refusal) is about the database file and its `-wal` file: they keep every byte. The lock file `<PATH>.lock` may be created, and this command's pid written into it, as the server does when it starts. When a symbolic link, a file with a second name (a hard link, counted on Unix only) or anything but a regular file is in the place of the lock file, or of SQLite's `<PATH>-wal`, `<PATH>-shm` or `<PATH>-journal`, every command that opens the database file stops with an error (exit code 1) and leaves what is there as it is. (`audit backup` does not use the lock file and looks at the other three only.) Names are counted when the file is opened, so only the account that runs the server or the command should be able to write in its directory ([config](config.md#single-writer-fence)).
 
 It prints the size before and after, the bytes given back, the entry count and the head seq, and the free space it asked for. A dry run prints `would return: at least N bytes (the free pages)`, plus the size of the `-wal` file, which a real run also empties. With `--json`: `{ok: true, dry_run, path, size_before, size_after, wal_bytes_before, bytes_returned, free_bytes_before, free_bytes_after, entries, head_seq, head_hash, pruned_through, schema_version, space}`, sizes in bytes (`size_before` and `size_after` count the database file and its `-wal`), `free_bytes_after` null for a dry run.
 

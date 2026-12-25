@@ -40,7 +40,7 @@ In the examples the source's file is `/backup/single.sqlite`, the tenant is `gam
 
 2. Stop its agents. Revoke the leases that are left, by user (`attenuo lease revoke --user <sub>`), or wait until they expire. Decide each approval that waits, or let it expire. A granted one that no call used must expire too: 120 seconds after it was asked for by default (`[approvals] ttl_seconds`). The dry run below says how many are left. A lease with a reason or a user that this build does not take must be deleted by the source first, which can take days (`bad_lease` [below](#when-the-command-refuses)).
 3. **Then leave the server running for one checkpoint interval** (`[audit] checkpoint_interval_seconds`, 300 by default). A checkpoint must cover the newest record, or the import refuses the file with `source_unverified`.
-4. Stop it for good, except that some refusals below ask you to start it once more before the import. After the import it must not run again. Copy its file with `attenuo audit backup --db <file> --out /backup/single.sqlite`, and import the copy. The copy and the directory it is in must belong to the account that runs the target's server: the command makes a lock file next to it.
+4. Stop it for good, except that some refusals below ask you to start it once more before the import. After the import it must not run again. Copy its file with `attenuo audit backup --db <file> --out /backup/single.sqlite`, and import the copy. The copy and the directory it is in must belong to the account that runs the target's server, and no other account may write in that directory: the command makes a lock file next to it.
 
 ### 2. Stop the target and back it up
 

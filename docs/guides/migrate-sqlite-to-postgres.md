@@ -43,11 +43,11 @@ This makes the schema `attenuo` (or the one `--schema` names) at this build's ve
 
 ### 2. Rehearse on a copy, and measure
 
-Take a backup while the server runs, and import it with `--dry-run`:
+Take a backup while the server runs, into a directory that only your account can write in (the import makes a lock file next to it), and import it with `--dry-run`:
 
 ```sh
-attenuo audit backup --db /var/lib/attenuo/attenuo.sqlite --out /tmp/attenuo-rehearsal.sqlite
-attenuo store import $PG --from /tmp/attenuo-rehearsal.sqlite --jwks audit-keys.json --dry-run
+attenuo audit backup --db /var/lib/attenuo/attenuo.sqlite --out /var/backups/attenuo-rehearsal.sqlite
+attenuo store import $PG --from /var/backups/attenuo-rehearsal.sqlite --jwks audit-keys.json --dry-run
 ```
 
 A dry run does every step and every check, then rolls the copy back: the schema is left empty, with no marker. It takes this backup, which a real import refuses ([why](#importing-a-backup-in-place-of-the-file)), and prints a `warning:` line about that. What else it prints:
