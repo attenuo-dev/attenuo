@@ -170,6 +170,8 @@ Maintainers only. Versions follow [SemVer 2.0](https://semver.org/). Pre-1.0, a 
 
 ### Release tooling
 
+Three images that build the release image are pinned by version and digest, and Dependabot does not update them: the Dockerfile frontend (`# syntax=` in `Dockerfile`), and the QEMU and BuildKit images in `.github/workflows/release.yml`. Look up the newest of each before a release; the comments beside them say how.
+
 The Python package that PyPI receives is built only with the tools in `sdk/python/release-requirements.txt`: `build`, `twine` and the build backend `hatchling` with their dependencies, each pinned to a version and its sha256 hashes. `.github/workflows/release-packages.yml` installs the file with `pip install --require-hashes --only-binary :all:` into a fresh venv and runs `python -m build --no-isolation`, so nothing is resolved from the index at release time (SR-83). The file is compiled from `sdk/python/release-requirements.in` for Python 3.12 on Linux, the workflow's interpreter and runner. The hashes cover every wheel and sdist PyPI has for each pinned version; the set of packages is the one Linux needs (Windows-only dependencies of `twine` are left out).
 
 Dependabot (the `pip` entry for `/sdk/python` in `.github/dependabot.yml`) checks weekly and opens a PR that recompiles the file when a pinned tool has a newer release. To do it by hand, or after changing the `.in` file or the `[build-system] requires` in `pyproject.toml`, run in `sdk/python` with Python 3.12:

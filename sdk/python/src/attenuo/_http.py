@@ -105,6 +105,20 @@ def is_loopback(url: httpx.URL) -> bool:
         return host == "localhost"
 
 
+def _check_httpx() -> None:
+    """Refuse an ``httpx`` without the private method that the clients below override. With it
+    renamed, the choice they make for each request would not be made, and nothing would say
+    so."""
+    if "_transport_for_url" not in vars(httpx.Client) or (
+        "_transport_for_url" not in vars(httpx.AsyncClient)
+    ):
+        raise RuntimeError(
+            f"attenuo does not support httpx {httpx.__version__}: it has no per-request choice "
+            "of the connection, which keeps a loopback server off a proxy and a client "
+            "certificate to one origin"
+        )
+
+
 def _tls_kwargs(tls: TlsSettings | None, kwargs: dict[str, Any]) -> dict[str, Any] | None:
     """Set ``verify`` in ``kwargs`` for ``tls``, and return the arguments of the second client,
     the one without the client certificate, when ``tls`` has one (else ``None``)."""
@@ -113,11 +127,6 @@ def _tls_kwargs(tls: TlsSettings | None, kwargs: dict[str, Any]) -> dict[str, An
     kwargs["verify"] = tls.server_context
     if not tls.has_client_cert:
         return None
-    if "_transport_for_url" not in vars(httpx.Client) or (
-        "_transport_for_url" not in vars(httpx.AsyncClient)
-    ):
-        # The per-origin choice hooks this httpx method; without it, fail closed.
-        raise RuntimeError("this httpx version cannot keep the client certificate to one origin")
     other: dict[str, Any] = {
         k: kwargs[k] for k in ("timeout", "trust_env", "limits") if k in kwargs
     }
@@ -137,6 +146,7 @@ class HttpClient(httpx.Client):
     """
 
     def __init__(self, *args: Any, tls: TlsSettings | None = None, **kwargs: Any) -> None:
+        _check_httpx()
         kwargs["follow_redirects"] = False
         other = _tls_kwargs(tls, kwargs)
         self._tls = tls
@@ -175,6 +185,7 @@ class AsyncHttpClient(httpx.AsyncClient):
     """The ``asyncio`` :class:`HttpClient`."""
 
     def __init__(self, *args: Any, tls: TlsSettings | None = None, **kwargs: Any) -> None:
+        _check_httpx()
         kwargs["follow_redirects"] = False
         other = _tls_kwargs(tls, kwargs)
         self._tls = tls

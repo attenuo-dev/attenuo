@@ -13,6 +13,7 @@ import socket
 import sys
 import threading
 import warnings
+from collections.abc import Callable
 from pathlib import Path
 
 import httpx
@@ -27,6 +28,8 @@ from attenuo import (
     Capability,
     Client,
     TransportError,
+    discover_resource,
+    discover_resource_async,
 )
 from attenuo import _wire as w
 from attenuo._tls import MAX_CA_BYTES, TlsSettings
@@ -604,3 +607,42 @@ def test_through_a_connect_proxy_only_the_server_tunnel_carries_the_certificate(
             assert {f"https://{t}" for t in proxy.targets} == {server_url, elsewhere_url}
     finally:
         proxy.close()
+
+
+# -- the method of httpx that the choice for each request rests on --
+
+
+@pytest.mark.parametrize("without", [httpx.Client, httpx.AsyncClient])
+def test_an_httpx_without_the_method_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    ca: Ca,
+    client_cert: ClientCert,
+    without: type,
+) -> None:
+    """``_transport_for_url`` is private to ``httpx``. Without it nothing would keep a loopback
+    server off a proxy, nor a client certificate to one origin, so making a client is an
+    error, whatever its options."""
+    url = "https://server.test"
+    resource = f"{url}/mcp/files"
+    crt, key = client_cert.write(tmp_path, "planner")
+    with_ca = {"tls_ca_cert": write(tmp_path / "ca.pem", ca.pem)}
+    with_cert = {**with_ca, "tls_client_cert": crt, "tls_client_key": key}
+    makers: list[Callable[[], object]] = [
+        lambda: Client(url),
+        lambda: Client(url, **with_ca),
+        lambda: Client(url, **with_cert),
+        lambda: AsyncClient(url),
+        lambda: AsyncClient(url, **with_ca),
+        lambda: AsyncClient(url, **with_cert),
+        lambda: AdminClient(url, "t"),
+        lambda: AdminClient(url, "t", **with_ca),
+        lambda: AsyncAdminClient(url, "t"),
+        lambda: AsyncAdminClient(url, "t", **with_ca),
+        lambda: discover_resource(resource),
+        lambda: asyncio.run(discover_resource_async(resource)),
+    ]
+    monkeypatch.delattr(without, "_transport_for_url")
+    for make in makers:
+        with pytest.raises(RuntimeError, match="does not support httpx"):
+            make()
