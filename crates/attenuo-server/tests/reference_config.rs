@@ -127,6 +127,7 @@ trusted_peers = ["127.0.0.1/32"]
 [issuer]
 private_key_pem_path = "issuer.pem"
 previous_key_paths = ["old.pem"]
+previous_audit_key_paths = ["older.pem"]
 max_ttl_seconds = 3600
 
 [issuer.vault]

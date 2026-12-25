@@ -16,6 +16,7 @@
 //! | `GET /.well-known/authzen-configuration` | none | AuthZEN metadata |
 //! | `GET /.well-known/jwks.json` | none | public keys of the tokens |
 //! | `GET /.well-known/attenuo-key-certificates.json` | none | certificates of delegated token keys |
+//! | `GET /.well-known/attenuo-audit-keys.json` | none | public keys that verify the audit log |
 //! | `GET /.well-known/oauth-protected-resource`, `GET /.well-known/oauth-protected-resource/mcp/{server}` | none | RFC 9728 Protected Resource Metadata of the base URL and of each MCP upstream, with `[oauth_discovery]` on ([`discovery`]) |
 //! | `GET /.well-known/oauth-authorization-server` | none | RFC 8414 metadata of the issuer and its token endpoint, with `[oauth_discovery]` on |
 //! | `GET /healthz` | none | liveness |
@@ -141,6 +142,7 @@ pub(crate) mod idp;
 /// The cells that hold what a node enforces from memory, written only after the term check.
 pub mod in_force;
 pub mod issuer_keys;
+mod issuer_load;
 mod join_settings;
 pub(crate) mod limits;
 pub(crate) mod listen;
@@ -720,6 +722,10 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
         .route(
             "/.well-known/attenuo-key-certificates.json",
             get(wellknown::key_certificates),
+        )
+        .route(
+            "/.well-known/attenuo-audit-keys.json",
+            get(wellknown::audit_keys),
         )
         .route(
             "/.well-known/authzen-configuration",
