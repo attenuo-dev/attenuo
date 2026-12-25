@@ -155,6 +155,7 @@ The CHANGELOG's Unreleased section is the full record. The list below has one li
 - Policy: a schema larger than [the size limit](writing-policies.md#how-large-a-schema-may-be) is refused at start. A catalog of 1,000 tools with 50 inputs each is within it when the inputs are strings, integers or booleans and have at most about 9,900 different names in all. The same `attenuo policy lint` command finds one that is not.
 - **CLI and SDKs, exports with no entry**: `attenuo audit verify --file`, `verify_export` / `verifyExport` and `verify_exports` / `verifyExports` fail an audit export that holds no entry. If a script checks the exports of a log that may have none yet, pass `--allow-empty`, `allow_empty=True` or `allowEmpty: true` there. Do not pass it for a log that has entries.
 - Rust API: set `allow_empty` (to `false`) where you build `attenuo_audit::VerifyOptions`, and `empty_rejected` where you build `attenuo_audit::ExportReport`, with a struct literal, or keep `..Default::default()` for the first.
+- SDKs: pass a finite number of seconds as `now` to `verify_token` / `verifyToken` and `verify_approval_token` / `verifyApprovalToken`, or leave it out for the clock. Code that computes it, for example from a date that may not parse, must handle the case where there is none.
 
 ### Before you turn tenancy on
 

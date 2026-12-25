@@ -153,17 +153,6 @@ interface RetryBound {
   waiting?: (ms: number) => void;
 }
 
-/**
- * `value` as one percent-encoded URL path segment; `.` and `..` are refused because URL
- * normalization removes them even when encoded (SR-31).
- */
-function pathSegment(value: string, what: string): string {
-  if (value === "" || value === "." || value === "..") {
-    throw new TypeError(`${what} must be a non-empty name, got ${JSON.stringify(value)}`);
-  }
-  return encodeURIComponent(value);
-}
-
 export class AttenuoClient {
   readonly serverUrl: string;
   /** Default bearer; assign a new one after a re-exchange. */
@@ -324,7 +313,7 @@ export class AttenuoClient {
     params: Record<string, unknown>,
     sessionId?: string,
   ): Promise<{ result: Record<string, unknown>; decisionId?: string; response: Response }> {
-    const path = `/mcp/${encodeURIComponent(server)}`;
+    const path = `/mcp/${w.pathSegment(server, "server")}`;
     const jwt = bearer(token, this.token);
     const headers = mcpHeaders(jwt, sessionId, { contentHeaders: true });
     delete headers.Authorization; // replaced by `auth` (lowercase), with a proof when keyed
@@ -394,7 +383,7 @@ export class AttenuoClient {
     args: Record<string, unknown> = {},
     opts: CallToolStreamOptions = {},
   ): AsyncIterable<StreamEvent> {
-    const path = `/mcp/${encodeURIComponent(server)}`;
+    const path = `/mcp/${w.pathSegment(server, "server")}`;
     const jwt = bearer(token, this.token);
     const maxEventBytes = opts.maxEventBytes ?? DEFAULT_MAX_EVENT_BYTES;
     if (!(maxEventBytes > 0)) throw new TypeError("maxEventBytes must be positive");
@@ -506,7 +495,7 @@ export class AttenuoClient {
     if (typeof sessionId !== "string" || sessionId === "") {
       throw new TypeError("sessionId must be the Mcp-Session-Id to close");
     }
-    const path = `/mcp/${pathSegment(server, "server")}`;
+    const path = `/mcp/${w.pathSegment(server, "server")}`;
     const auth = this.auth(bearer(token, this.token), path, "DELETE");
     const headers = { accept: w.MCP_ACCEPT, [w.SESSION_HEADER]: sessionId };
     const res = await this.post(
@@ -533,10 +522,7 @@ export class AttenuoClient {
    * has a key). Anyone else gets a 404 `ApiError`.
    */
   async getApproval(approvalId: string, token?: Token | string): Promise<w.Approval> {
-    if (approvalId === "" || approvalId === "." || approvalId === "..") {
-      throw new TypeError(`approvalId must be a non-empty name, got ${JSON.stringify(approvalId)}`);
-    }
-    const path = `/approvals/${encodeURIComponent(approvalId)}`;
+    const path = `/approvals/${w.pathSegment(approvalId, "approvalId")}`;
     const res = await this.post(
       path,
       this.auth(bearer(token, this.token), path, "GET"),
@@ -619,7 +605,7 @@ export class AttenuoClient {
     idToken: string,
     decision: "grant" | "decline",
   ): Promise<w.Approval> {
-    const path = `/approvals/${pathSegment(approvalId, "approvalId")}`;
+    const path = `/approvals/${w.pathSegment(approvalId, "approvalId")}`;
     const headers = w.idTokenHeaders(idToken);
     const json = w.approvalDecisionBody(decision);
     const res = await this.retrying(() => this.http.post(path, { headers, json }));
@@ -742,7 +728,7 @@ export class AttenuoClient {
         );
       }
     } else {
-      endpoint = `${this.serverUrl}/mcp/${pathSegment(serverOrEndpoint, "server")}`;
+      endpoint = `${this.serverUrl}/mcp/${w.pathSegment(serverOrEndpoint, "server")}`;
     }
     return discoverResource(endpoint, { ...rest, fetch: this.http.fetcher });
   }

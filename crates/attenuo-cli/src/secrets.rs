@@ -3,7 +3,7 @@
 //! A secret given as an argument is readable by every local user through `/proc/<pid>/cmdline`
 //! and `ps`, and lands in shell history and CI logs that echo commands. The flags stay for
 //! compatibility and print a warning; the environment variable, `--…-file` and stdin
-//! (`--…-stdin`, or `-` as the value of `--token` / `--subject-token`) are the supported ways.
+//! (`--…-stdin`, or `-` in place of a token) are the supported ways.
 //!
 //! The environment variables are read here, not by clap: clap counts a value from the
 //! environment as given, so `ATTENUO_TOKEN` in the environment would make `--token-file` a
@@ -39,6 +39,10 @@ const ARGV_SECRETS: &[(&str, &str)] = &[
     (
         "--subject-token",
         "ATTENUO_TOKEN, --subject-token-file or `--subject-token -` (stdin)",
+    ),
+    (
+        "--actor-token",
+        "--actor-token-file or `--actor-token -` (stdin)",
     ),
 ];
 
@@ -77,6 +81,15 @@ where
         }
     }
     out
+}
+
+/// The warning line for a token given as the argument of `command` (`token inspect <JWT>`),
+/// which [`argv_warnings`] cannot tell from any other argument.
+pub(crate) fn token_argument_warning(command: &str) -> String {
+    format!(
+        "warning: a token as an argument of `{command}` is visible to other local users (ps, \
+         /proc) and ends up in shell history; use `{command} -`, which reads it from stdin"
+    )
 }
 
 /// Reads stdin at most once per process: two values read from stdin would otherwise race
@@ -224,11 +237,17 @@ mod tests {
         let w = argv_warnings(os(&["attenuo", "token", "exchange", "--subject-token=J"]));
         assert_eq!(w.len(), 1);
         assert!(w[0].contains("--subject-token-file"));
+        let w = argv_warnings(os(&["attenuo", "token", "exchange", "--actor-token", "J"]));
+        assert_eq!(w.len(), 1);
+        assert!(w[0].starts_with("warning: --actor-token on the command line"));
+        assert!(w[0].contains("--actor-token-file") && w[0].contains("`--actor-token -`"));
         for quiet in [
             ["attenuo", "call", "--token", "-"].as_slice(),
             ["attenuo", "call", "--token=-"].as_slice(),
             ["attenuo", "token", "exchange", "--subject-token", "-"].as_slice(),
             ["attenuo", "call", "--token-file", "/run/t"].as_slice(),
+            ["attenuo", "token", "exchange", "--actor-token", "-"].as_slice(),
+            ["attenuo", "token", "exchange", "--actor-token-file", "/s"].as_slice(),
         ] {
             assert!(argv_warnings(os(quiet)).is_empty(), "{quiet:?}");
         }

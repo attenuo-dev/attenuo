@@ -952,6 +952,8 @@ jobs:
         run: python3 scripts/check-upgrading.py
       - name: Check that ci.yml builds the release targets as release.yml does
         run: python3 scripts/check-release-build.py
+      - name: Check what the release workflows cache and compare before an upload
+        run: python3 scripts/test_release_workflows.py
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         if: needs.changes.outputs.rust == 'true'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
