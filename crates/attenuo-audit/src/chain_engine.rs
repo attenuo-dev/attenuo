@@ -191,10 +191,16 @@ pub fn slack_eligible(record: &DecisionRecord) -> bool {
         }
 }
 
-/// Whether `subject` is a platform operator's: `urn:attenuo:admin`, `urn:attenuo:admin:<name>`,
-/// or `urn:attenuo:admin:oidc:<digest>` of a console sign-in. An operator of a tenant other than
-/// the default is `urn:attenuo:admin:t:<tenant>:<name>`. No name and no digest holds a `:`, so a
-/// platform operator named `t` or `oidc` has neither of the longer forms.
+/// Whether `subject` can be a platform operator's: `urn:attenuo:admin`,
+/// `urn:attenuo:admin:<name>`, or `urn:attenuo:admin:oidc:<digest>` of a console sign-in. The
+/// token of an operator of a tenant other than the default is
+/// `urn:attenuo:admin:t:<tenant>:<name>`, which is refused. No name and no digest holds a `:`, so
+/// a platform operator named `t` or `oidc` has neither of the longer forms.
+///
+/// A subject does not say everything: a console sign-in has one subject whatever the place of
+/// its role, and the default tenant's operators have the plain forms. So this shuts out the
+/// tokens of the other tenants' operators and no more. That only the platform writes these
+/// records is kept by the routes, which take the platform's scope only.
 fn is_platform_operator(subject: &str) -> bool {
     let Some(rest) = subject.strip_prefix(ADMIN_SUBJECT) else {
         return false;
@@ -224,9 +230,9 @@ fn is_platform_operator(subject: &str) -> bool {
 ///   the tenant's own chain. It is due before the tenants reload that serves the name gives the
 ///   chain its keys.
 ///
-/// The records of a tenant's chain are of server `attenuo` and kind `admin`, made by a platform
-/// operator: the subject of a tenant's own operator does not qualify. The same records on the
-/// platform chain are ordinary ones, since that chain has its own signer.
+/// The records of a tenant's chain are of server `attenuo` and kind `admin`, with a subject a
+/// platform operator can have: the token of a tenant's own operator does not qualify. The same
+/// records on the platform chain are ordinary ones, since that chain has its own signer.
 ///
 /// No agent and no unauthenticated caller can cause one. Each is one entry past whatever the
 /// tail was. The default chain's is written once in the life of a store. A retire that is made
