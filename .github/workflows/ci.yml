@@ -855,6 +855,8 @@ jobs:
         run: cargo doc --workspace --no-deps --locked
       - if: needs.changes.outputs.rust == 'true'
         run: cargo doc -p attenuo-audit --features postgres --no-deps --locked
+      - if: needs.changes.outputs.rust == 'true'
+        run: cargo doc -p attenuo-server --features postgres --no-deps --locked
 
   # The one check to mark as required once branch protection is on. A job skipped on purpose
   # (docs-only pull request, fuzz on a pull request) counts as passed; a failed or cancelled one
