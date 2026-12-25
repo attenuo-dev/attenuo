@@ -3838,8 +3838,9 @@ impl Metrics {
         header_lines(
             out,
             "proxy_upstream_messages_withheld_total",
-            "Requests and notifications an upstream sent on its own that the proxy withheld \
-             because the run's budget of recorded messages for that upstream was used up for \
+            "Requests and notifications an upstream sent on its own, and errors it sent with a \
+             null or missing id or in answer to a request that got no decision, that the proxy \
+             withheld because the run's budget of recorded messages for that upstream was used up for \
              the minute ([limits] upstream_messages_per_minute). Neither recorded nor relayed.",
             "counter",
         );

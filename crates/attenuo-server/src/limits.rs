@@ -564,7 +564,8 @@ pub(crate) struct RateTables {
     /// `POST /access/v1/search/action`, per run; a table of its own, so searches and MCP
     /// requests do not use up each other's minute.
     authzen_search: Option<RateLimiter>,
-    /// Messages an upstream sends on its own that are recorded, per run and upstream
+    /// Messages an upstream sends on its own, and errors that answer no decided request, that
+    /// are recorded, per run and upstream
     /// ([`Limits::admit_upstream_message`]).
     upstream_messages: Option<RateLimiter>,
     /// `POST /t/{tenant}/admin/keys/reload`, one key for the tenant. Unused by the default

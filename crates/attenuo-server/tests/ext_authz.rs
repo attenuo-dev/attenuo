@@ -998,6 +998,10 @@ async fn malformed_messages_are_refused_by_both_paths() {
             json!({"jsonrpc": "2.0", "id": 1, "method": "ping", "result": {}}),
         ),
         ("answer without id", json!({"jsonrpc": "2.0", "result": {}})),
+        (
+            "notification with an id",
+            json!({"jsonrpc": "2.0", "id": 1, "method": "notifications/initialized"}),
+        ),
     ] {
         let req = AgentReq::post(&token, msg);
         assert_eq!(

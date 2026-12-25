@@ -3606,7 +3606,8 @@ pub struct LimitsSection {
     /// them, are not counted. 0 turns it off. Default 10, at most 1000000.
     #[serde(default = "default_tenant_reloads_per_minute")]
     pub tenant_reloads_per_minute: u64,
-    /// Requests and notifications an upstream sends on its own that the proxy records per
+    /// Requests and notifications an upstream sends on its own, and errors it sends with a null
+    /// or missing id or in answer to a request that got no decision, that the proxy records per
     /// minute, per run (the chain's root lease) and upstream (output labelling). Past it, the
     /// rest of the minute's messages are withheld: not relayed and not recorded, counted in
     /// `proxy_upstream_messages_withheld_total`, with one `deny` record of reason
