@@ -332,6 +332,7 @@ macro_rules! with_cases {
             console_a_callback_racing_a_revocation_leaves_no_session => cases::console::a_callback_racing_a_revocation_leaves_no_session, [];
             console_a_take_needs_the_login_cookie => cases::console::a_take_needs_the_login_cookie, [];
             console_a_taken_sign_in_can_be_dropped => cases::console::a_taken_sign_in_can_be_dropped, [];
+            console_a_put_racing_a_take_keeps_the_share => cases::console::a_put_racing_a_take_keeps_the_share, [];
             console_one_address_never_holds_more_than_its_share => cases::console::one_address_never_holds_more_than_its_share, [];
             console_a_login_flood_never_displaces_a_taken_sign_in => cases::console::a_login_flood_never_displaces_a_taken_sign_in, [];
             console_a_step_up_replaces_an_auth_time_ahead_of_the_clock => cases::console::a_step_up_replaces_an_auth_time_ahead_of_the_clock, [];

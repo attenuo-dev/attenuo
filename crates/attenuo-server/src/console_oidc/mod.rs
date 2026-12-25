@@ -1182,9 +1182,9 @@ fn append_standing(
     None
 }
 
-/// Run `work`, what a route writes to the session store and then records, to its end: it is a
-/// task of its own, under the scope and the span of the request, so it goes on when the
-/// request's handler is dropped (the client went away). A panic of it is the caller's.
+/// Run `work`, a callback or what another route writes to the session store and then records, to
+/// its end: it is a task of its own, under the scope and the span of the request, so it goes on
+/// when the request's handler is dropped (the client went away). A panic of it is the caller's.
 async fn to_the_end<T: Send + 'static>(
     work: impl std::future::Future<Output = T> + Send + 'static,
 ) -> T {
@@ -1339,7 +1339,7 @@ pub struct CallbackQuery {
 }
 
 /// `GET /admin/ui/callback`. See the module docs. Every answer clears the login cookie. The work
-/// runs to its end when the client goes away, so a sign-in it took is always used up.
+/// runs to its end when the client goes away, so the sign-in it took is used or deleted then too.
 pub async fn callback(
     State(ctx): State<Ctx>,
     headers: HeaderMap,

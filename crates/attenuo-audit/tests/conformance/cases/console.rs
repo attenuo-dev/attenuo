@@ -1404,6 +1404,68 @@ fn still_taken(db: &Db, state: &[u8; 32], n: u32, now: i64) -> bool {
 /// client's; it still counts toward the total cap and still ends; when only taken ones are left
 /// at the cap, a new sign-in is refused and nothing changes. The taken address key cannot be
 /// put.
+/// A put and a take of one address at once: whichever comes first, the address holds its share
+/// and no more, a taken sign-in stays, and the put is refused only when every other is taken.
+pub fn a_put_racing_a_take_keeps_the_share(f: &dyn Factory) {
+    let name = f.name();
+    let a = f.open();
+    let b = other_handle(f, &a);
+    let c = "198.51.100.7";
+    // The first `already` of the three are taken before the race, and the next one in it.
+    for (round, already) in (0..20u32).map(|r| (r, 2 * (r % 2))) {
+        // After every sign-in of the round before ended.
+        let t = NOW + i64::from(round) * 1_000;
+        let n = |i: u32| round * 10 + i;
+        for i in 1..=3 {
+            let at = t + i64::from(i);
+            assert_eq!(
+                s(&a)
+                    .console_put_login(&login(n(i), c, at), &LIMITS, at)
+                    .unwrap(),
+                kept(0),
+                "{name}"
+            );
+        }
+        let now = t + 10;
+        for i in 1..=already {
+            assert!(taken(&a, n(i), now), "{name}");
+        }
+        let raced = n(already + 1);
+        let barrier = Barrier::new(2);
+        let (took, put) = std::thread::scope(|scope| {
+            let took = scope.spawn(|| {
+                barrier.wait();
+                taken(&a, raced, now)
+            });
+            let put = scope.spawn(|| {
+                barrier.wait();
+                s(&b)
+                    .console_put_login(&login(n(4), c, now), &LIMITS, now)
+                    .unwrap()
+            });
+            (took.join().unwrap(), put.join().unwrap())
+        });
+        let what = format!("{name}, round {round}: took {took}, {put:?}");
+        let want = if already == 2 && took {
+            LoginPut::Full
+        } else {
+            kept(1)
+        };
+        assert_eq!(put, want, "{what}");
+        let mut held = 0;
+        for i in 1..=already + 1 {
+            let state = key(0x51, n(i));
+            let there = s(&a).console_drop_taken_login(&state).unwrap();
+            assert_eq!(there, i <= already || took, "{what}: {i}");
+            held += u32::from(there);
+        }
+        for i in already + 1..=4 {
+            held += u32::from(taken(&a, n(i), now));
+        }
+        assert_eq!(held, 3, "{what}");
+    }
+}
+
 pub fn a_login_flood_never_displaces_a_taken_sign_in(f: &dyn Factory) {
     let name = f.name();
     // One client at its share, its oldest taken: the taken one counts and stays, so the next one
