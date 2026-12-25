@@ -4,6 +4,7 @@
 
 use attenuo_audit::postgres::lead_for_tests;
 use attenuo_audit::{PostgresAudit, PostgresLeaseStore};
+use attenuo_server::encryption::offline;
 
 use super::*;
 use crate::enable_cmd::tests::postgres::{named, stopped, stopped_of_an_owner, Owner, Schema};
@@ -27,18 +28,18 @@ const CHECKS: [&str; 15] = [
 ];
 
 /// A schema whose node stepped down, with 3 records and run limits in use, and a key.
-pub(super) struct Db {
-    pub(super) keys: Keys,
-    pub(super) s: Schema,
+pub(crate) struct Db {
+    pub(crate) keys: Keys,
+    pub(crate) s: Schema,
 }
 
 impl Db {
-    pub(super) fn new(test: &str) -> Option<Self> {
+    pub(crate) fn new(test: &str) -> Option<Self> {
         Some(Self::in_use(stopped(test, 3, false)?))
     }
 
     /// The same in a schema of a login that only owns it.
-    pub(super) fn of_an_owner(test: &str) -> Option<(Owner, Self)> {
+    pub(crate) fn of_an_owner(test: &str) -> Option<(Owner, Self)> {
         let (owner, s) = stopped_of_an_owner(test, 3)?;
         Some((owner, Self::in_use(s)))
     }
@@ -55,16 +56,16 @@ impl Db {
         Self { keys, s }
     }
 
-    pub(super) fn try_run(&self, more: &[&str]) -> Result<Answer> {
+    pub(crate) fn try_run(&self, more: &[&str]) -> Result<Answer> {
         answer(&self.keys.args(&connect(&self.s), more), NOW)
     }
 
     #[track_caller]
-    pub(super) fn run(&self, more: &[&str]) -> Answer {
+    pub(crate) fn run(&self, more: &[&str]) -> Answer {
         self.try_run(more).unwrap_or_else(|e| panic!("{e:#}"))
     }
 
-    pub(super) fn text(&self, sql: &str) -> String {
+    pub(crate) fn text(&self, sql: &str) -> String {
         let handle = self.s.handle.as_ref().unwrap();
         handle
             .with_raw_tx(|tx| {
@@ -91,32 +92,43 @@ impl Db {
         .join("|")
     }
 
-    pub(super) fn tools(&self) -> String {
+    pub(crate) fn tools(&self) -> String {
         self.text("SELECT string_agg(tool, ',' ORDER BY seq) FROM audit WHERE seq > 3")
     }
 
     /// Fail every write of a row into `table` that is not `ok`, until [`Self::go`].
-    pub(super) fn stop(&self, table: &str, ok: &str) {
+    pub(crate) fn stop(&self, table: &str, ok: &str) {
         self.s.sql(&format!(
             "ALTER TABLE {{schema}}.{table} ADD CONSTRAINT stopped_here CHECK ({ok}) NOT VALID"
         ));
     }
 
-    pub(super) fn go(&self, table: &str) {
+    pub(crate) fn go(&self, table: &str) {
         self.s.sql(&format!(
             "ALTER TABLE {{schema}}.{table} DROP CONSTRAINT stopped_here"
         ));
     }
 
     /// A node with the key takes the lease and goes on.
-    pub(super) fn a_server_goes_on(&self) {
+    pub(crate) fn a_server_goes_on(&self) {
+        self.goes_on(|section| open_key(section).unwrap());
+    }
+
+    /// The same with the key service `kek`.
+    pub(crate) fn a_server_with_goes_on(&self, kek: Arc<dyn KeyWrapper>) {
+        self.goes_on(|_| kek);
+    }
+
+    fn goes_on(&self, open: impl FnOnce(&EncryptionSection) -> Arc<dyn KeyWrapper>) {
         let config = &self.s.config;
         let fence = lead_for_tests(config).unwrap();
         let log = Arc::new(PostgresAudit::open(config, &fence).unwrap());
         assert_eq!(log.encryption_state().unwrap(), EncryptionState::Enabled);
         let rows = PostgresLeaseStore::open_for_key_rows(config, &fence).unwrap();
         let epoch = fence.held_epoch().unwrap();
-        let rings = self.keys.ring(log.clone(), Arc::new(rows), epoch);
+        let rings = self
+            .keys
+            .ring_with(log.clone(), Arc::new(rows), epoch, open);
         log.set_record_sealing(rings.clone()).unwrap();
         counts_go_on(&PostgresLeaseStore::open_sealed(config, &fence, rings).unwrap());
         let added = log.append(record(9)).unwrap();
@@ -132,7 +144,7 @@ impl Db {
 }
 
 /// The connection flags of `s`, without its operator.
-pub(super) fn connect(s: &Schema) -> Vec<&str> {
+pub(crate) fn connect(s: &Schema) -> Vec<&str> {
     let n = s.argv.len() - 2;
     s.argv[..n].iter().map(String::as_str).collect()
 }
@@ -369,7 +381,7 @@ fn a_node_that_leads_after_the_checks_refuses_the_step() {
         return;
     };
     let store = db.keys.args(&connect(&db.s), REAL).store.store().unwrap();
-    let step = Step::begin(&store).unwrap();
+    let step = Step::begin(&store, offline::Command::EnableEncryption).unwrap();
     let _leads = lead_for_tests(&db.s.config).unwrap();
     let config = Config::load_with_env(&db.keys.config(), Vec::<(String, String)>::new());
     let section = config.unwrap().0.encryption.unwrap();

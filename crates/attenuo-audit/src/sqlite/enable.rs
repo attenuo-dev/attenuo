@@ -270,6 +270,15 @@ impl AuditTenancy for SqliteAudit {
         facts_in(&mut conn)
     }
 
+    fn tenant_file_key(&self) -> Result<crate::TenantFileKey, AuditError> {
+        let key: String = self.read_conn()?.query_row(
+            "SELECT value FROM budget_meta WHERE key = 'value_key'",
+            [],
+            |r| r.get(0),
+        )?;
+        crate::TenantFileKey::of_stored(&key)
+    }
+
     fn import_rows(
         &self,
         tenant: &attenuo_core::TenantId,

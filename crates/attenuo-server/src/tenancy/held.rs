@@ -239,7 +239,7 @@ fn never_had_a_key(root: &Path, tenants: &Path, tenant: &TenantId) -> bool {
     let absent = |e: std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
     std::fs::symlink_metadata(root.join(tenant.as_str())).is_err_and(absent)
         && !tenant.is_platform()
-        && super::spec::files_digest_enabled(tenants, tenant).is_ok_and(|(_, enabled)| !enabled)
+        && super::spec::files_state(tenants, tenant).is_ok_and(|(_, enabled)| !enabled)
 }
 
 /// The kids `[tenancy.vault]` pins for `tenant`.

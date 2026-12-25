@@ -40,7 +40,10 @@ mod operator_cmd;
 mod policy_cmd;
 mod prune_cmd;
 mod render;
+#[cfg(feature = "postgres")]
+mod replaced_keys_cmd;
 mod resource;
+mod rewrap_cmd;
 mod secrets;
 mod single_writer_cmd;
 mod sse;

@@ -7,7 +7,8 @@ mod common;
 use std::sync::Arc;
 
 use attenuo_audit::{
-    compute_entry_hash, AuditLog, AuditSink, MemoryAudit, SqliteAudit, VerifyReport, GENESIS_HASH,
+    compute_entry_hash, AuditLog, AuditSink, AuditTenancy, MemoryAudit, SqliteAudit, VerifyReport,
+    GENESIS_HASH,
 };
 use attenuo_audit::{ExportHeader, RecordFilter};
 use attenuo_core::{Decision, LeaseId, RecordKind};
@@ -935,6 +936,51 @@ fn sqlite_persists_across_reopen() {
     .unwrap();
     drop(raw);
     assert_eq!(s.verify_chain().unwrap().first_bad_seq, Some(2));
+}
+
+/// What a store shows of a tenant's secret file is the same after a reopen and from its backup,
+/// and otherwise on another store, on one in memory too.
+#[test]
+fn a_store_shows_a_secret_file_the_same_after_a_reopen_and_from_a_backup() {
+    let shown = |s: &dyn AuditTenancy| {
+        let tenant = attenuo_core::TenantId::parse("acme").unwrap();
+        s.tenant_file_key()
+            .unwrap()
+            .shown(&tenant, "token", &[7; 32])
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let [path, copy, other] = ["audit.db", "copy.db", "other.db"].map(|n| dir.path().join(n));
+    let first = shown(&SqliteAudit::open(&path).unwrap());
+    assert_eq!(shown(&SqliteAudit::open(&path).unwrap()), first);
+    attenuo_audit::backup(&path, &copy).unwrap();
+    assert_eq!(shown(&SqliteAudit::open(&copy).unwrap()), first);
+    assert_ne!(shown(&SqliteAudit::open(&other).unwrap()), first);
+    for store in [
+        Box::new(MemoryAudit::default()) as Box<dyn AuditTenancy>,
+        Box::new(SqliteAudit::open_in_memory().unwrap()),
+    ] {
+        assert_eq!(shown(&*store), shown(&*store));
+        assert_ne!(shown(&*store), first);
+    }
+
+    // A key that is not one is an error that does not show it.
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute(
+        "UPDATE budget_meta SET value = 'spoiled' WHERE key = 'value_key'",
+        [],
+    )
+    .unwrap();
+    drop(raw);
+    let err = SqliteAudit::open(&path)
+        .unwrap()
+        .tenant_file_key()
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("value_key is not 32 bytes in clear hex"),
+        "{err}"
+    );
+    assert!(!err.contains("spoiled"), "{err}");
 }
 
 // ---- durability settings ----

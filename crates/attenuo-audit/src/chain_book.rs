@@ -17,7 +17,8 @@ use crate::chain_engine::round_robin;
 /// A link of a chain: `(seq, entry_hash)`.
 pub(crate) type Link = (u64, String);
 
-/// The most tenant chains one signer pass serves. A pass that leaves owed chains unserved asks
+/// The most tenant chains one signer pass serves, beside the few that a thread is free for
+/// ([`crate::key_waits`]). A pass that leaves owed chains unserved asks
 /// for the next pass at once, so every owed chain is served within one round of passes; the
 /// cap keeps one pass short, so that a caller waiting on the default chain, or on any one
 /// chain, never waits behind every tenant's signature at once.
@@ -129,6 +130,11 @@ pub(crate) struct ChainBook<E> {
     /// the passes running back to back, and they are served again when the round comes back
     /// to them.
     resting: std::collections::BTreeSet<TenantId>,
+    /// The chains that wait for their keys ([`crate::key_waits`]), with the pass in which each
+    /// gave way last. A caller waiting on one of them waits on: no pass at once would serve it.
+    gave_way: BTreeMap<TenantId, u64>,
+    /// The last chain that the running pass serves in turn ([`round_at`](Self::round_at)).
+    round: Option<TenantId>,
 }
 
 impl<E> Default for ChainBook<E> {
@@ -144,6 +150,8 @@ impl<E> Default for ChainBook<E> {
             unread: None,
             cap: CHAINS_PER_PASS,
             resting: std::collections::BTreeSet::new(),
+            gave_way: BTreeMap::new(),
+            round: None,
         }
     }
 }
@@ -170,9 +178,9 @@ pub(crate) struct PassAsk {
 }
 
 impl PassAsk {
-    /// This ask without the chains `out` picks (chains with no key, plan PR 7), and those
-    /// chains among the waited ones: a pass serves none of them, so their waiters are answered
-    /// apart.
+    /// This ask without the chains `out` picks, and those chains among the waited ones: a pass
+    /// serves none of them. The waiters of a chain with no key (plan PR 7) are answered apart; those
+    /// of a chain that waits for its keys wait on.
     pub(crate) fn without(&self, out: impl Fn(&TenantId) -> bool) -> (Self, Vec<TenantId>) {
         let (dropped, wanted): (Vec<TenantId>, Vec<TenantId>) =
             self.wanted.iter().cloned().partition(|t| out(t));
@@ -270,12 +278,14 @@ impl<E: Clone> ChainBook<E> {
 
     /// Pass `pass` ended, `more` when it left out a chain that owes and is not resting (the
     /// cap): whether the next pass runs at once. It does when `more`, and then the chains whose
-    /// pass failed in this pass (with an error `skip` does not pass over) rest: they no longer
-    /// count as left out, so once only resting chains are left the passes wait for the retry.
+    /// pass failed in this pass (with an error `skip` does not pass over), and those that gave way
+    /// in it, rest: they no longer count as left out, so once only resting chains are left the
+    /// passes wait for the retry.
     /// A resting chain is still served when the round comes back to it (see
     /// [`PassAsk::chosen`]), and its rest ends when a pass serves it, so a chain that failed
     /// once is served again within one round however many chains owe.
     pub(crate) fn after_pass(&mut self, pass: u64, more: bool, skip: impl Fn(&E) -> bool) -> bool {
+        self.cursor = self.round.take().or(self.cursor.take());
         if !more {
             self.resting.clear();
             return false;
@@ -287,6 +297,8 @@ impl<E: Clone> ChainBook<E> {
             .map(|(t, _)| t.clone())
             .collect();
         self.resting.extend(failed);
+        let waits = self.gave_way.iter().filter(|(_, p)| **p == pass);
+        self.resting.extend(waits.map(|(t, _)| t.clone()));
         true
     }
 
@@ -307,7 +319,39 @@ impl<E: Clone> ChainBook<E> {
         }
         self.cursor = Some(tenant.clone());
         self.resting.remove(tenant);
+        self.gave_way.remove(tenant);
         self.served.insert(tenant.clone(), (pass, result));
+    }
+
+    /// The chain of `tenant` waits for its keys, as pass `pass` found: it has no answer yet, so
+    /// its request, its waiters and the head it had when it was last served stay. Those of pass
+    /// `answered`, whose targets are signed now, are met. The round goes on past it.
+    pub(crate) fn gives_way(&mut self, pass: u64, tenant: &TenantId, answered: Option<u64>) {
+        // A pass after it can have failed meanwhile, and answered.
+        let newer = |before: &u64| {
+            let served = self.served.get(tenant).is_none_or(|(p, _)| p < before);
+            let away = self.turned_away.get(tenant);
+            served && away.is_none_or(|(p, _)| p < before)
+        };
+        if let Some(before) = answered.filter(newer) {
+            self.served(before, tenant, None, Ok(()));
+        }
+        self.cursor = Some(tenant.clone());
+        self.gave_way.insert(tenant.clone(), pass);
+    }
+
+    /// The pass that runs serves `last` as the last one in turn: the next round starts past it,
+    /// whatever else the pass serves.
+    pub(crate) fn round_at(&mut self, last: Option<&TenantId>) {
+        self.round = last.cloned();
+    }
+
+    /// The chains of `tenants` wait for their keys still, so pass `pass` leaves them out: it has no
+    /// answer for them, whatever an earlier one had.
+    pub(crate) fn wait_on(&mut self, pass: u64, tenants: &std::collections::BTreeSet<TenantId>) {
+        for t in tenants {
+            self.gave_way.entry(t.clone()).or_insert(pass);
+        }
     }
 
     /// Pass `pass` could not read which chains there are, for the reason `error`: the callers
@@ -356,9 +400,10 @@ impl<E: Clone> ChainBook<E> {
             .any(|(_, r)| r.as_ref().is_err_and(|e| !skip(e)))
     }
 
-    /// Whether a caller still waits on a chain (an asked pass left it out).
+    /// Whether a caller still waits on a chain that does not wait for its keys (an asked pass left
+    /// it out).
     pub(crate) fn has_waiters(&self) -> bool {
-        !self.wanted.is_empty()
+        self.wanted.keys().any(|t| !self.gave_way.contains_key(t))
     }
 
     /// A commit of this process wrote `head` on `tenant`'s chain, and `boundary` when the
@@ -579,6 +624,90 @@ mod tests {
         assert!(at <= 4, "a was served again only in pass {at}");
         assert!(!b.has_waiters(), "the caller waiting on a was answered");
         assert!(b.begin(13).resting.is_empty(), "a's rest ended");
+    }
+
+    /// A chain that waits for its keys is not answered: its waiters and its request stay, no pass
+    /// runs at once for them, and the round goes on past it. It rests while the round goes on at
+    /// once for others. What an earlier pass found owed is answered when that is signed.
+    #[test]
+    fn a_chain_that_waits_for_its_keys_has_no_answer_and_does_not_keep_the_passes_running() {
+        let mut b: ChainBook<String> = ChainBook::default();
+        b.set_cap(1);
+        let now = time::OffsetDateTime::UNIX_EPOCH;
+        let owed = [t("a"), t("b")];
+        b.served(1, &t("a"), Some(3), Ok(()));
+        b.served(1, &t("b"), Some(3), Ok(()));
+        b.ask(&t("a"), 2, Some(now));
+        let (chosen, more) = b.begin(2).chosen(owed.iter().cloned());
+        assert_eq!((chosen, more), (vec![t("a")], true));
+        b.gives_way(2, &t("a"), None);
+        assert_eq!(b.answer(&t("a"), 2), None);
+        assert!(!b.has_waiters(), "it waits for its keys, not for a pass");
+        assert!(b.after_pass(2, more, |_| false), "b was left out");
+        let ask = b.begin(3);
+        assert_eq!((ask.wanted.len(), ask.requests.len()), (1, 1));
+        assert_eq!(ask.observed.get(&t("a")), Some(&3));
+        let (chosen, more) = ask.chosen(owed.iter().cloned());
+        assert_eq!((chosen, more), (vec![t("b")], false), "a rests");
+        // A second caller asks. The first is answered with what pass 2 found, the second waits on.
+        b.ask(&t("a"), 4, None);
+        assert!(!b.has_waiters());
+        b.gives_way(4, &t("a"), Some(2));
+        assert_eq!(b.answer(&t("a"), 2), Some(Ok(())));
+        assert_eq!(b.answer(&t("a"), 4), None);
+        let ask = b.begin(4);
+        assert_eq!((ask.wanted.len(), ask.requests.len()), (1, 0));
+        b.served(5, &t("a"), Some(9), Ok(()));
+        assert_eq!(b.answer(&t("a"), 4), Some(Ok(())));
+        b.ask(&t("a"), 6, None);
+        assert!(
+            b.has_waiters(),
+            "a chain that has its keys is waited for again"
+        );
+    }
+
+    /// A chain whose thread runs still waits, though a pass answered for it meanwhile: no pass runs
+    /// at once for who asks then. What the thread opened for an earlier pass takes nothing back
+    /// that a later one answered.
+    #[test]
+    fn an_answer_while_a_chain_waits_for_its_keys_does_not_end_the_wait() {
+        let mut b: ChainBook<String> = ChainBook::default();
+        b.ask(&t("a"), 1, None);
+        b.gives_way(1, &t("a"), None);
+        b.ask(&t("a"), 2, None);
+        b.served(2, &t("a"), None, Err("down".into()));
+        b.ask(&t("a"), 3, None);
+        assert!(b.has_waiters());
+        b.wait_on(3, &[t("a")].into());
+        assert!(!b.has_waiters());
+        b.gives_way(4, &t("a"), Some(1));
+        assert_eq!(b.answer(&t("a"), 2), Some(Err("down".into())));
+        assert_eq!(b.answer(&t("a"), 3), None);
+        b.gives_way(5, &t("a"), Some(4));
+        assert_eq!(b.answer(&t("a"), 3), Some(Ok(())));
+        b.ask(&t("a"), 6, None);
+        b.unread(6, &[t("a")], "unread".into());
+        b.gives_way(7, &t("a"), Some(5));
+        assert_eq!(b.answer(&t("a"), 6), Some(Err("unread".into())));
+    }
+
+    /// A chain served beside the round does not move it.
+    #[test]
+    fn a_chain_beside_the_round_does_not_move_it() {
+        let mut b: ChainBook<String> = ChainBook::default();
+        b.set_cap(1);
+        let owed = [t("a"), t("b"), t("c")];
+        let (chosen, more) = b.begin(1).chosen(owed.iter().cloned());
+        assert_eq!(chosen, [t("a")]);
+        b.round_at(chosen.last());
+        b.served(1, &t("a"), Some(1), Ok(()));
+        b.served(1, &t("c"), Some(1), Ok(()));
+        assert!(b.after_pass(1, more, |_| false));
+        let (chosen, _) = b.begin(2).chosen(owed.iter().cloned());
+        assert_eq!(chosen, [t("b")]);
+        b.gives_way(2, &t("b"), None);
+        b.after_pass(2, true, |_| false);
+        assert_eq!(b.begin(3).chosen(owed.iter().cloned()).0, [t("c")]);
     }
 
     /// The round starts past the key given, wraps, and takes at most `cap`.

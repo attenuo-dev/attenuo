@@ -4385,7 +4385,7 @@ async fn mixed_reloads_and_requests_neither_deadlock_nor_lose_a_change() {
         let others = state.tenants().others();
         let spec = others.entries[name].spec.as_ref().unwrap();
         assert_eq!(spec.files, files, "{name}");
-        assert!(spec.files.iter().any(|(n, _)| n == "policies.cedar"));
+        assert!(spec.files.iter().any(|f| f.name == "policies.cedar"));
     }
 }
 
@@ -4511,7 +4511,7 @@ async fn files_of_one_tenant_that_hang_hold_neither_a_takeover_nor_an_operators_
 
     let took = tokio::time::timeout(in_time, take_over(&state)).await;
     assert!(took.expect("a takeover waits for a read that hangs"));
-    assert_eq!(spec("alpha").digest, before.digest);
+    assert_eq!(spec("alpha").files, before.files);
     let beta = spec("beta");
     assert_eq!(beta.file.display_name.as_deref(), Some("beta 2"));
     served("alpha").await;

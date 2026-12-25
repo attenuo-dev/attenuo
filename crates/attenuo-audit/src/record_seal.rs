@@ -544,7 +544,41 @@ pub(crate) struct SealingSlot {
     pub(crate) header_only: HeaderOnlyCounts,
     sealing: OnceLock<Arc<dyn RecordSealing>>,
     /// How far each chain was opened under it.
-    marks: Marks,
+    marks: Arc<Marks>,
+}
+
+/// The opening of the sealed entries of one chain, for a thread of its own. It holds nothing of the
+/// store: what it reads, it is given.
+pub(crate) struct Opening {
+    sealer: Arc<dyn RecordSealer>,
+    marks: Arc<Marks>,
+    signer: DetachedSigner,
+    pub(crate) chain: ChainRef,
+}
+
+impl Opening {
+    /// Run it up to `target`, `(seq, hash)`. It may block, as [`RecordSealer::open`].
+    ///
+    /// # Errors
+    ///
+    /// As [`open_through`].
+    pub(crate) fn run<S: Reads>(
+        &self,
+        target: (u64, &str),
+        reads: &mut S,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(), NotOpened> {
+        let open = |e: &RecordEnvelope| self.sealer.open(e);
+        open_through(
+            &open,
+            &self.signer,
+            &self.chain,
+            &self.marks,
+            target,
+            reads,
+            stop,
+        )
+    }
 }
 
 impl fmt::Debug for SealingSlot {
@@ -674,6 +708,56 @@ impl SealingSlot {
                 let open = |e: &RecordEnvelope| sealer.open(e);
                 open_through(&open, signer, chain, &self.marks, target, reads, stop)
             }
+        }
+    }
+
+    /// [`Self::open_through`] with the keys that are in memory, with no call to a key service:
+    /// `Some` with the opening when it needs another key, or when what is in memory does not open
+    /// an entry. It got as far as it could then.
+    ///
+    /// # Errors
+    ///
+    /// As [`open_through`], but no fault of a key.
+    pub(crate) fn open_from_memory<S: Reads>(
+        &self,
+        signer: &DetachedSigner,
+        chain: &ChainRef,
+        target: (u64, &str),
+        reads: &mut S,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Option<Opening>, NotOpened> {
+        let Some(sealer) = self.sealer(chain) else {
+            return self
+                .open_through(signer, chain, target, reads, stop)
+                .map(|()| None);
+        };
+        let of_a_key = std::cell::Cell::new(false);
+        let opened = sealer.page(None).map_err(|e| {
+            of_a_key.set(true);
+            e.into()
+        });
+        let opened = opened.and_then(|page| {
+            let open = |e: &RecordEnvelope| {
+                let opened = page.open(e).and_then(|record| {
+                    record.ok_or_else(|| AuditError::Sealing {
+                        kind: SealingFault::Unavailable,
+                        detail: "the key of a sealed audit entry is not in memory".into(),
+                    })
+                });
+                of_a_key.set(opened.is_err());
+                opened
+            };
+            open_through(&open, signer, chain, &self.marks, target, reads, stop)
+        });
+        match opened {
+            Ok(()) => Ok(None),
+            Err(e) if !of_a_key.get() => Err(e),
+            Err(_) => Ok(Some(Opening {
+                sealer,
+                marks: self.marks.clone(),
+                signer: signer.clone(),
+                chain: chain.clone(),
+            })),
         }
     }
 
@@ -1074,7 +1158,7 @@ fn header_only(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use attenuo_core::Decision;
     use time::macros::datetime;
     use uuid::Uuid;
@@ -1273,7 +1357,7 @@ mod tests {
 
     /// The sealing of the default chain with no store behind it, and its sealer.
     #[cfg(feature = "testing")]
-    fn in_memory() -> (Arc<testing::TestRecordSealer>, SealingSlot) {
+    pub(crate) fn in_memory() -> (Arc<testing::TestRecordSealer>, SealingSlot) {
         let tenant = TenantId::default_tenant();
         let log: std::sync::Weak<dyn ChainKeyRecords> =
             std::sync::Weak::<crate::SqliteAudit>::new();
@@ -1290,7 +1374,7 @@ mod tests {
 
     /// Append a sealed entry to `held`: its seq and hash.
     #[cfg(feature = "testing")]
-    fn append_sealed(
+    pub(crate) fn append_sealed(
         held: &mut crate::chain_engine::memory::MemoryChain,
         ready: &Ready,
     ) -> (u64, String) {

@@ -55,11 +55,13 @@ use attenuo_audit::seal::Commitment;
 use attenuo_audit::sealed_log::KEY_RECORD_TOOLS;
 use attenuo_audit::value_seal::TenantSealer;
 use attenuo_audit::{AuditError, KeyRow, KeyRowPurpose, Rewrapped, RunLimitKeysIn};
+use attenuo_core::TenantId;
 use attenuo_kms::{KeyPurpose, WrapError, WrapErrorKind, Wrapped, KEY_LEN};
 use time::OffsetDateTime;
 use zeroize::Zeroizing;
 
 use super::ring::{kms_purpose, same_key, KeyRing, RingError};
+use super::sealer::fault;
 use super::service::Encryption;
 
 /// How much one run may do before it answers what is left. At least one row is tried in any case.
@@ -136,6 +138,18 @@ pub enum Why {
     OlderVersion,
 }
 
+impl Why {
+    /// The stable word for it, in the answer of the route and of the command.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::KeyService(_) => "key_service",
+            Self::ChangedRow => "changed_row",
+            Self::OtherKey => "other_key",
+            Self::OlderVersion => "older_version",
+        }
+    }
+}
+
 /// Why a run could not go on.
 #[derive(Debug, thiserror::Error)]
 pub enum Stop {
@@ -151,6 +165,14 @@ pub enum Stop {
 }
 
 impl Stop {
+    /// The store's error for it, as any other use of the keys has it.
+    pub fn into_store_error(self, tenant: &TenantId) -> AuditError {
+        match self {
+            Self::Keys(e) => fault(tenant, "wrapping the keys again", e),
+            Self::RunLimits(e) | Self::Store(e) => e,
+        }
+    }
+
     fn key_service(e: WrapError) -> Self {
         Self::Keys(match e.class().withdraws_keys() {
             true => RingError::Withdrawn(e.kind()),

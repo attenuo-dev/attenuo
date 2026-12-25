@@ -184,5 +184,35 @@ impl KeyMetrics {
             header_lines(out, name, help, kind);
             let _ = writeln!(out, "{PREFIX}_{name} {value}");
         }
+        let Some(used) = keys.in_use() else {
+            return;
+        };
+        for (name, help, value) in [
+            (
+                "encryption_dek_age_seconds",
+                "Age of the data key that records and values are sealed with now.",
+                used.dek.map(|(age, _)| age.as_secs()),
+            ),
+            (
+                "encryption_dek_seals",
+                "Encryptions counted for that data key.",
+                used.dek.map(|(_, seals)| seals),
+            ),
+            (
+                "encryption_index_key_age_seconds",
+                "Age of the index key that the tags of new records are made with.",
+                used.index.map(|age| age.as_secs()),
+            ),
+            (
+                "encryption_index_keys",
+                "Index keys of the audit log: a search by name looks for a tag under each.",
+                used.index_keys.map(|n| n as u64),
+            ),
+        ] {
+            if let Some(value) = value {
+                header_lines(out, name, help, "gauge");
+                let _ = writeln!(out, "{PREFIX}_{name} {value}");
+            }
+        }
     }
 }
