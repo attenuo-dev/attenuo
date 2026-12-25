@@ -92,6 +92,9 @@ pub(crate) struct Client {
     /// [`Tls::check_targets`]'s warning, printed before the first request.
     tls_warning: Option<String>,
     tls_warned: std::sync::atomic::AtomicBool,
+    /// The flags whose [`cleartext_warning`] was given: one line for each, however many
+    /// requests follow.
+    cleartext_warned: Mutex<Vec<&'static str>>,
 }
 
 impl Client {
@@ -129,6 +132,7 @@ impl Client {
             nonce: Mutex::new(None),
             tls_warning,
             tls_warned: std::sync::atomic::AtomicBool::new(false),
+            cleartext_warned: Mutex::new(Vec::new()),
         })
     }
 
@@ -228,6 +232,9 @@ impl Client {
                 errln!("{warning}");
             }
         }
+        if let Some(warning) = self.new_cleartext_warning(path) {
+            errln!("{warning}");
+        }
         let req = req.build()?;
         let resp = self
             .client_for(req.url())
@@ -236,6 +243,24 @@ impl Client {
             .with_context(|| format!("could not reach the server at {}", self.base_for(path)))?;
         refuse_redirect(&resp, self.flag_for(path))?;
         Ok(resp)
+    }
+
+    /// The [`cleartext_warning`] to print before a request for `path`: the first time a URL it
+    /// is due for is used, `None` after that.
+    fn new_cleartext_warning(&self, path: &str) -> Option<String> {
+        if !cleartext_to_remote(self.base_for(path)) {
+            return None;
+        }
+        let flag = self.flag_for(path);
+        let mut warned = self
+            .cleartext_warned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if warned.contains(&flag) {
+            return None;
+        }
+        warned.push(flag);
+        Some(cleartext_warning(flag))
     }
 
     /// The flag that sets the base URL serving `path`, for [`refuse_redirect`]'s message.
@@ -496,6 +521,35 @@ fn origin(url: &str) -> Option<(String, String, Option<u16>)> {
     ))
 }
 
+/// Whether `url` is `http://` to a host that is not loopback, so that what is sent there and
+/// what is answered cross the network in cleartext.
+pub(crate) fn cleartext_to_remote(url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    if url.scheme() != "http" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => !ip.is_loopback(),
+        Err(_) => host != "localhost" && !host.ends_with(".localhost"),
+    }
+}
+
+/// The warning about a URL that [`cleartext_to_remote`] holds for; `flag` is the option that
+/// gave it.
+pub(crate) fn cleartext_warning(flag: &str) -> String {
+    format!(
+        "warning: {flag} is http:// to a host that is not loopback, so what this command sends, \
+         tokens and secrets included, and what it is answered, keys included, cross the network \
+         in cleartext and can be changed on the way; use https://"
+    )
+}
+
 /// Whether `path` is `/admin` or under it, which `--admin-server` serves.
 fn is_admin_path(path: &str) -> bool {
     let rest = path.strip_prefix("/admin").unwrap_or("x");
@@ -749,6 +803,57 @@ pub(crate) fn query_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleartext_to_a_remote_host_is_noticed() {
+        for remote in [
+            "http://attenuo.example",
+            "http://10.0.0.5:8080",
+            "http://[2001:db8::1]:8080",
+        ] {
+            assert!(cleartext_to_remote(remote), "{remote}");
+        }
+        for fine in [
+            "https://attenuo.example",
+            "http://127.0.0.1:8080",
+            "http://127.1.2.3",
+            "http://[::1]:8080",
+            "http://localhost:8080",
+            "http://LOCALHOST",
+            "http://a.localhost",
+        ] {
+            assert!(!cleartext_to_remote(fine), "{fine}");
+        }
+    }
+
+    /// One line for each flag, before the first request it is about, and none for a URL that is
+    /// `https://` or loopback.
+    #[test]
+    fn a_cleartext_server_is_warned_of_once_for_each_flag() {
+        let client = |server, admin| Client::new(server, admin, None, &Tls::default()).unwrap();
+        let one = client("http://main.test:8080", None);
+        let w = one.new_cleartext_warning("/token").unwrap();
+        assert!(w.starts_with("warning: --server is http://"), "{w}");
+        assert!(w.contains("https://") && !w.contains('\n'), "{w}");
+        assert_eq!(one.new_cleartext_warning("/token"), None);
+        // Without --admin-server, `/admin/*` goes to the URL that was warned about.
+        assert_eq!(one.new_cleartext_warning("/admin/leases/x"), None);
+
+        let both = client("http://main.test", Some("http://adm.test"));
+        let w = both.new_cleartext_warning("/admin/audit").unwrap();
+        assert!(w.starts_with("warning: --admin-server is http://"), "{w}");
+        assert_eq!(both.new_cleartext_warning("/admin/audit"), None);
+        let w = both.new_cleartext_warning("/healthz").unwrap();
+        assert!(w.starts_with("warning: --server is http://"), "{w}");
+
+        // Each URL is judged by itself.
+        let split = client("https://main.test", Some("http://adm.test"));
+        assert_eq!(split.new_cleartext_warning("/token"), None);
+        assert!(split.new_cleartext_warning("/admin/audit").is_some());
+        let split = client("http://main.test", Some("http://127.0.0.1:9102"));
+        assert_eq!(split.new_cleartext_warning("/admin/audit"), None);
+        assert!(split.new_cleartext_warning("/token").is_some());
+    }
 
     /// An answer is read as an export is: the anchor of a prune comes in one, and is checked
     /// against its signature.

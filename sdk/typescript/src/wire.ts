@@ -70,6 +70,17 @@ export function normalizeBase(url: string): string {
   return base;
 }
 
+/**
+ * `value` as one percent-encoded URL path segment. The empty name, `.` and `..` throw
+ * `TypeError`: URL normalization removes the last two even when encoded (SR-31).
+ */
+export function pathSegment(value: string, what: string): string {
+  if (value === "" || value === "." || value === "..") {
+    throw new TypeError(`${what} must be a non-empty name, got ${JSON.stringify(value)}`);
+  }
+  return encodeURIComponent(value);
+}
+
 // --- results ----------------------------------------------------------------------------------
 
 /** Result of `renew`. */

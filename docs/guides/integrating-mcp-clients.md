@@ -333,7 +333,7 @@ Each hop gets its own lease. Revoking a lease revokes its whole subtree. So if t
 To see what a token carries:
 
 ```sh
-attenuo token inspect "$TOKEN" --verify
+printf '%s\n' "$TOKEN" | attenuo token inspect - --verify
 ```
 
 ## Worked examples with agent frameworks
