@@ -1488,7 +1488,7 @@ pub(crate) enum LeaseCmd {
         /// nothing.
         #[arg(long, requires = "selector")]
         preview: bool,
-        /// Recorded with the revocation.
+        /// Recorded with the revocation: at most 500 characters, on one line.
         #[arg(long)]
         reason: Option<String>,
     },
@@ -1523,13 +1523,15 @@ pub(crate) enum BudgetCmd {
         /// allow.
         #[arg(value_parser = NonEmptyStringValueParser::new())]
         decision_id: String,
-        /// Why the charge is given back. Recorded in the audit log; required and not blank.
+        /// Why the charge is given back, in at most 500 characters on one line. Recorded in the
+        /// audit log; required and not blank.
         #[arg(long, value_parser = parse_reason)]
         reason: String,
     },
 }
 
-/// A refund reason: any text that is not blank.
+/// A refund reason: any text that is not blank. The server refuses one over 500 characters or
+/// with a control or invisible formatting character.
 fn parse_reason(s: &str) -> Result<String, String> {
     if s.trim().is_empty() {
         return Err("the reason must not be empty".to_string());

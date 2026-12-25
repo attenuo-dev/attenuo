@@ -654,6 +654,29 @@ impl H {
             .collect()
     }
 
+    /// The address keys of the sign-ins in progress, taken or not, as the store holds them.
+    fn sign_ins(&self) -> Vec<String> {
+        rusqlite::Connection::open(&self.cfg.audit.sqlite_path)
+            .unwrap()
+            .prepare("SELECT client FROM console_logins ORDER BY client")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// Wait until no sign-in is in progress.
+    async fn no_sign_ins(&self) {
+        for _ in 0..1_000 {
+            if self.sign_ins().is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("still in progress: {:?}", self.sign_ins());
+    }
+
     async fn live(&self) -> usize {
         let now = self.state.now().unix_timestamp();
         self.oidc.sessions().live(now).await.unwrap()
@@ -820,20 +843,15 @@ async fn the_callback_refuses_a_bad_or_foreign_state() {
         .await;
     assert_eq!(c, "console_login_state_invalid");
 
-    // No login cookie, then a wrong one: and the sign-in is used up by the attempt.
+    // No login cookie, then a wrong one.
     let s = h.start_login().await;
     let code = h.idp.authorize(&s.location);
-    let (_, c, _) = h
-        .refused(&[("code", &code), ("state", &s.state)], None)
-        .await;
-    assert_eq!(c, "console_login_state_invalid");
-    let (_, c, _) = h
-        .refused(
-            &[("code", &code), ("state", &s.state)],
-            Some(&s.login_cookie),
-        )
-        .await;
-    assert_eq!(c, "console_login_state_invalid", "a state is used once");
+    for cookie in [None, Some("not-the-cookie")] {
+        let (_, c, _) = h
+            .refused(&[("code", &code), ("state", &s.state)], cookie)
+            .await;
+        assert_eq!(c, "console_login_state_invalid", "{cookie:?}");
+    }
 
     // Login CSRF: the state of one browser with the login cookie of another.
     let mine = h.start_login().await;
@@ -1664,6 +1682,165 @@ async fn sign_ins_in_progress_are_bounded_per_address() {
         )
         .await;
     assert_eq!(c, "console_login_state_invalid");
+}
+
+/// A callback without the login cookie of its `state` changes nothing, whatever else it carries:
+/// the browser that has the cookie still completes the sign-in.
+#[tokio::test]
+async fn a_callback_without_the_login_cookie_changes_nothing() {
+    let h = H::start().await;
+    let other = h.start_login().await;
+    let s = h.start_login().await;
+    let code = h.idp.authorize(&s.location);
+    // This listener gives no peer address, so every request here counts for one: `unknown`.
+    let before = h.sign_ins();
+    assert_eq!(before, ["unknown", "unknown"]);
+    for cookie in [None, Some("x"), Some(other.login_cookie.as_str())] {
+        let (_, c, _) = h
+            .refused(&[("code", &code), ("state", &s.state)], cookie)
+            .await;
+        assert_eq!(c, "console_login_state_invalid", "{cookie:?}");
+        let (_, c, _) = h
+            .refused(&[("error", "access_denied"), ("state", &s.state)], cookie)
+            .await;
+        assert_eq!(c, "console_login_idp_error", "{cookie:?}");
+        assert_eq!(h.sign_ins(), before, "{cookie:?}");
+    }
+    assert_eq!(h.idp.token_calls(), 0);
+    let r = h
+        .callback(
+            &[("code", &code), ("state", &s.state)],
+            Some(&s.login_cookie),
+        )
+        .await;
+    assert_eq!(r.status(), StatusCode::SEE_OTHER, "{:?}", r.text().await);
+    assert_eq!(h.sign_ins(), ["unknown"], "the other one is still there");
+}
+
+/// A callback that is refused after it took its sign-in leaves none behind, whichever check
+/// refused it.
+#[tokio::test]
+async fn a_refused_callback_leaves_no_sign_in() {
+    let h = H::start().await;
+    let issuer = h.idp.issuer.clone();
+    for (query, want) in [
+        (vec![("error", "access_denied")], "console_login_idp_error"),
+        (
+            vec![("code", "c"), ("iss", "https://other.example")],
+            "console_login_idp_error",
+        ),
+        (
+            vec![("iss", issuer.as_str())],
+            "console_login_state_invalid",
+        ),
+        (vec![("code", "")], "console_login_state_invalid"),
+        (vec![("code", "unknown")], "console_login_code_refused"),
+    ] {
+        let s = h.start_login().await;
+        let mut q = query.clone();
+        q.push(("state", &s.state));
+        let (_, c, _) = h.refused(&q, Some(&s.login_cookie)).await;
+        assert_eq!(c, want, "{query:?}");
+        assert!(h.sign_ins().is_empty(), "{query:?}: {:?}", h.sign_ins());
+    }
+    // After the ID token verified: a wrong nonce, and no role.
+    for (claim, value, want) in [
+        ("nonce", json!("other"), "console_login_id_token_invalid"),
+        ("groups", json!(["staff"]), "console_login_no_role"),
+    ] {
+        h.idp.claims(move |c| {
+            c.insert(claim.into(), value.clone());
+        });
+        let (_, c, _) = h.sign_in_refused().await;
+        assert_eq!(c, want);
+        assert!(h.sign_ins().is_empty(), "{want}: {:?}", h.sign_ins());
+    }
+    assert_eq!(h.live().await, 0);
+}
+
+/// One address holds at most its share of the sign-ins in progress, those whose callback is
+/// under way included, so it never uses up the room of the others. Its callbacks go on when
+/// their clients go away, and leave nothing behind.
+#[tokio::test]
+async fn one_address_cannot_use_up_the_sign_ins() {
+    use tower::ServiceExt;
+    let h = H::start().await;
+    let per = super::MAX_PENDING_LOGINS_PER_ADDRESS;
+    let hold = Arc::new(Hold::default());
+    h.idp.knobs(|k| k.hold_token = Some(hold.clone()));
+    let mut held = Vec::new();
+    for _ in 0..per {
+        let s = h.start_login().await;
+        let url = h.url("/admin/ui/callback");
+        held.push(tokio::spawn(async move {
+            client()
+                .get(url)
+                .query(&[("code", "unknown"), ("state", s.state.as_str())])
+                .header(
+                    "cookie",
+                    format!("{}={}", super::LOGIN_COOKIE, s.login_cookie),
+                )
+                .send()
+                .await
+        }));
+        hold.entered.notified().await;
+    }
+    let all = h.sign_ins();
+    // This listener gives no peer address, so every request to it counts for one: `unknown`.
+    assert_eq!(all, vec!["(taken) unknown"; per]);
+    // The address has no room for one more, and nothing of it gives way.
+    for _ in 0..3 {
+        let r = client().get(h.url("/admin/ui/login")).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(set_cookies(r.headers()).is_empty());
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["code"], "console_sign_ins_full", "{v}");
+    }
+    assert_eq!(h.sign_ins(), all);
+    // Any other address starts one.
+    let mut req = axum::http::Request::builder()
+        .uri("/admin/ui/login")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let peer: std::net::SocketAddr = "192.0.2.1:40000".parse().unwrap();
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(peer));
+    let r = crate::admin_ui::router(h.state.clone(), &h.cfg)
+        .oneshot(req)
+        .await
+        .unwrap();
+    assert_eq!(r.status(), axum::http::StatusCode::SEE_OTHER);
+    let theirs = started(r.headers());
+    assert_eq!(h.sign_ins().len(), per + 1);
+
+    // Every client goes away while the provider still has the request.
+    for t in held {
+        t.abort();
+        assert!(t.await.is_err());
+    }
+    h.idp.knobs(|k| k.hold_token = None);
+    for _ in 0..per {
+        hold.release.notify_one();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The sign-in of the other address is all that is left, and it completes.
+    for _ in 0..1_000 {
+        if h.sign_ins().len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(h.sign_ins(), ["192.0.2.1"]);
+    let code = h.idp.authorize(&theirs.location);
+    let r = h
+        .callback(
+            &[("code", &code), ("state", &theirs.state)],
+            Some(&theirs.login_cookie),
+        )
+        .await;
+    assert_eq!(r.status(), StatusCode::SEE_OTHER, "{:?}", r.text().await);
+    h.no_sign_ins().await;
+    h.sign_in().await;
 }
 
 /// A session id is chosen by the server at each sign-in: a cookie planted before the sign-in

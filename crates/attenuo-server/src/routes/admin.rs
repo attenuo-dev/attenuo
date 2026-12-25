@@ -4,6 +4,7 @@
 //! (`GET /admin/policies`, `/check`, `POST /admin/policies/evaluate`) are in
 //! [`super::policies`].
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -39,6 +40,7 @@ use crate::operators::{
     reaches, required_role, route_scope, AdminIdentity, AdminRole, AuthFailure,
 };
 use crate::state::AppState;
+use crate::tenancy::access::{check_reason, MAX_REASON};
 use crate::tenant::{TenantCtx, TenantState};
 use attenuo_core::Decision;
 use attenuo_proxy::session::{session_digest, session_tag};
@@ -449,11 +451,33 @@ fn roles_shown(
     }))
 }
 
+/// The reason of a revocation or a refund: the caller's, by the rules of an access's reason
+/// ([`check_reason`]), or `<what> by <the caller's name>` when none was given.
+fn reason_or(given: Option<String>, what: &str, who: &AdminIdentity) -> Result<String, ApiError> {
+    let Some(reason) = given else {
+        return Ok(format!("{what} by {}", who.name));
+    };
+    check_reason(&reason, &format!("nothing was {what}"))?;
+    Ok(reason)
+}
+
+/// The reason of a revocation as an answer shows it: at most [`MAX_REASON`] characters. A row
+/// of an earlier version can hold a longer one, which is cut and then ends in `…`.
+fn shown_reason(stored: Option<&str>) -> Option<Cow<'_, str>> {
+    let reason = stored?;
+    if reason.chars().nth(MAX_REASON).is_none() {
+        return Some(Cow::Borrowed(reason));
+    }
+    let cut: String = reason.chars().take(MAX_REASON - 1).collect();
+    Some(Cow::Owned(cut + "…"))
+}
+
 /// Body of `POST /admin/leases/{lease_id}/revoke`; an empty body is allowed.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RevokeBody {
-    /// Why the lease is revoked, stored with the lease. The audit record keeps only a digest
+    /// Why the lease is revoked, stored with each lease of the cascade: 1 to 500 characters, by
+    /// the rules of the reason of an access to a tenant. The audit record keeps only a digest
     /// that covers it, with the other arguments (`arguments_digest`). Default
     /// `revoked by admin`.
     #[serde(default)]
@@ -465,9 +489,10 @@ pub struct RevokeBody {
 ///
 /// # Errors
 ///
-/// 400 `invalid_request` when a non-empty body is not the expected JSON, 404 `not_found` when the
-/// registry has no such lease, and 500 `server_error` when the lease store fails. A failure to
-/// write the audit record is not an error (`audit_id` is null).
+/// 400 `invalid_request` when a non-empty body is not the expected JSON or its reason is refused
+/// (nothing is revoked then), 404 `not_found` when the registry has no such lease, and 500
+/// `server_error` when the lease store fails. A failure to write the audit record is not an
+/// error (`audit_id` is null).
 pub async fn revoke_lease(
     State(state): State<Arc<AppState>>,
     tenant: TenantCtx,
@@ -481,9 +506,7 @@ pub async fn revoke_lease(
     } else {
         super::parse_json(&body)?
     };
-    let reason = body
-        .reason
-        .unwrap_or_else(|| format!("revoked by {}", who.name));
+    let reason = reason_or(body.reason, "revoked", &who)?;
     let lease = LeaseId::new(lease_id);
     let now = state.now();
     tenant
@@ -599,8 +622,8 @@ pub struct SelectorRevokeBody {
     /// hashes it and resolves it to the chains that opened it through the proxy.
     #[serde(default)]
     pub session: Option<String>,
-    /// Why the leases are revoked, for the audit record. Default `revoked by admin`; ignored
-    /// with `?preview=true`.
+    /// Why the leases are revoked, with the rules of [`RevokeBody::reason`]. Default
+    /// `revoked by admin`; ignored with `?preview=true`.
     #[serde(default)]
     pub reason: Option<String>,
 }
@@ -745,11 +768,11 @@ fn selector_response(
 /// # Errors
 ///
 /// 400 `invalid_request` when the body is not the expected JSON, names none or more than one of
-/// `user`, `chain_id` and `session`, or gives an empty one, and 500 `server_error` when the lease
-/// store fails (nothing is revoked then). Where the users of leases are sealed (ADR-0040), a
-/// revocation by `user` that needs a key it cannot have is a 503 `encryption_key_unavailable`,
-/// a 410 `encryption_key_withdrawn` for one that was withdrawn, or a 500 for one that is refused
-/// for what it is. When that is found first, nothing is revoked
+/// `user`, `chain_id` and `session`, gives an empty one, or gives a reason that is refused, and
+/// 500 `server_error` when the lease store fails (nothing is revoked in either case). Where the
+/// users of leases are sealed (ADR-0040), a revocation by `user` that needs a key it cannot have
+/// is a 503 `encryption_key_unavailable`, a 410 `encryption_key_withdrawn` for one that was
+/// withdrawn, or a 500 for one that is refused for what it is. When that is found first, nothing is revoked
 /// ([`REVOKED_NOTHING_DETAIL`](crate::error::REVOKED_NOTHING_DETAIL)). When it is found
 /// at the read of the keys that follows a revocation, what was revoked stays revoked
 /// ([`REVOKED_IN_PART_DETAIL`](crate::error::REVOKED_IN_PART_DETAIL)), and the answer names no
@@ -773,9 +796,8 @@ pub async fn revoke_by_selector(
         super::parse_json(&body)?
     };
     let (selector, mut shown) = selector_of(&body)?;
-    let reason = body
-        .reason
-        .unwrap_or_else(|| format!("revoked by {}", who.name));
+    // A preview has no reason: nothing is written.
+    let reason = reason_or(body.reason.filter(|_| !q.preview), "revoked", &who)?;
     let now = state.now();
     tenant
         .blocking(&state, move |state, tenant| {
@@ -935,7 +957,8 @@ pub struct RefundBody {
     /// The decision whose run-limit charge to return: the id of the allowed call's decision
     /// record (the AuthZEN `context.decision_id`).
     pub decision_id: String,
-    /// Why the charge is returned, for the audit record. Default `refunded by admin`.
+    /// Why the charge is returned, for the audit record, with the rules of
+    /// [`RevokeBody::reason`]. Default `refunded by admin`.
     #[serde(default)]
     pub reason: Option<String>,
 }
@@ -962,11 +985,11 @@ pub struct RefundBody {
 ///
 /// # Errors
 ///
-/// 400 `invalid_request` when the body is not the expected JSON; 404 `not_found` or 410
-/// `charge_pruned` when the charge log has nothing for the decision, as above; 409
-/// `already_refunded` when it was refunded before; 503 `encryption_key_unavailable` when nothing
-/// can be said of the decision because its record is sealed and the key cannot be had now; 410
-/// `encryption_key_withdrawn` when that key was withdrawn; 500 `server_error` when that record
+/// 400 `invalid_request` when the body is not the expected JSON or its reason is refused (nothing
+/// is refunded then); 404 `not_found` or 410 `charge_pruned` when the charge log has nothing for
+/// the decision, as above; 409 `already_refunded` when it was refunded before; 503
+/// `encryption_key_unavailable` when nothing can be said of the decision because its record is
+/// sealed and the key cannot be had now; 410 `encryption_key_withdrawn` when that key was withdrawn; 500 `server_error` when that record
 /// does not open for another reason, or the lease store or the audit lookup fails.
 pub async fn refund_budget(
     State(state): State<Arc<AppState>>,
@@ -975,9 +998,7 @@ pub async fn refund_budget(
     Body(body): Body,
 ) -> Result<Json<Value>, ApiError> {
     let body: RefundBody = super::parse_json(&body)?;
-    let reason = body
-        .reason
-        .unwrap_or_else(|| format!("refunded by {}", who.name));
+    let reason = reason_or(body.reason, "refunded", &who)?;
     let decision_id = body.decision_id;
     let now = state.now();
     tenant
@@ -1245,7 +1266,7 @@ pub async fn lease_status(
                 "parent": row.parent,
                 "expires_at": fmt(row.expires_at),
                 "revoked_at": row.revoked_at.map(fmt),
-                "revoke_reason": row.revoke_reason,
+                "revoke_reason": shown_reason(row.revoke_reason.as_deref()),
             })))
         })
         .await
@@ -1429,7 +1450,7 @@ pub async fn lease_tree(
                     "parent": n.row.parent,
                     "expires_at": fmt(n.row.expires_at),
                     "revoked_at": n.row.revoked_at.map(fmt),
-                    "revoke_reason": n.row.revoke_reason,
+                    "revoke_reason": shown_reason(n.row.revoke_reason.as_deref()),
                     "active": n.row.is_active(now) && !held,
                     "held": held,
                     "agent": agents.get(&n.id),
@@ -2108,7 +2129,7 @@ fn entry_view(state: &AppState, view: &ChainView, entry: AuditEntry) -> Result<V
                 "parent": row.parent,
                 "expires_at": fmt(row.expires_at),
                 "revoked_at": row.revoked_at.map(fmt),
-                "revoke_reason": row.revoke_reason,
+                "revoke_reason": shown_reason(row.revoke_reason.as_deref()),
             }),
         };
         lease_states.push(state_of);

@@ -30,15 +30,20 @@
 //!   ended, then makes room from the sign-ins not yet taken: a client address at
 //!   [`max_pending_logins_per_client`](ConsoleLimits::max_pending_logins_per_client) loses its
 //!   own oldest, and a full table loses the oldest of the address that holds the most. A taken
-//!   sign-in (a callback redeeming its code) never gives way: it still counts toward
-//!   [`max_pending_logins`](ConsoleLimits::max_pending_logins) and still ends, so the table
-//!   stays bounded, and when only taken sign-ins are left at the cap the new sign-in is refused
-//!   ([`LoginPut::Full`]). One address can never hold more than its share.
-//! - [`console_take_login`](ConsoleSessionStore::console_take_login) moves the sign-in from
-//!   its key to its taken key ([`taken_login_key`]), marks it taken ([`TAKEN_CLIENT`] in place
-//!   of its address key) and returns it in one statement, so of two callbacks with one `state`
-//!   exactly one has it, and no `state` can reach it again. The taken row stays until the
-//!   callback finishes with it, or until it ends like any sign-in.
+//!   sign-in (a callback redeeming its code) never gives way: it still counts, toward the share
+//!   of its address and toward [`max_pending_logins`](ConsoleLimits::max_pending_logins), and
+//!   still ends, so the table stays bounded. When only taken sign-ins are left at either bound
+//!   the new sign-in is refused ([`LoginPut::Full`]). One address never holds more than its
+//!   share, taken or not.
+//! - [`console_take_login`](ConsoleSessionStore::console_take_login) takes a sign-in only for
+//!   the browser that started it: without the digest of its login cookie nothing changes. It
+//!   moves the sign-in from its key to its taken key ([`taken_login_key`]), marks its address
+//!   key as taken ([`taken_client`]) and returns it in one statement, so of two callbacks with
+//!   one `state` exactly one has it, and no `state` can reach it again. The taken row stays
+//!   until the callback finishes with it, or until it ends like any sign-in.
+//! - [`console_drop_taken_login`](ConsoleSessionStore::console_drop_taken_login) deletes the
+//!   taken sign-in of a callback that ended without a session, so that it leaves its place at
+//!   once.
 //! - [`console_create_session`](ConsoleSessionStore::console_create_session) ends the
 //!   sessions that ended, then the account's least recently used ones beyond
 //!   [`max_sessions_per_subject`](ConsoleLimits::max_sessions_per_subject), then refuses at
@@ -116,11 +121,28 @@ pub fn taken_login_key(state_sha256: &[u8; 32]) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// The address key a taken sign-in is kept with, in place of the one it was started from: it
-/// marks the row as a callback's, which [`ConsoleSessionStore::console_put_login`] never
-/// displaces. No address key has a parenthesis (`attenuo-server`'s `peer_key` is an IPv4
-/// address, an IPv6 /64 or `unknown`), and a put with this key is refused.
+/// What the address key of a taken sign-in starts with ([`taken_client`]): it marks the row as a
+/// callback's, which [`ConsoleSessionStore::console_put_login`] never displaces. No address key
+/// has a parenthesis (`attenuo-server`'s `peer_key` is an IPv4 address, an IPv6 /64 or
+/// `unknown`), and a put with a key that starts with this is refused. A row an earlier version
+/// took has this alone as its key: it counts for no address.
 pub const TAKEN_CLIENT: &str = "(taken)";
+
+/// The address key a sign-in started from `client` is kept with once it is taken: the mark
+/// ([`TAKEN_CLIENT`]), a space and `client`, so that it still counts for its address.
+pub fn taken_client(client: &str) -> String {
+    format!("{TAKEN_CLIENT} {client}")
+}
+
+/// Refuse to put a sign-in with an address key that reads as a taken one's.
+pub(crate) fn check_client(client: &str) -> Result<(), AuditError> {
+    if client.starts_with(TAKEN_CLIENT) {
+        return Err(AuditError::Storage(
+            "a console sign-in cannot be put with the taken address key".into(),
+        ));
+    }
+    Ok(())
+}
 
 /// The most rows one [`ConsoleSessionStore::console_prune`] call deletes from each table, by
 /// default (the server passes its `[leases] maintenance_batch_rows`).
@@ -195,7 +217,7 @@ pub struct ConsoleLimits {
     pub max_sessions_per_subject: usize,
     /// Most sign-ins in progress in all.
     pub max_pending_logins: usize,
-    /// Most sign-ins in progress started from one client address key.
+    /// Most sign-ins in progress started from one client address key, the taken ones included.
     pub max_pending_logins_per_client: usize,
 }
 
@@ -241,8 +263,10 @@ pub enum LoginPut {
         /// How many sign-ins not yet taken were deleted to make room.
         displaced: usize,
     },
-    /// [`ConsoleLimits::max_pending_logins`] sign-ins are in progress and every one is taken
-    /// (a callback is redeeming its code): nothing was changed, the new sign-in is refused.
+    /// The client address has [`ConsoleLimits::max_pending_logins_per_client`] sign-ins in
+    /// progress, or all addresses together [`ConsoleLimits::max_pending_logins`], and every one
+    /// of them is taken (a callback is redeeming its code): nothing was changed, the new sign-in
+    /// is refused.
     Full,
 }
 
@@ -379,13 +403,13 @@ pub struct ConsolePrune {
 pub trait ConsoleSessionStore: Send + Sync {
     /// Keep `login` until it is taken or ends, making room from the sign-ins not yet taken as
     /// the [module docs](self) say ([`LoginPut::Kept`]); when only taken sign-ins are left at
-    /// the cap, keep nothing ([`LoginPut::Full`]). The change counter of this moment is stored
-    /// with it, for [`console_finish_sign_in`](Self::console_finish_sign_in).
+    /// one of the caps, keep nothing ([`LoginPut::Full`]). The change counter of this moment is
+    /// stored with it, for [`console_finish_sign_in`](Self::console_finish_sign_in).
     ///
     /// # Errors
     ///
     /// A store fault (see [`ConsoleSessionStore`]); a `state_sha256` already stored; a
-    /// `client` of [`TAKEN_CLIENT`].
+    /// `client` that starts with [`TAKEN_CLIENT`].
     fn console_put_login(
         &self,
         login: &ConsoleLogin,
@@ -393,11 +417,12 @@ pub trait ConsoleSessionStore: Send + Sync {
         now: i64,
     ) -> Result<LoginPut, AuditError>;
 
-    /// Take the sign-in keyed by `state_sha256`: when it is live at `now`, move it to its
-    /// taken key ([`taken_login_key`]) with the address key [`TAKEN_CLIENT`] and return it as
-    /// it was put (its own address key); when it ended, delete it. A second call
-    /// for the same key returns `None`: a `state` is used once, also by two callbacks at the
-    /// same moment.
+    /// Take the sign-in keyed by `state_sha256` whose `binding_sha256` is the one given: when it
+    /// is live at `now`, move it to its taken key ([`taken_login_key`]) with the address key
+    /// [`taken_client`] and return it as it was put (its own address key); when it ended, delete
+    /// it. With another `binding_sha256` the answer is `None`, as for an unknown key, and nothing
+    /// changes. A second call for the same key returns `None`: a `state` is used once, also by
+    /// two callbacks at the same moment.
     ///
     /// # Errors
     ///
@@ -405,9 +430,19 @@ pub trait ConsoleSessionStore: Send + Sync {
     fn console_take_login(
         &self,
         state_sha256: &[u8; 32],
+        binding_sha256: &[u8; 32],
         limits: &ConsoleLimits,
         now: i64,
     ) -> Result<Option<ConsoleLogin>, AuditError>;
+
+    /// Delete the sign-in taken from `state_sha256` (the row under its taken key), for a
+    /// callback that ends without a session; whether it was there. A sign-in not yet taken
+    /// stays.
+    ///
+    /// # Errors
+    ///
+    /// A store fault (see [`ConsoleSessionStore`]).
+    fn console_drop_taken_login(&self, state_sha256: &[u8; 32]) -> Result<bool, AuditError>;
 
     /// Keep a new session, ending the account's least recently used ones beyond
     /// [`ConsoleLimits::max_sessions_per_subject`]; refused, with nothing changed, at
@@ -639,11 +674,7 @@ impl MemoryConsole {
         limits: &ConsoleLimits,
         now: i64,
     ) -> Result<LoginPut, AuditError> {
-        if login.client == TAKEN_CLIENT {
-            return Err(AuditError::Storage(
-                "a console sign-in cannot be put with the taken address key".into(),
-            ));
-        }
+        check_client(&login.client)?;
         let mut inner = self.inner.lock()?;
         if inner.logins.contains_key(&login.state_sha256) {
             return Err(AuditError::Storage(
@@ -654,30 +685,41 @@ impl MemoryConsole {
         let mut logins = inner.logins.clone();
         logins.retain(|_, l| limits.login_live(&l.login, now));
         let mut displaced = 0;
-        // The client's own oldest first, down to one less than its share. A taken sign-in has
-        // the address key `TAKEN_CLIENT`, so it is never the client's.
-        loop {
-            let mut mine: Vec<(i64, [u8; 32])> = logins
+        let oldest_of = |logins: &HashMap<[u8; 32], StoredLogin>, client: &str| {
+            logins
                 .iter()
-                .filter(|(_, l)| l.login.client == login.client)
+                .filter(|(_, l)| l.login.client == client)
                 .map(|(k, l)| (l.login.created_at, *k))
-                .collect();
-            if mine.len() < limits.max_pending_logins_per_client.max(1) {
-                break;
-            }
-            mine.sort_unstable();
-            logins.remove(&mine[0].1);
+                .min()
+                .map(|(_, k)| k)
+        };
+        let count_of = |logins: &HashMap<[u8; 32], StoredLogin>, client: &str| {
+            logins.values().filter(|l| l.login.client == client).count()
+        };
+        // The client's own oldest first, down to one less than its share. Its taken ones count
+        // and never go.
+        let taken = count_of(&logins, &taken_client(&login.client));
+        while taken + count_of(&logins, &login.client)
+            >= limits.max_pending_logins_per_client.max(1)
+        {
+            let Some(oldest) = oldest_of(&logins, &login.client) else {
+                return Ok(LoginPut::Full);
+            };
+            logins.remove(&oldest);
             displaced += 1;
         }
-        // Then, when full, the oldest not yet taken of the client that holds the most of them.
+        // Then, when full, the oldest not yet taken of the client that holds the most, its
+        // taken ones counted.
         while logins.len() >= limits.max_pending_logins.max(1) {
             let mut per: HashMap<&str, (usize, i64)> = HashMap::new();
             for l in logins
                 .values()
                 .map(|l| &l.login)
-                .filter(|l| l.client != TAKEN_CLIENT)
+                .filter(|l| !l.client.starts_with(TAKEN_CLIENT))
             {
-                let e = per.entry(l.client.as_str()).or_insert((0, i64::MAX));
+                let e = per
+                    .entry(l.client.as_str())
+                    .or_insert_with(|| (count_of(&logins, &taken_client(&l.client)), i64::MAX));
                 e.0 += 1;
                 e.1 = e.1.min(l.created_at);
             }
@@ -694,13 +736,7 @@ impl MemoryConsole {
                 // Only taken sign-ins are left: none gives way.
                 return Ok(LoginPut::Full);
             };
-            let oldest = logins
-                .iter()
-                .filter(|(_, l)| l.login.client == heaviest)
-                .map(|(k, l)| (l.login.created_at, *k))
-                .min()
-                .expect("the client holds a sign-in")
-                .1;
+            let oldest = oldest_of(&logins, &heaviest).expect("the client holds a sign-in");
             logins.remove(&oldest);
             displaced += 1;
         }
@@ -718,10 +754,18 @@ impl MemoryConsole {
     pub(crate) fn take_login(
         &self,
         state_sha256: &[u8; 32],
+        binding_sha256: &[u8; 32],
         limits: &ConsoleLimits,
         now: i64,
     ) -> Result<Option<ConsoleLogin>, AuditError> {
         let mut inner = self.inner.lock()?;
+        if inner
+            .logins
+            .get(state_sha256)
+            .is_none_or(|l| l.login.binding_sha256 != *binding_sha256)
+        {
+            return Ok(None);
+        }
         let Some(mut l) = inner.logins.remove(state_sha256) else {
             return Ok(None);
         };
@@ -729,9 +773,17 @@ impl MemoryConsole {
             return Ok(None);
         }
         let as_put = l.login.clone();
-        TAKEN_CLIENT.clone_into(&mut l.login.client);
+        l.login.client = taken_client(&as_put.client);
         inner.logins.insert(taken_login_key(state_sha256), l);
         Ok(Some(as_put))
+    }
+
+    pub(crate) fn drop_taken_login(&self, state_sha256: &[u8; 32]) -> Result<bool, AuditError> {
+        let mut inner = self.inner.lock()?;
+        Ok(inner
+            .logins
+            .remove(&taken_login_key(state_sha256))
+            .is_some())
     }
 
     pub(crate) fn create_session(

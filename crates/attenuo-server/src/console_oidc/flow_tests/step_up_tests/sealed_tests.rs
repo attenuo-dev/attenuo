@@ -210,6 +210,9 @@ async fn an_outage_of_the_key_service_refuses_the_console_sessions() {
         assert_eq!(last.decision, attenuo_core::Decision::Deny, "{tool}");
         assert_eq!(last.reason, ENCRYPTION_KEY_UNAVAILABLE, "{tool}");
     }
+    // The two refused ones left nothing behind. One more is in progress.
+    assert!(h.sign_ins().is_empty(), "{:?}", h.sign_ins());
+    h.start_login().await;
     let revoke = || revoke_sub(&h, "alice-0001");
     let (st, v) = revoke().await;
     assert_ended_in_part(st, &v, StatusCode::SERVICE_UNAVAILABLE);
@@ -218,8 +221,7 @@ async fn an_outage_of_the_key_service_refuses_the_console_sessions() {
         "issuer": h.idp.issuer,
         "sub": "alice-0001",
         "revoked": 0,
-        // The two refused ones above, whose callbacks took nothing.
-        "sign_ins_cancelled": 2,
+        "sign_ins_cancelled": 1,
         "finished": false,
     });
     assert_eq!(revocations(&h), [digest(REVOKE_TOOL, &arguments)]);

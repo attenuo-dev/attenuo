@@ -3176,10 +3176,16 @@ impl crate::console::ConsoleSessionStore for MemoryLeaseStore {
     fn console_take_login(
         &self,
         state_sha256: &[u8; 32],
+        binding_sha256: &[u8; 32],
         limits: &crate::console::ConsoleLimits,
         now: i64,
     ) -> Result<Option<crate::console::ConsoleLogin>, AuditError> {
-        self.console.take_login(state_sha256, limits, now)
+        self.console
+            .take_login(state_sha256, binding_sha256, limits, now)
+    }
+
+    fn console_drop_taken_login(&self, state_sha256: &[u8; 32]) -> Result<bool, AuditError> {
+        self.console.drop_taken_login(state_sha256)
     }
 
     fn console_create_session(

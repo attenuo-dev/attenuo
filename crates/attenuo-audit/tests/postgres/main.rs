@@ -713,7 +713,9 @@ fn migration_12_adds_the_console_tables() {
         attenuo_audit::LoginPut::Kept { displaced: 0 }
     );
     assert_eq!(
-        store.console_take_login(&[1; 32], &limits, 1_001).unwrap(),
+        store
+            .console_take_login(&[1; 32], &[2; 32], &limits, 1_001)
+            .unwrap(),
         Some(login)
     );
     drop_schema(&store, &config);
@@ -815,7 +817,7 @@ fn the_role_script_limits_the_runtime_role() {
             };
             store.console_put_login(&login, &limits, 1_000).unwrap();
             assert!(store
-                .console_take_login(&state, &limits, 1_000)
+                .console_take_login(&state, &key("binding"), &limits, 1_000)
                 .unwrap()
                 .is_some());
         };

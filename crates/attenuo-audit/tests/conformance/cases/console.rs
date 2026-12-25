@@ -92,7 +92,7 @@ fn kept(displaced: usize) -> LoginPut {
 /// Whether the sign-in `n` is still there: taking it says so (and uses it up).
 fn taken(db: &Db, n: u32, now: i64) -> bool {
     s(db)
-        .console_take_login(&key(0x51, n), &LIMITS, now)
+        .console_take_login(&key(0x51, n), &key(0xb1, n), &LIMITS, now)
         .unwrap()
         .is_some()
 }
@@ -108,7 +108,7 @@ pub fn logins_are_taken_once(f: &dyn Factory) {
         "{name}"
     );
     let got = s(&db)
-        .console_take_login(&l.state_sha256, &LIMITS, NOW + 10)
+        .console_take_login(&l.state_sha256, &l.binding_sha256, &LIMITS, NOW + 10)
         .unwrap();
     assert_eq!(got.as_ref(), Some(&l), "{name}: every field read back");
     assert!(!taken(&db, 1, NOW + 10), "{name}: used once");
@@ -531,7 +531,7 @@ pub fn two_callbacks_with_one_state_have_one_winner(f: &dyn Factory) {
         );
         let (x, y) = race(&a, &b, |db| {
             s(db)
-                .console_take_login(&key(0x51, round), &LIMITS, t + 1)
+                .console_take_login(&key(0x51, round), &key(0xb1, round), &LIMITS, t + 1)
                 .unwrap()
         });
         assert_eq!(
@@ -660,7 +660,7 @@ fn pending(db: &Db, n: u32, now: i64) -> [u8; 32] {
     let l = login(n, &format!("198.18.{}.{}", n / 250, n % 250), now);
     s(db).console_put_login(&l, &LIMITS, now).unwrap();
     assert!(s(db)
-        .console_take_login(&l.state_sha256, &LIMITS, now)
+        .console_take_login(&l.state_sha256, &l.binding_sha256, &LIMITS, now)
         .unwrap()
         .is_some());
     l.state_sha256
@@ -951,7 +951,7 @@ pub fn a_step_up_takes_the_new_claims_and_no_role_ends_the_session(f: &dyn Facto
     );
     assert!(
         s(&db)
-            .console_take_login(&l.state_sha256, &LIMITS, NOW + 70)
+            .console_take_login(&l.state_sha256, &l.binding_sha256, &LIMITS, NOW + 70)
             .unwrap()
             .is_some(),
         "{name}: the pending sign-in was used up"
@@ -1220,6 +1220,163 @@ pub fn a_callback_racing_a_revocation_leaves_no_session(f: &dyn Factory) {
     assert_eq!(first + second, 20);
 }
 
+/// A take without the digest of the sign-in's login cookie changes nothing: the browser that
+/// started it still completes it, whatever else came with its `state` before.
+pub fn a_take_needs_the_login_cookie(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let l = login(1, "192.0.2.1", NOW);
+    s(&db).console_put_login(&l, &LIMITS, NOW).unwrap();
+    for other in [key(0xb1, 2), l.state_sha256, [0; 32]] {
+        assert_eq!(
+            s(&db)
+                .console_take_login(&l.state_sha256, &other, &LIMITS, NOW + 1)
+                .unwrap(),
+            None,
+            "{name}"
+        );
+    }
+    // Not even one that ended is touched.
+    assert_eq!(
+        s(&db)
+            .console_take_login(&l.state_sha256, &key(0xb1, 2), &LIMITS, NOW + 600)
+            .unwrap(),
+        None,
+        "{name}"
+    );
+    assert!(
+        !still_taken(&db, &l.state_sha256, 1, NOW + 1),
+        "{name}: a refused take left a taken sign-in"
+    );
+    assert_eq!(
+        s(&db)
+            .console_take_login(&l.state_sha256, &l.binding_sha256, &LIMITS, NOW + 2)
+            .unwrap(),
+        Some(l),
+        "{name}"
+    );
+}
+
+/// The taken sign-in of a callback that ends without a session is deleted by the `state` it was
+/// taken from: its place is free, and nothing can finish with it. One not yet taken stays.
+pub fn a_taken_sign_in_can_be_dropped(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let a = "192.0.2.1";
+    for n in 1..=3 {
+        s(&db)
+            .console_put_login(&login(n, a, NOW), &LIMITS, NOW)
+            .unwrap();
+    }
+    let first = key(0x51, 1);
+    assert!(
+        !s(&db).console_drop_taken_login(&first).unwrap(),
+        "{name}: not taken yet"
+    );
+    assert!(taken(&db, 1, NOW), "{name}: the drop deleted it");
+    assert!(taken(&db, 2, NOW), "{name}");
+    assert!(s(&db).console_drop_taken_login(&first).unwrap(), "{name}");
+    assert!(!s(&db).console_drop_taken_login(&first).unwrap(), "{name}");
+    assert!(!still_taken(&db, &first, 1, NOW), "{name}: dropped");
+    // The address has room for one more, and what was not dropped is as it was.
+    assert_eq!(
+        s(&db)
+            .console_put_login(&login(4, a, NOW), &LIMITS, NOW)
+            .unwrap(),
+        kept(0),
+        "{name}"
+    );
+    assert!(still_taken(&db, &key(0x51, 2), 2, NOW), "{name}");
+    assert!(taken(&db, 3, NOW), "{name}");
+}
+
+/// A client address holds at most its share of the sign-ins in progress, whether their callbacks
+/// took them or not, so one address leaves the room of the others alone.
+pub fn one_address_never_holds_more_than_its_share(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let a = "198.51.100.7";
+    // Each sign-in is taken at once and never finished.
+    for n in 1..=20 {
+        let put = s(&db)
+            .console_put_login(&login(n, a, NOW), &LIMITS, NOW)
+            .unwrap();
+        if n <= 3 {
+            assert_eq!(put, kept(0), "{name}: sign-in {n}");
+            assert!(taken(&db, n, NOW), "{name}: sign-in {n}");
+        } else {
+            assert_eq!(put, LoginPut::Full, "{name}: sign-in {n}");
+            assert!(!taken(&db, n, NOW), "{name}: {n} was refused and kept");
+        }
+    }
+    // The others have the rest of the room, with nothing giving way.
+    for n in 31..=35 {
+        assert_eq!(
+            s(&db)
+                .console_put_login(&login(n, &format!("192.0.2.{n}"), NOW), &LIMITS, NOW)
+                .unwrap(),
+            kept(0),
+            "{name}: sign-in {n}"
+        );
+    }
+    // One of its callbacks ended: the address has one place again, and only one.
+    assert!(
+        s(&db).console_drop_taken_login(&key(0x51, 1)).unwrap(),
+        "{name}"
+    );
+    let mut lone = LIMITS;
+    lone.max_pending_logins = 100;
+    assert_eq!(
+        s(&db)
+            .console_put_login(&login(41, a, NOW), &lone, NOW)
+            .unwrap(),
+        kept(0),
+        "{name}"
+    );
+    assert_eq!(
+        s(&db)
+            .console_put_login(&login(42, a, NOW + 1), &lone, NOW + 1)
+            .unwrap(),
+        kept(1),
+        "{name}: its own sign-in not yet taken gives way"
+    );
+    assert!(!taken(&db, 41, NOW + 1), "{name}");
+    assert!(taken(&db, 42, NOW + 1), "{name}");
+
+    // A full table: the address with the most gives way, its taken ones counted. `a` has two
+    // taken and one that is not, made last; the others have two that are not.
+    let db = f.open();
+    for (n, c) in [
+        (1, "192.0.2.1"),
+        (2, "192.0.2.1"),
+        (3, "192.0.2.2"),
+        (4, "192.0.2.2"),
+        (5, a),
+        (6, a),
+        (7, a),
+        (8, "192.0.2.3"),
+    ] {
+        let t = NOW + i64::from(n);
+        assert_eq!(
+            s(&db)
+                .console_put_login(&login(n, c, t), &LIMITS, t)
+                .unwrap(),
+            kept(0),
+            "{name}: sign-in {n}"
+        );
+    }
+    assert!(taken(&db, 5, NOW + 9) && taken(&db, 6, NOW + 9), "{name}");
+    assert_eq!(
+        s(&db)
+            .console_put_login(&login(9, "192.0.2.4", NOW + 9), &LIMITS, NOW + 9)
+            .unwrap(),
+        kept(1),
+        "{name}"
+    );
+    assert!(!taken(&db, 7, NOW + 9), "{name}: 7 should have given way");
+    assert!(taken(&db, 1, NOW + 9), "{name}: 1 gave way");
+}
+
 /// Whether the sign-in taken from `state` is still kept: a callback finishing with it says so
 /// (and uses it up, making the session `n`, which is then deleted to leave room).
 fn still_taken(db: &Db, state: &[u8; 32], n: u32, now: i64) -> bool {
@@ -1249,8 +1406,8 @@ fn still_taken(db: &Db, state: &[u8; 32], n: u32, now: i64) -> bool {
 /// put.
 pub fn a_login_flood_never_displaces_a_taken_sign_in(f: &dyn Factory) {
     let name = f.name();
-    // One client at its share, its oldest taken: the next one of that client displaces
-    // nothing (the taken one is not the client's any more), and the callback still finishes.
+    // One client at its share, its oldest taken: the taken one counts and stays, so the next one
+    // of that client displaces its oldest not taken, and the callback still finishes.
     let db = f.open();
     let a = "198.51.100.7";
     for n in 1..=3 {
@@ -1261,17 +1418,17 @@ pub fn a_login_flood_never_displaces_a_taken_sign_in(f: &dyn Factory) {
     }
     let first = key(0x51, 1);
     assert!(s(&db)
-        .console_take_login(&first, &LIMITS, NOW + 4)
+        .console_take_login(&first, &key(0xb1, 1), &LIMITS, NOW + 4)
         .unwrap()
         .is_some());
     assert_eq!(
         s(&db)
             .console_put_login(&login(4, a, NOW + 5), &LIMITS, NOW + 5)
             .unwrap(),
-        kept(0),
-        "{name}: the client's taken sign-in counted toward its share"
+        kept(1),
+        "{name}: the client's taken sign-in did not count toward its share"
     );
-    // A fifth: now its oldest not taken (2) gives way, never the taken one.
+    // A fifth: its oldest not taken (3) gives way, never the taken one.
     assert_eq!(
         s(&db)
             .console_put_login(&login(5, a, NOW + 6), &LIMITS, NOW + 6)
@@ -1280,6 +1437,7 @@ pub fn a_login_flood_never_displaces_a_taken_sign_in(f: &dyn Factory) {
         "{name}"
     );
     assert!(!taken(&db, 2, NOW + 7), "{name}: 2 should have given way");
+    assert!(!taken(&db, 3, NOW + 7), "{name}: 3 should have given way");
     assert!(
         still_taken(&db, &first, 1, NOW + 7),
         "{name}: the client's own put displaced its taken sign-in"
@@ -1296,7 +1454,7 @@ pub fn a_login_flood_never_displaces_a_taken_sign_in(f: &dyn Factory) {
             .unwrap();
         if n <= 3 {
             assert!(s(&db)
-                .console_take_login(&key(0x51, n), &LIMITS, t)
+                .console_take_login(&key(0x51, n), &key(0xb1, n), &LIMITS, t)
                 .unwrap()
                 .is_some());
             held.push(key(0x51, n));
@@ -1329,7 +1487,7 @@ pub fn a_login_flood_never_displaces_a_taken_sign_in(f: &dyn Factory) {
             .console_put_login(&login(n, &format!("192.0.2.{n}"), t), &LIMITS, t)
             .unwrap();
         assert!(s(&db)
-            .console_take_login(&key(0x51, n), &LIMITS, t)
+            .console_take_login(&key(0x51, n), &key(0xb1, n), &LIMITS, t)
             .unwrap()
             .is_some());
         held.push(key(0x51, n));
@@ -1362,13 +1520,18 @@ pub fn a_login_flood_never_displaces_a_taken_sign_in(f: &dyn Factory) {
         );
     }
 
-    // The taken address key is not an address.
-    assert!(
-        s(&db)
-            .console_put_login(&login(11, TAKEN_CLIENT, NOW), &LIMITS, NOW)
-            .is_err(),
-        "{name}"
-    );
+    // The address key of a taken sign-in is not an address.
+    for client in [
+        TAKEN_CLIENT.to_owned(),
+        attenuo_audit::taken_client("192.0.2.1"),
+    ] {
+        assert!(
+            s(&db)
+                .console_put_login(&login(11, &client, NOW), &LIMITS, NOW)
+                .is_err(),
+            "{name}: {client}"
+        );
+    }
 }
 
 /// Review round 2, item 6: a step-up writes its own `auth_time` over a stored one that is

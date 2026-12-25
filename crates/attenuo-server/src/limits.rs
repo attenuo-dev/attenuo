@@ -3614,7 +3614,7 @@ mod tests {
         .collect();
         for p in peers {
             let k = peer_key(p);
-            assert_ne!(k, attenuo_audit::TAKEN_CLIENT, "{p:?}");
+            assert!(!k.starts_with(attenuo_audit::TAKEN_CLIENT), "{p:?}");
             assert!(
                 k == "unknown"
                     || k.chars()

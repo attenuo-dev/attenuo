@@ -99,7 +99,7 @@ fn start(db: &Db, n: u32, at: i64) -> [u8; 32] {
     };
     sessions(db).console_put_login(&login, &LIMITS, at).unwrap();
     assert!(sessions(db)
-        .console_take_login(&login.state_sha256, &LIMITS, at)
+        .console_take_login(&login.state_sha256, &login.binding_sha256, &LIMITS, at)
         .unwrap()
         .is_some());
     login.state_sha256

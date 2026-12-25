@@ -14,9 +14,9 @@ use super::console_accounts::SqliteRows;
 use super::leases::SqliteLeaseStore;
 use super::usize_to_i64;
 use crate::console::{
-    digest32, raised_auth_time, same_account, session_for, taken_login_key, ConsoleLimits,
-    ConsoleLogin, ConsolePrune, ConsoleRevoke, ConsoleSession, ConsoleSessionStore, LoginPut,
-    SessionPut, StepUp, StepUpRequest, StepUpUndo, TAKEN_CLIENT,
+    check_client, digest32, raised_auth_time, same_account, session_for, taken_client,
+    taken_login_key, ConsoleLimits, ConsoleLogin, ConsolePrune, ConsoleRevoke, ConsoleSession,
+    ConsoleSessionStore, LoginPut, SessionPut, StepUp, StepUpRequest, StepUpUndo, TAKEN_CLIENT,
 };
 use crate::console_accounts::{check_rule, AccountRule, JoinSettings, UnknownAccounts};
 use crate::error::AuditError;
@@ -434,11 +434,7 @@ impl ConsoleSessionStore for SqliteLeaseStore {
         limits: &ConsoleLimits,
         now: i64,
     ) -> Result<LoginPut, AuditError> {
-        if login.client == TAKEN_CLIENT {
-            return Err(AuditError::Storage(
-                "a console sign-in cannot be put with the taken address key".into(),
-            ));
-        }
+        check_client(&login.client)?;
         let _gate = self.gate.hold();
         let mut conn = self.conn.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -446,19 +442,24 @@ impl ConsoleSessionStore for SqliteLeaseStore {
         // deleting every sign-in that ended is bounded by it.
         delete_ended_logins(&tx, limits, now, i64::MAX)?;
         let per = usize_to_i64(limits.max_pending_logins_per_client.max(1));
-        // A taken sign-in has the address key `TAKEN_CLIENT`: it is never the client's.
-        let mine = count(
+        // The client's taken sign-ins count, and never go.
+        let over = count(
             &tx,
-            "SELECT count(*) FROM console_logins WHERE client = ?1",
-            params![login.client],
-        )?;
+            "SELECT count(*) FROM console_logins WHERE client IN (?1, ?2)",
+            params![login.client, taken_client(&login.client)],
+        )? - per
+            + 1;
         let mut displaced = 0;
-        if mine >= per {
+        if over > 0 {
             displaced += tx.execute(
                 "DELETE FROM console_logins WHERE state_sha256 IN (SELECT state_sha256 FROM \
                  console_logins WHERE client = ?1 ORDER BY created_at, state_sha256 LIMIT ?2)",
-                params![login.client, mine - per + 1],
+                params![login.client, over],
             )?;
+            if usize_to_i64(displaced) < over {
+                // Only taken sign-ins of the client are left: dropping `tx` rolls back.
+                return Ok(LoginPut::Full);
+            }
         }
         let max = usize_to_i64(limits.max_pending_logins.max(1));
         loop {
@@ -466,13 +467,16 @@ impl ConsoleSessionStore for SqliteLeaseStore {
             if all < max {
                 break;
             }
-            // The oldest sign-in not yet taken of the client that holds the most of them (ties:
-            // the client whose oldest is oldest, then by name). Taken ones count, never go.
+            // The oldest sign-in not yet taken of the client that holds the most, its taken ones
+            // counted (ties: the client whose oldest not taken is oldest, then by name). Taken
+            // ones count, never go.
             let n = tx.execute(
                 "DELETE FROM console_logins WHERE state_sha256 = (SELECT state_sha256 FROM \
-                 console_logins WHERE client = (SELECT client FROM console_logins \
-                 WHERE client <> ?1 GROUP BY client ORDER BY count(*) DESC, min(created_at), \
-                 client LIMIT 1) ORDER BY created_at, state_sha256 LIMIT 1)",
+                 console_logins WHERE client = (SELECT o.client FROM console_logins o \
+                 WHERE substr(o.client, 1, length(?1)) <> ?1 GROUP BY o.client \
+                 ORDER BY count(*) + (SELECT count(*) FROM console_logins t \
+                 WHERE t.client = ?1 || ' ' || o.client) DESC, min(o.created_at), o.client \
+                 LIMIT 1) ORDER BY created_at, state_sha256 LIMIT 1)",
                 params![TAKEN_CLIENT],
             )?;
             if n == 0 {
@@ -501,6 +505,7 @@ impl ConsoleSessionStore for SqliteLeaseStore {
     fn console_take_login(
         &self,
         state_sha256: &[u8; 32],
+        binding_sha256: &[u8; 32],
         limits: &ConsoleLimits,
         now: i64,
     ) -> Result<Option<ConsoleLogin>, AuditError> {
@@ -510,25 +515,24 @@ impl ConsoleSessionStore for SqliteLeaseStore {
         // Read, then moved in the same transaction: the file's writers are serial.
         let found = tx
             .query_row(
-                "SELECT binding_sha256, client, created_at, expires_at FROM console_logins \
-                 WHERE state_sha256 = ?1",
-                params![state_sha256.as_slice()],
+                "SELECT client, created_at, expires_at FROM console_logins \
+                 WHERE state_sha256 = ?1 AND binding_sha256 = ?2",
+                params![state_sha256.as_slice(), binding_sha256.as_slice()],
                 |r| {
                     Ok((
-                        r.get::<_, Vec<u8>>(0)?,
-                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
                         r.get::<_, i64>(2)?,
-                        r.get::<_, i64>(3)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((binding, client, created_at, expires_at)) = found else {
+        let Some((client, created_at, expires_at)) = found else {
             return Ok(None);
         };
         let l = ConsoleLogin {
             state_sha256: *state_sha256,
-            binding_sha256: digest32(&binding, "sign-in binding")?,
+            binding_sha256: *binding_sha256,
             client,
             created_at,
             expires_at,
@@ -546,11 +550,21 @@ impl ConsoleSessionStore for SqliteLeaseStore {
             params![
                 state_sha256.as_slice(),
                 taken_login_key(state_sha256).as_slice(),
-                TAKEN_CLIENT
+                taken_client(&l.client)
             ],
         )?;
         tx.commit()?;
         Ok(Some(l))
+    }
+
+    fn console_drop_taken_login(&self, state_sha256: &[u8; 32]) -> Result<bool, AuditError> {
+        let _gate = self.gate.hold();
+        let conn = self.conn.lock()?;
+        let n = conn.execute(
+            "DELETE FROM console_logins WHERE state_sha256 = ?1",
+            params![taken_login_key(state_sha256).as_slice()],
+        )?;
+        Ok(n > 0)
     }
 
     fn console_create_session(

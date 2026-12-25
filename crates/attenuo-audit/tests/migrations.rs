@@ -2278,10 +2278,66 @@ fn a_version_11_file_gains_the_console_tables() {
         attenuo_audit::LoginPut::Kept { displaced: 0 }
     );
     assert_eq!(
-        store.console_take_login(&[1; 32], &limits, 1_001).unwrap(),
+        store
+            .console_take_login(&[1; 32], &[2; 32], &limits, 1_001)
+            .unwrap(),
         Some(login)
     );
     assert_eq!(user_version(&path), i64::from(SCHEMA_VERSION));
+}
+
+/// A sign-in taken by a server from before the address was kept has the bare mark as its address
+/// key: it counts toward the total and for no address, and never gives way.
+#[test]
+fn a_sign_in_taken_without_its_address_counts_toward_the_total_only() {
+    use attenuo_audit::{ConsoleLimits, ConsoleLogin, ConsoleSessionStore, LoginPut, TAKEN_CLIENT};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("taken.sqlite");
+    let store = SqliteLeaseStore::open(&path).unwrap();
+    let limits = ConsoleLimits {
+        idle_seconds: 900,
+        touch_every_seconds: 60,
+        clock_step_seconds: 60,
+        max_sessions: 4,
+        max_sessions_per_subject: 2,
+        max_pending_logins: 4,
+        max_pending_logins_per_client: 2,
+    };
+    let put = |n: u8, client: &str| {
+        let login = ConsoleLogin {
+            state_sha256: [n; 32],
+            binding_sha256: [n; 32],
+            client: client.into(),
+            created_at: 1_000 + i64::from(n),
+            expires_at: 1_600,
+        };
+        store.console_put_login(&login, &limits, 1_010).unwrap()
+    };
+    let bare = |n: u8| {
+        assert_eq!(put(n, "192.0.2.9"), LoginPut::Kept { displaced: 0 });
+        assert!(store
+            .console_take_login(&[n; 32], &[n; 32], &limits, 1_010)
+            .unwrap()
+            .is_some());
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE console_logins SET client = ?1 WHERE client LIKE ?1 || ' %'",
+                [TAKEN_CLIENT],
+            )
+            .unwrap();
+    };
+    bare(1);
+    bare(2);
+    bare(3);
+    // The address has none of them, so its next one has room; the total has them all.
+    assert_eq!(put(4, "192.0.2.9"), LoginPut::Kept { displaced: 0 });
+    assert_eq!(put(5, "192.0.2.8"), LoginPut::Kept { displaced: 1 });
+    assert!(store
+        .console_take_login(&[5; 32], &[5; 32], &limits, 1_010)
+        .unwrap()
+        .is_some());
+    assert_eq!(put(6, "192.0.2.7"), LoginPut::Full);
 }
 
 /// A version 12 file (the current schema taken back before migration 14) is migrated to 13,
@@ -3663,7 +3719,7 @@ fn migration_22_keeps_sign_ins_and_sessions_and_adds_empty_account_tables() {
     let finish = |state: u8, id: u8| {
         let state = [state; 32];
         assert!(store
-            .console_take_login(&state, &limits, 1_000)
+            .console_take_login(&state, &[2; 32], &limits, 1_000)
             .unwrap()
             .is_some());
         let session = ConsoleSession {

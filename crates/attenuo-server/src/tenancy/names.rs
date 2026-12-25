@@ -1281,16 +1281,7 @@ pub(crate) async fn retire(
         .ok_or_else(crate::tenancy::routes::tenant_unknown)?;
     let parsed: RetireBody = crate::routes::parse_json(&body)?;
     let reason = parsed.reason;
-    if let Some(problem) = crate::tenancy::access::reason_problem(&reason) {
-        return Err(ApiError::bad_request(
-            "invalid_request",
-            format!(
-                "the reason {problem}: it must be 1 to {} characters with no control or \
-                 invisible formatting character; nothing was retired",
-                crate::tenancy::access::MAX_REASON
-            ),
-        ));
-    }
+    crate::tenancy::access::check_reason(&reason, "nothing was retired")?;
     let reloading = tenancy.reload.whole().await;
     let now = state.now();
     let t = tenant.clone();

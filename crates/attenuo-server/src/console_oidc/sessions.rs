@@ -32,8 +32,10 @@ pub enum SessionStoreError {
     /// [`ConsoleLimits::max_sessions`] sessions are live.
     #[error("too many console sessions are live")]
     SessionsFull,
-    /// [`ConsoleLimits::max_pending_logins`] sign-ins are in progress, every one taken by a
-    /// callback that is redeeming its code.
+    /// The sign-ins in progress are at a bound, the address's
+    /// ([`ConsoleLimits::max_pending_logins_per_client`]) or the total
+    /// ([`ConsoleLimits::max_pending_logins`]), every one taken by a callback that is redeeming
+    /// its code.
     #[error("too many console sign-ins are in progress")]
     SignInsFull,
     /// The callback's taken sign-in is gone: a revocation cancelled every sign-in in progress.
@@ -196,7 +198,8 @@ impl Sessions {
     ///
     /// # Errors
     ///
-    /// [`SessionStoreError::SignInsFull`] when only taken sign-ins are left at the cap;
+    /// [`SessionStoreError::SignInsFull`] when only taken sign-ins are left at the address's
+    /// bound or the total;
     /// [`SessionStoreError::Store`].
     pub async fn put_login(
         &self,
@@ -212,8 +215,10 @@ impl Sessions {
         }
     }
 
-    /// Take the sign-in keyed by `state_sha256` (once): it is kept under its taken key until
-    /// [`Sessions::finish`] or [`Sessions::step_up`] uses it.
+    /// Take the sign-in keyed by `state_sha256` that was started with the login cookie of
+    /// `binding_sha256` (once; with another cookie nothing changes): it is kept under its taken
+    /// key until [`Sessions::finish`] or [`Sessions::step_up`] uses it, or
+    /// [`Sessions::drop_taken_login`] deletes it.
     ///
     /// # Errors
     ///
@@ -221,9 +226,24 @@ impl Sessions {
     pub async fn take_login(
         &self,
         state_sha256: [u8; 32],
+        binding_sha256: [u8; 32],
         now: i64,
     ) -> Result<Option<ConsoleLogin>, SessionStoreError> {
-        self.run(move |s, l| s.console_take_login(&state_sha256, l, now))
+        self.run(move |s, l| s.console_take_login(&state_sha256, &binding_sha256, l, now))
+            .await
+    }
+
+    /// Delete the sign-in taken from `state_sha256`, for a callback that is refused; whether it
+    /// was still there.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionStoreError::Store`].
+    pub async fn drop_taken_login(
+        &self,
+        state_sha256: [u8; 32],
+    ) -> Result<bool, SessionStoreError> {
+        self.run(move |s, _| s.console_drop_taken_login(&state_sha256))
             .await
     }
 
@@ -488,7 +508,11 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(s.take_login(state, now).await.unwrap().is_some());
+        assert!(s
+            .take_login(state, [n ^ 0xff; 32], now)
+            .await
+            .unwrap()
+            .is_some());
         let mut claims = Map::new();
         claims.insert("groups".into(), json!(["staff"]));
         let session = ConsoleSession {
