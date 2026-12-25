@@ -576,6 +576,8 @@ impl AppState {
         storage: Storage,
         seams: Seams,
     ) -> anyhow::Result<Self> {
+        // Before the first client is made, and for the whole process.
+        config.outgoing_tls.apply()?;
         let tenancy = seams.tenancy;
         // The tenants' keys go on their chains here: one pass.
         let pass = attenuo_audit::KeyPass::default();

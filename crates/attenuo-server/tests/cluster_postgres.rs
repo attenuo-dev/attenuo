@@ -4826,7 +4826,10 @@ async fn a_nodes_metrics_show_the_state_of_its_checkpoint_signer() {
     assert!(eventually(|| shows(&b) == [unsigned(), 0, 0, 0]).await);
     assert_eq!(shows(&a), [0; 4], "a node that no longer leads");
 
-    // The head this node wrote is changed behind its back.
+    // The head this node wrote is changed behind its back. Its timer stops first: a tick
+    // between the write and the change would note the head, and the next one would take the
+    // change for a rollback of the database.
+    b.state().leadership.pause_ticks(true);
     b.mint_root().await;
     db.admin
         .execute_batch(&format!(

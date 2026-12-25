@@ -1035,6 +1035,9 @@ async fn the_ca_of_the_entry_is_trusted_and_no_other_certificate_is() {
     for trusted in for_both(|| with_ca(&right)) {
         ask(&trusted).await.unwrap();
         assert_eq!(logs.lines(), Vec::<String>::new());
+        let counted = attenuo_tls::outgoing_key_exchanges()
+            .any(|(to, group, n)| to == "token_broker" && group == "x25519mlkem768" && n > 0);
+        assert!(counted);
     }
     for refused in for_both(|| [client(&right, "token_exchange"), with_ca(&other_name)])
         .into_iter()

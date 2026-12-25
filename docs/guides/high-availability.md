@@ -235,7 +235,7 @@ A token that was stolen has to go at once. Then begin with the leader: put the n
 
 ## Changing `key_exchange`
 
-`[server.tls] key_exchange` is part of the cluster's digest set `tls`, and it is read only at start. A standby that was restarted with another value than the leader's does not take over (`cluster_digest_mismatch`, `differing` names `tls`). Put the new file on every node and restart the standbys. Then stop the leader, and start the standby that should lead with `--accept-cluster-digests <value>`, as for [the other keys of console sign-in](#changing-console-sign-in). Until then no node serves. The same holds for `client_certificates`.
+`[server.tls] key_exchange` is part of the cluster's digest set `tls`, and it is read only at start. A standby that was restarted with another value than the leader's does not take over (`cluster_digest_mismatch`, `differing` names `tls`). Put the new file on every node and restart the standbys. Then stop the leader, and start the standby that should lead with `--accept-cluster-digests <value>`, as for [the other keys of console sign-in](#changing-console-sign-in). Until then no node serves. The same holds for `client_certificates`, and for `key_exchange` in `[outgoing_tls]`, which is in the same digest set when it is `"require_post_quantum"`, also without `[server.tls]`.
 
 ## Rotating the database password
 

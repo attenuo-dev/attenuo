@@ -5,7 +5,8 @@
 //! signing `kid` and every verifying `kid`), the policy file's text, the operators (name,
 //! role, token digest and expiry of each), the agents and PEPs with their CA files and CRLs
 //! (the digests an agents reload reports), and the TLS settings (whether `[server.tls]` is
-//! set, its `client_certificates` and its `key_exchange`). A node computes them from what it
+//! set, its `client_certificates` and its `key_exchange`, and the `key_exchange` of
+//! `[outgoing_tls]`). A node computes them from what it
 //! holds in memory (`in_memory`) and from its files on disk, read as the reloads read them,
 //! without putting anything in force (`on_disk`).
 //!
@@ -1094,17 +1095,33 @@ pub(crate) fn guard_digest(guard: &crate::tenant::GuardInForce) -> String {
 
 /// The `tls` set's digest: whether `[server.tls]` is set, its `client_certificates` and its
 /// `key_exchange`, as read at start-up (a reload changes none of them). [`NONE`] without
-/// `[server.tls]`. Not this node's certificate (see the module docs). The default
-/// `key_exchange` is left out, so the digest is the one of a node of a version without the
-/// setting.
+/// `[server.tls]`. Not this node's certificate (see the module docs). The `key_exchange` of
+/// `[outgoing_tls]` is in it too. The default `key_exchange` of either is left out, so the
+/// digest is the one of a node of a version without the setting.
 pub(crate) fn tls_digest(state: &AppState) -> String {
-    tls_digest_of(state.main_tls.as_ref().map(|t| t.section()))
+    tls_digest_of(
+        state.main_tls.as_ref().map(|t| t.section()),
+        attenuo_tls::outgoing(),
+    )
 }
 
-fn tls_digest_of(section: Option<&crate::config::ServerTlsSection>) -> String {
+fn tls_digest_of(
+    section: Option<&crate::config::ServerTlsSection>,
+    outgoing: attenuo_tls::KeyExchange,
+) -> String {
     use crate::config::{ClientCertificates, KeyExchange};
+    let outgoing = match outgoing {
+        attenuo_tls::KeyExchange::PreferPostQuantum => "",
+        attenuo_tls::KeyExchange::RequirePostQuantum => {
+            "\noutgoing_tls key_exchange require_post_quantum"
+        }
+    };
     let Some(t) = section else {
-        return NONE.to_owned();
+        return if outgoing.is_empty() {
+            NONE.to_owned()
+        } else {
+            sha_hex(format!("server.tls off{outgoing}").as_bytes())
+        };
     };
     let certificates = match t.client_certificates {
         ClientCertificates::Off => "off",
@@ -1114,7 +1131,10 @@ fn tls_digest_of(section: Option<&crate::config::ServerTlsSection>) -> String {
         KeyExchange::PreferPostQuantum => "",
         KeyExchange::RequirePostQuantum => "\nkey_exchange require_post_quantum",
     };
-    sha_hex(format!("server.tls on\nclient_certificates {certificates}{key_exchange}").as_bytes())
+    sha_hex(
+        format!("server.tls on\nclient_certificates {certificates}{key_exchange}{outgoing}")
+            .as_bytes(),
+    )
 }
 
 /// The SHA-256 of this node's own TLS certificate in force (hex); `None` without
@@ -5118,15 +5138,20 @@ mod tests {
     #[test]
     fn the_tls_digest_covers_the_key_exchange() {
         use crate::config::{ClientCertificates, KeyExchange, ServerTlsSection};
-        let digest = |client_certificates, key_exchange| {
-            tls_digest_of(Some(&ServerTlsSection {
+        use attenuo_tls::KeyExchange::{PreferPostQuantum, RequirePostQuantum};
+        let on = |client_certificates, key_exchange, outgoing| {
+            let section = ServerTlsSection {
                 cert_pem_path: "a.crt".into(),
                 key_pem_path: "a.key".into(),
                 client_certificates,
                 key_exchange,
-            }))
+            };
+            tls_digest_of(Some(&section), outgoing)
         };
-        let mut seen = std::collections::BTreeSet::from([tls_digest_of(None)]);
+        let digest = |c, k| on(c, k, PreferPostQuantum);
+        assert_eq!(tls_digest_of(None, PreferPostQuantum), NONE);
+        let mut seen = std::collections::BTreeSet::from([NONE.to_owned()]);
+        assert!(seen.insert(tls_digest_of(None, RequirePostQuantum)));
         for (mode, name) in [
             (ClientCertificates::Off, "off"),
             (ClientCertificates::Optional, "optional"),
@@ -5136,6 +5161,12 @@ mod tests {
             assert_eq!(prefer, sha_hex(before.as_bytes()));
             assert!(seen.insert(prefer));
             assert!(seen.insert(digest(mode, KeyExchange::RequirePostQuantum)));
+            for k in [
+                KeyExchange::PreferPostQuantum,
+                KeyExchange::RequirePostQuantum,
+            ] {
+                assert!(seen.insert(on(mode, k, RequirePostQuantum)));
+            }
         }
     }
 

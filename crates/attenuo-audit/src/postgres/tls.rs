@@ -63,8 +63,7 @@ pub(crate) fn client_config(
             ))
         })?;
     }
-    let provider = attenuo_tls::provider(attenuo_tls::KeyExchange::PreferPostQuantum);
-    let builder = rustls::ClientConfig::builder_with_provider(provider)
+    let builder = rustls::ClientConfig::builder_with_provider(attenuo_tls::outgoing_provider())
         .with_safe_default_protocol_versions()
         .map_err(|e| AuditError::Storage(format!("Postgres TLS: {e}")))?
         .with_root_certificates(roots);
@@ -137,13 +136,16 @@ where
 
     fn connect(self, stream: S) -> Self::Future {
         let connector = tokio_rustls::TlsConnector::from(self.config);
-        Box::pin(async move {
-            let name = self
-                .name
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-            let tls = connector.connect(name, stream).await?;
-            Ok(RustlsStream(Box::new(tls)))
-        })
+        Box::pin(attenuo_tls::connecting_to(
+            attenuo_tls::Peer::Database,
+            async move {
+                let name = self
+                    .name
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                let tls = connector.connect(name, stream).await?;
+                Ok(RustlsStream(Box::new(tls)))
+            },
+        ))
     }
 }
 

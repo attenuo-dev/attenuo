@@ -109,7 +109,7 @@ impl Labeller {
     ///
     /// The CA file cannot be read, or the client cannot be built.
     pub fn new(target: Target) -> anyhow::Result<Self> {
-        let mut builder = attenuo_tls::http_client_builder()
+        let mut builder = attenuo_tls::http_client_builder(attenuo_tls::Peer::Kubernetes)
             .timeout(PATCH_TIMEOUT)
             .connect_timeout(PATCH_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())

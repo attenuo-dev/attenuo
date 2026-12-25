@@ -657,7 +657,7 @@ fn upstream_client(connect_timeout: Duration) -> reqwest::Client {
 
 /// The settings every upstream client shares ([`upstream_client`]).
 fn upstream_client_builder(connect_timeout: Duration) -> reqwest::ClientBuilder {
-    attenuo_tls::http_client_builder()
+    attenuo_tls::http_client_builder(attenuo_tls::Peer::Upstream)
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(connect_timeout)
 }

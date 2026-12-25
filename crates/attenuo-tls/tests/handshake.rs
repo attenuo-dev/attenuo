@@ -6,59 +6,13 @@ use std::sync::Arc;
 use attenuo_tls::{http_client_builder, provider, KeyExchange};
 use rustls::crypto::aws_lc_rs::kx_group;
 use rustls::crypto::{CryptoProvider, SupportedKxGroup};
-use rustls::pki_types::{PrivateKeyDer, ServerName};
+use rustls::pki_types::ServerName;
 use rustls::NamedGroup;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-/// A self-signed certificate for `localhost`, and its key.
-struct Identity {
-    cert: rcgen::Certificate,
-    key: rcgen::KeyPair,
-}
-
-impl Identity {
-    fn new() -> Self {
-        let key = rcgen::KeyPair::generate().unwrap();
-        let cert = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
-            .unwrap()
-            .self_signed(&key)
-            .unwrap();
-        Self { cert, key }
-    }
-
-    fn server(&self, provider: Arc<CryptoProvider>) -> Arc<rustls::ServerConfig> {
-        let config = rustls::ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![self.cert.der().clone()],
-                PrivateKeyDer::Pkcs8(self.key.serialize_der().into()),
-            )
-            .unwrap();
-        Arc::new(config)
-    }
-
-    fn client(&self, provider: Arc<CryptoProvider>) -> Arc<rustls::ClientConfig> {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(self.cert.der().clone()).unwrap();
-        let config = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        Arc::new(config)
-    }
-}
-
-/// A peer that knows only `groups`.
-fn peer(groups: &[&'static dyn SupportedKxGroup]) -> Arc<CryptoProvider> {
-    Arc::new(CryptoProvider {
-        kx_groups: groups.to_vec(),
-        ..rustls::crypto::aws_lc_rs::default_provider()
-    })
-}
+mod common;
+use common::{peer, Identity};
 
 /// One handshake in memory: the group both sides agreed on, or the server's error (none when
 /// only the client failed).
@@ -184,7 +138,7 @@ async fn the_http_client_is_post_quantum() {
             .unwrap();
         tls.shutdown().await.unwrap();
     });
-    let client = http_client_builder()
+    let client = http_client_builder(attenuo_tls::Peer::Other)
         .no_proxy()
         .tls_built_in_root_certs(false)
         .add_root_certificate(reqwest::Certificate::from_der(id.cert.der()).unwrap())
@@ -212,7 +166,10 @@ async fn the_first_flight_serves_an_older_server_too() {
         tcp.read_exact(&mut body).await.unwrap();
         body
     });
-    let client = http_client_builder().no_proxy().build().unwrap();
+    let client = http_client_builder(attenuo_tls::Peer::Other)
+        .no_proxy()
+        .build()
+        .unwrap();
     let _ = client.get(format!("https://{addr}/")).send().await;
     let hello = hello.await.unwrap();
     // A key share is the group, the length and the value: 0x11ec with 1,216 bytes, and 0x0018

@@ -247,6 +247,7 @@ async fn a_private_ca_and_a_client_certificate_reach_the_collector() {
     let head = state.unscoped_audit().export_head().unwrap();
     wait_for(|| collector.lines() as u64 >= head).await;
     assert!(collector.got.lock().unwrap().iter().all(|(cert, _)| *cert));
+    assert!(common::connected_to("audit_sink"));
     assert_eq!(collector.handshakes_failed.load(Ordering::SeqCst), 0);
 }
 

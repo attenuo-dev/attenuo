@@ -169,7 +169,9 @@ jobs:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # On 25 December 2026 twelve green runs of this job took 18 to 30 minutes, and at a limit
+    # of 30 a run in which every test had passed so far was cut off.
+    timeout-minutes: 45
     # Property tests replay one fixed sequence in CI, so a red run is reproducible and not
     # flaky; locally the seed is random and printed on failure (CONTRIBUTING.md, "Property
     # tests"). Change the seed on purpose to explore a new sequence.
@@ -329,6 +331,8 @@ jobs:
       - run: cargo test -p attenuo-audit --features postgres --test postgres --locked
       # Sizes of the messages a Postgres store signs; needs no database.
       - run: cargo test -p attenuo-audit --features postgres --test signed_message_sizes --locked
+      # `[outgoing_tls] key_exchange` on a connection to Postgres; needs no database.
+      - run: cargo test -p attenuo-audit --features postgres --test outgoing_tls --locked
       # The unit tests of the `postgres` module (pool, config checks, the SCRAM filter).
       - run: cargo test -p attenuo-audit --features postgres --lib --locked
       # The server on Postgres: two nodes on one database, a takeover, and the self-fence of a

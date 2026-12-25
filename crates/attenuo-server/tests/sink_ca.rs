@@ -514,6 +514,9 @@ async fn a_webhook_behind_a_private_ca_needs_the_sinks_ca() {
     assert_eq!(sink.handle().delivered(), 1, "{:?}", sink.status());
     assert_eq!(rx.got()[0].method, "POST");
     assert_eq!(rx.got()[0].path, "/hook");
+    let counted = attenuo_tls::outgoing_key_exchanges()
+        .any(|(to, group, n)| to == "audit_sink" && group == "x25519mlkem768" && n > 0);
+    assert!(counted);
 }
 
 /// The TLS cause the error now carries comes from the error's source chain, which the URL is

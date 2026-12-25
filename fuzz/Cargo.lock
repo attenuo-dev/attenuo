@@ -326,6 +326,8 @@ dependencies = [
  "reqwest",
  "rustls",
  "rustls-webpki",
+ "tower-layer",
+ "tower-service",
 ]
 
 [[package]]

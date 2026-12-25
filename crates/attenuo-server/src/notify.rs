@@ -1309,7 +1309,7 @@ impl WebhookNotify {
             value.set_sensitive(true);
             map.insert(name, value);
         }
-        let client = attenuo_tls::http_client_builder()
+        let client = attenuo_tls::http_client_builder(attenuo_tls::Peer::Webhook)
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
@@ -1347,7 +1347,7 @@ impl WebhookNotify {
             .for_urls(tenant, [&parsed])
             .map_err(|why| anyhow::anyhow!("{} url: {why}: {}", stream.section(), why.detail()))?;
         let client = egress
-            .apply(attenuo_tls::http_client_builder().timeout(timeout))
+            .apply(attenuo_tls::http_client_builder(attenuo_tls::Peer::Webhook).timeout(timeout))
             .build()?;
         Ok(Self {
             client,
