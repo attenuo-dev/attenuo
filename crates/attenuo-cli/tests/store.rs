@@ -864,3 +864,75 @@ async fn a_file_with_encryption_keys_is_refused() {
         .await
         .unwrap();
 }
+
+/// `store import --config` with an `[encryption]` section is refused by the shipped command, as
+/// a server refuses to start with it: exit 2, before the key, the file or the schema is opened.
+/// No Postgres is needed.
+#[test]
+fn an_import_with_an_encryption_section_is_not_available() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, jwks) = (
+        dir.path().join("attenuo.toml"),
+        dir.path().join("jwks.json"),
+    );
+    std::fs::write(
+        &config,
+        "[store]\nbackend = \"postgres\"\nurl = \"postgres://a@127.0.0.1/a\"\n\
+         [encryption]\nbackend = \"file\"\nkey_path = \"/nowhere/kek\"\n",
+    )
+    .unwrap();
+    std::fs::write(&jwks, "{\"keys\": []}").unwrap();
+    let out = attenuo()
+        .args([
+            "--json",
+            "store",
+            "import",
+            "--from",
+            "/nowhere/audit.sqlite",
+        ])
+        .args(["--url", "postgres://nobody@127.0.0.1:9/nowhere"])
+        .arg("--jwks")
+        .arg(&jwks)
+        .arg("--config")
+        .arg(&config)
+        .output()
+        .unwrap();
+    let t = assert_exit(&out, 2);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["refused"]["code"], "not_available", "{t}");
+    assert!(t.contains("[encryption] is not accepted yet"), "{t}");
+}
+
+/// The shipped command reads `--config` with the variables of its own environment and prints
+/// the warnings. No Postgres is needed: the file is missing.
+#[test]
+fn an_import_tells_that_its_config_is_another_schemas() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, jwks) = (
+        dir.path().join("attenuo.toml"),
+        dir.path().join("jwks.json"),
+    );
+    let url = "postgres://a@127.0.0.1:9/a";
+    std::fs::write(
+        &config,
+        format!("[store]\nbackend = \"postgres\"\nurl = \"{url}\"\n"),
+    )
+    .unwrap();
+    std::fs::write(&jwks, "{\"keys\": []}").unwrap();
+    let out = attenuo()
+        .args(["store", "import", "--url", url])
+        .args(["--from", "/nowhere/audit.sqlite"])
+        .arg("--jwks")
+        .arg(&jwks)
+        .arg("--config")
+        .arg(&config)
+        .env("ATTENUO__STORE__SCHEMA", "other")
+        .output()
+        .unwrap();
+    let t = assert_exit(&out, 1);
+    assert!(
+        t.contains("warning: the config's [store] schema is other"),
+        "{t}"
+    );
+    assert!(t.contains("cannot read /nowhere/audit.sqlite"), "{t}");
+}

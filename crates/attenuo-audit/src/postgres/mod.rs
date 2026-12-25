@@ -165,6 +165,7 @@ mod leases;
 mod liveness;
 mod log;
 mod migrations;
+mod named_database;
 mod names;
 mod nodes;
 mod opening;
