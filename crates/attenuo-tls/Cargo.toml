@@ -29,7 +29,7 @@ tower-service = { version = "0.3", optional = true }
 
 [dev-dependencies]
 # Keys of the types `provider` refuses. Already in the lock file through rustls.
-aws-lc-rs = { version = "1", default-features = false }
+aws-lc-rs = { workspace = true }
 rcgen = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }

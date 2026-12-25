@@ -2089,7 +2089,17 @@ mod shutdown_tests {
     async fn in_flight_request_finishes_during_drain() {
         let (base, stop, task) = start(Duration::from_secs(5)).await;
         let url = format!("{base}/slow");
-        let req = tokio::spawn(async move { reqwest::get(url).await.unwrap().text().await });
+        let req = tokio::spawn(async move {
+            attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+                .build()
+                .unwrap()
+                .get(url)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+        });
         tokio::time::sleep(Duration::from_millis(100)).await;
         stop.send(()).unwrap();
         assert_eq!(req.await.unwrap().unwrap(), "done");
@@ -2100,7 +2110,15 @@ mod shutdown_tests {
     async fn stuck_request_is_cut_off_after_drain_timeout() {
         let (base, stop, task) = start(Duration::from_millis(300)).await;
         let url = format!("{base}/forever");
-        let req = tokio::spawn(async move { reqwest::get(url).await.map(|_| ()) });
+        let req = tokio::spawn(async move {
+            attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+                .build()
+                .unwrap()
+                .get(url)
+                .send()
+                .await
+                .map(|_| ())
+        });
         tokio::time::sleep(Duration::from_millis(100)).await;
         let t = Instant::now();
         stop.send(()).unwrap();
@@ -2168,7 +2186,9 @@ mod shutdown_tests {
         if own_admin_listener {
             cfg.admin.listen = Some(free_port());
         }
-        let client = reqwest::Client::new();
+        let client = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+            .build()
+            .unwrap();
         let (mut app, mut state) = build(&cfg).unwrap();
         assert!(state.store_fence().is_some());
         for round in 0..20 {

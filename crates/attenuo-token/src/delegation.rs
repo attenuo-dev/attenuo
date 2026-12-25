@@ -35,10 +35,10 @@
 
 use std::sync::Arc;
 
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use ring::rand::{SecureRandom, SystemRandom};
-use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use zeroize::Zeroizing;
@@ -65,14 +65,13 @@ const BACKEND: &str = "delegated";
 /// # What is wiped, and what is not
 ///
 /// The 32 random bytes the key is made of are wiped as soon as it is made, and are kept
-/// nowhere. What signs is `ring`'s expanded form of them, on the heap; when the key is dropped
-/// it is overwritten with another key's, as well as safe code can. Not wiped, because `ring`
-/// gives no way to do it: the copies `ring` leaves on the stack while it makes the key and
-/// while it signs, and the copy left behind when the finished key moves to the heap. Memory
-/// that was swapped out or written to a core dump is out of reach too. `jsonwebtoken` never
-/// sees the key: the tokens are signed with `ring` directly.
+/// nowhere else. What signs is the copy of them that `aws-lc-rs` holds in one place on the heap,
+/// which it overwrites when the last user of the key drops it. What it computes with them for a
+/// signature is on the stack, and not all of that is overwritten. Memory that was swapped out or
+/// written to a core dump is out of reach. `jsonwebtoken` never sees the key: the tokens are
+/// signed with `aws-lc-rs` directly.
 pub struct DelegatedKey {
-    pair: Box<Ed25519KeyPair>,
+    pair: Ed25519KeyPair,
     public: PublicKey,
 }
 
@@ -100,7 +99,6 @@ impl DelegatedKey {
 
     fn from_seed(seed: &[u8; 32]) -> Result<Self, TokenError> {
         let pair = Ed25519KeyPair::from_seed_unchecked(seed)
-            .map(Box::new)
             .map_err(|_| TokenError::Key("failed to make a delegated key".into()))?;
         let mut raw = [0u8; 32];
         raw.copy_from_slice(pair.public_key().as_ref());
@@ -123,23 +121,6 @@ impl DelegatedKey {
     /// Ed25519 signature over `message`, the 64 raw bytes. Only for tokens and what they carry.
     pub(crate) fn sign_raw(&self, message: &[u8]) -> Vec<u8> {
         self.pair.sign(message).as_ref().to_vec()
-    }
-
-    /// Put another key, which is no secret, where the private half was.
-    fn wipe(&mut self) {
-        if let Ok(blank) = Ed25519KeyPair::from_seed_unchecked(&[0; 32]) {
-            *self.pair = blank;
-            // Asks the compiler not to leave out a write that nothing reads.
-            std::hint::black_box(&self.pair);
-        }
-        #[cfg(test)]
-        tests::WIPED.with(|n| n.set(n.get() + 1));
-    }
-}
-
-impl Drop for DelegatedKey {
-    fn drop(&mut self) {
-        self.wipe();
     }
 }
 
@@ -876,14 +857,8 @@ mod tests {
     use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE};
     use jsonwebtoken::{Algorithm, Header};
     use serde_json::{json, Value};
-    use std::cell::Cell;
     use time::macros::datetime;
     use time::Duration;
-
-    thread_local! {
-        /// How many delegated keys this thread wiped.
-        pub(super) static WIPED: Cell<u32> = const { Cell::new(0) };
-    }
 
     const ISS: &str = "https://attenuo.test";
     const TENANT: &str = "default";
@@ -2251,8 +2226,8 @@ mod tests {
         outputs.push(format!("{issuer:?} {:?}", issuer.verifier()));
         outputs.push(format!("{:?}", issuer.token_public_keys(FROM)));
         outputs.push(root(&issuer, FROM, None).unwrap().token);
-        // What `ring` signs with is made of the hash of the seed: the scalar and the prefix.
-        let hash = ring::digest::digest(&ring::digest::SHA512, &seed);
+        // What the key signs with is made of the hash of the seed: the scalar and the prefix.
+        let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA512, &seed);
         let leaks = |output: &str| {
             [&seed[..], &hash.as_ref()[..32], &hash.as_ref()[32..]]
                 .iter()
@@ -2285,20 +2260,11 @@ mod tests {
         assert!(key.public.verify_detached(&message, &claims.ou_sig));
     }
 
-    /// Dropping a key overwrites what signs, in place.
+    /// A key that an issuer lets go of is dropped, and with it what signs.
     #[test]
-    fn a_dropped_key_is_overwritten() {
-        let mut key = DelegatedKey::generate().unwrap();
-        let place: *const Ed25519KeyPair = &*key.pair;
-        let before = key.sign_raw(b"m");
-        key.wipe();
-        assert!(std::ptr::eq(place, &*key.pair), "another place");
-        let blank = DelegatedKey::from_seed(&[0; 32]).unwrap();
-        assert_eq!(key.sign_raw(b"m"), blank.sign_raw(b"m"));
-        assert_ne!(key.sign_raw(b"m"), before);
-
+    fn a_withdrawn_key_is_dropped() {
         let shared = new_key();
-        let count = WIPED.with(Cell::get);
+        let held = Arc::downgrade(&shared);
         let (issuer, _) = authority();
         let mut issuer = issuer.with_delegated_tokens();
         let certificate = issuer
@@ -2307,9 +2273,9 @@ mod tests {
         issuer
             .use_delegated_key(shared, &certificate, TENANT, FROM)
             .unwrap();
-        assert_eq!(WIPED.with(Cell::get), count);
+        assert_eq!(held.strong_count(), 1);
         // The issuer held the last reference.
         issuer.withdraw_delegated_key(&certificate.kid).unwrap();
-        assert_eq!(WIPED.with(Cell::get), count + 1);
+        assert_eq!(held.strong_count(), 0);
     }
 }

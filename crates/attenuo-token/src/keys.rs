@@ -6,13 +6,14 @@
 //! (`PUBLIC KEY` PEM), which is what `openssl genpkey -algorithm ed25519` and `openssl pkey
 //! -pubout` produce.
 
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
-use ring::rand::SystemRandom;
-use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use zeroize::Zeroizing;
 
 use crate::error::TokenError;
+use crate::primitives::{ed25519_from_pkcs8, verify_ed25519};
 
 /// DER prefix of a SubjectPublicKeyInfo for an Ed25519 key (RFC 8410 §4): a 44-byte structure
 /// whose last 32 bytes are the raw public key.
@@ -20,8 +21,8 @@ const SPKI_ED25519_PREFIX: [u8; 12] = [
     0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
 ];
 
-/// An Ed25519 signing key together with its PKCS#8 encoding. The encoding is overwritten when
-/// the key is dropped; what `ring` holds of the key in `pair` is not.
+/// An Ed25519 signing key together with its PKCS#8 encoding. Both are overwritten when the
+/// key is dropped, `pair` by the library.
 pub(crate) struct SigningKey {
     pkcs8_der: Zeroizing<Vec<u8>>,
     pair: Ed25519KeyPair,
@@ -47,8 +48,7 @@ impl SigningKey {
     }
 
     fn from_pkcs8_der(pkcs8_der: Zeroizing<Vec<u8>>) -> Result<Self, TokenError> {
-        let pair = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&pkcs8_der)
-            .map_err(|e| TokenError::Key(format!("invalid Ed25519 PKCS#8 key: {e}")))?;
+        let pair = ed25519_from_pkcs8(&pkcs8_der)?;
         Ok(Self { pkcs8_der, pair })
     }
 
@@ -112,7 +112,7 @@ const SMALL_ORDER_Y: [[u8; 32]; 5] = [
 /// Whether `raw` is an Ed25519 public key no honest signer has: a point of small order (any
 /// of the eight, with either sign bit), or a y coordinate that is not reduced (y at least
 /// p = 2^255 - 19, the non-canonical encodings). Under such a key some signatures verify for
-/// every message: with the identity point, `R` = the identity and `s` = 0 is one. `ring` does
+/// every message: with the identity point, `R` = the identity and `s` = 0 is one. `aws-lc-rs` does
 /// not refuse these keys, so every key the issuer takes from outside the process goes through
 /// this check first.
 pub fn is_weak_ed25519_key(raw: &[u8; 32]) -> bool {
@@ -208,15 +208,13 @@ impl PublicKey {
 
     /// Verify a raw 64-byte Ed25519 signature.
     pub(crate) fn verify(&self, message: &[u8], signature: &[u8]) -> bool {
-        UnparsedPublicKey::new(&ED25519, &self.raw)
-            .verify(message, signature)
-            .is_ok()
+        verify_ed25519(&self.raw, message, signature)
     }
 }
 
 /// The `kid` of the key with this SubjectPublicKeyInfo DER.
 pub(crate) fn kid_of_spki(der: &[u8]) -> String {
-    let digest = ring::digest::digest(&ring::digest::SHA256, der);
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, der);
     URL_SAFE_NO_PAD.encode(&digest.as_ref()[..16])
 }
 
@@ -261,15 +259,13 @@ mod tests {
     }
 
     #[test]
-    fn ring_alone_accepts_the_identity_probe_so_the_key_is_refused_first() {
+    fn the_library_alone_accepts_the_identity_probe_so_the_key_is_refused_first() {
         let mut sig = [0u8; 64];
         sig[0] = 1;
         for message in [&b"a token"[..], b"another"] {
             assert!(
-                UnparsedPublicKey::new(&ED25519, &identity())
-                    .verify(message, &sig)
-                    .is_ok(),
-                "ring now refuses the probe itself; the check below is still kept"
+                verify_ed25519(&identity(), message, &sig),
+                "the library now refuses the probe itself; the check below is still kept"
             );
         }
         assert!(is_weak_ed25519_key(&identity()));

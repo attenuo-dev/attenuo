@@ -198,10 +198,13 @@ impl AuditExportCursors for TenantExportCursors<'_> {
                     ExportStart::Now => (head, head_hash.clone()),
                 };
                 let mut key = [0u8; 32];
-                ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut key)
-                    .map_err(|_| {
-                        AuditError::Storage("no random bytes for an export blind key".into())
-                    })?;
+                aws_lc_rs::rand::SecureRandom::fill(
+                    &aws_lc_rs::rand::SystemRandom::new(),
+                    &mut key,
+                )
+                .map_err(|_| {
+                    AuditError::Storage("no random bytes for an export blind key".into())
+                })?;
                 let inserted = tx.execute(
                     "INSERT INTO tenant_export_cursors (tenant, name, delivered_seq, \
                      delivered_hash, max_lag_records, active, created_at, blind_key) \

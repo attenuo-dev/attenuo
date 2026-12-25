@@ -1587,8 +1587,8 @@ fn a_swapped_checkpoint_signer_signs_from_then_on() {
 /// An external signer (ADR-0035) for the tests below: an in-memory Ed25519 key that can be
 /// switched to fail, or to answer with another key's signature.
 pub(super) struct SwitchSigner {
-    key: ring::signature::Ed25519KeyPair,
-    other: ring::signature::Ed25519KeyPair,
+    key: aws_lc_rs::signature::Ed25519KeyPair,
+    other: aws_lc_rs::signature::Ed25519KeyPair,
     mode: Mutex<SwitchMode>,
     /// The deadline of the last [`attenuo_token::ExternalSigner::sign_by`] call.
     deadline: Mutex<Option<std::time::Instant>>,
@@ -1607,9 +1607,9 @@ pub(super) enum SwitchMode {
 impl SwitchSigner {
     pub(super) fn new() -> Arc<Self> {
         let pair = || {
-            let rng = ring::rand::SystemRandom::new();
-            let doc = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-            ring::signature::Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap()
+            let rng = aws_lc_rs::rand::SystemRandom::new();
+            let doc = aws_lc_rs::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+            aws_lc_rs::signature::Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap()
         };
         Arc::new(Self {
             key: pair(),
@@ -1629,7 +1629,7 @@ impl attenuo_token::ExternalSigner for SwitchSigner {
         "switch"
     }
     fn public_key(&self) -> [u8; 32] {
-        use ring::signature::KeyPair as _;
+        use aws_lc_rs::signature::KeyPair as _;
         self.key.public_key().as_ref().try_into().unwrap()
     }
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, attenuo_token::SignerError> {

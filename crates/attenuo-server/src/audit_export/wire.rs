@@ -49,8 +49,8 @@ impl Blind {
 
     /// HMAC-SHA256 of the text of `hash` under the key, in lowercase hex.
     pub fn hash(&self, hash: &str) -> String {
-        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &self.0[..]);
-        hex::encode(ring::hmac::sign(&key, hash.as_bytes()).as_ref())
+        let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, &self.0[..]);
+        hex::encode(aws_lc_rs::hmac::sign(&key, hash.as_bytes()).as_ref())
     }
 }
 

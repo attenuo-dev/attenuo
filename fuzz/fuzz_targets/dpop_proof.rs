@@ -13,7 +13,7 @@ use attenuo_fuzz::{edge_number, edge_string, json_value};
 use attenuo_token::dpop::{
     access_token_hash, jwk_thumbprint, normalize_htu, verify_proof, ProofCheck,
 };
-use ring::signature::{Ed25519KeyPair, KeyPair};
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::{json, Map, Value};
 use time::Duration;
 

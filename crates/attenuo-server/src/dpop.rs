@@ -152,13 +152,13 @@ use attenuo_token::dpop::{
     verify_proof, ProofCheck, VerifiedProof, DPOP_NONCE_HEADER, USE_DPOP_NONCE,
 };
 use attenuo_token::{Confirmation, DpopError};
+use aws_lc_rs::hmac;
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use ring::hmac;
 use time::{Duration, OffsetDateTime};
 
 use crate::config::{DpopMode, DpopNonceMode};

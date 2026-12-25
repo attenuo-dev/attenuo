@@ -318,9 +318,9 @@ fn postgres(test: &str) -> Option<PostgresConfig> {
 }
 
 fn uuid_like() -> String {
-    use ring::rand::SecureRandom;
+    use aws_lc_rs::rand::SecureRandom;
     let mut b = [0u8; 16];
-    ring::rand::SystemRandom::new().fill(&mut b).unwrap();
+    aws_lc_rs::rand::SystemRandom::new().fill(&mut b).unwrap();
     hex::encode(b)
 }
 
@@ -403,7 +403,11 @@ async fn a_real_servers_store_is_imported() {
     })
     .await;
     export_cursor(&state);
-    let jwks = reqwest::get(format!("{url}/.well-known/jwks.json"))
+    let jwks = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+        .build()
+        .unwrap()
+        .get(format!("{url}/.well-known/jwks.json"))
+        .send()
         .await
         .unwrap()
         .text()

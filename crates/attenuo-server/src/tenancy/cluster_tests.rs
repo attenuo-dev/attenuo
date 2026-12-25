@@ -3689,7 +3689,10 @@ fn operator_token(name: &str) -> String {
 
 /// `GET path` with `token` from the node's real server at `base`: status and body.
 async fn get_from(base: &str, path: &str, token: &str) -> (u16, Value) {
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+        .no_proxy()
+        .build()
+        .unwrap();
     let res = client
         .get(format!("{base}{path}"))
         .bearer_auth(token)

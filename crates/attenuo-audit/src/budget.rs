@@ -31,7 +31,7 @@
 //! rows are deleted when their run's root lease is revoked, as the span index is.
 
 use attenuo_core::{Charge, LimitKind, Limits};
-use ring::hmac;
+use aws_lc_rs::hmac;
 use serde::{Deserialize, Serialize};
 
 use crate::error::AuditError;
@@ -200,7 +200,7 @@ impl ValueKey {
 
     /// A fresh random key (the memory store's, which lives as long as its counters).
     pub(crate) fn random() -> Result<Self, AuditError> {
-        let rng = ring::rand::SystemRandom::new();
+        let rng = aws_lc_rs::rand::SystemRandom::new();
         let key = hmac::Key::generate(hmac::HMAC_SHA256, &rng)
             .map_err(|_| AuditError::Storage("could not generate a budget value key".into()))?;
         Ok(Self(key))

@@ -1847,7 +1847,9 @@ mod tests {
             })
         });
         let mut cache = JwksCache::with_parser(
-            reqwest::Client::new(),
+            attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+                .build()
+                .unwrap(),
             "scripted".into(),
             Some("https://keys.invalid/jwks".into()),
             ttl,
@@ -2103,7 +2105,9 @@ mod tests {
         assert!(e.contains("larger than 1 MiB"), "{e}");
         // Some settings trust the file's CAs and no built-in one: the text fits both.
         assert!(!e.contains("built-in"), "{e}");
-        let shared = reqwest::Client::new();
+        let shared = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+            .build()
+            .unwrap();
         let e = entry_client(&shared, Some(&path), Duration::from_secs(1)).unwrap_err();
         assert!(
             e.contains("ca.pem") && e.contains("larger than 1 MiB"),

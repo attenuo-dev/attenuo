@@ -17,11 +17,11 @@ use attenuo_kms::{
     CacheConfig, ErrorClass, FileWrapper, KeyCache, KeyPurpose, KeyWrapper, WrapContext, WrapError,
     WrapErrorKind, Wrapped, KEY_LEN,
 };
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::{aead, hkdf};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use common::assert_no_key_in;
-use ring::rand::{SecureRandom, SystemRandom};
-use ring::{aead, hkdf};
 
 const CACHE_SECS: u64 = 300;
 const SEC: Duration = Duration::from_secs(1);

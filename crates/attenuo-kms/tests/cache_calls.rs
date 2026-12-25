@@ -13,7 +13,7 @@ use attenuo_kms::{
     CacheConfig, Clock, ErrorClass, KeyCache, KeyHandle, KeyPurpose, KeyWrapper, WrapContext,
     WrapError, WrapErrorKind, Wrapped, KEY_LEN, RETRY_PAUSE,
 };
-use ring::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use zeroize::Zeroizing;
 
 const CACHE: Duration = Duration::from_secs(300);

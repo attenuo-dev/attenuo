@@ -39,7 +39,7 @@ mod proptest_seed;
 
 /// An external signer with a fixed key that can be switched off.
 struct Switch {
-    key: ring::signature::Ed25519KeyPair,
+    key: aws_lc_rs::signature::Ed25519KeyPair,
     up: Mutex<bool>,
 }
 
@@ -48,7 +48,7 @@ impl attenuo_token::ExternalSigner for Switch {
         "switch"
     }
     fn public_key(&self) -> [u8; 32] {
-        use ring::signature::KeyPair as _;
+        use aws_lc_rs::signature::KeyPair as _;
         self.key.public_key().as_ref().try_into().unwrap()
     }
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, attenuo_token::SignerError> {
@@ -66,7 +66,7 @@ impl attenuo_token::ExternalSigner for Switch {
 
 fn signer() -> (Arc<Switch>, attenuo_token::Issuer) {
     let switch = Arc::new(Switch {
-        key: ring::signature::Ed25519KeyPair::from_seed_unchecked(&[42; 32]).unwrap(),
+        key: aws_lc_rs::signature::Ed25519KeyPair::from_seed_unchecked(&[42; 32]).unwrap(),
         up: Mutex::new(true),
     });
     let issuer = attenuo_token::Issuer::with_external_signer(

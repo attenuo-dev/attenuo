@@ -31,10 +31,10 @@
 //! has. That is the caller's check, because this module does not know the server's URLs.
 
 use attenuo_core::{AgentId, ChainError, DelegationChain};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use jsonwebtoken::{Algorithm, Header};
-use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 

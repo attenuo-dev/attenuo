@@ -1235,9 +1235,9 @@ pub(crate) fn busy_on_wait(e: AuditError, why: &'static str) -> AuditError {
 /// A short random wait before attempt `attempt` (1-based) is run again: 5 to 25 ms times the
 /// attempt.
 fn jitter(attempt: u32) -> Duration {
-    use ring::rand::SecureRandom;
+    use aws_lc_rs::rand::SecureRandom;
     let mut b = [0u8; 1];
-    let _ = ring::rand::SystemRandom::new().fill(&mut b);
+    let _ = aws_lc_rs::rand::SystemRandom::new().fill(&mut b);
     Duration::from_millis((5 + u64::from(b[0]) * 20 / 255) * u64::from(attempt))
 }
 
@@ -2677,8 +2677,8 @@ impl PostgresLeaseStore {
     /// (no pooler runs in the tests); the session settings compared by `check_session` are a
     /// second net, since a transaction-mode pooler drops startup options.
     fn check_backend_kept(&self) -> Result<(), AuditError> {
-        use ring::rand::SecureRandom;
-        let random = ring::rand::SystemRandom::new();
+        use aws_lc_rs::rand::SecureRandom;
+        let random = aws_lc_rs::rand::SystemRandom::new();
         let deadline = Deadline::after(self.io_timeout());
         let mut first = self.pool.get()?;
         // Outside the pool, so that a pool of one connection can run the check.

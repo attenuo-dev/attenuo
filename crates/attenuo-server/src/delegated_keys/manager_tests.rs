@@ -16,7 +16,7 @@ use attenuo_token::{
     DelegatedKey, ExternalSigner, IssuedToken, Issuer, IssuerConfig, KeyCertificate, SignerError,
     SignerErrorKind, TokenError,
 };
-use ring::signature::{Ed25519KeyPair, KeyPair as _};
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
 use time::OffsetDateTime;
 
 use super::manager::{Manager, Parts};
@@ -99,7 +99,7 @@ type Meanwhile = Box<dyn FnOnce(&[u8]) + Send>;
 
 impl Authority {
     fn new() -> Arc<Self> {
-        let rng = ring::rand::SystemRandom::new();
+        let rng = aws_lc_rs::rand::SystemRandom::new();
         let doc = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
         Arc::new(Self {
             key: Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap(),

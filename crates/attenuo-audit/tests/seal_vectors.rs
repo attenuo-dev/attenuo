@@ -2,7 +2,7 @@
 //!
 //! The file is made here from fixed seeds, never by hand. Each value is computed twice: once
 //! by `attenuo_audit::seal`, once by the code in this file straight from the ADR's
-//! definitions (`ring` and RFC 8785 JSON, none of the module's code), and the two must agree
+//! definitions (`aws-lc-rs` and RFC 8785 JSON, none of the module's code), and the two must agree
 //! before the file is compared byte for byte. The file also holds envelopes that must not
 //! parse and envelopes that must not open, each with the error expected.
 //! `scripts/check-seal-vectors.py`, which CI runs, recomputes and checks all of it with
@@ -18,9 +18,9 @@ use attenuo_audit::seal::{
     RecordEnvelope, SealError, SealingDek, TagField, ValueEnvelope,
 };
 use attenuo_core::{jcs, DecisionRecord};
+use aws_lc_rs::{aead, hkdf, hmac};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
-use ring::{aead, hkdf, hmac};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;

@@ -308,7 +308,10 @@ impl Hsm {
             lines,
             base: format!("http://127.0.0.1:{port}"),
             admin: self.admin.clone(),
-            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            client: attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+                .no_proxy()
+                .build()
+                .unwrap(),
         }
     }
 }
@@ -394,7 +397,7 @@ impl Server {
         let kid = header["kid"].as_str().unwrap().to_owned();
         let keys = self.keys().await;
         let (_, key) = keys.iter().find(|(k, _)| *k == kid).expect("a known kid");
-        ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key)
+        aws_lc_rs::signature::UnparsedPublicKey::new(&aws_lc_rs::signature::ED25519, key)
             .verify(
                 input.as_bytes(),
                 &URL_SAFE_NO_PAD.decode(signature).unwrap(),

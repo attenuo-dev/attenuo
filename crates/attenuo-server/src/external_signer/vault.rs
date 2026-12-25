@@ -769,10 +769,10 @@ mod tests {
     }
 
     fn real_key() -> [u8; 32] {
-        let rng = ring::rand::SystemRandom::new();
-        let doc = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-        let pair = ring::signature::Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap();
-        ring::signature::KeyPair::public_key(&pair)
+        let rng = aws_lc_rs::rand::SystemRandom::new();
+        let doc = aws_lc_rs::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let pair = aws_lc_rs::signature::Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap();
+        aws_lc_rs::signature::KeyPair::public_key(&pair)
             .as_ref()
             .try_into()
             .unwrap()
@@ -988,7 +988,7 @@ mod tests {
     /// A Transit mount that signs for one token, on threads of its own.
     struct Transit {
         address: String,
-        pair: ring::signature::Ed25519KeyPair,
+        pair: aws_lc_rs::signature::Ed25519KeyPair,
         token: Mutex<String>,
         /// The requests refused so far; an answer to one waits until there are `hold` of them.
         refused: (Mutex<usize>, std::sync::Condvar),
@@ -997,13 +997,14 @@ mod tests {
 
     impl Transit {
         fn start(token: &str, hold: usize) -> Arc<Self> {
-            let doc =
-                ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
-                    .unwrap();
+            let doc = aws_lc_rs::signature::Ed25519KeyPair::generate_pkcs8(
+                &aws_lc_rs::rand::SystemRandom::new(),
+            )
+            .unwrap();
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let transit = Arc::new(Self {
                 address: format!("http://{}", listener.local_addr().unwrap()),
-                pair: ring::signature::Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap(),
+                pair: aws_lc_rs::signature::Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap(),
                 token: Mutex::new(token.to_owned()),
                 refused: Default::default(),
                 hold,
@@ -1090,7 +1091,7 @@ mod tests {
 
         /// A signer on `link`, with no failure behind it that it would fail fast for.
         fn signer(&self, link: &Arc<Link<Vault>>) -> VaultSigner {
-            let public_key = ring::signature::KeyPair::public_key(&self.pair)
+            let public_key = aws_lc_rs::signature::KeyPair::public_key(&self.pair)
                 .as_ref()
                 .try_into()
                 .unwrap();

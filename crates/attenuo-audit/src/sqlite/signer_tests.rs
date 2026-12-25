@@ -47,7 +47,7 @@ enum Gate {
 
 /// An external signer that says on `entered` each time it is asked, and can be held there.
 struct GateSigner {
-    key: ring::signature::Ed25519KeyPair,
+    key: aws_lc_rs::signature::Ed25519KeyPair,
     mode: Mutex<Gate>,
     entered: Mutex<mpsc::Sender<()>>,
     open: Mutex<mpsc::Receiver<()>>,
@@ -64,12 +64,12 @@ struct Handles {
 
 impl Handles {
     fn new(mode: Gate) -> Self {
-        let rng = ring::rand::SystemRandom::new();
-        let doc = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let rng = aws_lc_rs::rand::SystemRandom::new();
+        let doc = aws_lc_rs::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
         let (entered_tx, entered) = mpsc::channel();
         let (open, open_rx) = mpsc::channel();
         let signer = Arc::new(GateSigner {
-            key: ring::signature::Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap(),
+            key: aws_lc_rs::signature::Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap(),
             mode: Mutex::new(mode),
             entered: Mutex::new(entered_tx),
             open: Mutex::new(open_rx),
@@ -114,7 +114,7 @@ impl attenuo_token::ExternalSigner for GateSigner {
         "gate"
     }
     fn public_key(&self) -> [u8; 32] {
-        use ring::signature::KeyPair as _;
+        use aws_lc_rs::signature::KeyPair as _;
         self.key.public_key().as_ref().try_into().unwrap()
     }
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, attenuo_token::SignerError> {

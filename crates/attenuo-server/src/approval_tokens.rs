@@ -162,7 +162,7 @@ mod tests {
     use std::sync::Arc;
 
     use attenuo_token::{ExternalSigner, Issuer, IssuerConfig, SignerError};
-    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
     use time::Duration;
 
     use crate::cluster::Changing;
@@ -176,7 +176,7 @@ mod tests {
 
     impl CountingSigner {
         pub(crate) fn new() -> Arc<Self> {
-            let rng = ring::rand::SystemRandom::new();
+            let rng = aws_lc_rs::rand::SystemRandom::new();
             let doc = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
             Arc::new(Self {
                 key: Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap(),

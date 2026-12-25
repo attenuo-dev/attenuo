@@ -46,7 +46,13 @@ impl Server {
         };
         let begun = Instant::now();
         loop {
-            if let Ok(r) = reqwest::get(format!("{ready}/healthz")).await {
+            if let Ok(r) = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+                .build()
+                .unwrap()
+                .get(format!("{ready}/healthz"))
+                .send()
+                .await
+            {
                 if r.status() == StatusCode::OK {
                     return server;
                 }
@@ -166,7 +172,9 @@ token_sha256 = "{digest}"
 
     // An admin sees both, and the record of the change.
     let read = |path: &str| {
-        let req = reqwest::Client::new()
+        let req = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+            .build()
+            .unwrap()
             .get(format!("{}{path}", at(main)))
             .bearer_auth(ADMIN);
         async move { req.send().await.unwrap().json::<Value>().await.unwrap() }

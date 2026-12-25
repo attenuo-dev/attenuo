@@ -77,7 +77,9 @@ async fn a_failed_append_opens_no_resource_window_sr81() {
     let proxy = spawn_router(router(config, authorizer.clone()))
         .await
         .unwrap();
-    let client = reqwest::Client::new();
+    let client = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+        .build()
+        .unwrap();
     let url = proxy.url("/mcp/s");
 
     authorizer.fail_rejections(true);
@@ -136,7 +138,9 @@ async fn the_resource_check_comes_before_the_credential_gate_adr0032() {
         .with_resource_binding(binding)
     };
     let chain = test_chain("user:a", "agent:a", [Capability::new("other", "*")]);
-    let client = reqwest::Client::new();
+    let client = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+        .build()
+        .unwrap();
     for (binding, expected) in [
         (
             ResourceBinding::default(),

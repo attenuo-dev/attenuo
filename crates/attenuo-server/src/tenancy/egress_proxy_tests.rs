@@ -132,7 +132,7 @@ async fn no_tenant_client_takes_a_proxy_from_the_environment() {
 
     // The control: a client built as reqwest builds one by default goes to the proxy, so the
     // variables are read and a client that ignores them is told apart.
-    let _ = reqwest::Client::builder()
+    let _ = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
         .timeout(timeout)
         .build()
         .unwrap()

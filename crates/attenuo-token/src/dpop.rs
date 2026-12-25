@@ -28,17 +28,18 @@
 //! with, and what `attenuo key gen --dpop` makes) and `ES256` (P-256, what browsers'
 //! WebCrypto supports everywhere).
 
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::signature::{
+    EcdsaKeyPair, Ed25519KeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING,
+};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use ring::rand::{SecureRandom, SystemRandom};
-use ring::signature::{
-    EcdsaKeyPair, Ed25519KeyPair, KeyPair, UnparsedPublicKey, ECDSA_P256_SHA256_FIXED,
-    ECDSA_P256_SHA256_FIXED_SIGNING, ED25519,
-};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use thiserror::Error;
 use time::{Duration, OffsetDateTime};
+
+use crate::primitives::{verify_ed25519, verify_p256, P256_POINT_LEN};
 
 /// `typ` header of a DPoP proof (RFC 9449 §4.2).
 pub const DPOP_PROOF_TYPE: &str = "dpop+jwt";
@@ -326,8 +327,8 @@ impl VerifiedProof {
 
 /// `ath`: base64url (no padding) of the SHA-256 of the token's ASCII bytes (RFC 9449 §4.2).
 pub fn access_token_hash(token: &str) -> String {
-    URL_SAFE_NO_PAD.encode(ring::digest::digest(
-        &ring::digest::SHA256,
+    URL_SAFE_NO_PAD.encode(aws_lc_rs::digest::digest(
+        &aws_lc_rs::digest::SHA256,
         token.as_bytes(),
     ))
 }
@@ -359,15 +360,12 @@ pub fn normalize_htu(url: &str) -> Option<String> {
 
 /// A public key from a JWK, with its thumbprint.
 enum PublicJwk {
-    Ed25519 { x: Vec<u8> },
-    P256 { point: Vec<u8> },
+    Ed25519 { x: [u8; 32] },
+    P256 { point: [u8; P256_POINT_LEN] },
 }
 
-fn b64_field(
-    jwk: &Map<String, Value>,
-    name: &str,
-    len: usize,
-) -> Result<(String, Vec<u8>), DpopError> {
+/// A member that holds 32 bytes: its text and the bytes.
+fn b64_field(jwk: &Map<String, Value>, name: &str) -> Result<(String, [u8; 32]), DpopError> {
     let s = jwk
         .get(name)
         .and_then(Value::as_str)
@@ -375,9 +373,9 @@ fn b64_field(
     let raw = URL_SAFE_NO_PAD
         .decode(s)
         .map_err(|_| DpopError::BadKey(format!("`{name}` is not base64url")))?;
-    if raw.len() != len {
-        return Err(DpopError::BadKey(format!("`{name}` must be {len} bytes")));
-    }
+    let raw = raw
+        .try_into()
+        .map_err(|_| DpopError::BadKey(format!("`{name}` must be 32 bytes")))?;
     Ok((s.to_owned(), raw))
 }
 
@@ -396,27 +394,22 @@ fn parse_public_jwk(jwk: &Value) -> Result<(PublicJwk, String), DpopError> {
     let field = |k: &str| obj.get(k).and_then(Value::as_str);
     match (field("kty"), field("crv")) {
         (Some("OKP"), Some("Ed25519")) => {
-            let (x, raw) = b64_field(obj, "x", 32)?;
+            let (x, raw) = b64_field(obj, "x")?;
             // Under a small-order key a constant signature verifies for every message, so
             // the token would be bound to a key anyone can make proofs for.
-            if raw
-                .as_slice()
-                .try_into()
-                .is_ok_and(crate::is_weak_ed25519_key)
-            {
+            if crate::is_weak_ed25519_key(&raw) {
                 return Err(DpopError::BadKey("a weak Ed25519 key".into()));
             }
             let canonical = format!(r#"{{"crv":"Ed25519","kty":"OKP","x":"{x}"}}"#);
             Ok((PublicJwk::Ed25519 { x: raw }, thumbprint_of(&canonical)))
         }
         (Some("EC"), Some("P-256")) => {
-            let (x, xr) = b64_field(obj, "x", 32)?;
-            let (y, yr) = b64_field(obj, "y", 32)?;
+            let (x, xr) = b64_field(obj, "x")?;
+            let (y, yr) = b64_field(obj, "y")?;
             let canonical = format!(r#"{{"crv":"P-256","kty":"EC","x":"{x}","y":"{y}"}}"#);
-            let mut point = Vec::with_capacity(65);
-            point.push(0x04);
-            point.extend_from_slice(&xr);
-            point.extend_from_slice(&yr);
+            let mut point = [4; P256_POINT_LEN];
+            point[1..33].copy_from_slice(&xr);
+            point[33..].copy_from_slice(&yr);
             Ok((PublicJwk::P256 { point }, thumbprint_of(&canonical)))
         }
         (kty, crv) => Err(DpopError::BadKey(format!(
@@ -426,8 +419,8 @@ fn parse_public_jwk(jwk: &Value) -> Result<(PublicJwk, String), DpopError> {
 }
 
 fn thumbprint_of(canonical: &str) -> String {
-    URL_SAFE_NO_PAD.encode(ring::digest::digest(
-        &ring::digest::SHA256,
+    URL_SAFE_NO_PAD.encode(aws_lc_rs::digest::digest(
+        &aws_lc_rs::digest::SHA256,
         canonical.as_bytes(),
     ))
 }
@@ -499,16 +492,13 @@ pub fn verify_proof(proof: &str, check: &ProofCheck<'_>) -> Result<VerifiedProof
         .map_err(|_| DpopError::Malformed("signature is not base64url".into()))?;
     let signing_input = &proof.as_bytes()[..h.len() + 1 + p.len()];
     let verified = match (alg, &key) {
-        ("EdDSA", PublicJwk::Ed25519 { x }) => {
-            UnparsedPublicKey::new(&ED25519, x).verify(signing_input, &signature)
-        }
-        ("ES256", PublicJwk::P256 { point }) => {
-            UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, point)
-                .verify(signing_input, &signature)
-        }
+        ("EdDSA", PublicJwk::Ed25519 { x }) => verify_ed25519(x, signing_input, &signature),
+        ("ES256", PublicJwk::P256 { point }) => verify_p256(point, signing_input, &signature),
         _ => return Err(DpopError::UnsupportedAlg(alg.to_owned())),
     };
-    verified.map_err(|_| DpopError::BadSignature)?;
+    if !verified {
+        return Err(DpopError::BadSignature);
+    }
 
     let claims = decode_part(p, "payload")?;
     let str_claim = |k: &str| {
@@ -569,7 +559,7 @@ enum Secret {
         pair: Ed25519KeyPair,
     },
     P256 {
-        d: Vec<u8>,
+        d: [u8; 32],
         pair: EcdsaKeyPair,
     },
 }
@@ -626,7 +616,7 @@ impl DpopKey {
     ///
     /// [`DpopError::BadKey`] when `jwk` is not an object, is of another key type or curve, has a
     /// `d`, `x` or `y` that is missing, not base64url or not 32 bytes, has an Ed25519 `x` that
-    /// does not match `d`, or holds a P-256 pair that `ring` rejects.
+    /// does not match `d`, or holds a P-256 pair that `aws-lc-rs` rejects.
     pub fn from_jwk(jwk: &Value) -> Result<Self, DpopError> {
         let obj = jwk
             .as_object()
@@ -634,9 +624,7 @@ impl DpopKey {
         let field = |k: &str| obj.get(k).and_then(Value::as_str);
         match (field("kty"), field("crv")) {
             (Some("OKP"), Some("Ed25519")) => {
-                let (_, d) = b64_field(obj, "d", 32)?;
-                let mut seed = [0u8; 32];
-                seed.copy_from_slice(&d);
+                let (_, seed) = b64_field(obj, "d")?;
                 let key = Self::ed25519(seed)?;
                 if field("x").is_some_and(|x| Some(x) != key.public_jwk["x"].as_str()) {
                     return Err(DpopError::BadKey("`x` does not match `d`".into()));
@@ -644,9 +632,9 @@ impl DpopKey {
                 Ok(key)
             }
             (Some("EC"), Some("P-256")) => {
-                let (_, d) = b64_field(obj, "d", 32)?;
-                let (x, xr) = b64_field(obj, "x", 32)?;
-                let (y, yr) = b64_field(obj, "y", 32)?;
+                let (_, d) = b64_field(obj, "d")?;
+                let (x, xr) = b64_field(obj, "x")?;
+                let (y, yr) = b64_field(obj, "y")?;
                 let mut point = vec![0x04];
                 point.extend_from_slice(&xr);
                 point.extend_from_slice(&yr);
@@ -654,7 +642,6 @@ impl DpopKey {
                     &ECDSA_P256_SHA256_FIXED_SIGNING,
                     &d,
                     &point,
-                    &SystemRandom::new(),
                 )
                 .map_err(|e| DpopError::BadKey(format!("invalid P-256 key: {e}")))?;
                 let public_jwk = json!({"kty": "EC", "crv": "P-256", "x": x, "y": y});

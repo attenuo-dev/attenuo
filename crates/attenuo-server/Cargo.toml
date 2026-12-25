@@ -73,7 +73,7 @@ hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = ["tokio", "server", "http1", "client-legacy"] }
 jsonwebtoken = { workspace = true }
 reqwest = { workspace = true }
-ring = { workspace = true }
+aws-lc-rs = { workspace = true }
 # `[server.tls]`: the main listener's TLS (`src/tls.rs`, `src/listen.rs`). The versions
 # reqwest already brings in; the provider is attenuo-tls's.
 rustls = { workspace = true }
@@ -117,11 +117,6 @@ rustix = { workspace = true, features = ["process"] }
 cryptoki = { workspace = true, optional = true }
 
 [dev-dependencies]
-# Signatures and RSA keys of the token tests, made without `jsonwebtoken`.
-aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "alloc"] }
-# A plain `reqwest::Client` in a test, with the provider the client brings itself; attenuo's own
-# clients are made with attenuo-tls's.
-reqwest = { workspace = true, features = ["rustls-tls"] }
 criterion = { workspace = true }
 # `SqliteLeaseStore::write_turns`, for the write count of the `allowed_call` bench and tests.
 attenuo-audit = { workspace = true, features = ["testing"] }

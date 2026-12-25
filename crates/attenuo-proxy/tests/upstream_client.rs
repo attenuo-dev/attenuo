@@ -62,7 +62,9 @@ async fn proxy(port: u16, client: Option<UpstreamClient>) -> Spawned {
 }
 
 async fn initialize(proxy: &Spawned, server: &str) -> StatusCode {
-    reqwest::Client::new()
+    attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+        .build()
+        .unwrap()
         .post(proxy.url(&format!("/mcp/{server}")))
         .header("accept", "application/json, text/event-stream")
         .bearer_auth(ALICE)
@@ -82,7 +84,7 @@ async fn initialize(proxy: &Spawned, server: &str) -> StatusCode {
 async fn every_upstream_request_goes_through_the_callers_client() {
     let fake = FakeMcpServer::new(&["read_file"]);
     let up = fake.spawn().await.unwrap();
-    let client = reqwest::Client::builder()
+    let client = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .resolve(HOST, up.addr)

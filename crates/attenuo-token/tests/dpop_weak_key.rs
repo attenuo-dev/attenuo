@@ -1,4 +1,4 @@
-//! A DPoP proof under a small-order Ed25519 key is refused. `ring` accepts the constant
+//! A DPoP proof under a small-order Ed25519 key is refused. `aws-lc-rs` accepts the constant
 //! signature (R = the identity, s = 0) for every message under such a key, so a token bound to
 //! it would pass as key-bound while anyone holding the token could make proofs for it.
 

@@ -22,7 +22,6 @@ use std::sync::Arc;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use ring::signature::{UnparsedPublicKey, ED25519};
 
 use crate::error::TokenError;
 use crate::keys::{PublicKey, SigningKey};
@@ -323,10 +322,7 @@ impl IssuerKey {
                     deadline => signer.sign_class(class, message, deadline),
                 }
                 .map_err(TokenError::Signer)?;
-                if UnparsedPublicKey::new(&ED25519, public.raw())
-                    .verify(message, &sig)
-                    .is_err()
-                {
+                if !public.verify(message, &sig) {
                     return Err(TokenError::Signer(SignerError::new(
                         signer.backend(),
                         SignerErrorKind::BadSignature,

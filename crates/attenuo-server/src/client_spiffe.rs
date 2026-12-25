@@ -1405,7 +1405,9 @@ mod tests {
             None,
             None,
             None,
-            reqwest::Client::new(),
+            attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+                .build()
+                .unwrap(),
             clock,
             None,
         )
@@ -1782,7 +1784,9 @@ mod tests {
             None,
             None,
             None,
-            reqwest::Client::new(),
+            attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+                .build()
+                .unwrap(),
             clock.clone(),
             None,
         );

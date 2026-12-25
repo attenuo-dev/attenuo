@@ -267,13 +267,13 @@ impl OidcClient {
     }
 }
 
-/// 32 bytes from the operating system's generator.
+/// 32 random bytes, from the library's generator, which the operating system seeds.
 pub(crate) fn random32() -> [u8; 32] {
-    use ring::rand::SecureRandom;
+    use aws_lc_rs::rand::SecureRandom;
     let mut b = [0u8; 32];
-    ring::rand::SystemRandom::new()
+    aws_lc_rs::rand::SystemRandom::new()
         .fill(&mut b)
-        .expect("the operating system's random generator failed");
+        .expect("the random generator failed");
     b
 }
 

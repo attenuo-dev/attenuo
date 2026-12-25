@@ -1616,7 +1616,7 @@ mod tests {
     /// and the connect layer reach them with URLs the target check would refuse first).
     fn client(e: &Egress, url: &str) -> reqwest::Client {
         bound(e, &[url])
-            .apply(reqwest::Client::builder())
+            .apply(attenuo_tls::http_client_builder(attenuo_tls::Peer::Other))
             .build()
             .unwrap()
     }
@@ -2396,7 +2396,10 @@ mod tests {
             let checked = e
                 .for_urls("t", [&reqwest::Url::parse(&url).unwrap()])
                 .unwrap();
-            let c = checked.apply(reqwest::Client::builder()).build().unwrap();
+            let c = checked
+                .apply(attenuo_tls::http_client_builder(attenuo_tls::Peer::Other))
+                .build()
+                .unwrap();
             let err = c.get(&url).send().await.unwrap_err();
             let why = chain(&err);
             assert!(
@@ -2695,7 +2698,10 @@ mod tests {
             let c = e
                 .for_urls("t", [&reqwest::Url::parse(&url).unwrap()])
                 .unwrap()
-                .apply(reqwest::Client::builder().pool_max_idle_per_host(0))
+                .apply(
+                    attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+                        .pool_max_idle_per_host(0),
+                )
                 .build()
                 .unwrap();
             let before = other_hits.load(Ordering::SeqCst);
@@ -2755,7 +2761,7 @@ mod tests {
             let r = e
                 .for_urls("t", [&reqwest::Url::parse(&url).unwrap()])
                 .unwrap()
-                .apply(reqwest::Client::builder())
+                .apply(attenuo_tls::http_client_builder(attenuo_tls::Peer::Other))
                 .build()
                 .unwrap()
                 .post(&url)

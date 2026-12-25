@@ -757,7 +757,13 @@ mod tests {
     }
 
     fn entry(cfg: ActorTrustConfig) -> Entry {
-        build_entry(&cfg, &reqwest::Client::new()).unwrap()
+        build_entry(
+            &cfg,
+            &attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+                .build()
+                .unwrap(),
+        )
+        .unwrap()
     }
 
     #[test]

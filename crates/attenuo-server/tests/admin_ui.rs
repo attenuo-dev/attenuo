@@ -57,7 +57,7 @@ impl Harness {
     }
 
     fn client() -> reqwest::Client {
-        reqwest::Client::builder()
+        attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
             .redirect(redirect::Policy::none())
             .build()
             .unwrap()

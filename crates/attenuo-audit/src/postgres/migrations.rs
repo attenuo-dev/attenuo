@@ -2413,9 +2413,9 @@ pub(super) const RUNTIME_TABLES: &[&str] = &[
 ];
 
 pub(super) fn key_hex() -> Result<String, AuditError> {
-    use ring::rand::SecureRandom;
+    use aws_lc_rs::rand::SecureRandom;
     let mut b = [0u8; 32];
-    ring::rand::SystemRandom::new()
+    aws_lc_rs::rand::SystemRandom::new()
         .fill(&mut b)
         .map_err(|_| AuditError::Storage("could not generate a key".into()))?;
     Ok(hex::encode(b))

@@ -31,8 +31,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
-use attenuo_token::{ExternalSigner, SignatureClass, SignerError, SignerErrorKind};
-use ring::signature::{UnparsedPublicKey, ED25519};
+use attenuo_token::{verify_ed25519, ExternalSigner, SignatureClass, SignerError, SignerErrorKind};
 
 use super::limiter::{Share, SystemTime, Time};
 use super::pins::{KeyVersion, Listing, Pinned, Wanted};
@@ -388,12 +387,12 @@ fn error<B: Backend>(kind: SignerErrorKind, detail: impl Into<String>) -> Signer
 /// with each try, at most [`BACKOFF_MAX_MS`], and a random part of it, so replicas that saw the
 /// same failure do not retry in step.
 pub(super) fn backoff(tries: u32) -> Duration {
-    use ring::rand::SecureRandom as _;
+    use aws_lc_rs::rand::SecureRandom as _;
     let ceiling = (BACKOFF_MAX_MS / 4)
         .saturating_mul(1u64 << tries.saturating_sub(1).min(4))
         .min(BACKOFF_MAX_MS);
     let mut byte = [0u8; 1];
-    let random = ring::rand::SystemRandom::new()
+    let random = aws_lc_rs::rand::SystemRandom::new()
         .fill(&mut byte)
         .map_or(255, |()| u64::from(byte[0]));
     // Half the ceiling, plus up to half again at random.
@@ -604,10 +603,7 @@ impl<B: Backend> Signer<B> {
                 || self.slot(class, deadline).is_some(),
             )
             .and_then(|sig| {
-                let ok = UnparsedPublicKey::new(&ED25519, &self.signing_version().public_key)
-                    .verify(message, &sig)
-                    .is_ok();
-                if ok {
+                if verify_ed25519(&self.signing_version().public_key, message, &sig) {
                     Ok(sig)
                 } else {
                     Err(error::<B>(
@@ -783,7 +779,7 @@ mod tests {
     use super::super::limiter::{Limiter, ManualTime};
     use super::super::pins::{kid, pin};
     use super::*;
-    use ring::signature::KeyPair as _;
+    use aws_lc_rs::signature::KeyPair as _;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use SignatureClass::{Audit, Token};
 
@@ -868,7 +864,7 @@ mod tests {
     /// A key in memory with the answers a test asks for, then good signatures. With `QUEUE`,
     /// "too many" is said by a queue of its own.
     struct Memory<const QUEUE: bool = false> {
-        key: ring::signature::Ed25519KeyPair,
+        key: aws_lc_rs::signature::Ed25519KeyPair,
         time: Arc<ManualTime>,
         /// How long an answer takes, on the test's clock.
         takes: Mutex<Duration>,
@@ -879,10 +875,10 @@ mod tests {
 
     impl<const QUEUE: bool> Memory<QUEUE> {
         fn new(time: Arc<ManualTime>) -> Self {
-            let rng = ring::rand::SystemRandom::new();
-            let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+            let rng = aws_lc_rs::rand::SystemRandom::new();
+            let pkcs8 = aws_lc_rs::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
             Self {
-                key: ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap(),
+                key: aws_lc_rs::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap(),
                 time,
                 takes: Mutex::default(),
                 answers: Mutex::default(),

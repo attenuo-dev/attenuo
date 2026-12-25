@@ -135,6 +135,97 @@ fn no_other_code_makes_a_client_or_a_provider() {
     assert!(clients >= 3, "{clients}");
 }
 
+/// The library takes several forms of a public key. `primitives` takes one of each kind, and
+/// reads the key files, so no other code hands the library a key it has not looked at.
+#[test]
+fn no_other_code_gives_the_library_a_key_it_has_not_read() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut found = Vec::new();
+    let mut seen = 0;
+    for entry in std::fs::read_dir(crates).unwrap() {
+        let mut files = Vec::new();
+        let src = entry.unwrap().path().join("src");
+        if src.is_dir() {
+            rust_files(&src, &mut files);
+        }
+        for file in files {
+            let name = file.file_name().unwrap().to_str().unwrap();
+            // The first three are for tests too: the first behind the feature `testing`.
+            if file.ends_with("attenuo-token/src/testing.rs")
+                || file.ends_with("external_signer/pkcs11/fake.rs")
+                || file.ends_with("external_signer/test_vault.rs")
+                || name == "tests.rs"
+                || name.ends_with("_tests.rs")
+            {
+                continue;
+            }
+            let text = std::fs::read_to_string(&file).unwrap();
+            let primitives = file.ends_with("attenuo-token/src/primitives.rs");
+            for (n, line) in shipped(&text) {
+                if reads_a_key(line) {
+                    if primitives {
+                        seen += 1;
+                    } else {
+                        found.push(format!("{}:{n}: {}", file.display(), line.trim()));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "use the functions of attenuo_token's `primitives`:\n{}",
+        found.join("\n")
+    );
+    assert!(seen >= 3, "{seen}");
+}
+
+/// Whether a line gives the library a public key to check a signature with, or a key file.
+fn reads_a_key(line: &str) -> bool {
+    [
+        "UnparsedPublicKey",
+        "ParsedPublicKey",
+        "PublicKeyComponents",
+        ".verify_sig(",
+        "KeyPair::from_pkcs8",
+        "KeyPair::from_private_key_der",
+        "KeyPair::from_seed_and_public_key",
+        "RsaKeyPair",
+        // Every name of the module.
+        "signature::*",
+    ]
+    .iter()
+    .any(|name| line.contains(name))
+        // Another name for a key pair; `KeyPair as _` brings in the trait of that name.
+        || line.split("KeyPair as ").skip(1).any(|name| !name.starts_with('_'))
+}
+
+#[test]
+fn the_scan_knows_what_reads_a_key() {
+    for line in [
+        "let key = UnparsedPublicKey::new(&ED25519, bytes);",
+        "    signature::{ParsedPublicKey, ED25519},",
+        "Ed25519KeyPair::from_pkcs8(der)",
+        "Ed25519KeyPair::from_pkcs8_maybe_unchecked(der)",
+        "signature::EcdsaKeyPair::from_private_key_der(alg, der)",
+        "Ed25519KeyPair::from_seed_and_public_key(seed, public)",
+        "    RsaPublicKeyComponents { n, e }",
+        "RsaKeyPair::from_der(der)",
+        "ED25519.verify_sig(public, message, signature)",
+        "use aws_lc_rs::signature::{Ed25519KeyPair as Pair, KeyPair as _};",
+        "use aws_lc_rs::signature::*;",
+    ] {
+        assert!(reads_a_key(line), "{line}");
+    }
+    for line in [
+        "SigningKey::from_pkcs8_pem(&pem)",
+        "use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};",
+        "log.verify_signed(keys)",
+    ] {
+        assert!(!reads_a_key(line), "{line}");
+    }
+}
+
 #[test]
 fn the_scan_leaves_out_tests_and_comments_only() {
     for item in [

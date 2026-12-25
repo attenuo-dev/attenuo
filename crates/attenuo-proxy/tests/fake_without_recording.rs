@@ -7,7 +7,9 @@ use serde_json::{json, Value};
 
 async fn three_calls(fake: &FakeMcpServer) -> Vec<Value> {
     let spawned = fake.spawn().await.unwrap();
-    let client = reqwest::Client::new();
+    let client = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+        .build()
+        .unwrap();
     let mut answers = Vec::new();
     for id in 1..=3 {
         let body = json!({

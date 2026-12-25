@@ -31,7 +31,9 @@ async fn start(dir: &Path, signing: &str, audit_only: &[&str]) -> (Spawned, Arc<
 async fn mint(server: &Spawned) -> String {
     let body = json!({"subject": "alice", "issuer": "https://idp.test", "agent": "planner",
         "capabilities": [{"server": "github", "tool": "*"}]});
-    let client = reqwest::Client::new();
+    let client = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+        .build()
+        .unwrap();
     let sent = client.post(server.url("/admin/root-token")).json(&body);
     let answer = sent.bearer_auth(ADMIN).send().await.unwrap();
     let v: Value = answer.json().await.unwrap();
@@ -89,7 +91,15 @@ async fn an_export_verifies_with_the_saved_document_and_not_with_the_jwks() {
         ("/.well-known/attenuo-audit-keys.json", 0),
         ("/.well-known/jwks.json", 2),
     ] {
-        let body = reqwest::get(server.url(path)).await.unwrap().bytes().await;
+        let body = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+            .build()
+            .unwrap()
+            .get(server.url(path))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await;
         let saved = dir.path().join("saved.json");
         std::fs::write(&saved, body.unwrap()).unwrap();
         let saved = saved.to_str().unwrap();
