@@ -242,7 +242,11 @@ class BuiltFiles(unittest.TestCase):
         self.assertIn("    outputs:\n      sha256: ${{ steps.sha256.outputs.files }}\n", build)
         self.assertIn("\n        id: sha256\n", build)
         self.assertIn("BUILT: ${{ needs.python-build.outputs.sha256 }}\n", publish)
-        self.assertRegex(publish, r"(?m)^    needs: \[.*\bpython-build\b.*\]$")
+        # The tests of the `python` job come first too, and neither job is allowed to fail.
+        self.assertIn("\n    needs: [python, python-build]\n", "\n" + publish)
+        self.assertRegex(publish, r"(?m)^    if: github\.event_name == 'workflow_dispatch' && ")
+        self.assertNotIn("always()", publish)
+        self.assertNotIn("continue-on-error", build + publish)
 
     def test_the_order_of_the_steps(self):
         """The files are listed after the last check of them and before the upload of the
