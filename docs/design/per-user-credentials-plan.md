@@ -633,7 +633,7 @@ They are cut into eight parts, and PR 8a comes before the last of them. The deci
   - A failure is a `ProviderFault`, `Unavailable` or `CodeRefused`, which the console turns into its own refusal.
   - The client secret file, the check of the ID token and `derived`, with the console's labels, stay with the console.
   - The log lines keep the target `attenuo_server::console_oidc`, which operators filter on. PR 6d decides on the target for the lines of the pages.
-  - Tests: `oidc_client/tests.rs`. The three mutations fail there, and the last two in the console's own suite too.
+  - Tests: `oidc_client/client_tests.rs`. The three mutations fail there, and the last two in the console's own suite too.
 - **After.** Nothing.
 
 ### PR 6b. The settings. Security-marked.
