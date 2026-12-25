@@ -380,6 +380,45 @@ jobs:
           sudo ifconfig lo0 alias 127.0.0.2 up
           for i in $(seq 0 99); do sudo ifconfig lo0 alias "127.0.1.$i" up; done
           for i in 1 10 11; do sudo ifconfig lo0 alias "127.0.2.$i" up; done
+      # For this pull request only, taken out again before the merge.
+      - name: What the system says of a file given as standard output
+        continue-on-error: true
+        run: |
+          sw_vers
+          cat > "$RUNNER_TEMP/probe.py" <<'END'
+          import fcntl, os, sys
+          F_GETPATH = 50
+          def show(what, f):
+              try:
+                  s = f()
+                  print(f"{what}: dev={s.st_dev} ino={s.st_ino} nlink={s.st_nlink} mode={oct(s.st_mode)}", file=sys.stderr)
+              except OSError as e:
+                  print(f"{what}: {e}", file=sys.stderr)
+          def look(case):
+              print(f"== {case}", file=sys.stderr)
+              show("stat /dev/fd/1", lambda: os.stat("/dev/fd/1"))
+              show("stat of the link", lambda: os.stat("link"))
+              show("fstat 1", lambda: os.fstat(1))
+              fd = os.open("/dev/fd/1", os.O_WRONLY)
+              show("fstat of /dev/fd/1 opened", lambda: os.fstat(fd))
+              try:
+                  name = fcntl.fcntl(fd, F_GETPATH, bytes(1024)).split(b"\0")[0].decode()
+              except OSError as e:
+                  print(f"F_GETPATH: {e}", file=sys.stderr)
+                  return
+              print(f"F_GETPATH: {name}", file=sys.stderr)
+              show("lstat of that name", lambda: os.lstat(name))
+          os.symlink("/dev/fd/1", "link")
+          look("a file")
+          os.remove("out")
+          look("removed")
+          open("out", "w").close()
+          show("the new file", lambda: os.lstat("out"))
+          look("another has its name")
+          END
+          mkdir "$RUNNER_TEMP/probe" && cd "$RUNNER_TEMP/probe"
+          python3 -I "$RUNNER_TEMP/probe.py" > out
+      - run: cargo test -p attenuo-cli --locked --test audit_opened
       # Every test file runs, also after one that failed: a macOS run is rare and slow to get.
       - run: cargo test --workspace --locked --no-fail-fast
 
