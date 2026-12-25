@@ -436,6 +436,7 @@ async fn a_token_whose_claims_name_another_kind_is_no_id_token() {
         "Logout",
         "Serialized-ID",
         "at+jwt",
+        "application/at+jwt",
         "logout+jwt",
     ] {
         other.push(("typ", json!(typ)));

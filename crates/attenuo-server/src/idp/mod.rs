@@ -85,7 +85,7 @@ use time::OffsetDateTime;
 
 use crate::config::{IdpConfig, IdpCredential};
 use crate::error::ApiError;
-use crate::replay::{Marker, UsedAt};
+use crate::replay::{KeyDigest, Marker, UsedAt};
 use jwks::{JwksCache, JwksError};
 
 /// RFC 8693 §3 token type of an OIDC ID token.
@@ -348,6 +348,8 @@ pub struct VerifiedAssertion {
     /// `[[idps]] clock_skew_seconds` of the issuer: the credential is accepted until
     /// `expires_at` plus this.
     pub clock_skew_seconds: u64,
+    /// The key that verified the signature.
+    pub(crate) key: KeyDigest,
 }
 
 impl VerifiedAssertion {
@@ -361,6 +363,7 @@ impl VerifiedAssertion {
             issuer: &self.issuer,
             jti: jti.filter(|j| !j.is_empty()),
             jws: credential,
+            key: self.key,
             expires_at: self.expires_at,
             clock_skew_seconds: self.clock_skew_seconds,
         };
@@ -671,6 +674,7 @@ impl IdpRegistry {
             attribute_claims: idp.config.attribute_claims.clone(),
             expires_at,
             clock_skew_seconds: idp.config.clock_skew_seconds,
+            key: KeyDigest::of(&key),
         })
     }
 }
@@ -859,7 +863,7 @@ const FOREIGN_CLAIM_VALUES: &[(&str, &[&str])] = &[
 /// Refuse a credential whose payload says it is something else. A security event token
 /// (RFC 8417), and so a back-channel logout token, has an `events` member; no ID token or ID-JAG
 /// has one. An ID token is also refused when a claim has one of the values of
-/// [`FOREIGN_CLAIM_VALUES`] (letter case does not matter).
+/// [`FOREIGN_CLAIM_VALUES`], compared as a header `typ` is ([`typ_is`]).
 fn check_payload_kind(
     kind: CredentialKind,
     claims: &Map<String, Value>,
@@ -872,7 +876,7 @@ fn check_payload_kind(
     }
     for (claim, values) in FOREIGN_CLAIM_VALUES {
         let said = claims.get(*claim).and_then(Value::as_str);
-        if said.is_some_and(|v| values.iter().any(|f| f.eq_ignore_ascii_case(v))) {
+        if said.is_some_and(|v| values.iter().any(|f| typ_is(v, f))) {
             return Err(IntakeError::ClaimsNameAnotherKind(claim));
         }
     }
@@ -1757,12 +1761,14 @@ mod tests {
             attribute_claims: vec![],
             expires_at: 1_000,
             clock_skew_seconds: 60,
+            key: KeyDigest::of(&jsonwebtoken::DecodingKey::from_ed_der(&[1; 32])),
         };
         let (default, acme) = (TenantId::default_tenant(), TenantId::parse("acme").unwrap());
         let at = |tenant, tenancy| UsedAt { tenant, tenancy };
         // SHA-256 of `h.p`.
-        let digest_key =
-            "idp-sha256\n51d8565d6e5e78f1d0ca89a5b420e30f5b1c6bb75f5453abe42f6c448fac999b";
+        let digest = "51d8565d6e5e78f1d0ca89a5b420e30f5b1c6bb75f5453abe42f6c448fac999b";
+        let digest_key = format!("idp-sha256\n{digest}");
+        let acmes_digest_key = format!("tenant-idp-sha256\n[\"acme\",\"{digest}\"]");
         let first_key = "idp\nhttps://idp\nj1";
         let acmes_key = "tenant-idp\n[\"acme\",\"https://idp\",\"j1\"]";
 
@@ -1770,9 +1776,11 @@ mod tests {
         // at least.
         let marker = |key: &str, until: i64| (key.to_owned(), until);
         let (first, acmes) = (marker(first_key, 1_060), marker(acmes_key, 1_060));
-        let (shared, digest) = (marker(digest_key, 1_600), marker(digest_key, 1_060));
 
         let id_token = v(CredentialKind::IdToken, json!({"jti": "j1"}));
+        let shared = id_token.markers("h.p.s", at(&default, true)).remove(1);
+        assert!(shared.0.starts_with("idp-signed\n"), "{shared:?}");
+        assert_eq!(shared.1, 1_600);
         assert_eq!(
             id_token.markers("h.p.s", at(&default, false)),
             std::slice::from_ref(&first)
@@ -1787,22 +1795,33 @@ mod tests {
         );
         let id_jag = v(CredentialKind::IdJag, json!({"jti": "j1"}));
         assert_eq!(id_jag.markers("h.p.s", at(&default, true)), [first]);
-        assert_eq!(id_jag.markers("h.p.s", at(&acme, true)), [acmes]);
+        assert_eq!(id_jag.markers("h.p.s", at(&acme, true)), [acmes.clone()]);
         // SR-29: without a `jti`, what the signature covers and nothing else.
         for claims in [json!({}), json!({"jti": ""})] {
             let no_jti = v(CredentialKind::IdToken, claims);
-            for (tenant, tenancy) in [(&default, false), (&default, true), (&acme, true)] {
-                let same = if tenancy { &shared } else { &digest };
+            for (tenant, tenancy, own) in [
+                (&default, false, &digest_key),
+                (&default, true, &digest_key),
+                (&acme, true, &acmes_digest_key),
+            ] {
+                let mut all = vec![marker(own, 1_060), shared.clone()];
+                all.truncate(if tenancy { 2 } else { 1 });
                 for jws in ["h.p.sig-one", "h.p.sig-two"] {
-                    assert_eq!(
-                        no_jti.markers(jws, at(tenant, tenancy)),
-                        std::slice::from_ref(same)
-                    );
+                    assert_eq!(no_jti.markers(jws, at(tenant, tenancy)), all);
                 }
-                let other = no_jti.markers("h.q.s", at(tenant, tenancy));
-                assert_ne!(other[0].0, digest_key);
+                let others = no_jti.markers("h.q.s", at(tenant, tenancy));
+                for (other, same) in others.iter().zip(&all) {
+                    assert_ne!(other, same);
+                }
             }
         }
+        // Another key that verified the same text: the tenant's own marker is the same, the one
+        // every tenant looks at is not.
+        let mut by_another = id_token.clone();
+        by_another.key = KeyDigest::of(&jsonwebtoken::DecodingKey::from_ed_der(&[2; 32]));
+        let markers = by_another.markers("h.p.s", at(&acme, true));
+        assert_eq!(markers[0], acmes);
+        assert_ne!(markers[1], shared);
         // An entry with more skew keeps both for it.
         let mut patient = id_token;
         patient.clock_skew_seconds = 900;

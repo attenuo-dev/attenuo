@@ -586,7 +586,7 @@ Many providers sign access tokens, logout tokens and ID tokens with the same key
 
 - Its header `typ` does not end in `+jwt`.
 - Its payload has no `events` member. Logout tokens and other security event tokens have one.
-- Its payload does not name another kind of token: `token_use` is not `access`, and a `typ` claim is not `Bearer`, `DPoP`, `Refresh`, `Offline`, `Logout`, `Serialized-ID`, `at+jwt` or `logout+jwt`. Letter case does not matter, and any other value is ignored.
+- Its payload does not name another kind of token: `token_use` is not `access`, and a `typ` claim is not `Bearer`, `DPoP`, `Refresh`, `Offline`, `Logout`, `Serialized-ID`, `at+jwt` or `logout+jwt`. Letter case does not matter, nor does `application/` before the value, and any other value is ignored.
 - Its `aud` is the client id of the agent that sends it.
 
 A token that says it is another kind is refused with `typ_mismatch`.

@@ -262,16 +262,72 @@ async fn a_token_that_two_tenants_accept_is_used_once() {
             assert_eq!(s.present(kind, second, &other).await, None, "{at}");
             assert_eq!(s.present(kind, second, &other).await, replayed, "{at}");
         }
-        // Without a `jti` there is one marker, the same at every tenant.
+        // Without a `jti` there are two markers as well.
         let no_jti = json!({ "note": format!("{kind:?}") });
         let token = s.issuer.sign(&s.issuer.text(kind, "alpha", &no_jti, now));
         let held = s.held("alpha");
         assert_eq!(s.present(kind, "alpha", &token).await, None, "{kind:?}");
         // An exchange has a marker of its own beside the actor token's.
-        let more = if kind == Kind::Actor { 2 } else { 1 };
+        let more = if kind == Kind::Actor { 3 } else { 2 };
         assert_eq!(s.held("alpha"), held.map(|h| h + more), "{kind:?}");
         for name in ["beta", "default", "alpha"] {
             assert_eq!(s.present(kind, name, &token).await, replayed, "{kind:?}");
+        }
+    }
+}
+
+/// Each tenant says itself where an issuer's keys are. What a tenant's own key signed is another
+/// token than what the issuer's key signed, also with the same text: neither uses up the other,
+/// in either order, with a `jti` and without. The issuer's own token is still used once.
+#[tokio::test]
+async fn a_token_signed_with_a_tenants_own_key_uses_up_no_other_token() {
+    let own = Issuer::start().await;
+    let own_keys = |section: String| {
+        let line = format!("jwks_url = \"{}/jwks\"", own.url);
+        let lines = section.lines().map(|l| {
+            if l.starts_with("jwks_url") {
+                line.as_str()
+            } else {
+                l
+            }
+        });
+        lines.map(|l| format!("{l}\n")).collect::<String>()
+    };
+    let clock = attenuo_core::clock::ManualClock::new();
+    let s = served_on("", clock, own_keys).await;
+    let now = s.state.now();
+    let replayed = Some("replayed".to_owned());
+    let mut cases = Vec::new();
+    for kind in [Kind::IdToken, Kind::Actor, Kind::Approval] {
+        for (first, second) in [("beta", "default"), ("default", "beta")] {
+            for with in ["jti", "note"] {
+                cases.extend(
+                    [true, false].map(|alpha_first| (kind, first, second, with, alpha_first)),
+                );
+            }
+        }
+    }
+    for case in cases {
+        let (kind, first, second, with, alpha_first) = case;
+        let at = format!("{case:?}");
+        let text = s.issuer.text(kind, first, &json!({ with: at }), now);
+        let (of_issuer, of_alpha) = (s.issuer.sign(&text), own.sign(&text));
+        let not_its_key = s.present(kind, "alpha", &of_issuer).await;
+        let refused = not_its_key.is_some_and(|code| code.ends_with("bad_signature"));
+        assert!(refused, "{at}");
+        let mut order = [("alpha", &of_alpha), (first, &of_issuer)];
+        if !alpha_first {
+            order.reverse();
+        }
+        for (name, token) in order {
+            assert_eq!(s.present(kind, name, token).await, None, "{at}: {name}");
+        }
+        for (name, token) in [
+            ("alpha", &of_alpha),
+            (first, &of_issuer),
+            (second, &of_issuer),
+        ] {
+            assert_eq!(s.present(kind, name, token).await, replayed, "{at}: {name}");
         }
     }
 }
@@ -379,6 +435,19 @@ async fn a_marker_from_before_tenants_still_refuses_the_token() {
         for (name, refused) in [("default", Some("replayed".to_owned())), ("alpha", None)] {
             let text = s.issuer.text(kind, name, &json!({ "jti": jti }), now);
             let token = s.issuer.sign(&text);
+            assert_eq!(s.present(kind, name, &token).await, refused, "{kind:?}");
+        }
+        if kind == Kind::IdJag {
+            continue;
+        }
+        // Without a `jti`, the marker is of the text.
+        let text = s.issuer.text(kind, "default", &json!({}), now);
+        let digest = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
+        let stored = format!("{namespace}-sha256\n{}", hex::encode(digest));
+        let kept = s.state.replay.use_once(&default, &stored, until, now);
+        kept.unwrap();
+        let token = s.issuer.sign(&text);
+        for (name, refused) in [("default", Some("replayed".to_owned())), ("alpha", None)] {
             assert_eq!(s.present(kind, name, &token).await, refused, "{kind:?}");
         }
     }

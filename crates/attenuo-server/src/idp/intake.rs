@@ -1987,6 +1987,7 @@ mod tests {
             expires_at: 2_000_000_000,
             clock_skew_seconds: 0,
             jti: Some("j".into()),
+            key: crate::replay::KeyDigest::of(&jsonwebtoken::DecodingKey::from_ed_der(&[1; 32])),
         }
     }
 

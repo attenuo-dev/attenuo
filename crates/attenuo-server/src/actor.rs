@@ -50,7 +50,7 @@ use crate::config::{ActorTrustConfig, SubjectToAgent};
 use crate::error::ApiError;
 use crate::idp::jwks::{JwksCache, JwksError};
 use crate::idp::{numeric_date, optional_numeric_date, NotANumericDate};
-use crate::replay::{Marker, UsedAt};
+use crate::replay::{KeyDigest, Marker, UsedAt};
 
 /// RFC 8693 §3 token type the `actor_token_type` must name.
 pub(crate) const ACTOR_TOKEN_TYPE: &str = attenuo_token::JWT_TOKEN_TYPE_URN;
@@ -205,6 +205,8 @@ pub struct VerifiedActor {
     pub clock_skew_seconds: u64,
     /// `jti`, when present and non-empty.
     pub jti: Option<String>,
+    /// The key that verified the signature.
+    pub(crate) key: KeyDigest,
 }
 
 impl VerifiedActor {
@@ -217,6 +219,7 @@ impl VerifiedActor {
             issuer: &self.trust,
             jti: self.jti.as_deref(),
             jws: token,
+            key: self.key,
             expires_at: self.expires_at,
             clock_skew_seconds: self.clock_skew_seconds,
         };
@@ -402,6 +405,7 @@ impl ActorTrustRegistry {
                 .and_then(Value::as_str)
                 .filter(|j| !j.is_empty())
                 .map(str::to_owned),
+            key: KeyDigest::of(&key),
         })
     }
 }
@@ -1031,38 +1035,47 @@ mod tests {
             expires_at: 10,
             clock_skew_seconds: 5,
             jti: jti.map(Into::into),
+            key: KeyDigest::of(&jsonwebtoken::DecodingKey::from_ed_der(&[1; 32])),
         };
         use attenuo_core::TenantId;
         let (default, acme) = (TenantId::default_tenant(), TenantId::parse("acme").unwrap());
         let at = |tenant, tenancy| UsedAt { tenant, tenancy };
         // SHA-256 of `h.p`.
-        let digest =
-            "actor-sha256\n51d8565d6e5e78f1d0ca89a5b420e30f5b1c6bb75f5453abe42f6c448fac999b";
+        let digest = "51d8565d6e5e78f1d0ca89a5b420e30f5b1c6bb75f5453abe42f6c448fac999b";
+        let no_jti = format!("actor-sha256\n{digest}");
+        let acmes_no_jti = format!("tenant-actor-sha256\n[\"acme\",\"{digest}\"]");
         let marker = |key: &str, until: i64| (key.to_owned(), until);
         let first = marker("actor\nspiffe://example.org\nj", 15);
         let acmes = "tenant-actor\n[\"acme\",\"spiffe://example.org\",\"j\"]";
         let token = v(Some("j"));
+        let shared = token.markers("h.p.s", at(&default, true)).remove(1);
+        assert!(shared.0.starts_with("actor-signed\n"), "{shared:?}");
+        assert_eq!(shared.1, 610);
         assert_eq!(
             token.markers("h.p.s", at(&default, false)),
             std::slice::from_ref(&first)
         );
         assert_eq!(
             token.markers("h.p.s", at(&default, true)),
-            [first, marker(digest, 610)]
+            [first, shared.clone()]
         );
         assert_eq!(
             token.markers("h.p.another-signature", at(&acme, true)),
-            [marker(acmes, 15), marker(digest, 610)]
+            [marker(acmes, 15), shared.clone()]
         );
-        for (tenant, tenancy, until) in [
-            (&default, false, 15),
-            (&default, true, 610),
-            (&acme, true, 610),
+        for (tenant, tenancy, own) in [
+            (&default, false, &no_jti),
+            (&default, true, &no_jti),
+            (&acme, true, &acmes_no_jti),
         ] {
             let at = at(tenant, tenancy);
-            assert_eq!(v(None).markers("h.p.s1", at), [marker(digest, until)]);
-            assert_eq!(v(None).markers("h.p.s2", at), [marker(digest, until)]);
-            assert_ne!(v(None).markers("h.q.s", at), [marker(digest, until)]);
+            let mut all = vec![marker(own, 15), shared.clone()];
+            all.truncate(if tenancy { 2 } else { 1 });
+            assert_eq!(v(None).markers("h.p.s1", at), all);
+            assert_eq!(v(None).markers("h.p.s2", at), all);
+            for (other, same) in v(None).markers("h.q.s", at).iter().zip(&all) {
+                assert_ne!(other, same);
+            }
         }
     }
 }

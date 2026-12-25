@@ -211,6 +211,7 @@ mod tests {
             attribute_claims: vec!["email".into(), "groups".into(), "amr".into()],
             expires_at: 0,
             clock_skew_seconds: 0,
+            key: crate::replay::KeyDigest::of(&jsonwebtoken::DecodingKey::from_ed_der(&[1; 32])),
         }
     }
 

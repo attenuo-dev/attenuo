@@ -1318,7 +1318,7 @@ async fn a_takeover_counts_each_tenants_replay_markers_again() {
 /// so another token with its `jti` is still taken at each, once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_token_that_two_tenants_accept_is_used_once_on_postgres() {
-    use crate::replay::{as_keys, Credential, ReplayRefusal};
+    use crate::replay::{as_keys, Credential, KeyDigest, ReplayRefusal};
     let Some(db) = Db::new("a_token_that_two_tenants_accept_is_used_once_on_postgres").await else {
         return;
     };
@@ -1329,7 +1329,7 @@ async fn a_token_that_two_tenants_accept_is_used_once_on_postgres() {
     assert_eq!(a.ready().await, Some(1));
     let state = Arc::clone(a.state());
     let (term, epoch) = state.leadership.serving().expect("the node serves");
-    let present = |name: &'static str, jws: &'static str| {
+    let present_by = |signer: u8, name: &'static str, jti: &'static str, jws: &'static str| {
         let state = Arc::clone(&state);
         crate::cluster::scoped(
             Some(crate::cluster::Scope::Term { term, epoch }),
@@ -1343,8 +1343,11 @@ async fn a_token_that_two_tenants_accept_is_used_once_on_postgres() {
                         let token = Credential {
                             kind: "idp",
                             issuer: "https://idp.example",
-                            jti: Some("j1"),
+                            jti: Some(jti),
                             jws,
+                            key: KeyDigest::of(&jsonwebtoken::DecodingKey::from_ed_der(
+                                &[signer; 32],
+                            )),
                             expires_at: now.unix_timestamp() + 600,
                             clock_skew_seconds: 60,
                         };
@@ -1356,6 +1359,7 @@ async fn a_token_that_two_tenants_accept_is_used_once_on_postgres() {
             },
         )
     };
+    let present = |name, jws| present_by(1, name, "j1", jws);
     let held = |name: &str| state.replay.share_held(name, state.now());
     let replayed = Err(ReplayRefusal::Replayed);
     assert_eq!(present("acme", "h.p.s").await, Ok(()));
@@ -1367,6 +1371,11 @@ async fn a_token_that_two_tenants_accept_is_used_once_on_postgres() {
     assert_eq!(present("default", "h.of-default.s").await, Ok(()));
     assert_eq!(present("beta", "h.of-beta-too.s").await, replayed);
     assert_eq!((held("acme"), held("beta")), (Some(2), Some(2)));
+    // One text that two keys signed is two tokens: the one that acme's own key verified does not
+    // use up the other.
+    assert_eq!(present_by(2, "acme", "j2", "h.next.s").await, Ok(()));
+    assert_eq!(present_by(1, "beta", "j2", "h.next.s").await, Ok(()));
+    assert_eq!(present_by(1, "default", "j2", "h.next.s").await, replayed);
 }
 
 /// On Postgres the units of an issuance write with a lease store of the audit log's own: the

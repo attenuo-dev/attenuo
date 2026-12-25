@@ -38,11 +38,14 @@
 //!   authorization grant are valid at one tenant only, whose issuer URL is their audience: one
 //!   marker, with the tenant in its key. (Only the default tenant takes grants yet.)
 //! - An ID token and an actor token can be valid at two tenants that trust the same issuer.
-//!   With tenancy on, one with a `jti` leaves two markers: the tenant's own, and the SHA-256 of
-//!   its signing input, which is the same at every tenant. So the same token is used once in the
-//!   whole store. Both are written in one transaction, once the credential was verified at this
-//!   tenant; when either is there already, neither is written and the request is a replay. Both
-//!   count against the share of the tenant whose request it is.
+//!   With tenancy on, one leaves two markers: the tenant's own, and one of the key that verified
+//!   it and its signing input, which is the same at every tenant that trusts the same key. So
+//!   the same token is used once in the whole store. The key is part of it because each tenant
+//!   says itself where the keys of an issuer are: what a tenant's own key signed never uses up a
+//!   token that another key signed, whatever the text. Both are written in one transaction, once
+//!   the credential was verified at this tenant; when either is there already, neither is
+//!   written and the request is a replay. Both count against the share of the tenant whose
+//!   request it is.
 //!
 //! A token that a server without tenancy accepted left its first marker only. When tenancy is
 //! turned on while the token is still valid, it is a replay at the default tenant, and another
@@ -50,8 +53,9 @@
 //!
 //! The marker that is the same at every tenant is kept until the token's `exp` plus 10 minutes,
 //! or plus the `clock_skew_seconds` of the entry that took it when that is longer, because the
-//! entry of another tenant may allow more skew. A tenant that allows more than both can take the
-//! token once more in the time between.
+//! entry of another tenant may allow more skew. Only an approver's ID token is taken after its
+//! `exp` at all: `POST /token` issues nothing for a credential that has ended. A tenant that
+//! allows more skew than both can take such a token once more in the time between.
 //!
 //! **Each tenant's share** (ADR-0039 section 8, "Replay markers"; plan PR 11). With tenancy on,
 //! each tenant other than the default also has a share of the capacity (`[tenancy]
@@ -101,6 +105,36 @@ pub(crate) struct UsedAt<'a> {
     pub(crate) tenancy: bool,
 }
 
+/// The SHA-256 of a public key, which tells it from every other key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KeyDigest([u8; 32]);
+
+impl KeyDigest {
+    /// Of the numbers of the key and not of how a JWKS writes them: an RSA modulus or exponent
+    /// with zero bytes in front is the same number.
+    pub(crate) fn of(key: &jsonwebtoken::DecodingKey) -> Self {
+        use jsonwebtoken::DecodingKeyKind;
+        use sha2::{Digest, Sha256};
+        let hash = Sha256::new();
+        let hash = match key.kind() {
+            DecodingKeyKind::RsaModulusExponent { n, e } => {
+                let number =
+                    |b: &[u8]| -> Vec<u8> { b.iter().copied().skip_while(|b| *b == 0).collect() };
+                let (n, e) = (number(n), number(e));
+                hash.chain_update(b"rsa\n")
+                    .chain_update((n.len() as u64).to_be_bytes())
+                    .chain_update(n)
+                    .chain_update(e)
+            }
+            // The point of an EC key, or the 32 bytes of an Ed25519 key.
+            DecodingKeyKind::SecretOrDer(bytes) => {
+                hash.chain_update(b"point\n").chain_update(bytes)
+            }
+        };
+        Self(hash.finalize().into())
+    }
+}
+
 /// What tells one credential of an issuer from another, for its single-use markers.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Credential<'a> {
@@ -112,6 +146,8 @@ pub(crate) struct Credential<'a> {
     pub(crate) jti: Option<&'a str>,
     /// The credential as it was sent.
     pub(crate) jws: &'a str,
+    /// The key that verified it.
+    pub(crate) key: KeyDigest,
     /// Its `exp`, unix seconds.
     pub(crate) expires_at: i64,
     /// The `clock_skew_seconds` of the entry that accepted it.
@@ -128,36 +164,38 @@ const SHARED_MARKER_SKEW_SECONDS: u64 = 600;
 
 impl Credential<'_> {
     /// The key of a credential that is valid at one tenant only: its audience is that tenant's
-    /// issuer URL. The issuer and the `jti`, and the tenant's name when it is not the default;
-    /// [`Credential::digest`] without a `jti`.
+    /// issuer URL. The issuer and the `jti`, or without a `jti` the SHA-256 of the signing
+    /// input; and the tenant's name when it is not the default.
     fn key_at(&self, tenant: &TenantId) -> String {
         let (kind, issuer) = (self.kind, self.issuer);
         match self.jti {
-            None => self.digest(),
             // As before there were tenants, so that markers stored then keep counting.
             Some(jti) if tenant.is_default() => format!("{kind}\n{issuer}\n{jti}"),
+            None if tenant.is_default() => format!("{kind}-sha256\n{}", self.digest(&[])),
             Some(jti) => {
                 let of_tenant = serde_json::json!([tenant.as_str(), issuer, jti]);
                 format!("tenant-{kind}\n{of_tenant}")
+            }
+            None => {
+                let of_tenant = serde_json::json!([tenant.as_str(), self.digest(&[])]);
+                format!("tenant-{kind}-sha256\n{of_tenant}")
             }
         }
     }
 
     /// The keys of a credential that more than one tenant may accept: its audience is a client
     /// id, or whatever an entry says, and two tenants may trust its issuer. With tenancy on it
-    /// has two: [`Credential::key_at`], so that a `jti` is one tenant's own, and
-    /// [`Credential::digest`], the same at every tenant, so that this very credential is used
-    /// once in the whole store. Without tenancy the first says it all.
+    /// has two: [`Credential::key_at`], so that a `jti` is one tenant's own, and the SHA-256 of
+    /// the key that verified it and its signing input, the same at every tenant that trusts this
+    /// key, so that this very credential is used once in the whole store. Without tenancy the
+    /// first says it all.
     pub(crate) fn markers_at(&self, at: UsedAt<'_>) -> Vec<Marker> {
         let own = (self.key_at(at.tenant), self.until(0));
         if !at.tenancy {
             return vec![own];
         }
-        let shared = (self.digest(), self.until(SHARED_MARKER_SKEW_SECONDS));
-        if self.jti.is_none() {
-            return vec![shared];
-        }
-        vec![own, shared]
+        let signed = format!("{}-signed\n{}", self.kind, self.digest(&self.key.0));
+        vec![own, (signed, self.until(SHARED_MARKER_SKEW_SECONDS))]
     }
 
     /// The marker of a credential that is valid at one tenant only ([`Credential::key_at`]).
@@ -172,24 +210,23 @@ impl Credential<'_> {
         self.expires_at.saturating_add(skew)
     }
 
-    /// The SHA-256 of the credential's JWS signing input, the text `header.payload` as it was
-    /// received.
+    /// The SHA-256, in hex, of `before` and the credential's JWS signing input, the text
+    /// `header.payload` as it was received.
     ///
     /// Not of the whole credential: ECDSA signatures are malleable (`(r, s)` and `(r, n - s)`
     /// both verify), so a hash over the signature would let one ES256/ES384 credential be
     /// re-encoded into a "new" one and redeemed twice (SR-29). The signing input is exactly
     /// what the signature covers, so it cannot change without failing verification.
-    fn digest(&self) -> String {
+    fn digest(&self, before: &[u8]) -> String {
         use sha2::{Digest, Sha256};
         let jws = self.jws.trim();
         let signing_input = jws
             .rsplit_once('.')
             .map_or(jws, |(input, _signature)| input);
-        format!(
-            "{}-sha256\n{}",
-            self.kind,
-            hex::encode(Sha256::digest(signing_input.as_bytes()))
-        )
+        let digest = Sha256::new()
+            .chain_update(before)
+            .chain_update(signing_input.as_bytes());
+        hex::encode(digest.finalize())
     }
 }
 
@@ -875,6 +912,33 @@ mod tests {
                 capacity,
             ),
         ]
+    }
+
+    /// The digest is of the key itself: the same for another way to write it in a JWKS, another
+    /// for every other key.
+    #[test]
+    fn a_key_digest_is_of_the_key_and_not_of_how_it_is_written() {
+        use jsonwebtoken::DecodingKey;
+        let rsa = |n: &[u8], e: &[u8]| KeyDigest::of(&DecodingKey::from_rsa_raw_components(n, e));
+        let key = rsa(&[200, 7, 0, 9], &[1, 0, 1]);
+        assert_eq!(rsa(&[0, 200, 7, 0, 9], &[1, 0, 1]), key);
+        assert_eq!(rsa(&[200, 7, 0, 9], &[0, 0, 1, 0, 1]), key);
+        let others = [
+            key,
+            rsa(&[200, 7, 0], &[9, 1, 0, 1]),
+            rsa(&[200, 7, 9], &[1, 0, 1]),
+            rsa(&[200, 7, 0, 9], &[3]),
+            rsa(&[200, 7, 0, 9, 1], &[1]),
+            KeyDigest::of(&DecodingKey::from_ed_der(&[1; 32])),
+            KeyDigest::of(&DecodingKey::from_ed_der(&[2; 32])),
+            KeyDigest::of(&DecodingKey::from_ec_der(&[1; 65])),
+            KeyDigest::of(&DecodingKey::from_ec_der(&[1; 97])),
+        ];
+        for (i, one) in others.iter().enumerate() {
+            for (j, other) in others.iter().enumerate() {
+                assert_eq!(one == other, i == j, "{i} and {j}");
+            }
+        }
     }
 
     #[test]
