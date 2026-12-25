@@ -110,6 +110,11 @@ const SCREEN_POLICY: (u64, u64) = (1_000, 100);
 /// parts of a policy copy of it comes on top ([`Copied`]).
 const SCREEN_COPY: u64 = 6;
 
+/// The list screen: a copy of what a part holds that the policy writes. A record or a set in it
+/// is taken apart into expressions and put together again, which is the more work the smaller
+/// the values in it are.
+const SCREEN_WRITTEN: u64 = 4;
+
 /// The list screen: what counting the cost of one tool takes by itself, whether the list has
 /// room for the tool or not. For the tool, for each policy of the set and for each part of their
 /// expressions.
@@ -628,7 +633,7 @@ impl PolicyCosts {
         let copies = sum(taken.iter().map(|p| p.copied.rest)).saturating_add(SCREEN_COPY);
         Self::total(taken.iter().copied(), &BTreeMap::new(), rest)
             .saturating_add(copies.saturating_mul(rest))
-            .saturating_add(fixed)
+            .saturating_add(fixed.saturating_mul(SCREEN_WRITTEN))
             .saturating_add(policies.saturating_mul(SCREEN_POLICY.0))
             .saturating_add(parts.saturating_mul(SCREEN_POLICY.1))
             .saturating_add(SCREEN_TOOL)
@@ -996,10 +1001,7 @@ mod tests {
                 "when { context.chain.depth > 1 && context has input }",
                 3 + 1,
             ),
-            (
-                "when { context.chain.agents.containsAny([\"a\"]) }",
-                3 + SEARCHES,
-            ),
+            ("when { context.chain.agents.containsAny([\"a\"]) }", 3 + 8),
             // A record holds what its members do, and so may what is read of it.
             (
                 "when { {a: User::\"a\".b, z: context.input.x}.z }",
@@ -1019,15 +1021,15 @@ mod tests {
             ] {
                 let text = policy(scope, when);
                 let grows = screened(&text, 11_000) - screened(&text, 1_000);
-                let of_rest = SCREEN_COPY + takes.map_or(0, |scope| scope + of_rest);
+                let of_rest = 6 + takes.map_or(0, |scope| scope + of_rest);
                 assert_eq!(grows, of_rest * 10_000, "{text}");
             }
         }
         // Each policy, and each part of one that takes the tool: `context has x` is two, `&&` one.
         let none = screened("", 0);
         let other = policy("action == Action::\"s/u\"", "");
-        assert_eq!(none, SCREEN_TOOL);
-        assert_eq!(screened(&other, 0), SCREEN_TOOL + SCREEN_POLICY.0);
+        assert_eq!(none, 20_000);
+        assert_eq!(screened(&other, 0), 20_000 + 1_000);
         let parts = |n: usize| {
             policy(
                 "action",
@@ -1036,11 +1038,33 @@ mod tests {
         };
         assert_eq!(
             screened(&parts(40), 0) - screened(&parts(30), 0),
-            3 * 10 * (SCREEN_POLICY.1 + NODE)
+            3 * 10 * (100 + 4 * 64)
         );
         assert_eq!(
             screened(&policy("action", "when { context has x }"), u64::MAX),
             u64::MAX
+        );
+        // A record of small sets: `[1]` three times in it, then the record, then what is read.
+        let record = "when { {a: [1], b: [1], c: [1], z: context.input.x}.a == [1] }";
+        let sets = "when { {a: [1, 1], b: [1], c: [1], z: context.input.x}.a == [1] }";
+        let (record, sets) = (policy("action", record), policy("action", sets));
+        // One more number, of 65: a part, and four copies (in its set, in the record, in what is
+        // read of it). It is compared, and its set of two is put together.
+        assert_eq!(
+            screened(&sets, 0) - screened(&record, 0),
+            100 + 4 * 4 * 65 + 2 * 65 + (5 * 130 - 4 * 65)
+        );
+        // Counting by itself: the tool, each policy, each part of all of them.
+        let counting = |text: &str| {
+            let set = PolicySet::from_str(text).unwrap();
+            PolicyCosts::of(&set, &BTreeSet::new()).of_counting()
+        };
+        assert_eq!(counting(""), 5_000);
+        assert_eq!(counting(&parts(40)) - counting(&parts(30)), 3 * 10 * 10);
+        let other = policy("action == Action::\"s/u\"", "");
+        assert_eq!(
+            counting(&(other.clone() + &other)) - counting(&other),
+            50 + 10 * 7
         );
     }
 

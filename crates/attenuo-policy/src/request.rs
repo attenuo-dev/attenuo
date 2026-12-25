@@ -793,8 +793,8 @@ fn label_json(labels: &CallLabels, untrusted_outbound: bool) -> Map<String, Valu
     m
 }
 
-/// [`RestrictedExpression::new_decimal`], which reads the name of the function anew as Cedar text
-/// at each call: most of the time that a list of fractions took.
+/// [`RestrictedExpression::new_decimal`] with the name of the function read once, not as Cedar text
+/// at each call.
 fn decimal(text: &str) -> RestrictedExpression {
     static NAME: LazyLock<ast::Name> = LazyLock::new(|| {
         ast::Name::parse_unqualified_name("decimal").expect("`decimal` is an identifier")

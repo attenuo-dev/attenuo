@@ -399,6 +399,27 @@ fn a_full_list_stops_at_the_first_tool_without_room() {
     assert_eq!(e.screened_tools(), 4);
 }
 
+/// A tool that is evaluated twice, with a session id and without one, has no room in any list when
+/// both together have none.
+#[test]
+fn a_tool_that_fits_only_once_of_twice_does_not_stop_the_list() {
+    let policies = format!(
+        "@id(\"big\") permit(principal, action == Action::\"github/read_file\", resource) when \
+         {{ context.originating_user.issuer like \"*{}b*\" }};\n\
+         @id(\"s\") forbid(principal, action, resource) when {{ context has session_id }};",
+        "a".repeat(4_000)
+    );
+    let e = engine_with(&policies, UnknownTools::Allow);
+    let mut c = chain(1, None, &["github"]);
+    c.originating_user.issuer = "a".repeat(100_000);
+    let once = attenuo_policy::bench_support::screen_cost(&e, &c, "github", "read_file");
+    let max = attenuo_policy::MAX_POLICY_COST;
+    assert!(once < max && 2 * once > max, "{once}");
+    let list = ["read_file", "small"];
+    assert_eq!(screen(&e, &c, &list), vec![ListScreen::Keep, HIDE]);
+    assert_eq!(e.screened_tools(), 2);
+}
+
 /// Counting what a tool costs is counted too, also when the tool is then not evaluated.
 #[test]
 fn a_long_list_is_counted_in_parts() {

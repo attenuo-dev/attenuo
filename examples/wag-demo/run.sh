@@ -184,7 +184,7 @@ expect '"access_token"'
 TOKEN="$(json_get access_token)"
 
 say "3. The token: the workload is the originating principal and the root agent"
-step 0 'attenuo token inspect "$TOKEN" --verify'
+step 0 'printf "%s\n" "$TOKEN" | attenuo token inspect - --verify'
 expect "wag/wip/db-agent-7"
 expect "$WIP"
 

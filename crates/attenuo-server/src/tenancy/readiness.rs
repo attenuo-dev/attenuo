@@ -306,27 +306,30 @@ fn start_read(
     #[cfg(test)]
     let hooked = name.to_owned();
     let state = Arc::clone(state);
-    // Under the scope of the request that started the read (crate::cluster::Scope): the store
-    // checks it, and the task outlives that request's wait.
+    // Under the scope of the request that started the read (crate::cluster::Scope), which the
+    // store checks, and with its place (crate::place): the task outlives that request's wait.
     let scope = crate::cluster::Scope::current();
-    tokio::spawn(crate::cluster::scoped(scope, async move {
-        state
-            .blocking(move |_| {
-                // Held until the read ends, also when every caller stopped waiting.
-                let held = in_flight;
-                let read = || {
-                    #[cfg(test)]
-                    if let Some(hook) = hook {
-                        hook(&hooked)?;
-                    }
-                    audit.head().map(|_| ()).map_err(|e| e.to_string())
-                };
-                let found = read();
-                drop(held);
-                let _ = tx.send(Some(found));
-            })
-            .await;
-    }));
+    tokio::spawn(crate::place::along(crate::cluster::scoped(
+        scope,
+        async move {
+            state
+                .blocking(move |_| {
+                    // Held until the read ends, also when every caller stopped waiting.
+                    let held = in_flight;
+                    let read = || {
+                        #[cfg(test)]
+                        if let Some(hook) = hook {
+                            hook(&hooked)?;
+                        }
+                        audit.head().map(|_| ()).map_err(|e| e.to_string())
+                    };
+                    let found = read();
+                    drop(held);
+                    let _ = tx.send(Some(found));
+                })
+                .await;
+        },
+    )));
 }
 
 /// What `/readyz` says of the platform chain.

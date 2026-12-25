@@ -103,11 +103,12 @@ mod tests {
     async fn a_task_of_its_own_can_take_the_place_along() {
         let held = Arc::new(());
         let (go, wait) = tokio::sync::oneshot::channel::<()>();
-        let task = holding(Arc::clone(&held), async {
-            tokio::spawn(along(async move {
+        let [task] = holding(Arc::clone(&held), async {
+            let task = tokio::spawn(along(async move {
                 wait.await.unwrap();
                 Carry::capture()
-            }))
+            }));
+            [task]
         })
         .await;
         assert_eq!(holders(&held), 1, "the request is over, the task is not");
