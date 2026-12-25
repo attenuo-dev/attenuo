@@ -88,15 +88,18 @@ impl<T: Copy> Asked<T> {
         }
     }
 
-    /// Pass `pass` served `tenant`: what was asked of it, or of one before it, is met.
-    fn meet(asked: &mut BTreeMap<TenantId, Self>, tenant: &TenantId, pass: u64) {
-        if let Some(a) = asked.get_mut(tenant) {
-            if a.last.0 <= pass {
-                asked.remove(tenant);
-            } else if a.first.0 <= pass {
-                a.first = a.last;
-            }
+    /// Pass `pass` served `tenant`: what was asked of it, or of one before it, is met. Whether
+    /// there was any.
+    fn meet(asked: &mut BTreeMap<TenantId, Self>, tenant: &TenantId, pass: u64) -> bool {
+        let Some(a) = asked.get_mut(tenant).filter(|a| a.first.0 <= pass) else {
+            return false;
+        };
+        if a.last.0 <= pass {
+            asked.remove(tenant);
+        } else {
+            a.first = a.last;
         }
+        true
     }
 }
 
@@ -118,9 +121,11 @@ pub(crate) struct ChainBook<E> {
     handed: BTreeMap<TenantId, Handed>,
     /// The pass that last served each chain, and what it answered for that chain.
     served: BTreeMap<TenantId, (u64, Result<(), E>)>,
-    /// The callers answered by a pass that did not look at the chain, and why. Kept apart from
-    /// `served`: it says nothing of what is in the chain.
-    turned_away: BTreeMap<TenantId, (u64, E)>,
+    /// The pass that last answered the callers of each chain with an error, and that error, until
+    /// a pass answers callers with a success. Kept apart from `served`: a pass that did not look
+    /// at the chain says nothing of what is in it, and a later pass that nobody asked for does not
+    /// take the answer from a caller who has not read it yet.
+    told: BTreeMap<TenantId, (u64, E)>,
     /// Why the last pass could not read which chains there are, until a pass can again.
     unread: Option<E>,
     /// The cap of one pass ([`CHAINS_PER_PASS`]; tests set it lower).
@@ -154,7 +159,7 @@ impl<E> Default for ChainBook<E> {
             cursor: None,
             handed: BTreeMap::new(),
             served: BTreeMap::new(),
-            turned_away: BTreeMap::new(),
+            told: BTreeMap::new(),
             unread: None,
             cap: CHAINS_PER_PASS,
             resting: std::collections::BTreeSet::new(),
@@ -400,6 +405,12 @@ impl<E: Clone> ChainBook<E> {
         true
     }
 
+    /// Pass `pass` meets what callers asked of `tenant`: whether there was any.
+    fn meet(&mut self, tenant: &TenantId, pass: u64) -> bool {
+        let request = Asked::meet(&mut self.requests, tenant, pass);
+        Asked::meet(&mut self.wanted, tenant, pass) || request
+    }
+
     /// Pass `pass` served `tenant` with `result`; it read the chain's head at `head` when it
     /// did. Its request and its waiters for that pass are met.
     pub(crate) fn served(
@@ -409,9 +420,12 @@ impl<E: Clone> ChainBook<E> {
         head: Option<u64>,
         result: Result<(), E>,
     ) {
-        Asked::meet(&mut self.requests, tenant, pass);
-        Asked::meet(&mut self.wanted, tenant, pass);
-        self.turned_away.remove(tenant);
+        if self.meet(tenant, pass) {
+            match &result {
+                Ok(()) => drop(self.told.remove(tenant)),
+                Err(e) => drop(self.told.insert(tenant.clone(), (pass, e.clone()))),
+            }
+        }
         if let Some(h) = head {
             self.observed.insert(tenant.clone(), h);
         }
@@ -430,8 +444,8 @@ impl<E: Clone> ChainBook<E> {
         // A pass after it can have failed meanwhile, and answered.
         let newer = |before: &u64| {
             let served = self.served.get(tenant).is_none_or(|(p, _)| p < before);
-            let away = self.turned_away.get(tenant);
-            served && away.is_none_or(|(p, _)| p < before)
+            let told = self.told.get(tenant);
+            served && told.is_none_or(|(p, _)| p < before)
         };
         if let Some(before) = answered.filter(newer) {
             self.served(before, tenant, None, Ok(()));
@@ -469,9 +483,8 @@ impl<E: Clone> ChainBook<E> {
     /// Pass `pass` answers the callers waiting on `tenant` with `error`, which says nothing of what
     /// the last pass that served the chain found: that stays.
     pub(crate) fn turn_away(&mut self, pass: u64, tenant: &TenantId, error: E) {
-        Asked::meet(&mut self.requests, tenant, pass);
-        Asked::meet(&mut self.wanted, tenant, pass);
-        self.turned_away.insert(tenant.clone(), (pass, error));
+        self.meet(tenant, pass);
+        self.told.insert(tenant.clone(), (pass, error));
     }
 
     /// A pass read which chains there are, or this node has none to look at.
@@ -484,14 +497,16 @@ impl<E: Clone> ChainBook<E> {
         self.unread.as_ref()
     }
 
-    /// What the pass that served `tenant` answered, or the pass that could not read
-    /// the list of the chains, if it is pass `want` or later.
+    /// What pass `want` or a later one answered for `tenant`: the pass that served its chain last,
+    /// or the one that told its callers of an error. The earlier of the two, when both are that
+    /// late: a pass after the one that answered the caller does not change the answer.
     pub(crate) fn answer(&self, tenant: &TenantId, want: u64) -> Option<Result<(), E>> {
         let served = self.served.get(tenant).filter(|(p, _)| *p >= want);
-        let turned_away = self.turned_away.get(tenant).filter(|(p, _)| *p >= want);
-        served
-            .map(|(_, r)| r.clone())
-            .or_else(|| turned_away.map(|(_, e)| Err(e.clone())))
+        let told = self.told.get(tenant).filter(|(p, _)| *p >= want);
+        match (served, told) {
+            (Some((at, r)), told) if told.is_none_or(|(p, _)| at <= p) => Some(r.clone()),
+            (_, told) => told.map(|(_, e)| Err(e.clone())),
+        }
     }
 
     /// Whether any chain's last pass failed, or the last pass could not read which chains there
@@ -768,6 +783,38 @@ mod tests {
         assert!(!b.has_waiters() && b.begin(3).requests.is_empty());
         b.served(3, &t("c"), Some(3), Ok(()));
         assert!(b.begin(4).failed.contains(&t("a")) && b.failed(|e| e == "bad").is_empty());
+    }
+
+    /// The signer looks again at a chain that failed, though nobody asks. A caller who has not read
+    /// the answer yet still gets the failure, and not that a later pass found nothing left to do. A
+    /// caller who asked after the failure gets the answer of the pass that served it.
+    #[test]
+    fn a_pass_nobody_asked_for_takes_no_answer_from_a_caller() {
+        let mut b: ChainBook<String> = ChainBook::default();
+        let a = t("a");
+        let failed = |why: &str| Some(Err(why.to_string()));
+        for turned_away in [false, true] {
+            let first = if turned_away { 11 } else { 1 };
+            b.ask(&a, first, Some(OffsetDateTime::UNIX_EPOCH));
+            if turned_away {
+                b.turn_away(first, &a, "down".into());
+            } else {
+                b.served(first, &a, Some(3), Err("down".into()));
+            }
+            b.served(first + 1, &a, Some(3), Err("again".into()));
+            b.served(first + 2, &a, Some(3), Ok(()));
+            assert!(b.failed(|_| true).is_empty());
+            assert_eq!(b.answer(&a, first), failed("down"));
+            assert_eq!(b.answer(&a, first + 1), Some(Ok(())));
+            b.ask(&a, first + 3, None);
+            assert_eq!(b.answer(&a, first + 3), None);
+            b.served(first + 3, &a, Some(3), Ok(()));
+            assert_eq!(b.answer(&a, first + 3), Some(Ok(())));
+        }
+        // Another caller is turned away later: that is no answer for the one who was served.
+        b.turn_away(15, &a, "no key".into());
+        assert_eq!(b.answer(&a, 14), Some(Ok(())));
+        assert_eq!(b.answer(&a, 15), failed("no key"));
     }
 
     /// A chain that had no key when the pass began is no longer among those waited on. When it
