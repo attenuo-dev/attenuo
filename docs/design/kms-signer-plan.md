@@ -642,6 +642,68 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
 - **Tests.** Checkpoints signed by the audit key verify with `audit verify --jwks <audit set>`; a token signed by the audit key is refused; a move from Vault back to a file key that forgets the Vault keys is refused at start, and one that keeps them starts; a file-only history is not refused (today's behaviour); after direct, delegated, direct and delegated signing, a direct token of the last period is taken until its overlap ends and refused after it, and a restart does not make the overlap longer.
 - **Mutations.** Standard 9; skip the history check for file keys when the `kid` signed as external; count the overlap from the first change to delegated signing.
 - **Must not break.** Deployments without an audit key: the same JWKS and checkpoint keys.
+- **PR 4a, as built.** The table `key_history` on SQLite and Postgres (schema version 29, one new table, no other table read or changed) and the trait `KeyHistoryIn` for the memory, SQLite and Postgres audit logs, in `attenuo-audit`: `src/key_history.rs`, `src/sqlite/key_history.rs`, `src/postgres/key_history.rs`, and the two `migrations.rs`. No server reads or writes the table yet: the audit key, the guard and the writer come in later steps. Choices, and what those steps have to know:
+  1. **The number of the schema** is one constant, `KEY_HISTORY_SCHEMA`, which both lists of migrations, the start-up checks and the tests use. The versions of the two stores and the documents say it too.
+  2. **Rows are only added.** A period begins at a row and ends at the next row of its kind, so nothing has to be written when a server stops, and no login needs the right to change a row. `n` is the order, 1, 2, 3 ... for each tenant. Both stores refuse any other number, also from a writer past the store. `at` is the time of a clock and may go back.
+  3. **A read gives the rows of the table or an error.** An event this build does not know, a row that does not check, a number that is missing before another one and more than 10,000 rows are errors: a shorter answer could hide the end of a period. Each error names the tenant, the row and what to do. A `source` this build does not know is kept and counts as a key outside the server (`KeyHistoryRow::is_external`). So a new key service needs no schema step, and a new event does. The table does not count its rows elsewhere, so a read does not show that rows are missing after the last one, or that all are. The audit log can: it is signed, and its checkpoints name their keys and their times. So the step that writes the history (4d) has the server compare the two at a start and at a takeover: rows that end with another key than the newest checkpoint names, although that checkpoint is the younger of the two, are fewer than the log needs, and so is an empty history beside a log with checkpoints, unless the store was upgraded and has had none.
+  4. **`kid` is the digest of `public_key`.** The store's code checks that at every write and every read, and `attenuo store import` does. The guard on Postgres checks it too, so that table takes no row that a read refuses: `every_check_of_a_history_row_holds` reads back each form the schema takes. It needs `sha256(bytea)`, which Postgres has from version 11 on. SQLite has no SHA-256, so there the store's code is the only check.
+  5. **The forms are in the schema**, because a change of them later is a step of its own: `n` from 1 to 10,000, and no source `file` for `audit_before` and `audit_dropped`. The first says what a key service lists, the second that a key outside the server was dropped; no later step writes either for a key file.
+  6. **A full history** takes no further row. At two rows for a change of a key and one change a day that takes 13 years. How the owner of the database shortens or repairs one is in the [server design](server.md#repairing-the-key-history), and a test on each store runs the statements as they stand there.
+  7. **`add_key_history` fails when another writer came first**, and says to read the history again. The rows were planned from a history that is no longer the newest, so the store does not number them again.
+  8. **The caller leaves the epoch out.** The store fills it in from the leader fence. It is null on SQLite and after an import.
+  9. **A row is on disk before the call returns** (`synchronous=FULL`, `synchronous_commit = on`), so it can be written before the first signature of a key.
+  10. **`log_names_signer` reads names and checks no signature.** It has the floors of `signing_kids`, and for the default tenant the same chains, those without a key of their own. It also finds a row that `signing_kids` leaves out because it does not verify. On Postgres it asks the prune anchors of the tenants' chains too, as `signing_kids` does on SQLite and not on Postgres. It is not fenced.
+  11. **A change unit** adds rows with `ClusterChange::record_key_history`. The unit of the default chain has no tenant's scope, so this statement runs in the default tenant's and the unit's is put back after it. Rows that are refused leave the unit usable.
+  12. **A log that takes no more entries still takes rows.** A fenced write of its own does not ask for the state of the signer or the bound of the unsigned entries (`a_log_that_refuses_entries_still_takes_history_rows`), so the reload that repairs a signer can write its row.
+  13. **`attenuo store import`** copies the rows, those of the platform too, and refuses a row that does not check and a history with a gap (`bad_value`) before it writes anything. It refuses a target that holds rows. **`attenuo tenant import`** copies none, since they say where another server held its keys, and reports how many it left.
+  14. **`READER_VERSION` is not changed**, since no audit record changes. `compatible_from` is the version of the table on Postgres, because the start-up check of an older build refuses a login with grants on a table it does not know.
+  15. **The removal of a tenant keeps its rows** ([ADR-0043](../decisions/0043-removing-a-tenants-data.md) section 6), with the last checkpoint they explain.
+  16. **Tenants.** Every method names the tenant from the start, and the platform is one of them. The first writer in the server is for the default tenant. The writers for the tenants and the platform chain come before tenancy can be turned on.
+  17. Each mutation was applied, the tests run, and the change reverted. Tests with no file named are cases of the conformance suite (`tests/conformance/cases/key_history.rs`). The mutations of SQLite's code and of the common code ran against the memory and SQLite stores, those of Postgres's code against `tests/postgres`, and those of `log_names_signer` there against the suite too.
+
+      | Mutation | Tests that fail |
+      |---|---|
+      | SQLite: an update passes the triggers, or a delete does (2) | `a_row_is_only_added` (`tests/key_history.rs`) |
+      | Postgres: the guard lets an update pass, or a delete; there is no trigger for a truncate (3) | `a_history_row_is_only_added` (`tests/postgres/key_history.rs`) |
+      | `n` may skip a number (each store) | the same two, and `every_check_of_a_row_holds`, `every_check_of_a_history_row_holds`, `the_runtime_role_only_adds_history_rows` |
+      | The rows come in the order of `at` (each store) | `add_and_read_back`, `two_writers_at_once_leave_no_gap`; `a_pruned_store_round_trips` and `history_rows_commit_with_their_change_unit_or_not_at_all` (Postgres) |
+      | The check of a column, of either end of `n`, of `longest` against `event` or of `source` against `event` is taken out of the schema (SQLite 13, Postgres 12) | `every_check_of_a_row_holds`, `every_check_of_a_history_row_holds` |
+      | Postgres: the guard does not compare `kid` with the key, or makes it in another form (2) | `the_guard_holds_a_kid_to_its_key`, with 252 keys |
+      | `kid` is not compared with the key by the store | `add_and_read_back`, `a_history_changed_behind_the_store_is_an_error` |
+      | An event that is not known reads as `audit` | `a_history_changed_behind_the_store_is_an_error` |
+      | A `source` that is not known counts as a file | `add_and_read_back`, `every_source_but_a_file_is_external_also_an_unknown_one` (unit) |
+      | A read passes over a number that is missing, or does not check its rows (2) | `a_history_changed_behind_the_store_is_an_error` |
+      | A read takes any number for `first_known`, or its error names no row or no way out, or gives a repair for an event of a newer build (4) | `an_error_of_a_read_names_the_row_and_the_way_out` (unit) |
+      | A key file may have the two events of a key service, or a new row is not checked (2) | `a_new_row_is_checked_and_an_event_goes_with_its_source` (unit) |
+      | A read has no bound | `a_history_past_its_bound_is_an_error` |
+      | A writer may bring any number above the highest, or an epoch (2) | `add_and_read_back` |
+      | A statement does not name the tenant | `each_tenant_keeps_its_rows` (SQLite); `another_tenant_keeps_its_rows_and_its_tenant` and, for the tenants' chains, `the_log_names_a_signer_that_does_not_verify` (Postgres) |
+      | SQLite: an add is committed without `synchronous=FULL` | `an_add_is_synced` (unit) |
+      | SQLite: an add does not end a transaction that was left open first | `an_add_does_not_commit_what_was_left_open` (unit) |
+      | Postgres: two writers take no lock | `two_writers_of_one_history_end_in_one_row` |
+      | Postgres: the epoch is not filled in | `a_node_that_was_replaced_adds_no_history` and two more |
+      | `log_names_signer` counts verified rows only, or leaves out the anchors or the chains of the tenants (3) | `the_log_names_a_signer_that_does_not_verify` |
+      | It leaves out the anchors of the default chain (SQLite: `audit_anchors`) | `the_edges_of_a_prune_name_their_keys` |
+      | It leaves out the anchors of the tenants' chains (`tenant_audit_anchors`) in a tenant's own answer (each store) | the same, run for another tenant |
+      | It leaves them out in the default tenant's answer (each store) | `the_default_answer_takes_a_tenants_anchor_and_not_the_platforms_chain` |
+      | It counts the platform's chain for the default tenant (each store) | the same |
+      | Postgres: the floor is off by one, so the checkpoint at the boundary of a prune does not count | `the_edges_of_a_prune_name_their_keys` |
+      | Postgres: the floor is asked before the anchors | `the_key_of_an_unfinished_prune_is_named_to_a_handle_that_lost_it` |
+      | `log_names_signer` has no floor (each store) | the same, `the_log_names_the_keys_of_what_it_retains` |
+      | A chain with a key of its own counts for the default tenant | `the_chains_of_the_tenants_count_as_signing_kids_counts_them` |
+      | A change unit does not set the default tenant's scope, or does not put its own back (2) | `history_rows_commit_with_their_change_unit_or_not_at_all` |
+      | The runtime role gets `UPDATE`; the start-up check takes `UPDATE` and `DELETE` for granted (2) | `the_runtime_role_only_adds_history_rows`, `a_runtime_login_has_what_the_history_needs_and_no_more` |
+      | A migrate run leaves wider grants of the runtime role on the table | `a_migrate_run_takes_back_wider_grants_on_the_history` |
+      | The guard is not compared with the migration's at start | `a_replaced_guard_function_is_refused_at_open` |
+      | A build of the version before runs on the new schema | `the_migration_adds_the_history_and_rewrites_no_table` |
+      | `attenuo store import` does not know the table, or refuses the platform's rows (2) | `a_pruned_store_round_trips` and most tests there that import a file |
+      | It takes rows of the platform in every table | `a_source_this_build_cannot_read_is_refused` |
+      | It copies a row that does not check, or a history with a gap (2) | `a_source_this_build_cannot_read_is_refused` |
+      | It takes a target that holds rows of the table for empty | `a_target_that_is_not_empty_is_refused` |
+      | `attenuo tenant import` counts no rows, or does not look for rows of other tenants in the table (2) | `a_report_says_what_was_copied`, `a_source_that_served_tenants_is_refused` |
+      | The undo that makes a file of an older version for the tests leaves the table | 22 tests of `tests/migrations.rs` |
+
+      The guard asks for the number after the highest, so it refuses an `n` outside its bounds first: the tests of the bounds take it away. The fence is not code of this step, and neither is `synchronous_commit`: every write transaction of the store starts with them.
 
 ### PR 5. AWS: shared SigV4 and credentials. Security review.
 

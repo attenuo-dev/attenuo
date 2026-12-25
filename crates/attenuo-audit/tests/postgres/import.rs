@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use attenuo_audit::key_history::KEY_HISTORY_SCHEMA;
 use attenuo_audit::postgres::{
     import_sqlite, lead_for_tests, ImportError, ImportOptions, ImportReport, ImportStep,
     IMPORT_MARKER_KEY, POSTGRES_SCHEMA_VERSION, READER_VERSION,
@@ -18,10 +19,10 @@ use attenuo_audit::postgres::{
 use attenuo_audit::{
     Approval, ApprovalState, ApprovalStore, AuditChainsIn, AuditExportCursors, AuditLog,
     AuditRetention, AuditSink, ChainOptions, ClusterStore, DelegatedKeyRow, DelegatedKeysIn,
-    Durability, ExportSinkSpec, ExportStart, Fence, HopLimit, LeaderConfig, LeaderLease,
-    LeaderRole, LeaseRegistry, NewNotice, NodeMarker, NoticeOutbox, PasswordSource, PostgresAudit,
-    PostgresConfig, PostgresLeaseStore, PruneLimits, ReplayStore, RunLabel, RunLimits, RunState,
-    SqliteAudit, SqliteLeaseStore, TenantScoped, WriterFence,
+    Durability, ExportSinkSpec, ExportStart, Fence, HopLimit, KeyHistoryIn, KeyHistoryRow,
+    LeaderConfig, LeaderLease, LeaderRole, LeaseRegistry, NewNotice, NodeMarker, NoticeOutbox,
+    PasswordSource, PostgresAudit, PostgresConfig, PostgresLeaseStore, PruneLimits, ReplayStore,
+    RunLabel, RunLimits, RunState, SqliteAudit, SqliteLeaseStore, TenantScoped, WriterFence,
 };
 use attenuo_core::fingerprint::{Fingerprint, FingerprintKind};
 use attenuo_core::windows::window_charges;
@@ -35,6 +36,7 @@ use time::Duration;
 
 use crate::audit::roles_ready;
 use crate::audit::{issuer, keys, now, prune_record};
+use crate::common::history::{row, tokens_row};
 use crate::common::{chain, record, user};
 use crate::{base, drop_schema, fresh};
 
@@ -280,9 +282,9 @@ fn fp(text: &str) -> Fingerprint {
 /// (the deletes done) when it is not 0, a checkpoint every 10, entries after the prune;
 /// leases with bindings, subjects, sessions, resources, `cnf`, hop limits; run labels and
 /// spans; approvals with gaps in their positions; counters, charges and windows; credential
-/// markers; outbox notices; delegated token keys ([`delegated_rows`]); an export cursor; the
-/// DPoP marker. Every store is closed on
-/// return.
+/// markers; outbox notices; delegated token keys ([`delegated_rows`]); the key history of the
+/// default tenant and of the platform ([`history_rows`]); an export cursor; the DPoP marker.
+/// Every store is closed on return.
 pub(crate) fn populated(dir: &Path, issuer: &Issuer, entries: usize, through: u64) -> PathBuf {
     let path = dir.join("attenuo.db");
     let log = SqliteAudit::open_with(&path, Durability::Normal)
@@ -320,6 +322,8 @@ pub(crate) fn populated(dir: &Path, issuer: &Issuer, entries: usize, through: u6
     .unwrap();
     log.checkpoint_signed(now()).unwrap();
     log.settle_checkpoints().unwrap();
+    history_rows(&log, &TenantId::default_tenant());
+    history_rows(&log, &TenantId::platform());
     drop(log);
 
     let store = SqliteLeaseStore::open(&path).unwrap();
@@ -462,6 +466,16 @@ fn delegated_rows(
         kids.push(row.kid);
     }
     [0, 1, 2].map(|i| store.delegated_key(tenant, &kids[i]).unwrap().unwrap())
+}
+
+/// The key history of `tenant`: a key of a file and one of a service, whose periods end where
+/// the next row begins. The clock goes back at the last row.
+pub(crate) fn history_rows(log: &SqliteAudit, tenant: &TenantId) -> Vec<KeyHistoryRow> {
+    let mut last = row(3, 3);
+    last.at -= 100;
+    log.add_key_history(tenant, &[row(1, 1), tokens_row(2, 2), last])
+        .unwrap();
+    log.key_history(tenant).unwrap()
 }
 
 /// The bounds of the console's rows in [`console_rows`].
@@ -703,7 +717,7 @@ fn a_pruned_store_round_trips() {
     assert_eq!(report.dpop_max_iat.as_deref(), Some("4000000000"));
     let head = report.head.clone().expect("a head");
     // Every table the import copies holds rows.
-    assert_eq!(report.tables.len(), 27, "{:?}", report.tables);
+    assert_eq!(report.tables.len(), 28, "{:?}", report.tables);
     for t in &report.tables {
         assert!(t.rows > 0, "table {} is empty in the test store", t.table);
     }
@@ -794,6 +808,12 @@ fn a_pruned_store_round_trips() {
     let in_force = |s: &dyn DelegatedKeysIn| s.delegated_keys_in_force(&tenant, now()).unwrap();
     assert_eq!(in_force(&store), in_force(&sstore));
     assert_eq!(in_force(&store).len(), 1);
+    for t in [&tenant, &TenantId::platform()] {
+        let history = pg.key_history(t).unwrap();
+        assert_eq!(history, src.key_history(t).unwrap(), "{t}");
+        assert_eq!(history.len(), 3, "{t}");
+        assert!(history.iter().all(|r| r.epoch.is_none()), "{t}");
+    }
     // Numbers given out after the import follow the source's, gaps included.
     store.create_approval(&approval(20)).unwrap();
     assert_eq!(
@@ -1000,6 +1020,7 @@ fn import_another_tenant(test: &str, role: Option<&str>) {
         a.create_approval(&theirs_approval).unwrap();
     }
     let theirs_keys = delegated_rows(&SqliteLeaseStore::open(&path).unwrap(), &issuer, &team);
+    let theirs_history = history_rows(&SqliteAudit::open(&path).unwrap(), &team);
     let target = Target::new(&config);
     let mut as_role = target.config.clone();
     as_role.session_role = role.map(str::to_owned);
@@ -1034,6 +1055,7 @@ fn import_another_tenant(test: &str, role: Option<&str>) {
         ("budget_counters", 1),
         ("budget_charges", 3),
         ("delegated_keys", 3),
+        ("key_history", 3),
     ] {
         assert_eq!(
             target.int(&format!(
@@ -1066,6 +1088,9 @@ fn import_another_tenant(test: &str, role: Option<&str>) {
         raw.delegated_keys_in_force(&team, now()).unwrap(),
         theirs_keys[2..]
     );
+    let log = PostgresAudit::open(&as_role, &fence).unwrap();
+    assert_eq!(log.key_history(&team).unwrap(), theirs_history);
+    drop(log);
     let theirs = TenantScoped::new(team, raw.clone());
     let mine = TenantScoped::new(TenantId::default_tenant(), raw);
     let t = time::OffsetDateTime::now_utc();
@@ -1799,6 +1824,75 @@ fn a_source_this_build_cannot_read_is_refused() {
             "{name}: {why}"
         );
     }
+    // A row of the key history that no read of the copy would take, and a history that is not
+    // whole. The guards of the copy are dropped with the table's checks off.
+    let update = |change: &str| {
+        format!(
+            "PRAGMA ignore_check_constraints = ON; DROP TRIGGER key_history_no_update; \
+             DROP TRIGGER key_history_no_delete; {change}"
+        )
+    };
+    for (name, change, why_not) in [
+        (
+            "history-kid.db",
+            "UPDATE key_history SET kid = 'k' WHERE n = 2",
+            "public key of another",
+        ),
+        (
+            "history-event.db",
+            "UPDATE key_history SET event = 'audit_paused' WHERE n = 1",
+            "a newer version wrote it",
+        ),
+        (
+            "history-epoch.db",
+            "UPDATE key_history SET epoch = -1 WHERE n = 1",
+            "epoch",
+        ),
+        (
+            "history-known.db",
+            "UPDATE key_history SET first_known = 7 WHERE n = 1",
+            "first_known",
+        ),
+        (
+            "history-file.db",
+            "UPDATE key_history SET event = 'audit_dropped' WHERE n = 1",
+            "a key file has no",
+        ),
+        (
+            "history-tenant.db",
+            "UPDATE key_history SET tenant = 'Team A' WHERE tenant = 'platform'",
+            "not a tenant name",
+        ),
+        (
+            "history-gap.db",
+            "DELETE FROM key_history WHERE tenant = 'platform' AND n = 2",
+            "has no row 2",
+        ),
+        (
+            "history-start.db",
+            "DELETE FROM key_history WHERE tenant = 'default' AND n = 1",
+            "has no row 1",
+        ),
+    ] {
+        let why = try_copy(name, Some(&update(change)), "bad_value");
+        assert!(
+            why.contains("key_history") && why.contains(why_not),
+            "{name}: {why}"
+        );
+    }
+    // The platform is a tenant of the key history alone.
+    let why = try_copy(
+        "platform-lease.db",
+        Some(
+            "PRAGMA ignore_check_constraints = ON; \
+             UPDATE leases SET tenant = 'platform'",
+        ),
+        "bad_value",
+    );
+    assert!(
+        why.contains("table leases holds a tenant that is not a tenant name"),
+        "{why}"
+    );
     let junk = dir.path().join("junk.db");
     std::fs::write(&junk, vec![7u8; 8192]).unwrap();
     refused(
@@ -1825,14 +1919,19 @@ fn a_source_this_build_cannot_read_is_refused() {
     assert_eq!(target.rows(), 0);
 }
 
-/// A source file of an older schema version, from before the delegated token keys or from
-/// before the accounts of console operators too, is refused with both versions and is not
-/// changed: the import never migrates a source. Once a server of this version (here its store)
-/// has opened the file, it copies, with what it held.
+/// A source file of an older schema version, from before the key history, from before the
+/// delegated token keys too or from before the accounts of console operators too, is refused with
+/// both versions and is not changed: the import never migrates a source. Once a server of this
+/// version (here its store) has opened the file, it copies, with what it held.
 #[test]
 fn a_source_of_the_version_before_is_refused_until_it_is_migrated() {
     let test = "a_source_of_the_version_before_is_refused_until_it_is_migrated";
     for (version, undo, has_accounts) in [
+        (
+            KEY_HISTORY_SCHEMA - 1,
+            attenuo_audit::sqlite::undo_key_history_sql(),
+            true,
+        ),
         (22, attenuo_audit::sqlite::undo_delegated_keys_sql(), true),
         (
             21,
@@ -1873,7 +1972,9 @@ fn a_source_of_the_version_before_is_refused_until_it_is_migrated() {
             let found = report.tables.iter().find(|d| d.table == t);
             found.map(|d| d.rows).expect(t)
         };
-        assert_eq!(copied("delegated_keys"), 0);
+        assert_eq!(copied("key_history"), 0);
+        let keys_kept = if version < 23 { 0 } else { 3 };
+        assert_eq!(copied("delegated_keys"), keys_kept);
         for t in ["console_accounts", "console_groups", "console_scim_state"] {
             assert_eq!(copied(t) > 0, has_accounts, "{version} {t}");
         }
@@ -2015,6 +2116,13 @@ fn a_target_that_is_not_empty_is_refused() {
         .unwrap();
     let why = refused(import(&keyed), "not_empty");
     assert!(why.contains("delegated_keys"), "{why}");
+
+    let known = Target::new(&config);
+    known
+        .batch(&crate::common::history::insert_sql(true, &[]))
+        .unwrap();
+    let why = refused(import(&known), "not_empty");
+    assert!(why.contains("key_history"), "{why}");
 
     for (table, insert) in [
         (

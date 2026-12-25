@@ -48,7 +48,7 @@ use crate::log::ENTRY_HASH_VERSION;
 
 /// The schema version this build writes and reads: the number of the last migration in the
 /// crate's list. A file above it is refused ([`AuditError::SchemaTooNew`]).
-pub const SCHEMA_VERSION: u32 = crate::key_rows::REPLACED_KEYS_SCHEMA;
+pub const SCHEMA_VERSION: u32 = crate::key_history::KEY_HISTORY_SCHEMA;
 
 /// One step of the schema: from version `version - 1` to `version`.
 pub(crate) struct Migration {
@@ -305,6 +305,14 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                       SQLite the server writes the rows itself, and whoever can write the file \
                       could change them all along",
         apply: |_| Ok(()),
+    },
+    Migration {
+        version: crate::key_history::KEY_HISTORY_SCHEMA,
+        description: "the key history: `key_history`, empty: from when on a key signed the \
+                      audit chain or the tokens of a tenant; triggers let a row only be added, \
+                      one more than the tenant's highest, and refuse every change and delete; \
+                      no other table is read or written",
+        apply: key_history_table,
     },
 ];
 
@@ -1424,6 +1432,70 @@ fn v24_admin_index(conn: &Connection) -> Result<(), AuditError> {
     Ok(())
 }
 
+/// `key_history` holds one row per event of a key, `(tenant, n)`, for every tenant and the
+/// platform, which has an audit chain of its own. The forms are those of
+/// [`KeyHistoryRow::check`](crate::key_history::KeyHistoryRow::check); that `kid` is the digest of
+/// `public_key` is checked there only, since SQLite has no SHA-256. `source` is held to its form
+/// and not to a list, so that a new key service needs no schema step; a new event does.
+///
+/// A row is only added: every update and delete is refused, and an insert whose `n` is not one
+/// more than the tenant's highest, so also a `REPLACE` of a row, for which SQLite runs no
+/// delete trigger. On SQLite a writer of the file can do all of that itself; the triggers stop
+/// mistakes. The table is `WITHOUT ROWID`.
+const KEY_HISTORY_TABLE: &str = r#"
+CREATE TABLE key_history (
+    tenant      TEXT    NOT NULL CHECK (typeof(tenant) = 'text'
+                                        AND length(tenant) BETWEEN 1 AND 40
+                                        AND tenant GLOB '[a-z]*'
+                                        AND tenant NOT GLOB '*[^a-z0-9-]*'
+                                        AND instr(tenant, char(0)) = 0),
+    n           INTEGER NOT NULL CHECK (typeof(n) = 'integer'
+                                        AND n BETWEEN 1 AND 10000),
+    event       TEXT    NOT NULL CHECK (event IN ('audit', 'audit_before', 'audit_dropped',
+                                                  'tokens_direct', 'tokens_delegated')),
+    kid         TEXT    NOT NULL CHECK (typeof(kid) = 'text'
+                                        AND length(kid) BETWEEN 1 AND 64
+                                        AND instr(kid, char(0)) = 0
+                                        AND kid NOT GLOB '*[^A-Za-z0-9_-]*'),
+    public_key  BLOB    NOT NULL CHECK (typeof(public_key) = 'blob'
+                                        AND length(public_key) = 32),
+    source      TEXT    NOT NULL CHECK (typeof(source) = 'text'
+                                        AND length(source) BETWEEN 1 AND 32
+                                        AND instr(source, char(0)) = 0
+                                        AND source NOT GLOB '*[^a-z0-9_]*'),
+    at          INTEGER NOT NULL CHECK (typeof(at) = 'integer'
+                                        AND at BETWEEN 0 AND 253402300799),
+    longest     INTEGER NULL CHECK (longest IS NULL
+                                    OR (typeof(longest) = 'integer'
+                                        AND longest BETWEEN 1 AND 253402300799)),
+    first_known INTEGER NOT NULL CHECK (typeof(first_known) = 'integer'
+                                        AND first_known IN (0, 1)),
+    epoch       INTEGER NULL CHECK (epoch IS NULL
+                                    OR (typeof(epoch) = 'integer' AND epoch >= 0)),
+    PRIMARY KEY (tenant, n),
+    CHECK ((longest IS NOT NULL) = (event IN ('tokens_direct', 'tokens_delegated'))),
+    CHECK (source <> 'file' OR event NOT IN ('audit_before', 'audit_dropped'))
+) WITHOUT ROWID;
+CREATE TRIGGER key_history_next BEFORE INSERT ON key_history
+WHEN NEW.n IS NOT (SELECT coalesce(max(h.n), 0) + 1 FROM key_history h WHERE h.tenant = NEW.tenant)
+BEGIN
+    SELECT RAISE(ABORT, 'attenuo: a row of the key history is not the next one');
+END;
+CREATE TRIGGER key_history_no_update BEFORE UPDATE ON key_history BEGIN
+    SELECT RAISE(ABORT, 'attenuo: key_history rows are only added');
+END;
+CREATE TRIGGER key_history_no_delete BEFORE DELETE ON key_history BEGIN
+    SELECT RAISE(ABORT, 'attenuo: key_history rows are only added');
+END;
+"#;
+
+/// The migration of the key history, as Postgres's of the same version: [`KEY_HISTORY_TABLE`],
+/// empty. No server writes it yet.
+fn key_history_table(conn: &Connection) -> Result<(), AuditError> {
+    conn.execute_batch(KEY_HISTORY_TABLE)?;
+    Ok(())
+}
+
 /// The file's `min_reader_version` (`audit_meta`), read on `conn`: the record format gate of
 /// an append.
 ///
@@ -1470,12 +1542,23 @@ pub(super) fn check_reader_version(conn: &Connection, reader: u32) -> Result<(),
     crate::log::check_reader_version(read_reader_version(conn)?.as_deref(), reader)
 }
 
-/// The SQL of [`undo_delegated_keys_sql`]; the table of the notes of deliveries and the index
+/// The SQL of [`undo_key_history_sql`].
+#[cfg(any(test, feature = "testing"))]
+macro_rules! undo_key_history {
+    () => {
+        "DROP TABLE key_history; "
+    };
+}
+
+/// The SQL of [`undo_delegated_keys_sql`]; those of the notes of deliveries and the index
 /// of migration 24 go first.
 #[cfg(any(test, feature = "testing"))]
 macro_rules! undo_delegated_keys {
     () => {
-        "DROP TABLE sink_notes; DROP INDEX tenant_audit_admin_idx; DROP TABLE delegated_keys; "
+        concat!(
+            undo_key_history!(),
+            "DROP TABLE sink_notes; DROP INDEX tenant_audit_admin_idx; DROP TABLE delegated_keys; "
+        )
     };
 }
 
@@ -1493,6 +1576,15 @@ macro_rules! undo_console_accounts {
              ALTER TABLE console_logins DROP COLUMN started_at_change; "
         )
     };
+}
+
+/// Tests only (`testing` feature): SQL that takes a current file back to the version before the
+/// key history: its table dropped, with its triggers. The other `undo_` SQL of this module,
+/// which go back further, do this first.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn undo_key_history_sql() -> &'static str {
+    undo_key_history!()
 }
 
 /// Tests only (`testing` feature): SQL that takes a current file back to version 22, before
@@ -1941,8 +2033,12 @@ pub fn undo_tenant_column(conn: &Connection) -> rusqlite::Result<()> {
             |r| r.get(0),
         )
     };
-    // The notes of deliveries and the table of the delegated token keys, where the copy has them.
-    conn.execute_batch("DROP TABLE IF EXISTS sink_notes; DROP TABLE IF EXISTS delegated_keys;")?;
+    // The tables of the key history, of the notes of deliveries and of the delegated token keys,
+    // where the copy has them.
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS key_history; DROP TABLE IF EXISTS sink_notes; \
+         DROP TABLE IF EXISTS delegated_keys;",
+    )?;
     // Migration 21's tables, key, unique indexes and cursor columns, where the copy has them.
     if table_exists_rusqlite(conn, "encryption_keys")? {
         conn.execute_batch(undo_customer_keys_tables!())?;

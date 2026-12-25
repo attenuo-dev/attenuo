@@ -31,6 +31,9 @@
 //! tenant's. Each row gets the tenant; approvals and notices get new positions and ids in the
 //! target, in the source's order. Not copied: per-user windows, span indexes, replay markers,
 //! MCP sessions (keyed to the source's store), console tables, budget keys, the DPoP marker.
+//! Nor the key history (`key_history`): its rows speak of where another server's keys were, and
+//! the import pins the keys that signed the chain itself. The report says how many rows stay
+//! behind ([`ImportedRows::key_history_left`]).
 //!
 //! **The delegated token keys** (`delegated_keys`) are not copied either: their certificates
 //! name the source's issuer and the tenant `default`, so the target could not trust one, and
@@ -219,6 +222,9 @@ pub struct ImportedRows {
     /// The rows of the source's delegated token keys, which are not copied and go to the file
     /// [`TenantImport::delegated_keys_out`] names.
     pub delegated_keys: u64,
+    /// The rows of the source's key history, which are not copied: they speak of the keys of
+    /// another server, and the import pins the keys that signed the chain itself.
+    pub key_history_left: u64,
 }
 
 /// What the import did, with the marker and what the source gives.
@@ -483,6 +489,7 @@ const OTHER_TENANT_TABLES: &[&str] = &[
     "user_window_charges",
     "used_credentials",
     DELEGATED_KEYS,
+    "key_history",
 ];
 
 /// The table of the delegated token keys.
@@ -505,6 +512,8 @@ pub(crate) struct Prepared {
     pub(crate) delegated_keys: u64,
     /// The values of each [`Copied::unique`] column, per table, in [`copied`]'s order.
     pub(crate) unique: Vec<Vec<String>>,
+    /// The rows of the source's key history, which stay behind.
+    pub(crate) key_history_left: u64,
     /// The marker to write.
     pub(crate) marker: TenantImportMarker,
     pub(crate) dry_run: bool,
@@ -776,6 +785,7 @@ pub(crate) fn prepare(ask: &TenantImport) -> Result<Prepared, TenantImportError>
             ),
         ));
     }
+    let key_history_left = source.count(spec("key_history"))?;
     Ok(Prepared {
         tenant,
         source,
@@ -786,6 +796,7 @@ pub(crate) fn prepare(ask: &TenantImport) -> Result<Prepared, TenantImportError>
         digests,
         delegated_keys,
         unique,
+        key_history_left,
         marker,
         dry_run: ask.dry_run,
         held_kids: ask.held_kids.clone(),
@@ -1231,6 +1242,7 @@ impl Prepared {
                 .max(),
             tables: self.digests.clone(),
             delegated_keys: self.delegated_keys,
+            key_history_left: self.key_history_left,
         }
     }
 

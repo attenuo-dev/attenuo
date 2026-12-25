@@ -58,6 +58,7 @@ const TABLES: &[&str] = &[
     "encryption_replaced",
     "delegated_keys",
     "sink_notes",
+    "key_history",
 ];
 
 /// Tables that hold no `tenant` column on purpose, and so are not in [`TABLES`]: `(table, why)`.
@@ -621,6 +622,15 @@ const PLATFORM_SCOPE: &[(&str, &str, usize, &str)] = &[
         "`attenuo store import`: its transactions check that the target is empty and read the \
          copy back for its digest, every tenant's rows; it writes each tenant's rows under \
          that tenant's setting, which platform scope does not replace",
+    ),
+    (
+        "attenuo-audit/src/postgres/key_history.rs",
+        "platform_snapshot",
+        1,
+        "whether a retained checkpoint or an anchor names a key, for the default tenant: over \
+         every chain without a key of its own, as the store's signing kids are counted, read \
+         with no fence because a standby asks at start-up too; the rows are read through \
+         `trust.rs` only",
     ),
     (
         "attenuo-audit/src/postgres/key_rows.rs",

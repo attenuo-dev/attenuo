@@ -39,6 +39,8 @@ pub struct MemoryAudit {
     shares: crate::chain_share::ChainShares,
     /// `tenant_names` ([`crate::names`]), in memory.
     names: Mutex<BTreeMap<TenantId, crate::names::TenantName>>,
+    /// `key_history` ([`crate::key_history`]), in memory.
+    history: crate::key_history::MemoryKeyHistory,
     /// The key of the tenants' files, made when it is first asked for.
     file_key: Mutex<Option<crate::TenantFileKey>>,
 }
@@ -74,6 +76,25 @@ impl MemoryAudit {
     /// [`AuditError::Poisoned`] when an appender panicked while holding the log's lock.
     pub fn snapshot(&self) -> Result<Vec<AuditEntry>, AuditError> {
         Ok(self.entries.lock()?.clone())
+    }
+}
+
+impl crate::KeyHistoryIn for MemoryAudit {
+    fn key_history(&self, tenant: &TenantId) -> Result<Vec<crate::KeyHistoryRow>, AuditError> {
+        self.history.read(tenant)
+    }
+
+    fn add_key_history(
+        &self,
+        tenant: &TenantId,
+        rows: &[crate::KeyHistoryRow],
+    ) -> Result<(), AuditError> {
+        self.history.add(tenant, rows)
+    }
+
+    /// Nothing signs the memory log: no key is named.
+    fn log_names_signer(&self, _tenant: &TenantId, _kid: &str) -> Result<bool, AuditError> {
+        Ok(false)
     }
 }
 

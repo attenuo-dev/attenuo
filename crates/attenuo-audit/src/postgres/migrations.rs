@@ -29,7 +29,7 @@ use crate::key_rows::REPLACED_KEYS_SCHEMA;
 
 /// The schema version this build writes and reads on Postgres: the last step of
 /// `MIGRATIONS`, equal to [`SCHEMA_VERSION`](crate::SCHEMA_VERSION) of SQLite.
-pub const POSTGRES_SCHEMA_VERSION: u32 = REPLACED_KEYS_SCHEMA;
+pub const POSTGRES_SCHEMA_VERSION: u32 = crate::key_history::KEY_HISTORY_SCHEMA;
 
 /// One step of the schema.
 pub(crate) struct Migration {
@@ -2046,6 +2046,77 @@ CREATE TRIGGER cluster_in_force_entries_deletes AFTER DELETE ON cluster_in_force
 CREATE TRIGGER cluster_in_force_entries_no_truncate BEFORE TRUNCATE ON cluster_in_force_entries
     FOR EACH STATEMENT EXECUTE FUNCTION audit_refuse();";
 
+/// The version [`KEY_HISTORY_SCHEMA`](crate::key_history::KEY_HISTORY_SCHEMA): the key history
+/// ([`crate::key_history`]), as SQLite's step of the same version. One new table, empty, which
+/// no server writes yet.
+///
+/// `key_history` holds one row per event of a key, `(tenant, n)`, for every tenant and the
+/// platform, which has an audit chain of its own. It has row-level security as the other tenant
+/// tables. The forms are those of `KeyHistoryRow::check`, all of them: the table takes no row
+/// that a read refuses. `source` is held to its form and not to a list, so that a new key
+/// service needs no schema step; a new event does. `n` ends at `KEY_HISTORY_MAX`.
+///
+/// `kid` is the digest of `public_key` as `Issuer::public_key_id` makes it: the first 16 bytes
+/// of the SHA-256 over the key in its DER form (the 12 bytes `302a..2100` that begin every
+/// Ed25519 public key, then the key), in base64url without padding. `sha256(bytea)` is in
+/// Postgres 11 and later, and attenuo needs 15.
+///
+/// A row is only added. `key_history_guard` refuses every update and every delete, for the
+/// schema's owner too, an insert whose `n` is not one more than the tenant's highest, and one
+/// whose `kid` is not that of its key; a truncate is refused as for the audit tables. Of two
+/// transactions that add the same `n`, which do not see each other's rows, the primary key refuses
+/// the second. The runtime role may read and insert, and has no right to change or delete.
+///
+/// The platform scope is set first (the rule of version 13); no other table is read or
+/// changed.
+const V_KEY_HISTORY: &str = concat!(
+    r#"
+SELECT pg_catalog.set_config('attenuo.scope', 'platform', true);
+CREATE TABLE key_history (
+    tenant      TEXT    NOT NULL CHECK (tenant ~ '^[a-z][a-z0-9-]{0,39}$'),
+    n           BIGINT  NOT NULL CHECK (n BETWEEN 1 AND 10000),
+    event       TEXT    NOT NULL CHECK (event IN ('audit', 'audit_before', 'audit_dropped',
+                                                  'tokens_direct', 'tokens_delegated')),
+    kid         TEXT    NOT NULL CHECK (kid ~ '^[A-Za-z0-9_-]{1,64}$'),
+    public_key  BYTEA   NOT NULL CHECK (octet_length(public_key) = 32),
+    source      TEXT    NOT NULL CHECK (source ~ '^[a-z0-9_]{1,32}$'),
+    at          BIGINT  NOT NULL CHECK (at BETWEEN 0 AND 253402300799),
+    longest     BIGINT  NULL CHECK (longest BETWEEN 1 AND 253402300799),
+    first_known BOOLEAN NOT NULL,
+    epoch       BIGINT  NULL CHECK (epoch >= 0),
+    PRIMARY KEY (tenant, n),
+    CONSTRAINT key_history_longest
+        CHECK ((longest IS NOT NULL) = (event IN ('tokens_direct', 'tokens_delegated'))),
+    CONSTRAINT key_history_external
+        CHECK (source <> 'file' OR event NOT IN ('audit_before', 'audit_dropped'))
+);
+CREATE FUNCTION key_history_guard() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+BEGIN
+    IF TG_OP <> 'INSERT' THEN
+        RAISE EXCEPTION 'attenuo: key_history rows are only added';
+    END IF;
+    IF NEW.n IS DISTINCT FROM
+       (SELECT coalesce(max(h.n), 0) + 1 FROM key_history h WHERE h.tenant = NEW.tenant) THEN
+        RAISE EXCEPTION 'attenuo: row % of the key history of tenant % is not the next one',
+            NEW.n, NEW.tenant;
+    END IF;
+    IF NEW.kid <> rtrim(translate(encode(substr(sha256(
+        decode('302a300506032b6570032100', 'hex') || NEW.public_key), 1, 16), 'base64'),
+        '+/', '-_'), '=') THEN
+        RAISE EXCEPTION 'attenuo: row % of the key history of tenant % does not name its own key',
+            NEW.n, NEW.tenant;
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER key_history_changes BEFORE INSERT OR UPDATE OR DELETE ON key_history
+    FOR EACH ROW EXECUTE FUNCTION key_history_guard();
+CREATE TRIGGER key_history_no_truncate BEFORE TRUNCATE ON key_history
+    FOR EACH STATEMENT EXECUTE FUNCTION audit_refuse();
+"#,
+    history_tenant_tables!(row_security)
+);
+
 /// Every step, oldest first. Append only.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -2372,6 +2443,17 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         // know; marking the step incompatible makes the refusal plain (`SchemaTooNew`).
         compatible_from: REPLACED_KEYS_SCHEMA,
         sql: V_REPLACED,
+    },
+    Migration {
+        version: crate::key_history::KEY_HISTORY_SCHEMA,
+        description: "the key history: `key_history`, empty, with row-level security: from when \
+                      on a key signed the audit chain or the tokens of a tenant; a row is only \
+                      added, one more than the tenant's highest, and never changed or deleted \
+                      (`key_history_guard`); no other table is read or changed",
+        // As the delegated token keys: the runtime role gets grants an older build does not
+        // know, and its start-up check refuses them.
+        compatible_from: crate::key_history::KEY_HISTORY_SCHEMA,
+        sql: V_KEY_HISTORY,
     },
 ];
 
@@ -2872,12 +2954,20 @@ const ENTRIES_TRIGGERS: &[(&str, &str, &str)] = &[
     ("cluster_in_force_entries_no_truncate", "cluster_in_force_entries", "audit_refuse"),
 ];
 
+/// The triggers of the key history.
+#[rustfmt::skip]
+const HISTORY_TRIGGERS: &[(&str, &str, &str)] = &[
+    ("key_history_changes", "key_history", "key_history_guard"),
+    ("key_history_no_truncate", "key_history", "audit_refuse"),
+];
+
 /// The triggers a schema at `version` has: those of the tenants' chains from version 14 on,
 /// with their prune guards from version 15 on, the guard of the tenants' export cursors from
 /// version 17 on, the guards of `tenant_names` from version 18 on, the guard of an imported
 /// chain's `chain_meta` row from version 19 on, the guards of the encryption tables from
-/// version 21 on, the guard of the delegated token keys from the version that adds them, and
-/// the guard of the entries of the digests in force from version 25 on.
+/// version 21 on, the guard of the delegated token keys from the version that adds them, the
+/// guard of the entries of the digests in force from version 25 on, and the guard of the key
+/// history from the version that adds it.
 fn expected_triggers(version: u32) -> Vec<(&'static str, &'static str, &'static str)> {
     let mut all = AUDIT_TRIGGERS.to_vec();
     match version {
@@ -2903,13 +2993,17 @@ fn expected_triggers(version: u32) -> Vec<(&'static str, &'static str, &'static 
     if version >= 25 {
         all.extend_from_slice(ENTRIES_TRIGGERS);
     }
+    if version >= crate::key_history::KEY_HISTORY_SCHEMA {
+        all.extend_from_slice(HISTORY_TRIGGERS);
+    }
     all
 }
 
 /// The tables with row-level security in a schema at `version`: the lease-store tables from
 /// version 13, the tables of the tenants' chains from version 14, the pending records from
 /// version 15, the notices and the tenants' export cursors from version 17, the tables of
-/// encryption keys from version 21, then the delegated token keys and the replaced keys.
+/// encryption keys from version 21, then the delegated token keys, the replaced keys and the key
+/// history.
 pub(super) fn tenant_tables_at(version: u32) -> Vec<&'static str> {
     match version {
         ..=12 => Vec::new(),
@@ -2919,6 +3013,7 @@ pub(super) fn tenant_tables_at(version: u32) -> Vec<&'static str> {
         17..=20 => super::TENANT_TABLES_17.to_vec(),
         21 | 22 => super::TENANT_TABLES_21.to_vec(),
         v if v < REPLACED_KEYS_SCHEMA => super::TENANT_TABLES_23.to_vec(),
+        v if v < crate::key_history::KEY_HISTORY_SCHEMA => super::TENANT_TABLES_28.to_vec(),
         _ => super::TENANT_TABLES.to_vec(),
     }
 }
@@ -3076,6 +3171,9 @@ const DELEGATION_GUARDS: &[(&str, &str)] = &[("delegated_keys_guard", "delegated
 /// The trigger function of `cluster_in_force_entries`, compared as those are.
 const ENTRIES_GUARDS: &[(&str, &str)] =
     &[("cluster_in_force_entries_guard", "cluster_in_force_entries")];
+/// The trigger function of `key_history` the start-up check compares with the migration's, as
+/// [`V18_GUARDS`]: it keeps the rows as they were added, in one order without a gap.
+const HISTORY_GUARDS: &[(&str, &str)] = &[("key_history_guard", "key_history")];
 
 /// The guards [`guard_bodies_ready`] checks at `version`, each with its table and the SQL of
 /// the migration that made it last (a later entry of a name takes the place of an earlier).
@@ -3102,6 +3200,9 @@ fn guards_at(version: u32) -> Vec<(&'static str, &'static str, &'static str)> {
     }
     if version >= 25 {
         add(ENTRIES_GUARDS, V25);
+    }
+    if version >= crate::key_history::KEY_HISTORY_SCHEMA {
+        add(HISTORY_GUARDS, V_KEY_HISTORY);
     }
     all
 }
@@ -3625,6 +3726,20 @@ fn grant_runtime(tx: &mut Tx<'_>, schema: &str) -> Result<(), AuditError> {
                  GRANT UPDATE (withdrawn_at) ON delegated_keys TO attenuo_runtime;",
             )?;
         }
+        // The key history: rows are only added.
+        let history: bool = get(
+            &tx.query_one(
+                "SELECT to_regclass(quote_ident($1) || '.key_history') IS NOT NULL",
+                &[&schema],
+            )?,
+            0,
+        )?;
+        if history {
+            tx.batch(
+                "REVOKE UPDATE, DELETE, TRUNCATE ON key_history FROM attenuo_runtime;
+                 GRANT SELECT, INSERT ON key_history TO attenuo_runtime;",
+            )?;
+        }
     }
     if role_exists(tx, "attenuo_prune")? {
         tx.batch(&format!(
@@ -3680,13 +3795,12 @@ mod tests {
     }
 
     /// A build of the version before does not run on version 22, where it would let a person
-    /// sign in whose account is blocked, nor on 23 to 26, which hold a table or an index it does
-    /// not know, nor on 27, which has the number alone, nor on 28, with the table of what a rewrap
-    /// replaced: it refuses the schema (`SchemaTooNew`), at open and at a takeover. This build
-    /// runs on each.
+    /// sign in whose account is blocked, nor on a later one, which holds a table or an index it
+    /// does not know: it refuses the schema (`SchemaTooNew`), at open and at a takeover. This
+    /// build runs on each.
     #[test]
-    fn a_build_of_the_version_before_does_not_run_on_versions_22_to_28() {
-        for version in [22, 23, 24, 25, 26, 27, 28] {
+    fn a_build_of_the_version_before_does_not_run_on_version_22_or_a_later_one() {
+        for version in 22..=POSTGRES_SCHEMA_VERSION {
             let step = MIGRATIONS.iter().find(|m| m.version == version).unwrap();
             assert!(!runs_on(version - 1, step.version, step.compatible_from));
             assert!(runs_on(version, step.version, step.compatible_from));
@@ -3916,6 +4030,7 @@ mod tests {
         all.extend(super::super::ENCRYPTION_TENANT_TABLES);
         all.extend(super::super::DELEGATION_TENANT_TABLES);
         all.extend(super::super::REPLACED_TENANT_TABLES);
+        all.extend(super::super::HISTORY_TENANT_TABLES);
         all.sort_unstable();
         let mut tenant_tables = super::super::TENANT_TABLES.to_vec();
         tenant_tables.sort_unstable();
@@ -3960,6 +4075,14 @@ mod tests {
         assert_eq!(tenant_tables_at(21), super::super::TENANT_TABLES_21);
         assert_eq!(tenant_tables_at(22), super::super::TENANT_TABLES_21);
         assert_eq!(tenant_tables_at(23), super::super::TENANT_TABLES_23);
+        assert_eq!(
+            tenant_tables_at(POSTGRES_SCHEMA_VERSION),
+            super::super::TENANT_TABLES
+        );
+        assert_eq!(
+            tenant_tables_at(REPLACED_KEYS_SCHEMA),
+            super::super::TENANT_TABLES_28
+        );
         let guards = guards_at(21);
         for (name, _) in V21_GUARDS {
             let found: Vec<_> = guards.iter().filter(|(n, _, _)| n == name).collect();
@@ -3998,7 +4121,7 @@ mod tests {
         assert_eq!(V_REPLACED.matches("ROW LEVEL SECURITY").count(), 2);
         assert_eq!(V_REPLACED.matches("CREATE POLICY").count(), 2);
         let at = |v| tenant_tables_at(v);
-        assert_eq!(at(REPLACED_KEYS_SCHEMA), super::super::TENANT_TABLES);
+        assert_eq!(at(REPLACED_KEYS_SCHEMA), super::super::TENANT_TABLES_28);
         assert_eq!(at(REPLACED_KEYS_SCHEMA - 1), super::super::TENANT_TABLES_23);
     }
 
@@ -4147,6 +4270,67 @@ mod tests {
             expected_triggers(v)
                 .iter()
                 .filter(|(_, t, _)| *t == "delegated_keys")
+                .count()
+        };
+        assert_eq!((triggers(before), triggers(at)), (0, 2));
+
+        let step = MIGRATIONS.iter().find(|m| m.version == at).unwrap();
+        assert!(!runs_on(before, step.version, step.compatible_from));
+        assert!(runs_on(at, step.version, step.compatible_from));
+    }
+
+    /// The migration of the key history gives row-level security to its one table and to
+    /// nothing else, sets the platform scope before any statement, adds its guard and its
+    /// triggers to the start-up check, and leaves the check of the version before as it was. A
+    /// build of the version before does not run on it.
+    #[test]
+    fn the_key_history_migration_covers_its_table_and_nothing_more() {
+        assert_eq!(super::super::HISTORY_TENANT_TABLES, ["key_history"]);
+        for line in [
+            "CREATE TABLE key_history (",
+            "ALTER TABLE key_history ENABLE ROW LEVEL SECURITY;",
+            "ALTER TABLE key_history FORCE ROW LEVEL SECURITY;",
+            "CREATE POLICY tenant_rows ON key_history AS PERMISSIVE FOR ALL TO PUBLIC ",
+            "CREATE POLICY platform_read ON key_history AS PERMISSIVE FOR SELECT TO PUBLIC ",
+        ] {
+            assert_eq!(V_KEY_HISTORY.matches(line).count(), 1, "{line}");
+        }
+        assert_eq!(V_KEY_HISTORY.matches("CREATE TABLE").count(), 1);
+        assert_eq!(
+            V_KEY_HISTORY.matches("ENABLE ROW LEVEL SECURITY").count(),
+            1
+        );
+        assert_eq!(V_KEY_HISTORY.matches("CREATE POLICY").count(), 2);
+        let first = V_KEY_HISTORY
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap();
+        assert_eq!(
+            first,
+            "SELECT pg_catalog.set_config('attenuo.scope', 'platform', true);"
+        );
+
+        let at = crate::key_history::KEY_HISTORY_SCHEMA;
+        let before = at - 1;
+        assert!(tenant_tables_at(at).contains(&"key_history"));
+        assert!(!tenant_tables_at(before).contains(&"key_history"));
+        assert!(tenant_tables_at(before).contains(&"delegated_keys"));
+        let guard = |v| {
+            guards_at(v)
+                .into_iter()
+                .find(|(_, t, _)| *t == "key_history")
+        };
+        assert_eq!(
+            guard(at),
+            Some(("key_history_guard", "key_history", V_KEY_HISTORY))
+        );
+        assert_eq!(guard(before), None);
+        assert!(function_body(V_KEY_HISTORY, "key_history_guard", "s").is_some());
+        assert!(function_search_path(V_KEY_HISTORY, "key_history_guard", "s").is_some());
+        let triggers = |v| {
+            expected_triggers(v)
+                .iter()
+                .filter(|(_, t, _)| *t == "key_history")
                 .count()
         };
         assert_eq!((triggers(before), triggers(at)), (0, 2));

@@ -412,6 +412,16 @@ macro_rules! with_cases {
             delegated_keys_a_retired_name_keeps_none_in_force => cases::delegated_keys::a_retired_name_keeps_none_in_force, [];
             delegated_keys_a_second_handle_sees_them => cases::delegated_keys::a_second_handle_sees_them, [SecondHandle];
             delegated_keys_a_row_that_does_not_check_is_a_store_error => cases::delegated_keys::a_row_that_does_not_check_is_a_store_error, [RawKeyRows];
+            // The key history (`docs/design/kms-signer-plan.md`, PR 4a).
+            key_history_add_and_read_back => cases::key_history::add_and_read_back, [];
+            key_history_each_tenant_keeps_its_rows => cases::key_history::each_tenant_keeps_its_rows, [];
+            key_history_two_writers_at_once_leave_no_gap => cases::key_history::two_writers_at_once_leave_no_gap, [];
+            key_history_a_history_past_its_bound_is_an_error => cases::key_history::a_history_past_its_bound_is_an_error, [RawKeyRows];
+            key_history_a_history_changed_behind_the_store_is_an_error => cases::key_history::a_history_changed_behind_the_store_is_an_error, [RawKeyRows];
+            key_history_the_log_names_the_keys_of_what_it_retains => cases::key_history::the_log_names_the_keys_of_what_it_retains, [SignedLog];
+            key_history_the_edges_of_a_prune_name_their_keys => cases::key_history::the_edges_of_a_prune_name_their_keys, [SignedLog];
+            key_history_the_chains_of_the_tenants_count_as_signing_kids_counts_them => cases::key_history::the_chains_of_the_tenants_count_as_signing_kids_counts_them, [SignedLog];
+            key_history_the_default_answer_takes_a_tenants_anchor_and_not_the_platforms_chain => cases::key_history::the_default_answer_takes_a_tenants_anchor_and_not_the_platforms_chain, [SignedLog];
             // The DPoP restart fence's node marker (beside the plan's items: a trait method of
             // every server store).
             node_marker_never_goes_back => cases::node_marker::never_goes_back, [NodeMarker];

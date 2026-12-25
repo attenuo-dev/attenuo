@@ -69,6 +69,12 @@
 //! the certificates the audit records name stay readable. A row whose certificate says
 //! something else than its columns is refused (`bad_value`).
 //!
+//! **The key history** (`key_history`) is copied whole, the platform's too: it says from when on
+//! a key signed the log or the tokens, which the first server on the copy cannot find out again.
+//! Its rows keep a null epoch, since no leader wrote them. A row whose `kid` is not the digest of
+//! its public key, an event this build does not know and a gap in the numbers are refused
+//! (`bad_value`).
+//!
 //! **Not copied.** The console's sign-ins in progress and sessions ([`NOT_COPIED_TABLES`]):
 //! operators sign in again. Their accounts and groups are copied, with the change counter, so
 //! that a person who was blocked stays blocked. `checkpoint_deliveries` starts empty (the
@@ -95,8 +101,8 @@ use crate::prune::StoredAnchor;
 use crate::sqlite::import_source::Source;
 use crate::store_copy::digest::{Digester, TableDigest, Value};
 use crate::store_copy::{
-    format_check, refuse, row_check, TableSpec, Ty, ANCHORS, AUDIT, BUDGET_META, CHAIN_META,
-    CHAIN_TABLES, CHECKPOINTS, ENCRYPTION_SPECS, ENCRYPTION_TABLES, NOT_COPIED_TABLES,
+    format_check, refuse, row_check, HistoryOrder, TableSpec, Ty, ANCHORS, AUDIT, BUDGET_META,
+    CHAIN_META, CHAIN_TABLES, CHECKPOINTS, ENCRYPTION_SPECS, ENCRYPTION_TABLES, NOT_COPIED_TABLES,
     POSTGRES_ONLY, TABLES, TENANT_ANCHORS, TENANT_AUDIT, TENANT_CHECKPOINTS, TENANT_EXPORT_CURSORS,
     TENANT_NAMES,
 };
@@ -583,6 +589,7 @@ pub(crate) const NON_EMPTY: &str = "SELECT array_remove(ARRAY[ \
      CASE WHEN EXISTS (SELECT 1 FROM used_credentials) THEN 'used_credentials' END, \
      CASE WHEN EXISTS (SELECT 1 FROM notice_outbox) THEN 'notice_outbox' END, \
      CASE WHEN EXISTS (SELECT 1 FROM delegated_keys) THEN 'delegated_keys' END, \
+     CASE WHEN EXISTS (SELECT 1 FROM key_history) THEN 'key_history' END, \
      CASE WHEN EXISTS (SELECT 1 FROM audit_export_cursors) THEN 'audit_export_cursors' END, \
      CASE WHEN EXISTS (SELECT 1 FROM console_logins) THEN 'console_logins' END, \
      CASE WHEN EXISTS (SELECT 1 FROM console_sessions) THEN 'console_sessions' END, \
@@ -759,9 +766,11 @@ fn prescan(
     last_signed: Option<u64>,
     now: OffsetDateTime,
 ) -> Result<(), ImportError> {
+    let mut history = HistoryOrder::default();
     for spec in TABLES.iter().chain([&AUDIT]) {
         source.rows(spec, |values| {
             row_check(spec, &values, head_seq)?;
+            history.row(spec, &values)?;
             if spec.name == AUDIT.name {
                 tail_check(&values, last_signed, now)?;
                 format_check(&values, source.min_reader_version)?;

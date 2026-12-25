@@ -50,6 +50,7 @@ Section 1 lists what holds tenant-relevant state today, read from the code. Sect
 | `console_sessions`, `console_logins` | new | SSO sessions and pending logins (PR 14) |
 | `console_accounts`, `console_groups`, `console_group_members`, `console_scim_state` | new | unchanged, platform-wide: they belong to the one console provider ([SCIM plan](saml-scim-plan.md)) |
 | `delegated_keys` | new, tenant and key id | the certificates of the tenant's delegated token keys ([KMS plan](kms-signer-plan.md), PR 3b); the platform has none |
+| `key_history` | new, tenant and number | from when on a key signed the tenant's audit chain or tokens ([KMS plan](kms-signer-plan.md), PR 4a); the platform has rows too. The first writer in the server is for the default tenant; the writers for the tenants and the platform chain come before tenancy can be turned on |
 | `cluster_epoch`, `cluster_lease`, `cluster_nodes` | `id = 1`, node id | unchanged, platform-wide |
 
 ## 2. Rules for every PR

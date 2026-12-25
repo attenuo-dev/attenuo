@@ -129,6 +129,18 @@ fn fill_delegated_keys(db: &Path) {
     }
 }
 
+/// Two rows of the key history in the file of a stopped server: no server writes them yet.
+fn fill_key_history(db: &Path) {
+    use attenuo_audit::KeyHistoryIn as _;
+    let log = attenuo_audit::SqliteAudit::open(db).unwrap();
+    let rows = [
+        audit_common::history::row(1, 1),
+        audit_common::history::tokens_row(2, 2),
+    ];
+    log.add_key_history(&attenuo_core::TenantId::default_tenant(), &rows)
+        .unwrap();
+}
+
 /// A console operator in a group, and blocked, in the file of a stopped server: no server
 /// writes accounts yet.
 fn fill_accounts(db: &Path) {
@@ -433,6 +445,7 @@ async fn a_real_servers_store_is_imported() {
     assert_eq!(v["refused"]["code"], "in_use", "{v}");
     stop(server, state).await;
     fill_delegated_keys(&db);
+    fill_key_history(&db);
     fill_accounts(&db);
     let was = bytes(&db);
 
@@ -449,7 +462,7 @@ async fn a_real_servers_store_is_imported() {
     assert_eq!(report["verify"]["ok"], true, "{report}");
     assert_eq!(report["pruned_through"], 100);
     let tables = report["tables"].as_array().unwrap();
-    assert_eq!(tables.len(), 27);
+    assert_eq!(tables.len(), 28);
     for t in tables {
         assert!(
             t["rows"].as_u64().unwrap() > 0,

@@ -451,6 +451,36 @@ pub const SKIPS: &[Skip] = &[
     },
     Skip {
         backend: "memory",
+        case: "key_history_the_log_names_the_keys_of_what_it_retains",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
+        case: "key_history_the_chains_of_the_tenants_count_as_signing_kids_counts_them",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
+        case: "key_history_the_edges_of_a_prune_name_their_keys",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
+        case: "key_history_the_default_answer_takes_a_tenants_anchor_and_not_the_platforms_chain",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
+        case: "key_history_a_history_past_its_bound_is_an_error",
+        reason: NO_RAW_KEY_ROWS,
+    },
+    Skip {
+        backend: "memory",
+        case: "key_history_a_history_changed_behind_the_store_is_an_error",
+        reason: NO_RAW_KEY_ROWS,
+    },
+    Skip {
+        backend: "memory",
         case: "pending_records_drained_and_refused_at_the_bound",
         reason: NO_PENDING_RECORDS,
     },
@@ -477,6 +507,16 @@ pub const SKIPS: &[Skip] = &[
     Skip {
         backend: "sqlite-memory",
         case: "delegated_keys_a_row_that_does_not_check_is_a_store_error",
+        reason: NO_RAW_KEY_ROWS_IN_MEMORY,
+    },
+    Skip {
+        backend: "sqlite-memory",
+        case: "key_history_a_history_past_its_bound_is_an_error",
+        reason: NO_RAW_KEY_ROWS_IN_MEMORY,
+    },
+    Skip {
+        backend: "sqlite-memory",
+        case: "key_history_a_history_changed_behind_the_store_is_an_error",
         reason: NO_RAW_KEY_ROWS_IN_MEMORY,
     },
     Skip {
@@ -634,15 +674,15 @@ fn skip_counts_per_backend() {
     assert_eq!(
         counts,
         [
-            ("memory", 82),
+            ("memory", 88),
             ("sqlite", 3),
-            ("sqlite-memory", 17),
+            ("sqlite-memory", 19),
             ("postgres", 0)
         ],
         "cases run: {} per backend",
         CASES.len()
     );
-    assert_eq!(SKIPS.len(), 102);
+    assert_eq!(SKIPS.len(), 110);
 }
 
 /// How many second-tenant runs each backend refuses; every entry names a case, on backends

@@ -350,6 +350,7 @@ fn report_shape(v: &Value, kept: bool) {
             "entries",
             "head_hash",
             "head_seq",
+            "key_history_left",
             "kids",
             "pruned_through"
         ]
@@ -391,6 +392,7 @@ fn checked_imported_once_and_reported<S: PartialEq + std::fmt::Debug>(
     assert_eq!(dry.json["written"], false);
     assert_eq!(dry.json["source_chain"]["entries"], 4);
     assert_eq!(dry.json["source_chain"]["head_seq"], 4);
+    assert_eq!(dry.json["source_chain"]["key_history_left"], 0);
     assert_eq!(
         dry.json["source_chain"]["kids"],
         json!([place.source_key.key_id()])
@@ -404,6 +406,7 @@ fn checked_imported_once_and_reported<S: PartialEq + std::fmt::Debug>(
         "{t}"
     );
     assert!(t.contains("run this again without --dry-run"), "{t}");
+    assert!(!t.contains("not copied:"), "{t}");
     let last = dry.lines.last().unwrap();
     assert!(
         last.starts_with("the [tenancy.imports.gamma] lines are known only after the import"),
@@ -939,6 +942,7 @@ fn text_from_elsewhere_is_printed_escaped_and_cut() {
         pruned_through: Some(7),
         tables: Vec::new(),
         delegated_keys: 0,
+        key_history_left: 3,
     };
     let report = TenantImportReport::Imported(Box::new(marker), rows);
     let a = reported(&named, &target, &gamma(), &servers, &report);
@@ -953,6 +957,12 @@ fn text_from_elsewhere_is_printed_escaped_and_cut() {
         assert!(t.contains(part), "{part}: {t}");
     }
     check(a.json["source_chain"]["kids"][0].as_str().unwrap());
+    // What the import leaves behind is said, by its number.
+    assert!(
+        t.contains("not copied:      3 row(s) of the source's key history (key_history)"),
+        "{t}"
+    );
+    assert_eq!(a.json["source_chain"]["key_history_left"], 3);
 }
 
 /// The next steps in an order that can be followed. On SQLite the one start writes the

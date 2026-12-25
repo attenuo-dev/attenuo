@@ -18,9 +18,9 @@ use attenuo_audit::sealed_log::{
 };
 use attenuo_audit::{
     enable_encryption_record, AuditChainsIn, AuditEntry, AuditLog, AuditSink, ChainOptions,
-    EncryptionState, KeyCheck, KeyRefusal, KeyRow, KeyRowsIn, PostgresAudit, PostgresConfig,
-    PostgresLeaseStore, SealingFault, SetValuesSealed, SqliteAudit, SqliteLeaseStore,
-    SEALED_READER_VERSION,
+    EncryptionState, KeyCheck, KeyHistoryIn, KeyRefusal, KeyRow, KeyRowsIn, PostgresAudit,
+    PostgresConfig, PostgresLeaseStore, SealingFault, SetValuesSealed, SqliteAudit,
+    SqliteLeaseStore, SEALED_READER_VERSION,
 };
 use attenuo_core::{Decision, DecisionRecord, EncryptionInfo, RecordKind, TenantId};
 
@@ -28,7 +28,7 @@ use crate::audit::{keys, now};
 use crate::common::enabling::HMAC_KEYS;
 use crate::common::record;
 use crate::common::sealed::revocation;
-use crate::import::{populated, refused, setup, Target};
+use crate::import::{history_rows, populated, refused, setup, Target};
 use crate::import_chains::{changed, enabled_store, unconstrained, Keys};
 use crate::tenant_import::checkpoint_wal;
 
@@ -198,7 +198,8 @@ impl Sealed {
 
 /// A tenant with keys of its own goes over with the default tenant's: each key is asked for
 /// under its tenant, the entries are the source's and open under the same keys, and the forget
-/// markers keep their numbers, with their trigger on again.
+/// markers keep their numbers, with their trigger on again. The key history of each tenant and
+/// of the platform goes over too, in the clear as it is.
 #[test]
 fn the_keys_of_every_tenant_go_over_with_the_chains() {
     copy_every_tenant("the_keys_of_every_tenant_go_over_with_the_chains", None);
@@ -227,7 +228,10 @@ fn copy_every_tenant(test: &str, role: Option<&str>) {
     let Some((config, _, dir)) = setup(test) else {
         return;
     };
-    let source = sealed_store(dir);
+    // The store of the other import tests has rows of the default tenant and of the platform.
+    let source = sealed_store_after(dir, |log| {
+        history_rows(log, &acme());
+    });
     let target = Target::new(&config);
     let mut login = target.config.clone();
     login.session_role = role.map(str::to_owned);
@@ -301,6 +305,13 @@ fn copy_every_tenant(test: &str, role: Option<&str>) {
     let stored: String = c.query_row(names, [], |r| r.get(0)).unwrap();
     assert_eq!(copied, stored, "the sealed run-limit keys, as stored");
     assert_eq!(rows.run_limit_keys().sealed_under(), ["dek-1"]);
+    let mut history = report.tables.iter().filter(|t| t.table == "key_history");
+    assert_eq!(history.next().map(|t| t.rows), Some(9));
+    for t in [TenantId::default_tenant(), acme(), TenantId::platform()] {
+        let copied = pg.key_history(&t).unwrap();
+        assert_eq!(copied, sqlite.key_history(&t).unwrap(), "{t}");
+        assert_eq!(copied.len(), 3, "{t}");
+    }
     for t in [TenantId::default_tenant(), acme()] {
         let read = |log: &dyn AuditLog, chains: &dyn AuditChainsIn| -> Vec<AuditEntry> {
             if t.is_default() {

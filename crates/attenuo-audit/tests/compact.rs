@@ -1590,3 +1590,34 @@ fn a_compaction_and_a_backup_carry_the_notes_of_deliveries() {
     compact(&path, options()).unwrap();
     assert_eq!(noted(&path), Some(newest), "the compacted file");
 }
+
+/// The key history is in a compacted file and in a backup, row for row and in its order.
+#[test]
+fn a_compaction_and_a_backup_carry_the_key_history() {
+    use attenuo_audit::KeyHistoryIn;
+    use common::history::{row, tokens_row};
+    let dir = tempfile::tempdir().unwrap();
+    let path = small_file(dir.path(), &issuer());
+    let tenants = [
+        attenuo_core::TenantId::default_tenant(),
+        attenuo_core::TenantId::platform(),
+    ];
+    {
+        let log = SqliteAudit::open(&path).unwrap();
+        log.add_key_history(&tenants[0], &[row(1, 1), tokens_row(2, 2)])
+            .unwrap();
+        log.add_key_history(&tenants[0], &[row(3, 3)]).unwrap();
+        log.add_key_history(&tenants[1], &[row(1, 4)]).unwrap();
+    }
+    let rows = |path: &Path| {
+        let log = SqliteAudit::open(path).unwrap();
+        tenants.each_ref().map(|t| log.key_history(t).unwrap())
+    };
+    let before = rows(&path);
+    assert_eq!(before.each_ref().map(Vec::len), [3, 1]);
+    let copy = dir.path().join("copy.sqlite");
+    attenuo_audit::sqlite::backup(&path, &copy).unwrap();
+    assert_eq!(rows(&copy), before, "the backup");
+    compact(&path, options()).unwrap();
+    assert_eq!(rows(&path), before, "the compacted file");
+}

@@ -11,6 +11,7 @@ pub mod delegated_keys;
 pub mod export;
 pub mod imported_chains;
 pub mod issued;
+pub mod key_history;
 pub mod key_rows;
 pub mod labels;
 pub mod leases;

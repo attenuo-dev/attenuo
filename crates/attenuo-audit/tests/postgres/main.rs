@@ -52,6 +52,7 @@ mod fault_matrix;
 mod import;
 mod import_chains;
 mod import_keys;
+mod key_history;
 mod keys_together;
 mod lock_facts;
 mod locks;

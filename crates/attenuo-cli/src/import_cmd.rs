@@ -438,6 +438,7 @@ fn chain_json(m: &TenantImportMarker, rows: &ImportedRows) -> Value {
         "checkpoints": rows.checkpoints,
         "anchors": rows.anchors,
         "kids": m.source_kids.iter().map(|k| shown(k)).collect::<Vec<_>>(),
+        "key_history_left": rows.key_history_left,
     })
 }
 
@@ -478,6 +479,13 @@ fn chain_lines(m: &TenantImportMarker, rows: &ImportedRows) -> Vec<String> {
             t.table, t.rows, t.sha256
         )
     }));
+    if rows.key_history_left > 0 {
+        out.push(format!(
+            "not copied:      {} row(s) of the source's key history (key_history), which speak of \
+             the source's own keys; the source's file keeps them",
+            rows.key_history_left
+        ));
+    }
     out
 }
 
