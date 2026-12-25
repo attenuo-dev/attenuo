@@ -53,8 +53,17 @@ pub fn sealing_of<L: ChainKeyRecords + 'static>(
     log: &Arc<L>,
     rows: &dyn KeyRowsIn,
 ) -> Arc<TestRecordSealing> {
+    sealing_for(&encrypted(), log, rows)
+}
+
+/// [`sealing_of`] for `tenants`.
+pub fn sealing_for<L: ChainKeyRecords + 'static>(
+    tenants: &[TenantId],
+    log: &Arc<L>,
+    rows: &dyn KeyRowsIn,
+) -> Arc<TestRecordSealing> {
     let log: Arc<dyn ChainKeyRecords> = log.clone();
-    TestRecordSealing::new(&encrypted(), rows, Arc::downgrade(&log))
+    TestRecordSealing::new(tenants, rows, Arc::downgrade(&log))
 }
 
 /// A lease revocation by an operator, which may use the slack.

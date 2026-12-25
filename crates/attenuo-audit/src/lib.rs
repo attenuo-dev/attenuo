@@ -48,6 +48,7 @@ mod hmac_keys;
 pub mod key_bundle;
 pub mod key_check;
 pub mod key_rows;
+mod key_waits;
 pub mod lease;
 pub mod log;
 pub mod memory;

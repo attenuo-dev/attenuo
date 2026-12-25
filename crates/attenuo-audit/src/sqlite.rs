@@ -61,7 +61,7 @@ mod retention;
 mod schema;
 mod signer;
 #[cfg(test)]
-mod signer_tests;
+pub(crate) mod signer_tests;
 mod single_writer;
 #[cfg(test)]
 mod single_writer_tests;
