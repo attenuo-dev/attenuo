@@ -186,6 +186,11 @@ fn the_issuer_is_an_https_url_without_query_or_fragment() {
     let mut e = entry(&wip);
     e.issuer = "http://127.0.0.1:9000".into();
     WagRegistry::from_config(&config(vec![e])).unwrap();
+    refused_with(
+        &wip,
+        |e| e.issuer = "https://u:p@agents.example.com".into(),
+        "carries user info",
+    );
 }
 
 #[test]

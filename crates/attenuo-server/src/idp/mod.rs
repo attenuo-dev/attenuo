@@ -457,8 +457,13 @@ impl IdpRegistry {
                     cfg.issuer.as_str(),
                 ),
             };
-            jwks::check_fetch_url(source)
-                .map_err(|e| anyhow::anyhow!("[[idps]] `{}`: {key} {source:?}: {e}", cfg.issuer))?;
+            jwks::check_fetch_url(source).map_err(|e| {
+                anyhow::anyhow!(
+                    "[[idps]] `{}`: {key} {:?}: {e}",
+                    jwks::url_for_log(&cfg.issuer),
+                    jwks::url_for_log(source)
+                )
+            })?;
             let client = jwks::entry_client(&shared, cfg.ca_pem_path.as_deref(), FETCH_TIMEOUT)
                 .map_err(|e| anyhow::anyhow!("[[idps]] `{}`: {e}", cfg.issuer))?;
             let jwks = JwksCache::new(
@@ -1453,13 +1458,28 @@ mod tests {
                 "jwks_url",
             ),
             (idp("idp", None), "issuer"),
+            (
+                idp("https://u:s3cret@idp.example", None),
+                "\"https://***@idp.example/\": carries user info",
+            ),
+            (
+                idp(
+                    "https://idp.example",
+                    Some("https://u:s3cret@idp.example/jwks"),
+                ),
+                "jwks_url \"https://***@idp.example/jwks\": carries user info",
+            ),
         ] {
             let err = IdpRegistry::from_config(std::slice::from_ref(&bad), "me")
                 .err()
                 .expect("must refuse")
                 .to_string();
             assert!(err.contains(named), "{err}");
+            assert!(!err.contains("s3cret"), "{err}");
         }
+        // An issuer that is not fetched is a name, compared with `iss`.
+        let named = idp("https://u@idp.example", Some("https://idp.example/jwks"));
+        IdpRegistry::from_config(std::slice::from_ref(&named), "me").unwrap();
     }
 
     /// R3 of the Workload Authorization Grant design (ADR-0042): a WAG is never an ID token,

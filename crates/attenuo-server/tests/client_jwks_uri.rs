@@ -1282,6 +1282,11 @@ async fn inline_keys_with_a_url_are_refused_at_startup_and_at_a_reload() {
             remote("agents", "coder", "http://keys.example/jwks", ""),
             "[[agents]] `coder`: jwks_url \"http://keys.example/jwks\": must be https://".into(),
         ),
+        (
+            remote("agents", "coder", "https://u:s3cret@keys.example/jwks", ""),
+            "[[agents]] `coder`: jwks_url \"https://***@keys.example/jwks\": carries user info"
+                .into(),
+        ),
     ] {
         write_config(dir.path(), &keys, &(agent_secret("planner", "p") + &lists));
         let (status, v) = h.reload().await;

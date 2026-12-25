@@ -313,9 +313,8 @@ impl ConsoleOidcSection {
         crate::idp::jwks::check_fetch_url(&self.issuer)
             .map_err(|e| anyhow::anyhow!("[admin_ui.oidc] issuer: {e}"))?;
         let issuer = reqwest::Url::parse(&self.issuer)?;
-        if issuer.query().is_some() || issuer.fragment().is_some() || !issuer.username().is_empty()
-        {
-            anyhow::bail!("[admin_ui.oidc] issuer must have no user, query or fragment");
+        if issuer.query().is_some() || issuer.fragment().is_some() {
+            anyhow::bail!("[admin_ui.oidc] issuer must have no query or fragment");
         }
         if self.client_id.is_empty() {
             anyhow::bail!("[admin_ui.oidc] client_id must not be empty");
@@ -599,7 +598,11 @@ mod tests {
         );
         fails(
             &|s| s.issuer = "https://idp.example.com/?a=b".into(),
-            "no user, query",
+            "no query or fragment",
+        );
+        fails(
+            &|s| s.issuer = "https://u:p@idp.example.com".into(),
+            "issuer: carries user info",
         );
         fails(
             &|s| s.client_id = String::new(),

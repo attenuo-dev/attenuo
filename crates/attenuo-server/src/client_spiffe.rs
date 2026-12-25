@@ -1128,8 +1128,12 @@ impl Sources {
             }
             return Ok(s.clone());
         }
-        crate::idp::jwks::check_fetch_url(url)
-            .map_err(|e| format!("tls_client_spiffe_bundle_url {url:?}: {e}"))?;
+        crate::idp::jwks::check_fetch_url(url).map_err(|e| {
+            format!(
+                "tls_client_spiffe_bundle_url {:?}: {e}",
+                crate::idp::jwks::url_for_log(url)
+            )
+        })?;
         let built = |e: reqwest::Error| {
             format!(
                 "the HTTP client cannot be built ({})",

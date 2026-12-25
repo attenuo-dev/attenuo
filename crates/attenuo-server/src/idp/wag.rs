@@ -270,8 +270,9 @@ impl WagRegistry {
                         .map_err(|e| anyhow::anyhow!("{name}: jwks: {e}"))?,
                 ),
                 (None, Some(url)) => {
-                    jwks::check_fetch_url(url)
-                        .map_err(|e| anyhow::anyhow!("{name}: jwks_url {url:?}: {e}"))?;
+                    jwks::check_fetch_url(url).map_err(|e| {
+                        anyhow::anyhow!("{name}: jwks_url {:?}: {e}", jwks::url_for_log(url))
+                    })?;
                     let client =
                         jwks::entry_client(&shared, cfg.ca_pem_path.as_deref(), FETCH_TIMEOUT)
                             .map_err(|e| anyhow::anyhow!("{name}: {e}"))?;

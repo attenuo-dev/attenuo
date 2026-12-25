@@ -2568,7 +2568,12 @@ fn remote_keys(
                 .into(),
         ));
     }
-    crate::idp::jwks::check_fetch_url(url).map_err(|e| fail(format!("jwks_url {url:?}: {e}")))?;
+    crate::idp::jwks::check_fetch_url(url).map_err(|e| {
+        fail(format!(
+            "jwks_url {:?}: {e}",
+            crate::idp::jwks::url_for_log(url)
+        ))
+    })?;
     let ttl = a
         .jwks_ttl_seconds
         .unwrap_or(DEFAULT_CLIENT_JWKS_TTL_SECONDS);
@@ -4499,6 +4504,12 @@ mod tests {
             "{e}"
         );
         assert!(refused(url("ftp://keys.example/jwks")).contains("must be https://"));
+        // No user info, and the message does not show it.
+        assert!(
+            refused(url("https://u:s3cret@keys.example/jwks")).starts_with(
+                "[[agents]] `coder`: jwks_url \"https://***@keys.example/jwks\": carries user info"
+            )
+        );
         let both = AgentConfig {
             jwks: Some(jwks(&[public(&ed_key(), None)])),
             ..url("https://keys.example/jwks")

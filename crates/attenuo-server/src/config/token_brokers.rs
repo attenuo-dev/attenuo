@@ -12,6 +12,7 @@
 //! the same place, compares their [`normal_form`]. A rule that says a value must be a known one
 //! (`idp`) compares it byte for byte, as the token's `iss` is compared.
 
+use crate::idp::jwks::has_user_info;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -379,20 +380,14 @@ pub(crate) fn check_exchange_keys(at: &str, url: &str, c: &CredentialConfig) -> 
 
 /// The URL rule of a user's credential: `https://`, or `http://` to a loopback host.
 fn check_upstream_url(at: &str, url: &str) -> anyhow::Result<()> {
-    crate::idp::jwks::check_fetch_url(url)
-        .map_err(|e| anyhow::anyhow!("{at}: the upstream url: {e}"))?;
-    let parsed = reqwest::Url::parse(url)?;
-    if has_user_info(&parsed) {
+    if reqwest::Url::parse(url).is_ok_and(|u| has_user_info(&u)) {
         anyhow::bail!(
             "{at}: the upstream url carries user info, a second credential; remove it from the \
              URL"
         );
     }
-    Ok(())
-}
-
-fn has_user_info(url: &reqwest::Url) -> bool {
-    !url.username().is_empty() || url.password().is_some()
+    crate::idp::jwks::check_fetch_url(url)
+        .map_err(|e| anyhow::anyhow!("{at}: the upstream url: {e}"))
 }
 
 /// The client secret of each `[[token_brokers]]` entry, in the order of the entries, as the
@@ -487,15 +482,15 @@ impl Config {
         if !plain(&b.token_url) {
             anyhow::bail!("{at}: token_url must be {PLAIN}");
         }
-        crate::idp::jwks::check_fetch_url(&b.token_url)
-            .map_err(|e| anyhow::anyhow!("{at}: token_url: {e}"))?;
-        let url = reqwest::Url::parse(&b.token_url)?;
-        if has_user_info(&url) {
+        if reqwest::Url::parse(&b.token_url).is_ok_and(|u| has_user_info(&u)) {
             anyhow::bail!(
                 "{at}: token_url carries user info; remove it: attenuo authenticates with \
                  client_id and the secret in client_secret_path"
             );
         }
+        crate::idp::jwks::check_fetch_url(&b.token_url)
+            .map_err(|e| anyhow::anyhow!("{at}: token_url: {e}"))?;
+        let url = reqwest::Url::parse(&b.token_url)?;
         if url.fragment().is_some() {
             anyhow::bail!("{at}: token_url has a fragment; remove it");
         }

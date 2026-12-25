@@ -451,7 +451,12 @@ fn build_entry(cfg: &ActorTrustConfig, client: &reqwest::Client) -> anyhow::Resu
             ))
         }
     };
-    crate::idp::jwks::check_fetch_url(&url).map_err(|e| fail(&format!("key URL {url:?}: {e}")))?;
+    crate::idp::jwks::check_fetch_url(&url).map_err(|e| {
+        fail(&format!(
+            "key URL {:?}: {e}",
+            crate::idp::jwks::url_for_log(&url)
+        ))
+    })?;
     let trust_domain = match &cfg.spiffe_trust_domain {
         Some(td) => {
             let td = td.to_ascii_lowercase();
@@ -879,6 +884,11 @@ mod tests {
                 assert!(err.contains("must be https://"), "{bad}: {err}");
                 assert!(err.contains(bad), "{bad}: {err}");
             }
+        }
+        for cfg in [generic, spiffe].map(|c: fn(&str) -> _| c("https://u:s3cret@wl.example/k")) {
+            let err = ActorTrustRegistry::from_config(&[cfg]).err().unwrap();
+            let want = "key URL \"https://***@wl.example/k\": carries user info";
+            assert!(err.to_string().contains(want), "{err}");
         }
     }
 
