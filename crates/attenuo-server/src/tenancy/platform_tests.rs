@@ -2020,6 +2020,51 @@ async fn a_pinned_tenant_whose_import_is_gone_from_the_store_is_held() {
     retire_gamma(&state).await.expect_err("nothing is written");
 }
 
+/// A tenant that is held for its import loses the state it is served from with the hold, whichever
+/// path holds it, and not only with a later step of that path: the tenants reload waits here right
+/// after its hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenant_held_for_its_import_loses_its_built_state() {
+    let soon = std::time::Duration::from_secs(20);
+    for path in ["tenants", "keys", "takeover"] {
+        let (f, state, _) = gamma_served().await;
+        let built = crate::tenancy::routes::resolve(&state, &gamma()).await;
+        let built = std::sync::Arc::downgrade(&built.expect("gamma is served"));
+        assert!(built.strong_count() > 0);
+        without_the_import_marker(&f);
+        let (go, may_go) = std::sync::mpsc::channel::<()>();
+        let mut reloading = None;
+        match path {
+            "tenants" => {
+                let may_go = std::sync::Mutex::new(may_go);
+                let hook: crate::tenancy::TestHook = std::sync::Arc::new(move |_: &str| {
+                    let _ = may_go.lock().unwrap().recv_timeout(soon);
+                });
+                *state.tenancy().unwrap().before_keyring_lock.lock().unwrap() = Some(hook);
+                let state = std::sync::Arc::clone(&state);
+                reloading = Some(tokio::spawn(async move { reload_tenants(&state).await }));
+            }
+            "keys" => {
+                reload_gammas_keys(&state).await.expect_err("held");
+            }
+            _ => state
+                .blocking(crate::tenancy::imports::finish_takeover)
+                .await
+                .unwrap(),
+        }
+        let deadline = tokio::time::Instant::now() + soon / 2;
+        while built.strong_count() > 0 {
+            assert!(tokio::time::Instant::now() < deadline, "{path}: it stays");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        not_served(&state, "tenant_import_mismatch", path);
+        drop(go);
+        if let Some(reloading) = reloading {
+            reloading.await.unwrap();
+        }
+    }
+}
+
 /// A served tenant's marker changed while the server was stopped, in what neither the chain nor
 /// the records hold: the pin finds it at the start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

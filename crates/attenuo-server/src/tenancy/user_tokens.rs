@@ -7,13 +7,20 @@
 //! and an answer would no longer be searched for the tokens from before. So they are kept here,
 //! by the tenant's name, each tenant's in a [`Tokens`] of its own.
 //!
-//! **What follows the tenants in force.** [`UserTokens::follow`] gives each tenant that is served
-//! the settings of its spec ([`Tokens::put_in_force`]), so that a token got with others is not
-//! sent any more, and closes the [`Tokens`] of each that is not. It is called after each change
-//! of the tenants in force ([`crate::tenancy::forget_unserved`]) and by each build of a state that
-//! needs one. It reads the tenants in force under its own lock, so of two calls the later one
-//! never applies an older set. The set that was applied last is not applied again: every build
-//! asks, and there may be thousands of tenants.
+//! **What follows the tenants in force.** A tenant is served when it has routes, which the
+//! request path asks in the same words ([`crate::tenant::has_routes`]): it is loaded and enabled,
+//! and it has keys. [`UserTokens::follow`] gives each tenant that is served the settings of its
+//! spec ([`Tokens::put_in_force`]), so that a token got with others is not sent any more, and
+//! closes the [`Tokens`] of each that is not, a held one too. It is called after each change of
+//! the tenants or their keys in force ([`crate::tenancy::forget_unserved`]), but not after a tenant's
+//! policy reload, which changes none of these settings, and by each build of a state that needs one. It reads what is in force under its own lock, so of two calls the later
+//! one never applies an older set. The set that was applied last is not applied again: every
+//! build asks, and there may be thousands of tenants.
+//!
+//! **While keys are put in force.** A takeover makes each tenant's keys entry anew, and between
+//! two steps of that no tenant has keys ([`crate::tenancy::put_keyring_in_force`]). A look that
+//! falls there closes nothing for want of keys, and notes nothing as applied: the look that
+//! follows the last step decides.
 //!
 //! **Who waits for it.** A build and a reload, and no request of a tenant that has its state:
 //! whether a state's tokens are still its tenant's is read without a lock ([`Tokens::is_closed`]).
@@ -29,10 +36,10 @@
 //! built again ([`crate::tenant::TenantRegistry::built`]).
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
-use crate::in_force::InForce;
 use crate::metrics::{Metrics, TenantUserTokenCounters};
+use crate::tenancy::keys::Keyring;
 use crate::tenancy::Tenants;
 use crate::tenant::TenantState;
 use crate::user_exchange::Tokens;
@@ -55,8 +62,18 @@ struct All {
     /// By the name of the tenant. One that never had an upstream of this kind since it was served
     /// has no entry.
     tenants: BTreeMap<String, OfTenant>,
-    /// The tenants in force that [`UserTokens::follow`] applied last.
-    followed: Option<Arc<Tenants>>,
+    /// The tenants and the keyring in force that [`UserTokens::follow`] applied last. The keyring
+    /// is held weakly, so no key stays in memory for this.
+    followed: Option<(Arc<Tenants>, Weak<Keyring>)>,
+}
+
+/// What [`UserTokens::follow`] goes by, all of one moment
+/// ([`crate::tenant::TenantRegistry::follow_user_tokens`]).
+pub(crate) struct Now {
+    pub(crate) tenants: Arc<Tenants>,
+    pub(crate) keyring: Arc<Keyring>,
+    /// Keys are being put in force: a tenant that has none may be about to get its own back.
+    pub(crate) giving_keys: bool,
 }
 
 /// The tokens that [`UserTokens::follow`] closed. Dropping this drops them, which takes a while
@@ -78,22 +95,24 @@ impl UserTokens {
         self.all.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Bring every tenant's tokens in line with the tenants in force now (see the module). What
-    /// was closed is given back, for the caller to drop.
-    pub(crate) fn follow(&self, others: &InForce<Tenants>, metrics: &Metrics) -> Closed {
+    /// Bring every tenant's tokens in line with what `now` reads, which is in force (see the
+    /// module). What was closed is given back, for the caller to drop.
+    pub(crate) fn follow(&self, now: impl FnOnce() -> Now, metrics: &Metrics) -> Closed {
         let mut locked = self.lock();
-        let others = others.snapshot();
+        let Now {
+            tenants: others,
+            keyring,
+            giving_keys,
+        } = now();
         #[cfg(test)]
         if let Some(hook) = AFTER_READING.with(|h| h.borrow_mut().take()) {
             hook();
         }
         let mut closed = Closed::default();
-        // The same allocation: it is held here, so no later set can have its address.
-        if locked
-            .followed
-            .as_ref()
-            .is_some_and(|f| Arc::ptr_eq(f, &others))
-        {
+        // The same allocations: they are held here, so no later one can have their address.
+        if locked.followed.as_ref().is_some_and(|(tenants, keys)| {
+            Arc::ptr_eq(tenants, &others) && std::ptr::eq(keys.as_ptr(), Arc::as_ptr(&keyring))
+        }) {
             return closed;
         }
         // Noted again once the set was applied. A look that a panic ends leaves none, so the next
@@ -101,7 +120,8 @@ impl UserTokens {
         locked.followed = None;
         let all = &mut locked.tenants;
         all.retain(|name, of| {
-            let served = crate::tenancy::serves(&others, name);
+            let served = crate::tenant::has_routes(&others, &keyring, name).is_some()
+                || (giving_keys && crate::tenancy::serves(&others, name));
             if !served {
                 of.tokens.close();
                 closed.0.push(of.tokens.clone());
@@ -122,7 +142,9 @@ impl UserTokens {
             if let Some(of) = all.get(name) {
                 of.tokens.put_in_force(settings);
                 of.counts.of(upstreams());
-            } else if !settings.routes.is_empty() {
+            } else if !settings.routes.is_empty()
+                && crate::tenant::has_routes(&others, &keyring, name).is_some()
+            {
                 tracing::warn!(
                     tenant = %name,
                     "calling an upstream with the user's own token is experimental: it may \
@@ -137,7 +159,7 @@ impl UserTokens {
                 all.insert(name.clone(), of);
             }
         }
-        locked.followed = Some(others);
+        locked.followed = (!giving_keys).then(|| (others, Arc::downgrade(&keyring)));
         drop(locked);
         closed
     }
@@ -169,6 +191,10 @@ impl UserTokens {
 thread_local! {
     static AFTER_READING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static BEFORE_KEYRING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    static KEYRING_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
     static HALF_APPLIED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -178,6 +204,36 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn half_applied(hook: Box<dyn FnOnce()>) {
     HALF_APPLIED.with(|h| *h.borrow_mut() = Some(hook));
+}
+
+/// Run `hook` in the next look at what is in force on this thread, once, right before it reads the
+/// keyring.
+#[cfg(test)]
+pub(crate) fn before_reading_the_keyring(hook: Box<dyn FnOnce()>) {
+    BEFORE_KEYRING.with(|h| *h.borrow_mut() = Some(hook));
+}
+
+/// Runs the hook of [`before_reading_the_keyring`].
+#[cfg(test)]
+pub(crate) fn keyring_is_read_next() {
+    if let Some(hook) = BEFORE_KEYRING.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
+}
+
+/// Run `hook` in the next look at what is in force on this thread, once, right after it read the
+/// keyring and before it reads the rest.
+#[cfg(test)]
+pub(crate) fn after_reading_the_keyring(hook: Box<dyn FnOnce()>) {
+    KEYRING_READ.with(|h| *h.borrow_mut() = Some(hook));
+}
+
+/// Runs the hook of [`after_reading_the_keyring`].
+#[cfg(test)]
+pub(crate) fn keyring_was_read() {
+    if let Some(hook) = KEYRING_READ.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
 }
 
 /// Run `hook` in the next [`UserTokens::follow`] on this thread, right after it read the tenants
