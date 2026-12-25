@@ -3041,3 +3041,43 @@ fn a_chain_that_waits_for_its_keys_says_that_its_checkpoint_was_not_stored() {
     let e = answer.unwrap().unwrap_err().to_audit();
     assert!(e.to_string().contains("refused on purpose"), "{e}");
 }
+
+/// One caller waits for two chains, as the timer does. The pass for the first fails, and before
+/// the second has its keys the signer finds nothing owed for the first any more: the caller is
+/// still told that the head it asked for is not signed.
+#[cfg(feature = "testing")]
+#[test]
+fn a_caller_of_two_chains_keeps_the_failure_of_the_first() {
+    use crate::chains::AuditChainsIn as _;
+    let s = SealedAcme::new(&Handles::new(Gate::Good));
+    let own = Handles::new(Gate::Down);
+    let beta = attenuo_core::TenantId::parse("beta").unwrap();
+    let key = own.issuer.detached_signer();
+    s.log.chain_set_signer(&beta, Some(key)).unwrap();
+    s.sealer.hang(true);
+    s.append(0);
+    let options = crate::pending::ChainOptions::default();
+    s.log.chain_append(&beta, record(1), options).unwrap();
+    let signer = &s.log.inner.signer;
+    let failing = |is: bool, what: &str| {
+        let began = Instant::now();
+        while signer.view().failing != is {
+            assert!(began.elapsed() < Duration::from_secs(30), "{what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let told = std::thread::scope(|scope| {
+        let at = datetime!(2026-12-25 00:00 UTC);
+        let log = &s.log;
+        let caller = scope.spawn(move || log.chains_checkpoint_if_new(at));
+        failing(true, "the first chain fails");
+        own.set(Gate::Good);
+        signer.wake();
+        failing(false, "the signer looks again");
+        s.sealer.hang(false);
+        caller.join().unwrap()
+    });
+    assert!(matches!(&told, Err(AuditError::Signer(_))), "{told:?}");
+    let stored = |t| s.log.chain_checkpoint_covering(t, 1).unwrap();
+    assert!(stored(&beta).is_none() && stored(&s.acme).is_some());
+}

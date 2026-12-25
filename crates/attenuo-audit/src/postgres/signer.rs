@@ -460,21 +460,21 @@ impl SignerState {
         }
         f.wake = true;
         self.changed.notify_all();
-        loop {
+        let answer = loop {
             let answers: Option<Vec<Result<(), PassError>>> =
                 tenants.iter().map(|t| f.chains.answer(t, want)).collect();
             if let Some(answers) = answers {
-                return answers
+                break answers
                     .into_iter()
                     .collect::<Result<(), PassError>>()
                     .map_err(|e| e.to_audit());
             }
             if f.stop {
-                return Err(timeout(backend, "the audit log is stopping"));
+                break Err(timeout(backend, "the audit log is stopping"));
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err(timeout(
+                break Err(timeout(
                     backend,
                     "no checkpoint was signed within the signing budget",
                 ));
@@ -484,7 +484,9 @@ impl SignerState {
                 .wait_timeout(f, left)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
-        }
+        };
+        f.chains.leave(tenants, want);
+        answer
     }
 
     /// An append's check, under the head's lock: the head it locked is the head this handle
@@ -1538,7 +1540,7 @@ impl Inner {
     /// pass counts without a key too: the key may have gone after that pass began, and the next one
     /// takes the failure away. A chain that keeps its failure without a key asks for nothing.
     fn a_failed_chain_wants_a_pass(&self) -> bool {
-        let failed = |e: &PassError| !matches!(e, PassError::Fenced { .. } | PassError::NoKey);
+        let failed = |e: &PassError| !matches!(e, PassError::NoKey);
         let (failed, may_pass) = {
             let f = self.signer.flags();
             (
@@ -1902,6 +1904,30 @@ fn run_hook(what: &'static str, seq: u64, f: impl FnOnce()) -> bool {
 mod tests {
     use super::*;
 
+    /// A caller of tenants' chains leaves nothing behind, with an answer or without one in time.
+    #[test]
+    fn a_caller_of_chains_leaves_nothing_behind() {
+        let state = SignerState::default();
+        let both = ["a", "b"].map(|n| TenantId::parse(n).unwrap());
+        let late = state.request_and_wait_chains(&both, Instant::now(), None, "test");
+        assert!(matches!(late, Err(AuditError::Signer(_))), "{late:?}");
+        assert!(!state.flags().chains.has_callers());
+        let by = Instant::now() + Duration::from_secs(30);
+        let answered = std::thread::scope(|s| {
+            let caller = s.spawn(|| state.request_and_wait_chains(&both, by, None, "test"));
+            while !state.flags().chains.has_callers() {
+                std::thread::yield_now();
+            }
+            for tenant in &both {
+                state.flags().chains.served(1, tenant, None, Ok(()));
+            }
+            state.changed.notify_all();
+            caller.join().unwrap()
+        });
+        answered.unwrap();
+        assert!(!state.flags().chains.has_callers());
+    }
+
     /// A chain whose last pass failed has no key any more. That ends a failure the signer could
     /// have got past; what a pass found wrong with the log, and a refusal of the fence,
     /// stay, whoever asks, and the caller who waits is told of the key all the same.
@@ -1934,6 +1960,7 @@ mod tests {
                 state.flags().chains.served(1, &tenant, None, failed);
                 tenant
             });
+            state.flags().chains.ask(&asked, 2, None);
             state.chains_without_key(2, vec![asked.clone()], |t| *t != keyed);
             let f = state.flags();
             let failed = f.chains.failed(|e| !matches!(e, PassError::NoKey));
