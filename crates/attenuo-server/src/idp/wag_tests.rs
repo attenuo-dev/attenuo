@@ -622,7 +622,7 @@ async fn none_and_hmac_are_refused_r11() {
     let hs = jsonwebtoken::encode(
         &h,
         &c,
-        &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()),
+        &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()).unwrap(),
     )
     .unwrap();
     assert_eq!(code(verify(&reg, &hs).await), "unsupported_alg");

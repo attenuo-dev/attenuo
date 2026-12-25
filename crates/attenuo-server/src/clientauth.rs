@@ -813,8 +813,9 @@ fn crl_refusal(reason: &str) -> ApiError {
 /// The `detail` of every refused client certificate (SR-110).
 const CERT_REFUSED: &str = "unknown client, or the TLS client certificate is not one the client's \
                             entry accepts";
-/// Smallest RSA modulus accepted in a client's `jwks`, in bytes (2048 bits).
-const MIN_RSA_MODULUS_BYTES: usize = 256;
+/// Smallest RSA modulus accepted in a client's `jwks`, in bits: `jsonwebtoken` verifies with
+/// none that is smaller.
+const MIN_RSA_MODULUS_BITS: usize = 2048;
 /// Longest `jti` accepted in a client assertion, in bytes.
 const MAX_JTI_BYTES: usize = 256;
 /// Private-key and symmetric-key members of a JWK (RFC 7518 §6.2.2, §6.3.2, §6.4; RFC 8037
@@ -3804,8 +3805,8 @@ pub(crate) fn x5c_of_jwks(text: &str, certs: bool) -> Result<Vec<Option<[u8; 32]
 /// a key with a private or symmetric member (`d`, `p`, `q`, `dp`, `dq`, `qi`, `oth`, `k`; the
 /// message names the member, never its value), a symmetric (`oct`) key, a key whose `use` is
 /// not `sig`, a key of a type, curve or `alg` outside [`CLIENT_ASSERTION_ALGS`] (RSA with
-/// RS256, P-256 with ES256, Ed25519 with EdDSA), an RSA modulus under 2048 bits, a `kid`
-/// listed twice, and a key without `kid` in a set of several.
+/// RS256, P-256 with ES256, Ed25519 with EdDSA), an RSA modulus under 2048 bits, an Ed25519
+/// key that is not 32 bytes, a `kid` listed twice, and a key without `kid` in a set of several.
 ///
 /// With `certs` (`tls_client_cert_from_jwks`), each key's `x5c` is read as well
 /// ([`crate::client_x5c::parse`]); a bad one, or a certificate two keys register, is refused.
@@ -3833,10 +3834,10 @@ pub(crate) fn inline_signing_keys(text: &str) -> Result<Vec<crate::idp::jwks::Ca
 /// [`parse_client_jwks`] of a parsed document. `fetched` is the label of the cache of a key
 /// set fetched from a `jwks_url`, which is held to the same rules but for one thing: a key the
 /// server does not use (`use` other than `sig`, such as `enc`; a key type, curve or `alg`
-/// outside [`CLIENT_ASSERTION_ALGS`]; an RSA modulus under 2048 bits) is skipped, with one
-/// info line naming its `kid` and the reason, never the key. A set published for several
-/// consumers may hold such keys. Still refused whole: a private or symmetric member, a member
-/// that is not a JWK, more than [`MAX_CLIENT_KEYS`] keys, a `kid` listed twice among the keys
+/// outside [`CLIENT_ASSERTION_ALGS`]; an RSA modulus under 2048 bits; an Ed25519 key that is
+/// not 32 bytes) is skipped, with one info line naming its `kid` and the reason, never the key.
+/// A set published for several consumers may hold such keys. Still refused whole: a private or
+/// symmetric member, a member that is not a JWK, more than [`MAX_CLIENT_KEYS`] keys, a `kid` listed twice among the keys
 /// kept, and a set with no key left. With `certs`, also a bad `x5c` on a key that is kept and
 /// a certificate registered by two keys; a key that is skipped is skipped with its `x5c`.
 fn parse_client_jwk_set(
@@ -3899,7 +3900,7 @@ fn parse_client_jwk_set(
         }
         let kid = obj.get("kid").and_then(Value::as_str);
         let kty = obj.get("kty").and_then(Value::as_str);
-        if fetched.is_some() && kty.is_some_and(|t| !matches!(t, "RSA" | "EC" | "OKP")) {
+        if kty.is_some_and(|t| !matches!(t, "RSA" | "EC" | "OKP")) {
             foreign(
                 &label,
                 kid,
@@ -3923,6 +3924,14 @@ fn parse_client_jwk_set(
         };
         let jwk: Jwk =
             serde_json::from_value(jwk_value).map_err(|e| format!("{label} is not a JWK ({e})"))?;
+        // What `jsonwebtoken` cannot read as a key of a type it knows, other types being out
+        // already. A curve it has no name for is one the server does not use (`key_alg`); the
+        // rest has no `kty`, lacks a member of its type, or has one that is not a string.
+        if matches!(jwk.algorithm, AlgorithmParameters::Other(_)) && !unknown_curve(obj) {
+            return Err(format!(
+                "{label} is not a JWK (`kty`, or a member of its key type, is missing or is not a string)"
+            ));
+        }
         match obj.get("use") {
             None => {}
             Some(Value::String(u)) if u == "sig" => {}
@@ -3940,8 +3949,8 @@ fn parse_client_jwk_set(
             }
             Err(KeyProblem::Malformed(e)) => return Err(format!("{label}: {e}")),
         };
-        let key =
-            DecodingKey::from_jwk(&jwk).map_err(|e| format!("{label} is not usable ({e})"))?;
+        let key = crate::idp::jwks::verifying_key(&jwk)
+            .map_err(|e| format!("{label} is not usable ({e})"))?;
         let x5c = if certs {
             crate::client_x5c::parse(obj, &jwk).map_err(|e| format!("{label}: {e}"))?
         } else {
@@ -3993,8 +4002,7 @@ fn key_alg(obj: &Map<String, Value>, jwk: &Jwk) -> Result<Algorithm, KeyProblem>
             let n = URL_SAFE_NO_PAD
                 .decode(&rsa.n)
                 .map_err(|_| KeyProblem::Malformed("RSA n is not base64url".into()))?;
-            let len = n.iter().skip_while(|b| **b == 0).count();
-            if len < MIN_RSA_MODULUS_BYTES {
+            if crate::idp::jwks::bit_length(&n) < MIN_RSA_MODULUS_BITS {
                 return Err(KeyProblem::Foreign(
                     "RSA keys must be at least 2048 bits".into(),
                 ));
@@ -4005,6 +4013,12 @@ fn key_alg(obj: &Map<String, Value>, jwk: &Jwk) -> Result<Algorithm, KeyProblem>
             Algorithm::ES256
         }
         AlgorithmParameters::OctetKeyPair(okp) if okp.curve == EllipticCurve::Ed25519 => {
+            let x = URL_SAFE_NO_PAD
+                .decode(&okp.x)
+                .map_err(|_| KeyProblem::Malformed("Ed25519 x is not base64url".into()))?;
+            if x.len() != crate::idp::jwks::ED25519_KEY_BYTES {
+                return Err(KeyProblem::Foreign("Ed25519 x must be 32 bytes".into()));
+            }
             Algorithm::EdDSA
         }
         _ => {
@@ -4023,6 +4037,15 @@ fn key_alg(obj: &Map<String, Value>, jwk: &Jwk) -> Result<Algorithm, KeyProblem>
         ))),
         Some(_) => Err(KeyProblem::Malformed("alg must be a string".into())),
     }
+}
+
+/// Whether the `crv` of a key names a curve `jsonwebtoken` has no name for (such as
+/// `secp256k1`).
+fn unknown_curve(obj: &Map<String, Value>) -> bool {
+    matches!(obj.get("kty").and_then(Value::as_str), Some("EC" | "OKP"))
+        && obj.get("crv").is_some_and(|c| {
+            c.is_string() && serde_json::from_value::<EllipticCurve>(c.clone()).is_err()
+        })
 }
 
 #[cfg(test)]
@@ -4317,6 +4340,42 @@ mod tests {
         .unwrap();
         let kids: Vec<_> = keys.iter().map(|k| k.kid.as_deref()).collect();
         assert_eq!(kids, [Some("good")]);
+        // An inline `jwks` names the type it refuses.
+        for kty in ["AKP", "rsa"] {
+            let mut key = rsa_jwk("k", 256);
+            key["kty"] = kty.into();
+            let e = parse_err(json!({ "keys": [key] }));
+            assert!(
+                e.contains(&format!("the key type `{kty}`, which is not")),
+                "{e}"
+            );
+        }
+        // A curve and an `alg` that `jsonwebtoken` has no name for, a modulus of 2047 bits, and
+        // an Ed25519 `x` that is not the 32 bytes of a key.
+        let mut es512 = json!({"kty": "EC", "crv": "P-521", "kid": "es512", "x": "AA", "y": "AA"});
+        es512["alg"] = "ES512".into();
+        let mut bits_2047 = rsa_jwk("2047", 256);
+        bits_2047["n"] = URL_SAFE_NO_PAD.encode([0x7f; 256]).into();
+        let mut long_x = public(&ed_key(), Some("long"));
+        long_x["x"] = URL_SAFE_NO_PAD.encode([7; 44]).into();
+        for (key, why) in [
+            (
+                json!({"kty": "EC", "crv": "secp256k1", "kid": "k1", "x": "AA", "y": "AA"}),
+                "unsupported key type or curve",
+            ),
+            (
+                json!({"kty": "OKP", "crv": "X448", "kid": "x448", "x": "AA"}),
+                "unsupported key type or curve",
+            ),
+            (es512, "unsupported key type or curve"),
+            (bits_2047, "2048 bits"),
+            (long_x, "32 bytes"),
+        ] {
+            let set = json!({"keys": [key.clone(), good.clone()]});
+            let kept = fetched(set.clone()).unwrap_or_else(|e| panic!("{key}: {e}"));
+            assert_eq!(kept.len(), 1, "{key}");
+            assert!(parse_err(set).contains(why), "{key}");
+        }
         // Inline, each of those is still a refusal.
         assert!(parse_err(json!({"keys": [good.clone(), enc.clone()]})).contains("use must be"));
         assert!(parse_err(json!({"keys": [good.clone(), small.clone()]})).contains("2048"));
@@ -4342,10 +4401,19 @@ mod tests {
             json!({"keys": [good.clone(), "a string"]}),
             "not a JSON object",
         );
-        refused(
-            json!({"keys": [good.clone(), {"kty": "RSA", "kid": "r"}]}),
-            "not a JWK",
-        );
+        for broken in [
+            json!({"kty": "RSA", "kid": "r"}),
+            json!({"kty": "RSA", "kid": "r", "n": 1, "e": "AQAB"}),
+            json!({"kty": "EC", "kid": "e", "x": "AA", "y": "AA"}),
+            json!({"kty": "EC", "kid": "e", "crv": 1, "x": "AA", "y": "AA"}),
+            json!({"kty": "EC", "kid": "e", "crv": "P-256", "x": "AA"}),
+            json!({"kty": "OKP", "kid": "o", "crv": "Ed25519"}),
+            json!({"kid": "no-type"}),
+            json!({"kty": "RSA", "kid": "r", "use": "enc"}),
+        ] {
+            refused(json!({"keys": [good.clone(), broken.clone()]}), "not a JWK");
+            assert!(parse_err(json!({"keys": [good.clone(), broken]})).contains("not a JWK"));
+        }
         let mut odd_use = public(&ed_key(), Some("odd"));
         odd_use["use"] = json!(1);
         refused(json!({"keys": [good.clone(), odd_use]}), "not a JWK");
@@ -6670,7 +6738,7 @@ mod tests {
             let hs = jsonwebtoken::encode(
                 &header,
                 &claims("coder"),
-                &jsonwebtoken::EncodingKey::from_secret(&secret),
+                &jsonwebtoken::EncodingKey::from_secret(&secret).unwrap(),
             )
             .unwrap();
             assert_eq!(

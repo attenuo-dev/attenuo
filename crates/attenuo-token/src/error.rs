@@ -101,10 +101,78 @@ impl From<jsonwebtoken::errors::Error> for TokenError {
             ErrorKind::InvalidIssuer => TokenError::WrongIssuer,
             ErrorKind::InvalidAudience => TokenError::WrongAudience,
             ErrorKind::InvalidEcdsaKey
+            | ErrorKind::InvalidEddsaKey
             | ErrorKind::InvalidRsaKey(_)
             | ErrorKind::RsaFailedSigning
+            | ErrorKind::Signing(_)
             | ErrorKind::InvalidKeyFormat => TokenError::Key(err.to_string()),
             _ => TokenError::Malformed(err.to_string()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jsonwebtoken::errors::{new_error, ErrorKind};
+    use jsonwebtoken::{Algorithm, EncodingKey, Header};
+
+    /// A key that cannot sign is a key error, of whichever type the key is.
+    #[test]
+    fn a_key_that_cannot_sign_is_a_key_error() {
+        for (alg, key) in [
+            (Algorithm::EdDSA, EncodingKey::from_ed_der(b"no key")),
+            (Algorithm::ES256, EncodingKey::from_ec_der(b"no key")),
+            (Algorithm::RS256, EncodingKey::from_rsa_der(b"no key")),
+        ] {
+            let e = jsonwebtoken::encode(&Header::new(alg), &(), &key).unwrap_err();
+            let e = TokenError::from(e);
+            assert!(matches!(e, TokenError::Key(_)), "{alg:?}: {e:?}");
+        }
+    }
+
+    #[test]
+    fn each_kind_of_jwt_error_has_its_token_error() {
+        let of = |kind| TokenError::from(new_error(kind));
+        assert!(matches!(
+            of(ErrorKind::InvalidSignature),
+            TokenError::InvalidSignature
+        ));
+        assert!(matches!(
+            of(ErrorKind::ExpiredSignature),
+            TokenError::Expired
+        ));
+        assert!(matches!(
+            of(ErrorKind::InvalidIssuer),
+            TokenError::WrongIssuer
+        ));
+        assert!(matches!(
+            of(ErrorKind::InvalidAudience),
+            TokenError::WrongAudience
+        ));
+        for kind in [
+            ErrorKind::InvalidEcdsaKey,
+            ErrorKind::InvalidEddsaKey,
+            ErrorKind::InvalidRsaKey("why".into()),
+            ErrorKind::RsaFailedSigning,
+            ErrorKind::Signing("why".into()),
+            ErrorKind::InvalidKeyFormat,
+        ] {
+            assert!(matches!(of(kind.clone()), TokenError::Key(_)), "{kind:?}");
+        }
+        for kind in [
+            ErrorKind::InvalidToken,
+            ErrorKind::InvalidAlgorithm,
+            ErrorKind::InvalidAlgorithmName,
+            ErrorKind::MissingAlgorithm,
+            ErrorKind::UnsupportedAlgorithm,
+            ErrorKind::MissingRequiredClaim("exp".into()),
+            ErrorKind::InvalidClaimFormat("exp".into()),
+        ] {
+            assert!(
+                matches!(of(kind.clone()), TokenError::Malformed(_)),
+                "{kind:?}"
+            );
         }
     }
 }

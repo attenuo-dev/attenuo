@@ -1284,6 +1284,26 @@ mod tests {
         (out, text)
     }
 
+    /// An RSA key that no token can be verified with is named in the log when the set is read.
+    #[test]
+    fn a_short_rsa_key_of_a_set_is_warned_about() {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let key = |kid: &str, top: u8| {
+            let mut n = [0x7f; 256];
+            n[0] = top;
+            json!({"kty": "RSA", "kid": kid, "n": b64.encode(n), "e": "AQAB"})
+        };
+        let set = json!({"keys": [key("bits-2047", 0x7f), key("bits-2048", 0x80)]});
+        let (keys, log) = logged(|| jwks::parse_jwks(&set, "https://idp.example"));
+        assert_eq!(keys.len(), 2);
+        assert!(
+            log.contains("fewer than 2048 bits") && log.contains("bits-2047"),
+            "{log}"
+        );
+        assert!(!log.contains("bits-2048"), "{log}");
+    }
+
     /// An entry that copies `email` into the user's attributes without `email_verified` (as
     /// the default `attribute_claims` does) is warned about at start, once, naming the issuer
     /// and not changing what is copied. With `email_verified` copied too, or without `email`,

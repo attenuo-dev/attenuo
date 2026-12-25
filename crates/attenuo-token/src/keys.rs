@@ -1,10 +1,10 @@
 //! Ed25519 key handling: generation, PEM import/export, and detached signatures.
 //!
-//! Tokens are signed with EdDSA (Ed25519) through `jsonwebtoken`; the same key signs the
-//! originating-user block. The keys that verify tokens, P-256 ones among them, are in
-//! [`crate::verifying_key`]. Private keys are stored and exchanged as PKCS#8 (`PRIVATE KEY` PEM),
-//! public keys as SubjectPublicKeyInfo (`PUBLIC KEY` PEM), which is what `openssl genpkey
-//! -algorithm ed25519` and `openssl pkey -pubout` produce.
+//! Tokens are signed with EdDSA (Ed25519); the same key signs the originating-user block. The
+//! keys that verify tokens, P-256 ones among them, are in [`crate::verifying_key`]. Private keys
+//! are stored and exchanged as PKCS#8 (`PRIVATE KEY` PEM), public keys as SubjectPublicKeyInfo
+//! (`PUBLIC KEY` PEM), which is what `openssl genpkey -algorithm ed25519` and `openssl pkey
+//! -pubout` produce.
 
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
@@ -50,7 +50,8 @@ impl SigningKey {
         Ok(Self { pkcs8_der, pair })
     }
 
-    /// The PKCS#8 DER document, as `jsonwebtoken::EncodingKey::from_ed_der` expects it.
+    /// The PKCS#8 DER document.
+    #[cfg(test)]
     pub(crate) fn pkcs8_der(&self) -> &[u8] {
         &self.pkcs8_der
     }
