@@ -80,6 +80,7 @@ async fn the_labeller_trusts_the_cluster_ca_only() {
     let l = Labeller::new(target(api.url(""), dir.path(), Some(ca_file.clone()))).unwrap();
     l.set(true).await.unwrap();
     assert_eq!(api.hits(POD), 1);
+    assert!(common::connected_to("kubernetes"));
 
     let other = TlsKeyServer::start(&Ca::new("another CA")).await;
     other.serve(POD, serde_json::json!({}));

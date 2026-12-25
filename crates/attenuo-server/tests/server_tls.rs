@@ -179,7 +179,7 @@ async fn require_post_quantum_refuses_an_older_client() {
             .unwrap();
         let answer = get_on(&mut tls, "/healthz").await;
         assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
-        let done = attenuo_tls::http_client_builder()
+        let done = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
             .tls_built_in_root_certs(false)
             .add_root_certificate(ca.reqwest_root())
             .build()

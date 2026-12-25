@@ -17,6 +17,19 @@ pub mod second_issuer;
 pub mod signed_chain;
 pub mod tls;
 
+/// Whether this process made a TLS connection to a peer of the kind `to` with the post-quantum
+/// key exchange: `outgoing_tls_key_exchanges_total` of the metrics. The tests of a binary share
+/// the count.
+pub fn connected_to(to: &str) -> bool {
+    let labels: Vec<_> = attenuo_tls::outgoing_key_exchanges()
+        .filter(|(t, ..)| *t == to)
+        .collect();
+    assert!(!labels.is_empty(), "no such peer: {to}");
+    labels
+        .iter()
+        .any(|(_, group, n)| *group == "x25519mlkem768" && *n > 0)
+}
+
 /// A free loopback port, for a listener the server binds itself (`run`, `serve`).
 ///
 /// The port is released before the server binds it, so it must be one no other test can be given

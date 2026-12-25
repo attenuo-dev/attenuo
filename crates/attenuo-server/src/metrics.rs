@@ -2816,6 +2816,22 @@ impl Metrics {
         }
         header_lines(
             out,
+            "outgoing_tls_key_exchanges_total",
+            "Key exchanges of the TLS connections this process made, by what they went to and by \
+             key exchange (as in tls_handshakes_total). In TLS 1.3 one is made before the \
+             certificate is checked, so a connection whose certificate was then refused is in \
+             it. A resumed TLS 1.2 session makes none.",
+            "counter",
+        );
+        for (to, label, count) in attenuo_tls::outgoing_key_exchanges() {
+            let _ = writeln!(
+                out,
+                "{PREFIX}_outgoing_tls_key_exchanges_total{{to=\"{to}\",\
+                 key_exchange=\"{label}\"}} {count}"
+            );
+        }
+        header_lines(
+            out,
             "tls_handshake_failures_total",
             "Failed TLS handshakes of the main listener ([server.tls]), of the console \
              listener ([admin_ui.tls]) and of the identity provider's ([admin_ui.scim.tls]), by \

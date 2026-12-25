@@ -97,7 +97,7 @@ pub(crate) fn fetch_client_only(
     roots: &[rustls::pki_types::CertificateDer<'static>],
 ) -> Result<reqwest::Client, String> {
     let store = only_roots(roots)?;
-    let config = rustls::ClientConfig::builder_with_provider(crate::client_cert::provider())
+    let config = rustls::ClientConfig::builder_with_provider(attenuo_tls::outgoing_provider())
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("the TLS configuration cannot be made ({e})"))?
         .with_root_certificates(store)
@@ -328,7 +328,7 @@ pub(crate) fn pin_localhost(b: reqwest::ClientBuilder) -> reqwest::ClientBuilder
 /// ([`STAND_IN_WEB_ROOTS`]) are added here, so a client that must not trust the web PKI is
 /// shown not to trust them either.
 fn fetch_client_builder(timeout: Duration) -> reqwest::ClientBuilder {
-    let b = attenuo_tls::http_client_builder()
+    let b = attenuo_tls::http_client_builder(attenuo_tls::Peer::KeyUrl)
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none());
     // A tenant's client resolves every name through the egress rule, `localhost` included
@@ -1031,6 +1031,63 @@ pub(crate) fn select(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every client made here has the key exchange that is set for the connections attenuo
+    /// makes, and is counted: also those with a TLS configuration of their own. P-256 is used by
+    /// no other server of these tests, so the counts are exact.
+    #[tokio::test]
+    async fn every_fetch_client_is_counted() {
+        use rustls::pki_types::PrivateKeyDer;
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let provider = rustls::crypto::CryptoProvider {
+            kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::SECP256R1],
+            ..rustls::crypto::aws_lc_rs::default_provider()
+        };
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let _ = acceptor.accept(tcp).await;
+            }
+        });
+        let counted = || {
+            attenuo_tls::outgoing_key_exchanges()
+                .find(|(to, group, _)| (*to, *group) == ("key_url", "secp256r1"))
+                .unwrap()
+                .2
+        };
+        let timeout = Duration::from_secs(10);
+        let roots = rustls::RootCertStore::empty();
+        let own = rustls::ClientConfig::builder_with_provider(attenuo_tls::outgoing_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let clients = [
+            fetch_client(timeout, &[]).unwrap(),
+            fetch_client_only(timeout, &[cert.der().clone()]).unwrap(),
+            fetch_client_with_tls(timeout, own).unwrap(),
+        ];
+        for (n, client) in clients.iter().enumerate() {
+            assert_eq!(counted(), n as u64);
+            let _ = client.get(&url).send().await;
+        }
+        assert_eq!(counted(), clients.len() as u64);
+    }
     use serde_json::json;
 
     /// How long a test waits for anything that waits on another task: a fetch, a join.

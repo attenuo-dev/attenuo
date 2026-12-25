@@ -816,7 +816,9 @@ impl TelemetryGuard {
 /// Install the process's subscriber: the log layer in the format `[logging]` and
 /// `ATTENUO_LOG_FORMAT` select ([`crate::logging`]), and when `[telemetry]` resolves to
 /// [`TraceSettings`], the OpenTelemetry layer with the OTLP/HTTP exporter. Call once, from
-/// inside the tokio runtime (the exporter sends its requests on it).
+/// inside the tokio runtime (the exporter sends its requests on it), and after
+/// [`OutgoingTlsSection::apply`](crate::config::OutgoingTlsSection::apply): the exporter may be
+/// the first TLS client of the process, and the first one settles the key exchange.
 ///
 /// # Errors
 ///
@@ -1011,7 +1013,7 @@ mod otel {
         rt: tokio::runtime::Handle,
     ) -> anyhow::Result<opentelemetry_otlp::SpanExporter> {
         let client = OtlpClient {
-            client: attenuo_tls::http_client_builder()
+            client: attenuo_tls::http_client_builder(attenuo_tls::Peer::Telemetry)
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(settings.timeout)
                 .build()?,

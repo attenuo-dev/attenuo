@@ -1071,6 +1071,7 @@ async fn vault_over_https_with_a_private_ca() {
     let extra = format!("ca_pem_path = \"{}\"\n", ca_path.display());
     let h = Harness::start_with(vault, &extra, "").await;
     verify_jws(&h.token().await, h.vault.public_key(1));
+    assert!(common::connected_to("key_service"));
 
     // Without the CA, the built-in roots do not know Vault's certificate: no start.
     let other = FakeVault::start_tls(MOUNT, KEY, &ca);

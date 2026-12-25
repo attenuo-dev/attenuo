@@ -15,13 +15,17 @@ categories = ["cryptography", "network-programming"]
 default = []
 # `http_client_builder`: the builder of every HTTP client in the workspace. Off by default, so
 # attenuo-audit's Postgres client does not build an HTTP client.
-http = ["dep:reqwest"]
+http = ["dep:reqwest", "dep:tower-layer", "dep:tower-service"]
 
 [dependencies]
 rustls = { workspace = true }
 # The signature algorithms of certificates (`src/lib.rs`); imported as `webpki`.
 rustls-webpki = { workspace = true }
 reqwest = { workspace = true, optional = true }
+# The traits of a `reqwest` connector layer, which counts the key exchanges of a client by what
+# it connects to. Both are in the lock file through reqwest.
+tower-layer = { version = "0.3", optional = true }
+tower-service = { version = "0.3", optional = true }
 
 [dev-dependencies]
 # Keys of the types `provider` refuses. Already in the lock file through rustls.

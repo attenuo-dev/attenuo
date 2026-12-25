@@ -204,7 +204,7 @@ impl Client {
         timeout: Duration,
         ca_pem_path: Option<&Path>,
     ) -> Result<Self, String> {
-        let mut builder = attenuo_tls::http_client_builder()
+        let mut builder = attenuo_tls::http_client_builder(attenuo_tls::Peer::KeyService)
             .timeout(timeout)
             .connect_timeout(timeout)
             .redirect(reqwest::redirect::Policy::none());

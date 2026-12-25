@@ -1028,6 +1028,9 @@ async fn an_https_endpoint_is_trusted_through_ca_pem_path() {
     assert_eq!(asked.load(Ordering::SeqCst), 0);
     connect(&with_ca(Some(dir.file("ca.pem", &pem))));
     assert_eq!(asked.load(Ordering::SeqCst), 1);
+    let counted = attenuo_tls::outgoing_key_exchanges()
+        .any(|(to, group, n)| to == "key_service" && group == "x25519mlkem768" && n > 0);
+    assert!(counted);
     let e = refused(&with_ca(Some(dir.dir.path().join("none.pem"))));
     assert!(e.contains("ca_pem_path"), "{e}");
 }
