@@ -1498,6 +1498,19 @@ impl KeyCache {
         self.len() == 0
     }
 
+    /// How much longer the key service is left alone for `tenant` after a failure
+    /// ([`RETRY_PAUSE`]), or for a row of it that it gave no valid answer for: for a caller that has
+    /// work of its own to do before it asks for a key. After a failure it is zero from then on
+    /// until the pause ends, as with a call that ends well. `None` when nothing is left alone.
+    pub fn pause_left(&self, tenant: &str) -> Option<Duration> {
+        let now = self.clock.now();
+        let left = |p: &Pause| RETRY_PAUSE.saturating_sub(now.since(&p.at));
+        let inner = self.lock();
+        let st = inner.tenants.get(tenant)?;
+        let rows = st.bad_rows.values().map(left).filter(|l| !l.is_zero());
+        st.pause.iter().map(left).chain(rows).max()
+    }
+
     /// The kind of `tenant`'s last failed call, until a call for it succeeds.
     pub fn failing(&self, tenant: &str) -> Option<WrapErrorKind> {
         self.lock().tenants.get(tenant).and_then(|s| s.failing)

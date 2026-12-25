@@ -262,30 +262,51 @@ async fn an_opened_copy_is_private_wherever_its_file_is() {
     exits(&s.export_to("fifo").await, 0);
     whole(&reader.join().unwrap());
 
-    // Linux only: the link leads into `/proc`, which other systems do not have.
-    #[cfg(target_os = "linux")]
+    // The standard output of the command. Linux has a link there that names the file, macOS the
+    // open file itself.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
+        let stdout = match cfg!(target_os = "linux") {
+            true => "/proc/self/fd/1",
+            false => "/dev/fd/1",
+        };
         // As `/dev/stdout`, but a command that wrongly replaces the link does not harm the host.
         let stdout_link = s.path("stdout");
-        std::os::unix::fs::symlink("/proc/self/fd/1", &stdout_link).unwrap();
+        std::os::unix::fs::symlink(stdout, &stdout_link).unwrap();
         let to_stdout = open_to(stdout_link.to_str().unwrap());
         let (stdout, _) = exits(&s.run(&to_stdout.each_ref().map(|a| &**a)).await, 0);
         whole(&stdout);
         assert!(stdout_link.is_symlink());
 
         let redirected = s.path("redirected.jsonl");
+        let run_into = |file: std::fs::File| {
+            let mut c: Command = attenuo();
+            c.env("ATTENUO_ADMIN_TOKEN", ADMIN)
+                .args(["--server", &s.server.url("")])
+                .args(&to_stdout)
+                .stdout(file)
+                .stderr(std::process::Stdio::piped());
+            tokio::task::spawn_blocking(move || c.spawn().unwrap().wait_with_output().unwrap())
+        };
         let file = std::fs::File::create(&redirected).unwrap();
         std::fs::set_permissions(&redirected, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let mut c: Command = attenuo();
-        c.env("ATTENUO_ADMIN_TOKEN", ADMIN)
-            .args(["--server", &s.server.url("")])
-            .args(to_stdout)
-            .stdout(file)
-            .stderr(std::process::Stdio::piped());
-        let run = tokio::task::spawn_blocking(move || c.spawn().unwrap().wait_with_output());
-        exits(&run.await.unwrap().unwrap(), 0);
+        exits(&run_into(file).await.unwrap(), 0);
         whole(&std::fs::read_to_string(&redirected).unwrap());
         assert_eq!(mode(&redirected), 0o600);
+
+        // One that another file has the name of by now: neither gets a line.
+        let file = std::fs::File::create(&redirected).unwrap();
+        std::fs::remove_file(&redirected).unwrap();
+        // The link of Linux says this of a file that was removed, and it can be a name too.
+        let removed = s.path("redirected.jsonl (deleted)");
+        for path in [&redirected, &removed] {
+            std::fs::write(path, "another").unwrap();
+        }
+        exits(&run_into(file.try_clone().unwrap()).await.unwrap(), 1);
+        for path in [&redirected, &removed] {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "another");
+        }
+        assert_eq!(file.metadata().unwrap().len(), 0);
     }
     s.no_partial_files();
 }
