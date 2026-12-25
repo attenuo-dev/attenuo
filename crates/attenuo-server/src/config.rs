@@ -22,6 +22,7 @@ mod console_oidc;
 mod console_scim;
 mod gcp_kms;
 mod overrides;
+mod pkcs11;
 mod store;
 mod tenancy;
 mod token_brokers;
@@ -43,6 +44,7 @@ pub use console_scim::{
 };
 pub use gcp_kms::{GcpCredentials, GcpKmsSignerSection, GcpProtectionLevel};
 pub use overrides::{EnvOverride, OVERRIDE_PREFIX};
+pub use pkcs11::{Pkcs11Mechanism, Pkcs11SignerSection};
 pub use store::{
     StoreBackend, StoreReplication, StoreRollbackReference, StoreSection, StoreTls,
     MAX_LEADER_TTL_SECONDS, MAX_POOL_SIZE, MAX_TIMEOUT_MS, START_SKEW_FACTOR,
@@ -1049,10 +1051,15 @@ pub struct IssuerSection {
     /// this host (ADR-0035). Exclusive with `private_key_pem_path`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault: Option<VaultSignerSection>,
-    /// `[issuer.gcp_kms]`: the signing key is held by Google Cloud KMS (ADR-0041). Exclusive
-    /// with `private_key_pem_path` and `[issuer.vault]`.
+    /// `[issuer.gcp_kms]`: the signing key is held by Google Cloud KMS (ADR-0041). At most one
+    /// of `private_key_pem_path` and the sections of external signers is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gcp_kms: Option<GcpKmsSignerSection>,
+    /// `[issuer.pkcs11]`: the signing key is held by an HSM, reached through its PKCS#11 module
+    /// (ADR-0041). At most one of `private_key_pem_path` and the sections of external signers is
+    /// set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pkcs11: Option<Pkcs11SignerSection>,
 }
 
 impl IssuerSection {
@@ -1063,6 +1070,7 @@ impl IssuerSection {
     ///
     /// As [`TokenSigningKeys::check`].
     pub fn delegated_key_times(&self) -> anyhow::Result<Option<DelegatedKeyTimes>> {
+        // `[issuer.pkcs11]` takes no times: its own check refuses every value but "direct".
         match (&self.vault, &self.gcp_kms) {
             (Some(vault), _) => vault.token_signing_keys().check("[issuer.vault]"),
             (None, Some(kms)) => kms.token_signing_keys().check("[issuer.gcp_kms]"),
@@ -1301,6 +1309,7 @@ impl Default for IssuerSection {
             previous_key_paths: Vec::new(),
             vault: None,
             gcp_kms: None,
+            pkcs11: None,
         }
     }
 }
@@ -4713,10 +4722,10 @@ fn toml_place(text: &str, at: usize, header: Option<&str>) -> String {
 
 /// A digest of each top-level section of a config, but `[[agents]]`, `[[peps]]`,
 /// `[[admin.operators]]`, `[[admin_ui.scim.tokens]]` and the keys of `[issuer]`
-/// (`private_key_pem_path`, `previous_key_paths`, `[issuer.vault]`, `[issuer.gcp_kms]`), which
-/// have reloads of their own: what `POST /admin/agents/reload` and `POST /admin/keys/reload`
-/// compare the file with, to say which sections differ from the ones in force and so need a
-/// restart. Only digests are kept, no value of the config.
+/// (`private_key_pem_path`, `previous_key_paths`, `[issuer.vault]`, `[issuer.gcp_kms]`,
+/// `[issuer.pkcs11]`), which have reloads of their own: what `POST /admin/agents/reload` and
+/// `POST /admin/keys/reload` compare the file with, to say which sections differ from the ones
+/// in force and so need a restart. Only digests are kept, no value of the config.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct SectionDigests(BTreeMap<String, [u8; 32]>);
 
@@ -4784,6 +4793,7 @@ impl Config {
                     issuer.remove("previous_key_paths");
                     issuer.remove("vault");
                     issuer.remove("gcp_kms");
+                    issuer.remove("pkcs11");
                 }
             }
             let name = if v.is_array() {

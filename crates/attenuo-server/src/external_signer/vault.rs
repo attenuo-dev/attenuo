@@ -31,7 +31,7 @@ use attenuo_kms::vault::{
     ClientErrorKind, TokenInUse, TokenReader, TokenRefresh, VaultClient, VaultClientConfig,
     MAX_TOKEN_BYTES,
 };
-use attenuo_token::{SignerError, SignerErrorKind};
+use attenuo_token::{SignatureClass, SignerError, SignerErrorKind};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use serde_json::Value;
@@ -207,6 +207,7 @@ impl Backend for Vault {
     };
     /// As RFC 8032 says; the self-test holds Vault to it at every start and keys reload.
     const DETERMINISTIC: bool = true;
+    const OWN_QUEUE: bool = false;
     type Version = u64;
 
     /// `GET /v1/<mount>/keys/<key>`: every version Vault lists, whatever is wanted.
@@ -225,6 +226,7 @@ impl Backend for Vault {
     /// timeout ends the request.
     async fn sign_once(
         &self,
+        _class: SignatureClass,
         version: &u64,
         message: &[u8],
         by: Instant,

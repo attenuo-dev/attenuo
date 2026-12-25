@@ -943,7 +943,7 @@ attenuo store enable-tenancy --url postgres://attenuo_migrate@db.internal/attenu
 | `--acknowledge-no-way-back` | Says that you know tenancy cannot be turned off again for this store. A run without `--dry-run` is refused (`not_acknowledged`) without it, before the store is opened. Not with `--dry-run`. |
 | `--dry-run` | Make every check and write nothing to the store. On SQLite the lock file beside the database (`<file>.lock`) gets this process's id, as for every command that takes it, and empty `-wal` and `-shm` files can stay. |
 
-Run it with every server stopped, on a store you have just backed up: a backup made before is the only way back. It never migrates the store. On Postgres it sees a node that leads, but not a standby: stop those yourself.
+Run it with every server stopped, on a store you have just backed up: a backup made before is the only way back. The command does not read the server's config. A server whose issuer key is in Google Cloud KMS ([`[issuer.gcp_kms]`](config.md#issuergcp_kms)) or in an HSM ([`[issuer.pkcs11]`](config.md#issuerpkcs11)) cannot have tenancy on yet, and after this step it cannot start with tenancy off either: move the issuer key to a file or to Vault first. The command never migrates the store. On Postgres it sees a node that leads, but not a standby: stop those yourself.
 
 **What it checks.** Each check that fails is a refusal with its code; nothing is written.
 

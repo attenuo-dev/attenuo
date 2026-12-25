@@ -1352,11 +1352,6 @@ fn render_one_certificate(v: &Value, prefix: &str) -> String {
     out
 }
 
-/// The warnings of an agents or keys reload, one `warning:` line each, for stderr: those about
-/// what is now in force (`warnings`), then those about the file's own settings, which a restart
-/// would apply (`restart_warnings`). Empty when there are none.
-/// The stderr lines of `attenuo admin key reload`, in both modes: one `warning:` line for
-/// what stays keyed by the startup key (`kept_until_restart`), then the answer's `warnings`.
 /// Why the reload that came after a withdrawal of the delegated token keys was refused; `None`
 /// when it was made. The answer is a 200 then, since the withdrawal was made.
 pub(crate) fn keys_reload_refused(v: &Value) -> Option<String> {
@@ -1370,6 +1365,11 @@ pub(crate) fn keys_reload_refused(v: &Value) -> Option<String> {
     ))
 }
 
+/// The warnings of an agents or keys reload, one `warning:` line each, for stderr: those about
+/// what is now in force (`warnings`), then those about the file's own settings, which a restart
+/// would apply (`restart_warnings`). Empty when there are none.
+/// The stderr lines of `attenuo admin key reload`, in both modes: one `warning:` line for
+/// what stays keyed by the startup key (`kept_until_restart`), then the answer's `warnings`.
 pub(crate) fn keys_reload_warnings(v: &Value) -> String {
     let kept: Vec<String> = v["kept_until_restart"]
         .as_array()

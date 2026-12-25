@@ -683,8 +683,8 @@ pub const AUDIT_OUTCOME_UNKNOWN_DETAIL: &str = "the audit store could not say wh
      applied and nothing it charged was given back (see the server log)";
 
 /// `code` of an answer refused because the external signer that holds the issuer key
-/// (`[issuer.vault]`, `[issuer.gcp_kms]`) gave no usable signature: nothing was signed or
-/// written.
+/// (`[issuer.vault]`, `[issuer.gcp_kms]`, `[issuer.pkcs11]`) gave no usable signature: nothing
+/// was signed or written.
 pub const SIGNER_UNAVAILABLE: &str = "signer_unavailable";
 
 /// `code` of an answer refused because what was to be signed is longer than the external

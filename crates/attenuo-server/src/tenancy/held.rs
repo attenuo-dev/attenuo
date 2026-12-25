@@ -135,8 +135,9 @@ fn issuer_kids(config: &Config, held: &mut HeldKids) -> Result<(), HeldKidsError
         private_key_pem_path,
         previous_key_paths,
         vault,
-        // Refused with tenancy on, below. Once it is not, its `expected_kids` count here.
+        // Refused with tenancy on, below. Once one is not, its `expected_kids` count here.
         gcp_kms: _,
+        pkcs11: _,
         issuer: _,
         audience: _,
         max_depth: _,
@@ -147,7 +148,7 @@ fn issuer_kids(config: &Config, held: &mut HeldKids) -> Result<(), HeldKidsError
     let setting = |e: anyhow::Error| HeldKidsError::Config(format!("{e:#}"));
     let unread = |e: crate::issuer_keys::KeyFileError| HeldKidsError::Keys(e.to_string());
     crate::state::check_key_source(&config.issuer).map_err(setting)?;
-    crate::external_signer::gcp_kms::check_tenancy(&config.issuer, true).map_err(setting)?;
+    crate::external_signer::check_tenancy(&config.issuer, true).map_err(setting)?;
     match (vault, private_key_pem_path) {
         (Some(vault), _) => held.add(pins(&vault.expected_kids, "[issuer.vault]")?, HOLDER),
         (None, Some(path)) => {

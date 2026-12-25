@@ -71,11 +71,12 @@ pub struct AppState {
     /// It holds whether each pool's shares were over its tenants' total at the last change
     /// (by `metrics::SHARE_POOLS` index), so a change of that is logged once.
     pub(crate) shares_lock: std::sync::Mutex<[bool; 4]>,
-    /// The limit on how often the key service (`[issuer.vault]` or `[issuer.gcp_kms]`) is asked
-    /// for signatures (`max_signatures_per_second`), for every signer of this server: the default
-    /// tenant's, the platform chain's and each tenant's hold shares of it. Made at the start and kept, so
-    /// no reload fills it again; a keys reload changes its rate, and each change of the keys in
-    /// force says who signs through it ([`AppState::signers_changed`]).
+    /// The limit on how often the key service (`[issuer.vault]`, `[issuer.gcp_kms]` or
+    /// `[issuer.pkcs11]`) is asked for signatures (`max_signatures_per_second`), for every signer
+    /// of this server: the default tenant's, the platform chain's and each tenant's hold shares
+    /// of it. Made at the start and kept, so no reload fills it again; a keys reload changes its
+    /// rate, and each change of the keys in force says who signs through it
+    /// ([`AppState::signers_changed`]).
     pub(crate) signature_limiter: Arc<Limiter>,
     /// The lease registry, unscoped. It shares the audit log's SQLite file unless that is
     /// `:memory:`. Private: platform jobs read it through [`AppState::unscoped_leases`]; a
@@ -1954,8 +1955,8 @@ pub(crate) fn max_ttl(config: &Config) -> anyhow::Result<Duration> {
 }
 
 /// Read the issuer key, or generate it (and write it if a path is configured), or connect to
-/// the external signer that holds it (`[issuer.vault]`, ADR-0035, or `[issuer.gcp_kms]`,
-/// ADR-0041) and check that it signs.
+/// the external signer that holds it (`[issuer.vault]`, ADR-0035, or `[issuer.gcp_kms]` or
+/// `[issuer.pkcs11]`, ADR-0041) and check that it signs.
 fn load_issuer(
     config: &Config,
     limiter: &Arc<Limiter>,
@@ -1964,7 +1965,7 @@ fn load_issuer(
     let ic = issuer_config(config)?;
     check_key_source(&config.issuer)?;
     let tenancy = config.tenancy.as_ref().is_some_and(|t| t.enabled);
-    crate::external_signer::gcp_kms::check_tenancy(&config.issuer, tenancy)?;
+    crate::external_signer::check_tenancy(&config.issuer, tenancy)?;
     let external = crate::external_signer::ExternalKey::of(&config.issuer);
     let mut issuer = match (external, &config.issuer.private_key_pem_path) {
         (Some(key), _) => key.issuer(ic, crate::tenant::DEFAULT_TENANT, limiter, metrics)?,
@@ -2008,9 +2009,11 @@ fn load_issuer(
 ///
 /// # Errors
 ///
-/// When more than one of `private_key_pem_path`, `[issuer.vault]` and `[issuer.gcp_kms]` is set.
+/// When more than one of `private_key_pem_path`, `[issuer.vault]`, `[issuer.gcp_kms]` and
+/// `[issuer.pkcs11]` is set.
 pub(crate) fn check_key_source(issuer: &crate::config::IssuerSection) -> anyhow::Result<()> {
     crate::external_signer::gcp_kms::check_only_source(issuer)?;
+    crate::external_signer::pkcs11::check_only_source(issuer)?;
     if issuer.vault.is_some() && issuer.private_key_pem_path.is_some() {
         anyhow::bail!(
             "[issuer] sets both private_key_pem_path and [issuer.vault]: the signing key is either in a file or held by Vault. To move from the file to Vault, remove private_key_pem_path and list the file in previous_key_paths so that tokens it signed keep verifying"
@@ -2103,6 +2106,8 @@ pub(crate) fn issuer_of_signer<B: crate::external_signer::Backend>(
 /// one without anyone asking; a keys reload refuses the same (`keys_reload_drops_audit_key`).
 /// With Google Cloud KMS they come from the versions the config names, so there it is a version
 /// left out of `verify_versions`.
+/// An HSM (`[issuer.pkcs11]`) has one key for the issuer, so there the earlier ones can only
+/// come from `previous_key_paths`.
 /// A key file is not checked here, as before external signers.
 fn check_external_audit_kids(keys: &IssuerKeys, audit: &dyn AuditLog) -> anyhow::Result<()> {
     let Some(backend) = keys.issuer.signer_backend() else {
@@ -2121,6 +2126,18 @@ fn check_external_audit_kids(keys: &IssuerKeys, audit: &dyn AuditLog) -> anyhow:
              previous_key_paths), so `audit verify` would fail. Name the version in \
              verify_versions and its kid in expected_kids, or put the key's public file in \
              previous_key_paths",
+            missing
+                .iter()
+                .map(|k| format!("`{k}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    if !missing.is_empty() && backend == crate::external_signer::pkcs11::BACKEND {
+        anyhow::bail!(
+            "[issuer.pkcs11]: the audit log holds checkpoints or anchors signed by kid {}, which \
+             is not among the verifying keys (the HSM's key, and previous_key_paths), so `audit \
+             verify` would fail. Put the key's public file in previous_key_paths",
             missing
                 .iter()
                 .map(|k| format!("`{k}`"))

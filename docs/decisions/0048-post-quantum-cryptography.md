@@ -41,7 +41,7 @@ Read from the code of `main` on 2026-12-24. Verifiers there also accept ES256 to
 | Client assertions (`private_key_jwt`) | RS256, ES256, EdDSA, the client's key | A sign-in as that client | While the key is registered |
 | ID tokens, ID-JAGs, WAGs, actor tokens | RS256, ES256, EdDSA, the identity provider's key | A sign-in as any user of that provider | While the provider's key is trusted |
 | TLS certificates: the server's, clients' (`tls_client_auth`, `x5c`, SPIFFE), and the public roots built in | RSA, ECDSA, Ed25519 | To pose as the server or a client during a connection | While the certificate is valid |
-| The key held by Vault or Google Cloud KMS, and by an HSM in the open PKCS#11 work | Ed25519 | As for tokens and checkpoints | As for those |
+| The key held by Vault, Google Cloud KMS or an HSM (PKCS#11) | Ed25519 | As for tokens and checkpoints | As for those |
 | Release images (cosign, keyless) and the npm provenance | Sigstore's algorithms | A false image or package that looks signed | While the release is in use |
 
 ### What stays safe

@@ -572,8 +572,9 @@ pub struct Metrics {
     spiffe_bundle_fetches: [AtomicU64; 3],
     /// The bundle sources of the lists, read at a render for the age and unusable gauges.
     spiffe_bundle_sources: crate::client_spiffe::StatusList,
-    /// An external signer (`[issuer.vault]`, `[issuer.gcp_kms]`): signatures asked for, by result
-    /// (`ok` then [`attenuo_token::SignerErrorKind::ALL`]), and the time each took, retries
+    /// An external signer (`[issuer.vault]`, `[issuer.gcp_kms]`, `[issuer.pkcs11]`): signatures
+    /// asked for, by result (`ok` then [`attenuo_token::SignerErrorKind::ALL`]), and the time
+    /// each took, retries
     /// included.
     signer_requests: [AtomicU64; 1 + attenuo_token::SignerErrorKind::ALL.len()],
     signer_duration: Histogram,
@@ -2411,8 +2412,9 @@ impl Metrics {
             &mut out,
             "signer_requests_total",
             "Signatures asked of the external signer that holds the issuer key ([issuer.vault], \
-             [issuer.gcp_kms]), by result: ok, unavailable, timeout, denied, throttled, \
-             bad_response, bad_signature, message_too_large. Always zero with a key file.",
+             [issuer.gcp_kms], [issuer.pkcs11]), by result: ok, unavailable, timeout, denied, \
+             throttled, bad_response, bad_signature, message_too_large. Always zero with a key \
+             file.",
             "counter",
         );
         let results = std::iter::once("ok").chain(
@@ -2443,10 +2445,11 @@ impl Metrics {
         header_lines(
             &mut out,
             "signer_rate_limited_total",
-            "Signatures the external signer's limit ([issuer.vault] or [issuer.gcp_kms] \
-             max_signatures_per_second) held back, by class: token (refused at once) and audit \
-             (no slot came before the signature's deadline, or too late for the answer). Always \
-             zero without the limit.",
+            "Signatures the external signer's limit ([issuer.vault], [issuer.gcp_kms] or \
+             [issuer.pkcs11] max_signatures_per_second) held back, by class: token (refused at \
+             once) and audit (no slot came before the signature's deadline, or too late for the \
+             answer). With [issuer.pkcs11] also those dropped because the HSM was behind. \
+             Otherwise always zero without the limit.",
             "counter",
         );
         for class in attenuo_token::SignatureClass::ALL {

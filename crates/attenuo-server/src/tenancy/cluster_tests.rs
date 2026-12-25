@@ -5503,6 +5503,41 @@ async fn the_issuer_keys_are_read_again_by_the_rules_of_a_reload() {
     }
 }
 
+/// With tenancy on, a file that moved the key to a source that does not work with it yet is
+/// refused as a reload refuses it, at a takeover too, and the source is asked nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_issuer_keys_are_not_read_again_from_a_source_that_tenancy_refuses() {
+    use crate::rollback::When;
+    let test = "the_issuer_keys_are_not_read_again_from_a_source_that_tenancy_refuses";
+    let Some(db) = Db::new(test).await else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    let node = db.start_as("a", &url, true, true).await.unwrap();
+    let state = node.state();
+    let config = state.config_path.clone().unwrap();
+    let text = std::fs::read_to_string(&config).unwrap();
+    let file = text
+        .lines()
+        .find(|l| l.starts_with("private_key_pem_path"))
+        .unwrap();
+    let google = "\n[issuer.gcp_kms]\nkey = \"projects/p/locations/l/keyRings/r/cryptoKeys/k\"\n\
+                  key_version = 1\nexpected_kids = [\"k\"]\ntoken_signing = \"direct\"\n\
+                  max_signatures_per_second = 10\ncredentials = \"metadata\"\n";
+    let hsm = "\n[issuer.pkcs11]\nmodule_path = \"/nowhere.so\"\nmodule_sha256 = \"00\"\n\
+               slot_label = \"t\"\nkey_label = \"k\"\nmechanism = \"eddsa\"\n\
+               token_signing = \"direct\"\npin_path = \"/nowhere\"\nexpected_kids = [\"k\"]\n";
+    for (name, section) in [("gcp_kms", google), ("pkcs11", hsm)] {
+        std::fs::write(&config, text.replace(file, section)).unwrap();
+        for when in [When::Reconnect, When::Takeover] {
+            let e = crate::issuer_keys::read_again(state, when).await;
+            let e = e.err().unwrap();
+            let why = format!("[issuer.{name}] is not supported with [tenancy] enabled");
+            assert!(e.contains(&why), "{name}, {when:?}: {e}");
+        }
+    }
+}
+
 /// On a cluster without tenancy, where the `[issuer]` key signs the record of the digests in
 /// force: a standby whose key files, or whose config file, are not read in time after the
 /// leader rotated that key does not have the record's key in memory, so whether the record
