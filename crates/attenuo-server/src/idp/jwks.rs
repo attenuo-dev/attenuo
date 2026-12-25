@@ -364,11 +364,7 @@ pub(crate) fn check_fetch_url(url: &str) -> Result<(), String> {
         return Err("the URL has no host".into());
     }
     if has_user_info(&parsed) {
-        return Err(
-            "carries user info (user:password@); remove it: no credential is sent with this \
-             request"
-                .into(),
-        );
+        return Err("carries user info (user:password@); remove it".into());
     }
     match parsed.scheme() {
         "https" => Ok(()),
