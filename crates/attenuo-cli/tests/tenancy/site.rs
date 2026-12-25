@@ -275,7 +275,9 @@ impl Site {
     }
 
     /// Change who asked in the second record of `chain`, past the store's own guard, as
-    /// somebody with the store's file or a superuser's login can. What it said before.
+    /// somebody with the store's file or a superuser's login can. The column and the record's
+    /// JSON both change, so the row agrees with itself and only its hash tells. What it said
+    /// before.
     pub fn change_a_record(&self, chain: &str) -> String {
         self.set_subject(chain, "mallory")
     }
@@ -297,9 +299,10 @@ impl Site {
                                  AND name = 'tenant_audit_no_update'");
                 db.execute_batch(&format!(
                     "BEGIN; DROP TRIGGER tenant_audit_no_update; \
-                     UPDATE tenant_audit SET originating_subject = '{subject}' \
+                     UPDATE tenant_audit SET {} \
                      WHERE tenant = '{chain}' AND seq = 2; {guard}; COMMIT; \
-                     PRAGMA wal_checkpoint(TRUNCATE)"
+                     PRAGMA wal_checkpoint(TRUNCATE)",
+                    another_subject(&old, subject)
                 ))
                 .unwrap();
                 old
@@ -308,6 +311,13 @@ impl Site {
             Store::Postgres(s) => s.set_subject(chain, subject),
         }
     }
+}
+
+/// The `SET` list that puts `new` in the place of the subject `old` in a row of the audit log.
+fn another_subject(old: &str, new: &str) -> String {
+    let member = |s: &str| format!("\"originating_subject\":\"{s}\"");
+    let (from, to) = (member(old), member(new));
+    format!("originating_subject = '{new}', record_json = replace(record_json, '{from}', '{to}')")
 }
 
 /// Another deployment, without tenancy, on a SQLite file of its own: used and stopped, with no
@@ -470,8 +480,9 @@ pub mod postgres {
                     ))?;
                     tx.batch(&format!(
                         "ALTER TABLE {table} DISABLE TRIGGER tenant_audit_no_update; \
-                         UPDATE {table} SET originating_subject = '{subject}' WHERE {row}; \
-                         ALTER TABLE {table} ENABLE TRIGGER tenant_audit_no_update"
+                         UPDATE {table} SET {} WHERE {row}; \
+                         ALTER TABLE {table} ENABLE TRIGGER tenant_audit_no_update",
+                        super::another_subject(&old, subject)
                     ))?;
                     Ok(old)
                 })
