@@ -1886,16 +1886,16 @@ pub(crate) enum AuditCmd {
     /// stopped. Talks to no server and needs no token.
     ///
     /// `audit backup` marks the copy it writes. The first server that starts on a marked file
-    /// revokes every lease and ends every console session, because the file cannot say what
-    /// was revoked after the copy was taken. `--end-access` sets the mark on a file that was
-    /// restored from a copy without one: stop and copy, a volume snapshot, or a backup made by
-    /// an older attenuo. `--keep-access` has the next server keep the leases and sessions of a
-    /// marked file: only for a copy taken after the server stopped for good, so that nothing
-    /// was written after it. The next server writes an audit record either way. `store import`
-    /// refuses a marked file until a server ended the access and recorded that, or it was kept.
-    /// This command refuses while a server holds the file (its `<db>.lock`), and changes nothing
-    /// but the mark. Exits 0 when it did what was asked, 2 when `--keep-access` found nothing to
-    /// keep or the file is in use, 1 on an error.
+    /// revokes every lease and ends every console session, because the file cannot say what was
+    /// revoked after the copy was taken. `--end-access` sets the mark on a file that was restored
+    /// from a copy without one: stop and copy, a volume snapshot, or a backup made by an older
+    /// attenuo. It also takes back a `--keep-access`. `--keep-access` has the next server keep the
+    /// leases and sessions of a marked file: only for a copy taken after the server stopped for
+    /// good, so that nothing was written after it. The next server writes an audit record either
+    /// way. `store import` refuses a marked file until a server ended the access and recorded that,
+    /// or it was kept. This command refuses while a server holds the file (its `<db>.lock`), and
+    /// changes nothing but the mark. Exits 0 when it did what was asked, 2 when `--keep-access`
+    /// found nothing to keep or the file is in use, 1 on an error.
     RestoreMark {
         /// The database file: the server's `[audit] sqlite_path`.
         #[arg(long, value_name = "PATH")]

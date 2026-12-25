@@ -75,8 +75,10 @@ pub(crate) fn record_at_start(
                 path,
                 taken_at,
                 head_seq = mark.head_seq,
-                "this database is a restored backup, and an operator said that nothing was \
-                 written after it was taken: its leases and console sessions are kept"
+                "an operator kept the access in this copy of a database, as one that lost \
+                 nothing: NO lease was revoked and no console session ended at this start. Wrong \
+                 for a restore: stop the server, run `attenuo audit restore-mark --end-access`, \
+                 and start it again"
             );
             ACCESS_KEPT
         }

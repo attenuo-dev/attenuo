@@ -182,7 +182,7 @@ A held tenant has no routes, so its own keys reload answers `404 tenant_unknown`
 
 ## Known limits
 
-- **There is no way back** but the backup of step 2. On SQLite a restore of it also [ends every login](backup-restore.md#the-mark-of-a-backup) of the target. When you restore it, take the two config lines out again: no server starts with lines for an import that its store does not have.
+- **There is no way back** but the backup of step 2. On SQLite a restore of a backup made by `attenuo audit backup` also [ends every login](backup-restore.md#the-mark-of-a-backup) of the target, unless somebody ran `--keep-access` on it. When you restore it, take the two config lines out again: no server starts with lines for an import that its store does not have.
 - **The source must be a SQLite file.** A source on Postgres cannot be imported.
 - **A server reads the two config lines at its start only.** An import means a restart of every node.
 - **On Postgres the command sees neither a standby nor the key files of another node.**

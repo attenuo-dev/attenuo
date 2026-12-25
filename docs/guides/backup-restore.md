@@ -139,8 +139,8 @@ A start that fails after this, for example because of a wrong key, has ended the
 
 `attenuo audit restore-mark --db <file>` ([CLI reference](../reference/cli.md#audit-restore-mark---db-path)) shows the mark, with every server stopped, and changes it:
 
-- **`--end-access`** marks a file that has no mark: stop and copy, a volume snapshot, a copy made by another tool or by attenuo 0.6.0 or older. It also helps when a server ran on such a file already: stop it, set the mark, start it again. The leases made since are then revoked too.
-- **`--keep-access`** lets the server keep the leases and console sessions in a marked file. Use it only when nothing was written after the backup: you stopped the server, then took the backup, and that server never ran again, for example to move to another host. The next server records it with the reason `restored_access_kept`. If you are not sure, leave the mark: a new login costs an agent little.
+- **`--end-access`** marks a file that has no mark: stop and copy, a volume snapshot, a copy made by another tool or by attenuo 0.6.0 or older. It also takes back a `--keep-access`, which you need when you restore such a copy later. And it helps when a server ran on such a file already: stop it, set the mark, start it again. The leases made since are then revoked too.
+- **`--keep-access`** lets the server keep the leases and console sessions in a marked file. Use it only when nothing was written after the backup: you stopped the server, then took the backup, and that server never ran again, for example to move to another host. The next server logs `an operator kept the access in this copy`, and records it with the reason `restored_access_kept`. If you are not sure, leave the mark: a new login costs an agent little.
 
 The mark is a row in the file. It helps you not to bring old access back by mistake. It does not protect against somebody who can write the file.
 
@@ -185,7 +185,7 @@ With `[[audit.export]]` ([Audit export to a SIEM](audit-to-siem.md)), the cursor
 
 ## What a restore of an older backup means
 
-A restore puts the whole database back to the moment of the backup. Everything below follows from that. The table is for a file with a [mark](#the-mark-of-a-backup), whose leases the server revoked at its start. Without one, the rows that say "revoked" do not hold: what was revoked is live again, and what a run spent can be spent again.
+A restore puts the whole database back to the moment of the backup. Everything below follows from that. The table is for a file with a [mark](#the-mark-of-a-backup), whose leases the server revoked at its start. Without one, or after `--keep-access`, the rows that say "revoked" do not hold: what was revoked is live again, and what a run spent can be spent again.
 
 | State | After the restore |
 |---|---|
@@ -206,7 +206,7 @@ A restore puts the whole database back to the moment of the backup. Everything b
 
 ### What to do about it
 
-1. **Check that the leases were revoked.** The log of the first start on the restored file says `this database is a restored backup` with the number of `leases`. Later starts say nothing. If the first one does not say it, the file had no mark: stop the server, set it with `attenuo audit restore-mark --db <file> --end-access`, and start again.
+1. **Check that the leases were revoked.** The log of the first start on the restored file says `this database is a restored backup` with the number of `leases`. Later starts say nothing. If the first one does not say it, the file had no mark, or somebody ran `--keep-access` on it: stop the server, set the mark with `attenuo audit restore-mark --db <file> --end-access`, and start again.
 2. **Wait for the credentials of your IdPs.** Keep the restored server away from agents (do not route traffic to it, or keep the ingress closed) until the longest lifetime of the credentials your IdPs sign and agents present has passed since the old server last served: ID tokens, ID-JAGs, actor tokens, approval ID tokens. One used after the backup can otherwise be redeemed once more. Often that is 15 minutes or less. If you had blocked somebody, block them at the IdP too.
 3. **Per-user windows** stay rolled back for the rest of the current window. Nothing brings the lost counts back.
 4. With SCIM, do the [three steps](console-scim.md#after-a-restore-or-a-failover-that-lost-data) before you open the console.
@@ -217,7 +217,7 @@ Either way, record the restore as an incident: when, which backup, its head, and
 
 ### When the server does not end the old access
 
-That is so with Postgres, and with attenuo 0.6.0 or older, which does not mark a backup and does nothing at the start on a restored one. The list also holds when you replace an issuer key for another reason. Pick one of these, strongest first:
+That is so with Postgres, and with attenuo 0.6.0 or older, which does not mark a backup and does nothing at the start on a restored one. On SQLite with this version, set the mark instead ([step 1](#what-to-do-about-it)). The list also holds when you replace an issuer key for another reason. Pick one of these, strongest first:
 
 1. **Wait out the old tokens.** Keep the restored server away from agents (do not route traffic to it, or keep the ingress closed) until the longest lifetime of any token the old server issued has passed since it last served. That is `[issuer] max_ttl_seconds`, which is `default_ttl_seconds` (900 by default) unless set: no root token lives longer, whatever its request asked for, and a child token never outlives its parent. After that, every token from before has expired, so no revoked lease, rolled-back counter, label or approval can be used. Also wait for the longest lifetime of the credentials your IdPs sign and agents present (ID tokens, ID-JAGs, actor tokens, approval ID tokens): their single-use markers rolled back too, so one used after the backup can be redeemed once more until its own `exp`. Per-user windows stay rolled back for the rest of the current window. With default settings and IdP credentials of 15 minutes or less, this is 15 minutes.
 2. **Re-apply what you know.** Revoke again every lease, user or session revoked after the backup: `attenuo lease revoke <lease>` works, because those leases are in the backup (the smoke script does this). Find them in what you kept off the host: the `lease.revoked` notices (`[leases.notify]`), the server's logs (`lease revoked lease=...` at warn level), an OpenTelemetry export, or your ticket system. Anything you missed stays live until its token expires.

@@ -154,7 +154,7 @@ A refusal (exit 2) writes nothing. The code says which check refused:
 
 ### Importing a backup in place of the file
 
-A backup does not know what was revoked after it was taken, and an import ends no access. So the import refuses a backup (`restored`), and only a dry run takes it. Let a SQLite server end the old access first ([The mark of a backup](backup-restore.md#the-mark-of-a-backup)):
+A backup does not know what was revoked after it was taken, and an import ends no access. So the import refuses a backup (`restored`), and only a dry run takes it, as `attenuo audit backup` made it. Let a SQLite server end the old access first ([The mark of a backup](backup-restore.md#the-mark-of-a-backup)):
 
 1. Restore the backup as in [Restoring](backup-restore.md#restoring), with no traffic to the server.
 2. Start the SQLite server on it, and check that its log says `this database is a restored backup` with the number of `leases` it revoked. Then stop it.

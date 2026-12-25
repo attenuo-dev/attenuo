@@ -772,7 +772,7 @@ Not in any release yet. Show the mark of a restored backup in the server's SQLit
 | Flag | Meaning |
 |---|---|
 | `--db <PATH>` | Required. The database file (`[audit] sqlite_path`). It is never created. |
-| `--end-access` | Set the mark: the next server ends the access in the file. For a file you restored from a copy that `audit backup` of this version did not make. Every import refuses the file until a server has done that, a dry run too. |
+| `--end-access` | Set the mark: the next server ends the access in the file. For a file you restored from a copy that `audit backup` of this version did not make, or from one on which somebody ran `--keep-access`. Every import refuses the file until a server has done that, a dry run too. |
 | `--keep-access` | The next server keeps the leases and console sessions of a marked file, and records that. Only for a copy that lost nothing: the server was stopped before the backup and did not run again. `store import` then takes the file, with its leases as they are. |
 
 Without either flag it changes nothing. The two do not go together. The command takes the server's lock file (`<PATH>.lock`), so it refuses while a server runs on the file. Run it as the server's user, because it makes that lock file when there is none. The file can have an older schema version: the mark stays when the server migrates it. It changes nothing but the mark, and writes no audit entry itself. If you mark a file again (`--end-access`) before a server wrote the record of an earlier ending, one record is written for both.

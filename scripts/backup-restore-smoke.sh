@@ -297,6 +297,10 @@ cp "$WORK/backups/attenuo.sqlite" "$C/data/attenuo.sqlite"
 chmod 600 "$C/data/attenuo.sqlite"
 cli audit restore-mark --db "$C/data/attenuo.sqlite" --keep-access
 start_server "$C" c
+grep -q "an operator kept the access in this copy" "$WORK/server-c.log" || fail "the start log does not say that the access was kept"
+if grep -q "this database is a restored backup" "$WORK/server-c.log"; then
+  fail "the start log of a kept copy reads like one whose leases were revoked"
+fi
 expect_call "alice, access kept" "$ALICE" ALLOWED
 expect_call "bob, access kept (rollback)" "$BOB" ALLOWED
 echo "   bob's revocation came after the backup, so it is gone: revoke again"

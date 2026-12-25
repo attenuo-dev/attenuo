@@ -257,8 +257,8 @@ impl ImportOptions {
 
     /// Do every step and every check, then roll the copy back: the target is not changed
     /// (no marker either), and the report's time is how long the copy took. One refusal of a real
-    /// import is only reported ([`ImportReport::real_import_is_refused`]): a backup whose access
-    /// was not ended is taken, so that a move can be rehearsed with one.
+    /// import is only reported ([`ImportReport::real_import_is_refused`]): a copy as
+    /// `audit backup` made it is taken, so that a move can be rehearsed with one.
     pub fn dry_run(mut self, on: bool) -> Self {
         self.dry_run = on;
         self

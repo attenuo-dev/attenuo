@@ -706,6 +706,8 @@ fn a_backup_is_imported_only_when_its_access_is_kept() {
     assert!(rehearsal.real_import_is_refused());
 
     attenuo_audit::backup_mark(&copy, attenuo_audit::BackupMarkAsk::KeepAccess).expect("keep");
+    let rehearsal = import(true).expect("a dry run of a kept file");
+    assert!(!rehearsal.real_import_is_refused());
     let report = import(false).expect("import");
     assert!(note(&report).contains("copied as they are"), "{report:?}");
     assert!(!report.real_import_is_refused());
