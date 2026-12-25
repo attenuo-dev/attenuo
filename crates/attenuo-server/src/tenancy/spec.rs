@@ -1437,6 +1437,7 @@ fn check_sections(
         } else {
             cx.policies.check(policies)?;
         }
+        crate::config::check_idp_skews(&c.idps)?;
         let idps = crate::idp::IdpRegistry::load(&c.idps, &c.issuer.issuer, quiet_warnings)?;
         let actor_trust = crate::actor::ActorTrustRegistry::load(&c.actor_trust, quiet_warnings)?;
         #[cfg(test)]

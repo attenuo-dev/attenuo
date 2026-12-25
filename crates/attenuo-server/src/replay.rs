@@ -51,11 +51,11 @@
 //! turned on while the token is still valid, it is a replay at the default tenant, and another
 //! tenant that accepts it can take it once more.
 //!
-//! The marker that is the same at every tenant is kept until the token's `exp` plus 10 minutes,
-//! or plus the `clock_skew_seconds` of the entry that took it when that is longer, because the
-//! entry of another tenant may allow more skew. Only an approver's ID token is taken after its
-//! `exp` at all: `POST /token` issues nothing for a credential that has ended. A tenant that
-//! allows more skew than both can take such a token once more in the time between.
+//! The marker that is the same at every tenant is kept until the token's `exp` plus
+//! [`MAX_SKEW_SECONDS`], because the entry of another tenant may allow more skew than the one that
+//! took it. No entry of `[[idps]]` may allow more with tenancy on
+//! ([`crate::config::check_idp_skews`]). An `[[actor_trust]]` entry may, but an actor
+//! token is used at `POST /token` only, which issues nothing for a token past its `exp`.
 //!
 //! **Each tenant's share** (ADR-0039 section 8, "Replay markers"; plan PR 11). With tenancy on,
 //! each tenant other than the default also has a share of the capacity (`[tenancy]
@@ -157,10 +157,11 @@ pub(crate) struct Credential<'a> {
 /// A marker to be written: its key, and until when it is kept.
 pub(crate) type Marker = (String, i64);
 
-/// How long after a credential's `exp` the marker that every tenant looks at is kept, at least.
-/// The entry of another tenant may accept the credential for longer than the one that took it,
-/// by its own `clock_skew_seconds`. As much as the longest skew a client assertion can have.
-const SHARED_MARKER_SKEW_SECONDS: u64 = 600;
+/// The longest `clock_skew_seconds` of an `[[idps]]` entry with tenancy on, and how long after a
+/// credential's `exp` the marker that every tenant looks at is kept: the entry of another tenant
+/// may accept the credential for longer than the one that took it. As much as the longest skew a
+/// client assertion can have.
+pub(crate) const MAX_SKEW_SECONDS: u64 = 600;
 
 impl Credential<'_> {
     /// The key of a credential that is valid at one tenant only: its audience is that tenant's
@@ -190,23 +191,23 @@ impl Credential<'_> {
     /// key, so that this very credential is used once in the whole store. Without tenancy the
     /// first says it all.
     pub(crate) fn markers_at(&self, at: UsedAt<'_>) -> Vec<Marker> {
-        let own = (self.key_at(at.tenant), self.until(0));
+        let own = (self.key_at(at.tenant), self.until(self.clock_skew_seconds));
         if !at.tenancy {
             return vec![own];
         }
         let signed = format!("{}-signed\n{}", self.kind, self.digest(&self.key.0));
-        vec![own, (signed, self.until(SHARED_MARKER_SKEW_SECONDS))]
+        vec![own, (signed, self.until(MAX_SKEW_SECONDS))]
     }
 
     /// The marker of a credential that is valid at one tenant only ([`Credential::key_at`]).
     pub(crate) fn marker_at(&self, tenant: &TenantId) -> Marker {
-        (self.key_at(tenant), self.until(0))
+        (self.key_at(tenant), self.until(self.clock_skew_seconds))
     }
 
-    /// `exp` plus the entry's clock skew, the last instant the entry could accept the
-    /// credential, or plus `least` when that is more.
-    fn until(&self, least: u64) -> i64 {
-        let skew = i64::try_from(self.clock_skew_seconds.max(least)).unwrap_or(i64::MAX);
+    /// `exp` plus `skew` seconds: with the entry's own skew, the last instant the entry could
+    /// accept the credential.
+    fn until(&self, skew: u64) -> i64 {
+        let skew = i64::try_from(skew).unwrap_or(i64::MAX);
         self.expires_at.saturating_add(skew)
     }
 

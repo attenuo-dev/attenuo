@@ -1,11 +1,11 @@
 //! The single-use markers of the tokens an outside issuer signs, across tenants: a `jti` is one
 //! tenant's own, and a token that two tenants accept is used once in the whole store.
 
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{EcdsaKeyPair, KeyPair as _, ECDSA_P256_SHA256_FIXED_SIGNING};
 use axum::http::StatusCode;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use ring::rand::SystemRandom;
-use ring::signature::{EcdsaKeyPair, KeyPair as _, ECDSA_P256_SHA256_FIXED_SIGNING};
 
 use super::*;
 
@@ -28,10 +28,7 @@ enum Kind {
 
 impl Issuer {
     async fn start() -> Self {
-        let rng = SystemRandom::new();
-        let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
-        let pair =
-            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, doc.as_ref(), &rng).unwrap();
+        let pair = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
         let point = pair.public_key().as_ref().to_vec();
         let coordinate = |of: std::ops::Range<usize>| URL_SAFE_NO_PAD.encode(&point[of]);
         let keys = json!({"keys": [{
@@ -387,29 +384,43 @@ async fn both_markers_count_against_the_share_of_the_tenant_that_took_the_token(
     assert_eq!(present("alpha", token("d")).await, full);
 }
 
-/// A tenant whose entry allows more clock skew does not take a token that another tenant took
-/// just before its end: the marker both look at outlives the skew of the entry that took it.
+/// A tenant whose entry allows the longest clock skew does not take a token that another tenant
+/// took just before its end: the marker both look at is kept for that skew. Only an approver's
+/// ID token is taken within the skew at all: `POST /token` issues nothing for a token that has
+/// ended.
 #[tokio::test]
 async fn a_tenant_that_allows_more_skew_does_not_take_a_used_token() {
     let clock = attenuo_core::clock::ManualClock::new();
-    let no_skew = |t: String| t.replace("jwks_url", "clock_skew_seconds = 0\njwks_url");
-    let s = served_on("", clock.clone(), no_skew).await;
-    let claims = |note: &str| json!({"jti": note});
+    let longest = |t: String| t.replace("jwks_url", "clock_skew_seconds = 600\njwks_url");
+    let s = served_on("", clock.clone(), longest).await;
     let now = s.state.now();
-    let token = |note| {
-        let text = s.issuer.text(Kind::Approval, "alpha", &claims(note), now);
+    let token = |kind, name: &str| {
+        let text = s.issuer.text(kind, "alpha", &json!({ "jti": name }), now);
         s.issuer.sign(&text)
     };
-    let (used, fresh) = (token("used"), token("fresh"));
-    // The tokens end 300 s after `now`.
+    let (used, fresh) = (
+        token(Kind::Approval, "used"),
+        token(Kind::Approval, "fresh"),
+    );
+    let (id_token, actor) = (token(Kind::IdToken, "late"), token(Kind::Actor, "late"));
+    // The tokens end 300 s after `now`; the entry of `beta` allows 60 s more.
     clock.advance(std::time::Duration::from_secs(290));
-    assert_eq!(s.present(Kind::Approval, "alpha", &used).await, None);
-    clock.advance(std::time::Duration::from_secs(20));
-    let expired = Some("expired".to_owned());
-    assert_eq!(s.present(Kind::Approval, "alpha", &fresh).await, expired);
-    let replayed = Some("replayed".to_owned());
-    assert_eq!(s.present(Kind::Approval, "beta", &used).await, replayed);
-    assert_eq!(s.present(Kind::Approval, "beta", &fresh).await, None);
+    assert_eq!(s.present(Kind::Approval, "beta", &used).await, None);
+    clock.advance(std::time::Duration::from_secs(600));
+    let code = |c: &str| Some(c.to_owned());
+    assert_eq!(
+        s.present(Kind::Approval, "beta", &fresh).await,
+        code("expired")
+    );
+    assert_eq!(
+        s.present(Kind::Approval, "alpha", &used).await,
+        code("replayed")
+    );
+    assert_eq!(s.present(Kind::Approval, "alpha", &fresh).await, None);
+    let late = s.present(Kind::IdToken, "alpha", &id_token).await;
+    assert_eq!(late, code("credential_expired"));
+    let late = s.present(Kind::Actor, "alpha", &actor).await;
+    assert_eq!(late, code("actor_token_expired"));
 }
 
 /// The default tenant's markers from before tenancy was turned on, or stored by the last
@@ -442,7 +453,7 @@ async fn a_marker_from_before_tenants_still_refuses_the_token() {
         }
         // Without a `jti`, the marker is of the text.
         let text = s.issuer.text(kind, "default", &json!({}), now);
-        let digest = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
+        let digest = <sha2::Sha256 as sha2::Digest>::digest(text.as_bytes());
         let stored = format!("{namespace}-sha256\n{}", hex::encode(digest));
         let kept = s.state.replay.use_once(&default, &stored, until, now);
         kept.unwrap();

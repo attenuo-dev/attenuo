@@ -920,6 +920,7 @@ impl TenancySection {
             );
         }
         check_platform_issuer(platform)?;
+        check_idp_skews(&platform.idps)?;
         let least = attenuo_audit::chain_share::smallest_pool(true);
         if platform.store.is_postgres() && platform.store.pool_size < least {
             anyhow::bail!(
@@ -1137,6 +1138,25 @@ fn check_platform_issuer(platform: &super::Config) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// No entry of `idps` has a `clock_skew_seconds` over [`crate::replay::MAX_SKEW_SECONDS`]. With
+/// tenancy on, for the platform's entries and those of each tenant: two tenants may accept one
+/// ID token, and the marker with which it is used once is kept for this skew, whichever took it.
+///
+/// # Errors
+///
+/// When one has; the message names it.
+pub(crate) fn check_idp_skews(idps: &[super::IdpConfig]) -> anyhow::Result<()> {
+    let most = crate::replay::MAX_SKEW_SECONDS;
+    match idps.iter().find(|i| i.clock_skew_seconds > most) {
+        None => Ok(()),
+        Some(idp) => anyhow::bail!(
+            "[[idps]] `{}`: clock_skew_seconds must be at most {most} when tenancy is on, not {}",
+            idp.issuer,
+            idp.clock_skew_seconds
+        ),
+    }
+}
+
 /// `path` canonical, when it is an existing directory.
 fn canonical_dir(key: &str, path: &Path) -> anyhow::Result<PathBuf> {
     let canonical = std::fs::canonicalize(path)
@@ -1184,6 +1204,33 @@ mod tests {
         let mut c = Config::default();
         c.server.public_url = Some("https://attenuo.example".into());
         c
+    }
+
+    #[test]
+    fn a_long_clock_skew_of_an_idp_is_refused_with_tenancy_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = section(tmp.path());
+        let check = |skews: [u64; 2]| {
+            let mut c = platform();
+            c.idps = (skews.iter().enumerate())
+                .map(|(i, skew)| {
+                    let entry = format!(
+                        "issuer = \"https://idp{i}.example\"\nclock_skew_seconds = {skew}\n"
+                    );
+                    toml::from_str(&entry).unwrap()
+                })
+                .collect();
+            s.check_enabled(&c).map(drop).map_err(|e| e.to_string())
+        };
+        assert_eq!(check([600, 0]), Ok(()));
+        for skew in [601, u64::try_from(i64::MAX).unwrap()] {
+            let e = check([60, skew]).unwrap_err();
+            let says = format!(
+                "[[idps]] `https://idp1.example`: clock_skew_seconds must be at most 600 when \
+                 tenancy is on, not {skew}"
+            );
+            assert_eq!(e, says);
+        }
     }
 
     #[test]

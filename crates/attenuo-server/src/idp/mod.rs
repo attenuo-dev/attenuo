@@ -1772,8 +1772,8 @@ mod tests {
         let first_key = "idp\nhttps://idp\nj1";
         let acmes_key = "tenant-idp\n[\"acme\",\"https://idp\",\"j1\"]";
 
-        // The entry's own marker is kept for its skew, the one every tenant looks at for 10 minutes
-        // at least.
+        // The entry's own marker is kept for its skew, the one every tenant looks at for the
+        // longest that an entry may have.
         let marker = |key: &str, until: i64| (key.to_owned(), until);
         let (first, acmes) = (marker(first_key, 1_060), marker(acmes_key, 1_060));
 
@@ -1795,7 +1795,10 @@ mod tests {
         );
         let id_jag = v(CredentialKind::IdJag, json!({"jti": "j1"}));
         assert_eq!(id_jag.markers("h.p.s", at(&default, true)), [first]);
-        assert_eq!(id_jag.markers("h.p.s", at(&acme, true)), [acmes.clone()]);
+        assert_eq!(
+            id_jag.markers("h.p.s", at(&acme, true)),
+            std::slice::from_ref(&acmes)
+        );
         // SR-29: without a `jti`, what the signature covers and nothing else.
         for claims in [json!({}), json!({"jti": ""})] {
             let no_jti = v(CredentialKind::IdToken, claims);
@@ -1817,16 +1820,10 @@ mod tests {
         }
         // Another key that verified the same text: the tenant's own marker is the same, the one
         // every tenant looks at is not.
-        let mut by_another = id_token.clone();
+        let mut by_another = id_token;
         by_another.key = KeyDigest::of(&jsonwebtoken::DecodingKey::from_ed_der(&[2; 32]));
         let markers = by_another.markers("h.p.s", at(&acme, true));
         assert_eq!(markers[0], acmes);
         assert_ne!(markers[1], shared);
-        // An entry with more skew keeps both for it.
-        let mut patient = id_token;
-        patient.clock_skew_seconds = 900;
-        let markers = patient.markers("h.p.s", at(&acme, true));
-        let until: Vec<i64> = markers.into_iter().map(|m| m.1).collect();
-        assert_eq!(until, [1_900, 1_900]);
     }
 }
