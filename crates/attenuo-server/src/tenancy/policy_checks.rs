@@ -233,7 +233,8 @@ impl PolicyPass<'_> {
     }
 }
 
-/// How many tenants are checked at a time: one for each core, at most [`AT_ONCE_MAX`].
+/// How many tenants are checked at a time: one for each core, at most [`AT_ONCE_MAX`]. As many
+/// policy reloads of tenants may be under way at a time ([`crate::tenancy::reload_lock`]).
 pub(crate) fn at_once() -> usize {
     std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)

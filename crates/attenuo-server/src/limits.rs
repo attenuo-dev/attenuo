@@ -21,6 +21,15 @@
 //! tenants together at theirs, are answered the same `503`, and the reserve stays for the
 //! default tenant and the platform's routes however many tenants are at their shares.
 //!
+//! The global cap and the tenants' total are the main listener's. The admin share is the
+//! tenant's on every listener that serves its admin routes: on `[admin] listen` and on the
+//! console a call takes a place of that same share and of nothing else ([`admin_place`], on the
+//! tenants' routes alone), so a tenant's other calls on the main listener, and other tenants',
+//! refuse no operator there, and a platform route there has no cap. Admin calls sent to a main
+//! listener that serves these routes count in the same share. A main listener that does not
+//! serve the admin routes (`[admin] listen` is set) counts such a path in the tenant's main
+//! share ([`Shed`]): a request there takes no place from the operators.
+//!
 //! **Deadlines** ([`deadlines`]). Every request body must arrive within
 //! `request_body_timeout_seconds` of its headers. Every route except the proxy
 //! (`/mcp/{server}` and a tenant's `/t/{tenant}/mcp/{server}`, [`is_mcp_route`]) and
@@ -821,19 +830,39 @@ impl Limits {
     }
 
     /// The places a request on `path` takes before the global cap: with tenancy on, under a
-    /// served tenant's prefix (by the segment as sent: a name that is not a served tenant's,
-    /// encoded or not, names no share), a place of the tenant's share (its admin share for
-    /// `/t/{tenant}/admin/*`, else its main share), then one of the tenants' total.
+    /// served tenant's prefix, a place of the tenant's share (its admin share for
+    /// `/t/{tenant}/admin/*` where the listener serves those routes, `tenant_admin`; else its
+    /// main share), then one of the tenants' total.
+    fn take_share(&self, path: &str, tenant_admin: bool) -> ShareTake {
+        let Some((segment, inner)) = crate::tenancy::routes::split(path) else {
+            return ShareTake::None;
+        };
+        let taken = self.with_share(segment, |share| {
+            let permits = if tenant_admin && inner.starts_with("/admin/") {
+                &share.admin
+            } else {
+                &share.in_flight
+            };
+            let own = permits.try_take().ok_or(false)?;
+            let total = self.tenants_in_flight.try_take().ok_or(true)?;
+            Ok((own, total))
+        });
+        match taken {
+            None => ShareTake::None,
+            Some(Ok((own, total))) => ShareTake::Held(own, total),
+            Some(Err(total)) => ShareTake::Refused(segment.to_owned(), total),
+        }
+    }
+
+    /// Run `take` on the share of the served tenant named by `segment`, the segment as sent; a
+    /// name that is not a served tenant's, encoded or not, names no share: `None`.
     ///
     /// Found and taken under the lock [`serve_shares`](Self::serve_shares) drops shares
     /// under, so a place is never taken from a share already dropped (a tenant served again
     /// would then have two). A tenant served before its share was set (between a tenants
     /// reload's swap and its call to `serve_shares`) gets one made here, of a default size
     /// (an even part of the tenants' total), never no limit.
-    fn take_share(&self, path: &str) -> ShareTake {
-        let Some((segment, inner)) = crate::tenancy::routes::split(path) else {
-            return ShareTake::None;
-        };
+    fn with_share<T>(&self, segment: &str, take: impl FnOnce(&TenantShare) -> T) -> Option<T> {
         let mut shares = self
             .shares
             .lock()
@@ -847,10 +876,10 @@ impl Limits {
                 s.served.store(true, Ordering::Release);
                 Arc::clone(s)
             }
-            Some(_) => return ShareTake::None,
+            Some(_) => return None,
             None => {
                 if !served_now() {
-                    return ShareTake::None;
+                    return None;
                 }
                 let size = match self.default_share.load(Ordering::Acquire) {
                     0 => {
@@ -868,22 +897,32 @@ impl Limits {
                 made
             }
         };
-        let permits = if inner.starts_with("/admin/") {
-            &share.admin
-        } else {
-            &share.in_flight
-        };
         #[cfg(test)]
         if let Some(hook) = BEFORE_TAKE.with(std::cell::Cell::take) {
             hook(self);
         }
-        let Some(own) = permits.try_take() else {
-            return ShareTake::Refused(segment.to_owned(), false);
-        };
-        let Some(total) = self.tenants_in_flight.try_take() else {
-            return ShareTake::Refused(segment.to_owned(), true);
-        };
-        ShareTake::Held(own, total)
+        Some(take(&share))
+    }
+
+    /// Tests: how many places of `tenant`'s admin share are in use, and its size.
+    #[cfg(test)]
+    pub(crate) fn admin_share_of(&self, tenant: &str) -> Option<(usize, usize)> {
+        let share = self.share_of(tenant)?;
+        Some((share.admin.in_use(), share.admin.size_now()))
+    }
+
+    /// Tests: every place of the global cap, held while the returned value lives.
+    #[cfg(test)]
+    pub(crate) fn take_global_cap(&self) -> tokio::sync::OwnedSemaphorePermit {
+        let cap = Arc::clone(self.in_flight.as_ref().unwrap());
+        let free = u32::try_from(cap.available_permits()).unwrap();
+        cap.try_acquire_many_owned(free).unwrap()
+    }
+
+    /// Tests: every place of the tenants' total that is free, held while the returned value lives.
+    #[cfg(test)]
+    pub(crate) fn take_tenants_total(&self) -> Vec<Held> {
+        std::iter::from_fn(|| self.tenants_in_flight.try_take()).collect()
     }
 
     /// Tests: the size of the share a tenant served before its own share is set gets.
@@ -897,7 +936,8 @@ impl Limits {
     #[cfg(test)]
     pub(crate) fn take_all_of(&self, tenant: &str) -> Vec<(Held, Held)> {
         let mut held = Vec::new();
-        while let ShareTake::Held(own, total) = self.take_share(&format!("/t/{tenant}/token")) {
+        let path = format!("/t/{tenant}/token");
+        while let ShareTake::Held(own, total) = self.take_share(&path, true) {
             held.push((own, total));
         }
         held
@@ -1044,7 +1084,7 @@ impl Limits {
     /// Count one `reload` that `tenant` asked for itself, at `now`, once its caller was let in as
     /// an admin of the tenant and before any lock is waited for and any file is read: the
     /// reload reads the tenant's files or keys and writes in the store every tenant shares, and
-    /// the policy reload holds a lock of all the tenants meanwhile. One count of each route for
+    /// a tenants reload waits for a policy reload that is under way. One count of each route for
     /// the tenant, whoever of its admins asks; a refused request does not count, so the tenant
     /// waits at most until the minute ends.
     ///
@@ -1595,15 +1635,32 @@ pub(crate) fn unavailable(mcp: bool, description: &'static str, detail: &str) ->
     .into_response()
 }
 
-/// Middleware: the in-flight cap (`[limits] max_in_flight`, see the module docs).
-pub(crate) async fn shed(State(limits): State<Arc<Limits>>, req: Request, next: Next) -> Response {
+/// The state of [`shed`].
+#[derive(Clone)]
+pub(crate) struct Shed {
+    pub(crate) limits: Arc<Limits>,
+    /// Whether this listener serves the tenants' admin routes. When it does not, a path of one
+    /// is an unknown path, and counts as any other path of the tenant.
+    pub(crate) tenant_admin: bool,
+}
+
+/// Middleware: the in-flight cap of the main listener (`[limits] max_in_flight`, see the module
+/// docs).
+pub(crate) async fn shed(
+    State(Shed {
+        limits,
+        tenant_admin,
+    }): State<Shed>,
+    req: Request,
+    next: Next,
+) -> Response {
     if is_probe(req.uri().path()) {
         return next.run(req).await;
     }
     // The tenant's share first (with tenancy on, under a served tenant's prefix), then the
     // tenants' total, so that a tenant at its share, or tenants at their total, take nothing
     // of the global cap.
-    let _share = match limits.take_share(req.uri().path()) {
+    let _share = match limits.take_share(req.uri().path(), tenant_admin) {
         ShareTake::None => None,
         ShareTake::Held(own, total) => Some((own, total)),
         ShareTake::Refused(tenant, total) => {
@@ -1630,6 +1687,35 @@ pub(crate) async fn shed(State(limits): State<Arc<Limits>>, req: Request, next: 
         limits.metrics.request_shed();
         tracing::debug!("request refused: max_in_flight requests already running");
         return overloaded(&req);
+    };
+    next.run(req).await
+}
+
+/// Middleware of the tenants' admin routes on a listener without [`shed`] (`[admin] listen` and
+/// the console): a place of the tenant's admin share, the one the main listener takes for these
+/// routes, and none of the tenants' total or of the global cap.
+pub(crate) async fn admin_place(
+    State(limits): State<Arc<Limits>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let taken = crate::tenancy::routes::split(req.uri().path()).and_then(|(segment, _)| {
+        limits.with_share(segment, |share| {
+            share.admin.try_take().ok_or_else(|| segment.to_owned())
+        })
+    });
+    let _place = match taken {
+        None => None,
+        Some(Ok(place)) => Some(place),
+        Some(Err(tenant)) => {
+            limits.metrics.request_shed();
+            limits.metrics.tenant_request_shed(&tenant);
+            tracing::debug!(
+                tenant,
+                "request refused: the tenant's admin share is in use"
+            );
+            return overloaded(&req);
+        }
     };
     next.run(req).await
 }
@@ -2423,7 +2509,13 @@ mod tests {
                 limits.clone(),
                 deadlines,
             ))
-            .layer(axum::middleware::from_fn_with_state(limits.clone(), shed))
+            .layer(axum::middleware::from_fn_with_state(
+                Shed {
+                    limits: limits.clone(),
+                    tenant_admin: true,
+                },
+                shed,
+            ))
     }
 
     async fn send(app: &axum::Router, method: &str, path: &str) -> Response {
@@ -2665,7 +2757,31 @@ mod tests {
             .route("/t/{tenant}/admin/whoami", get(|| async { "done" }))
             .route("/token", get(|| async { "done" }))
             .route("/admin/audit/verify", get(|| async { "done" }))
-            .layer(axum::middleware::from_fn_with_state(limits.clone(), shed))
+            .layer(axum::middleware::from_fn_with_state(
+                Shed {
+                    limits: limits.clone(),
+                    tenant_admin: true,
+                },
+                shed,
+            ))
+    }
+
+    /// On a main listener without the admin routes a path of one takes a place of the tenant's
+    /// main share and none of its admin share.
+    #[test]
+    fn a_path_of_no_admin_route_takes_no_place_of_the_admin_share() {
+        let (l, _) = limits(|l| l.max_in_flight = 16);
+        l.serve_shares(&[("alpha".to_owned(), caps(3, 10))]);
+        let path = "/t/alpha/admin/whoami";
+        let held: Vec<_> = (0..3).map(|_| l.take_share(path, false)).collect();
+        assert_eq!(l.admin_share_of("alpha"), Some((0, 4)));
+        assert!(matches!(
+            l.take_share("/t/alpha/token", false),
+            ShareTake::Refused(_, false)
+        ));
+        drop(held);
+        let _admin = l.take_share(path, true);
+        assert_eq!(l.admin_share_of("alpha"), Some((1, 4)));
     }
 
     /// Start a request to `path` that holds its permits until the gate opens.
@@ -2920,7 +3036,10 @@ mod tests {
         l.serve_shares(&[]);
         l.watch_served(Arc::new(|name: &str| name == "alpha" || name == "beta"));
         assert!(
-            matches!(l.take_share("/t/alpha/token"), ShareTake::Refused(_, false)),
+            matches!(
+                l.take_share("/t/alpha/token", true),
+                ShareTake::Refused(_, false)
+            ),
             "served again: held to the share it kept"
         );
         drop(held);

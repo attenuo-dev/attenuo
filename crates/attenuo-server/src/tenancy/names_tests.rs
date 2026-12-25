@@ -1709,9 +1709,9 @@ async fn a_reload_whose_request_is_gone_keeps_the_lock_until_its_step_ends() {
         // The request is gone; the step goes on.
         reload.abort();
         assert!(reload.await.unwrap_err().is_cancelled());
-        let lock = Arc::clone(&s.state.tenancy().unwrap().reload);
+        let tenancy = Arc::clone(s.state.tenancy().unwrap());
         assert!(
-            lock.try_lock().is_err(),
+            !tenancy.reload.is_free(),
             "{held_at}: the step owns the lock"
         );
         let open_before = open_names(&s);
@@ -1762,8 +1762,8 @@ async fn a_panic_in_a_step_of_a_reload_frees_the_lock() {
         });
         assert!(reload.await.unwrap_err().is_panic(), "{at}");
         hooks::no_steps(&*audit);
-        let lock = Arc::clone(&s.state.tenancy().unwrap().reload);
-        assert!(lock.try_lock().is_ok(), "{at}: the lock is free");
+        let lock = &s.state.tenancy().unwrap().reload;
+        assert!(lock.is_free(), "{at}: the lock is free");
         assert_eq!(open_names(&s) == ["acme"], still_open, "{at}");
         assert!(!still_loaded(&s), "{at}: nothing in force changed");
         s.reload().await;
