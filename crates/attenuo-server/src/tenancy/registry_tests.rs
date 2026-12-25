@@ -1935,7 +1935,7 @@ async fn a_reload_asks_for_signatures_for_the_new_tenants_only() {
 /// Every kind of file a tenant can name beside its policies: the field, as a refusal names it,
 /// and what `tenant.toml` holds for it, with `{}` for the path. Each follows a `[policy]
 /// policies_path`.
-fn files_beside_the_policies() -> Vec<(String, String)> {
+pub(super) fn files_beside_the_policies() -> Vec<(String, String)> {
     let mut all: Vec<(String, String)> = [
         ("[policy] catalog_path", "catalog_path = \"{}\""),
         ("[policy] schema_path", "schema_path = \"{}\""),
@@ -2130,8 +2130,8 @@ fn a_tenant_whose_secrets_have_files_of_their_own_loads() {
 }
 
 /// A link to the policy file is the policy file, whichever of the two paths is the link and
-/// wherever on the way it is; a hard link to it is refused by the rule for hard links. A link to
-/// another file is that file.
+/// wherever on the way it is, and so is a hard link to it, which no path shows. A link to another
+/// file is that file.
 #[cfg(unix)]
 #[test]
 fn a_link_to_the_policy_file_is_the_policy_file() {
@@ -2176,5 +2176,32 @@ fn a_link_to_the_policy_file_is_the_policy_file() {
     std::fs::hard_link(root.join("real/policy.cedar"), root.join("hard")).unwrap();
     names("real/policy.cedar", "hard");
     let e = f.refused("acme");
-    assert!(e.contains("a hard link"), "{e}");
+    let want = "[approvals.notify] secret_path `hard` is the file of [policy] policies_path too";
+    assert!(e.contains(want), "{e}");
+}
+
+/// Where the file system ignores case, another spelling of the policy file is the policy file.
+#[cfg(target_os = "macos")]
+#[test]
+fn another_spelling_of_the_policy_file_is_the_policy_file() {
+    let f = Fixture::new();
+    f.write("acme", "");
+    f.secret("acme", "policy.cedar", POLICY);
+    let root = f.root("acme");
+    if !root.join("Policy.cedar").exists() {
+        eprintln!("not run: this file system tells the two spellings apart");
+        return;
+    }
+    for (policy, catalog) in [
+        ("policy.cedar", "Policy.cedar"),
+        ("Policy.cedar", "policy.cedar"),
+        ("Tenant.toml", "policy.cedar"),
+    ] {
+        f.write(
+            "acme",
+            &format!("[policy]\npolicies_path = \"{policy}\"\ncatalog_path = \"{catalog}\"\n"),
+        );
+        let e = f.refused("acme");
+        assert!(e.contains(OWN_FILE), "{policy}, {catalog}: {e}");
+    }
 }

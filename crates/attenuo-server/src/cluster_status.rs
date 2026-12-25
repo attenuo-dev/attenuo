@@ -2905,9 +2905,13 @@ pub(crate) fn record_in_force_now(state: &AppState) {
         // Read before the digests: whoever asked by now has made its change.
         let all = asked.load(SeqCst);
         let wanted = in_force_wanted(state);
-        let digests = in_memory(state);
-        #[cfg(test)]
-        after_in_force_read(state);
+        let digests = {
+            let read = in_memory(state);
+            // Part of the read: whatever comes after it here comes after the hook too.
+            #[cfg(test)]
+            after_in_force_read(state);
+            read
+        };
         let written = record_alone(state, store, epoch, &digests);
         note_in_force(state, wanted, written.is_ok());
         *tried = (epoch, all);
