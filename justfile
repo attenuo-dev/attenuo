@@ -50,6 +50,12 @@ demo:
     bash examples/spend-limit-demo/run.sh
     bash examples/idp-exchange-demo/run.sh
 
+# the latest published release against this checkout: its database, its Python and TypeScript SDKs
+upgrade:
+    bash scripts/upgrade-smoke.sh
+    bash scripts/old-sdk-smoke.sh python
+    bash scripts/old-sdk-smoke.sh typescript
+
 # run docs/guides/getting-started.md as written and check its outputs
 guide:
     bash scripts/check-getting-started.sh
