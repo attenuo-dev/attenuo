@@ -30,6 +30,8 @@
 //! - `[issuer.gcp_kms]` keys are refused, also when the file has the section: which key signs,
 //!   which keys are trusted and where the access token is sent are set in the file, where a
 //!   review sees them.
+//! - `[issuer.pkcs11]` keys are refused, also when the file has the section: which library the
+//!   server loads and runs, and which key signs, are set in the file, where a review sees them.
 //! - `[encryption]` keys are refused, also when the file has the section: where the key that
 //!   wraps the stored data's keys is, and how long its keys are used, are set in the file.
 //! - Anything else is an error that stops the server and names the variable, never its value:
@@ -226,6 +228,17 @@ fn resolve(schema: &Json, variable: &str) -> Result<Target, String> {
             "[issuer.gcp_kms] keys cannot be set from the environment: which key signs, which \
              keys are trusted and where the access token is sent are set in the config file, \
              where a review sees them"
+                .into(),
+        );
+    }
+    if segments.len() >= 2
+        && segments[0].eq_ignore_ascii_case("issuer")
+        && segments[1].eq_ignore_ascii_case("pkcs11")
+    {
+        return Err(
+            "[issuer.pkcs11] keys cannot be set from the environment: the PKCS#11 module, which \
+             is code that runs in the server, and the key it signs with are set in the config \
+             file, where a review sees them"
                 .into(),
         );
     }
@@ -980,6 +993,25 @@ mod tests {
         }
         let (cfg, applied) = load(KMS, &[]).unwrap();
         assert!(cfg.issuer.gcp_kms.is_some() && applied.is_empty());
+    }
+
+    #[test]
+    fn hsm_keys_are_refused_even_when_the_file_has_the_section() {
+        const HSM: &str = "[issuer.pkcs11]\nmodule_path = \"/usr/lib/hsm.so\"\n\
+            module_sha256 = \"\"\nslot_label = \"a\"\npin_path = \"pin\"\nexpected_kids = []\n";
+        for (toml, var) in [
+            (HSM, "ATTENUO__ISSUER__PKCS11__MODULE_PATH"),
+            (HSM, "attenuo__issuer__pkcs11__module_sha256"),
+            ("", "ATTENUO__ISSUER__PKCS11__PIN_PATH"),
+        ] {
+            let e = load(toml, &[(var, "/tmp/other")]).unwrap_err().to_string();
+            assert!(
+                e.contains("[issuer.pkcs11] keys cannot be set from the environment"),
+                "{e}"
+            );
+        }
+        let (cfg, applied) = load(HSM, &[]).unwrap();
+        assert!(cfg.issuer.pkcs11.is_some() && applied.is_empty());
     }
 
     #[test]

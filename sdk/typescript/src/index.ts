@@ -94,6 +94,7 @@ export type {
   EvaluationUsage,
   KeysReload,
   KeysReloadOptions,
+  KeysWithdrawal,
   LeaseBudget,
   LeaseLimit,
   LeaseNode,

@@ -65,7 +65,7 @@ impl SignatureClass {
 /// `sign` may block (a network call): the issuer calls it from the thread that mints the
 /// token, so callers in an async runtime run minting on a blocking thread (the server does).
 pub trait ExternalSigner: Send + Sync {
-    /// A short name of the backend, for logs and errors (`vault`).
+    /// A short name of the backend, for logs and errors (`vault`, `gcp_kms`, `pkcs11`).
     fn backend(&self) -> &'static str;
 
     /// The raw 32-byte Ed25519 public key whose private half [`ExternalSigner::sign`] uses.

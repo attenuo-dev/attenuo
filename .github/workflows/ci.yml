@@ -4,7 +4,8 @@ name: CI
 # - every pull request: everything below except the macOS tests, the nightly fuzz build and
 #   the docker compose demo (those two run on a pull request that changes their files); a pull
 #   request that only touches documentation (see the `changes` job) runs only the link check,
-#   and the getting-started check when it changes that guide.
+#   the getting-started check when it changes that guide, and the HSM tests (`test-pkcs11`) when
+#   it changes the deploying guide, whose commands they run.
 # - every push to main: the same, plus the nightly fuzz build and the docker compose demo, and
 #   without the macOS leg of the install script.
 # - weekly (Monday) and on manual dispatch: everything, including the macOS tests and a build
@@ -65,6 +66,7 @@ jobs:
       lean: ${{ github.event_name != 'pull_request' || steps.filter.outputs.lean == 'true' }}
       install: ${{ github.event_name != 'pull_request' || steps.filter.outputs.install == 'true' }}
       helm: ${{ github.event_name != 'pull_request' || steps.filter.outputs.helm == 'true' }}
+      hsm-guide: ${{ github.event_name != 'pull_request' || steps.filter.outputs.hsm-guide == 'true' }}
       seal: ${{ github.event_name != 'pull_request' || steps.filter.outputs.seal == 'true' }}
     steps:
       - id: filter
@@ -97,6 +99,10 @@ jobs:
             # out, but their commands are checked by running them (the `getting-started` job).
             guide:
               - "{docs/guides/getting-started.md,docs/guides/walkthrough.md,scripts/check-getting-started.sh,scripts/check-doc-commands.sh}"
+            # The same for the deploying guide's commands that move a key file into an HSM: a test
+            # of the `test-pkcs11` job compares them with the ones it runs.
+            hsm-guide:
+              - "docs/guides/deploying.md"
             # The Lean proof of the covering rule, its checks, and the Rust code and test the
             # differential check runs against it.
             lean:
@@ -156,7 +162,7 @@ jobs:
       # `--all-targets` above leaves out: the library and that one example only.
       - run: cargo clippy -p attenuo-server --features testing --lib --example console_tenants --locked -- -D warnings
 
-  # The test, test-postgres, test-postgres-conformance, demo, getting-started, policy-tests and console-browser jobs build the same debug dependencies with
+  # The test, test-pkcs11, test-postgres, test-postgres-conformance, demo, getting-started, policy-tests and console-browser jobs build the same debug dependencies with
   # the same flags, so they share one cache (`shared-key: debug`), written by this job on main.
   test:
     name: test (ubuntu-latest, stable)
@@ -180,6 +186,48 @@ jobs:
       # Build first, in its own step, so the log shows compile time and test time apart.
       - run: cargo test --workspace --locked --no-run
       - run: cargo test --workspace --locked
+
+  # `[issuer.pkcs11]` (ADR-0041): the server built with the feature `pkcs11`, against SoftHSM.
+  # ATTENUO_REQUIRE_SOFTHSM=1 turns a missing module or tool into a failure, not a skip.
+  # A pull request that changes the deploying guide and no code runs the last step only, which
+  # has the test of the guide's commands.
+  test-pkcs11:
+    name: test-pkcs11
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.hsm-guide == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ATTENUO_REQUIRE_SOFTHSM: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: debug
+          save-if: false
+      # The default build has no crate that loads a library, and a build with the feature for a
+      # target that cannot load one stops with a sentence that says so. Only the standard library
+      # of those two targets is needed.
+      - name: What a build has of the feature
+        if: needs.changes.outputs.rust == 'true'
+        env:
+          ATTENUO_REQUIRE_TARGETS: "1"
+        run: |
+          rustup target add x86_64-unknown-linux-musl x86_64-apple-darwin
+          scripts/check-pkcs11-build.sh
+      - if: needs.changes.outputs.rust == 'true'
+        run: cargo clippy -p attenuo-server --features pkcs11 --all-targets --locked -- -D warnings
+      - name: Install SoftHSM and OpenSC
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends softhsm2 opensc
+      - if: needs.changes.outputs.rust == 'true'
+        # With `postgres` too, for the test of a takeover, which needs no database.
+        run: cargo test -p attenuo-server --features pkcs11,postgres --locked --lib external_signer
+      - run: cargo test -p attenuo-server --features pkcs11,postgres --locked --test pkcs11_signer
 
   # The Postgres tests of the three crates but the store conformance suite, which has the job
   # after this one: the store's own Postgres tests (behind PgBouncer too), a real standby and
@@ -463,6 +511,7 @@ jobs:
       # `+<version>`: rust-toolchain.toml pins the release CI otherwise uses, and it takes
       # precedence over the toolchain the step above made the default.
       - run: cargo +${{ steps.msrv.outputs.version }} check --workspace --all-targets --locked
+      - run: cargo +${{ steps.msrv.outputs.version }} check -p attenuo-server --features pkcs11 --all-targets --locked
 
   deny:
     name: cargo deny
@@ -871,7 +920,7 @@ jobs:
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [changes, fmt, clippy, test, test-postgres, test-postgres-conformance, msrv, deny, audit, demo, getting-started, compose, docker-quickstart, install-script, helm-chart, console-browser, policy-tests, fuzz-check, fuzz-build, lean, seal-vectors, docs]
+    needs: [changes, fmt, clippy, test, test-pkcs11, test-postgres, test-postgres-conformance, msrv, deny, audit, demo, getting-started, compose, docker-quickstart, install-script, helm-chart, console-browser, policy-tests, fuzz-check, fuzz-build, lean, seal-vectors, docs]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

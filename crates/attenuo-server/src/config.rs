@@ -22,9 +22,11 @@ mod console_oidc;
 mod console_scim;
 mod gcp_kms;
 mod overrides;
+mod pkcs11;
 mod store;
 mod tenancy;
 mod token_brokers;
+mod token_signing;
 
 pub use attenuo_encryption::section::{
     EncryptionBackend, EncryptionSection, EncryptionVaultSection, DEFAULT_DEK_MAX_AGE_SECONDS,
@@ -40,8 +42,9 @@ pub use console_scim::{
     scim_tokens_from_toml, ConsoleScimSection, ConsoleScimToken, UnknownAccountsRule,
     MAX_ACCOUNTS_RANGE, MAX_GROUPS_RANGE, MAX_MEMBERS_RANGE, MAX_SCIM_TOKENS, SCIM_REQUESTS_RANGE,
 };
-pub use gcp_kms::{GcpCredentials, GcpKmsSignerSection, GcpProtectionLevel, TokenSigning};
+pub use gcp_kms::{GcpCredentials, GcpKmsSignerSection, GcpProtectionLevel};
 pub use overrides::{EnvOverride, OVERRIDE_PREFIX};
+pub use pkcs11::{Pkcs11Mechanism, Pkcs11SignerSection};
 pub use store::{
     StoreBackend, StoreReplication, StoreRollbackReference, StoreSection, StoreTls,
     MAX_LEADER_TTL_SECONDS, MAX_POOL_SIZE, MAX_TIMEOUT_MS, START_SKEW_FACTOR,
@@ -56,6 +59,10 @@ pub(crate) use token_brokers::check_exchange_keys;
 pub use token_brokers::{
     BrokerClientAuth, BrokerGrant, BrokerSecrets, TokenBroker, DEFAULT_MAX_CACHE_SECONDS,
     MAX_CACHE_SECONDS_RANGE,
+};
+pub use token_signing::{
+    DelegatedKeyTimes, TokenSigning, TokenSigningKeys, DEFAULT_DELEGATED_KEY_LIFETIME,
+    DEFAULT_PUBLISH_AHEAD, DELEGATED_KEY_LIFETIME_RANGE, MIN_PUBLISH_AHEAD,
 };
 
 /// Environment variable that names the config file when `--config` is not given.
@@ -1080,10 +1087,32 @@ pub struct IssuerSection {
     /// this host (ADR-0035). Exclusive with `private_key_pem_path`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault: Option<VaultSignerSection>,
-    /// `[issuer.gcp_kms]`: the signing key is held by Google Cloud KMS (ADR-0041). Exclusive
-    /// with `private_key_pem_path` and `[issuer.vault]`.
+    /// `[issuer.gcp_kms]`: the signing key is held by Google Cloud KMS (ADR-0041). At most one
+    /// of `private_key_pem_path` and the sections of external signers is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gcp_kms: Option<GcpKmsSignerSection>,
+    /// `[issuer.pkcs11]`: the signing key is held by an HSM, reached through its PKCS#11 module
+    /// (ADR-0041). At most one of `private_key_pem_path` and the sections of external signers is
+    /// set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pkcs11: Option<Pkcs11SignerSection>,
+}
+
+impl IssuerSection {
+    /// The times of the delegated keys that sign the tokens, when the section of the key service
+    /// asks for such keys; `None` when the issuer key signs them.
+    ///
+    /// # Errors
+    ///
+    /// As [`TokenSigningKeys::check`].
+    pub fn delegated_key_times(&self) -> anyhow::Result<Option<DelegatedKeyTimes>> {
+        // `[issuer.pkcs11]` takes no times: its own check refuses every value but "direct".
+        match (&self.vault, &self.gcp_kms) {
+            (Some(vault), _) => vault.token_signing_keys().check("[issuer.vault]"),
+            (None, Some(kms)) => kms.token_signing_keys().check("[issuer.gcp_kms]"),
+            (None, None) => Ok(None),
+        }
+    }
 }
 
 /// `[issuer.vault]`: sign with an Ed25519 key of HashiCorp Vault's Transit secrets engine
@@ -1146,6 +1175,18 @@ pub struct VaultSignerSection {
     /// and every tenant sign through it. A keys reload changes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_signatures_per_second: Option<u32>,
+    /// Who signs the tokens: this key at each token (`"direct"`, the default), or a short-lived
+    /// key in memory that it certifies (`"delegated"`, which no section takes yet).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_signing: Option<TokenSigning>,
+    /// With `token_signing = "delegated"`: how long one such key signs (600 to 86,400,
+    /// default 3,600).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_key_lifetime_seconds: Option<u64>,
+    /// With `token_signing = "delegated"`: how long the next key is in the JWKS before it signs
+    /// (60 to half of the lifetime, default 300).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwks_publish_ahead_seconds: Option<u64>,
 }
 
 impl std::fmt::Debug for VaultSignerSection {
@@ -1163,6 +1204,15 @@ impl std::fmt::Debug for VaultSignerSection {
             .field("timeout_ms", &self.timeout_ms)
             .field("max_attempts", &self.max_attempts)
             .field("max_signatures_per_second", &self.max_signatures_per_second)
+            .field("token_signing", &self.token_signing)
+            .field(
+                "delegated_key_lifetime_seconds",
+                &self.delegated_key_lifetime_seconds,
+            )
+            .field(
+                "jwks_publish_ahead_seconds",
+                &self.jwks_publish_ahead_seconds,
+            )
             .finish()
     }
 }
@@ -1184,6 +1234,19 @@ impl VaultSignerSection {
             timeout_ms: default_vault_timeout_ms(),
             max_attempts: default_vault_max_attempts(),
             max_signatures_per_second: None,
+            token_signing: None,
+            delegated_key_lifetime_seconds: None,
+            jwks_publish_ahead_seconds: None,
+        }
+    }
+
+    /// The keys that say who signs the tokens, for the check every key service section has in
+    /// common ([`TokenSigningKeys::check`]).
+    pub fn token_signing_keys(&self) -> TokenSigningKeys {
+        TokenSigningKeys {
+            token_signing: self.token_signing,
+            delegated_key_lifetime_seconds: self.delegated_key_lifetime_seconds,
+            jwks_publish_ahead_seconds: self.jwks_publish_ahead_seconds,
         }
     }
 }
@@ -1282,6 +1345,7 @@ impl Default for IssuerSection {
             previous_key_paths: Vec::new(),
             vault: None,
             gcp_kms: None,
+            pkcs11: None,
         }
     }
 }
@@ -4694,10 +4758,10 @@ fn toml_place(text: &str, at: usize, header: Option<&str>) -> String {
 
 /// A digest of each top-level section of a config, but `[[agents]]`, `[[peps]]`,
 /// `[[admin.operators]]`, `[[admin_ui.scim.tokens]]` and the keys of `[issuer]`
-/// (`private_key_pem_path`, `previous_key_paths`, `[issuer.vault]`, `[issuer.gcp_kms]`), which
-/// have reloads of their own: what `POST /admin/agents/reload` and `POST /admin/keys/reload`
-/// compare the file with, to say which sections differ from the ones in force and so need a
-/// restart. Only digests are kept, no value of the config.
+/// (`private_key_pem_path`, `previous_key_paths`, `[issuer.vault]`, `[issuer.gcp_kms]`,
+/// `[issuer.pkcs11]`), which have reloads of their own: what `POST /admin/agents/reload` and
+/// `POST /admin/keys/reload` compare the file with, to say which sections differ from the ones
+/// in force and so need a restart. Only digests are kept, no value of the config.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct SectionDigests(BTreeMap<String, [u8; 32]>);
 
@@ -4765,6 +4829,7 @@ impl Config {
                     issuer.remove("previous_key_paths");
                     issuer.remove("vault");
                     issuer.remove("gcp_kms");
+                    issuer.remove("pkcs11");
                 }
             }
             let name = if v.is_array() {

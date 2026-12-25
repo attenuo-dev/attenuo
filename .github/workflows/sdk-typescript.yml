@@ -100,10 +100,11 @@ jobs:
       - name: Build the server and the fake MCP upstream
         run: |
           cargo build --locked -p attenuo-server -p attenuo-cli
+          cargo build --locked -p attenuo-server --features testing --example delegated_keys
           cargo build --locked -p attenuo-proxy --example fake_mcp
           mkdir -p .bin/examples
           cp target/debug/attenuo-server .bin/
-          cp target/debug/examples/fake_mcp .bin/examples/
+          cp target/debug/examples/fake_mcp target/debug/examples/delegated_keys .bin/examples/
       - run: npm ci && npm run build
         working-directory: sdk/typescript
       - run: npm ci && npm run typecheck

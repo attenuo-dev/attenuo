@@ -306,6 +306,11 @@ pub(crate) struct TenantImportArgs {
     /// Make every check and the copy, then roll it back. Changes nothing.
     #[arg(long)]
     pub dry_run: bool,
+    /// A new file for the certificates of the source's delegated token keys, which are not
+    /// copied. A source that holds any is refused without it. A file that is there is taken when
+    /// it holds these very rows, as after an import that was not confirmed.
+    #[arg(long, value_name = "PATH")]
+    pub delegated_keys_out: Option<std::path::PathBuf>,
     /// The most rows any copied table of the source may hold.
     #[arg(long, value_name = "N", default_value_t = 50_000_000, value_parser = clap::value_parser!(u64).range(1..))]
     pub max_rows: u64,
@@ -844,6 +849,12 @@ pub(crate) enum AdminKeyCmd {
         /// running config. Refused without it, as such a file may be another server's.
         #[arg(long)]
         allow_mismatch: bool,
+        /// First withdraw every delegated token key of the server, for one whose private half
+        /// somebody else may know: every token they signed stops verifying at once. It needs
+        /// neither the config file nor the key service, and stands when the reload after it is
+        /// refused; the exit status is then 1. No setting turns delegated keys on yet.
+        #[arg(long)]
+        withdraw_delegated_keys: bool,
     },
 }
 

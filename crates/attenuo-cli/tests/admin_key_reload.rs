@@ -1,6 +1,7 @@
 //! `attenuo admin key reload` against a running server: a rotation with an overlap prints the
 //! key ids, `--json` prints the answer, a refusal exits 1 with its code and changes nothing,
-//! and `--allow-drop-current` drops the current key when asked.
+//! `--allow-drop-current` drops the current key when asked, and `--withdraw-delegated-keys`
+//! withdraws the delegated token keys, whatever becomes of the reload after it.
 
 mod common;
 
@@ -148,4 +149,81 @@ async fn key_reload_prints_the_kids() {
         )),
         "{err}"
     );
+}
+
+/// `--withdraw-delegated-keys`: the keys withdrawn and the new one are named, exit 0. When the
+/// reload after it is refused the withdrawal is still told on stdout, and the exit status is 1
+/// with the refusal on stderr, with `--json` too.
+#[tokio::test]
+async fn key_reload_withdraws_the_delegated_keys_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("attenuo.toml");
+    let (pem, kid) = new_key();
+    let key = dir.path().join("k1.pem");
+    std::fs::write(&key, pem).unwrap();
+    let text_of_file = format!(
+        "[issuer]\nprivate_key_pem_path = \"{}\"\n\n[audit]\nsqlite_path = \"{}\"\n\n\
+         [admin]\ntoken = \"{LEGACY}\"\n",
+        key.display(),
+        dir.path().join("audit.sqlite").display(),
+    );
+    std::fs::write(&path, &text_of_file).unwrap();
+    let cfg = Config::load(&path).unwrap();
+    // No setting turns delegated keys on: a constructor for tests does.
+    let state = attenuo_server::AppState::from_config_with_delegated_keys_for_tests(
+        &cfg,
+        attenuo_core::clock::system_clock(),
+        attenuo_server::config::DelegatedKeyTimes::default(),
+    );
+    let router = attenuo_server::router(std::sync::Arc::new(state.unwrap()), Vec::new(), &cfg);
+    let server = spawn_router(router).await.unwrap();
+    let url = server.url("");
+    let run = move |json: bool| {
+        let url = url.clone();
+        async move {
+            let run = move || {
+                let mut cmd = attenuo();
+                cmd.args(["--server", &url]);
+                if json {
+                    cmd.arg("--json");
+                }
+                cmd.args(["admin", "key", "reload", "--withdraw-delegated-keys"]);
+                cmd.env("ATTENUO_ADMIN_TOKEN", LEGACY).output().unwrap()
+            };
+            tokio::task::spawn_blocking(run).await.unwrap()
+        }
+    };
+    let out = run(true).await;
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["withdrawal"]["withdrawn"].as_array().unwrap().len(), 1);
+    let one = v["token_signing_kid"].as_str().unwrap().to_owned();
+
+    let out = run(false).await;
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    let (told, two) = stdout.trim_end().rsplit_once("tokens signed by: ").unwrap();
+    assert_eq!(
+        told,
+        format!(
+            "delegated token keys withdrawn: 1\n  withdrawn {one}\n\
+             signing key: {kid} (unchanged)\n\
+             verifying keys: 1 in force, 0 added, 0 removed\n\
+             audit checkpoints signed by: {kid}\n"
+        )
+    );
+    assert!(two != one && two != kid);
+
+    std::fs::write(&path, "[issuer").unwrap();
+    for json in [false, true] {
+        let out = run(json).await;
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out.stdout));
+        assert!(text(&out.stdout).contains("withdraw"), "{json}");
+        let err = text(&out.stderr);
+        assert!(
+            err.contains("error: the delegated token keys were withdrawn")
+                && err.contains("keys_config_invalid"),
+            "{err}"
+        );
+    }
 }

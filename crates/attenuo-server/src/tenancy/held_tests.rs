@@ -367,6 +367,18 @@ fn a_config_that_does_not_name_its_keys_is_refused() {
         "[issuer.gcp_kms] is not supported with [tenancy] enabled = true",
     );
 
+    // Nor is a key in an HSM.
+    f.config.issuer.gcp_kms = None;
+    let hsm = toml::from_str(
+        "module_path = \"/usr/lib/hsm.so\"\nmodule_sha256 = \"00\"\nslot_label = \"attenuo\"\n\
+         pin_path = \"pin\"\nexpected_kids = []\n",
+    );
+    f.config.issuer.pkcs11 = Some(hsm.unwrap());
+    config_error(
+        f.held(),
+        "[issuer.pkcs11] is not supported with [tenancy] enabled = true",
+    );
+
     let mut f = Fixture::new();
     f.section().keys_directory = None;
     config_error(f.held(), "keys");
