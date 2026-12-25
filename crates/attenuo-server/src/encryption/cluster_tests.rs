@@ -13,7 +13,6 @@ use attenuo_kms::WrapErrorKind;
 use attenuo_policy::{ArgType, OutputLabel, ToolAttrs};
 use serde_json::{json, Value};
 
-use super::import_check::key_check;
 use super::import_tests::verify_keys;
 use super::of_server::TestKeys;
 use super::offline::OfflineRing;
@@ -25,11 +24,12 @@ use super::store_tests::server_tests::{
 };
 use super::store_tests::vault_tests::{Mode, Vault, KEY};
 use super::store_tests::{Deployment, Server};
-use super::wrapper::build_wrapper;
 use crate::cluster::{scoped, Role, Scope};
 use crate::config::Config;
 use crate::tenancy::cluster_tests::{Db, Node};
 use crate::AppState;
+use attenuo_encryption::build_wrapper;
+use attenuo_encryption::key_check;
 
 fn leader(name: &str) -> LeaderConfig {
     let mut leader = LeaderConfig::new(name);

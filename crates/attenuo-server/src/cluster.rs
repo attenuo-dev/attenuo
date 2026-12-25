@@ -3800,7 +3800,9 @@ mod tests {
         // refuses, and every node reads its own token file. Its key cache (`cache.rs`) is not a
         // set in force either: it drops keys by its own bounds, in any term. A server has one with
         // `[encryption]` (`encryption/service.rs`), which no config reaches yet: a key says what
-        // can be opened, not what is allowed, and a node that does not lead empties it.
+        // can be opened, not what is allowed, and a node that does not lead empties it. Nor is
+        // attenuo-encryption, whose `OpeningWrapper` holds the key of `[encryption]` once it is
+        // open, the attempt to open it that runs and how the last one failed.
         const FIELDS: &[(&str, usize, &str)] = &[
             ("approval_tokens.rs", 1, "approval tokens already signed, each tied to the keys generation and the grant it was signed from: read only after the approval's state was read from the store"),
             ("routes/authzen.rs", 1, "one request's own state"),
@@ -3828,7 +3830,6 @@ mod tests {
             ("encryption/ring.rs", 34, "one tenant's key ring (ADR-0040): the keys it keeps, whether the key service refused them, the other rows it refused lately, the handle each is used under and when the key service last answered for it, their key records and whether they were written, their order of use, the count of forgets, the lock that makes one key at a time (and a test's hold of it), and ten test hooks; and, for one page of the audit list, on the one thread that opens it, the calls it has left, why the key service could not be used, and the chain's key records once they are read; keys, not what the node enforces, and no config reaches it yet"),
             ("encryption/run_limits.rs", 2, "the keys of the run limits that a server with [encryption] opens before it serves, given once at start, and whether they did not open (ADR-0040): only readiness and the metrics read it, and a call that needs such a key asks the store itself"),
             ("encryption/sealer.rs", 1, "a tenant's value sealer (ADR-0040): the lock under which one operation at a time writes key records to the chain; it holds nothing, and no config reaches it yet"),
-            ("encryption/wrapper.rs", 5, "the key of [encryption] (ADR-0040): the backend once it is open, the attempt to open it that runs and how the last one failed, and a test hook; a key, not what the node enforces, and no config reaches it yet"),
             ("forwarded.rs", 4, "log counters"),
             ("idp/jwks.rs", 1, "the IdP's keys, fetched from it"),
             ("idp/wag.rs", 4, "each [[wag_issuers]] entry's count of the live replay markers its grants hold, and the most it may hold (set at start): kept by each process from its start and not read back from the store, so after a restart or a takeover an entry may hold its share again on top of the markers recorded before; and a test hook"),

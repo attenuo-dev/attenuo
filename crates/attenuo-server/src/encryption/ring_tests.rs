@@ -4606,3 +4606,15 @@ fn a_ring_of_an_encrypted_store_makes_no_first_key() {
     fx.rows.gone.lock().unwrap().clear();
     fx.seal_and_write(&fx.ring(ACME), ACME);
 }
+
+/// The smallest cache that the section takes for its unwraps leaves the ring that many opened
+/// keys beside its own.
+#[test]
+fn a_section_at_its_bound_leaves_the_ring_its_unwraps() {
+    let section: crate::config::EncryptionSection = toml::from_str(
+        "backend = \"file\"\nkey_path = \"/k\"\nmax_cached_keys = 8\nmax_unwraps_per_request = 5",
+    )
+    .unwrap();
+    section.check().unwrap();
+    assert_eq!(RingConfig::from_section(&section).max_opened_keys, 5);
+}

@@ -19,8 +19,8 @@ use attenuo_audit::{KeyCheck, KeyRefusal, KeyRow, KeyRowPurpose};
 use attenuo_core::TenantId;
 use attenuo_kms::{ErrorClass, KeyPurpose, KeyWrapper, WrapContext, WrapErrorKind, Wrapped};
 
-use super::wrapper::build_wrapper;
-use crate::config::EncryptionSection;
+use crate::section::EncryptionSection;
+use crate::wrapper::build_wrapper;
 
 /// How long one unwrap may take, as the key ring's calls. The whole check has a deadline of its
 /// own, the caller's.
@@ -139,21 +139,6 @@ impl KeyCheck for KekCheck {
 }
 
 #[cfg(test)]
-pub(crate) mod testing {
-    /// Write a key file of 32 bytes of `byte` at `path`, that only its owner may read.
-    pub(crate) fn write_key(path: &std::path::Path, byte: u8) {
-        use base64::Engine as _;
-        let text = base64::engine::general_purpose::STANDARD.encode([byte; 32]);
-        std::fs::write(path, text).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use attenuo_audit::seal::SealingDek;
     use attenuo_audit::{KeyRowState, KeyRowsIn as _, MemoryLeaseStore};
@@ -162,6 +147,16 @@ mod tests {
     use time::OffsetDateTime;
 
     use super::*;
+
+    /// Write a key file of 32 bytes of `byte` at `path`, that only its owner may read.
+    #[cfg(unix)]
+    fn write_key(path: &std::path::Path, byte: u8) {
+        use base64::Engine as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let text = base64::engine::general_purpose::STANDARD.encode([byte; 32]);
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
 
     fn acme() -> TenantId {
         TenantId::parse("acme").unwrap()
@@ -373,7 +368,7 @@ mod tests {
     fn a_key_unwraps_for_its_own_tenant_id_and_purpose_only() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("kek");
-        testing::write_key(&path, 7);
+        write_key(&path, 7);
         let kek = Arc::new(attenuo_kms::FileWrapper::open(&path).unwrap());
         let check = KekCheck::new(kek.clone());
         for purpose in [KeyRowPurpose::Dek, KeyRowPurpose::Index] {

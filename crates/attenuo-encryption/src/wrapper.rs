@@ -1,7 +1,7 @@
-//! The key encryption key (KEK) of `[encryption]`, as the server and the offline commands reach
+//! The key encryption key (KEK) of `[encryption]`, as a server and the offline commands reach
 //! it (ADR-0040 section 5): [`build_wrapper`] and [`OpeningWrapper`].
 //!
-//! **Not reachable yet**, as the rest of this module: `[encryption]` is refused at start.
+//! **Not reachable yet** in a server: `[encryption]` is refused at start.
 //!
 //! An offline command needs the key now, so it takes [`build_wrapper`], which opens the backend
 //! at once and fails when it cannot. A server must start without the key and find it later
@@ -20,7 +20,7 @@
 //!
 //! A key file is opened again after it was refused or refused a key, so a wrong file is not
 //! kept: once the right one is there, it is used with no restart. Whether a file is the right
-//! one, the key ring says ([`super::ring`]).
+//! one, the server's key ring says (`encryption/ring.rs`).
 
 use std::fmt;
 use std::path::Path;
@@ -35,7 +35,7 @@ use attenuo_kms::{
 };
 use zeroize::Zeroizing;
 
-use crate::config::{EncryptionBackend, EncryptionSection, EncryptionVaultSection, VAULT_SECTION};
+use crate::section::{EncryptionBackend, EncryptionSection, EncryptionVaultSection, VAULT_SECTION};
 
 /// The longest a connection to Vault takes to open. A call ends at its own deadline.
 const VAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -125,10 +125,14 @@ fn open_file(path: &Path) -> Result<Kek, NotOpened> {
 
 fn open_vault(v: &EncryptionVaultSection) -> Result<Kek, NotOpened> {
     let roots = match &v.ca_pem_path {
-        Some(path) => Some(crate::idp::jwks::read_ca_pem(path).map_err(|e| {
-            let detail = format!("{VAULT_SECTION} ca_pem_path {}: {e}", path.display());
-            NotOpened::for_good(WrapErrorKind::Unavailable, detail)
-        })?),
+        Some(path) => Some(
+            attenuo_kms::ca_file::read(path)
+                .and_then(|pem| attenuo_kms::ca_file::certificates(&pem))
+                .map_err(|e| {
+                    let detail = format!("{VAULT_SECTION} ca_pem_path {}: {e}", path.display());
+                    NotOpened::for_good(WrapErrorKind::Unavailable, detail)
+                })?,
+        ),
         None => None,
     };
     let settings = VaultSettings {
