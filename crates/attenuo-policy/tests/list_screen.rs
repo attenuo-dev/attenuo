@@ -286,6 +286,76 @@ fn policy_screen_hides_everything_for_a_user_attribute_of_the_wrong_type() {
     assert_eq!(screen(&e, &c, &["read_file"]), vec![HIDE]);
 }
 
+/// One list is screened as far as the bound of a decision goes. The tools beyond it stay listed,
+/// and the next lists of the chain go on with them until all are screened.
+#[test]
+fn a_list_that_costs_more_than_the_bound_is_screened_in_parts() {
+    let tools: Vec<String> = (0..60).map(|i| format!("tool_{i}")).collect();
+    let mut c = chain(1, None, &["github"]);
+    let groups: Vec<String> = (0..400).map(|i| format!("group-{i}")).collect();
+    c.originating_user.attributes = BTreeMap::from([("groups".into(), json!(groups))]);
+    // Each policy reads the groups and none lets a call through. The session id is read too, so
+    // each tool that is hidden is screened twice.
+    let reads: String = (0..100)
+        .map(|i| {
+            format!(
+                "@id(\"p{i}\") permit(principal, action, resource) when {{ \
+                 context.originating_user.attributes has groups && \
+                 context.originating_user.attributes.groups.contains(\"g{i}\") }};\n"
+            )
+        })
+        .collect();
+    let session = "@id(\"s\") forbid(principal, action, resource) when \
+                   { context has session_id && context.session_id == \"x\" };";
+    let engine = |policies: &str| {
+        PolicyEngineBuilder::new()
+            .with_unknown_tools(UnknownTools::Allow)
+            .with_user_attr("groups", ArgType::Set(Box::new(ArgType::String)))
+            .with_policies_str(policies)
+            .build()
+            .unwrap()
+    };
+    let e = engine(&(reads + session));
+    let each = 2 * attenuo_policy::bench_support::screen_cost(&e, &c, "github", "tool_10");
+    let fit = usize::try_from(attenuo_policy::MAX_POLICY_COST / each).unwrap();
+    assert!((3..30).contains(&fit), "{fit}");
+    let hidden = |verdicts: &[ListScreen]| verdicts.iter().filter(|v| **v == HIDE).count();
+    // The names differ by a byte, so the last tool that fits may be one more or less.
+    let near = |n: usize, want: usize| n + 1 >= want && n <= want + 1;
+
+    let uncached = e.screen_tools_uncached(&c, "github", &tools);
+    let first = e.screen_tools(&c, "github", &tools);
+    assert_eq!(first, uncached);
+    let n = hidden(&first);
+    assert!(near(n, fit), "{n} {fit}");
+    assert!(first[..n].iter().all(|v| *v == HIDE));
+    assert!(first[n..].iter().all(|v| v.keeps()));
+    assert_eq!(e.screened_tools(), n);
+    let second = e.screen_tools(&c, "github", &tools);
+    assert!(near(hidden(&second), 2 * fit), "{}", hidden(&second));
+    let lists = (0..60).find(|_| hidden(&e.screen_tools(&c, "github", &tools)) == tools.len());
+    assert!(lists.is_some());
+
+    // With an ordinary user the whole list fits at once.
+    c.originating_user.attributes = BTreeMap::from([("groups".into(), json!(["group-1"]))]);
+    assert_eq!(hidden(&e.screen_tools(&c, "github", &tools)), tools.len());
+}
+
+/// A tool that alone costs more than the bound stays listed.
+#[test]
+fn a_tool_that_costs_more_than_the_bound_is_kept() {
+    let like = format!(
+        "context.originating_user.issuer like \"*{}b*\"",
+        "a".repeat(15_000)
+    );
+    let policy = format!("@id(\"p\") permit(principal, action, resource) when {{ {like} }};");
+    let e = engine_with(&policy, UnknownTools::Allow);
+    let mut c = chain(1, None, &["github"]);
+    assert_eq!(e.screen_tool(&c, "github", "read_file"), HIDE);
+    c.originating_user.issuer = "a".repeat(100_000);
+    assert_eq!(e.screen_tool(&c, "github", "read_file"), ListScreen::Keep);
+}
+
 #[test]
 fn a_reload_bumps_the_generation_and_empties_the_memo() {
     let mut e = starter("");

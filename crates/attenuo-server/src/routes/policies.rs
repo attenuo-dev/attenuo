@@ -96,9 +96,10 @@ pub async fn get_policies(tenant: TenantCtx) -> Result<Json<Value>, ApiError> {
 /// `User::"<sub>"` is a warning (stage `users`), since the `User` id is the `sub` alone.
 ///
 /// Answers `{path, sha256, loaded_sha256, differs_from_loaded, ok, error_count, warning_count,
-/// issues, policy_ids}`, where `issues` and `policy_ids` are an `attenuo_policy::LintReport`
-/// (each issue has `severity`, `stage`, `message` and, when known, `policy_id`, `line` and
-/// `column`). `ok` is true when there are no errors, which is when a reload would succeed.
+/// issues, policy_ids, heaviest_policy}`, where the last three are an
+/// `attenuo_policy::LintReport` (each issue has `severity`, `stage`, `message` and, when known,
+/// `policy_id`, `line` and `column`; `heaviest_policy` is `null` or `{policy_id,
+/// units_per_byte}`). `ok` is true when there are no errors, which is when a reload would succeed.
 /// The loaded set stays in force whatever the file holds, and nothing is audited. 409 when no
 /// policy file is configured. The file is read as a reload reads it, and with tenancy on the
 /// first issues of each stage are told, with how many more there are.
@@ -163,6 +164,7 @@ pub async fn check_policies(
         "warning_count": report.warning_count(),
         "issues": report.issues,
         "policy_ids": report.policy_ids,
+        "heaviest_policy": report.heaviest_policy,
     })))
 }
 

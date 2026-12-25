@@ -688,6 +688,91 @@ async fn a_revoke_of_a_tenant_no_longer_served_goes_on_without_a_place() {
     assert!(none.tenants_with_shares().is_empty());
 }
 
+/// A request of a tenant whose client went away keeps every place it took (of the tenant's
+/// share, the tenants' total and the global cap; of its admin share; of its revokes) until the
+/// work it handed to the blocking pool has ended.
+#[tokio::test]
+async fn a_request_that_is_gone_keeps_its_places_until_its_work_ends() {
+    use axum::middleware::from_fn_with_state;
+    let s = Server::new(false).await;
+    let limits = Arc::clone(&s.state.limits);
+    let (0, cap) = limits.main_places() else {
+        panic!("a request is under way");
+    };
+    let shed = || crate::limits::Shed {
+        limits: Arc::clone(&limits),
+        tenant_admin: true,
+    };
+    // Places in use: the tenants' total, the global cap, alpha's admin share, its revokes.
+    let in_use = || {
+        let (total, free) = limits.main_places();
+        let (admin, _) = limits.admin_share_of("alpha").unwrap();
+        (
+            total,
+            cap - free,
+            admin,
+            limits.revokes_of("alpha").unwrap(),
+        )
+    };
+    let (began, mut work) = tokio::sync::mpsc::unbounded_channel();
+    // The handler hands over its work and then waits for ever.
+    let handler = axum::routing::post(move || {
+        let began = began.clone();
+        async move {
+            began.send(crate::telemetry::Carry::capture()).unwrap();
+            std::future::pending::<()>().await;
+        }
+    });
+    let router = || {
+        axum::Router::new()
+            .route("/t/{tenant}/admin/leases/revoke", handler.clone())
+            .fallback_service(handler.clone())
+    };
+    let by_shed = router().layer(from_fn_with_state(shed(), crate::limits::shed));
+    let by_admin = router().layer(from_fn_with_state(
+        Arc::clone(&limits),
+        crate::limits::admin_place,
+    ));
+    let revoke = router().layer(from_fn_with_state(
+        Arc::clone(&limits),
+        crate::limits::revoke_place,
+    ));
+    let both = revoke
+        .clone()
+        .layer(from_fn_with_state(shed(), crate::limits::shed));
+    let revokes = "/t/alpha/admin/leases/revoke";
+    for (what, app, path, held) in [
+        ("the main share", &by_shed, "/t/alpha/token", (1, 1, 0, 0)),
+        (
+            "the admin share",
+            &by_shed,
+            "/t/alpha/admin/audit",
+            (1, 1, 1, 0),
+        ),
+        (
+            "another listener",
+            &by_admin,
+            "/t/alpha/admin/audit",
+            (0, 0, 1, 0),
+        ),
+        ("a revoke", &revoke, revokes, (0, 0, 0, 1)),
+        ("a revoke on the main one", &both, revokes, (1, 1, 0, 1)),
+    ] {
+        let mut request = Request::post(path).body(Body::empty()).unwrap();
+        request
+            .extensions_mut()
+            .insert(crate::tenant::RoutedTenant(Arc::clone(&s.alpha)));
+        let sent = tokio::spawn(app.clone().oneshot(request));
+        let carry = work.recv().await.unwrap();
+        assert_eq!(in_use(), held, "{what}");
+        sent.abort();
+        assert!(sent.await.unwrap_err().is_cancelled(), "{what}");
+        assert_eq!(in_use(), held, "{what}, gone");
+        carry.run(|| assert_eq!(in_use(), held, "{what}, at work"));
+        assert_eq!(in_use(), (0, 0, 0, 0), "{what}, over");
+    }
+}
+
 /// On the main listener a tenant's revoke takes, from its arrival, one place of the tenants'
 /// total and one of the global cap, and none of the tenant's shares before the gate; with either
 /// in use it is `503`. On the other listeners it takes neither.

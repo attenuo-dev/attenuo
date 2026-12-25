@@ -23,6 +23,11 @@
 //!   wrong type (`attribute_type_mismatch`). The capability stage is the proxy's own list
 //!   filter, which runs first; run limits are run state and are not screened.
 //!
+//! One list costs a bounded time. What each tool costs is counted before it is evaluated
+//! (`policy_cost.rs`), and a tool that would take the list above [`crate::MAX_POLICY_COST`]
+//! units is kept without being screened. Its verdict is not remembered, so a later list of the
+//! same chain, which finds the others in the memo, goes on with it.
+//!
 //! The screen is sound, not complete: Cedar does not check residuals for satisfiability, so
 //! `context.input.n > 5 && context.input.n < 3` keeps its tool listed. It never writes an
 //! audit record, takes an approval, charges a counter or reads run state, and it does not use
@@ -69,12 +74,28 @@ pub(crate) enum Prepared {
     Failed,
 }
 
+/// What one list has cost, in units of [`crate::MAX_POLICY_COST`].
+#[derive(Default)]
+struct Spent(u64);
+
+impl Spent {
+    /// Count `cost`, unless that takes the list above the bound.
+    fn take(&mut self, cost: u64) -> bool {
+        let all = self.0.saturating_add(cost);
+        let fits = all <= crate::MAX_POLICY_COST;
+        if fits {
+            self.0 = all;
+        }
+        fits
+    }
+}
+
 impl PolicyEngine {
     /// The list screen for one tool, uncached (see [`PolicyEngine::screen_tools`]): `(server, tool)`
     /// for the agent at the end of `chain`.
     pub fn screen_tool(&self, chain: &DelegationChain, server: &str, tool: &str) -> ListScreen {
         let base = self.screen_prepare(chain, server);
-        self.screen_one(&base, server, tool)
+        self.screen_one(&base, server, tool, &mut Spent::default())
     }
 
     /// [`screen_tool`](Self::screen_tool) for every name in `tools`, sharing the chain's parts.
@@ -85,9 +106,10 @@ impl PolicyEngine {
         tools: &[String],
     ) -> Vec<ListScreen> {
         let base = self.screen_prepare(chain, server);
+        let mut spent = Spent::default();
         tools
             .iter()
-            .map(|t| self.screen_one(&base, server, t))
+            .map(|t| self.screen_one(&base, server, t, &mut spent))
             .collect()
     }
 
@@ -103,7 +125,13 @@ impl PolicyEngine {
         }
     }
 
-    pub(crate) fn screen_one(&self, base: &Prepared, server: &str, tool: &str) -> ListScreen {
+    fn screen_one(
+        &self,
+        base: &Prepared,
+        server: &str,
+        tool: &str,
+        spent: &mut Spent,
+    ) -> ListScreen {
         if attenuo_core::names::check_server_name(server).is_err()
             || attenuo_core::names::check_call_name(tool).is_err()
         {
@@ -115,29 +143,42 @@ impl PolicyEngine {
         match base {
             Prepared::AllDenied => ListScreen::Hide(HIDE_POLICY),
             Prepared::Failed => ListScreen::Keep,
-            Prepared::Base(base) => self.screen_cedar(base, tool, &attrs),
+            Prepared::Base(base) => self
+                .screen_cedar(base, tool, &attrs, spent)
+                .unwrap_or(ListScreen::Keep),
         }
     }
 
     /// The Cedar part: hide only on a definite deny with no evaluation error, under every
-    /// `session_id` shape a policy can tell apart.
-    pub(crate) fn screen_cedar(
+    /// `session_id` shape a policy can tell apart. `None` when the list has no room left for
+    /// what this tool costs.
+    fn screen_cedar(
         &self,
         base: &ScreenBase,
         tool: &str,
         attrs: &ToolAttrs,
-    ) -> ListScreen {
+        spent: &mut Spent,
+    ) -> Option<ListScreen> {
         let shapes: &[bool] = if self.reads.session_id {
             &[true, false]
         } else {
             &[true]
         };
+        let one = base.cost(
+            &self.reads.costs,
+            tool,
+            self.legacy_bare_actions,
+            &self.tenant,
+        );
         for &with_session_id in shapes {
+            if !spent.take(one) {
+                return None;
+            }
             if !self.denied_for_every_call(base, tool, attrs, with_session_id) {
-                return ListScreen::Keep;
+                return Some(ListScreen::Keep);
             }
         }
-        ListScreen::Hide(HIDE_POLICY)
+        Some(ListScreen::Hide(HIDE_POLICY))
     }
 
     fn denied_for_every_call(
@@ -280,15 +321,17 @@ impl PolicyEngine {
             return out;
         }
         let base = self.screen_prepare(chain, server);
+        let mut spent = Spent::default();
+        // A tool the list has no room for stays as it is in `out`, kept, and is not remembered.
         let computed: Vec<(usize, AttrKey, ListScreen)> = todo
             .iter()
-            .map(|(i, attrs)| {
+            .filter_map(|(i, attrs)| {
                 let verdict = match &base {
                     Prepared::AllDenied => ListScreen::Hide(HIDE_POLICY),
                     Prepared::Failed => ListScreen::Keep,
-                    Prepared::Base(b) => self.screen_cedar(b, &tools[*i], attrs),
+                    Prepared::Base(b) => self.screen_cedar(b, &tools[*i], attrs, &mut spent)?,
                 };
-                (*i, attr_key(attrs), verdict)
+                Some((*i, attr_key(attrs), verdict))
             })
             .collect();
         for (i, _, verdict) in &computed {

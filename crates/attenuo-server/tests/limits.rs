@@ -1,6 +1,7 @@
 //! `[limits]` over real connections (audit finding S-4): the per-run MCP and action search
 //! (SR-117) rate limits, the per-agent and per-peer `POST /token` limits, the in-flight cap
-//! with the body deadline, and streams that neither the handler deadline nor the cap may cut. The servers run through
+//! with the body deadline and with work that goes on when its request is gone, and streams that
+//! neither the handler deadline nor the cap may cut. The servers run through
 //! `attenuo_server::run`, so requests go through the server's own accept loop.
 
 mod common;
@@ -502,6 +503,100 @@ async fn a_slow_body_holds_a_permit_until_its_deadline() {
         "{m}"
     );
     assert!(!m.contains("attenuo_requests_shed_total 0\n"), "{m}");
+    h.stop().await;
+}
+
+/// Hold the audit log busy on a thread of its own until the sender is dropped or sends.
+fn hold_the_audit_log(
+    state: &Arc<AppState>,
+) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let state = Arc::clone(state);
+    let holder = std::thread::spawn(move || {
+        state
+            .unscoped_audit()
+            .with_connection(|_| {
+                held_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+                Ok(())
+            })
+            .unwrap();
+    });
+    held_rx.recv().unwrap();
+    (release_tx, holder)
+}
+
+/// A request whose client goes away, or whose deadline passes, keeps its in-flight permit until
+/// the work it handed to the blocking pool has ended: here the record of a decision, of a token
+/// issuance and of an audit read, each held up by a busy audit log. The next request is `503`
+/// until then, and served after.
+#[tokio::test]
+async fn a_request_that_is_gone_holds_its_permit_until_its_work_ends() {
+    let h = Harness::start(|c| {
+        c.limits.max_in_flight = 1;
+        c.limits.request_timeout_seconds = 3;
+    })
+    .await;
+    let root = h.mint_root("alice", "coder").await;
+    let jwks = || async {
+        let resp = h.client.get(h.url("/.well-known/jwks.json"));
+        resp.send().await.unwrap().status()
+    };
+    let decide = h
+        .client
+        .post(h.url("/access/v1/evaluation"))
+        .bearer_auth(&root)
+        .json(&json!({
+            "subject": {"type": "agent", "id": ""},
+            "action": {"name": "read_file", "properties": {"server": "github"}},
+            "resource": {"type": "mcp_server", "id": "github"},
+        }));
+    let exchange = h.client.post(h.url("/token")).json(&json!({
+        "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+        "subject_token": root,
+        "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+        "actor": "reviewer",
+        "authorization_details": [{"type": "attenuo_capabilities",
+            "capabilities": [{"server": "github", "tool": "read_file"}]}],
+        "client_id": "coder",
+        "client_secret": secret("coder"),
+    }));
+    let read = h.client.get(h.url("/admin/audit")).bearer_auth(ADMIN);
+    // The decision passes its deadline, the other two lose their client, long after their work
+    // has reached the audit log.
+    let gone = Duration::from_millis(1_500);
+    for (what, request, leaves) in [
+        ("a decision", decide, None),
+        ("a token issuance", exchange, Some(gone)),
+        ("an audit read", read, Some(gone)),
+    ] {
+        let (release, holder) = hold_the_audit_log(&h.state);
+        match leaves {
+            Some(after) => {
+                let left = request.timeout(after).send().await;
+                assert!(left.is_err(), "{what}: {left:?}");
+            }
+            None => {
+                let late = request.send().await.unwrap();
+                assert_eq!(late.status(), StatusCode::SERVICE_UNAVAILABLE, "{what}");
+                let late: Value = late.json().await.unwrap();
+                assert_eq!(late["error_description"], "request_timeout", "{what}");
+            }
+        }
+        // The server has seen the client leave well within this time.
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(jwks().await, StatusCode::SERVICE_UNAVAILABLE, "{what}");
+        }
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        while jwks().await != StatusCode::OK {
+            assert!(std::time::Instant::now() < end, "{what}: never given back");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
     h.stop().await;
 }
 

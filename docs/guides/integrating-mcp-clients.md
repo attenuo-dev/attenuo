@@ -380,6 +380,8 @@ What each reason means for the agent:
 | `tool_not_in_catalog` | The tool is not in the server's catalog, and the operator denies unknown tools (the default) | Do not retry. The operator has to add the tool to `[policy.catalog]` |
 | `input_type_mismatch` | An argument does not have the type the catalog declares for it (a number where a string is declared, for example) | Do not retry as is. Send each argument with the type the catalog declares (`tools/list` input schemas usually say the same) |
 | `argument_case_mismatch` | An argument name differs only in case from the name the catalog, the token's constraints or limits, or a policy uses for it (`Path` where the tool's argument is `path`) | Do not retry as is. Send the argument under the exact name in the tool's `tools/list` input schema |
+| `argument_name_too_long` | An argument name, or a member name inside an argument, has more than 1,024 bytes | Do not retry as is. Send the argument under the name in the tool's `tools/list` input schema, and long text as a value |
+| `policy_cost_exceeded` | The operator's policies would take too long on arguments of this size | Do not retry as is. Send a smaller argument, for example in parts, or ask the operator to look at the policies that read it |
 | `argument_control_character` | A string or a member name in the arguments holds a control character other than tab, line feed or carriage return (U+0000, an escape character) | Do not retry as is. Send text without control characters; if the tool takes raw text, the operator can name that input in the catalog's `allow_control_characters` |
 | `audit_error`, `lease_error`, `policy_error` | Internal failure. The server fails closed | Retry with backoff a few times, then give up and alert an operator |
 

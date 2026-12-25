@@ -11,7 +11,10 @@
 //! none is answered `503` at once (`overloaded`, `Retry-After: 1`), so a burst cannot build an
 //! unbounded queue of tasks, blocked SQLite calls and buffered bodies. `/healthz` and `/readyz`
 //! are not counted, so an orchestrator still sees a busy server as live and ready. A request
-//! holds its permit until its answer starts; a streamed answer then runs without one. With
+//! holds its permit until its answer starts and the work it handed to the blocking pool has
+//! ended ([`crate::place`]): when the client goes away or a deadline passes, that work runs to
+//! its end and the permit stays taken until then. A streamed answer runs without one. The same
+//! holds for every place below. With
 //! tenancy on, a request under a served tenant's prefix (`/t/{tenant}/...`, its MCP routes
 //! included) first takes a permit of that tenant's share ([`TenantShare`], `[tenancy]
 //! max_in_flight`; its admin routes `/t/{tenant}/admin/*` take one of the tenant's small admin
@@ -35,8 +38,8 @@
 //! inside a tenant ([`TENANT_REVOKE_ROUTES`]) take no place of the admin share before their
 //! caller is known. Once the admin gate has let the caller in, a revoke takes one of
 //! [`REVOKE_PLACES`] places that no other route takes, or else a place of the admin share, and
-//! holds it until its handler returned; with both in use it is answered the same `503`. So two
-//! revokes of a tenant go through however many of its other admin calls run, and a request the
+//! holds it until its handler and that handler's blocking work are over; with both in use it is
+//! answered the same `503`. So two revokes of a tenant go through however many of its other admin calls run, and a request the
 //! gate refuses never holds a kept place. This is the same on every listener. On the main
 //! listener such a request also needs a place of the tenants' total and of the global cap, from
 //! its arrival, as every request of a tenant there. A request to these routes that must wait for
@@ -1789,7 +1792,8 @@ pub(crate) struct Shed {
 }
 
 /// Middleware: the in-flight cap of the main listener (`[limits] max_in_flight`, see the module
-/// docs).
+/// docs). What it takes is held until the answer starts and the request's blocking work is over
+/// ([`crate::place`]).
 pub(crate) async fn shed(
     State(Shed {
         limits,
@@ -1805,7 +1809,7 @@ pub(crate) async fn shed(
     // tenants' total, so that a tenant at its share, or tenants at their total, take nothing
     // of the global cap.
     let revoke = is_tenant_revoke(&req);
-    let _share = match limits.take_share(req.uri().path(), tenant_admin, revoke) {
+    let share = match limits.take_share(req.uri().path(), tenant_admin, revoke) {
         ShareTake::None => None,
         ShareTake::Held(own, total) => Some((own, total)),
         ShareTake::Refused(tenant, total) => {
@@ -1817,15 +1821,18 @@ pub(crate) async fn shed(
             return limits.refuse_of(&tenant, why, &req);
         }
     };
-    let Some(permits) = &limits.in_flight else {
-        return next.run(req).await;
+    let permit = match &limits.in_flight {
+        None => None,
+        Some(permits) => match permits.clone().try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(_) => {
+                limits.metrics.request_shed();
+                tracing::debug!("request refused: max_in_flight requests already running");
+                return overloaded(&req);
+            }
+        },
     };
-    let Ok(_permit) = permits.clone().try_acquire_owned() else {
-        limits.metrics.request_shed();
-        tracing::debug!("request refused: max_in_flight requests already running");
-        return overloaded(&req);
-    };
-    next.run(req).await
+    crate::place::holding((share, permit), next.run(req)).await
 }
 
 /// Middleware of the tenants' admin routes on a listener without [`shed`] (`[admin] listen` and
@@ -1845,20 +1852,20 @@ pub(crate) async fn admin_place(
             share.admin.try_take().ok_or_else(|| segment.to_owned())
         })
     });
-    let _place = match taken {
+    let place = match taken {
         None => None,
         Some(Ok(place)) => Some(place),
         Some(Err(tenant)) => {
             return limits.refuse_of(&tenant, "the tenant's admin share is in use", &req);
         }
     };
-    next.run(req).await
+    crate::place::holding(place, next.run(req)).await
 }
 
 /// Middleware of the two revoke handlers of a tenant, on every router of the tenants' admin
 /// handlers and inside its admin gate, so a request the gate refuses never gets here: one of
 /// the places kept for the tenant's revokes, else one of its admin share, held until the
-/// handler returned.
+/// handler and its blocking work are over ([`crate::place`]).
 ///
 /// The tenant is the one the dispatch resolved ([`crate::tenant::RoutedTenant`]); the path is
 /// the unprefixed one by now. A request whose tenant is no longer served goes on without a
@@ -1881,7 +1888,7 @@ pub(crate) async fn revoke_place(
                 .ok_or(tenant)
         })
     });
-    let _place = match taken {
+    let place = match taken {
         None => None,
         Some(Ok(place)) => Some(place),
         Some(Err(tenant)) => {
@@ -1889,7 +1896,7 @@ pub(crate) async fn revoke_place(
             return limits.refuse_of(tenant.as_str(), why, &req);
         }
     };
-    next.run(req).await
+    crate::place::holding(place, next.run(req)).await
 }
 
 /// The answer of a request the in-flight cap refuses: the same for a tenant's share and the

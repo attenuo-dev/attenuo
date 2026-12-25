@@ -8,10 +8,13 @@ use attenuo_core::{DelegationChain, ToolCall};
 use cedar_policy::{
     Context, Entities, EntityId, EntityTypeName, EntityUid, Request, RestrictedExpression,
 };
+use cedar_policy_core::ast;
 use serde_json::{json, Map, Value};
 use time::OffsetDateTime;
 
 use crate::catalog::{ArgType, ToolAttrs};
+use crate::control_chars::MAX_SHOWN_NAME;
+use crate::policy_cost::{size_of, size_of_text};
 use crate::schema::GENERIC_ACTION;
 use crate::CallLabels;
 
@@ -47,6 +50,52 @@ impl std::fmt::Display for TranslationError {
     }
 }
 
+/// Where a value is in the call or in the user's attributes, for the text of an error. A step
+/// points at the one around it and holds no text, so walking a large value builds none; the text
+/// is made ([`Display`](std::fmt::Display)) only for a value that is refused.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Path<'a> {
+    /// What the walk starts at, such as `input`.
+    Root(&'a str),
+    /// A member of an object, by its name.
+    Member(&'a Path<'a>, &'a str),
+    /// An element of an array, by its place.
+    Element(&'a Path<'a>, usize),
+}
+
+impl std::fmt::Display for Path<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Root(name) => f.write_str(name),
+            Self::Member(of, name) => write!(f, "{of}.{}", Cut(name)),
+            Self::Element(of, i) => write!(f, "{of}[{i}]"),
+        }
+    }
+}
+
+/// A member name in the text of a [`Path`]: a long one is cut.
+struct Cut<'a>(&'a str);
+
+impl std::fmt::Display for Cut<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0.char_indices().nth(MAX_SHOWN_NAME) {
+            Some((end, _)) => write!(f, "{}...", &self.0[..end]),
+            None => f.write_str(self.0),
+        }
+    }
+}
+
+/// Refuse a member name that Cedar would read as an escape.
+fn check_reserved(path: &Path<'_>, name: &str) -> Result<(), TranslationError> {
+    if name.starts_with("__") {
+        return Err(TranslationError(format!(
+            "{}: keys beginning with `__` are reserved by Cedar",
+            Path::Member(path, name)
+        )));
+    }
+    Ok(())
+}
+
 /// Convert arbitrary JSON into JSON that Cedar's schema-less parser accepts and that cannot
 /// smuggle in entity references or extension values.
 ///
@@ -59,7 +108,7 @@ impl std::fmt::Display for TranslationError {
 /// - Object keys beginning with `__` are rejected, because Cedar interprets `__entity`,
 ///   `__extn` and `__expr` as escapes. Accepting them would let a caller forge an entity
 ///   reference inside `context.input`.
-pub(crate) fn to_cedar_json(value: &Value, path: &str) -> Result<Value, TranslationError> {
+pub(crate) fn to_cedar_json(value: &Value, path: &Path<'_>) -> Result<Value, TranslationError> {
     Ok(match value {
         Value::Null => Value::Null,
         Value::Bool(b) => Value::Bool(*b),
@@ -87,7 +136,7 @@ pub(crate) fn to_cedar_json(value: &Value, path: &str) -> Result<Value, Translat
         Value::Array(items) => {
             let mut out = Vec::with_capacity(items.len());
             for (i, item) in items.iter().enumerate() {
-                let v = to_cedar_json(item, &format!("{path}[{i}]"))?;
+                let v = to_cedar_json(item, &Path::Element(path, i))?;
                 if !v.is_null() {
                     out.push(v);
                 }
@@ -97,12 +146,8 @@ pub(crate) fn to_cedar_json(value: &Value, path: &str) -> Result<Value, Translat
         Value::Object(members) => {
             let mut out = Map::with_capacity(members.len());
             for (k, v) in members {
-                if k.starts_with("__") {
-                    return Err(TranslationError(format!(
-                        "{path}.{k}: keys beginning with `__` are reserved by Cedar"
-                    )));
-                }
-                let v = to_cedar_json(v, &format!("{path}.{k}"))?;
+                check_reserved(path, k)?;
+                let v = to_cedar_json(v, &Path::Member(path, k))?;
                 if !v.is_null() {
                     out.insert(k.clone(), v);
                 }
@@ -114,16 +159,13 @@ pub(crate) fn to_cedar_json(value: &Value, path: &str) -> Result<Value, Translat
 
 fn object_from<'a>(
     map: impl IntoIterator<Item = (&'a String, &'a Value)>,
-    path: &str,
+    root: &str,
 ) -> Result<Value, TranslationError> {
+    let path = Path::Root(root);
     let mut out = Map::new();
     for (k, v) in map {
-        if k.starts_with("__") {
-            return Err(TranslationError(format!(
-                "{path}.{k}: keys beginning with `__` are reserved by Cedar"
-            )));
-        }
-        let v = to_cedar_json(v, &format!("{path}.{k}"))?;
+        check_reserved(&path, k)?;
+        let v = to_cedar_json(v, &Path::Member(&path, k))?;
         if !v.is_null() {
             out.insert(k.clone(), v);
         }
@@ -175,7 +217,11 @@ pub(crate) fn decimal_text(n: &serde_json::Number) -> Option<String> {
 /// `Long` or a rounded decimal; everything else is [`to_cedar_json`]. Run after
 /// [`check_tool_inputs`], so a number that is not a decimal is an error only if that check
 /// was skipped.
-fn typed_cedar_json(value: &Value, ty: &ArgType, path: &str) -> Result<Value, TranslationError> {
+fn typed_cedar_json(
+    value: &Value,
+    ty: &ArgType,
+    path: &Path<'_>,
+) -> Result<Value, TranslationError> {
     match (ty, value) {
         (ArgType::Decimal, Value::Number(n)) => {
             let arg = decimal_text(n).ok_or_else(|| {
@@ -186,7 +232,7 @@ fn typed_cedar_json(value: &Value, ty: &ArgType, path: &str) -> Result<Value, Tr
         (ArgType::Set(inner), Value::Array(items)) if inner.contains_decimal() => {
             let mut out = Vec::with_capacity(items.len());
             for (i, item) in items.iter().enumerate() {
-                let v = typed_cedar_json(item, inner, &format!("{path}[{i}]"))?;
+                let v = typed_cedar_json(item, inner, &Path::Element(path, i))?;
                 if !v.is_null() {
                     out.push(v);
                 }
@@ -203,14 +249,11 @@ fn input_object(
     arguments: &BTreeMap<String, Value>,
     declared: &BTreeMap<String, ArgType>,
 ) -> Result<Value, TranslationError> {
+    let input = Path::Root("input");
     let mut out = Map::new();
     for (k, v) in arguments {
-        if k.starts_with("__") {
-            return Err(TranslationError(format!(
-                "input.{k}: keys beginning with `__` are reserved by Cedar"
-            )));
-        }
-        let path = format!("input.{k}");
+        check_reserved(&input, k)?;
+        let path = Path::Member(&input, k);
         let v = match declared.get(k) {
             Some(ty) => typed_cedar_json(v, ty, &path)?,
             None => to_cedar_json(v, &path)?,
@@ -438,12 +481,19 @@ pub(crate) struct RequestParts {
     originating_user: RestrictedExpression,
     chain: RestrictedExpression,
     pub(crate) entities: Entities,
+    /// The size of all of the above, as [`size_of`] counts it.
+    size: u64,
 }
 
-/// The `originating_user` and `chain` context records, which depend on the chain only.
+/// At least the size of the context members of [`RequestParts::request`] that hold no text of any
+/// length: their names, and the numbers and booleans of the labels.
+const MEMBERS_SIZE: u64 = 4_096;
+
+/// The `originating_user` and `chain` context records, which depend on the chain only, and the
+/// size of both together.
 fn fixed_records(
     chain: &DelegationChain,
-) -> Result<(RestrictedExpression, RestrictedExpression), TranslationError> {
+) -> Result<(RestrictedExpression, RestrictedExpression, u64), TranslationError> {
     let user = &chain.originating_user;
     let user_attributes = object_from(user.attributes.iter(), "originating_user.attributes")?;
     let agents: Vec<String> = chain.hops.iter().map(|h| h.agent.to_string()).collect();
@@ -465,6 +515,7 @@ fn fixed_records(
             "leases": leases,
         },
     });
+    let size = size_of(&fixed);
     let mut originating_user = None;
     let mut chain_record = None;
     for (k, v) in Context::from_json_value(fixed, None)
@@ -477,7 +528,7 @@ fn fixed_records(
         }
     }
     match (originating_user, chain_record) {
-        (Some(u), Some(c)) => Ok((u, c)),
+        (Some(u), Some(c)) => Ok((u, c, size)),
         _ => Err(TranslationError("context: missing record".into())),
     }
 }
@@ -495,7 +546,8 @@ impl RequestParts {
         let agent = chain
             .current_agent()
             .ok_or_else(|| TranslationError("delegation chain has no hops".into()))?;
-        let (originating_user, chain_record) = fixed_records(chain)?;
+        let (originating_user, chain_record, context_size) = fixed_records(chain)?;
+        let (entities, entities_size) = entities(chain, call, attrs, &action)?;
 
         Ok(Self {
             key: PartsKey::new(chain, call, attrs),
@@ -504,7 +556,30 @@ impl RequestParts {
             resource: uid(&TOOL, &tool_id(call)),
             originating_user,
             chain: chain_record,
-            entities: entities(chain, call, attrs, &action)?,
+            entities,
+            size: context_size.saturating_add(entities_size),
+        })
+    }
+
+    pub(crate) fn action(&self) -> &EntityUid {
+        &self.action
+    }
+
+    /// The size of all that [`request`](Self::request) puts in the request beside the arguments,
+    /// and of the entity store: at least that of any value a policy can read there.
+    pub(crate) fn size_beside_arguments(
+        &self,
+        call: &ToolCall,
+        labels: &CallLabels,
+        tenant: &str,
+    ) -> u64 {
+        let texts = [tenant, &labels.approval.by]
+            .into_iter()
+            .chain(call.session_id.as_deref())
+            .chain(labels.session.tainted_by.iter().map(String::as_str))
+            .chain(labels.args.untrusted.iter().map(String::as_str));
+        texts.fold(self.size.saturating_add(MEMBERS_SIZE), |all, text| {
+            all.saturating_add(size_of_text(text))
         })
     }
 
@@ -718,6 +793,16 @@ fn label_json(labels: &CallLabels, untrusted_outbound: bool) -> Map<String, Valu
     m
 }
 
+/// [`RestrictedExpression::new_decimal`], which reads the name of the function anew as Cedar text
+/// at each call: most of the time that a list of fractions took.
+fn decimal(text: &str) -> RestrictedExpression {
+    static NAME: LazyLock<ast::Name> = LazyLock::new(|| {
+        ast::Name::parse_unqualified_name("decimal").expect("`decimal` is an identifier")
+    });
+    let text = ast::RestrictedExpr::val(text);
+    ast::RestrictedExpr::call_extension_fn(NAME.clone(), [text]).into()
+}
+
 /// Convert the output of [`to_cedar_json`] into the expression Cedar's schema-less JSON
 /// parser would build from it: strings, booleans, `Long`s, sets, records and the one
 /// extension escape `to_cedar_json` emits (`decimal`). Anything else is an error, never a
@@ -744,7 +829,7 @@ fn restricted(value: &Value) -> Result<RestrictedExpression, TranslationError> {
             if let Some(Value::Object(extn)) = members.get("__extn") {
                 return match (members.len(), extn.get("fn"), extn.get("arg")) {
                     (1, Some(Value::String(f)), Some(Value::String(arg))) if f == "decimal" => {
-                        Ok(RestrictedExpression::new_decimal(arg))
+                        Ok(decimal(arg))
                     }
                     _ => Err(TranslationError(
                         "context: unexpected extension escape".into(),
@@ -763,13 +848,13 @@ fn restricted(value: &Value) -> Result<RestrictedExpression, TranslationError> {
     })
 }
 
-/// The entity store for one call (see the crate docs for the hierarchy).
+/// The entity store for one call (see the crate docs for the hierarchy), and its size.
 fn entities(
     chain: &DelegationChain,
     call: &ToolCall,
     attrs: &ToolAttrs,
     action: &str,
-) -> Result<Entities, TranslationError> {
+) -> Result<(Entities, u64), TranslationError> {
     let user = &chain.originating_user;
     let mut entities = Vec::with_capacity(chain.hops.len() + 5);
     entities.push(json!({
@@ -826,8 +911,11 @@ fn entities(
             "parents": [uid_json("Action", GENERIC_ACTION)],
         }));
     }
-    Entities::from_json_value(Value::Array(entities), None)
-        .map_err(|e| TranslationError(format!("entities: {e}")))
+    let entities = Value::Array(entities);
+    let size = size_of(&entities);
+    let entities = Entities::from_json_value(entities, None)
+        .map_err(|e| TranslationError(format!("entities: {e}")))?;
+    Ok((entities, size))
 }
 
 /// [`RequestParts`] by chain and tool, so the translation (about 90 percent of the Cedar
@@ -924,6 +1012,8 @@ pub(crate) struct ScreenBase {
     originating_user: RestrictedExpression,
     chain: RestrictedExpression,
     entities: Entities,
+    /// The size of all of the above, as [`size_of`] counts it.
+    size: u64,
 }
 
 impl ScreenBase {
@@ -931,7 +1021,7 @@ impl ScreenBase {
         let agent = chain
             .current_agent()
             .ok_or_else(|| TranslationError("delegation chain has no hops".into()))?;
-        let (originating_user, chain_record) = fixed_records(chain)?;
+        let (originating_user, chain_record, records_size) = fixed_records(chain)?;
         let user = &chain.originating_user;
         let mut entities = Vec::with_capacity(chain.hops.len() + 3);
         entities.push(json!({
@@ -965,15 +1055,38 @@ impl ScreenBase {
             "attrs": {},
             "parents": [],
         }));
-        let entities = Entities::from_json_value(Value::Array(entities), None)
+        let entities = Value::Array(entities);
+        let size = records_size.saturating_add(size_of(&entities));
+        let entities = Entities::from_json_value(entities, None)
             .map_err(|e| TranslationError(format!("entities: {e}")))?;
         Ok(Self {
+            size,
             server: server.to_owned(),
             principal: uid(&AGENT, &agent.0),
             originating_user,
             chain: chain_record,
             entities,
         })
+    }
+
+    /// What `costs` come to for one evaluation of [`partial_request`](Self::partial_request).
+    pub(crate) fn cost(
+        &self,
+        costs: &crate::policy_cost::PolicyCosts,
+        tool: &str,
+        legacy_bare_actions: bool,
+        tenant: &str,
+    ) -> u64 {
+        let action = crate::schema::action_id(&self.server, tool, legacy_bare_actions);
+        // The tool's name is in its entity, in that entity's name and in its action's.
+        let names = size_of_text(tool)
+            .saturating_add(size_of_text(&self.server))
+            .saturating_mul(3);
+        let rest = self
+            .size
+            .saturating_add(size_of_text(tenant))
+            .saturating_add(names);
+        costs.of_screened(&uid(&ACTION, &action), &uid(&ACTION, GENERIC_ACTION), rest)
     }
 
     /// The request and entity store for a call of `tool` with every member of
@@ -1079,6 +1192,8 @@ pub(crate) struct CedarRequest {
     pub resource: EntityUid,
     pub context: Context,
     pub entities: Entities,
+    /// The size of the context without `input`, and of the entity store.
+    pub beside_arguments: u64,
 }
 
 #[cfg(test)]
@@ -1135,6 +1250,8 @@ pub(crate) fn build(
         labels,
         attrs.untrusted_outbound(&labels.args.untrusted),
     ));
+    let mut beside = context.clone();
+    beside.remove("input");
     let context = Context::from_json_value(Value::Object(context), None)
         .map_err(|e| TranslationError(format!("context: {e}")))?;
 
@@ -1194,7 +1311,9 @@ pub(crate) fn build(
             "parents": [uid_json("Action", GENERIC_ACTION)],
         }));
     }
-    let entities = Entities::from_json_value(Value::Array(entities), None)
+    let entities = Value::Array(entities);
+    let beside_arguments = size_of(&Value::Object(beside)) + size_of(&entities);
+    let entities = Entities::from_json_value(entities, None)
         .map_err(|e| TranslationError(format!("entities: {e}")))?;
 
     Ok(CedarRequest {
@@ -1203,6 +1322,7 @@ pub(crate) fn build(
         resource: uid(&TOOL, &tool_id(call)),
         context,
         entities,
+        beside_arguments,
     })
 }
 
@@ -1268,7 +1388,11 @@ mod tests {
             ),
         ] {
             let v = json!(f);
-            assert_eq!(to_cedar_json(&v, "input").unwrap(), cedar, "{f:e}");
+            assert_eq!(
+                to_cedar_json(&v, &Path::Root("input")).unwrap(),
+                cedar,
+                "{f:e}"
+            );
             assert_eq!(
                 input_matches(&v, &ArgType::Long),
                 whole_long(f).is_some(),
@@ -1288,7 +1412,7 @@ mod tests {
             (-0.5, "-0.5000"),
         ] {
             assert_eq!(
-                to_cedar_json(&json!(f), "input").unwrap(),
+                to_cedar_json(&json!(f), &Path::Root("input")).unwrap(),
                 json!({ "__extn": { "fn": "decimal", "arg": arg } }),
                 "{f}"
             );
@@ -1440,7 +1564,11 @@ mod tests {
             ),
         ] {
             for t in spellings {
-                assert_eq!(to_cedar_json(&parse(t), "input").unwrap(), cedar, "{t}");
+                assert_eq!(
+                    to_cedar_json(&parse(t), &Path::Root("input")).unwrap(),
+                    cedar,
+                    "{t}"
+                );
             }
         }
         // Outside the `i64` range: a string either way, with the spelling's text. An integer
@@ -1456,7 +1584,7 @@ mod tests {
             ("-9223372036854777856", "-9.223372036854778e+18"),
         ] {
             assert_eq!(
-                to_cedar_json(&parse(t), "input").unwrap(),
+                to_cedar_json(&parse(t), &Path::Root("input")).unwrap(),
                 json!(cedar),
                 "{t}"
             );
@@ -1464,7 +1592,7 @@ mod tests {
         // An integer just below `i64::MIN` does not fit in an `i64`, so the parse reads it as
         // the nearest double, which is -2^63: Cedar, like the upstream, gets that value.
         assert_eq!(
-            to_cedar_json(&parse("-9223372036854775809"), "input").unwrap(),
+            to_cedar_json(&parse("-9223372036854775809"), &Path::Root("input")).unwrap(),
             json!(i64::MIN)
         );
     }
@@ -1472,7 +1600,7 @@ mod tests {
     #[test]
     fn nulls_are_dropped_and_numbers_mapped() {
         let v = json!({ "a": null, "b": [1, null, "x"], "c": 1.5, "d": 18446744073709551615u64 });
-        let out = to_cedar_json(&v, "input").unwrap();
+        let out = to_cedar_json(&v, &Path::Root("input")).unwrap();
         assert_eq!(
             out,
             json!({
@@ -1607,8 +1735,48 @@ mod tests {
     #[test]
     fn reserved_keys_are_rejected() {
         let v = json!({ "nested": { "__entity": { "type": "User", "id": "admin" } } });
-        let err = to_cedar_json(&v, "input").unwrap_err();
-        assert!(err.0.contains("input.nested.__entity"));
+        let err = to_cedar_json(&v, &Path::Root("input")).unwrap_err();
+        assert_eq!(
+            err.0,
+            "input.nested.__entity: keys beginning with `__` are reserved by Cedar"
+        );
+    }
+
+    fn args_of(v: Value) -> BTreeMap<String, Value> {
+        serde_json::from_value(v).unwrap()
+    }
+
+    /// The place of a refused value is named in full in each of its forms, a long name cut.
+    #[test]
+    fn an_error_names_the_place_of_the_value() {
+        let decl = BTreeMap::from([("fees".to_string(), ArgType::Set(Box::new(ArgType::Decimal)))]);
+        let long = "n".repeat(65);
+        let kept = "n".repeat(64);
+        for (args, place) in [
+            (json!({"__a": 1}), "input.__a".to_string()),
+            (
+                json!({"a": [0, [{"b": 1}, {"b": {"__c": 1}}]]}),
+                "input.a[1][1].b.__c".into(),
+            ),
+            (json!({"fees": [1.5, 1.23456]}), "input.fees[1]".into()),
+            (
+                json!({ long.clone(): [{ "__x": 1 }] }),
+                format!("input.{kept}...[0].__x"),
+            ),
+            (
+                json!({ kept.clone(): [{ "__x": 1 }] }),
+                format!("input.{kept}[0].__x"),
+            ),
+        ] {
+            let err = input_object(&args_of(args), &decl).unwrap_err().0;
+            assert!(err.starts_with(&format!("{place}: ")), "{err}");
+        }
+        let attributes = args_of(json!({"team": {"ids": [{"__id": 1}]}}));
+        let err = user_attributes_value(&attributes).unwrap_err().0;
+        assert!(
+            err.starts_with("originating_user.attributes.team.ids[0].__id: "),
+            "{err}"
+        );
     }
 
     fn chain_of(depth: usize, attrs: Value) -> DelegationChain {
@@ -1697,12 +1865,55 @@ mod tests {
                                 assert_eq!(request.action(), Some(&reference.action));
                                 assert_eq!(request.resource(), Some(&reference.resource));
                                 assert_eq!(parts.entities, reference.entities, "{what}");
+                                let beside = parts.size_beside_arguments(&call, &labels, "default");
+                                assert!(beside >= reference.beside_arguments, "{what}");
                             }
                         }
                     }
                 }
             }
         }
+    }
+
+    /// The size counted for what a request holds beside the arguments is never less than that of
+    /// what the translation puts there, whichever part is the large one.
+    #[test]
+    fn the_size_beside_the_arguments_covers_all_of_it() {
+        let now = OffsetDateTime::from_unix_timestamp(1_760_000_100).unwrap();
+        let long = |c: &str| c.repeat(20_000);
+        let with_labels = |labels: fn(&mut CallLabels, String)| {
+            let mut made = CallLabels::default();
+            labels(&mut made, long("l"));
+            made
+        };
+        let labels = [
+            CallLabels::default(),
+            with_labels(|l, t| l.session = crate::SessionLabels::from_sources([t])),
+            with_labels(|l, t| l.args = crate::ArgLabels::from_args([t])),
+            with_labels(|l, t| l.approval.by = t),
+        ];
+        let attrs = ToolAttrs::new();
+        for user in [json!({}), json!({ "note": long("u") })] {
+            let chain = chain_of(3, user);
+            for (server, tool) in [("gh".to_string(), long("t")), (long("s"), "read".into())] {
+                for session in [None, Some(long("i"))] {
+                    let mut call = ToolCall::new(server.clone(), tool.clone(), json!({}));
+                    call.session_id = session;
+                    let parts = RequestParts::build(&chain, &call, &attrs, false).unwrap();
+                    for labels in &labels {
+                        let counted = parts.size_beside_arguments(&call, labels, "default");
+                        let made = build(&chain, &call, &attrs, labels, now, false).unwrap();
+                        assert!(counted >= made.beside_arguments);
+                        assert!(counted <= made.beside_arguments + MEMBERS_SIZE);
+                    }
+                }
+            }
+        }
+        // `build` has the default tenant alone: another one counts too.
+        let call = ToolCall::new("gh", "read", json!({}));
+        let parts = RequestParts::build(&chain_of(1, json!({})), &call, &attrs, false).unwrap();
+        let of = |tenant: &str| parts.size_beside_arguments(&call, &CallLabels::default(), tenant);
+        assert_eq!(of(&"x".repeat(5_000)) - of("x"), 4_999);
     }
 
     fn tainted_labels() -> CallLabels {

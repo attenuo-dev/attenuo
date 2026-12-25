@@ -34,11 +34,11 @@ pub(crate) fn is_refused(c: char) -> bool {
 }
 
 /// The most characters of an argument name a message shows.
-const MAX_SHOWN_NAME: usize = 64;
+pub(crate) const MAX_SHOWN_NAME: usize = 64;
 
 /// `name` as a message shows it: escaped as Rust's `Debug` does (so a control character is
 /// written escaped, as `\0` or `\u{1b}`, never as itself), and cut to [`MAX_SHOWN_NAME`] characters.
-fn shown(name: &str) -> String {
+pub(crate) fn shown(name: &str) -> String {
     let mut s: String = name.chars().take(MAX_SHOWN_NAME).collect();
     if name.chars().count() > MAX_SHOWN_NAME {
         s.push_str("...");

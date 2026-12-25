@@ -154,6 +154,7 @@ pub(crate) mod oidc_client;
 pub(crate) mod opened;
 // Used by the integration tests.
 pub mod operators;
+pub(crate) mod place;
 pub mod pod_label;
 #[cfg(test)]
 pub(crate) mod read_limits_tests;

@@ -14,6 +14,9 @@ categories = ["authentication"]
 [dependencies]
 attenuo-core = { workspace = true }
 cedar-policy = { workspace = true, features = ["partial-eval"] }
+# The expressions of a parsed policy, which `cedar-policy` has no public type for
+# (`policy_cost`). It pins this crate to its own version, so the two cannot drift apart.
+cedar-policy-core.workspace = true
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

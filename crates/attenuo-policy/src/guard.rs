@@ -27,6 +27,8 @@
 //! with, so a guard that names an attribute or entity type a tenant's schema lacks is found at
 //! load, not as an evaluation error at every call.
 
+use std::collections::BTreeSet;
+
 use cedar_policy::{Effect, PolicyId, PolicySet, Schema};
 
 use crate::check_count::{self, Bound};
@@ -157,7 +159,7 @@ impl Guard {
                 check_count::short_list(shape.into_iter())
             )));
         }
-        let reads = Reads::of(&policies)?;
+        let reads = Reads::of(&policies, &BTreeSet::new())?;
         Ok(Self {
             policies,
             reads,

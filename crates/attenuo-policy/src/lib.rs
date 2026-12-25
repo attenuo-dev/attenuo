@@ -41,6 +41,14 @@
 //! that input carry them ([`ToolAttrs::allow_control_characters`]): every stage compares values
 //! as they are, so `"prod"` with U+0000 after it is not `"prod"` to them.
 //!
+//! The first check of all after the server and tool names: a call is denied with reason
+//! `argument_name_too_long` when an argument name, or a member name at any depth of the
+//! arguments, has more than [`MAX_ARGUMENT_NAME_BYTES`] bytes.
+//!
+//! The last check before Cedar: what the policies cost on arguments of the call's size is
+//! counted, those of the guard included, and above [`MAX_POLICY_COST`] the call is denied with
+//! reason `policy_cost_exceeded`. The arguments are not translated then.
+//!
 //! # Request shape
 //!
 //! The Cedar request mirrors the shape used by AWS Bedrock AgentCore policies, so policies
@@ -260,6 +268,8 @@
     clippy::cast_possible_wrap
 )]
 
+mod arg_name_length;
+pub use arg_name_length::{check_argument_names, MAX_ARGUMENT_NAME_BYTES};
 mod arg_names;
 pub mod authzen;
 mod catalog;
@@ -278,6 +288,8 @@ pub use schema_size::{
     MAX_ACTIONS, MAX_DECLARATION_ITEMS, MAX_ENTITY_TYPES, MAX_GROUP_PAIRS, MAX_NAMESPACE_BYTES,
     MAX_NAMESPACE_WORDS, MAX_NAME_BYTES, MAX_SCHEMA_PARTS,
 };
+mod policy_cost;
+pub use policy_cost::{HeaviestPolicy, MAX_POLICY_COST};
 mod request;
 pub use request::ATTENUO_TENANT;
 mod schema;
@@ -337,6 +349,15 @@ pub const REASON_ATTRIBUTE_TYPE_MISMATCH: &str = "attribute_type_mismatch";
 /// ([`ToolAttrs::inputs`]). Decided before Cedar, so never `policy_error`.
 pub const REASON_INPUT_TYPE_MISMATCH: &str = "input_type_mismatch";
 
+/// Reason code when an argument name, or an object member name at any depth of a call's
+/// arguments, has more than [`MAX_ARGUMENT_NAME_BYTES`] bytes. Decided before the capability
+/// stage.
+pub const REASON_ARGUMENT_NAME_TOO_LONG: &str = "argument_name_too_long";
+
+/// Reason code when the policies that take the call's action would cost more than
+/// [`MAX_POLICY_COST`] units on arguments of the call's size. Decided before Cedar.
+pub const REASON_POLICY_COST_EXCEEDED: &str = "policy_cost_exceeded";
+
 /// Reason code when a string value or a member name anywhere in a call's arguments holds a
 /// control character other than tab, line feed or carriage return, outside an input the
 /// catalog lets carry them ([`ToolAttrs::allow_control_characters`]). Decided before the
@@ -365,9 +386,11 @@ pub const REASONS: &[&str] = &[
     REASON_INVALID_NAME,
     REASON_ATTRIBUTE_TYPE_MISMATCH,
     REASON_INPUT_TYPE_MISMATCH,
+    REASON_ARGUMENT_NAME_TOO_LONG,
     REASON_ARGUMENT_CONTROL_CHARACTER,
     REASON_ARGUMENT_CASE_MISMATCH,
     REASON_APPROVAL_REQUIRED,
+    REASON_POLICY_COST_EXCEEDED,
 ];
 
 /// The annotation that turns a `forbid` into a request for approval.
@@ -599,9 +622,10 @@ pub enum PolicyError {
 pub struct Outcome {
     /// Allow or Deny. An approval requirement is a Deny with reason `approval_required`.
     pub decision: Decision,
-    /// One of `invalid_name`, `argument_control_character`, `argument_case_mismatch`,
-    /// `capability_denied`, `tool_not_in_catalog`, `attribute_type_mismatch`,
-    /// `input_type_mismatch`, `policy_allow`, `policy_deny`, `approval_required`, `policy_error`.
+    /// One of `invalid_name`, `argument_name_too_long`, `argument_control_character`,
+    /// `argument_case_mismatch`, `capability_denied`, `tool_not_in_catalog`, `attribute_type_mismatch`,
+    /// `input_type_mismatch`, `policy_cost_exceeded`, `policy_allow`, `policy_deny`,
+    /// `approval_required`, `policy_error`.
     pub reason: String,
     /// Ids of the policies that determined the decision (permits that matched for an allow,
     /// forbids that matched for a deny, the approval forbids for `approval_required`), in
@@ -959,11 +983,15 @@ pub(crate) struct Reads {
     arg_taint: bool,
     /// The argument names the policies read (`context.input`, `context.untrusted_args`).
     arg_names: arg_names::PolicyArgNames,
+    /// What each policy costs by the size of what it reads ([`policy_cost`]).
+    costs: policy_cost::PolicyCosts,
 }
 
 impl Reads {
-    /// What `policies` may read.
-    fn of(policies: &PolicySet) -> Result<Self, PolicyError> {
+    /// What `policies` may read. `approval_ids` are the ones that ask for an approval, which the
+    /// engine may leave out in a second evaluation ([`Obligations`]).
+    fn of(policies: &PolicySet, approval_ids: &BTreeSet<String>) -> Result<Self, PolicyError> {
+        let costs = policy_cost::PolicyCosts::of(policies, approval_ids);
         // A set that cannot be rendered as JSON is refused rather than decided without what it
         // reads.
         let policies = policies.clone().to_json().map_err(|e| {
@@ -973,6 +1001,7 @@ impl Reads {
         })?;
         let read = |name| usage::reads_attr(&policies, name);
         Ok(Self {
+            costs,
             arg_names: arg_names::PolicyArgNames::of(&policies),
             usage: read("usage"),
             user_window: usage::user_window(&policies),
@@ -995,6 +1024,7 @@ impl Reads {
             session_id: self.session_id || other.session_id,
             arg_taint: self.arg_taint || other.arg_taint,
             arg_names: self.arg_names.union(&other.arg_names),
+            costs: self.costs.union(&other.costs),
         }
     }
 }
@@ -1109,7 +1139,7 @@ fn load_on_this_stack(
         Some(set)
     };
     Ok(LoadedPolicies {
-        reads: Reads::of(&policies)?,
+        reads: Reads::of(&policies, &approval_ids)?,
         policies,
         obligations: Obligations {
             approval_ids,
@@ -1187,7 +1217,8 @@ struct Prepared {
     parts: std::sync::Arc<request::RequestParts>,
 }
 
-/// Hooks for `benches/policy_stage.rs`: the two halves of the Cedar stage, timed apart.
+/// Hooks for `benches/policy_stage.rs`: the two halves of the Cedar stage, timed apart, and the
+/// cost of the policies, for the tests that pin it.
 /// Not a stable API.
 #[doc(hidden)]
 pub mod bench_support {
@@ -1210,6 +1241,16 @@ pub mod bench_support {
                 .prepare(chain, call, &attrs, &CallLabels::default(), now)
                 .expect("request translates"),
         )
+    }
+
+    /// What the policies cost on `call`, in units of [`MAX_POLICY_COST`].
+    pub fn policy_cost(engine: &PolicyEngine, chain: &DelegationChain, call: &ToolCall) -> u64 {
+        let attrs = engine.catalog.get(&call.server, &call.tool);
+        let parts = engine
+            .request_cache
+            .get_or_build(chain, call, &attrs, engine.legacy_bare_actions)
+            .expect("chain translates");
+        engine.cost_of(&parts, call, &CallLabels::default())
     }
 
     /// Evaluate a prepared request.
@@ -1249,6 +1290,23 @@ pub mod bench_support {
                     .expect("request translates")
                 })
                 .collect(),
+        )
+    }
+
+    /// What one evaluation of the list screen costs for `tool`, in units of
+    /// [`MAX_POLICY_COST`].
+    pub fn screen_cost(
+        engine: &PolicyEngine,
+        chain: &DelegationChain,
+        server: &str,
+        tool: &str,
+    ) -> u64 {
+        let base = request::ScreenBase::build(chain, server).expect("chain translates");
+        base.cost(
+            &engine.reads.costs,
+            tool,
+            engine.legacy_bare_actions,
+            &engine.tenant,
         )
     }
 
@@ -1352,7 +1410,13 @@ impl PolicyEngine {
             return Outcome::deny(REASON_INVALID_NAME, vec![e.to_string()]);
         }
 
-        // Stage 0a: control characters. Every stage below compares values as they are, and a
+        // Stage 0a: the length of the names in the arguments. The stages below read them again
+        // and again, and put them in messages.
+        if let Err(e) = check_argument_names(&call.arguments) {
+            return Outcome::deny(REASON_ARGUMENT_NAME_TOO_LONG, vec![e]);
+        }
+
+        // Stage 0b: control characters. Every stage below compares values as they are, and a
         // value with a control character is another value to them than to a reader that stops
         // at it or shows it as a command.
         if let Err(e) = control_chars::check(
@@ -1362,7 +1426,7 @@ impl PolicyEngine {
             return Outcome::deny(REASON_ARGUMENT_CONTROL_CHARACTER, vec![e]);
         }
 
-        // Stage 0b: argument names (SR-133). Every stage below reads arguments by exact name,
+        // Stage 0c: argument names (SR-133). Every stage below reads arguments by exact name,
         // and an upstream that ignores case would read `Path` as the `path` they saw absent.
         if let Err(e) = arg_names::check(
             call,
@@ -1450,12 +1514,13 @@ impl PolicyEngine {
         // Stage 2: Cedar.
         match self.prepare(chain, call, &attrs, labels, now) {
             Ok(prepared) => self.evaluate_prepared(&prepared),
-            Err(e) => Outcome::deny(REASON_POLICY_ERROR, vec![e]),
+            Err(denied) => denied,
         }
     }
 
-    /// Stage 2, first half: the Cedar request and entity store for `call`. The parts that
-    /// depend only on the chain and tool come from the request cache.
+    /// Stage 2, first half: the Cedar request and entity store for `call`, or the deny when the
+    /// policies would cost more than [`MAX_POLICY_COST`] on it or it cannot be translated. The
+    /// parts that depend only on the chain and tool come from the request cache.
     fn prepare(
         &self,
         chain: &DelegationChain,
@@ -1463,15 +1528,40 @@ impl PolicyEngine {
         attrs: &ToolAttrs,
         labels: &CallLabels,
         now: OffsetDateTime,
-    ) -> Result<Prepared, String> {
+    ) -> Result<Prepared, Outcome> {
+        let not_translated =
+            |e: request::TranslationError| Outcome::deny(REASON_POLICY_ERROR, vec![e.to_string()]);
         let parts = self
             .request_cache
             .get_or_build(chain, call, attrs, self.legacy_bare_actions)
-            .map_err(|e| e.to_string())?;
+            .map_err(not_translated)?;
+        // Before the arguments are translated: what the policies cost on a call of this size.
+        let cost = self.cost_of(&parts, call, labels);
+        if cost > MAX_POLICY_COST {
+            // The figure and the bound, never what the call holds.
+            return Err(Outcome::deny(
+                REASON_POLICY_COST_EXCEEDED,
+                vec![format!(
+                    "the policies would cost {cost} units on arguments of this size, more than \
+                     {MAX_POLICY_COST}"
+                )],
+            ));
+        }
         let request = parts
             .request(call, attrs, labels, now, &self.tenant)
-            .map_err(|e| e.to_string())?;
+            .map_err(not_translated)?;
         Ok(Prepared { request, parts })
+    }
+
+    /// What the policies and the guard cost on `call`, whose request has these parts, in units
+    /// of [`MAX_POLICY_COST`].
+    fn cost_of(&self, parts: &request::RequestParts, call: &ToolCall, labels: &CallLabels) -> u64 {
+        self.reads.costs.at(
+            parts.action(),
+            &parts.entities,
+            &call.arguments,
+            parts.size_beside_arguments(call, labels, &self.tenant),
+        )
     }
 
     /// `attrs` with any narrowing imported from tool annotations applied.
@@ -1544,6 +1634,12 @@ impl PolicyEngine {
             }
         };
         Some(self.narrow(server, tool, attrs))
+    }
+
+    /// The policy, the platform guard's among them, whose cost grows fastest with the size of an
+    /// argument. `None` when no policy costs more on a larger argument.
+    pub fn heaviest_policy(&self) -> Option<HeaviestPolicy> {
+        self.reads.costs.heaviest()
     }
 
     /// How annotations are imported ([`PolicyEngineBuilder::with_annotation_import`]).

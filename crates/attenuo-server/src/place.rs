@@ -1,0 +1,103 @@
+//! The place a request holds in what the server handles at once (`[limits] max_in_flight`, a
+//! tenant's share of it, its admin share, the places of its revokes: [`crate::limits`]), and
+//! how the work the request hands to the blocking pool holds it too.
+//!
+//! A request can end before its work does: the client goes away, or a deadline passes. Its
+//! handler is dropped then, and what it had handed to the blocking pool runs to its end on a
+//! thread of the server. That work is still the request's, so the place stays taken until both
+//! are over. [`holding`] runs the request with its place where [`current`] finds it, and
+//! [`crate::telemetry::Carry`], which takes the request's context to the blocking pool, takes
+//! the place along.
+//!
+//! A task of its own (`tokio::spawn`) does not take the place along. The ones that a tenant's
+//! requests start are shared by several requests, or have a bound of their own.
+
+use std::future::Future;
+use std::sync::Arc;
+
+tokio::task_local! {
+    /// The place of the request being served.
+    static PLACE: Arc<Place>;
+}
+
+/// Anything a request can hold: it is only kept, and dropped.
+pub(crate) trait Held: Send + Sync {}
+
+impl<T: Send + Sync> Held for T {}
+
+/// What a request holds: given back when the last of its holders is dropped.
+pub(crate) struct Place {
+    _held: Box<dyn Held>,
+    /// The place taken before this one, by a layer around it: held as long as this one.
+    _around: Option<Arc<Place>>,
+}
+
+/// Run `work`, a request, holding `held` until `work` is over and so is all it handed to the
+/// blocking pool.
+pub(crate) async fn holding<F: Future>(held: impl Held + 'static, work: F) -> F::Output {
+    let place = Place {
+        _held: Box::new(held),
+        _around: current(),
+    };
+    PLACE.scope(Arc::new(place), work).await
+}
+
+/// The place of the request being served, for work of it that goes on elsewhere. `None` outside
+/// a request, and for one that holds no place.
+pub(crate) fn current() -> Option<Arc<Place>> {
+    PLACE.try_with(Arc::clone).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::telemetry::Carry;
+
+    /// What `held` still counts besides the test's own.
+    fn holders(held: &Arc<()>) -> usize {
+        Arc::strong_count(held) - 1
+    }
+
+    /// Work that is queued or running keeps the place when the request is dropped, an outer
+    /// place too, and gives both back at its end.
+    #[tokio::test]
+    async fn work_that_goes_on_keeps_every_place_of_its_request() {
+        let (outer, inner) = (Arc::new(()), Arc::new(()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let request = holding(
+            Arc::clone(&outer),
+            holding(Arc::clone(&inner), async move {
+                tx.send(Carry::capture()).unwrap();
+                std::future::pending::<()>().await;
+            }),
+        );
+        let request = tokio::spawn(request);
+        let carry = loop {
+            match rx.try_recv() {
+                Ok(carry) => break carry,
+                Err(_) => tokio::task::yield_now().await,
+            }
+        };
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        assert_eq!((holders(&outer), holders(&inner)), (1, 1), "queued");
+        carry.run(|| assert_eq!((holders(&outer), holders(&inner)), (1, 1), "running"));
+        assert_eq!((holders(&outer), holders(&inner)), (0, 0), "over");
+    }
+
+    /// Work that panics gives the place back, and a request that handed nothing on gives it back
+    /// when it ends.
+    #[tokio::test]
+    async fn a_place_comes_back_after_a_panic_and_at_the_end_of_a_request() {
+        let held = Arc::new(());
+        let carry = holding(Arc::clone(&held), async { Carry::capture() }).await;
+        assert_eq!(holders(&held), 1);
+        let work = std::panic::AssertUnwindSafe(|| carry.run(|| panic!("the work fails")));
+        assert!(std::panic::catch_unwind(work).is_err());
+        assert_eq!(holders(&held), 0);
+
+        holding(Arc::clone(&held), async { assert!(current().is_some()) }).await;
+        assert_eq!(holders(&held), 0);
+        assert!(current().is_none());
+    }
+}
