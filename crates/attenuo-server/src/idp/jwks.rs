@@ -1751,6 +1751,24 @@ mod tests {
         assert!(e.contains("not a regular file"), "{e}");
     }
 
+    /// While a tenant's state is built, a CA file is the bytes that its reload checked, and a
+    /// file that is not among them is not read from the disk.
+    #[test]
+    fn a_tenants_ca_file_is_the_one_its_reload_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ca.pem");
+        std::fs::write(&path, "on disk, and no certificate").unwrap();
+        let mut files = crate::tenancy::files::CheckedFiles::default();
+        files.insert_bytes(path.clone(), b" ", 0, 0o100_644);
+        crate::tenancy::files::with_checked(Arc::new(files), || {
+            assert!(read_ca_pem(&path).unwrap_err().contains("empty"));
+            let e = read_ca_pem(&dir.path().join("other.pem")).unwrap_err();
+            assert!(e.contains("not among the tenant's checked files"), "{e}");
+        });
+        let e = read_ca_pem(&path).unwrap_err();
+        assert!(e.contains("no PEM certificate"), "{e}");
+    }
+
     #[test]
     fn parse_skips_symmetric_encryption_and_garbage_keys() {
         let doc = json!({"keys": [
