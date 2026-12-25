@@ -65,6 +65,7 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 - `POST /admin/encryption/rewrap` (role `admin`, main listener or `[admin] listen`, not the console's): the same on a running server, in parts of about 20 seconds ([HTTP API](docs/reference/http-api.md#wrapping-the-keys-again)). Without `[encryption]`, which every start refuses, it is 404 with the code `no_encryption_keys`. New error code `rewrap_in_progress` (409).
 - Metrics, only with `[encryption]`: `encryption_dek_age_seconds`, `encryption_dek_seals`, `encryption_index_key_age_seconds` and `encryption_index_keys`, the age and use of the keys that seal now, and how many index keys a search by name goes through.
 - New command `attenuo store enable-encryption`, which answers `not_available` in every build and opens nothing. It will turn encryption with a customer-held key on for a stopped store ([ADR-0040](docs/decisions/0040-customer-held-encryption-keys.md)). The [CLI reference](docs/reference/cli.md#store-enable-encryption) describes its checks, its report and its exit statuses.
+- `attenuo-audit` (Rust API, feature `postgres`): `PostgresAudit::signer_stats`, the state of the checkpoint signer, as `SqliteAudit::signer_stats`.
 
 ### Changed
 
@@ -180,6 +181,7 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 
 ### Fixed
 
+- With the Postgres store, `/metrics` shows the state of the audit log's checkpoint signer: `audit_unsigned_tail`, `audit_checkpoint_signer_failing`, `audit_checkpoint_signer_latched` and `audit_checkpoint_refused_rows_total`. They were always 0 there. `/readyz` has `checks.audit_checkpoint_signer` once the signer is latched, as with SQLite. An alert on one of them works on both stores now ([metrics](docs/reference/http-api.md#metrics)).
 - `attenuo policy lint` and `GET /admin/policies/check` told all mistakes of a file that does not parse but the first, when there were more than one. They now tell the first too.
 - Python SDK: `verify_token` and `verify_approval_token` raise `VerificationError` for every token they refuse, and `decode_token` raises `AttenuoError` for every text it cannot read. They refuse a token that is longer than 1 MiB, or that has more than 127 arrays and objects inside each other in its header or payload, before they decode it; the server has the same limit on depth for what it reads.
 - The proxy now closes an event stream as soon as it withholds an event that holds the upstream's credential ([ADR-0030](docs/decisions/0030-upstream-credentials.md)), on the listen stream and on a streamed `POST` answer. Before, the client got the `upstream_invalid_response` event at once, but the connection closed only when the upstream sent its next event.

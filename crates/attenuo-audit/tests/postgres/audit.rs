@@ -12,7 +12,7 @@ use attenuo_audit::postgres::{CommitFault, ROLES_SQL};
 use attenuo_audit::AuditExportCursors;
 use attenuo_audit::{
     entry_hash_from_json, AuditError, AuditLog, AuditRetention, AuditSink, LeaseRegistry,
-    PendingRecords, PostgresAudit, PruneLimits, PRUNE_TOOL,
+    PendingRecords, PostgresAudit, PruneLimits, SignerStats, PRUNE_TOOL,
 };
 use attenuo_core::{Decision, DecisionRecord, LeaseId, RecordKind, ToolCall};
 use attenuo_token::{Issuer, IssuerConfig};
@@ -819,18 +819,7 @@ fn a_rewritten_head_latches_the_signer() {
     let a = signed(&schema, &issuer, 100);
     a.append(record(0)).unwrap();
     a.append(record(1)).unwrap();
-    // Row 2 rewritten with another record text, its hash and the head's made to match.
-    sql(
-        &schema,
-        "SET LOCAL session_replication_role = replica; \
-         UPDATE audit SET reason = 'rewritten-' || reason, record_json = replace(record_json, \
-         '\"reason\":\"', '\"reason\":\"rewritten-') WHERE seq = 2; \
-         UPDATE audit SET entry_hash = audit_entry_hash(seq, prev_hash, record_json) \
-         WHERE seq = 2; \
-         UPDATE audit_head SET entry_hash = (SELECT entry_hash FROM audit WHERE seq = 2) \
-         WHERE id = 1",
-    )
-    .unwrap();
+    rewrite_head(&schema, 2);
     let err = a.append(record(2)).unwrap_err();
     assert!(
         matches!(err, AuditError::SignerLatched { seq: 2 }),
@@ -838,6 +827,106 @@ fn a_rewritten_head_latches_the_signer() {
     );
     assert_eq!(a.len().unwrap(), 2);
     assert_eq!(a.signer_state(), (true, Some(2)));
+}
+
+/// Rewrite row `seq`, the head, behind the back of the handle that committed it, so that it still
+/// holds together.
+fn rewrite_head(schema: &Schema, seq: u64) {
+    sql(
+        schema,
+        &format!(
+            "SET LOCAL session_replication_role = replica; \
+             UPDATE audit SET reason = 'rewritten-' || reason, record_json = \
+             replace(record_json, '\"reason\":\"', '\"reason\":\"rewritten-') WHERE seq = {seq}; \
+             UPDATE audit SET entry_hash = audit_entry_hash(seq, prev_hash, record_json) \
+             WHERE seq = {seq}; \
+             UPDATE audit_head SET entry_hash = (SELECT entry_hash FROM audit WHERE seq = {seq}) \
+             WHERE id = 1"
+        ),
+    )
+    .unwrap();
+}
+
+/// What the metrics show of the signer: the entries no checkpoint covers after an append, a
+/// pass and a prune, and of a log opened again; the passes that failed while it was down, a hook
+/// that panicked, and a row it refused.
+#[test]
+fn the_signers_state_is_counted() {
+    let Some(schema) = setup("the_signers_state_is_counted") else {
+        return;
+    };
+    let (switch, issuer) = switched_issuer();
+    let a = signed(&schema, &issuer, 4)
+        .with_checkpoint_hook(|cp| assert_ne!(cp.seq, 4, "a hook panics on purpose"));
+    let quiet = SignerStats::default();
+    assert_eq!(a.signer_stats(), quiet);
+    let append = |i| a.append(record(i)).unwrap().seq;
+    (0..3).for_each(|i| assert_eq!(append(i), i as u64 + 1));
+    let tail = |n| SignerStats {
+        unsigned_tail: n,
+        ..quiet
+    };
+    assert_eq!(a.signer_stats(), tail(3));
+    append(3);
+    a.settle_checkpoints().unwrap();
+    let quiet = SignerStats {
+        hook_panics: 1,
+        ..quiet
+    };
+    assert_eq!(a.signer_stats(), quiet);
+    // Down: the tail grows, and every pass that fails is counted.
+    switch.set_down(true);
+    (4..8).for_each(|i| _ = append(i));
+    a.settle_checkpoints().unwrap_err();
+    assert!(crate::eventually(|| a.signer_stats().failed_passes > 0));
+    let down = a.signer_stats();
+    assert!(down.failing, "{down:?}");
+    assert_eq!((down.unsigned_tail, down.refused_rows), (4, 0));
+    switch.set_down(false);
+    assert!(crate::eventually(|| !a.signer_stats().failing));
+    let up = a.signer_stats();
+    assert_eq!((up.unsigned_tail, up.latched_at), (0, None));
+    assert!(up.failed_passes >= down.failed_passes);
+    // A log opened again counts what it finds.
+    (8..11).for_each(|i| _ = append(i));
+    let again = signed(&schema, &issuer, 4);
+    again.settle_checkpoints().unwrap();
+    assert_eq!(again.signer_stats(), tail(3));
+    drop(again);
+    // A prune signs the head before its record, and its record soon after.
+    a.prune_through_expecting(4, None, &Default::default(), &limits(), &prune_record)
+        .unwrap();
+    assert!(a.signer_stats().unsigned_tail <= 1);
+    assert!(crate::eventually(|| a.signer_stats().unsigned_tail == 0));
+    // A row that changed: refused, once, and the signer stops.
+    let head = append(11);
+    rewrite_head(&schema, head);
+    for i in 0..2 {
+        assert!(i == 1 || a.append(record(12)).is_err());
+        let _ = a.settle_checkpoints();
+        let latched = a.signer_stats();
+        assert_eq!((latched.latched_at, latched.refused_rows), (Some(head), 1));
+        assert!(latched.failing);
+    }
+    // A row that does not hold together counts once too, however often it is refused, and the
+    // tail is known all the same.
+    let zeros = "0".repeat(64);
+    sql(
+        &schema,
+        &format!(
+            "SET LOCAL session_replication_role = replica; \
+             UPDATE audit SET entry_hash = '{zeros}' WHERE seq = {head}; \
+             UPDATE audit_head SET entry_hash = '{zeros}' WHERE id = 1"
+        ),
+    )
+    .unwrap();
+    let another = signed(&schema, &issuer, 1_000);
+    for _ in 0..2 {
+        another.checkpoint_signed(now()).unwrap_err();
+        let refused = another.signer_stats();
+        assert_eq!((refused.refused_rows, refused.latched_at), (1, None));
+        assert_eq!(refused.unsigned_tail, 1);
+    }
 }
 
 /// A commit lost before the server saw it, in a transaction that drained a pending row before

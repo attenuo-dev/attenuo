@@ -3816,6 +3816,7 @@ fn open_storage(
                 at_start,
                 rules,
                 encryption,
+                &wal_metrics,
             );
         }
     };
@@ -4110,6 +4111,7 @@ fn open_postgres(
     at_start: Option<&TenancyAtStart>,
     rules: Option<&crate::tenancy::platform::StoreRules>,
     encryption: &crate::encryption::of_server::OfServer,
+    metrics: &Metrics,
 ) -> anyhow::Result<OpenedStores> {
     use attenuo_audit::postgres::privileges::{check_backend_pid, check_login, Login};
     use attenuo_audit::{ClusterStore, LeaderLease, PostgresAudit, PostgresLeaseStore};
@@ -4198,6 +4200,7 @@ fn open_postgres(
     install_platform_at_start(&audit, enable.as_ref(), at_start)?;
     // The signer and the drain stay quiet while the node does not lead (ADR-0037 section 2).
     let audit = Arc::new(audit);
+    watch_signer(metrics, &audit, PostgresAudit::signer_stats);
     encryption.give_keys_to_postgres(&audit, pg, &fence)?;
     encryption.ask_again(audit.clone());
     encryption.watch_run_limits(vec![leases.run_limit_keys(), audit.run_limit_keys()])?;
@@ -4367,9 +4370,19 @@ fn filesystem_verdict(
 fn watch_append_shedding(metrics: &Metrics, audit: &Arc<SqliteAudit>) {
     let weak = Arc::downgrade(audit);
     metrics.set_append_source(move || weak.upgrade().map(|a| a.append_stats()));
-    // The checkpoint signer's state (`audit_unsigned_tail`, `audit_checkpoint_signer_failing`).
+    watch_signer(metrics, audit, SqliteAudit::signer_stats);
+}
+
+/// Serve the state of `audit`'s checkpoint signer (`audit_unsigned_tail`,
+/// `audit_checkpoint_signer_failing`, the latch, which `/readyz` shows too, and the refused
+/// rows). Weak, as above.
+fn watch_signer<A: Send + Sync + 'static>(
+    metrics: &Metrics,
+    audit: &Arc<A>,
+    stats: impl Fn(&A) -> attenuo_audit::SignerStats + Send + Sync + 'static,
+) {
     let weak = Arc::downgrade(audit);
-    metrics.set_signer_source(move || weak.upgrade().map(|a| a.signer_stats()));
+    metrics.set_signer_source(move || weak.upgrade().map(|a| stats(&a)));
 }
 
 #[cfg(test)]

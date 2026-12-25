@@ -388,6 +388,8 @@ fn a_signer_deposed_between_its_snapshot_and_its_store_is_fenced() {
     assert_eq!(rx.try_recv().unwrap(), Some(2), "the hook ran in the pass");
     assert_eq!(fenced(&r), Some((true, Some(1))), "{r:?}");
     assert_eq!(log.signer_state().1, None, "latched");
+    // No fault of the signer, and no unsigned entries of a node that does not lead.
+    assert_eq!(log.signer_stats(), attenuo_audit::SignerStats::default());
 }
 
 /// An append that commits after the checkpoint signer's snapshot began (right after its

@@ -261,14 +261,7 @@ pub async fn readyz(
     // A latched audit checkpoint signer (it found an audit row this server wrote changed on
     // disk): degraded, never not ready, as a sink is. The member is absent otherwise. The
     // signer logs the latch once; the probe says no more.
-    if state
-        .metrics
-        .checkpoint_signer_stats()
-        .is_some_and(|s| s.latched_at.is_some())
-    {
-        body["degraded"] = json!(true);
-        body["checks"]["audit_checkpoint_signer"] = json!("latched");
-    }
+    show_latched_signer(&state, &mut body);
     // A change the lease store keeps without its audit record, whose undo failed: refused
     // in memory (`authz::quarantine`) until it expires or the server restarts. Degraded,
     // never not ready: a restart would drop the hold. The member is absent otherwise; the
@@ -331,6 +324,15 @@ pub async fn readyz(
     (code, Json(body))
 }
 
+/// Say in `body` that the audit checkpoint signer is latched, if it is.
+fn show_latched_signer(state: &AppState, body: &mut Value) {
+    let stats = state.metrics.checkpoint_signer_stats();
+    if stats.is_some_and(|s| s.latched_at.is_some()) {
+        body["degraded"] = json!(true);
+        body["checks"]["audit_checkpoint_signer"] = json!("latched");
+    }
+}
+
 /// `/readyz` on a node with a leader lease that does not serve (see [`readyz`]): healthy when
 /// the database answered its lease lately. Nothing else is checked: a standby appends nothing,
 /// signs nothing and holds no queue. With tenancy on, a node that could not take the platform
@@ -374,6 +376,8 @@ fn standby_readyz(
     if let Some(chain) = platform_chain {
         body["checks"]["platform_chain"] = json!(chain.as_str());
     }
+    // Latched while it led: only a restart ends that, so it is seen before the node leads again.
+    show_latched_signer(state, &mut body);
     show_signer_credentials(state, &mut body);
     let code = if ready {
         StatusCode::OK
