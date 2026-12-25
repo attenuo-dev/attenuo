@@ -270,7 +270,7 @@ trusted_peers = ["127.0.0.1/32"]
 
 The fences:
 
-- **A listener of its own.** The headers are read on `listen` only. It serves only these routes: `POST /token`, `POST /token/renew`, `POST /access/v1/evaluation`, `POST /access/v1/evaluations`, `POST /access/v1/search/action`, `/mcp/{server}`, `/approvals/{id}`, `GET /.well-known/jwks.json`, `GET /.well-known/attenuo-key-certificates.json`, `GET /.well-known/authzen-configuration`, the OAuth discovery documents under `/.well-known/oauth-protected-resource` and `/.well-known/oauth-authorization-server` (when `[oauth_discovery]` is on), `GET /healthz` and `GET /readyz`. Every other path, `/admin/*` and `/ext-authz/v1/mcp/{server}` included, answers there as an unknown path (`404`). The console and metrics are never there. Point the proxy's backend at it.
+- **A listener of its own.** The headers are read on `listen` only. It serves only these routes: `POST /token`, `POST /token/renew`, `POST /access/v1/evaluation`, `POST /access/v1/evaluations`, `POST /access/v1/search/action`, `/mcp/{server}`, `/approvals/{id}`, `GET /.well-known/jwks.json`, `GET /.well-known/attenuo-key-certificates.json`, `GET /.well-known/attenuo-audit-keys.json`, `GET /.well-known/authzen-configuration`, the OAuth discovery documents under `/.well-known/oauth-protected-resource` and `/.well-known/oauth-authorization-server` (when `[oauth_discovery]` is on), `GET /healthz` and `GET /readyz`. Every other path, `/admin/*` and `/ext-authz/v1/mcp/{server}` included, answers there as an unknown path (`404`). The console and metrics are never there. Point the proxy's backend at it.
 - **Listed peers only.** A connection whose TCP peer address is not in `trusted_peers` gets `403 forwarded_peer_not_trusted` for every request, before routing, and is closed. `X-Forwarded-For` and similar headers are not read for this.
 - **Refused everywhere else.** While the section is set, a request with either header on the main, admin, console or metrics listener is refused with `400 client_cert_header_not_accepted` and logged at warn. A client that tries to claim a certificate there, or a proxy pointed at the wrong port, shows up at once. Without the section the headers are ignored, as before.
 - **One source per listener.** The forwarding listener never speaks TLS; the TLS listener never reads the headers. You may set both `[server.tls]` and this section: each request has one possible source.
@@ -442,7 +442,7 @@ Two more refusals guard against reloading the wrong file. A file that leaves `[[
 
 ## Key rotation
 
-The server signs every token with the Ed25519 key named by `[issuer] private_key_pem_path`. Each token's JOSE header carries a `kid`: the first 16 bytes of the SHA-256 of the key's SubjectPublicKeyInfo DER, base64url-encoded (22 characters). `/.well-known/jwks.json` lists every key the server trusts, signing key first, each with its `kid`.
+The server signs every token with the Ed25519 key named by `[issuer] private_key_pem_path`. Each token's JOSE header carries a `kid`: the first 16 bytes of the SHA-256 of the key's SubjectPublicKeyInfo DER, base64url-encoded (22 characters). `/.well-known/jwks.json` lists every key the server trusts for tokens, signing key first, each with its `kid`.
 
 Rotation has an overlap period. Retired keys listed in `[issuer] previous_key_paths` stay trusted for verification and in the JWKS, but never sign. Tokens signed before the switch keep working until they expire, and can still be exchanged for children.
 
@@ -458,9 +458,19 @@ To rotate:
 2. Edit the config: point `private_key_pem_path` at the new file and add the old file to `previous_key_paths`. A previous key file may be the old private key or just its public key (`openssl pkey -in issuer-1.pem -pubout -out issuer-1.pub`); only the public half is used, so prefer the public file and archive the private one.
 3. Run `attenuo admin key reload` (role `admin`; `POST /admin/keys/reload`), or restart the server. The reload prints the old and new `kid` and the verifying keys. Check `/.well-known/jwks.json` lists both. With several replicas, or verifiers that cache the JWKS, use the two steps below instead.
 4. Wait at least the longest token lifetime (`[issuer] max_ttl_seconds`, which is `default_ttl_seconds` unless set) plus `clock_skew`. By then every token signed by the old key has expired, and so has every child rooted under it.
-5. Keep the old public key in `previous_key_paths`. Then destroy the old private key. Keeping the public key costs nothing, and the old audit checkpoints and anchors keep verifying.
+5. Move the old public key from `previous_key_paths` to `previous_audit_key_paths`, and reload. It leaves the JWKS and verifies no token any more, and the audit checkpoints and anchors it signed keep verifying:
 
-You can remove the old key from `previous_key_paths` only when nothing you keep was signed by it: the reload refuses while the live audit log holds a checkpoint or anchor it signed (`keys_reload_drops_audit_key`). In practice that is after `attenuo audit prune` has removed every entry from its time and a newer anchor covers them. The check cannot see archives, exports or checkpoints already shipped by `[audit.sink]`. So before you remove a key, save a copy of `/.well-known/jwks.json` with each archive and export, or keep the key.
+   ```toml
+   [issuer]
+   private_key_pem_path     = "/etc/attenuo/issuer-2.pem"
+   previous_audit_key_paths = ["/etc/attenuo/issuer-1.pub"]    # the audit log only
+   ```
+
+   The reload warns that tokens of the old key no longer verify. After step 4 there are none. Then destroy the old private key. An old key may also stay in `previous_key_paths`, but whoever has a copy of its private half can then still sign tokens that verify.
+
+`/.well-known/attenuo-audit-keys.json` lists every key that verifies the audit log, those of both lists. Save it with each export and archive, and use it as the `--jwks` file of `attenuo audit verify` ([HTTP API](../reference/http-api.md#keys-of-the-audit-log)).
+
+You can remove the old key from `previous_audit_key_paths` only when nothing you keep was signed by it: the reload refuses while the live audit log holds a checkpoint or anchor it signed (`keys_reload_drops_audit_key`). In practice that is after `attenuo audit prune` has removed every entry from its time and a newer anchor covers them. The check cannot see archives, exports or checkpoints already shipped by `[audit.sink]`. So before you remove a key, save a copy of `/.well-known/attenuo-audit-keys.json` with each archive and export, or keep the key.
 
 ### Rotation with replicas or cached JWKS
 
@@ -477,13 +487,13 @@ Each replica reloads on its own, and a verifier that caches the JWKS may not see
    Reload every replica. The JWKS now lists both keys, old first. Wait until every cache has the new key (the JWKS cache time of your verifiers).
 2. Swap: point `private_key_pem_path` at the new key and set `previous_key_paths` to the old public key, as in step 2 above. Reload every replica. Tokens of either key verify everywhere.
 
-The reload swaps the signing key and the verifying keys in one step. Each request uses one set of keys from start to end. New tokens, approval tokens, audit checkpoints and prune anchors are signed with the new key. Only the two key settings are read from the file; other sections that differ are named in the answer as needing a restart. Two things keep the key the server started with until a restart, when they are on: the DPoP nonces (`[token] dpop_nonce`) and the subject digests of `[telemetry]` and `[logging] redact_subjects`. The reload names them under `kept_until_restart`.
+The reload swaps the signing key and the verifying keys in one step. Each request uses one set of keys from start to end. New tokens, approval tokens, audit checkpoints and prune anchors are signed with the new key. Only the key settings are read from the file; other sections that differ are named in the answer as needing a restart. Two things keep the key the server started with until a restart, when they are on: the DPoP nonces (`[token] dpop_nonce`) and the subject digests of `[telemetry]` and `[logging] redact_subjects`. The reload names them under `kept_until_restart`.
 
 An environment variable wins over the file at a reload, as at startup. While `ATTENUO__ISSUER__PRIVATE_KEY_PEM_PATH` is set, editing `private_key_pem_path` in the file does nothing; the reload warns about it. Change the file the variable names, or unset it and restart.
 
 The reload refuses, and changes nothing, when a key file cannot be read, is not an Ed25519 key of the right kind, or holds the same key as another file. It also refuses two mistakes that are easy to make:
 
-- A new signing key without the current one in `previous_key_paths` (`keys_reload_drops_current`). That would make every live token fail at once. Pass `--allow-drop-current` only for a key compromise.
+- A new signing key without the current one in `previous_key_paths` (`keys_reload_drops_current`). That would make every live token fail at once. A place in `previous_audit_key_paths` does not help, since that list is for keys whose tokens have expired. Pass `--allow-drop-current` only for a key compromise.
 - Verifying keys that leave out a key that signed an audit checkpoint or prune anchor the log still holds (`keys_reload_drops_audit_key`). That would make `audit verify` fail. Pass `--allow-drop-audit-key` only when you accept that. On the experimental Postgres store older deliveries to `[audit.sink]` that the key signed still count ([Postgres durability](postgres-durability.md#the-rollback-reference)). The current key always signs the audit log, so dropping it always needs both flags.
 
 Notes:
@@ -491,9 +501,9 @@ Notes:
 - The originating-user block of a token (`ou_sig`) is signed once, at the root, and copied to every child. A child minted after the switch is signed by the new key but still carries an old-key `ou_sig` (its `ou_kid` names the old key), so the old key must stay trusted until the whole chain has expired. That is why step 4 waits for the longest chain, not for one token. Dropping the old key ends those children too, though the new key signed them.
 - A token whose `kid` is not in the trusted set is rejected with `invalid_grant`, whatever its signature. Tokens issued by a version before `kid` existed carry no `kid` and are tried against every trusted key.
 - Third parties that verify attenuo tokens offline should select the key by `kid` and refresh the JWKS when they see an unknown one. `attenuo token inspect --verify` fetches the JWKS and trusts every key in it.
-- In an emergency (key compromise), skip the overlap: replace the key, leave the old one out of `previous_key_paths`, and run `attenuo admin key reload --allow-drop-current --allow-drop-audit-key` (or restart; on the experimental Postgres store use the reload, because only a reload records when the key was dropped). Every outstanding token stops verifying; agents re-run login and exchange. Then restart too, so the DPoP nonces and subject digests stop using the old key.
+- In an emergency (key compromise), skip the overlap: replace the key, leave the old one out of both lists of retired keys, and run `attenuo admin key reload --allow-drop-current --allow-drop-audit-key` (or restart; on the experimental Postgres store use the reload, because only a reload records when the key was dropped). Every outstanding token stops verifying; agents re-run login and exchange. Then restart too, so the DPoP nonces and subject digests stop using the old key.
 
-The audit log's hash chain does not depend on the issuer key, but its signed checkpoints and prune anchors do. Each one names the `kid` that signed it, and `audit verify` checks it against the JWKS. So a rotation keeps `audit verify` passing as long as every key that signed a checkpoint or anchor you keep stays in `previous_key_paths`. A reload refuses to drop such a key unless asked. Old leases stay in the database but belong to tokens that no longer verify.
+The audit log's hash chain does not depend on the issuer key, but its signed checkpoints and prune anchors do. Each one names the `kid` that signed it, and `audit verify` checks it against the server's public keys. So a rotation keeps `audit verify` passing as long as every key that signed a checkpoint or anchor you keep stays in `previous_key_paths` or `previous_audit_key_paths`. A reload refuses to drop such a key unless asked. Old leases stay in the database but belong to tokens that no longer verify.
 
 The PEM is the most sensitive file attenuo owns. Whoever has it can mint any token for any user. Back it up apart from the database, with the same care as any signing key. To keep it off the host altogether, see the next two sections.
 
@@ -569,7 +579,7 @@ A new version's `kid` is known only once Vault has made it, so a rotation pins i
 6. To retire an old version, keep its public key in a file first, and only then let Vault forget it. In this order:
    1. Read the old version's public key from a session you trust, write it to a PEM file as in [moving from a key file](#moving-from-a-key-file), add that file to `[issuer] previous_key_paths`, and reload every replica. Its `kid` now verifies from the file, whatever Vault lists.
    2. Wait until every token the old version signed has expired (the longest token lifetime you issue), and for every JWKS cache.
-   3. Only then raise the key's `min_decryption_version` above it or trim it in Vault, remove its `kid` from `expected_kids`, and reload every replica. The start and the reload both go through: the audit checkpoints and anchors the old version signed still verify, against the file. Keep the file in `previous_key_paths` for as long as the audit log holds a checkpoint or anchor it signed.
+   3. Only then raise the key's `min_decryption_version` above it or trim it in Vault, remove its `kid` from `expected_kids`, and reload every replica. The start and the reload both go through: the audit checkpoints and anchors the old version signed still verify, against the file. In the same edit move the file from `previous_key_paths` to `previous_audit_key_paths`, so that it verifies the audit log only, and keep it there for as long as the log holds a checkpoint or anchor it signed. While its `kid` is in `expected_kids` and Vault lists the version, a file of it in `previous_audit_key_paths` is refused (`key_duplicate`).
 
    In the other order, the reload refuses while the audit log holds a checkpoint or anchor that version signed (`keys_reload_drops_audit_key`), as for a key file, and a start refuses the same: Vault may stop listing a version as soon as `min_decryption_version` is above it, and a pinned `kid` it no longer lists is not a verifying key. A `key_version` that Vault no longer lists, or that is below the key's `min_encryption_version`, is refused.
 
@@ -705,7 +715,7 @@ With two nodes on Postgres, "every replica" is each server process, the standby 
 2. Compute the new version's `kid` as in step 4 above, and keep its public file. Add the version to `verify_versions` and its `kid` to `expected_kids`, and run `attenuo admin key reload` on every replica. The new version is published and does not sign yet.
 3. Wait for every JWKS cache (the cache time of your verifiers).
 4. Set `key_version` to the new version, put the old one in `verify_versions`, and reload every replica. Tokens of both versions verify.
-5. To retire the old version, **first** put its public file in `[issuer] previous_key_paths`, take the version out of `verify_versions` and its `kid` out of `expected_kids`, and reload every replica. **Only then**, when no node's config names the version any more, disable it at Google, and later destroy it. Keep the file in `previous_key_paths` for as long as the audit log holds a checkpoint or anchor the version signed.
+5. To retire the old version, **first** put its public file in `[issuer] previous_key_paths`, take the version out of `verify_versions` and its `kid` out of `expected_kids`, and reload every replica. **Only then**, when no node's config names the version any more, disable it at Google, and later destroy it. Once every token of the version has expired, move the file to `previous_audit_key_paths`, and keep it there for as long as the audit log holds a checkpoint or anchor the version signed.
 
 The order of step 5 matters. Google gives the public key of an enabled version only. With a disabled version still in `verify_versions`, the next start is refused, and so is the next reload. After it was destroyed, Google does not give its public key any more at all, and the file is the only copy.
 
@@ -803,7 +813,7 @@ An HSM has no versions of a key, so a rotation is a new key. Its `kid` is known 
 2. Add the new key's public file to `previous_key_paths` on every replica and reload each. The JWKS now lists the new key; the old one still signs.
 3. Wait for every JWKS cache.
 4. On every replica, set `key_label` and `key_id` to the new key, put its `kid` in `expected_kids`, replace its file in `previous_key_paths` by the old key's public file, and run `attenuo admin key reload`.
-5. When the last token of the old key has expired, delete the old private key in the HSM. Keep its public file in `previous_key_paths` for as long as the audit log holds a checkpoint or anchor it signed; a start and a reload refuse without it.
+5. When the last token of the old key has expired, delete the old private key in the HSM. Move its public file from `previous_key_paths` to `previous_audit_key_paths` and keep it there for as long as the audit log holds a checkpoint or anchor it signed; a start and a reload refuse without it.
 
 A new version of the vendor's module needs a restart: a process loads one module and keeps it, and a reload with another `module_sha256` is refused. Change the file and the digest together, then restart.
 
@@ -921,7 +931,7 @@ Backup:
 - Keep the PEM and the config separately from the database backup.
 - Know what a restore does. Restoring an old backup rewinds the lease registry, so a lease revoked after the backup is live again, and it cuts the audit log back to that point. Run-limit counters, run labels, approvals and single-use credential markers roll back too. See [what a restore of an older backup means](backup-restore.md#what-a-restore-of-an-older-backup-means) and what to do about it.
 - Copy `GET /admin/audit/checkpoint` (`{seq, head_hash, at, kid, signature}`) somewhere the server's host cannot write, such as a ticket system or a separate log store. A hash chain proves the log was not edited in the middle. It does not prove nobody truncated the end or rebuilt the chain. The server signs a checkpoint every `[audit] checkpoint_every` entries and every `checkpoint_interval_seconds`, and `audit verify` rejects a log that is shorter than a stored checkpoint or whose hash at that `seq` differs. The signing key is the server's own, so a checkpoint stored only on the host will not help if the server process is compromised. Set `[audit.sink]` (webhook, a file on another mount, or S3) so each checkpoint leaves the host when it is signed, with credentials that can add but not overwrite; then `attenuo audit verify --file export.jsonl --jwks jwks.json --checkpoints shipped.jsonl` shows any checkpoint signed again after it was shipped. Alert on `audit_sink_dropped_total` and on `readyz` reporting `"degraded": true`.
-- Keep retired signing keys in `[issuer] previous_key_paths` for as long as you want old checkpoints to verify. Without the old key in the JWKS, a checkpoint it signed is reported invalid.
+- Keep retired signing keys in `[issuer] previous_audit_key_paths` for as long as you want old checkpoints to verify. Without the old key among the [keys of the audit log](../reference/http-api.md#keys-of-the-audit-log), a checkpoint it signed is reported invalid.
 
 ### When another process writes to the audit log
 
@@ -1187,7 +1197,7 @@ What the chart decides, and why:
 - **The pod is locked down.** It runs as uid 10001 with a read-only root filesystem, no capabilities, no privilege escalation, the default seccomp profile and no service account token.
 - **Probes.** Liveness and startup ask `/healthz`, readiness asks `/readyz` ([Health and readiness](#health-and-readiness)).
 - **A change to `config` restarts the pod.** The config is read at start, and the chart puts its checksum on the pod. With `existingConfigSecret`, and after changing the admin token's Secret, restart it yourself: `kubectl -n attenuo rollout restart deploy/attenuo`. The policy needs no restart: after changing it, wait for the ConfigMap to reach the pod (up to about a minute) and run `attenuo policy reload`.
-- **Files the config names must be mounted.** The root filesystem is read-only. For `[issuer] previous_key_paths` (key rotation), `[policy] catalog_path` and `schema_path`, and the `ca_pem_path` keys, use `extraVolumes` and `extraVolumeMounts`.
+- **Files the config names must be mounted.** The root filesystem is read-only. For `[issuer] previous_key_paths` and `previous_audit_key_paths` (key rotation), `[policy] catalog_path` and `schema_path`, and the `ca_pem_path` keys, use `extraVolumes` and `extraVolumeMounts`.
 - **Start and stop.** The startup probe waits up to 5 minutes (`startupProbe.failureThreshold`), because schema migrations run before the server answers; raise it for a very large audit log. The pod gets 35 seconds to shut down (`terminationGracePeriodSeconds`).
 
 `metrics.enabled=true` opens the metrics listener on port 9100 in the pod and adds a ClusterIP Service of its own (`attenuo-metrics`) for a scraper inside the cluster. It is never added to the main Service, which may be a LoadBalancer. Metrics have no authentication, so restrict the port with a NetworkPolicy.

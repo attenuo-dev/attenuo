@@ -1182,6 +1182,7 @@ mod tests {
                 "[[root_grants]] is an array of tables",
             ),
             ("ATTENUO__ISSUER__PREVIOUS_KEY_PATHS", "is a list"),
+            ("ATTENUO__ISSUER__PREVIOUS_AUDIT_KEY_PATHS", "is a list"),
             // ADR-0016: operators are file-only.
             (
                 "ATTENUO__ADMIN__OPERATORS",
