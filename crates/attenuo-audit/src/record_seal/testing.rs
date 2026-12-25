@@ -57,6 +57,8 @@ pub struct TestRecordSealer {
     later: OnceLock<IndexKey>,
     /// Run once, after the next call of `open` of a sealer.
     after_open: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Run once, within the next call of `prepare`.
+    within_prepare: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     prepared: AtomicUsize,
     opened: AtomicUsize,
     /// How every call that asks the key service fails, while it does.
@@ -146,6 +148,11 @@ impl TestRecordSealer {
         *lock(&self.after_open) = Some(Box::new(hook));
     }
 
+    /// Run `hook` once, within the next call of `prepare`, as a key service that takes its time.
+    pub fn within_prepare(&self, hook: impl FnOnce() + Send + 'static) {
+        *lock(&self.within_prepare) = Some(Box::new(hook));
+    }
+
     /// How often a record was opened, or tried to be.
     pub fn opened(&self) -> usize {
         self.opened.load(Ordering::SeqCst)
@@ -207,6 +214,10 @@ impl RecordSealer for Handle {
     fn prepare(&self) -> Result<Arc<dyn ReadyRecordSealer>, AuditError> {
         let s = &self.0;
         s.prepared.fetch_add(1, Ordering::SeqCst);
+        let hook = lock(&s.within_prepare).take();
+        if let Some(hook) = hook {
+            hook();
+        }
         s.asks()?;
         if let Some(e) = lock(&s.prepare_faults).pop_front() {
             return Err(e);
@@ -329,6 +340,7 @@ impl TestRecordSealing {
                 tag_faults: Mutex::default(),
                 later: OnceLock::new(),
                 after_open: Mutex::default(),
+                within_prepare: Mutex::default(),
                 prepared: AtomicUsize::default(),
                 opened: AtomicUsize::default(),
                 down: Mutex::default(),
