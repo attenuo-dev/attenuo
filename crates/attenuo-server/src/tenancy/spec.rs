@@ -25,11 +25,11 @@
 //!   [`MAX_CONSOLE_ROLES`] entries. `scope` and `tenant` are refused: a tenant's mappings
 //!   give roles in that tenant only, never on the platform or in another tenant.
 //!
-//! Every platform-only section (`[server]`, `[store]`, `[admin]`, `[admin_ui]`, `[dev]`,
-//! `[metrics]`, `[telemetry]`, `[logging]`, `[proxy]`, `[token]`, `[authzen]`,
-//! `[oauth_discovery]`, `[tenancy]`, the other keys of `[audit]` and `[leases]`) is refused, and
-//! so is any unknown key. `[audit.retention]` is in the ADR's list but is refused until the
-//! PR that defines it.
+//! Every platform-only section (`[server]`, `[outgoing_tls]`, `[store]`, `[admin]`,
+//! `[admin_ui]`, `[dev]`, `[metrics]`, `[telemetry]`, `[logging]`, `[proxy]`, `[token]`,
+//! `[authzen]`, `[oauth_discovery]`, `[tenancy]`, the other keys of `[audit]` and `[leases]`) is
+//! refused, and so is any unknown key. `[audit.retention]` is in the ADR's list but is refused
+//! until the PR that defines it.
 //!
 //! **No secret from the platform's environment.** A key that names an environment variable
 //! (`[upstreams.credential] secret_env`, `[[audit.export]] token_env` and `hmac_secret_env`,

@@ -152,7 +152,7 @@ The table of ADR-0047 section 1 grows. Every rule there holds for each row: the 
 
 - `rustls` is built with `aws-lc-rs` in place of `ring`, on every connection attenuo makes or accepts: the listeners, the HTTP clients of server, proxy and CLI, and Postgres.
 - `X25519MLKEM768` is offered and preferred. It combines X25519 with ML-KEM-768, and the connection stays safe while either holds. A peer that does not know it gets P-384, X25519 or P-256 as today. So no deployment has to change anything.
-- `key_exchange` in `[server.tls]`, `[admin_ui.tls]` and `[admin_ui.scim.tls]`, and in `[outgoing_tls]` for the connections the server makes, is `"prefer_post_quantum"`, the default, or `"require_post_quantum"`, which refuses the older groups.
+- `key_exchange` in `[server.tls]`, `[admin_ui.tls]` and `[admin_ui.scim.tls]`, and *(proposed)* for outgoing connections, is `"prefer_post_quantum"`, the default, or `"require_post_quantum"`, which refuses the older groups.
 - The group of each connection goes into a metric, so an operator can see who still uses the old ones before requiring the new.
 
 This was tried on 2026-12-24 with a throwaway build of `main`, the listeners and Postgres connections switched to `aws-lc-rs` and the HTTP clients left on `ring`. Node.js 24.24.0 connected to that server with `X25519MLKEM768` without any setting, and a client that offers only X25519 still connected. The 134 unit tests and 141 integration tests of `attenuo-server` about TLS and certificates passed. The rest of the suite, the Postgres tests among them, was not run.
