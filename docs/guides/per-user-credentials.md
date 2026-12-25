@@ -1,6 +1,6 @@
 # Calling an MCP server as the user
 
-**Experimental.** It may change in any release; every change is announced in the CHANGELOG. Off unless you configure it. A tenant's file can have it too ([below](#in-a-tenants-file)), but no release lets you turn tenants on yet. It was tested against a fake broker, and run with Keycloak 26.8.2 in dev mode, all on one machine over plain HTTP, with two users and two small MCP servers of a script ([what was tried](#what-was-tried)). No other broker was tried.
+**Experimental.** It may change in any release; every change is announced in the CHANGELOG. Off unless you configure it. A tenant's file can have it too ([below](#in-a-tenants-file)), with [tenancy on](turning-tenancy-on.md), which is experimental too and not in a release yet. It was tested against a fake broker, and run with Keycloak 26.8.2 in dev mode, all on one machine over plain HTTP, with two users and two small MCP servers of a script ([what was tried](#what-was-tried)). No other broker was tried.
 
 Without this, attenuo sends one shared secret to an MCP server, whoever the user is ([`[upstreams.credential]`](../reference/config.md#upstreamscredential)). With it:
 
@@ -58,7 +58,7 @@ The server reads the client secret once, at start. A change of it, or of any of 
 
 ### In a tenant's file
 
-**Tenants cannot be turned on yet**: a server with `[tenancy] enabled = true` does not start. This part says what is built for them.
+This part is only for a server with [tenancy on](turning-tenancy-on.md), which is experimental and off unless you configure it.
 
 The sections go into the tenant's own file, `<directory>/<name>/tenant.toml`. Here is the tenant `acme`:
 
@@ -227,7 +227,7 @@ Nothing was sent to the MCP server in any of these cases but the last. The agent
 | `502` `upstream_user_refused` | The broker knows no such user, has no link for them, or blocks them. | The warning in attenuo's log has the broker's reason, which can name the user. **When every user gets it**, the broker does not trust attenuo: check its issuer, `aud`, key and clock. |
 | `502` `upstream_credential_unavailable` | Trying again does not help. The broker refused attenuo's client or a scope, or its answer breaks a rule, or the statement cannot be signed. | The error in the log names the broker or the upstream, and the rule. |
 | `503` `upstream_credential_unavailable`, with `Retry-After` | The broker did not answer, or answered `5xx` or `429`, or too many requests wait for it. Also a call for a user whose token was fetched less than 10 seconds ago and then refused by the MCP server. | Is the broker up? |
-| `503` `signer_unavailable`, with `Retry-After` | The [external signer](deploying.md#when-vault-is-down) gave no signature, or 16 statements were being signed already and none was done within 5 seconds. | Vault or Google Cloud KMS, and `max_signatures_per_second`. How long does a signature take? |
+| `503` `signer_unavailable`, with `Retry-After` | The [external signer](deploying.md#when-vault-is-down) gave no signature, or 16 statements were being signed already and none was done within 5 seconds. | Vault, Google Cloud KMS or the HSM, and `max_signatures_per_second`. How long does a signature take? |
 | `502` `upstream_auth_refused` | The MCP server refused the token with a `401`. attenuo does not send the call again. | Does the server accept tokens of this broker, for this audience? |
 
 A call that the policy allowed counts against the run's limits, and uses up its approval, even when it then fails like this.

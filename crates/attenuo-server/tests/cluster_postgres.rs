@@ -211,6 +211,43 @@ impl Db {
         std::fs::rename(&tmp, self.path("attenuo.toml")).unwrap();
     }
 
+    /// A Vault with an issuer key, and its token in the file [`write_vault_config`] names.
+    ///
+    /// [`write_vault_config`]: Self::write_vault_config
+    fn vault(&self) -> fake_vault::FakeVault {
+        let vault = fake_vault::FakeVault::start("transit", "attenuo-issuer");
+        let token = self.path("vault-token");
+        std::fs::write(&token, vault.token()).unwrap();
+        std::fs::set_permissions(
+            &token,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
+        )
+        .unwrap();
+        vault
+    }
+
+    /// Write the shared config file with the signing key in `vault`: `version` signs, and
+    /// `pinned` are the versions the key may have. A checkpoint every 2 entries.
+    fn write_vault_config(&self, vault: &fake_vault::FakeVault, version: u64, pinned: &[u64]) {
+        self.write_config(&Files::default());
+        checkpoint_every(self, 2);
+        let path = self.path("attenuo.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let start = text.find("private_key_pem_path").unwrap();
+        let end = text.find("[audit]").unwrap();
+        let kid = |version| attenuo_token::Issuer::public_key_id(vault.public_key(version));
+        let kids: Vec<String> = pinned.iter().copied().map(kid).collect();
+        let section = format!(
+            "[issuer.vault]\naddress = {:?}\nkey = \"attenuo-issuer\"\ntoken_path = {:?}\n\
+             key_version = {version}\nexpected_kids = {}\n\n",
+            vault.address(),
+            self.path("vault-token").display().to_string(),
+            serde_json::to_string(&kids).unwrap(),
+        );
+        let text = format!("{}{section}{}", &text[..start], &text[end..]);
+        std::fs::write(&path, text).unwrap();
+    }
+
     /// The key of `tenant`'s chain (plan PR 7), made the first time it is asked for, for a
     /// test that runs the full check on a store it opened itself.
     fn tenant_key(&self, tenant: &str) -> attenuo_token::DetachedSigner {
@@ -894,6 +931,14 @@ async fn a_deposed_leader_answers_not_leader_before_it_has_noticed() {
             "reads the policy file and compares it with the loaded set",
         ),
         ("GET /.well-known/jwks.json", "the keys in memory"),
+        (
+            "GET /.well-known/attenuo-key-certificates.json",
+            "the keys in memory",
+        ),
+        (
+            "GET /.well-known/attenuo-audit-keys.json",
+            "the keys in memory",
+        ),
         (
             "GET /.well-known/authzen-configuration",
             "metadata built from the config",
@@ -3795,36 +3840,9 @@ async fn with_the_key_in_vault_a_node_shows_no_drift_between_takeovers() {
     else {
         return;
     };
-    let vault = fake_vault::FakeVault::start("transit", "attenuo-issuer");
-    let token = db.path("vault-token");
-    std::fs::write(&token, vault.token()).unwrap();
-    std::fs::set_permissions(
-        &token,
-        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
-    )
-    .unwrap();
+    let vault = db.vault();
     let kid = |version| attenuo_token::Issuer::public_key_id(vault.public_key(version));
-    let write = |version: u64, pinned: &[u64]| {
-        db.write_config(&Files::default());
-        checkpoint_every(&db, 2);
-        let path = db.path("attenuo.toml");
-        let text = std::fs::read_to_string(&path).unwrap();
-        let start = text.find("private_key_pem_path").unwrap();
-        let end = text.find("[audit]").unwrap();
-        let kids: Vec<String> = pinned.iter().copied().map(kid).collect();
-        let section = format!(
-            "[issuer.vault]\naddress = {:?}\nkey = \"attenuo-issuer\"\ntoken_path = {:?}\n\
-             key_version = {version}\nexpected_kids = {}\n\n",
-            vault.address(),
-            token.display().to_string(),
-            serde_json::to_string(&kids).unwrap(),
-        );
-        std::fs::write(
-            &path,
-            format!("{}{section}{}", &text[..start], &text[end..]),
-        )
-        .unwrap();
-    };
+    let write = |version, pinned: &[u64]| db.write_vault_config(&vault, version, pinned);
     write(1, &[1]);
     let a = db.node("a").await;
     let b = db.node("b").await;
@@ -3933,6 +3951,105 @@ async fn with_the_key_in_vault_a_node_shows_no_drift_between_takeovers() {
     assert_eq!(ceiling(&b, &kid(1)).await, true);
     shows(&a, "a", Value::Null, json!([])).await;
     assert_eq!(ceiling(&a, &planted).await, Value::Null);
+}
+
+/// A config file that names an HSM (`[issuer.pkcs11]`): a report does not ask it for the key, so
+/// it says of the keys what it says with Vault, and not what it says of a key file. No module is
+/// loaded, so this needs neither an HSM nor a build with the feature `pkcs11`. The digests in
+/// force are checked with the keys in memory: verified, and no drift, on the leader and on a
+/// standby. After the leader took another key the standby does not know: null, and only a set
+/// that differs is drift. There is no value that accepts files of which one was not read. A
+/// file that names a key file too is one that a takeover would refuse. A node that cannot use
+/// the HSM does not serve when it takes the lead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_the_key_in_an_hsm_a_report_does_not_ask_for_it() {
+    let Some(db) = Db::new("with_the_key_in_an_hsm_a_report_does_not_ask_for_it").await else {
+        return;
+    };
+    let path = db.path("attenuo.toml");
+    let section = format!(
+        "[issuer.pkcs11]\nmodule_path = \"/nowhere/hsm.so\"\nmodule_sha256 = \"{}\"\n\
+         slot_label = \"attenuo\"\nkey_label = \"issuer\"\nmechanism = \"eddsa\"\n\
+         token_signing = \"direct\"\npin_path = \"/nowhere/pin\"\nexpected_kids = []\n\n",
+        "0".repeat(64)
+    );
+    // The file names the HSM in place of the key file, or beside it.
+    let write_hsm = |files: &Files, beside: bool| {
+        db.write_config(files);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let start = text.find("private_key_pem_path").unwrap();
+        let end = start + text[start..].find('\n').unwrap() + 1;
+        let audit = text.find("[audit]").unwrap();
+        let file = if beside { &text[start..end] } else { "" };
+        let (before, between, after) = (&text[..start], &text[end..audit], &text[audit..]);
+        std::fs::write(&path, format!("{before}{file}{between}{section}{after}")).unwrap();
+    };
+    let a = db.node("a").await;
+    let b = db.node("b").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+
+    // What the route says, and the node's own row and gauges say the same.
+    let shows = async |node: &Node, verified: Value, drift: Value| {
+        let state = node.state.as_ref().unwrap();
+        attenuo_server::cluster_status::report_now(state)
+            .await
+            .unwrap();
+        let v = cluster(node).await;
+        assert_eq!(v["in_force"]["verified"], verified, "{v}");
+        assert_eq!(v["in_force"]["accept_value"], Value::Null, "{v}");
+        assert_eq!(v["drift"], drift, "{v}");
+        let rows = v["nodes"].as_array().unwrap();
+        let id = node.state().leadership.node_id();
+        let row = rows.iter().find(|n| n["node_id"].as_str() == id).unwrap();
+        assert_eq!(row["drift"], drift, "{v}");
+        assert_eq!(drift_gauges(node), drift.as_array().unwrap().len());
+        v["files"].clone()
+    };
+    write_hsm(&Files::default(), false);
+    for node in [&a, &b] {
+        let files = shows(node, json!(true), json!([])).await;
+        assert_eq!(files["digests"]["keys"], "unchecked", "{files}");
+        assert!(files.get("unread").is_none(), "{files}");
+    }
+    // Two sources of the key.
+    let all = json!(attenuo_server::cluster_status::SETS);
+    write_hsm(&Files::default(), true);
+    for node in [&a, &b] {
+        let files = shows(node, json!(false), all.clone()).await;
+        let error = files["error"].as_str().unwrap();
+        assert!(error.contains("[issuer.pkcs11]"), "{error}");
+    }
+
+    // The leader takes another key, whose record the standby cannot check.
+    let next = Files {
+        signing: "k2.pem",
+        previous: &["k1.pem"],
+        ..Files::default()
+    };
+    db.write_config(&next);
+    let (status, v) = reload(&a, "/admin/keys/reload", &json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let (status, v) = reload(&a, "/admin/policies/reload", &json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    write_hsm(&next, false);
+    shows(&a, json!(true), json!([])).await;
+    shows(&b, Value::Null, json!([])).await;
+    let policies = std::fs::read_to_string(db.path("policies.cedar")).unwrap();
+    std::fs::write(db.path("policies.cedar"), format!("{policies}\n// more\n")).unwrap();
+    shows(&a, json!(true), json!(["policies"])).await;
+    shows(&b, Value::Null, json!(["policies"])).await;
+    std::fs::write(db.path("policies.cedar"), policies).unwrap();
+
+    // The takeover asks for the key, and there is no module.
+    let stalled = a.stall();
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(b.ready().await, None, "served without the key");
+    let failed = &b.counters().takeover_reloads[1];
+    assert_eq!(failed.load(std::sync::atomic::Ordering::Relaxed), 1);
+    drop(stalled);
 }
 
 /// Finding C of the outside audit: the console's role mappings (`[[admin_ui.oidc.roles]]`) are
@@ -4713,7 +4830,10 @@ async fn a_nodes_metrics_show_the_state_of_its_checkpoint_signer() {
     assert!(eventually(|| shows(&b) == [unsigned(), 0, 0, 0]).await);
     assert_eq!(shows(&a), [0; 4], "a node that no longer leads");
 
-    // The head this node wrote is changed behind its back.
+    // The head this node wrote is changed behind its back. Its timer stops first: a tick
+    // between the write and the change would note the head, and the next one would take the
+    // change for a rollback of the database.
+    b.state().leadership.pause_ticks(true);
     b.mint_root().await;
     db.admin
         .execute_batch(&format!(
@@ -5960,6 +6080,111 @@ async fn a_standby_takes_over_after_a_new_version_of_the_key_in_vault() {
     assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
     assert_eq!(b.ready().await, Some(2));
     drop(stalled);
+}
+
+/// The leader takes a new key and signs with it, and then the files move on to a third one and
+/// keep the two before it for the audit log only (`[issuer] previous_audit_key_paths`). The
+/// sink's newest checkpoint is signed with a key no standby holds. A standby whose database
+/// connection is opened again reads the key files again and judges the log under that list, and
+/// a standby that takes over does the same. The new leader verifies the whole log, publishes all
+/// three keys for it, and takes no token of the two old ones. A standby does not answer the
+/// document.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_leader_keeps_the_old_keys_for_the_audit_log_only() {
+    let Some(mut db) = Db::new("a_new_leader_keeps_the_old_keys_for_the_audit_log_only").await
+    else {
+        return;
+    };
+    let k3 = attenuo_token::Issuer::generate(attenuo_token::IssuerConfig {
+        issuer: "https://attenuo.example".into(),
+        audience: "attenuo-test".into(),
+        max_depth: 4,
+        default_ttl: time::Duration::minutes(5),
+    });
+    std::fs::write(db.path("k3.pem"), k3.private_key_pem()).unwrap();
+    let (_hook, _receiver) = with_reference(&mut db).await;
+    let path = db.path("attenuo.toml");
+    let first = std::fs::read_to_string(&path).unwrap();
+    // The file with `signing` as the key, and the list `list` = `files`.
+    let write = |signing: &str, list: &str, files: &[&str]| {
+        let files: Vec<String> = files
+            .iter()
+            .map(|f| format!("{:?}", db.path(f).display().to_string()))
+            .collect();
+        let text = first
+            .replacen("k1.pem", signing, 1)
+            .replacen("previous_key_paths = []\n", "", 1)
+            .replacen(
+                "[audit]\n",
+                &format!("{list} = [{}]\n\n[audit]\n", files.join(", ")),
+                1,
+            );
+        std::fs::write(&path, text).unwrap();
+    };
+    let a = db.node("a").await;
+    let b = db.node("b").await;
+    let c = db.node("c").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(c.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+    let by_k1 = a.mint_root().await;
+    write("k2.pem", "previous_key_paths", &["k1.pem"]);
+    let (status, v) = reload(&a, "/admin/keys/reload", &json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let by_k2 = a.mint_root().await;
+    let [k1, k2] = ["k1.pem", "k2.pem"].map(|f| kid_of(&db, f));
+    let k3 = k3.key_id();
+    let (seq, kid) = checkpoint_kids(&a).await.pop().unwrap();
+    assert_eq!(kid, k2);
+    assert!(eventually(|| delivered_in_db(&db) >= seq).await);
+    let kids = |v: &Value| -> Vec<String> {
+        let keys = v["keys"].as_array().unwrap_or_else(|| panic!("{v}"));
+        let kid = |k: &Value| k["kid"].as_str().unwrap().to_owned();
+        keys.iter().map(kid).collect()
+    };
+    let document = "/.well-known/attenuo-audit-keys.json";
+    let (_, v) = a.get(document).await;
+    assert_eq!(kids(&v), [k2.clone(), k1.clone()]);
+    let (status, v) = b.get(document).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(code_of(&v), Some("not_leader"), "{v}");
+
+    write("k3.pem", "previous_audit_key_paths", &["k2.pem", "k1.pem"]);
+    let state = c.state.clone().unwrap();
+    let out = tokio::task::spawn_blocking(move || {
+        state
+            .leadership
+            .with_lease_for_tests(|l| l.reconnect_from_timeline_for_tests(None))
+    })
+    .await
+    .unwrap();
+    assert!(out.is_some(), "c has a lease");
+    assert_eq!(c.try_tick().await, Ok(Role::Standby));
+
+    let _stalled = a.stall();
+    accept_files(&b).await;
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(b.ready().await, Some(2));
+    let (_, v) = b.get(document).await;
+    assert_eq!(kids(&v), [k3.clone(), k2.clone(), k1.clone()]);
+    let (_, v) = b.get("/.well-known/jwks.json").await;
+    assert_eq!(kids(&v), [k3]);
+    let (_, v) = b.get("/admin/audit/verify").await;
+    assert_eq!(v["ok"], true, "{v}");
+    for kid in [&k1, &k2] {
+        assert!(!signed_by(&b, kid).await.is_empty());
+    }
+    let new = b.mint_root().await;
+    for (token, expected) in [
+        (&by_k1, StatusCode::UNAUTHORIZED),
+        (&by_k2, StatusCode::UNAUTHORIZED),
+        (&new, StatusCode::OK),
+    ] {
+        let (status, v) = b.send("POST", "/token/renew", token, &[], &json!({})).await;
+        assert_eq!(status, expected, "{v}");
+    }
 }
 
 /// Plan PR 8: what the sink delivers is kept in the database, so a new leader ships again
@@ -7608,6 +7833,565 @@ async fn a_registered_tenant_whose_chain_the_database_lost_is_a_rollback() {
             .load(std::sync::atomic::Ordering::Relaxed),
         0
     );
+}
+
+// ---- Delegated token keys (ADR-0041 section 2): a takeover, two nodes at once, a leader that
+// ends between the steps of a new key. No setting turns these keys on: the nodes are made by a
+// constructor for tests.
+
+const JWKS: &str = "/.well-known/jwks.json";
+const CERTIFICATES: &str = "/.well-known/attenuo-key-certificates.json";
+/// The tool of a new delegated key's audit record.
+const DELEGATE: &str = "admin.keys.delegate";
+
+/// The system clock and what the test adds to it, in milliseconds.
+#[derive(Debug, Default)]
+struct MovedClock(std::sync::atomic::AtomicI64);
+
+impl MovedClock {
+    fn by(ms: i64) -> Arc<Self> {
+        Arc::new(Self(ms.into()))
+    }
+
+    fn set(&self, ms: i64) {
+        self.0.store(ms, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl attenuo_core::Clock for MovedClock {
+    fn now_utc(&self) -> time::OffsetDateTime {
+        let ms = self.0.load(std::sync::atomic::Ordering::SeqCst);
+        time::OffsetDateTime::now_utc() + time::Duration::milliseconds(ms)
+    }
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+
+impl Db {
+    /// Start a node whose tokens delegated keys sign, on `clock`.
+    async fn delegating(&self, name: &str, clock: &Arc<MovedClock>) -> Node {
+        let cfg = Config::load(&self.path("attenuo.toml")).unwrap();
+        let mut leader = LeaderConfig::new(name);
+        leader.ttl = TTL;
+        leader.renew_every = RENEW_EVERY;
+        leader.margin = MARGIN;
+        let (pg, build, clock) = (self.config.clone(), cfg.clone(), clock.clone());
+        let state = tokio::task::spawn_blocking(move || {
+            AppState::from_config_on_postgres_with_delegated_keys_for_tests(
+                &build,
+                clock,
+                &pg,
+                leader,
+                attenuo_server::config::DelegatedKeyTimes::default(),
+            )
+            .map(Arc::new)
+        })
+        .await
+        .unwrap()
+        .expect("a node on Postgres");
+        let main = attenuo_server::router(state.clone(), cfg.upstreams.clone(), &cfg);
+        Node {
+            main: spawn_router(main).await.unwrap(),
+            state: Some(state),
+            client: reqwest::Client::new(),
+        }
+    }
+
+    /// Two nodes with delegated keys, `a` leading at epoch 1 and serving, both lease threads
+    /// paused.
+    async fn delegating_pair(&self, a: &Arc<MovedClock>, b: &Arc<MovedClock>) -> (Node, Node) {
+        let (a, b) = (self.delegating("a", a).await, self.delegating("b", b).await);
+        assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+        assert_eq!(b.tick().await, Role::Standby);
+        assert_eq!(a.ready().await, Some(1));
+        a.state().leadership.pause_ticks(true);
+        b.state().leadership.pause_ticks(true);
+        (a, b)
+    }
+
+    /// The rows of the delegated keys that `when` matches.
+    fn key_rows(&self, when: &str) -> i64 {
+        let sql = format!("SELECT count(*) FROM delegated_keys WHERE {when}");
+        count(self, &sql)
+    }
+}
+
+impl Node {
+    /// The `kid`s of a published list (`keys` of the JWK Set, `certificates` of the document).
+    async fn kids_of(&self, path: &str, member: &str) -> Vec<String> {
+        let (status, v) = self.get(path).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let list = v[member].as_array().unwrap();
+        let kid = |k: &Value| k["kid"].as_str().unwrap().to_owned();
+        list.iter().map(kid).collect()
+    }
+
+    async fn listed(&self) -> Vec<String> {
+        self.kids_of(JWKS, "keys").await
+    }
+
+    /// `POST /admin/root-token`: the status and the stable code.
+    async fn mint(&self) -> (StatusCode, Value) {
+        self.send(
+            "POST",
+            "/admin/root-token",
+            ADMIN,
+            &[],
+            &json!({"subject": "alice", "issuer": "https://idp.example",
+                    "agent": "planner", "capabilities": ["github:*"]}),
+        )
+        .await
+    }
+
+    /// Whether this node takes `token` on a request that needs no signature.
+    async fn takes(&self, token: &str) -> bool {
+        let path = "/access/v1/evaluation";
+        let (status, v) = self.send("POST", path, token, &[], &evaluation()).await;
+        match status {
+            StatusCode::OK => true,
+            StatusCode::UNAUTHORIZED => false,
+            other => panic!("{other} {v}"),
+        }
+    }
+
+    /// Wait until a key signs here, and answer a token it signed.
+    async fn signs(&self) -> String {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let (status, v) = self.mint().await;
+            if status == StatusCode::OK {
+                return v["access_token"].as_str().unwrap().to_owned();
+            }
+            assert_eq!(code_of(&v), Some("signer_unavailable"), "{v}");
+            assert!(Instant::now() < deadline, "no key signs");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+/// The `kid` a token was signed with.
+fn signed_with(token: &str) -> String {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
+    let header = URL_SAFE_NO_PAD.decode(token.split('.').next().unwrap());
+    let header: Value = serde_json::from_slice(&header.unwrap()).unwrap();
+    header["kid"].as_str().unwrap().to_owned()
+}
+
+/// A takeover: only the leader publishes keys, so whoever reads the JWKS reads it from the node
+/// that signs. The new leader lists the old leader's key from its first request on, takes the
+/// tokens it signed, and signs with a key of its own that has a record and a row of its term.
+/// The old leader signs nothing and holds none of the keys. A withdrawal on the new leader ends
+/// the old leader's keys too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_leader_lists_the_keys_of_the_old_one_and_signs_with_its_own() {
+    let name = "a_new_leader_lists_the_keys_of_the_old_one_and_signs_with_its_own";
+    let Some(db) = Db::new(name).await else {
+        return;
+    };
+    let clock = MovedClock::by(0);
+    let (a, b) = db.delegating_pair(&clock, &clock).await;
+    let old = a.mint_root().await;
+    let of_a = signed_with(&old);
+    assert_eq!(a.listed().await, [of_a.as_str()]);
+    for path in [JWKS, CERTIFICATES] {
+        let (status, v) = b.get(path).await;
+        assert_eq!(
+            (status, code_of(&v)),
+            (StatusCode::SERVICE_UNAVAILABLE, Some("not_leader")),
+            "{path} {v}"
+        );
+    }
+    assert!(b.serving().is_none());
+
+    fail_over(&a, &b, 2).await;
+    let listed = b.listed().await;
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    assert!(listed.contains(&of_a), "the old leader's key");
+    let new = b.mint_root().await;
+    let of_b = signed_with(&new);
+    assert!(of_b != of_a && listed.contains(&of_b), "a key of its own");
+    assert!(b.takes(&old).await && b.takes(&new).await);
+    let (status, v) = b.send("POST", "/token/renew", &old, &[], &json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let (_, v) = b.get(CERTIFICATES).await;
+    let nodes: std::collections::BTreeSet<&str> = v["certificates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["node"].as_str().unwrap())
+        .collect();
+    assert_eq!(nodes, ["leader-1", "leader-2"].into());
+    assert_eq!(db.key_rows(&format!("kid = '{of_a}' AND epoch = 1")), 1);
+    assert_eq!(db.key_rows(&format!("kid = '{of_b}' AND epoch = 2")), 1);
+    let records = records_after(&b, 0).await;
+    let made = |r: &&(String, String, String)| r.0 == DELEGATE;
+    assert_eq!(records.iter().filter(made).count(), 2, "{records:?}");
+    let promoted = records.iter().rposition(|r| r.0 == "cluster.promote");
+    let own = records.iter().rposition(|r| r.0 == DELEGATE);
+    assert!(own > promoted, "in the new term: {records:?}");
+
+    // The old leader: nothing signed, no key in memory, no list published.
+    let (status, v) = a.mint().await;
+    assert_eq!(
+        (status, code_of(&v)),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("not_leader")),
+        "{v}"
+    );
+    assert_eq!(a.get(JWKS).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        eventually(|| metric(&a, "delegated_keys_listed") == 0).await,
+        "the old leader still holds the keys"
+    );
+
+    let body = json!({"withdraw_delegated_keys": true});
+    let (status, v) = b
+        .send("POST", "/admin/keys/reload", ADMIN, &[], &body)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let withdrawn = v["withdrawal"]["withdrawn"].as_array().unwrap();
+    assert_eq!(withdrawn.len(), 2, "{v}");
+    assert!(!b.takes(&old).await && !b.takes(&new).await);
+    assert_eq!(b.listed().await, [v["token_signing_kid"].as_str().unwrap()]);
+    b.mint_root().await;
+}
+
+/// The way back to direct signing on two nodes: each trusts the key of before while it leads. One
+/// of them withdraws it, and then no node takes its tokens or lists it, also the one that trusted
+/// it when it led before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_withdrawn_on_one_leader_is_not_trusted_by_a_leader_of_before() {
+    let name = "a_key_withdrawn_on_one_leader_is_not_trusted_by_a_leader_of_before";
+    let Some(db) = Db::new(name).await else {
+        return;
+    };
+    // Before the change back: a leader whose tokens a delegated key signs.
+    let clock = MovedClock::by(0);
+    let before = db.delegating("before", &clock).await;
+    assert_eq!(before.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(before.ready().await, Some(1));
+    let old = before.mint_root().await;
+    let kid = signed_with(&old);
+    let (a, b) = (db.node("a").await, db.node("b").await);
+    for node in [&a, &b] {
+        node.state().leadership.pause_ticks(true);
+    }
+
+    fail_over(&before, &a, 2).await;
+    assert!(a.takes(&old).await);
+    assert!(a.listed().await.contains(&kid));
+    fail_over(&a, &b, 3).await;
+    assert!(b.takes(&old).await);
+    let body = json!({"withdraw_delegated_keys": true});
+    let (status, v) = b
+        .send("POST", "/admin/keys/reload", ADMIN, &[], &body)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["withdrawal"]["withdrawn"], json!([kid]), "{v}");
+    assert!(!b.takes(&old).await);
+
+    fail_over(&b, &a, 4).await;
+    assert!(!a.takes(&old).await);
+    assert!(!a.listed().await.contains(&kid));
+    let (_, v) = a.get(CERTIFICATES).await;
+    assert_eq!(v["certificates"], json!([]), "{v}");
+    assert!(a.takes(&a.mint_root().await).await);
+    assert_eq!(metric(&a, "delegated_keys_listed"), 0);
+}
+
+/// Two nodes that both think they lead: the one that was replaced, whose own clock still says
+/// it leads, stores and records no key, withdraws none and issues no token, since the database
+/// refuses its epoch. The new leader's keys are as they were.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replaced_leader_makes_no_key_and_withdraws_none() {
+    let Some(db) = Db::new("a_replaced_leader_makes_no_key_and_withdraws_none").await else {
+        return;
+    };
+    let (clock_a, clock_b) = (MovedClock::by(0), MovedClock::by(0));
+    let (a, b) = db.delegating_pair(&clock_a, &clock_b).await;
+    let old = a.mint_root().await;
+    let _stalled = a.stall();
+    a.fence().pin_for_tests(1);
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    b.state().leadership.pause_ticks(false);
+    assert_eq!(b.ready().await, Some(2));
+    let listed = b.listed().await;
+    let withdraw = json!({"withdraw_delegated_keys": true});
+    let failed = || {
+        let text = a.state().metrics.render();
+        let series = "attenuo_delegated_key_failures_total{step=\"record\"} ";
+        let line = text.lines().find_map(|l| l.strip_prefix(series));
+        line.unwrap().parse::<u64>().unwrap()
+    };
+    assert_eq!(failed(), 0);
+    // The time of `a` to make the next key, and past the end of the one it has.
+    clock_a.set(3_300_000);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while failed() == 0 {
+        assert!(Instant::now() < deadline, "it never tried");
+        a.fence().pin_for_tests(1);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for path in ["/admin/root-token", "/admin/keys/reload"] {
+        a.fence().pin_for_tests(1);
+        let (status, v) = if path == "/admin/root-token" {
+            a.mint().await
+        } else {
+            a.send("POST", path, ADMIN, &[], &withdraw).await
+        };
+        assert_eq!(
+            (status, code_of(&v)),
+            (StatusCode::SERVICE_UNAVAILABLE, Some("not_leader")),
+            "{path} {v}"
+        );
+    }
+    let records = records_after(&b, 0).await;
+    let made = records.iter().filter(|r| r.0 == DELEGATE).count();
+    assert_eq!(made, 2, "one of each term: {records:?}");
+    assert!(
+        !records.iter().any(|r| r.0 == "admin.keys.withdraw"),
+        "{records:?}"
+    );
+    assert_eq!(db.key_rows("true"), 2);
+    assert_eq!(db.key_rows("withdrawn_at IS NOT NULL"), 0);
+    assert_eq!(b.listed().await, listed);
+    assert!(b.takes(&old).await);
+}
+
+/// A leader that ends after the record of a new key and before its row: the key was never
+/// published and signed nothing, and the next leader does not know it. The takeover itself goes
+/// through while the table takes no row: the node serves, takes the tokens of before and issues
+/// none, until the table works again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leader_that_ends_before_the_row_of_a_key_leaves_a_record_only() {
+    let name = "a_leader_that_ends_before_the_row_of_a_key_leaves_a_record_only";
+    let Some(db) = Db::new(name).await else {
+        return;
+    };
+    let clock = MovedClock::by(0);
+    let (a, b) = db.delegating_pair(&clock, &clock).await;
+    let old = a.mint_root().await;
+    refuse(&db, "delegated_keys", "true");
+    fail_over(&a, &b, 2).await;
+    assert_eq!(b.listed().await, [signed_with(&old)], "no key of its own");
+    assert!(b.takes(&old).await);
+    let (status, v) = b.mint().await;
+    assert_eq!(
+        (status, code_of(&v)),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("signer_unavailable")),
+        "{v}"
+    );
+    let (_, ready) = b.get("/readyz").await;
+    assert_eq!(ready["checks"]["delegated_key"], "none", "{ready}");
+    unrefuse(&db, "delegated_keys");
+    // `b` ends here, with a record that has no row; `a` leads again.
+    fail_over(&b, &a, 3).await;
+    let token = a.signs().await;
+    let records = records_after(&a, 0).await;
+    let made = records.iter().filter(|r| r.0 == DELEGATE).count();
+    let rows = db.key_rows("true");
+    assert!(
+        i64::try_from(made).unwrap() > rows,
+        "{made} records, {rows} rows"
+    );
+    let listed = a.listed().await;
+    assert_eq!(i64::try_from(listed.len()).unwrap(), rows, "rows only");
+    assert!(listed.contains(&signed_with(&token)) && a.takes(&old).await);
+}
+
+/// A leader that ends after the row of a new key and before the key is published: its lease
+/// runs out while the database commits the row. It neither lists nor uses the key; the
+/// next leader lists it, though nobody can sign with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leader_that_ends_after_the_row_of_a_key_never_uses_it() {
+    let Some(db) = Db::new("a_leader_that_ends_after_the_row_of_a_key_never_uses_it").await else {
+        return;
+    };
+    let (clock_a, clock_b) = (MovedClock::by(0), MovedClock::by(0));
+    let (a, b) = db.delegating_pair(&clock_a, &clock_b).await;
+    let first = signed_with(&a.mint_root().await);
+    // The commit of the row, which `a` may still ask for, takes longer than it may act once its
+    // lease runs out.
+    let slow = SHORT_TTL.as_secs_f64() + 1.0;
+    db.admin
+        .execute_batch(&format!(
+            "CREATE SEQUENCE test_slow_calls; \
+             CREATE FUNCTION test_slow() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$ \
+             BEGIN PERFORM nextval('{schema}.test_slow_calls'); PERFORM pg_sleep({slow}); \
+             RETURN NULL; END $$; \
+             CREATE CONSTRAINT TRIGGER test_slow AFTER INSERT ON delegated_keys \
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION test_slow();",
+            schema = db.config.schema
+        ))
+        .unwrap();
+    // The next key of `a` is due; it leads until the row is on its way.
+    a.state().leadership.pause_ticks(false);
+    clock_a.set(3_000_000);
+    let began = "SELECT CASE WHEN is_called THEN 1 ELSE 0 END FROM test_slow_calls";
+    assert!(
+        eventually(|| count(&db, began) == 1).await,
+        "the row is written"
+    );
+    a.let_run_out().await;
+    assert_eq!(db.key_rows("true"), 1, "not committed yet");
+    assert!(
+        eventually(|| db.key_rows("true") == 2).await,
+        "it was committed"
+    );
+    assert!(a.serving().is_none(), "it may not act any more");
+    db.admin
+        .execute_batch("DROP TRIGGER test_slow ON delegated_keys")
+        .unwrap();
+    b.state().leadership.pause_ticks(false);
+    assert_eq!(eventually_serving(&b).await, Some(2));
+    let listed = b.listed().await;
+    assert_eq!(listed.len(), 3, "both keys of the old leader: {listed:?}");
+    assert!(listed.contains(&first));
+    let own = signed_with(&b.signs().await);
+    assert_eq!(db.key_rows(&format!("kid = '{own}' AND epoch = 2")), 1);
+    assert_eq!(db.key_rows("epoch = 1"), 2);
+    assert!(
+        eventually(|| metric(&a, "delegated_keys_listed") == 0).await,
+        "the old leader keeps no key"
+    );
+}
+
+/// The clocks of the two nodes differ by as much as a takeover allows, the new leader's behind:
+/// it signs at once with a key that is in force by its own clock, and takes the token the old
+/// leader has just signed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_leader_with_a_clock_behind_signs_and_takes_the_tokens_of_before() {
+    let name = "a_new_leader_with_a_clock_behind_signs_and_takes_the_tokens_of_before";
+    let Some(db) = Db::new(name).await else {
+        return;
+    };
+    let (ahead, behind) = (MovedClock::by(1_500), MovedClock::by(-1_500));
+    let (a, b) = db.delegating_pair(&ahead, &behind).await;
+    let old = a.mint_root().await;
+    fail_over(&a, &b, 2).await;
+    let new = b.mint_root().await;
+    assert_ne!(signed_with(&new), signed_with(&old));
+    assert!(b.takes(&old).await && b.takes(&new).await);
+    // And back: the node ahead takes what the node behind signed.
+    fail_over(&b, &a, 3).await;
+    let third = a.mint_root().await;
+    assert!(a.takes(&new).await && a.takes(&third).await && a.takes(&old).await);
+    assert_eq!(a.listed().await.len(), 3);
+}
+
+/// The key service certifies nothing while a node takes over. The takeover goes through: the
+/// new leader takes the tokens of the old one and answers `signer_unavailable` for a new one,
+/// and it signs by itself once the key service is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_service_that_certifies_nothing_fails_no_takeover() {
+    let Some(db) = Db::new("a_key_service_that_certifies_nothing_fails_no_takeover").await else {
+        return;
+    };
+    let vault = db.vault();
+    db.write_vault_config(&vault, 1, &[1]);
+    let clock = MovedClock::by(0);
+    let (a, b) = db.delegating_pair(&clock, &clock).await;
+    let old = a.mint_root().await;
+    let certificates = fake_vault::Asks::Certificates;
+    vault.set_mode(fake_vault::Mode::FailOnly(certificates, 503));
+    fail_over(&a, &b, 2).await;
+    assert_eq!(b.listed().await, [signed_with(&old)]);
+    assert!(b.takes(&old).await);
+    let (status, v) = b.mint().await;
+    assert_eq!(
+        (status, code_of(&v)),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("signer_unavailable")),
+        "{v}"
+    );
+    vault.set_mode(fake_vault::Mode::Normal);
+    let new = b.signs().await;
+    assert_ne!(signed_with(&new), signed_with(&old));
+    assert_eq!(b.listed().await.len(), 2);
+}
+
+/// The rows of the keys cannot be read for longer than a takeover waits for them. The node serves
+/// after 10 s without them, and goes on reading: then it takes the tokens of the old leader and
+/// signs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_waits_for_the_token_keys_for_a_short_time_only() {
+    let name = "a_takeover_waits_for_the_token_keys_for_a_short_time_only";
+    let Some(mut db) = Db::new(name).await else {
+        return;
+    };
+    let held = Duration::from_secs(20);
+    for timeout in [
+        &mut db.config.lock_timeout,
+        &mut db.config.statement_timeout,
+        &mut db.config.transaction_timeout,
+        &mut db.config.io_timeout,
+    ] {
+        *timeout = 2 * held;
+    }
+    let clock = MovedClock::by(0);
+    let (a, b) = db.delegating_pair(&clock, &clock).await;
+    let old = a.mint_root().await;
+    db.admin
+        .execute_batch("BEGIN; LOCK TABLE delegated_keys IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    let start = Instant::now();
+    fail_over(&a, &b, 2).await;
+    assert!(start.elapsed() < held, "{:?}", start.elapsed());
+    assert!(b.listed().await.is_empty());
+    let (status, v) = b.mint().await;
+    assert_eq!(
+        (status, code_of(&v)),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("signer_unavailable")),
+        "{v}"
+    );
+    db.admin.execute_batch("COMMIT").unwrap();
+    let new = b.signs().await;
+    assert_ne!(signed_with(&new), signed_with(&old));
+    assert!(b.takes(&old).await);
+    assert_eq!(b.listed().await.len(), 2);
+}
+
+/// The same where the issuer key signs the tokens: the new leader serves and refuses the tokens of
+/// the delegated key of before, and `/readyz` says so though no read has failed. Once the rows are
+/// read it takes them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_leader_shows_that_it_has_not_read_the_token_keys() {
+    let name = "a_new_leader_shows_that_it_has_not_read_the_token_keys";
+    let Some(mut db) = Db::new(name).await else {
+        return;
+    };
+    for timeout in [
+        &mut db.config.lock_timeout,
+        &mut db.config.statement_timeout,
+        &mut db.config.transaction_timeout,
+        &mut db.config.io_timeout,
+    ] {
+        *timeout = Duration::from_secs(40);
+    }
+    let before = db.delegating("before", &MovedClock::by(0)).await;
+    assert_eq!(before.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(before.ready().await, Some(1));
+    let old = before.mint_root().await;
+    let a = db.node("a").await;
+    a.state().leadership.pause_ticks(true);
+    db.admin
+        .execute_batch("BEGIN; LOCK TABLE delegated_keys IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    fail_over(&before, &a, 2).await;
+    let (status, ready) = a.get("/readyz").await;
+    assert_eq!(status, StatusCode::OK, "{ready}");
+    assert_eq!(ready["checks"]["delegated_key"], "failing", "{ready}");
+    assert!(!a.takes(&old).await);
+    assert!(a.takes(&a.mint_root().await).await);
+    db.admin.execute_batch("COMMIT").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !a.takes(&old).await {
+        assert!(Instant::now() < deadline, "the rows are not read");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (_, ready) = a.get("/readyz").await;
+    assert_eq!(ready["checks"]["delegated_key"], Value::Null, "{ready}");
 }
 
 /// A node without `[encryption]` does not start over a database that holds sealed content,

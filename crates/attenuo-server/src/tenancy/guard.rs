@@ -10,9 +10,8 @@
 //! guard: an AuthZEN evaluation, evaluations and action search, a decision on a granted
 //! approval, the admin dry run, and the list screen of the default tenant's MCP proxy. The
 //! routes of a tenant other than the default are those its built state serves
-//! (`crate::tenancy::routes`); the MCP proxy and gateway for such a tenant are not mounted yet
-//! (plan PR 10 mounts them), and when they are, an MCP session must resolve the tenant's state
-//! at each request so that a guard reload reaches it. Token issuance evaluates no Cedar.
+//! (`crate::tenancy::routes`), its MCP proxy and gateway check among them
+//! (`crate::tenancy::proxy`). Token issuance evaluates no Cedar.
 //!
 //! **The default tenant.** The ADR applies the guard to every tenant, and the default tenant is
 //! one; without `[tenancy]`, or without `guard_policies`, there is no guard and nothing changes.

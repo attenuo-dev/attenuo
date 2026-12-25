@@ -8,7 +8,7 @@
 //!   `lease_interval_seconds`): the issuer URL and audience are derived from the tenant's
 //!   name, and the key location is set by the platform (`[tenancy] keys_directory` or
 //!   `[tenancy.vault]`), so `issuer`, `audience`, `private_key_pem_path`,
-//!   `previous_key_paths` and `[issuer.vault]` are refused;
+//!   `previous_key_paths`, `previous_audit_key_paths` and `[issuer.vault]` are refused;
 //! - `[policy]`, `[[idps]]`, `[[agents]]`, `[[peps]]`, `[[actor_trust]]`, `[[root_grants]]`,
 //!   `[[upstreams]]`, `[[ext_authz]]`, `[approvals]` with `[approvals.notify]`,
 //!   `[leases.notify]` and `[[audit.export]]`, each with the platform's own keys and checks;
@@ -25,11 +25,11 @@
 //!   [`MAX_CONSOLE_ROLES`] entries. `scope` and `tenant` are refused: a tenant's mappings
 //!   give roles in that tenant only, never on the platform or in another tenant.
 //!
-//! Every platform-only section (`[server]`, `[store]`, `[admin]`, `[admin_ui]`, `[dev]`,
-//! `[metrics]`, `[telemetry]`, `[logging]`, `[proxy]`, `[token]`, `[authzen]`,
-//! `[oauth_discovery]`, `[tenancy]`, the other keys of `[audit]` and `[leases]`) is refused, and
-//! so is any unknown key. `[audit.retention]` is in the ADR's list but is refused until the
-//! PR that defines it.
+//! Every platform-only section (`[server]`, `[outgoing_tls]`, `[store]`, `[admin]`,
+//! `[admin_ui]`, `[dev]`, `[metrics]`, `[telemetry]`, `[logging]`, `[proxy]`, `[token]`,
+//! `[authzen]`, `[oauth_discovery]`, `[tenancy]`, the other keys of `[audit]` and `[leases]`) is
+//! refused, and so is any unknown key. `[audit.retention]` is in the ADR's list but is refused
+//! until the PR that defines it.
 //!
 //! **No secret from the platform's environment.** A key that names an environment variable
 //! (`[upstreams.credential] secret_env`, `[[audit.export]] token_env` and `hmac_secret_env`,
@@ -89,6 +89,7 @@ pub const ALLOWED: &[&str] = &[
 /// Sections of the platform config a `tenant.toml` may not set.
 pub const PLATFORM_ONLY: &[&str] = &[
     "server",
+    "outgoing_tls",
     "store",
     "admin",
     "admin_ui",
@@ -812,7 +813,12 @@ fn check_keys(table: &toml::Table) -> Result<(), String> {
                          derived from its name"
                     ));
                 }
-                "private_key_pem_path" | "previous_key_paths" | "vault" => {
+                "private_key_pem_path"
+                | "previous_key_paths"
+                | "previous_audit_key_paths"
+                | "vault"
+                | "gcp_kms"
+                | "pkcs11" => {
                     return Err(format!(
                         "[issuer] {key} is refused: a {TENANT_FILE} cannot say where its \
                          signing key is; the platform does ([tenancy] keys_directory or \

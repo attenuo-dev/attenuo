@@ -256,7 +256,11 @@ fn the_jwks_of_one_tenant_holds_none_of_another_or_the_platform() {
     };
     let (a, b) = (keys_of(&state, "alpha"), keys_of(&state, "beta"));
     let platform = state.tenants().default_tenant().keys();
-    let (ka, kb, kp) = (kids(&a.jwks), kids(&b.jwks), kids(&platform.jwks));
+    let (ka, kb, kp) = (
+        kids(&a.audit_jwks),
+        kids(&b.audit_jwks),
+        kids(&platform.audit_jwks),
+    );
     assert_eq!(ka, vec![a.issuer.key_id(), retired.key_id()]);
     assert_eq!(kb, vec![b.issuer.key_id()]);
     for k in &ka {
@@ -1017,6 +1021,31 @@ async fn two_tenants_reloading_one_key_at_once_cannot_both_have_it() {
     );
 }
 
+/// A chain that keeps its keys keeps its signer only when that is the key which signs the log:
+/// beside an audit key, the issuer key on the chain is put right.
+#[test]
+fn a_chain_signed_by_the_issuer_key_beside_an_audit_key_is_put_right() {
+    let f = Fixture::new(&["alpha"]);
+    let state = f.state();
+    let new = || Issuer::generate(crate::state::issuer_config(&f.config).unwrap());
+    let (issuer, audit) = (new(), new());
+    let (of_tokens, of_log) = (issuer.detached_signer(), audit.key_id());
+    let keys = IssuerKeys::new(issuer.with_audit_key(audit).unwrap()).unwrap();
+    let keys = Arc::new(keys);
+    let store = &**state.unscoped_audit();
+    let alpha = TenantId::parse("alpha").unwrap();
+    let give = |kept| {
+        let pins = Default::default();
+        let given = crate::state::give_chain_key(store, &pins, "alpha", &keys, kept);
+        assert!(given.is_ok());
+        store.chain_signer_kid(&alpha)
+    };
+    assert_eq!(give(false).as_ref(), Some(&of_log));
+    drop(store.chain_set_signer(&alpha, Some(of_tokens)).unwrap());
+    assert_ne!(store.chain_signer_kid(&alpha).as_ref(), Some(&of_log));
+    assert_eq!(give(true).as_ref(), Some(&of_log));
+}
+
 /// A key the platform's store chain started signing with while a tenant's keys reload held
 /// the same key is refused to the tenant: the platform's keys are read under the keyring lock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1039,6 +1068,32 @@ async fn a_platform_key_put_in_force_meanwhile_is_refused_to_a_tenant() {
     let refused = alpha.await.unwrap().unwrap_err();
     assert_eq!(refused.stable_code(), "tenant_key_shared");
     assert_eq!(keys_of(&state, "alpha").issuer.key_id(), before);
+}
+
+/// A key that the platform lists for the audit log only is the platform's: a tenant gets it
+/// neither at a start nor by a keys reload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_of_the_platforms_audit_list_is_refused_to_a_tenant() {
+    let f = Fixture::new(&["alpha", "beta"]);
+    let listed = Issuer::generate(crate::state::issuer_config(&f.config).unwrap());
+    let mut config = f.config.clone();
+    let file = f.keys.parent().unwrap().join("listed.pub");
+    std::fs::write(&file, listed.public_key_pem()).unwrap();
+    config.issuer.previous_audit_key_paths = vec![file];
+    std::fs::create_dir_all(f.key_dir("alpha")).unwrap();
+    std::fs::write(
+        f.key_dir("alpha").join(SIGNING_FILE),
+        listed.private_key_pem(),
+    )
+    .unwrap();
+    let state = Arc::new(AppState::from_config_with_tenancy_for_tests(&config).unwrap());
+    let entry = state.tenants().tenant_keys("alpha").unwrap();
+    assert_eq!(entry.keys().unwrap_err().code(), "tenant_key_shared");
+    let before = keys_of(&state, "beta").issuer.key_id();
+    rotate_to(&f, "beta", &listed);
+    let refused = spawn_reload(&state, "beta").await.unwrap().unwrap_err();
+    assert_eq!(refused.stable_code(), "tenant_key_shared");
+    assert_eq!(keys_of(&state, "beta").issuer.key_id(), before);
 }
 
 /// A tenant disabled by a tenants reload while its keys reload runs gets no keys from it: the
@@ -1719,7 +1774,7 @@ async fn a_tenant_keys_reload_ends_by_its_limit_when_its_read_hangs() {
     let in_force = || {
         let audit = state.unscoped_audit();
         (
-            keys_of(&state, "alpha").kids(),
+            keys_of(&state, "alpha").all_kids(),
             audit.chain_signer_kid(&alpha),
             audit.chain_head(&alpha).unwrap().map(|e| e.seq),
         )
@@ -2269,7 +2324,7 @@ fn plant(f: &Fixture, tenant: &str, file: &str, key: &Issuer) {
     std::fs::write(prev.join(file), key.public_key_pem()).unwrap();
 }
 
-/// A real start (the one difference: `[tenancy] enabled = true` is accepted) settles a `kid`
+/// A real start settles a `kid`
 /// two tenants claim by the same rule as a reload and a takeover: the tenant that signs with
 /// it keeps it and the tenant that lists it among its retired keys fails closed, though it
 /// comes first by name; logged and counted. A start again gives the same. A retired key two
@@ -2288,13 +2343,8 @@ fn a_real_start_gives_a_contested_key_to_the_tenant_that_signs_with_it() {
         std::fs::write(f.key_dir(t).join(SIGNING_FILE), k.private_key_pem()).unwrap();
     }
     plant(&f, "acme", "planted.pem", &kz);
-    let refused = AppState::from_config(&f.config).err().expect("refused");
-    assert!(
-        format!("{refused:#}").contains("[tenancy] enabled = true is not accepted yet"),
-        "{refused:#}"
-    );
     for _ in 0..2 {
-        let state = seam_start(f.keys.parent().unwrap(), &f.config).unwrap();
+        let state = start_enabled(f.keys.parent().unwrap(), &f.config).unwrap();
         assert_eq!(keys_of(&state, "zeta").issuer.key_id(), kz.key_id());
         let entry = state.tenants().tenant_keys("acme").unwrap();
         let err = entry.keys().unwrap_err();
@@ -2324,7 +2374,7 @@ fn a_real_start_gives_a_contested_key_to_the_tenant_that_signs_with_it() {
     let kx = Issuer::generate(platform);
     plant(&f, "acme", "x.pem", &kx);
     plant(&f, "zeta", "x.pem", &kx);
-    let state = seam_start(f.keys.parent().unwrap(), &f.config).unwrap();
+    let state = start_enabled(f.keys.parent().unwrap(), &f.config).unwrap();
     for t in ["acme", "zeta"] {
         let entry = state.tenants().tenant_keys(t).unwrap();
         let err = entry.keys().unwrap_err();
@@ -2453,7 +2503,7 @@ async fn a_keys_reload_contests_over_the_keyless_tenants_as_every_other_path_doe
 
         // A restart, through the real start: acme's files still hold the refused rotation.
         drop(state);
-        let restarted = seam_start(f.keys.parent().unwrap(), &f.config).unwrap();
+        let restarted = start_enabled(f.keys.parent().unwrap(), &f.config).unwrap();
         let both = keys_state(&restarted, &names);
         assert_eq!(both[0].1, Err("tenant_key_shared".into()), "{both:?}");
         assert_eq!(both[1].1, Err("tenant_key_shared".into()), "{both:?}");
@@ -2461,7 +2511,7 @@ async fn a_keys_reload_contests_over_the_keyless_tenants_as_every_other_path_doe
         // acme's files as in force again: the state before the rotation.
         std::fs::remove_dir_all(f.key_dir("acme").join(PREVIOUS_DIR)).unwrap();
         std::fs::write(f.key_dir("acme").join(SIGNING_FILE), ka.private_key_pem()).unwrap();
-        let restarted = seam_start(f.keys.parent().unwrap(), &f.config).unwrap();
+        let restarted = start_enabled(f.keys.parent().unwrap(), &f.config).unwrap();
         assert_eq!(keys_state(&restarted, &names), before);
     }
 }
@@ -2690,9 +2740,9 @@ fn the_registered_tenants_include_the_disabled_ones() {
     assert!(state.tenants().tenant_keys("beta").is_none());
 }
 
-/// A start through the tests' seam on a SQLite store of the fixture's own, enabled for tenancy
+/// A start on a SQLite store of the fixture's own, enabled for tenancy
 /// by the command before the first start (a start with tenancy on refuses a store that is not).
-fn seam_start(root: &std::path::Path, config: &Config) -> anyhow::Result<AppState> {
+fn start_enabled(root: &std::path::Path, config: &Config) -> anyhow::Result<AppState> {
     let mut config = config.clone();
     let dir = root.join("store");
     if dir.exists() {
@@ -2701,7 +2751,7 @@ fn seam_start(root: &std::path::Path, config: &Config) -> anyhow::Result<AppStat
         std::fs::create_dir(&dir).unwrap();
         crate::tenancy::platform::platform_tests::pending_sqlite_for_tests(&mut config, &dir);
     }
-    AppState::from_config_accepting_tenancy_for_tests(&config)
+    AppState::from_config(&config)
 }
 
 /// The platform key's directory is made with its missing parents, each mode 0700, and each

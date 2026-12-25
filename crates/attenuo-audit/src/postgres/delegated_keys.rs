@@ -12,7 +12,7 @@ use time::OffsetDateTime;
 use tokio_postgres::Row;
 
 use super::key_rows::utc_text;
-use super::{big, get, parse_time, PostgresLeaseStore};
+use super::{big, get, parse_time, PostgresLeaseStore, Tx};
 use crate::delegated_keys::{
     stored_time, withdrawn_after, withdrawn_kids, DelegatedKeyRow, DelegatedKeysIn,
 };
@@ -123,20 +123,41 @@ impl DelegatedKeysIn for PostgresLeaseStore {
         tenant: &TenantId,
         at: OffsetDateTime,
     ) -> Result<Vec<String>, AuditError> {
-        let mark = utc_text(stored_time(at, "withdrawn_at")?)?;
-        let ended = withdrawn_after(at);
-        let t = tenant.as_str();
-        self.tenant_write(tenant, |tx| {
-            let keys = tx
-                .query(
-                    "UPDATE delegated_keys SET withdrawn_at = $3 WHERE tenant = $1 \
-                     AND verify_until > $2 AND withdrawn_at IS NULL RETURNING not_before, kid",
-                    &[&t, &ended, &mark],
-                )?
-                .iter()
-                .map(|r| Ok((get(r, 0)?, get(r, 1)?)))
-                .collect::<Result<Vec<(i64, String)>, AuditError>>()?;
-            Ok(withdrawn_kids(keys))
-        })
+        self.tenant_write(tenant, |tx| withdraw_in(tx, tenant, at))
     }
+}
+
+/// Withdraw every row of `tenant` in force at `at` within `tx`, which is in the scope of
+/// `tenant` ([`DelegatedKeysIn::withdraw_delegated_keys`]).
+pub(super) fn withdraw_in(
+    tx: &mut Tx<'_>,
+    tenant: &TenantId,
+    at: OffsetDateTime,
+) -> Result<Vec<String>, AuditError> {
+    let mark = utc_text(stored_time(at, "withdrawn_at")?)?;
+    let keys = tx
+        .query(
+            "UPDATE delegated_keys SET withdrawn_at = $3 WHERE tenant = $1 \
+             AND verify_until > $2 AND withdrawn_at IS NULL RETURNING not_before, kid",
+            &[&tenant.as_str(), &withdrawn_after(at), &mark],
+        )?
+        .iter()
+        .map(|r| Ok((get(r, 0)?, get(r, 1)?)))
+        .collect::<Result<Vec<(i64, String)>, AuditError>>()?;
+    Ok(withdrawn_kids(keys))
+}
+
+/// The latest `verify_until` of the rows a withdrawal at `now` would take. `tx` is in the scope
+/// of `tenant`.
+pub(super) fn last_until(
+    tx: &mut Tx<'_>,
+    tenant: &TenantId,
+    now: OffsetDateTime,
+) -> Result<Option<i64>, AuditError> {
+    let row = tx.query_one(
+        "SELECT MAX(verify_until) FROM delegated_keys WHERE tenant = $1 AND verify_until > $2 \
+         AND withdrawn_at IS NULL",
+        &[&tenant.as_str(), &withdrawn_after(now)],
+    )?;
+    get(&row, 0)
 }

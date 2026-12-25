@@ -30,6 +30,13 @@ test-postgres:
     ATTENUO_REQUIRE_POSTGRES=1 cargo test -p attenuo-audit --features postgres --test postgres --locked
     cargo test -p attenuo-audit --features postgres --lib --locked
 
+# `[issuer.pkcs11]` with its feature on: the unit tests, and the server against SoftHSM (Debian
+# and Ubuntu: apt-get install softhsm2 opensc); then what a default build has of it
+test-pkcs11:
+    ATTENUO_REQUIRE_SOFTHSM=1 cargo test -p attenuo-server --features pkcs11,postgres --lib external_signer --locked
+    ATTENUO_REQUIRE_SOFTHSM=1 cargo test -p attenuo-server --features pkcs11,postgres --test pkcs11_signer --locked
+    scripts/check-pkcs11-build.sh
+
 # the fault suite's tests that need a real streaming standby (docs/design/postgres-fault-suite.md):
 # makes a throwaway primary and standby in DIR, runs them, and removes DIR
 test-postgres-standby dir="/tmp/attenuo-pg-test-cluster":
@@ -42,6 +49,12 @@ demo:
     bash examples/multi-hop-demo/run.sh
     bash examples/spend-limit-demo/run.sh
     bash examples/idp-exchange-demo/run.sh
+
+# the latest published release against this checkout: its database, its Python and TypeScript SDKs
+upgrade:
+    bash scripts/upgrade-smoke.sh
+    bash scripts/old-sdk-smoke.sh python
+    bash scripts/old-sdk-smoke.sh typescript
 
 # run docs/guides/getting-started.md as written and check its outputs
 guide:

@@ -2835,6 +2835,55 @@ fn a_chain_closed_while_the_sink_is_asked_is_no_rollback() {
     assert_eq!(check.judge_tenant(&t("acme"), &keys), Ok(()));
 }
 
+/// A chain that was pruned through the checkpoint the sink holds and then lost its key, as when
+/// its tenant is turned off, is no rollback: a start does not judge it while it has no key, and
+/// before it gets keys again the prune anchor counts under the keys it is about to get. A chain
+/// whose anchor a newer key signed is a rollback under the older key alone: no key among those
+/// it is about to get vouches for the rows that are gone.
+#[test]
+fn a_chain_pruned_and_then_closed_is_judged_under_the_keys_it_is_about_to_get() {
+    let test = "a_chain_pruned_and_then_closed_is_judged_under_the_keys_it_is_about_to_get";
+    let Some(mut bed) = Bed::new(test) else {
+        return;
+    };
+    let mut holds = BTreeMap::new();
+    // The key that signed the checkpoint the sink holds of each chain.
+    let mut first = BTreeMap::new();
+    for (name, rekeyed) in [("acme", false), ("beta", true)] {
+        bed.key(name);
+        let own = bed.write(name, 2);
+        let through = own.checkpoint.seq;
+        holds.insert(name.to_owned(), own);
+        first.insert(name, bed.keys.remove(name).unwrap());
+        if rekeyed {
+            bed.key(name);
+        }
+        // Past the checkpoint the sink holds, so that the chain has a head after the prune.
+        bed.write(name, 2);
+        prune(&bed.audit, name, through);
+        close(&bed.audit, name);
+    }
+    let check = || {
+        let sink = Sink {
+            holds: holds.clone(),
+            ..Sink::default()
+        };
+        bed.check(sink, true, &[]).holding(true)
+    };
+    let started = check();
+    assert_eq!(started.run(When::Start), Ok(None));
+    assert!(started.take_held().is_empty());
+    let acme = uncapped(&first["acme"]);
+    assert_eq!(started.judge_tenant(&t("acme"), &acme), Ok(()));
+    assert_eq!(check().judge_tenant(&t("acme"), &acme), Ok(()));
+    // The anchor of `beta` is by its second key.
+    let out = check().judge_tenant(&t("beta"), &uncapped(&first["beta"]));
+    let why = rollback(&out.map(|()| None)).to_owned();
+    assert!(why.contains("tenant `beta`"), "{why}");
+    let both = uncapped_both(&bed.keys["beta"], &first["beta"]);
+    assert_eq!(check().judge_tenant(&t("beta"), &both), Ok(()));
+}
+
 /// A hold that waits for an answer of the sink is not ended by an answer that the sink was
 /// asked for before the hold: the operator had the tenant held while the check ran.
 #[test]

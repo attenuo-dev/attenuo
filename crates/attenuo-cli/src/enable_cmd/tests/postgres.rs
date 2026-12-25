@@ -379,14 +379,13 @@ fn a_database_that_does_not_answer_is_an_error() {
     );
 }
 
-/// `store activate-format 2`, in a build that reads format 2: refused with exit status 1 and
+/// `store activate-format 2`: refused with exit status 1 and
 /// the command that activates it while the schema has no marker, no change after it.
 #[test]
 fn activate_format_2_needs_the_marker() {
     let Some(s) = stopped("activate_format_2_needs_the_marker", 1, false) else {
         return;
     };
-    attenuo_audit::read_as_tenancy_build_for_tests(&s.config.schema);
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let activate = || {
         // The connection flags, without `--operator ops`.

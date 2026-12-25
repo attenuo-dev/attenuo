@@ -282,7 +282,10 @@ impl KeyLoadError {
         match self {
             Self::File(KeyFileError::Unreadable { .. }, _) => "key_file_unreadable",
             Self::File(KeyFileError::Invalid { .. }, _) => "key_file_invalid",
-            Self::File(KeyFileError::Duplicate { .. }, _) => "key_duplicate",
+            // A tenant has no list for the audit log only, so never the second.
+            Self::File(KeyFileError::Duplicate { .. } | KeyFileError::AuditKeyInUse { .. }, _) => {
+                "key_duplicate"
+            }
             Self::Signer { .. } => "keys_signer_failed",
             Self::Shared(_) => "tenant_key_shared",
             Self::Unjudged(_) => "tenant_chain_unjudged",
@@ -517,7 +520,7 @@ impl KeySource {
                 // each time.
                 let once = !tenant.is_platform();
                 let name = tenant.as_str();
-                crate::state::external_issuer(config, &section, name, limiter, metrics, once)
+                crate::issuer_load::external_issuer(config, &section, name, limiter, metrics, once)
                     .map_err(|e| KeyLoadError::of_signer(&e))
             }
         }
@@ -1421,9 +1424,9 @@ impl TenantKeys {
 /// The tenants' keys, by name.
 pub type Keyring = BTreeMap<String, Arc<TenantKeys>>;
 
-/// Every `kid` of `keys`.
+/// Every `kid` of `keys`, whatever the key is for ([`IssuerKeys::all_kids`]).
 pub(crate) fn kids_of(keys: &IssuerKeys) -> BTreeSet<String> {
-    keys.kids().into_iter().collect()
+    keys.all_kids().into_iter().collect()
 }
 
 /// Why `kids` (of `tenant`) may not be used: a `kid` the platform's keys hold, or one another

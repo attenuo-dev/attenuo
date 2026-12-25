@@ -1,6 +1,6 @@
 # Per-user upstream credentials: plan
 
-- Status: proposed, with [ADR-0046](../decisions/0046-per-user-upstream-credentials.md). PR 0 to PR 4 are done: step 1 is built, as experimental ([guide](../guides/per-user-credentials.md)). A tenant's file can have it too, but tenancy itself cannot be turned on yet.
+- Status: proposed, with [ADR-0046](../decisions/0046-per-user-upstream-credentials.md). PR 0 to PR 4 are done: step 1 is built, as experimental ([guide](../guides/per-user-credentials.md)). A tenant's file can have it too, with tenancy on, which is experimental as well.
 - Date: 2026-12-22. Base: `main` at c3649a6, schema 21.
 - Shape: the proxy asks a credential source for each request instead of reading one secret per upstream. The first source exchanges a statement signed by attenuo at the company's broker and stores nothing. The second uses a refresh token that the user gave by signing in once, stored sealed.
 - Builds on: [ADR-0030](../decisions/0030-upstream-credentials.md) (upstream credentials), [ADR-0037](../decisions/0037-postgres-and-high-availability.md) section 11 (the lease check before a send), [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) (tenants, egress, the OIDC code), [ADR-0040](../decisions/0040-customer-held-encryption-keys.md) (sealed values, step 2 only).
@@ -522,7 +522,7 @@ Step 1 waits for nothing but the ADR. It already follows the answer to owner que
   - **Moving many tokens at once can reach the limits of the search list.** They are those of the ADR, with their warning.
   - **A tenant that is held loses its memory.** A hold takes away the tenant's keys and routes, so its tokens go as at a disable, and it starts with none once it has keys again. A takeover makes every tenant's keys entry anew, and between two steps of that no tenant has keys. That is no hold: a look that falls there closes no memory, and the look after the last step decides.
   - A build fails when a broker's client is not bound to the tenant's egress rule, as for the key sources.
-  - `[issuer.vault] max_signatures_per_second` is refused with `[tenancy.vault]`, and `[issuer.gcp_kms]` with tenancy, so tenants share no budget for signatures yet. A statement is signed through the tenant's own keys and counts as a token there, so a budget for each tenant will hold for it too.
+  - `[issuer.vault] max_signatures_per_second` is refused with `[tenancy.vault]`, and `[issuer.gcp_kms]` and `[issuer.pkcs11]` with tenancy, so tenants share no budget for signatures yet. A statement is signed through the tenant's own keys and counts as a token there, so a budget for each tenant will hold for it too.
   - **Three limits more.** A file has at most 32 brokers and at most 128 upstreams of this kind, and at most 16 statements are signed at once for one tenant. Each upstream has 12 series in `/metrics`. The places at a broker are for each broker, so without these a tenant with many brokers and a slow external signer could hold the threads that all tenants share.
   - Tests with two tenants and the default one are in `tenancy/user_exchange_tests.rs`, inside the crate, because only a test can turn tenancy on.
 
@@ -628,6 +628,12 @@ They are cut into eight parts, and PR 8a comes before the last of them. The deci
 - **Tests.** The console sign-in suite. A fixed input and output for the values that the console derives, so that a sign-in under way survives an update of the server. A cookie that is there twice is refused.
 - **Mutations.** Another label. A cookie that is there twice is accepted. A discovery document of another issuer is accepted.
 - **Must not break.** The console sign-in suite, with no edits.
+- **As built (2026-12-25).** `oidc_client/mod.rs` has `OidcClient`, one client at one provider: its issuer, client id, secret, redirect address, scopes, HTTP client and discovery document. It has the discovery, the authorization URL and the redemption of a code. Its fields are private to the module and `OidcClient::new` takes them, so no other module reads the secret from it. The random values, `derived_value` and the cookie functions are free functions beside it.
+  - The caller gives the HTTP client, the labels, the names of the cookies and their `SameSite`, the parameters that come after the usual ones in the authorization URL (`prompt`, `max_age`, `acr_values`), the words each log line begins with, and the bound on the lines. So two callers do not take lines from each other's bound.
+  - A failure is a `ProviderFault`, `Unavailable` or `CodeRefused`, which the console turns into its own refusal.
+  - The client secret file, the check of the ID token and `derived`, with the console's labels, stay with the console.
+  - The log lines keep the target `attenuo_server::console_oidc`, which operators filter on. PR 6d decides on the target for the lines of the pages.
+  - Tests: `oidc_client/client_tests.rs`. The three mutations fail there, and the last two in the console's own suite too.
 - **After.** Nothing.
 
 ### PR 6b. The settings. Security-marked.

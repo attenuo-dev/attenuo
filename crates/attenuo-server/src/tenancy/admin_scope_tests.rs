@@ -2130,7 +2130,7 @@ async fn a_tenants_admin_routes_with_a_path_parameter_answer_as_the_platforms() 
 // tenancy design, section 3.5) -----
 
 /// The fixture's server on a SQLite store enabled for tenancy by the command and started
-/// through the tests' seam, so the store's rules run and the platform chain is in use; with
+/// as a server starts, so the store's rules run and the platform chain is in use; with
 /// `config_path` as the platform config file.
 fn enabled_server(
     f: &Fixture,
@@ -2141,7 +2141,7 @@ fn enabled_server(
     let dir = f._tmp.path().join("store");
     std::fs::create_dir(&dir).unwrap();
     crate::tenancy::platform::platform_tests::pending_sqlite_for_tests(&mut config, &dir);
-    let mut state = AppState::from_config_accepting_tenancy_for_tests(&config).unwrap();
+    let mut state = AppState::from_config(&config).unwrap();
     state.config_path = config_path.map(ToOwned::to_owned);
     let state = Arc::new(state);
     assert!(state.platform_records().is_some(), "the store is enabled");
@@ -2866,15 +2866,26 @@ async fn the_default_keys_reload_refuses_the_platform_chains_key() {
     assert_eq!(refused.len(), 1);
     assert_eq!(refused[0].decision, attenuo_core::Decision::Deny);
     assert!(platform_records_of(&state, "admin.keys.reload").is_empty());
-    // A key of its own goes in, with its record in the default chain.
+    // Nor in the list for the audit log only, and a tenant's key no more than the platform's.
     let own = dir.path().join("own.pem");
     let (pem, kid) = new_key_pem(&f.config);
     std::fs::write(&own, pem).unwrap();
+    let alphas = platform_key.with_file_name("../alpha/signing.pem");
+    for theirs in [&platform_key, &alphas] {
+        platform_config_file(dir.path(), &own, "");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let list = format!("[issuer]\nprevious_audit_key_paths = [{theirs:?}]\n");
+        std::fs::write(&path, text.replacen("[issuer]\n", &list, 1)).unwrap();
+        let (status, body) = post(&app, "/admin/keys/reload", &legacy(), flags.clone()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["code"], "tenant_key_shared", "{body}");
+    }
+    // A key of its own goes in, with its record in the default chain.
     platform_config_file(dir.path(), &own, "");
     let (status, body) = post(&app, "/admin/keys/reload", &legacy(), flags).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(tenant(&state, "default").await.keys().issuer.key_id(), kid);
-    assert_eq!(records_of(&default, "admin.keys.reload").len(), 2);
+    assert_eq!(records_of(&default, "admin.keys.reload").len(), 4);
 }
 
 /// D4 of the tenancy design: the drop flags of the default tenant's keys reload follow the
@@ -4797,7 +4808,7 @@ async fn a_refusal_under_the_keyring_lock_is_audited_with_the_keys_read_there() 
     let args = json!({
         "signing_kid": new.issuer.key_id(),
         "previous_signing_kid": third,
-        "verifying_kids": new.kids(),
+        "verifying_kids": new.all_kids(),
     });
     let records = platform_records_of(&state, crate::tenancy::platform_keys::TOOL);
     let [deny] = records.as_slice() else {

@@ -69,6 +69,9 @@ key_pem_path = "server.key"
 client_certificates = "optional"
 key_exchange = "require_post_quantum"
 
+[outgoing_tls]
+key_exchange = "require_post_quantum"
+
 [admin_ui.tls]
 cert_pem_path = "console.crt"
 key_pem_path = "console.key"
@@ -124,6 +127,7 @@ trusted_peers = ["127.0.0.1/32"]
 [issuer]
 private_key_pem_path = "issuer.pem"
 previous_key_paths = ["old.pem"]
+previous_audit_key_paths = ["older.pem"]
 max_ttl_seconds = 3600
 
 [issuer.vault]
@@ -136,6 +140,9 @@ token_env = "VAULT_TOKEN"
 token_path = "/run/secrets/vault-token"
 ca_pem_path = "vault-ca.pem"
 max_signatures_per_second = 50
+token_signing = "delegated"
+delegated_key_lifetime_seconds = 3600
+jwks_publish_ahead_seconds = 300
 
 [issuer.gcp_kms]
 key = "projects/p/locations/global/keyRings/r/cryptoKeys/k"
@@ -143,12 +150,28 @@ key_version = 2
 verify_versions = [1]
 expected_kids = ["AAAAAAAAAAAAAAAAAAAAAA"]
 token_signing = "direct"
+delegated_key_lifetime_seconds = 3600
+jwks_publish_ahead_seconds = 300
 max_signatures_per_second = 100
 credentials = "metadata"
 protection_level = "SOFTWARE"
 endpoint = "https://cloudkms.googleapis.com"
 timeout_ms = 1000
 max_attempts = 2
+
+[issuer.pkcs11]
+module_path = "/usr/lib/hsm.so"
+module_sha256 = "00"
+slot_label = "attenuo"
+slot_serial = "1"
+key_label = "issuer"
+key_id = "01"
+mechanism = "eddsa"
+token_signing = "direct"
+pin_path = "pin"
+expected_kids = ["AAAAAAAAAAAAAAAAAAAAAA"]
+max_signatures_per_second = 50
+max_message_bytes = 16000
 
 [policy]
 policies_path = "policies.cedar"

@@ -121,7 +121,7 @@ pub use console_accounts::{
     GroupCounts, GroupCreate, GroupDeleted, GroupProblem, JoinSettings, MemberOp, NewAccount,
     NewGroup, Page, UnknownAccounts, ACCOUNTS_BUSY, MAX_ACCOUNT_TEXT_BYTES,
 };
-pub use delegated_keys::{DelegatedKeyRow, DelegatedKeysIn};
+pub use delegated_keys::{DelegatedKeyRow, DelegatedKeys, DelegatedKeysIn};
 pub use enable::{
     complete_enable, AuditTenancy, EnableCommand, EnableCommandError, EnableOutcome, EnablePoint,
     EnableReport, ImportRows, InForceMark, TenancyFacts, TenancyMarker, TenancyProgress,
@@ -161,14 +161,11 @@ pub use log::{
 };
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
-pub use log::{
-    read_as_sealed_build_for_tests, read_as_tenancy_build_for_tests, SEALED_READER_VERSION,
-    TENANCY_READER_VERSION,
-};
+pub use log::{read_as_for_tests, read_as_sealed_build_for_tests, SEALED_READER_VERSION};
 pub use memory::MemoryAudit;
 pub use names::{
-    ConfirmBinding, NameCounts, NameState, TenantName, TENANT_NAMES_MAX, TOOL_TENANT_NAME_REUSED,
-    TOOL_TENANT_RETIRED,
+    ConfirmBinding, NameCounts, NameState, TenantName, TENANT_NAMES_MAX, TENANT_NAME_KEYS_IN_FORCE,
+    TENANT_NOT_RETIRED, TOOL_TENANT_NAME_REUSED, TOOL_TENANT_RETIRED,
 };
 pub use opened_export::{OpenedEnd, OpenedHeader, Unopened, OPENED_FORMAT};
 pub use pending::{
@@ -206,7 +203,7 @@ pub use sqlite::{
     AFTER_VACUUM_STEPS, BACKUP_BUSY_TIMEOUT, COMPACT_BUSY_TIMEOUT,
 };
 pub use sqlite::{
-    checkpoint_slack, ordinary_tail_limit, slack_eligible, slack_tail_limit,
+    checkpoint_slack, held_to_no_bound, ordinary_tail_limit, slack_eligible, slack_tail_limit,
     ACCOUNT_DEACTIVATE_TOOL, ACCOUNT_DELETE_TOOL, ACCOUNT_REFUSED_CALL, CHECKPOINT_SLACK_MAX,
     GROUP_CHANGE_TOOL, GROUP_DELETE_TOOL, PROMOTE_NO_DRIFT, PROMOTE_TOOL, SIGNING_BUDGET,
     SLACK_TOOLS,

@@ -5,6 +5,7 @@ Task-oriented guides for people who want to run attenuo or build on it. They des
 | Guide | Read it when you want to |
 | --- | --- |
 | [Getting started](getting-started.md) | Build attenuo, run it in front of an MCP server, mint a token, make allowed and denied calls, revoke, and read the audit log |
+| [Connect your own MCP server](connect-your-own-server.md) | Put attenuo in front of a server you already have, with the release binaries and no build: allow one tool, see refused calls, revoke, connect a client |
 | [Walkthrough](walkthrough.md) | The example config and one delegation by hand: with `curl`, then with the `attenuo` CLI and the Python and TypeScript SDKs |
 | [Writing and testing policies](writing-policies.md) | Write Cedar policies for agents (server-scoped `Action::"<server>/<tool>"`), test them offline with `attenuo policy test`, lint them, and run both in CI |
 | [Deploying](deploying.md) | Put it somewhere other than your laptop: bind address, the admin listener, TLS, admin token, load limits, key rotation, SQLite backup, lease tuning, logs, Docker and environment overrides, monitoring, and the v0 limits |
@@ -24,8 +25,8 @@ Task-oriented guides for people who want to run attenuo or build on it. They des
 | [Encrypting stored data](encrypting-stored-data.md) | Not in any release yet: seal the stored content under a key you hold. What it protects and what stays in the clear, making the key, turning it on, and what happens when the key service is out |
 | [When the encryption key is lost](lost-encryption-key.md) | Not in any release yet: the runbook for a lost key. Tell a loss from an outage, bring the key back, or go on with a new store, and what to tell auditors |
 | [Upgrading](upgrading.md) | Know what versions promise before 1.0, how the database is migrated, why there is no downgrade and no rolling upgrade, and what to check before and after |
-| [Turning tenancy on](turning-tenancy-on.md) | Not in this release. Plan how a server or a Postgres cluster that is in use will serve several tenants: the order of the steps, what each refusal means, how long a start takes, and the known limits |
-| [Importing a tenant](importing-a-tenant.md) | Not in this release. Plan how the history of another single-tenant server will be brought in as a tenant: `attenuo tenant import`, its refusal codes, and the config lines every node needs |
+| [Turning tenancy on](turning-tenancy-on.md) | Experimental, on main and not in a release yet: make a server or a Postgres cluster that is in use serve several tenants. The order of the steps, what each refusal means, how long a start takes, and the known limits |
+| [Importing a tenant](importing-a-tenant.md) | Experimental, on main and not in a release yet: bring in the history of another single-tenant server as a tenant with `attenuo tenant import`, its refusal codes, and the config lines every node needs |
 | [Kubernetes hardening](kubernetes-hardening.md) | See what the Helm chart locks down by default, what to add (NetworkPolicy, digest pinning, Pod Security), why it runs one replica on SQLite, and what changes on Postgres |
 | [Capacity](capacity.md) | Size the server: decisions per second, latency, database growth per million audit entries, memory, measured on one machine |
 | [Admin console](admin-console.md) | Look at the audit log, a decision, a lease tree, the loaded policies and the chain's signatures in a browser; revoke or reload from it if you allow writes |

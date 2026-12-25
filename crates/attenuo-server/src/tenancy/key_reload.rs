@@ -610,7 +610,7 @@ pub async fn reload_tenant_keys(
             let kid_args = json!({
                 "signing_kid": k.issuer.key_id(),
                 "previous_signing_kid": current.as_ref().map(|c| c.issuer.key_id()),
-                "verifying_kids": k.kids(),
+                "verifying_kids": k.all_kids(),
             });
             let checked = state
                 .blocking(move |s| {
@@ -673,9 +673,11 @@ pub async fn reload_tenant_keys(
         }
     };
     let new_signing = new.issuer.key_id();
-    let new_kids = new.kids();
+    let new_kids = new.all_kids();
+    // What verifies a token, and what the audit log.
+    let (new_token_kids, new_audit_kids) = (new.token_config_kids(), new.audit_kids());
     let old_signing = current.as_ref().map(|k| k.issuer.key_id());
-    let old_kids = current.as_ref().map(|k| k.kids()).unwrap_or_default();
+    let old_kids = current.as_ref().map(|k| k.all_kids()).unwrap_or_default();
     let kid_args = || {
         json!({
             "signing_kid": new_signing,
@@ -704,7 +706,7 @@ pub async fn reload_tenant_keys(
         return Err(refused(state, &id, who, kid_args(), refusal, now).await);
     }
     if let Some(old) = &old_signing {
-        if *old != new_signing && !new_kids.contains(old) && !opts.allow_drop_current {
+        if *old != new_signing && !new_token_kids.contains(old) && !opts.allow_drop_current {
             let refusal = ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "keys_reload_drops_current",
@@ -768,7 +770,7 @@ pub async fn reload_tenant_keys(
     };
     let dropped_audit: Vec<String> = audit_kids
         .into_iter()
-        .filter(|k| !new_kids.contains(k))
+        .filter(|k| !new_audit_kids.contains(k))
         .collect();
     let quoted = |kids: &[String]| {
         let kids: Vec<String> = kids.iter().map(|k| format!("`{k}`")).collect();
@@ -1026,7 +1028,7 @@ pub async fn reload_tenant_keys(
                     return Err(crate::routes::not_audited(TOOL, &ApiError::from(e)));
                 }
                 Err(e) => {
-                    crate::routes::log_unaudited(s, &who, TOOL, &args, &logged, &e);
+                    crate::routes::log_unaudited(&s.metrics, &who, TOOL, &args, &logged, &e);
                     None
                 }
             };
@@ -1402,7 +1404,8 @@ pub const KEY_READS_TOTAL: Duration = Duration::from_secs(20);
 /// for the lock of a tenant whose reload is under way. That reload holds it for this limit when
 /// its read hangs, or, when its read ends just in time, up to [`KEY_READS_TOTAL`] more for the
 /// keys of the tenants that have none ([`keyless_claims`]). Then the takeover's own reads take
-/// up to [`KEY_READS_TOTAL`]. That is 55 s. (The one takeover in the life of a store that
+/// up to [`KEY_READS_TOTAL`]. That is 55 s. The delegated token keys come last and wait for
+/// half of what is left at most (`take_token_keys` in `crate::takeover`). (The one takeover in the life of a store that
 /// finishes turning tenancy on also makes the platform chain's key, with as long again, and so
 /// does one whose rollback check has to read that key before, because this node has none or the
 /// leader replaced it; it is tried again when it does not fit, as every takeover.) The reloads of several tenants run beside each

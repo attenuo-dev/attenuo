@@ -1,6 +1,6 @@
 # Turning tenancy on
 
-> **Not in this release.** This release refuses `[tenancy] enabled = true` at start (`[tenancy] enabled = true is not accepted yet`), and `attenuo store enable-tenancy` and `attenuo tenant import` answer `not_available`, change nothing and exit 2. This guide says how the steps will go in the release that accepts them. Read it to plan. Do not try the steps on a store you need.
+> **Experimental.** Multi-tenancy is off unless you configure it. It is on the main branch and not in a release yet: 0.6.0 and older do not have it. attenuo is pre-alpha, so this may still change. Turning it on cannot be undone for a store. Try the steps on a copy first.
 
 This guide is for an operator who runs one attenuo server, or one Postgres cluster, and wants to serve several tenants from it. It changes a store that already has records. The records stay: they become the history of the tenant `default`.
 
@@ -27,10 +27,10 @@ Rehearse the steps on a copy first. A restored backup on another machine is good
 Have these ready:
 
 - **A maintenance window.** The store serves nothing from step 2 to step 6. `store enable-tenancy` reads the whole audit log since its last prune, once for the dry run and once for the real run. The dry run shows how long that takes on your store.
-- **`[server] public_url`.** Each tenant's issuer URL is `<public_url>/t/<tenant>`. Choose a URL that stays: tokens carry it.
+- **`[server] public_url`.** Each tenant's issuer URL is `<public_url>/t/<tenant>`. Choose a URL that stays: tokens carry it. `[issuer] issuer` must not be `<public_url>/t` or lie under it; the start is refused then. If you have to change it for that, the `iss` of the default tenant's tokens changes with it, and so does the `aud` its clients put in their assertions.
 - **Two directories**, neither inside the other: one for the tenants' files and one for their keys. Or, in place of the second, keys in Vault ([below](#keys-in-vault)).
 - **A scope for each operator.** Every `[[admin.operators]]` entry needs `scope = "platform"` or `tenant = "default"` ([reference](../reference/config.md#with-tenancy-on)).
-- **An issuer key that works with tenancy.** A key in files or in Vault does. With `[issuer.gcp_kms]` (Google Cloud KMS) the server does not start with tenancy on. Move the issuer key first, or do not turn tenancy on.
+- **An issuer key that works with tenancy.** A key in files or in Vault does. With `[issuer.gcp_kms]` (Google Cloud KMS) or `[issuer.pkcs11]` (an HSM) the server does not start with tenancy on. Move the issuer key first, or do not turn tenancy on.
 - **Your number of tenants.** Above 896 a start needs a higher limit, and on Postgres the time of a takeover grows with them ([Known limits](#known-limits)).
 
 In the examples the config is `/etc/attenuo/attenuo.toml`, the SQLite file `/var/lib/attenuo/attenuo.sqlite`, and the server runs as the account `attenuo`. For Postgres, `PG` stands for the connection flags of the schema's owner:
@@ -56,9 +56,9 @@ Add `--schema <name>` when your schema is not `attenuo`. The Postgres commands n
 
 ### 1. Upgrade first, without tenancy
 
-Install the new release and run it as before, with no `[tenancy]` section ([Upgrading](upgrading.md)). Do not join the upgrade and the switch in one step: if something goes wrong you want to know which one did it.
+Install a build that has multi-tenancy and run it as before, with no `[tenancy]` section ([Upgrading](upgrading.md)). Do not join the upgrade and the switch in one step: if something goes wrong you want to know which one did it.
 
-The upgrade brings the store to the new release's schema, which step 5 needs:
+The upgrade brings the store to the new build's schema, which step 5 needs:
 
 - **SQLite:** the server migrates the file at its first start.
 - **Postgres:** stop the nodes, run `attenuo store migrate $PG` with the new CLI, then start them. A server never changes the schema.
@@ -166,7 +166,7 @@ On Postgres, use `$PG` in place of `--db`. The store is now `pending`: marked, a
 
 Do this:
 
-1. Start the node with the new config. It stays up, does not lead, and logs one error line for each try:
+1. Start the node with the new config. It stays up and does not lead. It logs one error line each time it tries to take over and is refused. The first try can take up to `[leases] maintenance_interval_seconds` (a minute by default) after the start; a `GET /leaderz` to the node starts it at once. After a refusal the node tries again a second later, then after longer waits, of 30 seconds at most:
 
    ```text
    takeover refused: this node's files differ from the ones the last leader enforced (cluster_digest_mismatch) ... differing=... accept_value=<64 hex characters>@<epoch>.<seq>
@@ -294,7 +294,7 @@ Some answers say to start a server without tenancy. Use the config from your bac
 | `not_acknowledged` | Add `--acknowledge-no-way-back`, or `--dry-run`. |
 | `operator_invalid` | Give `--operator` a name of 1 to 64 characters of `a-z`, `0-9`, `.`, `_` and `-`. |
 | `in_use` | Stop the server, or the node that leads. On Postgres it can also be another store command, or a pooler that kept the lock of an earlier run. |
-| `schema_not_current` | SQLite: start this release's server once without tenancy, and stop it. Postgres: run `attenuo store migrate`. |
+| `schema_not_current` | SQLite: start this build's server once without tenancy, and stop it. Postgres: run `attenuo store migrate`. |
 | `not_owner` | Postgres: log in as the schema's owner, `attenuo_migrate`. |
 | `session_moved` | Postgres: connect to the database directly, or through a pooler in session mode. |
 | `network_filesystem` | Move the SQLite file to a local disk. |
@@ -311,7 +311,7 @@ On Postgres most of these can also refuse a takeover: the node then stays up, do
 | Code | What to do |
 | --- | --- |
 | `tenancy_store_not_enabled` | The config has tenancy on and the store is not marked. Run step 5. If you did run it, this is another store, or one restored from an older backup. |
-| `tenancy_required_by_store` | The store is marked and the config has tenancy off. Set `[tenancy] enabled = true`. |
+| `tenancy_required_by_store` | The store is marked and the config has tenancy off. Set `[tenancy] enabled = true` with the directories of step 4. The store cannot be unmarked: to go on without tenancy, restore the backup of step 3 ([Going back to the backup](#going-back-to-the-backup)). |
 | `platform_key_unavailable` | The platform key is missing or cannot be read, or someone other than the server's account and root may write to its directory. Put the key back from the backup of step 7, or fix the owner and the mode ([the rules](../reference/config.md#tenancyvaultplatform)). On a second Postgres node it is most often not there yet: copy it from the first node. |
 | `platform_key_mismatch` | This is not the key the platform chain was started with. A key may have been taken out of `platform/previous/`: put it back. On Postgres this node may have made one of its own, when it was started before the first node was done. Stop it and copy the first node's `platform/signing.pem` to it. |
 | `platform_key_shared` | The platform key is also the issuer key or a tenant's key. It must be a key of its own. |
@@ -355,7 +355,7 @@ A takeover asks for the same few signatures at any number of tenants, and for tw
 - **SQLite does not ask the sink at a start,** so it does not find an older file by itself ([above](#going-back-to-the-backup)).
 - **The platform chain is never pruned.** It grows with the platform's own steps, not with the agents' calls.
 - **Every platform key stays for good.** Keep each old one in `platform/previous/`. Without the first key no server starts (`platform_key_mismatch`), and without a later one the platform chain no longer verifies.
-- **An issuer key in Google Cloud KMS does not work with tenancy yet.** The start refuses `[issuer.gcp_kms]`.
+- **An issuer key in Google Cloud KMS or in an HSM does not work with tenancy yet.** The start refuses `[issuer.gcp_kms]` and `[issuer.pkcs11]`.
 - **On Postgres a retired tenant name cannot be served again** with the commands of this release. Retire a name only when you are done with it.
 - **All tenants with keys in Vault share one `[issuer.vault] max_signatures_per_second`,** when you set it. Allow at least one signature a second for each of them, on top of the audit log's part. With less, some tenants may have no keys after a start or a takeover, until you reload the tenants. The reload's `warnings` name the lowest limit that is enough ([reference](../reference/config.md#tenancyvault)).
 - **The Helm chart has no values for tenancy.** Mount the tenants' files and the keys yourself (`extraVolumes`), below the root of a volume and not at `platform` itself ([the rules](../reference/config.md#tenancyvaultplatform)).

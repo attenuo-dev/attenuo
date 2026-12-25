@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use attenuo_token::{Issuer, IssuerConfig, SignerError, SignerErrorKind};
+use attenuo_token::{Issuer, IssuerConfig, SignatureClass, SignerError, SignerErrorKind};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use futures_util::FutureExt as _;
@@ -41,7 +41,7 @@ use crate::cloud::gcp::token::{
 };
 use crate::cloud::http::{secret_header, Answer, Client, Endpoint, HttpError};
 use crate::cloud::refresh::object;
-use crate::config::{GcpKmsSignerSection, GcpProtectionLevel, IssuerSection, TokenSigning};
+use crate::config::{GcpKmsSignerSection, GcpProtectionLevel, IssuerSection};
 use crate::metrics::Metrics;
 use crate::tenancy::key_reload::KEY_READ_DEADLINE;
 
@@ -147,7 +147,7 @@ pub(super) fn issuer(
     let signer = connect(c, tenant, limiter, Some(Arc::clone(metrics)))?;
     let named = |label: &str, version: &u64| format!("{label} version {version}");
     let test = super::SelfTest::Always;
-    crate::state::issuer_of_signer(config, signer, SECTION, "Google Cloud KMS", &test, named)
+    crate::issuer_load::issuer_of_signer(config, signer, SECTION, "Google Cloud KMS", &test, named)
 }
 
 /// Check `[issuer.gcp_kms]` as the file states it (nothing is read or sent).
@@ -156,18 +156,12 @@ pub(super) fn issuer(
 ///
 /// A `key` that is not the name of a key; `key_version` 0; a `verify_versions` that has 0, a
 /// version twice, the signing one, or more than 16; `expected_kids`, `timeout_ms`,
-/// `max_attempts` and `max_signatures_per_second` as [`super::limits`] says;
-/// `token_signing = "delegated"`; and an `endpoint` that is neither Google's nor a loopback
-/// address.
+/// `max_attempts` and `max_signatures_per_second` as [`super::limits`] says; what
+/// [`crate::config::TokenSigningKeys::check`] refuses, `token_signing = "delegated"` for now
+/// among it; and an `endpoint` that is neither Google's nor a loopback address.
 pub(crate) fn check(c: &GcpKmsSignerSection) -> anyhow::Result<()> {
     let at = SECTION;
-    if c.token_signing == TokenSigning::Delegated {
-        anyhow::bail!(
-            "{at} token_signing = \"delegated\" is not supported yet: it comes in a later \
-             version. Write token_signing = \"direct\", with which Google Cloud KMS signs every \
-             token"
-        );
-    }
+    c.token_signing_keys().check(at)?;
     check_key(&c.key)?;
     if c.key_version == 0 {
         anyhow::bail!("{at} key_version starts at 1");
@@ -303,6 +297,7 @@ impl Backend for GcpKms {
     /// As RFC 8032 says. Google does not say it, so the self-test holds it to that at every
     /// start and keys reload.
     const DETERMINISTIC: bool = true;
+    const OWN_QUEUE: bool = false;
     type Version = u64;
 
     /// `GET /v1/<version>/publicKey` for each version of the config, all at once: attenuo does
@@ -328,6 +323,7 @@ impl Backend for GcpKms {
     /// `POST /v1/<version>:asymmetricSign` with `{"data": <base64>, "dataCrc32c": "<crc>"}`.
     async fn sign_once(
         &self,
+        _class: SignatureClass,
         version: &u64,
         message: &[u8],
         by: Instant,

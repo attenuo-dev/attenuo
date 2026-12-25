@@ -5,7 +5,9 @@ Skipped unless ``ATTENUO_INTEGRATION=1``. Needs ``cargo``. Builds ``attenuo-serv
 config from ``examples/github-leak-demo``, and plays the scenario from ``run.sh``.
 
 Set ``ATTENUO_BIN_DIR`` to a directory holding prebuilt ``attenuo-server`` and
-``examples/fake_mcp`` (or ``fake_mcp``) to skip the build.
+``examples/fake_mcp`` (or ``fake_mcp``) to skip the build. The test of delegated token keys needs
+``examples/delegated_keys`` there too, which ``cargo build -p attenuo-server --features testing
+--example delegated_keys`` makes.
 """
 
 from __future__ import annotations
@@ -63,8 +65,10 @@ from attenuo import (
     TokenRefresher,
     TransportError,
     Unauthorized,
+    VerificationError,
     _retry,
     call_hash,
+    verify_token,
 )
 from attenuo.audit import cross_check, entry_hash, verify_exports
 from attenuo.mcp import TokenAuth
@@ -136,6 +140,18 @@ def binaries() -> tuple[Path, Path]:
         cargo_executable(
             ["-p", "attenuo-proxy", "--features", "testing", "--example", "fake_mcp"], "fake_mcp"
         ),
+    )
+
+
+def delegating_server() -> Path:
+    """The server whose tokens delegated keys sign: no setting turns them on yet, so it is a
+    program for tests."""
+    given = os.environ.get("ATTENUO_BIN_DIR")
+    if given:
+        return Path(given) / "examples" / "delegated_keys"
+    return cargo_executable(
+        ["-p", "attenuo-server", "--features", "testing", "--example", "delegated_keys"],
+        "delegated_keys",
     )
 
 
@@ -230,10 +246,13 @@ def run_stack(
     policy: Path | None = None,
     edits: Mapping[str, str] | None = None,
     tls: tuple[Path, Path, Path] | None = None,
+    server: Path | None = None,
 ) -> Iterator[Stack]:
     """``tls`` is the server certificate, its key and the CA that signed it: the main listener
-    then speaks TLS (``[server.tls]`` with ``client_certificates = "optional"``)."""
+    then speaks TLS (``[server.tls]`` with ``client_certificates = "optional"``). ``server`` is
+    another program than ``attenuo-server`` to run."""
     built_server, built_fake = binaries()
+    built_server = server or built_server
     # Copy them: a shared CARGO_TARGET_DIR can be rebuilt under us mid-test.
     server_bin = work / "attenuo-server"
     fake_bin = work / "fake_mcp"
@@ -2027,6 +2046,84 @@ def test_keys_reload_rotates_the_signing_key(reload_stack: Stack) -> None:
         jwks = httpx.get(f"{reload_stack.url}/.well-known/jwks.json").json()
         assert [k["kid"] for k in jwks["keys"]] == rotated.verifying_kids
         assert not admin.keys_reload().changed
+
+
+@pytest.fixture(scope="module")
+def delegated_stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Stack]:
+    """The same stack with a server whose tokens delegated keys sign, its issuer key and its
+    store in files."""
+    work = tmp_path_factory.mktemp("attenuo-it-delegated")
+    pem = work / "issuer.pem"
+    write_key(pem)
+    yield from run_stack(
+        work,
+        issuer_key=pem,
+        edits={'sqlite_path = ":memory:"': f'sqlite_path = "{work}/audit.sqlite"'},
+        server=delegating_server(),
+    )
+
+
+def test_a_token_of_a_delegated_key_verifies_with_the_jwks_alone(delegated_stack: Stack) -> None:
+    """A verifier needs nothing new for tokens that a delegated key signed: the published keys
+    are enough. After a withdrawal the tokens of before verify no more, and new ones do."""
+    url = delegated_stack.url
+    config = delegated_stack.work / "config.toml"
+
+    def jwks() -> dict[str, Any]:
+        found: dict[str, Any] = httpx.get(f"{url}/.well-known/jwks.json").json()
+        return found
+
+    def certified() -> list[dict[str, Any]]:
+        page = httpx.get(f"{url}/.well-known/attenuo-key-certificates.json").json()
+        assert page["format"] == "attenuo-key-certificates-v1"
+        found: list[dict[str, Any]] = page["certificates"]
+        return found
+
+    with AdminClient(url, ADMIN_TOKEN) as admin, Client(url) as client:
+
+        def mint() -> Token:
+            return admin.mint_root_dev(
+                "alice", "https://idp.example", "assistant", [Capability("github", "*")]
+            )
+
+        old = mint()
+        keys = jwks()
+        signing = old.header["kid"]
+        assert [k["kid"] for k in keys["keys"]] == [signing]
+        assert [c["kid"] for c in certified()] == [signing]
+        issuer, audience = old.claims["iss"], old.claims["aud"]
+        verified = verify_token(old.jwt, keys, issuer=issuer, audience=audience)
+        assert verified.subject == "alice"
+        assert client.inspect(old.jwt, verify=True).agent == "assistant"
+
+        reloaded = admin.keys_reload(withdraw_delegated_keys=True)
+        assert reloaded.withdrawal is not None and reloaded.refused is None
+        assert reloaded.withdrawal.withdrawn == [signing]
+        assert reloaded.withdrawal.in_force == [signing]
+        assert reloaded.withdrawal.audit_id and not reloaded.withdrawal.read_failed
+        # The issuer key is another one, which signs the certificates and no token.
+        assert reloaded.signing_kid == certified()[0]["certified_by"] != signing
+        assert reloaded.token_signing_kid not in (None, signing, reloaded.signing_kid)
+        with pytest.raises(VerificationError):
+            verify_token(old.jwt, jwks(), issuer=issuer, audience=audience)
+        with pytest.raises(VerificationError):
+            client.inspect(old.jwt, verify=True)
+        with pytest.raises(ApiError) as refused:
+            client.renew(old)
+        assert (refused.value.status, refused.value.code) == (401, "invalid_token")
+        new = mint()
+        assert new.header["kid"] == reloaded.token_signing_kid
+        verify_token(new.jwt, jwks(), issuer=issuer, audience=audience)
+
+        # The reload after a withdrawal is refused: the withdrawal was made all the same.
+        text = config.read_text()
+        config.write_text("[issuer")
+        half = admin.keys_reload(withdraw_delegated_keys=True)
+        config.write_text(text)
+        assert half.refused is not None and half.refused.error == "keys_config_invalid"
+        assert half.withdrawal is not None
+        assert half.withdrawal.withdrawn == [reloaded.token_signing_kid]
+        assert not half.changed and half.audit_id is None
 
 
 @pytest.fixture

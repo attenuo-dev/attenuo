@@ -7,6 +7,8 @@
 //!   unreadable while either of the two holds.
 //! - [`http_client_builder`] (feature `http`): the builder every HTTP client of the workspace
 //!   starts from.
+//! - [`set_outgoing`]: the key exchange of the connections attenuo makes itself, set once per
+//!   process. [`outgoing_key_exchanges`] counts what they used.
 //! - [`key_exchange_label`]: the name of a connection's group in a metric.
 //!
 //! **The certificates it accepts** are RSA of 2048 to 8192 bits, ECDSA with P-256 or P-384, and
@@ -19,6 +21,8 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod outgoing;
+
 use std::sync::{Arc, OnceLock};
 
 use rustls::crypto::aws_lc_rs::{self, kx_group};
@@ -28,6 +32,11 @@ use rustls::pki_types::{
 };
 use rustls::sign::SigningKey;
 use rustls::{Error, NamedGroup, SignatureScheme};
+
+pub use outgoing::{
+    connecting_to, outgoing, outgoing_key_exchanges, outgoing_provider, set_outgoing, ConnectingTo,
+    OutgoingError, Peer,
+};
 
 /// Which key exchange groups a side of a TLS connection offers and accepts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -264,21 +273,17 @@ pub fn key_exchange_label(group: Option<NamedGroup>) -> &'static str {
     }
 }
 
-/// A builder of an HTTP client whose TLS connections use [`provider`] with
-/// [`KeyExchange::PreferPostQuantum`]. Every HTTP client of the workspace starts here.
+/// A builder of an HTTP client that connects to `peer`, with the key exchange of [`outgoing`].
+/// Every HTTP client of the workspace starts here.
 ///
-/// `reqwest` reads the provider from the process when a client is built, so this installs it as
-/// the default of the process. A default that is installed already is kept: a program that
-/// embeds attenuo and chose a provider of its own gets that one, with its groups, for attenuo's
-/// HTTP clients too. The listeners and the Postgres client are given [`provider`] directly and
-/// never read the default.
+/// `reqwest` reads the provider from the process when a client is built, so this installs
+/// [`outgoing_provider`] as the default of the process. A default that is installed already is
+/// kept: a program that embeds attenuo and chose a provider of its own gets that one, with its
+/// groups and without the counts, for attenuo's HTTP clients too ([`set_outgoing`] refuses to
+/// require a post-quantum exchange over such a one). The listeners and the Postgres client are
+/// given their provider directly and never read the default.
 #[cfg(feature = "http")]
-pub fn http_client_builder() -> reqwest::ClientBuilder {
-    if CryptoProvider::get_default().is_none() {
-        // An error means that another thread installed one first, which is kept as above.
-        let _ = (*provider(KeyExchange::PreferPostQuantum))
-            .clone()
-            .install_default();
-    }
-    reqwest::Client::builder()
+pub fn http_client_builder(peer: Peer) -> reqwest::ClientBuilder {
+    outgoing::install_default();
+    reqwest::Client::builder().connector_layer(outgoing::ConnectingToLayer(peer))
 }

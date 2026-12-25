@@ -44,6 +44,8 @@ async fn main() -> anyhow::Result<()> {
     config.apply_env();
     // A flag, never a key of the file: an acceptance stays one start's.
     config.store.accept_cluster_digests = args.accept_cluster_digests;
+    // Before the first client is made: the span exporter's, below.
+    config.outgoing_tls.apply()?;
     // The subscriber needs `[logging]` and `[telemetry]`, so it is installed once the file is
     // read. An unknown log format or a bad `[telemetry]` section stops the server here; an
     // unreachable collector does not.

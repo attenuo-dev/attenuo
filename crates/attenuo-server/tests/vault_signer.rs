@@ -985,6 +985,82 @@ async fn a_version_retired_in_the_documented_order_keeps_start_and_reload_workin
         attenuo_server::build(&Config::load(&path).unwrap()).expect("the start goes through");
 }
 
+/// A version that Vault still lists is an issuer key: its file in the list for the audit log only
+/// is refused, at a reload and at a start. Unpinned in the same edit it moves there, and the log
+/// still verifies.
+#[tokio::test]
+async fn a_version_moves_to_the_audit_list_when_it_is_unpinned() {
+    use base64::engine::general_purpose::STANDARD;
+    let h = Harness::start().await;
+    let old = h.token().await;
+    assert_eq!(h.get("/admin/audit/checkpoint").await.0, StatusCode::OK);
+    h.vault.rotate_key();
+    let (pk1, pk2) = (h.vault.public_key(1), h.vault.public_key(2));
+    let der = [&SPKI_ED25519[..], &pk1[..]].concat();
+    let body = STANDARD.encode(der);
+    let pem = format!("-----BEGIN PUBLIC KEY-----\n{body}\n-----END PUBLIC KEY-----\n");
+    let pem_path = h.dir.path().join("vault-v1.pub");
+    std::fs::write(&pem_path, pem).unwrap();
+    let audit = format!("previous_audit_key_paths = [\"{}\"]", pem_path.display());
+    let write = |kids: Vec<String>| {
+        let opts = Opts {
+            key_version: "2",
+            kids,
+            issuer_extra: &audit,
+            ..Opts::of(&h.vault)
+        };
+        write_config(h.dir.path(), &h.admin, &opts)
+    };
+    let path = write(vec![kid(pk1), kid(pk2)]);
+    let (status, v) = h.reload().await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert_eq!(v["code"], "key_duplicate", "{v}");
+    let started = attenuo_server::build(&Config::load(&path).unwrap()).map(|_| ());
+    let e = format!("{:#}", started.unwrap_err());
+    for text in [v["detail"].as_str().unwrap(), &e] {
+        assert!(
+            text.contains(&kid(pk1)) && text.contains("another version of the issuer key"),
+            "{text}"
+        );
+    }
+    verify_jws(&old, h.vault.public_key(1));
+
+    write(vec![kid(pk2)]);
+    let (status, v) = h
+        .post("/admin/keys/reload", json!({"allow_drop_current": true}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(kids(&h.jwks().await), [kid(pk2)]);
+    let (_, document) = h.get("/.well-known/attenuo-audit-keys.json").await;
+    assert_eq!(kids(&document), [kid(pk2), kid(pk1)]);
+    let (_, report) = h.get("/admin/audit/verify").await;
+    assert_eq!(report["ok"], true, "{report}");
+
+    // A start on a copy of the log goes through with that config, and not without the list.
+    let copy = tempfile::tempdir().unwrap();
+    rusqlite::Connection::open(h.dir.path().join("audit.sqlite"))
+        .unwrap()
+        .execute(
+            "VACUUM INTO ?1",
+            [copy.path().join("audit.sqlite").to_str().unwrap()],
+        )
+        .unwrap();
+    write_secret(&copy.path().join("vault-token"), &h.vault.token());
+    let start = |issuer_extra: &str| {
+        let opts = Opts {
+            key_version: "2",
+            kids: vec![kid(pk2)],
+            issuer_extra,
+            ..Opts::of(&h.vault)
+        };
+        let path = write_config(copy.path(), &h.admin, &opts);
+        attenuo_server::build(&Config::load(&path).unwrap()).map(drop)
+    };
+    let e = format!("{:#}", start("").unwrap_err());
+    assert!(e.contains(&kid(pk1)) && e.contains("audit verify"), "{e}");
+    start(&audit).expect("the start goes through");
+}
+
 /// The DER prefix of an Ed25519 `SubjectPublicKeyInfo` (RFC 8410), before the 32 key bytes.
 const SPKI_ED25519: [u8; 12] = [
     0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
@@ -1071,6 +1147,7 @@ async fn vault_over_https_with_a_private_ca() {
     let extra = format!("ca_pem_path = \"{}\"\n", ca_path.display());
     let h = Harness::start_with(vault, &extra, "").await;
     verify_jws(&h.token().await, h.vault.public_key(1));
+    assert!(common::connected_to("key_service"));
 
     // Without the CA, the built-in roots do not know Vault's certificate: no start.
     let other = FakeVault::start_tls(MOUNT, KEY, &ca);

@@ -110,7 +110,7 @@ impl World {
 fn a_marker_reads_back_only_in_the_form_the_command_writes() {
     let w = World::new();
     assert_eq!(TenancyMarker::parse(&w.text).unwrap(), w.marker);
-    assert_eq!(w.marker.reader_before, crate::log::READER_VERSION);
+    assert_eq!(w.marker.reader_before, attenuo_core::RECORD_FORMAT_FIRST);
     assert_eq!(w.marker.subject(), "urn:attenuo:cli:ops.team-1");
     // Pretty printed, a member more, another version, an operator not allowed: refused.
     let value: serde_json::Value = serde_json::from_str(&w.text).unwrap();

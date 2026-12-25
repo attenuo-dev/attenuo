@@ -16,7 +16,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// Tenancy on with keys in files: an `[issuer]` key with two retired ones, and the
+    /// Tenancy on with keys in files: an `[issuer]` key with two retired ones and one for the audit log only, and the
     /// tenants `alpha` and `beta`. No key of a chain is made yet.
     fn new() -> Self {
         let tmp = tempfile::tempdir().unwrap();
@@ -28,10 +28,12 @@ impl Fixture {
         let mut config = Config::from_toml(&format!(
             "[server]\nlisten = \"127.0.0.1:0\"\npublic_url = \"https://attenuo.example\"\n\
              [issuer]\nissuer = \"https://attenuo.example\"\naudience = \"attenuo\"\n\
-             private_key_pem_path = {:?}\nprevious_key_paths = [{:?}, {:?}]\n",
+             private_key_pem_path = {:?}\nprevious_key_paths = [{:?}, {:?}]\n\
+             previous_audit_key_paths = [{:?}]\n",
             path("issuer.pem"),
             path("old-1.pem"),
             path("old-2.pem"),
+            path("old-audit.pem"),
         ))
         .unwrap();
         config.tenancy = Some(TenancySection {
@@ -46,7 +48,7 @@ impl Fixture {
             root,
             config,
         };
-        for name in ["issuer.pem", "old-1.pem", "old-2.pem"] {
+        for name in ["issuer.pem", "old-1.pem", "old-2.pem", "old-audit.pem"] {
             f.key(name);
         }
         f.tenant("alpha", "");
@@ -81,7 +83,7 @@ impl Fixture {
 
     /// A server's start, which makes the keys that are missing.
     fn start(&self) -> AppState {
-        AppState::from_config_accepting_tenancy_for_tests(&self.config).unwrap()
+        AppState::from_config(&self.config).unwrap()
     }
 
     fn remove(&self, name: &str) {
@@ -167,13 +169,13 @@ fn the_kids_are_those_a_started_server_holds() {
 
     let state = f.start();
     let mut expected: BTreeMap<String, String> = BTreeMap::new();
-    let issuer = state.tenants().default_tenant().keys().kids();
-    assert_eq!(issuer.len(), 3, "the signing key and two retired ones");
+    let issuer = state.tenants().default_tenant().keys().all_kids();
+    assert_eq!(issuer.len(), 4, "the signing key and three retired ones");
     for kid in issuer {
         expected.insert(kid, "the [issuer] section".into());
     }
     for (name, entry) in state.tenants().keyring().iter() {
-        for kid in entry.keys().expect("the tenant's keys").kids() {
+        for kid in entry.keys().expect("the tenant's keys").all_kids() {
             expected.insert(kid, format!("tenant `{name}`"));
         }
     }
@@ -189,7 +191,7 @@ fn the_kids_are_those_a_started_server_holds() {
     expected.insert(platform, "the platform chain".into());
     assert_eq!(held, expected);
     assert_eq!(held[&retired], "tenant `alpha`");
-    assert_eq!(held.len(), 7);
+    assert_eq!(held.len(), 8);
 }
 
 /// A tenant whose directory is gone from the tenants directory still has a chain signed by its
@@ -288,7 +290,7 @@ fn a_missing_key_is_refused_and_not_made() {
     let state = f.start();
     let served = state.tenants().keyring();
     assert!(served.iter().any(|(name, e)| {
-        name.as_str() == "gamma" && e.keys().is_ok_and(|k| k.kids().contains(&retired))
+        name.as_str() == "gamma" && e.keys().is_ok_and(|k| k.all_kids().contains(&retired))
     }));
     drop(state);
     f.remove("keys/gamma/signing.pem");
@@ -365,6 +367,18 @@ fn a_config_that_does_not_name_its_keys_is_refused() {
     config_error(
         f.held(),
         "[issuer.gcp_kms] is not supported with [tenancy] enabled = true",
+    );
+
+    // Nor is a key in an HSM.
+    f.config.issuer.gcp_kms = None;
+    let hsm = toml::from_str(
+        "module_path = \"/usr/lib/hsm.so\"\nmodule_sha256 = \"00\"\nslot_label = \"attenuo\"\n\
+         pin_path = \"pin\"\nexpected_kids = []\n",
+    );
+    f.config.issuer.pkcs11 = Some(hsm.unwrap());
+    config_error(
+        f.held(),
+        "[issuer.pkcs11] is not supported with [tenancy] enabled = true",
     );
 
     let mut f = Fixture::new();

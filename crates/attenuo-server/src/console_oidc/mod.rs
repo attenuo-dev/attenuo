@@ -111,7 +111,7 @@ pub(crate) mod reload;
 pub mod roles;
 pub mod sessions;
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::{MatchedPath, Request, State};
@@ -120,8 +120,6 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -133,6 +131,10 @@ use crate::error::ApiError;
 use crate::idp::jwks;
 use crate::idp::{IdpRegistry, IntakeError};
 use crate::metrics::Metrics;
+use crate::oidc_client::{
+    b64, clear_cookie, cookie, cookie_bytes, derived_value, idp_warn_at, random32, set_cookie,
+    sha256, OidcClient, ProviderFault, Registration,
+};
 use crate::operators::{AdminIdentity, AdminRole, AdminScope, SsoOperator, MAX_OPERATOR_NAME};
 use crate::routes::admin::{authenticate_bearer, check_role, check_scope, constant_time_eq};
 use crate::routes::extract::Query;
@@ -169,10 +171,6 @@ pub const TOUCH_EVERY_SECONDS: i64 = 60;
 
 /// Timeout of each request to the provider (discovery, token, keys).
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long the discovery document is kept.
-const DISCOVERY_TTL: Duration = Duration::from_secs(300);
-/// Largest token endpoint answer read.
-const MAX_TOKEN_RESPONSE_BYTES: usize = 64 * 1024;
 /// Most values of one list claim kept with a session.
 const MAX_CLAIM_VALUES: usize = 1024;
 /// The routes of this module; `GET /admin/whoami` is the console's own.
@@ -281,23 +279,14 @@ pub const STEP_UP_EXEMPT: &[(&str, &str, &str)] = &[
 ];
 const WHOAMI: &str = "/admin/whoami";
 
-/// The endpoints of the provider's discovery document that sign-in uses.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Discovery {
-    authorization_endpoint: String,
-    token_endpoint: String,
-    end_session_endpoint: Option<String>,
-}
-
 /// Console sign-in, as built from `[admin_ui.oidc]`.
 pub struct ConsoleOidc {
     section: ConsoleOidcSection,
     checked: CheckedOidc,
-    client_secret: Zeroizing<String>,
-    http: reqwest::Client,
+    /// The console as a client of the provider.
+    client: OidcClient,
     /// The `[[idps]]` verifier with the provider as its only entry: the ID token checks.
     verifier: IdpRegistry,
-    discovery: Mutex<Option<(Arc<Discovery>, Instant)>>,
     sessions: Sessions,
     /// `[[admin_ui.oidc.roles]]` in force: from the config at start, swapped by
     /// `POST /admin/operators/reload`.
@@ -373,10 +362,19 @@ impl ConsoleOidc {
             roles: std::sync::RwLock::new(Arc::new(section.roles.clone())),
             section: section.clone(),
             checked,
-            client_secret,
-            http,
+            client: OidcClient::new(
+                "console sign-in",
+                &IDP_LOG,
+                Registration {
+                    issuer: section.issuer.clone(),
+                    client_id: section.client_id.clone(),
+                    redirect_uri: section.redirect_uri.clone(),
+                    scopes: section.scopes.clone(),
+                },
+                client_secret,
+                http,
+            ),
             verifier,
-            discovery: Mutex::new(None),
             sessions,
             revocations: crate::limits::RateLimiter::new(
                 REVOCATIONS_PER_MINUTE,
@@ -527,142 +525,6 @@ impl ConsoleOidc {
             }
         }
         None
-    }
-
-    async fn discovery(&self) -> Result<Arc<Discovery>, Refusal> {
-        if let Some((d, at)) = self
-            .discovery
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-        {
-            if at.elapsed() < DISCOVERY_TTL {
-                return Ok(d.clone());
-            }
-        }
-        let url = format!(
-            "{}/.well-known/openid-configuration",
-            self.section.issuer.trim_end_matches('/')
-        );
-        let doc = jwks::fetch_json(&self.http, &url, jwks::MAX_JWKS_BYTES)
-            .await
-            .map_err(|e| {
-                idp_warn(
-                    "discovery",
-                    &self.section.issuer,
-                    &e,
-                    "console sign-in: the provider's discovery failed",
-                );
-                Refusal::IdpUnavailable
-            })?;
-        let d = Arc::new(self.read_discovery(&doc).map_err(|e| {
-            idp_warn(
-                "discovery_refused",
-                &self.section.issuer,
-                &e,
-                "console sign-in: the discovery document is refused",
-            );
-            Refusal::IdpUnavailable
-        })?);
-        *self.discovery.lock().unwrap_or_else(|p| p.into_inner()) =
-            Some((d.clone(), Instant::now()));
-        Ok(d)
-    }
-
-    /// The discovery document's endpoints, if it names the configured issuer exactly and
-    /// every endpoint is `https` (or plain `http` on loopback when the issuer itself is).
-    fn read_discovery(&self, doc: &Value) -> Result<Discovery, String> {
-        if doc.get("issuer").and_then(Value::as_str) != Some(self.section.issuer.as_str()) {
-            return Err("the discovery document names a different issuer".into());
-        }
-        let issuer_http = self.section.issuer.starts_with("http://");
-        let endpoint = |key: &str| -> Result<Option<String>, String> {
-            let Some(v) = doc.get(key) else {
-                return Ok(None);
-            };
-            let url = v.as_str().ok_or_else(|| format!("{key} is not a string"))?;
-            jwks::check_fetch_url(url).map_err(|e| format!("{key}: {e}"))?;
-            if url.starts_with("http://") && !issuer_http {
-                return Err(format!("{key} is http:// while the issuer is https://"));
-            }
-            Ok(Some(url.to_owned()))
-        };
-        Ok(Discovery {
-            authorization_endpoint: endpoint("authorization_endpoint")?
-                .ok_or("no authorization_endpoint")?,
-            token_endpoint: endpoint("token_endpoint")?.ok_or("no token_endpoint")?,
-            end_session_endpoint: endpoint("end_session_endpoint")?,
-        })
-    }
-
-    /// Redeem `code` at the token endpoint with `client_secret_basic` (RFC 6749 section
-    /// 2.3.1: the id and the secret are form-encoded first) and the PKCE verifier; the ID
-    /// token of the answer.
-    async fn redeem(&self, d: &Discovery, code: &str, verifier: &str) -> Result<String, Refusal> {
-        let enc = |s: &str| form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
-        let secret = Zeroizing::new(enc(&self.client_secret));
-        let sent = self
-            .http
-            .post(&d.token_endpoint)
-            .basic_auth(enc(&self.section.client_id), Some(secret.as_str()))
-            .header(header::ACCEPT, "application/json")
-            .form(&[
-                ("grant_type", "authorization_code"),
-                ("code", code),
-                ("redirect_uri", self.section.redirect_uri.as_str()),
-                ("code_verifier", verifier),
-            ])
-            .send()
-            .await;
-        let unavailable = |detail: String| {
-            idp_warn(
-                "token_endpoint",
-                &self.section.issuer,
-                &detail,
-                "console sign-in: the token endpoint failed",
-            );
-            Refusal::IdpUnavailable
-        };
-        let mut resp = sent.map_err(|e| unavailable(jwks::error_chain(&e.without_url())))?;
-        if resp.status().is_redirection() {
-            return Err(unavailable(format!(
-                "answered with a redirect (HTTP {}); redirects are not followed",
-                resp.status()
-            )));
-        }
-        let ok = resp.status().is_success();
-        let status = resp.status();
-        let mut body = Vec::new();
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| unavailable(jwks::error_chain(&e.without_url())))?
-        {
-            if body.len() + chunk.len() > MAX_TOKEN_RESPONSE_BYTES {
-                return Err(unavailable("the answer is too large".into()));
-            }
-            body.extend_from_slice(&chunk);
-        }
-        let doc: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-        if !ok {
-            // The provider's `error` only, cut short and Debug-formatted; never the body.
-            let error: String = doc
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .chars()
-                .take(64)
-                .collect();
-            tracing::info!(%status, error = ?error, "console sign-in: the token endpoint refused the code");
-            return Err(Refusal::CodeRefused);
-        }
-        doc.get("id_token")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .ok_or_else(|| {
-                tracing::info!("console sign-in: the token endpoint answered no id_token");
-                Refusal::CodeRefused
-            })
     }
 }
 
@@ -939,27 +801,18 @@ impl From<SessionStoreError> for Refusal {
     }
 }
 
+impl From<ProviderFault> for Refusal {
+    fn from(e: ProviderFault) -> Self {
+        match e {
+            ProviderFault::Unavailable => Refusal::IdpUnavailable,
+            ProviderFault::CodeRefused => Refusal::CodeRefused,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Cookies and tokens
 // ---------------------------------------------------------------------------------------------
-
-/// 32 bytes from the operating system's generator.
-fn random32() -> [u8; 32] {
-    use ring::rand::SecureRandom;
-    let mut b = [0u8; 32];
-    ring::rand::SystemRandom::new()
-        .fill(&mut b)
-        .expect("the operating system's random generator failed");
-    b
-}
-
-fn b64(b: &[u8]) -> String {
-    URL_SAFE_NO_PAD.encode(b)
-}
-
-fn sha256(b: &[u8]) -> [u8; 32] {
-    Sha256::digest(b).into()
-}
 
 /// The `nonce` and the PKCE `code_verifier` of a sign-in, derived from its login secret (the
 /// login cookie's value): each the SHA-256 of a fixed label and the secret, base64url (43
@@ -968,12 +821,7 @@ fn sha256(b: &[u8]) -> [u8; 32] {
 /// verifier. Neither is stored: the store keeps only the SHA-256 of the secret, so the
 /// database alone cannot redeem a code for a sign-in in progress.
 pub fn derived(login_secret: &str) -> (String, Zeroizing<String>) {
-    let of = |label: &[u8]| {
-        let mut h = Sha256::new();
-        h.update(label);
-        h.update(login_secret.as_bytes());
-        b64(&h.finalize())
-    };
+    let of = |label: &[u8]| derived_value(label, login_secret);
     (
         of(b"attenuo console nonce v1\0"),
         Zeroizing::new(of(b"attenuo console pkce verifier v1\0")),
@@ -992,60 +840,21 @@ pub fn csrf_token_of(session_id: &[u8; 32]) -> String {
 /// `Set-Cookie` of [`LOGIN_COOKIE`]: `HttpOnly; Secure; SameSite=Lax; Path=/`. Lax, so the
 /// provider's top-level redirect back to the callback carries it.
 fn login_cookie(value: &str) -> HeaderValue {
-    HeaderValue::from_str(&format!(
-        "{LOGIN_COOKIE}={value}; HttpOnly; Secure; SameSite=Lax; Path=/"
-    ))
-    .expect("base64url is a valid header value")
+    set_cookie(LOGIN_COOKIE, value, "Lax")
 }
 
 fn clear_login_cookie() -> HeaderValue {
-    HeaderValue::from_str(&format!(
-        "{LOGIN_COOKIE}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0"
-    ))
-    .expect("static text")
+    clear_cookie(LOGIN_COOKIE, "Lax")
 }
 
 /// `Set-Cookie` of [`SESSION_COOKIE`]: `HttpOnly; Secure; SameSite=Strict; Path=/`, with no
 /// expiry (the server ends the session).
 fn session_cookie(value: &str) -> HeaderValue {
-    HeaderValue::from_str(&format!(
-        "{SESSION_COOKIE}={value}; HttpOnly; Secure; SameSite=Strict; Path=/"
-    ))
-    .expect("base64url is a valid header value")
+    set_cookie(SESSION_COOKIE, value, "Strict")
 }
 
 fn clear_session_cookie() -> HeaderValue {
-    HeaderValue::from_str(&format!(
-        "{SESSION_COOKIE}=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0"
-    ))
-    .expect("static text")
-}
-
-/// The value of the cookie `name` in the `Cookie` headers, when it is there exactly once.
-/// Twice (a planted copy) reads as absent.
-fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    let mut found = None;
-    for raw in headers.get_all(header::COOKIE) {
-        let Ok(text) = raw.to_str() else { continue };
-        for pair in text.split(';') {
-            let Some((k, v)) = pair.trim().split_once('=') else {
-                continue;
-            };
-            if k == name {
-                if found.is_some() {
-                    return None;
-                }
-                found = Some(v);
-            }
-        }
-    }
-    found
-}
-
-/// The 32 bytes of a random cookie value, if it is exactly that in base64url.
-fn cookie_bytes(value: &str) -> Option<[u8; 32]> {
-    let v = URL_SAFE_NO_PAD.decode(value).ok()?;
-    v.try_into().ok()
+    clear_cookie(SESSION_COOKIE, "Strict")
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1355,7 +1164,7 @@ fn append_standing(
     match appended {
         Ok(_) => return Some(id),
         Err(e) if unfinished || matches!(e, AuditError::Sealing { .. }) => {
-            crate::routes::log_unaudited(state, actor, tool, &arguments, &logged, &e);
+            crate::routes::log_unaudited(&state.metrics, actor, tool, &arguments, &logged, &e);
         }
         Err(e) => {
             let e = ApiError::from(e);
@@ -1443,7 +1252,7 @@ async fn begin_sign_in(
     client: String,
     step_up: Option<[u8; 32]>,
 ) -> Result<(String, String), Refusal> {
-    let d = ctx.oidc.discovery().await?;
+    let d = ctx.oidc.client.discovery().await?;
     let state = b64(&random32());
     let binding = match step_up {
         None => b64(&random32()),
@@ -1472,27 +1281,18 @@ async fn begin_sign_in(
              bound)"
         );
     }
-    let challenge = b64(&sha256(verifier.as_bytes()));
-    let mut url =
-        reqwest::Url::parse(&d.authorization_endpoint).map_err(|_| Refusal::IdpUnavailable)?;
-    {
-        let mut q = url.query_pairs_mut();
-        q.append_pair("response_type", "code")
-            .append_pair("client_id", &ctx.oidc.section.client_id)
-            .append_pair("redirect_uri", &ctx.oidc.section.redirect_uri)
-            .append_pair("scope", &ctx.oidc.section.scopes.join(" "))
-            .append_pair("state", &state)
-            .append_pair("nonce", &nonce)
-            .append_pair("code_challenge", &challenge)
-            .append_pair("code_challenge_method", "S256");
-        if step_up.is_some() {
-            q.append_pair("prompt", "login").append_pair("max_age", "0");
-            if let Some(acr) = &ctx.oidc.section.step_up_acr {
-                q.append_pair("acr_values", acr);
-            }
+    let mut more = Vec::new();
+    if step_up.is_some() {
+        more.extend([("prompt", "login"), ("max_age", "0")]);
+        if let Some(acr) = &ctx.oidc.section.step_up_acr {
+            more.push(("acr_values", acr.as_str()));
         }
     }
-    Ok((url.to_string(), binding))
+    let url = ctx
+        .oidc
+        .client
+        .authorization_url(&d, &state, &nonce, &verifier, &more)?;
+    Ok((url, binding))
 }
 
 /// `POST /admin/ui/step-up`: with the session cookie and the CSRF rules of [`console_auth`],
@@ -1588,8 +1388,8 @@ async fn finish_login(
         .code
         .filter(|c| !c.is_empty())
         .ok_or(Refusal::StateInvalid)?;
-    let d = oidc.discovery().await?;
-    let id_token = oidc.redeem(&d, &code, &verifier).await?;
+    let d = oidc.client.discovery().await?;
+    let id_token = oidc.client.redeem(&d, &code, &verifier).await?;
     let verified = oidc
         .verifier
         .verify_approval(&id_token, Some(&oidc.section.client_id), "", now)
@@ -1817,24 +1617,6 @@ static IDP_LOG: attenuo_core::log_limit::LogLimit =
 /// count left out, and the rest at debug ([`idp_warn_at`]).
 fn idp_warn(what: &'static str, issuer: &str, detail: &dyn std::fmt::Debug, message: &'static str) {
     idp_warn_at(&IDP_LOG, Instant::now(), what, issuer, detail, message);
-}
-
-/// [`idp_warn`] with `limit` at `now`. The key is `what` and the issuer of the configuration,
-/// so one provider's outage does not hide another's, and the keys are few.
-fn idp_warn_at(
-    limit: &attenuo_core::log_limit::LogLimit,
-    now: Instant,
-    what: &'static str,
-    issuer: &str,
-    detail: &dyn std::fmt::Debug,
-    message: &'static str,
-) {
-    match limit.allow_at(&format!("{what}\0{issuer}"), now) {
-        Some(suppressed) => {
-            tracing::warn!(issuer = ?issuer, detail = ?detail, suppressed, "{message}");
-        }
-        None => tracing::debug!(issuer = ?issuer, detail = ?detail, "{message}"),
-    }
 }
 
 /// Is an ID token's `auth_time` ahead of the server's clock (`now`, in seconds) by more than
@@ -2108,7 +1890,7 @@ pub async fn logout(State(ctx): State<Ctx>, req: Request) -> Response {
     if let Err(e) = ended {
         return Refusal::from(e).into_api().into_response();
     }
-    let end = match ctx.oidc.discovery().await {
+    let end = match ctx.oidc.client.discovery().await {
         Ok(d) => d.end_session_endpoint.as_deref().and_then(|e| {
             let mut url = reqwest::Url::parse(e).ok()?;
             url.query_pairs_mut()

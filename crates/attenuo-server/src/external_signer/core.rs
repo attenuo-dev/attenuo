@@ -20,9 +20,10 @@
 //! its own fail-fast window and probe, so that no failure of a token signature stops the audit
 //! log from being signed, or the reverse. A signature passes, in this order: the backend's
 //! message limit, the window of its class, the limiter ([`super::limiter`]) when there is one.
-//! What one of these refuses was never asked of the backend, so it opens no window. Nor does a
-//! message that the backend itself refuses for its size: that is about the message and not about
-//! the service, and one caller's long token must not stop the others' tokens.
+//! What one of these refuses was never asked of the backend, so it opens no window; nor does
+//! what a backend dropped from a queue of its own ([`Backend::OWN_QUEUE`]). Nor does a message
+//! that the backend itself refuses for its size: that is about the message and not about the
+//! service, and one caller's long token must not stop the others' tokens.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -64,6 +65,11 @@ pub(crate) trait Backend: Send + Sync + 'static {
     /// Whether the service signs one message twice with the same bytes
     /// ([`ExternalSigner::is_deterministic`]).
     const DETERMINISTIC: bool;
+    /// Whether the backend has a queue of its own, so that [`SignerErrorKind::Throttled`] from
+    /// [`Backend::sign_once`] says that the request was dropped there and never reached the
+    /// service. Such an answer is treated as the limiter's: it is no failure of the service
+    /// and opens no window. Without a queue it is the service's own answer (a `429`).
+    const OWN_QUEUE: bool;
     /// What names a version of the key.
     type Version: Clone + Eq + std::fmt::Debug + tracing::Value + Send + Sync + 'static;
 
@@ -75,12 +81,15 @@ pub(crate) trait Backend: Send + Sync + 'static {
         by: Instant,
     ) -> impl Future<Output = Result<Listing<Self::Version>, SignerError>> + Send;
 
-    /// One signature of `message` by `version`, asked once. [`Signer`] checks it.
+    /// One signature of `message` by `version`, asked once. [`Signer`] checks it. A backend
+    /// whose calls wait for each other must not let the tokens' hold up the audit log's: that
+    /// is what `class` is for.
     ///
     /// [`SignerErrorKind::MessageTooLarge`] is for a service that refuses the message for its
     /// size, where [`Backend::max_message`] could not say so before.
     fn sign_once(
         &self,
+        class: SignatureClass,
         version: &Self::Version,
         message: &[u8],
         by: Instant,
@@ -292,12 +301,13 @@ impl<B: Backend> Link<B> {
     /// [`SignerErrorKind::Unavailable`] or [`SignerErrorKind::Timeout`], with a short jittered
     /// pause between attempts, and once more after [`Backend::refresh_credential`] when the
     /// backend refuses the credential. A backend that says it is asked too often
-    /// ([`SignerErrorKind::Throttled`]) is not asked again. Every attempt but the first is made
-    /// only when `again` allows it (the limiter's slot; the first one's is the caller's
-    /// business), and the last error stands when it does not. Everything ends by `deadline`: an
-    /// attempt that would start after it is not made, and the wait for one is cut at it. That
-    /// `deadline` is at most `max_wait` from now is the caller's business; the budget of an
-    /// audit transaction can end it sooner.
+    /// ([`SignerErrorKind::Throttled`]) is not asked again; when that came from the backend's own
+    /// queue ([`Backend::OWN_QUEUE`]) after an attempt that failed, the failure is the answer.
+    /// Every attempt but the first is made only when `again` allows it (the limiter's slot; the
+    /// first one's is the caller's business), and the last error stands when it does not.
+    /// Everything ends by `deadline`: an attempt that would start after it is not made, and the
+    /// wait for one is cut at it. That `deadline` is at most `max_wait` from now is the caller's
+    /// business; the budget of an audit transaction can end it sooner.
     fn call_by<T: Send + 'static, F>(
         self: &Arc<Self>,
         attempt: impl Fn(Arc<Self>, Instant) -> F,
@@ -310,6 +320,8 @@ impl<B: Backend> Link<B> {
         let started = self.time.now();
         let mut refresh = true;
         let mut tries = 0;
+        // How the last attempt failed.
+        let mut failed = None;
         loop {
             tries += 1;
             let left = deadline.saturating_duration_since(self.time.now());
@@ -348,14 +360,19 @@ impl<B: Backend> Link<B> {
                     if !again() {
                         return Err(e);
                     }
+                    failed = Some(e);
                     continue;
                 }
                 Err(e) if e.kind == SignerErrorKind::Denied && refresh => {
                     refresh = false;
                     if self.backend.refresh_credential() && again() {
+                        failed = Some(e);
                         continue;
                     }
                     return Err(e);
+                }
+                Err(e) if B::OWN_QUEUE && e.kind == SignerErrorKind::Throttled => {
+                    return Err(failed.unwrap_or(e));
                 }
                 other => return other,
             }
@@ -497,6 +514,11 @@ impl<B: Backend> Signer<B> {
         &self.label
     }
 
+    #[cfg(all(test, feature = "pkcs11", target_os = "linux"))]
+    pub(super) fn backend_for_tests(&self) -> &B {
+        &self.link.backend
+    }
+
     /// The fail-fast window of `class`.
     fn window(&self, class: SignatureClass) -> &Mutex<FailFast> {
         match class {
@@ -550,8 +572,9 @@ impl<B: Backend> Signer<B> {
             .map_or(Some(Duration::ZERO), |s| s.take(class, deadline))
     }
 
-    /// The error of a signature of `class` that the limiter held back, counted. The backend is
-    /// not known to have failed, so the caller opens no window for it.
+    /// The error of a signature of `class` that the limiter, or the backend's own queue, held
+    /// back, counted. The backend is not known to have failed, so the caller opens no window
+    /// for it.
     fn held_back(&self, class: SignatureClass, detail: impl Into<String>) -> SignerError {
         if let Some(m) = &self.link.metrics {
             m.signer_rate_limited(class);
@@ -572,7 +595,10 @@ impl<B: Backend> Signer<B> {
             .call_by(
                 |link, by| {
                     let (version, input) = (version.clone(), Arc::clone(&input));
-                    async move { link.backend.sign_once(&version, &input, by).await }
+                    async move {
+                        let backend = &link.backend;
+                        backend.sign_once(class, &version, &input, by).await
+                    }
                 },
                 deadline,
                 || self.slot(class, deadline).is_some(),
@@ -697,6 +723,13 @@ impl<B: Backend> ExternalSigner for Signer<B> {
         }
         let started = time.now();
         let result = self.sign_now(class, message, by);
+        if B::OWN_QUEUE {
+            if let Err(e) = &result {
+                if e.kind == SignerErrorKind::Throttled {
+                    return Err(self.held_back(class, e.detail.clone()));
+                }
+            }
+        }
         if !waited.is_zero() {
             // The limiter's wait can leave the backend less than one attempt's time. An answer
             // that did not come in what was left says nothing about the backend.
@@ -799,7 +832,7 @@ mod tests {
     /// reload connects there), and not a panic.
     #[tokio::test]
     async fn a_thread_that_cannot_start_is_an_error() {
-        let e = Runner::start_on(&Memory::WORDS, |job| {
+        let e = Runner::start_on(&<Memory>::WORDS, |job| {
             drop(job);
             Err(std::io::Error::other("no more threads"))
         })
@@ -813,7 +846,7 @@ mod tests {
     #[test]
     fn no_backend_starts_with_a_longer_wait() {
         let start = |timeout_ms, attempts| {
-            Link::start(Memory::new(ManualTime::new()), timeout_ms, attempts, None).map(|_| ())
+            Link::start(<Memory>::new(ManualTime::new()), timeout_ms, attempts, None).map(|_| ())
         };
         for (timeout_ms, attempts) in [(2_500, 1), (1_200, 2), (1, 5)] {
             start(timeout_ms, attempts).unwrap();
@@ -832,8 +865,9 @@ mod tests {
         Garbage,
     }
 
-    /// A key in memory with the answers a test asks for, then good signatures.
-    struct Memory {
+    /// A key in memory with the answers a test asks for, then good signatures. With `QUEUE`,
+    /// "too many" is said by a queue of its own.
+    struct Memory<const QUEUE: bool = false> {
         key: ring::signature::Ed25519KeyPair,
         time: Arc<ManualTime>,
         /// How long an answer takes, on the test's clock.
@@ -843,7 +877,7 @@ mod tests {
         refreshed: AtomicUsize,
     }
 
-    impl Memory {
+    impl<const QUEUE: bool> Memory<QUEUE> {
         fn new(time: Arc<ManualTime>) -> Self {
             let rng = ring::rand::SystemRandom::new();
             let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
@@ -861,7 +895,7 @@ mod tests {
     /// The longest message [`Memory`] signs.
     const LONGEST: usize = 100;
 
-    impl Backend for Memory {
+    impl<const QUEUE: bool> Backend for Memory<QUEUE> {
         const NAME: &'static str = "memory";
         const WORDS: Words<u64> = Words {
             thread: "memory-signer",
@@ -873,6 +907,7 @@ mod tests {
             window_closed: "signing again",
         };
         const DETERMINISTIC: bool = true;
+        const OWN_QUEUE: bool = QUEUE;
         type Version = u64;
 
         async fn read_listing(
@@ -885,6 +920,7 @@ mod tests {
 
         async fn sign_once(
             &self,
+            _: SignatureClass,
             _: &u64,
             message: &[u8],
             by: Instant,
@@ -933,7 +969,7 @@ mod tests {
         }
 
         fn with(share: Option<Share>, time: Arc<ManualTime>, attempts: u32) -> Self {
-            let memory = Memory::new(time.clone());
+            let memory: Memory = Memory::new(time.clone());
             let public_key = memory.key.public_key().as_ref().try_into().unwrap();
             let metrics = Metrics::new();
             let millis = u64::try_from(TIMEOUT.as_millis()).unwrap();
@@ -1177,6 +1213,58 @@ mod tests {
         }
     }
 
+    /// The backend's queue drops the second attempt. The answer is why there was a second: the
+    /// failure of the first, or the refusal after which the credential was read again.
+    #[test]
+    fn what_failed_first_is_the_answer_when_the_queue_drops_the_retry() {
+        for first in [SignerErrorKind::Unavailable, SignerErrorKind::Denied] {
+            let time = ManualTime::new();
+            let memory = Memory::<true>::new(time.clone());
+            let link = Link::start_at(memory, 2_000, 2, None, time.clone()).unwrap();
+            let ask = || {
+                let attempt = |link: Arc<Link<Memory<true>>>, by| async move {
+                    link.backend.sign_once(Token, &1, b"message", by).await
+                };
+                link.call_by(attempt, time.now() + TIMEOUT, || true)
+            };
+            *link.backend.answers.lock().unwrap() = vec![Answer::Fails(first), BUSY, BUSY];
+            assert_eq!(ask().unwrap_err().kind, first);
+            assert_eq!(link.backend.asked.load(Ordering::SeqCst), 2);
+            assert_eq!(ask().unwrap_err().kind, SignerErrorKind::Throttled);
+        }
+    }
+
+    /// Of several attempts that failed before that, the last one is the answer: it says how the
+    /// backend is now.
+    #[test]
+    fn the_last_failure_is_the_answer_when_the_queue_drops_the_retry() {
+        use SignerErrorKind::{Denied, Timeout, Unavailable};
+        for (first, last) in [
+            (Unavailable, Timeout),
+            (Timeout, Unavailable),
+            (Denied, Unavailable),
+            (Unavailable, Denied),
+        ] {
+            let time = ManualTime::new();
+            let link = Link::start_at(
+                Memory::<true>::new(time.clone()),
+                600,
+                3,
+                None,
+                time.clone(),
+            );
+            let link = link.unwrap();
+            *link.backend.answers.lock().unwrap() =
+                vec![Answer::Fails(first), Answer::Fails(last), BUSY];
+            let attempt = |link: Arc<Link<Memory<true>>>, by| async move {
+                link.backend.sign_once(Token, &1, b"message", by).await
+            };
+            let got = link.call_by(attempt, time.now() + TIMEOUT, || true);
+            assert_eq!(got.unwrap_err().kind, last, "{first:?}");
+            assert_eq!(link.backend.asked.load(Ordering::SeqCst), 3);
+        }
+    }
+
     /// Only what may pass by itself is asked again.
     #[test]
     fn a_refusal_and_a_bad_signature_are_not_asked_again() {
@@ -1192,6 +1280,11 @@ mod tests {
             f.answer(&[answer]);
             assert_eq!(f.sign(Token), (Err(kind), 1));
         }
+        // Without a queue of the backend's own, "too many" is the service's last word, also
+        // after another failure.
+        let f = Fixture::new(None, 5);
+        f.answer(&[DOWN, BUSY]);
+        assert_eq!(f.sign(Token), (Err(SignerErrorKind::Throttled), 2));
     }
 
     /// With its slots used up a token signature fails at once, asks nothing, opens no window

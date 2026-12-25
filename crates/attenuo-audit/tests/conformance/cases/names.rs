@@ -5,12 +5,13 @@
 //! owner's step there). The counts of a name are of its own rows only.
 
 use attenuo_audit::{AuditError, ChainOptions, ExportSinkSpec, ExportStart, NameState, TenantName};
-use attenuo_core::{LeaseId, TenantId};
+use attenuo_core::{Decision, DecisionRecord, LeaseId, RecordKind, TenantId};
 use time::Duration;
 
 use crate::cases::signed_log::{now, signed};
 use crate::common::{record, t0};
 use crate::factory::Factory;
+use crate::support::{own_record, switched_issuer};
 
 const PLAIN: ChainOptions = ChainOptions {
     slack: false,
@@ -262,4 +263,51 @@ pub fn a_retire_marks_only_its_tenants_cursors_and_counts_its_own_rows(f: &dyn F
         attenuo_audit::NameCounts::default(),
         "{name}"
     );
+}
+
+/// The record of a retire and the `deny` of one that was not made are written to a chain with no
+/// signer that is at its bound of unsigned entries, as the chain of a disabled tenant can be, and
+/// again past it, and so is the record of the name's reuse. An ordinary record is refused there,
+/// a `deny` with another reason among them. Under its key again, the chain is signed over them
+/// all.
+pub fn the_record_of_a_retire_is_written_at_the_bound(f: &dyn Factory) {
+    let name = f.name();
+    let (_switch, _, db) = signed(f, 2);
+    let raw = db.raw_audit();
+    let acme = tenant("bound-acme");
+    raw.chains_require_own_keys();
+    let at = attenuo_audit::ordinary_tail_limit(2) - 1;
+    for i in 0..at {
+        raw.chain_append(&acme, record(usize::try_from(i).unwrap()), PLAIN)
+            .unwrap();
+    }
+    let retired = |i| own_record(i, RecordKind::Admin, attenuo_audit::TOOL_TENANT_RETIRED);
+    let refused = |r: DecisionRecord| {
+        let e = raw.chain_append(&acme, r, PLAIN).unwrap_err().to_string();
+        assert!(e.contains("no checkpoint signer"), "{name}: {e}");
+    };
+    let mut other = retired(50);
+    other.decision = Decision::Deny;
+    let mut seq = at;
+    for i in 1..=3 {
+        refused(record(60));
+        refused(other.clone());
+        let mut not_made = retired(10 + i);
+        not_made.decision = Decision::Deny;
+        not_made.reason = attenuo_audit::TENANT_NOT_RETIRED.into();
+        for r in [retired(i), not_made] {
+            seq += 1;
+            let e = raw.chain_append(&acme, r, PLAIN).unwrap();
+            assert_eq!(e.seq, seq, "{name}");
+        }
+    }
+    let reused = own_record(4, RecordKind::Admin, attenuo_audit::TOOL_TENANT_NAME_REUSED);
+    raw.chain_append(&acme, reused, PLAIN).unwrap();
+    refused(record(60));
+    let key = switched_issuer().1;
+    raw.chain_set_signer(&acme, Some(key.detached_signer()))
+        .unwrap();
+    let cp = raw.chain_checkpoint_signed(&acme, now()).unwrap();
+    assert_eq!(cp.seq, seq + 1, "{name}");
+    raw.chain_append(&acme, record(61), PLAIN).unwrap();
 }

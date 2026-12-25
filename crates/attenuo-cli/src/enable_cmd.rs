@@ -1,8 +1,7 @@
 //! `attenuo store enable-tenancy`: turn tenancy on for a stopped store, a SQLite file or a
 //! Postgres schema (ADR-0039 section 7; [`attenuo_audit::sqlite::enable_tenancy`] and its
 //! Postgres twin make the checks and the write). This module reads the flags, runs the step
-//! and says what was checked, what was written and what comes next. `store_cmd` decides
-//! whether the command runs at all.
+//! and says what was checked, what was written and what comes next.
 //!
 //! Exit status: 0 when the store was marked, when it was pending or enabled already, or when a
 //! dry run passed; 2 when a check refused and nothing was written; 4 when the commit was not

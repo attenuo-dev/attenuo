@@ -22,12 +22,16 @@
 //!   key and whether clients are asked for certificates are set in the file, where a review
 //!   sees them; `[admin_ui.tls]`, `[admin_ui.oidc]` and `[admin_ui.scim]` keys too. So are `[server.forwarded_client_cert]` keys: turning on trust in forwarded
 //!   certificate headers is always in the reviewed file.
+//! - `[outgoing_tls]` keys are refused, also when the file has the section, as those of
+//!   `[server.tls]`.
 //! - `[tenancy]` keys are refused, also when the file has the section: which tenants exist,
 //!   where their keys are and which hosts their URLs may reach are set in the file, where a
 //!   review sees them.
 //! - `[issuer.gcp_kms]` keys are refused, also when the file has the section: which key signs,
 //!   which keys are trusted and where the access token is sent are set in the file, where a
 //!   review sees them.
+//! - `[issuer.pkcs11]` keys are refused, also when the file has the section: which library the
+//!   server loads and runs, and which key signs, are set in the file, where a review sees them.
 //! - `[encryption]` keys are refused, also when the file has the section: where the key that
 //!   wraps the stored data's keys is, and how long its keys are used, are set in the file.
 //! - Anything else is an error that stops the server and names the variable, never its value:
@@ -209,6 +213,13 @@ fn resolve(schema: &Json, variable: &str) -> Result<Target, String> {
                 .into(),
         );
     }
+    if segments[0].eq_ignore_ascii_case("outgoing_tls") {
+        return Err(
+            "[outgoing_tls] keys cannot be set from the environment: which key exchange the \
+             server's own connections accept is set in the config file, where a review sees it"
+                .into(),
+        );
+    }
     if segments.len() >= 2
         && segments[0].eq_ignore_ascii_case("issuer")
         && segments[1].eq_ignore_ascii_case("gcp_kms")
@@ -217,6 +228,17 @@ fn resolve(schema: &Json, variable: &str) -> Result<Target, String> {
             "[issuer.gcp_kms] keys cannot be set from the environment: which key signs, which \
              keys are trusted and where the access token is sent are set in the config file, \
              where a review sees them"
+                .into(),
+        );
+    }
+    if segments.len() >= 2
+        && segments[0].eq_ignore_ascii_case("issuer")
+        && segments[1].eq_ignore_ascii_case("pkcs11")
+    {
+        return Err(
+            "[issuer.pkcs11] keys cannot be set from the environment: the PKCS#11 module, which \
+             is code that runs in the server, and the key it signs with are set in the config \
+             file, where a review sees them"
                 .into(),
         );
     }
@@ -974,6 +996,25 @@ mod tests {
     }
 
     #[test]
+    fn hsm_keys_are_refused_even_when_the_file_has_the_section() {
+        const HSM: &str = "[issuer.pkcs11]\nmodule_path = \"/usr/lib/hsm.so\"\n\
+            module_sha256 = \"\"\nslot_label = \"a\"\npin_path = \"pin\"\nexpected_kids = []\n";
+        for (toml, var) in [
+            (HSM, "ATTENUO__ISSUER__PKCS11__MODULE_PATH"),
+            (HSM, "attenuo__issuer__pkcs11__module_sha256"),
+            ("", "ATTENUO__ISSUER__PKCS11__PIN_PATH"),
+        ] {
+            let e = load(toml, &[(var, "/tmp/other")]).unwrap_err().to_string();
+            assert!(
+                e.contains("[issuer.pkcs11] keys cannot be set from the environment"),
+                "{e}"
+            );
+        }
+        let (cfg, applied) = load(HSM, &[]).unwrap();
+        assert!(cfg.issuer.pkcs11.is_some() && applied.is_empty());
+    }
+
+    #[test]
     fn server_tls_keys_are_refused_even_when_the_file_has_the_section() {
         const TLS: &str = "[server.tls]\ncert_pem_path = \"a.crt\"\nkey_pem_path = \"a.key\"\n";
         for (file, var, value) in [
@@ -993,6 +1034,20 @@ mod tests {
                 "{e}"
             );
             assert!(!e.contains(value) || value == "x", "{e}");
+        }
+        // `[outgoing_tls]` the same.
+        const OUTGOING: &str = "[outgoing_tls]\nkey_exchange = \"require_post_quantum\"\n";
+        for (file, var) in [
+            (OUTGOING, "ATTENUO__OUTGOING_TLS__KEY_EXCHANGE"),
+            ("", "attenuo__outgoing_tls__key_exchange"),
+        ] {
+            let e = refused(file, &[(var, "prefer_post_quantum")]);
+            assert!(
+                e.contains(&format!(
+                    "{var}: [outgoing_tls] keys cannot be set from the environment"
+                )),
+                "{e}"
+            );
         }
         // `[admin_ui.tls]` the same.
         const CONSOLE: &str = "[admin_ui]\nenabled = true\n[admin_ui.tls]\n\
@@ -1127,6 +1182,7 @@ mod tests {
                 "[[root_grants]] is an array of tables",
             ),
             ("ATTENUO__ISSUER__PREVIOUS_KEY_PATHS", "is a list"),
+            ("ATTENUO__ISSUER__PREVIOUS_AUDIT_KEY_PATHS", "is a list"),
             // ADR-0016: operators are file-only.
             (
                 "ATTENUO__ADMIN__OPERATORS",

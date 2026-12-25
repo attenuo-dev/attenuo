@@ -22,9 +22,11 @@ mod console_oidc;
 mod console_scim;
 mod gcp_kms;
 mod overrides;
+mod pkcs11;
 mod store;
 mod tenancy;
 mod token_brokers;
+mod token_signing;
 
 pub use attenuo_encryption::section::{
     EncryptionBackend, EncryptionSection, EncryptionVaultSection, DEFAULT_DEK_MAX_AGE_SECONDS,
@@ -40,8 +42,9 @@ pub use console_scim::{
     scim_tokens_from_toml, ConsoleScimSection, ConsoleScimToken, UnknownAccountsRule,
     MAX_ACCOUNTS_RANGE, MAX_GROUPS_RANGE, MAX_MEMBERS_RANGE, MAX_SCIM_TOKENS, SCIM_REQUESTS_RANGE,
 };
-pub use gcp_kms::{GcpCredentials, GcpKmsSignerSection, GcpProtectionLevel, TokenSigning};
+pub use gcp_kms::{GcpCredentials, GcpKmsSignerSection, GcpProtectionLevel};
 pub use overrides::{EnvOverride, OVERRIDE_PREFIX};
+pub use pkcs11::{Pkcs11Mechanism, Pkcs11SignerSection};
 pub use store::{
     StoreBackend, StoreReplication, StoreRollbackReference, StoreSection, StoreTls,
     MAX_LEADER_TTL_SECONDS, MAX_POOL_SIZE, MAX_TIMEOUT_MS, START_SKEW_FACTOR,
@@ -56,6 +59,10 @@ pub(crate) use token_brokers::check_exchange_keys;
 pub use token_brokers::{
     BrokerClientAuth, BrokerGrant, BrokerSecrets, TokenBroker, DEFAULT_MAX_CACHE_SECONDS,
     MAX_CACHE_SECONDS_RANGE,
+};
+pub use token_signing::{
+    DelegatedKeyTimes, TokenSigning, TokenSigningKeys, DEFAULT_DELEGATED_KEY_LIFETIME,
+    DEFAULT_PUBLISH_AHEAD, DELEGATED_KEY_LIFETIME_RANGE, MIN_PUBLISH_AHEAD,
 };
 
 /// Environment variable that names the config file when `--config` is not given.
@@ -171,6 +178,10 @@ pub struct Config {
     /// `[server]`: listen address and public URL.
     #[serde(default)]
     pub server: ServerSection,
+    /// `[outgoing_tls]`: the TLS connections the server makes itself. Never serialized at its
+    /// default, so the section digests of a config without it are as before.
+    #[serde(default, skip_serializing_if = "OutgoingTlsSection::is_default")]
+    pub outgoing_tls: OutgoingTlsSection,
     /// `[issuer]`: token issuer identity, signing key, chain depth and lifetimes.
     #[serde(default)]
     pub issuer: IssuerSection,
@@ -266,8 +277,8 @@ pub struct Config {
     #[serde(default)]
     pub limits: LimitsSection,
     /// `[tenancy]`: many tenants in one deployment (ADR-0039). Absent by default, and then
-    /// nothing changes; `enabled = true` is refused at start until a later release accepts it
-    /// ([`TenancySection::refuse_at_start`]). Never serialized when absent, so the section
+    /// nothing changes; `enabled = true` needs a store `attenuo store enable-tenancy` turned
+    /// tenancy on for ([`TenancySection::enabled`]). Never serialized when absent, so the section
     /// digests of a config without it are as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenancy: Option<TenancySection>,
@@ -801,7 +812,39 @@ pub struct ServerTlsSection {
     pub key_exchange: KeyExchange,
 }
 
-/// `[server.tls] key_exchange` and `[admin_ui.tls] key_exchange`.
+/// `[outgoing_tls]`: the TLS connections the server makes itself, to upstreams, identity
+/// providers, key services, webhooks, audit sinks, collectors and Postgres (ADR-0048).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutgoingTlsSection {
+    /// The key exchange those connections accept. `"prefer_post_quantum"` (the default):
+    /// `X25519MLKEM768` with a peer that knows it, P-384, X25519 or P-256 with one that does
+    /// not. `"require_post_quantum"`: the first only, and a connection to another peer fails.
+    #[serde(default, skip_serializing_if = "KeyExchange::is_default")]
+    pub key_exchange: KeyExchange,
+}
+
+impl OutgoingTlsSection {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Put the section in force for this process, before it makes its first client. It holds
+    /// for the whole process and is set only once ([`attenuo_tls::set_outgoing`]).
+    ///
+    /// # Errors
+    ///
+    /// The process already makes its connections with another `key_exchange`, or was given a
+    /// default `rustls` provider with other groups while the section requires the
+    /// post-quantum one.
+    pub fn apply(&self) -> anyhow::Result<()> {
+        attenuo_tls::set_outgoing(self.key_exchange.into())
+            .map_err(|e| anyhow::anyhow!("[outgoing_tls] key_exchange: {e}"))
+    }
+}
+
+/// `key_exchange` of `[server.tls]`, `[admin_ui.tls]`, `[admin_ui.scim.tls]` and
+/// `[outgoing_tls]`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyExchange {
@@ -1040,14 +1083,42 @@ pub struct IssuerSection {
     /// they expire. They never sign. Remove an entry once its tokens have expired.
     #[serde(default)]
     pub previous_key_paths: Vec<PathBuf>,
+    /// Keys that verify the audit log and no token (PEM files, private or public): a key that
+    /// signed checkpoints and whose tokens have all expired, or the next key that will sign them.
+    /// They are published in `/.well-known/attenuo-audit-keys.json`, never in the JWKS, and never
+    /// sign. A key is here or in `previous_key_paths`, not in both.
+    #[serde(default)]
+    pub previous_audit_key_paths: Vec<PathBuf>,
     /// `[issuer.vault]`: the signing key is held by HashiCorp Vault's Transit engine, never on
     /// this host (ADR-0035). Exclusive with `private_key_pem_path`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault: Option<VaultSignerSection>,
-    /// `[issuer.gcp_kms]`: the signing key is held by Google Cloud KMS (ADR-0041). Exclusive
-    /// with `private_key_pem_path` and `[issuer.vault]`.
+    /// `[issuer.gcp_kms]`: the signing key is held by Google Cloud KMS (ADR-0041). At most one
+    /// of `private_key_pem_path` and the sections of external signers is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gcp_kms: Option<GcpKmsSignerSection>,
+    /// `[issuer.pkcs11]`: the signing key is held by an HSM, reached through its PKCS#11 module
+    /// (ADR-0041). At most one of `private_key_pem_path` and the sections of external signers is
+    /// set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pkcs11: Option<Pkcs11SignerSection>,
+}
+
+impl IssuerSection {
+    /// The times of the delegated keys that sign the tokens, when the section of the key service
+    /// asks for such keys; `None` when the issuer key signs them.
+    ///
+    /// # Errors
+    ///
+    /// As [`TokenSigningKeys::check`].
+    pub fn delegated_key_times(&self) -> anyhow::Result<Option<DelegatedKeyTimes>> {
+        // `[issuer.pkcs11]` takes no times: its own check refuses every value but "direct".
+        match (&self.vault, &self.gcp_kms) {
+            (Some(vault), _) => vault.token_signing_keys().check("[issuer.vault]"),
+            (None, Some(kms)) => kms.token_signing_keys().check("[issuer.gcp_kms]"),
+            (None, None) => Ok(None),
+        }
+    }
 }
 
 /// `[issuer.vault]`: sign with an Ed25519 key of HashiCorp Vault's Transit secrets engine
@@ -1110,6 +1181,18 @@ pub struct VaultSignerSection {
     /// and every tenant sign through it. A keys reload changes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_signatures_per_second: Option<u32>,
+    /// Who signs the tokens: this key at each token (`"direct"`, the default), or a short-lived
+    /// key in memory that it certifies (`"delegated"`, which no section takes yet).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_signing: Option<TokenSigning>,
+    /// With `token_signing = "delegated"`: how long one such key signs (600 to 86,400,
+    /// default 3,600).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_key_lifetime_seconds: Option<u64>,
+    /// With `token_signing = "delegated"`: how long the next key is in the JWKS before it signs
+    /// (60 to half of the lifetime, default 300).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwks_publish_ahead_seconds: Option<u64>,
 }
 
 impl std::fmt::Debug for VaultSignerSection {
@@ -1127,6 +1210,15 @@ impl std::fmt::Debug for VaultSignerSection {
             .field("timeout_ms", &self.timeout_ms)
             .field("max_attempts", &self.max_attempts)
             .field("max_signatures_per_second", &self.max_signatures_per_second)
+            .field("token_signing", &self.token_signing)
+            .field(
+                "delegated_key_lifetime_seconds",
+                &self.delegated_key_lifetime_seconds,
+            )
+            .field(
+                "jwks_publish_ahead_seconds",
+                &self.jwks_publish_ahead_seconds,
+            )
             .finish()
     }
 }
@@ -1148,6 +1240,19 @@ impl VaultSignerSection {
             timeout_ms: default_vault_timeout_ms(),
             max_attempts: default_vault_max_attempts(),
             max_signatures_per_second: None,
+            token_signing: None,
+            delegated_key_lifetime_seconds: None,
+            jwks_publish_ahead_seconds: None,
+        }
+    }
+
+    /// The keys that say who signs the tokens, for the check every key service section has in
+    /// common ([`TokenSigningKeys::check`]).
+    pub fn token_signing_keys(&self) -> TokenSigningKeys {
+        TokenSigningKeys {
+            token_signing: self.token_signing,
+            delegated_key_lifetime_seconds: self.delegated_key_lifetime_seconds,
+            jwks_publish_ahead_seconds: self.jwks_publish_ahead_seconds,
         }
     }
 }
@@ -1244,8 +1349,10 @@ impl Default for IssuerSection {
             lease_interval_seconds: default_lease_interval(),
             private_key_pem_path: None,
             previous_key_paths: Vec::new(),
+            previous_audit_key_paths: Vec::new(),
             vault: None,
             gcp_kms: None,
+            pkcs11: None,
         }
     }
 }
@@ -4658,10 +4765,11 @@ fn toml_place(text: &str, at: usize, header: Option<&str>) -> String {
 
 /// A digest of each top-level section of a config, but `[[agents]]`, `[[peps]]`,
 /// `[[admin.operators]]`, `[[admin_ui.scim.tokens]]` and the keys of `[issuer]`
-/// (`private_key_pem_path`, `previous_key_paths`, `[issuer.vault]`, `[issuer.gcp_kms]`), which
-/// have reloads of their own: what `POST /admin/agents/reload` and `POST /admin/keys/reload`
-/// compare the file with, to say which sections differ from the ones in force and so need a
-/// restart. Only digests are kept, no value of the config.
+/// (`private_key_pem_path`, `previous_key_paths`, `previous_audit_key_paths`, `[issuer.vault]`,
+/// `[issuer.gcp_kms]`, `[issuer.pkcs11]`), which have reloads of their own: what
+/// `POST /admin/agents/reload` and `POST /admin/keys/reload` compare the file with, to say which
+/// sections differ from the ones in force and so need a restart. Only digests are kept, no value
+/// of the config.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct SectionDigests(BTreeMap<String, [u8; 32]>);
 
@@ -4727,8 +4835,10 @@ impl Config {
                 if let Some(issuer) = v.as_object_mut() {
                     issuer.remove("private_key_pem_path");
                     issuer.remove("previous_key_paths");
+                    issuer.remove("previous_audit_key_paths");
                     issuer.remove("vault");
                     issuer.remove("gcp_kms");
+                    issuer.remove("pkcs11");
                 }
             }
             let name = if v.is_array() {
@@ -5964,6 +6074,7 @@ mod tests {
         other.admin.operators.clear();
         other.issuer.private_key_pem_path = Some("/elsewhere/issuer.pem".into());
         other.issuer.previous_key_paths = vec!["/elsewhere/old.pem".into()];
+        other.issuer.previous_audit_key_paths = vec!["/elsewhere/older.pem".into()];
         assert!(base.differing(&other.section_digests().unwrap()).is_empty());
         other.server.public_url = Some("https://other.example".into());
         other.root_grants.clear();
@@ -7177,6 +7288,31 @@ mod tests {
         assert!(toml.server.allow_insecure_http);
         toml.server.check_public_url().unwrap();
         assert!(!Config::default().server.allow_insecure_http);
+    }
+
+    /// `[outgoing_tls]`: two values, nothing else, and nothing in the text of a config that
+    /// does not change it.
+    #[test]
+    fn outgoing_tls_section_parses_strictly() {
+        let parse = |v: &str| Config::from_toml(&format!("[outgoing_tls]\n{v}\n"));
+        for default in ["", "key_exchange = \"prefer_post_quantum\""] {
+            let cfg = parse(default).unwrap();
+            assert_eq!(cfg, Config::default());
+            let text = toml::to_string(&cfg).unwrap();
+            assert!(!text.contains("outgoing_tls"), "{text}");
+        }
+        let cfg = parse("key_exchange = \"require_post_quantum\"").unwrap();
+        assert_eq!(
+            cfg.outgoing_tls.key_exchange,
+            KeyExchange::RequirePostQuantum
+        );
+        assert_eq!(
+            Config::from_toml(&toml::to_string(&cfg).unwrap()).unwrap(),
+            cfg
+        );
+        for bad in ["key_exchange = \"off\"", "key_exchanges = \"x\""] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
     }
 
     /// `[server.tls]` parses with its two keys, refuses unknown and missing keys, and is unset

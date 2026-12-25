@@ -174,7 +174,7 @@ A failed freshness, strength or account check leaves the session as it was. When
 
 ### Tenants
 
-Multi-tenancy cannot be turned on in this release (`[tenancy] enabled = true` refuses to start). What follows is how the console behaves once it can; with tenancy off the console is exactly as described in the rest of this guide.
+This part is only for a server with tenancy on ([Turning tenancy on](turning-tenancy-on.md)). Multi-tenancy is experimental, off unless you configure it, on main and not in a release yet. With tenancy off the console is exactly as described in the rest of this guide.
 
 With tenancy on, a sign-in has a role per place: on the platform, in the default tenant, and in each other tenant. The platform's own `[[admin_ui.oidc.roles]]` give the first two (`scope = "platform"` or `tenant = "default"` on each entry; an entry with neither gives nothing), and each tenant's `[[console_roles]]` in its `tenant.toml` give that tenant's ([config reference](../reference/config.md#the-tenant-file-tenanttoml)):
 
@@ -274,7 +274,7 @@ When the server cannot use a key of values it keeps sealed, a note on the page s
 
 - **Admin operators** reads the `[[admin.operators]]` entries. `[admin] token` is never reloaded. A list that would leave no admin is refused.
 - **Agents and PEPs** reads `[[agents]]` and `[[peps]]`. Tokens and leases already issued are not revoked.
-- **Issuer keys** reads `[issuer] private_key_pem_path` and `previous_key_paths` and the key files they name. To rotate without breaking tokens, keep the current key file in `previous_key_paths`.
+- **Issuer keys** reads `[issuer] private_key_pem_path`, `previous_key_paths` and `previous_audit_key_paths` and the key files they name. To rotate without breaking tokens, keep the current key file in `previous_key_paths`.
 - **Policies** links to the Policy page, where the policy file is checked and then reloaded.
 
 Each button opens a confirmation that says what the reload does. The agents and keys reloads have safety checks you can turn off there, each with one line on what it guards against. The options all start off, so a reload that one of these checks catches is refused unless you tick that option:

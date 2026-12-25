@@ -5,8 +5,10 @@
  * `examples/fake_mcp` in `ATTENUO_BIN_DIR` (default `<repo>/.bin`). Build them with
  *
  *   cargo build -p attenuo-server && cargo build -p attenuo-proxy --example fake_mcp
+ *   cargo build -p attenuo-server --features testing --example delegated_keys
  *
- * and copy `target/debug/attenuo-server` and `target/debug/examples/fake_mcp` there. Starts both
+ * and copy `target/debug/attenuo-server` and `target/debug/examples/{fake_mcp,delegated_keys}`
+ * there (the last is the server of the delegated token keys' test). Starts server and upstream
  * on free ports with the demo config from `examples/github-leak-demo` and plays `run.sh`.
  */
 
@@ -48,6 +50,7 @@ import {
   TransportError,
   UnauthorizedError,
   VerificationError,
+  verifyToken,
   ExportError,
   crossCheck,
   verifyExport,
@@ -77,8 +80,10 @@ function freePort(): Promise<number> {
   });
 }
 
+const binDir = () => process.env.ATTENUO_BIN_DIR ?? join(ROOT, ".bin");
+
 function binaries(): { server: string; fake: string } {
-  const dir = process.env.ATTENUO_BIN_DIR ?? join(ROOT, ".bin");
+  const dir = binDir();
   const server = join(dir, "attenuo-server");
   const fake = [join(dir, "examples", "fake_mcp"), join(dir, "fake_mcp")].find(existsSync);
   if (!existsSync(server) || !fake) {
@@ -105,6 +110,8 @@ async function startStack(
     edits?: Record<string, string>;
     /** Serve the main listener over TLS (`[server.tls]`, client certificates optional). */
     tls?: { cert: string; key: string; ca: string };
+    /** Another program of `ATTENUO_BIN_DIR` to run in place of `attenuo-server`. */
+    server?: string;
   } = {},
 ): Promise<{ url: string; work: string; procs: ChildProcess[] }> {
   const work = mkdtempSync(join(tmpdir(), "attenuo-it-"));
@@ -113,7 +120,7 @@ async function startStack(
   // Copy them: a shared CARGO_TARGET_DIR can be rebuilt under us mid-test.
   const serverBin = join(work, "attenuo-server");
   const fakeBin = join(work, "fake_mcp");
-  copyFileSync(built.server, serverBin);
+  copyFileSync(opts.server ? join(binDir(), opts.server) : built.server, serverBin);
   copyFileSync(built.fake, fakeBin);
 
   const obPort = await freePort();
@@ -1648,6 +1655,82 @@ describe.skipIf(!enabled)("agents and keys reload against the real server", () =
     };
     expect(jwks.keys.map((k) => k.kid)).toEqual(rotated.verifyingKids);
     expect((await admin.keysReload()).changed).toBe(false);
+  });
+});
+
+describe.skipIf(!enabled)("delegated token keys against a server for tests", () => {
+  // The issuer key and the store in files. No setting turns these keys on yet, so the server is
+  // a program for tests (`crates/attenuo-server/examples/delegated_keys.rs`).
+  let stack = { url: "", work: "", procs: [] as ChildProcess[] };
+  const keyDir = mkdtempSync(join(tmpdir(), "attenuo-it-key-"));
+
+  beforeAll(async () => {
+    const pem = join(keyDir, "issuer.pem");
+    writeKey(pem);
+    stack = await startStack("", [], {
+      server: "examples/delegated_keys",
+      edits: {
+        "[issuer]\n": `[issuer]\nprivate_key_pem_path = "${pem}"\n`,
+        'sqlite_path = ":memory:"': 'sqlite_path = "{work}/audit.sqlite"',
+      },
+    });
+  });
+
+  afterAll(async () => {
+    await stopStack(stack.procs, stack.work);
+    rmSync(keyDir, { recursive: true, force: true });
+  });
+
+  // A verifier needs nothing new for tokens that a delegated key signed: the published keys are
+  // enough. After a withdrawal the tokens of before verify no more, and new ones do.
+  it("verifies a token with the JWKS alone, until its key is withdrawn", async () => {
+    const admin = new AdminClient(stack.url, ADMIN_TOKEN);
+    const client = new AttenuoClient(stack.url);
+    const get = async (path: string) =>
+      (await (await fetch(`${stack.url}/.well-known/${path}`)).json()) as Record<string, unknown>;
+    const kids = (list: unknown) => (list as { kid: string }[]).map((k) => k.kid);
+    const mint = () =>
+      admin.mintRootDev("alice", "https://idp.example", "assistant", { capabilities: "github:*" });
+
+    const old = await mint();
+    const jwks = await get("jwks.json");
+    const signing = old.header.kid as string;
+    expect(kids(jwks.keys)).toEqual([signing]);
+    const { certificates } = await get("attenuo-key-certificates.json");
+    expect(kids(certificates)).toEqual([signing]);
+    const pinned = { issuer: String(old.claims.iss), audience: String(old.claims.aud) };
+    expect((await verifyToken(old.jwt, jwks, pinned)).subject).toBe("alice");
+    expect((await client.inspect(old.jwt, { verify: true })).agent).toBe("assistant");
+
+    const reloaded = await admin.keysReload({ withdrawDelegatedKeys: true });
+    expect(reloaded.refused).toBeUndefined();
+    expect(reloaded.withdrawal!.withdrawn).toEqual([signing]);
+    expect(reloaded.withdrawal!.auditId).toBeTruthy();
+    // The issuer key is another one, which signs the certificates and no token.
+    const [certificate] = (await get("attenuo-key-certificates.json")).certificates as {
+      certified_by: string;
+    }[];
+    expect(certificate!.certified_by).toBe(reloaded.signingKid);
+    expect([signing, reloaded.signingKid, undefined]).not.toContain(reloaded.tokenSigningKid);
+    await expect(verifyToken(old.jwt, await get("jwks.json"), pinned)).rejects.toBeInstanceOf(
+      VerificationError,
+    );
+    const err = await client.renew(old).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect([(err as ApiError).status, (err as ApiError).code]).toEqual([401, "invalid_token"]);
+    const fresh = await mint();
+    expect(fresh.header.kid).toBe(reloaded.tokenSigningKid);
+    await verifyToken(fresh.jwt, await get("jwks.json"), pinned);
+
+    // The reload after a withdrawal is refused: the withdrawal was made all the same.
+    const config = join(stack.work, "config.toml");
+    const text = readFileSync(config, "utf8");
+    writeFileSync(config, "[issuer");
+    const half = await admin.keysReload({ withdrawDelegatedKeys: true });
+    writeFileSync(config, text);
+    expect(half.refused!.error).toBe("keys_config_invalid");
+    expect(half.withdrawal!.withdrawn).toEqual([reloaded.tokenSigningKid]);
+    expect([half.changed, half.auditId]).toEqual([false, undefined]);
   });
 });
 

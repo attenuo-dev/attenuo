@@ -380,6 +380,7 @@ macro_rules! with_cases {
             tenancy_the_marker_is_written_once => cases::tenancy::the_marker_is_written_once, [SignedLog];
             tenancy_a_tenant_chain_without_a_marker_is_refused => cases::tenancy::a_tenant_chain_without_a_marker_is_refused, [SignedLog];
             tenancy_the_step_writes_both_records_once => cases::tenancy::the_step_writes_both_records_once, [SignedLog];
+            tenancy_the_default_chains_record_is_written_at_the_bound => cases::tenancy::the_default_chains_record_is_written_at_the_bound, [SignedLog];
             tenancy_a_prune_past_the_records_keeps_the_store_enabled => cases::tenancy::a_prune_past_the_records_keeps_the_store_enabled, [SignedLog];
             tenancy_a_first_record_naming_another_head_is_refused => cases::tenancy::a_first_record_naming_another_head_is_refused, [SignedLog];
             tenancy_a_first_record_found_may_name_an_older_head => cases::tenancy::a_first_record_found_may_name_an_older_head, [SignedLog];
@@ -393,6 +394,7 @@ macro_rules! with_cases {
             names_a_name_is_served_once_and_retired_only_from_served => cases::names::a_name_is_served_once_and_retired_only_from_served, [];
             names_a_retired_name_is_served_again_only_where_the_store_may => cases::names::a_retired_name_is_served_again_only_where_the_store_may, [];
             names_a_retire_marks_only_its_tenants_cursors_and_counts_its_own_rows => cases::names::a_retire_marks_only_its_tenants_cursors_and_counts_its_own_rows, [SignedLog];
+            names_the_record_of_a_retire_is_written_at_the_bound => cases::names::the_record_of_a_retire_is_written_at_the_bound, [SignedLog];
             // The key rows of customer-held encryption keys (ADR-0040 plan PR 4, schema 21).
             key_rows_insert_and_read_back => cases::key_rows::insert_and_read_back, [];
             key_rows_a_spare_moves_only_for_its_claim => cases::key_rows::a_spare_moves_only_for_its_claim, [];
@@ -409,6 +411,7 @@ macro_rules! with_cases {
             delegated_keys_the_rows_in_force_by_time_and_in_order => cases::delegated_keys::the_rows_in_force_by_time_and_in_order, [];
             delegated_keys_a_withdrawal_takes_every_row_in_force_once => cases::delegated_keys::a_withdrawal_takes_every_row_in_force_once, [];
             delegated_keys_each_tenant_keeps_its_rows => cases::delegated_keys::each_tenant_keeps_its_rows, [];
+            delegated_keys_a_retired_name_keeps_none_in_force => cases::delegated_keys::a_retired_name_keeps_none_in_force, [];
             delegated_keys_a_second_handle_sees_them => cases::delegated_keys::a_second_handle_sees_them, [SecondHandle];
             delegated_keys_a_row_that_does_not_check_is_a_store_error => cases::delegated_keys::a_row_that_does_not_check_is_a_store_error, [RawKeyRows];
             // The DPoP restart fence's node marker (beside the plan's items: a trait method of

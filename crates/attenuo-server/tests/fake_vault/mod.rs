@@ -68,14 +68,16 @@ pub enum Mode {
 pub enum Asks {
     /// A checkpoint or anchor of the audit log.
     Audit,
+    /// The certificate of a delegated token key.
+    Certificates,
     /// Anything else: a token, a block of one, or what a start signs.
     Tokens,
 }
 
 impl Asks {
     /// The audit log signs the length of a context string in four bytes, the string, and the
-    /// payload. The issuer's own contexts start with `attenuo-ou-` and `attenuo-signer-`, and
-    /// a token is base64url text.
+    /// payload. The issuer's own contexts start with `attenuo-ou-`, `attenuo-signer-` and
+    /// `attenuo-delegation-`, and a token is base64url text.
     fn of(body: &[u8]) -> Self {
         let input = serde_json::from_slice::<Value>(body)
             .ok()
@@ -83,7 +85,9 @@ impl Asks {
             .unwrap_or_default();
         let context = input.get(4..).unwrap_or_default();
         let own = ["attenuo-ou-", "attenuo-signer-"];
-        if context.starts_with(b"attenuo-")
+        if context.starts_with(b"attenuo-delegation-") {
+            Self::Certificates
+        } else if context.starts_with(b"attenuo-")
             && !own.iter().any(|c| context.starts_with(c.as_bytes()))
         {
             Self::Audit

@@ -542,7 +542,7 @@ fn exchange_sync(
                     // (`clientauth::refuse_before_commit`).
                     return Err(clientauth::refuse_before_commit(
                         state,
-                        client.replay_key(),
+                        client.replay_key(tenant.id()).as_deref(),
                         tenant.id(),
                         client.id(),
                         mark,

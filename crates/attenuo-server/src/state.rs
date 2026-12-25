@@ -7,7 +7,7 @@ use anyhow::Context;
 use attenuo_audit::{AuditLog, AuditStore, ServerStore, SqliteAudit, SqliteLeaseStore};
 use attenuo_core::TenantId;
 use attenuo_policy::{PolicyEngine, PolicyEngineBuilder};
-use attenuo_token::{Issuer, IssuerConfig};
+use attenuo_token::IssuerConfig;
 use sha2::Digest;
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
@@ -16,6 +16,7 @@ use crate::actor::ActorTrustRegistry;
 use crate::authz::Pipeline;
 use crate::clientauth::{ClientRules, SharedClients};
 use crate::config::{ActorAuth, Config};
+use crate::encryption::of_server::EncryptionStart;
 use crate::external_signer::limiter::Limiter;
 use crate::idp::IdpRegistry;
 use crate::issuer_keys::{IssuerKeys, SharedKeys};
@@ -30,9 +31,8 @@ pub struct AppState {
     /// The tenants, each with its keys, policy, clients, IdPs and the rest
     /// ([`crate::tenant`]). Private: platform code reads it through [`AppState::tenants`].
     tenants: TenantRegistry,
-    /// `[tenancy]` with tenancy on ([`crate::tenancy`]); `None` without it, and always at a
-    /// real start until a later release accepts `enabled = true`. The tenant routes are
-    /// mounted only when it is set.
+    /// `[tenancy]` with tenancy on ([`crate::tenancy`]); `None` without it. The tenant routes
+    /// are mounted only when it is set.
     tenancy: Option<Arc<crate::tenancy::Tenancy>>,
     /// With tenancy on, the store's key for what is shown of the tenants' files
     /// ([`crate::tenancy::digests`]).
@@ -70,11 +70,12 @@ pub struct AppState {
     /// It holds whether each pool's shares were over its tenants' total at the last change
     /// (by `metrics::SHARE_POOLS` index), so a change of that is logged once.
     pub(crate) shares_lock: std::sync::Mutex<[bool; 4]>,
-    /// The limit on how often the key service (`[issuer.vault]` or `[issuer.gcp_kms]`) is asked
-    /// for signatures (`max_signatures_per_second`), for every signer of this server: the default
-    /// tenant's, the platform chain's and each tenant's hold shares of it. Made at the start and kept, so
-    /// no reload fills it again; a keys reload changes its rate, and each change of the keys in
-    /// force says who signs through it ([`AppState::signers_changed`]).
+    /// The limit on how often the key service (`[issuer.vault]`, `[issuer.gcp_kms]` or
+    /// `[issuer.pkcs11]`) is asked for signatures (`max_signatures_per_second`), for every signer
+    /// of this server: the default tenant's, the platform chain's and each tenant's hold shares
+    /// of it. Made at the start and kept, so no reload fills it again; a keys reload changes its
+    /// rate, and each change of the keys in force says who signs through it
+    /// ([`AppState::signers_changed`]).
     pub(crate) signature_limiter: Arc<Limiter>,
     /// The lease registry, unscoped. It shares the audit log's SQLite file unless that is
     /// `:memory:`. Private: platform jobs read it through [`AppState::unscoped_leases`]; a
@@ -194,6 +195,10 @@ pub struct AppState {
     /// `[admin_ui.oidc]`: console sign-in, with its sign-ins and sessions in the store
     /// ([`crate::console_oidc`]); `None` when the section is absent.
     pub(crate) console_oidc: Option<Arc<crate::console_oidc::ConsoleOidc>>,
+    /// The delegated keys of the default tenant's tokens (`crate::delegated_keys`): the ones
+    /// that sign them, or, while the issuer key signs them, which is always so on a real start,
+    /// those that did before and are in force still.
+    delegated_keys: crate::delegated_keys::Keeper,
     /// The thread that keeps the DPoP liveness marker ahead of the clock; `None` for
     /// `:memory:`. Its drop runs before the single-writer fence below is released: it closes
     /// the marker, so no `Dpop` still held elsewhere (a router, a request) can move the
@@ -229,6 +234,14 @@ impl StoreRelease {
     }
 }
 
+/// Refuse delegated token keys where they are not built yet.
+fn refuse_with_delegated_keys(config: &Config) -> anyhow::Result<()> {
+    if config.tenancy.as_ref().is_some_and(|t| t.enabled) {
+        anyhow::bail!("token_signing = \"delegated\" cannot be used with [tenancy] enabled yet");
+    }
+    Ok(())
+}
+
 /// One predicate for "tenancy is on": the routes' scope gate keys on
 /// [`AppState::tenancy`], the platform records' chain on the store's rules
 /// ([`AppState::platform_records_required`]). A state that turns tenancy on must run the
@@ -254,13 +267,13 @@ pub(crate) fn same_tenancy_predicate(
 /// [`TenancyStart::Shipped`]; the others exist in the tests only.
 #[derive(Clone)]
 enum TenancyStart {
-    /// A server's start: `[tenancy] enabled = true` is refused until a release accepts it, and
-    /// the store's rules run with tenancy off.
+    /// A server's start: tenancy is on when the config's `[tenancy]` says `enabled = true`,
+    /// and the store's rules run either way.
     Shipped,
-    /// Tests: `[tenancy] enabled = true` is accepted, as that release will. Nothing else
-    /// differs from [`TenancyStart::Shipped`].
+    /// Tests: [`TenancyStart::Shipped`], with this resolver for the names of the tenants'
+    /// egress rule.
     #[cfg(any(test, feature = "testing"))]
-    Accepted(Option<Arc<dyn reqwest::dns::Resolve>>),
+    WithResolver(Arc<dyn reqwest::dns::Resolve>),
     /// Tests: [`TenancyStart::Shipped`] without the store's rules: what a server without
     /// tenancy is held against, to show that the rules change nothing for it.
     #[cfg(test)]
@@ -268,15 +281,6 @@ enum TenancyStart {
 }
 
 impl TenancyStart {
-    /// `[tenancy] enabled = true` is accepted.
-    fn accepts_tenancy(&self) -> bool {
-        match self {
-            #[cfg(any(test, feature = "testing"))]
-            Self::Accepted(_) => true,
-            _ => false,
-        }
-    }
-
     /// The store's tenancy rules run.
     fn runs_store_rules(&self) -> bool {
         match self {
@@ -291,11 +295,33 @@ impl TenancyStart {
         let tenancy = crate::tenancy::Tenancy::from_config(config)?;
         Ok(match self {
             #[cfg(any(test, feature = "testing"))]
-            Self::Accepted(Some(resolver)) => {
+            Self::WithResolver(resolver) => {
                 tenancy.map(|t| t.with_resolver_for_tests(Arc::clone(resolver)))
             }
             _ => tenancy,
         })
+    }
+}
+
+/// What only the tests' constructors turn on at a start ([`AppState::start`]).
+#[derive(Clone)]
+struct Seams {
+    /// How the start takes `[tenancy]`.
+    tenancy: TenancyStart,
+    /// How the start takes `[encryption]`.
+    encryption: EncryptionStart,
+    /// Sign the default tenant's tokens with delegated keys of these times. Only the
+    /// constructors for tests set it.
+    delegated: Option<crate::config::DelegatedKeyTimes>,
+}
+
+impl From<TenancyStart> for Seams {
+    fn from(tenancy: TenancyStart) -> Self {
+        Self {
+            tenancy,
+            encryption: EncryptionStart::Shipped,
+            delegated: None,
+        }
     }
 }
 
@@ -319,26 +345,20 @@ impl AppState {
         config: &Config,
         clock: Arc<dyn attenuo_core::Clock>,
     ) -> anyhow::Result<Self> {
-        Self::from_config_on_configured_store(config, clock, TenancyStart::Shipped)
+        Self::from_config_on_configured_store(config, clock, TenancyStart::Shipped.into())
     }
 
     /// The start on the store `[store]` names, with every check a real start makes.
     fn from_config_on_configured_store(
         config: &Config,
         clock: Arc<dyn attenuo_core::Clock>,
-        tenancy: TenancyStart,
+        seams: Seams,
     ) -> anyhow::Result<Self> {
         config.store.check(&config.audit)?;
         if config.store.is_postgres() {
-            return Self::from_config_on_configured_postgres(config, clock, tenancy);
+            return Self::from_config_on_configured_postgres(config, clock, seams);
         }
-        Self::start(
-            config,
-            clock,
-            Storage::Sqlite(None),
-            tenancy,
-            &Default::default(),
-        )
+        Self::start(config, clock, Storage::Sqlite(None), seams)
     }
 
     /// `[store] backend = "postgres"`: the store and the leader lease from `[store]`, with
@@ -348,7 +368,7 @@ impl AppState {
     fn from_config_on_configured_postgres(
         config: &Config,
         clock: Arc<dyn attenuo_core::Clock>,
-        tenancy: TenancyStart,
+        seams: Seams,
     ) -> anyhow::Result<Self> {
         let store = &config.store;
         tracing::warn!(
@@ -378,8 +398,7 @@ impl AppState {
                 leader: store.leader_config(),
                 checks: Some(Box::new(wiring)),
             },
-            tenancy,
-            &Default::default(),
+            seams,
         )
     }
 
@@ -388,7 +407,7 @@ impl AppState {
     fn from_config_on_configured_postgres(
         _config: &Config,
         _clock: Arc<dyn attenuo_core::Clock>,
-        _tenancy: TenancyStart,
+        _seams: Seams,
     ) -> anyhow::Result<Self> {
         anyhow::bail!(
             "[store] backend = \"postgres\" needs a server built with the `postgres` feature \
@@ -456,18 +475,14 @@ impl AppState {
         clock: Arc<dyn attenuo_core::Clock>,
         storage: Storage,
     ) -> anyhow::Result<Self> {
-        Self::start(
-            config,
-            clock,
-            storage,
-            TenancyStart::Shipped,
-            &Default::default(),
-        )
+        Self::start(config, clock, storage, TenancyStart::Shipped.into())
     }
 
     /// Tests: a server with `[encryption]` in its config, which is accepted here as a release
     /// that turns sealing on will accept it: the one difference from a real start is that the
-    /// refusal of the section is skipped, and what `keys` brings of the test's own.
+    /// refusal of the section is skipped, and what `keys` brings of the test's own. With
+    /// `delegated` the default tenant's tokens are signed by delegated keys of these times, as
+    /// with [`AppState::from_config_with_delegated_keys_for_tests`].
     ///
     /// # Errors
     ///
@@ -478,34 +493,14 @@ impl AppState {
         clock: Arc<dyn attenuo_core::Clock>,
         storage: Storage,
         keys: crate::encryption::of_server::TestKeys,
+        delegated: Option<crate::config::DelegatedKeyTimes>,
     ) -> anyhow::Result<Self> {
-        Self::start(
-            config,
-            clock,
-            storage,
-            TenancyStart::Shipped,
-            &crate::encryption::of_server::EncryptionStart::Accepted(keys),
-        )
-    }
-
-    /// Tests: [`AppState::from_config`] with `config`'s `[tenancy] enabled = true` accepted,
-    /// as a release that turns tenancy on will accept it: the one difference from a real start
-    /// is that the refusal of the section is skipped. Everything else is the real start's
-    /// path, on the store `[store]` names: on Postgres the checks of the logins, of a pooler
-    /// and of the clock run too, the tenants are read, their chains given their keys before
-    /// anything is signed (and before the full rollback check, which judges every registered
-    /// tenant), and the state is built with them.
-    ///
-    /// # Errors
-    ///
-    /// As [`AppState::from_config`].
-    #[cfg(test)]
-    pub(crate) fn from_config_accepting_tenancy_for_tests(config: &Config) -> anyhow::Result<Self> {
-        Self::from_config_on_configured_store(
-            config,
-            attenuo_core::clock::system_clock(),
-            TenancyStart::Accepted(None),
-        )
+        let seams = Seams {
+            tenancy: TenancyStart::Shipped,
+            encryption: EncryptionStart::Accepted(keys),
+            delegated,
+        };
+        Self::start(config, clock, storage, seams)
     }
 
     /// Tests: [`AppState::from_config`] with every check of a real start on the store `[store]`
@@ -518,38 +513,94 @@ impl AppState {
         Self::from_config_on_configured_store(
             config,
             attenuo_core::clock::system_clock(),
-            TenancyStart::WithoutStoreRules,
+            TenancyStart::WithoutStoreRules.into(),
         )
     }
 
-    /// The start. Every path a config reaches passes [`TenancyStart::Shipped`].
+    /// Tests: [`AppState::from_config`] with the default tenant's tokens signed by delegated
+    /// keys of these `times`, as a release that accepts `token_signing = "delegated"` will start
+    /// it, on the store `[store]` names and with every check of a real start. The issuer key, in
+    /// a file or held by the key service, certifies the keys. No setting reaches this.
+    ///
+    /// # Errors
+    ///
+    /// As [`AppState::from_config`]; a config with `[tenancy]` on, for which delegated keys are
+    /// not built; a first key that cannot be made.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn from_config_with_delegated_keys_for_tests(
+        config: &Config,
+        clock: Arc<dyn attenuo_core::Clock>,
+        times: crate::config::DelegatedKeyTimes,
+    ) -> anyhow::Result<Self> {
+        let seams = Seams {
+            delegated: Some(times),
+            ..TenancyStart::Shipped.into()
+        };
+        Self::from_config_on_configured_store(config, clock, seams)
+    }
+
+    /// Tests: [`AppState::from_config_with_delegated_keys_for_tests`] on the Postgres store and
+    /// with the leader lease of [`AppState::from_config_on_postgres`]. No setting reaches this.
+    ///
+    /// # Errors
+    ///
+    /// As those two.
+    #[cfg(all(feature = "postgres", any(test, feature = "testing")))]
+    #[doc(hidden)]
+    pub fn from_config_on_postgres_with_delegated_keys_for_tests(
+        config: &Config,
+        clock: Arc<dyn attenuo_core::Clock>,
+        postgres: &attenuo_audit::PostgresConfig,
+        leader: attenuo_audit::LeaderConfig,
+        times: crate::config::DelegatedKeyTimes,
+    ) -> anyhow::Result<Self> {
+        check_postgres_seam(config, postgres)?;
+        let storage = Storage::Postgres {
+            config: Box::new(postgres.clone()),
+            leader,
+            checks: None,
+        };
+        let seams = Seams {
+            delegated: Some(times),
+            ..TenancyStart::Shipped.into()
+        };
+        Self::start(config, clock, storage, seams)
+    }
+
+    /// The start. `seams` are the defaults on every path a config reaches: only the tests'
+    /// constructors above set them.
     fn start(
         config: &Config,
         clock: Arc<dyn attenuo_core::Clock>,
         storage: Storage,
-        tenancy: TenancyStart,
-        how: &crate::encryption::of_server::EncryptionStart,
+        seams: Seams,
     ) -> anyhow::Result<Self> {
+        // Before the first client is made, and for the whole process.
+        config.outgoing_tls.apply()?;
+        let tenancy = seams.tenancy;
         // The tenants' keys go on their chains here: one pass.
         let pass = attenuo_audit::KeyPass::default();
         let _pass = pass.enter();
-        // `[tenancy] enabled = true` is refused until a later release turns tenancy on
-        // (ADR-0039, plan PR 13): nothing half built is reachable from a config.
-        if let Some(t) = &config.tenancy {
-            if !tenancy.accepts_tenancy() {
-                t.refuse_at_start()?;
-            }
-        }
         // `[encryption]` is refused until a later release turns sealing on (ADR-0040, plan
         // PR 7): it is built and tested, but no config reaches it.
         let place = storage.place(&config.audit.sqlite_path);
         let encryption = crate::encryption::of_server::OfServer::at_start(
             config,
-            how,
+            &seams.encryption,
             place,
             storage.database(&config.audit.sqlite_path),
             storage.node_name(),
         )?;
+        // Who signs the tokens: refused here when the config asks for delegated keys, before
+        // the key service is asked for anything.
+        let delegated = match seams.delegated {
+            Some(times) => Some(times),
+            None => config.issuer.delegated_key_times()?,
+        };
+        if delegated.is_some() {
+            refuse_with_delegated_keys(config)?;
+        }
         config.check_server_names()?;
         config.check_ext_authz()?;
         config.check_upstream_credentials()?;
@@ -645,7 +696,11 @@ impl AppState {
             crate::external_signer::ExternalKey::of(&config.issuer)
                 .and_then(|key| key.max_signatures_per_second()),
         );
-        let issuer = load_issuer(config, &signature_limiter, &metrics)?;
+        let mut issuer = crate::issuer_load::load_issuer(config, &signature_limiter, &metrics)?;
+        if delegated.is_some() {
+            // From here on the issuer key signs no token, whatever becomes of the keys.
+            issuer = issuer.with_delegated_tokens();
+        }
         // Server DPoP nonces are keyed by the issuer's private key (see `crate::dpop`), or, for
         // an external signer, by its signature over a fixed message (ADR-0035).
         let key_secret = crate::external_signer::secret::key_secret(&issuer, None)?;
@@ -994,6 +1049,18 @@ impl AppState {
             user_exchange,
         });
 
+        let delegated_keys = crate::delegated_keys::Keeper::start(
+            crate::delegated_keys::Manager::new(crate::delegated_keys::Parts {
+                stores: default_tenant.stores.clone(),
+                keys: default_tenant.keys.clone(),
+                leadership: Arc::clone(&leadership),
+                clock: Arc::clone(&clock),
+                metrics: Arc::clone(&metrics),
+                times: delegated,
+                longest: max_ttl(config)?.max(config.approvals.ttl()),
+            }),
+        )?;
+
         let state = Self {
             tenants: TenantRegistry::with_default(default_tenant),
             tenancy: None,
@@ -1060,6 +1127,7 @@ impl AppState {
             worker_gate: workers.clone(),
             leadership,
             console_oidc,
+            delegated_keys,
             dpop_heartbeat,
             release,
         };
@@ -1072,8 +1140,7 @@ impl AppState {
         // With tenancy on, the platform's policy and the tenants, before the state serves
         // (plan PR 9, [`AppState::install_tenancy`]): the only start with tenancy on goes
         // through it, so none starts without the guard, the reservation of its ids and the
-        // size bound. Unreachable from a config until `enabled = true` is accepted: it is
-        // refused above.
+        // size bound.
         let state = match at_start {
             Some(at_start) => state.install_tenancy(at_start),
             None => Ok(state),
@@ -1085,6 +1152,11 @@ impl AppState {
                 .map_err(anyhow::Error::msg)?;
         }
         Ok(state)
+    }
+
+    /// The delegated token keys of the default tenant (`crate::delegated_keys`).
+    pub(crate) fn delegated_keys(&self) -> &crate::delegated_keys::Keeper {
+        &self.delegated_keys
     }
 
     /// Tests: a start on SQLite with `config`'s `[tenancy] enabled = true`, on a store that is
@@ -1103,13 +1175,11 @@ impl AppState {
         )
     }
 
-    /// Tests: the store of `storage` made and marked as `attenuo store enable-tenancy` marks
-    /// it, unless it is already, and a real start on it with `config`'s `[tenancy] enabled =
-    /// true` accepted ([`TenancyStart::Accepted`]): the first start (on Postgres the first
-    /// takeover) writes the records that finish the step. The store is read as a build that
-    /// reads those records will read it. A config with the store in memory, which is never
-    /// enabled, gets a new file beside its tenants directory. `resolver` resolves the names of
-    /// the tenants' egress rule.
+    /// Tests: the store of `storage` made and marked as `attenuo store enable-tenancy` marks it,
+    /// unless it is already, and a real start on it with `config`'s `[tenancy]`: the first start
+    /// (on Postgres the first takeover) writes the records that finish the step. A config with
+    /// the store in memory, which is never enabled, gets a new file beside its tenants directory.
+    /// `resolver` resolves the names of the tenants' egress rule.
     ///
     /// # Errors
     ///
@@ -1145,12 +1215,10 @@ impl AppState {
                 if !path.exists() {
                     drop(attenuo_audit::SqliteAudit::open(&path)?);
                 }
-                attenuo_audit::read_as_tenancy_build_for_tests(&config.audit.sqlite_path);
                 attenuo_audit::sqlite::enable_tenancy(&path, &ask)?;
             }
             #[cfg(feature = "postgres")]
             Storage::Postgres { config: pg, .. } => {
-                attenuo_audit::read_as_tenancy_build_for_tests(&pg.schema);
                 match attenuo_audit::postgres::enable_tenancy(pg, &ask) {
                     Ok(_) => {}
                     // Another node of the test leads: it runs on a store marked before.
@@ -1160,20 +1228,15 @@ impl AppState {
                 }
             }
         }
-        Self::start(
-            &config,
-            clock,
-            storage,
-            TenancyStart::Accepted(resolver),
-            &Default::default(),
-        )
+        let how = resolver.map_or(TenancyStart::Shipped, TenancyStart::WithResolver);
+        Self::start(&config, clock, storage, how.into())
     }
 
     /// Turn tenancy on for a state that does not serve yet (plan PR 9): the one place a state
-    /// gets `[tenancy]`, at a real start ([`AppState::from_config`], once `enabled = true` is
-    /// accepted) and in the tests alike. What it puts in force was read by
-    /// [`TenancyAtStart::prepare`]: at a start before the stores opened, and the tenants'
-    /// chain keys were put on the store then ([`TenancyAtStart::install_on`]). In order:
+    /// gets `[tenancy]`, at a real start ([`AppState::from_config`]) and in the tests alike. What
+    /// it puts in force was read by [`TenancyAtStart::prepare`]: at a start before the stores
+    /// opened, and the tenants' chain keys were put on the store then
+    /// ([`TenancyAtStart::install_on`]). In order:
     ///
     /// 1. the admin credentials with tenancy on;
     /// 2. the default tenant's engine with the tenancy bounds, which
@@ -1249,8 +1312,7 @@ impl AppState {
         Ok(self)
     }
 
-    /// `[tenancy]` with tenancy on, `None` otherwise (always, at a real start, until tenancy
-    /// is accepted).
+    /// `[tenancy]` with tenancy on, `None` otherwise.
     pub fn tenancy(&self) -> Option<&Arc<crate::tenancy::Tenancy>> {
         self.tenancy.as_ref()
     }
@@ -1847,149 +1909,6 @@ pub(crate) fn max_ttl(config: &Config) -> anyhow::Result<Duration> {
     Ok(Duration::seconds(secs))
 }
 
-/// Read the issuer key, or generate it (and write it if a path is configured), or connect to
-/// the external signer that holds it (`[issuer.vault]`, ADR-0035, or `[issuer.gcp_kms]`,
-/// ADR-0041) and check that it signs.
-fn load_issuer(
-    config: &Config,
-    limiter: &Arc<Limiter>,
-    metrics: &Arc<Metrics>,
-) -> anyhow::Result<Issuer> {
-    let ic = issuer_config(config)?;
-    check_key_source(&config.issuer)?;
-    let tenancy = config.tenancy.as_ref().is_some_and(|t| t.enabled);
-    crate::external_signer::gcp_kms::check_tenancy(&config.issuer, tenancy)?;
-    let external = crate::external_signer::ExternalKey::of(&config.issuer);
-    let mut issuer = match (external, &config.issuer.private_key_pem_path) {
-        (Some(key), _) => key.issuer(ic, crate::tenant::DEFAULT_TENANT, limiter, metrics)?,
-        (None, Some(path)) if path.exists() => {
-            let pem = std::fs::read_to_string(path)
-                .with_context(|| format!("reading issuer key {}", path.display()))?;
-            crate::issuer_keys::signing_key(ic, path, &pem)?
-        }
-        (None, Some(path)) => {
-            let issuer = Issuer::generate(ic);
-            write_private_key(path, &issuer.private_key_pem())?;
-            tracing::info!(path = %path.display(), "generated a new issuer key");
-            issuer
-        }
-        (None, None) => {
-            tracing::warn!(
-                "issuer.private_key_pem_path is not set; using an ephemeral key \
-                 (tokens will not survive a restart)"
-            );
-            Issuer::generate(ic)
-        }
-    };
-    for path in &config.issuer.previous_key_paths {
-        let pem = std::fs::read_to_string(path)
-            .with_context(|| format!("reading previous issuer key {}", path.display()))?;
-        crate::issuer_keys::previous_key_id(path, &pem)?;
-        issuer
-            .trust_previous_key(&pem)
-            .with_context(|| format!("parsing previous issuer key {}", path.display()))?;
-    }
-    tracing::info!(
-        public_key = %issuer.public_key_pem().trim(),
-        kid = %issuer.key_id(),
-        previous_keys = issuer.trusted_public_keys().len() - 1,
-        "issuer public key"
-    );
-    Ok(issuer)
-}
-
-/// At most one source of the signing key: a key file or an external signer.
-///
-/// # Errors
-///
-/// When more than one of `private_key_pem_path`, `[issuer.vault]` and `[issuer.gcp_kms]` is set.
-pub(crate) fn check_key_source(issuer: &crate::config::IssuerSection) -> anyhow::Result<()> {
-    crate::external_signer::gcp_kms::check_only_source(issuer)?;
-    if issuer.vault.is_some() && issuer.private_key_pem_path.is_some() {
-        anyhow::bail!(
-            "[issuer] sets both private_key_pem_path and [issuer.vault]: the signing key is either in a file or held by Vault. To move from the file to Vault, remove private_key_pem_path and list the file in previous_key_paths so that tokens it signed keep verifying"
-        );
-    }
-    Ok(())
-}
-
-/// The issuer whose key `[issuer.vault]` holds: connect, trust the key's other versions, and
-/// run the self-test, so a signer that cannot sign stops the server before it serves. The
-/// signer signs for `tenant`, with a share of `limiter`. `once`: not again in a takeover for a
-/// key that passed before ([`crate::external_signer::SelfTest::Once`]).
-///
-/// # Errors
-///
-/// As [`crate::external_signer::vault::connect`], and when the self-test fails.
-pub(crate) fn external_issuer(
-    ic: IssuerConfig,
-    vault: &crate::config::VaultSignerSection,
-    tenant: &str,
-    limiter: &Arc<Limiter>,
-    metrics: &Arc<Metrics>,
-    once: bool,
-) -> anyhow::Result<Issuer> {
-    let signer = crate::external_signer::vault::connect(
-        vault,
-        tenant,
-        limiter,
-        &|var| std::env::var_os(var),
-        Some(Arc::clone(metrics)),
-    )?;
-    let named = |label: &str, version: &u64| format!("{label} version {version}");
-    let test = if once {
-        crate::external_signer::SelfTest::once_of(vault)
-    } else {
-        crate::external_signer::SelfTest::Always
-    };
-    issuer_of_signer(ic, signer, "[issuer.vault]", "Vault", &test, named)
-}
-
-/// The issuer whose key `signer` holds: trust the key's other versions, and run the self-test.
-/// `at` is the config section, `holder` who has the key, and `named` a version of the key from
-/// its label and the version, for the messages; `test` says when the self-test runs.
-///
-/// # Errors
-///
-/// When a public key is refused, and when the self-test fails.
-pub(crate) fn issuer_of_signer<B: crate::external_signer::Backend>(
-    ic: IssuerConfig,
-    signer: crate::external_signer::Signer<B>,
-    at: &str,
-    holder: &str,
-    test: &crate::external_signer::SelfTest,
-    named: impl Fn(&str, &B::Version) -> String,
-) -> anyhow::Result<Issuer> {
-    let signer = Arc::new(signer);
-    let signing = &signer.signing_version().version;
-    let mut issuer = Issuer::with_external_signer(ic, signer.clone())
-        .with_context(|| format!("{at}: the public key of {}", named(signer.label(), signing)))?;
-    for v in signer.other_versions() {
-        issuer
-            .trust_previous_public_key(v.public_key)
-            .with_context(|| {
-                format!(
-                    "{at}: the public key of {}",
-                    named(signer.label(), &v.version)
-                )
-            })?;
-    }
-    test.run(&issuer).with_context(|| {
-        format!(
-            "{at}: the self-test signature of {} failed",
-            named(signer.label(), signing)
-        )
-    })?;
-    signer.connected();
-    tracing::info!(
-        key = %signer.label(),
-        version = signing,
-        other_versions = ?signer.other_versions().iter().map(|v| &v.version).collect::<Vec<_>>(),
-        "the issuer key is held by {holder}, and its self-test passed"
-    );
-    Ok(issuer)
-}
-
 /// With an external signer (ADR-0035), refuse to start when a key that signed an audit
 /// checkpoint or prune anchor the log holds is not among the verifying keys: `audit verify`
 /// would then report them as signed by an unknown key. The keys come from Vault and
@@ -1997,12 +1916,14 @@ pub(crate) fn issuer_of_signer<B: crate::external_signer::Backend>(
 /// one without anyone asking; a keys reload refuses the same (`keys_reload_drops_audit_key`).
 /// With Google Cloud KMS they come from the versions the config names, so there it is a version
 /// left out of `verify_versions`.
+/// An HSM (`[issuer.pkcs11]`) has one key for the issuer, so there the earlier ones can only
+/// come from `previous_key_paths`.
 /// A key file is not checked here, as before external signers.
 fn check_external_audit_kids(keys: &IssuerKeys, audit: &dyn AuditLog) -> anyhow::Result<()> {
     let Some(backend) = keys.issuer.signer_backend() else {
         return Ok(());
     };
-    let trusted = keys.kids();
+    let trusted = keys.audit_kids();
     let missing: Vec<String> = audit
         .signing_kids()?
         .into_iter()
@@ -2015,6 +1936,18 @@ fn check_external_audit_kids(keys: &IssuerKeys, audit: &dyn AuditLog) -> anyhow:
              previous_key_paths), so `audit verify` would fail. Name the version in \
              verify_versions and its kid in expected_kids, or put the key's public file in \
              previous_key_paths",
+            missing
+                .iter()
+                .map(|k| format!("`{k}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    if !missing.is_empty() && backend == crate::external_signer::pkcs11::BACKEND {
+        anyhow::bail!(
+            "[issuer.pkcs11]: the audit log holds checkpoints or anchors signed by kid {}, which \
+             is not among the verifying keys (the HSM's key, and previous_key_paths), so `audit \
+             verify` would fail. Put the key's public file in previous_key_paths",
             missing
                 .iter()
                 .map(|k| format!("`{k}`"))
@@ -2692,13 +2625,12 @@ pub(crate) fn give_chain_key<
     })?;
     // The signer first: a chain first given keys trusts its signer from the start, so it
     // never has an entry with no signer (which would read as a chain with no key).
-    let signed = kept && audit.chain_signer_kid(&tenant).as_deref() == Some(&keys.issuer.key_id());
+    let signer = keys.issuer.detached_signer();
+    let signed = kept && audit.chain_signer_kid(&tenant).as_deref() == Some(&signer.kid());
     let set = if signed {
         Ok(())
     } else {
-        audit
-            .chain_set_signer(&tenant, Some(keys.issuer.detached_signer()))
-            .map(drop)
+        audit.chain_set_signer(&tenant, Some(signer)).map(drop)
     };
     set.and_then(|()| audit.chain_apply_trust(&tenant, trust))
         .map_err(|e| ChainRefusal::of_store(name, keys, &e))
@@ -4388,6 +4320,19 @@ fn watch_signer<A: Send + Sync + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The check that a section which accepts `token_signing = "delegated"` will meet: tenancy
+    /// has its delegated keys not yet.
+    #[test]
+    fn delegated_keys_are_refused_with_tenancy() {
+        let mut config = Config::default();
+        refuse_with_delegated_keys(&config).unwrap();
+        config.tenancy = Some(toml::from_str("enabled = true").unwrap());
+        let e = refuse_with_delegated_keys(&config).unwrap_err();
+        assert!(e.to_string().contains("[tenancy]"), "{e}");
+        config.tenancy = Some(toml::from_str("enabled = false").unwrap());
+        refuse_with_delegated_keys(&config).unwrap();
+    }
 
     /// The handle of the key rows overwrites what it deletes, as those of the log and the
     /// leases do (`store_tests/server_tests.rs`), and holds the file until it is closed.

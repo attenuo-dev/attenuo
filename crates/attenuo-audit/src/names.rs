@@ -6,8 +6,10 @@
 //! `served` row the first time a tenant directory of that name is seen; a missing directory
 //! never changes the row. A name is retired only by an explicit act of a platform operator
 //! ([`AuditTenancy::tenant_name_retire`](crate::AuditTenancy::tenant_name_retire)), which
-//! also marks the tenant's export cursors inactive; a retired name is not served again unless
-//! the operator confirms it for the same party ([`NameCounts::digest`]).
+//! also marks the tenant's export cursors inactive and withdraws the delegated token keys made
+//! under the name; a retired name is not served again unless the operator confirms it for the
+//! same party ([`NameCounts::digest`]), and not while such a key is in force
+//! ([`NameCounts::keys_in_force`]).
 //!
 //! **Who writes.** The table is the platform's: on Postgres only a transaction in the
 //! platform scope reads or writes it, and a role that is not a member of the schema's owner
@@ -20,6 +22,7 @@
 use attenuo_core::TenantId;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 use crate::error::AuditError;
@@ -28,9 +31,17 @@ use crate::error::AuditError;
 /// to the platform chain.
 pub const TOOL_TENANT_RETIRED: &str = "tenant.retired";
 
+/// The reason of the `deny` that follows the allowed [`TOOL_TENANT_RETIRED`] record in each chain
+/// that may hold one of a retire that was not made.
+pub const TENANT_NOT_RETIRED: &str = "admin_action_not_audited";
+
 /// The tool of the record that serves a retired name again, written to the platform chain and
 /// to the tenant's own chain.
 pub const TOOL_TENANT_NAME_REUSED: &str = "tenant.name_reused";
+
+/// The code of the refusal to serve a name again while a delegated token key made under it is in
+/// force ([`NameCounts::keys_in_force`]).
+pub const TENANT_NAME_KEYS_IN_FORCE: &str = "tenant_name_keys_in_force";
 
 /// The most rows [`AuditTenancy::tenant_names`](crate::AuditTenancy::tenant_names) reads: a
 /// store that holds more refuses the read (fail closed) rather than leave a name out.
@@ -108,6 +119,14 @@ pub struct NameCounts {
     pub open_notices: u64,
     /// Export cursors still active.
     pub active_export_cursors: u64,
+    /// Until when a token of the name's last delegated token key could verify, Unix seconds:
+    /// the latest `verify_until` of the rows of [`DelegatedKeysIn`](crate::DelegatedKeysIn) that
+    /// are not withdrawn and did not end an hour ago or longer. `None` when there is none, and
+    /// not in the JSON then, which is as it was without this count. A retire withdraws them
+    /// all, so there is none after it; a name that has one is not served again
+    /// ([`NameCounts::keys_in_force`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delegated_keys_until: Option<i64>,
 }
 
 /// What a confirmation binds beside the name and the counts ([`NameCounts::digest`]).
@@ -122,6 +141,24 @@ pub struct ConfirmBinding<'a> {
 }
 
 impl NameCounts {
+    /// The refusal to serve `tenant` again while a delegated token key made under the name is in
+    /// force: whoever is served under it would trust that key. `None` when there is none.
+    pub fn keys_in_force(&self, tenant: &TenantId) -> Option<AuditError> {
+        self.delegated_keys_until.map(|until| {
+            let until = OffsetDateTime::from_unix_timestamp(until)
+                .ok()
+                .and_then(|t| t.format(&Rfc3339).ok())
+                .unwrap_or_else(|| until.to_string());
+            AuditError::Tenancy {
+                code: TENANT_NAME_KEYS_IN_FORCE,
+                detail: format!(
+                    "a delegated token key made under the name {tenant} is in force until {until} \
+                     and was not withdrawn; the name can be served again an hour after that"
+                ),
+            }
+        })
+    }
+
     /// The digest an operator confirms to serve `tenant` again: the SHA-256, in lower-case
     /// hex, of the JSON `{"tenant": <name>, "retired_by": <id>, "files": <digest>, "counts":
     /// <the counts>}` with the members in that order and the counts' in the order above. Any
@@ -216,7 +253,7 @@ mod tests {
         ] {
             assert_ne!(d, base.digest(&a, other));
         }
-        let bumps: [fn(&mut NameCounts); 9] = [
+        let bumps: [fn(&mut NameCounts); 10] = [
             |c| c.head_seq += 1,
             |c| c.entries += 1,
             |c| c.live_leases += 1,
@@ -226,12 +263,32 @@ mod tests {
             |c| c.user_windows += 1,
             |c| c.open_notices += 1,
             |c| c.active_export_cursors += 1,
+            |c| c.delegated_keys_until = Some(1),
         ];
         for bump in bumps {
             let mut c = base.clone();
             bump(&mut c);
             assert_ne!(c.digest(&a, bound), d);
         }
+    }
+
+    /// A name without delegated keys keeps the digest it had before they were counted.
+    #[test]
+    fn no_delegated_keys_are_no_member() {
+        let mut c = NameCounts::default();
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(
+            json.ends_with("\"active_export_cursors\":0}"),
+            "nothing after the last count: {json}"
+        );
+        let acme = TenantId::parse("acme").unwrap();
+        assert!(c.keys_in_force(&acme).is_none());
+        c.delegated_keys_until = Some(1_780_000_000);
+        let Some(AuditError::Tenancy { code, detail }) = c.keys_in_force(&acme) else {
+            panic!("a refusal");
+        };
+        assert_eq!(code, TENANT_NAME_KEYS_IN_FORCE);
+        assert!(detail.contains("2026-05-28T20:26:40Z"), "{detail}");
     }
 
     #[test]

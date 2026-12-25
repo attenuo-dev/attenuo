@@ -686,6 +686,14 @@ pub(crate) const SERVED_ROUTES: &[(&str, &str)] = &[
         "token verifiers read the keys at the public URL",
     ),
     (
+        "/.well-known/attenuo-key-certificates.json",
+        "who checks the keys of the JWKS reads their certificates where the JWKS is",
+    ),
+    (
+        "/.well-known/attenuo-audit-keys.json",
+        "who verifies the audit log reads its keys at the public URL",
+    ),
+    (
         "/.well-known/authzen-configuration",
         "PEPs discover the endpoints at the public URL",
     ),
@@ -728,6 +736,14 @@ pub(crate) const SERVED_ROUTES: &[(&str, &str)] = &[
     (
         "/t/{tenant}/.well-known/jwks.json",
         "as /.well-known/jwks.json, for the tenant",
+    ),
+    (
+        "/t/{tenant}/.well-known/attenuo-key-certificates.json",
+        "as /.well-known/attenuo-key-certificates.json, for the tenant",
+    ),
+    (
+        "/t/{tenant}/.well-known/attenuo-audit-keys.json",
+        "as /.well-known/attenuo-audit-keys.json, for the tenant",
     ),
     (
         "/.well-known/authzen-configuration/t/{tenant}",

@@ -70,6 +70,7 @@ mod replication;
 mod row_security;
 mod sealed_opening;
 mod sealed_writer;
+mod signer_together;
 mod tenant_chain;
 mod tenant_import;
 mod tenant_keep;
@@ -1163,6 +1164,9 @@ fn tls_with_the_right_ca_and_name_gets_through() {
     let err = tls_open(port, &ca);
     assert_eq!(server.join().unwrap(), "verified");
     assert!(format!("{err:?}").contains(HANDSHAKE_OK), "{err:?}");
+    let counted = attenuo_tls::outgoing_key_exchanges()
+        .any(|(to, group, n)| to == "database" && group == "x25519mlkem768" && n > 0);
+    assert!(counted);
 }
 
 /// A server whose certificate another CA signed is refused in the handshake.

@@ -526,6 +526,15 @@ impl Guard<'_> {
                  was taken"
             )));
         }
+        // Whoever is served under the name would trust a delegated token key made under it. The
+        // retire withdrew them all, so one in force now was stored after it.
+        if let Some(refused) = counts.keys_in_force(tenant) {
+            return Ok(Some(format!(
+                "tenant `{}`: {NAME_RETIRED}: the confirmation in [tenancy] reuse_names is \
+                 current, but the name cannot be served again yet: {refused}",
+                dir.name
+            )));
+        }
         match self.writes {
             Writes::Sqlite => {}
             Writes::Leader | Writes::None => {
@@ -1431,7 +1440,10 @@ fn retire_under_lock(
     // A follow-up `deny` in a chain that may hold an `allow` of a retire that did not
     // happen, best effort: whether it was written.
     let follow_up = |audit: &attenuo_audit::TenantScoped<dyn AuditStore>| {
-        let written = append(audit, record(Decision::Deny, NOT_RETIRED));
+        let written = append(
+            audit,
+            record(Decision::Deny, attenuo_audit::TENANT_NOT_RETIRED),
+        );
         if let Err(also) = &written {
             tracing::error!(
                 tenant = %tenant,
@@ -1789,6 +1801,3 @@ pub(super) fn drop_retired(
     // lock, which is not held here); the name's own digest goes with `forget_kept`.
     crate::tenancy::forget_unserved(s);
 }
-
-/// The reason of a retire's follow-up `deny`.
-const NOT_RETIRED: &str = "admin_action_not_audited";

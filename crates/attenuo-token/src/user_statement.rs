@@ -275,7 +275,7 @@ mod tests {
 
     /// The header and claims of `token`, its signature checked.
     fn open(verifier: &Verifier, token: &str) -> (Map<String, Value>, Map<String, Value>) {
-        let (_, claims) = verifier.decode_signed(token, t0()).unwrap();
+        let claims = verifier.decode_signed(token, t0()).unwrap().claims;
         (crate::jose::header_of(token).unwrap(), claims)
     }
 

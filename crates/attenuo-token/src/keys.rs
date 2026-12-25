@@ -10,6 +10,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
+use zeroize::Zeroizing;
 
 use crate::error::TokenError;
 
@@ -19,9 +20,10 @@ const SPKI_ED25519_PREFIX: [u8; 12] = [
     0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
 ];
 
-/// An Ed25519 signing key together with its PKCS#8 encoding.
+/// An Ed25519 signing key together with its PKCS#8 encoding. The encoding is overwritten when
+/// the key is dropped; what `ring` holds of the key in `pair` is not.
 pub(crate) struct SigningKey {
-    pkcs8_der: Vec<u8>,
+    pkcs8_der: Zeroizing<Vec<u8>>,
     pair: Ed25519KeyPair,
 }
 
@@ -36,15 +38,15 @@ impl SigningKey {
     pub(crate) fn generate() -> Result<Self, TokenError> {
         let doc = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
             .map_err(|_| TokenError::Key("failed to generate Ed25519 key".into()))?;
-        Self::from_pkcs8_der(doc.as_ref().to_vec())
+        Self::from_pkcs8_der(Zeroizing::new(doc.as_ref().to_vec()))
     }
 
     /// Parse a PKCS#8 `PRIVATE KEY` PEM (v1 or v2).
     pub(crate) fn from_pem(pem: &str) -> Result<Self, TokenError> {
-        Self::from_pkcs8_der(pem_decode(pem, "PRIVATE KEY")?)
+        Self::from_pkcs8_der(Zeroizing::new(pem_decode(pem, "PRIVATE KEY")?))
     }
 
-    fn from_pkcs8_der(pkcs8_der: Vec<u8>) -> Result<Self, TokenError> {
+    fn from_pkcs8_der(pkcs8_der: Zeroizing<Vec<u8>>) -> Result<Self, TokenError> {
         let pair = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&pkcs8_der)
             .map_err(|e| TokenError::Key(format!("invalid Ed25519 PKCS#8 key: {e}")))?;
         Ok(Self { pkcs8_der, pair })
@@ -237,9 +239,12 @@ pub(crate) fn pem_decode(pem: &str, label: &str) -> Result<Vec<u8>, TokenError> 
         .and_then(|(_, rest)| rest.split_once(&end))
         .map(|(body, _)| body)
         .ok_or_else(|| TokenError::Key(format!("expected a `{label}` PEM block")))?;
-    let b64: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+    // Of a private key too, so it is overwritten, and with room for all of it, so that it is
+    // never moved.
+    let mut b64 = Zeroizing::new(String::with_capacity(body.len()));
+    b64.extend(body.chars().filter(|c| !c.is_whitespace()));
     STANDARD
-        .decode(b64)
+        .decode(b64.as_bytes())
         // Not the decoder's message: it names the refused byte, which is part of the file.
         .map_err(|_| TokenError::Key("invalid PEM base64".into()))
 }
@@ -334,6 +339,18 @@ mod tests {
         let k = SigningKey::generate().unwrap();
         let back = SigningKey::from_pem(&k.private_pem()).unwrap();
         assert_eq!(k.public_key(), back.public_key());
+    }
+
+    /// The buffer of the PKCS#8 bytes is the one that is overwritten at the drop, for a key that
+    /// is made and for one that is read.
+    #[test]
+    fn the_pkcs8_bytes_are_in_a_buffer_that_is_overwritten() {
+        fn overwritten(_: &Zeroizing<Vec<u8>>) {}
+        let made = SigningKey::generate().unwrap();
+        let read = SigningKey::from_pem(&made.private_pem()).unwrap();
+        overwritten(&made.pkcs8_der);
+        overwritten(&read.pkcs8_der);
+        assert_eq!(made.pkcs8_der(), read.pkcs8_der());
     }
 
     #[test]

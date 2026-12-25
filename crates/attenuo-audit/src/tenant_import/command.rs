@@ -32,6 +32,13 @@
 //! target, in the source's order. Not copied: per-user windows, span indexes, replay markers,
 //! MCP sessions (keyed to the source's store), console tables, budget keys, the DPoP marker.
 //!
+//! **The delegated token keys** (`delegated_keys`) are not copied either: their certificates
+//! name the source's issuer and the tenant `default`, so the target could not trust one, and
+//! no token of the source verifies there anyway. But the source's audit records name each
+//! certificate by its digest only. So the rows go to a file the operator names
+//! ([`TenantImport::delegated_keys_out`]), to be kept with the audit log, and a source that has
+//! such rows is refused without one (`delegated_keys`).
+//!
 //! **One transaction** on the target: the checks of the target, the copy, then, read back in
 //! the same transaction, each copied table's digest, the tenant chain's signed verify, the
 //! triggers, and the source unchanged; then the marker, and the commit (a dry run rolls back).
@@ -74,7 +81,8 @@ pub mod codes {
     pub const IN_USE: &str = "in_use";
     /// The source served tenants.
     pub const SOURCE_HAS_TENANTS: &str = "source_has_tenants";
-    /// The source holds certificates of delegated token keys, which no import takes yet.
+    /// The source holds delegated token keys, and no file to write their rows to is named, or
+    /// the one named cannot be made or holds something else.
     pub const DELEGATED_KEYS: &str = "delegated_keys";
     /// The source's single-writer latch closed.
     pub const LATCHED: &str = "latched";
@@ -134,6 +142,12 @@ pub struct TenantImport {
     pub operator: String,
     /// Make every check and write nothing.
     pub dry_run: bool,
+    /// Where the rows of the source's delegated token keys go (module docs), one JSON object of
+    /// the row's columns in each line. It is made only when the source has such rows, and is
+    /// not written over: one that is there is taken when it holds these very rows, as it does
+    /// when the command is run again, and refused otherwise. It holds public keys and
+    /// certificates, nothing secret. An import that did not happen leaves none it made.
+    pub delegated_keys_out: Option<PathBuf>,
     /// The rows a table of the source may give.
     pub max_rows: u64,
     /// Now, as the marker records it and the time checks take it.
@@ -166,6 +180,7 @@ impl TenantImport {
             jwks,
             operator: operator.into(),
             dry_run: false,
+            delegated_keys_out: None,
             max_rows: DEFAULT_MAX_ROWS,
             at,
             held_kids: BTreeMap::new(),
@@ -201,6 +216,9 @@ pub struct ImportedRows {
     pub pruned_through: Option<u64>,
     /// The other tables, by their names in the target.
     pub tables: Vec<TableDigest>,
+    /// The rows of the source's delegated token keys, which are not copied and go to the file
+    /// [`TenantImport::delegated_keys_out`] names.
+    pub delegated_keys: u64,
 }
 
 /// What the import did, with the marker and what the source gives.
@@ -464,7 +482,11 @@ const OTHER_TENANT_TABLES: &[&str] = &[
     "user_windows",
     "user_window_charges",
     "used_credentials",
+    DELEGATED_KEYS,
 ];
+
+/// The table of the delegated token keys.
+const DELEGATED_KEYS: &str = "delegated_keys";
 
 /// The source, read and checked, and what the copy writes.
 pub(crate) struct Prepared {
@@ -479,6 +501,8 @@ pub(crate) struct Prepared {
     pub(crate) report: SignedVerifyReport,
     /// The digest of each copied table of the source, in [`copied`]'s order.
     pub(crate) digests: Vec<TableDigest>,
+    /// The rows of the source's delegated token keys.
+    pub(crate) delegated_keys: u64,
     /// The values of each [`Copied::unique`] column, per table, in [`copied`]'s order.
     pub(crate) unique: Vec<Vec<String>>,
     /// The marker to write.
@@ -510,13 +534,158 @@ pub fn tenant_import(
     ask: &TenantImport,
 ) -> Result<TenantImportReport, TenantImportError> {
     let prepared = prepare(ask)?;
-    match target {
+    // Before the copy: once it is committed nobody may look at the source again.
+    let written = match &ask.delegated_keys_out {
+        Some(path) => write_delegated_keys(&prepared.source, path, ask.dry_run)?,
+        None => None,
+    };
+    let done = match target {
         TenantImportTarget::Sqlite(path) => crate::sqlite::tenant_import_into(path, prepared),
         #[cfg(feature = "postgres")]
         TenantImportTarget::Postgres(config) => {
             crate::postgres::tenant_import_into(config, prepared)
         }
+    };
+    match (&done, written) {
+        // With a commit that may have happened the file stays.
+        (Ok(_) | Err(TenantImportError::NotConfirmed(_)), _) | (Err(_), None) => {}
+        (Err(_), Some(path)) => {
+            if let Err(error) = std::fs::remove_file(path) {
+                tracing::warn!(%error, "the file of the delegated token keys was not removed");
+            }
+        }
     }
+    done
+}
+
+/// Refuse a source that holds delegated token keys, withdrawn and ended ones too, when `out`
+/// names no file for them. How many it holds.
+fn refuse_delegated_keys(source: &Source, out: Option<&Path>) -> Result<u64, TenantImportError> {
+    let rows = source.count(spec(DELEGATED_KEYS))?;
+    if rows == 0 || out.is_some() {
+        return Ok(rows);
+    }
+    Err(TenantImportError::refused(
+        codes::DELEGATED_KEYS,
+        format!(
+            "the source holds {rows} certificate(s) of delegated token keys. They are not \
+             copied, because they are for the source's issuer; its audit records name them by a \
+             digest only. Name a file to write them to (--delegated-keys-out), and keep it with \
+             the audit log"
+        ),
+    ))
+}
+
+/// Write the rows of the source's delegated token keys to the new file `path`, synced to disk:
+/// `path`, or `None` when this call made no file, because there is no row, for a dry run, or
+/// because the file holds these rows already.
+fn write_delegated_keys<'a>(
+    source: &Source,
+    path: &'a Path,
+    dry_run: bool,
+) -> Result<Option<&'a Path>, TenantImportError> {
+    use std::io::{Read as _, Write as _};
+    let refused = |why: String| {
+        TenantImportError::refused(
+            codes::DELEGATED_KEYS,
+            format!(
+                "the file for the delegated token keys, {}, {why}",
+                path.display()
+            ),
+        )
+    };
+    let failed = |e: std::io::Error| refused(format!("cannot be written: {e}"));
+    if source.count(spec(DELEGATED_KEYS))? == 0 {
+        return Ok(None);
+    }
+    // One that is there: what an import that was not confirmed left, or somebody's own.
+    match std::fs::symlink_metadata(path) {
+        Ok(there) => {
+            let mut same = there.is_file();
+            if same {
+                let file = std::fs::File::open(path).map_err(failed)?;
+                let mut file = std::io::BufReader::new(file);
+                let mut held = Vec::new();
+                each_delegated_key(source, |line| {
+                    held.resize(line.len(), 0);
+                    same = same && file.read_exact(&mut held).is_ok() && held == line;
+                    Ok(())
+                })?
+                .map_err(failed)?;
+                same = same && file.read(&mut [0]).map_err(failed)? == 0;
+            }
+            return if same {
+                Ok(None)
+            } else {
+                Err(refused(
+                    "is there already and does not hold the certificates of this source: name \
+                     another"
+                        .to_owned(),
+                ))
+            };
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(failed(e)),
+    }
+    if dry_run {
+        return Ok(None);
+    }
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(failed)?;
+    let mut out = std::io::BufWriter::new(file);
+    let write = |out: &mut std::io::BufWriter<std::fs::File>| -> Result<(), TenantImportError> {
+        each_delegated_key(source, |line| out.write_all(line))?.map_err(failed)?;
+        out.flush().map_err(failed)?;
+        out.get_ref().sync_all().map_err(failed)?;
+        // The name of the file too.
+        #[cfg(unix)]
+        {
+            let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+            std::fs::File::open(dir.unwrap_or(Path::new(".")))
+                .and_then(|d| d.sync_all())
+                .map_err(failed)?;
+        }
+        Ok(())
+    };
+    let done = write(&mut out);
+    drop(out);
+    if done.is_err() {
+        // It is this call's own file.
+        let _ = std::fs::remove_file(path);
+    }
+    done.map(|()| Some(path))
+}
+
+/// `f` over the line of each row of the source's delegated token keys, its newline included,
+/// until `f` fails: the inner result is `f`'s.
+fn each_delegated_key(
+    source: &Source,
+    mut f: impl FnMut(&[u8]) -> std::io::Result<()>,
+) -> Result<std::io::Result<()>, ImportError> {
+    let spec = spec(DELEGATED_KEYS);
+    let mut done = Ok(());
+    source.rows(spec, |values| {
+        if done.is_ok() {
+            done = f(format!("{}\n", row_json(spec, values)).as_bytes());
+        }
+        Ok(())
+    })?;
+    Ok(done)
+}
+
+/// A row of `spec` as a JSON object of its columns, the texts as stored.
+fn row_json(spec: &TableSpec, values: Vec<Value>) -> serde_json::Value {
+    let columns = spec.columns.iter().map(|(c, _)| (*c).to_owned());
+    let values = values.into_iter().map(|v| match v {
+        Value::Null => serde_json::Value::Null,
+        Value::Int(n) => n.into(),
+        Value::Text(t) => t.into(),
+        Value::Blob(b) => hex::encode(b).into(),
+    });
+    serde_json::Value::Object(columns.zip(values).collect())
 }
 
 /// The checks of the source, before the target is opened (module docs).
@@ -536,7 +705,7 @@ pub(crate) fn prepare(ask: &TenantImport) -> Result<Prepared, TenantImportError>
     let given = given_keys(&ask.jwks)?;
     let source = Source::open(&ask.source, ask.reader)?;
     refuse_tenants(&source)?;
-    refuse_delegated(&source)?;
+    let delegated_keys = refuse_delegated_keys(&source, ask.delegated_keys_out.as_deref())?;
     refuse_too_large(&source, ask.max_rows)?;
     let import = read_chain(&source, ask.at)?;
     refuse_live(&source, ask.at)?;
@@ -615,6 +784,7 @@ pub(crate) fn prepare(ask: &TenantImport) -> Result<Prepared, TenantImportError>
         keys,
         report,
         digests,
+        delegated_keys,
         unique,
         marker,
         dry_run: ask.dry_run,
@@ -709,26 +879,10 @@ fn refuse_tenants(source: &Source) -> Result<(), TenantImportError> {
     Ok(())
 }
 
-/// Refuse a source that holds a certificate of a delegated token key, of a key withdrawn or
-/// ended too (`delegated_keys`). The import copies no row of that table, and to leave them
-/// behind without a word would lose what verifies the tokens those keys signed.
-fn refuse_delegated(source: &Source) -> Result<(), TenantImportError> {
-    let n = source.count(spec("delegated_keys"))?;
-    if n > 0 {
-        return Err(TenantImportError::refused(
-            codes::DELEGATED_KEYS,
-            format!(
-                "the source holds {n} certificate(s) of delegated token keys (table \
-                 delegated_keys): this release does not import a store that has any"
-            ),
-        ));
-    }
-    Ok(())
-}
-
 /// Refuse a table of the source with more rows than `max` (`too_large`).
 fn refuse_too_large(source: &Source, max: u64) -> Result<(), TenantImportError> {
-    for spec in copied().iter().map(|c| c.spec).chain([&AUDIT]) {
+    let written = [&AUDIT, spec(DELEGATED_KEYS)];
+    for spec in copied().iter().map(|c| c.spec).chain(written) {
         let n = source.count(spec)?;
         if n > max {
             return Err(TenantImportError::refused(
@@ -1076,6 +1230,7 @@ impl Prepared {
                 .map(|a| a.anchor.through_seq)
                 .max(),
             tables: self.digests.clone(),
+            delegated_keys: self.delegated_keys,
         }
     }
 

@@ -458,6 +458,17 @@ async fn every_way_out() {
     });
     s.records_as_arguments(&body, &TenantId::platform(), "admin.tenants.reload", args);
     all(&forbidden, "a tenants reload", vec![(StatusCode::OK, body)]);
+    // The reload started the tenant's export again, with the new token, and the next one stops
+    // it at once: its thread is given the time to send what the log holds and be refused.
+    let waited = std::time::Instant::now();
+    while logged.lines("audit_export").is_empty() {
+        let log = logged.lines("").join("\n");
+        assert!(
+            waited.elapsed().as_secs() < 60,
+            "no line of the export: {log}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     let spec = s.state.tenants().others().entries["acme"].spec.clone();
     forbidden.not_in(
         "Debug",
@@ -1145,7 +1156,10 @@ async fn a_tenants_export_token_has_at_least_16_bytes() {
         why.contains("the token must be at least 16 bytes in a tenant's file"),
         "{why}"
     );
-    assert!(!why.contains(&token[..15]) && !why.contains("15"), "{why}");
+    // The reason names the file by its path, and the name of a temporary directory can hold
+    // any two digits, so the length is looked for in what follows the path.
+    let said = why.rsplit("secrets/token").next().unwrap();
+    assert!(!why.contains(&token[..15]) && !said.contains("15"), "{why}");
     f.put("acme", "secrets/token", token);
     let body = s.reload().await;
     assert_eq!(body["changes"]["added"], json!(["acme"]), "{body}");

@@ -374,6 +374,8 @@ fn no_route_paths(name: &str) -> Vec<String> {
         format!("/t/{name}/access/v1/search/action"),
         format!("/t/{name}/approvals/some-id"),
         format!("/t/{name}/.well-known/jwks.json"),
+        format!("/t/{name}/.well-known/attenuo-key-certificates.json"),
+        format!("/t/{name}/.well-known/attenuo-audit-keys.json"),
         format!("/.well-known/authzen-configuration/t/{name}"),
         format!("/.well-known/oauth-protected-resource/t/{name}"),
         format!("/.well-known/oauth-protected-resource/t/{name}/mcp/github"),
@@ -854,6 +856,96 @@ async fn an_assertion_clients_dpop_proof_is_checked_against_the_tenants_url() {
     assert_eq!(ok.json()["token_type"], "DPoP");
 }
 
+/// An assertion of `signer` with the `jti` given, for the issuer URL `aud`.
+fn assertion_with_jti(aud: &str, jti: &str, now: time::OffsetDateTime) -> String {
+    let iat = now.unix_timestamp();
+    let claims = json!({
+        "iss": "signer", "sub": "signer", "aud": aud, "jti": jti, "iat": iat, "exp": iat + 60,
+    });
+    let header = json!({"alg": signer_key().alg(), "typ": "JWT", "kid": "signer-1"});
+    signer_key().sign_jws(&header, &claims)
+}
+
+/// Clients with the same id in two tenants and in the default tenant send the same `jti`, as
+/// an agent at the token endpoint and as a PEP at the AuthZEN endpoint: each is accepted once,
+/// and refused as a replay the second time at its own tenant. An assertion made for one
+/// tenant is refused at the others for its `aud`, before and after it was used.
+#[tokio::test]
+async fn an_assertions_jti_is_used_once_in_each_tenant() {
+    const JTI: &str = "the-same-jti";
+    let mut f = Fixture::new();
+    // The store is a file, as in a deployment.
+    f.config.audit.sqlite_path = f._tmp.path().join("attenuo.sqlite").display().to_string();
+    let pep = format!("[[peps]]\nid = \"signer\"\njwks = '{}'\n", signer_jwks());
+    for name in ["alpha", "beta"] {
+        f.edit_tenant(name, |t| format!("{t}{pep}"));
+    }
+    f.config.peps.push(crate::config::AgentConfig::with_jwks(
+        "signer",
+        signer_jwks(),
+    ));
+    let (app, state) = f.server();
+    let now = state.now();
+    let tenants = [("alpha", "/t/alpha"), ("beta", "/t/beta"), ("default", "")];
+    let assertion = |prefix: &str| assertion_with_jti(&format!("{PUBLIC}{prefix}"), JTI, now);
+    let with_assertion = |mut body: Value, assertion: String| {
+        let o = body.as_object_mut().unwrap();
+        o.insert(
+            "client_assertion_type".into(),
+            json!(attenuo_token::client_assertion::CLIENT_ASSERTION_TYPE),
+        );
+        o.insert("client_assertion".into(), json!(assertion));
+        body
+    };
+    let exchange = async |name: &str, prefix: &str, assertion: String| {
+        // A new root each time: a parent token delegates to one agent once.
+        let (root, _) = mint_root(&state, &*tenant(&state, name).await);
+        let mut body = exchange_body(&root, "unused");
+        let o = body.as_object_mut().unwrap();
+        o.remove("client_secret");
+        o.insert("client_id".into(), json!("signer"));
+        o.insert("actor".into(), json!("signer"));
+        let body = with_assertion(body, assertion);
+        send(&app, "POST", &format!("{prefix}/token"), &[], Some(body)).await
+    };
+    let evaluate = async |name: &str, prefix: &str, assertion: String| {
+        let (root, _) = mint_root(&state, &*tenant(&state, name).await);
+        let body = with_assertion(authzen_body("read_file"), assertion);
+        let path = format!("{prefix}/access/v1/evaluation");
+        send(
+            &app,
+            "POST",
+            &path,
+            &[("authorization", &bearer(&root))],
+            Some(body),
+        )
+        .await
+    };
+    let refused = |a: &Answer, description: &str, at: &str| {
+        assert_eq!(a.status, StatusCode::UNAUTHORIZED, "{at}: {:?}", a.json());
+        assert_eq!(a.json()["error_description"], description, "{at}");
+    };
+    for round in ["first", "second"] {
+        for (name, prefix) in tenants {
+            for (_, other) in tenants.iter().filter(|(n, _)| *n != name) {
+                let at = format!("{round}, made for {prefix:?}, at {other:?}");
+                let a = exchange(name, other, assertion(prefix)).await;
+                refused(&a, "client_assertion_audience_mismatch", &at);
+            }
+            let at = format!("{round}, {name}");
+            let a = exchange(name, prefix, assertion(prefix)).await;
+            let p = evaluate(name, prefix, assertion(prefix)).await;
+            if round == "first" {
+                assert_eq!(a.status, StatusCode::OK, "{at}: {:?}", a.json());
+                assert_eq!(p.status, StatusCode::OK, "{at}: {:?}", p.json());
+            } else {
+                refused(&a, "client_assertion_replayed", &at);
+                refused(&p, "client_assertion_replayed", &at);
+            }
+        }
+    }
+}
+
 /// A DPoP proof made for A's URL (or the default's) is refused at B's: at the token endpoint
 /// and at the renewal. The same request with a proof for B's own URL is served.
 #[tokio::test]
@@ -1263,7 +1355,7 @@ async fn jwks_and_discovery_of_a_tenant_name_only_its_own_urls_and_keys() {
     let beta = tenant(&state, "beta").await;
     let jwks = send(&app, "GET", "/t/alpha/.well-known/jwks.json", &[], None).await;
     assert_eq!(jwks.status, StatusCode::OK);
-    assert_eq!(jwks.json(), alpha.keys().jwks);
+    assert_eq!(jwks.json(), alpha.keys().audit_jwks);
     let kids = |v: &Value| -> Vec<String> {
         v["keys"]
             .as_array()
@@ -1274,8 +1366,32 @@ async fn jwks_and_discovery_of_a_tenant_name_only_its_own_urls_and_keys() {
     };
     let default_jwks = send(&app, "GET", "/.well-known/jwks.json", &[], None).await;
     for kid in kids(&jwks.json()) {
-        assert!(!kids(&beta.keys().jwks).contains(&kid));
+        assert!(!kids(&beta.keys().audit_jwks).contains(&kid));
         assert!(!kids(&default_jwks.json()).contains(&kid));
+    }
+    // No delegated key signs a token, for the tenant or the default one.
+    for prefix in ["/t/alpha", ""] {
+        let path = format!("{prefix}/.well-known/attenuo-key-certificates.json");
+        let answer = send(&app, "GET", &path, &[], None).await;
+        assert_eq!(answer.status, StatusCode::OK, "{path}");
+        assert_eq!(
+            answer.json(),
+            json!({ "format": "attenuo-key-certificates-v1", "certificates": [] })
+        );
+        // The keys of the audit log are those of the tokens, each tenant's its own.
+        let jwks = format!("{prefix}/.well-known/jwks.json");
+        let set = send(&app, "GET", &jwks, &[], None).await;
+        let path = format!("{prefix}/.well-known/attenuo-audit-keys.json");
+        let answer = send(&app, "GET", &path, &[], None).await;
+        assert_eq!(answer.status, StatusCode::OK, "{path}");
+        assert_eq!(
+            answer.json(),
+            json!({
+                "format": "attenuo-audit-keys-v1",
+                "keys": set.json()["keys"],
+                "authorities": [],
+            })
+        );
     }
 
     let mine = format!("{PUBLIC}/t/alpha");
@@ -1406,7 +1522,7 @@ async fn a_tenants_state_follows_its_spec_and_keys() {
     assert!(!Arc::ptr_eq(&first, &after));
     let a = send(&app, "GET", "/t/alpha/.well-known/jwks.json", &[], None).await;
     assert_eq!(a.status, StatusCode::OK);
-    assert_eq!(a.json(), after.keys().jwks);
+    assert_eq!(a.json(), after.keys().audit_jwks);
 }
 
 /// `POST /admin/tenants/reload`, as the platform admin.

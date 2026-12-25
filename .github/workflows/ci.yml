@@ -4,7 +4,8 @@ name: CI
 # - every pull request: everything below except the macOS tests, the nightly fuzz build and
 #   the docker compose demo (those two run on a pull request that changes their files); a pull
 #   request that only touches documentation (see the `changes` job) runs only the link check,
-#   and the getting-started check when it changes that guide.
+#   the getting-started check when it changes that guide, and the HSM tests (`test-pkcs11`) when
+#   it changes the deploying guide, whose commands they run.
 # - every push to main: the same, plus the nightly fuzz build and the docker compose demo, and
 #   without the macOS leg of the install script.
 # - weekly (Monday) and on manual dispatch: everything, including the macOS tests and a build
@@ -65,6 +66,7 @@ jobs:
       lean: ${{ github.event_name != 'pull_request' || steps.filter.outputs.lean == 'true' }}
       install: ${{ github.event_name != 'pull_request' || steps.filter.outputs.install == 'true' }}
       helm: ${{ github.event_name != 'pull_request' || steps.filter.outputs.helm == 'true' }}
+      hsm-guide: ${{ github.event_name != 'pull_request' || steps.filter.outputs.hsm-guide == 'true' }}
       seal: ${{ github.event_name != 'pull_request' || steps.filter.outputs.seal == 'true' }}
     steps:
       - id: filter
@@ -97,6 +99,10 @@ jobs:
             # out, but their commands are checked by running them (the `getting-started` job).
             guide:
               - "{docs/guides/getting-started.md,docs/guides/walkthrough.md,scripts/check-getting-started.sh,scripts/check-doc-commands.sh}"
+            # The same for the deploying guide's commands that move a key file into an HSM: a test
+            # of the `test-pkcs11` job compares them with the ones it runs.
+            hsm-guide:
+              - "docs/guides/deploying.md"
             # The Lean proof of the covering rule, its checks, and the Rust code and test the
             # differential check runs against it.
             lean:
@@ -156,14 +162,16 @@ jobs:
       # `--all-targets` above leaves out: the library and that one example only.
       - run: cargo clippy -p attenuo-server --features testing --lib --example console_tenants --locked -- -D warnings
 
-  # The test, test-postgres, test-postgres-conformance, demo, getting-started, policy-tests and console-browser jobs build the same debug dependencies with
+  # The test, test-pkcs11, test-postgres, test-postgres-conformance, demo, getting-started, policy-tests and console-browser jobs build the same debug dependencies with
   # the same flags, so they share one cache (`shared-key: debug`), written by this job on main.
   test:
     name: test (ubuntu-latest, stable)
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # On 25 December 2026 twelve green runs of this job took 18 to 30 minutes, and at a limit
+    # of 30 a run in which every test had passed so far was cut off.
+    timeout-minutes: 45
     # Property tests replay one fixed sequence in CI, so a red run is reproducible and not
     # flaky; locally the seed is random and printed on failure (CONTRIBUTING.md, "Property
     # tests"). Change the seed on purpose to explore a new sequence.
@@ -179,7 +187,53 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Build first, in its own step, so the log shows compile time and test time apart.
       - run: cargo test --workspace --locked --no-run
+      # The server that `attenuo-cli`'s `tests/tenancy.rs` starts is the binary the step above
+      # built.
       - run: cargo test --workspace --locked
+        env:
+          ATTENUO_TEST_SERVER_BIN: ${{ github.workspace }}/target/debug/attenuo-server
+
+  # `[issuer.pkcs11]` (ADR-0041): the server built with the feature `pkcs11`, against SoftHSM.
+  # ATTENUO_REQUIRE_SOFTHSM=1 turns a missing module or tool into a failure, not a skip.
+  # A pull request that changes the deploying guide and no code runs the last step only, which
+  # has the test of the guide's commands.
+  test-pkcs11:
+    name: test-pkcs11
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.hsm-guide == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ATTENUO_REQUIRE_SOFTHSM: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: debug
+          save-if: false
+      # The default build has no crate that loads a library, and a build with the feature for a
+      # target that cannot load one stops with a sentence that says so. Only the standard library
+      # of those two targets is needed.
+      - name: What a build has of the feature
+        if: needs.changes.outputs.rust == 'true'
+        env:
+          ATTENUO_REQUIRE_TARGETS: "1"
+        run: |
+          rustup target add x86_64-unknown-linux-musl x86_64-apple-darwin
+          scripts/check-pkcs11-build.sh
+      - if: needs.changes.outputs.rust == 'true'
+        run: cargo clippy -p attenuo-server --features pkcs11 --all-targets --locked -- -D warnings
+      - name: Install SoftHSM and OpenSC
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends softhsm2 opensc
+      - if: needs.changes.outputs.rust == 'true'
+        # With `postgres` too, for the test of a takeover, which needs no database.
+        run: cargo test -p attenuo-server --features pkcs11,postgres --locked --lib external_signer
+      - run: cargo test -p attenuo-server --features pkcs11,postgres --locked --test pkcs11_signer
 
   # The Postgres tests of the three crates but the store conformance suite, which has the job
   # after this one: the store's own Postgres tests (behind PgBouncer too), a real standby and
@@ -277,6 +331,8 @@ jobs:
       - run: cargo test -p attenuo-audit --features postgres --test postgres --locked
       # Sizes of the messages a Postgres store signs; needs no database.
       - run: cargo test -p attenuo-audit --features postgres --test signed_message_sizes --locked
+      # `[outgoing_tls] key_exchange` on a connection to Postgres; needs no database.
+      - run: cargo test -p attenuo-audit --features postgres --test outgoing_tls --locked
       # The unit tests of the `postgres` module (pool, config checks, the SCRAM filter).
       - run: cargo test -p attenuo-audit --features postgres --lib --locked
       # The server on Postgres: two nodes on one database, a takeover, and the self-fence of a
@@ -304,6 +360,14 @@ jobs:
       # (plan PR 9), and the CLI's unit tests with the feature.
       - run: cargo test -p attenuo-cli --features postgres --test store --locked
       - run: cargo test -p attenuo-cli --features postgres --bin attenuo --locked
+      # What `store enable-tenancy` and `tenant import` answer for a URL in a build with the
+      # feature: the other jobs run these two files without it.
+      - run: cargo test -p attenuo-cli --features postgres --test store_enable --test tenant_import --locked
+      # Tenancy turned on for a store in use, an import and a move to Postgres, with both
+      # binaries. The server is the one the server's test steps above built, with `postgres`.
+      - run: cargo test -p attenuo-cli --features postgres --test tenancy --locked
+        env:
+          ATTENUO_TEST_SERVER_BIN: ${{ github.workspace }}/target/debug/attenuo-server
 
   # The store conformance suite (crates/attenuo-audit/tests/conformance) with the Postgres cases
   # required: ATTENUO_REQUIRE_POSTGRES=1 turns a database the suite cannot reach, or a build
@@ -461,6 +525,7 @@ jobs:
       # `+<version>`: rust-toolchain.toml pins the release CI otherwise uses, and it takes
       # precedence over the toolchain the step above made the default.
       - run: cargo +${{ steps.msrv.outputs.version }} check --workspace --all-targets --locked
+      - run: cargo +${{ steps.msrv.outputs.version }} check -p attenuo-server --features pkcs11 --all-targets --locked
 
   deny:
     name: cargo deny
@@ -550,6 +615,45 @@ jobs:
           save-if: false
       - run: bash scripts/check-getting-started.sh
       - run: bash scripts/check-doc-commands.sh docs/guides/walkthrough.md
+
+  # What a user of the last release meets with this checkout. It installs the latest published
+  # release, so nothing here names a version:
+  # - scripts/upgrade-smoke.sh: a database the released server wrote, opened by this server;
+  #   then the way back, with the backup.
+  # - scripts/old-sdk-smoke.sh: the released Python and TypeScript SDKs, with their own
+  #   integration tests and configs, against this server.
+  # - scripts/backup-restore-smoke.sh: a backup under load, a restore and the checks after it.
+  upgrade:
+    name: upgrade from the last release
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: debug
+          save-if: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Build this checkout
+        run: |
+          cargo build --locked -p attenuo-server -p attenuo-cli
+          cargo build --locked -p attenuo-proxy --features testing --example fake_mcp
+          echo "BIN_DIR=$PWD/target/debug" >> "$GITHUB_ENV"
+      - run: bash scripts/upgrade-smoke.sh
+      - run: bash scripts/old-sdk-smoke.sh python
+        if: ${{ !cancelled() }}
+      - run: bash scripts/old-sdk-smoke.sh typescript
+        if: ${{ !cancelled() }}
+      - run: bash scripts/backup-restore-smoke.sh
+        if: ${{ !cancelled() }}
 
   # Builds the release and demo images and plays the leak demo through docker-compose.yml
   # (scripts/compose-smoke.sh): release image contents, `attenuo health` as the HEALTHCHECK, the
@@ -869,7 +973,7 @@ jobs:
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [changes, fmt, clippy, test, test-postgres, test-postgres-conformance, msrv, deny, audit, demo, getting-started, compose, docker-quickstart, install-script, helm-chart, console-browser, policy-tests, fuzz-check, fuzz-build, lean, seal-vectors, docs]
+    needs: [changes, fmt, clippy, test, test-pkcs11, test-postgres, test-postgres-conformance, msrv, deny, audit, demo, getting-started, upgrade, compose, docker-quickstart, install-script, helm-chart, console-browser, policy-tests, fuzz-check, fuzz-build, lean, seal-vectors, docs]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

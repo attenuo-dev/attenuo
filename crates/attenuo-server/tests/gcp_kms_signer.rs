@@ -19,7 +19,9 @@ use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use attenuo_proxy::testing::{spawn_router, Spawned};
+use attenuo_server::config::DelegatedKeyTimes;
 use attenuo_server::{AppState, Config};
+use attenuo_token::KeyCertificate;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use reqwest::StatusCode;
@@ -158,6 +160,30 @@ impl Harness {
         let path = write_config_with(dir.path(), &admin, opts, section);
         let cfg = Config::load(&path).unwrap();
         let (router, state) = attenuo_server::build(&cfg).unwrap();
+        Self::serve(gcp, dir, admin, router, state).await
+    }
+
+    /// As [`Harness::start_opts`], with delegated keys that sign the tokens. No setting does it.
+    async fn start_delegated(gcp: FakeGcp, opts: &Opts) -> Self {
+        capture_logs();
+        let dir = tempfile::tempdir().unwrap();
+        let admin = random_token();
+        let cfg = Config::load(&write_config(dir.path(), &admin, opts)).unwrap();
+        let times = DelegatedKeyTimes::new(Some(3_600), Some(300)).unwrap();
+        let clock = Arc::new(attenuo_core::SystemClock);
+        let state = AppState::from_config_with_delegated_keys_for_tests(&cfg, clock, times);
+        let state = Arc::new(state.unwrap());
+        let router = attenuo_server::router(state.clone(), Vec::new(), &cfg);
+        Self::serve(gcp, dir, admin, router, state).await
+    }
+
+    async fn serve(
+        gcp: FakeGcp,
+        dir: tempfile::TempDir,
+        admin: String,
+        router: axum::Router,
+        state: Arc<AppState>,
+    ) -> Self {
         Self {
             gcp,
             dir,
@@ -360,6 +386,127 @@ async fn tokens_and_checkpoints_are_signed_by_the_key_at_google() {
     assert_eq!(h.checks().await, ["ok"; 4]);
     // All of it with the one access token.
     assert_eq!(h.gcp.tokens_asked(), 1);
+}
+
+/// The certificates that `h` publishes, each checked with the public key of the version that
+/// `certified_by` names among `versions`.
+async fn certificates(h: &Harness, versions: &[u64]) -> Vec<KeyCertificate> {
+    let (status, v) = h.get("/.well-known/attenuo-key-certificates.json").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let list: Vec<KeyCertificate> = serde_json::from_value(v["certificates"].clone()).unwrap();
+    for certificate in &list {
+        let mut keys = versions.iter().map(|v| h.gcp.public_key(*v));
+        let key = keys.find(|k| kid(*k) == certificate.certified_by);
+        certificate.verify(&key.expect("a version")).unwrap();
+    }
+    list
+}
+
+/// With delegated keys (ADR-0041 section 2) Google certifies a key and signs the audit log, and
+/// no token: a token verifies with the published key, and that with the version at Google.
+#[tokio::test]
+async fn a_delegated_key_is_certified_at_google_and_signs_the_tokens() {
+    let gcp = FakeGcp::start();
+    let opts = Opts::of(&gcp);
+    let h = Harness::start_delegated(gcp, &opts).await;
+    let refused = Mode::RefuseOnly(Asks::Tokens, 503, "UNAVAILABLE");
+    h.gcp.set_mode(refused);
+    let token = h.token().await;
+    let list = certificates(&h, &[1]).await;
+    let [certificate] = &list[..] else {
+        panic!("{list:?}");
+    };
+    assert_eq!(h.kids().await, [certificate.kid.as_str()]);
+    let x = URL_SAFE_NO_PAD.decode(&certificate.x).unwrap();
+    let header = verify_jws(&token, x.try_into().unwrap());
+    assert_eq!(header["kid"], json!(certificate.kid));
+    assert_eq!(h.renew(&token).await, StatusCode::OK);
+    let input = token.rsplit_once('.').unwrap().0;
+    assert!(!h.gcp.messages().iter().any(|m| m == input.as_bytes()));
+    h.settle();
+    let (status, checkpoint) = h.checkpoint().await;
+    assert_eq!(status, StatusCode::OK, "{checkpoint}");
+    assert_eq!(checkpoint["kid"], kid(h.gcp.public_key(1)));
+    h.log_verifies().await;
+}
+
+/// The keys reload through Google keeps the rules of delegated keys: with the old version still
+/// trusted the key in use goes on and the new version certifies the next one; a retired key that
+/// was a delegated one is refused; and a version that is left out takes its keys with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_keys_reload_at_google_keeps_the_rules_of_delegated_keys() {
+    let gcp = FakeGcp::start();
+    let opts = Opts::of(&gcp);
+    let h = Harness::start_delegated(gcp, &opts).await;
+    let token = h.token().await;
+    let one = certificates(&h, &[1]).await.remove(0);
+
+    let two = h.gcp.add_version();
+    let v = h.reload_as(&Opts::versions(&h.gcp, two, &[1])).await;
+    assert_eq!(v["signing_kid"], json!(kid(h.gcp.public_key(two))), "{v}");
+    assert_eq!(v["token_signing_kid"], json!(one.kid), "{v}");
+    let started = Instant::now();
+    let next = loop {
+        let list = certificates(&h, &[1, two]).await;
+        if let Some(next) = list.into_iter().find(|c| c.kid != one.kid) {
+            break next;
+        }
+        assert!(started.elapsed() < Duration::from_secs(20), "no next key");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(next.certified_by, kid(h.gcp.public_key(two)));
+    assert_eq!(h.renew(&token).await, StatusCode::OK);
+
+    // As a retired key it would be trusted with no end.
+    let retired = h.dir.path().join("retired.pem");
+    let x = URL_SAFE_NO_PAD.decode(&one.x).unwrap();
+    std::fs::write(&retired, pem_of(x.try_into().unwrap())).unwrap();
+    let mut opts = Opts::versions(&h.gcp, two, &[1]);
+    opts.issuer_extra = format!("previous_key_paths = [\"{}\"]", retired.display());
+    h.rewrite(&opts);
+    let (status, v) = h.reload().await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert_eq!(v["code"], "key_file_delegated", "{v}");
+    assert_eq!(h.renew(&token).await, StatusCode::OK);
+    h.log_verifies().await;
+
+    h.rewrite(&Opts::versions(&h.gcp, two, &[]));
+    let flags = json!({"allow_drop_current": true, "allow_drop_audit_key": true});
+    let (status, v) = h.post("/admin/keys/reload", flags).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_ne!(v["token_signing_kid"], json!(one.kid), "{v}");
+    assert!(!h.kids().await.contains(&one.kid));
+    assert_eq!(h.renew(&token).await, StatusCode::UNAUTHORIZED);
+}
+
+/// A withdrawal of all delegated keys asks Google for nothing: with Google and the metadata
+/// server away the keys go, and another one signs once they are back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_withdrawal_of_delegated_keys_needs_no_google() {
+    let gcp = FakeGcp::start();
+    let opts = Opts::of(&gcp);
+    let h = Harness::start_delegated(gcp, &opts).await;
+    let token = h.token().await;
+    let one = certificates(&h, &[1]).await.remove(0);
+    h.gcp.set_mode(Mode::Down);
+    h.gcp.metadata_down(true);
+    let withdraw = json!({"withdraw_delegated_keys": true});
+    let (status, v) = h.post("/admin/keys/reload", withdraw).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["withdrawal"]["withdrawn"], json!([one.kid]), "{v}");
+    assert!(v["refused"]["error"].is_string(), "{v}");
+    assert_eq!(h.renew(&token).await, StatusCode::UNAUTHORIZED);
+    assert_signer_unavailable(h.mint().await);
+    h.gcp.metadata_down(false);
+    h.gcp.set_mode(Mode::Normal);
+    let started = Instant::now();
+    while h.mint().await.0 != StatusCode::OK {
+        assert!(started.elapsed() < Duration::from_secs(30), "no new key");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let list = certificates(&h, &[1]).await;
+    assert!(!list.is_empty() && list.iter().all(|c| c.kid != one.kid));
+    assert_eq!(h.renew(&token).await, StatusCode::UNAUTHORIZED);
 }
 
 /// A kid that is pinned and that no version of the section has does not stop the start: it is
@@ -980,7 +1127,7 @@ fn a_section_that_cannot_work_is_refused_before_anything_is_sent() {
     for (err, says) in [
         (
             with(&|o| o.token_signing = "delegated"),
-            "it comes in a later version",
+            "token_signing = \"delegated\" is not accepted yet",
         ),
         (
             with(&|o| o.key += "/cryptoKeyVersions/1"),

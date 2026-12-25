@@ -245,8 +245,9 @@ impl ClientCertificate {
     }
 }
 
-/// The TLS provider of attenuo's own connections ([`attenuo_tls::provider`]). The listeners use
-/// it with their `key_exchange`; here only its certificate checks and its default groups count.
+/// The TLS provider ([`attenuo_tls::provider`]) for its certificate checks. No connection is
+/// made with it: the listeners have their `key_exchange`, and attenuo's own connections
+/// [`attenuo_tls::outgoing_provider`].
 pub(crate) fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     attenuo_tls::provider(attenuo_tls::KeyExchange::PreferPostQuantum)
 }

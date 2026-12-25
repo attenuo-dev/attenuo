@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use attenuo_token::{ApprovalGrant, TokenError};
+use attenuo_token::{ApprovalGrant, IssuedApproval, TokenError};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
@@ -26,9 +26,10 @@ const MAX_KEPT: usize = 1024;
 struct Kept {
     /// What it was signed from ([`signed_from`]).
     from: [u8; 32],
-    /// Its `exp`.
+    /// Its `exp`, which may be before the approval's own expiry: a delegated key signs no token
+    /// that outlives its trust ([`IssuedApproval::expires_at`]).
     exp: i64,
-    token: String,
+    issued: IssuedApproval,
 }
 
 /// The signed tokens, by approval id (see the module docs). No `Debug`: it holds tokens.
@@ -56,21 +57,22 @@ impl ApprovalTokens {
     ///
     /// # Errors
     ///
-    /// As [`Issuer::issue_approval`](attenuo_token::Issuer::issue_approval); nothing is kept
-    /// then.
+    /// As [`Issuer::issue_approval_at`](attenuo_token::Issuer::issue_approval_at); nothing is
+    /// kept then.
     pub(crate) fn get_or_sign(
         &self,
         keys: &IssuerKeys,
         grant: &ApprovalGrant<'_>,
         now: OffsetDateTime,
-    ) -> Result<String, TokenError> {
-        let now = now.unix_timestamp();
+    ) -> Result<IssuedApproval, TokenError> {
+        let at = now;
+        let now = at.unix_timestamp();
         let from = signed_from(keys, grant);
-        if let Some(token) = find(&self.lock(), grant.approval_id, &from, now) {
-            return Ok(token);
+        if let Some(kept) = find(&self.lock(), grant.approval_id, &from, now) {
+            return Ok(kept);
         }
-        let token = keys.issuer.issue_approval(grant)?;
-        let exp = grant.expires_at.unix_timestamp();
+        let issued = keys.issuer.issue_approval_at(grant, at)?;
+        let exp = issued.expires_at.unix_timestamp();
         let mut kept = self.lock();
         if let Some(first) = find(&kept, grant.approval_id, &from, now) {
             return Ok(first);
@@ -86,11 +88,11 @@ impl ApprovalTokens {
             let entry = Kept {
                 from,
                 exp,
-                token: token.clone(),
+                issued: issued.clone(),
             };
             kept.insert(grant.approval_id.to_owned(), entry);
         }
-        Ok(token)
+        Ok(issued)
     }
 
     /// The map. A panic elsewhere cannot leave it half changed.
@@ -100,14 +102,20 @@ impl ApprovalTokens {
 }
 
 /// The token kept for `id`, if it was signed from `from` and has not expired at `now`.
-fn find(kept: &HashMap<String, Kept>, id: &str, from: &[u8; 32], now: i64) -> Option<String> {
+fn find(
+    kept: &HashMap<String, Kept>,
+    id: &str,
+    from: &[u8; 32],
+    now: i64,
+) -> Option<IssuedApproval> {
     kept.get(id)
         .filter(|k| k.from == *from && k.exp > now)
-        .map(|k| k.token.clone())
+        .map(|k| k.issued.clone())
 }
 
 /// A digest of all a token is made from: the keys in force (their generation, which every
-/// reload changes, and the signing `kid`), `iss` and `aud`, and every field of the grant.
+/// change of them raises, the issuer's `kid` and that of the key that signs the tokens, which
+/// may be a delegated one), `iss` and `aud`, and every field of the grant.
 fn signed_from(keys: &IssuerKeys, grant: &ApprovalGrant<'_>) -> [u8; 32] {
     // By name and with no `..`, so that a new field does not build until it is added here.
     let ApprovalGrant {
@@ -127,6 +135,7 @@ fn signed_from(keys: &IssuerKeys, grant: &ApprovalGrant<'_>) -> [u8; 32] {
     let all = serde_json::json!([
         keys.generation(),
         keys.issuer.key_id(),
+        keys.issuer.token_key_id(),
         config.issuer,
         config.audience,
         approval_id,
@@ -240,7 +249,11 @@ mod tests {
             );
         }
         assert_eq!(signer.signed(), 1);
-        assert_eq!(keys.issuer.issue_approval(&grant("a", 60)).unwrap(), first);
+        assert_eq!(
+            keys.issuer.issue_approval(&grant("a", 60)).unwrap(),
+            first.token
+        );
+        assert_eq!(first.expires_at, t0() + Duration::seconds(60));
     }
 
     /// At and after the token's `exp` the kept one is not used, though the approval's own
@@ -271,7 +284,7 @@ mod tests {
         let get = || {
             let keys = shared.snapshot();
             let t = tokens.get_or_sign(&keys, &grant("a", 60), t0()).unwrap();
-            keys.verifier.verify_approval(&t, t0()).unwrap();
+            keys.verifier.verify_approval(&t.token, t0()).unwrap();
             t
         };
         let first = get();
@@ -314,7 +327,7 @@ mod tests {
         tokens.get_or_sign(&keys, &base, t0()).unwrap();
         let t = tokens.get_or_sign(&keys, &others[0], t0()).unwrap();
         assert_eq!(signer.signed(), 2);
-        let claims = keys.verifier.verify_approval(&t, t0()).unwrap();
+        let claims = keys.verifier.verify_approval(&t.token, t0()).unwrap();
         assert_eq!(claims.sub, "bob");
         for (iss, aud) in [
             ("https://other.test", "attenuo"),
@@ -363,5 +376,54 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(tokens.lock().len(), MAX_KEPT);
+    }
+
+    /// Keys whose tokens a delegated key signs, trusted for `seconds` from `t0`.
+    fn delegated(authority: &Issuer, seconds: i64) -> IssuerKeys {
+        let key = Arc::new(attenuo_token::DelegatedKey::generate().unwrap());
+        let mut issuer = authority.without_delegated_keys().with_delegated_tokens();
+        let (to, until) = (Duration::seconds(30), Duration::seconds(seconds));
+        let certificate = issuer
+            .certify(&key, "default", "node", t0(), t0() + to, t0() + until)
+            .unwrap();
+        issuer
+            .use_delegated_key(key, &certificate, "default", t0())
+            .unwrap();
+        IssuerKeys::new(issuer).unwrap()
+    }
+
+    /// The issuer key stays the same when the delegated key does not, and it is not what a kept
+    /// token is found by: a token of the key before is not taken for one of the key in use.
+    #[test]
+    fn a_kept_token_is_the_one_of_the_token_key_in_use() {
+        let authority = Issuer::generate(config());
+        let (one, two) = (delegated(&authority, 60), delegated(&authority, 60));
+        assert_eq!(one.issuer.key_id(), two.issuer.key_id());
+        assert_eq!(one.generation(), two.generation());
+        let g = grant("a", 50);
+        assert_ne!(signed_from(&one, &g), signed_from(&two, &g));
+        let tokens = ApprovalTokens::default();
+        for keys in [&one, &two] {
+            let t = tokens.get_or_sign(keys, &g, t0()).unwrap();
+            keys.verifier.verify_approval(&t.token, t0()).unwrap();
+        }
+    }
+
+    /// A token that a delegated key signed ends with the trust in that key, not with the
+    /// approval: that end is what the caller is told, and what the kept token is held to.
+    #[test]
+    fn a_token_cut_short_by_its_key_is_kept_until_its_own_end() {
+        let authority = Issuer::generate(config());
+        let keys = delegated(&authority, 40);
+        let tokens = ApprovalTokens::default();
+        let g = grant("a", 600);
+        let first = tokens.get_or_sign(&keys, &g, t0()).unwrap();
+        assert_eq!(first.expires_at, t0() + Duration::seconds(40));
+        assert_eq!(tokens.lock()["a"].exp, first.expires_at.unix_timestamp());
+        // The key is past its time to sign, and the kept token still serves until its end.
+        let late = t0() + Duration::seconds(39);
+        assert_eq!(tokens.get_or_sign(&keys, &g, late).unwrap(), first);
+        let e = tokens.get_or_sign(&keys, &g, first.expires_at).unwrap_err();
+        assert!(matches!(e, TokenError::Signer(_)), "{e}");
     }
 }

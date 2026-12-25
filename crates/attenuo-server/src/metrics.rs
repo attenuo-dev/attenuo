@@ -231,6 +231,47 @@ pub enum TimeoutKind {
     Handler = 1,
 }
 
+/// The steps on the way to a new delegated token key ([`Metrics`]' `delegated_key_failures`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DelegatedKeyStep {
+    /// Reading the rows in force, at the start.
+    Read,
+    /// Withdrawing the rows in force, after the first try.
+    Withdraw,
+    /// Making the key and having the issuer key certify it.
+    Certify,
+    /// Writing the audit record.
+    Record,
+    /// Writing the row.
+    Store,
+    /// Putting the keys in force.
+    Publish,
+}
+
+impl DelegatedKeyStep {
+    /// Every step, in the order of its place in the counts.
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Read,
+        Self::Withdraw,
+        Self::Certify,
+        Self::Record,
+        Self::Store,
+        Self::Publish,
+    ];
+
+    /// The value of the `step` label.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Withdraw => "withdraw",
+            Self::Certify => "certify",
+            Self::Record => "record",
+            Self::Store => "store",
+            Self::Publish => "publish",
+        }
+    }
+}
+
 /// Why a TLS handshake of the main listener failed (the `reason` label of
 /// `tls_handshake_failures_total`). A fixed set: the reason is read from the kind of the
 /// error, never from anything the peer sent (see `tls::handshake_failure`).
@@ -501,6 +542,11 @@ pub struct Metrics {
     tls_handshake_failures: [AtomicU64; HandshakeFailure::ALL.len()],
     tls_certificate_not_after_unix: AtomicU64,
     tls_reloads: [AtomicU64; 2],
+    /// The delegated token keys: how many are trusted, when the one that signs ends (Unix
+    /// seconds, 0 for none), and the steps to a new one that failed, by [`DelegatedKeyStep`].
+    delegated_keys_listed: AtomicU64,
+    delegated_key_not_after_unix: AtomicU64,
+    delegated_key_failures: [AtomicU64; DelegatedKeyStep::ALL.len()],
     /// The node's leadership counters (Postgres), once [`Metrics::watch_cluster`] set them.
     cluster: std::sync::OnceLock<Arc<crate::cluster::ClusterCounters>>,
     /// The tenants' egress counters, once [`Metrics::watch_egress`] set them (tenancy on).
@@ -526,8 +572,9 @@ pub struct Metrics {
     spiffe_bundle_fetches: [AtomicU64; 3],
     /// The bundle sources of the lists, read at a render for the age and unusable gauges.
     spiffe_bundle_sources: crate::client_spiffe::StatusList,
-    /// An external signer (`[issuer.vault]`, `[issuer.gcp_kms]`): signatures asked for, by result
-    /// (`ok` then [`attenuo_token::SignerErrorKind::ALL`]), and the time each took, retries
+    /// An external signer (`[issuer.vault]`, `[issuer.gcp_kms]`, `[issuer.pkcs11]`): signatures
+    /// asked for, by result (`ok` then [`attenuo_token::SignerErrorKind::ALL`]), and the time
+    /// each took, retries
     /// included.
     signer_requests: [AtomicU64; 1 + attenuo_token::SignerErrorKind::ALL.len()],
     signer_duration: Histogram,
@@ -572,11 +619,12 @@ pub const UNDO_KINDS: [&str; 4] = [
 /// their audit record when it cannot be written ([`attenuo_audit::SLACK_TOOLS`] without the
 /// promotion, a budget refund, and a new group of console accounts), and
 /// [`UNAUDITED_FOR_A_KEY`].
-pub const UNAUDITED_TOOLS: [&str; 12] = [
+pub const UNAUDITED_TOOLS: [&str; 13] = [
     attenuo_audit::SLACK_TOOLS[0],
     attenuo_audit::SLACK_TOOLS[1],
     attenuo_audit::SLACK_TOOLS[2],
     attenuo_audit::SLACK_TOOLS[3],
+    attenuo_audit::SLACK_TOOLS[4],
     "admin.budget.refund",
     attenuo_audit::ACCOUNT_DEACTIVATE_TOOL,
     attenuo_audit::ACCOUNT_DELETE_TOOL,
@@ -681,6 +729,9 @@ impl Default for Metrics {
             tls_handshakes: Default::default(),
             tls_handshake_failures: Default::default(),
             tls_certificate_not_after_unix: AtomicU64::default(),
+            delegated_keys_listed: AtomicU64::default(),
+            delegated_key_not_after_unix: AtomicU64::default(),
+            delegated_key_failures: Default::default(),
             tls_reloads: Default::default(),
             cluster: std::sync::OnceLock::new(),
             tenancy_digest_sets: std::sync::atomic::AtomicBool::new(false),
@@ -1211,6 +1262,20 @@ impl Metrics {
     pub fn tls_certificate_not_after(&self, unix: u64) {
         self.tls_certificate_not_after_unix
             .store(unix, Ordering::Relaxed);
+    }
+
+    /// Set how many delegated token keys are trusted now, and when the one that signs signs no
+    /// more (Unix seconds, 0 when none signs).
+    pub(crate) fn delegated_keys(&self, listed: usize, not_after: i64) {
+        self.delegated_keys_listed
+            .store(listed as u64, Ordering::Relaxed);
+        self.delegated_key_not_after_unix
+            .store(u64::try_from(not_after).unwrap_or(0), Ordering::Relaxed);
+    }
+
+    /// Count one step to a new delegated token key that failed.
+    pub(crate) fn delegated_key_failed(&self, step: DelegatedKeyStep) {
+        self.delegated_key_failures[step as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Count one signature of `class` asked of the external signer, and its time: `None` when
@@ -2347,8 +2412,9 @@ impl Metrics {
             &mut out,
             "signer_requests_total",
             "Signatures asked of the external signer that holds the issuer key ([issuer.vault], \
-             [issuer.gcp_kms]), by result: ok, unavailable, timeout, denied, throttled, \
-             bad_response, bad_signature, message_too_large. Always zero with a key file.",
+             [issuer.gcp_kms], [issuer.pkcs11]), by result: ok, unavailable, timeout, denied, \
+             throttled, bad_response, bad_signature, message_too_large. Always zero with a key \
+             file.",
             "counter",
         );
         let results = std::iter::once("ok").chain(
@@ -2379,10 +2445,11 @@ impl Metrics {
         header_lines(
             &mut out,
             "signer_rate_limited_total",
-            "Signatures the external signer's limit ([issuer.vault] or [issuer.gcp_kms] \
-             max_signatures_per_second) held back, by class: token (refused at once) and audit \
-             (no slot came before the signature's deadline, or too late for the answer). Always \
-             zero without the limit.",
+            "Signatures the external signer's limit ([issuer.vault], [issuer.gcp_kms] or \
+             [issuer.pkcs11] max_signatures_per_second) held back, by class: token (refused at \
+             once) and audit (no slot came before the signature's deadline, or too late for the \
+             answer). With [issuer.pkcs11] also those dropped because the HSM was behind. \
+             Otherwise always zero without the limit.",
             "counter",
         );
         for class in attenuo_token::SignatureClass::ALL {
@@ -2391,6 +2458,39 @@ impl Metrics {
                 "{PREFIX}_signer_rate_limited_total{{class=\"{}\"}} {}",
                 class.label(),
                 self.signer_rate_limited[class_index(class)].load(Ordering::Relaxed)
+            );
+        }
+        simple_gauge(
+            &mut out,
+            "delegated_keys_listed",
+            "Delegated token keys whose tokens are trusted now: the one that signs, the next one \
+             and those before it, of every node. 0 while the issuer key signs the tokens.",
+            &self.delegated_keys_listed,
+        );
+        simple_gauge(
+            &mut out,
+            "delegated_key_not_after_timestamp_seconds",
+            "Unix time from which the delegated key that signs the tokens signs no more; 0 when \
+             none signs.",
+            &self.delegated_key_not_after_unix,
+        );
+        header_lines(
+            &mut out,
+            "delegated_key_failures_total",
+            "Tries to get the next delegated token key that failed, by step: withdraw (all of \
+             them, as an operator asked), read (the rows of the store), certify (the issuer \
+             key's signature), record (the audit record), store (the row), publish.",
+            "counter",
+        );
+        for (step, c) in DelegatedKeyStep::ALL
+            .iter()
+            .zip(&self.delegated_key_failures)
+        {
+            let _ = writeln!(
+                out,
+                "{PREFIX}_delegated_key_failures_total{{step=\"{}\"}} {}",
+                step.label(),
+                c.load(Ordering::Relaxed)
             );
         }
         header_lines(
@@ -2716,6 +2816,22 @@ impl Metrics {
         }
         header_lines(
             out,
+            "outgoing_tls_key_exchanges_total",
+            "Key exchanges of the TLS connections this process made, by what they went to and by \
+             key exchange (as in tls_handshakes_total). In TLS 1.3 one is made before the \
+             certificate is checked, so a connection whose certificate was then refused is in \
+             it. A resumed TLS 1.2 session makes none.",
+            "counter",
+        );
+        for (to, label, count) in attenuo_tls::outgoing_key_exchanges() {
+            let _ = writeln!(
+                out,
+                "{PREFIX}_outgoing_tls_key_exchanges_total{{to=\"{to}\",\
+                 key_exchange=\"{label}\"}} {count}"
+            );
+        }
+        header_lines(
+            out,
             "tls_handshake_failures_total",
             "Failed TLS handshakes of the main listener ([server.tls]), of the console \
              listener ([admin_ui.tls]) and of the identity provider's ([admin_ui.scim.tls]), by \
@@ -2743,10 +2859,11 @@ impl Metrics {
             "admin_actions_unaudited_total",
             "Actions of an operator or of the console's identity provider that took effect \
              without an audit record, by tool (admin.lease.revoke, admin.keys.reload, \
-             admin.operators.reload, admin.agents.reload, admin.console.accounts.deactivate, \
-             admin.console.accounts.delete, admin.console.groups.create, \
-             admin.console.groups.change, admin.console.groups.delete, admin.budget.refund): the \
-             audit log failed, or it was at its bound of unsigned entries while the external signer could not sign and the \
+             admin.operators.reload, admin.agents.reload, admin.keys.withdraw, \
+             admin.console.accounts.deactivate, admin.console.accounts.delete, \
+             admin.console.groups.create, admin.console.groups.change, \
+             admin.console.groups.delete, admin.budget.refund): the audit log failed, or it was \
+             at its bound of unsigned entries while the external signer could not sign and the \
              checkpoint slack was used up. The record each would have had is in the error log.",
             "counter",
         );

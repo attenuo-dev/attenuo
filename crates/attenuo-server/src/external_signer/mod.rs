@@ -3,7 +3,7 @@
 //! checks of a config section that every service shares (`limits`), the limit on how often it is
 //! asked (`limiter`), the secret that DPoP nonces and subject digests are keyed with
 //! (`secret`), when a key's self-test runs (`self_test`), and one module per service ([`vault`],
-//! [`gcp_kms`]).
+//! [`gcp_kms`], [`pkcs11`]).
 
 mod core;
 mod crc32c;
@@ -13,6 +13,7 @@ mod limits;
 #[cfg(test)]
 mod moved_key_tests;
 mod pins;
+pub(crate) mod pkcs11;
 pub(crate) mod secret;
 mod self_test;
 #[cfg(test)]
@@ -26,7 +27,7 @@ use attenuo_token::{Issuer, IssuerConfig, SignerErrorKind, TokenError};
 pub(crate) use self::core::{Backend, Signer};
 use self::limiter::Limiter;
 pub(crate) use self::self_test::SelfTest;
-use crate::config::{GcpKmsSignerSection, IssuerSection, VaultSignerSection};
+use crate::config::{GcpKmsSignerSection, IssuerSection, Pkcs11SignerSection, VaultSignerSection};
 use crate::metrics::Metrics;
 
 /// The section of `[issuer]` that names an external signer.
@@ -35,16 +36,19 @@ pub(crate) enum ExternalKey {
     Vault(Box<VaultSignerSection>),
     /// `[issuer.gcp_kms]`.
     GcpKms(Box<GcpKmsSignerSection>),
+    /// `[issuer.pkcs11]`.
+    Pkcs11(Box<Pkcs11SignerSection>),
 }
 
 impl ExternalKey {
     /// The external signer `issuer` names, if any. That it names one alone is
-    /// [`crate::state::check_key_source`]'s business.
+    /// [`crate::issuer_load::check_key_source`]'s business.
     pub(crate) fn of(issuer: &IssuerSection) -> Option<Self> {
-        match (&issuer.vault, &issuer.gcp_kms) {
-            (Some(vault), _) => Some(Self::Vault(Box::new(vault.clone()))),
-            (None, Some(kms)) => Some(Self::GcpKms(Box::new(kms.clone()))),
-            (None, None) => None,
+        match (&issuer.vault, &issuer.gcp_kms, &issuer.pkcs11) {
+            (Some(vault), _, _) => Some(Self::Vault(Box::new(vault.clone()))),
+            (None, Some(kms), _) => Some(Self::GcpKms(Box::new(kms.clone()))),
+            (None, None, Some(hsm)) => Some(Self::Pkcs11(Box::new(hsm.clone()))),
+            (None, None, None) => None,
         }
     }
 
@@ -53,6 +57,7 @@ impl ExternalKey {
         match self {
             Self::Vault(_) => vault::SECTION,
             Self::GcpKms(_) => gcp_kms::SECTION,
+            Self::Pkcs11(_) => pkcs11::SECTION,
         }
     }
 
@@ -62,6 +67,7 @@ impl ExternalKey {
         match self {
             Self::Vault(vault) => vault.max_signatures_per_second,
             Self::GcpKms(kms) => Some(kms.max_signatures_per_second),
+            Self::Pkcs11(hsm) => hsm.max_signatures_per_second,
         }
     }
 
@@ -80,11 +86,22 @@ impl ExternalKey {
     ) -> anyhow::Result<Issuer> {
         match self {
             Self::Vault(vault) => {
-                crate::state::external_issuer(config, vault, tenant, limiter, metrics, false)
+                crate::issuer_load::external_issuer(config, vault, tenant, limiter, metrics, false)
             }
             Self::GcpKms(kms) => gcp_kms::issuer(config, kms, tenant, limiter, metrics),
+            Self::Pkcs11(hsm) => pkcs11::issuer(config, hsm, tenant, limiter, metrics),
         }
     }
+}
+
+/// `[issuer.gcp_kms]` and `[issuer.pkcs11]` are for a server with one tenant.
+///
+/// # Errors
+///
+/// When one of them is set and `tenancy` is on.
+pub(crate) fn check_tenancy(issuer: &IssuerSection, tenancy: bool) -> anyhow::Result<()> {
+    gcp_kms::check_tenancy(issuer, tenancy)?;
+    pkcs11::check_tenancy(issuer, tenancy)
 }
 
 /// The config section of the external signer named `backend`
@@ -94,6 +111,7 @@ fn section_of(backend: Option<&str>) -> &'static str {
     match backend {
         Some(vault::BACKEND) => vault::SECTION,
         Some(gcp_kms::BACKEND) => gcp_kms::SECTION,
+        Some(pkcs11::BACKEND) => pkcs11::SECTION,
         _ => "[issuer]",
     }
 }

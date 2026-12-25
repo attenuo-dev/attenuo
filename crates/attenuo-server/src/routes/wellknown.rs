@@ -1,15 +1,19 @@
 //! Health and discovery: `/healthz`, `/.well-known/jwks.json`,
+//! `/.well-known/attenuo-key-certificates.json`, `/.well-known/attenuo-audit-keys.json`,
 //! `/.well-known/authzen-configuration`.
 
 use std::sync::Arc;
 
+use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{header, HeaderMap};
+use axum::http::{header, HeaderMap, HeaderValue};
 use axum::Json;
 use serde_json::{json, Value};
+use time::OffsetDateTime;
 
 use crate::config::is_loopback_host;
 use crate::error::ApiError;
+use crate::issuer_keys::{IssuerKeys, KEY_CERTIFICATES_FORMAT};
 use crate::state::AppState;
 use crate::tenant::TenantCtx;
 
@@ -33,11 +37,92 @@ pub async fn healthz(State(state): State<Arc<AppState>>) -> (axum::http::StatusC
     )
 }
 
-/// `GET /.well-known/jwks.json`: the issuer's Ed25519 public key, so other verifiers can check
-/// attenuo tokens without sharing a PEM out of band. At `/t/{tenant}/.well-known/jwks.json`,
-/// that tenant's keys only (plan PR 7, PR 8).
-pub async fn jwks(tenant: TenantCtx) -> Json<Value> {
-    Json(tenant.keys().jwks.clone())
+/// `Cache-Control` of what lists the token keys: how long it may be kept when delegated keys
+/// sign the tokens ([`IssuerKeys::jwks_max_age`]), and no header otherwise.
+fn cache_for(keys: &IssuerKeys, now: OffsetDateTime) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    if let Some(age) = keys.jwks_max_age(now) {
+        let value = format!("public, max-age={}", age.whole_seconds().max(0));
+        if let Ok(value) = HeaderValue::try_from(value) {
+            headers.insert(header::CACHE_CONTROL, value);
+        }
+    }
+    headers
+}
+
+/// `GET /.well-known/jwks.json`: the Ed25519 public keys that sign and signed the tokens, so
+/// other verifiers can check attenuo tokens without sharing a PEM out of band. At
+/// `/t/{tenant}/.well-known/jwks.json`, that tenant's keys only (plan PR 7, PR 8).
+///
+/// It is the set of the second it is asked for in: a delegated key
+/// ([`attenuo_token::delegation`]) is listed until a time of its own, which a verifier that reads
+/// only the JWKS does not see.
+///
+/// # Errors
+///
+/// 500 `server_error` when the set cannot be built from the keys in force, which their types
+/// do not allow in practice.
+pub async fn jwks(
+    State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
+) -> Result<(HeaderMap, Bytes), ApiError> {
+    let (keys, now) = (tenant.keys(), state.now());
+    let body = keys
+        .jwks_body(now)
+        .map_err(|e| ApiError::internal(format!("{e:#}")))?;
+    let mut headers = cache_for(&keys, now);
+    let json = HeaderValue::from_static("application/json");
+    headers.insert(header::CONTENT_TYPE, json);
+    Ok((headers, body))
+}
+
+/// `GET /.well-known/attenuo-key-certificates.json` (ADR-0041 section 2): the certificate of
+/// each delegated key in the JWKS, with which the issuer key says for whom, for which node and
+/// from when to when the key signs. Whoever knows the issuer key checks that the server's JWKS
+/// lists no other key; a verifier of tokens needs none of it. It holds public keys, names and
+/// times only, and is as public as the JWKS. `certificates` is empty while the issuer key signs
+/// the tokens itself. At `/t/{tenant}/.well-known/attenuo-key-certificates.json`, that
+/// tenant's.
+pub async fn key_certificates(
+    State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
+) -> (HeaderMap, Json<Value>) {
+    let (keys, now) = (tenant.keys(), state.now());
+    let body = json!({
+        "format": KEY_CERTIFICATES_FORMAT,
+        "certificates": keys.certificates(now),
+    });
+    (cache_for(&keys, now), Json(body))
+}
+
+/// How long what [`audit_keys`] answers may be kept.
+const AUDIT_KEYS_CACHE: HeaderValue = HeaderValue::from_static("public, max-age=300");
+
+/// `GET /.well-known/attenuo-audit-keys.json`: the public keys that verify the audit log
+/// ([`IssuerKeys::audit_keys`]), the one that signs it first, in every mode and with every kind of
+/// key. They are the keys of the JWKS unless `[issuer] previous_audit_key_paths` lists some or
+/// delegated keys sign the tokens. `authorities` has the keys that certified the delegated ones.
+/// Public, like the JWKS. At `/t/{tenant}/.well-known/attenuo-audit-keys.json`, that tenant's; the
+/// platform chain's are at `GET /admin/platform/audit/keys`.
+///
+/// # Errors
+///
+/// 500 `server_error` when the document cannot be built from the keys in force, which their
+/// types do not allow in practice.
+pub async fn audit_keys(
+    State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
+) -> Result<(HeaderMap, Bytes), ApiError> {
+    let body = tenant
+        .keys()
+        .audit_keys_body(state.now())
+        .map_err(|e| ApiError::internal(format!("{e:#}")))?;
+    let json = HeaderValue::from_static("application/json");
+    let headers = [
+        (header::CONTENT_TYPE, json),
+        (header::CACHE_CONTROL, AUDIT_KEYS_CACHE),
+    ];
+    Ok((HeaderMap::from_iter(headers), body))
 }
 
 /// `GET /.well-known/authzen-configuration`: AuthZEN 1.0 PDP metadata (sections 9.1.1 and 9.2).

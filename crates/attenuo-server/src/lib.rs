@@ -14,7 +14,9 @@
 //! | `POST /access/v1/evaluations` | same as above | AuthZEN batch evaluation, at most `[authzen] max_batch` entries |
 //! | `POST /access/v1/search/action` | same as above | AuthZEN action search: the catalog tools of one server the pipeline would allow, at most `[authzen] max_batch` evaluated per page; one `search` audit record, no charge or approval |
 //! | `GET /.well-known/authzen-configuration` | none | AuthZEN metadata |
-//! | `GET /.well-known/jwks.json` | none | issuer public key |
+//! | `GET /.well-known/jwks.json` | none | public keys of the tokens |
+//! | `GET /.well-known/attenuo-key-certificates.json` | none | certificates of delegated token keys |
+//! | `GET /.well-known/attenuo-audit-keys.json` | none | public keys that verify the audit log |
 //! | `GET /.well-known/oauth-protected-resource`, `GET /.well-known/oauth-protected-resource/mcp/{server}` | none | RFC 9728 Protected Resource Metadata of the base URL and of each MCP upstream, with `[oauth_discovery]` on ([`discovery`]) |
 //! | `GET /.well-known/oauth-authorization-server` | none | RFC 8414 metadata of the issuer and its token endpoint, with `[oauth_discovery]` on |
 //! | `GET /healthz` | none | liveness |
@@ -122,6 +124,7 @@ pub mod cluster_status;
 pub mod config;
 pub mod console_oidc;
 pub mod console_scim;
+mod delegated_keys;
 // Used by the fuzz targets.
 pub mod dpop;
 // Used by the integration tests (the paths).
@@ -139,6 +142,7 @@ pub(crate) mod idp;
 /// The cells that hold what a node enforces from memory, written only after the term check.
 pub mod in_force;
 pub mod issuer_keys;
+mod issuer_load;
 mod join_settings;
 pub(crate) mod limits;
 pub(crate) mod listen;
@@ -148,6 +152,7 @@ pub mod logging;
 pub mod metrics;
 // Used by the integration tests.
 pub mod notify;
+pub(crate) mod oidc_client;
 pub(crate) mod opened;
 // Used by the integration tests.
 pub mod operators;
@@ -662,11 +667,10 @@ pub fn build_with_clock(
     Ok((router, state))
 }
 
-/// Tests only: [`build`] with `config`'s `[tenancy]` turned on, as a later release will at
-/// start. It bypasses the start refusal: a real start refuses `[tenancy] enabled = true`,
-/// and this does not. It is a real start otherwise, on a store marked as `attenuo store
-/// enable-tenancy` marks it: this function marks the store of `[audit] sqlite_path`, or a new
-/// file beside the tenants directory for a store in memory. Behind the `testing` feature,
+/// Tests only: [`build`] with `config`'s `[tenancy]` on, over a store this function marks
+/// first, as `attenuo store enable-tenancy` marks it: the store of `[audit] sqlite_path`, or a
+/// new file beside the tenants directory for a store in memory. A server never marks its own
+/// store: that step cannot be undone and is the operator's. Behind the `testing` feature,
 /// which must never be enabled in a release build or any build you run; it exists for the
 /// console's browser test of the tenant views (`examples/console_tenants.rs`).
 ///
@@ -715,6 +719,14 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
         .route("/readyz", get(routes::ops::readyz))
         .route("/leaderz", get(routes::ops::leaderz))
         .route("/.well-known/jwks.json", get(wellknown::jwks))
+        .route(
+            "/.well-known/attenuo-key-certificates.json",
+            get(wellknown::key_certificates),
+        )
+        .route(
+            "/.well-known/attenuo-audit-keys.json",
+            get(wellknown::audit_keys),
+        )
         .route(
             "/.well-known/authzen-configuration",
             get(wellknown::authzen_configuration),

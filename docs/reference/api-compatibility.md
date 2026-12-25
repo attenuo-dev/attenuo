@@ -10,7 +10,7 @@ attenuo is pre-alpha at version 0.6.0. Versions follow SemVer 2.0, and before 1.
 4. **Breaking changes are announced.** Each one gets an entry under `### Changed` or `### Removed` in `CHANGELOG.md` that says what breaks and what to do, and a `BREAKING CHANGE:` footer in the commit ([CONTRIBUTING](https://github.com/attenuo-dev/attenuo/blob/main/CONTRIBUTING.md)). Where the old form can keep working next to the new one, it is first listed under `### Deprecated`, logs a warning when used, and is removed no earlier than the next minor release. `[policy] legacy_bare_actions` and `audience` in `[[idps]]` are the two deprecations so far; both still load and log a warning ([config](config.md)).
 5. **Some changes cannot have a deprecation period.** A security fix that must refuse what was accepted before ships at once, marked `BREAKING` in its changelog entry. SR-14 and SR-20 did this: each moved `ou_sig` to a new version (2, then 3), and tokens minted before were refused and had to be re-issued from the root. SR-20 also changed the audit entry hash, which is why that construction is at `v2`.
 
-Before 1.0 these are the project's intentions, checked in review, not a promise backed by tests. No compatibility test suite compares one release's wire format with the next.
+Before 1.0 these are the project's intentions, checked in review, not a promise backed by tests of every surface. One part is tested: CI runs the SDKs of the latest release, with their own integration tests and configs, against the current server (`scripts/old-sdk-smoke.sh`). A test there that a breaking change makes fail is listed in the script with its reason. Nothing else compares one release's wire format with the next.
 
 ## Surface by surface
 
@@ -30,7 +30,7 @@ Before 1.0 these are the project's intentions, checked in review, not a promise 
 | Cedar request shape | `Action::"<server>/<tool>"`, `context.input`, `context.usage`, ... ([Writing policies](../guides/writing-policies.md)) | Not stable, but changes go through deprecation, as the move from bare action ids did. |
 | OpenTelemetry span and attribute names | `attenuo.*` spans ([design/otel-export.md](../design/otel-export.md)) | Not stable. |
 | CLI commands, flags and output | [CLI commands](cli.md) | Not stable. Scripts should use `--json` output where it exists, not the text form. |
-| Python and TypeScript SDK public API | `sdk/python`, `sdk/typescript` | Not stable. Versioned with the server (`scripts/release-check.sh` fails when the three versions differ). Their integration tests (opt-in, `ATTENUO_INTEGRATION=1`) build and run the server from the same checkout; no other pairing is tested. |
+| Python and TypeScript SDK public API | `sdk/python`, `sdk/typescript` | Not stable. Versioned with the server (`scripts/release-check.sh` fails when the three versions differ). Their integration tests (opt-in, `ATTENUO_INTEGRATION=1`) build and run the server from the same checkout. CI also runs the tests of the latest release's SDKs against the current server. A new SDK with an older server is not tested. |
 | Rust crates | `attenuo-core`, `attenuo-token`, ... | Not stable and not yet published to crates.io. |
 
 ## Experimental
@@ -60,7 +60,7 @@ These constructions carry a version, and a verifier refuses any other value:
 | Audit export | header `format: attenuo-audit-export-v2` for the default chain; `attenuo-audit-export-v3`, with a `chain` member naming the chain and its form, for any other chain (tenancy on); `attenuo-audit-export-v4`, for any chain, when the range holds a sealed entry (no released server writes it); a `v1` export is refused with a message saying why | `crates/attenuo-audit/src/export.rs` |
 | Key bundle | `format: attenuo-key-bundle-v1`: a tenant's wrapped encryption keys (`GET /admin/encryption/keys`); its reader refuses an unknown member, and `null` where a member has no value and is left out, so a new member means a new version. No released server has keys to put in it | `crates/attenuo-audit/src/key_bundle.rs` (`KEY_BUNDLE_FORMAT`) |
 | Shipped checkpoint | `format: attenuo-shipped-checkpoint-v1` | `crates/attenuo-audit/src/shipped.rs` |
-| Certificate of a delegated token key | domain string `attenuo-delegation-v1`; no server makes one yet | `crates/attenuo-token/src/delegation.rs` (`DELEGATION_CONTEXT`) |
+| Certificate of a delegated token key | domain string `attenuo-delegation-v1`; no setting turns such keys on yet | `crates/attenuo-token/src/delegation.rs` (`DELEGATION_CONTEXT`) |
 | Token type | `typ: attenuo+jwt`, `typ: attenuo-approval+jwt`, `typ: attenuo-user+jwt` (the statement for a [token broker](config.md#tokenbrokers)) | `crates/attenuo-token` |
 | AuthZEN routes | `/access/v1/evaluation(s)`, `/access/v1/search/action` | prefix from AuthZEN 1.0 |
 

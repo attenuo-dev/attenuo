@@ -1,12 +1,11 @@
 //! `[tenancy]`: many tenants in one deployment (ADR-0039, PR 6 of the multi-tenancy plan).
 //!
-//! **Not accepted at start yet.** `enabled = true` is refused when the server starts, until
-//! PR 13 of the plan turns tenancy on: nothing half built is reachable from a real config. The
-//! section is parsed and checked here so that later PRs and the tests (through a test-only
-//! constructor) share one definition. With `enabled = false`, or no section at all, nothing
-//! changes.
+//! With `enabled = true` a server serves the tenants of `directory`, on a store that `attenuo
+//! store enable-tenancy` turned tenancy on for: a start refuses any other store, and a server
+//! without the section refuses that one (`crate::tenancy::platform`). With `enabled = false`,
+//! or no section at all, nothing changes.
 //!
-//! Which keys do what today:
+//! Which keys do what:
 //!
 //! - `directory`: one subdirectory per tenant, each with a `tenant.toml` (`crate::tenancy`).
 //!   Read by the tenant registry.
@@ -55,8 +54,8 @@ pub const MAX_KEY_PREFIX: usize = 64;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TenancySection {
-    /// Turn tenancy on. Default `false`. `true` is refused at start until PR 13 of the
-    /// multi-tenancy plan.
+    /// Turn tenancy on. Default `false`. `true` needs a store that `attenuo store
+    /// enable-tenancy` turned tenancy on for, and such a store needs `true`.
     #[serde(default)]
     pub enabled: bool,
     /// The directory of tenant directories: each subdirectory is one tenant, named after it,
@@ -899,25 +898,9 @@ impl TenancySection {
         Ok(out)
     }
 
-    /// The start-up check: `enabled = true` is refused until PR 13 of the multi-tenancy plan
-    /// accepts it. With `enabled = false` the section is accepted and nothing reads it.
-    ///
-    /// # Errors
-    ///
-    /// When `enabled = true`.
-    pub fn refuse_at_start(&self) -> anyhow::Result<()> {
-        if self.enabled {
-            anyhow::bail!(
-                "[tenancy] enabled = true is not accepted yet: tenancy is being built (ADR-0039) \
-                 and a server cannot run with it until a later release turns it on. Remove the \
-                 section or set enabled = false"
-            );
-        }
-        Ok(())
-    }
-
-    /// The checks of a section with tenancy on (for the test-only constructor until PR 13):
-    /// `directory` an existing directory; `egress_allow` set and valid; exactly one of
+    /// The checks of a section with tenancy on, made by a start before it opens the store:
+    /// `directory` an existing directory; `[issuer] issuer` not under the tenants' issuer URLs
+    /// (`check_platform_issuer`); `egress_allow` set and valid; exactly one of
     /// `keys_directory` and `[tenancy.vault]`; `keys_directory` and `guard_policies` outside
     /// `directory`; the caps within the platform's limits. Returns the canonical `directory`.
     ///
@@ -936,6 +919,7 @@ impl TenancySection {
                  with /t/<tenant> after it"
             );
         }
+        check_platform_issuer(platform)?;
         let least = attenuo_audit::chain_share::smallest_pool(true);
         if platform.store.is_postgres() && platform.store.pool_size < least {
             anyhow::bail!(
@@ -1123,6 +1107,36 @@ impl TenancySection {
     }
 }
 
+/// `[issuer] issuer`, the default tenant's issuer URL, is not `<public_url>/t` and does not lie
+/// under it, where the tenants' are. Otherwise a client assertion or an ID-JAG made for a
+/// tenant could be valid at the default tenant too: `[issuer] issuer` is the one `aud` that the
+/// default tenant takes for them. The whole prefix is refused, not only the names of the
+/// tenants served now, since a tenants reload can add any. Both are compared as the URL parser
+/// writes them, so that the case of the host, a default port or a `..` makes no difference.
+///
+/// # Errors
+///
+/// When it is or does.
+fn check_platform_issuer(platform: &super::Config) -> anyhow::Result<()> {
+    use crate::clientauth::normalised_url;
+    let Some(public) = platform.server.public_url.as_deref() else {
+        return Ok(());
+    };
+    let prefix = normalised_url(&format!("{}/t", public.trim_end_matches('/')));
+    let issuer = &platform.issuer.issuer;
+    let under = normalised_url(issuer)
+        .strip_prefix(&prefix)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+    if under {
+        anyhow::bail!(
+            "[issuer] issuer {issuer:?} is under [server] public_url with /t after it, where the \
+             tenants' issuer URLs are when tenancy is on; set [issuer] issuer to another URL, \
+             such as [server] public_url itself"
+        );
+    }
+    Ok(())
+}
+
 /// `path` canonical, when it is an existing directory.
 fn canonical_dir(key: &str, path: &Path) -> anyhow::Result<PathBuf> {
     let canonical = std::fs::canonicalize(path)
@@ -1172,21 +1186,75 @@ mod tests {
         c
     }
 
-    /// `[tenancy] enabled = true` stops a real start; `enabled = false` does not.
     #[test]
-    fn enabled_is_refused_at_start() {
-        let e = TenancySection {
-            enabled: true,
-            ..TenancySection::default()
+    fn an_issuer_under_the_tenants_prefix_is_refused_with_tenancy_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = section(tmp.path());
+        let with = |public: &str, issuer: &str| {
+            let mut c = platform();
+            c.server.public_url = Some(public.into());
+            c.issuer.issuer = issuer.into();
+            c
+        };
+        let public = "https://attenuo.example";
+        let refused = [
+            (public, "https://attenuo.example/t/alpha"),
+            (public, "https://attenuo.example/t/alpha/"),
+            (public, "https://ATTENUO.example/t/alpha"),
+            (public, "HTTPS://attenuo.example/t/alpha"),
+            (public, "https://attenuo.example:443/t/alpha"),
+            (public, "https://attenuo.example/x/../t/alpha"),
+            (public, "https://attenuo.example/t"),
+            (public, "https://attenuo.example/t/"),
+            (
+                "https://attenuo.example/",
+                "https://attenuo.example/t/alpha",
+            ),
+            (
+                "https://Attenuo.Example:443",
+                "https://attenuo.example/t/alpha",
+            ),
+            (
+                "https://attenuo.example/az",
+                "https://attenuo.example/az/t/alpha",
+            ),
+        ];
+        for (public, issuer) in refused {
+            let e = s
+                .check_enabled(&with(public, issuer))
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("[issuer] issuer"), "{public} {issuer}: {e}");
+            assert!(e.contains(issuer), "{public} {issuer}: {e}");
         }
-        .refuse_at_start()
-        .unwrap_err()
-        .to_string();
-        assert!(
-            e.contains("[tenancy] enabled = true is not accepted yet"),
-            "{e}"
-        );
-        TenancySection::default().refuse_at_start().unwrap();
+        let accepted = [
+            (public, "https://attenuo.example"),
+            (public, "https://attenuo.example/tx"),
+            (public, "https://attenuo.example/team"),
+            (public, "https://attenuo.example/x/t/alpha"),
+            (public, "https://attenuo.example:8443/t/alpha"),
+            (public, "https://issuer.example/t/alpha"),
+            (public, "attenuo"),
+            (
+                "https://attenuo.example/az",
+                "https://attenuo.example/t/alpha",
+            ),
+        ];
+        for (public, issuer) in accepted {
+            s.check_enabled(&with(public, issuer))
+                .unwrap_or_else(|e| panic!("{public} {issuer}: {e}"));
+        }
+        // Each start asks through this function; with tenancy off it asks nothing.
+        let mut c = with(public, "https://attenuo.example/t/alpha");
+        c.tenancy = Some(s.clone());
+        let e = crate::tenancy::Tenancy::from_config(&c).unwrap_err();
+        assert!(e.to_string().contains("[issuer] issuer"), "{e}");
+        c.tenancy = Some(TenancySection {
+            enabled: false,
+            ..s
+        });
+        assert!(crate::tenancy::Tenancy::from_config(&c).unwrap().is_none());
+        crate::state::AppState::from_config(&c).unwrap();
     }
 
     #[test]

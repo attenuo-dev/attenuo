@@ -33,9 +33,11 @@ use crate::keys::{PublicKey, SigningKey};
 ///
 /// The issuer signs a checkpoint, an anchor and every other signature of a
 /// [`crate::DetachedSigner`] as [`SignatureClass::Audit`], the certificates of delegated keys
-/// too ([`crate::Issuer::certify`]), and everything else (tokens, the
-/// originating-user signature, approval tokens, user statements, the self-test, the secret
-/// material) as [`SignatureClass::Token`]. A signature whose class nobody states counts as
+/// too ([`crate::Issuer::certify`]), and everything else (tokens, the originating-user
+/// signature, approval tokens, user statements, the self-test, the secret material) as
+/// [`SignatureClass::Token`]. Once a key is the audit key of an issuer
+/// ([`crate::Issuer::with_audit_key`]) that issuer asks it for signatures of the class `Audit`
+/// only, those of its self-test included. A signature whose class nobody states counts as
 /// `Token`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SignatureClass {
@@ -65,7 +67,7 @@ impl SignatureClass {
 /// `sign` may block (a network call): the issuer calls it from the thread that mints the
 /// token, so callers in an async runtime run minting on a blocking thread (the server does).
 pub trait ExternalSigner: Send + Sync {
-    /// A short name of the backend, for logs and errors (`vault`).
+    /// A short name of the backend, for logs and errors (`vault`, `gcp_kms`, `pkcs11`).
     fn backend(&self) -> &'static str;
 
     /// The raw 32-byte Ed25519 public key whose private half [`ExternalSigner::sign`] uses.

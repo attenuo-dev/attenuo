@@ -683,8 +683,8 @@ pub const AUDIT_OUTCOME_UNKNOWN_DETAIL: &str = "the audit store could not say wh
      applied and nothing it charged was given back (see the server log)";
 
 /// `code` of an answer refused because the external signer that holds the issuer key
-/// (`[issuer.vault]`, `[issuer.gcp_kms]`) gave no usable signature: nothing was signed or
-/// written.
+/// (`[issuer.vault]`, `[issuer.gcp_kms]`, `[issuer.pkcs11]`) gave no usable signature: nothing
+/// was signed or written.
 pub const SIGNER_UNAVAILABLE: &str = "signer_unavailable";
 
 /// `code` of an answer refused because what was to be signed is longer than the external
@@ -1517,7 +1517,7 @@ mod tests {
                 // another tenant holds one.
                 E::HeldByOtherTenant(_) => (33, true),
                 // A 500 with no detail: what a tenant's audit chain does not serve yet is
-                // refused, and tenancy cannot be turned on, so no request reaches it.
+                // refused, and no route asks for it, so reaching the store with it is a fault.
                 E::ChainNotServed(_) => (34, true),
                 // A 500 with no detail: the server refuses such a key first
                 // (`tenant_key_shared`), so reaching the store with one is a fault.

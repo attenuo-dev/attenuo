@@ -1605,6 +1605,8 @@ async fn discovery_advertises_no_certificate_bound_tokens() {
     for path in [
         "/.well-known/authzen-configuration",
         "/.well-known/jwks.json",
+        "/.well-known/attenuo-key-certificates.json",
+        "/.well-known/attenuo-audit-keys.json",
     ] {
         let resp = h.client(None).get(h.url(path)).send().await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK, "{path}");

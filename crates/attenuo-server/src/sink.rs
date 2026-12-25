@@ -2913,7 +2913,7 @@ fn client_builder(
     extra_roots: &[reqwest::Certificate],
 ) -> reqwest::ClientBuilder {
     extra_roots.iter().fold(
-        attenuo_tls::http_client_builder()
+        attenuo_tls::http_client_builder(attenuo_tls::Peer::AuditSink)
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none()),
         |b, c| b.add_root_certificate(c.clone()),

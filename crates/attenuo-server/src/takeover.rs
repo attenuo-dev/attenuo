@@ -44,7 +44,9 @@
 //! panic and a reload cut off at its time limit: the stores' admission is withdrawn, then what the
 //! sets reloaded before put in force is put back (the trusted checkpoint keys too, exactly, and the
 //! TLS certificate), so the node holds what it held before; it does not serve, steps down, and
-//! tries again later ([`crate::cluster::Leadership::ensure_ready`]). The put back runs on the
+//! tries again later ([`crate::cluster::Leadership::ensure_ready`]). The one thing that does not
+//! come back is the delegated token keys of an earlier term, which the takeover drops first: a
+//! node that does not lead holds none (`crate::delegated_keys`). The put back runs on the
 //! blocking pool (setting the audit signer waits for a checkpoint transaction). On Postgres one
 //! refusal record (`cluster.promote`, decision `deny`) lists the sets reloaded before the refusal
 //! and the refused one. A reload cut off while its last step runs on the blocking pool cannot swap
@@ -88,6 +90,13 @@ pub(crate) fn install(state: &Arc<AppState>) {
             // A new term on this node: every grant of a tenant's access ends first (each is
             // also live in its own term only), whatever the takeover does next.
             state.admin_access.clear();
+            // And no delegated token key of an earlier term is trusted from here on: another
+            // leader may have withdrawn it. The keys that are still in force come back with
+            // their rows ([`take_token_keys`]), before the node serves if they can be read.
+            state
+                .blocking(|s| s.delegated_keys().begin_term())
+                .await
+                .map_err(|e| format!("the delegated token keys of an earlier term: {e:#}"))?;
             // Before anything is written or changed: a schema or record format this build
             // may not lead on (ADR-0037 section 9), then the full rollback check (section 7:
             // nothing may be chained onto a database that lost commits), then the store's
@@ -117,7 +126,9 @@ pub(crate) fn install(state: &Arc<AppState>) {
                 crate::cluster_status::reload_failed(&state, pair, &e).await;
                 return Err(e);
             }
-            crate::cluster_status::promote(&state, pair, rollback_check, platform).await
+            crate::cluster_status::promote(&state, pair, rollback_check, platform).await?;
+            take_token_keys(&state).await;
+            Ok(())
         })
     }));
     let weak = Arc::downgrade(state);
@@ -291,6 +302,38 @@ async fn take_dpop_fence(state: &Arc<AppState>) -> Result<(), String> {
         .await
 }
 
+/// The longest a takeover waits for the delegated token keys ([`take_token_keys`]). The reads
+/// before it may take 55 s of the takeover's 60 (`crate::tenancy::key_reload`), so this does not
+/// add up with them: the wait is also never more than half of the time that is left.
+const TOKEN_KEYS_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long a takeover that has `left` of its time waits for them.
+fn token_keys_wait(left: std::time::Duration) -> std::time::Duration {
+    (left / 2).min(TOKEN_KEYS_WAIT)
+}
+
+/// The delegated token keys of the new term (ADR-0041 section 2, `crate::delegated_keys`): the
+/// rows in force, the old leader's among them, so that the tokens it issued verify here from the
+/// first request on, and then, where such keys sign the tokens, a key of this node. The keys
+/// reload put the issuer keys of the file in force before this, and the promotion is recorded:
+/// the record of the new key comes after it, at the new epoch.
+///
+/// It fails no takeover. A key service that is away stops the issuing of tokens, not the checks
+/// of those that were issued, and a node that serves without a key is of more use than none. So
+/// it waits for a short time only, and less when little of the takeover's own time is left; the
+/// thread of the keys goes on with what was not done, and says so.
+async fn take_token_keys(state: &Arc<AppState>) {
+    let wait = token_keys_wait(state.leadership.takeover_time_left());
+    let keys = state.blocking(|s| s.delegated_keys().take_over());
+    if tokio::time::timeout(wait, keys).await.is_err() {
+        tracing::warn!(
+            waited_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+            "takeover: the delegated token keys are not there yet; this node serves without them \
+             until they are"
+        );
+    }
+}
+
 /// Count each tenant's share of replay markers again from the database
 /// ([`crate::replay::ReplayCache::seed_from_store`]), at the new epoch, after the tenants
 /// reload put the shares of the tenants on disk in force: the markers another node recorded
@@ -392,7 +435,8 @@ impl InForce {
     /// exactly as they were: a key the failed reload's file added is not trusted after, even
     /// if it signed a row meanwhile.
     fn restore(self, state: &AppState) {
-        let kid = self.keys.issuer.key_id();
+        // The key that signs the log, which is not the issuer key where there is an audit key.
+        let own_signer = self.keys.issuer.detached_signer();
         // The keys of the platform and the tenants go back under the keyring lock, as every
         // change of them is made, taken before the store's signer lock (the lock order of
         // `TenantRegistry::lock_keyring`).
@@ -408,21 +452,17 @@ impl InForce {
         ));
         // Blocking (it waits for a checkpoint transaction that holds the key): made before
         // the leadership's lock, and committed under it. The undo runs on the blocking pool.
-        let signer =
-            if state.unscoped_audit().checkpoint_signer_kid().as_deref() == Some(kid.as_str()) {
-                None
-            } else {
-                match state
-                    .unscoped_audit()
-                    .prepare_checkpoint_signer(self.keys.issuer.detached_signer())
-                {
-                    Ok(s) => Some(s),
-                    Err(e) => {
-                        tracing::error!(error = %e, "the audit checkpoint signer was not put back");
-                        None
-                    }
+        let signer = if state.unscoped_audit().checkpoint_signer_kid() == Some(own_signer.kid()) {
+            None
+        } else {
+            match state.unscoped_audit().prepare_checkpoint_signer(own_signer) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    tracing::error!(error = %e, "the audit checkpoint signer was not put back");
+                    None
                 }
-            };
+            }
+        };
         let tenant = state.tenants().default_tenant();
         let mut replaced = None;
         let put_back = state.leadership.put_back_memory(|c| {
@@ -582,6 +622,15 @@ pub(crate) fn undo_for_tests(state: &AppState) -> impl FnOnce(&AppState) {
 
 #[cfg(test)]
 mod tests {
+    /// The delegated token keys never take the rest of a takeover's time, however little the
+    /// reads before them left.
+    #[test]
+    fn the_wait_for_the_token_keys_leaves_half_of_the_time_that_is_left() {
+        let wait = |ms| super::token_keys_wait(std::time::Duration::from_millis(ms)).as_millis();
+        assert_eq!([wait(60_000), wait(20_000)], [10_000, 10_000]);
+        assert_eq!([wait(5_000), wait(1), wait(0)], [2_500, 0, 0]);
+    }
+
     /// No reload of the takeover waives `config_file_mismatch`: a file that is another
     /// server's fails the takeover, whichever step reads it first (the keys step does today,
     /// and the agents step checks the same sections). The cluster test
@@ -612,6 +661,37 @@ mod tests {
                 r#"{}"#,
             ]
         );
+    }
+
+    /// A failed takeover puts back the key that signs the log. That is the audit key where there
+    /// is one: here the reload that failed had put the issuer key itself on the chain.
+    #[test]
+    fn a_failed_takeover_puts_the_audit_key_back_on_the_chain() {
+        let mut config = crate::config::Config::default();
+        config.audit.sqlite_path = ":memory:".into();
+        let state = crate::state::AppState::from_config_with_leadership(
+            &config,
+            attenuo_core::clock::system_clock(),
+            crate::cluster::Leadership::manual(None),
+        )
+        .unwrap();
+        let ic = crate::state::issuer_config(&config).unwrap();
+        let (issuer, audit) = (
+            attenuo_token::Issuer::generate(ic.clone()),
+            attenuo_token::Issuer::generate(ic),
+        );
+        let (of_tokens, of_log) = (issuer.detached_signer(), audit.key_id());
+        let keys = issuer.with_audit_key(audit).unwrap();
+        let store = state.unscoped_audit();
+        store.set_checkpoint_signer(keys.detached_signer()).unwrap();
+        let keys = crate::issuer_keys::IssuerKeys::new(keys).unwrap();
+        let changing = crate::cluster::Changing::for_tests();
+        drop(state.tenants().default_tenant().keys.swap(keys, &changing));
+        let kept = super::InForce::take(&state);
+        store.set_checkpoint_signer(of_tokens.clone()).unwrap();
+        assert_eq!(store.checkpoint_signer_kid(), Some(of_tokens.kid()));
+        kept.restore(&state);
+        assert_eq!(store.checkpoint_signer_kid(), Some(of_log));
     }
 
     /// A failed takeover puts back the limit on signatures its keys reload changed, with
