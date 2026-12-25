@@ -297,8 +297,9 @@ pub struct CrossCheckReport {
     pub in_range: u64,
     /// Of those, the ones the export agrees with.
     pub matched: u64,
-    /// Shipped checkpoints past the export's range: not checked. If the export was taken up
-    /// to the head of the log, these say the log is shorter than what was shipped.
+    /// Shipped checkpoints past the export's range: counted, and not checked unless the export
+    /// is to run to the head of the log ([`CrossCheckOptions::expect_head`]); each is a mismatch
+    /// then.
     pub beyond_range: u64,
     /// Shipped checkpoints before the export's range: not checked against its entries. An
     /// export of a pruned log's retained part has them; one whose header carries an anchor
@@ -313,6 +314,28 @@ pub struct CrossCheckReport {
     pub ok: bool,
 }
 
+/// What the caller knows about an export that the file does not prove. The default accepts an
+/// export that ends anywhere.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CrossCheckOptions {
+    /// The export is to run to the head of the log (the CLI's `--expect-head`). A shipped item
+    /// that shows a longer log is then a mismatch: a checkpoint past the export's end, or a
+    /// prune anchor whose prune record is past it. So is a shipped file with no checkpoint at
+    /// all, since nothing in it shows how far the log ran. Take the shipped copies first and
+    /// the export after them: a checkpoint signed in between is past the export's end too.
+    pub expect_head: bool,
+}
+
+/// [`cross_check_with`] and the default options: shipped checkpoints past the export's end are
+/// counted in `beyond_range` and not checked.
+pub fn cross_check(
+    export: &Export,
+    shipped: &[ShippedLine],
+    keys: &CheckpointKeys,
+) -> CrossCheckReport {
+    cross_check_with(export, shipped, keys, CrossCheckOptions::default())
+}
+
 /// Compare `export` with checkpoints shipped off the host.
 ///
 /// For each shipped checkpoint whose seq is inside the export's declared range:
@@ -323,6 +346,9 @@ pub struct CrossCheckReport {
 ///   was **signed again after shipping**; none at all means it was deleted;
 /// - the export's entry at that seq must hash to the shipped `head_hash`.
 ///
+/// With [`CrossCheckOptions::expect_head`] a shipped checkpoint past the export's end must
+/// verify too, and is reported in either case; so is a shipped file with no checkpoint.
+///
 /// Two different shipped checkpoints for the same seq are reported too (the server signed
 /// that seq twice, which it never does on its own), as is an envelope whose `kid`,
 /// `signature` or `checkpoint_sha256` disagree with its checkpoint. This does not replace
@@ -332,10 +358,11 @@ pub struct CrossCheckReport {
 /// names a tenant, and an export whose checkpoints or header anchor name one, are reported
 /// and not checked. `keys` carry no chain form, so they cannot tell a tenant's own section
 /// from a section imported from a source store, whose keys vouch for that section only.
-pub fn cross_check(
+pub fn cross_check_with(
     export: &Export,
     shipped: &[ShippedLine],
     keys: &CheckpointKeys,
+    options: CrossCheckOptions,
 ) -> CrossCheckReport {
     let (from, to) = export.header.as_ref().map_or((1, 0), |h| (h.from, h.to));
     let exported: BTreeMap<u64, &Checkpoint> =
@@ -351,6 +378,15 @@ pub fn cross_check(
     let anchor = export.header.as_ref().and_then(|h| h.anchor.as_ref());
     if let Some(m) = export_of_a_tenant(export) {
         mismatches.push(m);
+    }
+    if options.expect_head && shipped.is_empty() {
+        mismatches.push(ShippedMismatch {
+            seq: to,
+            line: 0,
+            reason: "the shipped file holds no checkpoint, so nothing shows that the export runs \
+                     to the head of the log"
+                .to_string(),
+        });
     }
     for s in shipped {
         let cp = &s.checkpoint;
@@ -371,6 +407,7 @@ pub fn cross_check(
             fail(format!("shipped envelope is inconsistent: {why}"));
             continue;
         }
+        let retried = first_by_seq.contains_key(&cp.seq);
         match first_by_seq.get(&cp.seq) {
             Some(prev) if prev.checkpoint != *cp => {
                 fail(format!(
@@ -387,6 +424,17 @@ pub fn cross_check(
         }
         if cp.seq > to {
             beyond += 1;
+            // Once for a checkpoint that was delivered twice.
+            if options.expect_head && !retried {
+                fail(match keys.verify(cp) {
+                    Err(reason) => format!("shipped checkpoint does not verify: {reason}"),
+                    Ok(()) => format!(
+                        "it is past the export's end at seq {to}, and the export is to run to \
+                         the head of the log: the export is cut short or older than this \
+                         checkpoint, or the log is shorter than what was shipped"
+                    ),
+                });
+            }
             continue;
         }
         if cp.seq < from && !(cp.seq == 0 && from <= 1) {
@@ -575,7 +623,8 @@ pub struct AnchorCheckReport {
     /// Of those, the ones the export accounts for.
     pub matched: u64,
     /// Shipped anchors whose prune record is past the export's end (an archive, or an export
-    /// taken before that prune): not checked.
+    /// taken before that prune): not checked. Each is a mismatch when the export is to run to
+    /// the head of the log ([`CrossCheckOptions::expect_head`]).
     pub beyond_range: u64,
     /// Each shipped anchor the export does not account for, or that is unusable; `seq` is the
     /// anchor's `through_seq`. Also the export header's own anchor when the shipped file holds
@@ -583,6 +632,16 @@ pub struct AnchorCheckReport {
     pub mismatches: Vec<ShippedMismatch>,
     /// No mismatches.
     pub ok: bool,
+}
+
+/// [`cross_check_anchors_with`] and the default options: an anchor whose prune record is past
+/// the export's end is counted in `beyond_range`.
+pub fn cross_check_anchors(
+    export: &Export,
+    shipped: &[(usize, ShippedAnchor)],
+    keys: &CheckpointKeys,
+) -> AnchorCheckReport {
+    cross_check_anchors_with(export, shipped, keys, CrossCheckOptions::default())
 }
 
 /// Compare `export` with the prune anchors shipped off the host (ADR-0015), the anchors that
@@ -603,7 +662,9 @@ pub struct AnchorCheckReport {
 /// An anchor whose prune record is past the export's end is not checked (an archive, or an
 /// export taken before that prune), except when its boundary lies inside the export and is
 /// not its last entry: the export then holds entries a later prune removed, so it is older
-/// than that prune or the log was rewound, and it is reported.
+/// than that prune or the log was rewound, and it is reported. With
+/// [`CrossCheckOptions::expect_head`] every anchor whose prune record is past the export's end
+/// is reported: the log ran at least to that record.
 ///
 /// An export whose header carries an anchor needs that anchor in the shipped file: none, or
 /// another one for the same boundary, is a mismatch. With no anchor line in the shipped file
@@ -611,10 +672,11 @@ pub struct AnchorCheckReport {
 ///
 /// For the default chain only, as [`cross_check`]: a shipped anchor that names a tenant, and
 /// an export of a tenant's chain, are reported and not checked.
-pub fn cross_check_anchors(
+pub fn cross_check_anchors_with(
     export: &Export,
     shipped: &[(usize, ShippedAnchor)],
     keys: &CheckpointKeys,
+    options: CrossCheckOptions,
 ) -> AnchorCheckReport {
     let (from, to) = export.header.as_ref().map_or((1, 0), |h| (h.from, h.to));
     let last = export.entries.last().map_or(to, |e| e.seq.max(to));
@@ -684,7 +746,16 @@ pub fn cross_check_anchors(
         // The boundary right before the export's start: its header's anchor, wherever the
         // export ends.
         let at_start = a.through_seq.saturating_add(1) == from;
-        if a.prune_seq > last && !at_start {
+        let past_end = a.prune_seq > last;
+        let past_the_head = || {
+            format!(
+                "the record of this prune is at seq {}, past the export's end at seq {last}, and \
+                 the export is to run to the head of the log: the export is cut short or older \
+                 than this prune, or the log is shorter than what was shipped",
+                a.prune_seq
+            )
+        };
+        if past_end && !at_start {
             // An archive ends at its prune's boundary; a boundary strictly inside the export
             // says the export holds entries that a later prune removed.
             let end = export.entries.last().map(|e| e.seq);
@@ -700,6 +771,9 @@ pub fn cross_check_anchors(
                 continue;
             }
             beyond += 1;
+            if options.expect_head {
+                fail(past_the_head());
+            }
             continue;
         }
         checked += 1;
@@ -708,6 +782,7 @@ pub fn cross_check_anchors(
         } else if at_start {
             header_seen = true;
             match header_anchor {
+                Some(h) if h == a && past_end && options.expect_head => fail(past_the_head()),
                 Some(h) if h == a => matched += 1,
                 Some(_) => fail(
                     "the export's header carries another anchor for this boundary than the \

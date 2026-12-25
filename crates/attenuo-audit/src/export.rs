@@ -599,6 +599,11 @@ pub struct ExportReport {
     /// ([`SignedVerifyReport::unsigned_tail`]) are not countersigned and
     /// [`VerifyOptions::allow_unsigned_tail`] was not set.
     pub unsigned_tail_rejected: bool,
+    /// The export failed because it holds no entry, as its header says, and
+    /// [`VerifyOptions::allow_empty`] was not set. A file that holds none although its header
+    /// names some is `truncated` instead, whatever the option says.
+    #[serde(default)]
+    pub empty_rejected: bool,
 }
 
 /// How strict [`verify_export_with`] is.
@@ -609,10 +614,14 @@ pub struct VerifyOptions {
     /// entries could have been appended by anyone who can write the file, and an export that
     /// verifies should vouch for every entry in it. The CLI's `--allow-unsigned-tail`.
     pub allow_unsigned_tail: bool,
+    /// Accept an export that holds no entry (the export of a log with none yet, or of a range
+    /// past its head). Off by default: such a file holds nothing that is signed, so it says
+    /// nothing about the log. The CLI's `--allow-empty`.
+    pub allow_empty: bool,
 }
 
 /// Verify an export against the JWKS keys, offline, strictly: [`verify_export_with`] with the
-/// default [`VerifyOptions`], so every entry must be countersigned.
+/// default [`VerifyOptions`], so there must be entries and every one must be countersigned.
 ///
 /// # Errors
 ///
@@ -630,6 +639,8 @@ pub fn verify_export(export: &Export, keys: &CheckpointKeys) -> Result<ExportRep
 /// - it holds an entry outside `from..=to` (`outside_range`);
 /// - entries follow its last valid checkpoint (`unsigned_tail`) and
 ///   `options.allow_unsigned_tail` is not set (`unsigned_tail_rejected`);
+/// - it holds no entry, its header names none, and `options.allow_empty` is not set
+///   (`empty_rejected`);
 /// - the record id of a sealed entry is on another entry too, sealed or in the clear: the
 ///   second of them is the first bad entry (`first_bad_seq`), unless the chain breaks before.
 ///
@@ -921,7 +932,9 @@ where
     };
     let outside_range = facts.outside_range;
     let unsigned_tail_rejected = report.unsigned_tail > 0 && !options.allow_unsigned_tail;
-    if truncated || outside_range > 0 || unsigned_tail_rejected {
+    // With no entry nothing in the file is signed: the header is not.
+    let empty_rejected = facts.count == 0 && !truncated && !options.allow_empty;
+    if truncated || outside_range > 0 || unsigned_tail_rejected || empty_rejected {
         report.ok = false;
     }
     Ok(ExportReport {
@@ -933,6 +946,7 @@ where
         truncated,
         outside_range,
         unsigned_tail_rejected,
+        empty_rejected,
     })
 }
 

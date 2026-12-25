@@ -287,6 +287,9 @@ class ExportReport:
     #: Of the entries that hold together, how many are sealed. What is sealed in them was not
     #: checked: that needs the key.
     sealed_entries: int = 0
+    #: Failed because the file holds no entry and ``allow_empty`` did not accept that. A file
+    #: whose header names entries it does not hold is ``truncated`` instead, with or without it.
+    empty_rejected: bool = False
 
 
 @dataclass(frozen=True)
@@ -376,7 +379,7 @@ class AnchorCheckReport:
     #: Of those, the ones the export accounts for.
     matched: int = 0
     #: Shipped anchors whose prune record is past the export's end (an archive, or an export
-    #: taken before that prune): not checked.
+    #: taken before that prune): not checked. Each is a mismatch with ``expect_head``.
     beyond_range: int = 0
     #: Each shipped anchor the export does not account for, or that is unusable; ``seq`` is the
     #: anchor's ``through_seq``. Also the header's own anchor (``line`` 0) when the shipped file
@@ -397,8 +400,9 @@ class CrossCheckReport:
     in_range: int
     #: Of those, the ones the export agrees with.
     matched: int
-    #: Shipped checkpoints past the export's range: not checked. If the export was taken up to
-    #: the head of the log, these say the log is shorter than what was shipped.
+    #: Shipped checkpoints past the export's range: counted, and not checked unless
+    #: ``expect_head`` says that the export is to run to the head of the log; each is a mismatch
+    #: then.
     beyond_range: int
     #: Highest seq in the shipped file.
     last_shipped_seq: int | None
@@ -434,6 +438,7 @@ def verify_export(
     *,
     checkpoint_public_keys: Mapping[str, Any],
     allow_unsigned_tail: bool = False,
+    allow_empty: bool = False,
     tenant: str | None = None,
     platform: bool = False,
     source_public_keys: Mapping[str, Any] | None = None,
@@ -453,7 +458,8 @@ def verify_export(
     Strict like ``attenuo audit verify --file``: the header is required, entries outside its
     ``from..=to`` fail, a file short of that range fails, and so do entries after the last valid
     checkpoint unless ``allow_unsigned_tail`` is set (an export taken while the log was ahead of
-    its newest checkpoint).
+    its newest checkpoint). A file with no entry fails unless ``allow_empty`` is set (the export of
+    a log that has none yet): it holds nothing that is signed, so it says nothing about the log.
 
     ``tenant`` names the tenant whose chain the file must be of, and ``platform=True`` says it
     must be of the platform chain. With neither, the file must be of the default chain. A file
@@ -470,7 +476,9 @@ def verify_export(
     keys = _trust(checkpoint_public_keys, name, source_public_keys, imported_through)
     export = _parse(_read_text(path_or_lines))
     chain = _chain_of(export[0], name, keys)
-    return _verify_parsed(export, chain, keys, allow_unsigned_tail=allow_unsigned_tail)
+    return _verify_parsed(
+        export, chain, keys, allow_unsigned_tail=allow_unsigned_tail, allow_empty=allow_empty
+    )
 
 
 def verify_exports(
@@ -478,6 +486,7 @@ def verify_exports(
     *,
     checkpoint_public_keys: Mapping[str, Any],
     allow_unsigned_tail: bool = False,
+    allow_empty: bool = False,
     tenant: str | None = None,
     platform: bool = False,
     source_public_keys: Mapping[str, Any] | None = None,
@@ -487,14 +496,15 @@ def verify_exports(
     --file b``.
 
     Each item is what :func:`verify_export` takes. Each file is verified strictly on its own
-    (``allow_unsigned_tail`` applies to the last file only), then each file and the next must
-    link: both hold entries, the seqs are contiguous, the later file's first ``prev_hash`` is
-    the earlier file's last entry hash, the earlier file has a checkpoint at its last seq naming
-    that hash, and an anchor in the later file's header, if present, names the earlier file's
-    end, and no entry is in the clear after ``encryption.enable``, the record of a key taken
-    into use or a sealed entry of an earlier file, but the few records that may be (in an imported
-    chain this starts again at its ``tenant.import`` record). Over all the files, the record id of
-    a sealed entry is on no other entry; the first entry of each file that repeats one is reported.
+    (``allow_unsigned_tail`` applies to the last file only, ``allow_empty`` to each), then each
+    file and the next must link: both hold entries, the seqs are contiguous, the later file's first
+    ``prev_hash`` is the earlier file's last entry hash, the earlier file has a checkpoint at its
+    last seq naming that hash, and an anchor in the later file's header, if present, names the
+    earlier file's end, and no entry is in the clear after ``encryption.enable``, the record of a
+    key taken into use or a sealed entry of an earlier file, but the few records that may be (in an
+    imported chain this starts again at its ``tenant.import`` record). Over all the files, the
+    record id of a sealed entry is on no other entry; the first entry of each file that repeats one
+    is reported.
     ``from_genesis`` and ``from_anchor`` say where the set starts: neither is set when the first
     file starts at a later seq without an anchor, so entries before it are not covered.
 
@@ -515,7 +525,11 @@ def verify_exports(
     chains = [_chain_of(p[0], name, keys) for p in parsed]
     files = tuple(
         _verify_parsed(
-            p, chain, keys, allow_unsigned_tail=allow_unsigned_tail and i == len(parsed) - 1
+            p,
+            chain,
+            keys,
+            allow_unsigned_tail=allow_unsigned_tail and i == len(parsed) - 1,
+            allow_empty=allow_empty,
         )
         for i, (p, chain) in enumerate(zip(parsed, chains, strict=True))
     )
@@ -693,6 +707,7 @@ def _verify_parsed(
     keys: _Keys,
     *,
     allow_unsigned_tail: bool,
+    allow_empty: bool,
 ) -> ExportReport:
     header, entries, cps = export
     _check_boundary(chain, entries)
@@ -833,6 +848,8 @@ def _verify_parsed(
         truncated = header["to"] >= header["from"] and header["to"] > 0
     outside = sum(1 for e in entries if e["seq"] < header["from"] or e["seq"] > header["to"])
     tail_rejected = unsigned_tail > 0 and not allow_unsigned_tail
+    # With no entry nothing in the file is signed: the header is not.
+    empty_rejected = not entries and not truncated and not allow_empty
     ok = (
         chain_ok
         and not bad
@@ -840,6 +857,7 @@ def _verify_parsed(
         and not truncated
         and outside == 0
         and not tail_rejected
+        and not empty_rejected
     )
     report = ExportReport(
         ok=ok,
@@ -860,6 +878,7 @@ def _verify_parsed(
         anchors=0 if anchor is None else 1,
         bad_anchors=tuple(bad_anchors),
         sealed_entries=sealed,
+        empty_rejected=empty_rejected,
     )
     return replace(report, chain=chain.report(_form_signed(chain, (report,))))
 
@@ -1047,6 +1066,7 @@ def cross_check(
     shipped: str | os.PathLike[str] | Iterable[str | bytes],
     *,
     checkpoint_public_keys: Mapping[str, Any],
+    expect_head: bool = False,
 ) -> CrossCheckReport:
     """Compare an audit export with checkpoints shipped off the host (SR-21).
 
@@ -1083,6 +1103,12 @@ def cross_check(
     boundary lies inside the export and is not its last entry: the export then holds entries a
     later prune removed. A header anchor that the file does not hold is a mismatch too.
 
+    ``expect_head`` says that the export is to run to the head of the log. A shipped checkpoint
+    past its end is then a mismatch (it must verify too), and so is an anchor whose prune record is
+    past it. So is a shipped file with no checkpoint, since nothing in it shows how far the log
+    ran. Collect the shipped copies first and export after that: a checkpoint signed in between is
+    past the export's end too.
+
     The check takes the default chain only. An export of a tenant's chain or of the platform
     chain raises :class:`ExportError`. A checkpoint or an anchor that names a tenant, in either
     file, is a mismatch.
@@ -1097,7 +1123,9 @@ def cross_check(
     of_a_tenant = _export_of_a_tenant(header, cps)
     shipped_text = _read_text(shipped)
     lines = _shipped_lines(shipped_text)
-    anchors = _check_anchors(header, entries, _shipped_anchors(shipped_text), keys)
+    anchors = _check_anchors(
+        header, entries, _shipped_anchors(shipped_text), keys, expect_head=expect_head
+    )
     if of_a_tenant is not None:
         named = (of_a_tenant, *anchors.mismatches)
         anchors = replace(anchors, mismatches=named, ok=False)
@@ -1107,6 +1135,15 @@ def cross_check(
     entry_hashes = {e["seq"]: e["entry_hash"] for e in entries}
     first_by_seq: dict[int, ShippedLine] = {}
     mismatches: list[ShippedMismatch] = [] if of_a_tenant is None else [of_a_tenant]
+    if expect_head and not lines:
+        mismatches.append(
+            ShippedMismatch(
+                hi,
+                0,
+                "the shipped file holds no checkpoint, so nothing shows that the export runs to "
+                "the head of the log",
+            )
+        )
     in_range = matched = beyond = below = 0
     for s in lines:
         cp = s.checkpoint
@@ -1134,6 +1171,17 @@ def cross_check(
         # else: a retried delivery, same content
         if seq > hi:
             beyond += 1
+            # Once for a checkpoint that was delivered twice.
+            if expect_head and prev is None:
+                why = _verify_checkpoint(cp, keys)
+                if why is not None:
+                    fail(f"shipped checkpoint does not verify: {why}")
+                else:
+                    fail(
+                        f"it is past the export's end at seq {hi}, and the export is to run to "
+                        "the head of the log: the export is cut short or older than this "
+                        "checkpoint, or the log is shorter than what was shipped"
+                    )
             continue
         if seq < lo and not (seq == 0 and lo <= 1):
             below += 1
@@ -1208,8 +1256,10 @@ def _check_anchors(
     entries: list[dict[str, Any]],
     shipped: list[ShippedAnchor],
     keys: _Keys,
+    *,
+    expect_head: bool,
 ) -> AnchorCheckReport:
-    """The Rust ``cross_check_anchors``, rule for rule."""
+    """The Rust ``cross_check_anchors_with``, rule for rule."""
     lo, hi = header["from"], header["to"]
     last = max(entries[-1]["seq"], hi) if entries else hi
     end = entries[-1]["seq"] if entries else None
@@ -1257,7 +1307,13 @@ def _check_anchors(
         # The boundary right before the export's start: its header's anchor, wherever the
         # export ends.
         at_start = through + 1 == lo
-        if a["prune_seq"] > last and not at_start:
+        past_end = a["prune_seq"] > last
+        past_the_head = (
+            f"the record of this prune is at seq {a['prune_seq']}, past the export's end at seq "
+            f"{last}, and the export is to run to the head of the log: the export is cut short or "
+            "older than this prune, or the log is shorter than what was shipped"
+        )
+        if past_end and not at_start:
             # An archive ends at its prune's boundary; a boundary strictly inside the export
             # says the export holds entries that a later prune removed.
             if lo <= through <= last and through != end:
@@ -1270,6 +1326,8 @@ def _check_anchors(
                 )
                 continue
             beyond += 1
+            if expect_head:
+                fail(past_the_head)
             continue
         checked += 1
         if through + 1 < lo:
@@ -1281,6 +1339,8 @@ def _check_anchors(
                     "the export starts right after this shipped anchor's boundary, but its "
                     "header carries no anchor"
                 )
+            elif header_anchor == a and past_end and expect_head:
+                fail(past_the_head)
             elif header_anchor == a:
                 matched += 1
             else:

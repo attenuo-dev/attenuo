@@ -95,6 +95,7 @@ fn full_export_round_trips_and_verifies_with_only_the_jwks() {
     // Accepting an export newer than its last checkpoint is an explicit choice.
     let allow = VerifyOptions {
         allow_unsigned_tail: true,
+        ..Default::default()
     };
     let r = verify_export_with(&export, &keys, allow).unwrap();
     assert!(r.report.ok && !r.unsigned_tail_rejected, "{r:?}");
@@ -231,6 +232,7 @@ fn entries_after_the_declared_range_fail_the_export_f5() {
             &keys,
             VerifyOptions {
                 allow_unsigned_tail,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -265,6 +267,7 @@ fn an_export_entry_at_u64_max_fails_cleanly_f4() {
             &keys,
             VerifyOptions {
                 allow_unsigned_tail,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -317,8 +320,50 @@ fn parser_rejects_garbage_unknown_lines_and_foreign_formats() {
     let e = parse_export(&empty).unwrap();
     assert!(e.entries.is_empty());
     let keys = CheckpointKeys::from_jwks(&jwks(&issuer())).unwrap();
-    let r = verify_export(&e, &keys).unwrap();
-    assert!(r.report.ok && !r.truncated);
+    let allow = VerifyOptions {
+        allow_empty: true,
+        ..Default::default()
+    };
+    let r = verify_export_with(&e, &keys, allow).unwrap();
+    assert!(r.report.ok && !r.truncated && !r.empty_rejected, "{r:?}");
+}
+
+/// An export with no entry holds nothing that is signed, so it fails unless the caller accepts
+/// it. What the reader that streams the file answers is the same.
+#[test]
+fn an_export_with_no_entry_fails_unless_it_is_accepted() {
+    let issuer = issuer();
+    let log = log(&issuer, 4, 8);
+    let keys = CheckpointKeys::from_jwks(&jwks(&issuer)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("export.jsonl");
+    let verdict = |text: &str, allow_unsigned_tail: bool, allow_empty: bool| {
+        let options = VerifyOptions {
+            allow_unsigned_tail,
+            allow_empty,
+        };
+        let r = verify_export_with(&parse_export(text).unwrap(), &keys, options).unwrap();
+        std::fs::write(&path, text).unwrap();
+        let streamed = attenuo_audit::verify_export_file(&path, &keys, options).unwrap();
+        assert_eq!(streamed.report, r);
+        (r.report.ok, r.empty_rejected, r.truncated)
+    };
+    // The header of a log with no entry, and of a range past the head of one with eight.
+    for (from, to) in [(1, 0), (9, 8)] {
+        let text = header_line(&ExportHeader::new(from, to, "x".into()));
+        assert_eq!(verdict(&text, false, false), (false, true, false));
+        // The unsigned tail is another choice: it accepts entries, not their absence.
+        assert_eq!(verdict(&text, true, false), (false, true, false));
+        assert_eq!(verdict(&text, false, true), (true, false, false));
+    }
+    // A file whose header names entries it does not hold is cut short, accepted or not.
+    let cut = without_entries(&export_text(&log, 1, 8), &[1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(verdict(&cut, false, false), (false, false, true));
+    assert_eq!(verdict(&cut, false, true), (false, false, true));
+    // With entries the option changes nothing.
+    let whole = export_text(&log, 1, 8);
+    assert_eq!(verdict(&whole, false, false), (true, false, false));
+    assert_eq!(verdict(&whole, false, true), (true, false, false));
 }
 
 /// Format v3: a chain other than the default one is named in the header, in fixed bytes

@@ -219,6 +219,29 @@ def test_a_checkpoint_past_the_last_entry_is_not_matched_but_the_header_catches_
     assert not r.ok and r.truncated and not r.bad_checkpoints and r.last_seq == 5
 
 
+def test_an_export_with_no_entry_fails_unless_it_is_accepted() -> None:
+    # A new log (1..0) and a range past the head.
+    for start in (1, 9):
+        empty = make_export(n=0, start=start, cps=())
+        assert (len(empty), empty[0]["to"]) == (1, start - 1)
+        r = verify(empty)
+        assert not r.ok and r.empty_rejected and not r.truncated, r
+        assert (r.entries, r.first_bad_seq) == (0, None)
+        r = verify(empty, allow_empty=True)
+        assert r.ok and not r.empty_rejected, r
+        # In a list each file is held to it.
+        files = verify_exports([lines(empty)], checkpoint_public_keys=JWKS)
+        assert not files.ok and files.files[0].empty_rejected
+        assert verify_exports([lines(empty)], checkpoint_public_keys=JWKS, allow_empty=True).ok
+    # A header that names entries the file does not hold: cut short, whatever is accepted.
+    cut = [o for o in make_export() if o["type"] == "header"]
+    for accept in (False, True):
+        r = verify(cut, allow_empty=accept)
+        assert not r.ok and r.truncated and not r.empty_rejected, r
+    # A file with entries does not change.
+    assert verify(make_export()) == verify(make_export(), allow_empty=True)
+
+
 def test_unsigned_tail_is_rejected_unless_allowed() -> None:
     objs = make_export(n=6, cps=(3,))
     r = verify(objs)
@@ -244,9 +267,9 @@ def test_the_declared_range_is_enforced() -> None:
     objs[0]["to"] = 4
     r = verify(objs)
     assert not r.ok and r.outside_range == 2 and not r.truncated
-    # An empty file for a non-empty range is truncated; an empty range is fine.
+    # An empty file for a non-empty range is truncated; for an empty range it is not.
     assert verify([{**make_export()[0], "from": 1, "to": 3}]).truncated
-    assert verify([{**make_export()[0], "from": 5, "to": 4}]).ok
+    assert not verify([{**make_export()[0], "from": 5, "to": 4}]).truncated
 
 
 def test_a_window_of_the_log_verifies_without_genesis() -> None:
@@ -818,10 +841,12 @@ def golden_jwks() -> dict[str, Any]:
     return keys
 
 
-def golden_cross(export: str | list[str], shipped: str | list[str]) -> CrossCheckReport:
+def golden_cross(
+    export: str | list[str], shipped: str | list[str], *, expect_head: bool = False
+) -> CrossCheckReport:
     e = golden(export) if isinstance(export, str) else export
     s = golden(shipped) if isinstance(shipped, str) else shipped
-    return cross_check(e, s, checkpoint_public_keys=golden_jwks())
+    return cross_check(e, s, checkpoint_public_keys=golden_jwks(), expect_head=expect_head)
 
 
 def golden_checks() -> list[dict[str, Any]]:
@@ -841,11 +866,15 @@ needs_golden = pytest.mark.skipif(
 
 
 @needs_golden
-@pytest.mark.parametrize("check", golden_checks(), ids=lambda c: f"{c['export']}+{c['shipped']}")
+@pytest.mark.parametrize(
+    "check",
+    golden_checks(),
+    ids=lambda c: f"{c['export']}+{c['shipped']}{'+head' * c['expect_head']}",
+)
 def test_the_golden_cross_checks_give_the_rust_verdicts(check: dict[str, Any]) -> None:
-    # `cross-checks.json` is what the Rust `cross_check` and `cross_check_anchors` answer for
-    # each pair, written with the other golden files.
-    r = golden_cross(check["export"], check["shipped"])
+    # `cross-checks.json` is what the Rust `cross_check_with` and `cross_check_anchors_with`
+    # answer for each pair, written with the other golden files.
+    r = golden_cross(check["export"], check["shipped"], expect_head=check["expect_head"])
     cps, anchors = check["checkpoints"], check["anchors"]
     assert {
         "shipped": r.shipped,
@@ -880,6 +909,21 @@ def test_the_golden_archives_and_retained_export_account_for_both_shipped_anchor
         assert (r.anchors.checked, r.anchors.matched, r.anchors.beyond_range) == counts
     # The shipped checkpoint at the retained file's anchor boundary is checked against it.
     assert golden_cross("retained.jsonl", "shipped.jsonl").below_range == 1
+
+
+@needs_golden
+def test_an_export_that_is_to_run_to_the_head_fails_when_newer_items_were_shipped() -> None:
+    assert len(golden_checks()) == 18
+    assert golden_cross("archive-1.jsonl", "shipped.jsonl").ok
+    r = golden_cross("archive-1.jsonl", "shipped.jsonl", expect_head=True)
+    assert not r.ok
+    assert [m.seq for m in r.mismatches] == [10, 12, 13, 14]
+    assert [m.seq for m in r.anchors.mismatches] == [5, 10]
+    assert golden_cross("retained.jsonl", "shipped.jsonl", expect_head=True).ok
+    # With nothing shipped, nothing shows the head.
+    assert golden_cross("archive-1.jsonl", []).ok
+    [m] = golden_cross("archive-1.jsonl", [], expect_head=True).mismatches
+    assert (m.seq, m.line) == (5, 0) and "holds no checkpoint" in m.reason
 
 
 @needs_golden

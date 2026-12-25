@@ -215,6 +215,146 @@ fn audit_verify_cross_checks_shipped_checkpoints_sr21() {
     }
 }
 
+/// `--expect-head`: the last file is to run to the head of the log, so newer shipped
+/// checkpoints fail it. `--allow-empty`: a file with no entry fails without it, whatever is
+/// shipped.
+#[test]
+fn audit_verify_holds_a_file_to_the_shipped_head_and_refuses_an_empty_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |n: &str| dir.path().join(n).to_str().unwrap().to_owned();
+    let issuer = issuer_named("https://attenuo.test");
+    std::fs::write(path("jwks.json"), jwks_of(&[&issuer]).to_string()).unwrap();
+    let source = log(&issuer, 0);
+    let export = |from: u64, to: u64| {
+        let mut out = header_line(&ExportHeader::new(from, to, "2026-10-23T00:00:00Z".into()));
+        for e in source.range(from, (to + 1 - from) as usize).unwrap() {
+            out.push_str(&entry_line(&e));
+        }
+        for c in source.checkpoints_between(from, to).unwrap() {
+            out.push_str(&checkpoint_line(&c));
+        }
+        out
+    };
+    std::fs::write(path("whole.jsonl"), export(1, 6)).unwrap();
+    std::fs::write(path("first.jsonl"), export(1, 4)).unwrap();
+    std::fs::write(path("last.jsonl"), export(5, 6)).unwrap();
+    std::fs::write(path("none.jsonl"), export(1, 0)).unwrap();
+    let shipped: String = source
+        .checkpoints_between(0, 6)
+        .unwrap()
+        .iter()
+        .map(|c| ShippedCheckpoint::new(c, None).to_line())
+        .collect();
+    std::fs::write(path("shipped.jsonl"), shipped).unwrap();
+    std::fs::write(path("nothing.jsonl"), "").unwrap();
+
+    let run = |files: &[&str], extra: &[&str]| {
+        let mut c = attenuo();
+        c.args(["audit", "verify", "--jwks", &path("jwks.json")]);
+        for f in files {
+            c.args(["--file", &path(f)]);
+        }
+        let out = c.args(extra).output().unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let copies = path("shipped.jsonl");
+    let shipped = ["--checkpoints", copies.as_str()];
+    let head = ["--checkpoints", copies.as_str(), "--expect-head"];
+
+    // A file that ends before the newest shipped checkpoint.
+    let (code, out, _) = run(&["first.jsonl"], &shipped);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("pass --expect-head"), "{out}");
+    let (code, out, _) = run(&["first.jsonl"], &head);
+    assert_eq!(code, Some(2), "{out}");
+    assert!(
+        out.contains("shipped checkpoint seq 6 (line 3) MISMATCH: it is past the export's end"),
+        "{out}"
+    );
+    assert!(!out.contains("were not checked"), "{out}");
+    let (code, out, _) = run(&["first.jsonl"], &[&head[..], &["--json"]].concat());
+    assert_eq!(code, Some(2), "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!((&v["ok"], &v["expect_head"]), (&json!(false), &json!(true)));
+    assert_eq!(v["shipped"]["mismatches"][0]["seq"], 6, "{v}");
+    assert_eq!(v["chain"]["form_signed"], false, "{v}");
+
+    // One that runs to it, alone and as the last of two.
+    for files in [&["whole.jsonl"][..], &["first.jsonl", "last.jsonl"][..]] {
+        let (code, out, err) = run(files, &head);
+        assert_eq!(code, Some(0), "{files:?}: {out} {err}");
+    }
+
+    // Nothing shipped shows no head.
+    let nothing = path("nothing.jsonl");
+    let (code, out, _) = run(&["whole.jsonl"], &["--checkpoints", &nothing]);
+    assert_eq!(code, Some(0), "{out}");
+    let (code, out, _) = run(
+        &["whole.jsonl"],
+        &["--checkpoints", &nothing, "--expect-head"],
+    );
+    assert_eq!(code, Some(2), "{out}");
+    assert!(out.contains("holds no checkpoint"), "{out}");
+    let (code, _, err) = run(&["whole.jsonl"], &["--expect-head"]);
+    assert!(code != Some(0) && err.contains("--checkpoints"), "{err}");
+
+    // The prune anchors are held to it as well: the archive of a first prune ends before the
+    // records of both prunes, the retained export of the same log does not.
+    let golden =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/audit-retention");
+    let anchors = |files: &[&str], extra: &[&str]| {
+        let mut c = attenuo();
+        c.args(["audit", "verify", "--json", "--jwks"])
+            .arg(golden.join("jwks.json"))
+            .arg("--checkpoints")
+            .arg(golden.join("shipped.jsonl"));
+        for f in files {
+            c.arg("--file").arg(golden.join(f));
+        }
+        let out = c.args(extra).output().unwrap();
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        (out.status.code(), v)
+    };
+    let (code, v) = anchors(&["archive-1.jsonl"], &[]);
+    assert_eq!(code, Some(0), "{v}");
+    let (code, v) = anchors(&["archive-1.jsonl"], &["--expect-head"]);
+    assert_eq!(code, Some(2), "{v}");
+    let past: Vec<_> = v["shipped_anchors"]["mismatches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["seq"].as_u64().unwrap())
+        .collect();
+    assert_eq!(past, [5, 10], "{v}");
+    let all = ["archive-1.jsonl", "archive-2.jsonl", "retained.jsonl"];
+    let (code, v) = anchors(&all, &["--expect-head"]);
+    assert_eq!(code, Some(0), "{v}");
+
+    // No entry.
+    let (code, out, _) = run(&["none.jsonl"], &[]);
+    assert_eq!(code, Some(2), "{out}");
+    assert!(out.contains("audit chain: no entries to verify"), "{out}");
+    assert!(out.contains("--allow-empty"), "{out}");
+    let (code, out, _) = run(&["none.jsonl"], &["--json"]);
+    assert_eq!(code, Some(2), "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        (&v["ok"], &v["empty_rejected"]),
+        (&json!(false), &json!(true))
+    );
+    let (code, out, _) = run(&["none.jsonl"], &["--allow-empty"]);
+    assert_eq!(code, Some(0), "{out}");
+    // Accepted as empty, it still does not run to the shipped head.
+    let (code, out, _) = run(&["none.jsonl"], &[&head[..], &["--allow-empty"]].concat());
+    assert_eq!(code, Some(2), "{out}");
+    let (code, _, err) = run(&[], &["--allow-empty"]);
+    assert!(code != Some(0) && err.contains("--file"), "{err}");
+}
+
 /// `audit verify --file <export> --tenant <name>` verifies an export of that tenant's chain
 /// (multi-tenancy plan PR 5, part 5c): it passes for its own tenant. The export is in format
 /// v3 and names its chain (step 13b-4), so read as the default chain's, as another tenant's or
