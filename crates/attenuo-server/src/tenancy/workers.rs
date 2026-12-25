@@ -23,13 +23,14 @@
 //! an audit record or a status, and no admin route shows one.
 //!
 //! **When they change** ([`reconcile`]). After every change of the tenants in force (a tenants
-//! reload, a tenant's policy reload, a tenant's keys reload that changes who has keys, a
+//! reload, a tenant's keys reload that changes who has keys, a
 //! takeover's re-read of the keys and its put-back, the start), under the lock of
 //! [`crate::tenancy::forget_unserved`]: a tenant newly served whose file names them gets them
 //! started; a tenant whose sections or the files they name changed gets the changed ones
 //! stopped and started again; and a tenant removed or disabled, or whose file no longer names
 //! one, gets it stopped. A tenant whose files cannot be read now as they were checked keeps
-//! what runs.
+//! what runs. A tenant's policy reload makes no reconcile: it changes none of these sections and
+//! files, and must not wait for the files of another tenant.
 //!
 //! **A part that cannot start.** A notifier whose start fails is held
 //! ([`ApprovalNotifier::held`]): it runs no thread and sends nothing, but every notice of the

@@ -2181,8 +2181,9 @@ async fn a_deny_for_a_removed_tenant_goes_to_its_own_chain() {
     );
 }
 
-/// Every write of the tenants in force is followed by `forget_unserved`, which reads the
-/// tenants only once it holds `shares_lock`: a call that read an older set (a takeover's
+/// Every write of the tenants in force but a tenant's policy reload, which changes nothing
+/// that it reads, is followed by `forget_unserved`, which reads the tenants only once it holds
+/// `shares_lock`: a call that read an older set (a takeover's
 /// put-back, or a reload) cannot apply it after a later change's call applied the newer one.
 #[tokio::test]
 async fn an_older_set_of_tenants_is_never_put_in_force_last() {
