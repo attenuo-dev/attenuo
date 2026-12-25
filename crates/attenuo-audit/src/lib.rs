@@ -165,7 +165,7 @@ pub use log::{read_as_for_tests, read_as_sealed_build_for_tests, SEALED_READER_V
 pub use memory::MemoryAudit;
 pub use names::{
     ConfirmBinding, NameCounts, NameState, TenantName, TENANT_NAMES_MAX, TENANT_NAME_KEYS_IN_FORCE,
-    TOOL_TENANT_NAME_REUSED, TOOL_TENANT_RETIRED,
+    TENANT_NOT_RETIRED, TOOL_TENANT_NAME_REUSED, TOOL_TENANT_RETIRED,
 };
 pub use opened_export::{OpenedEnd, OpenedHeader, Unopened, OPENED_FORMAT};
 pub use pending::{

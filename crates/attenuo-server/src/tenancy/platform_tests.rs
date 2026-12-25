@@ -665,7 +665,10 @@ fn a_step_that_fails_says_that_it_could_not_be_finished() {
 }
 
 /// The first start finishes the step on a store whose default chain is past its bound of
-/// unsigned entries, as one is whose `checkpoint_every` was lowered.
+/// unsigned entries, as one is whose `checkpoint_every` was lowered. This shows how a start on
+/// SQLite behaves, and does not depend on the record being held to no bound: the signer runs
+/// before the step there, and shortens the tail. The takeover on Postgres is the case that does
+/// (`a_takeover_finishes_the_step_past_the_bound_of_unsigned_entries`).
 #[test]
 fn a_start_finishes_the_step_past_the_bound_of_unsigned_entries() {
     let (mut f, _) = Fixture::new().pending();

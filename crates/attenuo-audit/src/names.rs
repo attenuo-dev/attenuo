@@ -31,6 +31,10 @@ use crate::error::AuditError;
 /// to the platform chain.
 pub const TOOL_TENANT_RETIRED: &str = "tenant.retired";
 
+/// The reason of the `deny` that follows the allowed [`TOOL_TENANT_RETIRED`] record in each chain
+/// that may hold one of a retire that was not made.
+pub const TENANT_NOT_RETIRED: &str = "admin_action_not_audited";
+
 /// The tool of the record that serves a retired name again, written to the platform chain and
 /// to the tenant's own chain.
 pub const TOOL_TENANT_NAME_REUSED: &str = "tenant.name_reused";

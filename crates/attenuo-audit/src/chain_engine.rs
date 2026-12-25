@@ -168,9 +168,15 @@ const ADMIN_SUBJECT: &str = "urn:attenuo:admin";
 /// A check on the record itself, behind the choice of
 /// [`AuditLog::append_with_slack`](crate::AuditLog::append_with_slack) by the caller.
 pub fn slack_eligible(record: &DecisionRecord) -> bool {
-    use attenuo_core::RecordKind;
+    use attenuo_core::{Decision, RecordKind};
+    let by_operator = record
+        .originating_subject
+        .strip_prefix(ADMIN_SUBJECT)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'));
     let tool = record.tool.as_str();
-    allowed_by_operator(record)
+    record.server == "attenuo"
+        && record.decision == Decision::Allow
+        && by_operator
         && match record.kind {
             RecordKind::LeaseRevoke => {
                 tool == SLACK_TOOLS[0]
@@ -185,54 +191,75 @@ pub fn slack_eligible(record: &DecisionRecord) -> bool {
         }
 }
 
-/// Whether `record` is an allowed record of server `attenuo` made by an operator (subject
-/// `urn:attenuo:admin` or `urn:attenuo:admin:<name>`).
-fn allowed_by_operator(record: &DecisionRecord) -> bool {
-    record.server == "attenuo"
-        && record.decision == attenuo_core::Decision::Allow
-        && record
-            .originating_subject
-            .strip_prefix(ADMIN_SUBJECT)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+/// Whether `subject` is a platform operator's: `urn:attenuo:admin`, `urn:attenuo:admin:<name>`,
+/// or `urn:attenuo:admin:oidc:<digest>` of a console sign-in. An operator of a tenant other than
+/// the default is `urn:attenuo:admin:t:<tenant>:<name>`. No name and no digest holds a `:`, so a
+/// platform operator named `t` or `oidc` has neither of the longer forms.
+fn is_platform_operator(subject: &str) -> bool {
+    let Some(rest) = subject.strip_prefix(ADMIN_SUBJECT) else {
+        return false;
+    };
+    let Some(name) = rest.strip_prefix(':') else {
+        return rest.is_empty();
+    };
+    let name = name.strip_prefix("oidc:").unwrap_or(name);
+    !name.is_empty() && !name.contains(':')
 }
 
 /// Whether `record` is written whatever the unsigned tail of its chain, because the chain can
 /// have no signer when it is due, and no wait would end:
 ///
-/// - the two records that turn tenancy on, as [`crate::enable::enable_record`] makes them. The
-///   default chain's is due in a takeover, before the new leader's keys are in force, and the
-///   node does not lead without it;
-/// - the allowed record of a tenant's retire on the tenant's own chain: kind `admin`, tool
-///   [`TOOL_TENANT_RETIRED`](crate::TOOL_TENANT_RETIRED), reason `admin_action`, made by an
-///   operator as [`slack_eligible`] has it. A tenant is retired while it is disabled, and the
-///   chain of a disabled tenant has no keys. The `deny` that follows a failed retire is an
-///   ordinary record, and so is the platform chain's record of the retire;
-/// - in the same form, the allowed record of a retired name served again
-///   ([`TOOL_TENANT_NAME_REUSED`](crate::TOOL_TENANT_NAME_REUSED)) on the tenant's own chain. It
-///   is due before the tenants reload that serves the name gives the chain its keys.
+/// - the default chain's record of turning tenancy on, as [`crate::enable::enable_record`] makes
+///   it. It is due in a takeover, before the new leader's keys are in force, and the node does
+///   not lead without it. The platform chain's record of the same step is an ordinary one: it is
+///   the first entry of its chain and fits under every bound;
+/// - the records of a tenant's retire on the tenant's own chain
+///   ([`TOOL_TENANT_RETIRED`](crate::TOOL_TENANT_RETIRED)): the `allow` with reason
+///   `admin_action`, and the `deny` with reason
+///   [`TENANT_NOT_RETIRED`](crate::TENANT_NOT_RETIRED) that corrects it when the retire was not
+///   made. A tenant is retired while it is disabled, and the chain of a disabled tenant has no
+///   keys;
+/// - the allowed record of a retired name served again
+///   ([`TOOL_TENANT_NAME_REUSED`](crate::TOOL_TENANT_NAME_REUSED)), reason `admin_action`, on
+///   the tenant's own chain. It is due before the tenants reload that serves the name gives the
+///   chain its keys.
+///
+/// The records of a tenant's chain are of server `attenuo` and kind `admin`, made by a platform
+/// operator: the subject of a tenant's own operator does not qualify. The same records on the
+/// platform chain are ordinary ones, since that chain has its own signer.
 ///
 /// No agent and no unauthenticated caller can cause one. Each is one entry past whatever the
-/// tail was: the records that turn tenancy on are written once in the life of a store, one on
-/// each of the two chains. The record of a retire is written once for each retire an operator
-/// asks for: one for each time the name is served, and one more for each try that failed after
-/// it. The record of a reuse is written once for each confirmation an operator gives, since one
-/// that was written changes the chain and makes its confirmation stale. So the worst case is `slack_tail_limit(every) - 1` entries and one for each of these,
-/// with no fixed number for the tries. The next checkpoint covers them all.
+/// tail was. The default chain's is written once in the life of a store. A retire that is made
+/// writes one entry, and each try that fails writes at most two, the `allow` and its `deny`. A
+/// reuse writes one for each confirmation an operator gives, since a record that was written
+/// changes the chain and makes its confirmation stale. So the worst case is
+/// `slack_tail_limit(every) - 1` entries and these, with no fixed number for the tries. The next
+/// checkpoint covers them all.
+///
+/// In an encrypted chain the record of a key taken into use goes before the first record sealed
+/// under the key, and that one is held to [`slack_tail_limit`]. A record that needs it is not
+/// helped past that limit. No server seals a tenant's chain yet.
 ///
 /// A check on the record itself, so that every store holds it to the same and no caller
 /// chooses.
 pub fn held_to_no_bound(record: &DecisionRecord) -> bool {
-    let of_tenant = record
+    use attenuo_core::Decision;
+    let on_own_chain = record
         .tenant
         .as_deref()
         .is_some_and(|t| t != attenuo_core::tenant::PLATFORM);
-    crate::enable::is_tenancy_record(record)
-        || (of_tenant
-            && allowed_by_operator(record)
-            && record.kind == attenuo_core::RecordKind::Admin
-            && [crate::TOOL_TENANT_RETIRED, crate::TOOL_TENANT_NAME_REUSED]
-                .contains(&record.tool.as_str())
-            && record.reason == ADMIN_ACTION)
+    let reason = match (record.tool.as_str(), &record.decision) {
+        (crate::TOOL_TENANT_RETIRED | crate::TOOL_TENANT_NAME_REUSED, Decision::Allow) => {
+            ADMIN_ACTION
+        }
+        (crate::TOOL_TENANT_RETIRED, Decision::Deny) => crate::TENANT_NOT_RETIRED,
+        _ => return crate::enable::is_default_mark(record),
+    };
+    on_own_chain
+        && record.server == "attenuo"
+        && record.kind == attenuo_core::RecordKind::Admin
+        && record.reason == reason
+        && is_platform_operator(&record.originating_subject)
 }
 
 /// What [`append_in`] needs of one write transaction on the chain, and what the signer needs

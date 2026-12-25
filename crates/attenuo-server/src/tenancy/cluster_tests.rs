@@ -8219,15 +8219,10 @@ async fn a_takeover_after_a_retire_with_no_reload_leads() {
         .is_some());
 }
 
-/// A disabled tenant is retired with `checkpoint_every = 1`, its whole chain signed: with no
-/// keys the chain trusts no checkpoint, so each of its entries counts as unsigned and nothing
-/// shortens it. The retire is answered and recorded in both chains.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_disabled_tenant_is_retired_past_the_bound_of_unsigned_entries() {
-    let Some(db) = Db::new("a_disabled_tenant_is_retired_past_the_bound_of_unsigned_entries").await
-    else {
-        return;
-    };
+/// The leader of a new store with `checkpoint_every = 1` and the disabled tenant `acme`, whose
+/// chain holds three entries. All are signed, but with no keys the chain trusts no checkpoint, so
+/// each counts as unsigned and nothing shortens the tail.
+async fn leader_with_a_disabled_tenant_past_the_bound(db: &Db) -> Node {
     db.set_in_config("audit", "checkpoint_every", 1);
     db.write_tenant("acme", "");
     db.write_key("acme", &new_key());
@@ -8259,6 +8254,18 @@ async fn a_disabled_tenant_is_retired_past_the_bound_of_unsigned_entries() {
     db.write_tenant("acme", "enabled = false\n");
     reload_tenants_on(&a).await.unwrap();
     assert_eq!(chain_signer(&a, "acme"), None);
+    a
+}
+
+/// A disabled tenant is retired when its chain is past its bound of unsigned entries. The retire
+/// is answered and recorded in both chains.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disabled_tenant_is_retired_past_the_bound_of_unsigned_entries() {
+    let Some(db) = Db::new("a_disabled_tenant_is_retired_past_the_bound_of_unsigned_entries").await
+    else {
+        return;
+    };
+    let a = leader_with_a_disabled_tenant_past_the_bound(&db).await;
     if let Err(e) = retire_on(&a, "acme").await {
         panic!("{}: {}", e.code, e.detail);
     }
@@ -8271,6 +8278,38 @@ async fn a_disabled_tenant_is_retired_past_the_bound_of_unsigned_entries() {
         );
         assert_eq!(db.count(&records), 1, "{chain}");
     }
+}
+
+/// The change unit of a retire is not committed while the tenant's chain is past its bound of
+/// unsigned entries: the tenant's chain has the `allow` and then the `deny` that says that it was
+/// not made, and the platform chain has no record of it. The next retire is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retire_not_made_is_corrected_past_the_bound_of_unsigned_entries() {
+    let test = "a_retire_not_made_is_corrected_past_the_bound_of_unsigned_entries";
+    let Some(db) = Db::new(test).await else {
+        return;
+    };
+    let a = leader_with_a_disabled_tenant_past_the_bound(&db).await;
+    let head = db.count("SELECT max(seq) FROM tenant_audit WHERE tenant = 'acme'");
+    unit_log(&a).fail_next_commit(attenuo_audit::postgres::CommitFault::ServerRefused, true);
+    let e = retire_on(&a, "acme").await.expect_err("not committed");
+    assert_eq!(e.stable_code(), "admin_action_not_audited");
+    let says = |seq: i64, decision: &str, reason: &str| {
+        db.count(&format!(
+            "SELECT count(*) FROM tenant_audit WHERE tenant = 'acme' AND seq = {seq} \
+             AND tool = '{}' AND record_json::jsonb->>'decision' = '{decision}' \
+             AND record_json::jsonb->>'reason' = '{reason}'",
+            attenuo_audit::TOOL_TENANT_RETIRED
+        ))
+    };
+    assert_eq!(says(head + 1, "allow", "admin_action"), 1);
+    assert_eq!(says(head + 2, "deny", attenuo_audit::TENANT_NOT_RETIRED), 1);
+    let on_platform = format!(
+        "SELECT count(*) FROM tenant_audit WHERE tenant = 'platform' AND tool = '{}'",
+        attenuo_audit::TOOL_TENANT_RETIRED
+    );
+    assert_eq!(db.count(&on_platform), 0);
+    retire_on(&a, "acme").await.expect("the next one is made");
 }
 
 /// `tenant`'s `last_error` on `node`.

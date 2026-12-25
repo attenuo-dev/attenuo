@@ -202,7 +202,8 @@ pub enum AuditError {
     /// bound ([`ordinary_tail_limit`](crate::ordinary_tail_limit),
     /// [`slack_tail_limit`](crate::slack_tail_limit)) and the signer could not catch up: that
     /// record is not written (fail closed). A record
-    /// [`held_to_no_bound`](crate::held_to_no_bound) never fails so. A prune that cannot sign prunes nothing.
+    /// [`held_to_no_bound`](crate::held_to_no_bound) never fails so. A prune that cannot sign
+    /// prunes nothing.
     #[error("checkpoint not signed: {0}")]
     Signer(attenuo_token::SignerError),
     /// The audit row at `seq` is not one this process may sign over. It committed the row and

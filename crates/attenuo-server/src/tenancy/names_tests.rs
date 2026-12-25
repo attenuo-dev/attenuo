@@ -708,6 +708,50 @@ async fn a_disabled_tenant_is_retired_past_the_bound_of_unsigned_entries() {
     );
 }
 
+/// The platform chain refuses its record of a retire while the tenant's chain is past its bound of
+/// unsigned entries: the tenant's chain has the `allow` and then the `deny` that says that it was
+/// not made. The tenant stays as it was, and the next retire is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retire_not_made_is_corrected_past_the_bound_of_unsigned_entries() {
+    let mut f = Fixture::new();
+    f.config.audit.checkpoint_every = 1000;
+    f.tenant("acme", true);
+    let s = f.start();
+    s.activity("acme", 3);
+    drop(s);
+    f.tenant("acme", false);
+    f.config.audit.checkpoint_every = 1;
+    let s = f.start();
+    // The tenant's own record goes by, then the platform's is refused.
+    let refused = attenuo_audit::CommitFault::BusyLeftOpen;
+    s.state.unscoped_audit().fail_commit_after(1, refused, true);
+    let (status, body) = s.retire("acme").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["code"], "admin_action_not_audited", "{body}");
+    let rows = s
+        .state
+        .unscoped_audit()
+        .chain_range(&tenant_id("acme"), 4, 100)
+        .unwrap();
+    let said: Vec<_> = rows
+        .iter()
+        .map(|e| (e.record.tool.as_str(), e.record.decision.clone()))
+        .collect();
+    assert_eq!(
+        said,
+        [
+            (TOOL_TENANT_RETIRED, Decision::Allow),
+            (TOOL_TENANT_RETIRED, Decision::Deny)
+        ]
+    );
+    assert_eq!(rows[1].record.reason, attenuo_audit::TENANT_NOT_RETIRED);
+    assert_eq!(retires(&s, Decision::Allow), [1, 0]);
+    assert_eq!(s.row("acme"), Some(NameState::Served));
+    assert!(still_loaded(&s));
+    let (status, body) = s.retire("acme").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
 /// A retired name is served again only with the current confirmation, by a tenants reload:
 /// a wrong one is refused, a current one at a start waits for the reload, and one that went
 /// stale (the old chain grew) is refused. Then `tenant.name_reused` is in both chains, one id,

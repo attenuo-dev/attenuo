@@ -536,6 +536,14 @@ mod held_to_no_bound_tests {
         .collect()
     }
 
+    /// The `deny` that follows the record of a retire that was not made, on the chain of acme.
+    fn not_retired(i: u128) -> DecisionRecord {
+        let mut r = retired(i);
+        r.decision = Decision::Deny;
+        r.reason = crate::TENANT_NOT_RETIRED.into();
+        r
+    }
+
     /// The record of a retired name served again on the chain of acme.
     fn reused(i: u128) -> DecisionRecord {
         let mut r = retired(i);
@@ -543,17 +551,18 @@ mod held_to_no_bound_tests {
         r
     }
 
-    /// The records that turn tenancy on, of a retire and of a reuse are written at the bound of
-    /// unsigned entries and far past it, with the slack asked for or not; an ordinary record is
-    /// refused there before them and after them.
+    /// The default chain's record of turning tenancy on and a tenant chain's records of a retire,
+    /// of one not made and of a reuse are written at the bound of unsigned entries and far past
+    /// it, with the slack asked for or not; an ordinary record is refused there before them and
+    /// after them.
     #[test]
     fn a_record_held_to_no_bound_is_written_whatever_the_tail() {
         let at = u128::from(crate::ordinary_tail_limit(4)) - 1;
         for tail in [at, at + 1, 100] {
             for record in [
-                turned_on(1, TenancyStep::PlatformStart),
                 turned_on(1, TenancyStep::DefaultMark),
                 retired(1),
+                not_retired(1),
                 reused(1),
             ] {
                 for slack in [false, true] {
@@ -573,8 +582,22 @@ mod held_to_no_bound_tests {
     #[test]
     fn a_record_that_only_looks_like_one_held_to_no_bound_is_held_to_it() {
         type Edit = fn(&mut DecisionRecord);
-        let of_a_retire: [(&str, Edit); 9] = [
-            ("deny", |r| r.decision = Decision::Deny),
+        let of_a_tenant: [(&str, Edit); 12] = [
+            ("the other decision", |r| {
+                r.decision = match r.decision {
+                    Decision::Deny => Decision::Allow,
+                    _ => Decision::Deny,
+                };
+            }),
+            ("an operator of the tenant", |r| {
+                r.originating_subject = "urn:attenuo:admin:t:acme:ops".into();
+            }),
+            ("a longer subject", |r| {
+                r.originating_subject = "urn:attenuo:admin:oidc:acme:ops".into();
+            }),
+            ("no name", |r| {
+                r.originating_subject = "urn:attenuo:admin:".into();
+            }),
             ("an agent", |r| r.originating_subject = "alice".into()),
             ("a near operator", |r| {
                 r.originating_subject = "urn:attenuo:administrator".into();
@@ -586,7 +609,8 @@ mod held_to_no_bound_tests {
             ("the platform chain", |r| r.tenant = Some("platform".into())),
             ("the default chain", |r| r.tenant = None),
         ];
-        let of_a_step: [(&str, Edit); 10] = [
+        let of_a_step: [(&str, Edit); 11] = [
+            ("the platform chain", |r| r.tenant = Some("platform".into())),
             ("deny", |r| r.decision = Decision::Deny),
             ("reason", |r| r.reason = "other".into()),
             ("server", |r| r.server = "github".into()),
@@ -602,10 +626,17 @@ mod held_to_no_bound_tests {
             ("another member", |r| r.session_id = Some("s".into())),
             ("chain", |r| r.tenant = Some("acme".into())),
         ];
+        // A `deny` of a reuse stays ordinary with the reason of a retire not made, too.
+        let denied_reuse: [(&str, Edit); 1] = [("a denied reuse", |r| {
+            r.decision = Decision::Deny;
+            r.reason = crate::TENANT_NOT_RETIRED.into();
+        })];
         let step = turned_on(1, TenancyStep::DefaultMark);
-        let cases = (of_a_retire.map(|(what, edit)| (what, edit, retired(1))))
+        let cases = (of_a_tenant.map(|(what, edit)| (what, edit, retired(1))))
             .into_iter()
-            .chain(of_a_retire.map(|(what, edit)| (what, edit, reused(1))))
+            .chain(of_a_tenant.map(|(what, edit)| (what, edit, not_retired(1))))
+            .chain(of_a_tenant.map(|(what, edit)| (what, edit, reused(1))))
+            .chain(denied_reuse.map(|(what, edit)| (what, edit, reused(1))))
             .chain(of_a_step.map(|(what, edit)| (what, edit, step.clone())));
         let at = u128::from(crate::ordinary_tail_limit(4)) - 1;
         for (what, edit, mut record) in cases {
@@ -615,6 +646,32 @@ mod held_to_no_bound_tests {
             let own = std::slice::from_ref(&record);
             assert_eq!(written(&mut unsigned(at - 1), own, false), [true], "{what}");
             assert_eq!(written(&mut unsigned(at), own, true), [false], "{what}");
+        }
+    }
+
+    /// The platform chain's record of turning tenancy on is an ordinary one. It is the first entry
+    /// of its chain, which the smallest bound takes.
+    #[test]
+    fn the_platform_chains_first_record_is_held_to_the_bound() {
+        let first = turned_on(1, TenancyStep::PlatformStart);
+        assert!(!crate::held_to_no_bound(&first));
+        let own = std::slice::from_ref(&first);
+        let at = u128::from(crate::ordinary_tail_limit(4)) - 1;
+        assert_eq!(written(&mut unsigned(at), own, false), [false]);
+        let mut empty = unsigned(0);
+        let done = append_in(&mut empty, vec![first.into()], Some(1), Bound::Ordinary);
+        assert!(done.is_ok_and(|a| a.entries.len() == 1 && a.rest.is_empty()));
+    }
+
+    /// Every form of a platform operator's subject qualifies, also of one named as the forms of a
+    /// tenant's operator and of a console sign-in begin.
+    #[test]
+    fn each_form_of_a_platform_operator_may_retire_past_the_bound() {
+        for who in ["", ":ops", ":t", ":oidc", ":oidc:unknown", ":oidc:0f3a"] {
+            for mut record in [retired(1), not_retired(1), reused(1)] {
+                record.originating_subject = format!("urn:attenuo:admin{who}");
+                assert!(crate::held_to_no_bound(&record), "{who}");
+            }
         }
     }
 

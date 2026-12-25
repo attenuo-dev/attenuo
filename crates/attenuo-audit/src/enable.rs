@@ -878,13 +878,13 @@ pub fn enable_record(
     record_by(marker.subject(), id, info, now)
 }
 
-/// Whether `record` is one of the two records that turn tenancy on, as [`enable_record`] makes
-/// it for some marker and as its chain stamps it: allowed, of server [`ENABLE_SERVER`], tool
-/// [`ENABLE_TOOL`], kind `admin`, reason [`ENABLE_REASON`], by a name [`check_operator`] takes
-/// under [`ENABLE_SUBJECT_PREFIX`], every other member as [`enable_record`] sets it; the first
-/// step's on the platform chain and the second's on the default chain. Whether it is a record
-/// the store's marker names is for [`judge`].
-pub(crate) fn is_tenancy_record(record: &DecisionRecord) -> bool {
+/// Whether `record` is the default chain's record of turning tenancy on, as [`enable_record`]
+/// makes it for some marker and as the default chain keeps it, with no tenant: allowed, of
+/// server [`ENABLE_SERVER`], tool [`ENABLE_TOOL`], kind `admin`, reason [`ENABLE_REASON`], step
+/// [`TenancyStep::DefaultMark`], by a name [`check_operator`] takes under
+/// [`ENABLE_SUBJECT_PREFIX`], every other member as [`enable_record`] sets it. Whether it is the
+/// record the store's marker names is for [`judge`].
+pub(crate) fn is_default_mark(record: &DecisionRecord) -> bool {
     let operator = record
         .originating_subject
         .strip_prefix(ENABLE_SUBJECT_PREFIX);
@@ -892,12 +892,9 @@ pub(crate) fn is_tenancy_record(record: &DecisionRecord) -> bool {
         return false;
     };
     let subject = record.originating_subject.clone();
-    let mut rebuilt = record_by(subject, record.id, info.clone(), record.at);
-    rebuilt.tenant = match info.step {
-        TenancyStep::PlatformStart => Some(attenuo_core::tenant::PLATFORM.to_owned()),
-        TenancyStep::DefaultMark => None,
-    };
-    check_operator(operator).is_ok() && rebuilt == *record
+    info.step == TenancyStep::DefaultMark
+        && check_operator(operator).is_ok()
+        && record_by(subject, record.id, info.clone(), record.at) == *record
 }
 
 /// [`enable_record`] by `subject`.

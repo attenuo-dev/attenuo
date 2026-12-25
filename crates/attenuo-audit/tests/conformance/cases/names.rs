@@ -265,10 +265,11 @@ pub fn a_retire_marks_only_its_tenants_cursors_and_counts_its_own_rows(f: &dyn F
     );
 }
 
-/// The allowed record of a retire is written to a chain with no signer that is at its bound of
-/// unsigned entries, as the chain of a disabled tenant can be, and again past it. The `deny` of
-/// a retire and an ordinary record are refused there, and the record of the name's reuse is
-/// written. Under its key again, the chain is signed over them all.
+/// The record of a retire and the `deny` of one that was not made are written to a chain with no
+/// signer that is at its bound of unsigned entries, as the chain of a disabled tenant can be, and
+/// again past it, and so is the record of the name's reuse. An ordinary record is refused there,
+/// a `deny` with another reason among them. Under its key again, the chain is signed over them
+/// all.
 pub fn the_record_of_a_retire_is_written_at_the_bound(f: &dyn Factory) {
     let name = f.name();
     let (_switch, _, db) = signed(f, 2);
@@ -285,13 +286,20 @@ pub fn the_record_of_a_retire_is_written_at_the_bound(f: &dyn Factory) {
         let e = raw.chain_append(&acme, r, PLAIN).unwrap_err().to_string();
         assert!(e.contains("no checkpoint signer"), "{name}: {e}");
     };
-    let mut deny = retired(50);
-    deny.decision = Decision::Deny;
+    let mut other = retired(50);
+    other.decision = Decision::Deny;
+    let mut seq = at;
     for i in 1..=3 {
         refused(record(60));
-        refused(deny.clone());
-        let e = raw.chain_append(&acme, retired(i), PLAIN).unwrap();
-        assert_eq!(e.seq, at + i as u64, "{name}");
+        refused(other.clone());
+        let mut not_made = retired(10 + i);
+        not_made.decision = Decision::Deny;
+        not_made.reason = attenuo_audit::TENANT_NOT_RETIRED.into();
+        for r in [retired(i), not_made] {
+            seq += 1;
+            let e = raw.chain_append(&acme, r, PLAIN).unwrap();
+            assert_eq!(e.seq, seq, "{name}");
+        }
     }
     let reused = own_record(4, RecordKind::Admin, attenuo_audit::TOOL_TENANT_NAME_REUSED);
     raw.chain_append(&acme, reused, PLAIN).unwrap();
@@ -300,6 +308,6 @@ pub fn the_record_of_a_retire_is_written_at_the_bound(f: &dyn Factory) {
     raw.chain_set_signer(&acme, Some(key.detached_signer()))
         .unwrap();
     let cp = raw.chain_checkpoint_signed(&acme, now()).unwrap();
-    assert_eq!(cp.seq, at + 4, "{name}");
+    assert_eq!(cp.seq, seq + 1, "{name}");
     raw.chain_append(&acme, record(61), PLAIN).unwrap();
 }
