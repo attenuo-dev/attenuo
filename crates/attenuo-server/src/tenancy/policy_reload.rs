@@ -85,6 +85,7 @@ use crate::error::ApiError;
 use crate::limits::TenantReload;
 use crate::operators::AdminIdentity;
 use crate::state::{AppState, PolicyBounds};
+use crate::tenancy::digests::FileDigest;
 use crate::tenancy::reads::{OneAfterAnother, TENANT_READ_LIMIT};
 use crate::tenancy::spec::RouteLoadError;
 use crate::tenancy::{Tenancy, TenantEntry};
@@ -147,22 +148,9 @@ fn size_of(directory: &Path, id: &TenantId, rel: &str, max: u64) -> Sized {
     }
 }
 
-/// `canonical` relative to the tenant `id`'s directory, with `/` between its parts: how an
-/// answer names a tenant's file without showing where the tenants directory is.
-pub(crate) fn relative_name(tenancy: &Tenancy, id: &TenantId, canonical: &Path) -> String {
-    let root = tenancy.directory().join(id.as_str());
-    canonical
-        .strip_prefix(&root)
-        .unwrap_or(canonical)
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
 /// Reload the policies of the tenant `tenant` (not the default, whose reload is
 /// `POST /admin/policies/reload`) as `who` (see the module docs). Answers `tenant`,
-/// `policy_ids`, `warnings`, `path` (relative to the tenant's directory), `sha256` (of the
+/// `policy_ids`, `warnings`, `path` (as its `tenant.toml` writes it), `sha256` (of the
 /// policy file), `digest` (of the tenant's files), `changed` (whether the policy file differs
 /// from the one in force) and `audit_id`.
 ///
@@ -223,6 +211,7 @@ async fn reload_policies(
             "tenancy is off: no tenant other than the default has policies to reload",
         )
     })?;
+    let file_key = crate::tenancy::admin::file_key(state)?.clone();
     let unknown = || {
         ApiError::new(
             StatusCode::NOT_FOUND,
@@ -262,7 +251,7 @@ async fn reload_policies(
             format!("tenant `{tenant}` has no [policy] policies_path; there is nothing to reload"),
         )
     })?;
-    let rel = relative_name(&tenancy, &id, &policy_path);
+    let rel = old.name_of(&policy_path).ok_or_else(unknown)?.to_owned();
     let max = old.caps.max_policy_bytes;
     let too_large = |len: u64| {
         ApiError::new(
@@ -314,10 +303,7 @@ async fn reload_policies(
             return Err(refused(state, &id, who, json!({ "path": rel }), refusal, now).await);
         }
     };
-    let others_of = |files: &[(String, String)]| -> Vec<(String, String)> {
-        files.iter().filter(|(n, _)| *n != rel).cloned().collect()
-    };
-    if others_of(&on_disk) != others_of(&old.files) {
+    if !on_disk.same_but(&old.files, &rel) {
         let refusal = files_changed(
             &tenancy,
             tenant,
@@ -325,10 +311,9 @@ async fn reload_policies(
         );
         return Err(refused(state, &id, who, json!({ "path": rel }), refusal, now).await);
     }
-    let new_sha = on_disk
-        .iter()
-        .find(|(n, _)| *n == rel)
-        .map(|(_, sha)| sha.clone());
+    let policy_file = on_disk.get(&rel).cloned();
+    // A policy file holds no secret (a load refuses one that another key names as a secret's).
+    let new_sha = policy_file.as_ref().and_then(FileDigest::shown_sha256);
 
     // Load the tenant as a tenants reload does, with the guard in force, and build the engine
     // again from exactly the bytes that load digested. Its `tenant.toml` must be the one just
@@ -337,10 +322,9 @@ async fn reload_policies(
     // rule refuses is answered without its reason.
     let tenant_file_sha256 = old
         .files
-        .iter()
-        .find(|(n, _)| n == crate::tenancy::spec::TENANT_FILE)
-        .map(|(_, sha)| sha.clone())
-        .unwrap_or_default();
+        .get(crate::tenancy::spec::TENANT_FILE)
+        .map(|f| f.sha256.clone())
+        .ok_or_else(unknown)?;
     let guard = state.tenants().guard();
     let reading_guard = guard.clone();
     let (t, i) = (Arc::clone(&tenancy), id.clone());
@@ -418,7 +402,7 @@ async fn reload_policies(
                     return Err(refused(state, &id, who, json!({ "path": rel }), late, now).await)
                 }
             };
-            if now_on_disk.map_or(true, |files| others_of(&files) != others_of(&old.files)) {
+            if now_on_disk.map_or(true, |files| !files.same_but(&old.files, &rel)) {
                 let refusal = files_changed(
                     &tenancy,
                     tenant,
@@ -452,9 +436,7 @@ async fn reload_policies(
     };
     // The files must still be the ones checked above: a file changed while the tenant loaded
     // is a change of another file, or a policy file other than the one this reload names.
-    if others_of(&spec.files) != others_of(&old.files)
-        || spec.files.iter().find(|(n, _)| *n == rel).map(|(_, s)| s) != new_sha.as_ref()
-    {
+    if !spec.files.same_but(&old.files, &rel) || spec.files.get(&rel) != policy_file.as_ref() {
         let refusal = files_changed(
             &tenancy,
             tenant,
@@ -462,19 +444,20 @@ async fn reload_policies(
         );
         return Err(refused(state, &id, who, json!({ "path": rel }), refusal, now).await);
     }
-    let changed = spec.digest != old.digest;
+    let changed = spec.files != old.files;
+    let digest = spec.shown(&file_key).digest();
+    let previous_digest = old.shown(&file_key).digest();
     let policy_ids = engine.policy_ids();
     let warnings = engine.validation_warnings().to_vec();
     let args = json!({
         "tenant": tenant,
         "path": rel,
         "sha256": new_sha,
-        "digest": spec.digest,
-        "previous_digest": old.digest,
+        "digest": digest,
+        "previous_digest": previous_digest,
         "changed": changed,
         "policy_ids": policy_ids,
     });
-    let digest = spec.digest.clone();
     let name = tenant.to_owned();
     let record_tenant = id.clone();
     let sha = new_sha.clone();
@@ -541,7 +524,9 @@ async fn reload_policies(
                 // policy file is none of them (`spec::check_paths` refuses a tenant that names
                 // it twice). So its caps, its keys, its users' token settings and its notifiers
                 // and sinks are the same, and that call may read the files of other tenants
-                // under a lock.
+                // under a lock. Where the same files are at another place by now, the next build
+                // takes the token settings that name it, and a notifier or a sink runs on until
+                // the next tenants reload.
                 crate::cluster_status::record_in_force_now(s);
                 // Here, where it came in force: also when the client has gone away.
                 log_put_in_force(&name, &config, &engine, sha.as_deref());

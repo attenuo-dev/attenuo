@@ -39,6 +39,8 @@ pub struct MemoryAudit {
     shares: crate::chain_share::ChainShares,
     /// `tenant_names` ([`crate::names`]), in memory.
     names: Mutex<BTreeMap<TenantId, crate::names::TenantName>>,
+    /// The key of the tenants' files, made when it is first asked for.
+    file_key: Mutex<Option<crate::TenantFileKey>>,
 }
 
 impl MemoryAudit {
@@ -123,6 +125,19 @@ impl MemoryAudit {
 impl crate::AuditTenancy for MemoryAudit {
     fn tenancy_facts(&self) -> Result<crate::TenancyFacts, AuditError> {
         Ok(crate::TenancyFacts::default())
+    }
+
+    fn tenant_file_key(&self) -> Result<crate::TenantFileKey, AuditError> {
+        use ring::rand::SecureRandom;
+        let mut key = self.file_key.lock()?;
+        if let Some(key) = &*key {
+            return Ok(key.clone());
+        }
+        let mut random = zeroize::Zeroizing::new([0u8; 32]);
+        ring::rand::SystemRandom::new()
+            .fill(&mut *random)
+            .map_err(|_| AuditError::Storage("could not make the key of the files".into()))?;
+        Ok(key.insert(crate::TenantFileKey::derive(&random)?).clone())
     }
 
     /// The memory store holds no imported chain: no rows.

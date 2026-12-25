@@ -346,6 +346,17 @@ impl AuditTenancy for PostgresAudit {
             .platform_snapshot(|tx| facts_in(tx, &trust))
     }
 
+    /// Of the keys this handle read at open: a node whose keys an import replaced since does
+    /// not lead ([`crate::ClusterStore::check_versions`]). There is none when the keys are
+    /// stored sealed.
+    fn tenant_file_key(&self) -> Result<crate::TenantFileKey, AuditError> {
+        self.inner
+            .store
+            .tenant_file_key
+            .clone()
+            .ok_or_else(|| AuditError::Storage("value_key is not 32 bytes in clear hex".into()))
+    }
+
     fn import_rows(
         &self,
         tenant: &attenuo_core::TenantId,

@@ -100,6 +100,17 @@ impl TenantDir {
     /// Why the path is refused; the message names the field and the path as written.
     pub fn file(&mut self, field: &str, path: &Path) -> Result<PathBuf, String> {
         let canonical = self.inside(field, path, true)?;
+        // The place is shown as text (an error, a log line), which is that of one file only while
+        // no byte of it had to be replaced.
+        if canonical
+            .strip_prefix(&self.root)
+            .is_ok_and(|name| name.to_str().is_none())
+        {
+            return Err(format!(
+                "{field} `{}` resolves to a name that is not UTF-8, which is refused",
+                path.display()
+            ));
+        }
         let meta = std::fs::metadata(&canonical)
             .map_err(|e| format!("{field} `{}` cannot be read: {e}", path.display()))?;
         if !meta.is_file() {
@@ -267,16 +278,39 @@ impl TenantDir {
         Ok(())
     }
 
-    /// The canonical path `canonical` as relative to the tenant directory, with `/`
-    /// separators: how digests and answers name a file.
-    pub fn relative_name(&self, canonical: &Path) -> String {
-        canonical
-            .strip_prefix(&self.root)
-            .unwrap_or(canonical)
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join("/")
+    /// The names of the files checked so far, each with its place.
+    pub(crate) fn names(&self) -> FileNames {
+        let named =
+            |(written, canonical): &(PathBuf, PathBuf)| (name_of(written), canonical.clone());
+        FileNames(self.checked.iter().map(named).collect())
+    }
+}
+
+/// The name of the file a tenant's file writes as `written`: how digests, compares and answers
+/// name it. It is relative to the tenant's directory, with `/` between its parts, and `.` and
+/// doubled slashes left out. Links are not followed: two directories that hold the same files
+/// have the same names, wherever a link in them leads (a Kubernetes Secret volume links each
+/// file through a directory that is named after the time it was made).
+pub(crate) fn name_of(written: &Path) -> String {
+    let parts = written.components().filter(|c| *c != Component::CurDir);
+    let parts: Vec<_> = parts.map(|c| c.as_os_str().to_string_lossy()).collect();
+    parts.join("/")
+}
+
+/// The name of each file a tenant's file names ([`name_of`]), with its canonical path, in the
+/// order of the fields ([`crate::tenancy::spec`]). One file can have several names, through
+/// links.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct FileNames(Vec<(String, PathBuf)>);
+
+impl FileNames {
+    /// The name of the file at `canonical`: the one that the first field that names it writes.
+    /// The policy file has one name only ([`crate::tenancy::spec`]).
+    pub(crate) fn of(&self, canonical: &Path) -> Option<&str> {
+        let mut names = self.0.iter();
+        names
+            .find(|(_, place)| place == canonical)
+            .map(|(name, _)| name.as_str())
     }
 }
 
@@ -376,12 +410,40 @@ mod tests {
             .file("[policy] policies_path", Path::new("./sub/p.cedar"))
             .unwrap();
         assert_eq!(got, t.root().join("sub/p.cedar"));
-        assert_eq!(t.relative_name(&got), "sub/p.cedar");
+        assert_eq!(t.names().of(&got), Some("sub/p.cedar"));
         assert_eq!(
             &**t.read(&got).unwrap(),
             b"permit(principal,action,resource);"
         );
         t.recheck().unwrap();
+    }
+
+    /// A file has the name the tenant's file writes, without `.` and doubled slashes, wherever a
+    /// link leads; a file with two names goes by the one of the first field.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_has_the_name_that_is_written() {
+        for (written, name) in [
+            ("a/b", "a/b"),
+            ("./a//b", "a/b"),
+            ("a/./b", "a/b"),
+            (".a/..b", ".a/..b"),
+            ("A/b.Key", "A/b.Key"),
+        ] {
+            assert_eq!(name_of(Path::new(written)), name, "{written}");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let mut t = tenant(tmp.path(), "acme");
+        std::fs::create_dir(t.root().join("..1")).unwrap();
+        std::fs::write(t.root().join("..1/key"), "").unwrap();
+        std::os::unix::fs::symlink("..1", t.root().join("..data")).unwrap();
+        std::os::unix::fs::symlink("..data/key", t.root().join("key")).unwrap();
+        std::os::unix::fs::symlink("key", t.root().join("alias")).unwrap();
+        let place = t.file("f", Path::new("./key")).unwrap();
+        assert_eq!(place, t.root().join("..1/key"));
+        assert_eq!(t.file("g", Path::new("alias")).unwrap(), place);
+        assert_eq!(t.names().of(&place), Some("key"));
+        assert_eq!(t.names().of(&t.root().join("key")), None);
     }
 
     #[test]
@@ -433,6 +495,36 @@ mod tests {
         assert!(t.read(&a).unwrap_err().contains("hard link"));
         std::fs::remove_file(t.root().join("b.cedar")).unwrap();
         assert!(t.read(&a).is_ok());
+    }
+
+    /// Two names that read the same once the bytes that are no text are replaced would be one
+    /// file in a digest: such a name is refused, wherever in the path it is, and one that holds
+    /// the replacement character itself is a name as any other.
+    ///
+    /// Linux only: the file systems of macOS refuse such a name.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_link_to_a_name_that_is_not_utf_8_is_refused() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut t = tenant(tmp.path(), "acme");
+        let dir = t.root().join(OsStr::from_bytes(b"dir\xfd"));
+        std::fs::create_dir(&dir).unwrap();
+        for (link, target) in [
+            ("one", t.root().join(OsStr::from_bytes(b"key\xfe"))),
+            ("two", t.root().join(OsStr::from_bytes(b"key\xff"))),
+            ("three", dir.join("key")),
+        ] {
+            std::fs::write(&target, link).unwrap();
+            std::os::unix::fs::symlink(&target, t.root().join(link)).unwrap();
+            let e = t.file("f", Path::new(link)).unwrap_err();
+            let want = format!("f `{link}` resolves to a name that is not UTF-8");
+            assert!(e.contains(&want), "{e}");
+        }
+        std::fs::write(t.root().join("key\u{fffd}"), "").unwrap();
+        let got = t.file("f", Path::new("key\u{fffd}")).unwrap();
+        assert_eq!(t.names().of(&got), Some("key\u{fffd}"));
     }
 
     #[cfg(unix)]

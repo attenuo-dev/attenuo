@@ -142,6 +142,48 @@ fn secret_text(
     Ok(Zeroizing::new(text.to_owned()))
 }
 
+/// The bearer token of `cfg`, when it has one, from its variable (through `env`) or its file.
+/// With `of_tenant`, for a sink of a tenant's file, it holds at least
+/// [`attenuo_proxy::credential::MIN_SECRET_BYTES`] bytes.
+fn token_of(
+    cfg: &ExportSinkConfig,
+    of_tenant: bool,
+    env: &impl Fn(&str) -> Option<OsString>,
+) -> anyhow::Result<Option<Zeroizing<String>>> {
+    if cfg.token_env.is_none() && cfg.token_path.is_none() {
+        return Ok(None);
+    }
+    let at = cfg.at();
+    let (source, raw) = crate::upstream_credentials::read_secret(
+        &at,
+        "token",
+        cfg.token_env.as_deref(),
+        cfg.token_path.as_deref(),
+        env,
+    )?;
+    let token = secret_text(&at, &source, &raw)?;
+    let least = attenuo_proxy::credential::MIN_SECRET_BYTES;
+    if of_tenant && token.len() < least {
+        anyhow::bail!(
+            "{at}: {source}: the token must be at least {least} bytes in a tenant's file"
+        );
+    }
+    Ok(Some(token))
+}
+
+/// The tokens of the sinks of a tenant's file, read and checked as its sinks take them, so
+/// that a tenants reload refuses one that they would not start with.
+///
+/// # Errors
+///
+/// A token that cannot be read or used, or is too short. No message holds one.
+pub(crate) fn check_tenant_tokens(sinks: &[ExportSinkConfig]) -> anyhow::Result<()> {
+    for cfg in sinks {
+        token_of(cfg, true, &|_| None)?;
+    }
+    Ok(())
+}
+
 impl Prepared {
     /// Check every sink, read its secrets (through `env`, [`std::env::var_os`] at start) and
     /// files, and build its client.
@@ -187,18 +229,7 @@ impl Prepared {
         let mut out = Vec::new();
         for cfg in sinks {
             let at = cfg.at();
-            let token = if cfg.token_env.is_some() || cfg.token_path.is_some() {
-                let (source, raw) = crate::upstream_credentials::read_secret(
-                    &at,
-                    "token",
-                    cfg.token_env.as_deref(),
-                    cfg.token_path.as_deref(),
-                    &env,
-                )?;
-                Some(secret_text(&at, &source, &raw)?)
-            } else {
-                None
-            };
+            let token = token_of(cfg, tenant.is_some(), &env)?;
             let hmac_key = if cfg.hmac_secret_env.is_some() || cfg.hmac_secret_path.is_some() {
                 let (source, raw) = crate::upstream_credentials::read_secret(
                     &at,

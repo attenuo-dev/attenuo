@@ -34,6 +34,9 @@ pub struct AppState {
     /// real start until a later release accepts `enabled = true`. The tenant routes are
     /// mounted only when it is set.
     tenancy: Option<Arc<crate::tenancy::Tenancy>>,
+    /// With tenancy on, the store's key for what is shown of the tenants' files
+    /// ([`crate::tenancy::digests`]).
+    tenant_file_key: Option<attenuo_audit::TenantFileKey>,
     /// The store's tenancy rules a takeover runs again (`crate::tenancy::platform`): set at
     /// every start, with tenancy on or off (`StoreRules::tenancy_on` says which). `None` only
     /// in the start the library's own tests hold a server without tenancy against.
@@ -737,6 +740,13 @@ impl AppState {
             store_rules.as_ref(),
             &encryption,
         )?;
+        // Without tenancy there is nothing to show with it, and a store with customer-held keys,
+        // which has no tenancy, gives none.
+        let tenant_file_key = at_start
+            .is_some()
+            .then(|| audit.tenant_file_key())
+            .transpose()
+            .context("the store's key for the tenants' files")?;
         check_external_audit_kids(&keys.snapshot(), &*audit)?;
         let leadership = Arc::new(leadership);
         // With a leader lease (Postgres) the server's own threads act only in a term the node
@@ -987,6 +997,7 @@ impl AppState {
         let state = Self {
             tenants: TenantRegistry::with_default(default_tenant),
             tenancy: None,
+            tenant_file_key,
             store_rules,
             encryption,
             platform: at_start
@@ -1242,6 +1253,12 @@ impl AppState {
     /// is accepted).
     pub fn tenancy(&self) -> Option<&Arc<crate::tenancy::Tenancy>> {
         self.tenancy.as_ref()
+    }
+
+    /// The store's key for what is shown of the tenants' files ([`crate::tenancy::digests`]):
+    /// `None` without tenancy, when there are no such files.
+    pub(crate) fn tenant_file_key(&self) -> Option<&attenuo_audit::TenantFileKey> {
+        self.tenant_file_key.as_ref()
     }
 
     /// Tests: `tenancy` in place of the one the start made.
