@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Tests of two rules of the release workflows, which run only at a release:
 
-- the jobs that build or publish something use no Actions cache, so nothing that another
-  workflow run saved goes into a published file or image;
+- the jobs whose files or image are published, or that publish them, use no Actions cache, so
+  nothing that another workflow run saved goes into a published file or image;
 - `python-publish` of release-packages.yml uploads only the files `python-build` built: the
   shell steps that write and compare the sha256 of each file are run here as they stand in the
   workflow.
@@ -58,6 +58,12 @@ NO_CACHE = {
     "sigstore/cosign-installer",
     "softprops/action-gh-release",
 }
+
+# When `python-publish` runs: only when someone starts the workflow and turns the dry run off.
+PYTHON_PUBLISH_IF = (
+    "github.event_name == 'workflow_dispatch' && inputs.dry_run == false"
+    " && inputs.package != 'typescript'"
+)
 
 # The steps of `python-publish`, without the version of an action and without the script of the
 # second one. They are compared as a whole, so an `if`, a `continue-on-error` or another folder
@@ -242,11 +248,10 @@ class BuiltFiles(unittest.TestCase):
         self.assertIn("    outputs:\n      sha256: ${{ steps.sha256.outputs.files }}\n", build)
         self.assertIn("\n        id: sha256\n", build)
         self.assertIn("BUILT: ${{ needs.python-build.outputs.sha256 }}\n", publish)
-        # The tests of the `python` job come first too, and neither job is allowed to fail.
+        # The tests of the `python` job come first too, and none of the three is allowed to fail.
         self.assertIn("\n    needs: [python, python-build]\n", "\n" + publish)
-        self.assertRegex(publish, r"(?m)^    if: github\.event_name == 'workflow_dispatch' && ")
-        self.assertNotIn("always()", publish)
-        self.assertNotIn("continue-on-error", build + publish)
+        self.assertIn(f"\n    if: {PYTHON_PUBLISH_IF}\n", publish)
+        self.assertNotIn("continue-on-error", jobs(PACKAGES)["python"] + build + publish)
 
     def test_the_order_of_the_steps(self):
         """The files are listed after the last check of them and before the upload of the
