@@ -25,8 +25,8 @@ use zeroize::Zeroizing;
 use super::chain_keys::ChainKeys;
 use super::ring::{KeyRing, MayWrite, NodeClaim, RingConfig, RingParts};
 use super::sealer::RingSealer;
-use super::wrapper::{build_wrapper, OpeningWrapper};
 use crate::config::EncryptionSection;
+use attenuo_encryption::{build_wrapper, OpeningWrapper};
 
 /// How long one call of the key service may take.
 const CALL: Duration = Duration::from_secs(10);

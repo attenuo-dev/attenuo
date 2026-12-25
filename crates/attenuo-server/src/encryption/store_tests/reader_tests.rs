@@ -13,10 +13,10 @@ use super::server_tests::{enabled_store, KeyFile};
 use super::*;
 use crate::encryption::outage::KeyState;
 use crate::encryption::ring::REFUSED_FOR;
-use crate::encryption::wrapper::build_wrapper;
 use crate::routes::shown_entry::{
     KeyReaders, NO_PLACE_DETAIL, PAGES_AT_ONCE, PAGES_OF_ONE_TENANT, PLACE_WAIT,
 };
+use attenuo_encryption::build_wrapper;
 
 /// A day, after which a data key seals no more.
 const DAY: Duration = Duration::from_secs(24 * 3600);

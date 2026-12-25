@@ -260,7 +260,7 @@ mod tests {
         ("state.rs", 3, "the platform's issuer key and previous keys at start (a tenant's keys come from its keyring), and the write of a new key file"),
         ("config.rs", 3, "the platform's config file (Config::load, load_with_env) and the archive_dir write probe"),
         ("tls.rs", 1, "open_nonblocking: read_file opens the disk only after files::checked_file found no build"),
-        ("idp/jwks.rs", 1, "read_ca_file opens the disk only after files::checked found no build"),
+        ("idp/jwks.rs", 1, "read_ca_file calls the disk reader (attenuo_kms::ca_file) only after files::checked found no build"),
         ("idp/mod.rs", 0, ""),
         ("idp/intake.rs", 0, ""),
         ("actor.rs", 0, ""),
@@ -292,10 +292,12 @@ mod tests {
     ];
 
     /// No module a tenant's build reaches reads a file but through the checked readers, except
-    /// the reads [`BUILD_MODULES`] lists with their reasons.
+    /// the reads [`BUILD_MODULES`] lists with their reasons. The key of `[encryption]` counts as
+    /// a read: its key file, its Vault token and the CA file of its Vault are the platform's, and
+    /// are read from the disk.
     #[test]
     fn every_read_reachable_from_a_tenant_build_goes_through_the_checked_readers() {
-        const READS: [&str; 8] = [
+        const READS: [&str; 11] = [
             "fs::read(",
             "fs::read_to_string(",
             "File::open(",
@@ -304,6 +306,9 @@ mod tests {
             "read_small(",
             "fs::read_dir(",
             "fs::read_link(",
+            "ca_file::read(",
+            "build_wrapper(",
+            "OpeningWrapper::start(",
         ];
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut found = Vec::new();

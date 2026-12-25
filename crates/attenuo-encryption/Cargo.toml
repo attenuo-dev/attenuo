@@ -1,0 +1,34 @@
+[package]
+name = "attenuo-encryption"
+description = "The [encryption] section of an attenuo config, the customer-held key it names, and the check of a stored key with it, for the server and for offline commands"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+rust-version.workspace = true
+keywords = ["encryption", "kms", "audit", "agents"]
+categories = ["cryptography", "config"]
+
+[dependencies]
+# Tenant names.
+attenuo-core = { workspace = true }
+# The key rows and their commitments, and the two traits that ask for a key: `KeyCheck` (an
+# import) and `KeyUnwrap` (`audit verify --open`).
+attenuo-audit = { workspace = true }
+# The key file, Vault, and the bounds of the key cache.
+attenuo-kms = { workspace = true }
+anyhow = { workspace = true }
+serde = { workspace = true }
+tracing = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+attenuo-audit = { workspace = true, features = ["testing"] }
+attenuo-kms = { workspace = true, features = ["testing"] }
+base64 = { workspace = true }
+tempfile = { workspace = true }
+time = { workspace = true }
+toml = { workspace = true }
+uuid = { workspace = true }

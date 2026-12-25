@@ -15,9 +15,9 @@ use attenuo_kms::{Clock, KeyWrapper, SystemClock};
 use super::measure::{KeyMetrics, Measured};
 use super::service::{Encryption, Epochs};
 use super::start::{self, StoreAnswers};
-use super::wrapper::OpeningWrapper;
 use crate::routes::shown_entry::KeyReaders;
 use crate::Config;
+use attenuo_encryption::OpeningWrapper;
 
 /// How long the check of the key at Vault may take at a start.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);

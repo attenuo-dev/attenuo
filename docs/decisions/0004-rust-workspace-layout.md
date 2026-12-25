@@ -1,5 +1,5 @@
 ---
-status: accepted (amended 2026-11-05, 2026-11-06, 2026-12-09, 2026-12-13, 2026-12-22, 2026-12-23 and 2026-12-24, see [More Information](#more-information))
+status: accepted (amended 2026-11-05, 2026-11-06, 2026-12-09, 2026-12-13, 2026-12-22, 2026-12-23, 2026-12-24 and 2026-12-25, see [More Information](#more-information))
 date: 2026-10-22
 decision-makers: [7Mudit]
 consulted: []
@@ -196,3 +196,18 @@ top      attenuo-cli     ──► core, token, policy, audit, kms, server
          attenuo-server  ──► core, token, policy, audit, proxy, kms
 ```
 
+### Amendment 2026-12-25: `attenuo-encryption`
+
+The decision still stands. A library crate joins the layout, as the amendment above said it would: `attenuo-encryption`, over `attenuo-core`, `attenuo-audit` and `attenuo-kms`. It holds the `[encryption]` section with its checks, the code that opens the key it names (`build_wrapper`, `OpeningWrapper`), and the check of a stored key with it (`key_check`, `KekCheck`). They moved from `attenuo-server` with the same names and signatures. `attenuo_server::config` re-exports the section and its bounds, which 0.6.0 had there. The key ring, the sealers and the rules of a start stay in the server.
+
+`attenuo audit verify --open` now uses nothing of the server. The CLI keeps its edge to the server for `tenant import` and `store enable-encryption`, so a build of the CLI still builds both; another program that opens a log needs only the new crate, `attenuo-audit` and `attenuo-kms`.
+
+The reader of a CA file (`ca_pem_path`) moved from the server to `attenuo-kms` (`ca_file`), since the Vault key needs it. The server's own reader still asks the files of a tenants reload first and then calls that one, so there is one copy of the limits and of the parsing.
+
+```text
+middle   attenuo-encryption ──► core, audit, kms
+top      attenuo-cli        ──► core, token, policy, audit, kms, encryption, server
+         attenuo-server     ──► core, token, policy, audit, proxy, kms, encryption
+```
+
+Every edge points downward, and no new external crate enters the workspace.
